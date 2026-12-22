@@ -2176,4 +2176,12 @@ int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t wea
     return t->player_set_weather(t->host, ctx, player, weather);
 }
 
+int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 267u || (size_t)t->struct_size < offsetof(CalciteHostV1, connection_server_steers) + sizeof(t->connection_server_steers) || t->connection_server_steers == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->connection_server_steers(t->host, ctx, connection, on);
+}
+
 #endif

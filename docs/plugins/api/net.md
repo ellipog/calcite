@@ -510,3 +510,22 @@ int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t
 ```
 
 Result: `str`. The full namespaced channel ID.
+
+## connection_server_steers
+
+Sets whether the server moves what the player on `connection` steers, for a translated client from before clients did that themselves. While on, a horse, camel, pig, strider, nautilus, happy ghast, boat or raft they steer is moved by the keys of their last `player_input`, their look and their riding jumps, as a current client would have moved it. It is sent to them as to everyone who sees it, and their `move_vehicle` for it is ignored. Off until set, and kept until set again or the connection closes. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 267 | 1.12 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The current connection, claimed by this plugin. |
+| `on` | `bool` | Whether the server moves what they steer. |
+
+Returns 0 on success.

@@ -510,3 +510,22 @@ int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t
 ```
 
 結果: `str`. 名前空間を含む完全なチャンネル ID。
+
+## connection_server_steers
+
+`connection` のプレイヤーが操縦するものをサーバーが動かすかどうかを設定します。クライアント自身がまだ動かしていなかった時代の、変換されたクライアント向けです。有効な間は、操縦中のウマ、ラクダ、ブタ、ストライダー、オウムガイ、ハッピーガスト、ボート、いかだを、最後の `player_input` のキー、視線、騎乗ジャンプに従って、現在のクライアントが動かすのと同じように動かします。動きは、それが見えるほかの全員と同じように本人にも送られ、それに対する本人の `move_vehicle` は無視されます。設定するまでは無効で、再設定するか接続が閉じるまで保たれます。`PRIORITY_OBSERVE` の場合、またはこのプラグインが `connection_translate` で接続を取得していない場合は `denied`、play 以外と `closed`、`accepted`、認証プロバイダーの呼び出しでは `wrong_phase`、別の接続では `stale_handle` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 267 | 1.12 | net | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
+
+```c
+int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | このプラグインが取得した現在の接続。 |
+| `on` | `bool` | 操縦するものをサーバーが動かすかどうか。 |
+
+成功時は 0 を返します。

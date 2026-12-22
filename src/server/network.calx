@@ -22636,6 +22636,7 @@ impl Network {
         let (low, high) = if up >= 0.0 { (y0, y1 + up) } else { (y0 + up, y1) }
         let b = Aabb { min_x: f64(p.x), min_y: low, min_z: f64(p.z), max_x: f64(p.x) + 1.0, max_y: high, max_z: f64(p.z) + 1.0 }
         var steerers = List<(i32, bool, bool)>()
+        var carried = List<i32>()
         for slot_con in self.connections {
             let cx_fb_17113 = slot_con else continue
             let c = cx_fb_17113.value else panic("empty conn")
@@ -22645,11 +22646,14 @@ impl Network {
             let pigs = stack_item(held_in(c, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:carrot_on_a_stick"
             let striders = stack_item(held_in(c, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:warped_fungus_on_a_stick"
             steerers.push((c.player.entity_id, pigs, striders))
+            if c.hooks.server_steers {
+                carried.push(c.player.entity_id)
+            }
         }
         let not_affected = self.not_affected_by_geysers()
         var all = self.take_entities(d)
         let found = all.list.in_box_order(b)
-        all.list.geyser_launch(b, f64(0.3f32) + f64(water) * 0.1, steerers, not_affected)
+        all.list.geyser_launch(b, f64(0.3f32) + f64(water) * 0.1, steerers, carried, not_affected)
         self.put_entities(d, all)
         // A player there, no spectator and alive, has their fall back to 1 where it's past that
         // and they go down slower than half a block a tick, `checkFallDistanceAccumulation`; then,
@@ -30989,6 +30993,22 @@ impl Network {
         if not es.list.is_mob(id) { return none }
         let found = es.list.mob(id).owner_found else return none
         return some(found.value.id)
+    }
+
+    /// Sets `connection_server_steers` for the player `entity_id`, as a plugin's call does.
+    pub fn set_server_steers_for_test(mut self, entity_id: i32, on: bool) {
+        let slot = self.slot_of_entity(entity_id) ?? panic("no player {entity_id}")
+        var con = self.take_conn(slot) ?? panic("no connection {slot}")
+        con.hooks.server_steers = on
+        self.put_conn(slot, con)
+    }
+
+    /// Whether `connection_server_steers` is on for the player `entity_id`.
+    pub fn server_steers_for_test(self, entity_id: i32) -> bool? {
+        let slot = self.slot_of_entity(entity_id) else return none
+        let kept = self.connections[slot] else return none
+        let con = kept.value else return none
+        return some(con.hooks.server_steers)
     }
 
     pub fn see_cache_watch_lens_for_test(self, entity_id: i32) -> (usize, usize, usize)? {
@@ -46806,7 +46826,7 @@ impl Network {
         var es = self.take_entities(d)
         var sounds = List<EntitySound>()
         var shown = List<Shown>()
-        let jumped = es.list.ride_jump(vehicle, data, mut sounds, mut shown)
+        let jumped = es.list.ride_jump(vehicle, data, con.hooks.server_steers, mut sounds, mut shown)
         self.put_entities(d, es)
         if jumped {
             _ = self.play_until(d, sounds, 0, sounds.len())
@@ -52091,10 +52111,12 @@ impl Network {
         self.player_tick(d, slot)
         var con = self.take_conn(slot) else return
         var stat: str? = none
+        var steers_here = false
         if let v = con.player.vehicle {
             let vd = con.player.dim
             let es = self.take_entities(vd)
             let seat = es.list.player_seat(v, pid, con.player.y_rot)
+            steers_here = con.hooks.server_steers and steers_in(con, es.list, v)
             stat = es.list.riding_stat(v)
             let boat_yaw = es.list.boat_yaw(v)
             self.put_entities(vd, es)
@@ -52114,6 +52136,11 @@ impl Network {
         self.reset_fall(mut con)
         let (px, py, pz) = was
         let (dx, dy, dz) = (con.player.x - px, con.player.y - py, con.player.z - pz)
+        // Going somewhere on what they steer is doing something, as `handleMoveVehicle` has it
+        // where their client moves it.
+        if steers_here and moved_enough(dx, dy, dz) {
+            self.acted(mut con)
+        }
         if con.player.vehicle != none and not (dx == 0.0 and dy == 0.0 and dz == 0.0) {
             if let name = stat {
                 con.player.stats.award_custom(name, round_float(f32.nearest((dx * dx + dy * dy + dz * dz).sqrt()) * 100.0f32))
@@ -74183,7 +74210,7 @@ impl Network {
                 if let pslot = self.player_slot(d, riders[0]) {
                     if let cx_cb_60346 = self.connections[pslot] {
                         let pcon = cx_cb_60346.value else panic("empty conn")
-                        if steers_in(pcon, all.list, b.id) {
+                        if moves_in(pcon, all.list, b.id) {
                             controller_slot = some(pslot)
                         }
                     }
@@ -78530,6 +78557,10 @@ impl Network {
             no_physics: c.player.no_physics,
             input_forward: c.player.input_flags & 1 != 0,
             input_backward: c.player.input_flags & 2 != 0,
+            input_left: c.player.input_flags & 4 != 0,
+            input_right: c.player.input_flags & 8 != 0,
+            input_jump: c.player.input_flags & 16 != 0,
+            server_steers: c.hooks.server_steers,
             pushable: pushable,
             collides: pushable,
             riding: c.player.vehicle != none,
@@ -110495,7 +110526,11 @@ impl Network {
             // `handleMoveVehicle` (CAL-179), `move_vehicle`.
             PlayIn.MoveVehicle(v) => return self.move_vehicle(mut con, v),
             // `handlePaddleBoat`: the paddles of the boat they steer as they work them (CAL-315).
+            // Where the server rows it for them, `connection_server_steers`, they're its to work.
             PlayIn.PaddleBoat(paddle) => {
+                if con.hooks.server_steers {
+                    return true
+                }
                 if let vehicle = con.player.vehicle {
                     let d = con.player.dim
                     if d < self.entities.len() and self.entities[d] != none {
@@ -112906,20 +112941,25 @@ impl Network {
         if not b.body.removed and b.body.sync_velocity and not b.body.passengers.is_empty() {
             let first = b.body.passengers[0]
             let (vx, vy, vz) = (b.body.vx, b.body.vy, b.body.vz)
+            // Not where the server moves it for them, `connection_server_steers`.
             if first == con.player.entity_id {
-                self.send(mut con, ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
-                b.body.sync_velocity = false
-                b.body.vx = old_motion.0
-                b.body.vy = old_motion.1
-                b.body.vz = old_motion.2
-            } else if let pslot = self.player_slot(d, first) {
-                if let pcon = self.take_conn(pslot) {
-                    var c = pcon
-                    self.send(mut c, ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+                if not con.hooks.server_steers {
+                    self.send(mut con, ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
                     b.body.sync_velocity = false
                     b.body.vx = old_motion.0
                     b.body.vy = old_motion.1
                     b.body.vz = old_motion.2
+                }
+            } else if let pslot = self.player_slot(d, first) {
+                if let pcon = self.take_conn(pslot) {
+                    var c = pcon
+                    if not c.hooks.server_steers {
+                        self.send(mut c, ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+                        b.body.sync_velocity = false
+                        b.body.vx = old_motion.0
+                        b.body.vy = old_motion.1
+                        b.body.vz = old_motion.2
+                    }
                     self.put_conn(pslot, c)
                 }
             }
@@ -138976,7 +139016,7 @@ impl Network {
                     var con = self.take_conn(slot) else continue
                     let pigs = stack_item(held_in(con, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:carrot_on_a_stick"
                     let striders = stack_item(held_in(con, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:warped_fungus_on_a_stick"
-                    let packet = if all.list.steered(id, r, pigs, striders) != none {
+                    let packet = if not con.hooks.server_steers and all.list.steered(id, r, pigs, striders) != none {
                         ClientboundTeleportEntity { entity_id: id, x: cx, y: cy, z: cz, delta_x: 0.0, delta_y: 0.0, delta_z: 0.0, y_rot: c_y_rot, x_rot: c_x_rot, relatives: relatives, on_ground: t.on_ground }
                     } else {
                         ClientboundTeleportEntity { entity_id: id, x: t.x, y: t.y, z: t.z, delta_x: t.vx, delta_y: t.vy, delta_z: t.vz, y_rot: t.y_rot, x_rot: t.x_rot, relatives: 0, on_ground: t.on_ground }
@@ -139054,7 +139094,7 @@ impl Network {
             var con = self.take_conn(slot) else continue
             let pigs = stack_item(held_in(con, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:carrot_on_a_stick"
             let striders = stack_item(held_in(con, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:warped_fungus_on_a_stick"
-            let packet = if all.list.steered(m.id, r, pigs, striders) != none {
+            let packet = if not con.hooks.server_steers and all.list.steered(m.id, r, pigs, striders) != none {
                 ClientboundTeleportEntity { entity_id: m.id, x: tx, y: ty, z: tz, delta_x: 0.0, delta_y: 0.0, delta_z: 0.0, y_rot: t_y_rot, x_rot: t_x_rot, relatives: m.relatives, on_ground: m.on_ground }
             } else {
                 ClientboundTeleportEntity { entity_id: m.id, x: m.x, y: m.y, z: m.z, delta_x: m.vx, delta_y: m.vy, delta_z: m.vz, y_rot: m.y_rot, x_rot: m.x_rot, relatives: 0, on_ground: m.on_ground }
@@ -141817,6 +141857,18 @@ impl Network {
         con.player.stats.award(String("minecraft:used"), String(if strider { "minecraft:warped_fungus_on_a_stick" } else { "minecraft:carrot_on_a_stick" }), 1)
     }
 
+    // Whether the server moves what the player `id` of the level `d` steers,
+    // `connection_server_steers`, `con` being the one whose connection is out.
+    fn server_moves_for(self, con: Connection, d: usize, id: i32) -> bool {
+        if id == con.player.entity_id {
+            return con.hooks.server_steers
+        }
+        let slot = self.player_slot(d, id) else return false
+        let held = self.connections[slot] else return false
+        let c = held.value else panic("empty conn")
+        return c.hooks.server_steers
+    }
+
     // Where what the player of `con` rides is and its gravity, where they steer it,
     // `getControllingPassenger() == player` (CAL-179).
     fn steered_of(mut self, con: Connection) -> ((f64, f64, f64), f64)? {
@@ -141856,7 +141908,10 @@ impl Network {
             con.player.vehicle_floating_ticks = 0
             return false
         }
-        let (at, gravity) = steered else {
+        // What the server moves for them, `connection_server_steers`, has no moves of theirs to
+        // look at.
+        let looked: ((f64, f64, f64), f64)? = if con.hooks.server_steers { none } else { steered }
+        let (at, gravity) = looked else {
             con.player.last_vehicle = none
             con.player.vehicle_floating = false
             con.player.vehicle_floating_ticks = 0
@@ -141887,7 +141942,8 @@ impl Network {
     // it's taken, the player's known movement is its, `handlePlayerKnownMovement`, and where it's
     // floating and where the server last took it kept. Riding what they don't steer, where it
     // came more than a block from that or more than a second since it was last sent, that's sent
-    // back to them, as vanilla logs.
+    // back to them, as vanilla logs. Riding what the server moves for them,
+    // `connection_server_steers`, nothing: their client has no say in it.
     fn move_vehicle(mut self, con: mut Connection, v: ServerboundMoveVehicle) -> bool {
         if invalid(v.x, v.y, v.z, v.y_rot, v.x_rot) {
             self.disconnect(mut con, Component.translatable("multiplayer.disconnect.invalid_vehicle_movement", []))
@@ -141905,6 +141961,9 @@ impl Network {
             return true
         }
         let (vehicle, steering) = self.root_steered_of(con) else return true
+        if con.hooks.server_steers and steering != none {
+            return true
+        }
         let d = con.player.dim
         if steering != none and con.player.last_vehicle == some(vehicle) {
             let to = (clamp_f64(v.x, -3.0e7, 3.0e7), clamp_f64(v.y, -2.0e7, 2.0e7), clamp_f64(v.z, -3.0e7, 3.0e7))
@@ -149671,20 +149730,23 @@ impl Network {
                 let hooked_riders = held_es.list.passengers_of(h)
                 var steers_pigs = false
                 var steers_striders = false
+                var server_steers = false
                 if not hooked_riders.is_empty() {
                     let first = hooked_riders[0]
                     if first == con.player.entity_id {
+                        server_steers = con.hooks.server_steers
                         steers_pigs = stack_item(held_in(con, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:carrot_on_a_stick"
                         steers_striders = stack_item(held_in(con, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:warped_fungus_on_a_stick"
                     } else if let s = self.slot_of_entity(first) {
                         if let cx_cb_128396 = self.connections[s] {
                             let c = cx_cb_128396.value else panic("empty conn")
+                            server_steers = c.hooks.server_steers
                             steers_pigs = stack_item(held_in(c, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:carrot_on_a_stick"
                             steers_striders = stack_item(held_in(c, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:warped_fungus_on_a_stick"
                         }
                     }
                 }
-                held_es.list.pull_entity(h, px, py, pz, steers_pigs, steers_striders)
+                held_es.list.pull_entity(h, px, py, pz, steers_pigs, steers_striders, server_steers)
                 let seen = if live and held_es.trackers.contains(id) { held_es.trackers[id].seen_by.copy() } else { List<i32>() }
                 self.put_entities(d, held_es)
                 if h == con.player.entity_id {
@@ -152326,7 +152388,7 @@ impl Network {
                         var b = lent_b
                         let (ox, oy, oz) = (b.body.vx, b.body.vy, b.body.vz)
                         b.body.push(f64(-sin * power), 0.1, f64(cos * power))
-                        if not b.body.removed and b.body.sync_velocity and not b.body.passengers.is_empty() {
+                        if not b.body.removed and b.body.sync_velocity and not b.body.passengers.is_empty() and not self.server_moves_for(con, d, b.body.passengers[0]) {
                             boat_sync = some((b.body.passengers[0], b.body.vx, b.body.vy, b.body.vz))
                             b.body.sync_velocity = false
                             b.body.vx = ox
@@ -153542,7 +153604,7 @@ impl Network {
         let carrot = stack_item(held_in(con, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:carrot_on_a_stick"
         let fungus = stack_item(held_in(con, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:warped_fungus_on_a_stick"
         var es = self.take_entities(d)
-        es.list.rider_moved(con.player.entity_id, (con.player.known_x, con.player.known_y, con.player.known_z), carrot, fungus)
+        es.list.rider_moved(con.player.entity_id, (con.player.known_x, con.player.known_y, con.player.known_z), carrot, fungus, con.hooks.server_steers)
         self.put_entities(d, es)
     }
 
@@ -153567,13 +153629,13 @@ impl Network {
         }
         let cx_eb_132810 = self.entities[d] else return none
         let es = cx_eb_132810.value else panic("empty es")
-        if steers_in(con, es.list, vehicle) {
+        if moves_in(con, es.list, vehicle) {
             return none
         }
         for slot in 0..self.connections.len() {
             if let cx_cb_132252 = self.connections[slot] {
                 let other = cx_cb_132252.value else panic("empty conn")
-                if other.player.entity_id != con.player.entity_id and other.player.dim == d and other.player.vehicle == some(vehicle) and steers_in(other, es.list, vehicle) {
+                if other.player.entity_id != con.player.entity_id and other.player.dim == d and other.player.vehicle == some(vehicle) and moves_in(other, es.list, vehicle) {
                     return some((other.player.known_x, other.player.known_y, other.player.known_z))
                 }
             }
@@ -153806,7 +153868,8 @@ impl Network {
     // from the enchantments' effect, each with its hit sound (CAL-1138).
     // `Player.attack` / `Player.causeExtraKnockback` (26.4, CAL-1521): when a struck mob's
     // controlling passenger is a `ServerPlayer` and `sync_velocity` is set, send
-    // `ClientboundSetEntityMotion` to that controlling player and restore `old_motion`.
+    // `ClientboundSetEntityMotion` to that controlling player and restore `old_motion`. Not where
+    // the server moves it for them, `connection_server_steers`, whose motion it then is.
     fn sync_steered_mob_velocity(mut self, con: mut Connection, d: usize, id: i32, mob: mut Mob, old_motion: (f64, f64, f64)) {
         if not mob.living.body.sync_velocity or mob.living.body.passengers.is_empty() {
             return
@@ -153816,7 +153879,7 @@ impl Network {
         if first == con.player.entity_id {
             let carrot = stack_item(held_in(con, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:carrot_on_a_stick"
             let fungus = stack_item(held_in(con, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:warped_fungus_on_a_stick"
-            if mob.player_steers(first, carrot, fungus) {
+            if not con.hooks.server_steers and mob.player_steers(first, carrot, fungus) {
                 self.send(mut con, ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
                 mob.living.body.sync_velocity = false
                 mob.living.body.vx = old_motion.0
@@ -153828,7 +153891,7 @@ impl Network {
                 var c = pcon
                 let carrot = stack_item(held_in(c, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:carrot_on_a_stick"
                 let fungus = stack_item(held_in(c, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:warped_fungus_on_a_stick"
-                if mob.player_steers(first, carrot, fungus) {
+                if not c.hooks.server_steers and mob.player_steers(first, carrot, fungus) {
                     self.send(mut c, ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
                     mob.living.body.sync_velocity = false
                     mob.living.body.vx = old_motion.0
@@ -166417,6 +166480,12 @@ fn steers_in(con: Connection, list: Entities, vehicle: i32) -> bool {
     let carrot = stack_item(held_in(con, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:carrot_on_a_stick"
     let fungus = stack_item(held_in(con, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:warped_fungus_on_a_stick"
     return list.steered(vehicle, con.player.entity_id, carrot, fungus) != none
+}
+
+// Whether the client of `con` moves `vehicle`, of `list`, `isClientAuthoritative`: its player
+// steers it, and the server doesn't move it for them, `connection_server_steers`.
+fn moves_in(con: Connection, list: Entities, vehicle: i32) -> bool {
+    return not con.hooks.server_steers and steers_in(con, list, vehicle)
 }
 
 // A player as loot reads them from what their connection holds alone (CAL-674): their type and
