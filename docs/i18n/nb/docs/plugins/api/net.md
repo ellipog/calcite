@@ -510,3 +510,22 @@ int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t
 ```
 
 Resultat: `str`. Kanalens fulle ID med navnerom.
+
+## connection_server_steers
+
+Setter om serveren flytter det spilleren på `connection` styrer, for en oversatt klient fra før klientene gjorde det selv. Mens det er på, flyttes hesten, kamelen, grisen, strideren, nautilusen, den glade ghasten, båten eller flåten de styrer etter tastene i deres siste `player_input`, blikket og ridehoppene deres, slik en nåværende klient ville ha flyttet den. Bevegelsen sendes til dem som til alle andre som ser den, og `move_vehicle` fra dem ignoreres for den. Av til det settes, og beholdes til det settes igjen eller tilkoblingen lukkes. Gir `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 249 | 1.10 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Gjeldende tilkobling, tatt av denne pluginen. |
+| `on` | `bool` | Om serveren flytter det de styrer. |
+
+Returnerer 0 når kallet lykkes.

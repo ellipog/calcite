@@ -510,3 +510,22 @@ int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t
 ```
 
 Resultado: `str`. El ID completo del canal con su espacio de nombres.
+
+## connection_server_steers
+
+Establece si el servidor mueve lo que conduce el jugador de `connection`, para un cliente traducido de cuando los clientes aún no lo hacían ellos mismos. Mientras está activado, el caballo, camello, cerdo, lavagante, nautilo, ghast feliz, barco o balsa que conduce se mueve según las teclas de su último `player_input`, su mirada y sus saltos de montura, como lo habría movido un cliente actual. Se le envía como a cualquiera que lo vea, y se ignora su `move_vehicle` para ello. Está desactivado hasta que se establece, y se mantiene hasta que se vuelve a establecer o se cierra la conexión. Devuelve `denied` en `PRIORITY_OBSERVE` o si este plugin no reclamó la conexión con `connection_translate`, `wrong_phase` fuera de play y en llamadas `closed`, `accepted` o de proveedor de autenticación, y `stale_handle` para otra conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 249 | 1.10 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual, reclamada por este plugin. |
+| `on` | `bool` | Si el servidor mueve lo que conduce. |
+
+Devuelve 0 si la operación se completa correctamente.

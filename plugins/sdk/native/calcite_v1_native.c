@@ -2032,4 +2032,12 @@ int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out) {
     return t->storage_current_handle(t->host, ctx, out);
 }
 
+int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 249u || (size_t)t->struct_size < offsetof(CalciteHostV1, connection_server_steers) + sizeof(t->connection_server_steers) || t->connection_server_steers == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->connection_server_steers(t->host, ctx, connection, on);
+}
+
 #endif

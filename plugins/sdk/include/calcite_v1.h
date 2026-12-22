@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 7u
-#define CALCITE_V1_ABI_VERSION 0x10007u
-#define CALCITE_V1_FN_COUNT 249u
+#define CALCITE_V1_ABI_MINOR 10u
+#define CALCITE_V1_ABI_VERSION 0x1000au
+#define CALCITE_V1_FN_COUNT 250u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1414,6 +1414,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_item_lore)(void* host, uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
     int32_t (*player_equipment_effects)(void* host, uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
     int32_t (*storage_current_handle)(void* host, uint64_t ctx, uint64_t* out);
+    int32_t (*connection_server_steers)(void* host, uint64_t ctx, uint64_t connection, uint32_t on);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2520,6 +2521,16 @@ CALCITE_V1_IMPORT("player_equipment_effects") int32_t calcite_v1_player_equipmen
  * can use it instead of keeping the handle between calls. (ID 248)
  */
 CALCITE_V1_IMPORT("storage_current_handle") int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out);
+/* Sets whether the server moves what the player on `connection` steers, for a translated client
+ * from before clients did that themselves. While on, a horse, camel, pig, strider, nautilus, happy
+ * ghast, boat or raft they steer is moved by the keys of their last `player_input`, their look and
+ * their riding jumps, as a current client would have moved it. It is sent to them as to everyone
+ * who sees it, and their `move_vehicle` for it is ignored. Off until set, and kept until set again
+ * or the connection closes. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim
+ * the connection with `connection_translate`, `wrong_phase` outside play and on `closed`,
+ * `accepted` and auth-provider calls, and `stale_handle` for another connection. (ID 249)
+ */
+CALCITE_V1_IMPORT("connection_server_steers") int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

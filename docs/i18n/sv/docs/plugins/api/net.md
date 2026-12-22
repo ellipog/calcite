@@ -510,3 +510,22 @@ int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t
 ```
 
 Resultat: `str`. Det fullständiga kanal-id:t med namnrymd.
+
+## connection_server_steers
+
+Anger om servern flyttar det som spelaren på `connection` styr, för en översatt klient från innan klienterna gjorde det själva. Medan det är på flyttas hästen, kamelen, grisen, stridern, nautilusen, den glada ghasten, båten eller flotten de styr efter tangenterna i deras senaste `player_input`, deras blick och deras ridhopp, så som en nuvarande klient skulle ha flyttat den. Rörelsen skickas till dem som till alla andra som ser den, och deras `move_vehicle` för den ignoreras. Av tills det anges, och behålls tills det anges igen eller anslutningen stängs. Ger `denied` i `PRIORITY_OBSERVE` eller om detta plugin inte tog över anslutningen med `connection_translate`, `wrong_phase` utanför play och vid `closed`, `accepted` och anrop till autentiseringsleverantörer, och `stale_handle` för en annan anslutning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 249 | 1.10 | net | `raw_packets` | `raw_packets` | protokollbunden |
+
+```c
+int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Den aktuella anslutningen, övertagen av detta plugin. |
+| `on` | `bool` | Om servern flyttar det de styr. |
+
+Returnerar 0 vid framgång.
