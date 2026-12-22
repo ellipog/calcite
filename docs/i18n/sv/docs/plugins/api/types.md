@@ -573,6 +573,15 @@ Hur mycket `hide-ores-raycast` visar en spelare, för `player_set_visibility_pro
 | `ordinary` | 0 | Operatörens inställningar. |
 | `strict_rays` | 1 | Linjerna dras från där spelarens ögon är, inte från där de snart kommer att vara. |
 
+### DataFolderKind
+
+Vad en sökväg i pluginens datamapp är.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `file` | 0 | En fil. |
+| `folder` | 1 | En mapp. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.
@@ -1027,3 +1036,14 @@ En spelares erfarenhet i början av återanropet. 12 byte, justerat till 4.
 | `level` | `i32` | 0 | Nuvarande nivå. |
 | `progress` | `f32` | 4 | Andelen av mätaren som är fylld mot nästa nivå. |
 | `total` | `i32` | 8 | Den lagrade räknaren `XpTotal`, oberoende av nivån och framsteget. |
+
+### DataFolderStat
+
+Det `data_folder_stat` hittade. 24 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `size` | `u64` | 0 | Filens storlek i byte, 0 för en mapp. |
+| `modified` | `i64` | 8 | När den senast ändrades, i millisekunder sedan 1970. |
+| `kind` | `u32` | 16 | En `DataFolderKind`. |
+| `reserved` | `u32` | 20 | Noll. |

@@ -573,6 +573,15 @@ Quanto `hide-ores-raycast` mostra a um jogador, para `player_set_visibility_prof
 | `ordinary` | 0 | As configurações do operador. |
 | `strict_rays` | 1 | As linhas partem de onde estão os olhos do jogador, e não de onde estarão em breve. |
 
+### DataFolderKind
+
+O que é um caminho na pasta de dados do plugin.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `file` | 0 | Um arquivo. |
+| `folder` | 1 | Uma pasta. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.
@@ -1027,3 +1036,14 @@ A experiência do jogador no início da chamada. 12 bytes, com alinhamento de 4.
 | `level` | `i32` | 0 | Nível atual. |
 | `progress` | `f32` | 4 | Fração preenchida da barra até o próximo nível. |
 | `total` | `i32` | 8 | O contador `XpTotal` salvo, independente do nível e do progresso. |
+
+### DataFolderStat
+
+O que `data_folder_stat` encontrou. 24 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `size` | `u64` | 0 | O tamanho do arquivo em bytes, 0 para uma pasta. |
+| `modified` | `i64` | 8 | Quando foi alterado pela última vez, em milissegundos desde 1970. |
+| `kind` | `u32` | 16 | Um `DataFolderKind`. |
+| `reserved` | `u32` | 20 | Zero. |

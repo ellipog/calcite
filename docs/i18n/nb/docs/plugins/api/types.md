@@ -573,6 +573,15 @@ Hvor mye `hide-ores-raycast` viser én spiller, for `player_set_visibility_profi
 | `ordinary` | 0 | Operatørens innstillinger. |
 | `strict_rays` | 1 | Linjene trekkes fra der øynene til spilleren er, ikke fra der de snart vil være. |
 
+### DataFolderKind
+
+Hva en sti i pluginens datamappe er.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `file` | 0 | En fil. |
+| `folder` | 1 | En mappe. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.
@@ -1027,3 +1036,14 @@ Spillerens erfaring ved starten av callbacken. 12 byte, justert til 4 byte.
 | `level` | `i32` | 0 | Nåværende nivå. |
 | `progress` | `f32` | 4 | Andelen av erfaringsmåleren som er fylt på vei mot neste nivå. |
 | `total` | `i32` | 8 | Den lagrede telleren `XpTotal`, uavhengig av nivå og fremdrift. |
+
+### DataFolderStat
+
+Det `data_folder_stat` fant. 24 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `size` | `u64` | 0 | Filens størrelse i byte, 0 for en mappe. |
+| `modified` | `i64` | 8 | Når den sist ble endret, i millisekunder siden 1970. |
+| `kind` | `u32` | 16 | En `DataFolderKind`. |
+| `reserved` | `u32` | 20 | Null. |

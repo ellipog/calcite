@@ -2232,4 +2232,68 @@ int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t
     return t->player_show_experience(t->host, ctx, player, level, progress);
 }
 
+int32_t calcite_v1_data_folder_read(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 274u || (size_t)t->struct_size < offsetof(CalciteHostV1, data_folder_read) + sizeof(t->data_folder_read) || t->data_folder_read == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->data_folder_read(t->host, ctx, path_ptr, path_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_data_folder_write(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 275u || (size_t)t->struct_size < offsetof(CalciteHostV1, data_folder_write) + sizeof(t->data_folder_write) || t->data_folder_write == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->data_folder_write(t->host, ctx, path_ptr, path_len, data_ptr, data_len);
+}
+
+int32_t calcite_v1_data_folder_append(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 276u || (size_t)t->struct_size < offsetof(CalciteHostV1, data_folder_append) + sizeof(t->data_folder_append) || t->data_folder_append == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->data_folder_append(t->host, ctx, path_ptr, path_len, data_ptr, data_len);
+}
+
+int32_t calcite_v1_data_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 277u || (size_t)t->struct_size < offsetof(CalciteHostV1, data_folder_stat) + sizeof(t->data_folder_stat) || t->data_folder_stat == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->data_folder_stat(t->host, ctx, path_ptr, path_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_data_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 278u || (size_t)t->struct_size < offsetof(CalciteHostV1, data_folder_list) + sizeof(t->data_folder_list) || t->data_folder_list == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->data_folder_list(t->host, ctx, path_ptr, path_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_data_folder_make(uint64_t ctx, const uint8_t* path_ptr, size_t path_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 279u || (size_t)t->struct_size < offsetof(CalciteHostV1, data_folder_make) + sizeof(t->data_folder_make) || t->data_folder_make == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->data_folder_make(t->host, ctx, path_ptr, path_len);
+}
+
+int32_t calcite_v1_data_folder_remove(uint64_t ctx, const uint8_t* path_ptr, size_t path_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 280u || (size_t)t->struct_size < offsetof(CalciteHostV1, data_folder_remove) + sizeof(t->data_folder_remove) || t->data_folder_remove == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->data_folder_remove(t->host, ctx, path_ptr, path_len);
+}
+
+int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 281u || (size_t)t->struct_size < offsetof(CalciteHostV1, data_folder_rename) + sizeof(t->data_folder_rename) || t->data_folder_rename == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->data_folder_rename(t->host, ctx, from_ptr, from_len, to_ptr, to_len);
+}
+
 #endif

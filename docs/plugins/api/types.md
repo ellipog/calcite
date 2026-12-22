@@ -573,6 +573,15 @@ How much `hide-ores-raycast` shows one player, for `player_set_visibility_profil
 | `ordinary` | 0 | The operator's settings. |
 | `strict_rays` | 1 | Lines are drawn from where the player's eyes are, and not from where they'll soon be. |
 
+### DataFolderKind
+
+What a path in the plugin's data folder is.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `file` | 0 | A file. |
+| `folder` | 1 | A folder. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
@@ -1027,3 +1036,14 @@ A player's experience at the start of the callback. 12 bytes, aligned to 4.
 | `level` | `i32` | 0 | Current level. |
 | `progress` | `f32` | 4 | Fraction of the bar filled toward the next level. |
 | `total` | `i32` | 8 | The stored `XpTotal` counter, independent of the level and progress. |
+
+### DataFolderStat
+
+What `data_folder_stat` found. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `size` | `u64` | 0 | The file's size in bytes, 0 for a folder. |
+| `modified` | `i64` | 8 | When it was last changed, in milliseconds since 1970. |
+| `kind` | `u32` | 16 | A `DataFolderKind`. |
+| `reserved` | `u32` | 20 | Zero. |
