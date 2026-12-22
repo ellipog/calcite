@@ -6,12 +6,16 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ClientboundSystemChat}
+import protocol.frame.{FrameReader, frame}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION}
+import protocol.play.{ClientboundCommandSuggestions, ClientboundSystemChat}
 import protocol.state.{State}
-import protocol.wire.{Reader}
+import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
+import protocol.wire.{Packet, Reader, Wire}
 import server.i18n.{Locale}
 import std.crypto.{RsaKey}
-import std.net.{Net}
+import std.net.{Event, Net}
 import std.path.{join}
 import std.process.{Command}
 import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
@@ -100,6 +104,50 @@ impl Server {
         return out
     }
 
+    /// What the server offered the player `at` to complete a line with, since it was last asked.
+    pub fn completions(mut self, at: usize) -> List<String> {
+        var out = List<String>()
+        for (name, body) in self.sent(at) {
+            if name != "command_suggestions" { continue }
+            var r = Reader.new(body.copy())
+            for s in ClientboundCommandSuggestions.read(mut r)!.suggestions { out.push(s.text.copy()) }
+        }
+        return out
+    }
+
+    /// The status the server gives a client that asks from its server list, or nothing if it closes
+    /// the connection without one.
+    pub fn ping(mut self) -> String {
+        var send = List<u8>()
+        framed(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Status }, State.Handshake, mut send)
+        framed(ServerboundStatusRequest {}, State.Status, mut send)
+        framed(ServerboundPingRequest { time: 1 }, State.Status, mut send)
+        _ = self.rig.net.connect("127.0.0.1", self.rig.port)!
+        var got = List<u8>()
+        var events = List<Event>()
+        var done = false
+        for _ in 0..30 {
+            if done { break }
+            self.rig.net.poll(1000, mut events)
+            for e in events {
+                if self.rig.server.handle(e, self.rig.now) { continue }
+                match e {
+                    Event.Connected(c) => self.rig.net.write(c, send),
+                    Event.Received(c) => { _ = self.rig.net.read(c, mut got) },
+                    Event.Closed(_) => { done = true },
+                    _ => {},
+                }
+            }
+        }
+        assert(done, "the server never closed the status connection")
+        if got.is_empty() { return String() }
+        var frames = FrameReader.new()
+        frames.push(got)
+        var r = Reader.new(frames.next()!!)
+        assert(r.varint()! == 0, "not a status response")
+        return r.string(262144)!
+    }
+
     /// Has the player `at` run a command, without its `/`, and gives what they're told.
     pub fn run(mut self, at: usize, line: String) -> List<String> {
         _ = self.told(at)
@@ -114,6 +162,10 @@ impl Server {
         if let d = mut self.rig.server.driver.value { d.host.shutdown() }
         self.listen()
     }
+}
+
+fn framed<T: Wire + Packet>(p: T, state: State, out: mut List<u8>) {
+    out.extend(frame(packet(p, state))!)
 }
 
 /// One of `lines` has `wanted` in it.

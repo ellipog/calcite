@@ -3,20 +3,27 @@
 import code.{start}
 import jrt.addresses
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ASYNC_TURN, BUKKIT_COMMAND, CRAFT_PLAYER, CRAFT_TASK, EVENT_PRIORITY, FUTURE_TASK, ILLEGAL_STATE_EXCEPTION, JAVA_PLUGIN, OBJECT, PLAYER_ANIMATION_EVENT, PLAYER_CHANGED_WORLD_EVENT, PLAYER_RESOURCE_PACK_STATUS_EVENT, REGION_TASK, REMOTE_SERVER_COMMAND_EVENT, SERVER_COMMAND_EVENT}
+import jrt.chat_events
+import jrt.classes.{ASYNC_CHAT_EVENT, ASYNC_PLAYER_PRE_LOGIN_EVENT, ASYNC_TAB_COMPLETE_EVENT, ASYNC_TURN, BUKKIT_COMMAND, CRAFT_PLAYER, CRAFT_TASK, DEFAULT_CHAT_RENDERER, EVENT_PRIORITY, FUTURE_TASK, ILLEGAL_STATE_EXCEPTION, JAVA_PLUGIN, LOGIN_RESULT, OBJECT, ONCE_RENDERER, PLAYER_ANIMATION_EVENT, PLAYER_CHANGED_WORLD_EVENT, PLAYER_LOGIN_EVENT, PLAYER_RESOURCE_PACK_STATUS_EVENT, PRE_LOGIN_RESULT, REGION_TASK, REMOTE_SERVER_COMMAND_EVENT, SERVER_COMMAND_EVENT, SERVER_LIST_PING_EVENT, TAB_COMPLETE_EVENT}
 import jrt.command_map
 import jrt.commands
 import jrt.enums_bukkit.{known}
+import jrt.event_parts
 import jrt.events
+import jrt.files
+import jrt.game
 import jrt.game.{listed, text_list}
 import jrt.happenings.{Happening, Reply}
+import jrt.login_events
 import jrt.object.{table_remove, text_of}
+import jrt.ping_events
 import jrt.player_events
 import jrt.players.{Who, player_ref}
 import jrt.plugins
 import jrt.region_schedulers
 import jrt.scheduler
 import jrt.server_events
+import jrt.text_tags.{tag_json}
 import jrt.threads
 import jrt.times.{time_unit}
 import jrt.vm.{Vm}
@@ -35,6 +42,10 @@ fn main() {
     own_commands()
     players_events()
     server_commands()
+    logins()
+    pings()
+    chat()
+    completions()
     println("server: all passed")
 }
 
@@ -445,4 +456,215 @@ fn players_events() {
     listen(mut vm, PLAYER_ANIMATION_EVENT, on_pack)
     bring(mut vm, player_events.swung, [("player", Tag.Long(1)), ("hand", Tag.Int(1))])
     same_lines(done(mut vm), ["OFF_ARM_SWING OFF_HAND"], "a swing")
+}
+
+// Logins.
+
+fn told(reply: Reply) -> String {
+    let first = if let c = reply.cancelled { if c { "cancelled" } else { "let in" } } else { "as it was" }
+    var out: List<String> = [String(first)]
+    out.extend(reply.changes.map(|c| "{c.0}={tag_json(c.1) ?? "none"}"))
+    return out.join(" ")
+}
+
+fn on_pre_login(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try say(mut vm, event, "r1 r2 r7 r4 r6 i0 i2")
+    if vm.text(vm.peek_r(event, 1))! == "Bob" {
+        let result = known(mut vm, PRE_LOGIN_RESULT, "KICK_WHITELIST")
+        let why = vm.new_text("§cNot you")
+        try login_events.disallow_pre_text(mut vm, event, result, why)
+    }
+}
+
+fn on_login(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try say(mut vm, event, "r1 r2 r3 r4 r5")
+    let result_now = vm.peek_r(event, 5)
+    let was = shown(mut vm, result_now)
+    if was == "KICK_BANNED" {
+        try login_events.allow(mut vm, event)
+    } else if was == "ALLOWED" {
+        let result = known(mut vm, LOGIN_RESULT, "KICK_OTHER")
+        let why = vm.new_text("Later")
+        try login_events.disallow_text(mut vm, event, result, why)
+    }
+}
+
+fn logins() {
+    var vm = server()
+    vm.host.connections.insert(7, (String("play.example.org:25565"), String("10.0.0.1")))
+    let ann: List<(str, Tag)> = [("connection", Tag.Long(7)), ("player", Tag.Long(1)), ("address", Tag.String("203.0.113.9")), ("transferred", Tag.Byte(1)), ("reason", Tag.String(""))]
+    assert(told(ask(mut vm, login_events.logging_in, ann)) == "as it was", "nobody listens")
+    listen(mut vm, ASYNC_PLAYER_PRE_LOGIN_EVENT, on_pre_login)
+    assert(told(ask(mut vm, login_events.logging_in, ann)) == "as it was", "Ann may")
+    same_lines(done(mut vm), ["Ann /203.0.113.9 /10.0.0.1 ALLOWED play.example.org:25565 1 1"], "a pre-login")
+    let bob: List<(str, Tag)> = [("connection", Tag.Long(7)), ("player", Tag.Long(2)), ("address", Tag.String("203.0.113.9")), ("transferred", Tag.Byte(0)), ("reason", Tag.String(""))]
+    let refused = told(ask(mut vm, login_events.logging_in, bob))
+    assert(refused.starts_with("cancelled reason=") and refused.contains("Not you") and refused.contains("red"), "Bob may not: {refused}")
+    vm.host.done.clear()
+
+    var late = server()
+    late.host.connections.insert(7, (String("play.example.org:25565"), String("10.0.0.1")))
+    listen(mut late, PLAYER_LOGIN_EVENT, on_login)
+    let no = told(ask(mut late, login_events.logging_in, ann))
+    assert(no.starts_with("cancelled reason=") and no.contains("Later"), "Ann may not: {no}")
+    same_lines(done(mut late), ["CraftPlayer\{name=Ann\} play.example.org:25565 /203.0.113.9 /10.0.0.1 ALLOWED"], "a login")
+    // One the server refuses says why, and the plugin can let them in all the same.
+    let banned = Tag.Compound(what([("translate", Tag.String("multiplayer.disconnect.banned.reason"))]).fields)
+    var reply = Reply()
+    let refusal = Happening { fields: what([("connection", Tag.Long(7)), ("player", Tag.Long(1)), ("address", Tag.String("203.0.113.9")), ("reason", banned)]).fields, is_cancelled: true }
+    login_events.logging_in(mut late, refusal, mut reply)
+    assert(told(reply) == "let in", "a ban lifted: {told(reply)}")
+    same_lines(done(mut late), ["CraftPlayer\{name=Ann\} play.example.org:25565 /203.0.113.9 /10.0.0.1 KICK_BANNED"], "a banned login")
+}
+
+// The server list.
+
+fn on_ping(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try say(mut vm, event, "r1 r2 r4 i2 i3 i4 i5")
+    let first = try event_parts.get_codes(mut vm, "3", event)
+    assert(vm.text(first)! == "Hi", "the message of the day")
+    if vm.peek_i(event, 3) == 1 {
+        try events.set_cancelled(mut vm, event, true)
+        return
+    }
+    if vm.peek_i(event, 3) == 2 {
+        return
+    }
+    let it = try ping_events.players_here(mut vm, event)
+    while ping_events.has_next(vm, it) {
+        let p = try ping_events.next(mut vm, it)
+        if vm.text(vm.peek_r(p, 0))! == "Bob" {
+            try ping_events.remove(mut vm, it)
+        }
+    }
+    let motd = vm.new_text("§aHello")
+    try event_parts.set_codes(mut vm, "3", event, motd)
+    vm.put_i(event, 3, 99)
+    let version = vm.new_text("Mine")
+    vm.put_r(event, 4, version)
+    vm.put_i(event, 5, 1)
+    vm.host.files.insert("icon.png", [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 64, 0, 0, 0, 64, 8])
+    let file = files.new_file(mut vm, "icon.png")
+    let icon = try ping_events.load_icon(mut vm, NULL, file)
+    try ping_events.set_icon(mut vm, event, icon)
+}
+
+fn pings() {
+    var vm = server()
+    vm.host.connections.insert(3, (String("play.example.org:25565"), String("203.0.113.9")))
+    listen(mut vm, SERVER_LIST_PING_EVENT, on_ping)
+    ping(mut vm, 20, "as it was motd=\{\"extra\":[\{\"bold\":false,\"italic\":false,\"underlined\":false,\"strikethrough\":false,\"obfuscated\":false,\"color\":\"green\",\"text\":\"Hello\"\}],\"text\":\"\"\} online=1 max_players=99 version_name=\"Mine\" sample=[\"Ann\"] hide_players=true icon=\"iVBORw0KGgoAAAANSUhEUgAAAEAAAABACA==\"")
+    same_lines(done(mut vm), ["play.example.org:25565 /203.0.113.9 26.4.1 2 20 800 0"], "a ping")
+    ping(mut vm, 1, "cancelled")
+    ping(mut vm, 2, "as it was")
+    vm.host.files.insert("icon.png", [1, 2, 3])
+    let file = files.new_file(mut vm, "icon.png")
+    let err(why) = ping_events.load_icon(mut vm, NULL, file) else panic("not a PNG")
+    let e = vm.caught(why)
+    assert(vm.text(vm.peek_r(e, 0))!.contains("is not a PNG image"), "a file that isn't an image")
+}
+
+fn ping(vm: mut Vm, most: i32, want: str) {
+    let reply = ask(mut vm, ping_events.pinged, [("connection", Tag.Long(3)), ("protocol", Tag.Int(800)), ("motd", Tag.String("Hi")), ("online", Tag.Int(2)), ("max_players", Tag.Int(most)), ("version_name", Tag.String("26.4.1")), ("sample", Tag.List([Tag.String("Ann"), Tag.String("Bob")])), ("hide_players", Tag.Byte(0))])
+    assert(told(reply) == want, "a ping of {most}: {told(reply)}")
+}
+
+// Chat.
+
+fn on_chat(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let who = vm.peek_r(event, 2)
+    let viewers = try game.elements(mut vm, who)
+    let text = try event_parts.get_codes(mut vm, "5", event)
+    vm.host.done.push("{vm.text(text)!} to {viewers.len()} async {vm.peek_i(event, 0)}")
+    let said = vm.text(text)!
+    if said == "quiet" {
+        let bob = viewers[1]
+        let set = vm.peek_r(event, 2)
+        _ = try table_remove(mut vm, set, bob)
+    } else if said == "loud" {
+        let to = vm.new_text("§lLOUD")
+        try event_parts.set_codes(mut vm, "5", event, to)
+    } else if said == "never" {
+        try events.set_cancelled(mut vm, event, true)
+    } else if said == "mine" {
+        let inner = vm.new_object(OBJECT)
+        let renderer = try chat_events.viewer_unaware(mut vm, inner)
+        vm.put_r(event, 3, renderer)
+    }
+}
+
+// The plugin's renderer: which of the library's own it is, or its `ViewerUnaware`.
+fn on_render(vm: mut Vm, this: Ref, player: Ref, name: Ref, message: Ref, viewer: Ref) -> Ref ! Thrown {
+    return match vm.class_of(this)! {
+        DEFAULT_CHAT_RENDERER => try chat_events.render_default(mut vm, this, player, name, message, viewer),
+        ONCE_RENDERER => try chat_events.render_once(mut vm, this, player, name, message, viewer),
+        _ => panic("no such renderer"),
+    }
+}
+
+fn on_render_once(vm: mut Vm, _this: Ref, _player: Ref, _name: Ref, _message: Ref) -> Ref ! Thrown {
+    vm.host.done.push("rendered")
+    return game.component(mut vm, some("\"once\""))
+}
+
+fn say_in_chat(vm: mut Vm, text: str, want: str, lines: List<String>) {
+    let reply = ask(mut vm, chat_events.chatted, [("player", Tag.Long(1)), ("message", Tag.String(String(text)))])
+    assert(told(reply) == want, "{text}: {told(reply)}")
+    let got = done(mut vm)
+    assert(got == lines, "{text}: {got}")
+}
+
+fn chat() {
+    var vm = server()
+    vm.hooks.render_chat = on_render
+    vm.hooks.render_for_all = on_render_once
+    say_in_chat(mut vm, "hi", "as it was", [])
+    listen(mut vm, ASYNC_CHAT_EVENT, on_chat)
+    // Ann, Bob and the console see it.
+    say_in_chat(mut vm, "hi", "as it was", ["hi to 3 async 1"])
+    say_in_chat(mut vm, "quiet", "as it was excluded_recipients=[2]", ["quiet to 3 async 1"])
+    say_in_chat(mut vm, "never", "cancelled", ["never to 3 async 1"])
+    let loud = #"{"translate":"chat.type.text","with":["Ann",{"extra":[{"bold":true,"text":"LOUD"}],"text":""}]}"#
+    say_in_chat(mut vm, "loud", "cancelled", ["loud to 3 async 1", "send Ann {loud}", "send Bob {loud}", "console {loud}"])
+    say_in_chat(mut vm, "mine", "cancelled", ["mine to 3 async 1", "rendered", "send Ann \"once\"", "send Bob \"once\"", "console \"once\""])
+}
+
+// Tab completion.
+
+fn on_complete(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try say(mut vm, event, "r1 r2 r3 i2")
+    let line = vm.text(vm.peek_r(event, 2))!
+    let list = vm.peek_r(event, 3)
+    let word = vm.new_text("more")
+    if line == "/own " {
+        game.add_to(mut vm, list, word)
+    } else if line == "/none " {
+        try events.set_cancelled(mut vm, event, true)
+    } else if line == "/list " and vm.is_a(event, ASYNC_TAB_COMPLETE_EVENT) {
+        let all = try server_events.completions(mut vm, event)
+        let made = server_events.completion(mut vm, word)
+        game.add_to(mut vm, all, made)
+    } else if line == "/handled " and vm.is_a(event, ASYNC_TAB_COMPLETE_EVENT) {
+        vm.put_i(event, 3, 1)
+    }
+}
+
+fn complete(vm: mut Vm, line: str, want: str, lines: List<String>) {
+    let reply = ask(mut vm, server_events.completing, [("player", Tag.Long(1)), ("command", Tag.String(String(line))), ("suggestions", Tag.List([Tag.String("a"), Tag.String("b")]))])
+    assert(told(reply) == want, "{line}: {told(reply)}")
+    let got = done(mut vm)
+    assert(got == lines, "{line}: {got}")
+}
+
+fn completions() {
+    var vm = server()
+    complete(mut vm, "own ", "as it was", [])
+    listen(mut vm, TAB_COMPLETE_EVENT, on_complete)
+    complete(mut vm, "x", "as it was", ["CraftPlayer\{name=Ann\} /x [a, b] 1"])
+    complete(mut vm, "own ", "as it was suggestions=[\"a\",\"b\",\"more\"]", ["CraftPlayer\{name=Ann\} /own  [a, b] 1"])
+    complete(mut vm, "none ", "as it was suggestions=[]", ["CraftPlayer\{name=Ann\} /none  [a, b] 1"])
+    listen(mut vm, ASYNC_TAB_COMPLETE_EVENT, on_complete)
+    complete(mut vm, "list ", "as it was suggestions=[\"more\"]", ["CraftPlayer\{name=Ann\} /list  [] 1", "CraftPlayer\{name=Ann\} /list  [more] 1"])
+    complete(mut vm, "handled ", "as it was suggestions=[]", ["CraftPlayer\{name=Ann\} /handled  [] 1", "CraftPlayer\{name=Ann\} /handled  [] 1"])
+    complete(mut vm, "x", "as it was", ["CraftPlayer\{name=Ann\} /x [] 1", "CraftPlayer\{name=Ann\} /x [a, b] 1"])
 }

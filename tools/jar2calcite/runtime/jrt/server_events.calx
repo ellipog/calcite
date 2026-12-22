@@ -1,11 +1,14 @@
 module jrt.server_events
 
-import jrt.classes.{REMOTE_SERVER_COMMAND_EVENT, SERVER_COMMAND_EVENT}
-import jrt.events.{new_event}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ASYNC_TAB_COMPLETE_EVENT, TAB_COMPLETION_IMPL, REMOTE_SERVER_COMMAND_EVENT, SERVER_COMMAND_EVENT, SERVER_TICK_END_EVENT, SERVER_TICK_START_EVENT, TAB_COMPLETE_EVENT}
+import jrt.events.{is_heard, new_event}
+import jrt.game.{elements, listed, need, text_list, texts_in}
 import jrt.happenings.{Happening, Reply}
 import jrt.player_events.{tell}
-import jrt.players.{console}
+import jrt.players.{console, player_ref}
 import jrt.plugins.{command_preprocess}
+import jrt.threads.{current_tick}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
 
@@ -46,4 +49,148 @@ pub fn command(vm: mut Vm, e: Happening, reply: mut Reply) {
             reply.set("command", Tag.String(now.trim_prefix("/")))
         }
     }
+}
+
+// Tab completion. A plugin can complete the line itself, before the server does on Paper, and here in
+// place of what the server found. Then anyone can change what there is.
+
+const BUFFER: usize = 2
+const COMPLETIONS: usize = 3
+const COMPLETION_LIST: usize = 5
+const IS_COMMAND: usize = 2
+const HANDLED: usize = 3
+
+//@on tab_complete com/destroystokyo/paper/event/server/AsyncTabCompleteEvent org/bukkit/event/server/TabCompleteEvent
+pub fn completing(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let buffer = vm.new_text("/{e.text("command") ?? ""}")
+    let had = e.texts("suggestions")
+    var now = had.copy()
+    if is_heard(mut vm, ASYNC_TAB_COMPLETE_EVENT) {
+        let event = completion_event(mut vm, ASYNC_TAB_COMPLETE_EVENT, player, buffer, [])
+        vm.put_i(event, 0, 1)
+        if tell(mut vm, event) {
+            reply.set("suggestions", Tag.List([]))
+            return
+        }
+        let given = completed(mut vm, event)
+        if vm.peek_i(event, HANDLED) != 0 or not given.is_empty() {
+            now = given
+        }
+    }
+    if is_heard(mut vm, TAB_COMPLETE_EVENT) {
+        let event = completion_event(mut vm, TAB_COMPLETE_EVENT, player, buffer, now)
+        now = if tell(mut vm, event) { [] } else { completed(mut vm, event) }
+    }
+    if now != had {
+        reply.set("suggestions", Tag.List(now.map(|t| Tag.String(t.copy()))))
+    }
+}
+
+fn completion_event(vm: mut Vm, class: i32, player: Ref, buffer: Ref, texts: List<String>) -> Ref {
+    let event = new_event(mut vm, class, player)
+    vm.put_r(event, BUFFER, buffer)
+    let all = text_list(mut vm, texts)
+    vm.put_r(event, COMPLETIONS, all)
+    vm.put_i(event, IS_COMMAND, 1)
+    return event
+}
+
+// The texts an event ended with.
+fn completed(vm: mut Vm, event: Ref) -> List<String> {
+    let list = vm.peek_r(event, COMPLETIONS)
+    if vm.is_a(event, ASYNC_TAB_COMPLETE_EVENT) and vm.peek_r(event, COMPLETION_LIST) != NULL {
+        var out: List<String> = []
+        for c in listed(vm, vm.peek_r(event, COMPLETION_LIST)) {
+            if let ok(text) = suggestion(vm, c) {
+                if let ok(t) = vm.text(text) {
+                    out.push(t)
+                }
+            }
+        }
+        return out
+    }
+    return if let ok(texts) = texts_in(mut vm, list) { texts } else { [] }
+}
+
+//@ com/destroystokyo/paper/event/server/AsyncTabCompleteEvent.isHandled()Z
+pub fn is_handled(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.peek_i(this, HANDLED) != 0 or not completed(mut vm, this).is_empty()
+}
+
+/// The texts. Once the plugin has asked for the `Completion`s, those are what counts, and this is a copy.
+//@ com/destroystokyo/paper/event/server/AsyncTabCompleteEvent.getCompletions()Ljava/util/List;
+pub fn get_completions(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_r(this, COMPLETION_LIST)) == NULL {
+        return vm.peek_r(this, COMPLETIONS)
+    }
+    let texts = completed(mut vm, this)
+    return text_list(mut vm, texts)
+}
+
+//@ com/destroystokyo/paper/event/server/AsyncTabCompleteEvent.setCompletions(Ljava/util/List;)V
+pub fn set_completions(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try need(mut vm, to, "Completions list cannot be null")
+    // Its own list, so adding to it later works whatever the plugin gave.
+    let texts = try texts_in(mut vm, to)
+    let all = text_list(mut vm, texts)
+    try vm.set_r(this, COMPLETIONS, all)
+    vm.put_r(this, COMPLETION_LIST, NULL)
+}
+
+//@ com/destroystokyo/paper/event/server/AsyncTabCompleteEvent.completions()Ljava/util/List;
+pub fn completions(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, COMPLETION_LIST)
+    if had != NULL {
+        return had
+    }
+    var all: List<Ref> = []
+    let texts = vm.peek_r(this, COMPLETIONS)
+    for t in try texts_in(mut vm, texts) {
+        let text = vm.new_text(t.copy())
+        all.push(completion(mut vm, text))
+    }
+    let list = vm.new_list(all)
+    vm.put_r(this, COMPLETION_LIST, list)
+    return list
+}
+
+//@ com/destroystokyo/paper/event/server/AsyncTabCompleteEvent.completions(Ljava/util/List;)V
+pub fn set_completion_list(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let all = try elements(mut vm, to)
+    let list = vm.new_list(all)
+    try vm.set_r(this, COMPLETION_LIST, list)
+}
+
+//@ com/destroystokyo/paper/event/server/AsyncTabCompleteEvent$Completion.completion(Ljava/lang/String;)Lcom/destroystokyo/paper/event/server/AsyncTabCompleteEvent$Completion;
+pub fn completion(vm: mut Vm, text: Ref) -> Ref {
+    let o = vm.new_object(TAB_COMPLETION_IMPL)
+    vm.put_r(o, 0, text)
+    return o
+}
+
+//@ com/destroystokyo/paper/event/server/AsyncTabCompleteEvent$Completion.suggestion()Ljava/lang/String;
+pub fn suggestion(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+// Ticks. The number is how many the plugin has been here for, as `getCurrentTick` has it.
+
+//@on tick_start com/destroystokyo/paper/event/server/ServerTickStartEvent
+pub fn tick_started(vm: mut Vm, _e: Happening) {
+    ticked(mut vm, SERVER_TICK_START_EVENT)
+}
+
+//@on tick_end com/destroystokyo/paper/event/server/ServerTickEndEvent
+pub fn tick_ended(vm: mut Vm, _e: Happening) {
+    ticked(mut vm, SERVER_TICK_END_EVENT)
+}
+
+fn ticked(vm: mut Vm, class: i32) {
+    let event = new_event(mut vm, class, NULL)
+    let now = current_tick(mut vm)
+    vm.put_i(event, 2, i32.wrap(now))
+    _ = tell(mut vm, event)
 }
