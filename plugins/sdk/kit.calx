@@ -24,8 +24,8 @@ import calcite.{
     STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, VirtualObject,
     TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task, Uuid, Vec3, World, WorldgenCtx,
 }
-import std.bytes.{put_u32_le}
-import std.nbt.{Tag, decode_any, encode_any}
+import std.bytes.{i32_be, put_u32_le, u16_be}
+import std.nbt.{Tag, decode_any, decode_named, encode_any}
 import std.toml.{Toml, parse as toml_parse, write as toml_write}
 
 /// Builds an inline virtual dialog with literal text and optional text inputs.
@@ -1733,11 +1733,7 @@ impl Request {
             hs.push(Tag.Compound(h))
         }
         m.insert(String("headers"), Tag.List(hs))
-        var body = List<i8>()
-        for b in self.body {
-            body.push(i8.wrap(b))
-        }
-        m.insert(String("body"), Tag.ByteArray(body))
+        m.insert(String("body"), Tag.ByteArray(signed(self.body)))
         return Tag.Compound(m)
     }
 }
@@ -1784,25 +1780,70 @@ impl Nbt for SqlValue {
 
 /// `b` as an NBT byte array's values.
 pub fn signed(b: List<u8>) -> List<i8> {
-    var out = List<i8>()
-    for x in b {
-        out.push(i8.wrap(x))
-    }
-    return out
+    return b.map(|x| i8.wrap(x))
 }
 
 /// The bytes of an NBT byte array.
 pub fn bytes_of(tag: Tag) -> List<u8> ! String {
     return match tag {
-        Tag.ByteArray(a) => {
-            var out = List<u8>()
-            for x in a {
-                out.push(u8.wrap(x))
-            }
-            out
-        },
+        Tag.ByteArray(a) => a.map(|x| u8.wrap(x)),
         _ => fail wrong(tag, "a byte array"),
     }
+}
+
+// Where the bytes of the byte array called `name` are, whose kind byte is at `at` in a compound:
+// from the first up to the second. None where another tag is there, or not all of it.
+fn array_at(bytes: List<u8>, at: usize, name: str) -> (usize, usize)? {
+    // Its kind, how long its name is, the name, and how many bytes it holds.
+    let from = at + 7 + name.len()
+    if bytes.len() < from or bytes[at] != 7 or usize(u16_be(bytes, at + 1)) != name.len() {
+        return none
+    }
+    for i in 0..name.len() {
+        if bytes[at + 3 + i] != name.byte_at(i) {
+            return none
+        }
+    }
+    let n = i32_be(bytes, from - 4)
+    if n < 0 or bytes.len() - from < usize.wrap(n) {
+        return none
+    }
+    return some((from, from + usize.wrap(n)))
+}
+
+// The fields of the operation's result in `bytes`, and apart from them its `data`, or its `body`
+// where it has none. Those can be megabytes, and a plugin reads them in its own time, so they're
+// copied as they are, once, rather than made a tag first. Of a field that's there twice, the last
+// counts.
+fn result_fields(bytes: List<u8>) -> (LinkedMap<String, Tag>, List<u8>) ! String {
+    if bytes.is_empty() or bytes[0] != 10 {
+        // Not a compound, which this says.
+        return match from_bytes(bytes) {
+            ok(t) => (try compound(t), List<u8>()),
+            err(e) => fail "the result isn't NBT ({e.name()})",
+        }
+    }
+    var fields = LinkedMap<String, Tag>()
+    var body = List<u8>()
+    var data: List<u8>? = none
+    var at: usize = 1
+    while at >= bytes.len() or bytes[at] != 0 {
+        if let (from, to) = array_at(bytes, at, "data") {
+            data = some(bytes[from..to])
+            _ = fields.remove(String("data"))
+            at = to
+        } else if let (from, to) = array_at(bytes, at, "body") {
+            body = bytes[from..to]
+            _ = fields.remove(String("body"))
+            at = to
+        } else {
+            match decode_named(bytes, mut at) {
+                ok((name, tag)) => fields.insert(name, tag),
+                err(_) => fail "the result isn't NBT ({AbiError { code: STATUS_BAD_LAYOUT }.name()})",
+            }
+        }
+    }
+    return (fields, data ?? body)
 }
 
 /// What an async operation came to, as `async_result` gives it.
@@ -1826,12 +1867,9 @@ pub struct IoResult {
 impl IoResult {
     /// The result `bytes` hold.
     pub fn read(bytes: List<u8>) -> IoResult ! String {
-        let tag = match from_bytes(bytes) {
-            ok(t) => t,
-            err(e) => fail "the result isn't NBT ({e.name()})",
-        }
-        let m = try compound(tag)
+        let (m, data) = try result_fields(bytes)
         var r = IoResult()
+        r.data = data
         r.ok = (try field(m, ["ok"])) ?? false
         r.status = (try field(m, ["status"])) ?? 0
         r.error = (try str_field(m, ["error"])) ?? String()
@@ -1971,10 +2009,7 @@ pub fn publish_pack<C: TickCtx>(c: C, name: String, source: PackSource, callback
 fn pack_files(files: List<(String, List<u8>)>) -> List<u8> {
     var m = LinkedMap<String, Tag>()
     for (path, bytes) in files {
-        var raw = List<i8>()
-        raw.reserve(bytes.len())
-        for b in bytes { raw.push(i8.wrap(b)) }
-        m.insert(path.copy(), Tag.ByteArray(raw))
+        m.insert(path.copy(), Tag.ByteArray(signed(bytes)))
     }
     return to_bytes(Tag.Compound(m))
 }
