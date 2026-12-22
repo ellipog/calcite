@@ -45,6 +45,8 @@ pub struct Function {
     pub method: usize
     pub name: String
     pub body: Body
+    /// Whether something it calls can wait, so it has to be able to stop halfway.
+    pub waits: bool = false
 }
 
 pub struct LambdaClass {
@@ -55,6 +57,7 @@ pub struct LambdaClass {
     where_at: String
     /// Whether anything can call it.
     pub used: bool = false
+    pub waits: bool = false
 }
 
 /// A method of the plugin's with `@EventHandler`, once the plugin makes its class.
@@ -114,6 +117,15 @@ pub struct Program {
     /// Whether it registers a listener by an event's class as it runs, so what it listens to can't be
     /// told from its handlers.
     pub registers_by_class: bool = false
+    /// What each of `virtuals` can reach, as `choices` gives it.
+    pub chosen: List<(List<(Target, List<i32>)>, Target)> = []
+    /// Whether each of `virtuals` can wait.
+    pub virtual_waits: List<bool> = []
+    /// Whether the plugin's monitors have to be kept note of, as a thread can wait while it has one.
+    pub has_monitors: bool = false
+    /// The places that take a monitor and can wait for it: `FUNCTION/BLOCK.STATEMENT`, or `FUNCTION`
+    /// for a `synchronized` method.
+    pub waiting_entries: Set<String> = Set()
     /// Calls to a library type that has nothing for them itself, with the method that makes each.
     unsure: List<(usize, String)> = []
     function_ids: Map<String, usize>
@@ -484,6 +496,11 @@ impl Program {
         }
     }
 
+    /// The number of the call to `m` on whatever class the object has, if anything makes it.
+    pub fn virtual_of(self, m: Member) -> usize? {
+        return self.virtual_ids.get("{m.owner}.{m.name}{m.desc}")
+    }
+
     /// The number of a call to `owner.name` on whatever class the object has.
     pub fn need_virtual(mut self, owner: String, name: String, desc: String) -> usize {
         let key = "{owner}.{name}{desc}"
@@ -780,6 +797,67 @@ impl Program {
     /// The lambda made at this place, by its own number.
     pub fn lambda_at(self, function: usize, statement: String) -> usize {
         return self.lambda_ids.get("{function}/{statement}") ?? 0
+    }
+
+    /// Works out `choices` for every call at once.
+    pub fn find_choices(mut self) {
+        // The classes the plugin or the library can have an object of, by what they are.
+        var below: Map<i32, List<i32>> = Map()
+        for i in 0..self.classes.len() {
+            if self.classes[i].made or is_library(self.classes[i].origin) {
+                for a in self.classes[i].above {
+                    if let had = mut below.find(a) {
+                        had.push(i32.wrap(i))
+                    } else {
+                        below.insert(a, [i32.wrap(i)])
+                    }
+                }
+            }
+        }
+        self.chosen = []
+        for v in 0..self.virtuals.len() {
+            let owner = self.class_ids.get(self.virtuals[v].owner) ?? 0
+            let of: List<i32> = if let all = below.find(owner) { all.copy() } else { [] }
+            self.chosen.push(self.choose(v, of))
+        }
+    }
+
+    /// Each method call `v` can reach, with the classes that go to it, and the library's own.
+    pub fn choices(self, v: usize) -> (List<(Target, List<i32>)>, Target) {
+        if v < self.chosen.len() {
+            return self.chosen[v].copy()
+        }
+        let owner = self.class_ids.get(self.virtuals[v].owner) ?? 0
+        var of: List<i32> = []
+        for (i, c) in self.classes.enumerate() {
+            if (c.made or is_library(c.origin)) and self.is_a(i32.wrap(i), owner) {
+                of.push(i32.wrap(i))
+            }
+        }
+        return self.choose(v, of)
+    }
+
+    fn choose(self, v: usize, of: List<i32>) -> (List<(Target, List<i32>)>, Target) {
+        let call = self.virtuals[v].copy()
+        var other = Target.Nothing
+        if not self.is_plugin(call.owner) {
+            if let f = self.lib.find(call.owner, call.name, call.desc) {
+                other = Target.Library(f)
+            }
+        }
+        var out: List<(Target, List<i32>)> = []
+        for id in of {
+            let t = self.target(id, call.name, call.desc)
+            if is_nothing(t) or same(t, other) {
+                continue
+            }
+            if let k = out.position(|o| same(o.0, t)) {
+                out[k].1.push(id)
+            } else {
+                out.push((t, [id]))
+            }
+        }
+        return (out, other)
     }
 
     // Reads one method and finds everything it needs.
@@ -1120,6 +1198,16 @@ fn same_kinds(a: String, b: String) -> bool {
 // A plugin method's own number, whether or not it's needed yet.
 fn method_key(file: usize, method: usize) -> usize {
     return file * 65536 + method
+}
+
+/// Whether two calls end up at the same place.
+pub fn same(a: Target, b: Target) -> bool {
+    return match (a.copy(), b.copy()) {
+        (Function(x), Function(y)) => x == y,
+        (Library(x), Library(y)) => x.name == y.name and x.module_name == y.module_name,
+        (Lambda(x), Lambda(y)) => x == y,
+        _ => false,
+    }
 }
 
 pub fn is_library(o: Origin) -> bool {

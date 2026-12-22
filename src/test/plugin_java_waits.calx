@@ -1,0 +1,685 @@
+/// Java threads that wait, on the one thread a converted plugin has (CAL-2839). Each plugin here has
+/// threads that stop in the middle of their code and go on in a later tick, with everything they had:
+/// `tools/jar2calcite/THREADS.md` says how. `-- 3` is the third tick, and a tick is 50 ms.
+module test.plugin_java_waits
+
+import std.fs.{remove_dir_all, temp_dir}
+import test.support.java_probes.{build_converter, read_plugins, run_plugins}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// `begin NAME` starts a thread on the method NAME of the main class, `sleep N` sleeps for N
+/// milliseconds, `now` prints how many it is since the plugin was enabled, and `tell TEXT` prints that.
+/// The text of a plugin has them written out before it's read.
+fn written_out(text: String) -> String {
+    var out = String()
+    for line in text.lines() {
+        if line.starts_with("begin ") {
+            let name = line[6..].trim()
+            out.push_str("new java/lang/Thread\ndup\nlambda java/lang/Runnable.run () ()V static probe/Main.{name} ()V ()V\nldc text \"{name}\ninvokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;Ljava/lang/String;)V\ninvokevirtual java/lang/Thread.start ()V\n")
+        } else if line.starts_with("sleep ") {
+            out.push_str("ldc2_w long {line[6..].trim()}\ninvokestatic java/lang/Thread.sleep (J)V\n")
+        } else if line == "now" {
+            // How many milliseconds after the plugin was enabled it is.
+            out.push_str("invokestatic java/lang/System.currentTimeMillis ()J\nldc2_w long 1700000000000\nlsub\ninvokestatic java/lang/String.valueOf (J)Ljava/lang/String;\ninvokestatic probe/Main.say (Ljava/lang/String;)V\n")
+        } else if line == "say" {
+            out.push_str("invokestatic probe/Main.say (Ljava/lang/String;)V\n")
+        } else if line.starts_with("show ") {
+            out.push_str("invokestatic java/lang/String.valueOf ({line[5..]})Ljava/lang/String;\ninvokestatic probe/Main.say (Ljava/lang/String;)V\n")
+        } else if line.starts_with("tell ") {
+            out.push_str("ldc text \"{line[5..]}\ninvokestatic probe/Main.say (Ljava/lang/String;)V\n")
+        } else {
+            out.push_str("{line}\n")
+        }
+    }
+    return out
+}
+
+/// Everything a method can have in its hands when it stops: variables of each kind, values on the
+/// stack under the call, a loop's count, a handler around it, and the methods that called it.
+const HANDS: str = #"
+plugin what_a_method_holds
+ticks 12
+wasm
+class probe/Deep
+field name Ljava/lang/String; public
+method <init> (Ljava/lang/String;)V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+sleep 50
+aload_0
+aload_1
+putfield probe/Deep.name Ljava/lang/String;
+return
+end
+method down (I)I public
+iload_1
+ifne deeper
+sleep 100
+bipush 100
+ireturn
+label deeper
+aload_0
+iload_1
+iconst_1
+isub
+invokevirtual probe/Deep.down (I)I
+iload_1
+iadd
+ireturn
+end
+endclass
+main
+method half (D)D public static
+sleep 50
+dload_0
+ldc2_w double 2.0
+ddiv
+dreturn
+end
+method kinds ()V public static
+bipush 7
+istore_0
+ldc2_w long 5000000000
+lstore_1
+ldc float 1.5
+fstore_3
+ldc2_w double 0.1
+dstore 4
+ldc text "kept
+astore 6
+iload_0
+ldc2_w double 9.0
+invokestatic probe/Main.half (D)D
+d2i
+iadd
+show I
+lload_1
+show J
+fload_3
+show F
+dload 4
+show D
+aload 6
+say
+iconst_0
+istore_0
+label again
+iload_0
+iconst_3
+if_icmpge over
+sleep 50
+iinc 0 1
+iload_0
+show I
+goto again
+label over
+return
+end
+method caught ()V public static
+label from
+sleep 50
+new java/lang/IllegalStateException
+dup
+ldc text "after a wait
+invokespecial java/lang/IllegalStateException.<init> (Ljava/lang/String;)V
+athrow
+label to
+label handler
+astore_0
+sleep 50
+aload_0
+show Ljava/lang/Object;
+tell finally
+return
+catch from to handler java/lang/IllegalStateException
+end
+method deep ()V public static
+new probe/Deep
+dup
+ldc text "made
+invokespecial probe/Deep.<init> (Ljava/lang/String;)V
+astore_0
+aload_0
+getfield probe/Deep.name Ljava/lang/String;
+say
+aload_0
+iconst_4
+invokevirtual probe/Deep.down (I)I
+show I
+return
+end
+endmain
+probe begins
+begin kinds
+begin caught
+begin deep
+tell enabled
+want enabled
+want -- 1
+want 11
+want 5000000000
+want 1.5
+want 0.1
+want kept
+want made
+want -- 2
+want 1
+want java.lang.IllegalStateException: after a wait
+want finally
+want -- 3
+want 110
+want 2
+want -- 4
+want 3
+
+plugin a_constructor_that_waits_behind_a_reference
+ticks 4
+class probe/Slow
+field at J public
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+aload_0
+ldc2_w long 42
+putfield probe/Slow.at J
+sleep 100
+return
+end
+endclass
+main
+method makes ()V public static
+lambda java/util/function/Supplier.get () ()Ljava/lang/Object; new probe/Slow.<init> ()V ()Lprobe/Slow;
+astore_0
+aload_0
+invokestatic probe/Main.from (Ljava/util/function/Supplier;)Ljava/lang/Object;
+checkcast probe/Slow
+getfield probe/Slow.at J
+show J
+return
+end
+method from (Ljava/util/function/Supplier;)Ljava/lang/Object; public static
+aload_0
+invokeinterface java/util/function/Supplier.get ()Ljava/lang/Object;
+areturn
+end
+endmain
+probe begins
+begin makes
+want -- 2
+want 42
+"#
+
+/// Threads that wait for each other.
+const TOGETHER: str = #"
+plugin a_worker_and_its_queue
+ticks 6
+wasm
+main
+field jobs Ljava/util/concurrent/LinkedBlockingQueue; static
+method worker ()V public static
+label again
+getstatic probe/Main.jobs Ljava/util/concurrent/LinkedBlockingQueue;
+invokevirtual java/util/concurrent/LinkedBlockingQueue.take ()Ljava/lang/Object;
+checkcast java/lang/String
+astore_0
+aload_0
+ldc text "stop
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifne over
+aload_0
+say
+goto again
+label over
+tell worker over
+return
+end
+method boss ()V public static
+getstatic probe/Main.jobs Ljava/util/concurrent/LinkedBlockingQueue;
+ldc text "one
+invokevirtual java/util/concurrent/LinkedBlockingQueue.put (Ljava/lang/Object;)V
+getstatic probe/Main.jobs Ljava/util/concurrent/LinkedBlockingQueue;
+ldc text "two
+invokevirtual java/util/concurrent/LinkedBlockingQueue.put (Ljava/lang/Object;)V
+sleep 100
+getstatic probe/Main.jobs Ljava/util/concurrent/LinkedBlockingQueue;
+ldc text "three
+invokevirtual java/util/concurrent/LinkedBlockingQueue.put (Ljava/lang/Object;)V
+getstatic probe/Main.jobs Ljava/util/concurrent/LinkedBlockingQueue;
+ldc text "stop
+invokevirtual java/util/concurrent/LinkedBlockingQueue.put (Ljava/lang/Object;)V
+return
+end
+endmain
+probe begins
+new java/util/concurrent/LinkedBlockingQueue
+dup
+invokespecial java/util/concurrent/LinkedBlockingQueue.<init> ()V
+putstatic probe/Main.jobs Ljava/util/concurrent/LinkedBlockingQueue;
+begin worker
+begin boss
+want -- 1
+want one
+want two
+want -- 2
+want three
+want worker over
+
+plugin wait_and_notify
+ticks 6
+main
+field lock Ljava/lang/Object; static
+field turn I static
+method ping ()V public static
+iconst_0
+istore_0
+label again
+iload_0
+iconst_2
+if_icmpge over
+iconst_0
+ldc text "ping
+invokestatic probe/Main.play (ILjava/lang/String;)V
+iinc 0 1
+goto again
+label over
+return
+end
+method pong ()V public static
+iconst_0
+istore_0
+label again
+iload_0
+iconst_2
+if_icmpge over
+iconst_1
+ldc text "pong
+invokestatic probe/Main.play (ILjava/lang/String;)V
+iinc 0 1
+goto again
+label over
+return
+end
+method play (ILjava/lang/String;)V public static
+getstatic probe/Main.lock Ljava/lang/Object;
+dup
+astore_2
+monitorenter
+label from
+label look
+getstatic probe/Main.turn I
+iload_0
+if_icmpeq mine
+getstatic probe/Main.lock Ljava/lang/Object;
+invokevirtual java/lang/Object.wait ()V
+goto look
+label mine
+aload_1
+say
+iconst_1
+iload_0
+isub
+putstatic probe/Main.turn I
+getstatic probe/Main.lock Ljava/lang/Object;
+invokevirtual java/lang/Object.notifyAll ()V
+aload_2
+monitorexit
+label to
+return
+label out
+astore_3
+aload_2
+monitorexit
+aload_3
+athrow
+catch from to out any
+end
+endmain
+probe begins
+new java/lang/Object
+dup
+invokespecial java/lang/Object.<init> ()V
+putstatic probe/Main.lock Ljava/lang/Object;
+begin pong
+begin ping
+getstatic probe/Main.lock Ljava/lang/Object;
+invokevirtual java/lang/Object.notify ()V
+want java.lang.IllegalMonitorStateException: current thread is not owner
+want -- 1
+want ping
+want pong
+want ping
+want pong
+
+plugin one_at_a_time
+ticks 8
+main
+field total I static
+method add (Ljava/lang/String;)V public static synchronized
+getstatic probe/Main.total I
+istore_1
+aload_0
+say
+sleep 100
+iload_1
+iconst_1
+iadd
+putstatic probe/Main.total I
+getstatic probe/Main.total I
+show I
+return
+end
+method first ()V public static
+ldc text "first
+invokestatic probe/Main.add (Ljava/lang/String;)V
+return
+end
+method second ()V public static
+ldc text "second
+invokestatic probe/Main.add (Ljava/lang/String;)V
+return
+end
+endmain
+probe begins
+begin first
+begin second
+want -- 1
+want first
+want -- 2
+want 1
+want second
+want -- 4
+want 2
+
+plugin a_lock_the_server_wants
+ticks 4
+main
+field lock Ljava/lang/Object; static
+method holder ()V public static
+getstatic probe/Main.lock Ljava/lang/Object;
+dup
+astore_0
+monitorenter
+tell holds it
+sleep 200
+tell lets go
+aload_0
+monitorexit
+return
+end
+endmain
+probe begins
+new java/lang/Object
+dup
+invokespecial java/lang/Object.<init> ()V
+putstatic probe/Main.lock Ljava/lang/Object;
+begin holder
+sleep 100
+now
+getstatic probe/Main.lock Ljava/lang/Object;
+dup
+astore_0
+monitorenter
+tell the server has it
+now
+aload_0
+monitorexit
+want holds it
+want 100
+want lets go
+want the server has it
+want 200
+"#
+
+/// Futures and pools.
+const FUTURES: str = #"
+plugin futures_that_take_their_time
+ticks 8
+wasm
+main
+method slow ()Ljava/lang/Object; public static
+tell works
+sleep 100
+ldc text "done
+areturn
+end
+method twice (Ljava/lang/Object;)Ljava/lang/Object; public static
+sleep 50
+aload_0
+checkcast java/lang/String
+dup
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+method shows (Ljava/lang/Object;)V public static
+aload_0
+show Ljava/lang/Object;
+return
+end
+method waiter ()V public static
+lambda java/util/function/Supplier.get () ()Ljava/lang/Object; static probe/Main.slow ()Ljava/lang/Object; ()Ljava/lang/Object;
+invokestatic java/util/concurrent/CompletableFuture.supplyAsync (Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;
+lambda java/util/function/Function.apply () (Ljava/lang/Object;)Ljava/lang/Object; static probe/Main.twice (Ljava/lang/Object;)Ljava/lang/Object; (Ljava/lang/Object;)Ljava/lang/Object;
+invokevirtual java/util/concurrent/CompletableFuture.thenApply (Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
+astore_0
+aload_0
+lambda java/util/function/Consumer.accept () (Ljava/lang/Object;)V static probe/Main.shows (Ljava/lang/Object;)V (Ljava/lang/Object;)V
+invokevirtual java/util/concurrent/CompletableFuture.thenAccept (Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletableFuture;
+pop
+tell asks
+aload_0
+invokevirtual java/util/concurrent/CompletableFuture.join ()Ljava/lang/Object;
+show Ljava/lang/Object;
+now
+aload_0
+lambda java/util/function/Function.apply () (Ljava/lang/Object;)Ljava/lang/Object; static probe/Main.twice (Ljava/lang/Object;)Ljava/lang/Object; (Ljava/lang/Object;)Ljava/lang/Object;
+invokevirtual java/util/concurrent/CompletableFuture.thenApply (Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;
+invokevirtual java/util/concurrent/CompletableFuture.join ()Ljava/lang/Object;
+show Ljava/lang/Object;
+now
+return
+end
+endmain
+probe begins
+begin waiter
+want -- 1
+want asks
+want -- 2
+want works
+want -- 4
+want donedone
+want donedone
+want 200
+want -- 5
+want donedonedonedone
+want 250
+
+plugin the_server_waits_for_a_pool
+ticks 3
+main
+method slow ()Ljava/lang/Object; public static
+tell works
+sleep 3000
+ldc text "done
+areturn
+end
+endmain
+probe begins
+invokestatic java/util/concurrent/Executors.newSingleThreadExecutor ()Ljava/util/concurrent/ExecutorService;
+astore_0
+aload_0
+lambda java/util/concurrent/Callable.call () ()Ljava/lang/Object; static probe/Main.slow ()Ljava/lang/Object; ()Ljava/lang/Object;
+invokeinterface java/util/concurrent/ExecutorService.submit (Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;
+astore_1
+label from
+aload_1
+ldc2_w long 1
+getstatic java/util/concurrent/TimeUnit.SECONDS Ljava/util/concurrent/TimeUnit;
+invokeinterface java/util/concurrent/Future.get (JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;
+pop
+label to
+goto on
+label late
+show Ljava/lang/Object;
+label on
+now
+aload_1
+invokeinterface java/util/concurrent/Future.get ()Ljava/lang/Object;
+show Ljava/lang/Object;
+now
+new java/util/concurrent/CompletableFuture
+dup
+invokespecial java/util/concurrent/CompletableFuture.<init> ()V
+invokevirtual java/util/concurrent/CompletableFuture.join ()Ljava/lang/Object;
+pop
+catch from to late java/util/concurrent/TimeoutException
+want works
+want java.util.concurrent.TimeoutException
+want 1000
+want done
+want 3000
+want java.lang.IllegalStateException: CompletableFuture.join would wait for ever: nothing the plugin's other threads do ends it, and here it can't wait for a later tick
+
+plugin an_interrupt_ends_a_wait
+ticks 4
+main
+field sleeper Ljava/lang/Thread; static
+method sleeps ()V public static
+label from
+sleep 100000
+label to
+tell never
+return
+label broken
+show Ljava/lang/Object;
+invokestatic java/lang/Thread.currentThread ()Ljava/lang/Thread;
+invokevirtual java/lang/Thread.isInterrupted ()Z
+show Z
+now
+return
+catch from to broken java/lang/InterruptedException
+end
+method breaks ()V public static
+sleep 100
+getstatic probe/Main.sleeper Ljava/lang/Thread;
+invokevirtual java/lang/Thread.interrupt ()V
+getstatic probe/Main.sleeper Ljava/lang/Thread;
+invokevirtual java/lang/Thread.join ()V
+tell joined
+return
+end
+endmain
+probe begins
+new java/lang/Thread
+dup
+lambda java/lang/Runnable.run () ()V static probe/Main.sleeps ()V ()V
+invokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;)V
+dup
+putstatic probe/Main.sleeper Ljava/lang/Thread;
+invokevirtual java/lang/Thread.start ()V
+begin breaks
+want -- 2
+want java.lang.InterruptedException: sleep interrupted
+want false
+want 100
+want joined
+"#
+
+/// The web, after the thread has done things that mustn't happen twice, and on the server's thread.
+const WEB: str = #"
+plugin the_web
+ticks 9
+web http://a.example/1 one
+web http://a.example/2 two
+wasm
+main
+field count I static
+method read (Ljava/lang/String;)Ljava/lang/String; public static
+new java/net/URL
+dup
+aload_0
+invokespecial java/net/URL.<init> (Ljava/lang/String;)V
+invokevirtual java/net/URL.openStream ()Ljava/io/InputStream;
+astore_1
+new java/lang/String
+dup
+aload_1
+invokevirtual java/io/InputStream.readAllBytes ()[B
+invokespecial java/lang/String.<init> ([B)V
+areturn
+end
+method both ()V public static
+getstatic probe/Main.count I
+iconst_1
+iadd
+putstatic probe/Main.count I
+tell asks
+ldc text "http://a.example/1
+invokestatic probe/Main.read (Ljava/lang/String;)Ljava/lang/String;
+say
+getstatic probe/Main.count I
+iconst_1
+iadd
+putstatic probe/Main.count I
+ldc text "http://a.example/2
+invokestatic probe/Main.read (Ljava/lang/String;)Ljava/lang/String;
+say
+getstatic probe/Main.count I
+show I
+return
+end
+method later ()V public static
+tell after it
+return
+end
+endmain
+probe begins
+invokestatic org/bukkit/Bukkit.getScheduler ()Lorg/bukkit/scheduler/BukkitScheduler;
+getstatic probe/Main.me Lprobe/Main;
+lambda java/lang/Runnable.run () ()V static probe/Main.both ()V ()V
+invokeinterface org/bukkit/scheduler/BukkitScheduler.runTaskAsynchronously (Lorg/bukkit/plugin/Plugin;Ljava/lang/Runnable;)Lorg/bukkit/scheduler/BukkitTask;
+pop
+invokestatic org/bukkit/Bukkit.getScheduler ()Lorg/bukkit/scheduler/BukkitScheduler;
+getstatic probe/Main.me Lprobe/Main;
+lambda java/lang/Runnable.run () ()V static probe/Main.both ()V ()V
+ldc2_w long 5
+invokeinterface org/bukkit/scheduler/BukkitScheduler.runTaskLater (Lorg/bukkit/plugin/Plugin;Ljava/lang/Runnable;J)Lorg/bukkit/scheduler/BukkitTask;
+pop
+invokestatic org/bukkit/Bukkit.getScheduler ()Lorg/bukkit/scheduler/BukkitScheduler;
+getstatic probe/Main.me Lprobe/Main;
+lambda java/lang/Runnable.run () ()V static probe/Main.later ()V ()V
+ldc2_w long 6
+invokeinterface org/bukkit/scheduler/BukkitScheduler.runTaskLater (Lorg/bukkit/plugin/Plugin;Ljava/lang/Runnable;J)Lorg/bukkit/scheduler/BukkitTask;
+pop
+want -- 1
+want asks
+want -- 2
+want one
+want -- 3
+want two
+want 2
+want -- 5
+want asks
+want -- 6
+want one
+want -- 7
+want two
+want 4
+want after it
+"#
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let converter = build_converter(calx, dir)
+    let plugins = read_plugins(written_out("{HANDS}\n{TOGETHER}\n{FUTURES}\n{WEB}"))
+    let report = run_plugins(calx, converter, dir, plugins, has_wasm_ld())
+    for w in report.waiting {
+        println(w)
+    }
+    assert(report.wrong.is_empty(), "{report.wrong.len()} wrong:\n{report.wrong.join("\n")}")
+    remove_dir_all(dir)!
+    println("ok")
+}

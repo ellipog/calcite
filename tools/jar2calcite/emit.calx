@@ -1,14 +1,18 @@
 module tools.jar2calcite.emit
 
 import tools.jar2calcite.classfile.{Member, Signature, signature}
-import tools.jar2calcite.ir.{Block, Body, CallKind, Kind, Stmt, Val, kind_of}
+import tools.jar2calcite.ir.{Block, Body, CallKind, End, Kind, Stmt, Val, kind_of, reads}
 import tools.jar2calcite.library.{LibFn, VmUse}
-import tools.jar2calcite.program.{Program, Target, check_lambda, given_by, is_library, is_nothing, is_unseen, lambda_trouble, number_method, plain, primitive_of, taken_by}
+import tools.jar2calcite.pausing.{SYNCHRONIZED, call_waits, find_pausable, target_waits}
+import tools.jar2calcite.program.{Program, Target, check_lambda, given_by, is_nothing, is_unseen, lambda_trouble, number_method, plain, primitive_of, taken_by}
 
 // Writes a program as Calx. Each Java method becomes a function that takes the machine, `_vm`, and
 // fails with `Thrown` where Java throws. A method that jumps is a loop over its blocks, with the
 // next block's number in `_pc`. Every name starts with `_`, since Java code can leave a value
 // unused and Calx otherwise can't.
+//
+// A method that can wait also puts its variables in a frame when it has to stop, and takes them back
+// when it's called to go on. `THREADS.md` says how, and `pausing.calx` finds which methods those are.
 //
 // Java lets a name have almost anything in it, a new line or a quote too, and a jar is somebody
 // else's. So a name or a text from one is only ever written through `escaped`, which `quoted` and
@@ -25,6 +29,8 @@ struct Call {
     fails: bool
     /// What turns its value into what Java's machine keeps: `int`, `i32` or nothing.
     wrap: str
+    /// Whether it can fail with a wait, for the method around it to stop.
+    waits: bool = false
 }
 
 struct Writer {
@@ -51,11 +57,23 @@ struct Writer {
     /// Temporaries that can't be null.
     sure: Set<i32> = Set()
     indent: str = "    "
+    /// Whether the method being written can stop halfway, the block that puts its frame aside, and the
+    /// temporaries that are used in another block than the one that makes them.
+    pauses: bool = false
+    leaving: i32 = 0
+    crossing: Set<i32> = Set()
+    block_now: usize = 0
+    /// Where its `monitorenter`s that can wait are, by the block each starts now, and whether the
+    /// statement being written is a block's first.
+    entries_here: Set<usize> = Set()
+    is_first: bool = false
 }
 
 /// `p` as Calx, starting from its `main_class`.
-pub fn write(p: own Program, main_class: String, resources: List<(String, List<u8>)>) -> Written ! String {
+pub fn write(given: own Program, main_class: String, resources: List<(String, List<u8>)>) -> Written ! String {
     let empty = Body { blocks: [], landings: [], texts: [], uses: [], locals: [], slots: [], params: [] }
+    var p = given
+    find_pausable(mut p)
     var w = Writer { p: p, body: empty }
     for i in 0..w.p.functions.len() {
         try w.function(i)
@@ -67,6 +85,9 @@ pub fn write(p: own Program, main_class: String, resources: List<(String, List<u
     }
     for h in 0..w.p.lib.hooks.len() {
         w.need_dispatch(h)
+        if w.p.virtual_waits[h] {
+            try w.pinned_hook(h)
+        }
     }
     var done: usize = 0
     while done < w.dispatched.len() {
@@ -302,6 +323,13 @@ impl Writer {
         }
         if not c.fails {
             self.line("{start}{open}{c.text}{close}")
+        } else if c.waits and self.pauses {
+            self.line("{start}match {c.text} \{")
+            self.line("    ok(_v) => {open}_v{close},")
+            self.line("    err(_e) => \{")
+            self.failed(landing, "        ")
+            self.line("    \},")
+            self.line("\}")
         } else if landing < 0 {
             self.line("{start}{open}try {c.text}{close}")
         } else {
@@ -317,12 +345,34 @@ impl Writer {
         }
     }
 
+    // Where a call that can wait goes when it fails: to put the frame aside, or where its exception goes.
+    fn failed(mut self, landing: i32, pad: str) {
+        let (here, leaving) = (self.block_now, self.leaving)
+        self.line("{pad}if _e == Thrown.Waiting \{")
+        self.line("{pad}    _at = {here}")
+        self.line("{pad}    _pc = {leaving}")
+        self.line("{pad}    continue")
+        self.line("{pad}\}")
+        if landing < 0 {
+            self.line("{pad}fail _e")
+            return
+        }
+        let to = self.landing_block(landing)
+        self.line("{pad}_ex = _vm.caught(_e)")
+        self.line("{pad}_pc = {to}")
+        self.line("{pad}continue")
+    }
+
     // A call that gives nothing.
     fn run(mut self, c: Call, landing: i32) {
         // A method the runtime doesn't have gives a number even where Java's gives nothing.
         let unused = if c.text.starts_with("absent<") { "_ = " } else { "" }
         if not c.fails {
             self.line(c.text)
+        } else if c.waits and self.pauses {
+            self.line("if let err(_e) = {c.text} \{")
+            self.failed(landing, "    ")
+            self.line("\}")
         } else if landing < 0 {
             self.line("{unused}try {c.text}")
         } else {
@@ -337,7 +387,8 @@ impl Writer {
 
     fn give(mut self, s: Stmt, c: Call) {
         if s.dst >= 0 and self.body.uses[usize.wrap(s.dst)] > 0 {
-            self.bind("let _t{s.dst} = ", c, s.landing)
+            let start = if self.crossing.contains(s.dst) { "_t{s.dst} = " } else { "let _t{s.dst} = " }
+            self.bind(start, c, s.landing)
         } else {
             self.bind("_ = ", c, s.landing)
         }
@@ -362,6 +413,7 @@ impl Writer {
         self.find_lambdas()
         self.extra = 0
         self.sure.clear()
+        self.split()
         let file = f.class
         let desc = self.p.files[file].methods[f.method].desc.copy()
         let sig = try signature(desc)
@@ -369,13 +421,21 @@ impl Writer {
         self.out.push_str(about)
         var kinds: List<Kind> = []
         var names: List<String> = []
-        for (n, k) in self.body.params {
+        var kept = self.body.locals.copy()
+        for (n, k) in self.body.params.copy() {
             kinds.push(k)
-            let changes = self.body.locals.contains((n, k))
-            names.push("_{if changes { "p" } else { "l" }}{n}{letter(k)}")
+            // One that can stop has its own copy of each, to put in its frame and take back.
+            if self.pauses and not kept.contains((n, k)) {
+                kept.push((n, k))
+            }
+            names.push("_{if kept.contains((n, k)) { "p" } else { "l" }}{n}{letter(k)}")
         }
-        self.header(f.name, kinds, names, sig.result)
-        for (n, k) in self.body.locals.copy() {
+        let is_locked = self.p.has_monitors and self.p.files[file].methods[f.method].flags & SYNCHRONIZED != 0
+        if is_locked {
+            self.locked(i, f.name, kinds, names, sig.result)
+        }
+        self.header(if is_locked { "{f.name}_in" } else { f.name.copy() }, kinds, names, sig.result)
+        for (n, k) in kept {
             let start = if self.body.params.contains((n, k)) { "_p{n}{letter(k)}" } else { String(empty_value(k)) }
             if start == "NULL" {
                 _ = self.from_vm("NULL")
@@ -392,7 +452,15 @@ impl Writer {
             }
             self.line("var _s{n}{letter(k)}: {calx_type(k)} = {empty_value(k)}")
         }
-        self.loops = self.body.blocks.len() > 1 or not self.body.landings.is_empty()
+        let crossing = self.crossing_kinds()
+        for (t, k) in crossing {
+            if k == Kind.R {
+                _ = self.from_vm("NULL")
+                _ = self.from_vm("Ref")
+            }
+            self.line("var _t{t}: {calx_type(k)} = {empty_value(k)}")
+        }
+        self.loops = self.pauses or self.body.blocks.len() > 1 or not self.body.landings.is_empty()
         let blocks = self.body.blocks.copy()
         if not self.loops {
             try self.block(blocks[0], sig.result)
@@ -405,6 +473,9 @@ impl Writer {
             self.line("var _ex: Ref = NULL")
         }
         self.line("var _pc: i32 = 0")
+        if self.pauses {
+            self.take_back(i, kept, crossing)
+        }
         self.line("loop \{")
         self.line("    match _pc \{")
         for (n, b) in blocks.enumerate() {
@@ -414,6 +485,7 @@ impl Writer {
             self.indent = "        "
             self.line("{n} => \{")
             self.indent = "            "
+            self.block_now = n
             try self.block(b, sig.result)
             self.indent = "        "
             self.line("\},")
@@ -437,16 +509,238 @@ impl Writer {
             }
             self.line("{text},")
         }
+        if self.pauses {
+            self.put_aside(i, kept, crossing)
+        }
         self.line("_ => panic(\"no such block\"),")
         self.indent = "    "
         self.line("    \}")
         self.line("\}")
         self.out.push_str("\}\n")
+        self.pauses = false
+    }
+
+    // Has each call that can wait start a block of its own, so a method can go on at the call with
+    // nothing before it done again. Finds the temporaries that are used across blocks then.
+    fn split(mut self) {
+        self.crossing.clear()
+        self.entries_here.clear()
+        self.pauses = self.p.functions[self.at].waits
+        if not self.pauses {
+            return
+        }
+        var blocks = self.body.blocks.copy()
+        var has_any = false
+        // New blocks go to the end, where the old ones' numbers stay as they are, and are split in turn.
+        var b: usize = 0
+        // Where each block began in the method as it was, for the names of its `monitorenter`s.
+        var origins: List<(usize, usize)> = []
+        for n in 0..blocks.len() {
+            origins.push((n, 0))
+        }
+        while b < blocks.len() {
+            var cut: usize? = none
+            for (n, s) in blocks[b].stmts.enumerate() {
+                let (from, skipped) = origins[b]
+                let is_entry = self.p.has_monitors and self.p.waiting_entries.contains("{self.at}/{from}.{skipped + n}")
+                if not is_entry and not self.statement_waits(s) {
+                    continue
+                }
+                has_any = true
+                if n > 0 {
+                    cut = some(n)
+                    break
+                }
+                if is_entry {
+                    self.entries_here.insert(b)
+                }
+            }
+            if let n = cut {
+                let rest = Block { stmts: blocks[b].stmts[n..], end: blocks[b].end.copy() }
+                let (from, skipped) = origins[b]
+                origins.push((from, skipped + n))
+                blocks[b].stmts.truncate(n)
+                blocks[b].end = End.Goto(i32.wrap(blocks.len()))
+                blocks.push(rest)
+            }
+            b += 1
+        }
+        self.pauses = has_any
+        if not has_any {
+            return
+        }
+        self.leaving = i32.wrap(blocks.len() + self.body.landings.len())
+        var made: Map<i32, usize> = Map()
+        for (n, block) in blocks.enumerate() {
+            for s in block.stmts {
+                if s.dst >= 0 {
+                    made.insert(s.dst, n)
+                }
+            }
+        }
+        for (n, block) in blocks.enumerate() {
+            var used: List<Val> = ends_with(block.end)
+            for s in block.stmts {
+                used.extend(reads(s.op))
+            }
+            for v in used {
+                if let Temp(t, _) = v {
+                    if made.get(t) != some(n) {
+                        self.crossing.insert(t)
+                    }
+                }
+            }
+        }
+        self.body.blocks = blocks
+    }
+
+    fn statement_waits(self, s: Stmt) -> bool {
+        return match s.op {
+            Call(how, m, _) => call_waits(self.p, how, m),
+            _ => false,
+        }
+    }
+
+    // The temporaries that are used across blocks, in order, each with its kind.
+    fn crossing_kinds(self) -> List<(i32, Kind)> {
+        var out: List<(i32, Kind)> = []
+        for b in self.body.blocks {
+            for s in b.stmts {
+                if s.dst >= 0 and self.crossing.contains(s.dst) {
+                    out.push((s.dst, s.kind))
+                }
+            }
+        }
+        return out
+    }
+
+    // Every variable a frame holds, by its name.
+    fn framed(self, kept: List<(i32, Kind)>, crossing: List<(i32, Kind)>) -> List<(String, Kind)> {
+        var out = kept.map(|v| ("_l{v.0}{letter(v.1)}", v.1))
+        out.extend(self.body.slots.map(|v| ("_s{v.0}{letter(v.1)}", v.1)))
+        out.extend(crossing.map(|v| ("_t{v.0}", v.1)))
+        return out
+    }
+
+    fn take_back(mut self, i: usize, kept: List<(i32, Kind)>, crossing: List<(i32, Kind)>) {
+        self.line("var _at: i32 = 0")
+        self.line("if _vm.goes_on() \{")
+        self.line("    let _f = try _vm.frame({i})")
+        self.line("    _pc = i32.wrap(_f.prims[0])")
+        var refs = 0
+        var prims = 1
+        for (name, k) in self.framed(kept, crossing) {
+            let from = if k == Kind.R { "_f.refs[{refs}]" } else { "_f.prims[{prims}]" }
+            if k == Kind.R {
+                refs += 1
+            } else {
+                prims += 1
+            }
+            let value = match k {
+                I => "i32.wrap({from})",
+                F => "f32.from_bits(u32.wrap({from}))",
+                D => "f64.from_bits(u64.wrap({from}))",
+                _ => from,
+            }
+            self.line("    {name} = {value}")
+        }
+        self.line("\}")
+    }
+
+    fn put_aside(mut self, i: usize, kept: List<(i32, Kind)>, crossing: List<(i32, Kind)>) {
+        var refs: List<String> = []
+        var prims: List<String> = [String("i64(_at)")]
+        for (name, k) in self.framed(kept, crossing) {
+            match k {
+                R => refs.push(name.copy()),
+                I => prims.push("i64({name})"),
+                L => prims.push(name.copy()),
+                F => prims.push("i64({name}.to_bits())"),
+                D => prims.push("i64.wrap({name}.to_bits())"),
+            }
+        }
+        let leaving = self.leaving
+        self.line("{leaving} => fail _vm.leave(Thrown.Waiting, {i}, [{refs.join(", ")}], [{prims.join(", ")}]),")
+    }
+
+    // A `synchronized` method: it takes the monitor, does what it does and gives it back.
+    fn locked(mut self, i: usize, name: String, kinds: List<Kind>, names: List<String>, result: String) {
+        self.header(name, kinds, names, result)
+        self.modules.insert("jobs", true)
+        let file = self.p.functions[i].class
+        let is_static = self.p.files[file].methods[self.p.functions[i].method].is_static()
+        if is_static {
+            let owner = self.p.files[file].name.copy()
+            let id = self.p.class_id(owner)
+            self.line("let _lock = _vm.class_object({id})")
+        } else {
+            self.line("let _lock = {names[0]}")
+        }
+        let enter = if self.p.waiting_entries.contains("{i}") { "enter" } else { "enter_now" }
+        if self.p.functions[i].waits {
+            // One that goes on in the middle has it already.
+            self.line("if not _vm.goes_into({i}) \{")
+            self.line("    try jobs.{enter}(mut _vm, _lock)")
+            self.line("\}")
+        } else {
+            self.line("try jobs.{enter}(mut _vm, _lock)")
+        }
+        let gives = result != "V"
+        self.line("match {name}_in({with_vm(names)}) \{")
+        self.line("    ok{if gives { "(_v)" } else { "" }} => \{")
+        self.line("        try jobs.exit(mut _vm, _lock)")
+        if gives {
+            self.line("        return _v")
+        }
+        self.line("    \},")
+        self.line("    err(_e) => \{")
+        self.line("        if _e != Thrown.Waiting \{")
+        self.line("            try jobs.exit(mut _vm, _lock)")
+        self.line("        \}")
+        self.line("        fail _e")
+        self.line("    \},")
+        self.line("\}")
+        self.out.push_str("\}\n\n")
+    }
+
+    // What the library calls a method of the plugin's by when it couldn't go on after a wait.
+    fn pinned_hook(mut self, h: usize) ! String {
+        let call = self.p.virtuals[h].copy()
+        let sig = try signature(call.desc)
+        var kinds: List<Kind> = [Kind.R]
+        var names: List<String> = ["_o"]
+        for (i, p) in sig.params.enumerate() {
+            kinds.push(kind_of(p))
+            names.push("_a{i}")
+        }
+        self.out.push_str(comment("{call.owner}.{call.name}{call.desc}, with no waits past it"))
+        self.header("pinned_{h}", kinds, names, sig.result)
+        self.pinned("call_{h}_{plain(call.name)}({with_vm(names)})", sig.result != "V")
+        self.out.push_str("\}\n")
+    }
+
+    // Calls something that can wait where the wait can't go any further up.
+    fn pinned(mut self, text: String, gives: bool) {
+        self.line("let _pin = _vm.pin()")
+        self.line("match {text} \{")
+        self.line("    ok{if gives { "(_v)" } else { "" }} => \{")
+        self.line("        _vm.unpin(_pin)")
+        if gives {
+            self.line("        return _v")
+        }
+        self.line("    \},")
+        self.line("    err(_e) => \{")
+        self.line("        _vm.unpin(_pin)")
+        self.line("        fail _e")
+        self.line("    \},")
+        self.line("\}")
     }
 
     fn block(mut self, b: Block, result: String) ! String {
+        self.is_first = true
         for s in b.stmts {
             try self.statement(s)
+            self.is_first = false
         }
         match b.end {
             Goto(to) => self.line("_pc = {to}"),
@@ -648,6 +942,28 @@ impl Writer {
                 let text = self.val(v)
                 self.run(may_fail("_vm.not_null({text})"), s.landing)
             },
+            Exit(v) => {
+                let text = self.val(v)
+                if self.p.has_monitors {
+                    self.modules.insert("jobs", true)
+                    self.run(may_fail("jobs.exit(mut _vm, {text})"), s.landing)
+                } else {
+                    self.run(may_fail("_vm.not_null({text})"), s.landing)
+                }
+            },
+            Enter(v) => {
+                let text = self.val(v)
+                if not self.p.has_monitors {
+                    self.run(may_fail("_vm.not_null({text})"), s.landing)
+                    return
+                }
+                self.modules.insert("jobs", true)
+                if self.pauses and self.entries_here.contains(self.block_now) and self.is_first {
+                    self.run(Call { text: "jobs.enter(mut _vm, {text})", fails: true, wrap: "", waits: true }, s.landing)
+                } else {
+                    self.run(may_fail("jobs.enter_now(mut _vm, {text})"), s.landing)
+                }
+            },
             Call(how, m, args) => try self.call(s, how, m, args),
             Concat(recipe, parts, args, types) => try self.concat(s, recipe, parts, args, types),
             MakeLambda(_, args) => {
@@ -808,7 +1124,7 @@ impl Writer {
             b'B' | b'S' | b'C' => "i32",
             _ => "",
         }
-        return Call { text: "{f.module_name}.{f.name}({all.join(", ")})", fails: f.fails, wrap: wrap }
+        return Call { text: "{f.module_name}.{f.name}({all.join(", ")})", fails: f.fails, wrap: wrap, waits: target_waits(self.p, Target.Library(f.copy())) }
     }
 
     // A function the generated code itself needs, by its Java name.
@@ -839,9 +1155,9 @@ impl Writer {
 
     fn target_call(mut self, t: Target, sig: Signature, args: List<String>, what: String) -> Call {
         return match t {
-            Function(i) => may_fail("{self.p.functions[i].name}({with_vm(args)})"),
+            Function(i) => Call { text: "{self.p.functions[i].name}({with_vm(args)})", fails: true, wrap: "", waits: self.p.functions[i].waits },
             Library(f) => self.library_call(f, sig.result, Writer.library_args(args, sig.params)),
-            Lambda(k) => may_fail("lambda_{k}({with_vm(args)})"),
+            Lambda(k) => Call { text: "lambda_{k}({with_vm(args)})", fails: true, wrap: "", waits: self.p.lambdas[k].waits },
             Nothing => self.absent(what, sig.result),
         }
     }
@@ -892,36 +1208,6 @@ impl Writer {
         }
     }
 
-    // Each method call `v` can reach, with the classes that go to it, and the library's own.
-    fn choices(self, v: usize) -> (List<(Target, List<i32>)>, Target) {
-        let call = self.p.virtuals[v].copy()
-        var other = Target.Nothing
-        if not self.p.is_plugin(call.owner) {
-            if let f = self.p.lib.find(call.owner, call.name, call.desc) {
-                other = Target.Library(f)
-            }
-        }
-        let owner = self.p.class_ids.get(call.owner) ?? 0
-        var out: List<(Target, List<i32>)> = []
-        for (i, c) in self.p.classes.enumerate() {
-            let id = i32.wrap(i)
-            // The library makes its own objects, so any of its classes can be behind the call.
-            if not (c.made or is_library(c.origin)) or not self.p.is_a(id, owner) {
-                continue
-            }
-            let t = self.p.target(id, call.name, call.desc)
-            if is_nothing(t) or same(t, other) {
-                continue
-            }
-            if let k = out.position(|o| same(o.0, t)) {
-                out[k].1.push(id)
-            } else {
-                out.push((t, [id]))
-            }
-        }
-        return (out, other)
-    }
-
     fn need_dispatch(mut self, v: usize) {
         if not self.dispatched.contains(v) {
             self.dispatched.push(v)
@@ -931,7 +1217,7 @@ impl Writer {
     fn virtual_call(mut self, v: usize, receiver: Val?, args: List<String>, landing: i32) -> Call ! String {
         let call = self.p.virtuals[v].copy()
         let sig = try signature(call.desc)
-        let (some_of, other) = self.choices(v)
+        let (some_of, other) = self.p.choices(v)
         let what = "{call.owner}.{call.name}{call.desc}"
         if some_of.is_empty() {
             return self.target_call(other, sig, args, what)
@@ -945,14 +1231,14 @@ impl Writer {
             return self.target_call(some_of[0].0, sig, args, what)
         }
         self.need_dispatch(v)
-        return may_fail("call_{v}_{plain(call.name)}({with_vm(args)})")
+        return Call { text: "call_{v}_{plain(call.name)}({with_vm(args)})", fails: true, wrap: "", waits: v < self.p.virtual_waits.len() and self.p.virtual_waits[v] }
     }
 
     // One function for all the classes a call can reach.
     fn dispatcher(mut self, v: usize) ! String {
         let call = self.p.virtuals[v].copy()
         let sig = try signature(call.desc)
-        let (some_of, other) = self.choices(v)
+        let (some_of, other) = self.p.choices(v)
         var kinds: List<Kind> = [Kind.R]
         var names: List<String> = ["_o"]
         for (i, p) in sig.params.enumerate() {
@@ -1067,13 +1353,26 @@ impl Writer {
             self.need_ready(up)
             steps.push("ready_{up}")
         }
+        var waits = false
         if let f = self.p.setup_of(class) {
             steps.push(self.p.functions[f].name.copy())
+            waits = self.p.functions[f].waits
         }
-        for step in steps {
+        for (n, step) in steps.enumerate() {
+            // What sets a class up can't stop halfway, as other threads would find it half ready.
+            let is_pinned = waits and n + 1 == steps.len()
+            if is_pinned {
+                self.line("let _pin = _vm.pin()")
+            }
             self.line("if let err(_e) = {step}(mut _vm) \{")
+            if is_pinned {
+                self.line("    _vm.unpin(_pin)")
+            }
             self.line("    fail _vm.failed_use({class}, _e)")
             self.line("\}")
+            if is_pinned {
+                self.line("_vm.unpin(_pin)")
+            }
         }
         self.out.push_str("\}\n")
     }
@@ -1142,11 +1441,26 @@ impl Writer {
         if l.handle == 8 {
             let id = self.p.class_id(l.target.owner)
             self.ready_from(maker, some(id), -1)
-            self.line("let _made = _vm.new_object({id})")
             args.insert(0, "_made")
             let t = self.p.exact_target(l.target.owner, "<init>", l.target.desc)
             let c = self.target_call(t, target, args, what)
-            self.run(c, -1)
+            if c.waits {
+                // The object it has begun with is what it goes on with.
+                let who = self.p.functions.len() + k
+                self.line("var _made: Ref = Ref \{ id: 0 \}")
+                self.line("if _vm.goes_into({who}) \{")
+                self.line("    let _f = try _vm.frame({who})")
+                self.line("    _made = _f.refs[0]")
+                self.line("\} else \{")
+                self.line("    _made = _vm.new_object({id})")
+                self.line("\}")
+                self.line("if let err(_e) = {c.text} \{")
+                self.line("    fail _vm.leave(_e, {who}, [_made], [])")
+                self.line("\}")
+            } else {
+                self.line("let _made = _vm.new_object({id})")
+                self.run(c, -1)
+            }
             if erased.result != "V" {
                 let given = try self.adapt("_made", given_by(l), erased.result)
                 self.line("return {given}")
@@ -1243,11 +1557,12 @@ impl Writer {
     }
 
     // What the server calls for the handler numbered `n`. It calls them all with the listener and the
-    // event, so one that's static or gives something, which Paper runs too, gets a function for that.
+    // event, so one that's static or gives something, which Paper runs too, gets a function for that. So
+    // does one that can wait, as whoever fires the event needs to know at once what came of it.
     fn handler_name(self, n: usize) -> (String, bool) {
         let f = self.p.handlers[n].function
         let m = self.p.files[self.p.functions[f].class].methods[self.p.functions[f].method].copy()
-        if m.is_static() or not m.desc.ends_with(")V") {
+        if m.is_static() or not m.desc.ends_with(")V") or self.p.functions[f].waits {
             return ("handle_{n}", true)
         }
         return (self.p.functions[f].name.copy(), false)
@@ -1266,7 +1581,20 @@ impl Writer {
             let owner = self.p.files[file].name.copy()
             self.out.push_str(comment("{owner}.{m.name}{m.desc}, as the server calls it"))
             self.header(name, [Kind.R, Kind.R], ["_o", "_a0"], "V")
-            self.line("{if m.desc.ends_with(")V") { "" } else { "_ = " }}try {called}(mut _vm{if m.is_static() { "" } else { ", _o" }}, _a0)")
+            let gives = not m.desc.ends_with(")V")
+            let call = "{called}(mut _vm{if m.is_static() { "" } else { ", _o" }}, _a0)"
+            if self.p.functions[f].waits {
+                self.line("let _pin = _vm.pin()")
+                self.line("match {call} \{")
+                self.line("    ok{if gives { "(_)" } else { "" }} => _vm.unpin(_pin),")
+                self.line("    err(_e) => \{")
+                self.line("        _vm.unpin(_pin)")
+                self.line("        fail _e")
+                self.line("    \},")
+                self.line("\}")
+            } else {
+                self.line("{if gives { "_ = " } else { "" }}try {call}")
+            }
             self.out.push_str("\}\n")
         }
     }
@@ -1356,7 +1684,15 @@ impl Writer {
         }
         self.out.push_str("]\n\n/// A machine with the plugin's classes, before any of its code has run.\npub fn start() -> Vm \{\n    var vm = Vm.new(CLASSES, {static_refs}, {static_prims}, Hooks \{\n")
         for (i, h) in self.p.lib.hooks.enumerate() {
-            self.out.push_str("        {h.field}: call_{i}_{plain(h.name)},\n")
+            if self.p.virtual_waits[i] {
+                self.out.push_str("        {h.field}: pinned_{i},\n")
+                rows.push_str("    vm.pausable.{h.field} = call_{i}_{plain(h.name)}\n")
+            } else {
+                self.out.push_str("        {h.field}: call_{i}_{plain(h.name)},\n")
+            }
+        }
+        if self.p.has_monitors {
+            rows.push_str("    vm.waits.has_monitors = true\n")
         }
         self.out.push_str("    \})\n    for t in TEXTS \{\n        vm.add_text(t)\n    \}\n    add_resources(mut vm)\n{constants}{rows}    return vm\n\}\n")
         // The library on its own, for its tests, has no plugin to make.
@@ -1405,12 +1741,14 @@ fn is_ordinary(name: String) -> bool {
     return not name.is_empty() and name.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'/' or b == b'$' or b == b'_' or b == b'-' or b == b'[' or b == b';')
 }
 
-fn same(a: Target, b: Target) -> bool {
-    return match (a.copy(), b.copy()) {
-        (Function(x), Function(y)) => x == y,
-        (Library(x), Library(y)) => x.name == y.name and x.module_name == y.module_name,
-        (Lambda(x), Lambda(y)) => x == y,
-        _ => false,
+// What a block's end reads.
+fn ends_with(end: End) -> List<Val> {
+    return match end {
+        If(_, a, b, _, _) => [a, b],
+        Switch(v, _, _) => [v],
+        Return(some(v)) => [v],
+        Throw(v, _) => [v],
+        _ => [],
     }
 }
 
