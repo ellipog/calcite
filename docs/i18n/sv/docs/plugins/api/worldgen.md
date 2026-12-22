@@ -191,7 +191,7 @@ Omsluter eller ersätter valda chunksteg för en dimension. Spawnposition och st
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 168 | 1.0 | global, bara inläsningsfasen | `providers` | `worldgen` | versionstålig |
+| 168 | 1.0 | global, bara laddningsfasen | `providers` | `worldgen` | versionstålig |
 
 ```c
 int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);

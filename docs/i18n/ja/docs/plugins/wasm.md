@@ -9,7 +9,7 @@ WASM プラグインは、Calcite が Wasmtime 上のサンドボックスで実
 
 [初めての Calx ネイティブプラグイン](first-plugin.md) の一時ディレクトリで、その 4 つのファイルがある状態から始めます。`calx build --target wasm32` は LLVM の lld に含まれる `wasm-ld` でリンクします。calx が見つけられない場合は、lld をインストールするか、`wasm-ld` を `PATH` に置いてください。
 
-## モジュールをビルドする
+## モジュールをビルドする {#build-the-module}
 
 ```sh
 cd plugins/hello &&
@@ -19,7 +19,7 @@ cd plugins/hello &&
 
 `hello.calx` は変わりません。このビルドでは、SDK のホスト関数はモジュール `calcite_v1` からのインポートになり、プラグインの `@export_c` 関数はモジュールのエクスポートになります。
 
-## ローダーを実行する
+## ローダーを実行する {#run-the-loader}
 
 単体の `.wasm` は、隣にある同じ名前の `.toml` ファイルからマニフェストを読みます。モジュールとマニフェストのコピーを新しい `wasm` フォルダーに置きます。
 
@@ -64,7 +64,7 @@ hello: Hello from Calx!
 Loaded hello 0.1.0 on wasm
 ```
 
-## バンドルにパッケージ化する
+## バンドルにパッケージ化する {#pack-the-bundle}
 
 バンドルはモジュールを `plugin.wasm` としてルートに、`plugin.toml` の隣に持ちます。
 
@@ -83,30 +83,31 @@ plugin.wasm
 
 [ネイティブプラグインのパッケージ化](packaging.md) にあるように、同じバンドルに `native/` 以下のネイティブビルドも入れられます。`plugins/hello.calcite` としてインストールします。開発中は、代わりに `hello.wasm` と `hello.toml` を `plugins/` に置くこともできます。どちらか一方だけをインストールしてください。同じ ID の 2 つ目のファイルは重複として拒否されます。
 
-## どのビルドが動くか
+## どのビルドが動くか {#which-build-runs}
 
 | プラグインにあるもの | 実行のされ方 |
 | --- | --- |
 | 単体の `.wasm`、またはビルドが `plugin.wasm` だけのバンドル | WASM で実行 |
 | `plugin.wasm` と、ほかのシステム向けだけのネイティブビルド | WASM で実行 |
+| `plugin.wasm` と `src/` があり、ネイティブビルドはない | WASM で実行。ソースはコンパイルされない |
 | `plugin.wasm` と、サーバーの OS と CPU 向けのネイティブビルド | `trusted-plugins` にある ID はネイティブ、それ以外はデフォルトで WASM。`require-trusted-plugins=true` では、`wasm-plugins` で WASM を選ばない限り一覧にないバンドルを拒否 |
 | `plugin.wasm` があり、ID が `wasm-plugins` にあるか `wasm-plugins=*` | 信頼の有無にかかわらず WASM で実行 |
 
 `trusted-plugins` と `wasm-plugins` については [設定ガイド](../guide/configuration.md#plugins) を参照してください。
 
-## 権限
+## 権限 {#capabilities}
 
-WASM プラグインは `plugin.toml` で権限を要求し、ネイティブプラグインと同じ規則で付与されます。要求するだけで付与されるものに加え、`plugins/capabilities.toml` が付与するものです（[機能と権限](../../plugins/api/HOST_API.md#features-and-capabilities) を参照）。`trusted-plugins` にある ID は、ネイティブと同じく WASM でも、`session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mine_as_player` と `protect_mining` を除く要求したすべての権限を得ます。
+WASM プラグインは `plugin.toml` で権限を要求し、ネイティブプラグインと同じ規則で付与されます（[機能と権限](../../plugins/api/HOST_API.md#features-and-capabilities) を参照）。デフォルトでは、`plugins/capabilities.toml` の `deny` に挙げられたものを除き、要求したすべての権限を得ます。`require-trusted-plugins=true` では、要求するだけで付与されるものに加え、`plugins/capabilities.toml` が付与するものを得ます。このモードでは、`trusted-plugins` にある ID は、ネイティブと同じく WASM でも、`session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mine_as_player` と `protect_mining` を除く要求したすべての権限を得ます。
 
-## Wasmtime
+## Wasmtime {#wasmtime}
 
 サーバーは最初の WASM プラグインを読み込むときに、共有ライブラリである Wasmtime を開きます。Calcite のリリースアーカイブには、サーバーの実行ファイルの隣に `libwasmtime.so`、`wasmtime.dll`、`libwasmtime.dylib` のいずれかとして含まれており、`update` はサーバーと一緒にこれを置き換えます。`CALCITE_WASMTIME` で別のファイルを指定できます。ライブラリがないと、サーバーは WASM プラグインをそれぞれ拒否します。
 
-## WASM プラグインにできないこと
+## WASM プラグインにできないこと {#what-a-wasm-plugin-cant-do}
 
 - システムに直接アクセスすること。`wasm32` ビルドは、`std.fs`、`std.net`、`std.process`、`std.thread`、`std.http`、`std.sqlite`、`std.c` などの Calx のシステムモジュールをコンパイル時に拒否します（Calx の [WebAssembly ターゲット](https://calxlang.com/reference/command/#webassembly-wasm32) を参照）。代わりに [データと設定](data-and-config.md) や [非同期 I/O](async-io.md) など、ホストの関数をその権限のもとで使ってください。
 - 並列に実行すること。`parallel for` は各回を順番に実行します。
 - ホストの関数以外をインポートすること。サーバーは、Calx のビルドが自ら加えるフックを除き、`calcite_v1` 以外のモジュールからインポートするモジュールを拒否します。
-- データパックを読み込むこと。バンドルの `data/` は、ネイティブで実行される信頼済みプラグインの場合にだけ読み込まれます。
+- データパックを読み込むこと。バンドルの `data/` パックは、ネイティブで実行されるプラグインの場合にだけ読み込まれます。`require-trusted-plugins=true` では、さらに信頼済みのプラグインに限られます。
 
 また、ネイティブビルドとは動作が異なります。`usize` は 32 ビットで、`plugin-heap-mb` はインスタンスごとのメモリの上限になり、時間の予算を超えた呼び出しはその場で止められ、障害のあとは再読み込みされるまで以降の呼び出しがすべて失敗します。詳しくは [設定ガイド](../guide/configuration.md#plugins) を参照してください。

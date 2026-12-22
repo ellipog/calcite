@@ -68,7 +68,7 @@ int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
 
 ## entity_teleport
 
-请求传送实体。若离开区域，在屏障处移交。普通区域调用将此操作加入队列。
+请求传送实体。若离开区域，在屏障处移交。普通区域调用将此操作加入队列。在 `player_teleport` 处理程序中返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t*
 
 ## entity_set_velocity
 
-设置实体速度。在 `mob_ai` 的 `act` 及目标的 `start`、`stop`、`tick` 中，仅对当前生物可用，与其他指令一起在它移动前执行。在 `sense`、`can_use` 和 `can_continue` 返回 `wrong_phase`，对其他实体返回 `denied`。普通区域调用将此操作加入队列。
+设置实体速度。在 `mob_ai` 的 `act` 及目标的 `start`、`stop`、`tick` 中，仅对当前生物可用，与其他指令一起在它移动前执行。在 `sense`、`can_use` 和 `can_continue` 返回 `wrong_phase`，在 `mob_ai` 调用中对当前生物以外的任何实体返回 `denied`。普通区域调用可作用于区域内的任何实体，并将此操作加入队列。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint
 
 ## entity_damage
 
-按原版伤害规则和所有战斗提供程序对实体造成伤害。在 `mob_ai` 的 `act` 中仅可作用于当前生物，返回时按 `/damage` 的方式结算。伤害不归功于玩家，所以攻击者若为玩家、有主人的驯养动物或马则返回 `bad_argument`。若生物最近 100 刻内受过玩家伤害，其死亡仍计为该玩家击杀，与原版 `/damage` 相同。在 `sense` 和 `goal` 返回 `wrong_phase`，对其他实体返回 `denied`。普通区域调用将此操作加入队列。
+按原版伤害规则和所有战斗提供程序对实体造成伤害。在 `mob_ai` 的 `act` 中仅可作用于当前生物，返回时按 `/damage` 的方式结算。伤害不归功于玩家，所以攻击者若为玩家、有主人的驯养动物或马则返回 `bad_argument`。若生物最近 100 刻内受过玩家伤害，其死亡仍计为该玩家击杀，与原版 `/damage` 相同。在 `sense` 和 `goal` 返回 `wrong_phase`，在 `mob_ai` 调用中对当前生物以外的任何实体返回 `denied`。普通区域调用可作用于区域内的任何实体，并将此操作加入队列。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, ui
 
 ## entity_heal
 
-治疗活体实体，不超过其最大生命值。在 `mob_ai` 的 `act` 中仅对当前生物可用，调用返回时生效。在 `sense` 和 `goal` 返回 `wrong_phase`，对其他实体返回 `denied`。普通区域调用将此操作加入队列。
+治疗活体实体，不超过其最大生命值。在 `mob_ai` 的 `act` 中仅对当前生物可用，调用返回时生效。在 `sense` 和 `goal` 返回 `wrong_phase`，在 `mob_ai` 调用中对当前生物以外的任何实体返回 `denied`。普通区域调用可作用于区域内的任何实体，并将此操作加入队列。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -146,7 +146,7 @@ int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
 
 ## entity_add_effect
 
-给活体实体施加状态效果。在 `mob_ai` 的 `act` 中仅可作用于当前生物，调用返回时按 `/effect give` 的规则生效。在 `sense` 与 `goal` 返回 `wrong_phase`，目标为其他实体时返回 `denied`。普通区域调用将此操作加入队列。
+给活体实体施加状态效果。在 `mob_ai` 的 `act` 中仅可作用于当前生物，调用返回时按 `/effect give` 的规则生效。在 `sense` 与 `goal` 返回 `wrong_phase`，在 `mob_ai` 调用中对当前生物以外的任何实体返回 `denied`。普通区域调用可作用于区域内的任何实体，并将此操作加入队列。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 
 ## entity_remove_effect
 
-移除活体实体的状态效果。在 `mob_ai` 的 `act` 中仅对当前生物可用，调用返回时生效。在 `sense` 和 `goal` 返回 `wrong_phase`，对其他实体返回 `denied`。普通区域调用将此操作加入队列。
+移除活体实体的状态效果。在 `mob_ai` 的 `act` 中仅对当前生物可用，调用返回时生效。在 `sense` 和 `goal` 返回 `wrong_phase`，在 `mob_ai` 调用中对当前生物以外的任何实体返回 `denied`。普通区域调用可作用于区域内的任何实体，并将此操作加入队列。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

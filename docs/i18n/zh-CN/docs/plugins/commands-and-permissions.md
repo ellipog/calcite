@@ -101,6 +101,51 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 `arg_` 系列辅助函数对未给出的参数返回 `none`，对无法按该类型读取的参数以 `Text` 失败。
 
+### 规格 {#the-spec}
+
+规格能让命令做到 `@command` 做不到的事，例如由多个词组成的路径，或带范围限制的数字。它是一个 NBT 复合标签：
+
+| 键 | 内容 |
+| --- | --- |
+| `path` | 命令的字面词列表，1 到 8 个。 |
+| `args` | 命令的参数列表，最多 16 个。 |
+| `optional_from` | 第一个可以省略的参数的索引；没有可省略的参数时，为参数的数量。 |
+| `permission` | 所需的节点，或空字符串。 |
+| `scope` | `"region"` 表示只有玩家能运行，在其所在区域中运行；`"global"` 表示在全局实例中运行，控制台和 RCON 也能运行。 |
+
+每个参数有 `name`、`parser` 和可选的 `props`；带有 `suggest: "ask_server"` 时，补全由插件给出。解析器是原版的：`angle`、`block_pos`、`block_state`、`bool`、`column_pos`、`component`、`dimension`、`double`、`entity`、`float`、`game_profile`、`gamemode`、`greedy_string`、`hex_color`、`integer`、`item_stack`、`long`、`message`、`nbt_compound_tag`、`nbt_tag`、`objective`、`quoted_string`、`resource`、`resource_location`、`rotation`、`swizzle`、`team`、`uuid`、`vec2`、`vec3` 和 `word`。
+
+`props` 取决于解析器：
+
+- `integer`、`long`、`float` 和 `double` 接受 `min` 和 `max`，类型与解析器相同。两者都必须是有限值，且 `min` 不能大于 `max`。客户端会在发送之前拒绝超出范围的数字。
+- `entity` 接受字节 `single`（只能匹配一个）和 `players`（仅限玩家）。
+- `resource` 接受 `registry`，即 ID 必须所在的注册表。
+
+下面的组件注册 `/kit give <player> <count>`，数量为 1 到 64：
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.kit.{Part, arg_spec, command_spec}
+import std.nbt.{Tag}
+
+pub struct KitCommand {}
+
+impl Part for KitCommand {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        var who = LinkedMap<String, Tag>()
+        who.insert(String("single"), Tag.Byte(1))
+        who.insert(String("players"), Tag.Byte(1))
+        var limits = LinkedMap<String, Tag>()
+        limits.insert(String("min"), Tag.Int(1))
+        limits.insert(String("max"), Tag.Int(64))
+        let args: List<Tag> = [arg_spec("player", String("entity"), who, false), arg_spec("count", String("integer"), limits, false)]
+        _ = try ctx.command_register(command_spec(["kit", "give"], args, 2, String("kits.give"), "region"))
+    }
+}
+```
+
+之后由它的 `part_call` 处理调用，与 Homes 示例相同。
+
 ## 权限节点 {#permission-nodes}
 
 `@permission("node")` 用于空结构体，在加载时注册该节点。该结构体会获得 `node()` 和 `check(ctx, player)`，后者调用 `permission_check`。节点长 1 到 128 字节，由小写字母、数字、`_` 和 `-` 组成，各部分以点分隔，如 `homes.use` 或 `homes.admin.reload`。
@@ -123,12 +168,13 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `command_register(spec)` | 根据 NBT 规格注册一条命令：其字面路径、参数及其解析器、第一个可选参数、权限节点和作用域。返回命令的句柄。`@command` 会调用它。仅限全局实例的加载阶段。需要 `commands`。 | 规格无法读取时返回 `bad_layout`，原因写入服务器日志：路径超过 8 个词、某个词不是 1 到 64 个小写字母、数字、`_`、`-` 或 `.`、参数超过 16 个、两个参数同名，或插件命令不能使用的解析器。插件已注册过该路径，或同一位置上有同名的字面量和参数时返回 `conflict`。插件 ID 含有 `.`（不能用作命令前缀）时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
+| `command_register(spec)` | 根据 NBT 规格注册一条命令：其字面路径、参数及其解析器、第一个可选参数、权限节点和作用域。返回命令的句柄。`@command` 会调用它。仅限全局实例的加载阶段。需要 `commands`。 | 规格无法读取时返回 `bad_layout`，原因写入服务器日志：路径超过 8 个词、某个词不是 1 到 64 个小写字母、数字、`_`、`-` 或 `.`、参数超过 16 个、两个参数同名、`message` 参数的名称超过 16 个字符、限制与解析器不符，或使用了插件命令不能使用的解析器。插件已注册过该路径，或同一位置上有同名的字面量和参数时返回 `conflict`。插件 ID 含有 `.`（不能用作命令前缀）时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
 | `command_reply(text, failure)` | 回复当前命令的运行者，`failure` 为 true 时显示为红色。`text` 是 NBT 文本组件。回复在调用返回时按顺序发送，调用失败时丢弃。区域或全局实例。 | `text` 不是文本组件或超过 1 MiB 时返回 `bad_argument`。调用排队的更改超过 8 MiB 后返回 `budget_exceeded`。 |
-| `command_run_console(line)` | 将不带 `/` 的命令加入队列，在同步屏障处以控制台身份执行。失败的回调所排入的命令会被丢弃。全局实例。需要只能由管理员授予的 `console` 能力。 | 空行或包含换行符时返回 `bad_argument`；调用耗尽效果预算时返回 `budget_exceeded`。 |
+| `command_run_console(line)` | 将不带 `/` 的命令加入队列，在同步屏障处以控制台身份执行。失败的回调所排入的命令会被丢弃。全局实例。需要 `console`，它可以运行任何现有的命令，因此设为 `require-trusted-plugins=true` 时，管理员必须[授予它](capabilities-and-budgets.md#capabilities)或信任该插件。 | 空行或包含换行符时返回 `bad_argument`；调用耗尽效果预算时返回 `budget_exceeded`。 |
 | `permission_register(node, granted_to)` | 注册一个节点及其 `PermissionDefault`。再次注册会更改其默认值。`@permission` 会调用它。仅限全局实例的加载阶段。 | 节点无效或默认值大于 5 时返回 `bad_argument`。节点已由其他插件注册时返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
+| `permission_register_namespace(prefix, granted_to)` | 为 `prefix` 下的每个节点设置默认值，包括之后才首次使用的节点，例如 `homes.warp` 下的 `homes.warp.spawn`。不包括前缀本身。在插件卸载之前一直有效。仅限全局实例的加载阶段。 | 前缀不是插件的 ID 且不在其下、超过 126 字节，或默认值大于 5 时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
 | `permission_check(player, node)` | 玩家是否拥有该节点：1 表示是，0 表示否。如果有插件声明了权限提供者，则询问该提供者，否则按默认值和玩家的管理员等级判断。区域、全局实例和 net。 | 句柄不是玩家的句柄时返回 `bad_handle`。服务器不认识该玩家时返回 `stale_handle`。在权限提供者自己的检查中调用时返回 `denied`。 |
 
-加载时调用 `permission_register_namespace("homes.warp", granted_to)`，可为之后创建的传送点权限节点（如 `homes.warp.spawn`）设置默认值。前缀可以是你的插件 ID，或其下由点分隔的节点，不会授予前缀本身。权限提供者的明确答复优先，其次是精确注册的节点，最后是匹配的最长命名空间。
+同时适用多个时，权限提供者的答复优先，其次是节点自己的注册，最后是最长的前缀。
 
 参考文档（英文）：[command](../../../../../docs/plugins/api/command.md)、[permission](../../../../../docs/plugins/api/permission.md)。

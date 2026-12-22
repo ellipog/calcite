@@ -241,7 +241,7 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 
 ## 管理 RPC 方法 {#management-rpc-methods}
 
-插件还可以向管理服务器的 JSON-RPC API 添加方法，管理服务器的客户端凭管理密钥调用它们。每个方法都以插件 ID 命名为 `plugin:<id>/<name>`，因此不会占用其他插件或原版的名称。注册方法需要 `management_rpc` 功能和能力。该能力从不在申请后授予：由服务器管理员授予，方法是在 `trusted-plugins` 中信任该插件，或在 `plugins/capabilities.toml` 中授予：
+插件还可以向管理服务器的 JSON-RPC API 添加方法，管理服务器的客户端凭管理密钥调用它们。每个方法都以插件 ID 命名为 `plugin:<id>/<name>`，因此不会占用其他插件或原版的名称。注册方法需要 `management_rpc` 功能和能力。设为 `require-trusted-plugins=true` 时，该能力不会在申请后授予：由服务器管理员授予，方法是在 `trusted-plugins` 中信任该插件，或在 `plugins/capabilities.toml` 中授予：
 
 ```toml
 [plugins.clock]

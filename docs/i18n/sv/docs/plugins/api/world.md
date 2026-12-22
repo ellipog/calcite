@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `name` | `str` | Den nya dimensionens id, i pluginens namnrymd. |
-| `settings` | `bytes` | En NBT-compound: strängen `dimension_type`, strängen `generator` (ett id för vanillas brusinställningar), long `seed`, valfri sträng `storage` (standard `anvil`), och valfri sträng `source` (ett namn på en Anvil-mall, som bara används när målet inte finns). |
+| `settings` | `bytes` | En NBT-compound: strängen `dimension_type`, strängen `generator` (ett id för vanillas brusinställningar), long `seed`, valfri sträng `storage` (`anvil` som standard, eller namnet på en plugins `storage_claim`), och valfri sträng `source` (ett namn på en Anvil-mall, som bara används med `anvil` och när målet inte finns). |
 
 Resultat: [`handle:world`](README.md#handles). Den väntande världen.
 
@@ -278,7 +278,7 @@ int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t di
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
-| `difficulty` | `i32` | 0 fridfull, 1 lätt, 2 normal eller 3 svår. |
+| `difficulty` | `i32` | 0 fredlig, 1 lätt, 2 normal eller 3 svår. |
 
 Returnerar 0 vid framgång.
 
@@ -323,7 +323,7 @@ Returnerar 0 vid framgång.
 
 ## world_snapshot
 
-Laddar ur en tom dynamisk Anvil-värld med ett varaktigt sparande och ersätter dess enda ögonblicksbild utanför ticken. Fråga med samma anrop efter `pending`. Öppna världen igen efter namn när det är klart.
+Laddar ur en tom dynamisk Anvil-värld med en varaktig sparning och ersätter dess enda ögonblicksbild utanför ticken. Fråga med samma anrop efter `pending`. Öppna världen igen efter namn när det är klart. Returnerar `unsupported` medan `rescue-journal` är på, vilket är standard.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ Returnerar 0 vid framgång.
 
 ## world_rollback
 
-Laddar ur en tom dynamisk Anvil-värld och återställer dess ögonblicksbild utanför ticken. Fråga med samma anrop efter `pending`. Öppna världen igen efter namn när det är klart.
+Laddar ur en tom dynamisk Anvil-värld och återställer dess ögonblicksbild utanför ticken. Fråga med samma anrop efter `pending`. Öppna världen igen efter namn när det är klart. Returnerar `unsupported` medan `rescue-journal` är på, vilket är standard.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ Returnerar 0 vid framgång.
 
 ## world_delete
 
-Laddar ur och raderar en tom dynamisk Anvil-värld och dess ögonblicksbild utanför ticken. Fråga med samma anrop efter `pending`. Mallen är oförändrad.
+Laddar ur och raderar en tom dynamisk Anvil-värld och dess ögonblicksbild utanför ticken. Fråga med samma anrop efter `pending`. Mallen är oförändrad. Returnerar `unsupported` medan `rescue-journal` är på, vilket är standard.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

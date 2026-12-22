@@ -7,7 +7,7 @@ description: Funktionerna i calcite_v1 i gruppen registry.
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Egna registerposter som bara kan läggas till, registrerade vid inläsningen, innan världen läses in.
+Egna registerposter som bara kan läggas till, registrerade vid laddningen, innan världen läses in.
 
 ## registry_register
 
@@ -15,7 +15,7 @@ Lägger till en post i ett register innan världen läses in. Poster kan bara l�
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 97 | 1.0 | global, bara inläsningsfasen | `registries` | `custom_registries` | versionstålig |
+| 97 | 1.0 | global, bara laddningsfasen | `registries` | `custom_registries` | versionstålig |
 
 ```c
 int32_t calcite_v1_registry_register(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len, uint64_t* out);
@@ -35,7 +35,7 @@ Ger ett eget block dess egenskaper, som skapar dess sammanhängande blocktillst�
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 98 | 1.0 | global, bara inläsningsfasen | `registries` | `custom_registries` | versionstålig |
+| 98 | 1.0 | global, bara laddningsfasen | `registries` | `custom_registries` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_states_register(uint64_t ctx, uint64_t block, const uint8_t* properties_ptr, size_t properties_len, uint32_t* out);
@@ -54,7 +54,7 @@ Registrera ett recept vid laddningen. Använd prefixet `minecraft:` med `craftin
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 233 | 1.6 | global, bara inläsningsfasen | `registries` | `custom_registries` | versionstålig |
+| 233 | 1.6 | global, bara laddningsfasen | `registries` | `custom_registries` | versionstålig |
 
 ```c
 int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len);

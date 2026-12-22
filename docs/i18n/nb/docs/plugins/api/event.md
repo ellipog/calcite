@@ -11,7 +11,7 @@ Abonnement på hendelser, endring og avbryting av den aktive hendelsen og hendel
 
 ## event_subscribe
 
-Lar pluginen abonnere på en hendelse. Hosten sender bare ut hendelser som minst én plugin abonnerer på, så ubrukte hendelser koster ingenting.
+Lar pluginen abonnere på en hendelse. Hosten sender bare ut hendelser som minst én plugin abonnerer på, så ubrukte hendelser koster ingenting. Noen hendelser krever en rettighet i tillegg til `events`, og gir `missing_capability` uten den: `action_audit` for `block_break_check`, `block_break_committed`, `item_pickup_committed` og `world_restore_result`, `protect_mining` for `player_break_check` med en prioritet under `observe`, `mine_as_player` for `player_mined` og `player_break_result`, og `virtual` for `virtual_menu`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ Resultat: [`handle:subscription`](README.md#handles). Abonnementet.
 
 ## event_cancel
 
-Avbryter den aktive hendelsen eller opphever avbrytelsen. Hendelsen forblir avbrutt til en senere håndterer eventuelt opphever avbrytelsen. Gir `denied` i en `observe`-håndterer eller når hendelsen ikke kan avbrytes, for eksempel ved enkelte `block_break`-hendelser. Endringene til hver håndterer trer i kraft når den returnerer, uansett om hendelsen til slutt avbrytes. Et veto i `player_break_check` kan ikke oppheves.
+Avbryter den aktive hendelsen eller opphever avbrytelsen. Hendelsen forblir avbrutt til en senere håndterer eventuelt opphever avbrytelsen. Gir `denied` i en `observe`-håndterer eller når hendelsen ikke kan avbrytes, for eksempel ved enkelte `block_break`-hendelser. Endringene til hver håndterer trer i kraft når den returnerer, uansett om hendelsen til slutt avbrytes. Et veto i `player_break_check` eller `block_break_check` kan ikke oppheves, og et forsøk gir `denied`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -100,7 +100,7 @@ Resultat: `u32`. Hendelsens ID, minst `plugin_event_base`.
 
 ## event_fire
 
-Utløser en hendelse pluginen har definert. Abonnentene kjører i denne konteksten før kallet returnerer, med samme rekkefølge og regler for avbryting som innebygde hendelser. Som ved tjenestekall får hver håndterer høyst tiden som gjenstår for den som utløste hendelsen. Kallkjeden kan være opptil fire nivåer dyp medregnet tjenestekall og utløsning av hendelser. Endringene beholdes bare hvis det utløsende kallet lykkes. Håndterere uten tid igjen eller med en plugin som allerede er i kjeden, hoppes over. Andre plugins sine hendelser og kall fra `mob_ai`, `on_unload` og en tilgangsleverandør gir `denied`. En ukjent hendelse gir `not_found`. Nyttelasten må ha nøyaktig feltene i skjemaet, hvert navn én gang i korteste form, og ingen rå nullbyte i strenger. Hosten sjekker kjente NBT-typer, også for elementer i lister. Egendefinerte typenavn angir ikke noe bestemt NBT-format. Feil i nyttelasten gir `bad_argument` selv uten abonnenter. Kall fra `on_load` gir `wrong_phase`.
+Utløser en hendelse pluginen har definert. Abonnentene kjører i denne konteksten før kallet returnerer, med samme rekkefølge og regler for avbryting som innebygde hendelser. Som ved tjenestekall får hver håndterer høyst tiden som gjenstår for den som utløste hendelsen. Kallkjeden kan være opptil fire nivåer dyp medregnet tjenestekall og utløsning av hendelser. Endringene beholdes bare hvis det utløsende kallet lykkes. Håndterere uten tid igjen eller med en plugin som allerede er i kjeden, hoppes over. Andre plugins sine hendelser og kall fra `mob_ai`, `on_unload` og en tilgangsleverandør gir `denied`. En ukjent hendelse gir `not_found`. Nyttelasten må ha nøyaktig feltene i skjemaet, hvert navn én gang i korteste form, og ingen rå nullbyte i strenger. Den kan være på høyst 1 MiB, og NBT-typen til hver verdi må passe til feltet. Hosten sjekker kjente NBT-typer, også for elementer i lister. Egendefinerte typenavn angir ikke noe bestemt NBT-format. Feil i nyttelasten gir `bad_argument` selv uten abonnenter. Kall fra `on_load` gir `wrong_phase`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

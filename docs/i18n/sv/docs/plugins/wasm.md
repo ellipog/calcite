@@ -89,14 +89,15 @@ Samma paket kan också hålla native byggen under `native/`, som [Paketera en na
 | --- | --- |
 | En lös `.wasm`, eller ett paket vars enda bygge är `plugin.wasm` | På WASM |
 | `plugin.wasm` och native byggen bara för andra system | På WASM |
+| `plugin.wasm` och `src/`, utan något native bygge | På WASM. Källkoden kompileras inte |
 | `plugin.wasm` och ett native bygge för serverns operativsystem och processor | Native för ett id i `trusted-plugins`, annars WASM som standard. Med `require-trusted-plugins=true` nekas ett paket som inte står i listan, om inte `wasm-plugins` väljer WASM |
 | `plugin.wasm`, med sitt id i `wasm-plugins`, eller `wasm-plugins=*` | På WASM, betrodd eller inte |
 
-[Konfigurationsguiden](../guide/configuration.md#plugins) förklarar `trusted-plugins` och `wasm-plugins`.
+[Guiden om inställningar](../guide/configuration.md#plugins) förklarar `trusted-plugins` och `wasm-plugins`.
 
 ## Behörigheter {#capabilities}
 
-En WASM-plugin begär behörigheter i `plugin.toml` och får dem enligt samma regler som en native: de som beviljas på begäran, plus det som `plugins/capabilities.toml` beviljar (se [Features och behörigheter](../../plugins/api/HOST_API.md#features-and-capabilities)). Ett id i `trusted-plugins` får varje behörighet det begär utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` och `protect_mining`, på WASM liksom native.
+En WASM-plugin begär behörigheter i `plugin.toml` och beviljas dem enligt samma regler som en native (se [Features och behörigheter](../../plugins/api/HOST_API.md#features-and-capabilities)). Som standard får den varje behörighet den begär, utom de som står under `deny` i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` får den de som beviljas på begäran, plus det som `plugins/capabilities.toml` beviljar. I det läget får ett id i `trusted-plugins` varje behörighet det begär utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` och `protect_mining`, på WASM liksom native.
 
 ## Wasmtime {#wasmtime}
 
@@ -107,6 +108,6 @@ Servern öppnar Wasmtime, ett delat bibliotek, när den första WASM-pluginen la
 - Nå systemet direkt. Ett `wasm32`-bygge avvisar `std.fs`, `std.net`, `std.process`, `std.thread`, `std.http`, `std.sqlite`, `std.c` och Calx andra systemmoduler när det kompileras (se Calx [WebAssembly-mål](https://calxlang.com/reference/command/#webassembly-wasm32)). Använd värdens funktioner i stället, som [data och konfiguration](data-and-config.md) och [asynkron I/O](async-io.md), med deras behörigheter.
 - Köra parallellt. `parallel for` kör sina varv ett efter ett.
 - Importera något annat än värdens funktioner. Servern nekar en modul som importerar från en annan modul än `calcite_v1`, utom krokarna som ett Calx-bygge lägger till själv.
-- Ladda ett datapaket. Ett pakets `data/`-paket laddas bara för en betrodd plugin som körs native.
+- Ladda ett datapaket. Ett pakets `data/`-paket laddas bara för en plugin som körs native, och med `require-trusted-plugins=true` bara för en betrodd.
 
-Den körs också annorlunda än ett native bygge: `usize` är 32 bitar, `plugin-heap-mb` begränsar minnet för var och en av dess instanser, ett anrop som överskrider sin tidsbudget stoppas där det är, och efter en krasch kraschar dess senare anrop tills den laddas om. [Konfigurationsguiden](../guide/configuration.md#plugins) ger detaljerna.
+Den körs också annorlunda än ett native bygge: `usize` är 32 bitar, `plugin-heap-mb` begränsar minnet för var och en av dess instanser, ett anrop som överskrider sin tidsbudget stoppas där det är, och efter en krasch kraschar dess senare anrop tills den laddas om. [Guiden om inställningar](../guide/configuration.md#plugins) ger detaljerna.

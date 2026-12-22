@@ -64,14 +64,14 @@ greeting = "Welcome back"
 | `chunk` | 区块句柄 | 区块所在的世界和位置。区域拆分和合并时，记录随区块移动。 |
 | `world` | 世界句柄 | 世界的名称。 |
 
-数据调用目前还不认识实体和区块，因此 `entity` 或 `chunk` 键会以 `stale_handle` 失败。目前只有 `global`、`player` 和 `world` 记录可用。上表说明的是实体和区块记录将来的保存依据。
+实体记录目前还不可用：数据调用无法判断句柄指的是哪个实体，因此每个 `entity` 键都以 `stale_handle` 失败。上表说明的是它们将来的保存依据。区块键是来自 [`chunk_at`](worlds-and-blocks.md#chunks) 或区块事件的句柄。
 
 生命周期是一个 `Lifetime`：
 
 | 生命周期 | 持续时间 |
 | --- | --- |
 | `saved` | 直到被移除。每次自动保存和关闭服务器时随世界一起写入，并经由救援日志写入，因此崩溃不会使其与世界不同步。 |
-| `session` | 保存在内存中，直到其所有者消失（玩家退出、实体被移除、区块卸载）或服务器停止。热重启时会保留。 |
+| `session` | 保存在内存中，直到其所有者消失（玩家退出或世界卸载）或服务器停止。热重启时会保留。区块的记录会保留到服务器停止，即使区块已经卸载。 |
 
 已保存的记录位于世界文件夹旁边的 `plugins-data/<id>/` 中，从不放在世界文件夹内，因此世界自己的文件与原版写入的保持一致。
 
@@ -81,7 +81,7 @@ greeting = "Welcome back"
 
 ## 用 @save 和 @session 定义记录 {#records-with-save-and-session}
 
-`@save(per: Owner.Player)` 用于结构体，使其成为已保存的记录，每个所有者一条。`@session` 使其成为会话记录。`per` 为 `Owner.Global`、`Owner.Player`、`Owner.Entity`、`Owner.Chunk` 或 `Owner.World`，不过实体和区块记录目前还不可用。每个字段都需要默认值，因为尚不存在的记录会被读作一条空白记录。
+`@save(per: Owner.Player)` 用于结构体，使其成为已保存的记录，每个所有者一条。`@session` 使其成为会话记录。`per` 为 `Owner.Global`、`Owner.Player`、`Owner.Entity`、`Owner.Chunk` 或 `Owner.World`，不过实体记录目前还不可用。每个字段都需要默认值，因为尚不存在的记录会被读作一条空白记录。
 
 该结构体会获得三个方法。对于 `Owner.Global`，省略所有者参数：
 
@@ -101,11 +101,11 @@ greeting = "Welcome back"
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `data_read(owner, key, lifetime, name)` | 以 NBT 复合标签表示的记录；没有记录时为空字节。 | 所有者未知，或 `global` 的键不为 0 时返回 `bad_argument`。键不是该所有者类型的句柄时返回 `bad_handle`。服务器不认识该玩家或世界时，以及对于所有实体和区块，返回 `stale_handle`。 |
+| `data_read(owner, key, lifetime, name)` | 以 NBT 复合标签表示的记录；没有记录时为空字节。 | 所有者未知，或 `global` 的键不为 0 时返回 `bad_argument`。键不是该所有者类型的句柄时返回 `bad_handle`。服务器不认识该玩家、区块或世界时，以及对于所有实体，返回 `stale_handle`。 |
 | `data_write(owner, key, lifetime, name, nbt)` | 保存该记录。 | 同 `data_read`；此外，名称为空或超过 256 字节、记录超过 1 MiB 或生命周期未知时返回 `bad_argument`。`nbt` 不是单个 NBT 复合标签、重新写出后某个键或字符串超过 65535 字节或记录超过 1 MiB，或已保存的记录嵌套过深无法保存时返回 `bad_layout`。所有者的保存文件存在但无法读取时返回 `io_error`。 |
 | `data_remove(owner, key, lifetime, name)` | 移除该记录。 | 同 `data_read`；此外，生命周期未知时返回 `bad_argument`。`io_error` 同 `data_write`。在全局实例中，没有记录时返回 `not_found`。在区域中，移除不存在的记录会成功。 |
 
-在具有 `persistence` 权限的全局上下文中，`player_data_read(uuid, name)` 和 `player_data_write(uuid, name, nbt)` 可按 UUID 访问本插件的已保存记录，即使玩家离线也可以。读取不存在的记录会返回空字节。为从未加入过的玩家写入记录不会创建档案或会话。
+`player_data_read(uuid, name)` 和 `player_data_write(uuid, name, nbt)` 按 UUID 访问玩家的已保存记录，即使玩家离线也可以，但只能在全局实例中使用。这些记录与 `Owner.Player` 加 `saved` 得到的是同一批，失败情况与 `data_read` 和 `data_write` 相同。读取不存在的记录会返回空字节。为从未加入过的玩家写入记录不会创建档案或会话。会话记录需要玩家在线。
 
 ## 配置 {#config}
 
@@ -120,6 +120,6 @@ greeting = "Welcome back"
 | `config_read()` | 本游戏刻 `config.toml` 的文本。区域或全局实例。 | |
 | `config_write_default(toml)` | 如果还没有文件，将 `toml` 写为配置；否则补上文件缺少的键。文件在加载成功时写入。`@config` 会调用它。仅限全局实例的加载阶段。 | `toml` 不是 TOML 时返回 `bad_argument`。现有文件无法读取时返回 `io_error`。无法写入文件时会记录日志。加载之后调用返回 `wrong_phase`。 |
 
-插件数据与世界区块的存放位置相互独立。想要自己存储区块的插件应作为区块存储提供者，其设计见[世界存储提供者约定](../../../../../docs/plugins/STORAGE.md)，但尚未实现。
+插件数据与世界区块的存放位置相互独立。插件也可以存储用 `world_create` 创建的世界的区块：见[创建世界](worlds-and-blocks.md#storage)和[世界存储提供者约定](../../../../../docs/plugins/STORAGE.md)。
 
 参考文档（英文）：[data](../../../../../docs/plugins/api/data.md)、[config](../../../../../docs/plugins/api/config.md)。

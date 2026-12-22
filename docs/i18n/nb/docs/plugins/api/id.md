@@ -48,7 +48,7 @@ Resultat: `str`. ID-en.
 
 ## id_in_tag
 
-Om en registeroppføring er med i en tagg slik gjeldende datapacks definerer den.
+Om en registeroppføring er med i en tagg slik gjeldende datapacks definerer den. Finnes ikke i hosten ennå, så kallet gir `unsupported`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

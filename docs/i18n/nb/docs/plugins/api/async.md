@@ -146,7 +146,7 @@ Returnerer 0 når kallet lykkes.
 
 ## async_udp_listen
 
-Lytter utenfor tikket. Første vellykkede svar bekrefter at porten er åpnet. Senere tilbakekall gir grupper av datagrammer til kit.udp_messages. Ikke tilgjengelig ved opptak eller avspilling.
+Lytter utenfor ticken. Første vellykkede svar bekrefter at porten er åpnet. Senere callbacks gir grupper av datagrammer til kit.udp_messages. Ikke tilgjengelig ved opptak eller avspilling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
