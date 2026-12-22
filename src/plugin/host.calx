@@ -25,7 +25,7 @@ import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
-import plugin.abi_v1.{EVENT_PLAYER_EQUIPMENT_CHANGED}
+import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
@@ -741,6 +741,23 @@ pub interface MobBlocks {
     /// The height of the column at `x`, `z` on the heightmap `kind`, one above the highest block
     /// it counts, none where its chunk isn't full.
     fn top(self, kind: i32, x: i32, z: i32) -> i32?
+}
+
+impl EventCall {
+    // Whether the handler can change at least one of the event's fields.
+    fn any_mutable(self) -> bool {
+        if not self.mutable { return false }
+        if self.event >= PLUGIN_EVENT_BASE {
+            for f in self.fields {
+                if f.mutable { return true }
+            }
+            return false
+        }
+        for name in event_mutable_fields(self.event) {
+            if not self.fixed.contains(String(name)) { return true }
+        }
+        return false
+    }
 }
 
 pub struct EventEntity {
@@ -3504,6 +3521,12 @@ impl CoreHost {
         }
         unsafe { _ = s.into_ptr() }
         return found
+    }
+
+    // Whether `event` is `command_preprocess` for the console, whose `command` only a plugin with
+    // `console` can change, and this one doesn't have it.
+    fn console_only(self, ctx: CtxToken, event: u32) -> bool {
+        return event == EVENT_COMMAND_PREPROCESS and ctx.scope() == SCOPE_GLOBAL and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0
     }
 
     // Whether this is a `mob_ai` call, and whether it's `sense`, which changes nothing.
@@ -6987,13 +7010,29 @@ impl HostV1 for CoreHost {
         return leave(s, e, if cancelled { 1 } else { 0 })
     }
 
+    // What `event_cancel` and `event_set_field` would allow the handler now, by the same rules, so
+    // it can ask before it does anything else (CAL-1725).
+    fn event_flags(mut self, ctx: CtxToken, out: mut u32) -> i32 {
+        let cancelled = self.event_cancelled(ctx)
+        if cancelled < 0 { return cancelled }
+        let s = unsafe { state_at(self.state) }
+        let current = s.value.event()
+        unsafe { _ = s.into_ptr() }
+        let call = current else return STATUS_WRONG_PHASE
+        out = 0
+        if call.writable { out = out | EVENT_FLAG_CANCELLABLE }
+        if call.any_mutable() and not self.console_only(ctx, call.event) { out = out | EVENT_FLAG_WRITABLE }
+        if cancelled != 0 { out = out | EVENT_FLAG_CANCELLED }
+        return STATUS_OK
+    }
+
     fn event_set_field(mut self, ctx: CtxToken, field: String, value: List<u8>) -> i32 {
         var s = unsafe { state_at(self.state) }
         let call = s.value.event() else {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
-        if call.event == EVENT_COMMAND_PREPROCESS and ctx.scope() == SCOPE_GLOBAL and field == "command" and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 {
+        if field == "command" and self.console_only(ctx, call.event) {
             unsafe { _ = s.into_ptr() }
             return STATUS_MISSING_CAPABILITY
         }

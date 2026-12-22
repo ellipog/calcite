@@ -317,6 +317,16 @@ description: calcite_v1 的枚举及批量记录布局。
 | `notify_accepted` | 4 | 需要 `own_login`。在所有准入检查和重复连接等待结束后接收一次 `accepted` 通知。拒绝时不通知。 |
 | `legacy_login` | 8 | 由 Calcite 使用各协议的密钥交换流程验证 1.8 至 26.3 正式版客户端。不能与 `own_login` 同时使用。 |
 
+### EventFlag
+
+`event_flags` 返回的当前事件状态。 位集合。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `cancellable` | 1 | 处理程序可以取消该事件。没有此位时，`event_cancel` 返回 `denied`。即便如此，`player_break_check` 或 `block_break_check` 中的否决也不可撤销。 |
+| `writable` | 2 | 处理程序至少可以修改一个字段。`event_set_field` 仍可能拒绝其他字段，例如已经生成了部分掉落物的 `block_break` 的 `drops`。 |
+| `cancelled` | 4 | 该事件目前已被取消，与 `event_cancelled` 一致。 |
+
 ### BlockCallback
 
 自定义方块的回调，每种回调各占一位，由定义中的 `callbacks` 指定：它们决定该插件为该方块处理哪些原版方块方法。

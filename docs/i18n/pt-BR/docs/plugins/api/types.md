@@ -317,6 +317,16 @@ Opções passadas para `connection_translate` ao reivindicar uma conexão para t
 | `notify_accepted` | 4 | Requer `own_login`. Solicita um aviso `accepted` após todas as verificações de acesso e a espera pela conexão anterior. Nenhum aviso em caso de recusa. |
 | `legacy_login` | 8 | O Calcite autentica os clientes traduzidos das versões estáveis de 1.8 a 26.3 com a troca de chaves de cada protocolo. Incompatível com `own_login`. |
 
+### EventFlag
+
+O que `event_flags` informa sobre o evento atual. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `cancellable` | 1 | O manipulador pode cancelá-lo. Sem este bit, `event_cancel` retorna `denied`. Mesmo assim, um veto em `player_break_check` ou `block_break_check` não pode ser desfeito. |
+| `writable` | 2 | O manipulador pode alterar pelo menos um dos campos. `event_set_field` ainda pode recusar outro, como `drops` de `block_break` depois que algum item já apareceu. |
+| `cancelled` | 4 | Está cancelado até o momento, como informa `event_cancelled`. |
+
 ### BlockCallback
 
 Os callbacks de um bloco personalizado, um bit por callback, conforme os nomes em `callbacks` na definição. Indicam quais métodos do bloco vanilla o plugin implementa.

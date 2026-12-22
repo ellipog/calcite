@@ -135,3 +135,17 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
 | `name` | `str` | Händelsens namn. |
 
 Resultat: `u32`. Händelsens id.
+
+## event_flags
+
+Vad hanteraren kan göra med den aktuella händelsen: om den kan avbryta den eller ändra ett av dess fält, och om den hittills är avbruten. Läs det före en åtgärd som kräver att händelsen avbryts, eftersom vissa händelser inte alltid kan avbrytas, som en `block_break`. En hanterare för `observe` får varken `cancellable` eller `writable`. Returnerar `wrong_phase` utanför en händelsehanterare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 275 | 1.17 | region, global, net | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
+```
+
+Resultat: [`enum:EventFlag`](types.md#eventflag). Bitarna i `EventFlag`.
