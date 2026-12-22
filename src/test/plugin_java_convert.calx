@@ -1,0 +1,329 @@
+/// A Java plugin converted by `tools/jar2calcite.calx` on a live server (CAL-2839), from its jar to
+/// two players in regions of their own. The jar is written here, class files and all, so it needs no
+/// Java and nobody's plugin. It covers the bundle and its manifest, `onEnable` with worlds and
+/// `onDisable` as the server stops, commands with Paper's replies and permissions, completing one
+/// word of a line, a config in the plugin's old folder read and kept over a restart, a teleport to a
+/// player in another world whose event the plugin hears once, a chunk loaded where the plugin asks
+/// about its block, a join message it changes, and a panic that says what it was.
+module test.plugin_java_convert
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundCommandSuggestions, ClientboundSystemChat, ServerboundCommandSuggestion}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy, is_file, list, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, which}
+import std.zip.{Zip}
+import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
+import test.support.java_class.{JavaClass, Op, jar_of}
+
+const PLUGIN_YML: str = #"
+name: JavaProbe
+version: 2025-03
+main: probe.Main
+api-version: '1.21'
+commands:
+  jmark:
+    usage: "Usage: /<command> <word>"
+  jread: {}
+  jgo:
+    aliases: [jvisit]
+  jblock: {}
+  jsecret:
+    permission: javaprobe.secret
+permissions:
+  javaprobe.secret:
+    default: op
+"#
+
+const CONFIG: str = #"
+# Kept as it is.
+mark: none # and this
+"#
+
+const SEND: str = "org/bukkit/command/CommandSender.sendMessage"
+const TEXT: str = "(Ljava/lang/String;)V"
+const CONCAT: str = "java/lang/String.concat"
+const JOIN: str = "(Ljava/lang/String;)Ljava/lang/String;"
+const CONFIG_OF: str = "probe/Main.getConfig"
+const CONFIG_TYPE: str = "()Lorg/bukkit/configuration/file/FileConfiguration;"
+
+// The plugin's one class. A line of its Java is above what it compiles to.
+fn main_class() -> JavaClass {
+    var c = JavaClass.new("probe/Main", "org/bukkit/plugin/java/JavaPlugin", ["org/bukkit/event/Listener"])
+    c.method("<init>", "()V", [Op.Load(0), Op.Special("org/bukkit/plugin/java/JavaPlugin.<init>", "()V"), Op.Return])
+    c.method("onEnable", "()V", [
+        // saveDefaultConfig();
+        Op.Load(0), Op.Virtual("probe/Main.saveDefaultConfig", "()V"),
+        // getServer().getPluginManager().registerEvents(this, this);
+        Op.Load(0), Op.Virtual("probe/Main.getServer", "()Lorg/bukkit/Server;"),
+        Op.Interface("org/bukkit/Server.getPluginManager", "()Lorg/bukkit/plugin/PluginManager;", 1),
+        Op.Load(0), Op.Load(0), Op.Interface("org/bukkit/plugin/PluginManager.registerEvents", "(Lorg/bukkit/event/Listener;Lorg/bukkit/plugin/Plugin;)V", 3),
+        // getLogger().info("ready in ".concat(Bukkit.getWorld("world").getName()));
+        Op.Load(0), Op.Virtual("probe/Main.getLogger", "()Ljava/util/logging/Logger;"),
+        Op.Text("ready in "), Op.Text("world"), Op.Static("org/bukkit/Bukkit.getWorld", "(Ljava/lang/String;)Lorg/bukkit/World;"),
+        Op.Interface("org/bukkit/World.getName", "()Ljava/lang/String;", 1),
+        Op.Virtual(CONCAT, JOIN), Op.Virtual("java/util/logging/Logger.info", TEXT),
+        Op.Return,
+    ])
+    c.method("onDisable", "()V", [
+        // getConfig().set("stopped", "yes"); saveConfig();
+        Op.Load(0), Op.Virtual(CONFIG_OF, CONFIG_TYPE), Op.Text("stopped"), Op.Text("yes"),
+        Op.Virtual("org/bukkit/configuration/file/FileConfiguration.set", "(Ljava/lang/String;Ljava/lang/Object;)V"),
+        Op.Load(0), Op.Virtual("probe/Main.saveConfig", "()V"), Op.Return,
+    ])
+    // if (command.getName().equals(name)) { ... return true; }
+    let named = |name: str, at: i32| {
+        let ops: List<Op> = [Op.Load(2), Op.Virtual("org/bukkit/command/Command.getName", "()Ljava/lang/String;"), Op.Text(name), Op.Virtual("java/lang/String.equals", "(Ljava/lang/Object;)Z"), Op.IfZero(at)]
+        ops
+    }
+    let done = |at: i32| {
+        let ops: List<Op> = [Op.Number(1), Op.ReturnNumber, Op.Label(at)]
+        ops
+    }
+    var run: List<Op> = []
+    run.extend(named("jmark", 1))
+    // Without a word the usage is shown: args[0] would throw, so the length is asked first.
+    run.extend([
+        Op.Load(4), Op.Static("java/util/Arrays.asList", "([Ljava/lang/Object;)Ljava/util/List;"), Op.Interface("java/util/List.isEmpty", "()Z", 1), Op.IfZero(9),
+        Op.Number(0), Op.ReturnNumber, Op.Label(9),
+        Op.Load(0), Op.Virtual(CONFIG_OF, CONFIG_TYPE), Op.Text("mark"), Op.Load(4), Op.Number(0), Op.Element,
+        Op.Virtual("org/bukkit/configuration/file/FileConfiguration.set", "(Ljava/lang/String;Ljava/lang/Object;)V"),
+        Op.Load(0), Op.Virtual("probe/Main.saveConfig", "()V"),
+        Op.Load(1), Op.Text("§amarked"), Op.Interface(SEND, TEXT, 2),
+    ])
+    run.extend(done(1))
+    run.extend(named("jread", 2))
+    run.extend([
+        Op.Load(1), Op.Text("mark is "), Op.Load(0), Op.Virtual(CONFIG_OF, CONFIG_TYPE), Op.Text("mark"),
+        Op.Virtual("org/bukkit/configuration/file/FileConfiguration.getString", JOIN), Op.Virtual(CONCAT, JOIN), Op.Interface(SEND, TEXT, 2),
+    ])
+    run.extend(done(2))
+    run.extend(named("jgo", 3))
+    run.extend([
+        // ((Player) sender).teleport(Bukkit.getPlayer(args[0]));
+        Op.Load(1), Op.Cast("org/bukkit/entity/Player"), Op.Load(4), Op.Number(0), Op.Element,
+        Op.Static("org/bukkit/Bukkit.getPlayer", "(Ljava/lang/String;)Lorg/bukkit/entity/Player;"),
+        Op.Interface("org/bukkit/entity/Player.teleport", "(Lorg/bukkit/entity/Entity;)Z", 2), Op.Pop,
+        Op.Load(1), Op.Text("went by "), Op.Load(3), Op.Virtual(CONCAT, JOIN), Op.Interface(SEND, TEXT, 2),
+    ])
+    run.extend(done(3))
+    run.extend(named("jblock", 4))
+    run.extend([
+        // sender.sendMessage("block ".concat(Bukkit.getWorld("world").getBlockAt(30000, -61, 30000).getType().name()));
+        Op.Load(1), Op.Text("block "), Op.Text("world"), Op.Static("org/bukkit/Bukkit.getWorld", "(Ljava/lang/String;)Lorg/bukkit/World;"),
+        Op.Number(30000), Op.Number(-61), Op.Number(30000), Op.Interface("org/bukkit/World.getBlockAt", "(III)Lorg/bukkit/block/Block;", 4),
+        Op.Interface("org/bukkit/block/Block.getType", "()Lorg/bukkit/Material;", 1), Op.Virtual("org/bukkit/Material.name", "()Ljava/lang/String;"),
+        Op.Virtual(CONCAT, JOIN), Op.Interface(SEND, TEXT, 2),
+    ])
+    run.extend(done(4))
+    // jsecret, whose cast fails for the console.
+    run.extend([
+        Op.Load(1), Op.Text("secret of "), Op.Load(1), Op.Cast("org/bukkit/entity/Player"), Op.Interface("org/bukkit/entity/Player.getName", "()Ljava/lang/String;", 1),
+        Op.Virtual(CONCAT, JOIN), Op.Interface(SEND, TEXT, 2), Op.Number(1), Op.ReturnNumber,
+    ])
+    c.method("onCommand", "(Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z", run)
+    // @EventHandler event.setJoinMessage("hello ".concat(event.getPlayer().getName()));
+    c.method("onJoin", "(Lorg/bukkit/event/player/PlayerJoinEvent;)V", [
+        Op.Load(1), Op.Text("hello "), Op.Load(1), Op.Virtual("org/bukkit/event/player/PlayerJoinEvent.getPlayer", "()Lorg/bukkit/entity/Player;"),
+        Op.Interface("org/bukkit/entity/Player.getName", "()Ljava/lang/String;", 1), Op.Virtual(CONCAT, JOIN),
+        Op.Virtual("org/bukkit/event/player/PlayerJoinEvent.setJoinMessage", TEXT), Op.Return,
+    ], handles: true)
+    // @EventHandler event.getPlayer().sendMessage("teleport ".concat(event.getCause().name()));
+    c.method("onTeleport", "(Lorg/bukkit/event/player/PlayerTeleportEvent;)V", [
+        Op.Load(1), Op.Virtual("org/bukkit/event/player/PlayerTeleportEvent.getPlayer", "()Lorg/bukkit/entity/Player;"), Op.Text("teleport "),
+        Op.Load(1), Op.Virtual("org/bukkit/event/player/PlayerTeleportEvent.getCause", "()Lorg/bukkit/event/player/PlayerTeleportEvent$TeleportCause;"),
+        Op.Virtual("org/bukkit/event/player/PlayerTeleportEvent$TeleportCause.name", "()Ljava/lang/String;"), Op.Virtual(CONCAT, JOIN),
+        Op.Interface("org/bukkit/entity/Player.sendMessage", TEXT, 2), Op.Return,
+    ], handles: true)
+    return c
+}
+
+// The converted plugin's bundle in `dir`, made by the tool as anybody would run it.
+fn converted(dir: String) -> String {
+    let calx = variable("CALX") ?? which("calx") ?? panic("converting a jar needs calx")
+    let jar = join(dir.copy(), "JavaProbe.jar")
+    write(jar, jar_of([main_class()], [("plugin.yml", PLUGIN_YML), ("config.yml", CONFIG)]))!
+    let bundle = join(dir.copy(), "made/probe.calcite")
+    let out = Command.new(calx).args(["tools/jar2calcite.calx", jar, bundle.copy()]).output()!
+    let text = "{out.text()}{out.error_text()}"
+    assert(out.status.success(), text)
+    assert(text.contains("JavaProbe 2025-03 as the plugin javaprobe 2025.0.0+03") and not text.contains("aren't there"), text)
+    let manifest = String.from_utf8(Zip.open(read(bundle)!)!.read_named("plugin.toml")!)!
+    // What it can do and no more: it asks nothing of the web, the console or the players' modes.
+    assert(manifest.contains("capabilities = [\"events\", \"commands\", \"world_write\", \"whole_world\", \"data_folder\"]\ndata_folder = \"JavaProbe\""), manifest)
+    assert(list(join(dir.copy(), "made"))! == ["probe.calcite"], "only the bundle is left")
+
+    // A jar it can't convert leaves nothing.
+    let other = join(dir.copy(), "mod.jar")
+    write(other, jar_of([], [("fabric.mod.json", "\{\}")]))!
+    let no = Command.new(calx).args(["tools/jar2calcite.calx", other, join(dir.copy(), "made/mod.calcite")]).output()!
+    assert(not no.status.success() and "{no.text()}{no.error_text()}".contains("Fabric"), "a mod isn't a plugin: {no.text()}{no.error_text()}")
+    assert(list(join(dir.copy(), "made"))! == ["probe.calcite"], "nothing of the mod is left")
+    return bundle
+}
+
+struct Server {
+    rig: Rig
+    /// What the plugins logged.
+    log: List<String> = []
+    faults: List<String> = []
+}
+
+impl Server {
+    fn start(dir: String) -> Server {
+        var vanilla = load_vanilla_data()
+        vanilla.world.settings.command_spam_threshold_seconds = 0
+        var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy() }
+        settings.wasm = some(WasmConfig { allow_download: true })
+        var host = PluginHost.start(settings, [])
+        host.bind_registries(vanilla.registries.copy())
+        let net = Net.new()!
+        var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), false)
+        srv.install_plugins(host)
+        srv.server_started()
+        let port = srv.listen("127.0.0.1", 0)!
+        var s = Server { rig: Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false } }
+        s.listen()
+        assert(s.rig.server.driver.value!.host.plugins.len() == 1, "the plugin loaded: {s.log}")
+        return s
+    }
+
+    fn listen(mut self) {
+        if let d = mut self.rig.server.driver.value {
+            for n in d.host.take_notices() {
+                match n {
+                    Notice.Refused(id, problem) => panic("{id}: {why(problem, Locale.En)}"),
+                    Notice.Log(_, _, text) => self.log.push(text.copy()),
+                    Notice.Faulted(f) => self.faults.push("{f.handler}: {f.message}"),
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    fn logged(mut self, wanted: String) {
+        self.listen()
+        assert(self.log.any(|l| l.contains(wanted)), "the log has {wanted}: {self.log}")
+        assert(self.faults.is_empty(), "faults: {self.faults}")
+    }
+
+    fn told(mut self, at: usize) -> List<String> {
+        var out = List<String>()
+        for (name, body) in self.rig.clients[at].command_packets.take() ?? List<(String, List<u8>)>() {
+            if name != "system_chat" { continue }
+            var r = Reader.new(body.copy())
+            out.push(ClientboundSystemChat.read(mut r)!.content.to_json())
+        }
+        self.rig.clients[at].command_packets = some(List<(String, List<u8>)>())
+        return out
+    }
+
+    fn run(mut self, at: usize, line: String) -> List<String> {
+        _ = self.told(at)
+        self.rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+        self.rig.tick_n(3)
+        return self.told(at)
+    }
+
+    fn stop(mut self) {
+        self.rig.server.halt()
+        stopped(mut self.rig)
+        if let d = mut self.rig.server.driver.value { d.host.shutdown() }
+        self.listen()
+    }
+}
+
+fn must(lines: List<String>, wanted: String) {
+    assert(lines.any(|l| l.contains(wanted)), "expected {wanted}, got {lines}")
+}
+
+pub fn main() {
+    if which("wasm-ld") == none {
+        println("no wasm-ld, skipped")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(join(plugins.copy(), "JavaProbe"))!
+    // What the plugin left on Paper.
+    let kept = join(plugins.copy(), "JavaProbe/config.yml")
+    write_text(kept, "# Mine.\nmark: paper # still mine\nother: [1, 2]\n")!
+    copy(converted(dir), join(plugins, "probe.calcite"))!
+
+    var s = Server.start(dir.copy())
+    s.logged("[JavaProbe] ready in world")
+    let ann = s.rig.join("Ann")
+    s.rig.clients[ann].command_packets = some(List<(String, List<u8>)>())
+    let bob = s.rig.join("Bob")
+    s.rig.clients[bob].command_packets = some(List<(String, List<u8>)>())
+    must(s.told(ann), "hello Bob")
+
+    // Its config, as it was.
+    must(s.run(ann, "jread"), "mark is paper")
+    must(s.run(ann, "jmark"), "Usage: /jmark <word>")
+    must(s.run(ann, "jmark calcite"), "marked")
+    assert(read_text(kept)!! == "# Mine.\nmark: calcite # still mine\nother:\n- 1\n- 2\n", "the config on disk: {read_text(kept)!!}")
+
+    // Bob in the Nether, a region of its own.
+    s.rig.console("execute in minecraft:the_nether run tp Bob 4.5 120 4.5")
+    s.rig.tick_n(3)
+    s.rig.accept_pending(bob)
+    s.rig.tick_n(3)
+    must(s.told(bob), "teleport COMMAND")
+    let went = s.run(ann, "javaprobe:jvisit bo")
+    must(went, "went by jvisit")
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(3)
+    let after = s.told(ann)
+    assert(went.filter(|l| l.contains("teleport PLUGIN")).len() + after.filter(|l| l.contains("teleport PLUGIN")).len() == 1, "its own teleport is heard once: {went}, {after}")
+    assert(s.rig.clients[ann].at == (4.5, 120.0, 4.5), "Ann is at {s.rig.clients[ann].at}")
+
+    // A block nobody's near.
+    must(s.run(ann, "jblock"), "block GRASS_BLOCK")
+
+    // The last word is completed with who's here, as Bukkit does for a command that says nothing.
+    s.rig.send(ann, packet(ServerboundCommandSuggestion { request: 3, command: "/jgo x b" }, State.Play))
+    s.rig.tick_n(2)
+    var completed = false
+    for (name, body) in s.rig.clients[ann].command_packets.take() ?? List<(String, List<u8>)>() {
+        if name != "command_suggestions" { continue }
+        var r = Reader.new(body.copy())
+        let answer = ClientboundCommandSuggestions.read(mut r)!
+        assert(answer.start == 7 and answer.length == 1 and answer.suggestions.map(|x| x.text.copy()) == ["Bob"], "completed {answer.start} {answer.length} {answer.suggestions.map(|x| x.text.copy())}")
+        completed = true
+    }
+    assert(completed, "the word was completed")
+
+    // Only operators know of a command whose permission they alone have.
+    must(s.run(ann, "jsecret"), "command.unknown.command")
+    s.rig.console("op Ann")
+    must(s.run(ann, "jsecret"), "secret of Ann")
+    s.rig.server.rcon("jsecret")
+    let reply = s.rig.server.rcon_reply()
+    assert(reply.contains("An internal error occurred"), "the console is told: {reply}")
+    s.logged("java.lang.ClassCastException")
+
+    s.stop()
+    assert(s.faults.is_empty(), "faults: {s.faults}")
+    assert(read_text(kept)!!.contains("stopped: 'yes'") or read_text(kept)!!.contains("stopped: yes"), "onDisable saved: {read_text(kept)!!}")
+
+    // Again, with what it left.
+    var again = Server.start(dir.copy())
+    let cid = again.rig.join("Cid")
+    again.rig.clients[cid].command_packets = some(List<(String, List<u8>)>())
+    must(again.run(cid, "jread"), "mark is calcite")
+    again.stop()
+    assert(again.faults.is_empty(), "faults: {again.faults}")
+    assert(is_file(kept), "its folder stays")
+    remove_dir_all(dir)!
+    println("ok")
+}

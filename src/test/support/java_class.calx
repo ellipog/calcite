@@ -1,0 +1,214 @@
+/// Java class files written by hand, so a test of `tools/jar2calcite.calx` has a plugin to convert
+/// that needs neither Java nor somebody's jar (CAL-2839). It writes what such a test calls for and no
+/// more: methods with straight code and jumps, and Bukkit's `@EventHandler`. There's no stack map, so
+/// a real Java machine would refuse them.
+module test.support.java_class
+
+import std.bytes.{put_u16_be, put_u32_be}
+import std.zip.{Writer}
+
+/// An instruction. A method or field is `OWNER.NAME` and its descriptor.
+pub enum Op {
+    Load(u8)
+    Store(u8)
+    /// A string constant.
+    Text(str)
+    /// A small whole number.
+    Number(i16)
+    Virtual(str, str)
+    Special(str, str)
+    Static(str, str)
+    /// An interface's method, with how many places its object and arguments take.
+    Interface(str, str, u8)
+    New(str)
+    Dup
+    Pop
+    Cast(str)
+    /// The element of an array of objects.
+    Element
+    Return
+    ReturnRef
+    ReturnNumber
+    /// A place to jump to.
+    Label(i32)
+    /// Jumps if the boolean or number on the stack is 0.
+    IfZero(i32)
+    Jump(i32)
+}
+
+impl Op {
+    fn size(self) -> usize {
+        return match self {
+            Load(_) | Store(_) => 2,
+            Text(_) | Number(_) | Virtual(_, _) | Special(_, _) | Static(_, _) | New(_) | Cast(_) | IfZero(_) | Jump(_) => 3,
+            Interface(_, _, _) => 5,
+            Label(_) => 0,
+            _ => 1,
+        }
+    }
+}
+
+pub struct JavaClass {
+    pub name: String
+    above: String
+    interfaces: List<String> = []
+    pool: List<u8> = []
+    places: Map<String, u16> = Map<String, u16>()
+    next: u16 = 1
+    methods: List<List<u8>> = []
+}
+
+impl JavaClass {
+    /// A public class named `name`, such as `probe/Main`.
+    pub fn new(name: str, above: str, interfaces: List<str>) -> JavaClass {
+        return JavaClass { name: String(name), above: String(above), interfaces: interfaces.map(|i| String(i)) }
+    }
+
+    fn entry(mut self, key: String, bytes: List<u8>) -> u16 {
+        if let at = self.places.get(key) { return at }
+        self.pool.extend(bytes)
+        self.places.insert(key.copy(), self.next)
+        self.next += 1
+        return self.next - 1
+    }
+
+    fn utf8(mut self, s: String) -> u16 {
+        var b: List<u8> = [1]
+        put_u16_be(mut b, u16.wrap(s.len()))
+        b.extend(s.to_bytes())
+        return self.entry("u {s}", b)
+    }
+
+    fn one(mut self, tag: u8, s: String) -> u16 {
+        let at = self.utf8(s)
+        var b: List<u8> = [tag]
+        put_u16_be(mut b, at)
+        return self.entry("{tag} {s}", b)
+    }
+
+    fn two(mut self, tag: u8, x: u16, y: u16) -> u16 {
+        var b: List<u8> = [tag]
+        put_u16_be(mut b, x)
+        put_u16_be(mut b, y)
+        return self.entry("{tag} {x} {y}", b)
+    }
+
+    fn member(mut self, tag: u8, of: str, desc: str) -> u16 {
+        let cut = of.find_last(".") ?? panic("{of} has no owner")
+        let owner = self.one(7, String(of[..cut]))
+        let name = self.utf8(String(of[cut + 1..]))
+        let kind = self.utf8(String(desc))
+        let named = self.two(12, name, kind)
+        return self.two(tag, owner, named)
+    }
+
+    /// Adds a public method. `handles` makes it one of Bukkit's event handlers.
+    pub fn method(mut self, name: str, desc: str, code: List<Op>, handles: bool = false) {
+        var at = Map<i32, usize>()
+        var size: usize = 0
+        for op in code {
+            if let Op.Label(n) = op { at.insert(n, size) }
+            size += op.size()
+        }
+        var b: List<u8> = []
+        for op in code {
+            let from = b.len()
+            match op {
+                Load(n) => b.extend([25, n]),
+                Store(n) => b.extend([58, n]),
+                Text(s) => self.wide(mut b, 19, 8, s),
+                Number(n) => {
+                    b.push(17)
+                    put_u16_be(mut b, u16.wrap(n))
+                },
+                Virtual(of, d) => self.call(mut b, 182, 10, of, d),
+                Special(of, d) => self.call(mut b, 183, 10, of, d),
+                Static(of, d) => self.call(mut b, 184, 10, of, d),
+                Interface(of, d, n) => {
+                    self.call(mut b, 185, 11, of, d)
+                    b.extend([n, 0])
+                },
+                New(c) => self.wide(mut b, 187, 7, c),
+                Cast(c) => self.wide(mut b, 192, 7, c),
+                Dup => b.push(89),
+                Pop => b.push(87),
+                Element => b.push(50),
+                Return => b.push(177),
+                ReturnRef => b.push(176),
+                ReturnNumber => b.push(172),
+                Label(_) => {},
+                IfZero(n) => {
+                    b.push(153)
+                    put_u16_be(mut b, u16.wrap(i32.wrap(at[n]) - i32.wrap(from)))
+                },
+                Jump(n) => {
+                    b.push(167)
+                    put_u16_be(mut b, u16.wrap(i32.wrap(at[n]) - i32.wrap(from)))
+                },
+            }
+        }
+        var m: List<u8> = []
+        put_u16_be(mut m, 1)
+        put_u16_be(mut m, self.utf8(String(name)))
+        put_u16_be(mut m, self.utf8(String(desc)))
+        put_u16_be(mut m, if handles { 2 } else { 1 })
+        put_u16_be(mut m, self.utf8("Code"))
+        put_u32_be(mut m, u32.wrap(b.len() + 12))
+        // How deep its stack goes, and its locals: more than any here needs.
+        put_u16_be(mut m, 12)
+        put_u16_be(mut m, 12)
+        put_u32_be(mut m, u32.wrap(b.len()))
+        m.extend(b)
+        put_u32_be(mut m, 0)
+        if handles {
+            put_u16_be(mut m, self.utf8("RuntimeVisibleAnnotations"))
+            put_u32_be(mut m, 6)
+            put_u16_be(mut m, 1)
+            put_u16_be(mut m, self.utf8("Lorg/bukkit/event/EventHandler;"))
+            put_u16_be(mut m, 0)
+        }
+        self.methods.push(m)
+    }
+
+    fn wide(mut self, b: mut List<u8>, code: u8, tag: u8, s: str) {
+        b.push(code)
+        put_u16_be(mut b, self.one(tag, String(s)))
+    }
+
+    fn call(mut self, b: mut List<u8>, code: u8, tag: u8, of: str, desc: str) {
+        b.push(code)
+        put_u16_be(mut b, self.member(tag, of, desc))
+    }
+
+    /// The class file, for Java 21.
+    pub fn bytes(mut self) -> List<u8> {
+        let (its_name, its_parent) = (self.name.copy(), self.above.copy())
+        let this = self.one(7, its_name)
+        let above = self.one(7, its_parent)
+        var kinds: List<u16> = []
+        for i in self.interfaces.copy() { kinds.push(self.one(7, i)) }
+        var b: List<u8> = [0xCA, 0xFE, 0xBA, 0xBE]
+        put_u16_be(mut b, 0)
+        put_u16_be(mut b, 65)
+        put_u16_be(mut b, self.next)
+        b.extend(self.pool)
+        put_u16_be(mut b, 0x21)
+        put_u16_be(mut b, this)
+        put_u16_be(mut b, above)
+        put_u16_be(mut b, u16.wrap(kinds.len()))
+        for k in kinds { put_u16_be(mut b, k) }
+        put_u16_be(mut b, 0)
+        put_u16_be(mut b, u16.wrap(self.methods.len()))
+        for m in self.methods { b.extend(m) }
+        put_u16_be(mut b, 0)
+        return b
+    }
+}
+
+/// A jar of `classes` and the text files `files`.
+pub fn jar_of(classes: own List<JavaClass>, files: List<(str, str)>) -> List<u8> {
+    var w = Writer.new()
+    for (name, text) in files { w.add(String(name), text.to_bytes()) }
+    for c in mut classes { w.add("{c.name}.class", c.bytes()) }
+    return w.finish()
+}
