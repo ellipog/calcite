@@ -20,6 +20,7 @@ import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
+import std.time.{Instant}
 import storage.level.{VANILLA_FEATURES}
 import test.plugin_mob_ai.{build, mob_server, same_lines}
 import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, packet, stopped}
@@ -305,6 +306,8 @@ fn scene(v: Vanilla, dir: String, name: str, mode: str?, record: bool) -> Scene 
         for _ in 0..25 { rig.console(String("loot give Runner kill @e[tag=looted,limit=1]")) }
         rig.tick()
         assert(chain_of(rig, "cow") == 1 and chain_of(rig, "sheep") == 0, "the chains without the replacement")
+        let cow = ten_cows(mut rig)
+        assert(cow.contains("beef") and not cow.contains("diamond"), "a cow's loot without the replacement: {cow}")
         let d = mut rig.server.driver.value else panic("missing loot host")
         out.logs = traces(d.host.take_notices())
     }
@@ -314,6 +317,112 @@ fn scene(v: Vanilla, dir: String, name: str, mode: str?, record: bool) -> Scene 
     }
     stopped(mut rig)
     return out
+}
+
+// What the player holds after ten rolls of a cow's table by `/loot`.
+fn ten_cows(rig: mut Rig) -> String {
+    rig.console(String("summon minecraft:cow 4.5 -60 4.5 \{Tags:[\"milked\"],NoAI:1b,Age:0\}"))
+    rig.console(String("clear Runner"))
+    for _ in 0..10 { rig.console(String("loot give Runner kill @e[tag=milked,limit=1]")) }
+    let held = answer(mut rig, String("data get entity Runner Inventory"))
+    rig.console(String("kill @e[tag=milked]"))
+    rig.console(String("kill @e[type=item]"))
+    rig.tick()
+    return held
+}
+
+// Two plugins that replace the same tables: one runs and a notice says which, before and after
+// that one is reloaded, and once it's disabled the other one runs.
+fn rivals(v: Vanilla, dir: String) {
+    let made = join(dir.copy(), "rivals")
+    make_dir_all(made.copy())!
+    for id in ["loot_test", "loot_rival"] {
+        copy(join(join(dir.copy(), "native"), "loot_test.{native_ext()}"), join(made.copy(), "{id}.{native_ext()}"))!
+        write_text(join(made.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\", \"world_write\"]\n")!
+    }
+    var s = Settings {
+        dir: made, cache: join(dir.copy(), "cache-rivals"), reports: join(dir.copy(), "reports-rivals"),
+        universe: join(dir.copy(), "universe-rivals"), trusted: ["loot_test", "loot_rival"],
+    }
+    s.budgets.tick_ms = 5000
+    s.fault_limit = 3
+    s.fault_window_seconds = 3600
+    var h = PluginHost.start(s, [])
+    let (winner, loser) = conflict(h.take_notices())
+    h.bind_registries(v.registries.copy())
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir, "world-rivals"))
+    let port = server.listen("127.0.0.1", 0)!
+    server.install_plugins(h)
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let a = rig.join(String("Runner"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("tp Runner 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    assert(ten_cows(mut rig).contains("diamond"), "a cow's loot with two replacements")
+    assert(callers(mut rig) == [winner.copy()], "the plugin the notice names runs")
+
+    let reply = answer(mut rig, "plugin reload {winner}")
+    assert(reply.contains("ready to reload"), reply)
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the reload of {winner} timed out")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick()
+    assert(chain_of(rig, "cow") == 1 and chain_of(rig, "sheep") == 1, "the chains after a reload")
+    assert(ten_cows(mut rig).contains("diamond"), "a cow's loot after a reload")
+    assert(callers(mut rig) == [winner.copy()], "the reloaded plugin keeps its place")
+
+    // It fails each roll of a chicken's table until it's disabled.
+    rig.console(String("summon minecraft:chicken 4.5 -60 4.5 \{Tags:[\"looted\"],NoAI:1b,Age:0\}"))
+    var fails = 0
+    while enabled(rig, winner) and fails < 10 {
+        rig.console(String("loot give Runner kill @e[tag=looted,limit=1]"))
+        fails += 1
+    }
+    rig.tick()
+    assert(fails == 3 and callers(mut rig) == [winner.copy()], "{winner} was disabled after {fails} faults")
+    assert(chain_of(rig, "cow") == 1, "the chain with {winner} disabled")
+    assert(ten_cows(mut rig).contains("diamond"), "a cow's loot from the other plugin")
+    assert(callers(mut rig) == [loser], "the other plugin runs once {winner} is disabled")
+    stopped(mut rig)
+    println("ok two replacements, a reload and a disabled one")
+}
+
+// The plugin that runs for a cow's table and the one that doesn't, as the only notice on it says.
+fn conflict(notices: List<Notice>) -> (String, String) {
+    var found: (String, String)? = none
+    for n in notices {
+        if let Notice.LootConflict(table, winner, others) = n {
+            if table != "minecraft:entities/cow" { continue }
+            assert(found == none and others.len() == 1, "one notice on a cow's table: {notices}")
+            found = some((winner.copy(), others[0].copy()))
+        }
+    }
+    return found ?? panic("no notice on a cow's table: {notices}")
+}
+
+fn enabled(rig: Rig, id: String) -> bool {
+    let d = rig.server.driver.value else panic("missing loot host")
+    for p in d.host.plugins {
+        if p.manifest.id == id { return p.enabled }
+    }
+    panic("no plugin {id}")
+}
+
+// The plugins that answered rolls since the last look, each once.
+fn callers(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("missing loot host")
+    var ids = List<String>()
+    for n in d.host.take_notices() {
+        if let Notice.NotReloaded(_, _, _) = n { panic("{n}") }
+        if let Notice.Log(id, _, _) = n {
+            if not ids.contains(id.copy()) { ids.push(id.copy()) }
+        }
+    }
+    return ids
 }
 
 // How many claims run for the table of the mob `kind`.
@@ -462,6 +571,7 @@ fn exercise(dir: String) {
     let first = scene(v, dir.copy(), "native", some("native"), true)
     check_inputs(first.logs)
     check_scene(plain, first)
+    rivals(v, dir.copy())
     set_workers(4)
     var server = mob_server(v, Link.replay(first.log.copy())!, join(dir.copy(), "world-replay"))
     server.install_plugins(host(v, dir.copy(), "replay", "native", true))

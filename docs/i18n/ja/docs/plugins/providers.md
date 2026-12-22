@@ -56,7 +56,7 @@ permissions = "ranks"
 
 | 呼び出し | 戻り値 | 失敗するステータス |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | 取得。プラグインの読み込み中に `@override` が代わりに行います。 | `providers` がなければ `missing_capability`。ホストがルーティングしないプロバイダー、`worldgen` 機能なしの `"worldgen"`、`*` かゴールセレクターも Brain も持たない種類に対する `"mob_ai"` の取得、`*` かモブでない種類に対する `"pathfinding"` または `"physics"` の取得、`*`、`minecraft:player`、モブの種類のいずれでもない対象に対する `"combat"` の取得、`*` に対する `"block_rules"` の取得、`*` またはサーバーが問い合わせないテーブルに対する `"loot"` の取得、またはそれぞれの節に書かれていない対象に対する `"spawning"`、`"fluid_rules"`、`"trades"` の取得は `unsupported`。`auth` 権限なしの `"auth"`、またはサーバー管理者がそのために設定していないプラグインからの `local:identity` は `denied`。`"permissions"`、`"auth"`、`"worldgen"` のラップ、すべて以外を対象とする `"permissions"`、すべてと `local:identity` 以外を対象とする `"auth"`、対象が `*` でも名前空間付き ID でもない `"worldgen"` または `"combat"`、対象が名前空間付き ID でない `"mob_ai"`、`"pathfinding"`、`"physics"`、`"block_rules"` は `bad_argument`。同じ対象への 2 回目の取得と、すでに取得しているプラグインがある `"auth"` は `conflict`。読み込み後は `wrong_phase`。 |
+| `provider_claim(provider, target, mode, priority)` | 取得。プラグインの読み込み中に `@override` が代わりに行います。 | `providers` がなければ `missing_capability`。ホストがルーティングしないプロバイダー、`worldgen` 機能なしの `"worldgen"`、`*` かゴールセレクターも Brain も持たない種類に対する `"mob_ai"` の取得、`*` かモブでない種類に対する `"pathfinding"` または `"physics"` の取得、`*`、`minecraft:player`、モブの種類のいずれでもない対象に対する `"combat"` の取得、`*` に対する `"block_rules"` の取得、`*` またはサーバーが問い合わせないテーブルに対する `"loot"` の取得、またはそれぞれの節に書かれていない対象に対する `"spawning"`、`"fluid_rules"`、`"trades"` の取得は `unsupported`。`auth` 権限なしの `"auth"`、またはサーバー管理者がそのために設定していないプラグインからの `local:identity` は `denied`。`"permissions"`、`"auth"`、`"worldgen"` のラップ、すべて以外を対象とする `"permissions"`、すべてと `local:identity` 以外を対象とする `"auth"`、対象が `*` でも名前空間付き ID でもない `"worldgen"` または `"combat"`、対象が名前空間付き ID でない `"mob_ai"`、`"pathfinding"`、`"physics"`、`"block_rules"`、`"loot"` は `bad_argument`。同じ対象への 2 回目の取得と、すでに取得しているプラグインがある `"auth"` は `conflict`。読み込み後は `wrong_phase`。 |
 | `worldgen_claim(target, mode, priority, stages)` | 取得。マスク `stages` に含まれるワールド生成のステージをラップするか、置き換えます。`@override` の `stages:` が代わりに行います。 | [ワールド生成](worldgen.md#when-it-runs)を参照してください。 |
 | `provider_call_next(provider, input)` | `input` で実行した、現在の操作に対する次のレイヤーの出力。`provider` はその呼び出しの対象の取得です。[ラップ](#wraps)を参照してください。 | 取得自身の呼び出しの外、`"mob_ai"` の `goal` の呼び出しの中、または 1 つの操作の中での 2 回目の呼び出しは `wrong_phase`。`"mob_ai"` と `"block_rules"` の操作では、`provider_call_next` と `provider_call_vanilla` をそれぞれ 1 回実行できます。ほかのプロバイダーの操作では、2 つのうちどちらか一方だけを 1 回実行できます。自分の取得以外を指定した呼び出しや、プラグインが無効になった次のレイヤーは `stale_handle`。`"permissions"`、`"auth"`、ストレージの取得は `unsupported`。その操作の入力全体ではない入力は `bad_layout`。`"loot"`、`"pathfinding"`、`"spawning"`、`"trades"`、`"worldgen"` は、その操作自身の入力をそのまま渡した場合だけ受け付けます。深さの上限を超えると `denied`。[ラップ](#wraps)のとおり `budget_exceeded` または `service_failed`、および次のレイヤー自身のエラー。 |
 | `provider_call_vanilla(provider, input)` | 連鎖の残りを飛ばした、現在の操作に対するバニラの出力。 | 次のレイヤーによるエラーを除いて `provider_call_next` と同じ。 |
@@ -462,7 +462,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `luck` | float | 抽選に使われた幸運。 |
 | `origin` | double 3 つのリスト | 抽選の位置。 |
 | `tool` | コンパウンド | 道具。保存形式のアイテムスタック。 |
-| `state` | int | ブロックの状態。 |
+| `state` | int | ブロックの状態の ID。`block_get` が返すものと同じです。 |
 | `damage_type` | 文字列 | エンティティを倒したダメージ。例：`minecraft:player_attack`。 |
 | `this`、`attacker`、`direct_attacker`、`attacking_player`、`interacting_entity`、`target_entity` | コンパウンド | 関係するエンティティ。名前はバニラと同じです。 |
 

@@ -56,7 +56,7 @@ permissions = "ranks"
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者、没有 `worldgen` 功能时的 `"worldgen"`，对 `*` 或没有 goal 选择器或 Brain 的类型的 `"mob_ai"` 声明，对 `*` 或不是生物的类型的 `"pathfinding"` 或 `"physics"` 声明，目标不是 `*`、`minecraft:player` 或生物类型的 `"combat"` 声明，对 `*` 的 `"block_rules"` 声明，以 `*` 或服务器从不询问的表为目标的 `"loot"` 声明，或目标不在其所在小节列出范围内的 `"spawning"`、`"fluid_rules"` 或 `"trades"` 声明，返回 `unsupported`。没有 `auth` 能力时的 `"auth"`，或者管理员没有为其设置 `local:identity` 的插件声明 `local:identity`，返回 `denied`。`"permissions"`、`"auth"` 或 `"worldgen"` 的包装，目标不是全部的 `"permissions"`，目标既不是全部也不是 `local:identity` 的 `"auth"`，目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"` 或 `"combat"`，或目标不是命名空间 ID 的 `"mob_ai"`、`"pathfinding"`、`"physics"` 或 `"block_rules"`，返回 `bad_argument`。对同一目标的第二个声明，或已有插件声明 `"auth"` 时再次声明它，返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
+| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者、没有 `worldgen` 功能时的 `"worldgen"`，对 `*` 或没有 goal 选择器或 Brain 的类型的 `"mob_ai"` 声明，对 `*` 或不是生物的类型的 `"pathfinding"` 或 `"physics"` 声明，目标不是 `*`、`minecraft:player` 或生物类型的 `"combat"` 声明，对 `*` 的 `"block_rules"` 声明，以 `*` 或服务器从不询问的表为目标的 `"loot"` 声明，或目标不在其所在小节列出范围内的 `"spawning"`、`"fluid_rules"` 或 `"trades"` 声明，返回 `unsupported`。没有 `auth` 能力时的 `"auth"`，或者管理员没有为其设置 `local:identity` 的插件声明 `local:identity`，返回 `denied`。`"permissions"`、`"auth"` 或 `"worldgen"` 的包装，目标不是全部的 `"permissions"`，目标既不是全部也不是 `local:identity` 的 `"auth"`，目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"` 或 `"combat"`，或目标不是命名空间 ID 的 `"mob_ai"`、`"pathfinding"`、`"physics"`、`"block_rules"` 或 `"loot"`，返回 `bad_argument`。对同一目标的第二个声明，或已有插件声明 `"auth"` 时再次声明它，返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `worldgen_claim(target, mode, priority, stages)` | 声明。包装或替换掩码 `stages` 中的世界生成阶段。`@override` 上的 `stages:` 会替你完成。 | 见[世界生成](worldgen.md#when-it-runs)。 |
 | `provider_call_next(provider, input)` | 下一层以 `input` 运行当前操作的输出。`provider` 是本次调用所针对的声明。见[包装](#wraps)。 | 在该声明自己的调用之外调用，在 `"mob_ai"` 的 `goal` 调用中调用，或在同一个操作中第二次调用，返回 `wrong_phase`。在 `"mob_ai"` 和 `"block_rules"` 操作中，`provider_call_next` 和 `provider_call_vanilla` 各可运行一次。在其他提供者的操作中，两者只能运行其中一个，且只能运行一次。在调用中指定的不是它自己的声明，或下一层的插件已被禁用，返回 `stale_handle`。`"permissions"`、`"auth"` 或存储声明返回 `unsupported`。输入不是该操作的完整输入时返回 `bad_layout`。`"loot"`、`"pathfinding"`、`"spawning"`、`"trades"` 和 `"worldgen"` 只接受该操作自己的输入，且不得修改。超过深度上限返回 `denied`。按[包装](#wraps)所述返回 `budget_exceeded` 或 `service_failed`，以及下一层自己的错误。 |
 | `provider_call_vanilla(provider, input)` | 原版对当前操作的输出，跳过链中其余的层。 | 与 `provider_call_next` 相同，但没有来自下一层的错误。 |
@@ -462,7 +462,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `luck` | 单精度浮点数 | 本次抽取使用的幸运值。 |
 | `origin` | 三个双精度浮点数的列表 | 抽取发生的位置。 |
 | `tool` | 复合标签 | 工具，采用存档的物品堆叠格式。 |
-| `state` | 整数 | 方块状态。 |
+| `state` | 整数 | 方块状态的 ID，与 `block_get` 给出的相同。 |
 | `damage_type` | 字符串 | 杀死实体的伤害类型，例如 `minecraft:player_attack`。 |
 | `this`、`attacker`、`direct_attacker`、`attacking_player`、`interacting_entity`、`target_entity` | 复合标签 | 相关实体，名称与原版一致。 |
 
