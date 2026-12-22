@@ -19,10 +19,13 @@ import server.regions.{Owners}
 import std.crypto.{RsaKey}
 import storage.chunk.{ChunkFormat}
 import test.support.hostile.{load_vanilla_data, one_player, stopped}
+import world.body.{Body}
 import world.chunk.{BlockStates}
 import world.collision.{Aabb, CollisionBlocks}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
 import world.level_writer.{UPDATE_ALL}
+import world.living.{LivingFacts}
+import world.mob.{ghast_reaches}
 import world.movement.{Colliders, MovementStates, Mover, swept}
 import world.pos.{ChunkPos}
 import world.swept.{Swept}
@@ -261,6 +264,21 @@ fn both(f: Facts, m: MovementStates, one: OneByOne, a: Move, seed: i64, counts: 
     }
 }
 
+// The level read `how`, `VIEW`, `SPLIT` or as its own.
+fn seen(level: own Level, how: i32) -> OneByOne {
+    if how == SPLIT {
+        split(mut level)
+    }
+    var held = Box(level)
+    if how == VIEW {
+        let terrain = held.value.mob_terrain(none)
+        var view = Box(Level.new(0, 0))
+        held.value.mob_view(mut view, terrain)
+        held = view
+    }
+    return OneByOne { level: held }
+}
+
 fn fuzz(f: Facts, m: MovementStates, r: Registries) {
     let blocks = kinds(f)
     var counts = Counts()
@@ -277,18 +295,7 @@ fn fuzz(f: Facts, m: MovementStates, r: Registries) {
             _ = level.set_block(x, y, z, blocks[usize.wrap(random.next_int_below(i32.wrap(blocks.len())))], UPDATE_ALL)
         }
         level.check_terrain = seed % 5 == 0
-        let how = i32.wrap(seed % 3)
-        if how == SPLIT {
-            split(mut level)
-        }
-        var held = Box(level)
-        if how == VIEW {
-            let terrain = held.value.mob_terrain(none)
-            var view = Box(Level.new(0, 0))
-            held.value.mob_view(mut view, terrain)
-            held = view
-        }
-        let one = OneByOne { level: held }
+        let one = seen(level, i32.wrap(seed % 3))
         for ask in 0i64..150 {
             let a = some_move(mut random)
             both(f, m, one, a, seed * 1000 + ask, mut counts, "seed {seed}, ask {ask}: {a.what} from {a.b.min_x}, {a.b.min_y}, {a.b.min_z} by {a.dx}, {a.dy}, {a.dz}")
@@ -298,6 +305,69 @@ fn fuzz(f: Facts, m: MovementStates, r: Registries) {
     // Each way it goes is gone enough for the checks to mean something.
     check(counts.at_once > 2500 and counts.across > 800 and counts.met > 1200 and counts.one_by_one > 500, "too few moves of one kind")
     println("ok fuzz")
+}
+
+// A ghast's look at the way it means to float, and a happy ghast's more careful one, each box of blocks
+// on the way read at once where it can be (CAL-2858): whether it's clear, and what the chunk cache was
+// asked, are as block by block. Over open air, by a block or two, and over ground with all sorts on it.
+fn ghasts(f: Facts, m: MovementStates, r: Registries) {
+    let lf = LivingFacts.new(f)
+    var blocks = kinds(f)
+    for name in ["sweet_berry_bush", "wither_rose", "magma_block", "fire", "campfire", "kelp", "seagrass", "bubble_column"] {
+        blocks.push(state(f, name))
+    }
+    var minds = 0
+    for s in blocks {
+        if f.in_set(s, lf.happy_ghast_avoids) {
+            minds += 1
+        }
+    }
+    check(minds >= 4, "only {minds} of the blocks put about are ones a happy ghast avoids")
+    var clear = [0, 0]
+    var not_clear = [0, 0]
+    for seed in 0i64..30 {
+        var random = LegacyRandom.new(seed + 500)
+        var level = make_level(f, r, seed, false)
+        let many = [0, 12, 60, 400][usize.wrap(random.next_int_below(4))]
+        for _ in 0..many {
+            let edge = if random.next_int_below(8) == 0 { SPAWN_RADIUS * 16 + 10 } else { 0 }
+            let (x, z) = (random.next_int_below(36) - 10 + edge, random.next_int_below(36) - 10)
+            _ = level.set_block(x, -60 + random.next_int_below(24), z, blocks[usize.wrap(random.next_int_below(i32.wrap(blocks.len())))], UPDATE_ALL)
+        }
+        level.check_terrain = seed % 5 == 0
+        let one = seen(level, i32.wrap(seed % 3))
+        for ask in 0i64..100 {
+            let edge = if random.next_int_below(8) == 0 { f64(SPAWN_RADIUS * 16 + 10) } else { 0.0 }
+            let (x, z) = (f64(random.next_int_below(24)) - 4.0 + random.next_double() + edge, f64(random.next_int_below(24)) - 4.0 + random.next_double())
+            // As often a ghastling as a grown one, and at times against the world's top.
+            let size = if random.next_int_below(3) == 0 { 0.95f32 } else { 4.0f32 }
+            let y = if random.next_int_below(12) == 0 { 317.0 } else { f64(random.next_int_below(24)) - 60.0 + random.next_double() }
+            var body = Body.made(1, ask, x, y, z, size, size, size * 0.65f32, 0.0)
+            body.in_water = random.next_int_below(4) == 0
+            body.lava = if random.next_int_below(4) == 0 { 0.5 } else { 0.0 }
+            let far = [0.5, 3.0, 9.0][usize.wrap(random.next_int_below(3))]
+            let (tx, ty, tz) = ((random.next_double() - 0.5) * far, (random.next_double() - 0.5) * far, (random.next_double() - 0.5) * far)
+            let careful = random.next_int_below(2) == 0
+            let start = seed * 1000 + ask + 700000
+            ask_before(one.level.value, start)
+            let want = ghast_reaches(body, lf, f, m, one, tx, ty, tz, careful)
+            let by_block = asked(one.level.value)
+            ask_before(one.level.value, start)
+            let got = ghast_reaches(body, lf, f, m, one.level.value, tx, ty, tz, careful)
+            let what = "seed {seed}, ask {ask}: a ghast of {size} at {x}, {y}, {z} by {tx}, {ty}, {tz}, careful {careful}"
+            check(got == want, "{what}: its way is clear {got}, block by block {want}")
+            check(asked(one.level.value) == by_block, "{what}: asked the chunk cache otherwise than block by block:\n{asked(one.level.value)}\n{by_block}")
+            let i = if careful { 1usize } else { 0usize }
+            if want {
+                clear[i] += 1
+            } else {
+                not_clear[i] += 1
+            }
+        }
+    }
+    println("ghasts: {clear[0]} ways clear and {not_clear[0]} not, {clear[1]} and {not_clear[1]} to a careful one")
+    check(clear[0] > 300 and not_clear[0] > 150 and clear[1] > 200 and not_clear[1] > 300, "too few ways of one kind")
+    println("ok ghasts")
 }
 
 // Through chunks the cache remembers as none, though they've come since, a move meets nothing.
@@ -370,6 +440,7 @@ pub fn main() {
     }
     let m = MovementStates.new(f)
     fuzz(f, m, r)
+    ghasts(f, m, r)
     remembered(f, m, r)
     strolls()
     println("ok")
