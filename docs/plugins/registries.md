@@ -296,6 +296,8 @@ It fails with `bad_argument` for a definition that doesn't read or is over 8192 
 
 The files in a plugin's `data/`, and in any other data pack, can name the plugin's blocks, items, components, fluids and entity types by their IDs, in recipes, tags, loot tables, advancements, enchantments and block transformers.
 
+A plugin's data pack loads after the world's packs, so its files win over theirs. To let a world's packs change or remove what the plugin ships, as with a Fabric mod, put a `pack.mcmeta` beside its `data/` in `plugins/<id>/` with `"calcite": {"below_world": true}` next to `pack`. The pack then loads right after vanilla's. A `.calcite` bundle has no `pack.mcmeta`, so this needs the folder.
+
 A recipe's `type` can be a `recipe_serializer` a plugin registered. The server checks only that the file is an object with a type it knows. It never makes the recipe in a crafting table, furnace or stonecutter, and no recipe book shows it, but advancements and recipe tags can name it. The plugin reads the file itself with `live_resource`.
 
 Reference: [registry](api/registry.md).
