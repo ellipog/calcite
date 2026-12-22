@@ -3459,10 +3459,11 @@ CALCITE_V1_IMPORT("player_show_experience") int32_t calcite_v1_player_show_exper
 /* Takes a callback the plugin's blocks are owed, which its own changes brought about: the target
  * as a little-endian `u64`, then the input. The worlds come in their order, and within one the
  * oldest first. The block may be another by then. Gives 0 bytes when none waits. Those not taken
- * are called as the call ends, and so are `drops` and `fall_on`, which have an answer. A rider
- * that left one of the plugin's entities comes first, with 0 for the target, then the `LiveCall`
- * `entity_dismount` as a little-endian `u32` and its input: `live_entity_place` puts it elsewhere.
- * (ID 274)
+ * are called as the call ends, and so is a `fall_on` whose answer the server waits for. `drops`
+ * comes before the block's `remove` and isn't answered here: the plugin drops the stacks itself. A
+ * rider that left one of the plugin's entities comes first, with 0 for the target, then the
+ * `LiveCall` `entity_dismount` as a little-endian `u32` and its input: `live_entity_place` puts it
+ * elsewhere. (ID 274)
  */
 CALCITE_V1_IMPORT("live_event") int32_t calcite_v1_live_event(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* The block state at a position. Gives `not_found` where its chunk isn't fully loaded, and air's

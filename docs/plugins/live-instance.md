@@ -246,7 +246,9 @@ After 5 faults in 60 seconds the plugin is [disabled](capabilities-and-budgets.m
 The server queues the callbacks of the plugin's blocks and calls them in order as the step that brought them about ends: a player's packet, a command, a scheduled tick. A live call can't be made within another, so what the plugin's own changes set off waits as well. There are two ways to get it:
 
 - Take it with `live_event` during the call, right after the change. It gives the first one that waits: 8 bytes of target, then the input as the callback would have it, and nothing when none is left. The worlds come in their order, and within one the oldest first. With 0 as the target it's a rider who left one of the plugin's entities, `LIVE_CALL_ENTITY_DISMOUNT`, then its input.
-- Leave it. What wasn't taken comes as calls of its own once the call ends. `drops` and `fall_on` always come that way, as the server waits for their answers.
+- Leave it. What wasn't taken comes as calls of its own once the call ends. A `fall_on` for a fall that hurts always comes that way, as the server waits for its answer.
+
+`drops` comes before the block's `remove`, so the instance still has what it kept of the block entity, though the server's own is gone. Taken with `live_event` it isn't answered: drop the stacks yourself, with `live_item_spawn`. As a call of its own it's answered with them.
 
 Taking them keeps vanilla's order: after `setBlock` in vanilla, the neighbours have been told already.
 
