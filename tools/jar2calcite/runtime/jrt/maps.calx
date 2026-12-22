@@ -1,0 +1,1321 @@
+module jrt.maps
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CONCURRENT_HASH_MAP, EMPTY_MAP, ENTRY_SET, FIXED_COLLECTION, FIXED_ENTRIES, FIXED_ENTRY, FIXED_MAP, FIXED_SET, FIXED_SORTED_MAP, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, KEY_SET, KEY_SET_VIEW, KEY_VALUE_HOLDER, LINKED_HASH_MAP, MAP, MAP_ENTRY, MAP_N, SINGLETON_MAP, UNSUPPORTED_OPERATION_EXCEPTION, VALUES}
+import jrt.data.{Data}
+import jrt.iterators.{KEYS, VALUES_OF, array_items, changes_of, is_ours, new_entry, table_entry, table_iterator, unsupported, was_changed}
+import jrt.lists.{shallow}
+import jrt.object.{ENTRY_KEY, ENTRY_VALUE, find_hashed, find_key, hash_of, same, table_entries, table_remove, table_set, text_of}
+import jrt.table.{Table, capacity_for}
+import jrt.vm.{Vm}
+
+// `Map` and its entries, and the maps that are hash tables. A method written for `Map` works on any
+// class through `vm.hooks`, as Java's default methods and `AbstractMap` do. TreeMap and EnumMap are
+// in `jrt.trees`.
+
+// The keys and values of a map of any class, in its order.
+pub fn pairs_of(vm: mut Vm, m: Ref) -> List<(Ref, Ref)> ! Thrown {
+    try vm.not_null(m)
+    if is_ours(vm, m) {
+        if let Table(_) = vm.objects[usize(m.id)].data {
+            return try table_entries(vm, m)
+        }
+    }
+    var out: List<(Ref, Ref)> = []
+    let set = try (vm.hooks.entry_set)(mut vm, m)
+    let it = try (vm.hooks.iterator)(mut vm, set)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        let e = try (vm.hooks.next)(mut vm, it)
+        let key = try (vm.hooks.get_key)(mut vm, e)
+        let value = try (vm.hooks.get_value)(mut vm, e)
+        out.push((key, value))
+    }
+    return out
+}
+
+fn has_table(vm: Vm, o: Ref) -> bool {
+    return match vm.objects[usize(o.id)].data {
+        Table(_) => true,
+        _ => false,
+    }
+}
+
+fn is_concurrent(vm: Vm, o: Ref) -> bool {
+    return vm.is_a(o, CONCURRENT_HASH_MAP)
+}
+
+// Throws for a null these maps don't take, even when they're only asked about it.
+fn check_null(vm: Vm, map: Ref, x: Ref) ! Thrown {
+    if x == NULL and (is_concurrent(vm, map) or vm.is_a(map, MAP_N)) {
+        fail Thrown.NullPointer
+    }
+}
+
+fn value_at(vm: Vm, map: Ref, node: i32) -> Ref {
+    if let Table(t) = vm.objects[usize(map.id)].data {
+        return t.value(node)
+    }
+    return NULL
+}
+
+// A LinkedHashMap in the order its keys were used moves one that was.
+fn used(vm: mut Vm, map: Ref, node: i32) {
+    if let Table(t) = mut vm.objects[usize(map.id)].data {
+        if t.is_by_access() {
+            t.move_to(node, true)
+        }
+    }
+}
+
+fn drop_node(vm: mut Vm, map: Ref, node: i32) {
+    if let Table(t) = mut vm.objects[usize(map.id)].data {
+        t.remove(node)
+    }
+}
+
+// Adds a key that isn't there, then asks a plugin's own LinkedHashMap about its eldest one.
+fn put_new(vm: mut Vm, map: Ref, hash: i32, key: Ref, value: Ref, at_front: bool) ! Thrown {
+    var eldest = -1
+    if let Table(t) = mut vm.objects[usize(map.id)].data {
+        _ = t.insert(hash, key, value, at_front)
+        eldest = t.start()
+    }
+    if is_ours(vm, map) or not vm.is_a(map, LINKED_HASH_MAP) or eldest < 0 {
+        return
+    }
+    let e = table_entry(mut vm, map, eldest)
+    if (try (vm.hooks.remove_eldest)(mut vm, map, e)) != 0 {
+        let gone = vm.peek_r(e, ENTRY_KEY)
+        _ = try table_remove(mut vm, map, gone)
+    }
+}
+
+// Constructors.
+
+fn put_table(vm: mut Vm, this: Ref, table: own Table) {
+    vm.objects[usize(this.id)].data = Data.Table(table)
+}
+
+fn illegal(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+}
+
+fn check_sizes(vm: mut Vm, capacity: i32, load: f32) ! Thrown {
+    if capacity < 0 {
+        fail illegal(mut vm, "Illegal initial capacity: {capacity}")
+    }
+    if not (load > 0.0) {
+        fail illegal(mut vm, "Illegal load factor: {load}")
+    }
+}
+
+//@ java/util/HashMap.<init>()V
+pub fn init(vm: mut Vm, this: Ref) {
+    put_table(mut vm, this, Table.new(false, -1))
+}
+
+//@ java/util/HashMap.<init>(IF)V
+pub fn init_load(vm: mut Vm, this: Ref, capacity: i32, load: f32) ! Thrown {
+    try check_sizes(mut vm, capacity, load)
+    put_table(mut vm, this, Table.with_load(false, capacity, load, false))
+}
+
+//@ java/util/HashMap.<init>(I)V
+pub fn init_capacity(vm: mut Vm, this: Ref, capacity: i32) ! Thrown {
+    try init_load(mut vm, this, capacity, 0.75)
+}
+
+//@ java/util/HashMap.<init>(Ljava/util/Map;)V
+pub fn init_copy(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
+    init(mut vm, this)
+    try copy_in(mut vm, this, m)
+}
+
+//@ java/util/LinkedHashMap.<init>()V
+pub fn init_linked(vm: mut Vm, this: Ref) {
+    put_table(mut vm, this, Table.new(true, -1))
+}
+
+//@ java/util/LinkedHashMap.<init>(IFZ)V
+pub fn init_linked_access(vm: mut Vm, this: Ref, capacity: i32, load: f32, by_access: bool) ! Thrown {
+    try check_sizes(mut vm, capacity, load)
+    put_table(mut vm, this, Table.with_load(true, capacity, load, by_access))
+}
+
+//@ java/util/LinkedHashMap.<init>(IF)V
+pub fn init_linked_load(vm: mut Vm, this: Ref, capacity: i32, load: f32) ! Thrown {
+    try init_linked_access(mut vm, this, capacity, load, false)
+}
+
+//@ java/util/LinkedHashMap.<init>(I)V
+pub fn init_linked_capacity(vm: mut Vm, this: Ref, capacity: i32) ! Thrown {
+    try init_linked_access(mut vm, this, capacity, 0.75, false)
+}
+
+//@ java/util/LinkedHashMap.<init>(Ljava/util/Map;)V
+pub fn init_linked_copy(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
+    init_linked(mut vm, this)
+    try copy_in(mut vm, this, m)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.<init>()V
+pub fn init_concurrent(vm: mut Vm, this: Ref) {
+    put_table(mut vm, this, Table.new_concurrent(-1, 0.75))
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.<init>(IFI)V
+pub fn init_concurrent_level(vm: mut Vm, this: Ref, capacity: i32, load: f32, level: i32) ! Thrown {
+    if not (load > 0.0) or capacity < 0 or level <= 0 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    put_table(mut vm, this, Table.new_concurrent(if capacity < level { level } else { capacity }, load))
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.<init>(IF)V
+pub fn init_concurrent_load(vm: mut Vm, this: Ref, capacity: i32, load: f32) ! Thrown {
+    try init_concurrent_level(mut vm, this, capacity, load, 1)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.<init>(I)V
+pub fn init_concurrent_capacity(vm: mut Vm, this: Ref, capacity: i32) ! Thrown {
+    try init_concurrent_level(mut vm, this, capacity, 0.75, 1)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.<init>(Ljava/util/Map;)V
+pub fn init_concurrent_copy(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
+    try vm.not_null(m)
+    let n = try (vm.hooks.map_size)(mut vm, m)
+    try init_concurrent_capacity(mut vm, this, n)
+    try copy_in(mut vm, this, m)
+}
+
+//@ java/util/HashMap.newHashMap(I)Ljava/util/HashMap;
+pub fn new_hash_map(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    if n < 0 {
+        fail illegal(mut vm, "Negative number of mappings: {n}")
+    }
+    return vm.new_with(HASH_MAP, Data.Table(Table.new(false, capacity_for(n))))
+}
+
+//@ java/util/LinkedHashMap.newLinkedHashMap(I)Ljava/util/LinkedHashMap;
+pub fn new_linked_hash_map(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    if n < 0 {
+        fail illegal(mut vm, "Negative number of mappings: {n}")
+    }
+    return vm.new_with(LINKED_HASH_MAP, Data.Table(Table.new(true, capacity_for(n))))
+}
+
+// Puts everything in `m` in a hash table with none of the plugin's code asked about it.
+fn copy_in(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
+    let pairs = try pairs_of(mut vm, m)
+    if let Table(t) = mut vm.objects[usize(this.id)].data {
+        t.reserve(i32.wrap(pairs.len()))
+    }
+    for (key, value) in pairs {
+        try check_null(vm, this, key)
+        try check_null(vm, this, value)
+        let hash = try hash_of(mut vm, key)
+        let node = try find_hashed(mut vm, this, key, hash)
+        if node >= 0 {
+            table_set(mut vm, this, node, value)
+        } else if let Table(t) = mut vm.objects[usize(this.id)].data {
+            _ = t.insert(hash, key, value, false)
+        }
+    }
+}
+
+//@ java/util/HashMap.clone()Ljava/lang/Object;
+pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var linked = false
+    var by_access = false
+    if let Table(t) = vm.objects[usize(this.id)].data {
+        linked = t.is_linked()
+        by_access = t.is_by_access()
+    }
+    let made = shallow(mut vm, this)
+    put_table(mut vm, made, Table.with_load(linked, -1, 0.75, by_access))
+    try copy_in(mut vm, made, this)
+    return made
+}
+
+// Reading any map.
+
+//@ java/util/Map.size()I
+pub fn size(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    if let Table(t) = vm.objects[usize(this.id)].data {
+        return t.len()
+    }
+    let set = try (vm.hooks.entry_set)(mut vm, this)
+    return try (vm.hooks.size)(mut vm, set)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.mappingCount()J
+pub fn mapping_count(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return i64(try size(mut vm, this))
+}
+
+//@ java/util/Map.isEmpty()Z
+pub fn is_empty(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return (try (vm.hooks.map_size)(mut vm, this)) == 0
+}
+
+// The entry for `key` in a plugin's own map, or null, as `AbstractMap` looks for it.
+fn entry_for(vm: mut Vm, map: Ref, key: Ref, take: bool) -> Ref ! Thrown {
+    let set = try (vm.hooks.entry_set)(mut vm, map)
+    let it = try (vm.hooks.iterator)(mut vm, set)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        let e = try (vm.hooks.next)(mut vm, it)
+        let there = try (vm.hooks.get_key)(mut vm, e)
+        if try same(mut vm, key, there) {
+            if not take {
+                return e
+            }
+            // The entry might not keep its value once it's out.
+            let value = try (vm.hooks.get_value)(mut vm, e)
+            try (vm.hooks.drop_last)(mut vm, it)
+            return new_entry(mut vm, FIXED_ENTRY, there, value)
+        }
+    }
+    return NULL
+}
+
+//@ java/util/Map.get(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn get(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if has_table(vm, this) {
+        try check_null(vm, this, key)
+        let node = try find_key(mut vm, this, key)
+        used(mut vm, this, node)
+        return value_at(vm, this, node)
+    }
+    let e = try entry_for(mut vm, this, key, false)
+    return if e == NULL { NULL } else { try (vm.hooks.get_value)(mut vm, e) }
+}
+
+//@ java/util/Map.containsKey(Ljava/lang/Object;)Z
+pub fn contains_key(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if has_table(vm, this) {
+        try check_null(vm, this, key)
+        return (try find_key(mut vm, this, key)) >= 0
+    }
+    return (try entry_for(mut vm, this, key, false)) != NULL
+}
+
+//@ java/util/Map.containsValue(Ljava/lang/Object;)Z
+//@ java/util/concurrent/ConcurrentHashMap.contains(Ljava/lang/Object;)Z
+pub fn contains_value(vm: mut Vm, this: Ref, value: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try check_null(vm, this, value)
+    for (_, there) in try pairs_of(mut vm, this) {
+        if try same(mut vm, value, there) {
+            return true
+        }
+    }
+    return false
+}
+
+//@ java/util/Map.getOrDefault(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn get_or_default(vm: mut Vm, this: Ref, key: Ref, other: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let value = try (vm.hooks.map_get)(mut vm, this, key)
+    if value != NULL or (try (vm.hooks.has_key)(mut vm, this, key)) != 0 {
+        return value
+    }
+    return other
+}
+
+//@ java/util/HashMap.getOrDefault(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+//@ java/util/concurrent/ConcurrentHashMap.getOrDefault(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn table_get_or_default(vm: mut Vm, this: Ref, key: Ref, other: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try check_null(vm, this, key)
+    let node = try find_key(mut vm, this, key)
+    if node < 0 {
+        return other
+    }
+    used(mut vm, this, node)
+    return value_at(vm, this, node)
+}
+
+//@ java/util/AbstractMap.toString()Ljava/lang/String;
+pub fn to_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out = String("\{")
+    var is_first = true
+    for (key, value) in try pairs_of(mut vm, this) {
+        if not is_first {
+            out.push_str(", ")
+        }
+        is_first = false
+        out.push_str(if key == this { String("(this Map)") } else { try text_of(mut vm, key) })
+        out.push('=')
+        out.push_str(if value == this { String("(this Map)") } else { try text_of(mut vm, value) })
+    }
+    out.push('\}')
+    return vm.new_text(out)
+}
+
+//@ java/util/AbstractMap.hashCode()I
+pub fn hash_code(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    var h = 0
+    for (key, value) in try pairs_of(mut vm, this) {
+        h += (try hash_of(mut vm, key)) ^ (try hash_of(mut vm, value))
+    }
+    return h
+}
+
+//@ java/util/AbstractMap.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if this == other {
+        return true
+    }
+    if not vm.is_a(other, MAP) or (try (vm.hooks.map_size)(mut vm, other)) != (try (vm.hooks.map_size)(mut vm, this)) {
+        return false
+    }
+    for (key, value) in try pairs_of(mut vm, this) {
+        // A map that doesn't take such a key doesn't have it.
+        match in_other(mut vm, other, key, value) {
+            ok(is_there) => {
+                if not is_there {
+                    return false
+                }
+            },
+            err(NullPointer) => return false,
+            err(BadCast(_, _)) => return false,
+            err(e) => fail e,
+        }
+    }
+    return true
+}
+
+fn in_other(vm: mut Vm, other: Ref, key: Ref, value: Ref) -> bool ! Thrown {
+    let there = try (vm.hooks.map_get)(mut vm, other, key)
+    if value == NULL {
+        return there == NULL and (try (vm.hooks.has_key)(mut vm, other, key)) != 0
+    }
+    return try same(mut vm, value, there)
+}
+
+// The sets and the collection that show a map.
+
+fn view(vm: mut Vm, class: i32, map: Ref) -> Ref ! Thrown {
+    try vm.not_null(map)
+    let o = vm.new_object(class)
+    vm.put_r(o, 0, map)
+    return o
+}
+
+//@ java/util/Map.keySet()Ljava/util/Set;
+pub fn key_set(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try view(mut vm, KEY_SET, this)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.keySet()Ljava/util/Set;
+//@ java/util/concurrent/ConcurrentHashMap.keySet()Ljava/util/concurrent/ConcurrentHashMap$KeySetView;
+pub fn concurrent_key_set(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try view(mut vm, KEY_SET_VIEW, this)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.keySet(Ljava/lang/Object;)Ljava/util/concurrent/ConcurrentHashMap$KeySetView;
+pub fn key_set_with(vm: mut Vm, this: Ref, value: Ref) -> Ref ! Thrown {
+    try vm.not_null(value)
+    let o = try view(mut vm, KEY_SET_VIEW, this)
+    vm.put_r(o, 1, value)
+    return o
+}
+
+//@ java/util/Map.values()Ljava/util/Collection;
+pub fn values(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try view(mut vm, VALUES, this)
+}
+
+//@ java/util/HashMap.entrySet()Ljava/util/Set;
+//@ java/util/concurrent/ConcurrentHashMap.entrySet()Ljava/util/Set;
+//@ java/util/ImmutableCollections$MapN.entrySet()Ljava/util/Set;
+//@ java/util/Collections$EmptyMap.entrySet()Ljava/util/Set;
+//@ java/util/Collections$SingletonMap.entrySet()Ljava/util/Set;
+//@ java/util/stream/Collectors$Partition.entrySet()Ljava/util/Set;
+pub fn entry_set(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try view(mut vm, ENTRY_SET, this)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.keys()Ljava/util/Enumeration;
+pub fn keys_enumeration(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return table_iterator(mut vm, this, KEYS)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.elements()Ljava/util/Enumeration;
+pub fn values_enumeration(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return table_iterator(mut vm, this, VALUES_OF)
+}
+
+//@ java/util/Map.forEach(Ljava/util/function/BiConsumer;)V
+pub fn for_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    let set = try (vm.hooks.entry_set)(mut vm, this)
+    let it = try (vm.hooks.iterator)(mut vm, set)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        let e = try (vm.hooks.next)(mut vm, it)
+        let key = try (vm.hooks.get_key)(mut vm, e)
+        let value = try (vm.hooks.get_value)(mut vm, e)
+        try (vm.hooks.accept_two)(mut vm, f, key, value)
+    }
+}
+
+/// The nodes of a hash table with their keys, to go over while the plugin's code runs.
+pub fn nodes_of(vm: Vm, map: Ref) -> List<(i32, Ref)> {
+    var out: List<(i32, Ref)> = []
+    if let Table(t) = vm.objects[usize(map.id)].data {
+        for node in t.all() {
+            out.push((node, t.key(node)))
+        }
+    }
+    return out
+}
+
+//@ java/util/HashMap.forEach(Ljava/util/function/BiConsumer;)V
+pub fn table_for_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    // Java looks for a change only once it has gone over them all.
+    let expected = changes_of(vm, this)
+    for (node, key) in nodes_of(vm, this) {
+        let value = value_at(vm, this, node)
+        try (vm.hooks.accept_two)(mut vm, f, key, value)
+    }
+    if changes_of(vm, this) != expected {
+        fail was_changed(mut vm)
+    }
+}
+
+// Changing any map.
+
+//@ java/util/Map.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn cannot_put(vm: mut Vm, this: Ref, _key: Ref, _value: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    fail unsupported(mut vm)
+}
+
+//@ java/util/Map.remove(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn remove(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let e = try entry_for(mut vm, this, key, true)
+    return if e == NULL { NULL } else { vm.peek_r(e, ENTRY_VALUE) }
+}
+
+//@ java/util/Map.clear()V
+pub fn clear(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let set = try (vm.hooks.entry_set)(mut vm, this)
+    try (vm.hooks.clear)(mut vm, set)
+}
+
+//@ java/util/Map.putAll(Ljava/util/Map;)V
+pub fn put_all(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
+    try vm.not_null(this)
+    for (key, value) in try pairs_of(mut vm, m) {
+        _ = try (vm.hooks.map_put)(mut vm, this, key, value)
+    }
+}
+
+//@ java/util/Map.putIfAbsent(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn put_if_absent(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let had = try (vm.hooks.map_get)(mut vm, this, key)
+    return if had == NULL { try (vm.hooks.map_put)(mut vm, this, key, value) } else { had }
+}
+
+// Whether `key` is there with this value.
+fn has_pair(vm: mut Vm, map: Ref, key: Ref, value: Ref) -> bool ! Thrown {
+    let had = try (vm.hooks.map_get)(mut vm, map, key)
+    if not (try same(mut vm, had, value)) {
+        return false
+    }
+    return had != NULL or (try (vm.hooks.has_key)(mut vm, map, key)) != 0
+}
+
+//@ java/util/Map.remove(Ljava/lang/Object;Ljava/lang/Object;)Z
+pub fn remove_pair(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if not (try has_pair(mut vm, this, key, value)) {
+        return false
+    }
+    _ = try (vm.hooks.map_remove)(mut vm, this, key)
+    return true
+}
+
+//@ java/util/Map.replace(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z
+pub fn replace_pair(vm: mut Vm, this: Ref, key: Ref, from: Ref, to: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if not (try has_pair(mut vm, this, key, from)) {
+        return false
+    }
+    _ = try (vm.hooks.map_put)(mut vm, this, key, to)
+    return true
+}
+
+//@ java/util/Map.replace(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn replace(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let had = try (vm.hooks.map_get)(mut vm, this, key)
+    if had != NULL or (try (vm.hooks.has_key)(mut vm, this, key)) != 0 {
+        return try (vm.hooks.map_put)(mut vm, this, key, value)
+    }
+    return had
+}
+
+//@ java/util/Map.computeIfAbsent(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;
+pub fn compute_if_absent(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    let had = try (vm.hooks.map_get)(mut vm, this, key)
+    if had != NULL {
+        return had
+    }
+    let made = try (vm.hooks.apply)(mut vm, f, key)
+    if made != NULL {
+        _ = try (vm.hooks.map_put)(mut vm, this, key, made)
+    }
+    return made
+}
+
+// Gives `key` the value `made`, or takes it out if that's null.
+fn put_or_remove(vm: mut Vm, map: Ref, key: Ref, made: Ref) -> Ref ! Thrown {
+    if made == NULL {
+        _ = try (vm.hooks.map_remove)(mut vm, map, key)
+    } else {
+        _ = try (vm.hooks.map_put)(mut vm, map, key, made)
+    }
+    return made
+}
+
+//@ java/util/Map.computeIfPresent(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+pub fn compute_if_present(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    let had = try (vm.hooks.map_get)(mut vm, this, key)
+    if had == NULL {
+        return NULL
+    }
+    let made = try (vm.hooks.apply_two)(mut vm, f, key, had)
+    return try put_or_remove(mut vm, this, key, made)
+}
+
+//@ java/util/Map.compute(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+pub fn compute(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    let had = try (vm.hooks.map_get)(mut vm, this, key)
+    let made = try (vm.hooks.apply_two)(mut vm, f, key, had)
+    if made == NULL and had == NULL and (try (vm.hooks.has_key)(mut vm, this, key)) == 0 {
+        return NULL
+    }
+    return try put_or_remove(mut vm, this, key, made)
+}
+
+//@ java/util/Map.merge(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+pub fn merge(vm: mut Vm, this: Ref, key: Ref, value: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    try vm.not_null(value)
+    let had = try (vm.hooks.map_get)(mut vm, this, key)
+    let made = if had == NULL { value } else { try (vm.hooks.apply_two)(mut vm, f, had, value) }
+    return try put_or_remove(mut vm, this, key, made)
+}
+
+//@ java/util/Map.replaceAll(Ljava/util/function/BiFunction;)V
+pub fn replace_all(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    let set = try (vm.hooks.entry_set)(mut vm, this)
+    let it = try (vm.hooks.iterator)(mut vm, set)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        let e = try (vm.hooks.next)(mut vm, it)
+        let key = try (vm.hooks.get_key)(mut vm, e)
+        let value = try (vm.hooks.get_value)(mut vm, e)
+        let made = try (vm.hooks.apply_two)(mut vm, f, key, value)
+        _ = try (vm.hooks.set_value)(mut vm, e, made)
+    }
+}
+
+// Changing a hash table. Each does what Java's does itself, without the plugin's own `get` or
+// `put`. A ConcurrentHashMap takes no nulls, and only the others notice that a function given to
+// them changed the map.
+
+fn check_new(vm: Vm, map: Ref, key: Ref, value: Ref) ! Thrown {
+    try vm.not_null(map)
+    try check_null(vm, map, key)
+    try check_null(vm, map, value)
+}
+
+//@ java/util/HashMap.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+//@ java/util/concurrent/ConcurrentHashMap.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn put(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
+    try check_new(vm, this, key, value)
+    let hash = try hash_of(mut vm, key)
+    let node = try find_hashed(mut vm, this, key, hash)
+    if node < 0 {
+        try put_new(mut vm, this, hash, key, value, false)
+        return NULL
+    }
+    let had = value_at(vm, this, node)
+    table_set(mut vm, this, node, value)
+    used(mut vm, this, node)
+    return had
+}
+
+//@ java/util/HashMap.putIfAbsent(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+//@ java/util/concurrent/ConcurrentHashMap.putIfAbsent(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn table_put_if_absent(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
+    try check_new(vm, this, key, value)
+    let hash = try hash_of(mut vm, key)
+    let node = try find_hashed(mut vm, this, key, hash)
+    if node < 0 {
+        try put_new(mut vm, this, hash, key, value, false)
+        return NULL
+    }
+    let had = value_at(vm, this, node)
+    if had == NULL {
+        table_set(mut vm, this, node, value)
+    }
+    used(mut vm, this, node)
+    return had
+}
+
+//@ java/util/HashMap.putAll(Ljava/util/Map;)V
+//@ java/util/concurrent/ConcurrentHashMap.putAll(Ljava/util/Map;)V
+pub fn table_put_all(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
+    try vm.not_null(this)
+    let pairs = try pairs_of(mut vm, m)
+    if let Table(t) = mut vm.objects[usize(this.id)].data {
+        t.reserve(i32.wrap(pairs.len()))
+    }
+    for (key, value) in pairs {
+        _ = try put(mut vm, this, key, value)
+    }
+}
+
+//@ java/util/HashMap.remove(Ljava/lang/Object;)Ljava/lang/Object;
+//@ java/util/concurrent/ConcurrentHashMap.remove(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn table_take(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try check_null(vm, this, key)
+    return try table_remove(mut vm, this, key)
+}
+
+//@ java/util/HashMap.clear()V
+//@ java/util/concurrent/ConcurrentHashMap.clear()V
+pub fn table_clear(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if let Table(t) = mut vm.objects[usize(this.id)].data {
+        t.clear()
+    }
+}
+
+// The node for `key` if it has this value, or -1.
+fn pair_node(vm: mut Vm, map: Ref, key: Ref, value: Ref) -> i32 ! Thrown {
+    let node = try find_key(mut vm, map, key)
+    let had = value_at(vm, map, node)
+    return if node >= 0 and (try same(mut vm, value, had)) { node } else { -1 }
+}
+
+//@ java/util/HashMap.remove(Ljava/lang/Object;Ljava/lang/Object;)Z
+//@ java/util/concurrent/ConcurrentHashMap.remove(Ljava/lang/Object;Ljava/lang/Object;)Z
+pub fn table_remove_pair(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try check_null(vm, this, key)
+    let node = try pair_node(mut vm, this, key, value)
+    drop_node(mut vm, this, node)
+    return node >= 0
+}
+
+//@ java/util/HashMap.replace(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z
+//@ java/util/concurrent/ConcurrentHashMap.replace(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z
+pub fn table_replace_pair(vm: mut Vm, this: Ref, key: Ref, from: Ref, to: Ref) -> bool ! Thrown {
+    try check_new(vm, this, key, to)
+    try check_null(vm, this, from)
+    let node = try pair_node(mut vm, this, key, from)
+    if node < 0 {
+        return false
+    }
+    table_set(mut vm, this, node, to)
+    used(mut vm, this, node)
+    return true
+}
+
+//@ java/util/HashMap.replace(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+//@ java/util/concurrent/ConcurrentHashMap.replace(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn table_replace(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
+    try check_new(vm, this, key, value)
+    let node = try find_key(mut vm, this, key)
+    if node < 0 {
+        return NULL
+    }
+    let had = value_at(vm, this, node)
+    table_set(mut vm, this, node, value)
+    used(mut vm, this, node)
+    return had
+}
+
+// Throws if a function that a map was given has changed it. A ConcurrentHashMap only has to look
+// for the key again.
+fn node_after(vm: mut Vm, map: Ref, key: Ref, node: i32, expected: i32) -> i32 ! Thrown {
+    if changes_of(vm, map) == expected {
+        return node
+    }
+    if not is_concurrent(vm, map) {
+        fail was_changed(mut vm)
+    }
+    return try find_key(mut vm, map, key)
+}
+
+// Gives a key what a function made for it, and takes it out for null.
+fn settle(vm: mut Vm, map: Ref, node: i32, hash: i32, key: Ref, made: Ref) -> Ref ! Thrown {
+    if node < 0 {
+        if made != NULL {
+            try put_new(mut vm, map, hash, key, made, true)
+        }
+    } else if made == NULL {
+        drop_node(mut vm, map, node)
+    } else {
+        table_set(mut vm, map, node, made)
+        used(mut vm, map, node)
+    }
+    return made
+}
+
+//@ java/util/HashMap.computeIfAbsent(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;
+//@ java/util/concurrent/ConcurrentHashMap.computeIfAbsent(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;
+pub fn table_compute_if_absent(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    try check_null(vm, this, key)
+    let hash = try hash_of(mut vm, key)
+    let node = try find_hashed(mut vm, this, key, hash)
+    let had = value_at(vm, this, node)
+    if had != NULL {
+        used(mut vm, this, node)
+        return had
+    }
+    let expected = changes_of(vm, this)
+    let made = try (vm.hooks.apply)(mut vm, f, key)
+    let now = try node_after(mut vm, this, key, node, expected)
+    // A key with a null value keeps it when there's nothing to give it.
+    return if made == NULL { NULL } else { try settle(mut vm, this, now, hash, key, made) }
+}
+
+//@ java/util/HashMap.computeIfPresent(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+//@ java/util/concurrent/ConcurrentHashMap.computeIfPresent(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+pub fn table_compute_if_present(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    try check_null(vm, this, key)
+    let hash = try hash_of(mut vm, key)
+    let node = try find_hashed(mut vm, this, key, hash)
+    let had = value_at(vm, this, node)
+    if had == NULL {
+        return NULL
+    }
+    let expected = changes_of(vm, this)
+    let made = try (vm.hooks.apply_two)(mut vm, f, key, had)
+    let now = try node_after(mut vm, this, key, node, expected)
+    return try settle(mut vm, this, now, hash, key, made)
+}
+
+//@ java/util/HashMap.compute(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+//@ java/util/concurrent/ConcurrentHashMap.compute(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+pub fn table_compute(vm: mut Vm, this: Ref, key: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    try check_null(vm, this, key)
+    let hash = try hash_of(mut vm, key)
+    let node = try find_hashed(mut vm, this, key, hash)
+    let had = value_at(vm, this, node)
+    let expected = changes_of(vm, this)
+    let made = try (vm.hooks.apply_two)(mut vm, f, key, had)
+    let now = try node_after(mut vm, this, key, node, expected)
+    return try settle(mut vm, this, now, hash, key, made)
+}
+
+//@ java/util/HashMap.merge(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+//@ java/util/concurrent/ConcurrentHashMap.merge(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+pub fn table_merge(vm: mut Vm, this: Ref, key: Ref, value: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(value)
+    try vm.not_null(f)
+    try check_null(vm, this, key)
+    let hash = try hash_of(mut vm, key)
+    let node = try find_hashed(mut vm, this, key, hash)
+    let had = value_at(vm, this, node)
+    if had == NULL {
+        return try settle(mut vm, this, node, hash, key, value)
+    }
+    let expected = changes_of(vm, this)
+    let made = try (vm.hooks.apply_two)(mut vm, f, had, value)
+    let now = try node_after(mut vm, this, key, node, expected)
+    return try settle(mut vm, this, now, hash, key, made)
+}
+
+//@ java/util/HashMap.replaceAll(Ljava/util/function/BiFunction;)V
+//@ java/util/concurrent/ConcurrentHashMap.replaceAll(Ljava/util/function/BiFunction;)V
+pub fn table_replace_all(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    let expected = changes_of(vm, this)
+    for (node, key) in nodes_of(vm, this) {
+        let had = value_at(vm, this, node)
+        let made = try (vm.hooks.apply_two)(mut vm, f, key, had)
+        try check_null(vm, this, made)
+        let now = if is_concurrent(vm, this) { try node_after(mut vm, this, key, node, expected) } else { node }
+        table_set(mut vm, this, now, made)
+    }
+    if changes_of(vm, this) != expected and not is_concurrent(vm, this) {
+        fail was_changed(mut vm)
+    }
+}
+
+//@ java/util/LinkedHashMap.removeEldestEntry(Ljava/util/Map$Entry;)Z
+pub fn keeps_eldest(_this: Ref, _eldest: Ref) -> bool {
+    return false
+}
+
+// Java 21's, for a LinkedHashMap.
+
+fn end_entry(vm: mut Vm, map: Ref, last: bool, take: bool) -> Ref ! Thrown {
+    try vm.not_null(map)
+    var node = -1
+    var key = NULL
+    var value = NULL
+    if let Table(t) = vm.objects[usize(map.id)].data {
+        node = if last { t.last() } else { t.start() }
+        key = t.key(node)
+        value = t.value(node)
+    }
+    if node < 0 {
+        return NULL
+    }
+    if take {
+        drop_node(mut vm, map, node)
+    }
+    return new_entry(mut vm, FIXED_ENTRY, key, value)
+}
+
+//@ java/util/LinkedHashMap.firstEntry()Ljava/util/Map$Entry;
+pub fn first_entry(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_entry(mut vm, this, false, false)
+}
+
+//@ java/util/LinkedHashMap.lastEntry()Ljava/util/Map$Entry;
+pub fn last_entry(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_entry(mut vm, this, true, false)
+}
+
+//@ java/util/LinkedHashMap.pollFirstEntry()Ljava/util/Map$Entry;
+pub fn poll_first_entry(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_entry(mut vm, this, false, true)
+}
+
+//@ java/util/LinkedHashMap.pollLastEntry()Ljava/util/Map$Entry;
+pub fn poll_last_entry(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_entry(mut vm, this, true, true)
+}
+
+fn put_at_end(vm: mut Vm, map: Ref, key: Ref, value: Ref, last: bool) -> Ref ! Thrown {
+    let had = try put(mut vm, map, key, value)
+    let node = try find_key(mut vm, map, key)
+    if let Table(t) = mut vm.objects[usize(map.id)].data {
+        t.move_to(node, last)
+    }
+    return had
+}
+
+//@ java/util/LinkedHashMap.putFirst(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn put_first(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
+    return try put_at_end(mut vm, this, key, value, false)
+}
+
+//@ java/util/LinkedHashMap.putLast(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn put_last(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
+    return try put_at_end(mut vm, this, key, value, true)
+}
+
+// Maps that never change. Java goes over these in an order that depends on a number it picks anew
+// each time it starts, so no plugin can count on one. Here it's the order they were given in.
+
+/// `Map.of`, for these keys and values.
+pub fn fixed_map(vm: mut Vm, pairs: List<(Ref, Ref)>) -> Ref ! Thrown {
+    let o = vm.new_with(MAP_N, Data.Table(Table.new(true, capacity_for(i32.wrap(pairs.len())))))
+    for (key, value) in pairs {
+        try check_new(vm, o, key, value)
+        let hash = try hash_of(mut vm, key)
+        if (try find_hashed(mut vm, o, key, hash)) >= 0 {
+            let shown = try text_of(mut vm, key)
+            fail illegal(mut vm, "duplicate key: {shown}")
+        }
+        if let Table(t) = mut vm.objects[usize(o.id)].data {
+            _ = t.insert(hash, key, value, false)
+        }
+    }
+    return o
+}
+
+//@ java/util/Map.of()Ljava/util/Map;
+pub fn of_0(vm: mut Vm) -> Ref ! Thrown {
+    return try fixed_map(mut vm, [])
+}
+
+//@ java/util/Map.of(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;
+pub fn of_1(vm: mut Vm, a: Ref, b: Ref) -> Ref ! Thrown {
+    return try fixed_map(mut vm, [(a, b)])
+}
+
+//@ java/util/Map.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;
+pub fn of_2(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref) -> Ref ! Thrown {
+    return try fixed_map(mut vm, [(a, b), (c, d)])
+}
+
+//@ java/util/Map.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;
+pub fn of_3(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref) -> Ref ! Thrown {
+    return try fixed_map(mut vm, [(a, b), (c, d), (e, f)])
+}
+
+//@ java/util/Map.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;
+pub fn of_4(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref, g: Ref, h: Ref) -> Ref ! Thrown {
+    return try fixed_map(mut vm, [(a, b), (c, d), (e, f), (g, h)])
+}
+
+//@ java/util/Map.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;
+pub fn of_5(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref, g: Ref, h: Ref, i: Ref, j: Ref) -> Ref ! Thrown {
+    return try fixed_map(mut vm, [(a, b), (c, d), (e, f), (g, h), (i, j)])
+}
+
+//@ java/util/Map.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;
+pub fn of_6(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref, g: Ref, h: Ref, i: Ref, j: Ref, k: Ref, l: Ref) -> Ref ! Thrown {
+    return try fixed_map(mut vm, [(a, b), (c, d), (e, f), (g, h), (i, j), (k, l)])
+}
+
+//@ java/util/Map.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;
+pub fn of_7(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref, g: Ref, h: Ref, i: Ref, j: Ref, k: Ref, l: Ref, m: Ref, n: Ref) -> Ref ! Thrown {
+    return try fixed_map(mut vm, [(a, b), (c, d), (e, f), (g, h), (i, j), (k, l), (m, n)])
+}
+
+//@ java/util/Map.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;
+pub fn of_8(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref, g: Ref, h: Ref, i: Ref, j: Ref, k: Ref, l: Ref, m: Ref, n: Ref, o: Ref, p: Ref) -> Ref ! Thrown {
+    return try fixed_map(mut vm, [(a, b), (c, d), (e, f), (g, h), (i, j), (k, l), (m, n), (o, p)])
+}
+
+//@ java/util/Map.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;
+pub fn of_9(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref, g: Ref, h: Ref, i: Ref, j: Ref, k: Ref, l: Ref, m: Ref, n: Ref, o: Ref, p: Ref, q: Ref, r: Ref) -> Ref ! Thrown {
+    return try fixed_map(mut vm, [(a, b), (c, d), (e, f), (g, h), (i, j), (k, l), (m, n), (o, p), (q, r)])
+}
+
+//@ java/util/Map.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;
+pub fn of_10(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref, g: Ref, h: Ref, i: Ref, j: Ref, k: Ref, l: Ref, m: Ref, n: Ref, o: Ref, p: Ref, q: Ref, r: Ref, s: Ref, t: Ref) -> Ref ! Thrown {
+    return try fixed_map(mut vm, [(a, b), (c, d), (e, f), (g, h), (i, j), (k, l), (m, n), (o, p), (q, r), (s, t)])
+}
+
+//@ java/util/Map.ofEntries([Ljava/util/Map$Entry;)Ljava/util/Map;
+pub fn of_entries(vm: mut Vm, array: Ref) -> Ref ! Thrown {
+    var pairs: List<(Ref, Ref)> = []
+    for e in try array_items(vm, array) {
+        try vm.not_null(e)
+        let key = try (vm.hooks.get_key)(mut vm, e)
+        let value = try (vm.hooks.get_value)(mut vm, e)
+        pairs.push((key, value))
+    }
+    return try fixed_map(mut vm, pairs)
+}
+
+//@ java/util/Map.copyOf(Ljava/util/Map;)Ljava/util/Map;
+pub fn copy_of(vm: mut Vm, m: Ref) -> Ref ! Thrown {
+    try vm.not_null(m)
+    if vm.is_a(m, MAP_N) {
+        return m
+    }
+    let pairs = try pairs_of(mut vm, m)
+    return try fixed_map(mut vm, pairs)
+}
+
+//@ java/util/ImmutableCollections$MapN.remove(Ljava/lang/Object;)Ljava/lang/Object;
+//@ java/util/Collections$UnmodifiableMap.remove(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn refuse_remove(vm: mut Vm, _this: Ref, _key: Ref) -> Ref ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/util/ImmutableCollections$MapN.clear()V
+//@ java/util/Collections$UnmodifiableMap.clear()V
+pub fn refuse(vm: mut Vm, _this: Ref) ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/util/ImmutableCollections$MapN.putAll(Ljava/util/Map;)V
+//@ java/util/ImmutableCollections$MapN.replaceAll(Ljava/util/function/BiFunction;)V
+//@ java/util/Collections$UnmodifiableMap.putAll(Ljava/util/Map;)V
+//@ java/util/Collections$UnmodifiableMap.replaceAll(Ljava/util/function/BiFunction;)V
+//@ java/util/Collections$SingletonMap.replaceAll(Ljava/util/function/BiFunction;)V
+pub fn refuse_all(vm: mut Vm, _this: Ref, _m: Ref) ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/util/ImmutableCollections$MapN.putIfAbsent(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+//@ java/util/ImmutableCollections$MapN.replace(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+//@ java/util/ImmutableCollections$MapN.computeIfAbsent(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;
+//@ java/util/ImmutableCollections$MapN.computeIfPresent(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+//@ java/util/ImmutableCollections$MapN.compute(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+//@ java/util/Collections$UnmodifiableMap.putIfAbsent(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+//@ java/util/Collections$UnmodifiableMap.replace(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+//@ java/util/Collections$UnmodifiableMap.computeIfAbsent(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;
+//@ java/util/Collections$UnmodifiableMap.computeIfPresent(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+//@ java/util/Collections$UnmodifiableMap.compute(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+pub fn refuse_pair(vm: mut Vm, _this: Ref, _key: Ref, _value: Ref) -> Ref ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/util/ImmutableCollections$MapN.remove(Ljava/lang/Object;Ljava/lang/Object;)Z
+//@ java/util/Collections$UnmodifiableMap.remove(Ljava/lang/Object;Ljava/lang/Object;)Z
+pub fn refuse_remove_pair(vm: mut Vm, _this: Ref, _key: Ref, _value: Ref) -> bool ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/util/ImmutableCollections$MapN.replace(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z
+//@ java/util/Collections$UnmodifiableMap.replace(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z
+pub fn refuse_replace(vm: mut Vm, _this: Ref, _key: Ref, _from: Ref, _to: Ref) -> bool ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/util/ImmutableCollections$MapN.merge(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+//@ java/util/Collections$UnmodifiableMap.merge(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;
+pub fn refuse_merge(vm: mut Vm, _this: Ref, _key: Ref, _value: Ref, _f: Ref) -> Ref ! Thrown {
+    fail unsupported(mut vm)
+}
+
+// `Collections`.
+
+//@ java/util/Collections.emptyMap()Ljava/util/Map;
+//@ java/util/Collections.EMPTY_MAP:Ljava/util/Map;
+pub fn empty_map(vm: mut Vm) -> Ref {
+    let o = vm.single(EMPTY_MAP)
+    if not has_table(vm, o) {
+        put_table(mut vm, o, Table.new(true, -1))
+    }
+    return o
+}
+
+//@ java/util/Collections.singletonMap(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;
+pub fn singleton_map(vm: mut Vm, key: Ref, value: Ref) -> Ref ! Thrown {
+    let o = vm.new_with(SINGLETON_MAP, Data.Table(Table.new(true, -1)))
+    let hash = try hash_of(mut vm, key)
+    if let Table(t) = mut vm.objects[usize(o.id)].data {
+        _ = t.insert(hash, key, value, false)
+    }
+    return o
+}
+
+//@ java/util/Collections.unmodifiableMap(Ljava/util/Map;)Ljava/util/Map;
+//@ java/util/Collections.unmodifiableSequencedMap(Ljava/util/SequencedMap;)Ljava/util/SequencedMap;
+pub fn unmodifiable_map(vm: mut Vm, m: Ref) -> Ref ! Thrown {
+    if (try vm.class_of(m)) == FIXED_MAP {
+        return m
+    }
+    return try view(mut vm, FIXED_MAP, m)
+}
+
+//@ java/util/Collections.unmodifiableSortedMap(Ljava/util/SortedMap;)Ljava/util/SortedMap;
+//@ java/util/Collections.unmodifiableNavigableMap(Ljava/util/NavigableMap;)Ljava/util/NavigableMap;
+pub fn unmodifiable_sorted_map(vm: mut Vm, m: Ref) -> Ref ! Thrown {
+    return try view(mut vm, FIXED_SORTED_MAP, m)
+}
+
+//@ java/util/Collections$UnmodifiableMap.size()I
+pub fn shown_size(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let of = vm.peek_r(this, 0)
+    return try (vm.hooks.map_size)(mut vm, of)
+}
+
+//@ java/util/Collections$UnmodifiableMap.get(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn shown_get(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let of = vm.peek_r(this, 0)
+    return try (vm.hooks.map_get)(mut vm, of, key)
+}
+
+//@ java/util/Collections$UnmodifiableMap.containsKey(Ljava/lang/Object;)Z
+pub fn shown_has_key(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    let of = vm.peek_r(this, 0)
+    return (try (vm.hooks.has_key)(mut vm, of, key)) != 0
+}
+
+//@ java/util/Collections$UnmodifiableMap.keySet()Ljava/util/Set;
+pub fn shown_key_set(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = vm.peek_r(this, 0)
+    let set = try (vm.hooks.key_set)(mut vm, of)
+    return try view(mut vm, FIXED_SET, set)
+}
+
+//@ java/util/Collections$UnmodifiableMap.values()Ljava/util/Collection;
+pub fn shown_values(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = vm.peek_r(this, 0)
+    let all = try (vm.hooks.values)(mut vm, of)
+    return try view(mut vm, FIXED_COLLECTION, all)
+}
+
+//@ java/util/Collections$UnmodifiableMap.entrySet()Ljava/util/Set;
+pub fn shown_entry_set(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = vm.peek_r(this, 0)
+    let set = try (vm.hooks.entry_set)(mut vm, of)
+    return try view(mut vm, FIXED_ENTRIES, set)
+}
+
+// Entries.
+
+//@ java/util/AbstractMap$SimpleEntry.<init>(Ljava/lang/Object;Ljava/lang/Object;)V
+//@ java/util/AbstractMap$SimpleImmutableEntry.<init>(Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn init_entry(vm: mut Vm, this: Ref, key: Ref, value: Ref) {
+    vm.put_r(this, ENTRY_KEY, key)
+    vm.put_r(this, ENTRY_VALUE, value)
+}
+
+//@ java/util/AbstractMap$SimpleEntry.<init>(Ljava/util/Map$Entry;)V
+//@ java/util/AbstractMap$SimpleImmutableEntry.<init>(Ljava/util/Map$Entry;)V
+pub fn init_entry_copy(vm: mut Vm, this: Ref, e: Ref) ! Thrown {
+    try vm.not_null(e)
+    let key = try (vm.hooks.get_key)(mut vm, e)
+    let value = try (vm.hooks.get_value)(mut vm, e)
+    init_entry(mut vm, this, key, value)
+}
+
+//@ java/util/Map.entry(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map$Entry;
+pub fn entry(vm: mut Vm, key: Ref, value: Ref) -> Ref ! Thrown {
+    try vm.not_null(key)
+    try vm.not_null(value)
+    return new_entry(mut vm, KEY_VALUE_HOLDER, key, value)
+}
+
+//@ java/util/Map$Entry.copyOf(Ljava/util/Map$Entry;)Ljava/util/Map$Entry;
+pub fn entry_copy(vm: mut Vm, e: Ref) -> Ref ! Thrown {
+    try vm.not_null(e)
+    if vm.is_a(e, KEY_VALUE_HOLDER) {
+        return e
+    }
+    let key = try (vm.hooks.get_key)(mut vm, e)
+    let value = try (vm.hooks.get_value)(mut vm, e)
+    return try entry(mut vm, key, value)
+}
+
+//@ java/util/Map$Entry.getKey()Ljava/lang/Object;
+pub fn entry_key(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ENTRY_KEY)
+}
+
+//@ java/util/Map$Entry.getValue()Ljava/lang/Object;
+pub fn entry_value(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ENTRY_VALUE)
+}
+
+//@ java/util/Collections$UnmodifiableEntry.getKey()Ljava/lang/Object;
+pub fn shown_entry_key(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = vm.peek_r(this, 0)
+    return try (vm.hooks.get_key)(mut vm, of)
+}
+
+//@ java/util/Collections$UnmodifiableEntry.getValue()Ljava/lang/Object;
+pub fn shown_entry_value(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = vm.peek_r(this, 0)
+    return try (vm.hooks.get_value)(mut vm, of)
+}
+
+// The map keeps a TreeMap's entry itself, so its value is only there.
+//@ java/util/AbstractMap$SimpleEntry.setValue(Ljava/lang/Object;)Ljava/lang/Object;
+//@ java/util/TreeMap$Entry.setValue(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn entry_set_value(vm: mut Vm, this: Ref, value: Ref) -> Ref {
+    let had = vm.peek_r(this, ENTRY_VALUE)
+    vm.put_r(this, ENTRY_VALUE, value)
+    return had
+}
+
+//@ java/util/HashMap$Node.setValue(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn node_set_value(vm: mut Vm, this: Ref, value: Ref) -> Ref {
+    let map = vm.peek_r(this, 2)
+    let node = vm.peek_i(this, 0)
+    // Once it's out of the map, only the entry changes.
+    if let Table(t) = mut vm.objects[usize(map.id)].data {
+        if t.entry(node) == this {
+            t.set_value(node, value)
+        }
+    }
+    return entry_set_value(mut vm, this, value)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap$MapEntry.setValue(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn weak_set_value(vm: mut Vm, this: Ref, value: Ref) -> Ref ! Thrown {
+    try vm.not_null(value)
+    let map = vm.peek_r(this, 2)
+    let key = vm.peek_r(this, ENTRY_KEY)
+    _ = try put(mut vm, map, key, value)
+    return entry_set_value(mut vm, this, value)
+}
+
+//@ java/util/Map$Entry.setValue(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn cannot_set_value(vm: mut Vm, this: Ref, _value: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if vm.is_a(this, KEY_VALUE_HOLDER) {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "not supported")
+    }
+    fail unsupported(mut vm)
+}
+
+//@ java/util/AbstractMap$SimpleEntry.toString()Ljava/lang/String;
+//@ java/util/AbstractMap$SimpleImmutableEntry.toString()Ljava/lang/String;
+//@ java/util/KeyValueHolder.toString()Ljava/lang/String;
+//@ java/util/TreeMap$Entry.toString()Ljava/lang/String;
+//@ java/util/HashMap$Node.toString()Ljava/lang/String;
+//@ java/util/concurrent/ConcurrentHashMap$MapEntry.toString()Ljava/lang/String;
+//@ java/util/Collections$UnmodifiableEntry.toString()Ljava/lang/String;
+pub fn entry_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let key = try (vm.hooks.get_key)(mut vm, this)
+    let value = try (vm.hooks.get_value)(mut vm, this)
+    let left = try text_of(mut vm, key)
+    let right = try text_of(mut vm, value)
+    return vm.new_text("{left}={right}")
+}
+
+//@ java/util/AbstractMap$SimpleEntry.hashCode()I
+//@ java/util/AbstractMap$SimpleImmutableEntry.hashCode()I
+//@ java/util/KeyValueHolder.hashCode()I
+//@ java/util/TreeMap$Entry.hashCode()I
+//@ java/util/HashMap$Node.hashCode()I
+//@ java/util/concurrent/ConcurrentHashMap$MapEntry.hashCode()I
+//@ java/util/Collections$UnmodifiableEntry.hashCode()I
+pub fn entry_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let key = try (vm.hooks.get_key)(mut vm, this)
+    let value = try (vm.hooks.get_value)(mut vm, this)
+    return (try hash_of(mut vm, key)) ^ (try hash_of(mut vm, value))
+}
+
+//@ java/util/AbstractMap$SimpleEntry.equals(Ljava/lang/Object;)Z
+//@ java/util/AbstractMap$SimpleImmutableEntry.equals(Ljava/lang/Object;)Z
+//@ java/util/KeyValueHolder.equals(Ljava/lang/Object;)Z
+//@ java/util/TreeMap$Entry.equals(Ljava/lang/Object;)Z
+//@ java/util/HashMap$Node.equals(Ljava/lang/Object;)Z
+//@ java/util/concurrent/ConcurrentHashMap$MapEntry.equals(Ljava/lang/Object;)Z
+//@ java/util/Collections$UnmodifiableEntry.equals(Ljava/lang/Object;)Z
+pub fn entry_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if this == other {
+        return true
+    }
+    if not vm.is_a(other, MAP_ENTRY) {
+        return false
+    }
+    let key = try (vm.hooks.get_key)(mut vm, this)
+    let other_key = try (vm.hooks.get_key)(mut vm, other)
+    if not (try same(mut vm, key, other_key)) {
+        return false
+    }
+    let value = try (vm.hooks.get_value)(mut vm, this)
+    let other_value = try (vm.hooks.get_value)(mut vm, other)
+    return try same(mut vm, value, other_value)
+}

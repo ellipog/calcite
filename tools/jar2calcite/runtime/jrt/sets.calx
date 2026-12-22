@@ -1,0 +1,618 @@
+module jrt.sets
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CONCURRENT_HASH_MAP, EMPTY_SET, FIXED_SET, FIXED_SORTED_SET, HASH_MAP, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, KEY_SET, KEY_SET_VIEW, LINKED_HASH_SET, MAP_ENTRY, OBJECT_ARRAY, SET, SET_FROM_MAP, SET_N, SINGLETON_SET, SORTED, VALUES}
+import jrt.data.{Data}
+import jrt.iterators.{ENTRIES, KEYS, SHOWN, VALUES_OF, array_items, changes_of, elements, gathered, no_element, part_iterator, table_iterator, table_part, unsupported, was_changed}
+import jrt.lists.{contains_all, for_each, remove_all, shallow}
+import jrt.maps.{nodes_of, table_put_if_absent}
+import jrt.object.{box_bool, find_hashed, find_key, hash_of, same, table_remove, text_of}
+import jrt.table.{Table, capacity_for}
+import jrt.trees.{tree_iterator}
+import jrt.vm.{Vm}
+
+// `Set`: the hash sets, the sets that never change, and the sets and collections that show a map.
+// TreeSet and EnumSet are in `jrt.trees`.
+
+fn put_table(vm: mut Vm, this: Ref, table: own Table) {
+    vm.objects[usize(this.id)].data = Data.Table(table)
+}
+
+fn has_table(vm: Vm, o: Ref) -> bool {
+    return match vm.objects[usize(o.id)].data {
+        Table(_) => true,
+        _ => false,
+    }
+}
+
+fn illegal(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+}
+
+// Adds to the hash table of a set, whose values are null, and says if it's new.
+fn add_key(vm: mut Vm, set: Ref, x: Ref) -> bool ! Thrown {
+    let hash = try hash_of(mut vm, x)
+    if (try find_hashed(mut vm, set, x, hash)) >= 0 {
+        return false
+    }
+    if let Table(t) = mut vm.objects[usize(set.id)].data {
+        _ = t.insert(hash, x, NULL, false)
+    }
+    return true
+}
+
+// Constructors.
+
+//@ java/util/HashSet.<init>()V
+pub fn init(vm: mut Vm, this: Ref) {
+    put_table(mut vm, this, Table.new(false, -1))
+}
+
+//@ java/util/LinkedHashSet.<init>()V
+pub fn init_linked(vm: mut Vm, this: Ref) {
+    put_table(mut vm, this, Table.new(true, -1))
+}
+
+fn init_sized(vm: mut Vm, this: Ref, capacity: i32, load: f32, linked: bool) ! Thrown {
+    if capacity < 0 {
+        fail illegal(mut vm, "Illegal initial capacity: {capacity}")
+    }
+    if not (load > 0.0) {
+        fail illegal(mut vm, "Illegal load factor: {load}")
+    }
+    put_table(mut vm, this, Table.with_load(linked, capacity, load, false))
+}
+
+//@ java/util/HashSet.<init>(I)V
+pub fn init_capacity(vm: mut Vm, this: Ref, capacity: i32) ! Thrown {
+    try init_sized(mut vm, this, capacity, 0.75, false)
+}
+
+//@ java/util/HashSet.<init>(IF)V
+pub fn init_load(vm: mut Vm, this: Ref, capacity: i32, load: f32) ! Thrown {
+    try init_sized(mut vm, this, capacity, load, false)
+}
+
+//@ java/util/LinkedHashSet.<init>(I)V
+pub fn init_linked_capacity(vm: mut Vm, this: Ref, capacity: i32) ! Thrown {
+    try init_sized(mut vm, this, capacity, 0.75, true)
+}
+
+//@ java/util/LinkedHashSet.<init>(IF)V
+pub fn init_linked_load(vm: mut Vm, this: Ref, capacity: i32, load: f32) ! Thrown {
+    try init_sized(mut vm, this, capacity, load, true)
+}
+
+fn init_from(vm: mut Vm, this: Ref, c: Ref, linked: bool) ! Thrown {
+    try vm.not_null(c)
+    let n = try (vm.hooks.size)(mut vm, c)
+    // Java makes room for at least 12.
+    put_table(mut vm, this, Table.new(linked, capacity_for(if n > 12 { n } else { 12 })))
+    for x in try gathered(mut vm, c) {
+        _ = try (vm.hooks.add)(mut vm, this, x)
+    }
+}
+
+//@ java/util/HashSet.<init>(Ljava/util/Collection;)V
+pub fn init_copy(vm: mut Vm, this: Ref, c: Ref) ! Thrown {
+    try init_from(mut vm, this, c, false)
+}
+
+//@ java/util/LinkedHashSet.<init>(Ljava/util/Collection;)V
+pub fn init_linked_copy(vm: mut Vm, this: Ref, c: Ref) ! Thrown {
+    try init_from(mut vm, this, c, true)
+}
+
+//@ java/util/HashSet.newHashSet(I)Ljava/util/HashSet;
+pub fn new_hash_set(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    if n < 0 {
+        fail illegal(mut vm, "Negative number of elements: {n}")
+    }
+    return vm.new_with(HASH_SET, Data.Table(Table.new(false, capacity_for(n))))
+}
+
+//@ java/util/LinkedHashSet.newLinkedHashSet(I)Ljava/util/LinkedHashSet;
+pub fn new_linked_hash_set(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    if n < 0 {
+        fail illegal(mut vm, "Negative number of elements: {n}")
+    }
+    return vm.new_with(LINKED_HASH_SET, Data.Table(Table.new(true, capacity_for(n))))
+}
+
+//@ java/util/HashSet.clone()Ljava/lang/Object;
+pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var linked = false
+    if let Table(t) = vm.objects[usize(this.id)].data {
+        linked = t.is_linked()
+    }
+    let keys = nodes_of(vm, this)
+    let made = shallow(mut vm, this)
+    var room = Table.new(linked, -1)
+    room.reserve(i32.wrap(keys.len()))
+    put_table(mut vm, made, room)
+    for (_, x) in keys {
+        _ = try add_key(mut vm, made, x)
+    }
+    return made
+}
+
+// Any set.
+
+//@ java/util/AbstractSet.hashCode()I
+pub fn hash_code(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    var h = 0
+    for x in try gathered(mut vm, this) {
+        h += try hash_of(mut vm, x)
+    }
+    return h
+}
+
+//@ java/util/AbstractSet.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if this == other {
+        return true
+    }
+    if not vm.is_a(other, SET) or (try (vm.hooks.size)(mut vm, other)) != (try (vm.hooks.size)(mut vm, this)) {
+        return false
+    }
+    // A set that doesn't take such an element doesn't have it.
+    return match contains_all(mut vm, this, other) {
+        ok(all) => all,
+        err(NullPointer) => false,
+        err(BadCast(_, _)) => false,
+        err(e) => fail e,
+    }
+}
+
+//@ java/util/AbstractSet.removeAll(Ljava/util/Collection;)Z
+pub fn set_remove_all(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
+    try vm.not_null(c)
+    if (try (vm.hooks.size)(mut vm, this)) <= (try (vm.hooks.size)(mut vm, c)) {
+        return try remove_all(mut vm, this, c)
+    }
+    var is_changed = false
+    for x in try gathered(mut vm, c) {
+        if (try (vm.hooks.remove)(mut vm, this, x)) != 0 {
+            is_changed = true
+        }
+    }
+    return is_changed
+}
+
+// Hash sets.
+
+//@ java/util/HashSet.add(Ljava/lang/Object;)Z
+pub fn add(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return try add_key(mut vm, this, x)
+}
+
+//@ java/util/HashSet.contains(Ljava/lang/Object;)Z
+//@ java/util/ImmutableCollections$SetN.contains(Ljava/lang/Object;)Z
+pub fn contains(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if x == NULL and vm.is_a(this, SET_N) {
+        fail Thrown.NullPointer
+    }
+    return (try find_key(mut vm, this, x)) >= 0
+}
+
+//@ java/util/HashSet.remove(Ljava/lang/Object;)Z
+pub fn remove(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let node = try find_key(mut vm, this, x)
+    if let Table(t) = mut vm.objects[usize(this.id)].data {
+        t.remove(node)
+    }
+    return node >= 0
+}
+
+//@ java/util/HashSet.clear()V
+pub fn clear(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if let Table(t) = mut vm.objects[usize(this.id)].data {
+        t.clear()
+    }
+}
+
+//@ java/util/HashSet.iterator()Ljava/util/Iterator;
+//@ java/util/ImmutableCollections$SetN.iterator()Ljava/util/Iterator;
+//@ java/util/Collections$EmptySet.iterator()Ljava/util/Iterator;
+//@ java/util/Collections$SingletonSet.iterator()Ljava/util/Iterator;
+pub fn iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return table_iterator(mut vm, this, KEYS)
+}
+
+// Java 21's, for a LinkedHashSet.
+
+fn end_key(vm: mut Vm, set: Ref, last: bool, take: bool) -> Ref ! Thrown {
+    try vm.not_null(set)
+    var node = -1
+    var key = NULL
+    if let Table(t) = mut vm.objects[usize(set.id)].data {
+        node = if last { t.last() } else { t.start() }
+        key = t.key(node)
+        if take {
+            t.remove(node)
+        }
+    }
+    if node < 0 {
+        fail no_element(mut vm)
+    }
+    return key
+}
+
+//@ java/util/LinkedHashSet.getFirst()Ljava/lang/Object;
+pub fn get_first(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_key(mut vm, this, false, false)
+}
+
+//@ java/util/LinkedHashSet.getLast()Ljava/lang/Object;
+pub fn get_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_key(mut vm, this, true, false)
+}
+
+//@ java/util/LinkedHashSet.removeFirst()Ljava/lang/Object;
+pub fn remove_first(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_key(mut vm, this, false, true)
+}
+
+//@ java/util/LinkedHashSet.removeLast()Ljava/lang/Object;
+pub fn remove_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_key(mut vm, this, true, true)
+}
+
+fn add_at_end(vm: mut Vm, set: Ref, x: Ref, last: bool) ! Thrown {
+    _ = try add(mut vm, set, x)
+    let node = try find_key(mut vm, set, x)
+    if let Table(t) = mut vm.objects[usize(set.id)].data {
+        t.move_to(node, last)
+    }
+}
+
+//@ java/util/LinkedHashSet.addFirst(Ljava/lang/Object;)V
+pub fn add_first(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    try add_at_end(mut vm, this, x, false)
+}
+
+//@ java/util/LinkedHashSet.addLast(Ljava/lang/Object;)V
+pub fn add_last(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    try add_at_end(mut vm, this, x, true)
+}
+
+// Sets that never change. As with `Map.of`, Java's order is another each time it starts, and here
+// it's the order they were given in.
+
+fn holding(vm: mut Vm, class: i32) -> Ref {
+    return vm.new_with(class, Data.Table(Table.new(true, -1)))
+}
+
+/// `Set.of(xs)`. `same_twice` allows an element more than once, as `copyOf` does.
+pub fn fixed_set(vm: mut Vm, xs: List<Ref>, same_twice: bool) -> Ref ! Thrown {
+    let o = holding(mut vm, SET_N)
+    for x in xs {
+        try vm.not_null(x)
+        if not (try add_key(mut vm, o, x)) and not same_twice {
+            let shown = try text_of(mut vm, x)
+            fail illegal(mut vm, "duplicate element: {shown}")
+        }
+    }
+    return o
+}
+
+//@ java/util/Set.of()Ljava/util/Set;
+pub fn of_0(vm: mut Vm) -> Ref {
+    return holding(mut vm, SET_N)
+}
+
+//@ java/util/Set.of(Ljava/lang/Object;)Ljava/util/Set;
+pub fn of_1(vm: mut Vm, a: Ref) -> Ref ! Thrown {
+    return try fixed_set(mut vm, [a], false)
+}
+
+//@ java/util/Set.of(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;
+pub fn of_2(vm: mut Vm, a: Ref, b: Ref) -> Ref ! Thrown {
+    return try fixed_set(mut vm, [a, b], false)
+}
+
+//@ java/util/Set.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;
+pub fn of_3(vm: mut Vm, a: Ref, b: Ref, c: Ref) -> Ref ! Thrown {
+    return try fixed_set(mut vm, [a, b, c], false)
+}
+
+//@ java/util/Set.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;
+pub fn of_4(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref) -> Ref ! Thrown {
+    return try fixed_set(mut vm, [a, b, c, d], false)
+}
+
+//@ java/util/Set.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;
+pub fn of_5(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref) -> Ref ! Thrown {
+    return try fixed_set(mut vm, [a, b, c, d, e], false)
+}
+
+//@ java/util/Set.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;
+pub fn of_6(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref) -> Ref ! Thrown {
+    return try fixed_set(mut vm, [a, b, c, d, e, f], false)
+}
+
+//@ java/util/Set.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;
+pub fn of_7(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref, g: Ref) -> Ref ! Thrown {
+    return try fixed_set(mut vm, [a, b, c, d, e, f, g], false)
+}
+
+//@ java/util/Set.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;
+pub fn of_8(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref, g: Ref, h: Ref) -> Ref ! Thrown {
+    return try fixed_set(mut vm, [a, b, c, d, e, f, g, h], false)
+}
+
+//@ java/util/Set.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;
+pub fn of_9(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref, g: Ref, h: Ref, i: Ref) -> Ref ! Thrown {
+    return try fixed_set(mut vm, [a, b, c, d, e, f, g, h, i], false)
+}
+
+//@ java/util/Set.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;
+pub fn of_10(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref, g: Ref, h: Ref, i: Ref, j: Ref) -> Ref ! Thrown {
+    return try fixed_set(mut vm, [a, b, c, d, e, f, g, h, i, j], false)
+}
+
+//@ java/util/Set.of([Ljava/lang/Object;)Ljava/util/Set;
+pub fn of_array(vm: mut Vm, array: Ref) -> Ref ! Thrown {
+    let xs = try array_items(vm, array)
+    return try fixed_set(mut vm, xs, false)
+}
+
+//@ java/util/Set.copyOf(Ljava/util/Collection;)Ljava/util/Set;
+pub fn copy_of(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    try vm.not_null(c)
+    if vm.is_a(c, SET_N) {
+        return c
+    }
+    let xs = try elements(mut vm, c)
+    return try fixed_set(mut vm, xs, true)
+}
+
+// `Collections`.
+
+//@ java/util/Collections.emptySet()Ljava/util/Set;
+//@ java/util/Collections.EMPTY_SET:Ljava/util/Set;
+pub fn empty_set(vm: mut Vm) -> Ref {
+    let o = vm.single(EMPTY_SET)
+    if not has_table(vm, o) {
+        put_table(mut vm, o, Table.new(true, -1))
+    }
+    return o
+}
+
+//@ java/util/Collections.singleton(Ljava/lang/Object;)Ljava/util/Set;
+pub fn singleton(vm: mut Vm, x: Ref) -> Ref ! Thrown {
+    let o = holding(mut vm, SINGLETON_SET)
+    _ = try add_key(mut vm, o, x)
+    return o
+}
+
+fn over(vm: mut Vm, class: i32, of: Ref) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_r(o, 0, of)
+    return o
+}
+
+//@ java/util/Collections.unmodifiableSet(Ljava/util/Set;)Ljava/util/Set;
+//@ java/util/Collections.unmodifiableSequencedSet(Ljava/util/SequencedSet;)Ljava/util/SequencedSet;
+pub fn unmodifiable_set(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    if (try vm.class_of(c)) == FIXED_SET {
+        return c
+    }
+    return over(mut vm, FIXED_SET, c)
+}
+
+//@ java/util/Collections.unmodifiableSortedSet(Ljava/util/SortedSet;)Ljava/util/SortedSet;
+//@ java/util/Collections.unmodifiableNavigableSet(Ljava/util/NavigableSet;)Ljava/util/NavigableSet;
+pub fn unmodifiable_sorted_set(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    try vm.not_null(c)
+    return over(mut vm, FIXED_SORTED_SET, c)
+}
+
+//@ java/util/Collections$UnmodifiableMap$UnmodifiableEntrySet.iterator()Ljava/util/Iterator;
+pub fn shown_entries_iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = vm.peek_r(this, 0)
+    let inner = try (vm.hooks.iterator)(mut vm, of)
+    return part_iterator(mut vm, inner, SHOWN, false)
+}
+
+//@ java/util/Collections$UnmodifiableMap$UnmodifiableEntrySet.toArray()[Ljava/lang/Object;
+pub fn shown_entries_array(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    // Going over the set gives entries that can't be changed, and so must the array.
+    let xs = try gathered(mut vm, this)
+    return vm.new_array_of(OBJECT_ARRAY, xs)
+}
+
+//@ java/util/Collections.newSetFromMap(Ljava/util/Map;)Ljava/util/Set;
+pub fn set_from_map(vm: mut Vm, m: Ref) -> Ref ! Thrown {
+    try vm.not_null(m)
+    if (try (vm.hooks.map_size)(mut vm, m)) != 0 {
+        fail illegal(mut vm, "Map is non-empty")
+    }
+    return over(mut vm, SET_FROM_MAP, m)
+}
+
+//@ java/util/Collections$SetFromMap.add(Ljava/lang/Object;)Z
+pub fn from_map_add(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    let of = vm.peek_r(this, 0)
+    let yes = box_bool(mut vm, true)
+    return (try (vm.hooks.map_put)(mut vm, of, x, yes)) == NULL
+}
+
+// What shows a map: its keys, its values and its entries. All of them change it, and change with it.
+
+fn map_of(vm: Vm, view: Ref) -> Ref {
+    return vm.peek_r(view, 0)
+}
+
+fn kind_of_view(vm: Vm, view: Ref) -> i32 {
+    if vm.is_a(view, KEY_SET) or vm.is_a(view, SET_FROM_MAP) {
+        return KEYS
+    }
+    return if vm.is_a(view, VALUES) { VALUES_OF } else { ENTRIES }
+}
+
+//@ java/util/HashMap$KeySet.size()I
+//@ java/util/HashMap$Values.size()I
+//@ java/util/HashMap$EntrySet.size()I
+//@ java/util/Collections$SetFromMap.size()I
+pub fn view_size(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let map = map_of(vm, this)
+    return try (vm.hooks.map_size)(mut vm, map)
+}
+
+//@ java/util/HashMap$KeySet.clear()V
+//@ java/util/HashMap$Values.clear()V
+//@ java/util/HashMap$EntrySet.clear()V
+//@ java/util/Collections$SetFromMap.clear()V
+pub fn view_clear(vm: mut Vm, this: Ref) ! Thrown {
+    let map = map_of(vm, this)
+    try (vm.hooks.map_clear)(mut vm, map)
+}
+
+//@ java/util/HashMap$KeySet.iterator()Ljava/util/Iterator;
+//@ java/util/HashMap$Values.iterator()Ljava/util/Iterator;
+//@ java/util/HashMap$EntrySet.iterator()Ljava/util/Iterator;
+//@ java/util/Collections$SetFromMap.iterator()Ljava/util/Iterator;
+pub fn view_iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let map = map_of(vm, this)
+    let what = kind_of_view(vm, this)
+    if has_table(vm, map) {
+        return table_iterator(mut vm, map, what)
+    }
+    if vm.is_a(map, SORTED) {
+        return try tree_iterator(mut vm, map, what)
+    }
+    // A plugin's own map has only its entries to go over.
+    let set = try (vm.hooks.entry_set)(mut vm, map)
+    let inner = try (vm.hooks.iterator)(mut vm, set)
+    return part_iterator(mut vm, inner, what, true)
+}
+
+//@ java/util/HashMap$KeySet.contains(Ljava/lang/Object;)Z
+//@ java/util/Collections$SetFromMap.contains(Ljava/lang/Object;)Z
+pub fn keys_contain(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    let map = map_of(vm, this)
+    return (try (vm.hooks.has_key)(mut vm, map, x)) != 0
+}
+
+//@ java/util/HashMap$KeySet.remove(Ljava/lang/Object;)Z
+//@ java/util/Collections$SetFromMap.remove(Ljava/lang/Object;)Z
+pub fn keys_remove(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    let map = map_of(vm, this)
+    if (try (vm.hooks.has_key)(mut vm, map, x)) == 0 {
+        return false
+    }
+    try take_from(mut vm, map, x)
+    return true
+}
+
+// Takes a key out of the map behind a view. A HashMap's goes to the table itself, not through a
+// plugin's own `remove`.
+fn take_from(vm: mut Vm, map: Ref, key: Ref) ! Thrown {
+    if vm.is_a(map, HASH_MAP) {
+        _ = try table_remove(mut vm, map, key)
+    } else {
+        _ = try (vm.hooks.map_remove)(mut vm, map, key)
+    }
+}
+
+// The value of `e`'s key in the map, if `e` is an entry and its key is there.
+fn has_entry(vm: mut Vm, map: Ref, e: Ref) -> bool ! Thrown {
+    if not vm.is_a(e, MAP_ENTRY) {
+        return false
+    }
+    let key = try (vm.hooks.get_key)(mut vm, e)
+    if (try (vm.hooks.has_key)(mut vm, map, key)) == 0 {
+        return false
+    }
+    let value = try (vm.hooks.get_value)(mut vm, e)
+    let there = try (vm.hooks.map_get)(mut vm, map, key)
+    return try same(mut vm, value, there)
+}
+
+//@ java/util/HashMap$EntrySet.contains(Ljava/lang/Object;)Z
+pub fn entries_contain(vm: mut Vm, this: Ref, e: Ref) -> bool ! Thrown {
+    let map = map_of(vm, this)
+    return try has_entry(mut vm, map, e)
+}
+
+//@ java/util/HashMap$EntrySet.remove(Ljava/lang/Object;)Z
+pub fn entries_remove(vm: mut Vm, this: Ref, e: Ref) -> bool ! Thrown {
+    let map = map_of(vm, this)
+    if not (try has_entry(mut vm, map, e)) {
+        return false
+    }
+    let key = try (vm.hooks.get_key)(mut vm, e)
+    try take_from(mut vm, map, key)
+    return true
+}
+
+//@ java/util/HashMap$KeySet.forEach(Ljava/util/function/Consumer;)V
+//@ java/util/HashMap$Values.forEach(Ljava/util/function/Consumer;)V
+//@ java/util/HashMap$EntrySet.forEach(Ljava/util/function/Consumer;)V
+pub fn view_for_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(f)
+    let map = map_of(vm, this)
+    if not has_table(vm, map) or vm.is_a(map, CONCURRENT_HASH_MAP) {
+        try for_each(mut vm, this, f)
+        return
+    }
+    // A HashMap's look for a change only once they've gone over them all.
+    let what = kind_of_view(vm, this)
+    let expected = changes_of(vm, map)
+    for (node, key) in nodes_of(vm, map) {
+        let x = if what == KEYS { key } else { table_part(mut vm, map, node, what) }
+        try (vm.hooks.accept)(mut vm, f, x)
+    }
+    if changes_of(vm, map) != expected {
+        fail was_changed(mut vm)
+    }
+}
+
+// ConcurrentHashMap's key set, which can add keys once it's told what value they get.
+
+//@ java/util/concurrent/ConcurrentHashMap.newKeySet()Ljava/util/concurrent/ConcurrentHashMap$KeySetView;
+pub fn new_key_set(vm: mut Vm) -> Ref {
+    return key_set_of(mut vm, Table.new_concurrent(-1, 0.75))
+}
+
+//@ java/util/concurrent/ConcurrentHashMap.newKeySet(I)Ljava/util/concurrent/ConcurrentHashMap$KeySetView;
+pub fn new_key_set_sized(vm: mut Vm, capacity: i32) -> Ref ! Thrown {
+    if capacity < 0 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    return key_set_of(mut vm, Table.new_concurrent(if capacity == 0 { 1 } else { capacity }, 0.75))
+}
+
+fn key_set_of(vm: mut Vm, table: own Table) -> Ref {
+    let map = vm.new_with(CONCURRENT_HASH_MAP, Data.Table(table))
+    let yes = box_bool(mut vm, true)
+    let o = over(mut vm, KEY_SET_VIEW, map)
+    vm.put_r(o, 1, yes)
+    return o
+}
+
+//@ java/util/concurrent/ConcurrentHashMap$KeySetView.add(Ljava/lang/Object;)Z
+pub fn key_set_add(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    let value = vm.peek_r(this, 1)
+    if value == NULL {
+        fail unsupported(mut vm)
+    }
+    let map = map_of(vm, this)
+    return (try table_put_if_absent(mut vm, map, x, value)) == NULL
+}
+
+//@ java/util/concurrent/ConcurrentHashMap$KeySetView.getMappedValue()Ljava/lang/Object;
+pub fn key_set_value(vm: Vm, this: Ref) -> Ref {
+    return vm.peek_r(this, 1)
+}
+
+//@ java/util/concurrent/ConcurrentHashMap$KeySetView.getMap()Ljava/util/concurrent/ConcurrentHashMap;
+pub fn key_set_map(vm: Vm, this: Ref) -> Ref {
+    return map_of(vm, this)
+}

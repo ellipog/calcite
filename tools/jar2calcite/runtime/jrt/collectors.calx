@@ -1,0 +1,882 @@
+module jrt.collectors
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BOX, CHARACTERISTICS, COLLECTORS_SHARED, COLLECTOR_IMPL, CONCURRENT_HASH_MAP, DOUBLE_SUMMARY_STATISTICS, HASH_MAP, HASH_SET, ILLEGAL_STATE_EXCEPTION, INT_SUMMARY_STATISTICS, LONG_SUMMARY_STATISTICS, NULL_POINTER_EXCEPTION, PARTITION}
+import jrt.data.{Data, Str}
+import jrt.functions.{compare, constant}
+import jrt.iterators.{array_items, elements, gathered}
+import jrt.lists.{fixed_list}
+import jrt.maps.{fixed_map, pairs_of}
+import jrt.object.{box_bool, box_double, box_int, box_long, hash_of, text_of}
+import jrt.optionals.{of_nullable}
+import jrt.sets.{fixed_set}
+import jrt.table.{Table}
+import jrt.vm.{Vm}
+
+// `Collectors`. A collector is a number that says which one it is and what it was made from. Three
+// functions run any of them: `start` makes what it gathers into, `add` takes one element, and
+// `finish` gives the result. A collector of the plugin's own runs through its four functions.
+
+const TO_LIST: i32 = 0
+const TO_FIXED_LIST: i32 = 1
+const TO_SET: i32 = 2
+const TO_FIXED_SET: i32 = 3
+const TO_COLLECTION: i32 = 4
+const JOINING: i32 = 5
+const COUNTING: i32 = 6
+const SUM_INT: i32 = 7
+const SUM_LONG: i32 = 8
+const SUM_DOUBLE: i32 = 9
+const MEAN_INT: i32 = 10
+const MEAN_LONG: i32 = 11
+const MEAN_DOUBLE: i32 = 12
+const STATS_INT: i32 = 13
+const STATS_LONG: i32 = 14
+const STATS_DOUBLE: i32 = 15
+const LEAST: i32 = 16
+const GREATEST: i32 = 17
+/// From a first value, and from none.
+const REDUCING: i32 = 18
+const REDUCING_ANY: i32 = 19
+const MAPPING: i32 = 20
+const FILTERING: i32 = 21
+const FLAT_MAPPING: i32 = 22
+const THEN: i32 = 23
+const GROUPING: i32 = 24
+const PARTITIONING: i32 = 25
+const TO_MAP: i32 = 26
+const TO_FIXED_MAP: i32 = 27
+const TEEING: i32 = 28
+/// The plugin's own: its supplier, accumulator and finisher or null.
+const OWN: i32 = 29
+
+fn collector(vm: mut Vm, which: i32, a: Ref, b: Ref, c: Ref, d: Ref) -> Ref {
+    let o = vm.new_object(COLLECTOR_IMPL)
+    vm.put_i(o, 0, which)
+    vm.put_r(o, 0, a)
+    vm.put_r(o, 1, b)
+    vm.put_r(o, 2, c)
+    vm.put_r(o, 3, d)
+    return o
+}
+
+fn simple(vm: mut Vm, which: i32, a: Ref) -> Ref {
+    return collector(mut vm, which, a, NULL, NULL, NULL)
+}
+
+/// `c` as one of the library's, with a plugin's own asked for its functions once.
+pub fn opened(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    try vm.not_null(c)
+    if vm.is_a(c, COLLECTOR_IMPL) {
+        return c
+    }
+    let make = try (vm.hooks.supplier)(mut vm, c)
+    let take = try (vm.hooks.accumulator)(mut vm, c)
+    let about = try (vm.hooks.characteristics)(mut vm, c)
+    let identity = characteristic(mut vm, "IDENTITY_FINISH")
+    // Java never asks for the finisher of one that says it does nothing.
+    let last = if (try elements(mut vm, about)).contains(identity) { NULL } else { try (vm.hooks.finisher)(mut vm, c) }
+    return collector(mut vm, OWN, make, take, last, NULL)
+}
+
+//@ java/util/stream/Collector$Characteristics.*:Ljava/util/stream/Collector$Characteristics;
+pub fn characteristic(vm: mut Vm, name: String) -> Ref {
+    let shared = vm.single(COLLECTORS_SHARED)
+    let at: usize = match name {
+        "CONCURRENT" => 0,
+        "UNORDERED" => 1,
+        _ => 2,
+    }
+    if vm.peek_r(shared, at) == NULL {
+        let o = vm.new_object(CHARACTERISTICS)
+        let text = vm.new_text(name.copy())
+        vm.put_r(o, 0, text)
+        vm.put_r(shared, at, o)
+    }
+    return vm.peek_r(shared, at)
+}
+
+//@ java/util/stream/Collector$Characteristics.toString()Ljava/lang/String;
+//@ java/util/stream/Collector$Characteristics.name()Ljava/lang/String;
+pub fn characteristic_name(vm: Vm, this: Ref) -> Ref {
+    return vm.peek_r(this, 0)
+}
+
+// Making them.
+
+//@ java/util/stream/Collectors.toList()Ljava/util/stream/Collector;
+pub fn to_list(vm: mut Vm) -> Ref {
+    return simple(mut vm, TO_LIST, NULL)
+}
+
+//@ java/util/stream/Collectors.toUnmodifiableList()Ljava/util/stream/Collector;
+pub fn to_fixed_list(vm: mut Vm) -> Ref {
+    return simple(mut vm, TO_FIXED_LIST, NULL)
+}
+
+//@ java/util/stream/Collectors.toSet()Ljava/util/stream/Collector;
+pub fn to_set(vm: mut Vm) -> Ref {
+    return simple(mut vm, TO_SET, NULL)
+}
+
+//@ java/util/stream/Collectors.toUnmodifiableSet()Ljava/util/stream/Collector;
+pub fn to_fixed_set(vm: mut Vm) -> Ref {
+    return simple(mut vm, TO_FIXED_SET, NULL)
+}
+
+//@ java/util/stream/Collectors.toCollection(Ljava/util/function/Supplier;)Ljava/util/stream/Collector;
+pub fn to_collection(vm: mut Vm, make: Ref) -> Ref {
+    return simple(mut vm, TO_COLLECTION, make)
+}
+
+//@ java/util/stream/Collectors.joining(Ljava/lang/CharSequence;Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/util/stream/Collector;
+pub fn joining_all(vm: mut Vm, between: Ref, before: Ref, after: Ref) -> Ref ! Thrown {
+    try vm.not_null(between)
+    try vm.not_null(before)
+    try vm.not_null(after)
+    return collector(mut vm, JOINING, between, before, after, NULL)
+}
+
+//@ java/util/stream/Collectors.joining(Ljava/lang/CharSequence;)Ljava/util/stream/Collector;
+pub fn joining_with(vm: mut Vm, between: Ref) -> Ref ! Thrown {
+    let nothing = vm.new_text("")
+    return try joining_all(mut vm, between, nothing, nothing)
+}
+
+//@ java/util/stream/Collectors.joining()Ljava/util/stream/Collector;
+pub fn joining(vm: mut Vm) -> Ref ! Thrown {
+    let nothing = vm.new_text("")
+    return try joining_with(mut vm, nothing)
+}
+
+//@ java/util/stream/Collectors.counting()Ljava/util/stream/Collector;
+pub fn counting(vm: mut Vm) -> Ref {
+    return simple(mut vm, COUNTING, NULL)
+}
+
+//@ java/util/stream/Collectors.summingInt(Ljava/util/function/ToIntFunction;)Ljava/util/stream/Collector;
+pub fn summing_int(vm: mut Vm, f: Ref) -> Ref {
+    return simple(mut vm, SUM_INT, f)
+}
+
+//@ java/util/stream/Collectors.summingLong(Ljava/util/function/ToLongFunction;)Ljava/util/stream/Collector;
+pub fn summing_long(vm: mut Vm, f: Ref) -> Ref {
+    return simple(mut vm, SUM_LONG, f)
+}
+
+//@ java/util/stream/Collectors.summingDouble(Ljava/util/function/ToDoubleFunction;)Ljava/util/stream/Collector;
+pub fn summing_double(vm: mut Vm, f: Ref) -> Ref {
+    return simple(mut vm, SUM_DOUBLE, f)
+}
+
+//@ java/util/stream/Collectors.averagingInt(Ljava/util/function/ToIntFunction;)Ljava/util/stream/Collector;
+pub fn averaging_int(vm: mut Vm, f: Ref) -> Ref {
+    return simple(mut vm, MEAN_INT, f)
+}
+
+//@ java/util/stream/Collectors.averagingLong(Ljava/util/function/ToLongFunction;)Ljava/util/stream/Collector;
+pub fn averaging_long(vm: mut Vm, f: Ref) -> Ref {
+    return simple(mut vm, MEAN_LONG, f)
+}
+
+//@ java/util/stream/Collectors.averagingDouble(Ljava/util/function/ToDoubleFunction;)Ljava/util/stream/Collector;
+pub fn averaging_double(vm: mut Vm, f: Ref) -> Ref {
+    return simple(mut vm, MEAN_DOUBLE, f)
+}
+
+//@ java/util/stream/Collectors.summarizingInt(Ljava/util/function/ToIntFunction;)Ljava/util/stream/Collector;
+pub fn summarizing_int(vm: mut Vm, f: Ref) -> Ref {
+    return simple(mut vm, STATS_INT, f)
+}
+
+//@ java/util/stream/Collectors.summarizingLong(Ljava/util/function/ToLongFunction;)Ljava/util/stream/Collector;
+pub fn summarizing_long(vm: mut Vm, f: Ref) -> Ref {
+    return simple(mut vm, STATS_LONG, f)
+}
+
+//@ java/util/stream/Collectors.summarizingDouble(Ljava/util/function/ToDoubleFunction;)Ljava/util/stream/Collector;
+pub fn summarizing_double(vm: mut Vm, f: Ref) -> Ref {
+    return simple(mut vm, STATS_DOUBLE, f)
+}
+
+//@ java/util/stream/Collectors.minBy(Ljava/util/Comparator;)Ljava/util/stream/Collector;
+pub fn min_by(vm: mut Vm, order: Ref) -> Ref ! Thrown {
+    try vm.not_null(order)
+    return simple(mut vm, LEAST, order)
+}
+
+//@ java/util/stream/Collectors.maxBy(Ljava/util/Comparator;)Ljava/util/stream/Collector;
+pub fn max_by(vm: mut Vm, order: Ref) -> Ref ! Thrown {
+    try vm.not_null(order)
+    return simple(mut vm, GREATEST, order)
+}
+
+//@ java/util/stream/Collectors.reducing(Ljava/lang/Object;Ljava/util/function/BinaryOperator;)Ljava/util/stream/Collector;
+pub fn reducing(vm: mut Vm, first: Ref, f: Ref) -> Ref {
+    return collector(mut vm, REDUCING, first, f, NULL, NULL)
+}
+
+//@ java/util/stream/Collectors.reducing(Ljava/lang/Object;Ljava/util/function/Function;Ljava/util/function/BinaryOperator;)Ljava/util/stream/Collector;
+pub fn reducing_mapped(vm: mut Vm, first: Ref, map: Ref, f: Ref) -> Ref {
+    return collector(mut vm, REDUCING, first, f, map, NULL)
+}
+
+//@ java/util/stream/Collectors.reducing(Ljava/util/function/BinaryOperator;)Ljava/util/stream/Collector;
+pub fn reducing_any(vm: mut Vm, f: Ref) -> Ref {
+    return simple(mut vm, REDUCING_ANY, f)
+}
+
+//@ java/util/stream/Collectors.mapping(Ljava/util/function/Function;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;
+pub fn mapping(vm: mut Vm, f: Ref, then: Ref) -> Ref ! Thrown {
+    let next = try opened(mut vm, then)
+    return collector(mut vm, MAPPING, f, next, NULL, NULL)
+}
+
+//@ java/util/stream/Collectors.filtering(Ljava/util/function/Predicate;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;
+pub fn filtering(vm: mut Vm, f: Ref, then: Ref) -> Ref ! Thrown {
+    let next = try opened(mut vm, then)
+    return collector(mut vm, FILTERING, f, next, NULL, NULL)
+}
+
+//@ java/util/stream/Collectors.flatMapping(Ljava/util/function/Function;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;
+pub fn flat_mapping(vm: mut Vm, f: Ref, then: Ref) -> Ref ! Thrown {
+    let next = try opened(mut vm, then)
+    return collector(mut vm, FLAT_MAPPING, f, next, NULL, NULL)
+}
+
+//@ java/util/stream/Collectors.collectingAndThen(Ljava/util/stream/Collector;Ljava/util/function/Function;)Ljava/util/stream/Collector;
+pub fn collecting_and_then(vm: mut Vm, first: Ref, f: Ref) -> Ref ! Thrown {
+    let next = try opened(mut vm, first)
+    return collector(mut vm, THEN, f, next, NULL, NULL)
+}
+
+//@ java/util/stream/Collectors.groupingBy(Ljava/util/function/Function;)Ljava/util/stream/Collector;
+pub fn grouping_by(vm: mut Vm, key: Ref) -> Ref {
+    let lists = to_list(mut vm)
+    return collector(mut vm, GROUPING, key, lists, NULL, NULL)
+}
+
+//@ java/util/stream/Collectors.groupingBy(Ljava/util/function/Function;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;
+pub fn grouping_by_then(vm: mut Vm, key: Ref, then: Ref) -> Ref ! Thrown {
+    let next = try opened(mut vm, then)
+    return collector(mut vm, GROUPING, key, next, NULL, NULL)
+}
+
+//@ java/util/stream/Collectors.groupingBy(Ljava/util/function/Function;Ljava/util/function/Supplier;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;
+//@ java/util/stream/Collectors.groupingByConcurrent(Ljava/util/function/Function;Ljava/util/function/Supplier;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;
+pub fn grouping_by_in(vm: mut Vm, key: Ref, make: Ref, then: Ref) -> Ref ! Thrown {
+    let next = try opened(mut vm, then)
+    return collector(mut vm, GROUPING, key, next, make, NULL)
+}
+
+// A supplier's place holds a class instead for a ConcurrentHashMap, which has no supplier here.
+fn concurrent_class(vm: mut Vm) -> Ref {
+    return vm.class_object(CONCURRENT_HASH_MAP)
+}
+
+//@ java/util/stream/Collectors.groupingByConcurrent(Ljava/util/function/Function;)Ljava/util/stream/Collector;
+pub fn grouping_by_concurrent(vm: mut Vm, key: Ref) -> Ref {
+    let lists = to_list(mut vm)
+    let class = concurrent_class(mut vm)
+    return collector(mut vm, GROUPING, key, lists, class, NULL)
+}
+
+//@ java/util/stream/Collectors.groupingByConcurrent(Ljava/util/function/Function;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;
+pub fn grouping_by_concurrent_then(vm: mut Vm, key: Ref, then: Ref) -> Ref ! Thrown {
+    let next = try opened(mut vm, then)
+    let class = concurrent_class(mut vm)
+    return collector(mut vm, GROUPING, key, next, class, NULL)
+}
+
+//@ java/util/stream/Collectors.partitioningBy(Ljava/util/function/Predicate;)Ljava/util/stream/Collector;
+pub fn partitioning_by(vm: mut Vm, f: Ref) -> Ref {
+    let lists = to_list(mut vm)
+    return collector(mut vm, PARTITIONING, f, lists, NULL, NULL)
+}
+
+//@ java/util/stream/Collectors.partitioningBy(Ljava/util/function/Predicate;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;
+pub fn partitioning_by_then(vm: mut Vm, f: Ref, then: Ref) -> Ref ! Thrown {
+    let next = try opened(mut vm, then)
+    return collector(mut vm, PARTITIONING, f, next, NULL, NULL)
+}
+
+//@ java/util/stream/Collectors.toMap(Ljava/util/function/Function;Ljava/util/function/Function;)Ljava/util/stream/Collector;
+pub fn to_map(vm: mut Vm, key: Ref, value: Ref) -> Ref ! Thrown {
+    try vm.not_null(key)
+    try vm.not_null(value)
+    return collector(mut vm, TO_MAP, key, value, NULL, NULL)
+}
+
+//@ java/util/stream/Collectors.toMap(Ljava/util/function/Function;Ljava/util/function/Function;Ljava/util/function/BinaryOperator;)Ljava/util/stream/Collector;
+pub fn to_map_merging(vm: mut Vm, key: Ref, value: Ref, merge: Ref) -> Ref {
+    return collector(mut vm, TO_MAP, key, value, merge, NULL)
+}
+
+//@ java/util/stream/Collectors.toMap(Ljava/util/function/Function;Ljava/util/function/Function;Ljava/util/function/BinaryOperator;Ljava/util/function/Supplier;)Ljava/util/stream/Collector;
+//@ java/util/stream/Collectors.toConcurrentMap(Ljava/util/function/Function;Ljava/util/function/Function;Ljava/util/function/BinaryOperator;Ljava/util/function/Supplier;)Ljava/util/stream/Collector;
+pub fn to_map_in(vm: mut Vm, key: Ref, value: Ref, merge: Ref, make: Ref) -> Ref {
+    return collector(mut vm, TO_MAP, key, value, merge, make)
+}
+
+//@ java/util/stream/Collectors.toConcurrentMap(Ljava/util/function/Function;Ljava/util/function/Function;)Ljava/util/stream/Collector;
+pub fn to_concurrent_map(vm: mut Vm, key: Ref, value: Ref) -> Ref ! Thrown {
+    try vm.not_null(key)
+    try vm.not_null(value)
+    let class = concurrent_class(mut vm)
+    return collector(mut vm, TO_MAP, key, value, NULL, class)
+}
+
+//@ java/util/stream/Collectors.toConcurrentMap(Ljava/util/function/Function;Ljava/util/function/Function;Ljava/util/function/BinaryOperator;)Ljava/util/stream/Collector;
+pub fn to_concurrent_map_merging(vm: mut Vm, key: Ref, value: Ref, merge: Ref) -> Ref {
+    let class = concurrent_class(mut vm)
+    return collector(mut vm, TO_MAP, key, value, merge, class)
+}
+
+//@ java/util/stream/Collectors.toUnmodifiableMap(Ljava/util/function/Function;Ljava/util/function/Function;)Ljava/util/stream/Collector;
+pub fn to_fixed_map(vm: mut Vm, key: Ref, value: Ref) -> Ref ! Thrown {
+    try vm.not_null(key)
+    try vm.not_null(value)
+    return collector(mut vm, TO_FIXED_MAP, key, value, NULL, NULL)
+}
+
+//@ java/util/stream/Collectors.toUnmodifiableMap(Ljava/util/function/Function;Ljava/util/function/Function;Ljava/util/function/BinaryOperator;)Ljava/util/stream/Collector;
+pub fn to_fixed_map_merging(vm: mut Vm, key: Ref, value: Ref, merge: Ref) -> Ref ! Thrown {
+    try vm.not_null(key)
+    try vm.not_null(value)
+    try vm.not_null(merge)
+    return collector(mut vm, TO_FIXED_MAP, key, value, merge, NULL)
+}
+
+//@ java/util/stream/Collectors.teeing(Ljava/util/stream/Collector;Ljava/util/stream/Collector;Ljava/util/function/BiFunction;)Ljava/util/stream/Collector;
+pub fn teeing(vm: mut Vm, first: Ref, second: Ref, join: Ref) -> Ref ! Thrown {
+    let a = try opened(mut vm, first)
+    let b = try opened(mut vm, second)
+    try vm.not_null(join)
+    return collector(mut vm, TEEING, a, b, join, NULL)
+}
+
+//@ java/util/stream/Collector.of(Ljava/util/function/Supplier;Ljava/util/function/BiConsumer;Ljava/util/function/BinaryOperator;[Ljava/util/stream/Collector$Characteristics;)Ljava/util/stream/Collector;
+pub fn of(vm: mut Vm, make: Ref, take: Ref, join: Ref, about: Ref) -> Ref ! Thrown {
+    try vm.not_null(make)
+    try vm.not_null(take)
+    try vm.not_null(join)
+    _ = try array_items(vm, about)
+    return collector(mut vm, OWN, make, take, NULL, NULL)
+}
+
+//@ java/util/stream/Collector.of(Ljava/util/function/Supplier;Ljava/util/function/BiConsumer;Ljava/util/function/BinaryOperator;Ljava/util/function/Function;[Ljava/util/stream/Collector$Characteristics;)Ljava/util/stream/Collector;
+pub fn of_finished(vm: mut Vm, make: Ref, take: Ref, join: Ref, last: Ref, about: Ref) -> Ref ! Thrown {
+    try vm.not_null(make)
+    try vm.not_null(take)
+    try vm.not_null(join)
+    try vm.not_null(last)
+    _ = try array_items(vm, about)
+    return collector(mut vm, OWN, make, take, last, NULL)
+}
+
+// Running them.
+
+// The places of a `BOX`'s numbers. A sum of doubles takes three: the sum, what rounding took from
+// it, and the plain sum for when that comes out as NaN.
+const COUNT: usize = 0
+const SUM: usize = 1
+
+/// Adds a double to the sum at `at`, as Java does it: with what each step rounded off.
+pub fn add_double(vm: mut Vm, o: Ref, at: usize, v: f64) {
+    let sum = vm.peek_d(o, at)
+    let y = v - vm.peek_d(o, at + 1)
+    let next = sum + y
+    let lost = (next - sum) - y
+    let plain = vm.peek_d(o, at + 2) + v
+    vm.put_d(o, at, next)
+    vm.put_d(o, at + 1, lost)
+    vm.put_d(o, at + 2, plain)
+}
+
+/// The sum `add_double` kept.
+pub fn double_sum(vm: Vm, o: Ref, at: usize) -> f64 {
+    let sum = vm.peek_d(o, at) - vm.peek_d(o, at + 1)
+    let plain = vm.peek_d(o, at + 2)
+    return if sum.is_nan() and plain.is_infinite() { plain } else { sum }
+}
+
+fn new_map(vm: mut Vm, make: Ref) -> Ref ! Thrown {
+    if make == NULL {
+        return vm.new_with(HASH_MAP, Data.Table(Table.new(false, -1)))
+    }
+    if make == concurrent_class(mut vm) {
+        return vm.new_with(CONCURRENT_HASH_MAP, Data.Table(Table.new_concurrent(-1, 0.75)))
+    }
+    return try (vm.hooks.supply)(mut vm, make)
+}
+
+fn new_statistics(vm: mut Vm, class: i32) -> Ref {
+    let o = vm.new_object(class)
+    init_statistics(mut vm, o)
+    return o
+}
+
+/// What an opened collector gathers into.
+pub fn start(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    let a = vm.peek_r(c, 0)
+    let b = vm.peek_r(c, 1)
+    match vm.peek_i(c, 0) {
+        TO_LIST | TO_FIXED_LIST => return vm.new_list([]),
+        TO_SET | TO_FIXED_SET => return vm.new_with(HASH_SET, Data.Table(Table.new(false, -1))),
+        TO_COLLECTION | OWN => return try (vm.hooks.supply)(mut vm, a),
+        JOINING => return vm.new_with(BOX, Data.Text(Str.new(""))),
+        STATS_INT => return new_statistics(mut vm, INT_SUMMARY_STATISTICS),
+        STATS_LONG => return new_statistics(mut vm, LONG_SUMMARY_STATISTICS),
+        STATS_DOUBLE => return new_statistics(mut vm, DOUBLE_SUMMARY_STATISTICS),
+        REDUCING => {
+            let o = vm.new_object(BOX)
+            vm.put_r(o, 0, a)
+            return o
+        },
+        MAPPING | FILTERING | FLAT_MAPPING | THEN => return try start(mut vm, b),
+        GROUPING => {
+            let make = vm.peek_r(c, 2)
+            return try new_map(mut vm, make)
+        },
+        TO_MAP | TO_FIXED_MAP => {
+            let make = vm.peek_r(c, 3)
+            return try new_map(mut vm, make)
+        },
+        PARTITIONING => {
+            let no = try start(mut vm, b)
+            let yes = try start(mut vm, b)
+            let o = vm.new_object(BOX)
+            vm.put_r(o, 0, no)
+            vm.put_r(o, 1, yes)
+            return o
+        },
+        TEEING => {
+            let first = try start(mut vm, a)
+            let second = try start(mut vm, b)
+            let o = vm.new_object(BOX)
+            vm.put_r(o, 0, first)
+            vm.put_r(o, 1, second)
+            return o
+        },
+        _ => return vm.new_object(BOX),
+    }
+}
+
+fn count_one(vm: mut Vm, o: Ref) {
+    let n = vm.peek_l(o, COUNT)
+    vm.put_l(o, COUNT, n + 1)
+}
+
+/// Takes one element.
+pub fn add(vm: mut Vm, c: Ref, into: Ref, x: Ref) ! Thrown {
+    let a = vm.peek_r(c, 0)
+    let b = vm.peek_r(c, 1)
+    let which = vm.peek_i(c, 0)
+    match which {
+        TO_LIST | TO_FIXED_LIST | TO_SET | TO_FIXED_SET | TO_COLLECTION => _ = try (vm.hooks.add)(mut vm, into, x),
+        OWN => try (vm.hooks.accept_two)(mut vm, b, into, x),
+        JOINING => {
+            let between = if vm.peek_l(into, COUNT) > 0 { try text_of(mut vm, a) } else { String() }
+            let shown = try text_of(mut vm, x)
+            if let Text(s) = mut vm.objects[usize(into.id)].data {
+                s.text.push_str(between)
+                s.text.push_str(shown)
+                s.units += i32.wrap(between.utf16_len() + shown.utf16_len())
+            }
+            count_one(mut vm, into)
+        },
+        COUNTING => count_one(mut vm, into),
+        SUM_INT | MEAN_INT => {
+            let v = try (vm.hooks.to_int)(mut vm, a, x)
+            let sum = vm.peek_l(into, SUM)
+            vm.put_l(into, SUM, sum + i64(v))
+            count_one(mut vm, into)
+        },
+        SUM_LONG | MEAN_LONG => {
+            let v = try (vm.hooks.to_long)(mut vm, a, x)
+            let sum = vm.peek_l(into, SUM)
+            vm.put_l(into, SUM, sum + v)
+            count_one(mut vm, into)
+        },
+        SUM_DOUBLE | MEAN_DOUBLE => {
+            let v = try (vm.hooks.to_double)(mut vm, a, x)
+            add_double(mut vm, into, SUM, v)
+            count_one(mut vm, into)
+        },
+        STATS_INT => {
+            let v = try (vm.hooks.to_int)(mut vm, a, x)
+            accept_int(mut vm, into, v)
+        },
+        STATS_LONG => {
+            let v = try (vm.hooks.to_long)(mut vm, a, x)
+            accept_long(mut vm, into, v)
+        },
+        STATS_DOUBLE => {
+            let v = try (vm.hooks.to_double)(mut vm, a, x)
+            accept_double(mut vm, into, v)
+        },
+        LEAST | GREATEST | REDUCING_ANY => {
+            let had = vm.peek_r(into, 0)
+            var now = x
+            if vm.peek_l(into, COUNT) > 0 {
+                if which == REDUCING_ANY {
+                    now = try (vm.hooks.apply_two)(mut vm, a, had, x)
+                } else {
+                    let way = try compare(mut vm, a, had, x)
+                    now = if (which == LEAST and way <= 0) or (which == GREATEST and way >= 0) { had } else { x }
+                }
+            }
+            vm.put_r(into, 0, now)
+            count_one(mut vm, into)
+        },
+        REDUCING => {
+            let map = vm.peek_r(c, 2)
+            let y = if map == NULL { x } else { try (vm.hooks.apply)(mut vm, map, x) }
+            let had = vm.peek_r(into, 0)
+            let now = try (vm.hooks.apply_two)(mut vm, b, had, y)
+            vm.put_r(into, 0, now)
+        },
+        MAPPING => {
+            let y = try (vm.hooks.apply)(mut vm, a, x)
+            try add(mut vm, b, into, y)
+        },
+        FILTERING => {
+            if (try (vm.hooks.test_one)(mut vm, a, x)) != 0 {
+                try add(mut vm, b, into, x)
+            }
+        },
+        FLAT_MAPPING => {
+            let inner = try (vm.hooks.apply)(mut vm, a, x)
+            if inner != NULL {
+                let it = try (vm.hooks.stream_iterator)(mut vm, inner)
+                while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+                    let y = try (vm.hooks.next)(mut vm, it)
+                    try add(mut vm, b, into, y)
+                }
+                try (vm.hooks.close_stream)(mut vm, inner)
+            }
+        },
+        THEN => try add(mut vm, b, into, x),
+        GROUPING => {
+            let key = try (vm.hooks.apply)(mut vm, a, x)
+            if key == NULL {
+                fail vm.raise(NULL_POINTER_EXCEPTION, "element cannot be mapped to a null key")
+            }
+            var group = try (vm.hooks.map_get)(mut vm, into, key)
+            if group == NULL {
+                group = try start(mut vm, b)
+                // Java adds a group with `computeIfAbsent`, which puts it elsewhere in its bin than
+                // `put` would.
+                let give = constant(mut vm, group)
+                _ = try (vm.hooks.compute_absent)(mut vm, into, key, give)
+            }
+            try add(mut vm, b, group, x)
+        },
+        PARTITIONING => {
+            let side: usize = if (try (vm.hooks.test_one)(mut vm, a, x)) != 0 { 1 } else { 0 }
+            let part = vm.peek_r(into, side)
+            try add(mut vm, b, part, x)
+        },
+        TO_MAP | TO_FIXED_MAP => try add_pair(mut vm, c, into, x),
+        _ => {
+            let first = vm.peek_r(into, 0)
+            let second = vm.peek_r(into, 1)
+            try add(mut vm, a, first, x)
+            try add(mut vm, b, second, x)
+        },
+    }
+}
+
+fn add_pair(vm: mut Vm, c: Ref, map: Ref, x: Ref) ! Thrown {
+    let key_of = vm.peek_r(c, 0)
+    let value_of = vm.peek_r(c, 1)
+    let merge = vm.peek_r(c, 2)
+    let key = try (vm.hooks.apply)(mut vm, key_of, x)
+    let value = try (vm.hooks.apply)(mut vm, value_of, x)
+    if merge != NULL {
+        _ = try (vm.hooks.merge)(mut vm, map, key, value, merge)
+        return
+    }
+    try vm.not_null(value)
+    let had = try (vm.hooks.map_get)(mut vm, map, key)
+    if had == NULL {
+        _ = try (vm.hooks.map_put)(mut vm, map, key, value)
+        return
+    }
+    let k = try text_of(mut vm, key)
+    let u = try text_of(mut vm, had)
+    let v = try text_of(mut vm, value)
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Duplicate key {k} (attempted merging values {u} and {v})")
+}
+
+fn mean(vm: Vm, into: Ref, sum: f64) -> f64 {
+    let n = vm.peek_l(into, COUNT)
+    return if n == 0 { 0.0 } else { sum / f64.nearest(n) }
+}
+
+/// The result.
+pub fn finish(vm: mut Vm, c: Ref, from: Ref) -> Ref ! Thrown {
+    let a = vm.peek_r(c, 0)
+    let b = vm.peek_r(c, 1)
+    match vm.peek_i(c, 0) {
+        TO_FIXED_LIST => {
+            let xs = try elements(mut vm, from)
+            return try fixed_list(mut vm, xs)
+        },
+        TO_FIXED_SET => {
+            let xs = try gathered(mut vm, from)
+            return try fixed_set(mut vm, xs, true)
+        },
+        JOINING => {
+            let before = try text_of(mut vm, b)
+            let last = vm.peek_r(c, 2)
+            let after = try text_of(mut vm, last)
+            let inside = try vm.text(from)
+            return vm.new_text("{before}{inside}{after}")
+        },
+        COUNTING => {
+            let n = vm.peek_l(from, COUNT)
+            return box_long(mut vm, n)
+        },
+        SUM_INT => {
+            let sum = vm.peek_i(from, SUM)
+            return box_int(mut vm, sum)
+        },
+        SUM_LONG => {
+            let sum = vm.peek_l(from, SUM)
+            return box_long(mut vm, sum)
+        },
+        SUM_DOUBLE => {
+            let sum = double_sum(vm, from, SUM)
+            return box_double(mut vm, sum)
+        },
+        MEAN_INT | MEAN_LONG => {
+            let v = mean(vm, from, f64.nearest(vm.peek_l(from, SUM)))
+            return box_double(mut vm, v)
+        },
+        MEAN_DOUBLE => {
+            let v = mean(vm, from, double_sum(vm, from, SUM))
+            return box_double(mut vm, v)
+        },
+        LEAST | GREATEST | REDUCING_ANY => {
+            let x = vm.peek_r(from, 0)
+            return of_nullable(mut vm, x)
+        },
+        REDUCING => return vm.peek_r(from, 0),
+        MAPPING | FILTERING | FLAT_MAPPING => return try finish(mut vm, b, from),
+        THEN => {
+            let x = try finish(mut vm, b, from)
+            return try (vm.hooks.apply)(mut vm, a, x)
+        },
+        OWN => {
+            let last = vm.peek_r(c, 2)
+            return if last == NULL { from } else { try (vm.hooks.apply)(mut vm, last, from) }
+        },
+        GROUPING => {
+            let set = try (vm.hooks.entry_set)(mut vm, from)
+            for e in try gathered(mut vm, set) {
+                let group = try (vm.hooks.get_value)(mut vm, e)
+                let done = try finish(mut vm, b, group)
+                if done != group {
+                    _ = try (vm.hooks.set_value)(mut vm, e, done)
+                }
+            }
+            return from
+        },
+        PARTITIONING => {
+            let o = vm.new_with(PARTITION, Data.Table(Table.new(true, -1)))
+            for side in 0usize..2usize {
+                let part = vm.peek_r(from, side)
+                let done = try finish(mut vm, b, part)
+                let key = box_bool(mut vm, side == 1)
+                let hash = try hash_of(mut vm, key)
+                if let Table(t) = mut vm.objects[usize(o.id)].data {
+                    _ = t.insert(hash, key, done, false)
+                }
+            }
+            return o
+        },
+        TO_FIXED_MAP => {
+            let pairs = try pairs_of(mut vm, from)
+            return try fixed_map(mut vm, pairs)
+        },
+        TEEING => {
+            let first = vm.peek_r(from, 0)
+            let second = vm.peek_r(from, 1)
+            let x = try finish(mut vm, a, first)
+            let y = try finish(mut vm, b, second)
+            let join = vm.peek_r(c, 2)
+            return try (vm.hooks.apply_two)(mut vm, join, x, y)
+        },
+        _ => return from,
+    }
+}
+
+// `IntSummaryStatistics` and the other two. The places of their numbers.
+
+const STAT_COUNT: usize = 0
+/// The whole numbers' sum, least and greatest.
+const STAT_SUM: usize = 1
+const STAT_MIN: usize = 2
+const STAT_MAX: usize = 3
+/// A double's sum takes three places.
+const STAT_DOUBLE_MIN: usize = 4
+const STAT_DOUBLE_MAX: usize = 5
+
+//@ java/util/IntSummaryStatistics.<init>()V
+//@ java/util/LongSummaryStatistics.<init>()V
+//@ java/util/DoubleSummaryStatistics.<init>()V
+pub fn init_statistics(vm: mut Vm, this: Ref) {
+    if vm.is_a(this, DOUBLE_SUMMARY_STATISTICS) {
+        vm.put_d(this, STAT_DOUBLE_MIN, f64.INFINITY)
+        vm.put_d(this, STAT_DOUBLE_MAX, -f64.INFINITY)
+        return
+    }
+    let is_int = vm.is_a(this, INT_SUMMARY_STATISTICS)
+    vm.put_l(this, STAT_MIN, if is_int { 2147483647i64 } else { i64.MAX })
+    vm.put_l(this, STAT_MAX, if is_int { -2147483648i64 } else { i64.MIN })
+}
+
+//@ java/util/IntSummaryStatistics.accept(I)V
+//@ java/util/LongSummaryStatistics.accept(I)V
+pub fn accept_int(vm: mut Vm, this: Ref, v: i32) {
+    accept_long(mut vm, this, i64(v))
+}
+
+//@ java/util/LongSummaryStatistics.accept(J)V
+pub fn accept_long(vm: mut Vm, this: Ref, v: i64) {
+    let n = vm.peek_l(this, STAT_COUNT)
+    let sum = vm.peek_l(this, STAT_SUM)
+    let least = vm.peek_l(this, STAT_MIN)
+    let most = vm.peek_l(this, STAT_MAX)
+    vm.put_l(this, STAT_COUNT, n + 1)
+    vm.put_l(this, STAT_SUM, sum + v)
+    vm.put_l(this, STAT_MIN, if v < least { v } else { least })
+    vm.put_l(this, STAT_MAX, if v > most { v } else { most })
+}
+
+fn end_double(a: f64, b: f64, most: bool) -> f64 {
+    let both: List<f64> = [a, b]
+    return (if most { both.max() } else { both.min() }) ?? a
+}
+
+//@ java/util/DoubleSummaryStatistics.accept(D)V
+pub fn accept_double(vm: mut Vm, this: Ref, v: f64) {
+    let n = vm.peek_l(this, STAT_COUNT)
+    vm.put_l(this, STAT_COUNT, n + 1)
+    add_double(mut vm, this, STAT_SUM, v)
+    let least = end_double(vm.peek_d(this, STAT_DOUBLE_MIN), v, false)
+    let most = end_double(vm.peek_d(this, STAT_DOUBLE_MAX), v, true)
+    vm.put_d(this, STAT_DOUBLE_MIN, least)
+    vm.put_d(this, STAT_DOUBLE_MAX, most)
+}
+
+//@ java/util/IntSummaryStatistics.combine(Ljava/util/IntSummaryStatistics;)V
+//@ java/util/LongSummaryStatistics.combine(Ljava/util/LongSummaryStatistics;)V
+pub fn combine(vm: mut Vm, this: Ref, other: Ref) ! Thrown {
+    let n = try vm.get_l(other, STAT_COUNT)
+    let sum = vm.peek_l(other, STAT_SUM) + vm.peek_l(this, STAT_SUM)
+    let count = vm.peek_l(this, STAT_COUNT) + n
+    let low = vm.peek_l(other, STAT_MIN)
+    let high = vm.peek_l(other, STAT_MAX)
+    let least = vm.peek_l(this, STAT_MIN)
+    let most = vm.peek_l(this, STAT_MAX)
+    vm.put_l(this, STAT_COUNT, count)
+    vm.put_l(this, STAT_SUM, sum)
+    vm.put_l(this, STAT_MIN, if low < least { low } else { least })
+    vm.put_l(this, STAT_MAX, if high > most { high } else { most })
+}
+
+//@ java/util/IntSummaryStatistics.getCount()J
+//@ java/util/LongSummaryStatistics.getCount()J
+//@ java/util/DoubleSummaryStatistics.getCount()J
+pub fn stat_count(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, STAT_COUNT)
+}
+
+//@ java/util/IntSummaryStatistics.getSum()J
+//@ java/util/LongSummaryStatistics.getSum()J
+pub fn stat_sum(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, STAT_SUM)
+}
+
+//@ java/util/DoubleSummaryStatistics.getSum()D
+pub fn stat_double_sum(vm: Vm, this: Ref) -> f64 ! Thrown {
+    try vm.not_null(this)
+    return double_sum(vm, this, STAT_SUM)
+}
+
+//@ java/util/IntSummaryStatistics.getMin()I
+pub fn stat_int_min(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, STAT_MIN)
+}
+
+//@ java/util/IntSummaryStatistics.getMax()I
+pub fn stat_int_max(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, STAT_MAX)
+}
+
+//@ java/util/LongSummaryStatistics.getMin()J
+pub fn stat_long_min(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, STAT_MIN)
+}
+
+//@ java/util/LongSummaryStatistics.getMax()J
+pub fn stat_long_max(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, STAT_MAX)
+}
+
+//@ java/util/DoubleSummaryStatistics.getMin()D
+pub fn stat_double_min(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return try vm.get_d(this, STAT_DOUBLE_MIN)
+}
+
+//@ java/util/DoubleSummaryStatistics.getMax()D
+pub fn stat_double_max(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return try vm.get_d(this, STAT_DOUBLE_MAX)
+}
+
+//@ java/util/IntSummaryStatistics.getAverage()D
+//@ java/util/LongSummaryStatistics.getAverage()D
+//@ java/util/DoubleSummaryStatistics.getAverage()D
+pub fn stat_average(vm: Vm, this: Ref) -> f64 ! Thrown {
+    let n = try vm.get_l(this, STAT_COUNT)
+    let sum = if vm.is_a(this, DOUBLE_SUMMARY_STATISTICS) { double_sum(vm, this, STAT_SUM) } else { f64.nearest(vm.peek_l(this, STAT_SUM)) }
+    return if n > 0 { sum / f64.nearest(n) } else { 0.0 }
+}
+
+// A double as Java's `%f` writes it: six places, from the digits `{v}` shows, with a half going up.
+fn six_places(v: f64) -> String {
+    let shown = "{v}"
+    let (whole, part) = shown.split_once(".") ?? (shown.copy(), String("0"))
+    if not v.is_finite() or part.contains("E") or part.len() <= 6 {
+        return "{v:.6}"
+    }
+    let up: i64 = if part.byte_at(6) >= b'5' { 1 } else { 0 }
+    let places = (i64.parse(part[..6].copy()) ?? 0) + up
+    let ones = whole.trim_prefix("-").copy()
+    let sign = if whole.starts_with("-") { "-" } else { "" }
+    if places == 1000000 {
+        return "{sign}{(i64.parse(ones) ?? 0) + 1}.000000"
+    }
+    return "{sign}{ones}.{places:06}"
+}
+
+//@ java/util/IntSummaryStatistics.toString()Ljava/lang/String;
+//@ java/util/LongSummaryStatistics.toString()Ljava/lang/String;
+//@ java/util/DoubleSummaryStatistics.toString()Ljava/lang/String;
+pub fn stat_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = vm.peek_l(this, STAT_COUNT)
+    let average = six_places(try stat_average(vm, this))
+    if vm.is_a(this, DOUBLE_SUMMARY_STATISTICS) {
+        let sum = six_places(double_sum(vm, this, STAT_SUM))
+        let least = six_places(vm.peek_d(this, STAT_DOUBLE_MIN))
+        let most = six_places(vm.peek_d(this, STAT_DOUBLE_MAX))
+        return vm.new_text("DoubleSummaryStatistics\{count={n}, sum={sum}, min={least}, average={average}, max={most}\}")
+    }
+    let name = if vm.is_a(this, INT_SUMMARY_STATISTICS) { "IntSummaryStatistics" } else { "LongSummaryStatistics" }
+    let sum = vm.peek_l(this, STAT_SUM)
+    let least = vm.peek_l(this, STAT_MIN)
+    let most = vm.peek_l(this, STAT_MAX)
+    return vm.new_text("{name}\{count={n}, sum={sum}, min={least}, average={average}, max={most}\}")
+}

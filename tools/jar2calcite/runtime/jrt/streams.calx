@@ -1,0 +1,1867 @@
+module jrt.streams
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, BUILDER, CONCURRENT_HASH_MAP, DOUBLE_PIPELINE, DOUBLE_SUMMARY_STATISTICS, ENTRY_SET, ENUM_MAP, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INT_PIPELINE, INT_SUMMARY_STATISTICS, KEY_SET, LINKED_LIST, LIST_N, LONG_PIPELINE, LONG_SUMMARY_STATISTICS, OBJECT_ARRAY, PRIORITY_QUEUE, REFERENCE_PIPELINE, SINK, STREAM_ITR, TREE_SET, VALUES}
+import jrt.collectors.{accept_double, accept_int, accept_long, add as add_to_collector, add_double, double_sum, finish as finish_collector, init_statistics, opened, start as start_collector}
+import jrt.data.{Data, Items}
+import jrt.functions.{compare, sorted}
+import jrt.iterators.{changes_of, gathered, held, held_at, is_ours, no_element, spliterator_iterator, was_changed}
+import jrt.lists.{fill_array, fixed_list_with_nulls}
+import jrt.object.{box_double, box_int, box_long}
+import jrt.optionals.{empty_double, empty_int, empty_long, of as optional_of, of_double, of_int, of_long, of_nullable}
+import jrt.sets.{add as add_to_set}
+import jrt.table.{Table}
+import jrt.vm.{Vm}
+
+// `java.util.stream`. A stream is a chain of steps, each an object that knows the one before it.
+// Nothing runs until a last step asks for the elements: then each step also learns the one after
+// it, and the source pushes one element at a time all the way down, so what the plugin's functions
+// do comes in Java's order. Before each element, a chain that can stop early asks its steps
+// whether they have enough.
+
+/// An element: an object, or a number as `Obj.prims` keeps it.
+struct Cell {
+    r: Ref
+    n: i64
+}
+
+const NO_CELL: Cell = Cell { r: NULL, n: 0 }
+
+// What a step's elements are.
+const REF: i32 = 0
+const INT: i32 = 1
+const LONG: i32 = 2
+const DOUBLE: i32 = 3
+
+// The places of a step's references: the steps before and after it, its function, another thing it
+// needs, its list, and what `onClose` was given, on the source.
+const UP: usize = 0
+const DOWN: usize = 1
+const F: usize = 2
+const OTHER: usize = 3
+const KEPT: usize = 4
+const CLOSERS: usize = 5
+
+// The places of its numbers. `TOP` and `STEPS` are a count or a place, and what it goes up to.
+const OP: usize = 0
+const FROM_KIND: usize = 1
+const KIND: usize = 2
+const USED: usize = 3
+const TOP: usize = 4
+const STEPS: usize = 5
+const NUMBER: usize = 6
+const DONE: usize = 7
+const SHORT: usize = 8
+
+// Sources.
+const FROM_LIST: i32 = 0
+const FROM_ARRAY: i32 = 1
+const FROM_COPY: i32 = 2
+const FROM_ITERATOR: i32 = 3
+const FROM_RANGE: i32 = 4
+const FROM_LAST: i32 = 5
+const FROM_SUPPLIER: i32 = 6
+const FROM_TWO: i32 = 7
+// Steps.
+const MAP: i32 = 10
+const FILTER: i32 = 11
+const PEEK: i32 = 12
+const FLATTEN: i32 = 13
+const LIMIT: i32 = 14
+const SKIP: i32 = 15
+const SORT: i32 = 16
+const DISTINCT: i32 = 17
+const TAKE_WHILE: i32 = 18
+const DROP_WHILE: i32 = 19
+const MAP_MULTI: i32 = 20
+const BOX_UP: i32 = 21
+const WIDEN: i32 = 22
+// Ends.
+const EACH: i32 = 30
+const GATHER: i32 = 31
+const FIRST: i32 = 32
+const MATCH: i32 = 33
+const FOLD: i32 = 34
+const COLLECT: i32 = 35
+const INTO: i32 = 36
+const COUNT: i32 = 37
+/// Hands each element to the step after a `flatMap` or a `concat`.
+const ONWARD: i32 = 38
+
+const ANY: i64 = 0
+const ALL: i64 = 1
+const NONE: i64 = 2
+
+const BY_FUNCTION: i64 = 0
+const GREATEST: i64 = 1
+const LEAST: i64 = 2
+
+fn double(n: i64) -> f64 {
+    return f64.from_bits(u64.wrap(n))
+}
+
+fn bits(v: f64) -> i64 {
+    return i64.wrap(v.to_bits())
+}
+
+fn number(n: i64) -> Cell {
+    return Cell { r: NULL, n: n }
+}
+
+fn object(r: Ref) -> Cell {
+    return Cell { r: r, n: 0 }
+}
+
+// Calling the plugin's functions, by what they take and give.
+
+fn call_map(vm: mut Vm, f: Ref, from: i32, to: i32, v: Cell) -> Cell ! Thrown {
+    match (from, to) {
+        (REF, REF) => return object(try (vm.hooks.apply)(mut vm, f, v.r)),
+        (REF, INT) => return number(i64(try (vm.hooks.to_int)(mut vm, f, v.r))),
+        (REF, LONG) => return number(try (vm.hooks.to_long)(mut vm, f, v.r)),
+        (REF, _) => return number(bits(try (vm.hooks.to_double)(mut vm, f, v.r))),
+        (INT, REF) => return object(try (vm.hooks.apply_int)(mut vm, f, i32.wrap(v.n))),
+        (INT, INT) => return number(i64(try (vm.hooks.int_to_int)(mut vm, f, i32.wrap(v.n)))),
+        (INT, LONG) => return number(try (vm.hooks.int_to_long)(mut vm, f, i32.wrap(v.n))),
+        (INT, _) => return number(bits(try (vm.hooks.int_to_double)(mut vm, f, i32.wrap(v.n)))),
+        (LONG, REF) => return object(try (vm.hooks.apply_long)(mut vm, f, v.n)),
+        (LONG, INT) => return number(i64(try (vm.hooks.long_to_int)(mut vm, f, v.n))),
+        (LONG, LONG) => return number(try (vm.hooks.long_to_long)(mut vm, f, v.n)),
+        (LONG, _) => return number(bits(try (vm.hooks.long_to_double)(mut vm, f, v.n))),
+        (_, REF) => return object(try (vm.hooks.apply_double)(mut vm, f, double(v.n))),
+        (_, INT) => return number(i64(try (vm.hooks.double_to_int)(mut vm, f, double(v.n)))),
+        (_, LONG) => return number(try (vm.hooks.double_to_long)(mut vm, f, double(v.n))),
+        _ => return number(bits(try (vm.hooks.double_to_double)(mut vm, f, double(v.n)))),
+    }
+}
+
+fn call_test(vm: mut Vm, f: Ref, kind: i32, v: Cell) -> bool ! Thrown {
+    let yes = match kind {
+        REF => try (vm.hooks.test_one)(mut vm, f, v.r),
+        INT => try (vm.hooks.test_int)(mut vm, f, i32.wrap(v.n)),
+        LONG => try (vm.hooks.test_long)(mut vm, f, v.n),
+        _ => try (vm.hooks.test_double)(mut vm, f, double(v.n)),
+    }
+    return yes != 0
+}
+
+fn call_accept(vm: mut Vm, f: Ref, kind: i32, v: Cell) ! Thrown {
+    match kind {
+        REF => try (vm.hooks.accept)(mut vm, f, v.r),
+        INT => try (vm.hooks.accept_int)(mut vm, f, i32.wrap(v.n)),
+        LONG => try (vm.hooks.accept_long)(mut vm, f, v.n),
+        _ => try (vm.hooks.accept_double)(mut vm, f, double(v.n)),
+    }
+}
+
+fn call_accept_with(vm: mut Vm, f: Ref, into: Ref, kind: i32, v: Cell) ! Thrown {
+    match kind {
+        REF => try (vm.hooks.accept_two)(mut vm, f, into, v.r),
+        INT => try (vm.hooks.accept_with_int)(mut vm, f, into, i32.wrap(v.n)),
+        LONG => try (vm.hooks.accept_with_long)(mut vm, f, into, v.n),
+        _ => try (vm.hooks.accept_with_double)(mut vm, f, into, double(v.n)),
+    }
+}
+
+fn call_join(vm: mut Vm, f: Ref, kind: i32, a: Cell, b: Cell) -> Cell ! Thrown {
+    match kind {
+        REF => return object(try (vm.hooks.apply_two)(mut vm, f, a.r, b.r)),
+        INT => return number(i64(try (vm.hooks.join_ints)(mut vm, f, i32.wrap(a.n), i32.wrap(b.n)))),
+        LONG => return number(try (vm.hooks.join_longs)(mut vm, f, a.n, b.n)),
+        _ => return number(bits(try (vm.hooks.join_doubles)(mut vm, f, double(a.n), double(b.n)))),
+    }
+}
+
+fn call_supply(vm: mut Vm, f: Ref, kind: i32) -> Cell ! Thrown {
+    match kind {
+        REF => return object(try (vm.hooks.supply)(mut vm, f)),
+        INT => return number(i64(try (vm.hooks.supply_int)(mut vm, f))),
+        LONG => return number(try (vm.hooks.supply_long)(mut vm, f)),
+        _ => return number(bits(try (vm.hooks.supply_double)(mut vm, f))),
+    }
+}
+
+fn boxed_cell(vm: mut Vm, kind: i32, v: Cell) -> Ref {
+    return match kind {
+        REF => v.r,
+        INT => box_int(mut vm, i32.wrap(v.n)),
+        LONG => box_long(mut vm, v.n),
+        _ => box_double(mut vm, double(v.n)),
+    }
+}
+
+// Making steps.
+
+fn class_for(kind: i32) -> i32 {
+    return match kind {
+        REF => REFERENCE_PIPELINE,
+        INT => INT_PIPELINE,
+        LONG => LONG_PIPELINE,
+        _ => DOUBLE_PIPELINE,
+    }
+}
+
+fn source(vm: mut Vm, op: i32, kind: i32) -> Ref {
+    let s = vm.new_object(class_for(kind))
+    vm.put_i(s, OP, op)
+    vm.put_i(s, KIND, kind)
+    return s
+}
+
+// A stream can only be used once.
+fn take(vm: mut Vm, s: Ref) ! Thrown {
+    try vm.not_null(s)
+    if vm.peek_i(s, USED) != 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "stream has already been operated upon or closed")
+    }
+    vm.put_i(s, USED, 1)
+}
+
+fn step(vm: mut Vm, up: Ref, op: i32, kind: i32, f: Ref) -> Ref ! Thrown {
+    try take(mut vm, up)
+    let from = vm.peek_i(up, KIND)
+    let s = source(mut vm, op, kind)
+    vm.put_r(s, UP, up)
+    vm.put_i(s, FROM_KIND, from)
+    vm.put_r(s, F, f)
+    return s
+}
+
+fn step_with(vm: mut Vm, up: Ref, op: i32, kind: i32, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(up)
+    try vm.not_null(f)
+    return try step(mut vm, up, op, kind, f)
+}
+
+fn kind_of(vm: Vm, s: Ref) -> i32 ! Thrown {
+    return try vm.get_i(s, KIND)
+}
+
+fn new_sink(vm: mut Vm, op: i32, kind: i32, f: Ref) -> Ref {
+    let s = vm.new_object(SINK)
+    vm.put_i(s, OP, op)
+    vm.put_i(s, FROM_KIND, kind)
+    vm.put_i(s, KIND, kind)
+    vm.put_r(s, F, f)
+    return s
+}
+
+// A step's list: of objects, or of numbers.
+
+fn keep_cell(vm: mut Vm, s: Ref, kind: i32, v: Cell) {
+    if vm.peek_r(s, KEPT) == NULL {
+        let made = vm.new_with(ARRAY_LIST, if kind == REF { Data.Items(Items { list: [] }) } else { Data.Longs([]) })
+        vm.put_r(s, KEPT, made)
+    }
+    let list = vm.peek_r(s, KEPT)
+    match mut vm.objects[usize(list.id)].data {
+        Items(xs) => xs.list.push(v.r),
+        Longs(xs) => xs.push(v.n),
+        _ => {},
+    }
+}
+
+fn kept_count(vm: Vm, s: Ref) -> i32 {
+    let list = vm.peek_r(s, KEPT)
+    if list == NULL {
+        return 0
+    }
+    return match vm.objects[usize(list.id)].data {
+        Items(xs) => i32.wrap(xs.list.len()),
+        Longs(xs) => i32.wrap(xs.len()),
+        _ => 0,
+    }
+}
+
+fn kept_cell(vm: Vm, s: Ref, i: i32) -> Cell {
+    let at = usize.wrap(i)
+    return match vm.objects[usize(vm.peek_r(s, KEPT).id)].data {
+        Items(xs) => if at < xs.list.len() { object(xs.list[at]) } else { NO_CELL },
+        Longs(xs) => if at < xs.len() { number(xs[at]) } else { NO_CELL },
+        _ => NO_CELL,
+    }
+}
+
+fn kept_refs(vm: Vm, s: Ref) -> List<Ref> {
+    let list = vm.peek_r(s, KEPT)
+    if list != NULL {
+        if let Items(xs) = vm.objects[usize(list.id)].data {
+            return xs.list.copy()
+        }
+    }
+    return []
+}
+
+fn kept_numbers(vm: Vm, s: Ref) -> List<i64> {
+    let list = vm.peek_r(s, KEPT)
+    if list != NULL {
+        if let Longs(xs) = vm.objects[usize(list.id)].data {
+            return xs.copy()
+        }
+    }
+    return []
+}
+
+fn kept_doubles(vm: Vm, s: Ref) -> List<f64> {
+    return kept_numbers(vm, s).map(|n| f64.from_bits(u64.wrap(n)))
+}
+
+// Running a chain.
+
+// Gives each step the one after it, and gives the source. `short` is whether the end can stop early.
+fn link(vm: mut Vm, last: Ref, end: Ref, stops: bool) -> Ref {
+    var at = last
+    var down = end
+    var short = stops
+    var steps: List<Ref> = [end]
+    loop {
+        vm.put_r(at, DOWN, down)
+        let op = vm.peek_i(at, OP)
+        if op == LIMIT or op == TAKE_WHILE {
+            short = true
+        }
+        steps.push(at)
+        let up = vm.peek_r(at, UP)
+        if up == NULL {
+            break
+        }
+        down = at
+        at = up
+    }
+    for s in steps {
+        vm.put_i(s, SHORT, if short { 1 } else { 0 })
+    }
+    return at
+}
+
+// Whether the steps from `s` on have all they want.
+fn has_enough(vm: Vm, first: Ref) -> bool {
+    var s = first
+    while s != NULL {
+        match vm.peek_i(s, OP) {
+            LIMIT => {
+                if vm.peek_l(s, TOP) >= vm.peek_l(s, STEPS) {
+                    return true
+                }
+            },
+            TAKE_WHILE => {
+                if vm.peek_i(s, DONE) != 0 {
+                    return true
+                }
+            },
+            FIRST | MATCH => return vm.peek_i(s, DONE) != 0,
+            // It takes everything before it gives anything.
+            SORT => return false,
+            _ => {},
+        }
+        s = vm.peek_r(s, DOWN)
+    }
+    return false
+}
+
+fn push(vm: mut Vm, s: Ref, v: Cell) ! Thrown {
+    let down = vm.peek_r(s, DOWN)
+    let f = vm.peek_r(s, F)
+    let kind = vm.peek_i(s, FROM_KIND)
+    match vm.peek_i(s, OP) {
+        MAP => {
+            let to = vm.peek_i(s, KIND)
+            let made = try call_map(mut vm, f, kind, to, v)
+            try push(mut vm, down, made)
+        },
+        FILTER => {
+            if try call_test(mut vm, f, kind, v) {
+                try push(mut vm, down, v)
+            }
+        },
+        PEEK => {
+            try call_accept(mut vm, f, kind, v)
+            try push(mut vm, down, v)
+        },
+        FLATTEN => {
+            let inner = (try call_map(mut vm, f, kind, REF, v)).r
+            if inner != NULL {
+                let short = vm.peek_i(s, SHORT) != 0
+                let to = vm.peek_i(s, KIND)
+                let end = new_sink(mut vm, ONWARD, to, NULL)
+                vm.put_r(end, DOWN, down)
+                try run(mut vm, inner, end, short)
+                try close(mut vm, inner)
+            }
+        },
+        MAP_MULTI => {
+            let to = vm.peek_i(s, KIND)
+            let end = new_sink(mut vm, ONWARD, to, NULL)
+            vm.put_r(end, DOWN, down)
+            try call_multi(mut vm, f, kind, v, end)
+        },
+        LIMIT => {
+            let n = vm.peek_l(s, TOP)
+            if n < vm.peek_l(s, STEPS) {
+                vm.put_l(s, TOP, n + 1)
+                try push(mut vm, down, v)
+            }
+        },
+        SKIP => {
+            let n = vm.peek_l(s, TOP)
+            if n < vm.peek_l(s, STEPS) {
+                vm.put_l(s, TOP, n + 1)
+            } else {
+                try push(mut vm, down, v)
+            }
+        },
+        SORT | GATHER => keep_cell(mut vm, s, kind, v),
+        DISTINCT => {
+            if try is_new(mut vm, s, kind, v) {
+                try push(mut vm, down, v)
+            }
+        },
+        TAKE_WHILE => {
+            if vm.peek_i(s, DONE) == 0 {
+                if try call_test(mut vm, f, kind, v) {
+                    try push(mut vm, down, v)
+                } else {
+                    vm.put_i(s, DONE, 1)
+                }
+            }
+        },
+        DROP_WHILE => {
+            if vm.peek_i(s, DONE) == 0 and not (try call_test(mut vm, f, kind, v)) {
+                vm.put_i(s, DONE, 1)
+            }
+            if vm.peek_i(s, DONE) != 0 {
+                try push(mut vm, down, v)
+            }
+        },
+        BOX_UP => {
+            let o = boxed_cell(mut vm, kind, v)
+            try push(mut vm, down, object(o))
+        },
+        WIDEN => {
+            let to_double = vm.peek_i(s, KIND) == DOUBLE
+            try push(mut vm, down, if to_double { number(bits(f64.nearest(v.n))) } else { v })
+        },
+        EACH => try call_accept(mut vm, f, kind, v),
+        FIRST => {
+            if vm.peek_i(s, DONE) == 0 {
+                vm.put_r(s, OTHER, v.r)
+                vm.put_l(s, NUMBER, v.n)
+                vm.put_i(s, DONE, 1)
+            }
+        },
+        MATCH => {
+            if vm.peek_i(s, DONE) == 0 {
+                let yes = try call_test(mut vm, f, kind, v)
+                if yes == (vm.peek_l(s, TOP) != ALL) {
+                    vm.put_i(s, DONE, 1)
+                }
+            }
+        },
+        FOLD => try fold(mut vm, s, f, kind, v),
+        COLLECT => {
+            let into = vm.peek_r(s, OTHER)
+            try add_to_collector(mut vm, f, into, v.r)
+        },
+        INTO => {
+            let into = vm.peek_r(s, OTHER)
+            try call_accept_with(mut vm, f, into, kind, v)
+        },
+        COUNT => {
+            let n = vm.peek_l(s, NUMBER)
+            vm.put_l(s, NUMBER, n + 1)
+        },
+        _ => try push(mut vm, down, v),
+    }
+}
+
+// `mapMulti` gives its function a consumer, and what that's given goes on.
+fn call_multi(vm: mut Vm, f: Ref, kind: i32, v: Cell, end: Ref) ! Thrown {
+    // Only objects' streams have it here: the primitive ones take interfaces of their own.
+    let x = boxed_cell(mut vm, kind, v)
+    try (vm.hooks.accept_two)(mut vm, f, x, end)
+}
+
+//@ java/util/stream/Sink.accept(Ljava/lang/Object;)V
+pub fn sink_accept(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    try push(mut vm, this, object(x))
+}
+
+//@ java/util/stream/Sink.accept(I)V
+pub fn sink_accept_int(vm: mut Vm, this: Ref, x: i32) ! Thrown {
+    try push(mut vm, this, number(i64(x)))
+}
+
+//@ java/util/stream/Sink.accept(J)V
+pub fn sink_accept_long(vm: mut Vm, this: Ref, x: i64) ! Thrown {
+    try push(mut vm, this, number(x))
+}
+
+//@ java/util/stream/Sink.accept(D)V
+pub fn sink_accept_double(vm: mut Vm, this: Ref, x: f64) ! Thrown {
+    try push(mut vm, this, number(bits(x)))
+}
+
+// Whether `distinct` hasn't seen `v`. Numbers are kept in order, and doubles by their bits.
+fn is_new(vm: mut Vm, s: Ref, kind: i32, v: Cell) -> bool ! Thrown {
+    if vm.peek_r(s, KEPT) == NULL {
+        let made = if kind == REF { vm.new_with(HASH_SET, Data.Table(Table.new(false, -1))) } else { vm.new_with(ARRAY_LIST, Data.Longs([])) }
+        vm.put_r(s, KEPT, made)
+    }
+    let seen = vm.peek_r(s, KEPT)
+    if kind == REF {
+        return try add_to_set(mut vm, seen, v.r)
+    }
+    if let Longs(xs) = mut vm.objects[usize(seen.id)].data {
+        var low: usize = 0
+        var high = xs.len()
+        while low < high {
+            let middle = (low + high) / 2
+            if xs[middle] < v.n {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+        if low < xs.len() and xs[low] == v.n {
+            return false
+        }
+        xs.insert(low, v.n)
+    }
+    return true
+}
+
+fn fold(vm: mut Vm, s: Ref, f: Ref, kind: i32, v: Cell) ! Thrown {
+    var now = v
+    if vm.peek_i(s, DONE) != 0 {
+        let had = Cell { r: vm.peek_r(s, OTHER), n: vm.peek_l(s, NUMBER) }
+        match vm.peek_l(s, TOP) {
+            GREATEST => now = if (try compare(mut vm, f, had.r, v.r)) >= 0 { had } else { v },
+            LEAST => now = if (try compare(mut vm, f, had.r, v.r)) <= 0 { had } else { v },
+            _ => now = try call_join(mut vm, f, kind, had, v),
+        }
+    }
+    vm.put_i(s, DONE, 1)
+    vm.put_r(s, OTHER, now.r)
+    vm.put_l(s, NUMBER, now.n)
+}
+
+// Tells the steps from `s` on that there's no more. `sorted` gives its elements then.
+fn end_of(vm: mut Vm, first: Ref) ! Thrown {
+    var s = first
+    while s != NULL {
+        let op = vm.peek_i(s, OP)
+        if op >= EACH {
+            return
+        }
+        if op == SORT {
+            try give_sorted(mut vm, s)
+        }
+        s = vm.peek_r(s, DOWN)
+    }
+}
+
+fn give_sorted(vm: mut Vm, s: Ref) ! Thrown {
+    let kind = vm.peek_i(s, FROM_KIND)
+    let order = vm.peek_r(s, F)
+    let down = vm.peek_r(s, DOWN)
+    let short = vm.peek_i(s, SHORT) != 0
+    var cells: List<Cell> = []
+    if kind == REF {
+        let given = kept_refs(vm, s)
+        for x in try sorted(mut vm, given, order) {
+            cells.push(object(x))
+        }
+    } else if kind == DOUBLE {
+        var xs = kept_doubles(vm, s)
+        xs.sort_by(|a, b| a.total_cmp(b))
+        for x in xs {
+            cells.push(number(bits(x)))
+        }
+    } else {
+        var xs = kept_numbers(vm, s)
+        xs.sort()
+        for x in xs {
+            cells.push(number(x))
+        }
+    }
+    vm.put_r(s, KEPT, NULL)
+    for v in cells {
+        if short and has_enough(vm, down) {
+            break
+        }
+        try push(mut vm, down, v)
+    }
+}
+
+// Runs a whole stream into `end`.
+fn run(vm: mut Vm, last: Ref, end: Ref, stops: bool) ! Thrown {
+    try take(mut vm, last)
+    try run_taken(mut vm, last, end, stops)
+}
+
+fn run_taken(vm: mut Vm, last: Ref, end: Ref, stops: bool) ! Thrown {
+    let from = link(mut vm, last, end, stops)
+    let short = vm.peek_i(from, SHORT) != 0
+    let down = vm.peek_r(from, DOWN)
+    loop {
+        if short and has_enough(vm, down) {
+            break
+        }
+        if not (try advance(mut vm, from)) {
+            break
+        }
+    }
+    if not short {
+        try check_source(mut vm, from)
+    }
+    try end_of(mut vm, down)
+}
+
+// Sources.
+
+// Throws if the collection a source goes over isn't as it was when it started.
+fn check_source(vm: mut Vm, s: Ref) ! Thrown {
+    let op = vm.peek_i(s, OP)
+    if (op != FROM_LIST and op != FROM_COPY) or vm.peek_i(s, DONE) == 0 {
+        return
+    }
+    let watched = vm.peek_r(s, OTHER)
+    if watched != NULL and changes_of(vm, watched) != vm.peek_i(s, NUMBER) {
+        fail was_changed(mut vm)
+    }
+}
+
+// Pushes the source's next element, and says whether there was one.
+fn advance(vm: mut Vm, s: Ref) -> bool ! Thrown {
+    let down = vm.peek_r(s, DOWN)
+    let kind = vm.peek_i(s, KIND)
+    match vm.peek_i(s, OP) {
+        FROM_LIST | FROM_COPY => {
+            if vm.peek_i(s, DONE) == 0 {
+                try begin_list(mut vm, s)
+            }
+            let i = vm.peek_i(s, TOP)
+            if i >= vm.peek_i(s, STEPS) {
+                return false
+            }
+            vm.put_i(s, TOP, i + 1)
+            let x = held_at(vm, vm.peek_r(s, KEPT), i)
+            try push(mut vm, down, object(x))
+            // Java looks after each element only when it might stop early, and otherwise at the end.
+            if vm.peek_i(s, SHORT) != 0 {
+                try check_source(mut vm, s)
+            }
+            return true
+        },
+        FROM_ARRAY => {
+            let i = vm.peek_i(s, TOP)
+            if i >= vm.peek_i(s, STEPS) {
+                return false
+            }
+            vm.put_i(s, TOP, i + 1)
+            let v = array_cell(vm, vm.peek_r(s, OTHER), i)
+            try push(mut vm, down, v)
+            return true
+        },
+        FROM_ITERATOR => {
+            if vm.peek_r(s, KEPT) == NULL {
+                let over = vm.peek_r(s, OTHER)
+                let it = try (vm.hooks.iterator)(mut vm, over)
+                vm.put_r(s, KEPT, it)
+            }
+            let it = vm.peek_r(s, KEPT)
+            if (try (vm.hooks.has_next)(mut vm, it)) == 0 {
+                return false
+            }
+            let x = try (vm.hooks.next)(mut vm, it)
+            try push(mut vm, down, object(x))
+            return true
+        },
+        FROM_RANGE => {
+            let i = vm.peek_l(s, TOP)
+            if vm.peek_i(s, DONE) != 0 or i > vm.peek_l(s, STEPS) {
+                return false
+            }
+            // The last one can be the greatest number there is.
+            if i == vm.peek_l(s, STEPS) {
+                vm.put_i(s, DONE, 1)
+            } else {
+                vm.put_l(s, TOP, i + 1)
+            }
+            try push(mut vm, down, number(i))
+            return true
+        },
+        FROM_LAST => return try advance_from_last(mut vm, s, kind, down),
+        FROM_SUPPLIER => {
+            let f = vm.peek_r(s, F)
+            let v = try call_supply(mut vm, f, kind)
+            try push(mut vm, down, v)
+            return true
+        },
+        _ => return try advance_two(mut vm, s, down),
+    }
+}
+
+// `iterate`: the first is given, and each other one is worked out from the last.
+fn advance_from_last(vm: mut Vm, s: Ref, kind: i32, down: Ref) -> bool ! Thrown {
+    var v = Cell { r: vm.peek_r(s, KEPT), n: vm.peek_l(s, NUMBER) }
+    if vm.peek_i(s, DONE) == 2 {
+        return false
+    }
+    if vm.peek_i(s, DONE) == 1 {
+        let f = vm.peek_r(s, F)
+        v = try call_map(mut vm, f, kind, kind, v)
+    }
+    vm.put_i(s, DONE, 1)
+    let more = vm.peek_r(s, OTHER)
+    if more != NULL and not (try call_test(mut vm, more, kind, v)) {
+        vm.put_i(s, DONE, 2)
+        return false
+    }
+    vm.put_r(s, KEPT, v.r)
+    vm.put_l(s, NUMBER, v.n)
+    try push(mut vm, down, v)
+    return true
+}
+
+// `concat`: the first stream, then the second. `TOP` counts the ones begun and the ones done.
+fn advance_two(vm: mut Vm, s: Ref, down: Ref) -> bool ! Thrown {
+    loop {
+        let state = vm.peek_i(s, TOP)
+        if state == 4 {
+            return false
+        }
+        if state == 0 or state == 2 {
+            let kind = vm.peek_i(s, KIND)
+            let short = vm.peek_i(s, SHORT) != 0
+            let inner = vm.peek_r(s, if state == 0 { F } else { OTHER })
+            let end = new_sink(mut vm, ONWARD, kind, NULL)
+            vm.put_r(end, DOWN, down)
+            let from = link(mut vm, inner, end, short)
+            vm.put_r(s, KEPT, from)
+            vm.put_i(s, TOP, state + 1)
+        }
+        let from = vm.peek_r(s, KEPT)
+        let first = vm.peek_r(from, DOWN)
+        let short = vm.peek_i(from, SHORT) != 0
+        if not (short and has_enough(vm, first)) and try advance(mut vm, from) {
+            return true
+        }
+        if not short {
+            try check_source(mut vm, from)
+        }
+        let now = vm.peek_i(s, TOP)
+        vm.put_i(s, TOP, now + 1)
+        try end_of(mut vm, first)
+    }
+}
+
+// Java looks at a collection only once the stream runs, so these start then.
+fn begin_list(vm: mut Vm, s: Ref) ! Thrown {
+    vm.put_i(s, DONE, 1)
+    let over = vm.peek_r(s, OTHER)
+    let watched = watched_by(vm, over)
+    let now = if watched == NULL { 0 } else { changes_of(vm, watched) }
+    if vm.peek_i(s, OP) == FROM_LIST {
+        vm.put_r(s, KEPT, over)
+    } else {
+        let xs = try gathered(mut vm, over)
+        let list = vm.new_list(xs)
+        vm.put_r(s, KEPT, list)
+    }
+    vm.put_r(s, OTHER, watched)
+    vm.put_i(s, NUMBER, now)
+    let n = held(vm, vm.peek_r(s, KEPT))
+    vm.put_i(s, STEPS, n)
+}
+
+// What counts the changes to a collection, if Java's stream over it looks for them.
+fn watched_by(vm: Vm, c: Ref) -> Ref {
+    if vm.is_a(c, KEY_SET) or vm.is_a(c, VALUES) or vm.is_a(c, ENTRY_SET) or vm.is_a(c, TREE_SET) {
+        var map = vm.peek_r(c, 0)
+        // A part of a TreeMap counts them in the whole one.
+        if map != NULL and vm.objects[usize(map.id)].refs.len() == 3 {
+            map = vm.peek_r(map, 0)
+        }
+        return map
+    }
+    return c
+}
+
+// Whether Java's stream over `c` takes what's in it as it goes, and looks for a change at the end:
+// a HashMap's and a TreeMap's do.
+fn is_copied(vm: Vm, c: Ref) -> bool {
+    let of = watched_by(vm, c)
+    if of == NULL or vm.is_a(of, CONCURRENT_HASH_MAP) or vm.is_a(of, ENUM_MAP) {
+        return false
+    }
+    return match vm.objects[usize(of.id)].data {
+        Table(t) => not t.is_linked(),
+        Items(_) => of != c,
+        _ => false,
+    }
+}
+
+/// A stream over any collection.
+pub fn stream_of(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    try vm.not_null(c)
+    var op = FROM_ITERATOR
+    if held(vm, c) >= 0 and (vm.is_a(c, ARRAY_LIST) or vm.is_a(c, LINKED_LIST) or vm.is_a(c, LIST_N) or vm.is_a(c, PRIORITY_QUEUE)) {
+        op = FROM_LIST
+    } else if is_ours(vm, c) and is_copied(vm, c) {
+        op = FROM_COPY
+    }
+    let s = source(mut vm, op, REF)
+    vm.put_r(s, OTHER, c)
+    // How `count` knows it has a size, which a ConcurrentHashMap's keys don't.
+    let sized = not vm.is_a(watched_by(vm, c), CONCURRENT_HASH_MAP)
+    vm.put_i(s, FROM_KIND, if sized { 1 } else { 0 })
+    return s
+}
+
+/// A stream over these objects, for the rest of the library.
+pub fn stream_of_list(vm: mut Vm, xs: own List<Ref>) -> Ref ! Thrown {
+    let list = vm.new_list(xs)
+    return try stream_of(mut vm, list)
+}
+
+/// An `IntStream` over these numbers, such as `String.chars()`.
+pub fn stream_of_ints(vm: mut Vm, xs: own List<i32>) -> Ref {
+    let class = vm.class_named("[I")
+    let n = i32.wrap(xs.len())
+    let a = vm.new_with(class, Data.Ints(xs))
+    return array_stream(mut vm, a, 0, n, INT)
+}
+
+fn array_cell(vm: Vm, a: Ref, i: i32) -> Cell {
+    let at = usize.wrap(i)
+    return match vm.objects[usize(a.id)].data {
+        Refs(xs) => object(xs[at]),
+        Ints(xs) => number(i64(xs[at])),
+        Longs(xs) => number(xs[at]),
+        Doubles(xs) => number(i64.wrap(xs[at].to_bits())),
+        _ => NO_CELL,
+    }
+}
+
+fn array_stream(vm: mut Vm, a: Ref, from: i32, to: i32, kind: i32) -> Ref {
+    let s = source(mut vm, FROM_ARRAY, kind)
+    vm.put_r(s, OTHER, a)
+    vm.put_i(s, TOP, from)
+    vm.put_i(s, STEPS, to)
+    return s
+}
+
+fn whole_array(vm: mut Vm, a: Ref, kind: i32) -> Ref ! Thrown {
+    let n = try vm.array_length(a)
+    return array_stream(mut vm, a, 0, n, kind)
+}
+
+fn part_of_array(vm: mut Vm, a: Ref, from: i32, to: i32, kind: i32) -> Ref ! Thrown {
+    let n = try vm.array_length(a)
+    if from > to {
+        fail vm.raise(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, "origin({from}) > fence({to})")
+    }
+    if from < 0 {
+        fail vm.raise(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, "Array index out of range: {from}")
+    }
+    if to > n {
+        fail vm.raise(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, "Array index out of range: {to}")
+    }
+    return array_stream(mut vm, a, from, to, kind)
+}
+
+//@ java/util/Collection.stream()Ljava/util/stream/Stream;
+//@ java/util/Collection.parallelStream()Ljava/util/stream/Stream;
+pub fn collection_stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try stream_of(mut vm, this)
+}
+
+//@ java/util/stream/StreamSupport.stream(Ljava/util/Spliterator;Z)Ljava/util/stream/Stream;
+pub fn spliterator_stream(vm: mut Vm, from: Ref, _parallel: bool) -> Ref ! Thrown {
+    try vm.not_null(from)
+    let s = source(mut vm, FROM_ITERATOR, REF)
+    let it = try spliterator_iterator(mut vm, from)
+    vm.put_r(s, KEPT, it)
+    return s
+}
+
+//@ java/util/Optional.stream()Ljava/util/stream/Stream;
+pub fn optional_stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let x = try vm.get_r(this, 0)
+    return try stream_of_list(mut vm, if x == NULL { [] } else { [x] })
+}
+
+//@ java/util/Arrays.stream([Ljava/lang/Object;)Ljava/util/stream/Stream;
+//@ java/util/stream/Stream.of([Ljava/lang/Object;)Ljava/util/stream/Stream;
+pub fn of_array(vm: mut Vm, a: Ref) -> Ref ! Thrown {
+    return try whole_array(mut vm, a, REF)
+}
+
+//@ java/util/Arrays.stream([I)Ljava/util/stream/IntStream;
+//@ java/util/stream/IntStream.of([I)Ljava/util/stream/IntStream;
+pub fn of_ints(vm: mut Vm, a: Ref) -> Ref ! Thrown {
+    return try whole_array(mut vm, a, INT)
+}
+
+//@ java/util/Arrays.stream([J)Ljava/util/stream/LongStream;
+//@ java/util/stream/LongStream.of([J)Ljava/util/stream/LongStream;
+pub fn of_longs(vm: mut Vm, a: Ref) -> Ref ! Thrown {
+    return try whole_array(mut vm, a, LONG)
+}
+
+//@ java/util/Arrays.stream([D)Ljava/util/stream/DoubleStream;
+//@ java/util/stream/DoubleStream.of([D)Ljava/util/stream/DoubleStream;
+pub fn of_doubles(vm: mut Vm, a: Ref) -> Ref ! Thrown {
+    return try whole_array(mut vm, a, DOUBLE)
+}
+
+//@ java/util/Arrays.stream([Ljava/lang/Object;II)Ljava/util/stream/Stream;
+pub fn of_array_part(vm: mut Vm, a: Ref, from: i32, to: i32) -> Ref ! Thrown {
+    return try part_of_array(mut vm, a, from, to, REF)
+}
+
+//@ java/util/Arrays.stream([III)Ljava/util/stream/IntStream;
+pub fn of_ints_part(vm: mut Vm, a: Ref, from: i32, to: i32) -> Ref ! Thrown {
+    return try part_of_array(mut vm, a, from, to, INT)
+}
+
+//@ java/util/Arrays.stream([JII)Ljava/util/stream/LongStream;
+pub fn of_longs_part(vm: mut Vm, a: Ref, from: i32, to: i32) -> Ref ! Thrown {
+    return try part_of_array(mut vm, a, from, to, LONG)
+}
+
+//@ java/util/Arrays.stream([DII)Ljava/util/stream/DoubleStream;
+pub fn of_doubles_part(vm: mut Vm, a: Ref, from: i32, to: i32) -> Ref ! Thrown {
+    return try part_of_array(mut vm, a, from, to, DOUBLE)
+}
+
+// A range from `from` up to and with `last`, with nothing in it if that's less.
+fn range_of(vm: mut Vm, from: i64, last: i64, kind: i32) -> Ref {
+    let s = source(mut vm, FROM_RANGE, kind)
+    vm.put_l(s, TOP, from)
+    vm.put_l(s, STEPS, last)
+    return s
+}
+
+fn empty_range(vm: mut Vm, kind: i32) -> Ref {
+    return range_of(mut vm, 1, 0, kind)
+}
+
+//@ java/util/stream/Stream.empty()Ljava/util/stream/Stream;
+pub fn empty(vm: mut Vm) -> Ref {
+    return empty_range(mut vm, REF)
+}
+
+//@ java/util/stream/IntStream.empty()Ljava/util/stream/IntStream;
+pub fn empty_ints(vm: mut Vm) -> Ref {
+    return empty_range(mut vm, INT)
+}
+
+//@ java/util/stream/LongStream.empty()Ljava/util/stream/LongStream;
+pub fn empty_longs(vm: mut Vm) -> Ref {
+    return empty_range(mut vm, LONG)
+}
+
+//@ java/util/stream/DoubleStream.empty()Ljava/util/stream/DoubleStream;
+pub fn empty_doubles(vm: mut Vm) -> Ref {
+    return empty_range(mut vm, DOUBLE)
+}
+
+//@ java/util/stream/IntStream.range(II)Ljava/util/stream/IntStream;
+pub fn int_range(vm: mut Vm, from: i32, to: i32) -> Ref {
+    return range_of(mut vm, i64(from), i64(to) - 1, INT)
+}
+
+//@ java/util/stream/IntStream.rangeClosed(II)Ljava/util/stream/IntStream;
+pub fn int_range_closed(vm: mut Vm, from: i32, last: i32) -> Ref {
+    return range_of(mut vm, i64(from), i64(last), INT)
+}
+
+//@ java/util/stream/LongStream.range(JJ)Ljava/util/stream/LongStream;
+pub fn long_range(vm: mut Vm, from: i64, to: i64) -> Ref {
+    return if from >= to { empty_range(mut vm, LONG) } else { range_of(mut vm, from, to - 1, LONG) }
+}
+
+//@ java/util/stream/LongStream.rangeClosed(JJ)Ljava/util/stream/LongStream;
+pub fn long_range_closed(vm: mut Vm, from: i64, last: i64) -> Ref {
+    return range_of(mut vm, from, last, LONG)
+}
+
+//@ java/util/stream/Stream.of(Ljava/lang/Object;)Ljava/util/stream/Stream;
+pub fn of_one(vm: mut Vm, x: Ref) -> Ref ! Thrown {
+    return try stream_of_list(mut vm, [x])
+}
+
+//@ java/util/stream/Stream.ofNullable(Ljava/lang/Object;)Ljava/util/stream/Stream;
+pub fn of_one_or_none(vm: mut Vm, x: Ref) -> Ref ! Thrown {
+    return try stream_of_list(mut vm, if x == NULL { [] } else { [x] })
+}
+
+//@ java/util/stream/IntStream.of(I)Ljava/util/stream/IntStream;
+pub fn of_int_one(vm: mut Vm, v: i32) -> Ref {
+    return range_of(mut vm, i64(v), i64(v), INT)
+}
+
+//@ java/util/stream/LongStream.of(J)Ljava/util/stream/LongStream;
+pub fn of_long_one(vm: mut Vm, v: i64) -> Ref {
+    return range_of(mut vm, v, v, LONG)
+}
+
+//@ java/util/stream/DoubleStream.of(D)Ljava/util/stream/DoubleStream;
+pub fn of_double_one(vm: mut Vm, v: f64) -> Ref {
+    let class = vm.class_named("[D")
+    let a = vm.new_with(class, Data.Doubles([v]))
+    return array_stream(mut vm, a, 0, 1, DOUBLE)
+}
+
+fn iterate_from(vm: mut Vm, kind: i32, v: Cell, more: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(f)
+    let s = source(mut vm, FROM_LAST, kind)
+    vm.put_r(s, F, f)
+    vm.put_r(s, OTHER, more)
+    vm.put_r(s, KEPT, v.r)
+    vm.put_l(s, NUMBER, v.n)
+    return s
+}
+
+//@ java/util/stream/Stream.iterate(Ljava/lang/Object;Ljava/util/function/UnaryOperator;)Ljava/util/stream/Stream;
+pub fn iterate(vm: mut Vm, first: Ref, f: Ref) -> Ref ! Thrown {
+    return try iterate_from(mut vm, REF, object(first), NULL, f)
+}
+
+//@ java/util/stream/Stream.iterate(Ljava/lang/Object;Ljava/util/function/Predicate;Ljava/util/function/UnaryOperator;)Ljava/util/stream/Stream;
+pub fn iterate_while(vm: mut Vm, first: Ref, more: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(more)
+    return try iterate_from(mut vm, REF, object(first), more, f)
+}
+
+//@ java/util/stream/IntStream.iterate(ILjava/util/function/IntUnaryOperator;)Ljava/util/stream/IntStream;
+pub fn iterate_ints(vm: mut Vm, first: i32, f: Ref) -> Ref ! Thrown {
+    return try iterate_from(mut vm, INT, number(i64(first)), NULL, f)
+}
+
+//@ java/util/stream/IntStream.iterate(ILjava/util/function/IntPredicate;Ljava/util/function/IntUnaryOperator;)Ljava/util/stream/IntStream;
+pub fn iterate_ints_while(vm: mut Vm, first: i32, more: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(more)
+    return try iterate_from(mut vm, INT, number(i64(first)), more, f)
+}
+
+//@ java/util/stream/LongStream.iterate(JLjava/util/function/LongUnaryOperator;)Ljava/util/stream/LongStream;
+pub fn iterate_longs(vm: mut Vm, first: i64, f: Ref) -> Ref ! Thrown {
+    return try iterate_from(mut vm, LONG, number(first), NULL, f)
+}
+
+//@ java/util/stream/LongStream.iterate(JLjava/util/function/LongPredicate;Ljava/util/function/LongUnaryOperator;)Ljava/util/stream/LongStream;
+pub fn iterate_longs_while(vm: mut Vm, first: i64, more: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(more)
+    return try iterate_from(mut vm, LONG, number(first), more, f)
+}
+
+//@ java/util/stream/DoubleStream.iterate(DLjava/util/function/DoubleUnaryOperator;)Ljava/util/stream/DoubleStream;
+pub fn iterate_doubles(vm: mut Vm, first: f64, f: Ref) -> Ref ! Thrown {
+    return try iterate_from(mut vm, DOUBLE, number(bits(first)), NULL, f)
+}
+
+//@ java/util/stream/DoubleStream.iterate(DLjava/util/function/DoublePredicate;Ljava/util/function/DoubleUnaryOperator;)Ljava/util/stream/DoubleStream;
+pub fn iterate_doubles_while(vm: mut Vm, first: f64, more: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(more)
+    return try iterate_from(mut vm, DOUBLE, number(bits(first)), more, f)
+}
+
+fn generated(vm: mut Vm, kind: i32, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(f)
+    let s = source(mut vm, FROM_SUPPLIER, kind)
+    vm.put_r(s, F, f)
+    return s
+}
+
+//@ java/util/stream/Stream.generate(Ljava/util/function/Supplier;)Ljava/util/stream/Stream;
+pub fn generate(vm: mut Vm, f: Ref) -> Ref ! Thrown {
+    return try generated(mut vm, REF, f)
+}
+
+//@ java/util/stream/IntStream.generate(Ljava/util/function/IntSupplier;)Ljava/util/stream/IntStream;
+pub fn generate_ints(vm: mut Vm, f: Ref) -> Ref ! Thrown {
+    return try generated(mut vm, INT, f)
+}
+
+//@ java/util/stream/LongStream.generate(Ljava/util/function/LongSupplier;)Ljava/util/stream/LongStream;
+pub fn generate_longs(vm: mut Vm, f: Ref) -> Ref ! Thrown {
+    return try generated(mut vm, LONG, f)
+}
+
+//@ java/util/stream/DoubleStream.generate(Ljava/util/function/DoubleSupplier;)Ljava/util/stream/DoubleStream;
+pub fn generate_doubles(vm: mut Vm, f: Ref) -> Ref ! Thrown {
+    return try generated(mut vm, DOUBLE, f)
+}
+
+//@ java/util/stream/Stream.concat(Ljava/util/stream/Stream;Ljava/util/stream/Stream;)Ljava/util/stream/Stream;
+//@ java/util/stream/IntStream.concat(Ljava/util/stream/IntStream;Ljava/util/stream/IntStream;)Ljava/util/stream/IntStream;
+//@ java/util/stream/LongStream.concat(Ljava/util/stream/LongStream;Ljava/util/stream/LongStream;)Ljava/util/stream/LongStream;
+//@ java/util/stream/DoubleStream.concat(Ljava/util/stream/DoubleStream;Ljava/util/stream/DoubleStream;)Ljava/util/stream/DoubleStream;
+pub fn concat(vm: mut Vm, a: Ref, b: Ref) -> Ref ! Thrown {
+    try vm.not_null(a)
+    try vm.not_null(b)
+    try take(mut vm, a)
+    try take(mut vm, b)
+    let kind = vm.peek_i(a, KIND)
+    let s = source(mut vm, FROM_TWO, kind)
+    vm.put_r(s, F, a)
+    vm.put_r(s, OTHER, b)
+    return s
+}
+
+//@ java/util/stream/Stream.builder()Ljava/util/stream/Stream$Builder;
+pub fn builder(vm: mut Vm) -> Ref {
+    return vm.new_with(BUILDER, Data.Items(Items { list: [] }))
+}
+
+//@ java/util/stream/Streams$StreamBuilderImpl.accept(Ljava/lang/Object;)V
+pub fn builder_accept(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    if vm.peek_i(this, 0) != 0 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_STATE_EXCEPTION))
+    }
+    if let Items(xs) = mut vm.objects[usize(this.id)].data {
+        xs.list.push(x)
+    }
+}
+
+//@ java/util/stream/Stream$Builder.add(Ljava/lang/Object;)Ljava/util/stream/Stream$Builder;
+pub fn builder_add(vm: mut Vm, this: Ref, x: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try builder_accept(mut vm, this, x)
+    return this
+}
+
+//@ java/util/stream/Stream$Builder.build()Ljava/util/stream/Stream;
+pub fn builder_build(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let xs = try vm.items(this)
+    if vm.peek_i(this, 0) != 0 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_STATE_EXCEPTION))
+    }
+    vm.put_i(this, 0, 1)
+    return try stream_of_list(mut vm, xs)
+}
+
+// Steps. Each only makes the next object in the chain.
+
+//@ java/util/stream/Stream.filter(Ljava/util/function/Predicate;)Ljava/util/stream/Stream;
+//@ java/util/stream/IntStream.filter(Ljava/util/function/IntPredicate;)Ljava/util/stream/IntStream;
+//@ java/util/stream/LongStream.filter(Ljava/util/function/LongPredicate;)Ljava/util/stream/LongStream;
+//@ java/util/stream/DoubleStream.filter(Ljava/util/function/DoublePredicate;)Ljava/util/stream/DoubleStream;
+pub fn filter(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    let kind = try kind_of(vm, this)
+    return try step_with(mut vm, this, FILTER, kind, f)
+}
+
+//@ java/util/stream/Stream.map(Ljava/util/function/Function;)Ljava/util/stream/Stream;
+//@ java/util/stream/IntStream.mapToObj(Ljava/util/function/IntFunction;)Ljava/util/stream/Stream;
+//@ java/util/stream/LongStream.mapToObj(Ljava/util/function/LongFunction;)Ljava/util/stream/Stream;
+//@ java/util/stream/DoubleStream.mapToObj(Ljava/util/function/DoubleFunction;)Ljava/util/stream/Stream;
+pub fn map_to_refs(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try step_with(mut vm, this, MAP, REF, f)
+}
+
+//@ java/util/stream/Stream.mapToInt(Ljava/util/function/ToIntFunction;)Ljava/util/stream/IntStream;
+//@ java/util/stream/IntStream.map(Ljava/util/function/IntUnaryOperator;)Ljava/util/stream/IntStream;
+//@ java/util/stream/LongStream.mapToInt(Ljava/util/function/LongToIntFunction;)Ljava/util/stream/IntStream;
+//@ java/util/stream/DoubleStream.mapToInt(Ljava/util/function/DoubleToIntFunction;)Ljava/util/stream/IntStream;
+pub fn map_to_ints(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try step_with(mut vm, this, MAP, INT, f)
+}
+
+//@ java/util/stream/Stream.mapToLong(Ljava/util/function/ToLongFunction;)Ljava/util/stream/LongStream;
+//@ java/util/stream/IntStream.mapToLong(Ljava/util/function/IntToLongFunction;)Ljava/util/stream/LongStream;
+//@ java/util/stream/LongStream.map(Ljava/util/function/LongUnaryOperator;)Ljava/util/stream/LongStream;
+//@ java/util/stream/DoubleStream.mapToLong(Ljava/util/function/DoubleToLongFunction;)Ljava/util/stream/LongStream;
+pub fn map_to_longs(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try step_with(mut vm, this, MAP, LONG, f)
+}
+
+//@ java/util/stream/Stream.mapToDouble(Ljava/util/function/ToDoubleFunction;)Ljava/util/stream/DoubleStream;
+//@ java/util/stream/IntStream.mapToDouble(Ljava/util/function/IntToDoubleFunction;)Ljava/util/stream/DoubleStream;
+//@ java/util/stream/LongStream.mapToDouble(Ljava/util/function/LongToDoubleFunction;)Ljava/util/stream/DoubleStream;
+//@ java/util/stream/DoubleStream.map(Ljava/util/function/DoubleUnaryOperator;)Ljava/util/stream/DoubleStream;
+pub fn map_to_doubles(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try step_with(mut vm, this, MAP, DOUBLE, f)
+}
+
+//@ java/util/stream/Stream.flatMap(Ljava/util/function/Function;)Ljava/util/stream/Stream;
+//@ java/util/stream/IntStream.flatMap(Ljava/util/function/IntFunction;)Ljava/util/stream/IntStream;
+//@ java/util/stream/LongStream.flatMap(Ljava/util/function/LongFunction;)Ljava/util/stream/LongStream;
+//@ java/util/stream/DoubleStream.flatMap(Ljava/util/function/DoubleFunction;)Ljava/util/stream/DoubleStream;
+pub fn flat_map(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    let kind = try kind_of(vm, this)
+    return try step_with(mut vm, this, FLATTEN, kind, f)
+}
+
+//@ java/util/stream/Stream.flatMapToInt(Ljava/util/function/Function;)Ljava/util/stream/IntStream;
+pub fn flat_map_to_ints(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try step_with(mut vm, this, FLATTEN, INT, f)
+}
+
+//@ java/util/stream/Stream.flatMapToLong(Ljava/util/function/Function;)Ljava/util/stream/LongStream;
+pub fn flat_map_to_longs(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try step_with(mut vm, this, FLATTEN, LONG, f)
+}
+
+//@ java/util/stream/Stream.flatMapToDouble(Ljava/util/function/Function;)Ljava/util/stream/DoubleStream;
+pub fn flat_map_to_doubles(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try step_with(mut vm, this, FLATTEN, DOUBLE, f)
+}
+
+//@ java/util/stream/Stream.mapMulti(Ljava/util/function/BiConsumer;)Ljava/util/stream/Stream;
+pub fn map_multi(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try step_with(mut vm, this, MAP_MULTI, REF, f)
+}
+
+//@ java/util/stream/Stream.mapMultiToInt(Ljava/util/function/BiConsumer;)Ljava/util/stream/IntStream;
+pub fn map_multi_to_ints(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try step_with(mut vm, this, MAP_MULTI, INT, f)
+}
+
+//@ java/util/stream/Stream.mapMultiToLong(Ljava/util/function/BiConsumer;)Ljava/util/stream/LongStream;
+pub fn map_multi_to_longs(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try step_with(mut vm, this, MAP_MULTI, LONG, f)
+}
+
+//@ java/util/stream/Stream.mapMultiToDouble(Ljava/util/function/BiConsumer;)Ljava/util/stream/DoubleStream;
+pub fn map_multi_to_doubles(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    return try step_with(mut vm, this, MAP_MULTI, DOUBLE, f)
+}
+
+//@ java/util/stream/Stream.peek(Ljava/util/function/Consumer;)Ljava/util/stream/Stream;
+//@ java/util/stream/IntStream.peek(Ljava/util/function/IntConsumer;)Ljava/util/stream/IntStream;
+//@ java/util/stream/LongStream.peek(Ljava/util/function/LongConsumer;)Ljava/util/stream/LongStream;
+//@ java/util/stream/DoubleStream.peek(Ljava/util/function/DoubleConsumer;)Ljava/util/stream/DoubleStream;
+pub fn peek(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    let kind = try kind_of(vm, this)
+    return try step_with(mut vm, this, PEEK, kind, f)
+}
+
+//@ java/util/stream/Stream.takeWhile(Ljava/util/function/Predicate;)Ljava/util/stream/Stream;
+//@ java/util/stream/IntStream.takeWhile(Ljava/util/function/IntPredicate;)Ljava/util/stream/IntStream;
+//@ java/util/stream/LongStream.takeWhile(Ljava/util/function/LongPredicate;)Ljava/util/stream/LongStream;
+//@ java/util/stream/DoubleStream.takeWhile(Ljava/util/function/DoublePredicate;)Ljava/util/stream/DoubleStream;
+pub fn take_while(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    let kind = try kind_of(vm, this)
+    return try step_with(mut vm, this, TAKE_WHILE, kind, f)
+}
+
+//@ java/util/stream/Stream.dropWhile(Ljava/util/function/Predicate;)Ljava/util/stream/Stream;
+//@ java/util/stream/IntStream.dropWhile(Ljava/util/function/IntPredicate;)Ljava/util/stream/IntStream;
+//@ java/util/stream/LongStream.dropWhile(Ljava/util/function/LongPredicate;)Ljava/util/stream/LongStream;
+//@ java/util/stream/DoubleStream.dropWhile(Ljava/util/function/DoublePredicate;)Ljava/util/stream/DoubleStream;
+pub fn drop_while(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    let kind = try kind_of(vm, this)
+    return try step_with(mut vm, this, DROP_WHILE, kind, f)
+}
+
+//@ java/util/stream/Stream.distinct()Ljava/util/stream/Stream;
+//@ java/util/stream/IntStream.distinct()Ljava/util/stream/IntStream;
+//@ java/util/stream/LongStream.distinct()Ljava/util/stream/LongStream;
+//@ java/util/stream/DoubleStream.distinct()Ljava/util/stream/DoubleStream;
+pub fn distinct(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try kind_of(vm, this)
+    return try step(mut vm, this, DISTINCT, kind, NULL)
+}
+
+//@ java/util/stream/Stream.sorted()Ljava/util/stream/Stream;
+//@ java/util/stream/IntStream.sorted()Ljava/util/stream/IntStream;
+//@ java/util/stream/LongStream.sorted()Ljava/util/stream/LongStream;
+//@ java/util/stream/DoubleStream.sorted()Ljava/util/stream/DoubleStream;
+pub fn sort(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try kind_of(vm, this)
+    return try step(mut vm, this, SORT, kind, NULL)
+}
+
+//@ java/util/stream/Stream.sorted(Ljava/util/Comparator;)Ljava/util/stream/Stream;
+pub fn sort_with(vm: mut Vm, this: Ref, order: Ref) -> Ref ! Thrown {
+    return try step_with(mut vm, this, SORT, REF, order)
+}
+
+fn counted(vm: mut Vm, s: Ref, op: i32, n: i64) -> Ref ! Thrown {
+    let kind = try kind_of(vm, s)
+    if n < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{n}")
+    }
+    let o = try step(mut vm, s, op, kind, NULL)
+    vm.put_l(o, STEPS, n)
+    return o
+}
+
+//@ java/util/stream/Stream.limit(J)Ljava/util/stream/Stream;
+//@ java/util/stream/IntStream.limit(J)Ljava/util/stream/IntStream;
+//@ java/util/stream/LongStream.limit(J)Ljava/util/stream/LongStream;
+//@ java/util/stream/DoubleStream.limit(J)Ljava/util/stream/DoubleStream;
+pub fn limit(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    return try counted(mut vm, this, LIMIT, n)
+}
+
+//@ java/util/stream/Stream.skip(J)Ljava/util/stream/Stream;
+//@ java/util/stream/IntStream.skip(J)Ljava/util/stream/IntStream;
+//@ java/util/stream/LongStream.skip(J)Ljava/util/stream/LongStream;
+//@ java/util/stream/DoubleStream.skip(J)Ljava/util/stream/DoubleStream;
+pub fn skip(vm: mut Vm, this: Ref, n: i64) -> Ref ! Thrown {
+    // Java gives the stream itself, still unused.
+    if n == 0 {
+        try vm.not_null(this)
+        return this
+    }
+    return try counted(mut vm, this, SKIP, n)
+}
+
+//@ java/util/stream/IntStream.boxed()Ljava/util/stream/Stream;
+//@ java/util/stream/LongStream.boxed()Ljava/util/stream/Stream;
+//@ java/util/stream/DoubleStream.boxed()Ljava/util/stream/Stream;
+pub fn boxed(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try step(mut vm, this, BOX_UP, REF, NULL)
+}
+
+//@ java/util/stream/IntStream.asLongStream()Ljava/util/stream/LongStream;
+pub fn as_longs(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try step(mut vm, this, WIDEN, LONG, NULL)
+}
+
+//@ java/util/stream/IntStream.asDoubleStream()Ljava/util/stream/DoubleStream;
+//@ java/util/stream/LongStream.asDoubleStream()Ljava/util/stream/DoubleStream;
+pub fn as_doubles(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try step(mut vm, this, WIDEN, DOUBLE, NULL)
+}
+
+// Everything runs one after another here, so a parallel stream is the stream itself.
+//@ java/util/stream/BaseStream.parallel()Ljava/util/stream/BaseStream;
+//@ java/util/stream/BaseStream.sequential()Ljava/util/stream/BaseStream;
+//@ java/util/stream/BaseStream.unordered()Ljava/util/stream/BaseStream;
+//@ java/util/stream/IntStream.parallel()Ljava/util/stream/IntStream;
+//@ java/util/stream/IntStream.sequential()Ljava/util/stream/IntStream;
+//@ java/util/stream/LongStream.parallel()Ljava/util/stream/LongStream;
+//@ java/util/stream/LongStream.sequential()Ljava/util/stream/LongStream;
+//@ java/util/stream/DoubleStream.parallel()Ljava/util/stream/DoubleStream;
+//@ java/util/stream/DoubleStream.sequential()Ljava/util/stream/DoubleStream;
+pub fn itself(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return this
+}
+
+//@ java/util/stream/BaseStream.isParallel()Z
+pub fn is_parallel(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+fn source_behind(vm: Vm, last: Ref) -> Ref {
+    var s = last
+    while vm.peek_r(s, UP) != NULL {
+        s = vm.peek_r(s, UP)
+    }
+    return s
+}
+
+//@ java/util/stream/BaseStream.onClose(Ljava/lang/Runnable;)Ljava/util/stream/BaseStream;
+pub fn on_close(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    let from = source_behind(vm, this)
+    if vm.peek_r(from, CLOSERS) == NULL {
+        let list = vm.new_list([])
+        vm.put_r(from, CLOSERS, list)
+    }
+    let list = vm.peek_r(from, CLOSERS)
+    if let Items(xs) = mut vm.objects[usize(list.id)].data {
+        xs.list.push(f)
+    }
+    return this
+}
+
+//@ java/util/stream/BaseStream.close()V
+pub fn close(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_i(this, USED, 1)
+    let from = source_behind(vm, this)
+    let list = vm.peek_r(from, CLOSERS)
+    if list != NULL {
+        vm.put_r(from, CLOSERS, NULL)
+        for f in try vm.items(list) {
+            try (vm.hooks.run)(mut vm, f)
+        }
+    }
+    if vm.peek_i(from, OP) == FROM_TWO {
+        let a = vm.peek_r(from, F)
+        let b = vm.peek_r(from, OTHER)
+        try close(mut vm, a)
+        try close(mut vm, b)
+    }
+}
+
+// Ends.
+
+fn run_into(vm: mut Vm, s: Ref, op: i32, f: Ref, stops: bool) -> Ref ! Thrown {
+    let kind = try kind_of(vm, s)
+    let end = new_sink(mut vm, op, kind, f)
+    try run(mut vm, s, end, stops)
+    return end
+}
+
+//@ java/util/stream/Stream.forEach(Ljava/util/function/Consumer;)V
+//@ java/util/stream/Stream.forEachOrdered(Ljava/util/function/Consumer;)V
+//@ java/util/stream/IntStream.forEach(Ljava/util/function/IntConsumer;)V
+//@ java/util/stream/IntStream.forEachOrdered(Ljava/util/function/IntConsumer;)V
+//@ java/util/stream/LongStream.forEach(Ljava/util/function/LongConsumer;)V
+//@ java/util/stream/LongStream.forEachOrdered(Ljava/util/function/LongConsumer;)V
+//@ java/util/stream/DoubleStream.forEach(Ljava/util/function/DoubleConsumer;)V
+//@ java/util/stream/DoubleStream.forEachOrdered(Ljava/util/function/DoubleConsumer;)V
+pub fn for_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    _ = try run_into(mut vm, this, EACH, f, false)
+}
+
+fn all_refs(vm: mut Vm, s: Ref) -> List<Ref> ! Thrown {
+    let end = try run_into(mut vm, s, GATHER, NULL, false)
+    return kept_refs(vm, end)
+}
+
+fn all_numbers(vm: mut Vm, s: Ref) -> List<i64> ! Thrown {
+    let end = try run_into(mut vm, s, GATHER, NULL, false)
+    return kept_numbers(vm, end)
+}
+
+fn all_doubles(vm: mut Vm, s: Ref) -> List<f64> ! Thrown {
+    let end = try run_into(mut vm, s, GATHER, NULL, false)
+    return kept_doubles(vm, end)
+}
+
+//@ java/util/stream/Stream.toList()Ljava/util/List;
+pub fn to_list(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let xs = try all_refs(mut vm, this)
+    return fixed_list_with_nulls(mut vm, xs)
+}
+
+//@ java/util/stream/Stream.toArray()[Ljava/lang/Object;
+pub fn to_array(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let xs = try all_refs(mut vm, this)
+    return vm.new_array_of(OBJECT_ARRAY, xs)
+}
+
+//@ java/util/stream/Stream.toArray(Ljava/util/function/IntFunction;)[Ljava/lang/Object;
+pub fn to_made_array(vm: mut Vm, this: Ref, make: Ref) -> Ref ! Thrown {
+    let xs = try all_refs(mut vm, this)
+    let a = try (vm.hooks.apply_int)(mut vm, make, i32.wrap(xs.len()))
+    return try fill_array(mut vm, xs, a)
+}
+
+//@ java/util/stream/IntStream.toArray()[I
+pub fn to_int_array(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let xs = try all_numbers(mut vm, this)
+    let class = vm.class_named("[I")
+    return vm.new_with(class, Data.Ints(xs.map(|n| i32.wrap(n))))
+}
+
+//@ java/util/stream/LongStream.toArray()[J
+pub fn to_long_array(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let xs = try all_numbers(mut vm, this)
+    let class = vm.class_named("[J")
+    return vm.new_with(class, Data.Longs(xs))
+}
+
+//@ java/util/stream/DoubleStream.toArray()[D
+pub fn to_double_array(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let xs = try all_doubles(mut vm, this)
+    let class = vm.class_named("[D")
+    return vm.new_with(class, Data.Doubles(xs))
+}
+
+// How many elements will come out, if the source says and no step can change it, or -1.
+fn known_count(vm: mut Vm, s: Ref) -> i64 ! Thrown {
+    let up = vm.peek_r(s, UP)
+    if up != NULL {
+        let n = try known_count(mut vm, up)
+        if n < 0 {
+            return -1
+        }
+        let steps = vm.peek_l(s, STEPS)
+        return match vm.peek_i(s, OP) {
+            MAP | PEEK | SORT | BOX_UP | WIDEN => n,
+            LIMIT => if n < steps { n } else { steps },
+            SKIP => if n < steps { 0 } else { n - steps },
+            _ => -1,
+        }
+    }
+    match vm.peek_i(s, OP) {
+        FROM_LIST | FROM_COPY | FROM_ITERATOR => {
+            let over = vm.peek_r(s, OTHER)
+            if over == NULL or vm.peek_i(s, FROM_KIND) == 0 {
+                return -1
+            }
+            return i64(try (vm.hooks.size)(mut vm, over))
+        },
+        FROM_ARRAY | FROM_RANGE => {
+            let extra: i64 = if vm.peek_i(s, OP) == FROM_RANGE { 1 } else { 0 }
+            let n = vm.peek_l(s, STEPS) - vm.peek_l(s, TOP) + extra
+            return if n < 0 { 0 } else { n }
+        },
+        FROM_TWO => {
+            let a = vm.peek_r(s, F)
+            let b = vm.peek_r(s, OTHER)
+            let first = try known_count(mut vm, a)
+            let second = try known_count(mut vm, b)
+            return if first < 0 or second < 0 { -1 } else { first + second }
+        },
+        _ => return -1,
+    }
+}
+
+//@ java/util/stream/Stream.count()J
+//@ java/util/stream/IntStream.count()J
+//@ java/util/stream/LongStream.count()J
+//@ java/util/stream/DoubleStream.count()J
+pub fn count(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    try vm.not_null(this)
+    // Java doesn't run the steps when it can tell without, so a `peek` before this does nothing.
+    let n = if vm.peek_i(this, USED) == 0 { try known_count(mut vm, this) } else { -1 }
+    if n >= 0 {
+        try take(mut vm, this)
+        return n
+    }
+    let end = try run_into(mut vm, this, COUNT, NULL, false)
+    return vm.peek_l(end, NUMBER)
+}
+
+fn matched(vm: mut Vm, s: Ref, f: Ref, how: i64) -> bool ! Thrown {
+    try vm.not_null(s)
+    try vm.not_null(f)
+    let kind = vm.peek_i(s, KIND)
+    let end = new_sink(mut vm, MATCH, kind, f)
+    vm.put_l(end, TOP, how)
+    try run(mut vm, s, end, true)
+    return (vm.peek_i(end, DONE) != 0) == (how == ANY)
+}
+
+//@ java/util/stream/Stream.anyMatch(Ljava/util/function/Predicate;)Z
+//@ java/util/stream/IntStream.anyMatch(Ljava/util/function/IntPredicate;)Z
+//@ java/util/stream/LongStream.anyMatch(Ljava/util/function/LongPredicate;)Z
+//@ java/util/stream/DoubleStream.anyMatch(Ljava/util/function/DoublePredicate;)Z
+pub fn any_match(vm: mut Vm, this: Ref, f: Ref) -> bool ! Thrown {
+    return try matched(mut vm, this, f, ANY)
+}
+
+//@ java/util/stream/Stream.allMatch(Ljava/util/function/Predicate;)Z
+//@ java/util/stream/IntStream.allMatch(Ljava/util/function/IntPredicate;)Z
+//@ java/util/stream/LongStream.allMatch(Ljava/util/function/LongPredicate;)Z
+//@ java/util/stream/DoubleStream.allMatch(Ljava/util/function/DoublePredicate;)Z
+pub fn all_match(vm: mut Vm, this: Ref, f: Ref) -> bool ! Thrown {
+    return try matched(mut vm, this, f, ALL)
+}
+
+//@ java/util/stream/Stream.noneMatch(Ljava/util/function/Predicate;)Z
+//@ java/util/stream/IntStream.noneMatch(Ljava/util/function/IntPredicate;)Z
+//@ java/util/stream/LongStream.noneMatch(Ljava/util/function/LongPredicate;)Z
+//@ java/util/stream/DoubleStream.noneMatch(Ljava/util/function/DoublePredicate;)Z
+pub fn none_match(vm: mut Vm, this: Ref, f: Ref) -> bool ! Thrown {
+    return try matched(mut vm, this, f, NONE)
+}
+
+// The one element an end kept, as the `Optional` its stream gives.
+fn as_optional(vm: mut Vm, end: Ref) -> Ref ! Thrown {
+    let kind = vm.peek_i(end, KIND)
+    let is_there = vm.peek_i(end, DONE) != 0
+    let n = vm.peek_l(end, NUMBER)
+    if kind == REF {
+        let x = vm.peek_r(end, OTHER)
+        // Java throws for an element that's null.
+        return if is_there { try optional_of(mut vm, x) } else { of_nullable(mut vm, NULL) }
+    }
+    return optional_number(mut vm, kind, is_there, n)
+}
+
+fn optional_number(vm: mut Vm, kind: i32, is_there: bool, n: i64) -> Ref {
+    return match kind {
+        INT => if is_there { of_int(mut vm, i32.wrap(n)) } else { empty_int(mut vm) },
+        LONG => if is_there { of_long(mut vm, n) } else { empty_long(mut vm) },
+        _ => if is_there { of_double(mut vm, double(n)) } else { empty_double(mut vm) },
+    }
+}
+
+//@ java/util/stream/Stream.findFirst()Ljava/util/Optional;
+//@ java/util/stream/Stream.findAny()Ljava/util/Optional;
+//@ java/util/stream/IntStream.findFirst()Ljava/util/OptionalInt;
+//@ java/util/stream/IntStream.findAny()Ljava/util/OptionalInt;
+//@ java/util/stream/LongStream.findFirst()Ljava/util/OptionalLong;
+//@ java/util/stream/LongStream.findAny()Ljava/util/OptionalLong;
+//@ java/util/stream/DoubleStream.findFirst()Ljava/util/OptionalDouble;
+//@ java/util/stream/DoubleStream.findAny()Ljava/util/OptionalDouble;
+pub fn find_first(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let end = try run_into(mut vm, this, FIRST, NULL, true)
+    return try as_optional(mut vm, end)
+}
+
+// Runs a stream into one value, from `first` if there is one.
+fn folded(vm: mut Vm, s: Ref, f: Ref, how: i64, first: Cell, has_first: bool) -> Ref ! Thrown {
+    try vm.not_null(s)
+    try vm.not_null(f)
+    let kind = vm.peek_i(s, KIND)
+    let end = new_sink(mut vm, FOLD, kind, f)
+    vm.put_l(end, TOP, how)
+    if has_first {
+        vm.put_i(end, DONE, 1)
+        vm.put_r(end, OTHER, first.r)
+        vm.put_l(end, NUMBER, first.n)
+    }
+    try run(mut vm, s, end, false)
+    return end
+}
+
+//@ java/util/stream/Stream.reduce(Ljava/util/function/BinaryOperator;)Ljava/util/Optional;
+//@ java/util/stream/IntStream.reduce(Ljava/util/function/IntBinaryOperator;)Ljava/util/OptionalInt;
+//@ java/util/stream/LongStream.reduce(Ljava/util/function/LongBinaryOperator;)Ljava/util/OptionalLong;
+//@ java/util/stream/DoubleStream.reduce(Ljava/util/function/DoubleBinaryOperator;)Ljava/util/OptionalDouble;
+pub fn reduce(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    let end = try folded(mut vm, this, f, BY_FUNCTION, NO_CELL, false)
+    return try as_optional(mut vm, end)
+}
+
+//@ java/util/stream/Stream.reduce(Ljava/lang/Object;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;
+pub fn reduce_from(vm: mut Vm, this: Ref, first: Ref, f: Ref) -> Ref ! Thrown {
+    let end = try folded(mut vm, this, f, BY_FUNCTION, object(first), true)
+    return vm.peek_r(end, OTHER)
+}
+
+//@ java/util/stream/Stream.reduce(Ljava/lang/Object;Ljava/util/function/BiFunction;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;
+pub fn reduce_joining(vm: mut Vm, this: Ref, first: Ref, f: Ref, join: Ref) -> Ref ! Thrown {
+    try vm.not_null(join)
+    return try reduce_from(mut vm, this, first, f)
+}
+
+//@ java/util/stream/IntStream.reduce(ILjava/util/function/IntBinaryOperator;)I
+pub fn reduce_ints(vm: mut Vm, this: Ref, first: i32, f: Ref) -> i32 ! Thrown {
+    let end = try folded(mut vm, this, f, BY_FUNCTION, number(i64(first)), true)
+    return vm.peek_i(end, NUMBER)
+}
+
+//@ java/util/stream/LongStream.reduce(JLjava/util/function/LongBinaryOperator;)J
+pub fn reduce_longs(vm: mut Vm, this: Ref, first: i64, f: Ref) -> i64 ! Thrown {
+    let end = try folded(mut vm, this, f, BY_FUNCTION, number(first), true)
+    return vm.peek_l(end, NUMBER)
+}
+
+//@ java/util/stream/DoubleStream.reduce(DLjava/util/function/DoubleBinaryOperator;)D
+pub fn reduce_doubles(vm: mut Vm, this: Ref, first: f64, f: Ref) -> f64 ! Thrown {
+    let end = try folded(mut vm, this, f, BY_FUNCTION, number(bits(first)), true)
+    return vm.peek_d(end, NUMBER)
+}
+
+//@ java/util/stream/Stream.max(Ljava/util/Comparator;)Ljava/util/Optional;
+pub fn max(vm: mut Vm, this: Ref, order: Ref) -> Ref ! Thrown {
+    let end = try folded(mut vm, this, order, GREATEST, NO_CELL, false)
+    return try as_optional(mut vm, end)
+}
+
+//@ java/util/stream/Stream.min(Ljava/util/Comparator;)Ljava/util/Optional;
+pub fn min(vm: mut Vm, this: Ref, order: Ref) -> Ref ! Thrown {
+    let end = try folded(mut vm, this, order, LEAST, NO_CELL, false)
+    return try as_optional(mut vm, end)
+}
+
+// The greatest or the least number. A double's is Java's `Math.max` and `Math.min` over them all.
+fn end_number(vm: mut Vm, s: Ref, most: bool) -> Ref ! Thrown {
+    let kind = try kind_of(vm, s)
+    if kind == DOUBLE {
+        let xs = try all_doubles(mut vm, s)
+        let best = (if most { xs.max() } else { xs.min() }) ?? 0.0
+        return optional_number(mut vm, kind, not xs.is_empty(), bits(best))
+    }
+    let xs = try all_numbers(mut vm, s)
+    let best = (if most { xs.max() } else { xs.min() }) ?? 0
+    return optional_number(mut vm, kind, not xs.is_empty(), best)
+}
+
+//@ java/util/stream/IntStream.max()Ljava/util/OptionalInt;
+//@ java/util/stream/LongStream.max()Ljava/util/OptionalLong;
+//@ java/util/stream/DoubleStream.max()Ljava/util/OptionalDouble;
+pub fn max_number(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_number(mut vm, this, true)
+}
+
+//@ java/util/stream/IntStream.min()Ljava/util/OptionalInt;
+//@ java/util/stream/LongStream.min()Ljava/util/OptionalLong;
+//@ java/util/stream/DoubleStream.min()Ljava/util/OptionalDouble;
+pub fn min_number(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_number(mut vm, this, false)
+}
+
+fn whole_sum(vm: mut Vm, s: Ref) -> i64 ! Thrown {
+    var sum: i64 = 0
+    for n in try all_numbers(mut vm, s) {
+        sum += n
+    }
+    return sum
+}
+
+//@ java/util/stream/IntStream.sum()I
+pub fn sum_ints(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try whole_sum(mut vm, this))
+}
+
+//@ java/util/stream/LongStream.sum()J
+pub fn sum_longs(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return try whole_sum(mut vm, this)
+}
+
+fn sum_of(vm: mut Vm, xs: List<f64>) -> f64 {
+    let o = vm.new_object(DOUBLE_SUMMARY_STATISTICS)
+    for x in xs {
+        add_double(mut vm, o, 1, x)
+    }
+    return double_sum(vm, o, 1)
+}
+
+//@ java/util/stream/DoubleStream.sum()D
+pub fn sum_doubles(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let xs = try all_doubles(mut vm, this)
+    return sum_of(mut vm, xs)
+}
+
+//@ java/util/stream/IntStream.average()Ljava/util/OptionalDouble;
+//@ java/util/stream/LongStream.average()Ljava/util/OptionalDouble;
+//@ java/util/stream/DoubleStream.average()Ljava/util/OptionalDouble;
+pub fn average(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try kind_of(vm, this)
+    var n: usize = 0
+    var sum = 0.0
+    if kind == DOUBLE {
+        let xs = try all_doubles(mut vm, this)
+        n = xs.len()
+        sum = sum_of(mut vm, xs)
+    } else {
+        let xs = try all_numbers(mut vm, this)
+        n = xs.len()
+        var whole: i64 = 0
+        for x in xs {
+            whole += x
+        }
+        sum = f64.nearest(whole)
+    }
+    return if n == 0 { empty_double(mut vm) } else { of_double(mut vm, sum / f64.nearest(u64(n))) }
+}
+
+//@ java/util/stream/IntStream.summaryStatistics()Ljava/util/IntSummaryStatistics;
+//@ java/util/stream/LongStream.summaryStatistics()Ljava/util/LongSummaryStatistics;
+//@ java/util/stream/DoubleStream.summaryStatistics()Ljava/util/DoubleSummaryStatistics;
+pub fn statistics(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try kind_of(vm, this)
+    let xs = try all_numbers(mut vm, this)
+    let o = vm.new_object(match kind {
+        INT => INT_SUMMARY_STATISTICS,
+        LONG => LONG_SUMMARY_STATISTICS,
+        _ => DOUBLE_SUMMARY_STATISTICS,
+    })
+    init_statistics(mut vm, o)
+    for n in xs {
+        match kind {
+            INT => accept_int(mut vm, o, i32.wrap(n)),
+            LONG => accept_long(mut vm, o, n),
+            _ => accept_double(mut vm, o, double(n)),
+        }
+    }
+    return o
+}
+
+//@ java/util/stream/Stream.collect(Ljava/util/stream/Collector;)Ljava/lang/Object;
+pub fn collect(vm: mut Vm, this: Ref, collector: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let c = try opened(mut vm, collector)
+    let into = try start_collector(mut vm, c)
+    let end = new_sink(mut vm, COLLECT, REF, c)
+    vm.put_r(end, OTHER, into)
+    try run(mut vm, this, end, false)
+    return try finish_collector(mut vm, c, into)
+}
+
+//@ java/util/stream/Stream.collect(Ljava/util/function/Supplier;Ljava/util/function/BiConsumer;Ljava/util/function/BiConsumer;)Ljava/lang/Object;
+//@ java/util/stream/IntStream.collect(Ljava/util/function/Supplier;Ljava/util/function/ObjIntConsumer;Ljava/util/function/BiConsumer;)Ljava/lang/Object;
+//@ java/util/stream/LongStream.collect(Ljava/util/function/Supplier;Ljava/util/function/ObjLongConsumer;Ljava/util/function/BiConsumer;)Ljava/lang/Object;
+//@ java/util/stream/DoubleStream.collect(Ljava/util/function/Supplier;Ljava/util/function/ObjDoubleConsumer;Ljava/util/function/BiConsumer;)Ljava/lang/Object;
+pub fn collect_into(vm: mut Vm, this: Ref, make: Ref, f: Ref, join: Ref) -> Ref ! Thrown {
+    let kind = try kind_of(vm, this)
+    try vm.not_null(make)
+    try vm.not_null(f)
+    try vm.not_null(join)
+    let into = try (vm.hooks.supply)(mut vm, make)
+    let end = new_sink(mut vm, INTO, kind, f)
+    vm.put_r(end, OTHER, into)
+    try run(mut vm, this, end, false)
+    return into
+}
+
+// A stream as an iterator, which reads only as far as it's asked to.
+
+//@ java/util/stream/BaseStream.iterator()Ljava/util/Iterator;
+//@ java/util/stream/IntStream.iterator()Ljava/util/PrimitiveIterator$OfInt;
+//@ java/util/stream/LongStream.iterator()Ljava/util/PrimitiveIterator$OfLong;
+//@ java/util/stream/DoubleStream.iterator()Ljava/util/PrimitiveIterator$OfDouble;
+pub fn iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try take(mut vm, this)
+    let kind = vm.peek_i(this, KIND)
+    let end = new_sink(mut vm, GATHER, kind, NULL)
+    let from = link(mut vm, this, end, true)
+    let o = vm.new_object(STREAM_ITR)
+    vm.put_r(o, 0, from)
+    vm.put_r(o, 1, end)
+    return o
+}
+
+//@ java/util/stream/Streams$PipelineIterator.hasNext()Z
+pub fn itr_has_next(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let from = vm.peek_r(this, 0)
+    let end = vm.peek_r(this, 1)
+    let first = vm.peek_r(from, DOWN)
+    loop {
+        if vm.peek_i(end, TOP) < kept_count(vm, end) {
+            return true
+        }
+        if vm.peek_i(this, 0) != 0 {
+            return false
+        }
+        // What's been read isn't needed again.
+        vm.put_r(end, KEPT, NULL)
+        vm.put_i(end, TOP, 0)
+        if has_enough(vm, first) or not (try advance(mut vm, from)) {
+            vm.put_i(this, 0, 1)
+            try end_of(mut vm, first)
+        }
+    }
+}
+
+fn itr_next_cell(vm: mut Vm, this: Ref) -> Cell ! Thrown {
+    if not (try itr_has_next(mut vm, this)) {
+        fail no_element(mut vm)
+    }
+    let end = vm.peek_r(this, 1)
+    let i = vm.peek_i(end, TOP)
+    vm.put_i(end, TOP, i + 1)
+    return kept_cell(vm, end, i)
+}
+
+//@ java/util/stream/Streams$PipelineIterator.next()Ljava/lang/Object;
+pub fn itr_next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let v = try itr_next_cell(mut vm, this)
+    let kind = vm.peek_i(vm.peek_r(this, 1), KIND)
+    return boxed_cell(mut vm, kind, v)
+}
+
+//@ java/util/stream/Streams$PipelineIterator.nextInt()I
+pub fn itr_next_int(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try itr_next_cell(mut vm, this)).n)
+}
+
+//@ java/util/stream/Streams$PipelineIterator.nextLong()J
+pub fn itr_next_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return (try itr_next_cell(mut vm, this)).n
+}
+
+//@ java/util/stream/Streams$PipelineIterator.nextDouble()D
+pub fn itr_next_double(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return double((try itr_next_cell(mut vm, this)).n)
+}

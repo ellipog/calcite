@@ -1,0 +1,1529 @@
+module jrt.lists
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ARRAY_LIST, COPIES_LIST, EMPTY_LIST, FIXED_COLLECTION, FIXED_LIST, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, LINKED_LIST, LIST, LIST_N, OBJECT_ARRAY, REVERSED_LIST, SINGLETON_LIST, SUB_LIST}
+import jrt.data.{Data, Items}
+import jrt.functions.{compare, hash_in_order, sorted, test}
+import jrt.iterators.{AS_IS, array_items, changes_of, elements, gathered, held, held_at, list_iterator, no_element, part_iterator, unsupported, was_changed}
+import jrt.object.{hash_of, same, text_of}
+import jrt.vm.{Vm, absent}
+
+// `Collection`, `List` and what `Collections` does with them. A method written for an interface
+// here works on any class through `vm.hooks`, as Java's default methods and `AbstractList` do, and
+// a class that holds its elements itself has its own where Java's differs.
+
+// Exceptions.
+
+fn bounds(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, message)
+}
+
+// What reading or removing a place that isn't there throws. Java has a message for each class.
+fn outside(vm: mut Vm, this: Ref, i: i32, n: i32) -> Thrown {
+    if vm.is_a(this, LIST_N) {
+        // Java has another class for one or two elements.
+        return if n == 1 or n == 2 { bounds(mut vm, "Index: {i} Size: {n}") } else { Thrown.Bounds(i, n) }
+    }
+    if vm.is_a(this, EMPTY_LIST) {
+        return bounds(mut vm, "Index: {i}")
+    }
+    if vm.is_a(this, LINKED_LIST) or vm.is_a(this, SINGLETON_LIST) or vm.is_a(this, COPIES_LIST) {
+        return bounds(mut vm, "Index: {i}, Size: {n}")
+    }
+    return bounds(mut vm, "Index {i} out of bounds for length {n}")
+}
+
+fn check_at(vm: mut Vm, this: Ref, i: i32, n: i32) ! Thrown {
+    if i < 0 or i >= n {
+        fail outside(mut vm, this, i, n)
+    }
+}
+
+fn check_insert(vm: mut Vm, i: i32, n: i32) ! Thrown {
+    if i < 0 or i > n {
+        fail bounds(mut vm, "Index: {i}, Size: {n}")
+    }
+}
+
+fn illegal(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+}
+
+fn size_of(vm: mut Vm, c: Ref) -> i32 ! Thrown {
+    return try (vm.hooks.size)(mut vm, c)
+}
+
+// Changing a list that holds its elements itself. The caller has checked the places.
+
+fn put_in(vm: mut Vm, this: Ref, i: i32, x: Ref) {
+    if let Items(xs) = mut vm.objects[usize(this.id)].data {
+        xs.list.insert(usize.wrap(i), x)
+        xs.changes += 1
+    }
+}
+
+fn take_out(vm: mut Vm, this: Ref, i: i32) -> Ref {
+    if let Items(xs) = mut vm.objects[usize(this.id)].data {
+        xs.changes += 1
+        return xs.list.remove(usize.wrap(i))
+    }
+    return NULL
+}
+
+// Gives it all its elements anew, which counts as `changes` changes.
+fn replace_all_with(vm: mut Vm, this: Ref, now: own List<Ref>, changes: i32) {
+    if let Items(xs) = mut vm.objects[usize(this.id)].data {
+        xs.list = now
+        xs.changes += changes
+    }
+}
+
+fn holding(vm: mut Vm, class: i32, xs: own List<Ref>) -> Ref {
+    return vm.new_with(class, Data.Items(Items { list: xs }))
+}
+
+// Constructors.
+
+//@ java/util/AbstractCollection.<init>()V
+//@ java/util/AbstractList.<init>()V
+//@ java/util/AbstractSequentialList.<init>()V
+//@ java/util/AbstractQueue.<init>()V
+//@ java/util/AbstractSet.<init>()V
+//@ java/util/AbstractMap.<init>()V
+pub fn init_nothing(_this: Ref) {
+}
+
+//@ java/util/ArrayList.<init>()V
+//@ java/util/LinkedList.<init>()V
+pub fn init(vm: mut Vm, this: Ref) {
+    vm.objects[usize(this.id)].data = Data.Items(Items { list: [] })
+}
+
+//@ java/util/ArrayList.<init>(I)V
+pub fn init_capacity(vm: mut Vm, this: Ref, capacity: i32) ! Thrown {
+    if capacity < 0 {
+        fail illegal(mut vm, "Illegal Capacity: {capacity}")
+    }
+    init(mut vm, this)
+}
+
+//@ java/util/ArrayList.<init>(Ljava/util/Collection;)V
+//@ java/util/LinkedList.<init>(Ljava/util/Collection;)V
+pub fn init_copy(vm: mut Vm, this: Ref, c: Ref) ! Thrown {
+    let xs = try elements(mut vm, c)
+    vm.objects[usize(this.id)].data = Data.Items(Items { list: xs })
+}
+
+//@ java/util/ArrayList.clone()Ljava/lang/Object;
+//@ java/util/LinkedList.clone()Ljava/lang/Object;
+pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let made = shallow(mut vm, this)
+    let xs = try vm.items(this)
+    vm.objects[usize(made.id)].data = Data.Items(Items { list: xs })
+    return made
+}
+
+/// A new object of the same class with the same fields, and no payload.
+pub fn shallow(vm: mut Vm, this: Ref) -> Ref {
+    let class = vm.objects[usize(this.id)].class
+    let refs = vm.objects[usize(this.id)].refs.copy()
+    let prims = vm.objects[usize(this.id)].prims.copy()
+    let made = vm.new_object(class)
+    vm.objects[usize(made.id)].refs = refs
+    vm.objects[usize(made.id)].prims = prims
+    return made
+}
+
+// Reading.
+
+//@ java/util/Collection.size()I
+pub fn size(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    match vm.objects[usize(this.id)].data {
+        Items(xs) => return i32.wrap(xs.list.len()),
+        Table(t) => return t.len(),
+        _ => {},
+    }
+    return try absent<i32>(mut vm, "java/util/Collection.size()I")
+}
+
+//@ java/util/Collection.isEmpty()Z
+pub fn is_empty(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return (try size_of(mut vm, this)) == 0
+}
+
+//@ java/util/List.get(I)Ljava/lang/Object;
+pub fn get(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let n = held(vm, this)
+    if n < 0 {
+        return try absent<Ref>(mut vm, "java/util/List.get(I)Ljava/lang/Object;")
+    }
+    try check_at(mut vm, this, i, n)
+    return held_at(vm, this, i)
+}
+
+// Where `x` first is, or last, or -1.
+fn place_of(vm: mut Vm, this: Ref, x: Ref, from_end: bool) -> i32 ! Thrown {
+    try vm.not_null(this)
+    if x == NULL and vm.is_a(this, LIST_N) and vm.peek_i(this, 0) == 0 {
+        fail Thrown.NullPointer
+    }
+    let is_held = held(vm, this) >= 0
+    let n = try size_of(mut vm, this)
+    for k in 0..n {
+        let i = if from_end { n - 1 - k } else { k }
+        let there = if is_held { held_at(vm, this, i) } else { try (vm.hooks.get_at)(mut vm, this, i) }
+        if try same(mut vm, x, there) {
+            return i
+        }
+    }
+    return -1
+}
+
+//@ java/util/List.indexOf(Ljava/lang/Object;)I
+pub fn index_of(vm: mut Vm, this: Ref, x: Ref) -> i32 ! Thrown {
+    return try place_of(mut vm, this, x, false)
+}
+
+//@ java/util/List.lastIndexOf(Ljava/lang/Object;)I
+pub fn last_index_of(vm: mut Vm, this: Ref, x: Ref) -> i32 ! Thrown {
+    return try place_of(mut vm, this, x, true)
+}
+
+//@ java/util/Collection.contains(Ljava/lang/Object;)Z
+pub fn contains(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if held(vm, this) >= 0 {
+        return (try place_of(mut vm, this, x, false)) >= 0
+    }
+    let it = try (vm.hooks.iterator)(mut vm, this)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        let there = try (vm.hooks.next)(mut vm, it)
+        if try same(mut vm, x, there) {
+            return true
+        }
+    }
+    return false
+}
+
+//@ java/util/Collection.containsAll(Ljava/util/Collection;)Z
+pub fn contains_all(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(c)
+    let it = try (vm.hooks.iterator)(mut vm, c)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        let x = try (vm.hooks.next)(mut vm, it)
+        if (try (vm.hooks.contains)(mut vm, this, x)) == 0 {
+            return false
+        }
+    }
+    return true
+}
+
+// Its elements, from its own storage if it has one.
+fn all_of(vm: mut Vm, this: Ref) -> List<Ref> ! Thrown {
+    try vm.not_null(this)
+    if held(vm, this) >= 0 {
+        return try vm.items(this)
+    }
+    return try gathered(mut vm, this)
+}
+
+//@ java/util/Collection.toArray()[Ljava/lang/Object;
+pub fn to_array(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let xs = try all_of(mut vm, this)
+    return vm.new_array_of(OBJECT_ARRAY, xs)
+}
+
+/// Puts `xs` in `array`, or in a new one of its class if they don't fit.
+pub fn fill_array(vm: mut Vm, xs: own List<Ref>, array: Ref) -> Ref ! Thrown {
+    let class = try vm.class_of(array)
+    let room = usize.wrap(try vm.array_length(array))
+    if room < xs.len() {
+        return vm.new_array_of(class, xs)
+    }
+    if let Refs(into) = mut vm.objects[usize(array.id)].data {
+        for (i, x) in xs.enumerate() {
+            into[i] = x
+        }
+        if room > xs.len() {
+            into[xs.len()] = NULL
+        }
+    }
+    return array
+}
+
+//@ java/util/Collection.toArray([Ljava/lang/Object;)[Ljava/lang/Object;
+pub fn to_given_array(vm: mut Vm, this: Ref, array: Ref) -> Ref ! Thrown {
+    let xs = try elements(mut vm, this)
+    return try fill_array(mut vm, xs, array)
+}
+
+//@ java/util/Collection.toArray(Ljava/util/function/IntFunction;)[Ljava/lang/Object;
+pub fn to_made_array(vm: mut Vm, this: Ref, make: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(make)
+    let array = try (vm.hooks.apply_int)(mut vm, make, 0)
+    return try to_given_array(mut vm, this, array)
+}
+
+//@ java/util/AbstractCollection.toString()Ljava/lang/String;
+pub fn to_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let it = try (vm.hooks.iterator)(mut vm, this)
+    var out = String("[")
+    var is_first = true
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        let x = try (vm.hooks.next)(mut vm, it)
+        if not is_first {
+            out.push_str(", ")
+        }
+        is_first = false
+        if x == this {
+            out.push_str("(this Collection)")
+        } else {
+            out.push_str(try text_of(mut vm, x))
+        }
+    }
+    out.push(']')
+    return vm.new_text(out)
+}
+
+//@ java/util/AbstractList.hashCode()I
+//@ java/util/ImmutableCollections$ListN.hashCode()I
+pub fn hash_code(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let xs = try all_of(mut vm, this)
+    return try hash_in_order(mut vm, xs)
+}
+
+//@ java/util/AbstractList.equals(Ljava/lang/Object;)Z
+//@ java/util/ImmutableCollections$ListN.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if this == other {
+        return true
+    }
+    if not vm.is_a(other, LIST) {
+        return false
+    }
+    let xs = try all_of(mut vm, this)
+    let ys = try elements(mut vm, other)
+    for (i, x) in xs.enumerate() {
+        if i >= ys.len() or not (try same(mut vm, x, ys[i])) {
+            return false
+        }
+    }
+    return xs.len() == ys.len()
+}
+
+// Iterators.
+
+//@ java/util/List.iterator()Ljava/util/Iterator;
+//@ java/util/List.listIterator()Ljava/util/ListIterator;
+pub fn iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return list_iterator(mut vm, this, 0)
+}
+
+//@ java/util/List.listIterator(I)Ljava/util/ListIterator;
+pub fn iterator_from(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let n = try size_of(mut vm, this)
+    if at < 0 or at > n {
+        fail if vm.is_a(this, LINKED_LIST) { bounds(mut vm, "Index: {at}, Size: {n}") } else { bounds(mut vm, "Index: {at}") }
+    }
+    return list_iterator(mut vm, this, at)
+}
+
+//@ java/lang/Iterable.forEach(Ljava/util/function/Consumer;)V
+pub fn for_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    let it = try (vm.hooks.iterator)(mut vm, this)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        let x = try (vm.hooks.next)(mut vm, it)
+        try (vm.hooks.accept)(mut vm, f, x)
+    }
+}
+
+//@ java/util/ArrayList.forEach(Ljava/util/function/Consumer;)V
+pub fn for_each_held(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    let expected = changes_of(vm, this)
+    let n = held(vm, this)
+    var i = 0
+    while i < n and changes_of(vm, this) == expected {
+        let x = held_at(vm, this, i)
+        try (vm.hooks.accept)(mut vm, f, x)
+        i += 1
+    }
+    if changes_of(vm, this) != expected {
+        fail was_changed(mut vm)
+    }
+}
+
+// Changing any collection.
+
+//@ java/util/Collection.add(Ljava/lang/Object;)Z
+pub fn cannot_add(vm: mut Vm, this: Ref, _x: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    fail unsupported(mut vm)
+}
+
+//@ java/util/Collection.remove(Ljava/lang/Object;)Z
+pub fn remove(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let it = try (vm.hooks.iterator)(mut vm, this)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        let there = try (vm.hooks.next)(mut vm, it)
+        if try same(mut vm, x, there) {
+            try (vm.hooks.drop_last)(mut vm, it)
+            return true
+        }
+    }
+    return false
+}
+
+//@ java/util/Collection.clear()V
+pub fn clear(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let it = try (vm.hooks.iterator)(mut vm, this)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        _ = try (vm.hooks.next)(mut vm, it)
+        try (vm.hooks.drop_last)(mut vm, it)
+    }
+}
+
+//@ java/util/Collection.addAll(Ljava/util/Collection;)Z
+pub fn add_all(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(c)
+    var is_changed = false
+    let it = try (vm.hooks.iterator)(mut vm, c)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        let x = try (vm.hooks.next)(mut vm, it)
+        if (try (vm.hooks.add)(mut vm, this, x)) != 0 {
+            is_changed = true
+        }
+    }
+    return is_changed
+}
+
+// Takes out what `c` has, or all but that.
+fn keep_only(vm: mut Vm, this: Ref, c: Ref, wanted: bool) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(c)
+    var is_changed = false
+    let it = try (vm.hooks.iterator)(mut vm, this)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        let x = try (vm.hooks.next)(mut vm, it)
+        if ((try (vm.hooks.contains)(mut vm, c, x)) != 0) != wanted {
+            try (vm.hooks.drop_last)(mut vm, it)
+            is_changed = true
+        }
+    }
+    return is_changed
+}
+
+//@ java/util/Collection.removeAll(Ljava/util/Collection;)Z
+pub fn remove_all(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
+    return try keep_only(mut vm, this, c, false)
+}
+
+//@ java/util/Collection.retainAll(Ljava/util/Collection;)Z
+pub fn retain_all(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
+    return try keep_only(mut vm, this, c, true)
+}
+
+//@ java/util/Collection.removeIf(Ljava/util/function/Predicate;)Z
+pub fn remove_if(vm: mut Vm, this: Ref, f: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    var is_changed = false
+    let it = try (vm.hooks.iterator)(mut vm, this)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        let x = try (vm.hooks.next)(mut vm, it)
+        if try test(mut vm, f, x) {
+            try (vm.hooks.drop_last)(mut vm, it)
+            is_changed = true
+        }
+    }
+    return is_changed
+}
+
+// Changing any list.
+
+//@ java/util/List.set(ILjava/lang/Object;)Ljava/lang/Object;
+pub fn cannot_set(vm: mut Vm, this: Ref, _i: i32, _x: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    fail unsupported(mut vm)
+}
+
+//@ java/util/List.add(ILjava/lang/Object;)V
+pub fn cannot_insert(vm: mut Vm, this: Ref, _i: i32, _x: Ref) ! Thrown {
+    try vm.not_null(this)
+    fail unsupported(mut vm)
+}
+
+//@ java/util/List.remove(I)Ljava/lang/Object;
+pub fn cannot_remove_at(vm: mut Vm, this: Ref, _i: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    fail unsupported(mut vm)
+}
+
+//@ java/util/AbstractList.add(Ljava/lang/Object;)Z
+pub fn add_last(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let n = try size_of(mut vm, this)
+    try (vm.hooks.add_at)(mut vm, this, n, x)
+    return true
+}
+
+//@ java/util/List.addAll(ILjava/util/Collection;)Z
+pub fn add_all_at(vm: mut Vm, this: Ref, at: i32, c: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let n = try size_of(mut vm, this)
+    try check_insert(mut vm, at, n)
+    let xs = try elements(mut vm, c)
+    var i = at
+    for x in xs {
+        try (vm.hooks.add_at)(mut vm, this, i, x)
+        i += 1
+    }
+    return not xs.is_empty()
+}
+
+//@ java/util/AbstractList.clear()V
+pub fn clear_list(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let n = try size_of(mut vm, this)
+    try remove_range(mut vm, this, 0, n)
+}
+
+// Takes out the places from `from` up to `to`.
+fn remove_range(vm: mut Vm, list: Ref, from: i32, to: i32) ! Thrown {
+    if vm.is_a(list, SUB_LIST) {
+        let (parent, start, n) = try part_of(mut vm, list)
+        try remove_range(mut vm, parent, start + from, start + to)
+        resized(mut vm, list, n - (to - from))
+        return
+    }
+    if vm.is_a(list, ARRAY_LIST) or vm.is_a(list, LINKED_LIST) {
+        if let Items(xs) = mut vm.objects[usize(list.id)].data {
+            var left = xs.list[..usize.wrap(from)]
+            left.extend(xs.list[usize.wrap(to)..])
+            xs.list = left
+            xs.changes += 1
+        }
+        return
+    }
+    for _ in from..to {
+        _ = try (vm.hooks.remove_at)(mut vm, list, from)
+    }
+}
+
+//@ java/util/List.replaceAll(Ljava/util/function/UnaryOperator;)V
+pub fn replace_all(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    let n = try size_of(mut vm, this)
+    for i in 0..n {
+        let x = try (vm.hooks.get_at)(mut vm, this, i)
+        let y = try (vm.hooks.apply)(mut vm, f, x)
+        _ = try (vm.hooks.set_at)(mut vm, this, i, y)
+    }
+}
+
+//@ java/util/List.sort(Ljava/util/Comparator;)V
+pub fn sort(vm: mut Vm, this: Ref, order: Ref) ! Thrown {
+    let xs = try elements(mut vm, this)
+    let now = try sorted(mut vm, xs, order)
+    var i = 0
+    for x in now {
+        _ = try (vm.hooks.set_at)(mut vm, this, i, x)
+        i += 1
+    }
+}
+
+// A list of one or none is always in order, even one that can't be changed.
+//@ java/util/Collections$EmptyList.sort(Ljava/util/Comparator;)V
+//@ java/util/Collections$SingletonList.sort(Ljava/util/Comparator;)V
+pub fn sort_nothing(_this: Ref, _order: Ref) {
+}
+
+// Java 21's, on any list.
+
+fn not_empty(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    let n = try size_of(mut vm, this)
+    if n == 0 {
+        fail no_element(mut vm)
+    }
+    return n
+}
+
+//@ java/util/List.getFirst()Ljava/lang/Object;
+pub fn get_first(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try not_empty(mut vm, this)
+    return try (vm.hooks.get_at)(mut vm, this, 0)
+}
+
+//@ java/util/List.getLast()Ljava/lang/Object;
+pub fn get_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try not_empty(mut vm, this)
+    return try (vm.hooks.get_at)(mut vm, this, n - 1)
+}
+
+//@ java/util/List.removeFirst()Ljava/lang/Object;
+pub fn remove_first(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try not_empty(mut vm, this)
+    return try (vm.hooks.remove_at)(mut vm, this, 0)
+}
+
+//@ java/util/List.removeLast()Ljava/lang/Object;
+pub fn remove_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try not_empty(mut vm, this)
+    return try (vm.hooks.remove_at)(mut vm, this, n - 1)
+}
+
+//@ java/util/List.addFirst(Ljava/lang/Object;)V
+pub fn add_first(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    try vm.not_null(this)
+    try (vm.hooks.add_at)(mut vm, this, 0, x)
+}
+
+//@ java/util/List.addLast(Ljava/lang/Object;)V
+pub fn add_at_end(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    try vm.not_null(this)
+    _ = try (vm.hooks.add)(mut vm, this, x)
+}
+
+//@ java/util/List.reversed()Ljava/util/List;
+pub fn reversed(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if vm.is_a(this, REVERSED_LIST) {
+        return vm.peek_r(this, 0)
+    }
+    let o = vm.new_object(REVERSED_LIST)
+    vm.put_r(o, 0, this)
+    return o
+}
+
+//@ java/util/ReverseOrderListView.size()I
+pub fn reversed_size(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let of = vm.peek_r(this, 0)
+    return try size_of(mut vm, of)
+}
+
+// The list behind a reversed one, its size, and the place there for `i`.
+fn behind(vm: mut Vm, this: Ref, i: i32, inserting: bool) -> (Ref, i32) ! Thrown {
+    let of = vm.peek_r(this, 0)
+    let n = try size_of(mut vm, of)
+    if inserting {
+        try check_insert(mut vm, i, n)
+        return (of, n - i)
+    }
+    try check_at(mut vm, this, i, n)
+    return (of, n - 1 - i)
+}
+
+//@ java/util/ReverseOrderListView.get(I)Ljava/lang/Object;
+pub fn reversed_get(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
+    let (of, at) = try behind(mut vm, this, i, false)
+    return try (vm.hooks.get_at)(mut vm, of, at)
+}
+
+//@ java/util/ReverseOrderListView.set(ILjava/lang/Object;)Ljava/lang/Object;
+pub fn reversed_set(vm: mut Vm, this: Ref, i: i32, x: Ref) -> Ref ! Thrown {
+    let (of, at) = try behind(mut vm, this, i, false)
+    return try (vm.hooks.set_at)(mut vm, of, at, x)
+}
+
+//@ java/util/ReverseOrderListView.add(ILjava/lang/Object;)V
+pub fn reversed_insert(vm: mut Vm, this: Ref, i: i32, x: Ref) ! Thrown {
+    let (of, at) = try behind(mut vm, this, i, true)
+    try (vm.hooks.add_at)(mut vm, of, at, x)
+}
+
+//@ java/util/ReverseOrderListView.remove(I)Ljava/lang/Object;
+pub fn reversed_remove(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
+    let (of, at) = try behind(mut vm, this, i, false)
+    return try (vm.hooks.remove_at)(mut vm, of, at)
+}
+
+// `ArrayList` and `LinkedList`.
+
+//@ java/util/ArrayList.add(Ljava/lang/Object;)Z
+//@ java/util/LinkedList.add(Ljava/lang/Object;)Z
+pub fn add(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if let Items(xs) = mut vm.objects[usize(this.id)].data {
+        xs.list.push(x)
+        xs.changes += 1
+    }
+    return true
+}
+
+//@ java/util/ArrayList.add(ILjava/lang/Object;)V
+//@ java/util/LinkedList.add(ILjava/lang/Object;)V
+pub fn insert(vm: mut Vm, this: Ref, i: i32, x: Ref) ! Thrown {
+    try vm.not_null(this)
+    let n = held(vm, this)
+    try check_insert(mut vm, i, n)
+    put_in(mut vm, this, i, x)
+}
+
+//@ java/util/ArrayList.set(ILjava/lang/Object;)Ljava/lang/Object;
+//@ java/util/LinkedList.set(ILjava/lang/Object;)Ljava/lang/Object;
+pub fn set(vm: mut Vm, this: Ref, i: i32, x: Ref) -> Ref ! Thrown {
+    let before = try get(mut vm, this, i)
+    if let Items(xs) = mut vm.objects[usize(this.id)].data {
+        xs.list[usize.wrap(i)] = x
+    }
+    return before
+}
+
+//@ java/util/ArrayList.remove(I)Ljava/lang/Object;
+//@ java/util/LinkedList.remove(I)Ljava/lang/Object;
+pub fn remove_at(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
+    _ = try get(mut vm, this, i)
+    return take_out(mut vm, this, i)
+}
+
+//@ java/util/ArrayList.remove(Ljava/lang/Object;)Z
+//@ java/util/LinkedList.remove(Ljava/lang/Object;)Z
+//@ java/util/LinkedList.removeFirstOccurrence(Ljava/lang/Object;)Z
+pub fn remove_held(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    let at = try place_of(mut vm, this, x, false)
+    if at < 0 or at >= held(vm, this) {
+        return false
+    }
+    _ = take_out(mut vm, this, at)
+    return true
+}
+
+//@ java/util/ArrayList.clear()V
+//@ java/util/LinkedList.clear()V
+pub fn clear_held(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    replace_all_with(mut vm, this, [], 1)
+}
+
+//@ java/util/ArrayList.addAll(Ljava/util/Collection;)Z
+//@ java/util/LinkedList.addAll(Ljava/util/Collection;)Z
+pub fn add_all_held(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let more = try elements(mut vm, c)
+    // An ArrayList counts it as a change even if there was nothing to add.
+    let counts = not more.is_empty() or vm.is_a(this, ARRAY_LIST)
+    if let Items(xs) = mut vm.objects[usize(this.id)].data {
+        xs.list.extend(more)
+        if counts {
+            xs.changes += 1
+        }
+    }
+    return not more.is_empty()
+}
+
+//@ java/util/ArrayList.addAll(ILjava/util/Collection;)Z
+//@ java/util/LinkedList.addAll(ILjava/util/Collection;)Z
+pub fn insert_all_held(vm: mut Vm, this: Ref, at: i32, c: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let n = held(vm, this)
+    try check_insert(mut vm, at, n)
+    let more = try elements(mut vm, c)
+    let counts = not more.is_empty() or vm.is_a(this, ARRAY_LIST)
+    if let Items(xs) = mut vm.objects[usize(this.id)].data {
+        let after = xs.list[usize.wrap(at)..]
+        xs.list.truncate(usize.wrap(at))
+        xs.list.extend(more)
+        xs.list.extend(after)
+        if counts {
+            xs.changes += 1
+        }
+    }
+    return not more.is_empty()
+}
+
+fn keep_only_held(vm: mut Vm, this: Ref, c: Ref, wanted: bool) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(c)
+    let xs = try vm.items(this)
+    var kept: List<Ref> = []
+    for x in xs {
+        if ((try (vm.hooks.contains)(mut vm, c, x)) != 0) == wanted {
+            kept.push(x)
+        }
+    }
+    let gone = i32.wrap(xs.len() - kept.len())
+    if gone > 0 {
+        replace_all_with(mut vm, this, kept, gone)
+    }
+    return gone > 0
+}
+
+//@ java/util/ArrayList.removeAll(Ljava/util/Collection;)Z
+pub fn remove_all_held(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
+    return try keep_only_held(mut vm, this, c, false)
+}
+
+//@ java/util/ArrayList.retainAll(Ljava/util/Collection;)Z
+pub fn retain_all_held(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
+    return try keep_only_held(mut vm, this, c, true)
+}
+
+//@ java/util/ArrayList.removeIf(Ljava/util/function/Predicate;)Z
+pub fn remove_if_held(vm: mut Vm, this: Ref, f: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    // Every element is tested before any goes, so a test that throws leaves the list as it was.
+    let expected = changes_of(vm, this)
+    let xs = try vm.items(this)
+    var kept: List<Ref> = []
+    for x in xs {
+        if not (try test(mut vm, f, x)) {
+            kept.push(x)
+        }
+    }
+    if changes_of(vm, this) != expected {
+        fail was_changed(mut vm)
+    }
+    if kept.len() == xs.len() {
+        return false
+    }
+    replace_all_with(mut vm, this, kept, 1)
+    return true
+}
+
+//@ java/util/ArrayList.replaceAll(Ljava/util/function/UnaryOperator;)V
+pub fn replace_all_held(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    let expected = changes_of(vm, this)
+    let n = held(vm, this)
+    for i in 0..n {
+        let x = held_at(vm, this, i)
+        let y = try (vm.hooks.apply)(mut vm, f, x)
+        if changes_of(vm, this) != expected {
+            fail was_changed(mut vm)
+        }
+        if let Items(xs) = mut vm.objects[usize(this.id)].data {
+            xs.list[usize.wrap(i)] = y
+        }
+    }
+    if let Items(xs) = mut vm.objects[usize(this.id)].data {
+        xs.changes += 1
+    }
+}
+
+//@ java/util/ArrayList.sort(Ljava/util/Comparator;)V
+pub fn sort_held(vm: mut Vm, this: Ref, order: Ref) ! Thrown {
+    try vm.not_null(this)
+    let expected = changes_of(vm, this)
+    let xs = try vm.items(this)
+    let now = try sorted(mut vm, xs, order)
+    if changes_of(vm, this) != expected {
+        fail was_changed(mut vm)
+    }
+    replace_all_with(mut vm, this, now, 1)
+}
+
+//@ java/util/ArrayList.trimToSize()V
+pub fn trim_to_size(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if let Items(xs) = mut vm.objects[usize(this.id)].data {
+        xs.changes += 1
+    }
+}
+
+//@ java/util/ArrayList.ensureCapacity(I)V
+pub fn ensure_capacity(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    try vm.not_null(this)
+    if let Items(xs) = mut vm.objects[usize(this.id)].data {
+        // The room is only a hint, so a huge one isn't worth failing for.
+        if n > 0 and n < 65536 {
+            xs.list.reserve(usize.wrap(n))
+        }
+    }
+}
+
+// `LinkedList` as a queue.
+
+fn end_of(vm: Vm, this: Ref, last: bool) -> i32 {
+    return if last { held(vm, this) - 1 } else { 0 }
+}
+
+// Its first or last element or null, taken out if `take`.
+fn end_or_null(vm: mut Vm, this: Ref, last: bool, take: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if held(vm, this) == 0 {
+        return NULL
+    }
+    let at = end_of(vm, this, last)
+    return if take { take_out(mut vm, this, at) } else { held_at(vm, this, at) }
+}
+
+fn end_or_throw(vm: mut Vm, this: Ref, last: bool, take: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if held(vm, this) == 0 {
+        fail no_element(mut vm)
+    }
+    return try end_or_null(mut vm, this, last, take)
+}
+
+//@ java/util/LinkedList.peek()Ljava/lang/Object;
+//@ java/util/LinkedList.peekFirst()Ljava/lang/Object;
+pub fn peek(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_or_null(mut vm, this, false, false)
+}
+
+//@ java/util/LinkedList.peekLast()Ljava/lang/Object;
+pub fn peek_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_or_null(mut vm, this, true, false)
+}
+
+//@ java/util/LinkedList.poll()Ljava/lang/Object;
+//@ java/util/LinkedList.pollFirst()Ljava/lang/Object;
+pub fn poll(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_or_null(mut vm, this, false, true)
+}
+
+//@ java/util/LinkedList.pollLast()Ljava/lang/Object;
+pub fn poll_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_or_null(mut vm, this, true, true)
+}
+
+//@ java/util/LinkedList.element()Ljava/lang/Object;
+//@ java/util/LinkedList.getFirst()Ljava/lang/Object;
+pub fn element(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_or_throw(mut vm, this, false, false)
+}
+
+//@ java/util/LinkedList.getLast()Ljava/lang/Object;
+pub fn linked_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_or_throw(mut vm, this, true, false)
+}
+
+//@ java/util/LinkedList.remove()Ljava/lang/Object;
+//@ java/util/LinkedList.removeFirst()Ljava/lang/Object;
+//@ java/util/LinkedList.pop()Ljava/lang/Object;
+pub fn pop(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_or_throw(mut vm, this, false, true)
+}
+
+//@ java/util/LinkedList.removeLast()Ljava/lang/Object;
+pub fn linked_remove_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_or_throw(mut vm, this, true, true)
+}
+
+//@ java/util/LinkedList.offer(Ljava/lang/Object;)Z
+//@ java/util/LinkedList.offerLast(Ljava/lang/Object;)Z
+pub fn offer(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    return try add(mut vm, this, x)
+}
+
+//@ java/util/LinkedList.addLast(Ljava/lang/Object;)V
+pub fn linked_add_last(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    _ = try add(mut vm, this, x)
+}
+
+//@ java/util/LinkedList.addFirst(Ljava/lang/Object;)V
+//@ java/util/LinkedList.push(Ljava/lang/Object;)V
+pub fn push(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    try insert(mut vm, this, 0, x)
+}
+
+//@ java/util/LinkedList.offerFirst(Ljava/lang/Object;)Z
+pub fn offer_first(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    try insert(mut vm, this, 0, x)
+    return true
+}
+
+//@ java/util/LinkedList.removeLastOccurrence(Ljava/lang/Object;)Z
+pub fn remove_last_held(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    let at = try place_of(mut vm, this, x, true)
+    if at < 0 or at >= held(vm, this) {
+        return false
+    }
+    _ = take_out(mut vm, this, at)
+    return true
+}
+
+//@ java/util/LinkedList.descendingIterator()Ljava/util/Iterator;
+pub fn descending_iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let back = try reversed(mut vm, this)
+    return list_iterator(mut vm, back, 0)
+}
+
+// A part of a list, which changes with it.
+
+const PART_START: usize = 0
+const PART_SIZE: usize = 1
+const PART_CHANGES: usize = 2
+
+//@ java/util/List.subList(II)Ljava/util/List;
+pub fn sub_list(vm: mut Vm, this: Ref, from: i32, to: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let n = try size_of(mut vm, this)
+    if from < 0 {
+        fail bounds(mut vm, "fromIndex = {from}")
+    }
+    if to > n {
+        fail bounds(mut vm, "toIndex = {to}")
+    }
+    if from > to {
+        fail illegal(mut vm, "fromIndex({from}) > toIndex({to})")
+    }
+    // What never changes can be copied.
+    if vm.is_a(this, LIST_N) {
+        let xs = try vm.items(this)
+        let part = holding(mut vm, LIST_N, xs[usize.wrap(from)..usize.wrap(to)])
+        let nulls = vm.peek_i(this, 0)
+        vm.put_i(part, 0, nulls)
+        return part
+    }
+    if vm.is_a(this, FIXED_LIST) {
+        let of = vm.peek_r(this, 0)
+        let part = try sub_list(mut vm, of, from, to)
+        return wrapped(mut vm, FIXED_LIST, part)
+    }
+    let o = vm.new_object(SUB_LIST)
+    vm.put_r(o, 0, this)
+    vm.put_i(o, PART_START, from)
+    vm.put_i(o, PART_SIZE, to - from)
+    let now = changes_of(vm, this)
+    vm.put_i(o, PART_CHANGES, now)
+    return o
+}
+
+// The list it's a part of, where it starts there and its size.
+fn part_of(vm: mut Vm, this: Ref) -> (Ref, i32, i32) ! Thrown {
+    let parent = vm.peek_r(this, 0)
+    if changes_of(vm, parent) != vm.peek_i(this, PART_CHANGES) {
+        fail was_changed(mut vm)
+    }
+    return (parent, vm.peek_i(this, PART_START), vm.peek_i(this, PART_SIZE))
+}
+
+fn resized(vm: mut Vm, this: Ref, n: i32) {
+    let parent = vm.peek_r(this, 0)
+    let now = changes_of(vm, parent)
+    vm.put_i(this, PART_SIZE, n)
+    vm.put_i(this, PART_CHANGES, now)
+}
+
+//@ java/util/AbstractList$SubList.size()I
+pub fn part_size(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let (_, _, n) = try part_of(mut vm, this)
+    return n
+}
+
+//@ java/util/AbstractList$SubList.get(I)Ljava/lang/Object;
+pub fn part_get(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
+    let size_now = vm.peek_i(this, PART_SIZE)
+    try check_at(mut vm, this, i, size_now)
+    let (parent, start, _) = try part_of(mut vm, this)
+    return try (vm.hooks.get_at)(mut vm, parent, start + i)
+}
+
+//@ java/util/AbstractList$SubList.set(ILjava/lang/Object;)Ljava/lang/Object;
+pub fn part_set(vm: mut Vm, this: Ref, i: i32, x: Ref) -> Ref ! Thrown {
+    let size_now = vm.peek_i(this, PART_SIZE)
+    try check_at(mut vm, this, i, size_now)
+    let (parent, start, _) = try part_of(mut vm, this)
+    return try (vm.hooks.set_at)(mut vm, parent, start + i, x)
+}
+
+//@ java/util/AbstractList$SubList.add(ILjava/lang/Object;)V
+pub fn part_insert(vm: mut Vm, this: Ref, i: i32, x: Ref) ! Thrown {
+    let size_now = vm.peek_i(this, PART_SIZE)
+    try check_insert(mut vm, i, size_now)
+    let (parent, start, n) = try part_of(mut vm, this)
+    try (vm.hooks.add_at)(mut vm, parent, start + i, x)
+    resized(mut vm, this, n + 1)
+}
+
+//@ java/util/AbstractList$SubList.remove(I)Ljava/lang/Object;
+pub fn part_remove(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
+    let size_now = vm.peek_i(this, PART_SIZE)
+    try check_at(mut vm, this, i, size_now)
+    let (parent, start, n) = try part_of(mut vm, this)
+    let x = try (vm.hooks.remove_at)(mut vm, parent, start + i)
+    resized(mut vm, this, n - 1)
+    return x
+}
+
+// Lists that never change.
+
+/// `List.of(xs)`: null isn't allowed in it.
+pub fn fixed_list(vm: mut Vm, xs: own List<Ref>) -> Ref ! Thrown {
+    if xs.contains(NULL) {
+        fail Thrown.NullPointer
+    }
+    return holding(mut vm, LIST_N, xs)
+}
+
+/// What `Stream.toList()` gives, which can hold null.
+pub fn fixed_list_with_nulls(vm: mut Vm, xs: own List<Ref>) -> Ref {
+    let o = holding(mut vm, LIST_N, xs)
+    vm.put_i(o, 0, 1)
+    return o
+}
+
+//@ java/util/List.of()Ljava/util/List;
+pub fn of_0(vm: mut Vm) -> Ref {
+    return holding(mut vm, LIST_N, [])
+}
+
+//@ java/util/List.of(Ljava/lang/Object;)Ljava/util/List;
+pub fn of_1(vm: mut Vm, a: Ref) -> Ref ! Thrown {
+    return try fixed_list(mut vm, [a])
+}
+
+//@ java/util/List.of(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;
+pub fn of_2(vm: mut Vm, a: Ref, b: Ref) -> Ref ! Thrown {
+    return try fixed_list(mut vm, [a, b])
+}
+
+//@ java/util/List.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;
+pub fn of_3(vm: mut Vm, a: Ref, b: Ref, c: Ref) -> Ref ! Thrown {
+    return try fixed_list(mut vm, [a, b, c])
+}
+
+//@ java/util/List.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;
+pub fn of_4(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref) -> Ref ! Thrown {
+    return try fixed_list(mut vm, [a, b, c, d])
+}
+
+//@ java/util/List.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;
+pub fn of_5(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref) -> Ref ! Thrown {
+    return try fixed_list(mut vm, [a, b, c, d, e])
+}
+
+//@ java/util/List.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;
+pub fn of_6(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref) -> Ref ! Thrown {
+    return try fixed_list(mut vm, [a, b, c, d, e, f])
+}
+
+//@ java/util/List.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;
+pub fn of_7(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref, g: Ref) -> Ref ! Thrown {
+    return try fixed_list(mut vm, [a, b, c, d, e, f, g])
+}
+
+//@ java/util/List.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;
+pub fn of_8(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref, g: Ref, h: Ref) -> Ref ! Thrown {
+    return try fixed_list(mut vm, [a, b, c, d, e, f, g, h])
+}
+
+//@ java/util/List.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;
+pub fn of_9(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref, g: Ref, h: Ref, i: Ref) -> Ref ! Thrown {
+    return try fixed_list(mut vm, [a, b, c, d, e, f, g, h, i])
+}
+
+//@ java/util/List.of(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;
+pub fn of_10(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref, f: Ref, g: Ref, h: Ref, i: Ref, j: Ref) -> Ref ! Thrown {
+    return try fixed_list(mut vm, [a, b, c, d, e, f, g, h, i, j])
+}
+
+//@ java/util/List.of([Ljava/lang/Object;)Ljava/util/List;
+pub fn of_array(vm: mut Vm, array: Ref) -> Ref ! Thrown {
+    let xs = try array_items(vm, array)
+    return try fixed_list(mut vm, xs)
+}
+
+//@ java/util/List.copyOf(Ljava/util/Collection;)Ljava/util/List;
+pub fn copy_of(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    try vm.not_null(c)
+    if vm.is_a(c, LIST_N) and vm.peek_i(c, 0) == 0 {
+        return c
+    }
+    let xs = try elements(mut vm, c)
+    return try fixed_list(mut vm, xs)
+}
+
+// Everything that would change one throws, even where there'd be nothing to change.
+
+//@ java/util/ImmutableCollections$ListN.remove(Ljava/lang/Object;)Z
+//@ java/util/ImmutableCollections$ListN.addAll(Ljava/util/Collection;)Z
+//@ java/util/ImmutableCollections$ListN.removeAll(Ljava/util/Collection;)Z
+//@ java/util/ImmutableCollections$ListN.retainAll(Ljava/util/Collection;)Z
+//@ java/util/ImmutableCollections$ListN.removeIf(Ljava/util/function/Predicate;)Z
+//@ java/util/ImmutableCollections$SetN.remove(Ljava/lang/Object;)Z
+//@ java/util/ImmutableCollections$SetN.addAll(Ljava/util/Collection;)Z
+//@ java/util/ImmutableCollections$SetN.removeAll(Ljava/util/Collection;)Z
+//@ java/util/ImmutableCollections$SetN.retainAll(Ljava/util/Collection;)Z
+//@ java/util/ImmutableCollections$SetN.removeIf(Ljava/util/function/Predicate;)Z
+//@ java/util/Collections$UnmodifiableCollection.remove(Ljava/lang/Object;)Z
+//@ java/util/Collections$UnmodifiableCollection.addAll(Ljava/util/Collection;)Z
+//@ java/util/Collections$UnmodifiableCollection.removeAll(Ljava/util/Collection;)Z
+//@ java/util/Collections$UnmodifiableCollection.retainAll(Ljava/util/Collection;)Z
+//@ java/util/Collections$UnmodifiableCollection.removeIf(Ljava/util/function/Predicate;)Z
+//@ java/util/Collections$SingletonList.removeIf(Ljava/util/function/Predicate;)Z
+//@ java/util/Collections$SingletonSet.removeIf(Ljava/util/function/Predicate;)Z
+pub fn refuse_with(vm: mut Vm, _this: Ref, _x: Ref) -> bool ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/util/ImmutableCollections$ListN.clear()V
+//@ java/util/ImmutableCollections$SetN.clear()V
+//@ java/util/Collections$UnmodifiableCollection.clear()V
+pub fn refuse(vm: mut Vm, _this: Ref) ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/util/ImmutableCollections$ListN.replaceAll(Ljava/util/function/UnaryOperator;)V
+//@ java/util/ImmutableCollections$ListN.sort(Ljava/util/Comparator;)V
+//@ java/util/Collections$UnmodifiableList.replaceAll(Ljava/util/function/UnaryOperator;)V
+//@ java/util/Collections$UnmodifiableList.sort(Ljava/util/Comparator;)V
+//@ java/util/Collections$SingletonList.replaceAll(Ljava/util/function/UnaryOperator;)V
+pub fn refuse_change(vm: mut Vm, _this: Ref, _f: Ref) ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/util/ImmutableCollections$ListN.addAll(ILjava/util/Collection;)Z
+//@ java/util/Collections$UnmodifiableList.addAll(ILjava/util/Collection;)Z
+pub fn refuse_all_at(vm: mut Vm, _this: Ref, _i: i32, _c: Ref) -> bool ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/util/ImmutableCollections$ListN.removeFirst()Ljava/lang/Object;
+//@ java/util/ImmutableCollections$ListN.removeLast()Ljava/lang/Object;
+//@ java/util/Collections$UnmodifiableList.removeFirst()Ljava/lang/Object;
+//@ java/util/Collections$UnmodifiableList.removeLast()Ljava/lang/Object;
+pub fn refuse_taking(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    fail unsupported(mut vm)
+}
+
+// `Collections`.
+
+fn wrapped(vm: mut Vm, class: i32, of: Ref) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_r(o, 0, of)
+    return o
+}
+
+//@ java/util/Collections.unmodifiableCollection(Ljava/util/Collection;)Ljava/util/Collection;
+//@ java/util/Collections.unmodifiableSequencedCollection(Ljava/util/SequencedCollection;)Ljava/util/SequencedCollection;
+pub fn unmodifiable_collection(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    if (try vm.class_of(c)) == FIXED_COLLECTION {
+        return c
+    }
+    return wrapped(mut vm, FIXED_COLLECTION, c)
+}
+
+//@ java/util/Collections.unmodifiableList(Ljava/util/List;)Ljava/util/List;
+pub fn unmodifiable_list(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    try vm.not_null(c)
+    return if vm.is_a(c, FIXED_LIST) { c } else { wrapped(mut vm, FIXED_LIST, c) }
+}
+
+// Only one thing runs at a time here, so what Java makes safe for several threads is safe already.
+//@ java/util/Collections.synchronizedCollection(Ljava/util/Collection;)Ljava/util/Collection;
+//@ java/util/Collections.synchronizedList(Ljava/util/List;)Ljava/util/List;
+//@ java/util/Collections.synchronizedSet(Ljava/util/Set;)Ljava/util/Set;
+//@ java/util/Collections.synchronizedSortedSet(Ljava/util/SortedSet;)Ljava/util/SortedSet;
+//@ java/util/Collections.synchronizedNavigableSet(Ljava/util/NavigableSet;)Ljava/util/NavigableSet;
+//@ java/util/Collections.synchronizedMap(Ljava/util/Map;)Ljava/util/Map;
+//@ java/util/Collections.synchronizedSortedMap(Ljava/util/SortedMap;)Ljava/util/SortedMap;
+//@ java/util/Collections.synchronizedNavigableMap(Ljava/util/NavigableMap;)Ljava/util/NavigableMap;
+pub fn synchronized_same(vm: Vm, c: Ref) -> Ref ! Thrown {
+    try vm.not_null(c)
+    return c
+}
+
+//@ java/util/Collections$UnmodifiableCollection.size()I
+pub fn shown_size(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let of = vm.peek_r(this, 0)
+    return try size_of(mut vm, of)
+}
+
+//@ java/util/Collections$UnmodifiableCollection.contains(Ljava/lang/Object;)Z
+pub fn shown_contains(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    let of = vm.peek_r(this, 0)
+    return (try (vm.hooks.contains)(mut vm, of, x)) != 0
+}
+
+//@ java/util/Collections$UnmodifiableCollection.iterator()Ljava/util/Iterator;
+//@ java/util/Collections$UnmodifiableList.iterator()Ljava/util/Iterator;
+pub fn shown_iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = vm.peek_r(this, 0)
+    let inner = try (vm.hooks.iterator)(mut vm, of)
+    return part_iterator(mut vm, inner, AS_IS, false)
+}
+
+//@ java/util/Collections$UnmodifiableCollection.toArray()[Ljava/lang/Object;
+pub fn shown_array(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = vm.peek_r(this, 0)
+    return try (vm.hooks.to_array)(mut vm, of)
+}
+
+//@ java/util/Collections$UnmodifiableCollection.toString()Ljava/lang/String;
+//@ java/util/Collections$UnmodifiableMap.toString()Ljava/lang/String;
+pub fn shown_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = vm.peek_r(this, 0)
+    return try (vm.hooks.to_string)(mut vm, of)
+}
+
+//@ java/util/Collections$UnmodifiableList.equals(Ljava/lang/Object;)Z
+//@ java/util/Collections$UnmodifiableSet.equals(Ljava/lang/Object;)Z
+//@ java/util/Collections$UnmodifiableMap.equals(Ljava/lang/Object;)Z
+pub fn shown_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if this == other {
+        return true
+    }
+    let of = vm.peek_r(this, 0)
+    return (try (vm.hooks.equals)(mut vm, of, other)) != 0
+}
+
+//@ java/util/Collections$UnmodifiableList.hashCode()I
+//@ java/util/Collections$UnmodifiableSet.hashCode()I
+//@ java/util/Collections$UnmodifiableMap.hashCode()I
+pub fn shown_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let of = vm.peek_r(this, 0)
+    return try hash_of(mut vm, of)
+}
+
+//@ java/util/Collections$UnmodifiableList.get(I)Ljava/lang/Object;
+pub fn shown_get(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
+    let of = vm.peek_r(this, 0)
+    return try (vm.hooks.get_at)(mut vm, of, i)
+}
+
+//@ java/util/Collections.emptyList()Ljava/util/List;
+//@ java/util/Collections.EMPTY_LIST:Ljava/util/List;
+pub fn empty_list(vm: mut Vm) -> Ref {
+    let o = vm.single(EMPTY_LIST)
+    if held(vm, o) < 0 {
+        vm.objects[usize(o.id)].data = Data.Items(Items { list: [] })
+    }
+    return o
+}
+
+//@ java/util/Collections.singletonList(Ljava/lang/Object;)Ljava/util/List;
+pub fn singleton_list(vm: mut Vm, x: Ref) -> Ref {
+    return holding(mut vm, SINGLETON_LIST, [x])
+}
+
+//@ java/util/Collections.nCopies(ILjava/lang/Object;)Ljava/util/List;
+pub fn copies(vm: mut Vm, n: i32, x: Ref) -> Ref ! Thrown {
+    if n < 0 {
+        fail illegal(mut vm, "List length = {n}")
+    }
+    var xs: List<Ref> = []
+    for _ in 0..n {
+        xs.push(x)
+    }
+    return holding(mut vm, COPIES_LIST, xs)
+}
+
+//@ java/util/Collections.sort(Ljava/util/List;)V
+pub fn sort_natural(vm: mut Vm, list: Ref) ! Thrown {
+    try sort_with(mut vm, list, NULL)
+}
+
+//@ java/util/Collections.sort(Ljava/util/List;Ljava/util/Comparator;)V
+pub fn sort_with(vm: mut Vm, list: Ref, order: Ref) ! Thrown {
+    try vm.not_null(list)
+    if vm.is_a(list, ARRAY_LIST) {
+        try sort_held(mut vm, list, order)
+    } else if vm.is_a(list, LIST_N) or vm.is_a(list, FIXED_LIST) {
+        fail unsupported(mut vm)
+    } else if not (vm.is_a(list, EMPTY_LIST) or vm.is_a(list, SINGLETON_LIST)) {
+        try sort(mut vm, list, order)
+    }
+}
+
+//@ java/util/Collections.swap(Ljava/util/List;II)V
+pub fn swap(vm: mut Vm, list: Ref, i: i32, k: i32) ! Thrown {
+    try vm.not_null(list)
+    let x = try (vm.hooks.get_at)(mut vm, list, i)
+    let y = try (vm.hooks.set_at)(mut vm, list, k, x)
+    _ = try (vm.hooks.set_at)(mut vm, list, i, y)
+}
+
+//@ java/util/Collections.reverse(Ljava/util/List;)V
+pub fn reverse(vm: mut Vm, list: Ref) ! Thrown {
+    try vm.not_null(list)
+    let n = try size_of(mut vm, list)
+    for i in 0..n / 2 {
+        try swap(mut vm, list, i, n - 1 - i)
+    }
+}
+
+//@ java/util/Collections.shuffle(Ljava/util/List;)V
+pub fn shuffle(vm: mut Vm, list: Ref) ! Thrown {
+    try vm.not_null(list)
+    var i = try size_of(mut vm, list)
+    while i > 1 {
+        let k = i32.wrap((vm.host.random_bits() >> 33) % u64.wrap(i))
+        try swap(mut vm, list, i - 1, k)
+        i -= 1
+    }
+}
+
+// The same order as Java's for a `Random` with the same seed.
+//@ java/util/Collections.shuffle(Ljava/util/List;Ljava/util/Random;)V
+pub fn shuffle_with(vm: mut Vm, list: Ref, random: Ref) ! Thrown {
+    try vm.not_null(list)
+    var i = try size_of(mut vm, list)
+    while i > 1 {
+        let k = try (vm.hooks.next_int)(mut vm, random, i)
+        try swap(mut vm, list, i - 1, k)
+        i -= 1
+    }
+}
+
+//@ java/util/Collections.addAll(Ljava/util/Collection;[Ljava/lang/Object;)Z
+pub fn add_array(vm: mut Vm, c: Ref, array: Ref) -> bool ! Thrown {
+    var is_changed = false
+    for x in try array_items(vm, array) {
+        if (try (vm.hooks.add)(mut vm, c, x)) != 0 {
+            is_changed = true
+        }
+    }
+    return is_changed
+}
+
+// The greatest of them if `sign` is 1, and the least if it's -1. The first of equal ones.
+fn best(vm: mut Vm, c: Ref, order: Ref, sign: i32) -> Ref ! Thrown {
+    try vm.not_null(c)
+    let it = try (vm.hooks.iterator)(mut vm, c)
+    var out = try (vm.hooks.next)(mut vm, it)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        let x = try (vm.hooks.next)(mut vm, it)
+        let way = try compare(mut vm, order, x, out)
+        if (sign > 0 and way > 0) or (sign < 0 and way < 0) {
+            out = x
+        }
+    }
+    return out
+}
+
+//@ java/util/Collections.max(Ljava/util/Collection;)Ljava/lang/Object;
+pub fn max(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    return try best(mut vm, c, NULL, 1)
+}
+
+//@ java/util/Collections.max(Ljava/util/Collection;Ljava/util/Comparator;)Ljava/lang/Object;
+pub fn max_with(vm: mut Vm, c: Ref, order: Ref) -> Ref ! Thrown {
+    return try best(mut vm, c, order, 1)
+}
+
+//@ java/util/Collections.min(Ljava/util/Collection;)Ljava/lang/Object;
+pub fn min(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    return try best(mut vm, c, NULL, -1)
+}
+
+//@ java/util/Collections.min(Ljava/util/Collection;Ljava/util/Comparator;)Ljava/lang/Object;
+pub fn min_with(vm: mut Vm, c: Ref, order: Ref) -> Ref ! Thrown {
+    return try best(mut vm, c, order, -1)
+}
+
+/// Where `key` is in `xs`, which is in order, or `-1` less the place it would go.
+pub fn search(vm: mut Vm, xs: List<Ref>, key: Ref, order: Ref) -> i32 ! Thrown {
+    var low = 0
+    var high = i32.wrap(xs.len()) - 1
+    while low <= high {
+        let middle = (low + high) / 2
+        let way = try compare(mut vm, order, xs[usize.wrap(middle)], key)
+        if way < 0 {
+            low = middle + 1
+        } else if way > 0 {
+            high = middle - 1
+        } else {
+            return middle
+        }
+    }
+    return -1 - low
+}
+
+//@ java/util/Collections.binarySearch(Ljava/util/List;Ljava/lang/Object;)I
+pub fn binary_search(vm: mut Vm, list: Ref, key: Ref) -> i32 ! Thrown {
+    let xs = try elements(mut vm, list)
+    return try search(mut vm, xs, key, NULL)
+}
+
+//@ java/util/Collections.binarySearch(Ljava/util/List;Ljava/lang/Object;Ljava/util/Comparator;)I
+pub fn binary_search_with(vm: mut Vm, list: Ref, key: Ref, order: Ref) -> i32 ! Thrown {
+    let xs = try elements(mut vm, list)
+    return try search(mut vm, xs, key, order)
+}
+
+//@ java/util/Collections.frequency(Ljava/util/Collection;Ljava/lang/Object;)I
+pub fn frequency(vm: mut Vm, c: Ref, x: Ref) -> i32 ! Thrown {
+    try vm.not_null(c)
+    var n = 0
+    for y in try gathered(mut vm, c) {
+        if try same(mut vm, x, y) {
+            n += 1
+        }
+    }
+    return n
+}
+
+//@ java/util/Collections.disjoint(Ljava/util/Collection;Ljava/util/Collection;)Z
+pub fn disjoint(vm: mut Vm, a: Ref, b: Ref) -> bool ! Thrown {
+    try vm.not_null(a)
+    try vm.not_null(b)
+    for x in try gathered(mut vm, a) {
+        if (try (vm.hooks.contains)(mut vm, b, x)) != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+//@ java/util/Collections.fill(Ljava/util/List;Ljava/lang/Object;)V
+pub fn fill(vm: mut Vm, list: Ref, x: Ref) ! Thrown {
+    try vm.not_null(list)
+    let n = try size_of(mut vm, list)
+    for i in 0..n {
+        _ = try (vm.hooks.set_at)(mut vm, list, i, x)
+    }
+}
+
+//@ java/util/Collections.copy(Ljava/util/List;Ljava/util/List;)V
+pub fn copy_into(vm: mut Vm, to: Ref, from: Ref) ! Thrown {
+    try vm.not_null(to)
+    let xs = try elements(mut vm, from)
+    if i32.wrap(xs.len()) > try size_of(mut vm, to) {
+        fail bounds(mut vm, "Source does not fit in dest")
+    }
+    var i = 0
+    for x in xs {
+        _ = try (vm.hooks.set_at)(mut vm, to, i, x)
+        i += 1
+    }
+}
+
+//@ java/util/Collections.rotate(Ljava/util/List;I)V
+pub fn rotate(vm: mut Vm, list: Ref, distance: i32) ! Thrown {
+    let xs = try elements(mut vm, list)
+    let n = i32.wrap(xs.len())
+    if n == 0 {
+        return
+    }
+    let by = ((distance % n) + n) % n
+    if by == 0 {
+        return
+    }
+    for i in 0..n {
+        _ = try (vm.hooks.set_at)(mut vm, list, (i + by) % n, xs[usize.wrap(i)])
+    }
+}
+
+//@ java/util/Collections.replaceAll(Ljava/util/List;Ljava/lang/Object;Ljava/lang/Object;)Z
+pub fn replace_each(vm: mut Vm, list: Ref, from: Ref, to: Ref) -> bool ! Thrown {
+    let xs = try elements(mut vm, list)
+    var is_changed = false
+    var i = 0
+    for x in xs {
+        if try same(mut vm, from, x) {
+            _ = try (vm.hooks.set_at)(mut vm, list, i, to)
+            is_changed = true
+        }
+        i += 1
+    }
+    return is_changed
+}

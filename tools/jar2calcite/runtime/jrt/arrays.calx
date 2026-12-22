@@ -1,0 +1,740 @@
+module jrt.arrays
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_VIEW, ILLEGAL_ARGUMENT_EXCEPTION}
+import jrt.data.{Data}
+import jrt.functions.{compare_doubles_total, hash_in_order, sorted}
+import jrt.iterators.{array_items}
+import jrt.lists.{search}
+import jrt.object.{hash_of, same, text_of}
+import jrt.vm.{Vm, char_text}
+
+// `java.util.Arrays`. One function does each thing for every kind of array, since an array's
+// payload says what's in it. A `byte[]` and a `boolean[]` have the same payload and differ by class.
+
+fn illegal(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+}
+
+fn outside(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, message)
+}
+
+/// Whether `o` is an array, whatever is in it.
+pub fn is_array(vm: Vm, o: Ref) -> bool {
+    return o != NULL and vm.classes[usize.wrap(vm.objects[usize(o.id)].class)].name.starts_with("[")
+}
+
+fn is_booleans(vm: Vm, o: Ref) -> bool {
+    return vm.classes[usize.wrap(vm.objects[usize(o.id)].class)].name == "[Z"
+}
+
+// Java's checks on a part of an array.
+fn check_range(vm: mut Vm, a: Ref, from: i32, to: i32) ! Thrown {
+    let n = try vm.array_length(a)
+    if from > to {
+        fail illegal(mut vm, "fromIndex({from}) > toIndex({to})")
+    }
+    if from < 0 {
+        fail outside(mut vm, "Array index out of range: {from}")
+    }
+    if to > n {
+        fail outside(mut vm, "Array index out of range: {to}")
+    }
+}
+
+// Lists that write through to an array.
+
+//@ java/util/Arrays.asList([Ljava/lang/Object;)Ljava/util/List;
+pub fn as_list(vm: mut Vm, a: Ref) -> Ref ! Thrown {
+    try vm.not_null(a)
+    let o = vm.new_object(ARRAY_VIEW)
+    vm.put_r(o, 0, a)
+    return o
+}
+
+//@ java/util/Arrays$ArrayList.size()I
+pub fn view_size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.array_length(vm.peek_r(this, 0))
+}
+
+//@ java/util/Arrays$ArrayList.get(I)Ljava/lang/Object;
+pub fn view_get(vm: Vm, this: Ref, i: i32) -> Ref ! Thrown {
+    return try vm.load_r(vm.peek_r(this, 0), i)
+}
+
+//@ java/util/Arrays$ArrayList.set(ILjava/lang/Object;)Ljava/lang/Object;
+pub fn view_set(vm: mut Vm, this: Ref, i: i32, x: Ref) -> Ref ! Thrown {
+    let a = vm.peek_r(this, 0)
+    let before = try vm.load_r(a, i)
+    try vm.store_r(a, i, x)
+    return before
+}
+
+// Copies.
+
+// The elements from `from` up to `to`, with `empty` past the end.
+fn cut<T: Copy>(xs: List<T>, from: usize, to: usize, empty: T) -> List<T> {
+    let end = if to < xs.len() { to } else { xs.len() }
+    var out = xs[from..end]
+    for _ in end..to {
+        out.push(empty)
+    }
+    return out
+}
+
+fn cut_array(vm: mut Vm, a: Ref, from: i32, to: i32) -> Ref ! Thrown {
+    let class = try vm.class_of(a)
+    let i = usize.wrap(from)
+    let k = usize.wrap(to)
+    let data = match vm.objects[usize(a.id)].data {
+        Bytes(xs) => Data.Bytes(cut(xs, i, k, 0i8)),
+        Shorts(xs) => Data.Shorts(cut(xs, i, k, 0i16)),
+        Chars(xs) => Data.Chars(cut(xs, i, k, 0u16)),
+        Ints(xs) => Data.Ints(cut(xs, i, k, 0)),
+        Longs(xs) => Data.Longs(cut(xs, i, k, 0i64)),
+        Floats(xs) => Data.Floats(cut(xs, i, k, 0.0f32)),
+        Doubles(xs) => Data.Doubles(cut(xs, i, k, 0.0)),
+        Refs(xs) => Data.Refs(cut(xs, i, k, NULL)),
+        _ => Data.Nothing,
+    }
+    return vm.new_with(class, data)
+}
+
+//@ java/util/Arrays.copyOf([ZI)[Z
+//@ java/util/Arrays.copyOf([BI)[B
+//@ java/util/Arrays.copyOf([SI)[S
+//@ java/util/Arrays.copyOf([CI)[C
+//@ java/util/Arrays.copyOf([II)[I
+//@ java/util/Arrays.copyOf([JI)[J
+//@ java/util/Arrays.copyOf([FI)[F
+//@ java/util/Arrays.copyOf([DI)[D
+//@ java/util/Arrays.copyOf([Ljava/lang/Object;I)[Ljava/lang/Object;
+pub fn copy_of(vm: mut Vm, a: Ref, n: i32) -> Ref ! Thrown {
+    if n < 0 {
+        fail Thrown.NegativeSize(n)
+    }
+    return try cut_array(mut vm, a, 0, n)
+}
+
+//@ java/util/Arrays.copyOfRange([ZII)[Z
+//@ java/util/Arrays.copyOfRange([BII)[B
+//@ java/util/Arrays.copyOfRange([SII)[S
+//@ java/util/Arrays.copyOfRange([CII)[C
+//@ java/util/Arrays.copyOfRange([III)[I
+//@ java/util/Arrays.copyOfRange([JII)[J
+//@ java/util/Arrays.copyOfRange([FII)[F
+//@ java/util/Arrays.copyOfRange([DII)[D
+//@ java/util/Arrays.copyOfRange([Ljava/lang/Object;II)[Ljava/lang/Object;
+pub fn copy_of_range(vm: mut Vm, a: Ref, from: i32, to: i32) -> Ref ! Thrown {
+    let n = try vm.array_length(a)
+    if from > to {
+        fail illegal(mut vm, "{from} > {to}")
+    }
+    if from < 0 {
+        fail outside(mut vm, "arraycopy: source index {from} out of bounds for length {n}")
+    }
+    if from > n {
+        fail outside(mut vm, "arraycopy: length {n - from} is negative")
+    }
+    return try cut_array(mut vm, a, from, to)
+}
+
+// Filling.
+
+fn fill_part<T: Copy>(xs: mut List<T>, from: i32, to: i32, v: T) {
+    for i in usize.wrap(from)..usize.wrap(to) {
+        xs[i] = v
+    }
+}
+
+//@ java/util/Arrays.fill([ZIIZ)V
+pub fn fill_booleans_part(vm: mut Vm, a: Ref, from: i32, to: i32, v: bool) ! Thrown {
+    try fill_bytes_part(mut vm, a, from, to, if v { 1i8 } else { 0i8 })
+}
+
+//@ java/util/Arrays.fill([BIIB)V
+pub fn fill_bytes_part(vm: mut Vm, a: Ref, from: i32, to: i32, v: i8) ! Thrown {
+    try check_range(mut vm, a, from, to)
+    if let Bytes(xs) = mut vm.objects[usize(a.id)].data {
+        fill_part(mut xs, from, to, v)
+    }
+}
+
+//@ java/util/Arrays.fill([SIIS)V
+pub fn fill_shorts_part(vm: mut Vm, a: Ref, from: i32, to: i32, v: i16) ! Thrown {
+    try check_range(mut vm, a, from, to)
+    if let Shorts(xs) = mut vm.objects[usize(a.id)].data {
+        fill_part(mut xs, from, to, v)
+    }
+}
+
+//@ java/util/Arrays.fill([CIIC)V
+pub fn fill_chars_part(vm: mut Vm, a: Ref, from: i32, to: i32, v: u16) ! Thrown {
+    try check_range(mut vm, a, from, to)
+    if let Chars(xs) = mut vm.objects[usize(a.id)].data {
+        fill_part(mut xs, from, to, v)
+    }
+}
+
+//@ java/util/Arrays.fill([IIII)V
+pub fn fill_ints_part(vm: mut Vm, a: Ref, from: i32, to: i32, v: i32) ! Thrown {
+    try check_range(mut vm, a, from, to)
+    if let Ints(xs) = mut vm.objects[usize(a.id)].data {
+        fill_part(mut xs, from, to, v)
+    }
+}
+
+//@ java/util/Arrays.fill([JIIJ)V
+pub fn fill_longs_part(vm: mut Vm, a: Ref, from: i32, to: i32, v: i64) ! Thrown {
+    try check_range(mut vm, a, from, to)
+    if let Longs(xs) = mut vm.objects[usize(a.id)].data {
+        fill_part(mut xs, from, to, v)
+    }
+}
+
+//@ java/util/Arrays.fill([FIIF)V
+pub fn fill_floats_part(vm: mut Vm, a: Ref, from: i32, to: i32, v: f32) ! Thrown {
+    try check_range(mut vm, a, from, to)
+    if let Floats(xs) = mut vm.objects[usize(a.id)].data {
+        fill_part(mut xs, from, to, v)
+    }
+}
+
+//@ java/util/Arrays.fill([DIID)V
+pub fn fill_doubles_part(vm: mut Vm, a: Ref, from: i32, to: i32, v: f64) ! Thrown {
+    try check_range(mut vm, a, from, to)
+    if let Doubles(xs) = mut vm.objects[usize(a.id)].data {
+        fill_part(mut xs, from, to, v)
+    }
+}
+
+//@ java/util/Arrays.fill([Ljava/lang/Object;IILjava/lang/Object;)V
+pub fn fill_refs_part(vm: mut Vm, a: Ref, from: i32, to: i32, v: Ref) ! Thrown {
+    try check_range(mut vm, a, from, to)
+    if let Refs(xs) = mut vm.objects[usize(a.id)].data {
+        fill_part(mut xs, from, to, v)
+    }
+}
+
+//@ java/util/Arrays.fill([ZZ)V
+pub fn fill_booleans(vm: mut Vm, a: Ref, v: bool) ! Thrown {
+    let n = try vm.array_length(a)
+    try fill_booleans_part(mut vm, a, 0, n, v)
+}
+
+//@ java/util/Arrays.fill([BB)V
+pub fn fill_bytes(vm: mut Vm, a: Ref, v: i8) ! Thrown {
+    let n = try vm.array_length(a)
+    try fill_bytes_part(mut vm, a, 0, n, v)
+}
+
+//@ java/util/Arrays.fill([SS)V
+pub fn fill_shorts(vm: mut Vm, a: Ref, v: i16) ! Thrown {
+    let n = try vm.array_length(a)
+    try fill_shorts_part(mut vm, a, 0, n, v)
+}
+
+//@ java/util/Arrays.fill([CC)V
+pub fn fill_chars(vm: mut Vm, a: Ref, v: u16) ! Thrown {
+    let n = try vm.array_length(a)
+    try fill_chars_part(mut vm, a, 0, n, v)
+}
+
+//@ java/util/Arrays.fill([II)V
+pub fn fill_ints(vm: mut Vm, a: Ref, v: i32) ! Thrown {
+    let n = try vm.array_length(a)
+    try fill_ints_part(mut vm, a, 0, n, v)
+}
+
+//@ java/util/Arrays.fill([JJ)V
+pub fn fill_longs(vm: mut Vm, a: Ref, v: i64) ! Thrown {
+    let n = try vm.array_length(a)
+    try fill_longs_part(mut vm, a, 0, n, v)
+}
+
+//@ java/util/Arrays.fill([FF)V
+pub fn fill_floats(vm: mut Vm, a: Ref, v: f32) ! Thrown {
+    let n = try vm.array_length(a)
+    try fill_floats_part(mut vm, a, 0, n, v)
+}
+
+//@ java/util/Arrays.fill([DD)V
+pub fn fill_doubles(vm: mut Vm, a: Ref, v: f64) ! Thrown {
+    let n = try vm.array_length(a)
+    try fill_doubles_part(mut vm, a, 0, n, v)
+}
+
+//@ java/util/Arrays.fill([Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn fill_refs(vm: mut Vm, a: Ref, v: Ref) ! Thrown {
+    let n = try vm.array_length(a)
+    try fill_refs_part(mut vm, a, 0, n, v)
+}
+
+//@ java/util/Arrays.setAll([Ljava/lang/Object;Ljava/util/function/IntFunction;)V
+pub fn set_all(vm: mut Vm, a: Ref, f: Ref) ! Thrown {
+    try vm.not_null(f)
+    for i in 0..try vm.array_length(a) {
+        let x = try (vm.hooks.apply_int)(mut vm, f, i)
+        try vm.store_r(a, i, x)
+    }
+}
+
+//@ java/util/Arrays.setAll([ILjava/util/function/IntUnaryOperator;)V
+pub fn set_all_ints(vm: mut Vm, a: Ref, f: Ref) ! Thrown {
+    try vm.not_null(f)
+    for i in 0..try vm.array_length(a) {
+        let x = try (vm.hooks.int_to_int)(mut vm, f, i)
+        try vm.store_i(a, i, x)
+    }
+}
+
+//@ java/util/Arrays.setAll([JLjava/util/function/IntToLongFunction;)V
+pub fn set_all_longs(vm: mut Vm, a: Ref, f: Ref) ! Thrown {
+    try vm.not_null(f)
+    for i in 0..try vm.array_length(a) {
+        let x = try (vm.hooks.int_to_long)(mut vm, f, i)
+        try vm.store_l(a, i, x)
+    }
+}
+
+//@ java/util/Arrays.setAll([DLjava/util/function/IntToDoubleFunction;)V
+pub fn set_all_doubles(vm: mut Vm, a: Ref, f: Ref) ! Thrown {
+    try vm.not_null(f)
+    for i in 0..try vm.array_length(a) {
+        let x = try (vm.hooks.int_to_double)(mut vm, f, i)
+        try vm.store_d(a, i, x)
+    }
+}
+
+// Sorting.
+
+//@ java/util/Arrays.sort([BII)V
+//@ java/util/Arrays.sort([SII)V
+//@ java/util/Arrays.sort([CII)V
+//@ java/util/Arrays.sort([III)V
+//@ java/util/Arrays.sort([JII)V
+//@ java/util/Arrays.sort([FII)V
+//@ java/util/Arrays.sort([DII)V
+pub fn sort_part(vm: mut Vm, a: Ref, from: i32, to: i32) ! Thrown {
+    try check_range(mut vm, a, from, to)
+    let i = usize.wrap(from)
+    let k = usize.wrap(to)
+    match mut vm.objects[usize(a.id)].data {
+        Bytes(xs) => {
+            var part = xs[i..k]
+            part.sort()
+            put_back(mut xs, part, i)
+        },
+        Shorts(xs) => {
+            var part = xs[i..k]
+            part.sort()
+            put_back(mut xs, part, i)
+        },
+        Chars(xs) => {
+            var part = xs[i..k]
+            part.sort()
+            put_back(mut xs, part, i)
+        },
+        Ints(xs) => {
+            var part = xs[i..k]
+            part.sort()
+            put_back(mut xs, part, i)
+        },
+        Longs(xs) => {
+            var part = xs[i..k]
+            part.sort()
+            put_back(mut xs, part, i)
+        },
+        Floats(xs) => {
+            var part = xs[i..k]
+            part.sort_by(|x, y| x.total_cmp(y))
+            put_back(mut xs, part, i)
+        },
+        Doubles(xs) => {
+            var part = xs[i..k]
+            part.sort_by(|x, y| x.total_cmp(y))
+            put_back(mut xs, part, i)
+        },
+        _ => {},
+    }
+}
+
+fn put_back<T: Copy>(xs: mut List<T>, part: List<T>, from: usize) {
+    for (i, x) in part.enumerate() {
+        xs[from + i] = x
+    }
+}
+
+//@ java/util/Arrays.sort([B)V
+//@ java/util/Arrays.sort([S)V
+//@ java/util/Arrays.sort([C)V
+//@ java/util/Arrays.sort([I)V
+//@ java/util/Arrays.sort([J)V
+//@ java/util/Arrays.sort([F)V
+//@ java/util/Arrays.sort([D)V
+pub fn sort(vm: mut Vm, a: Ref) ! Thrown {
+    let n = try vm.array_length(a)
+    try sort_part(mut vm, a, 0, n)
+}
+
+//@ java/util/Arrays.sort([Ljava/lang/Object;IILjava/util/Comparator;)V
+pub fn sort_refs_part_with(vm: mut Vm, a: Ref, from: i32, to: i32, order: Ref) ! Thrown {
+    try check_range(mut vm, a, from, to)
+    let xs = try array_items(vm, a)
+    let now = try sorted(mut vm, xs[usize.wrap(from)..usize.wrap(to)], order)
+    if let Refs(into) = mut vm.objects[usize(a.id)].data {
+        put_back(mut into, now, usize.wrap(from))
+    }
+}
+
+//@ java/util/Arrays.sort([Ljava/lang/Object;II)V
+pub fn sort_refs_part(vm: mut Vm, a: Ref, from: i32, to: i32) ! Thrown {
+    try sort_refs_part_with(mut vm, a, from, to, NULL)
+}
+
+//@ java/util/Arrays.sort([Ljava/lang/Object;Ljava/util/Comparator;)V
+pub fn sort_refs_with(vm: mut Vm, a: Ref, order: Ref) ! Thrown {
+    let n = try vm.array_length(a)
+    try sort_refs_part_with(mut vm, a, 0, n, order)
+}
+
+//@ java/util/Arrays.sort([Ljava/lang/Object;)V
+pub fn sort_refs(vm: mut Vm, a: Ref) ! Thrown {
+    try sort_refs_with(mut vm, a, NULL)
+}
+
+//@ java/util/Arrays.binarySearch([Ljava/lang/Object;Ljava/lang/Object;)I
+pub fn search_refs(vm: mut Vm, a: Ref, key: Ref) -> i32 ! Thrown {
+    let xs = try array_items(vm, a)
+    return try search(mut vm, xs, key, NULL)
+}
+
+//@ java/util/Arrays.binarySearch([Ljava/lang/Object;Ljava/lang/Object;Ljava/util/Comparator;)I
+pub fn search_refs_with(vm: mut Vm, a: Ref, key: Ref, order: Ref) -> i32 ! Thrown {
+    let xs = try array_items(vm, a)
+    return try search(mut vm, xs, key, order)
+}
+
+// Element `i` of an array of whole numbers.
+fn whole_at(d: Data, i: usize) -> i64 {
+    return match d {
+        Bytes(xs) => i64(xs[i]),
+        Shorts(xs) => i64(xs[i]),
+        Chars(xs) => i64(xs[i]),
+        Ints(xs) => i64(xs[i]),
+        Longs(xs) => xs[i],
+        _ => 0,
+    }
+}
+
+fn search_whole(vm: Vm, a: Ref, key: i64) -> i32 ! Thrown {
+    var low = 0
+    var high = (try vm.array_length(a)) - 1
+    while low <= high {
+        let middle = (low + high) / 2
+        let there = whole_at(vm.objects[usize(a.id)].data, usize.wrap(middle))
+        if there < key {
+            low = middle + 1
+        } else if there > key {
+            high = middle - 1
+        } else {
+            return middle
+        }
+    }
+    return -1 - low
+}
+
+//@ java/util/Arrays.binarySearch([II)I
+pub fn search_ints(vm: Vm, a: Ref, key: i32) -> i32 ! Thrown {
+    return try search_whole(vm, a, i64(key))
+}
+
+//@ java/util/Arrays.binarySearch([JJ)I
+pub fn search_longs(vm: Vm, a: Ref, key: i64) -> i32 ! Thrown {
+    return try search_whole(vm, a, key)
+}
+
+//@ java/util/Arrays.binarySearch([CC)I
+pub fn search_chars(vm: Vm, a: Ref, key: u16) -> i32 ! Thrown {
+    return try search_whole(vm, a, i64(key))
+}
+
+// Comparing, hashing and showing.
+
+fn same_floats(a: List<f32>, b: List<f32>) -> bool {
+    for (i, x) in a.enumerate() {
+        if i >= b.len() or compare_doubles_total(f64(x), f64(b[i])) != 0 {
+            return false
+        }
+    }
+    return a.len() == b.len()
+}
+
+fn same_doubles(a: List<f64>, b: List<f64>) -> bool {
+    for (i, x) in a.enumerate() {
+        if i >= b.len() or compare_doubles_total(x, b[i]) != 0 {
+            return false
+        }
+    }
+    return a.len() == b.len()
+}
+
+//@ java/util/Arrays.equals([Z[Z)Z
+//@ java/util/Arrays.equals([B[B)Z
+//@ java/util/Arrays.equals([S[S)Z
+//@ java/util/Arrays.equals([C[C)Z
+//@ java/util/Arrays.equals([I[I)Z
+//@ java/util/Arrays.equals([J[J)Z
+//@ java/util/Arrays.equals([F[F)Z
+//@ java/util/Arrays.equals([D[D)Z
+pub fn equals(vm: Vm, a: Ref, b: Ref) -> bool {
+    if a == b {
+        return true
+    }
+    if a == NULL or b == NULL {
+        return false
+    }
+    match vm.objects[usize(a.id)].data {
+        Bytes(xs) => {
+            if let Bytes(ys) = vm.objects[usize(b.id)].data {
+                return xs == ys
+            }
+        },
+        Shorts(xs) => {
+            if let Shorts(ys) = vm.objects[usize(b.id)].data {
+                return xs == ys
+            }
+        },
+        Chars(xs) => {
+            if let Chars(ys) = vm.objects[usize(b.id)].data {
+                return xs == ys
+            }
+        },
+        Ints(xs) => {
+            if let Ints(ys) = vm.objects[usize(b.id)].data {
+                return xs == ys
+            }
+        },
+        Longs(xs) => {
+            if let Longs(ys) = vm.objects[usize(b.id)].data {
+                return xs == ys
+            }
+        },
+        Floats(xs) => {
+            if let Floats(ys) = vm.objects[usize(b.id)].data {
+                return same_floats(xs, ys)
+            }
+        },
+        Doubles(xs) => {
+            if let Doubles(ys) = vm.objects[usize(b.id)].data {
+                return same_doubles(xs, ys)
+            }
+        },
+        _ => {},
+    }
+    return false
+}
+
+fn equal_refs(vm: mut Vm, a: Ref, b: Ref, deep: bool) -> bool ! Thrown {
+    if a == b {
+        return true
+    }
+    if a == NULL or b == NULL {
+        return false
+    }
+    let xs = try array_items(vm, a)
+    let ys = try array_items(vm, b)
+    if xs.len() != ys.len() {
+        return false
+    }
+    for (i, x) in xs.enumerate() {
+        let y = ys[i]
+        let is_same = if deep and is_array(vm, x) and is_array(vm, y) { try equal_arrays(mut vm, x, y) } else { try same(mut vm, x, y) }
+        if not is_same {
+            return false
+        }
+    }
+    return true
+}
+
+fn holds_refs(vm: Vm, a: Ref) -> bool {
+    return match vm.objects[usize(a.id)].data {
+        Refs(_) => true,
+        _ => false,
+    }
+}
+
+// Two arrays of any kind, all the way down.
+fn equal_arrays(vm: mut Vm, a: Ref, b: Ref) -> bool ! Thrown {
+    if holds_refs(vm, a) and holds_refs(vm, b) {
+        return try equal_refs(mut vm, a, b, true)
+    }
+    return is_booleans(vm, a) == is_booleans(vm, b) and equals(vm, a, b)
+}
+
+//@ java/util/Arrays.equals([Ljava/lang/Object;[Ljava/lang/Object;)Z
+pub fn equals_refs(vm: mut Vm, a: Ref, b: Ref) -> bool ! Thrown {
+    return try equal_refs(mut vm, a, b, false)
+}
+
+//@ java/util/Arrays.deepEquals([Ljava/lang/Object;[Ljava/lang/Object;)Z
+pub fn deep_equals(vm: mut Vm, a: Ref, b: Ref) -> bool ! Thrown {
+    return try equal_refs(mut vm, a, b, true)
+}
+
+fn hash_long(v: i64) -> i32 {
+    return i32.wrap(v ^ (v >>> 32))
+}
+
+//@ java/util/Arrays.hashCode([Z)I
+//@ java/util/Arrays.hashCode([B)I
+//@ java/util/Arrays.hashCode([S)I
+//@ java/util/Arrays.hashCode([C)I
+//@ java/util/Arrays.hashCode([I)I
+//@ java/util/Arrays.hashCode([J)I
+//@ java/util/Arrays.hashCode([F)I
+//@ java/util/Arrays.hashCode([D)I
+pub fn hash_code(vm: Vm, a: Ref) -> i32 {
+    if a == NULL {
+        return 0
+    }
+    let booleans = is_booleans(vm, a)
+    var h = 1
+    match vm.objects[usize(a.id)].data {
+        Bytes(xs) => {
+            for x in xs {
+                h = h * 31 + (if not booleans { i32(x) } else if x != 0 { 1231 } else { 1237 })
+            }
+        },
+        Shorts(xs) => {
+            for x in xs {
+                h = h * 31 + i32(x)
+            }
+        },
+        Chars(xs) => {
+            for x in xs {
+                h = h * 31 + i32(x)
+            }
+        },
+        Ints(xs) => {
+            for x in xs {
+                h = h * 31 + x
+            }
+        },
+        Longs(xs) => {
+            for x in xs {
+                h = h * 31 + hash_long(x)
+            }
+        },
+        Floats(xs) => {
+            for x in xs {
+                h = h * 31 + (if x.is_nan() { 0x7fc00000 } else { i32.wrap(x.to_bits()) })
+            }
+        },
+        Doubles(xs) => {
+            for x in xs {
+                h = h * 31 + hash_long(if x.is_nan() { 0x7ff8000000000000 } else { i64.wrap(x.to_bits()) })
+            }
+        },
+        _ => {},
+    }
+    return h
+}
+
+//@ java/util/Arrays.hashCode([Ljava/lang/Object;)I
+pub fn hash_refs(vm: mut Vm, a: Ref) -> i32 ! Thrown {
+    if a == NULL {
+        return 0
+    }
+    let xs = try array_items(vm, a)
+    return try hash_in_order(mut vm, xs)
+}
+
+//@ java/util/Arrays.deepHashCode([Ljava/lang/Object;)I
+pub fn deep_hash(vm: mut Vm, a: Ref) -> i32 ! Thrown {
+    if a == NULL {
+        return 0
+    }
+    var h = 1
+    for x in try array_items(vm, a) {
+        let one = if not is_array(vm, x) { try hash_of(mut vm, x) } else if holds_refs(vm, x) { try deep_hash(mut vm, x) } else { hash_code(vm, x) }
+        h = h * 31 + one
+    }
+    return h
+}
+
+fn shown<T: Copy + Display>(xs: List<T>) -> String {
+    return "[{xs.map(|x| "{x}").join(", ")}]"
+}
+
+// An array of numbers as Java writes it.
+fn numbers_text(vm: Vm, a: Ref) -> String {
+    if is_booleans(vm, a) {
+        if let Bytes(xs) = vm.objects[usize(a.id)].data {
+            return "[{xs.map(|x| if x != 0 { "true" } else { "false" }).join(", ")}]"
+        }
+    }
+    return match vm.objects[usize(a.id)].data {
+        Bytes(xs) => shown(xs),
+        Shorts(xs) => shown(xs),
+        Chars(xs) => "[{xs.map(|x| char_text(i32(x))).join(", ")}]",
+        Ints(xs) => shown(xs),
+        Longs(xs) => shown(xs),
+        Floats(xs) => shown(xs),
+        Doubles(xs) => shown(xs),
+        _ => "[]",
+    }
+}
+
+//@ java/util/Arrays.toString([Z)Ljava/lang/String;
+//@ java/util/Arrays.toString([B)Ljava/lang/String;
+//@ java/util/Arrays.toString([S)Ljava/lang/String;
+//@ java/util/Arrays.toString([C)Ljava/lang/String;
+//@ java/util/Arrays.toString([I)Ljava/lang/String;
+//@ java/util/Arrays.toString([J)Ljava/lang/String;
+//@ java/util/Arrays.toString([F)Ljava/lang/String;
+//@ java/util/Arrays.toString([D)Ljava/lang/String;
+pub fn to_text(vm: mut Vm, a: Ref) -> Ref {
+    let text = if a == NULL { String("null") } else { numbers_text(vm, a) }
+    return vm.new_text(text)
+}
+
+//@ java/util/Arrays.toString([Ljava/lang/Object;)Ljava/lang/String;
+pub fn refs_to_text(vm: mut Vm, a: Ref) -> Ref ! Thrown {
+    if a == NULL {
+        return vm.new_text("null")
+    }
+    var parts: List<String> = []
+    for x in try array_items(vm, a) {
+        parts.push(try text_of(mut vm, x))
+    }
+    return vm.new_text("[{parts.join(", ")}]")
+}
+
+fn deep_text(vm: mut Vm, a: Ref, outer: List<Ref>) -> String ! Thrown {
+    var inside = outer.copy()
+    inside.push(a)
+    var parts: List<String> = []
+    for x in try array_items(vm, a) {
+        if not is_array(vm, x) {
+            parts.push(try text_of(mut vm, x))
+        } else if not holds_refs(vm, x) {
+            parts.push(numbers_text(vm, x))
+        } else if inside.contains(x) {
+            parts.push("[...]")
+        } else {
+            parts.push(try deep_text(mut vm, x, inside))
+        }
+    }
+    return "[{parts.join(", ")}]"
+}
+
+//@ java/util/Arrays.deepToString([Ljava/lang/Object;)Ljava/lang/String;
+pub fn deep_to_text(vm: mut Vm, a: Ref) -> Ref ! Thrown {
+    if a == NULL {
+        return vm.new_text("null")
+    }
+    let text = try deep_text(mut vm, a, [])
+    return vm.new_text(text)
+}
