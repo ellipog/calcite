@@ -28,7 +28,7 @@ module plugin.loader
 
 import chat.component.{Component}
 import chat.language.{Language}
-import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_LIVE, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
@@ -6042,6 +6042,9 @@ impl PluginHost {
             return self.invoke_routed(i, if voting { winner } else { none }, handler, slot, scope, budget, kind, subject, input, faults)
         }
         if not voting {
+            if scope == SCOPE_LIVE and not self.bindings.lent and self.plugins[i].keeps_live(scope, kind) {
+                if let Backend.Native(_) = self.plugins[i].backend { return invoke_live(mut self.plugins[i], mut self.bindings, handler, slot, budget, kind, subject, input, faults) }
+            }
             return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, faults)
         }
         let owner = usize(winner!)
@@ -8350,6 +8353,37 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
         call_end(bindings.load_clocks, taped, p.guard)
         p.guard.force_clock(none)
     }
+    let inner = clock_ns(nest)
+    set_clock(nest, outer + out.wall)
+    if out.ran { p.stats.value.record(slot, if out.wall > inner { out.wall - inner } else { 0 }, fault_class(out.fault)) }
+    return out
+}
+
+// `invoke` for a call of a native plugin's live instance with the server lent to it, which reaches
+// no other plugin: it's lent the loader's own `bindings`, as the server makes such a call for
+// nearly every block entity in each tick, and a copy of them costs more than most of those calls
+// (CAL-2676).
+fn invoke_live(p: mut Plugin, bindings: mut Bindings, handler: String, slot: usize, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
+    let nest = bindings.nest
+    let outer = clock_ns(nest)
+    set_clock(nest, 0)
+    let clock = bindings.service_clock
+    // What the call does to these is for its own reads: the loader's change as it ends well.
+    let online = bindings.online.copy()
+    let draws = bindings.draws
+    let epoch = p.reload_epoch
+    let out = if let Backend.Native(lib) = mut p.backend {
+        let state = lib.lend(mut bindings, epoch)
+        let token = lib.begin(SCOPE_LIVE, false, input).raw
+        let n = u32.wrap(input.len())
+        let at = lib.call_entry()
+        let frame = if lib.frame_root != 0 { some(FrameCall { connection: LIVE_ROOT, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call, live: true }) } else { none }
+        let ended = p.guard.run(handler, budget, statuses_fault, || run_call(at, token, kind, subject, n), state, frame: frame, service_clock: clock)
+        lib.end_lent(mut bindings)
+        ended
+    } else { Outcome { status: none, fault: none, micros: 0 } }
+    bindings.online = online
+    bindings.draws = draws
     let inner = clock_ns(nest)
     set_clock(nest, outer + out.wall)
     if out.ran { p.stats.value.record(slot, if out.wall > inner { out.wall - inner } else { 0 }, fault_class(out.fault)) }

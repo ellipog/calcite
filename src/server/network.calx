@@ -124,7 +124,7 @@ import plugin.abi_v1.{Aabb as AbiAabb, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, 
 import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_EXHAUSTION, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING, LIVE_FIELD_STEP_HEIGHT}
 import world.entities.{CustomLeft, CustomTold, LiveSeen, LiveTouch, Watched}
 import world.synced_slots.{synced_slots}
-import plugin.abi_v1.{LIVE_CALL_CRAFT, LIVE_CALL_ENTITY_TICK, LIVE_CALL_ITEM_COME, LIVE_WATCH_COME, LIVE_WATCH_ITEMS, LIVE_WATCH_TICK}
+import plugin.abi_v1.{LIVE_CALL_CONTAINER_FITS, LIVE_CALL_CRAFT, LIVE_CALL_ENTITY_TICK, LIVE_CALL_ITEM_COME, LIVE_WATCH_COME, LIVE_WATCH_ITEMS, LIVE_WATCH_TICK}
 import plugin.abi_v1.{LIVE_EXPLOSION_TRIGGER, LIVE_MOVER_SHULKER}
 import plugin.abi_v1.{LIVE_ACT_KIND_EAT, LIVE_ACT_KIND_USE_BLOCK}
 import plugin.abi_v1.{LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_UNSEEN}
@@ -3270,12 +3270,12 @@ fn dispatch_chunk_event(host: mut PluginHost, frame: ChunkEventFrame, here: u64,
     host.client = client
 }
 
-// The network's plugin driver, the value of its box at `addr`, borrowed where it is, which the
-// caller hands back with `into_ptr`. Nothing holds a view of that value while a level call runs
-// that can reach a neighbour update, so this is the only way to it while a call runs.
+// The network's plugin driver, the value of the box whose address is at `addr`, borrowed where it
+// is, which the caller hands back with `into_ptr`. Nothing holds a view of that value while a level
+// call runs that can reach a neighbour update, so this is the only way to it while a call runs.
 unsafe fn driver_at(addr: u64) -> Box<Driver?> {
     let cell: [u64; 1] = [addr]
-    return unsafe { cell.as_ptr().cast<*(Driver?)>().read().to_box() }
+    return unsafe { cell.as_ptr().cast<*const *(Driver?)>().read().read().to_box() }
 }
 
 // The network's count of turns' loans, the value of its box at `addr`, which only the server's
@@ -9055,6 +9055,10 @@ pub struct Network {
     // can reach it through its address while the network's methods hold `mut self`, which C
     // takes as the only way to the network's own bytes (CAL-2213).
     pub driver: Box<Driver?> = Box<Driver?>(none)
+    // What a live call swaps that box with, so it runs with the driver out of the network and moves
+    // none of it; and where `driver` is, whose own address callers of the driver keep (CAL-2676).
+    driver_away: Box<Driver?> = Box<Driver?>(none)
+    driver_place: Box<u64> = Box<u64>(0)
     registry_reload_allowed: bool = false
     registry_reloaded: bool = false
     registry_join_gate: bool = false
@@ -9458,6 +9462,8 @@ pub struct Network {
     // from the server's start till its last save (CAL-2676).
     live_on: Map<u32, u64> = Map<u32, u64>()
     live_open: bool = false
+    // Those of them that don't answer `container_fits`.
+    live_no_fits: Set<u32> = Set<u32>()
     // What calls of live instances set off that calls for more of them, made as each ends, whether
     // that's going on, and the player they may still reach as they leave (CAL-2676).
     live_late: List<LiveLate> = List<LiveLate>()
@@ -35447,10 +35453,25 @@ impl Network {
         return (Shared(mobs), Shared(index))
     }
 
-    // The address of the value of the network's plugin driver's box, which stays put for the
-    // network's life: the box is never replaced, only what's in it (CAL-2203).
+    // The address of the place that holds the address of the value of the network's plugin
+    // driver's box, which stays put for the network's life: only a live call swaps the box, and
+    // `swap_driver` keeps the place right (CAL-2203, CAL-2676).
     fn driver_at(mut self) -> u64 {
-        return unsafe { u64(addr_of(mut self.driver.value).addr()) }
+        self.driver_place.value = unsafe { u64(addr_of(mut self.driver.value).addr()) }
+        return unsafe { u64(addr_of(mut self.driver_place.value).addr()) }
+    }
+
+    // Takes the driver out of the network for a live call, and brings it back after.
+    fn swap_driver(mut self) {
+        unsafe {
+            // A box is the address of its value.
+            let here = addr_of(mut self.driver).cast<u64>()
+            let away = addr_of(mut self.driver_away).cast<u64>()
+            let held = here.read()
+            here.write(away.read())
+            away.write(held)
+        }
+        self.driver_place.value = unsafe { u64(addr_of(mut self.driver.value).addr()) }
     }
 
     // Gives each level with claims a caller of its `block_rules` calls through the driver where it
@@ -169376,37 +169397,44 @@ impl Network {
         let frame = self.callback_frame()
         let entities = self.lend_region_entities(frame.worlds.copy(), frame.owners.copy())
         let at = unsafe { u64(addr_of(mut self).addr()) }
-        var dr = self.driver.value.take() else return none
-        dr.host.bindings.worlds = some(frame.worlds.copy())
-        dr.host.bindings.owners = frame.owners.copy()
-        dr.host.bindings.profiles = some(frame.profiles.copy())
-        dr.host.bindings.online = some(frame.directory.copy())
-        dr.host.bindings.conn_snapshots = some(frame.conn_snapshots.copy())
-        dr.host.bindings.region_entities = some(entities)
-        dr.host.bindings.levels = some(LentLevels.of(self.levels))
-        self.live_custom = some(dr.host.bindings.custom.copy())
+        let (custom, name) = if let dr = self.driver.value {
+            (dr.host.bindings.custom.copy(), dr.host.plugins[usize(plugin)].manifest.id.copy())
+        } else { return none }
+        let levels = LentLevels.of(self.levels)
+        self.live_custom = some(custom.copy())
         self.live_plugin = plugin
-        self.live_name = dr.host.plugins[usize(plugin)].manifest.id.copy()
-        dr.host.bindings.live = some(LentServer { at: at, plugin: plugin, custom: dr.host.bindings.custom.copy() })
+        self.live_name = name
         for i in 0..self.levels.len() { self.levels[i].in_call = true }
-        let out = dr.host.call(usize(plugin), String("live"), SCOPE_LIVE, PluginBudget.Live, kind, target, input, slot: SLOT_CALLBACK)
+        self.swap_driver()
+        let out = if let dr = mut self.driver_away.value {
+            dr.host.bindings.worlds = some(frame.worlds)
+            dr.host.bindings.owners = frame.owners
+            dr.host.bindings.profiles = some(frame.profiles)
+            dr.host.bindings.online = some(frame.directory)
+            dr.host.bindings.conn_snapshots = some(frame.conn_snapshots)
+            dr.host.bindings.region_entities = some(entities)
+            dr.host.bindings.levels = some(levels)
+            dr.host.bindings.live = some(LentServer { at: at, plugin: plugin, custom: custom })
+            let ended = dr.host.call(usize(plugin), String("live"), SCOPE_LIVE, PluginBudget.Live, kind, target, input, slot: SLOT_CALLBACK)
+            dr.host.bindings.live = none
+            dr.host.bindings.region_entities = none
+            unbind_mob_ai(mut dr.host)
+            ended
+        } else { panic("a live call without its driver") }
+        self.swap_driver()
         for i in 0..self.levels.len() { self.levels[i].in_call = false }
         self.live_acting = false
         self.live_stack_only = false
         self.live_block_only = false
-        dr.host.bindings.live = none
         self.live_data = none
         self.live_custom = none
-        dr.host.bindings.region_entities = none
-        unbind_mob_ai(mut dr.host)
-        self.driver.value = some(dr)
         self.queue_plugin_writes()
         if out.fault != none { _ = self.live_on.remove(plugin) }
         self.live_follow()
         // Last, as what followed may be calls of its own.
         if kind == CALL_KIND_COMMAND { self.live_replies = out.effects.replies.copy() }
         if out.fault != none or out.status == none or out.code() < 0 { return none }
-        return some(out.output.copy())
+        return some(out.output)
     }
 
     // The calls that what live instances did, or the levels' own steps, call for: their entities
@@ -169687,6 +169715,7 @@ impl Network {
         self.live_unwatch(plugin)
         // On already as it starts, so what the start sets off finds it so.
         self.live_on.insert(plugin, epoch)
+        self.live_no_fits.remove(plugin)
         let asks = if let recipes = self.world.recipes { recipes.value.asks } else { false }
         if asks { self.forget_crafts() }
         if self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_START), []) == none {
@@ -170407,6 +170436,26 @@ impl Network {
         _ = self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_CONTAINER_SET), input)
     }
 
+    // Which slots `stack` may go into, all asked about at once, or none where the plugin answers
+    // only `holder_may`: it isn't asked again then till its instance starts anew.
+    fn holder_fits(mut self, plugin: u32, head: List<u8>, stack: Tag) -> List<u32>? {
+        if self.live_no_fits.contains(plugin) { return none }
+        var input = head.copy()
+        if let items = self.items { put_stack(items, some(stack.copy()), mut input) }
+        let answer = self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_CONTAINER_FITS), input) else return some([])
+        if not answered_handled(answer) {
+            self.live_no_fits.insert(plugin)
+            return none
+        }
+        var out = List<u32>()
+        var at: usize = 4
+        while answer.len() - at >= 4 {
+            out.push(u32_le(answer, at))
+            at += 4
+        }
+        return some(out)
+    }
+
     // How many of `stack` go in with `here`, `canMergeItems`.
     fn holder_room(self, here: Tag?, stack: Tag) -> i32 {
         let items = self.items else return 0
@@ -170419,13 +170468,24 @@ impl Network {
     // `HopperBlockEntity.addItem` of `stack` into those slots of the container: what's left.
     fn holder_puts(mut self, plugin: u32, head: List<u8>, slots: List<(u32, Tag?)>, stack: Tag) -> Tag? {
         var left: Tag? = some(stack.copy())
+        // The slots it may go into, asked for once there's room in one and again after each it went
+        // into, as the plugin's answer goes by what the container holds.
+        var asked = false
+        var open_to: List<u32>? = none
         for (slot, here) in slots {
             let given = left.copy() else break
             let had = count_of(given)
             let count = had.min(self.holder_room(here, given))
-            if count <= 0 or not self.holder_may(plugin, head, slot, given, false) { continue }
+            if count <= 0 { continue }
+            if not asked {
+                asked = true
+                open_to = self.holder_fits(plugin, head, given)
+            }
+            let may = if let there = open_to { there.contains(slot) } else { self.holder_may(plugin, head, slot, given, false) }
+            if not may { continue }
             self.holder_set(plugin, head, slot, with_count(given, held_count(here) + count))
             left = with_count(given, had - count)
+            asked = false
         }
         return left
     }
@@ -170446,10 +170506,16 @@ impl Network {
         }
         if full { return }
         let mine = self.levels[d].reached_slots_at(from.x, from.y, from.z) else return
+        // One that didn't go in, as another like it won't either.
+        var refused: Tag? = none
         for (k, held) in mine.enumerate() {
             let stack = held else continue
             let one = with_count(stack, 1) else continue
-            if self.holder_puts(plugin, head, slots, one) != none { continue }
+            if refused == some(one.copy()) { continue }
+            if self.holder_puts(plugin, head, slots, one) != none {
+                refused = some(one)
+                continue
+            }
             _ = self.levels[d].set_reached_slot_at(from.x, from.y, from.z, k, with_count(stack, count_of(stack) - 1))
             self.levels[d].hopper_moved(from)
             return
