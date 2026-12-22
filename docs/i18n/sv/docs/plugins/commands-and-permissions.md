@@ -112,6 +112,9 @@ En spec ger kommandon mer än vad `@command` kan, som en sökväg med flera ord 
 | `optional_from` | Index för det första argumentet som får utelämnas, eller antalet argument om inget får det. |
 | `permission` | Noden som det kräver, eller en tom sträng. |
 | `scope` | `"region"` för bara spelare, i deras region, eller `"global"` för den globala instansen, även för konsolen och RCON. |
+| `replace` | En bool för en plugin med `whole_world`: ta `/<name>` fast vanilla har namnet, som en Bukkit-plugins kommando gör. Vanillas heter då `/minecraft:<name>`, och funktioner behåller det som förut. Calcites egna namn kan inte tas. |
+
+Ett kommandoanrop som returnerar `COMMAND_ANSWER_UNKNOWN` säger att kommandot inte finns för avsändaren, som får serverns eget svar på ett okänt kommando.
 
 Varje argument har ett `name`, en `parser`, valfria `props` och, med `suggest: "ask_server"`, kompletteringar från pluginen. Tolkarna är vanillas: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` och `word`.
 

@@ -7,11 +7,15 @@
 /// `parser`, a `command_argument_type` such as `integer` or `word`, the parser's `props` (`min` and
 /// `max` for numbers, `single` and `players` for `entity`, `registry` for `resource`), and
 /// `suggest: "ask_server"` for an argument the plugin completes; `optional_from`, the first argument
-/// that may be left out (-1 for none); `permission`, its node; and `scope`, `region` for a command
-/// players run in their region, or `global` for one the console and RCON run too.
+/// that may be left out (-1 for none); `permission`, its node; `scope`, `region` for a command
+/// players run in their region, or `global` for one the console and RCON run too; and `replace`, to
+/// take a name vanilla has.
 ///
 /// Each command is reachable as `<plugin>:<name>`, and as `<name>` where none of vanilla, Calcite
-/// and the plugins before it in plugin ID order took that name. A call's input is an NBT compound:
+/// and the plugins before it in plugin ID order took that name. With `replace`, which takes
+/// `whole_world`, it gets vanilla's name too, as a Bukkit plugin's does, for players, the console and
+/// RCON; vanilla's is `minecraft:<name>` to them then, and functions keep it as it was (CAL-2839). A
+/// call's input is an NBT compound:
 /// `command` (the spec's name), `sender` (`player`, `console` or `rcon`) with the `player`'s
 /// handle, `args` (each argument's value) and `raw` (each as written); a suggestion request adds
 /// `suggest`, the `arg` and its `partial` text, and the plugin answers with an NBT list of strings.
@@ -21,7 +25,7 @@ import command.coordinates.{Origin}
 import command.dispatcher.{ArgType, Context, Kind, Node, PluginRun, ResourceNames, Tree, Value}
 import math.mth.{floor, wrap_degrees}
 import nbt.snbt.{from_units, units_of}
-import plugin.abi_v1.{REGISTRY_COMMAND_ARGUMENT_TYPE, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_OK}
+import plugin.abi_v1.{REGISTRY_COMMAND_ARGUMENT_TYPE, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_MISSING_CAPABILITY, STATUS_OK}
 import plugin.registries.{Def, PluginRegistries}
 import protocol.play.{ClientboundCommands, CustomSuggestion}
 import protocol.wire.{MAX_STRING, Writer}
@@ -30,7 +34,7 @@ import resources.identifier.{Identifier}
 import server.commands.{packet}
 import std.nbt.{Tag, decode_any, encode_any}
 import std.text.mutf8
-import command.tree.{suggestion_names}
+import command.tree.{NODES, suggestion_names}
 
 /// The parsers a plugin's argument may use, by their names in `command_argument_type`.
 pub fn parsers() -> List<str> {
@@ -60,6 +64,8 @@ pub struct CommandSpec {
     pub permission: String
     /// Whether the console and RCON run it, in the global phase, as well as players.
     pub global: bool
+    /// Whether it takes its name from a command of vanilla's.
+    pub replace: bool = false
 }
 
 fn word_ok(w: String) -> bool {
@@ -86,6 +92,16 @@ fn tag_at(m: LinkedMap<String, Tag>, key: str) -> Tag? {
 fn literal_child(t: Tree, node: usize, name: String) -> usize? {
     for c in t.nodes[node].children {
         if t.nodes[c].kind == Kind.Literal and t.nodes[c].name == name {
+            return some(c)
+        }
+    }
+    return none
+}
+
+// The command `name`, but for those of vanilla's whose names plugins' took.
+fn root_command(t: Tree, name: String, replaced: Map<usize, usize>) -> usize? {
+    for c in t.nodes[0].children {
+        if t.nodes[c].kind == Kind.Literal and t.nodes[c].name == name and not replaced.contains(c) {
             return some(c)
         }
     }
@@ -393,7 +409,8 @@ impl CommandSpec {
             none => String(),
             _ => fail String("its permission isn't a string"),
         }
-        return CommandSpec { path: path, args: args, optional_from: optional_from, permission: permission, global: scope == "global" }
+        let replace = if let given = tag_at(m, "replace") { try flag_of(given, "replace") } else { false }
+        return CommandSpec { path: path, args: args, optional_from: optional_from, permission: permission, global: scope == "global", replace: replace }
     }
 
     // Brigadier keys children by name, regardless of kind. Only the first argument can
@@ -441,10 +458,13 @@ impl CommandRegistry {
         return self.register_with(plugin, handle, spec, VanillaParsers {})
     }
 
-    pub fn register_with<T: ArgumentParsers>(mut self, plugin: String, handle: u64, spec: List<u8>, definitions: T) -> (i32, String?) {
+    pub fn register_with<T: ArgumentParsers>(mut self, plugin: String, handle: u64, spec: List<u8>, definitions: T, may_replace: bool = false) -> (i32, String?) {
         let s = match CommandSpec.read_with(spec, definitions) {
             ok(v) => v,
             err(e) => return (STATUS_BAD_LAYOUT, some(e)),
+        }
+        if s.replace and not may_replace {
+            return (STATUS_MISSING_CAPABILITY, some("/{s.path.join(" ")} takes whole_world to replace vanilla's"))
         }
         for c in self.commands {
             if c.plugin != plugin { continue }
@@ -518,19 +538,32 @@ impl CommandRegistry {
         var runs = Map<usize, usize>()
         let first_plugin = t.nodes.len()
         var bare_owners = Map<String, String>()
+        var replaced = Map<usize, usize>()
         var requirements = Map<String, List<String>>()
         let ask = ask_server()
         for at in order {
             let c = self.commands[at].copy()
             var names = List<String>()
             let bare = c.spec.path[0].copy()
-            if literal_child(t, 0, bare) == none {
-                bare_owners.insert(bare.copy(), c.plugin.copy())
-                names.push(bare.copy())
-            } else if let owner = bare_owners.find(bare) {
+            let taken = literal_child(t, 0, bare)
+            if let owner = bare_owners.find(bare) {
                 if owner == c.plugin {
                     names.push(bare.copy())
                 }
+            } else if let theirs = taken {
+                // Vanilla's alone, never one of Calcite's own.
+                if c.spec.replace and theirs < NODES {
+                    var moved = t.nodes[theirs].copy()
+                    moved.name = "minecraft:{bare}"
+                    // Only a projected tree has it, in the other's place.
+                    replaced.insert(theirs, t.add(0, moved))
+                    _ = t.nodes[0].children.pop()
+                    bare_owners.insert(bare.copy(), c.plugin.copy())
+                    names.push(bare.copy())
+                }
+            } else {
+                bare_owners.insert(bare.copy(), c.plugin.copy())
+                names.push(bare.copy())
             }
             names.push("{c.plugin}:{bare}")
             for name in names {
@@ -541,7 +574,7 @@ impl CommandRegistry {
                         requirements.insert(name.copy(), [c.spec.permission.copy()])
                     }
                 }
-                let root = match literal_child(t, 0, name) {
+                let root = match root_command(t, name, replaced) {
                     some(existing) => existing,
                     none => t.add(0, literal(name, c.spec.optional_from == 0 and c.spec.path.len() == 1)),
                 }
@@ -574,7 +607,15 @@ impl CommandRegistry {
         for (node, at) in runs {
             t.plugin_runs.insert(node, PluginRun { version: self.version(), plugin: self.commands[at].plugin.copy(), handle: self.commands[at].handle })
         }
-        return Merged { tree: t, runs: runs, first_plugin: first_plugin, commands: self.commands.copy(), requirements: requirements }
+        var shortcuts = List<(usize, usize)>()
+        if not replaced.is_empty() {
+            for n in 0..first_plugin {
+                if let to = t.nodes[n].redirect {
+                    if let moved = replaced.get(to) { shortcuts.push((n, moved)) }
+                }
+            }
+        }
+        return Merged { tree: t, runs: runs, first_plugin: first_plugin, commands: self.commands.copy(), requirements: requirements, replaced: replaced, shortcuts: shortcuts }
     }
 }
 
@@ -644,6 +685,11 @@ pub struct Merged {
     runs: Map<usize, usize>
     first_plugin: usize
     commands: List<Registered>
+    // Vanilla's commands whose names plugins' took, and what takes the place of each for a sender who
+    // has plugins' commands: its copy as `minecraft:<name>`.
+    replaced: Map<usize, usize>
+    // Vanilla's shortcuts to those, such as `/w` to `/msg`, and the copy each leads to then.
+    shortcuts: List<(usize, usize)>
 }
 
 impl Merged {
@@ -694,6 +740,12 @@ impl Merged {
 
     /// Prune the same branches for parsing, help and suggestions as for the client.
     pub fn project(self, t: mut Tree, allowed: Set<String>, console: bool = false) {
+        if not self.replaced.is_empty() {
+            for i in 0..t.nodes[0].children.len() {
+                if let moved = self.replaced.get(t.nodes[0].children[i]) { t.nodes[0].children[i] = moved }
+            }
+            for (i, moved) in self.shortcuts { t.nodes[i].redirect = some(moved) }
+        }
         var denied = Set<usize>()
         // Plugins append children after their parents. Visit them bottom up, then the root.
         var i = self.tree.nodes.len()
@@ -931,6 +983,12 @@ impl Resync {
         }
         self.sent.insert(player, now)
         return true
+    }
+
+    /// The commands' version and the operator level `player` was last sent a tree at.
+    pub fn last(self, player: u64) -> (u64, i32)? {
+        let (commands, _, level) = self.sent.get(player) else return none
+        return some((commands, level))
     }
 
     /// Forgets a player who left.

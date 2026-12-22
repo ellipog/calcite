@@ -128,6 +128,15 @@ Cuándo se ejecuta un manejador respecto a los demás para el mismo evento o paq
 | `late` | 2 | Después de `normal`. Puede cambiar y cancelar el resultado. |
 | `observe` | 3 | Se ejecuta al final y ve el resultado definitivo. No puede cambiarlo. |
 
+### CommandAnswer
+
+Lo que devuelve la llamada a un comando de un plugin cuando no falla.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `done` | 0 | Se ejecutó. |
+| `unknown` | 1 | Ese comando no existe para quien lo escribió, que recibe la respuesta del propio servidor a un comando desconocido. |
+
 ### PermissionDefault
 
 Quién tiene un nodo de permiso si ningún proveedor de permisos indica lo contrario.

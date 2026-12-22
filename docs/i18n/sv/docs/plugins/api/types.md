@@ -128,6 +128,15 @@ När en hanterare körs bland andra för samma händelse eller paket. Inom en pr
 | `late` | 2 | Efter `normal`. Kan ändra och avbryta utfallet. |
 | `observe` | 3 | Sist, och ser det slutliga utfallet. Kan inte ändra det. |
 
+### CommandAnswer
+
+Vad ett anrop till en plugins kommando returnerar när det inte misslyckades.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `done` | 0 | Det kördes. |
+| `unknown` | 1 | Kommandot finns inte för den som gav det, och servern svarar som för ett okänt kommando. |
+
 ### PermissionDefault
 
 Vem som har en behörighetsnod när ingen behörighetsleverantör säger något annat.

@@ -128,6 +128,15 @@ Når en håndterer kjører i forhold til andre for samme hendelse eller pakke. V
 | `late` | 2 | Etter `normal`. Kan endre utfallet og avbryte. |
 | `observe` | 3 | Sist. Ser det endelige utfallet og kan ikke endre det. |
 
+### CommandAnswer
+
+Hva et kall til en plugins kommando returnerer når det ikke feilet.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `done` | 0 | Den kjørte. |
+| `unknown` | 1 | Kommandoen finnes ikke for den som ga den, og serveren svarer som for en ukjent kommando. |
+
 ### PermissionDefault
 
 Hvem som har en tillatelsesnode når ingen tilgangsleverandør bestemmer noe annet.

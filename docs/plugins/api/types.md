@@ -128,6 +128,15 @@ When a handler runs among others for the same event or packet. Within a priority
 | `late` | 2 | After `normal`. Can change and cancel the outcome. |
 | `observe` | 3 | Last, seeing the final outcome. Can't change it. |
 
+### CommandAnswer
+
+What a plugin's command call returns when it didn't fail.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `done` | 0 | It ran. |
+| `unknown` | 1 | There's no such command for whoever gave it, who gets the server's own answer for an unknown command. |
+
 ### PermissionDefault
 
 Who has a permission node when no permission provider says otherwise.

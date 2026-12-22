@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `spec` | `bytes` | An NBT compound: `path`, the literal words; `args`, the arguments with their Brigadier parsers; `optional_from`, the index of the first optional one; `permission`, the node; and `scope`, `region` for players or `global` for the console too. |
+| `spec` | `bytes` | An NBT compound: `path`, the literal words; `args`, the arguments with their Brigadier parsers; `optional_from`, the index of the first optional one; `permission`, the node; `scope`, `region` for players or `global` for the console too; and `replace`, a bool, to take a name vanilla has, which needs `whole_world`. |
 
 Result: [`handle:command`](README.md#handles). The command.
 

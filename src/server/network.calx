@@ -152,7 +152,7 @@ import world.effects.{INVISIBILITY}
 import world.entity_data.{GLOWING_FLAG}
 import plugin.text.{markup as rank_text}
 import plugin.commands.{Call as PluginCall, Merged, PlayerFinder, Resync, Source as CommandSender, read_suggestions}
-import plugin.abi_v1.{CALL_KIND_COMMAND, CALL_KIND_RPC}
+import plugin.abi_v1.{CALL_KIND_COMMAND, CALL_KIND_RPC, COMMAND_ANSWER_UNKNOWN}
 import plugin.isolation.{Budget as PluginBudget, CLIENT_ADDRESS}
 import plugin.value_codec.{Codec, ComponentDef}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
@@ -8670,6 +8670,8 @@ impl PlayerFinder for CommandPlayers {
 struct CommandResult {
     replies: List<(List<u8>, bool)>
     output: List<u8>
+    // The plugin says there's no such command for this sender.
+    unknown: bool = false
 }
 
 // Every command, and the entity types a selector may name (CAL-165).
@@ -10187,7 +10189,7 @@ pub struct Network {
     // (CAL-2839).
     loading_for_plugin: bool = false
     late_loads: List<(usize, ChunkPos, bool)> = []
-    // What plugins play and show players who are on their way to another world.
+    // What plugins play and show players they've just moved, for when they've arrived.
     late_fx: List<(u64, u64, AbiVec3, PacketFx)> = []
     // Each world's own UUID, by its ID, once a plugin could ask (CAL-2839).
     world_uuids: Map<String, Uuid> = Map<String, Uuid>()
@@ -34837,11 +34839,16 @@ impl Network {
                 let player = plugin_player(con)
                 if con.command_sync == none { con.command_sync = some(Resync.new()) }
                 let (commands, permissions) = self.driver.value!.host.command_versions()
+                var alike = not force and con.command_access == none
                 if let sync = mut con.command_sync {
+                    alike = alike and sync.last(player) == some((commands, level))
                     if not sync.due(player, commands, permissions, level) and not force and con.command_access == none { return }
                 }
                 con.command_access = none
+                let had = con.command_grants.copy()
                 con.command_grants = Decisions { ready: true, level: level }.grants(self.driver.value!.host, self.plugin_commands!.permissions())
+                // Another player's rights changed, and theirs are as they were (CAL-2839).
+                if alike and had == con.command_grants { return }
                 let packet = self.plugin_commands!.packet_for(level, con.command_grants)
                 self.send(mut con, packet, State.Play)
             } else if force or con.command_access != none or con.command_sync != none {
@@ -35431,7 +35438,7 @@ impl Network {
             d.host.bindings.bans = none
             d.host.bindings.world_borders_read_only = false
             if out.fault == none and out.status != none and out.code() >= 0 {
-                result = some(CommandResult { replies: out.effects.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] } })
+                result = some(CommandResult { replies: out.effects.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] }, unknown: out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN) })
                 // A command can fail with a text reply even when its ABI call succeeded.
                 if out.effects.grant != none and out.effects.replies.position(|reply| reply.1) == none {
                     if d.host.inventory_changes.position(|change| change.player == session) != none {
@@ -37117,6 +37124,7 @@ impl Network {
         }
         let call = self.plugin_commands!.call(ctx, input, sender, players) else fail failed
         let result = self.invoke_command(call, false, typed: typed) else fail failed
+        if result.unknown { fail Failure { message: Component.translatable("command.unknown.command", []), input: input.copy(), cursor: 0 } }
         var count = 1
         for (bytes, failure) in result.replies {
             // Like player_send, these are normalized wire components, not guest NBT.
@@ -40877,10 +40885,11 @@ impl Network {
         let slot = if let raw = target {
             let i = self.plugin_slot(raw) else return
             if not self.playing(i) { return }
-            if self.connections[i]!.value!.player.dim != dim {
-                if self.moving_to(raw, world) { self.late_fx.push((raw, world, at, effect.copy())) }
+            if self.moving_to(raw, world) {
+                self.late_fx.push((raw, world, at, effect.copy()))
                 return
             }
+            if self.connections[i]!.value!.player.dim != dim { return }
             some(i)
         } else { none }
         let (packet, range, centered) = match effect {
@@ -40919,8 +40928,8 @@ impl Network {
         return driver.handoffs.any(|h| h.1 == raw and h.2.world == world)
     }
 
-    // The sounds and particles plugins had for players on their way to another world, now that
-    // they're there (CAL-2839). One whose move came to nothing doesn't get them.
+    // The sounds and particles plugins had for players they had just moved, now that those are there
+    // (CAL-2839). One who was to go to another world, and didn't, doesn't get them.
     fn send_late_fx(mut self) {
         if self.late_fx.is_empty() { return }
         let late = self.late_fx.copy()

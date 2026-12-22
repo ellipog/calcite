@@ -21,7 +21,7 @@ import plugin.abi_v1.{
     STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL,
     TASK_OWNER_PLAYER, dispatch,
 }
-import plugin.commands.{CommandRegistry, CommandSpec, PlayerFinder, Resync, Source, read_suggestions}
+import plugin.commands.{CommandRegistry, CommandSpec, PlayerFinder, Resync, Source, VanillaParsers, read_suggestions}
 import plugin.host.{Bindings, EFFECT_BYTES, HostBox, MobCall, MobView, collect_effects}
 import plugin.net_hooks.{MAX_PAYLOAD}
 import plugin.config.{PluginConfig}
@@ -746,6 +746,63 @@ fn resource_arguments() {
     same(found, 2, "both lookup roots keep the full registry")
 }
 
+// The spec of a command that takes `name` from vanilla.
+fn taking(name: str, permission: str) -> List<u8> {
+    var at: usize = 0
+    let Tag.Compound(m) = decode_any(spec([name], [("args", "greedy_string", true)], 0, permission, "global"), mut at)! else panic("not a compound")
+    var out = m.copy()
+    out.insert(String("replace"), Tag.Byte(1))
+    return nbt(Tag.Compound(out))
+}
+
+// Commands with vanilla's names, as Bukkit plugins have them (CAL-2839).
+fn replaced_commands() {
+    var reg = CommandRegistry.new()
+    same(reg.register(String("tpa"), 1, taking("return", "")).0, STATUS_MISSING_CAPABILITY, "without whole_world")
+    same(reg.register_with(String("tpa"), 1, taking("return", ""), VanillaParsers {}, true).0, STATUS_OK, "/return")
+    same(reg.register_with(String("tpa"), 2, taking("msg", ""), VanillaParsers {}, true).0, STATUS_OK, "/msg")
+    same(reg.register_with(String("tpa"), 3, taking("give", "tpa.give"), VanillaParsers {}, true).0, STATUS_OK, "/give, for some")
+    same(reg.register_with(String("zeta"), 4, taking("msg", ""), VanillaParsers {}, true).0, STATUS_OK, "/msg again")
+    let merged = reg.merge(Tree.vanilla())
+    let player = Source.Player(pl(1), Set<String>())
+
+    // Functions and the like have vanilla's as it was.
+    var hidden = merged.tree.copy()
+    merged.hide(mut hidden)
+    check(hidden.nodes[0].children == Tree.vanilla().nodes[0].children, "functions keep vanilla's commands")
+    check(merged.call(parsed(hidden, String("return 5"), 4), String("return 5"), Source.Console, Names {}) == none, "and vanilla's /return")
+
+    // A player and the console have the plugin's, and vanilla's by its full name.
+    for (console, sender) in [(false, player), (true, Source.Console)] {
+        var theirs = merged.tree.copy()
+        merged.project(mut theirs, Set<String>(), console)
+        let ran = merged.call(parsed(theirs, String("return 5"), 4), String("return 5"), sender, Names {}) ?? panic("/return isn't the plugin's")
+        check(ran.plugin == "tpa" and ran.handle == 1, "/return is the plugin's")
+        let msg = merged.call(parsed(theirs, String("msg Steve hi"), 4), String("msg Steve hi"), sender, Names {}) ?? panic("/msg isn't the plugin's")
+        check(msg.plugin == "tpa" and msg.handle == 2, "/msg is the first plugin's")
+        for line in ["minecraft:return 5", "minecraft:msg @s hi", "w @s hi", "tell @s hi"] {
+            check(merged.call(parsed(theirs, String(line), 4), String(line), sender, Names {}) == none, "/{line} is vanilla's")
+        }
+    }
+
+    // What the client's told: a shortcut still leads somewhere, and a name taken from vanilla is
+    // hidden from those who may not use it.
+    for (level, full) in [(4, true), (0, false)] {
+        let p = merged.packet_for(level, Set<String>())
+        var names = List<String>()
+        var shortcut = false
+        for c in p.nodes[0].children {
+            if let NodeKind.Literal(name) = p.nodes[usize.wrap(c)].kind {
+                names.push(name.copy())
+                if name == "w" { shortcut = p.nodes[usize.wrap(c)].redirect != none }
+            }
+        }
+        check(names.contains("return") and names.contains("msg") and names.contains("minecraft:msg") and shortcut, "level {level} has {names}")
+        check(names.contains("minecraft:return") == full and names.contains("minecraft:give") == full and not names.contains("give"), "level {level} has {names}")
+        check(names.filter(|n| n == "return" or n == "msg").len() == 2, "each name once")
+    }
+}
+
 fn commands() {
     // Specs that don't read.
     for (bad, why) in [
@@ -936,6 +993,7 @@ fn commands() {
     check(first.len() == 255 and first[0] == "s0" and first[254] == "s254", String("an overlong suggestion counts toward 256"))
     // Resync: once, then again only when something changed.
     var r = Resync.new()
+    check(r.last(9) == none, "nobody was sent any")
     check(r.due(pl(1), v, 0, 0) and not r.due(pl(1), v, 0, 0), String("sent once"))
     check(r.due(pl(1), v, 1, 0) and r.due(pl(1), v, 1, 4) and r.due(pl(1), v + 1, 1, 4), String("sent again when the commands, permissions or op level change"))
     r.forget(pl(1))
@@ -2241,6 +2299,7 @@ pub fn main() {
     mob_services()
     resource_arguments()
     commands()
+    replaced_commands()
     sibling_kinds()
     message_argument_names()
     deterministic()

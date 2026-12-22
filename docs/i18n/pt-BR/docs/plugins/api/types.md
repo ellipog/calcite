@@ -128,6 +128,15 @@ Quando um manipulador roda em relação aos outros do mesmo evento ou pacote. Em
 | `late` | 2 | Depois de `normal`. Pode alterar e cancelar o resultado. |
 | `observe` | 3 | Executa por último e vê o resultado final. Não pode alterá-lo. |
 
+### CommandAnswer
+
+O que a chamada de um comando de um plugin retorna quando não falha.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `done` | 0 | Foi executado. |
+| `unknown` | 1 | Esse comando não existe para quem o digitou, que recebe a resposta do próprio servidor a um comando desconhecido. |
+
 ### PermissionDefault
 
 Quem tem um nó de permissão quando nenhum provedor de permissões determina o contrário.
