@@ -204,7 +204,7 @@ import server.hot_cuts.{HOT_PERIOD}
 import server.layout.{Layout, Placed, TicketAnchor}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
-import server.level.{ChunkPacket, DeferredWeatherHit, Dropped, EMPTY_TICKS, EdgeStats, ExpPending, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, WeatherReadiness, collect_ticket_anchors, promotion_order, region_about, same_tag, section_key}
+import server.level.{ChunkPacket, DeferredWeatherHit, Dropped, EMPTY_TICKS, EdgeStats, ExpPending, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, WeatherReadiness, collect_ticket_anchors, promotion_order, region_about, section_key}
 import server.link.{AUTH_PROVIDER_DISABLED, AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, ReplayPlugin, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
 import server.play.{Dimension, DynamicDimensions, MobTypeSettings}
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
@@ -390,7 +390,7 @@ import world.transformers.{Transformers, transform_at}
 import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LentEnvironment, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, with_properties, writes_blocks}
 import world.lent_world.{LentWorld}
 import world.containers.{chest_connected_pos}
-import worldgen.generator.{GenTime, RegistryGenTables, TerrainHook, TerrainRegistries, setup_data, setup_shared_data, start_template_service}
+import worldgen.generator.{GenTime, RegistryGenTables, TerrainHook, TerrainRegistries, same_but_uuid, setup_data, setup_shared_data, start_template_service}
 import worldgen.debug_gen.{MOB_BABY_Y, MOB_Y, debug_entity_index}
 import worldgen.flat_gen.{spawn_height as flat_spawn_height}
 import worldgen.codec.{typed_maps}
@@ -10987,6 +10987,9 @@ pub enum RestartHotbar {
     Missing
 }
 
+// How long, in seconds, a hot restart's freeze waits for the generators to rest (CAL-2884).
+const REST_WAIT_S: f64 = 2.0
+
 /// How far a hot restart's freeze is on the disk and with the network, `restart_settle`
 /// (CAL-1974).
 pub enum RestartSettle {
@@ -11209,6 +11212,32 @@ impl Network {
     /// (CAL-1553), so duplicate `/restart` commands and signals are rejected rather than queued.
     pub fn set_restarting(mut self, on: bool) {
         self.hot.restarting = on
+        if not on {
+            for d in self.all_levels() { self.levels[d].wake_generator() }
+        }
+    }
+
+    /// Has each level's generator rest for a hot restart, what it keeps part-way saved or handed
+    /// over, as the new process has only what's saved (CAL-2884): and go on after, or rest `on`
+    /// till the restart comes to nothing. Whether all have.
+    pub fn rest_generators(mut self, on: bool) -> bool {
+        var all = true
+        for d in self.all_levels() {
+            if not self.levels[d].rest_generator(on) { all = false }
+        }
+        return all
+    }
+
+    // Waits till each generator rests, each asked anew, and takes in what they hand over, for at
+    // most `REST_WAIT_S`, as one may wait for a plugin, whose answer may not come (CAL-2884).
+    fn rest_for_restart(mut self) {
+        let start = unsafe { Instant.now() }
+        for d in self.all_levels() { self.levels[d].rest_generator_again() }
+        while not self.rest_generators(true) {
+            if unsafe { Instant.now() }.secs_since(start) >= REST_WAIT_S { return }
+            self.dispatch_all()
+            if not self.chunks_read_any() { unsafe { thread.sleep(200000) } }
+        }
     }
 
     /// Configures the built-in profiler from `calcite.properties` (CAL-1546).
@@ -11909,6 +11938,7 @@ impl Network {
             }
             self.put_conn(slot, con)
         }
+        self.rest_for_restart()
         // What each level set since it last sent its changes goes out first, as the next tick's
         // `broadcastChanges` would send it: the blocks a player's dig or placing set between ticks
         // among them. The new process sends the acks of those, and a client sent the acks without
@@ -11919,6 +11949,8 @@ impl Network {
         }
         // Handed to the saver as one, so it writes them in one go (CAL-909).
         self.stop_plugins(true)
+        // Where a plugin stopping waited for what the generators make, they rest once more.
+        self.rest_for_restart()
         if let held = self.saving.take() {
             var saving = held
             saving.hold()
@@ -12172,6 +12204,7 @@ impl Network {
         if let d = mut self.driver.value { d.host.resume_services() }
         for d in self.all_levels() {
             _ = self.levels[d].pause_terrain(false)
+            self.levels[d].wake_generator()
             self.levels[d].unseal_saves()
             var es = self.take_entities(d)
             if let held = es.jobs.take() {
@@ -158021,6 +158054,9 @@ impl Network {
         if not self.link.replaying() {
             self.record_starts()
         }
+        // A generator resting for a hot restart goes on, as this may wait for what it makes; the
+        // restart has it rest again (CAL-2884).
+        for d in self.all_levels() { self.levels[d].wake_generator() }
         var p = Pass { level: level, join: join, ticking: List<bool>(), parked: List<bool>(), start: unsafe { Instant.now() }, steps: 0 }
         for i in 0..self.levels.len() {
             p.ticking.push(self.levels[i].ticking_now())
@@ -159308,7 +159344,7 @@ impl Network {
                     self.logs.push(e.copy())
                 },
                 Done.NotSaved(pos) => self.levels[dim].not_saved(pos),
-                Done.SavePressure(_) => {},
+                Done.SavePressure(_) | Done.Rested(_) => {},
                 Done.Proto(pos, io, got, made, proto) => {
                     self.link.proto_read(dim, pos, io, got)
                     _ = self.levels[dim].proto_read(pos, io, proto, made)
@@ -167424,24 +167460,6 @@ fn seeded_whole(made: Tag) -> Tag? {
     var data = m.copy()
     _ = data.remove(SEEDED_UUID)
     return some(Tag.Compound(data))
-}
-
-// Whether `held`, an entity of a chunk held decorated, and `made`, one of the same chunk as the
-// generator hands it over again, have the same data, all but the UUID `held` was given and the
-// mark of one `made` drew itself, `SEEDED_UUID` (CAL-2791).
-fn same_but_uuid(held: Tag, made: Tag) -> bool {
-    let Tag.Compound(a) = held else return false
-    let Tag.Compound(b) = made else return false
-    var same = 0usize
-    for (key, value) in a {
-        if key == "UUID" { continue }
-        let other = b.find(key) else return false
-        if not same_tag(value, other) { return false }
-        same += 1
-    }
-    let own_uuid = if b.contains("UUID") { 1usize } else { 0usize }
-    let mark = if b.contains(SEEDED_UUID) { 1usize } else { 0usize }
-    return b.len() == same + own_uuid + mark
 }
 
 // Deterministic UUID seed for a `DebugLevelSource.spawnOriginalMobs` entity at block `(wx, wy, wz)`
