@@ -504,7 +504,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `from` | [`handle:world`](README.md#handles) | いいえ | エンティティの移動元のワールド。 |
-| `to` | [`handle:world`](README.md#handles) | はい | 移動先のワールド。別のワールドを設定すると `unsupported` が返ります。 |
+| `to` | [`handle:world`](README.md#handles) | いいえ | 移動先のワールド。 |
 
 ## chunk_load
 
@@ -1121,9 +1121,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `weapon` | `str` | いいえ | 発射に使用した弓またはクロスボウの登録キー（取得できた場合）。 省略できます。 |
 | `slot` | `str` | いいえ | 修理した装備のスロット。 省略できます。 |
 | `amount` | `i32` | いいえ | 今回回復した耐久値。 省略できます。 |
-| `block_x` | `i32` | いいえ | 対象ブロックがある場合の x 座標。 省略できます。 |
-| `block_y` | `i32` | いいえ | 対象ブロックがある場合の y 座標。 省略できます。 |
-| `block_z` | `i32` | いいえ | 対象ブロックがある場合の z 座標。 省略できます。 |
+| `block` | `block_pos` | いいえ | 対象ブロック（ある場合）。 省略できます。 |
 
 ## block_placed
 

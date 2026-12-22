@@ -389,7 +389,7 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 | `"entity_heal"` | sí | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | sí | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | no | `player`, `effect`, `active_again` |
-| `"player_action"` | no | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block_x`?, `block_y`?, `block_z`? |
+| `"player_action"` | no | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
 | `"block_placed"` | no | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
 | `"piston_committed"` | no | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | no | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
@@ -397,7 +397,7 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 | `"projectile_hit"` | sí | `projectile`, `entity`?, `pos`? |
 | `"explosion"` | sí | `world`, `center`, `power`*, `blocks`*, `entities` |
 | `"entity_target"` | sí | `entity`, `target`*? |
-| `"portal_use"` | sí | `entity`, `from`, `to`* |
+| `"portal_use"` | sí | `entity`, `from`, `to` |
 
 `"entity_spawn"`, `"entity_remove"`, `"entity_damage"`, `"projectile_hit"`, `"explosion"` y `"entity_target"` se cargan, pero aún no se disparan nunca. Para cambiar el daño, reclama el [proveedor `"combat"`](providers.md).
 
@@ -420,7 +420,7 @@ Para guardar el progreso, configura `progression.Track` con una clave estable y 
 
 `"entity_heal"` se dispara cuando un jugador herido está a punto de recuperar salud. `reason` vale `eating` por la comida y la saturación, `peaceful` por la dificultad Pacífico, `regen` por Regeneración, `magic` por la curación instantánea o `wither` cuando un cráneo de Wither que ha lanzado mata a algo. En `amount`, indica un número finito de puntos de salud, como mínimo 0. La salud no supera el máximo del jugador. Cancelar solo impide la curación: la bebida se gasta igualmente y la curación natural sigue consumiendo saturación o comida. Los cambios que pide un manejador se aplican al terminar el paso actual. No se dispara con las llamadas de un plugin a `entity_heal` ni con jugadores que tienen toda la salud. Las criaturas y las demás entidades aún no lo disparan.
 
-`"portal_use"` se dispara una vez cuando un jugador está a punto de atravesar un portal del Nether, un portal del End o una puerta de enlace del End, o cuando hace clic en uno en modo espectador. Ocurre antes de construir la salida, así que al cancelarlo no se crea ningún portal, plataforma del End ni salida de la puerta de enlace. Tras cancelarlo, el jugador debe salir del portal y esperar 10 ticks para volver a intentarlo. `to` no admite otro mundo: devuelve `unsupported`. Para enviar al jugador a otro lugar, cancela y llama a `player_teleport`, que pone fin al viaje. Usa `"player_teleport"` con la causa `portal` si necesitas la salida exacta. No lo disparan los créditos finales, los viajes que bloquea la regla `allow_entering_nether_using_portals`, las criaturas ni las demás entidades.
+`"portal_use"` se dispara una vez cuando un jugador está a punto de atravesar un portal del Nether, un portal del End o una puerta de enlace del End, o cuando hace clic en uno en modo espectador. Ocurre antes de construir la salida, así que al cancelarlo no se crea ningún portal, plataforma del End ni salida de la puerta de enlace. Tras cancelarlo, un jugador que entró caminando debe salir del portal y esperar 10 ticks para volver a intentarlo. Para enviar al jugador a otro lugar, cancela y llama a `player_teleport`, que pone fin al viaje. Usa `"player_teleport"` con la causa `portal` si necesitas la salida exacta. No lo disparan los créditos finales, los viajes que bloquea la regla `allow_entering_nether_using_portals`, las criaturas ni las demás entidades.
 
 `"effect_apply"` se dispara una vez por efecto y objetivo al consumir objetos, con pociones arrojadizas, con nubes de efecto de área (incluidas las de pociones persistentes) y cuando una flecha con efecto alcanza a un jugador o una criatura. `cause` vale `drink`, `consume`, `splash`, `cloud` o `arrow`. `potion` distingue `minecraft:swiftness`, `minecraft:long_swiftness` y `minecraft:strong_swiftness`, aunque las tres dan velocidad. Una mezcla personalizada puede carecer de poción base. Para las dosis de tipo `cloud`, `cloud_uuid` identifica la nube y `source_uuid` a su dueño, si se conoce. Para aplicar una bonificación una sola vez por nube, registra juntos la nube, el objetivo y el efecto. Dos nubes pueden tener el mismo dueño.
 

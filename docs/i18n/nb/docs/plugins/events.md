@@ -389,7 +389,7 @@ En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement h
 | `"entity_heal"` | ja | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | ja | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | nei | `player`, `effect`, `active_again` |
-| `"player_action"` | nei | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block_x`?, `block_y`?, `block_z`? |
+| `"player_action"` | nei | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
 | `"block_placed"` | nei | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
 | `"piston_committed"` | nei | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | nei | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
@@ -397,7 +397,7 @@ En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement h
 | `"projectile_hit"` | ja | `projectile`, `entity`?, `pos`? |
 | `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities` |
 | `"entity_target"` | ja | `entity`, `target`*? |
-| `"portal_use"` | ja | `entity`, `from`, `to`* |
+| `"portal_use"` | ja | `entity`, `from`, `to` |
 
 Du kan abonnere på `"entity_spawn"`, `"entity_remove"`, `"entity_damage"`, `"projectile_hit"`, `"explosion"` og `"entity_target"`, men serveren utløser dem ikke ennå. Vil du endre skade, tar du rollen som [`"combat"`-leverandør](providers.md).
 
@@ -420,7 +420,7 @@ Bruk `progression.Track` med en stabil nøkkel og stigende kumulative grenser fo
 
 `"entity_heal"` utløses når en skadet spiller er i ferd med å få tilbake helse. `reason` er `eating` for mat og metthet, `peaceful` for vanskelighetsgraden Fredelig, `regen` for Regenerering, `magic` for øyeblikkelig helse, eller `wither` når en witherskalle spilleren skjøt, dreper noe. Sett `amount` til et endelig antall helsepoeng, minst 0. Helsen stopper fortsatt ved spillerens maksimum. Avbryter du, stoppes bare helbredelsen: Drikken brukes likevel opp, og naturlig helbredelse koster fortsatt metthet eller mat. Endringer en behandler ber om, gjennomføres etter det pågående steget. En plugins eget kall til `entity_heal` og spillere med full helse utløser den ikke. Mobber og andre entiteter utløser den ikke ennå.
 
-`"portal_use"` utløses én gang når en spiller er i ferd med å gå gjennom en Nether-portal, en Ende-portal eller en Ende-port, eller klikker på en som tilskuer. Det skjer før utgangen bygges, så avbryter du, blir det verken laget portal, plattform i Enden eller utgang fra porten. Etterpå må spilleren gå ut av portalen og vente 10 tick før et nytt forsøk. `to` kan ikke settes til en annen verden: Det gir `unsupported`. Vil du sende spilleren et annet sted, avbryter du og kaller `player_teleport`, som avslutter turen. Bruk `"player_teleport"` med årsaken `portal` når du trenger den nøyaktige utgangen. Rulleteksten, turer som spillregelen `allow_entering_nether_using_portals` stopper, mobber og andre entiteter utløser den ikke.
+`"portal_use"` utløses én gang når en spiller er i ferd med å gå gjennom en Nether-portal, en Ende-portal eller en Ende-port, eller klikker på en som tilskuer. Det skjer før utgangen bygges, så avbryter du, blir det verken laget portal, plattform i Enden eller utgang fra porten. Avbrytes en spiller som gikk inn i portalen, må spilleren gå ut igjen og vente 10 tick før et nytt forsøk. Vil du sende spilleren et annet sted, avbryter du og kaller `player_teleport`, som avslutter turen. Bruk `"player_teleport"` med årsaken `portal` når du trenger den nøyaktige utgangen. Rulleteksten, turer som spillregelen `allow_entering_nether_using_portals` stopper, mobber og andre entiteter utløser den ikke.
 
 `"effect_apply"` utløses én gang per effekt og mottaker når et item forbrukes, ved kasteeliksirer, ved effektskyer (også fra vedvarende eliksirer) og når en pil med effekt treffer en spiller eller en mob. `cause` er `drink`, `consume`, `splash`, `cloud` eller `arrow`. `potion` skiller `minecraft:swiftness`, `minecraft:long_swiftness` og `minecraft:strong_swiftness`, selv om alle gir fart. En tilpasset blanding kan mangle grunneliksir. For doser av typen `cloud` identifiserer `cloud_uuid` skyen og `source_uuid` eieren hvis den er kjent. Registrer sky, mål og effekt sammen for å gi en bonus bare én gang per sky. Flere skyer kan ha samme eier.
 

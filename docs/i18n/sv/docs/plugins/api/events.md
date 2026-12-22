@@ -504,7 +504,7 @@ En spelare ska just gå genom en portal, innan utgången byggs. Andra entiteter 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nej | Världen den lämnar. |
-| `to` | [`handle:world`](README.md#handles) | ja | Världen spelaren går till. En annan värld ger `unsupported`. |
+| `to` | [`handle:world`](README.md#handles) | nej | Världen spelaren går till. |
 
 ## chunk_load
 
@@ -1121,9 +1121,7 @@ En slutförd spelarhandling som inte kan avbrytas. Valfria fält gäller bara de
 | `weapon` | `str` | nej | Registernyckeln för bågen eller armborstet som sköt projektilen, om den är känd. Valfritt. |
 | `slot` | `str` | nej | Utrustningsplatsen för det reparerade föremålet. Valfritt. |
 | `amount` | `i32` | nej | Hållbarhetspoäng som reparationen gav tillbaka. Valfritt. |
-| `block_x` | `i32` | nej | Målblockets x-koordinat, om den är känd. Valfritt. |
-| `block_y` | `i32` | nej | Målblockets y-koordinat, om den är känd. Valfritt. |
-| `block_z` | `i32` | nej | Målblockets z-koordinat, om den är känd. Valfritt. |
+| `block` | `block_pos` | nej | Målblocket, om åtgärden har ett. Valfritt. |
 
 ## block_placed
 

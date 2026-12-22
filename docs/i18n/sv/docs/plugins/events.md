@@ -389,7 +389,7 @@ En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöse
 | `"entity_heal"` | ja | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | ja | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | nej | `player`, `effect`, `active_again` |
-| `"player_action"` | nej | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block_x`?, `block_y`?, `block_z`? |
+| `"player_action"` | nej | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
 | `"block_placed"` | nej | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
 | `"piston_committed"` | nej | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | nej | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
@@ -397,7 +397,7 @@ En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöse
 | `"projectile_hit"` | ja | `projectile`, `entity`?, `pos`? |
 | `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities` |
 | `"entity_target"` | ja | `entity`, `target`*? |
-| `"portal_use"` | ja | `entity`, `from`, `to`* |
+| `"portal_use"` | ja | `entity`, `from`, `to` |
 
 Hanterare för `"entity_spawn"`, `"entity_remove"`, `"entity_damage"`, `"projectile_hit"`, `"explosion"` och `"entity_target"` laddas, men händelserna utlöses aldrig ännu. För att ändra skada gör du anspråk på [leverantören `"combat"`](providers.md).
 
@@ -420,7 +420,7 @@ Ge `progression.Track` en stabil nyckel och stigande kumulativa trösklar för s
 
 `"entity_heal"` utlöses när en skadad spelare just ska läka. `reason` är `eating` för mat och mättnad, `peaceful` för svårighetsgraden Fridfull, `regen` för Regenerering, `magic` för omedelbar hälsa, eller `wither` när en witherskalle som spelaren sköt dödar något. Sätt `amount` till ett ändligt antal hälsopoäng, minst 0. Hälsan stannar fortfarande vid spelarens högsta värde. Att avbryta stoppar bara läkningen: drycken förbrukas ändå och naturlig läkning kostar fortfarande mättnad eller mat. Ändringar som en hanterare begär görs efter det pågående steget. En plugins eget anrop till `entity_heal` och spelare med full hälsa utlöser den inte. Mobbar och andra entiteter utlöser den inte ännu.
 
-`"portal_use"` utlöses en gång när en spelare just ska gå genom en Netherportal, en Endportal eller en Endport, eller klickar på en som åskådare. Det sker innan utgången byggs, så om du avbryter skapas varken portal, plattform i End eller utgång från porten. Därefter måste spelaren gå ut ur portalen och vänta 10 tick före nästa försök. `to` kan inte ange en annan värld: det ger `unsupported`. Vill du skicka spelaren någon annanstans avbryter du och anropar `player_teleport`, som avslutar resan. Använd `"player_teleport"` med orsaken `portal` när du behöver den exakta utgången. Eftertexterna, resor som spelregeln `allow_entering_nether_using_portals` stoppar, mobbar och andra entiteter utlöser den inte.
+`"portal_use"` utlöses en gång när en spelare just ska gå genom en Netherportal, en Endportal eller en Endport, eller klickar på en som åskådare. Det sker innan utgången byggs, så om du avbryter skapas varken portal, plattform i End eller utgång från porten. Om du avbryter för en spelare som gick in i portalen måste spelaren gå ut och vänta 10 tick före nästa försök. Vill du skicka spelaren någon annanstans avbryter du och anropar `player_teleport`, som avslutar resan. Använd `"player_teleport"` med orsaken `portal` när du behöver den exakta utgången. Eftertexterna, resor som spelregeln `allow_entering_nether_using_portals` stoppar, mobbar och andra entiteter utlöser den inte.
 
 `"effect_apply"` körs en gång per effekt och mål för förbrukade föremål, stänkbrygder, effektmoln (inklusive dröjande brygder) och doppade pilar som träffar spelare eller mobbar. `cause` är `drink`, `consume`, `splash`, `cloud` eller `arrow`. `potion` skiljer på `minecraft:swiftness`, `minecraft:long_swiftness` och `minecraft:strong_swiftness` även om alla ger snabbhet. En egen blandning kan sakna grundbrygd. För `cloud`-doser identifierar `cloud_uuid` molnet och `source_uuid` identifierar dess ägare när den är känd. Om en bonus bara ska gälla en gång per moln spårar du molnet, målet och effekten tillsammans. Två moln kan ha samma ägare.
 

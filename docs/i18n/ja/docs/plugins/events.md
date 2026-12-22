@@ -389,7 +389,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"entity_heal"` | はい | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | はい | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | いいえ | `player`, `effect`, `active_again` |
-| `"player_action"` | いいえ | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block_x`?, `block_y`?, `block_z`? |
+| `"player_action"` | いいえ | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
 | `"block_placed"` | いいえ | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
 | `"piston_committed"` | いいえ | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | いいえ | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
@@ -397,7 +397,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"projectile_hit"` | はい | `projectile`, `entity`?, `pos`? |
 | `"explosion"` | はい | `world`, `center`, `power`*, `blocks`*, `entities` |
 | `"entity_target"` | はい | `entity`, `target`*? |
-| `"portal_use"` | はい | `entity`, `from`, `to`* |
+| `"portal_use"` | はい | `entity`, `from`, `to` |
 
 `"entity_spawn"`、`"entity_remove"`、`"entity_damage"`、`"projectile_hit"`、`"explosion"`、`"entity_target"` は、ハンドラーを読み込めますが、まだ発火しません。ダメージを変更するには、[`"combat"` プロバイダー](providers.md)を取得します。
 
@@ -420,7 +420,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 `"entity_heal"` は、負傷したプレイヤーが回復する直前に発火します。`reason` は、満腹度と隠し満腹度なら `eating`、難易度ピースフルなら `peaceful`、再生能力なら `regen`、即時回復なら `magic`、自分が撃ったウィザースカルが何かを倒したときは `wither` です。`amount` には 0 以上の有限の体力ポイントを設定します。体力はプレイヤーの最大値を超えません。キャンセルで止まるのは回復だけです。飲んだものは消費され、自然回復は隠し満腹度や満腹度を消費します。ハンドラーが求めた変更は、実行中の処理が終わってから適用されます。プラグイン自身の `entity_heal` 呼び出しと、体力が満タンのプレイヤーでは発火しません。モブやその他のエンティティでは、まだ発火しません。
 
-`"portal_use"` は、プレイヤーがネザーポータル、エンドポータル、エンドゲートウェイを通る直前、またはスペクテイターとしてクリックしたときに 1 回発火します。出口が作られる前なので、キャンセルすれば新しいポータル、エンドの足場、ゲートウェイの出口は残りません。キャンセルされたプレイヤーがもう一度試すには、ポータルから出て 10 ティック待つ必要があります。`to` に別のワールドは指定できず、`unsupported` が返ります。別の場所へ送るには、キャンセルして `player_teleport` を呼びます。これで移動は終わります。正確な出口が必要なら、原因が `portal` の `"player_teleport"` を使ってください。エンドクレジット、ゲームルール `allow_entering_nether_using_portals` が止める移動、モブやその他のエンティティでは発火しません。
+`"portal_use"` は、プレイヤーがネザーポータル、エンドポータル、エンドゲートウェイを通る直前、またはスペクテイターとしてクリックしたときに 1 回発火します。出口が作られる前なので、キャンセルすれば新しいポータル、エンドの足場、ゲートウェイの出口は残りません。歩いて入ってキャンセルされたプレイヤーがもう一度試すには、ポータルから出て 10 ティック待つ必要があります。別の場所へ送るには、キャンセルして `player_teleport` を呼びます。これで移動は終わります。正確な出口が必要なら、原因が `portal` の `"player_teleport"` を使ってください。エンドクレジット、ゲームルール `allow_entering_nether_using_portals` が止める移動、モブやその他のエンティティでは発火しません。
 
 `"effect_apply"` は消費アイテム、スプラッシュポーション、効果の雲（残留ポーションを含む）、プレイヤーやモブに命中した効果付きの矢について、対象ごとに効果 1 つにつき 1 回発火します。`cause` は `drink`、`consume`、`splash`、`cloud`、`arrow` のいずれかです。`minecraft:swiftness`、`minecraft:long_swiftness`、`minecraft:strong_swiftness` は `potion` で区別できます。カスタム効果だけの場合は元のポーションがないこともあります。`cloud` の場合、`cloud_uuid` は雲を示し、所有者が分かる場合は `source_uuid` が所有者を示します。同じ雲によるボーナスを 1 回に限るなら、雲、対象、効果を組にして記録してください。複数の雲が同じ所有者を持つことがあります。
 

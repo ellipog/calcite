@@ -389,7 +389,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"entity_heal"` | 是 | `entity`、`amount`*、`reason` |
 | `"effect_apply"` | 是 | `entity`、`effect`、`duration`*、`amplifier`*、`cause`、`instant`、`player`?、`potion`?、`source_uuid`?、`flags`*、`current_duration`?、`current_amplifier`?、`current_flags`?、`cloud_uuid`? |
 | `"player_effect_removed"` | 否 | `player`, `effect`, `active_again` |
-| `"player_action"` | 否 | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block_x`?, `block_y`?, `block_z`? |
+| `"player_action"` | 否 | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
 | `"block_placed"` | 否 | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
 | `"piston_committed"` | 否 | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | 否 | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
@@ -397,7 +397,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"projectile_hit"` | 是 | `projectile`、`entity`?、`pos`? |
 | `"explosion"` | 是 | `world`、`center`、`power`*、`blocks`*、`entities` |
 | `"entity_target"` | 是 | `entity`、`target`*? |
-| `"portal_use"` | 是 | `entity`、`from`、`to`* |
+| `"portal_use"` | 是 | `entity`、`from`、`to` |
 
 `"entity_spawn"`、`"entity_remove"`、`"entity_damage"`、`"projectile_hit"`、`"explosion"` 和 `"entity_target"` 可以加载，但目前从不触发。要改变伤害，请声明 [`"combat"` 提供者](providers.md)。
 
@@ -420,7 +420,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 `"entity_heal"` 在受伤的玩家即将恢复生命值时触发。`reason` 的取值：饥饿值和饱和度为 `eating`，和平难度为 `peaceful`，生命恢复为 `regen`，瞬间治疗为 `magic`，玩家发射的凋灵之首杀死目标时为 `wither`。`amount` 须为不小于 0 的有限生命值点数，恢复后仍不会超过玩家的上限。取消只会阻止恢复：饮品照样消耗，自然恢复仍会消耗饱和度或饥饿值。处理函数请求的更改会在当前步骤结束后应用。插件自己调用 `entity_heal` 以及玩家满生命值时不会触发。生物和其他实体目前还不会触发。
 
-`"portal_use"` 在玩家即将穿过下界传送门、末地传送门或末地折跃门，或以旁观者身份点击它们时触发一次。此时出口尚未建造，因此取消后不会留下新的传送门、末地平台或折跃门出口。被取消的玩家须先离开传送门并等待 10 刻，才能再次尝试。`to` 不能改为其他世界，否则返回 `unsupported`。要把玩家送往别处，请取消事件并调用 `player_teleport`，这会结束本次传送。需要确切出口时，请使用原因为 `portal` 的 `"player_teleport"`。终末之诗、被游戏规则 `allow_entering_nether_using_portals` 阻止的传送、生物和其他实体都不会触发。
+`"portal_use"` 在玩家即将穿过下界传送门、末地传送门或末地折跃门，或以旁观者身份点击它们时触发一次。此时出口尚未建造，因此取消后不会留下新的传送门、末地平台或折跃门出口。走进传送门而被取消的玩家须先离开传送门并等待 10 刻，才能再次尝试。要把玩家送往别处，请取消事件并调用 `player_teleport`，这会结束本次传送。需要确切出口时，请使用原因为 `portal` 的 `"player_teleport"`。终末之诗、被游戏规则 `allow_entering_nether_using_portals` 阻止的传送、生物和其他实体都不会触发。
 
 消耗物品、喷溅药水命中、区域效果云（包括滞留药水形成的云）施加效果或药箭射中玩家或生物时，`"effect_apply"` 对每个目标的每种效果触发一次。`cause` 为 `drink`、`consume`、`splash`、`cloud` 或 `arrow`。`minecraft:swiftness`、`minecraft:long_swiftness` 和 `minecraft:strong_swiftness` 都会提供速度效果，可以通过 `potion` 区分。仅含自定义效果的药水可能没有基础药水。对于 `cloud` 类型的效果，`cloud_uuid` 标识效果云，`source_uuid` 标识已知的所有者。若每朵云只应提供一次加成，请将云、目标和效果一起记录。不同的云可能属于同一位玩家。
 

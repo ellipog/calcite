@@ -504,7 +504,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
-| `to` | [`handle:world`](README.md#handles) | 是 | 玩家前往的世界。设为其他世界会返回 `unsupported`。 |
+| `to` | [`handle:world`](README.md#handles) | 否 | 玩家前往的世界。 |
 
 ## chunk_load
 
@@ -1121,9 +1121,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `weapon` | `str` | 否 | 射出投射物的弓或弩的注册键（如有）。 可选。 |
 | `slot` | `str` | 否 | 修复物品所在的装备栏位。 可选。 |
 | `amount` | `i32` | 否 | 本次修复恢复的耐久点数。 可选。 |
-| `block_x` | `i32` | 否 | 目标方块的 x 坐标（如有）。 可选。 |
-| `block_y` | `i32` | 否 | 目标方块的 y 坐标（如有）。 可选。 |
-| `block_z` | `i32` | 否 | 目标方块的 z 坐标（如有）。 可选。 |
+| `block` | `block_pos` | 否 | 目标方块（如有）。 可选。 |
 
 ## block_placed
 

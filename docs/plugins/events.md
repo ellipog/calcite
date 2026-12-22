@@ -389,7 +389,7 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 | `"entity_heal"` | yes | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | yes | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | no | `player`, `effect`, `active_again` |
-| `"player_action"` | no | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block_x`?, `block_y`?, `block_z`? |
+| `"player_action"` | no | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
 | `"block_placed"` | no | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
 | `"piston_committed"` | no | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | no | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
@@ -397,7 +397,7 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 | `"projectile_hit"` | yes | `projectile`, `entity`?, `pos`? |
 | `"explosion"` | yes | `world`, `center`, `power`*, `blocks`*, `entities` |
 | `"entity_target"` | yes | `entity`, `target`*? |
-| `"portal_use"` | yes | `entity`, `from`, `to`* |
+| `"portal_use"` | yes | `entity`, `from`, `to` |
 
 `"entity_spawn"`, `"entity_remove"`, `"entity_damage"`, `"projectile_hit"`, `"explosion"` and `"entity_target"` load but never fire yet. To change damage, claim the [`"combat"` provider](providers.md).
 
@@ -405,7 +405,7 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 
 `"falling_block_land"` fires as a falling block settles, or turns into an item where `dropped` is true. `state` is the block that fell. The falling entity can still be read in the handler. A landing put off to a later tick or a block that fell for too long doesn't fire it.
 
-At the next player barrier, `player_action` reports up to 64 committed actions per player in that player’s order. There is no ordering guarantee across players. Cancel the original interaction to prevent it. A target ID is temporary and local to that world. Reload, death, travel, disconnection and budget limits can lose observations. Keep rewards idempotent. Match action keys with `item_triggers.Filter.Action`. Each projectile and each fishing loot stack counts separately.
+At the next player barrier, `player_action` reports up to 64 committed actions per player in that player's order. There is no ordering guarantee across players. Cancel the original interaction to prevent it. A target ID is temporary and local to that world. Reload, death, travel, disconnection and budget limits can lose observations. Keep rewards idempotent. Match action keys with `item_triggers.Filter.Action`. Each projectile and each fishing loot stack counts separately.
 
 - `sprint_start`, `sprint_stop`, `sneak_start`, `sneak_stop`, `swim_start`, `swim_stop`, `glide_start`, `glide_stop`, `jump`, `mount`, `dismount`
 - `projectile_release`, `riptide`, `shield_block`, `shield_push`, `shield_break`, `shield_disable`
@@ -420,7 +420,7 @@ For a saved player track, give `progression.Track` a stable key and increasing c
 
 `"entity_heal"` runs when a hurt player is about to heal. `reason` is `eating` for food and saturation, `peaceful` for the Peaceful difficulty, `regen` for Regeneration, `magic` for instant health, or `wither` when a wither skull they shot kills something. Set `amount` to a finite number of health points, at least 0. Health still stops at the player's maximum. Cancelling stops only the healing: the drink is still used up and natural healing still costs saturation or food. Changes a handler asks for apply after the current step. A plugin's own `entity_heal` call and players at full health don't fire it. Mobs and other entities don't fire it yet.
 
-`"portal_use"` runs once when a player is about to go through a Nether portal, end portal or end gateway, or clicks one as a spectator. It fires before the way out is built, so cancelling leaves no new portal, End platform or gateway exit. A cancelled player has to step out of the portal and wait 10 ticks before trying again. `to` can't name another world: that returns `unsupported`. To send the player elsewhere, cancel and call `player_teleport`, which ends the trip. Use `"player_teleport"` with cause `portal` when you need the exact exit. The end credits, trips the `allow_entering_nether_using_portals` game rule blocks, mobs and other entities don't fire it.
+`"portal_use"` runs once when a player is about to go through a Nether portal, end portal or end gateway, or clicks one as a spectator. It fires before the way out is built, so cancelling leaves no new portal, End platform or gateway exit. A cancelled player who walked in has to step out of the portal and wait 10 ticks before trying again. To send the player elsewhere, cancel and call `player_teleport`, which ends the trip. Use `"player_teleport"` with cause `portal` when you need the exact exit. The end credits, trips the `allow_entering_nether_using_portals` game rule blocks, mobs and other entities don't fire it.
 
 `"effect_apply"` runs once per effect and target for consumed items, splash potions, area effect clouds (including lingering potions) and tipped arrows hitting players or mobs. `cause` is `drink`, `consume`, `splash`, `cloud` or `arrow`. `potion` distinguishes `minecraft:swiftness`, `minecraft:long_swiftness` and `minecraft:strong_swiftness` even though all give speed. A custom mixture may have no base potion. For `cloud` doses, `cloud_uuid` identifies the cloud and `source_uuid` identifies its owner when known. If a bonus should apply only once per cloud, track the cloud, target and effect together. Two clouds can have the same owner.
 

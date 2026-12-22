@@ -504,7 +504,7 @@ A player is about to go through a portal, before the way out is built. Other ent
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `from` | [`handle:world`](README.md#handles) | no | The world it leaves. |
-| `to` | [`handle:world`](README.md#handles) | yes | The world it goes to. Setting another one returns `unsupported`. |
+| `to` | [`handle:world`](README.md#handles) | no | The world it goes to. |
 
 ## chunk_load
 
@@ -1121,9 +1121,7 @@ A committed gameplay action. This observation cannot cancel the action. Optional
 | `weapon` | `str` | no | Registry key of the bow or crossbow that fired the projectile, when provided. Optional. |
 | `slot` | `str` | no | Equipment slot of the repaired item. Optional. |
 | `amount` | `i32` | no | Durability restored by this repair, in points. Optional. |
-| `block_x` | `i32` | no | Target block x coordinate, when available. Optional. |
-| `block_y` | `i32` | no | Target block y coordinate, when available. Optional. |
-| `block_z` | `i32` | no | Target block z coordinate, when available. Optional. |
+| `block` | `block_pos` | no | The target block, when the action has one. Optional. |
 
 ## block_placed
 

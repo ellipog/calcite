@@ -504,7 +504,7 @@ En spiller er på vei gjennom en portal, før utgangen bygges. Andre entiteter u
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
-| `to` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren skal til. En annen verden gir `unsupported`. |
+| `to` | [`handle:world`](README.md#handles) | nei | Verdenen spilleren skal til. |
 
 ## chunk_load
 
@@ -1121,9 +1121,7 @@ Fullført spillerhandling som ikke kan avbrytes. Valgfrie felt gjelder bare denn
 | `weapon` | `str` | nei | Registernøkkelen til buen eller armbrøsten som skjøt prosjektilet, hvis kjent. Valgfritt. |
 | `slot` | `str` | nei | Utstyrsplassen til den reparerte gjenstanden. Valgfritt. |
 | `amount` | `i32` | nei | Antall gjenopprettede holdbarhetspoeng. Valgfritt. |
-| `block_x` | `i32` | nei | Målblokkens x-koordinat hvis kjent. Valgfritt. |
-| `block_y` | `i32` | nei | Målblokkens y-koordinat hvis kjent. Valgfritt. |
-| `block_z` | `i32` | nei | Målblokkens z-koordinat hvis kjent. Valgfritt. |
+| `block` | `block_pos` | nei | Målblokken, hvis handlingen har en. Valgfritt. |
 
 ## block_placed
 

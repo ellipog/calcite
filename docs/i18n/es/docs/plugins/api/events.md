@@ -504,7 +504,7 @@ Un jugador va a atravesar un portal, antes de que se construya la salida. Las de
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `from` | [`handle:world`](README.md#handles) | no | El mundo del que sale la entidad. |
-| `to` | [`handle:world`](README.md#handles) | sí | El mundo al que va. Indicar otro mundo devuelve `unsupported`. |
+| `to` | [`handle:world`](README.md#handles) | no | El mundo al que va. |
 
 ## chunk_load
 
@@ -1121,9 +1121,7 @@ Acción del jugador ya realizada. No se puede cancelar. Los datos opcionales sol
 | `weapon` | `str` | no | Clave del arco o la ballesta que disparó el proyectil, si se conoce. Opcional. |
 | `slot` | `str` | no | Ranura del objeto reparado. Opcional. |
 | `amount` | `i32` | no | Puntos de durabilidad recuperados. Opcional. |
-| `block_x` | `i32` | no | Coordenada x del bloque objetivo, si existe. Opcional. |
-| `block_y` | `i32` | no | Coordenada y del bloque objetivo, si existe. Opcional. |
-| `block_z` | `i32` | no | Coordenada z del bloque objetivo, si existe. Opcional. |
+| `block` | `block_pos` | no | El bloque objetivo, si la acción tiene uno. Opcional. |
 
 ## block_placed
 
