@@ -1,0 +1,169 @@
+module jrt.letters
+
+import java.categories.{combining_class}
+import java.normalizer.{nfc, nfd}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chars.{from_units, give, points_of, sequence}
+import jrt.classes.{NORMALIZER_FORM, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, RULE_BASED_COLLATOR}
+import jrt.data.{Str}
+import jrt.format.{default_locale, language_of}
+import jrt.lang.{library_enum}
+import jrt.vm.{Vm}
+import std.unicode.{Form, normalize as normalized}
+
+// `java.text.Normalizer` and `Collator`.
+
+//@ java/text/Normalizer$Form.*:Ljava/text/Normalizer$Form;
+pub fn form(vm: mut Vm, name: String) -> Ref {
+    let names: [str; 4] = ["NFD", "NFC", "NFKD", "NFKC"]
+    return library_enum(mut vm, NORMALIZER_FORM, i32.wrap(names.position(|f| name == f) ?? 0), name)
+}
+
+fn text_of_points(points: List<u32>) -> Str {
+    var units: List<u16> = []
+    for c in points {
+        if c >= 0x10000 {
+            units.push(u16.wrap(0xD800 + ((c - 0x10000) >> 10)))
+            units.push(u16.wrap(0xDC00 + ((c - 0x10000) & 0x3FF)))
+        } else {
+            units.push(u16.wrap(c))
+        }
+    }
+    return from_units(units)
+}
+
+fn in_form(s: Str, which: i32) -> Str {
+    if s.is_ascii() {
+        return s.copy()
+    }
+    return match which {
+        0 => text_of_points(nfd(points_of(s))),
+        1 => text_of_points(nfc(points_of(s))),
+        2 => Str.new(normalized(s.text, Form.NFKD)),
+        _ => Str.new(normalized(s.text, Form.NFKC)),
+    }
+}
+
+//@ java/text/Normalizer.normalize(Ljava/lang/CharSequence;Ljava/text/Normalizer$Form;)Ljava/lang/String;
+pub fn normalize(vm: mut Vm, text: Ref, by: Ref) -> Ref ! Thrown {
+    let which = try vm.get_i(by, 0)
+    let s = try sequence(mut vm, text)
+    return give(mut vm, in_form(s, which))
+}
+
+//@ java/text/Normalizer.isNormalized(Ljava/lang/CharSequence;Ljava/text/Normalizer$Form;)Z
+pub fn is_normalized(vm: mut Vm, text: Ref, by: Ref) -> bool ! Thrown {
+    let which = try vm.get_i(by, 0)
+    let s = try sequence(mut vm, text)
+    return in_form(s, which).is_like(s)
+}
+
+// `Collator`: letters first, then their accents and the spaces and hyphens between them, then their case,
+// small before capital. That's Java's order for the languages that need no rules of their own.
+
+const PLAIN_LANGUAGES: [str; 7] = ["", "en", "de", "fr", "it", "pt", "nl"]
+
+//@ java/text/Collator.getInstance()Ljava/text/Collator;
+pub fn collator(vm: mut Vm) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    return try collator_in(mut vm, locale)
+}
+
+//@ java/text/Collator.getInstance(Ljava/util/Locale;)Ljava/text/Collator;
+pub fn collator_in(vm: mut Vm, locale: Ref) -> Ref ! Thrown {
+    let language = try language_of(vm, locale)
+    if not PLAIN_LANGUAGES.any(|l| language == l) {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "java.text.Collator in the language `{language}`")
+    }
+    let o = vm.new_object(RULE_BASED_COLLATOR)
+    vm.put_r(o, 0, locale)
+    // TERTIARY.
+    vm.put_i(o, 0, 2)
+    return o
+}
+
+//@ java/text/Collator.getStrength()I
+pub fn get_strength(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ java/text/Collator.setStrength(I)V
+pub fn set_strength(vm: mut Vm, this: Ref, strength: i32) ! Thrown {
+    try vm.set_i(this, 0, strength)
+}
+
+//@ java/text/Collator.setDecomposition(I)V
+pub fn set_decomposition(vm: Vm, this: Ref, _how: i32) ! Thrown {
+    // Accents are always taken apart here, which only text with loose accents can tell.
+    try vm.not_null(this)
+}
+
+struct Keys {
+    /// What each letter is worth, then the accents and what's between, then the case.
+    first: List<u32>
+    second: List<u32>
+    third: List<u32>
+}
+
+fn keys_of(s: Str) -> Keys {
+    var k = Keys { first: [], second: [], third: [] }
+    for c in nfd(points_of(s)) {
+        if combining_class(c) != 0 or c == 0x20 or c == 0xA0 or c == 0x2D {
+            k.second.push((u32.wrap(k.first.len()) << 12) | (c & 0xFFF))
+            continue
+        }
+        if c < 0x20 {
+            continue
+        }
+        let is_capital = c >= 0x41 and c <= 0x5A
+        let small = lowered(c)
+        // Signs come before digits, and digits before letters.
+        let group: u32 = if (small >= 0x61 and small <= 0x7A) or small >= 0xC0 { 2 } else if small >= 0x30 and small <= 0x39 { 1 } else { 0 }
+        k.first.push(group << 24 | small)
+        k.third.push(if is_capital or small != c { 1 } else { 0 })
+    }
+    return k
+}
+
+fn lowered(c: u32) -> u32 {
+    var t = String()
+    t.push(rune.try_from(c) ?? ' ')
+    for r in t.to_lower_root().runes() {
+        return u32(r)
+    }
+    return c
+}
+
+fn order(a: List<u32>, b: List<u32>) -> i32 {
+    for (x, y) in a.zip(b) {
+        if x != y {
+            return if x < y { -1 } else { 1 }
+        }
+    }
+    return if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+//@ java/text/Collator.compare(Ljava/lang/String;Ljava/lang/String;)I
+//@ java/text/Collator.compare(Ljava/lang/Object;Ljava/lang/Object;)I
+pub fn compare(vm: mut Vm, this: Ref, a: Ref, b: Ref) -> i32 ! Thrown {
+    let strength = try vm.get_i(this, 0)
+    if a == NULL or b == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "")
+    }
+    let x = keys_of(try sequence(mut vm, a))
+    let y = keys_of(try sequence(mut vm, b))
+    let first = order(x.first, y.first)
+    if first != 0 or strength == 0 {
+        return first
+    }
+    let second = order(x.second, y.second)
+    if second != 0 or strength == 1 {
+        return second
+    }
+    return order(x.third, y.third)
+}
+
+//@ java/text/Collator.equals(Ljava/lang/String;Ljava/lang/String;)Z
+pub fn same_text(vm: mut Vm, this: Ref, a: Ref, b: Ref) -> bool ! Thrown {
+    return (try compare(mut vm, this, a, b)) == 0
+}
