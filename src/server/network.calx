@@ -77,7 +77,7 @@ import plugin.abi_v1.{CAP_WORLD_WRITE, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN,
 import plugin.abi_v1.{EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN}
 import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DEATH, EVENT_ENTITY_HEAL, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DEATH, EVENT_ENTITY_HEAL, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
@@ -239,7 +239,7 @@ import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTi
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
 import world.callbacks.{BLOCK_BREAK, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_USE, BlockAsk, ENTITY_COLLIDE, ENTITY_HURT, ENTITY_INTERACT, ENTITY_PHYSICS, ENTITY_TICK, EntityAsk}
-import world.level_queue.{MAX_GENERATION, PluginBlock, QueueEntry as LevelEntry}
+import world.level_queue.{MAX_GENERATION, PluginBlock, QueueEntry as LevelEntry, Queued as LateOrder}
 import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
@@ -10457,6 +10457,12 @@ pub struct Network {
     // read, just before its step, `portal_ways_read`, for its travel in that step,
     // `entity_travel` (D578, CAL-527).
     portal_known_of: List<PortalKnown> = List<PortalKnown>()
+    // What plugins asked for in the level ticking as they heard of a projectile's hit, till it's
+    // been dealt in full, or of a trip, till the step it's of is done, and how many notes its owner
+    // had sent before; and what waits for a hit sent on to another owner to be delivered (CAL-2763).
+    hit_orders: List<LateOrder> = List<LateOrder>()
+    hit_mail: usize = 0
+    sent_orders: List<List<LateOrder>> = List<List<LateOrder>>()
     // The passes that found paths ahead of the mobs' turns, counted, which numbers each; whether
     // `CALCITE_PATHS_AHEAD` turns them on, as they're off by default (D2339); and whether they
     // run, where none leaves it to that: on, they run on more than one worker (CAL-2038).
@@ -36065,6 +36071,7 @@ impl Network {
     // in order, each as generation 0, then what the turn and they queued (CAL-2160, D2371).
     fn entity_turn_callbacks(mut self, d: usize) {
         if d >= self.entities.len() { return }
+        if not self.hit_orders.is_empty() { self.queue_hit_orders(d) }
         let asked = if let cx_bx = self.entities[d] { let es = cx_bx.value else panic("empty es"); not es.list.entity_asks.is_empty() } else { false }
         if not asked and self.levels[d].queue.is_empty() { return }
         var asks = List<EntityAsk>()
@@ -36076,6 +36083,26 @@ impl Network {
             }
         }
         self.entity_callbacks(d, asks)
+    }
+
+    // What plugins asked for as they heard of a projectile's hit, `hit_orders`, put in the queue of
+    // the level `d` once the hit's been dealt in full, or, where some of it was sent on to another
+    // owner, sent on behind it (CAL-2763).
+    fn queue_hit_orders(mut self, d: usize) {
+        let cx_bx = mut self.entities[d] else return
+        let es = mut cx_bx.value else return
+        if es.list.hit_waits() { return }
+        if let sent = es.list.mail_sent() {
+            if sent > self.hit_mail {
+                es.list.mail(EntityMail.HitOrders(self.sent_orders.len()))
+                var orders = List<LateOrder>()
+                self.hit_orders.reverse()
+                while let order = self.hit_orders.pop() { orders.push(order) }
+                self.sent_orders.push(orders)
+                return
+            }
+        }
+        self.levels[d].queue.put_back(mut self.hit_orders)
     }
 
     fn entity_callbacks(mut self, d: usize, asks: List<EntityAsk>) {
@@ -38002,11 +38029,90 @@ impl Network {
         return self.located_region_event(d, event, fields, i32.saturate(entity.x.floor()), i32.saturate(entity.z.floor()), some(entity), client)
     }
 
-    fn located_region_event(mut self, d: usize, event: u32, fields: own JavaHashMap<String, Tag>, x: i32, z: i32, entity: EntitySnapshot?, client: u64) -> EventOutcome {
+    // Plugins asked, `projectile_hit`, about what the projectile `id` of the level `d` met before
+    // anything comes of it, the entity `target`, an ender dragon for its part, else the block at
+    // `pos`: whether it hits it (CAL-2763). What they ask for in the level as they hear of it is
+    // kept in `hit_orders` till the hit's dealt, `queue_hit_orders`.
+    fn hit_let(mut self, es: own LevelEntities, d: usize, id: i32, target: i32?, pos: (i32, i32, i32)?) -> (LevelEntities, bool) {
+        let (px, _, pz) = es.list.place(id) else return (es, true)
+        let sent = es.list.mail_sent() ?? 0
+        var chunks: List<(i32, i32)> = [(mth_floor(px) >> 4, mth_floor(pz) >> 4)]
+        var met = target
+        if let t = target {
+            if let (dragon, _) = es.list.part_of(t) { met = some(dragon) }
+            if let (tx, _, tz) = es.list.place(met!) { chunks.push((mth_floor(tx) >> 4, mth_floor(tz) >> 4)) }
+        }
+        self.put_entities(d, es)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("projectile"), Tag.Long(i64.wrap(mob_handle(id))))
+        if let t = met {
+            if let entity = self.entity_interact_handle(t) { fields.insert(String("entity"), Tag.Long(i64.wrap(entity))) }
+        }
+        if let (x, y, z) = pos {
+            fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+            chunks.push((x >> 4, z >> 4))
+        }
+        let queued = self.levels[d].queue.len()
+        let outcome = self.located_region_event(d, EVENT_PROJECTILE_HIT, fields, mth_floor(px), mth_floor(pz), none, 0, chunks)
+        self.keep_orders(d, queued, sent)
+        return (self.take_entities(d), not outcome.cancelled)
+    }
+
+    // What the queue of the level `d` has past its first `queued`, which plugins asked for as they
+    // heard of a hit or a trip, moved to `hit_orders`. The owner whose turn it is had sent `sent`
+    // notes before (CAL-2763).
+    fn keep_orders(mut self, d: usize, queued: usize, sent: usize) {
+        if self.hit_orders.is_empty() { self.hit_mail = sent }
+        var asked = self.levels[d].queue.take_past(queued)
+        asked.reverse()
+        while let order = asked.pop() { self.hit_orders.push(order) }
+    }
+
+    // Plugins' `portal_use` for the entity `id` of the level `d`, no player, its step about to take
+    // it through the portal `p`: whether it still goes. Asked before its way is read, so a trip
+    // refused reads and builds nothing where it leads. Where it can't go through, as its world has
+    // no such way, its rules don't allow it or the End keeps it, none is asked. What they ask for
+    // as they hear of it waits for the step to be done, an arrow's hit in it too, `hit_orders`
+    // (CAL-2763).
+    fn trip_allowed(mut self, d: usize, id: i32, p: PortalProcess) -> bool {
+        var target: usize? = none
+        var at = (0.0, 0.0, 0.0)
+        var sent = 0usize
+        if let cx_bx = self.entities[d] {
+            let es = cx_bx.value else panic("empty es")
+            sent = es.list.mail_sent() ?? 0
+            if es.list.frozen and not es.list.carries_a_player(id) { return true }
+            at = es.list.place(id) ?? at
+            if p.gateway {
+                if not self.levels[d].portals_closed {
+                    target = if let GatewayExit.Nowhere = self.levels[d].gateway_exit(p.x, p.y, p.z) { none } else { some(d) }
+                }
+            } else if not p.end {
+                target = if es.list.portal_open { self.portal_target(d) } else { none }
+            } else {
+                target = if self.dim_is(d, "the_end") { self.respawn_level() } else { self.the_end() }
+                if target != some(d) and (not es.list.end_portal_open or es.list.kept_in_end(id)) { target = none }
+            }
+        }
+        let to = target else return true
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+        fields.insert(String("from"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("to"), Tag.Long(i64.wrap(self.plugin_world_handle(to))))
+        let queued = self.levels[d].queue.len()
+        let outcome = self.located_region_event(d, EVENT_PORTAL_USE, fields, mth_floor(at.0), mth_floor(at.2), none, 0, [(mth_floor(at.0) >> 4, mth_floor(at.2) >> 4)])
+        self.keep_orders(d, queued, sent)
+        return not outcome.cancelled
+    }
+
+    // Those of the chunks `lend`, the first the event's, that no region owns have one for the event,
+    // so what it's about can be read there (CAL-2763).
+    fn located_region_event(mut self, d: usize, event: u32, fields: own JavaHashMap<String, Tag>, x: i32, z: i32, entity: EntitySnapshot?, client: u64, lend: List<(i32, i32)> = []) -> EventOutcome {
         let ok(input) = frame_event(fields) else return EventOutcome()
         let slots = self.by_joining()
         var joined = List<usize>()
-        let (directory, owners) = self.player_directory(slots, false, mut joined, true)
+        let (directory, laid) = self.player_directory(slots, false, mut joined, true)
+        let owners = lent_chunks(laid, d, lend)
         let worlds = Shared(self.plugin_worlds())
         let entities = self.lend_region_entities(worlds.copy(), owners.copy(), worlds.value[d].0)
         let draws: EntityDraws? = if defers_writes(event) and self.ticking_entities { none } else { some(self.lend_draws()) }
@@ -54141,6 +54247,8 @@ impl Network {
             back.list.continue_arrow(id)
         }
         self.put_entities(d, back)
+        // What plugins asked for of these hits, before its next step, as in its own turn (CAL-2763).
+        if not self.hit_orders.is_empty() { self.entity_turn_callbacks(d) }
         // Resume only this pause, including any further piercing or block
         // callbacks. Never start another entity turn at the barrier.
         let players = List<Follower>()
@@ -54154,6 +54262,7 @@ impl Network {
             _ = self.finish_tick_one(d, ticking, f, players, mut heard, syncs, mut pushed)
             self.entity_turn_callbacks(d)
         }
+        if not self.hit_orders.is_empty() { self.entity_turn_callbacks(d) }
         self.send_level_events(d)
     }
 
@@ -54334,10 +54443,32 @@ impl Network {
                     }
                 }
                 match note {
+                    EntityMail.HitOrders(n) => {
+                        self.levels[d].queue.put_back(mut self.sent_orders[n])
+                        self.drain_queue(d)
+                        self.send_level_events(d)
+                    },
                     EntityMail.Shooter(id, uuid, effect) => self.deliver_shooter(id, uuid, effect.value),
                     EntityMail.Area(id, uuid, effect) => self.deliver_area(d, id, uuid, effect.value),
                     EntityMail.Impact(target, uuid, hit) => self.deliver_impact(d, target, uuid, hit.value),
-                    EntityMail.Arrow(id, uuid, shot, pending) => self.deliver_arrow(d, id, uuid, shot, pending, shared.value.facts),
+                    EntityMail.Arrow(id, uuid, shot, pending) => {
+                        // What was asked for of its first hit, sent on right behind it, comes before
+                        // what's asked for of the hits yet to be asked about (CAL-2763).
+                        var behind: usize? = none
+                        if notes.len() > 0 {
+                            if let (EntityMail.HitOrders(n), _) = notes[notes.len() - 1] { behind = some(n) }
+                        }
+                        if let n = behind {
+                            _ = notes.pop()
+                            while let order = self.sent_orders[n].pop() { self.hit_orders.push(order) }
+                            self.hit_orders.reverse()
+                        }
+                        self.deliver_arrow(d, id, uuid, shot, pending, shared.value.facts)
+                        if not self.hit_orders.is_empty() {
+                            self.entity_turn_callbacks(d)
+                            self.send_level_events(d)
+                        }
+                    },
                     EntityMail.Stabs(blow, pending, sent) => self.deliver_stabs(d, blow.value, pending, sent),
                     EntityMail.Skull(id, uuid, params) => {
                         let home = if let (level, none) = self.mail_recipient(id, uuid) { some(level) } else { none }
@@ -54410,6 +54541,7 @@ impl Network {
         self.shooter_gear.clear()
         self.blast_skulls.clear()
         self.plugin_orders_due.clear()
+        self.sent_orders.clear()
         self.deliver_births()
     }
 
@@ -54713,6 +54845,8 @@ impl Network {
             }
             es.list.pearl_owners = owners
             es.list.pearls_vanish = self.world.pearls_vanish
+            es.list.asks_hits = self.dry == none and self.plugins_listen(EVENT_PROJECTILE_HIT)
+            es.list.asks_trips = self.dry == none and self.plugins_listen(EVENT_PORTAL_USE)
             es.list.scored = if self.world.scoreboard.scores.is_empty() and self.world.scoreboard.team_of.is_empty() { List<(i64, i64)>() } else { self.world.scoreboard.uuid_holders() }
             es.list.game_time = self.world.game_time
             es.list.hard = self.difficulty_in(d) == Difficulty.Hard
@@ -54836,8 +54970,8 @@ impl Network {
         // Every turn's callbacks are made as it ends; any left here are counted, which a test
         // checks never happens, and made (CAL-2160).
         let asks_left = if let cx_bx = self.entities[d] { let es = cx_bx.value else panic("empty es"); es.list.entity_asks.len() } else { 0 }
-        if asks_left > 0 or not self.levels[d].queue.is_empty() {
-            self.queue_left += u64(asks_left + self.levels[d].queue.len())
+        if asks_left > 0 or not self.levels[d].queue.is_empty() or not self.hit_orders.is_empty() {
+            self.queue_left += u64(asks_left + self.levels[d].queue.len() + self.hit_orders.len())
             self.entity_turn_callbacks(d)
         }
         var es_bx = self.take_entities_box(d)
@@ -55379,7 +55513,7 @@ impl Network {
                 pre_dirty = s_pre_dirty
             }
             var skip_finish = false
-            if not got_pending and ghast_syncs_one.is_empty() and self.held_grants.is_empty() and not self.levels[d].has_events() and self.levels[d].entity_hearings.is_empty() and self.levels[d].queue.is_empty() {
+            if not got_pending and ghast_syncs_one.is_empty() and self.held_grants.is_empty() and not self.levels[d].has_events() and self.levels[d].entity_hearings.is_empty() and self.levels[d].queue.is_empty() and self.hit_orders.is_empty() {
                 var plain_sounds = true
                 for ps in sounds_one {
                     if ps.level_pitch != none or ps.written {
@@ -55441,7 +55575,7 @@ impl Network {
                 // Its `tick` callbacks and what it queued, as its turn ends (CAL-2160, D2371).
                 had_callbacks = {
                     let asked = if let cx_bx = self.entities[d] { let es_c = cx_bx.value else panic("empty es"); not es_c.list.entity_asks.is_empty() } else { false }
-                    asked or not self.levels[d].queue.is_empty()
+                    asked or not self.levels[d].queue.is_empty() or not self.hit_orders.is_empty()
                 }
                 self.entity_turn_callbacks(d)
             }
@@ -55888,7 +56022,10 @@ impl Network {
                 }
             }
             var last_read_ck: i64? = none
-            let falling_streak_ok = not goals_here and not combat_here and not physics_here and not paths_here and self.levels[d].listening.is_empty()
+            // Where plugins are asked about trips through portals, a falling block's step is looked
+            // at before it runs, in `tick_one` (CAL-2763).
+            let trips_here = fast_es.list.asks_trips
+            let falling_streak_ok = not goals_here and not combat_here and not physics_here and not paths_here and not trips_here and self.levels[d].listening.is_empty()
             let can_fast_land_base = falling_streak_ok and not self.levels[d].causing and self.dry == none and not self.plugins_listen(EVENT_FALLING_BLOCK_LAND) and not self.levels[d].has_frames()
             if not falling_streak_ok and fast_es.list.has_compact_falling() {
                 self.materialize_compact_falling_with(codecs, mut fast_es)
@@ -55997,7 +56134,7 @@ impl Network {
                     }
                 }
                 let resuming = fast_es.list.resuming_id()
-                if resuming != none {
+                if resuming != none or (trips_here and fast_es.list.arrow_goes_on() != none) {
                     yielded_for_slow = true
                     break
                 }
@@ -56028,7 +56165,7 @@ impl Network {
                 var p_ent_info: (i32, i32, i32)? = none
                 var p_ent_t0: u64 = 0
                 if let (id, slow, ekind, ecx, ecz, row_idx) = fast_es.list.skip_and_peek_fast(before, self.levels[d], players, self.profiler.active, codecs) {
-                    if slow {
+                    if slow or (trips_here and fast_es.list.may_enter_portal(id)) {
                         yielded_for_slow = true
                         break
                     }
@@ -56086,7 +56223,7 @@ impl Network {
                     }
                 }
                 // A turn that asked for a plugin call isn't quiet: it ends here, for its calls (CAL-2160).
-                if ghast_sync == none and plain_sounds and is_quiet and not self.levels[d].has_events() and self.levels[d].entity_hearings.is_empty() and fast_es.list.entity_asks.is_empty() and self.levels[d].queue.is_empty() {
+                if ghast_sync == none and plain_sounds and is_quiet and not self.levels[d].has_events() and self.levels[d].entity_hearings.is_empty() and fast_es.list.entity_asks.is_empty() and self.levels[d].queue.is_empty() and self.hit_orders.is_empty() {
                     if self.levels[d].listening.is_empty() or self.listeners_hold(d, mut fast_es.list, false) {
                         if not pending_sounds.is_empty() {
                             _ = self.play_until(d, pending_sounds, 0, pending_sounds.len())
@@ -56154,11 +56291,15 @@ impl Network {
         var ench_id: i32? = none
         var ench_is_mob = false
         var need_pre_read = false
+        // An arrow whose steps go on may come into a portal in them, plugins to be asked about it
+        // first (CAL-2763).
+        var flying_on: i32? = none
         if let coming = mut coming_bx.value {
             if coming.list.has_compact_falling() {
                 self.materialize_compact_falling(d, mut coming)
             }
             resuming = coming.list.resuming_id()
+            if coming.list.asks_trips { flying_on = coming.list.arrow_goes_on() }
             if resuming == none and coming.list.yielded_id() == none {
                 coming.list.skip_idle(before, self.levels[d], players)
             }
@@ -56256,11 +56397,16 @@ impl Network {
         // an end portal's within the End (CAL-687); a nether portal's, which leaves it be where
         // it leads nowhere (CAL-687).
         var es_opt: Box<LevelEntities?>? = none
-        if need_pre_read {
+        if let id = flying_on {
+            self.clear_tick_followers()
+            self.put_entities_box(d, coming_bx)
+            self.portal_ways_read(d, id, players, true)
+            pre_dirty = true
+        } else if need_pre_read {
             self.clear_tick_followers()
             self.put_entities_box(d, coming_bx)
             if let id = ticking {
-                self.portal_ways_read(d, id)
+                self.portal_ways_read(d, id, players, false)
                 self.creaking_heart_asked(d, id)
             }
             pre_dirty = true
@@ -57417,6 +57563,7 @@ impl Network {
                 return self.take_entities(d)
             },
             Shown.FireballShot(shown) => return self.shown_fireball_shot(es, d, shown),
+            Shown.HitAsk(target, pos) => return self.shown_hit_ask(es, d, id, target, pos),
             Shown.Struck(struck) => return self.shown_struck(es, d, id, struck),
             Shown.Splashed(splash) => return self.shown_splashed(es, d, splash),
             Shown.Pearled(landed) => return self.shown_pearled(es, d, id, landed),
@@ -58351,6 +58498,16 @@ impl Network {
         self.put_entities(d, es)
         self.add_fireball(d, fireball)
         return self.take_entities(d)
+    }
+
+    // `show_one`'s `Shown.HitAsk`, in a function of its own, so its locals aren't in a debug
+    // build's frame of `show_one`, which every shown effect goes through (CAL-2763).
+    fn shown_hit_ask(mut self, es: own LevelEntities, d: usize, id: i32, target: i32?, pos: (i32, i32, i32)?) -> LevelEntities {
+        self.send_level_events(d)
+        let (back, hits) = self.hit_let(es, d, id, target, pos)
+        var all = back
+        if not hits { all.list.cancel_hit() }
+        return all
     }
 
     // `show_one`'s `Shown.Struck`, in a function of its own, so its locals aren't in a debug
@@ -64087,17 +64244,33 @@ impl Network {
     // An arrow's hits on what its way met this step, nearest first, `hitTargetsOrDeflectSelf`
     // (CAL-159): each dealt in turn, `arrow_hit`, while the arrow `id` is still here, then its
     // `PROJECTILE_LAND` at the hit, made by it (CAL-275), after its removal where the hit discarded
-    // it (CAL-1231).
+    // it (CAL-1231). Plugins that hear of hits are asked about each first, `hit_let`, in the
+    // arrow's own turn, or as it's delivered for one after a hit that was: one they had come to
+    // nothing the arrow flies past, its steps going on from there where it hit nothing before
+    // (CAL-2763).
     fn arrow_hits(mut self, es: own LevelEntities, d: usize, id: i32, hits: List<ArrowHit>, pending: own Box<ArrowAttack>?) -> LevelEntities {
         var all = es
         var captured = pending
+        var dealt = false
         for i in 0..hits.len() {
             let h = hits[i]
+            if all.list.asks_hits and not h.asked {
+                if not all.list.arrow_meets(id, h.target) { continue }
+                let (back, lets) = self.hit_let(all, d, id, some(h.target), none)
+                all = back
+                if not lets {
+                    all.list.arrow_passes(id, h.target, not dealt)
+                    if not dealt and captured == none { return all }
+                    continue
+                }
+            }
             var a = all.list.lend_arrow(id) else return all
             if a.body.removed {
                 all.list.give_back_arrow(a)
                 return all
             }
+            dealt = true
+            a.flies_on = false
             if all.list.remote_impact(h.target) != none {
                 var shot = a.attack(aim_of(a.body))
                 shot.direct = self.with_teams(shot.direct, true)
@@ -98547,7 +98720,11 @@ impl Network {
     // (D595, CAL-686); else each way's read, `portal_ready_now_for`: a nether portal's, the chunks
     // kept as it began kept for its travel in the step, `portal_known_of`, its portal leaving it
     // be where it leads nowhere, `way_out_for` (CAL-687).
-    fn portal_ways_read(mut self, d: usize, id: i32) {
+    // Plugins that hear of trips are asked first about the one its step takes it on, `trip_coming`,
+    // `players` the level's as the step has them: nothing's read for one they refuse, nor where
+    // it's on none, as it hits something first. Where `on`, it's an arrow whose steps go on after a
+    // hit, asked about and read then (CAL-2763).
+    fn portal_ways_read(mut self, d: usize, id: i32, players: List<Follower>, on: bool) {
         self.portal_known_of.clear()
         let here = match self.entities[d] {
             some(cx_eb_80348) => { let es = cx_eb_80348.value else panic("empty es"); es.list.place(id) },
@@ -98555,15 +98732,39 @@ impl Network {
         }
         let (x, _, z) = here else return
         let (cx, cz) = (i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4)
-        if not self.levels[d].listed(cx, cz) or not self.levels[d].ticks_entities(cx, cz) {
+        if not on and (not self.levels[d].listed(cx, cz) or not self.levels[d].ticks_entities(cx, cz)) {
             return
         }
-        var due = match self.entities[d] {
-            some(cx_eb_80357) => { let es = cx_eb_80357.value else panic("empty es"); es.list.portals_due(id) },
-            none => List<PortalDue>(),
+        var asks = false
+        var due = List<PortalDue>()
+        if let cx_eb_80357 = self.entities[d] {
+            let es = cx_eb_80357.value else panic("empty es")
+            asks = es.list.asks_trips
+            if not on { due = es.list.portals_due(id) }
         }
-        for p in self.portals_coming(d, id) {
-            due.push(p)
+        if not on {
+            for p in self.portals_coming(d, id) {
+                due.push(p)
+            }
+        }
+        if asks {
+            // Among others' entities as the step itself finds them, an owner's turn's cut's.
+            var view: usize? = none
+            if let cx_bx = mut self.entities[d] {
+                if let es = mut cx_bx.value { view = es.list.callback_view() }
+            }
+            let coming = self.trip_coming(d, id, players, on)
+            if let cx_bx = mut self.entities[d] {
+                if let es = mut cx_bx.value { es.list.restore_view(view) }
+            }
+            let trip = coming else return
+            if not self.trip_allowed(d, id, trip.portal) {
+                var es = self.take_entities(d)
+                es.list.refuse_portal(id)
+                self.put_entities(d, es)
+                return
+            }
+            if on { due.push(trip) }
         }
         var gateway = false
         for p in due {
@@ -98666,6 +98867,21 @@ impl Network {
         self.movement = some(m)
         self.item_facts = some(t)
         return out
+    }
+
+    // `trip_coming` of the entity `id` of the level at `d` among its blocks and `players`, an arrow
+    // whose steps go on where `on` (CAL-2763).
+    fn trip_coming(self, d: usize, id: i32, players: List<Follower>, on: bool) -> PortalDue? {
+        let shared = self.levels[d].shared_env() else return none
+        let Env { facts: f, .. } = shared.value
+        let min_y = self.world.dims[d].min_y
+        let fast = self.levels[d].fast_lava
+        let m = self.movement else return none
+        let t = self.item_facts else return none
+        let lf = self.living_facts else return none
+        let cx_eb = self.entities[d] else return none
+        let es = cx_eb.value else panic("empty es")
+        return es.list.trip_coming(id, on, f, m, t, lf.damage, self.levels[d], min_y, fast, players)
     }
 
     // Where a nether portal in the dimension at `d` leads, `getPortalDestination`: the Overworld
@@ -162704,6 +162920,18 @@ fn update_options(data: mut EntityData, information: ClientInformation) {
 // slot, so what its handlers ask for waits until that step ends.
 fn defers_writes(event: u32) -> bool {
     return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_HEAL or event == EVENT_PLAYER_EXPERIENCE_GAIN
+}
+
+// `owners` with one region for those of `chunks` of the dimension `d` that none owns: that of the
+// first, or a new one where none owns that either (CAL-2763).
+fn lent_chunks(owners: own Shared<Owners>?, d: usize, chunks: List<(i32, i32)>) -> Shared<Owners>? {
+    let held = owners else return none
+    if not chunks.any(|c| held.value.of(d, c.0, c.1) == GLOBAL) { return some(held) }
+    var with = held.value.copy()
+    with.lend(d, chunks[0].0, chunks[0].1)
+    let region = with.of(d, chunks[0].0, chunks[0].1)
+    for (cx, cz) in chunks { with.lend_to(d, cx, cz, region) }
+    return some(Shared(with))
 }
 
 fn missed_player_event(event: u32) -> EventOutcome {
