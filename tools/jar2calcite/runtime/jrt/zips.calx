@@ -1,0 +1,1443 @@
+module jrt.zips
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.buffers.{give_bytes, take_bytes as take_from_buffer, remaining}
+import jrt.calendar.{civil, days_to}
+import jrt.charsets.{byte_array, signed, unsigned}
+import jrt.classes.{ADLER32, BYTE_ARRAY, CRC32_C, DATA_FORMAT_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, INFLATER, IOEXCEPTION, JAR_ENTRY, JAR_FILE, LINKED_HASH_MAP, NO_SUCH_FILE_EXCEPTION, NULL_POINTER_EXCEPTION, ZIP_ENTRY, ZIP_EXCEPTION}
+import jrt.data.{Data}
+import jrt.file_trees.{time_at, time_to_millis}
+import jrt.files.{at_path, disk_delete_file, failure, file_path, host_path, read_file}
+import jrt.inflate.{Inflate, adler_on}
+import jrt.iterators.{enumeration}
+import jrt.moments.{offset_at, zone_default}
+import jrt.object.{new_table, table_entries, table_get, table_put}
+import jrt.packing.{LEVEL, RAW}
+import jrt.streams_io.{drain, new_input, put_bytes}
+import jrt.vm.{Vm}
+import jrt.zip_format.{DEFLATED, Entry, STORED, content, descriptor, directory, ending, local_header, next_entry, passing_content}
+import std.zlib.{Format, compress, crc32_range}
+
+// `java.util.zip`: checksums, deflate a piece at a time, and zip files. `jrt.zip_format` has the format, and
+// `jrt.streams_io` the streams around deflate alone.
+
+fn illegal(vm: mut Vm, why: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, why)
+}
+
+fn zip_failure(vm: mut Vm, why: String) -> Thrown {
+    return vm.raise(ZIP_EXCEPTION, why)
+}
+
+fn check_part(vm: mut Vm, array: Ref, off: i32, len: i32) ! Thrown {
+    let size = try vm.array_length(array)
+    if off < 0 or len < 0 or off > size - len {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Range [{off}, {off} + {len}) out of bounds for length {size}")
+    }
+}
+
+fn part_of(vm: mut Vm, array: Ref, off: i32, len: i32) -> List<u8> ! Thrown {
+    try check_part(mut vm, array, off, len)
+    if let Bytes(xs) = vm.objects[array.page()].value[array.slot()].data {
+        return unsigned(xs[usize.wrap(off)..usize.wrap(off + len)])
+    }
+    return []
+}
+
+fn put_in(vm: mut Vm, to: Ref, off: i32, bytes: List<u8>) {
+    if let Bytes(xs) = mut vm.objects[to.page()].value[to.slot()].data {
+        for (i, b) in bytes.enumerate() {
+            xs[usize.wrap(off) + i] = i8.wrap(b)
+        }
+    }
+}
+
+// Checksums. prims: the sum so far. An Adler32's starts at 1.
+
+//@ java/util/zip/CRC32.<init>()V
+//@ java/util/zip/CRC32C.<init>()V
+pub fn crc_init(_this: Ref) {
+}
+
+//@ java/util/zip/Adler32.<init>()V
+//@ java/util/zip/Adler32.reset()V
+pub fn adler_init(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_l(this, 0, 1)
+}
+
+//@ java/util/zip/CRC32.reset()V
+//@ java/util/zip/CRC32C.reset()V
+pub fn crc_reset(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_l(this, 0, 0)
+}
+
+//@ java/util/zip/CRC32.getValue()J
+//@ java/util/zip/CRC32C.getValue()J
+//@ java/util/zip/Adler32.getValue()J
+pub fn checksum_value(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, 0)
+}
+
+// The Castagnoli CRC-32, which only `CRC32C` is.
+fn crc32c(bytes: List<u8>, before: u32) -> u32 {
+    var c = ~before
+    for b in bytes {
+        c ^= u32(b)
+        for _ in 0..8 {
+            c = if c & 1 != 0 { c >> 1 ^ 0x82F63B78 } else { c >> 1 }
+        }
+    }
+    return ~c
+}
+
+fn sum_on(vm: mut Vm, this: Ref, bytes: List<u8>) ! Thrown {
+    let had = u32.wrap(try vm.get_l(this, 0))
+    let class = vm.class_at(this)
+    vm.put_l(this, 0, i64(if class == ADLER32 { adler_on(had, bytes, 0) } else if class == CRC32_C { crc32c(bytes, had) } else { crc32_range(bytes, 0, bytes.len(), had) }))
+}
+
+//@ java/util/zip/CRC32.update(I)V
+//@ java/util/zip/CRC32C.update(I)V
+//@ java/util/zip/Adler32.update(I)V
+pub fn checksum_byte(vm: mut Vm, this: Ref, b: i32) ! Thrown {
+    try sum_on(mut vm, this, [u8.wrap(b)])
+}
+
+//@ java/util/zip/CRC32.update([BII)V
+//@ java/util/zip/CRC32C.update([BII)V
+//@ java/util/zip/Adler32.update([BII)V
+pub fn checksum_part(vm: mut Vm, this: Ref, from: Ref, off: i32, len: i32) ! Thrown {
+    let bytes = try part_of(mut vm, from, off, len)
+    try sum_on(mut vm, this, bytes)
+}
+
+//@ java/util/zip/CRC32.update([B)V
+//@ java/util/zip/CRC32C.update([B)V
+//@ java/util/zip/Adler32.update([B)V
+pub fn checksum_array(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    let bytes = try byte_array(vm, from)
+    try sum_on(mut vm, this, bytes)
+}
+
+//@ java/util/zip/Checksum.update([B)V
+pub fn checksum_any(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    let n = try vm.array_length(from)
+    try (vm.hooks.checksum)(mut vm, this, from, 0, n)
+}
+
+//@ java/util/zip/CRC32.update(Ljava/nio/ByteBuffer;)V
+//@ java/util/zip/CRC32C.update(Ljava/nio/ByteBuffer;)V
+//@ java/util/zip/Adler32.update(Ljava/nio/ByteBuffer;)V
+pub fn checksum_buffer(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    let bytes = try take_from_buffer(mut vm, from, i32.MAX)
+    try sum_on(mut vm, this, bytes)
+}
+
+// `CheckedInputStream` and `CheckedOutputStream`. refs past a filter's: the Checksum.
+
+//@ java/util/zip/CheckedInputStream.<init>(Ljava/io/InputStream;Ljava/util/zip/Checksum;)V
+//@ java/util/zip/CheckedOutputStream.<init>(Ljava/io/OutputStream;Ljava/util/zip/Checksum;)V
+pub fn checked_init(vm: mut Vm, this: Ref, inner: Ref, checksum: Ref) {
+    vm.put_r(this, 0, inner)
+    vm.put_r(this, 1, checksum)
+}
+
+//@ java/util/zip/CheckedInputStream.getChecksum()Ljava/util/zip/Checksum;
+//@ java/util/zip/CheckedOutputStream.getChecksum()Ljava/util/zip/Checksum;
+pub fn get_checksum(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ java/util/zip/CheckedInputStream.read([BII)I
+pub fn checked_read(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
+    let inner = try vm.get_r(this, 0)
+    let n = try (vm.hooks.read_bytes)(mut vm, inner, to, off, len)
+    if n > 0 {
+        let checksum = vm.peek_r(this, 1)
+        try (vm.hooks.checksum)(mut vm, checksum, to, off, n)
+    }
+    return n
+}
+
+//@ java/util/zip/CheckedInputStream.read()I
+pub fn checked_read_byte(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let one = try vm.new_bytes(BYTE_ARRAY, 1)
+    let n = try checked_read(mut vm, this, one, 0, 1)
+    return if n <= 0 { -1 } else { (try vm.load_b(one, 0)) & 0xFF }
+}
+
+//@ java/util/zip/CheckedOutputStream.write([BII)V
+pub fn checked_write(vm: mut Vm, this: Ref, from: Ref, off: i32, len: i32) ! Thrown {
+    let inner = try vm.get_r(this, 0)
+    try (vm.hooks.write_bytes)(mut vm, inner, from, off, len)
+    let checksum = vm.peek_r(this, 1)
+    try (vm.hooks.checksum)(mut vm, checksum, from, off, len)
+}
+
+//@ java/util/zip/CheckedOutputStream.write(I)V
+pub fn checked_write_byte(vm: mut Vm, this: Ref, b: i32) ! Thrown {
+    let one = vm.new_with(BYTE_ARRAY, Data.Bytes([i8.wrap(b)]))
+    try checked_write(mut vm, this, one, 0, 1)
+}
+
+// `Inflater`. Its payload is a `jrt.inflate.Inflate`. prims: whether it's raw, and whether it's ended.
+
+//@ java/util/zip/Inflater.<init>(Z)V
+pub fn inflater_init_raw(vm: mut Vm, this: Ref, raw: bool) {
+    vm.put_i(this, 0, if raw { 1 } else { 0 })
+    vm.set_data(this, Data.Inflating(Box(Inflate { raw })))
+}
+
+//@ java/util/zip/Inflater.<init>()V
+pub fn inflater_init(vm: mut Vm, this: Ref) {
+    inflater_init_raw(mut vm, this, false)
+}
+
+fn need_open(vm: mut Vm, this: Ref, at: usize, what: str) ! Thrown {
+    if (try vm.get_i(this, at)) != 0 {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "{what} has been closed")
+    }
+}
+
+//@ java/util/zip/Inflater.reset()V
+pub fn inflater_reset(vm: mut Vm, this: Ref) ! Thrown {
+    try need_open(mut vm, this, 1, "Inflater")
+    let raw = vm.peek_i(this, 0) != 0
+    inflater_init_raw(mut vm, this, raw)
+}
+
+//@ java/util/zip/Inflater.end()V
+pub fn inflater_end(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, 1, 1)
+    vm.set_data(this, Data.Nothing)
+}
+
+fn feed(vm: mut Vm, this: Ref, bytes: List<u8>) ! Thrown {
+    try need_open(mut vm, this, 1, "Inflater")
+    if let Inflating(z) = mut vm.objects[this.page()].value[this.slot()].data {
+        z.value.add(bytes)
+    }
+}
+
+//@ java/util/zip/Inflater.setInput([BII)V
+pub fn inflater_input_part(vm: mut Vm, this: Ref, from: Ref, off: i32, len: i32) ! Thrown {
+    let bytes = try part_of(mut vm, from, off, len)
+    try feed(mut vm, this, bytes)
+}
+
+//@ java/util/zip/Inflater.setInput([B)V
+pub fn inflater_input(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    let bytes = try byte_array(vm, from)
+    try feed(mut vm, this, bytes)
+}
+
+//@ java/util/zip/Inflater.setInput(Ljava/nio/ByteBuffer;)V
+pub fn inflater_input_buffer(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    let bytes = try take_from_buffer(mut vm, from, i32.MAX)
+    try feed(mut vm, this, bytes)
+}
+
+fn inflated(vm: mut Vm, this: Ref, n: i32) -> List<u8> ! Thrown {
+    try need_open(mut vm, this, 1, "Inflater")
+    var out: List<u8> = []
+    var why = ""
+    if let Inflating(z) = mut vm.objects[this.page()].value[this.slot()].data {
+        if let Bad(text) = z.value.go_on(usize.wrap(n)) {
+            why = text
+        }
+        out = z.value.take(usize.wrap(n))
+    }
+    // What came before the mistake is given first.
+    if not why.is_empty() and out.is_empty() {
+        fail vm.raise(DATA_FORMAT_EXCEPTION, why)
+    }
+    return out
+}
+
+//@ java/util/zip/Inflater.inflate([BII)I
+pub fn inflate_part(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
+    try check_part(mut vm, to, off, len)
+    let out = try inflated(mut vm, this, len)
+    put_in(mut vm, to, off, out)
+    return i32.wrap(out.len())
+}
+
+//@ java/util/zip/Inflater.inflate([B)I
+pub fn inflate_array(vm: mut Vm, this: Ref, to: Ref) -> i32 ! Thrown {
+    let n = try vm.array_length(to)
+    return try inflate_part(mut vm, this, to, 0, n)
+}
+
+//@ java/util/zip/Inflater.inflate(Ljava/nio/ByteBuffer;)I
+pub fn inflate_buffer(vm: mut Vm, this: Ref, to: Ref) -> i32 ! Thrown {
+    let n = try remaining(vm, to)
+    let out = try inflated(mut vm, this, n)
+    try give_bytes(mut vm, to, out)
+    return i32.wrap(out.len())
+}
+
+// What there is to say about an inflater: what's left, whether it's finished, whether it wants a dictionary and
+// which, and how much has gone in and come out.
+struct State {
+    left: usize = 0
+    done: bool = false
+    wants: bool = false
+    asks: u32 = 0
+    fed: i64 = 0
+    made: i64 = 0
+}
+
+fn state_of(vm: mut Vm, this: Ref) -> State ! Thrown {
+    try need_open(mut vm, this, 1, "Inflater")
+    var s = State()
+    if let Inflating(z) = vm.objects[this.page()].value[this.slot()].data {
+        s = State { left: z.value.remaining(), done: z.value.is_done(), wants: z.value.wants_dictionary, asks: z.value.asks, fed: z.value.total_in, made: z.value.total_out }
+    }
+    return s
+}
+
+//@ java/util/zip/Inflater.needsInput()Z
+pub fn inflater_needs_input(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try state_of(mut vm, this)).left == 0
+}
+
+//@ java/util/zip/Inflater.finished()Z
+pub fn inflater_finished(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try state_of(mut vm, this)).done
+}
+
+//@ java/util/zip/Inflater.needsDictionary()Z
+pub fn inflater_needs_dictionary(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try state_of(mut vm, this)).wants
+}
+
+//@ java/util/zip/Inflater.getRemaining()I
+pub fn inflater_remaining(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try state_of(mut vm, this)).left)
+}
+
+//@ java/util/zip/Inflater.getTotalIn()I
+pub fn inflater_total_in(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try inflater_bytes_read(mut vm, this))
+}
+
+//@ java/util/zip/Inflater.getBytesRead()J
+pub fn inflater_bytes_read(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let s = try state_of(mut vm, this)
+    return s.fed - i64.wrap(s.left)
+}
+
+//@ java/util/zip/Inflater.getTotalOut()I
+pub fn inflater_total_out(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try state_of(mut vm, this)).made)
+}
+
+//@ java/util/zip/Inflater.getBytesWritten()J
+pub fn inflater_bytes_written(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return (try state_of(mut vm, this)).made
+}
+
+//@ java/util/zip/Inflater.getAdler()I
+pub fn inflater_adler(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let s = try state_of(mut vm, this)
+    if s.wants {
+        return i32.wrap(s.asks)
+    }
+    if let Inflating(z) = mut vm.objects[this.page()].value[this.slot()].data {
+        return i32.wrap(z.value.checksum())
+    }
+    return 1
+}
+
+//@ java/util/zip/Inflater.setDictionary([B)V
+pub fn inflater_dictionary(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    let bytes = try byte_array(vm, from)
+    try need_open(mut vm, this, 1, "Inflater")
+    var is_right = true
+    if let Inflating(z) = mut vm.objects[this.page()].value[this.slot()].data {
+        is_right = z.value.give_dictionary(bytes)
+    }
+    if not is_right {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+}
+
+// `Deflater`. Its payload is the input it holds. refs: what's ready, a byte[]. prims: its level, whether it's raw,
+// whether it's ended, whether `finish` was called, whether all of it is ready, how much of that is taken, and how
+// much has gone in and come out.
+const D_READY: usize = 0
+
+const D_ENDED: usize = 2
+const D_FINISH: usize = 3
+const D_DONE: usize = 4
+const D_TAKEN: usize = 5
+const D_IN: usize = 6
+const D_OUT: usize = 7
+const D_STARTED: usize = 8
+const D_SUM: usize = 9
+
+//@ java/util/zip/Deflater.<init>(IZ)V
+pub fn deflater_init_raw(vm: mut Vm, this: Ref, level: i32, raw: bool) ! Thrown {
+    if level < -1 or level > 9 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    vm.put_i(this, LEVEL, level)
+    vm.put_i(this, RAW, if raw { 1 } else { 0 })
+    start_over(mut vm, this)
+}
+
+//@ java/util/zip/Deflater.<init>(I)V
+pub fn deflater_init_level(vm: mut Vm, this: Ref, level: i32) ! Thrown {
+    try deflater_init_raw(mut vm, this, level, false)
+}
+
+//@ java/util/zip/Deflater.<init>()V
+pub fn deflater_init(vm: mut Vm, this: Ref) ! Thrown {
+    try deflater_init_raw(mut vm, this, -1, false)
+}
+
+fn start_over(vm: mut Vm, this: Ref) {
+    vm.set_data(this, Data.Bytes([]))
+    let ready = vm.new_with(BYTE_ARRAY, Data.Bytes([]))
+    vm.put_r(this, D_READY, ready)
+    for at in [D_FINISH, D_DONE, D_TAKEN, D_IN, D_OUT, D_STARTED] {
+        vm.put_l(this, at, 0)
+    }
+    vm.put_l(this, D_SUM, 1)
+}
+
+//@ java/util/zip/Deflater.reset()V
+pub fn deflater_reset(vm: mut Vm, this: Ref) ! Thrown {
+    try need_open(mut vm, this, D_ENDED, "Deflater")
+    start_over(mut vm, this)
+}
+
+//@ java/util/zip/Deflater.end()V
+pub fn deflater_end(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, D_ENDED, 1)
+    vm.set_data(this, Data.Nothing)
+}
+
+//@ java/util/zip/Deflater.setLevel(I)V
+pub fn deflater_level(vm: mut Vm, this: Ref, level: i32) ! Thrown {
+    if level < -1 or level > 9 {
+        fail illegal(mut vm, "invalid compression level")
+    }
+    try vm.set_i(this, LEVEL, level)
+}
+
+//@ java/util/zip/Deflater.setStrategy(I)V
+pub fn deflater_strategy(vm: mut Vm, this: Ref, strategy: i32) ! Thrown {
+    // Another way to look for repeats. What comes out is inflated to the same.
+    try vm.not_null(this)
+    if strategy < 0 or strategy > 2 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+}
+
+fn deflater_feed(vm: mut Vm, this: Ref, bytes: List<u8>) ! Thrown {
+    try need_open(mut vm, this, D_ENDED, "Deflater")
+    if let Bytes(xs) = mut vm.objects[this.page()].value[this.slot()].data {
+        xs.extend(signed(bytes))
+    }
+    let had = vm.peek_l(this, D_IN)
+    vm.put_l(this, D_IN, had + i64.wrap(bytes.len()))
+    let sum = adler_on(u32.wrap(vm.peek_l(this, D_SUM)), bytes, 0)
+    vm.put_l(this, D_SUM, i64(sum))
+}
+
+//@ java/util/zip/Deflater.setInput([BII)V
+pub fn deflater_input_part(vm: mut Vm, this: Ref, from: Ref, off: i32, len: i32) ! Thrown {
+    let bytes = try part_of(mut vm, from, off, len)
+    try deflater_feed(mut vm, this, bytes)
+}
+
+//@ java/util/zip/Deflater.setInput([B)V
+pub fn deflater_input(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    let bytes = try byte_array(vm, from)
+    try deflater_feed(mut vm, this, bytes)
+}
+
+//@ java/util/zip/Deflater.setInput(Ljava/nio/ByteBuffer;)V
+pub fn deflater_input_buffer(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    let bytes = try take_from_buffer(mut vm, from, i32.MAX)
+    try deflater_feed(mut vm, this, bytes)
+}
+
+//@ java/util/zip/Deflater.finish()V
+pub fn deflater_finish(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, D_FINISH, 1)
+}
+
+//@ java/util/zip/Deflater.needsInput()Z
+pub fn deflater_needs_input(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    // What it's been given it has taken, though nothing comes out before the end or a flush.
+    try need_open(mut vm, this, D_ENDED, "Deflater")
+    return true
+}
+
+//@ java/util/zip/Deflater.finished()Z
+pub fn deflater_finished(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try need_open(mut vm, this, D_ENDED, "Deflater")
+    return vm.peek_i(this, D_DONE) != 0 and ready_left(vm, this) == 0
+}
+
+fn ready_left(vm: Vm, this: Ref) -> i32 {
+    let ready = vm.peek_r(this, D_READY)
+    if let Bytes(xs) = vm.objects[ready.page()].value[ready.slot()].data {
+        return i32.wrap(xs.len()) - vm.peek_i(this, D_TAKEN)
+    }
+    return 0
+}
+
+fn add_ready(vm: mut Vm, this: Ref, bytes: List<u8>) {
+    let ready = vm.peek_r(this, D_READY)
+    let taken = usize.wrap(vm.peek_i(this, D_TAKEN))
+    vm.put_i(this, D_TAKEN, 0)
+    if let Bytes(xs) = mut vm.objects[ready.page()].value[ready.slot()].data {
+        var all = xs[taken..].copy()
+        all.extend(signed(bytes))
+        xs.clear()
+        xs.extend(all)
+    }
+}
+
+fn held_input(vm: mut Vm, this: Ref) -> List<u8> {
+    var out: List<u8> = []
+    if let Bytes(xs) = mut vm.objects[this.page()].value[this.slot()].data {
+        out = unsigned(xs)
+        xs.clear()
+    }
+    return out
+}
+
+// Makes what there is to give ready: all of it once it's finished, or what's come so far for a flush.
+fn make_ready(vm: mut Vm, this: Ref, flush: bool) {
+    if vm.peek_i(this, D_DONE) != 0 {
+        return
+    }
+    let raw = vm.peek_i(this, RAW) != 0
+    let level = vm.peek_i(this, LEVEL)
+    let is_first = vm.peek_i(this, D_STARTED) == 0
+    let ends = vm.peek_i(this, D_FINISH) != 0
+    if not ends and not flush {
+        return
+    }
+    let input = held_input(mut vm, this)
+    let how = u32.wrap(if level < 0 { 6 } else { level })
+    if ends and is_first {
+        vm.put_i(this, D_DONE, 1)
+        let all = compress(input, if raw { Format.Raw } else { Format.Zlib }, how)
+        add_ready(mut vm, this, all)
+        return
+    }
+    // A flush in the middle has to end at a whole byte with the stream still open. Blocks that aren't compressed do.
+    var out: List<u8> = []
+    if is_first and not raw {
+        out = [0x78, if how < 2 { 0x01 } else if how < 6 { 0x5E } else if how == 6 { 0x9C } else { 0xDA }]
+    }
+    vm.put_i(this, D_STARTED, 1)
+    if ends {
+        out.extend(compress(input, Format.Raw, how))
+        vm.put_i(this, D_DONE, 1)
+        if not raw {
+            let sum = u32.wrap(vm.peek_l(this, D_SUM))
+            out.extend([u8.wrap(sum >> 24), u8.wrap(sum >> 16), u8.wrap(sum >> 8), u8.wrap(sum)])
+        }
+    } else {
+        var at: usize = 0
+        while at < input.len() {
+            let n = (input.len() - at).min(65535)
+            out.extend([0, u8.wrap(n), u8.wrap(n >> 8), u8.wrap(~n), u8.wrap(~n >> 8)])
+            out.extend(input[at..at + n])
+            at += n
+        }
+        out.extend([0, 0, 0, 0xFF, 0xFF])
+    }
+    add_ready(mut vm, this, out)
+}
+
+fn deflated(vm: mut Vm, this: Ref, n: i32, flush: bool) -> List<u8> ! Thrown {
+    try need_open(mut vm, this, D_ENDED, "Deflater")
+    var has_input = false
+    if let Bytes(xs) = vm.objects[this.page()].value[this.slot()].data {
+        has_input = not xs.is_empty()
+    }
+    // A flush with nothing new to flush gives nothing, or the caller would never be done.
+    if vm.peek_i(this, D_FINISH) != 0 or (flush and has_input) {
+        make_ready(mut vm, this, flush)
+    }
+    let count = ready_left(vm, this).min(n)
+    let from = vm.peek_i(this, D_TAKEN)
+    let ready = vm.peek_r(this, D_READY)
+    var out: List<u8> = []
+    if let Bytes(xs) = vm.objects[ready.page()].value[ready.slot()].data {
+        out = unsigned(xs[usize.wrap(from)..usize.wrap(from + count)])
+    }
+    vm.put_i(this, D_TAKEN, from + count)
+    let made = vm.peek_l(this, D_OUT)
+    vm.put_l(this, D_OUT, made + i64(count))
+    return out
+}
+
+//@ java/util/zip/Deflater.deflate([BIII)I
+pub fn deflate_flush(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32, flush: i32) -> i32 ! Thrown {
+    try check_part(mut vm, to, off, len)
+    if flush < 0 or flush > 3 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    let out = try deflated(mut vm, this, len, flush != 0)
+    put_in(mut vm, to, off, out)
+    return i32.wrap(out.len())
+}
+
+//@ java/util/zip/Deflater.deflate([BII)I
+pub fn deflate_part(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
+    return try deflate_flush(mut vm, this, to, off, len, 0)
+}
+
+//@ java/util/zip/Deflater.deflate([B)I
+pub fn deflate_array(vm: mut Vm, this: Ref, to: Ref) -> i32 ! Thrown {
+    let n = try vm.array_length(to)
+    return try deflate_flush(mut vm, this, to, 0, n, 0)
+}
+
+//@ java/util/zip/Deflater.getTotalIn()I
+pub fn deflater_total_in(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try vm.get_l(this, D_IN))
+}
+
+//@ java/util/zip/Deflater.getBytesRead()J
+pub fn deflater_bytes_read(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, D_IN)
+}
+
+//@ java/util/zip/Deflater.getTotalOut()I
+pub fn deflater_total_out(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try vm.get_l(this, D_OUT))
+}
+
+//@ java/util/zip/Deflater.getBytesWritten()J
+pub fn deflater_bytes_written(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, D_OUT)
+}
+
+//@ java/util/zip/Deflater.getAdler()I
+pub fn deflater_adler(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try vm.get_l(this, D_SUM))
+}
+
+// `ZipEntry`. refs: its name, its comment and its extra bytes, a byte[], each of these two null if there's none.
+// prims: the method, the flags, the time as DOS has it, the checksum, the packed size, the size, where it starts,
+// and its time in milliseconds or -1. What isn't known is -1.
+const E_NAME: usize = 0
+const E_COMMENT: usize = 1
+const E_EXTRA: usize = 2
+const E_METHOD: usize = 0
+const E_FLAGS: usize = 1
+const E_TIME: usize = 2
+const E_CRC: usize = 3
+const E_PACKED: usize = 4
+const E_SIZE: usize = 5
+const E_AT: usize = 6
+const E_MILLIS: usize = 7
+
+fn blank(vm: mut Vm, this: Ref) {
+    for at in [E_METHOD, E_CRC, E_PACKED, E_SIZE, E_MILLIS] {
+        vm.put_l(this, at, -1)
+    }
+}
+
+pub fn new_entry(vm: mut Vm, class: i32, e: Entry) -> Ref {
+    let o = vm.new_object(class)
+    let name = vm.new_text(e.name.copy())
+    vm.put_r(o, E_NAME, name)
+    if not e.comment.is_empty() {
+        let comment = vm.new_text(e.comment.copy())
+        vm.put_r(o, E_COMMENT, comment)
+    }
+    if not e.extra.is_empty() {
+        let extra = vm.new_with(BYTE_ARRAY, Data.Bytes(signed(e.extra)))
+        vm.put_r(o, E_EXTRA, extra)
+    }
+    vm.put_i(o, E_METHOD, e.method)
+    vm.put_i(o, E_FLAGS, e.flags)
+    vm.put_l(o, E_TIME, i64(e.time))
+    vm.put_l(o, E_CRC, e.crc)
+    vm.put_l(o, E_PACKED, e.packed)
+    vm.put_l(o, E_SIZE, e.size)
+    vm.put_l(o, E_AT, i64.wrap(e.at))
+    vm.put_l(o, E_MILLIS, -1)
+    return o
+}
+
+fn entry_of(vm: Vm, o: Ref) -> Entry ! Thrown {
+    let comment = vm.peek_r(o, E_COMMENT)
+    let extra = vm.peek_r(o, E_EXTRA)
+    return Entry {
+        name: try vm.text(try vm.get_r(o, E_NAME)),
+        method: vm.peek_i(o, E_METHOD),
+        flags: vm.peek_i(o, E_FLAGS),
+        time: u32.wrap(vm.peek_l(o, E_TIME)),
+        crc: vm.peek_l(o, E_CRC),
+        packed: vm.peek_l(o, E_PACKED),
+        size: vm.peek_l(o, E_SIZE),
+        extra: if extra == NULL { [] } else { try byte_array(vm, extra) },
+        comment: if comment == NULL { "" } else { try vm.text(comment) },
+        at: usize.wrap(vm.peek_l(o, E_AT)),
+    }
+}
+
+//@ java/util/zip/ZipEntry.<init>(Ljava/lang/String;)V
+//@ java/util/jar/JarEntry.<init>(Ljava/lang/String;)V
+pub fn entry_init(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    if (try vm.text(name)).len() > 65535 {
+        fail illegal(mut vm, "entry name too long")
+    }
+    blank(mut vm, this)
+    vm.put_r(this, E_NAME, name)
+}
+
+//@ java/util/zip/ZipEntry.<init>(Ljava/util/zip/ZipEntry;)V
+//@ java/util/jar/JarEntry.<init>(Ljava/util/zip/ZipEntry;)V
+//@ java/util/jar/JarEntry.<init>(Ljava/util/jar/JarEntry;)V
+pub fn entry_init_from(vm: mut Vm, this: Ref, other: Ref) ! Thrown {
+    try vm.not_null(other)
+    for at in [E_NAME, E_COMMENT, E_EXTRA] {
+        let v = vm.peek_r(other, at)
+        vm.put_r(this, at, v)
+    }
+    for at in [E_METHOD, E_FLAGS, E_TIME, E_CRC, E_PACKED, E_SIZE, E_AT, E_MILLIS] {
+        let v = vm.peek_l(other, at)
+        vm.put_l(this, at, v)
+    }
+}
+
+//@ java/util/zip/ZipEntry.getName()Ljava/lang/String;
+//@ java/util/zip/ZipEntry.toString()Ljava/lang/String;
+//@ java/util/jar/JarEntry.getRealName()Ljava/lang/String;
+pub fn entry_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, E_NAME)
+}
+
+//@ java/util/zip/ZipEntry.isDirectory()Z
+pub fn entry_folder(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.text(try vm.get_r(this, E_NAME))).ends_with("/")
+}
+
+//@ java/util/zip/ZipEntry.getSize()J
+pub fn entry_size(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, E_SIZE)
+}
+
+//@ java/util/zip/ZipEntry.setSize(J)V
+pub fn entry_set_size(vm: mut Vm, this: Ref, size: i64) ! Thrown {
+    if size < 0 {
+        fail illegal(mut vm, "invalid entry size")
+    }
+    try vm.set_l(this, E_SIZE, size)
+}
+
+//@ java/util/zip/ZipEntry.getCompressedSize()J
+pub fn entry_packed(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, E_PACKED)
+}
+
+//@ java/util/zip/ZipEntry.setCompressedSize(J)V
+pub fn entry_set_packed(vm: mut Vm, this: Ref, size: i64) ! Thrown {
+    try vm.set_l(this, E_PACKED, size)
+}
+
+//@ java/util/zip/ZipEntry.getCrc()J
+pub fn entry_crc(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, E_CRC)
+}
+
+//@ java/util/zip/ZipEntry.setCrc(J)V
+pub fn entry_set_crc(vm: mut Vm, this: Ref, crc: i64) ! Thrown {
+    if crc < 0 or crc > 0xFFFFFFFF {
+        fail illegal(mut vm, "invalid entry crc-32")
+    }
+    try vm.set_l(this, E_CRC, crc)
+}
+
+//@ java/util/zip/ZipEntry.getMethod()I
+pub fn entry_method(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, E_METHOD)
+}
+
+//@ java/util/zip/ZipEntry.setMethod(I)V
+pub fn entry_set_method(vm: mut Vm, this: Ref, method: i32) ! Thrown {
+    if method != STORED and method != DEFLATED {
+        fail illegal(mut vm, "invalid compression method")
+    }
+    try vm.set_i(this, E_METHOD, method)
+}
+
+//@ java/util/zip/ZipEntry.getExtra()[B
+pub fn entry_extra(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, E_EXTRA)
+}
+
+//@ java/util/zip/ZipEntry.setExtra([B)V
+pub fn entry_set_extra(vm: mut Vm, this: Ref, extra: Ref) ! Thrown {
+    if extra != NULL and (try vm.array_length(extra)) > 65535 {
+        fail illegal(mut vm, "invalid extra field length")
+    }
+    try vm.set_r(this, E_EXTRA, extra)
+}
+
+//@ java/util/zip/ZipEntry.getComment()Ljava/lang/String;
+pub fn entry_comment(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, E_COMMENT)
+}
+
+//@ java/util/zip/ZipEntry.setComment(Ljava/lang/String;)V
+pub fn entry_set_comment(vm: mut Vm, this: Ref, comment: Ref) ! Thrown {
+    try vm.set_r(this, E_COMMENT, comment)
+}
+
+// DOS keeps a time by the clock on the wall, in steps of two seconds, from 1980 on.
+
+fn dos_time(vm: mut Vm, ms: i64) -> i64 ! Thrown {
+    let zone = try zone_default(mut vm)
+    let seconds = ms.floor_div(1000)
+    let c = civil(seconds + i64(try offset_at(vm, zone, seconds)), 0)
+    if c.year < 1980 {
+        return 1 << 21 | 1 << 16
+    }
+    return (c.year - 1980) << 25 | i64(c.month) << 21 | i64(c.day) << 16 | i64(c.hour) << 11 | i64(c.minute) << 5 | i64(c.second >> 1)
+}
+
+fn from_dos(vm: mut Vm, t: i64) -> i64 ! Thrown {
+    let zone = try zone_default(mut vm)
+    let days = days_to((t >> 25 & 127) + 1980, i32.wrap(t >> 21 & 15), i32.wrap(t >> 16 & 31))
+    let clock = days * 86400 + (t >> 11 & 31) * 3600 + (t >> 5 & 63) * 60 + (t & 31) * 2
+    let ahead = try offset_at(vm, zone, clock - i64(try offset_at(vm, zone, clock)))
+    return (clock - i64(ahead)) * 1000
+}
+
+//@ java/util/zip/ZipEntry.getTime()J
+pub fn entry_time(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let exact = try vm.get_l(this, E_MILLIS)
+    if exact != -1 {
+        return exact
+    }
+    let t = vm.peek_l(this, E_TIME)
+    return if t == 0 { -1 } else { try from_dos(mut vm, t) }
+}
+
+//@ java/util/zip/ZipEntry.setTime(J)V
+pub fn entry_set_time(vm: mut Vm, this: Ref, ms: i64) ! Thrown {
+    try vm.not_null(this)
+    let t = try dos_time(mut vm, ms)
+    vm.put_l(this, E_TIME, t)
+    vm.put_l(this, E_MILLIS, ms)
+}
+
+//@ java/util/zip/ZipEntry.getLastModifiedTime()Ljava/nio/file/attribute/FileTime;
+pub fn entry_modified(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let ms = try entry_time(mut vm, this)
+    return if ms == -1 { NULL } else { time_at(mut vm, ms) }
+}
+
+//@ java/util/zip/ZipEntry.setLastModifiedTime(Ljava/nio/file/attribute/FileTime;)Ljava/util/zip/ZipEntry;
+pub fn entry_set_modified(vm: mut Vm, this: Ref, time: Ref) -> Ref ! Thrown {
+    let ms = try time_to_millis(vm, time)
+    try entry_set_time(mut vm, this, ms)
+    return this
+}
+
+//@ java/util/zip/ZipEntry.hashCode()I
+pub fn entry_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.text(try vm.get_r(this, E_NAME))).java_hash()
+}
+
+//@ java/util/zip/ZipEntry.clone()Ljava/lang/Object;
+pub fn entry_clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = try vm.class_of(this)
+    let made = vm.new_object(class)
+    try entry_init_from(mut vm, made, this)
+    return made
+}
+
+// `ZipFile`. refs: its path as it was given, and its entries by their names, in order. Its payload is the whole
+// file. prims: whether it's closed. refs past those: its comment.
+const F_PATH: usize = 0
+const F_ENTRIES: usize = 1
+const F_COMMENT: usize = 2
+
+fn open_zip(vm: mut Vm, this: Ref, path: String) ! Thrown {
+    if at_path(vm, path) == none {
+        // `ZipFile` asks for the file's attributes first, and says what that does.
+        fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, path, "", "")
+    }
+    let bytes = try read_file(mut vm, path)
+    var all: List<Entry> = []
+    var note = String()
+    match directory(bytes) {
+        ok((entries, comment)) => {
+            all = entries
+            note = comment
+        },
+        err(why) => fail zip_failure(mut vm, why),
+    }
+    let text = vm.new_text(path.copy())
+    vm.put_r(this, F_PATH, text)
+    if not note.is_empty() {
+        let comment = vm.new_text(note)
+        vm.put_r(this, F_COMMENT, comment)
+    }
+    let table = new_table(mut vm, LINKED_HASH_MAP, true)
+    vm.put_r(this, F_ENTRIES, table)
+    let class = if vm.is_a(this, JAR_FILE) { JAR_ENTRY } else { ZIP_ENTRY }
+    for e in all {
+        let made = new_entry(mut vm, class, e)
+        let name = vm.peek_r(made, E_NAME)
+        _ = try table_put(mut vm, table, name, made)
+    }
+    vm.set_data(this, Data.Bytes(signed(bytes)))
+}
+
+//@ java/util/zip/ZipFile.<init>(Ljava/io/File;)V
+//@ java/util/jar/JarFile.<init>(Ljava/io/File;)V
+pub fn zip_init(vm: mut Vm, this: Ref, file: Ref) ! Thrown {
+    let path = try file_path(vm, file)
+    try open_zip(mut vm, this, path)
+}
+
+//@ java/util/zip/ZipFile.<init>(Ljava/lang/String;)V
+//@ java/util/jar/JarFile.<init>(Ljava/lang/String;)V
+pub fn zip_init_text(vm: mut Vm, this: Ref, path: Ref) ! Thrown {
+    let text = try vm.text(path)
+    try open_zip(mut vm, this, text)
+}
+
+//@ java/util/zip/ZipFile.<init>(Ljava/io/File;I)V
+pub fn zip_init_mode(vm: mut Vm, this: Ref, file: Ref, mode: i32) ! Thrown {
+    // 1 to read it, and 4 more to delete it once it's closed.
+    if mode != 1 and mode != 5 {
+        fail illegal(mut vm, "Illegal mode: 0x{mode:x}")
+    }
+    try zip_init(mut vm, this, file)
+    if mode == 5 {
+        let path = try file_path(vm, file)
+        let at = host_path(vm, path)
+        _ = disk_delete_file(mut vm, at)
+    }
+}
+
+//@ java/util/jar/JarFile.<init>(Ljava/io/File;ZI)V
+pub fn jar_init_mode(vm: mut Vm, this: Ref, file: Ref, _verify: bool, mode: i32) ! Thrown {
+    try zip_init_mode(mut vm, this, file, mode)
+}
+
+//@ java/util/jar/JarFile.<init>(Ljava/io/File;Z)V
+pub fn jar_init_verify(vm: mut Vm, this: Ref, file: Ref, _verify: bool) ! Thrown {
+    try zip_init(mut vm, this, file)
+}
+
+//@ java/util/zip/ZipFile.<init>(Ljava/io/File;Ljava/nio/charset/Charset;)V
+pub fn zip_init_charset(vm: mut Vm, this: Ref, file: Ref, _charset: Ref) ! Thrown {
+    try zip_init(mut vm, this, file)
+}
+
+//@ java/util/jar/JarFile.<init>(Ljava/lang/String;Z)V
+pub fn zip_init_text_verify(vm: mut Vm, this: Ref, path: Ref, _verify: bool) ! Thrown {
+    try zip_init_text(mut vm, this, path)
+}
+
+fn need_zip(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, 0)) != 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "zip file closed")
+    }
+}
+
+/// The entry of that name, or of the folder of that name, or null.
+pub fn find_entry(vm: mut Vm, this: Ref, name: String) -> Ref ! Thrown {
+    try need_zip(mut vm, this)
+    let table = vm.peek_r(this, F_ENTRIES)
+    let key = vm.new_text(name.copy())
+    let had = try table_get(mut vm, table, key)
+    if had != NULL or name.ends_with("/") {
+        return had
+    }
+    let folder = vm.new_text("{name}/")
+    return try table_get(mut vm, table, folder)
+}
+
+//@ java/util/zip/ZipFile.getEntry(Ljava/lang/String;)Ljava/util/zip/ZipEntry;
+//@ java/util/jar/JarFile.getJarEntry(Ljava/lang/String;)Ljava/util/jar/JarEntry;
+pub fn zip_entry(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    return try find_entry(mut vm, this, text)
+}
+
+fn all_entries(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try need_zip(mut vm, this)
+    var all: List<Ref> = []
+    for (_, e) in try table_entries(vm, vm.peek_r(this, F_ENTRIES)) {
+        all.push(e)
+    }
+    return vm.new_list(all)
+}
+
+//@ java/util/zip/ZipFile.entries()Ljava/util/Enumeration;
+//@ java/util/jar/JarFile.entries()Ljava/util/Enumeration;
+pub fn zip_entries(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try all_entries(mut vm, this)
+    return try enumeration(mut vm, all)
+}
+
+//@ java/util/zip/ZipFile.stream()Ljava/util/stream/Stream;
+//@ java/util/jar/JarFile.stream()Ljava/util/stream/Stream;
+//@ java/util/jar/JarFile.versionedStream()Ljava/util/stream/Stream;
+pub fn zip_stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try all_entries(mut vm, this)
+    return try (vm.hooks.stream)(mut vm, all)
+}
+
+//@ java/util/zip/ZipFile.size()I
+pub fn zip_size(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try need_zip(mut vm, this)
+    return i32.wrap((try table_entries(vm, vm.peek_r(this, F_ENTRIES))).len())
+}
+
+//@ java/util/zip/ZipFile.getName()Ljava/lang/String;
+pub fn zip_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, F_PATH)
+}
+
+//@ java/util/zip/ZipFile.getComment()Ljava/lang/String;
+pub fn zip_comment(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try need_zip(mut vm, this)
+    return vm.peek_r(this, F_COMMENT)
+}
+
+/// What's in an entry of a `ZipFile`.
+pub fn entry_content(vm: mut Vm, this: Ref, entry: Ref) -> List<u8> ! Thrown {
+    let e = try entry_of(vm, entry)
+    let all = try byte_array(vm, this)
+    match content(all, e) {
+        ok(bytes) => return bytes,
+        err(why) => fail zip_failure(mut vm, why),
+    }
+}
+
+//@ java/util/zip/ZipFile.getInputStream(Ljava/util/zip/ZipEntry;)Ljava/io/InputStream;
+pub fn zip_input(vm: mut Vm, this: Ref, entry: Ref) -> Ref ! Thrown {
+    try vm.not_null(entry)
+    // It's found by its name, so an entry of another file does too.
+    let name = try vm.text(try vm.get_r(entry, E_NAME))
+    let found = try find_entry(mut vm, this, name)
+    if found == NULL {
+        return NULL
+    }
+    let bytes = try entry_content(mut vm, this, found)
+    return new_input(mut vm, bytes)
+}
+
+//@ java/util/zip/ZipFile.close()V
+pub fn zip_close(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, 0, 1)
+    vm.set_data(this, Data.Nothing)
+}
+
+// `ZipInputStream`, on top of what an InflaterInputStream has: refs past the stream: the entry it's at, and what's
+// in that, a byte[]. Its payload is all of the zip. prims past the filter's: where it is in the zip, how far the entry
+// is read, whether it's at an entry, and whether what's in it is known yet.
+const I_ENTRY: usize = 2
+const I_BYTES: usize = 3
+const I_AT: usize = 4
+const I_READ: usize = 5
+const I_OPEN: usize = 6
+const I_READY: usize = 3
+const I_CLOSED: usize = 2
+
+//@ java/util/zip/ZipInputStream.<init>(Ljava/io/InputStream;)V
+pub fn zip_in_init(vm: mut Vm, this: Ref, inner: Ref) ! Thrown {
+    try vm.not_null(inner)
+    vm.put_r(this, 0, inner)
+}
+
+//@ java/util/zip/ZipInputStream.<init>(Ljava/io/InputStream;Ljava/nio/charset/Charset;)V
+pub fn zip_in_init_charset(vm: mut Vm, this: Ref, inner: Ref, _charset: Ref) ! Thrown {
+    try zip_in_init(mut vm, this, inner)
+}
+
+fn need_stream(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, I_CLOSED)) != 0 {
+        fail vm.raise(IOEXCEPTION, "Stream closed")
+    }
+    if vm.peek_i(this, I_READY) == 0 {
+        let inner = vm.peek_r(this, 0)
+        let bytes = try drain(mut vm, inner)
+        vm.set_data(this, Data.Bytes(bytes))
+        vm.put_i(this, I_READY, 1)
+    }
+}
+
+/// The next entry as an object of `class`, or null.
+pub fn next_in(vm: mut Vm, this: Ref, class: i32) -> Ref ! Thrown {
+    try need_stream(mut vm, this)
+    try finish_entry(mut vm, this)
+    let all = try byte_array(vm, this)
+    match next_entry(all, usize.wrap(vm.peek_i(this, I_AT))) {
+        ok(found) => {
+            let (e, from) = found else return NULL
+            let made = new_entry(mut vm, class, e)
+            vm.put_r(this, I_ENTRY, made)
+            vm.put_r(this, I_BYTES, NULL)
+            vm.put_l(this, I_AT, i64.wrap(from))
+            vm.put_i(this, I_READ, 0)
+            vm.put_i(this, I_OPEN, 1)
+            return made
+        },
+        err(why) => fail zip_failure(mut vm, why),
+    }
+}
+
+// Makes what's in the entry ready, and goes on to where the next one starts.
+fn open_entry(vm: mut Vm, this: Ref) ! Thrown {
+    if vm.peek_r(this, I_BYTES) != NULL {
+        return
+    }
+    let entry = vm.peek_r(this, I_ENTRY)
+    var e = try entry_of(vm, entry)
+    let all = try byte_array(vm, this)
+    match passing_content(all, mut e, usize.wrap(vm.peek_i(this, I_AT))) {
+        ok((bytes, end)) => {
+            let held = vm.new_with(BYTE_ARRAY, Data.Bytes(signed(bytes)))
+            vm.put_r(this, I_BYTES, held)
+            vm.put_l(this, I_AT, i64.wrap(end))
+            vm.put_l(entry, E_CRC, e.crc)
+            vm.put_l(entry, E_PACKED, e.packed)
+            vm.put_l(entry, E_SIZE, e.size)
+        },
+        err(why) => fail zip_failure(mut vm, why),
+    }
+}
+
+fn finish_entry(vm: mut Vm, this: Ref) ! Thrown {
+    if vm.peek_i(this, I_OPEN) != 0 {
+        try open_entry(mut vm, this)
+        vm.put_i(this, I_OPEN, 0)
+    }
+}
+
+//@ java/util/zip/ZipInputStream.getNextEntry()Ljava/util/zip/ZipEntry;
+pub fn zip_in_next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try next_in(mut vm, this, ZIP_ENTRY)
+}
+
+//@ java/util/zip/ZipInputStream.closeEntry()V
+pub fn zip_in_close_entry(vm: mut Vm, this: Ref) ! Thrown {
+    try need_stream(mut vm, this)
+    try finish_entry(mut vm, this)
+}
+
+//@ java/util/zip/ZipInputStream.read([BII)I
+pub fn zip_in_read(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
+    try need_stream(mut vm, this)
+    try check_part(mut vm, to, off, len)
+    if len == 0 {
+        return 0
+    }
+    if vm.peek_i(this, I_OPEN) == 0 {
+        return -1
+    }
+    try open_entry(mut vm, this)
+    let from = vm.peek_i(this, I_READ)
+    let held = vm.peek_r(this, I_BYTES)
+    let n = len.min((try vm.array_length(held)) - from)
+    if n <= 0 {
+        vm.put_i(this, I_OPEN, 0)
+        return -1
+    }
+    let part = try part_of(mut vm, held, from, n)
+    put_in(mut vm, to, off, part)
+    vm.put_i(this, I_READ, from + n)
+    return n
+}
+
+//@ java/util/zip/ZipInputStream.read()I
+pub fn zip_in_read_byte(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let one = try vm.new_bytes(BYTE_ARRAY, 1)
+    let n = try zip_in_read(mut vm, this, one, 0, 1)
+    return if n <= 0 { -1 } else { (try vm.load_b(one, 0)) & 0xFF }
+}
+
+//@ java/util/zip/ZipInputStream.available()I
+pub fn zip_in_available(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try need_stream(mut vm, this)
+    return vm.peek_i(this, I_OPEN)
+}
+
+//@ java/util/zip/ZipInputStream.close()V
+pub fn zip_in_close(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, I_CLOSED)) != 0 {
+        return
+    }
+    vm.put_i(this, I_CLOSED, 1)
+    vm.set_data(this, Data.Nothing)
+    let inner = vm.peek_r(this, 0)
+    try (vm.hooks.close)(mut vm, inner)
+}
+
+// `ZipOutputStream`, on top of what a DeflaterOutputStream has: refs past that: the entry it's at or null, the
+// entries before it, and the comment. Its payload is the entry's bytes so far. prims past the filter's: how much it
+// has written, the method and the level.
+const O_ENTRY: usize = 2
+const O_ENTRIES: usize = 3
+const O_COMMENT: usize = 4
+const O_CLOSED: usize = 0
+const O_AT: usize = 2
+const O_METHOD: usize = 3
+const O_LEVEL: usize = 4
+const O_FINISHED: usize = 5
+
+//@ java/util/zip/ZipOutputStream.<init>(Ljava/io/OutputStream;)V
+//@ java/util/jar/JarOutputStream.<init>(Ljava/io/OutputStream;)V
+pub fn zip_out_init(vm: mut Vm, this: Ref, inner: Ref) ! Thrown {
+    vm.put_r(this, 0, inner)
+    let table = new_table(mut vm, LINKED_HASH_MAP, true)
+    vm.put_r(this, O_ENTRIES, table)
+    vm.put_i(this, O_METHOD, DEFLATED)
+    vm.put_i(this, O_LEVEL, 6)
+    vm.set_data(this, Data.Bytes([]))
+}
+
+//@ java/util/zip/ZipOutputStream.<init>(Ljava/io/OutputStream;Ljava/nio/charset/Charset;)V
+pub fn zip_out_init_charset(vm: mut Vm, this: Ref, inner: Ref, _charset: Ref) ! Thrown {
+    try zip_out_init(mut vm, this, inner)
+}
+
+fn need_out(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, O_CLOSED)) != 0 {
+        fail vm.raise(IOEXCEPTION, "Stream closed")
+    }
+}
+
+fn write_out(vm: mut Vm, this: Ref, bytes: List<u8>) ! Thrown {
+    let inner = vm.peek_r(this, 0)
+    try put_bytes(mut vm, inner, signed(bytes))
+    let at = vm.peek_l(this, O_AT)
+    vm.put_l(this, O_AT, at + i64.wrap(bytes.len()))
+}
+
+//@ java/util/zip/ZipOutputStream.setLevel(I)V
+pub fn zip_out_level(vm: mut Vm, this: Ref, level: i32) ! Thrown {
+    if level < -1 or level > 9 {
+        fail illegal(mut vm, "invalid compression level")
+    }
+    try vm.set_i(this, O_LEVEL, if level < 0 { 6 } else { level })
+}
+
+//@ java/util/zip/ZipOutputStream.setMethod(I)V
+pub fn zip_out_method(vm: mut Vm, this: Ref, method: i32) ! Thrown {
+    if method != STORED and method != DEFLATED {
+        fail illegal(mut vm, "invalid compression method")
+    }
+    try vm.set_i(this, O_METHOD, method)
+}
+
+//@ java/util/zip/ZipOutputStream.setComment(Ljava/lang/String;)V
+pub fn zip_out_comment(vm: mut Vm, this: Ref, comment: Ref) ! Thrown {
+    if comment != NULL and (try vm.text(comment)).len() > 65535 {
+        fail illegal(mut vm, "ZIP file comment too long.")
+    }
+    try vm.set_r(this, O_COMMENT, comment)
+}
+
+//@ java/util/zip/ZipOutputStream.putNextEntry(Ljava/util/zip/ZipEntry;)V
+pub fn zip_out_next(vm: mut Vm, this: Ref, entry: Ref) ! Thrown {
+    try need_out(mut vm, this)
+    if vm.peek_r(this, O_ENTRY) != NULL {
+        try zip_out_close_entry(mut vm, this)
+    }
+    let name = try vm.get_r(entry, E_NAME)
+    if vm.peek_l(entry, E_TIME) == 0 {
+        let now = vm.host.now_millis()
+        try entry_set_time(mut vm, entry, now)
+    }
+    if vm.peek_i(entry, E_METHOD) == -1 {
+        let method = vm.peek_i(this, O_METHOD)
+        vm.put_i(entry, E_METHOD, method)
+    }
+    let table = vm.peek_r(this, O_ENTRIES)
+    if vm.peek_i(entry, E_METHOD) == STORED {
+        let size = vm.peek_l(entry, E_SIZE)
+        let packed = vm.peek_l(entry, E_PACKED)
+        if size == -1 {
+            vm.put_l(entry, E_SIZE, packed)
+        } else if packed == -1 {
+            vm.put_l(entry, E_PACKED, size)
+        } else if size != packed {
+            fail zip_failure(mut vm, "STORED entry where compressed != uncompressed size")
+        }
+        if vm.peek_l(entry, E_SIZE) == -1 or vm.peek_l(entry, E_CRC) == -1 {
+            fail zip_failure(mut vm, "STORED entry missing size, compressed size, or crc-32")
+        }
+        vm.put_i(entry, E_FLAGS, 0x800)
+    } else {
+        // Its sizes come after it, unless the entry says them all.
+        let is_known = vm.peek_l(entry, E_SIZE) != -1 and vm.peek_l(entry, E_PACKED) != -1 and vm.peek_l(entry, E_CRC) != -1
+        vm.put_i(entry, E_FLAGS, if is_known { 0x800 } else { 0x808 })
+    }
+    if (try table_get(mut vm, table, name)) != NULL {
+        let its = try vm.text(name)
+        fail zip_failure(mut vm, "duplicate entry: {its}")
+    }
+    _ = try table_put(mut vm, table, name, entry)
+    let at = vm.peek_l(this, O_AT)
+    vm.put_l(entry, E_AT, at)
+    let e = try entry_of(vm, entry)
+    try write_out(mut vm, this, local_header(e))
+    vm.put_r(this, O_ENTRY, entry)
+}
+
+//@ java/util/zip/ZipOutputStream.write([BII)V
+pub fn zip_out_write(vm: mut Vm, this: Ref, from: Ref, off: i32, len: i32) ! Thrown {
+    try need_out(mut vm, this)
+    let part = try part_of(mut vm, from, off, len)
+    if len > 0 and vm.peek_r(this, O_ENTRY) == NULL {
+        fail zip_failure(mut vm, "no current ZIP entry")
+    }
+    if let Bytes(xs) = mut vm.objects[this.page()].value[this.slot()].data {
+        xs.extend(signed(part))
+    }
+}
+
+//@ java/util/zip/ZipOutputStream.write(I)V
+pub fn zip_out_write_byte(vm: mut Vm, this: Ref, b: i32) ! Thrown {
+    let one = vm.new_with(BYTE_ARRAY, Data.Bytes([i8.wrap(b)]))
+    try zip_out_write(mut vm, this, one, 0, 1)
+}
+
+//@ java/util/zip/ZipOutputStream.closeEntry()V
+pub fn zip_out_close_entry(vm: mut Vm, this: Ref) ! Thrown {
+    try need_out(mut vm, this)
+    let entry = vm.peek_r(this, O_ENTRY)
+    if entry == NULL {
+        return
+    }
+    vm.put_r(this, O_ENTRY, NULL)
+    let plain = try byte_array(vm, this)
+    vm.set_data(this, Data.Bytes([]))
+    let crc = i64(crc32_range(plain, 0, plain.len()))
+    let size = i64.wrap(plain.len())
+    let is_stored = vm.peek_i(entry, E_METHOD) == STORED
+    let level = u32.wrap(vm.peek_i(this, O_LEVEL))
+    let packed = if is_stored { plain } else { compress(plain, Format.Raw, level) }
+    if is_stored or vm.peek_i(entry, E_FLAGS) & 8 == 0 {
+        // The entry said what these are, before what's in it was there.
+        let e = try entry_of(vm, entry)
+        if e.size != size {
+            fail zip_failure(mut vm, "invalid entry size (expected {e.size} but got {size} bytes)")
+        }
+        if e.packed != i64.wrap(packed.len()) {
+            fail zip_failure(mut vm, "invalid entry compressed size (expected {e.packed} but got {packed.len()} bytes)")
+        }
+        if e.crc != crc {
+            fail zip_failure(mut vm, "invalid entry CRC-32 (expected 0x{e.crc:x} but got 0x{crc:x})")
+        }
+        try write_out(mut vm, this, packed)
+        return
+    }
+    vm.put_l(entry, E_CRC, crc)
+    vm.put_l(entry, E_SIZE, size)
+    vm.put_l(entry, E_PACKED, i64.wrap(packed.len()))
+    try write_out(mut vm, this, packed)
+    let e = try entry_of(vm, entry)
+    try write_out(mut vm, this, descriptor(e))
+}
+
+//@ java/util/zip/ZipOutputStream.finish()V
+pub fn zip_out_finish(vm: mut Vm, this: Ref) ! Thrown {
+    try need_out(mut vm, this)
+    if vm.peek_i(this, O_FINISHED) != 0 {
+        return
+    }
+    try zip_out_close_entry(mut vm, this)
+    var all: List<Entry> = []
+    for (_, entry) in try table_entries(vm, vm.peek_r(this, O_ENTRIES)) {
+        all.push(try entry_of(vm, entry))
+    }
+    let note = vm.peek_r(this, O_COMMENT)
+    let comment = if note == NULL { String() } else { try vm.text(note) }
+    let at = usize.wrap(vm.peek_l(this, O_AT))
+    try write_out(mut vm, this, ending(all, at, comment))
+    vm.put_i(this, O_FINISHED, 1)
+}
+
+//@ java/util/zip/ZipOutputStream.flush()V
+pub fn zip_out_flush(vm: mut Vm, this: Ref) ! Thrown {
+    let inner = try vm.get_r(this, 0)
+    try (vm.hooks.flush)(mut vm, inner)
+}
+
+//@ java/util/zip/ZipOutputStream.close()V
+pub fn zip_out_close(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, O_CLOSED)) != 0 {
+        return
+    }
+    try zip_out_finish(mut vm, this)
+    vm.put_i(this, O_CLOSED, 1)
+    let inner = vm.peek_r(this, 0)
+    try (vm.hooks.close)(mut vm, inner)
+}
+
+// `InflaterOutputStream`: what's written to it goes on inflated. It keeps an Inflater in its second reference.
+
+//@ java/util/zip/InflaterOutputStream.<init>(Ljava/io/OutputStream;Ljava/util/zip/Inflater;)V
+pub fn inflater_out_init(vm: mut Vm, this: Ref, inner: Ref, inflater: Ref) ! Thrown {
+    try vm.not_null(inner)
+    try vm.not_null(inflater)
+    vm.put_r(this, 0, inner)
+    vm.put_r(this, 1, inflater)
+}
+
+//@ java/util/zip/InflaterOutputStream.<init>(Ljava/io/OutputStream;)V
+pub fn inflater_out_init_plain(vm: mut Vm, this: Ref, inner: Ref) ! Thrown {
+    let inflater = vm.new_object(INFLATER)
+    inflater_init(mut vm, inflater)
+    try inflater_out_init(mut vm, this, inner, inflater)
+}
+
+//@ java/util/zip/InflaterOutputStream.write([BII)V
+pub fn inflater_out_write(vm: mut Vm, this: Ref, from: Ref, off: i32, len: i32) ! Thrown {
+    let inflater = try vm.get_r(this, 1)
+    let inner = vm.peek_r(this, 0)
+    try inflater_input_part(mut vm, inflater, from, off, len)
+    loop {
+        match inflated(mut vm, inflater, 8192) {
+            ok(part) => {
+                if part.is_empty() {
+                    return
+                }
+                try put_bytes(mut vm, inner, signed(part))
+            },
+            err(e) => {
+                let o = vm.caught(e)
+                let why = try vm.text(vm.peek_r(o, 0))
+                fail zip_failure(mut vm, why)
+            },
+        }
+    }
+}
+
+//@ java/util/zip/InflaterOutputStream.write(I)V
+pub fn inflater_out_write_byte(vm: mut Vm, this: Ref, b: i32) ! Thrown {
+    let one = vm.new_with(BYTE_ARRAY, Data.Bytes([i8.wrap(b)]))
+    try inflater_out_write(mut vm, this, one, 0, 1)
+}
+
+//@ java/util/zip/InflaterOutputStream.finish()V
+pub fn inflater_out_finish(vm: Vm, this: Ref) ! Thrown {
+    // All that could be inflated has gone on already.
+    try vm.not_null(this)
+}
+
+//@ java/util/zip/DataFormatException.<init>()V
+pub fn data_format_init(_this: Ref) {
+}

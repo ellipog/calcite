@@ -1,0 +1,364 @@
+module jrt.zip_format
+
+import std.text.utf8.{decode_lossy}
+import std.zlib.{Error as ZlibError, Format, crc32, decompress_into, decompress_stream}
+
+// The zip format, by PKWARE's APPNOTE, without the machine: what a file has in it, and how one is written. The
+// same bytes as Java's `ZipOutputStream` writes.
+
+pub const STORED: i32 = 0
+pub const DEFLATED: i32 = 8
+// What a converted plugin's code has in its jar's place, so that reading it says so.
+const LEFT_OUT: i32 = 99
+
+/// One file in a zip. A size, a checksum or a method that isn't known is -1.
+pub struct Entry {
+    pub name: String
+    pub method: i32 = -1
+    pub flags: i32 = 0
+    /// The date and the time as DOS has them, the date in the high half.
+    pub time: u32 = 0
+    pub crc: i64 = -1
+    pub packed: i64 = -1
+    pub size: i64 = -1
+    pub extra: List<u8> = []
+    pub comment: String = ""
+    /// Where it starts in the file.
+    pub at: usize = 0
+}
+
+fn short(b: List<u8>, at: usize) -> i32 {
+    return i32(b[at]) | i32(b[at + 1]) << 8
+}
+
+fn int(b: List<u8>, at: usize) -> u32 {
+    return u32.wrap(short(b, at)) | u32.wrap(short(b, at + 2)) << 16
+}
+
+fn long(b: List<u8>, at: usize) -> i64 {
+    return i64(int(b, at)) | i64(int(b, at + 4)) << 32
+}
+
+fn text(b: List<u8>) -> String {
+    return String.from_utf8(b.copy()) ?? decode_lossy(b, 0, b.len())
+}
+
+// Sizes and the place that don't fit in 32 bits are in the extra field, in this order.
+fn widen(e: mut Entry) {
+    var at: usize = 0
+    while at + 4 <= e.extra.len() {
+        let id = short(e.extra, at)
+        let end = at + 4 + usize.wrap(short(e.extra, at + 2))
+        if end > e.extra.len() {
+            return
+        }
+        if id == 1 {
+            var from = at + 4
+            if e.size == 0xFFFFFFFF and from + 8 <= end {
+                e.size = long(e.extra, from)
+                from += 8
+            }
+            if e.packed == 0xFFFFFFFF and from + 8 <= end {
+                e.packed = long(e.extra, from)
+                from += 8
+            }
+            if e.at == 0xFFFFFFFF and from + 8 <= end {
+                e.at = usize.wrap(long(e.extra, from))
+            }
+            return
+        }
+        at = end
+    }
+}
+
+/// Every entry of a zip, by its directory at the end, and the zip's comment. What's wrong with it is said as Java
+/// says it.
+pub fn directory(b: List<u8>) -> (List<Entry>, String) ! String {
+    if b.is_empty() {
+        fail "zip file is empty"
+    }
+    var end: usize = 0
+    var is_found = false
+    if b.len() >= 22 {
+        end = b.len() - 22
+        let lowest = if end > 65535 { end - 65535 } else { 0usize }
+        loop {
+            if int(b, end) == 0x06054B50 and end + 22 + usize.wrap(short(b, end + 20)) == b.len() {
+                is_found = true
+                break
+            }
+            if end == lowest {
+                break
+            }
+            end -= 1
+        }
+    }
+    if not is_found {
+        fail "zip END header not found"
+    }
+    var size = usize(int(b, end + 12))
+    var start = usize(int(b, end + 16))
+    var before = end
+    // A large one has a wider ending before the usual one.
+    if end >= 20 and int(b, end - 20) == 0x07064B50 {
+        let wide = usize.wrap(long(b, end - 12))
+        if wide < end and wide + 56 <= b.len() and int(b, wide) == 0x06064B50 {
+            size = usize.wrap(long(b, wide + 40))
+            start = usize.wrap(long(b, wide + 48))
+            before = wide
+        }
+    }
+    if size > before {
+        fail "invalid END header (bad central directory size)"
+    }
+    // What's before the zip, such as a program that opens it, moves every place in it.
+    let real = before - size
+    if start > real {
+        fail "invalid END header (bad central directory offset)"
+    }
+    let moved = real - start
+    var entries: List<Entry> = []
+    var at = real
+    while at < before {
+        if at + 46 > before or int(b, at) != 0x02014B50 {
+            fail "invalid CEN header (bad signature)"
+        }
+        let name = usize.wrap(short(b, at + 28))
+        let extra = usize.wrap(short(b, at + 30))
+        let comment = usize.wrap(short(b, at + 32))
+        let next = at + 46 + name + extra + comment
+        if next > before {
+            fail "invalid CEN header (bad header size)"
+        }
+        let flags = short(b, at + 8)
+        if flags & 1 != 0 {
+            fail "invalid CEN header (encrypted entry)"
+        }
+        let method = short(b, at + 10)
+        if method != STORED and method != DEFLATED and method != LEFT_OUT {
+            fail "invalid CEN header (bad compression method: {method})"
+        }
+        var e = Entry {
+            name: text(b[at + 46..at + 46 + name]),
+            method,
+            flags,
+            time: int(b, at + 12),
+            crc: i64(int(b, at + 16)),
+            packed: i64(int(b, at + 20)),
+            size: i64(int(b, at + 24)),
+            extra: b[at + 46 + name..at + 46 + name + extra].copy(),
+            comment: text(b[at + 46 + name + extra..next]),
+            at: usize(int(b, at + 42)),
+        }
+        widen(mut e)
+        e.at += moved
+        entries.push(e)
+        at = next
+    }
+    return (entries, text(b[end + 22..]))
+}
+
+/// What an entry has in it.
+pub fn content(b: List<u8>, e: Entry) -> List<u8> ! String {
+    if e.at + 30 > b.len() or int(b, e.at) != 0x04034B50 {
+        fail "ZipFile invalid LOC header (bad signature)"
+    }
+    let from = e.at + 30 + usize.wrap(short(b, e.at + 26)) + usize.wrap(short(b, e.at + 28))
+    let to = from + usize.wrap(e.packed)
+    if e.packed < 0 or to < from or to > b.len() {
+        fail "ZipFile invalid LOC header (bad size)"
+    }
+    if e.method == STORED {
+        return b[from..to].copy()
+    }
+    if e.method == LEFT_OUT {
+        fail "the code of a converted plugin isn't in its jar"
+    }
+    var out: List<u8> = []
+    match decompress_into(b, from, to, Format.Raw, usize.wrap(e.size.max(0)) + 1, mut out) {
+        ok(_) => return out,
+        err(ZlibError.Truncated) => fail "Unexpected end of ZLIB input stream",
+        err(_) => fail "invalid block type",
+    }
+}
+
+/// An entry read in passing, without the directory, and where what's in it starts. None where there are no more.
+pub fn next_entry(b: List<u8>, at: usize) -> (Entry, usize)? ! String {
+    if at + 30 > b.len() or int(b, at) != 0x04034B50 {
+        return none
+    }
+    let name = usize.wrap(short(b, at + 26))
+    let extra = usize.wrap(short(b, at + 28))
+    let from = at + 30 + name + extra
+    if from > b.len() {
+        fail "Unexpected end of file"
+    }
+    let flags = short(b, at + 6)
+    if flags & 1 != 0 {
+        fail "encrypted ZIP entry not supported"
+    }
+    let method = short(b, at + 8)
+    var e = Entry { name: text(b[at + 30..at + 30 + name]), method, flags, time: int(b, at + 10), extra: b[at + 30 + name..from].copy(), at }
+    if flags & 8 != 0 {
+        if method != DEFLATED {
+            fail "only DEFLATED entries can have EXT descriptor"
+        }
+    } else {
+        e.crc = i64(int(b, at + 14))
+        e.packed = i64(int(b, at + 18))
+        e.size = i64(int(b, at + 22))
+        widen(mut e)
+    }
+    return some((e, from))
+}
+
+/// What an entry that's read in passing has in it, and where the next one starts. Fills in the sizes it didn't say.
+pub fn passing_content(b: List<u8>, e: mut Entry, from: usize) -> (List<u8>, usize) ! String {
+    var out: List<u8> = []
+    var end = from
+    if e.method == STORED {
+        end = from + usize.wrap(e.size)
+        if e.size < 0 or end < from or end > b.len() {
+            fail "unexpected EOF"
+        }
+        out = b[from..end].copy()
+    } else if e.method == DEFLATED {
+        match decompress_stream(b, from, b.len(), Format.Raw, 1 << 30, mut out) {
+            ok(at) => end = at,
+            err(ZlibError.Truncated) => fail "Unexpected end of ZLIB input stream",
+            err(_) => fail "invalid stored block lengths",
+        }
+    } else {
+        fail "unsupported compression method"
+    }
+    let packed = i64.wrap(end - from)
+    if e.flags & 8 != 0 {
+        // The sizes come after it, with or without a mark of their own, and wider than 32 bits in some.
+        if end + 4 <= b.len() and int(b, end) == 0x08074B50 {
+            end += 4
+        }
+        if end + 12 > b.len() {
+            fail "Unexpected end of ZLIB input stream"
+        }
+        e.crc = i64(int(b, end))
+        e.packed = i64(int(b, end + 4))
+        e.size = i64(int(b, end + 8))
+        end += 12
+        if (e.packed != packed or e.size != i64.wrap(out.len())) and end + 8 <= b.len() {
+            e.packed = long(b, end - 8)
+            e.size = long(b, end)
+            end += 8
+        }
+    }
+    if e.size != i64.wrap(out.len()) {
+        fail "invalid entry size (expected {e.size} but got {out.len()} bytes)"
+    }
+    if e.packed != packed {
+        fail "invalid entry compressed size (expected {e.packed} but got {packed} bytes)"
+    }
+    let crc = i64(crc32(out))
+    if e.crc != crc {
+        fail "invalid entry CRC (expected 0x{e.crc:x} but got 0x{crc:x})"
+    }
+    return (out, end)
+}
+
+fn put(out: mut List<u8>, v: i64, n: i32) {
+    for i in 0..n {
+        out.push(u8.wrap(v >> (i * 8)))
+    }
+}
+
+fn version(e: Entry) -> i64 {
+    return if e.method == DEFLATED { 20 } else { 10 }
+}
+
+/// What comes before an entry's bytes.
+pub fn local_header(e: Entry) -> List<u8> {
+    var out: List<u8> = []
+    let name = e.name.to_bytes()
+    let is_later = e.flags & 8 != 0
+    put(mut out, 0x04034B50, 4)
+    put(mut out, version(e), 2)
+    put(mut out, i64(e.flags), 2)
+    put(mut out, i64(e.method), 2)
+    put(mut out, i64(e.time), 4)
+    put(mut out, if is_later { 0 } else { e.crc }, 4)
+    put(mut out, if is_later { 0 } else { e.packed }, 4)
+    put(mut out, if is_later { 0 } else { e.size }, 4)
+    put(mut out, i64.wrap(name.len()), 2)
+    put(mut out, i64.wrap(e.extra.len()), 2)
+    out.extend(name)
+    out.extend(e.extra)
+    return out
+}
+
+/// What comes after the bytes of an entry whose sizes weren't known before.
+pub fn descriptor(e: Entry) -> List<u8> {
+    var out: List<u8> = []
+    put(mut out, 0x08074B50, 4)
+    put(mut out, e.crc, 4)
+    put(mut out, e.packed, 4)
+    put(mut out, e.size, 4)
+    return out
+}
+
+/// The directory at the end, `at` where it starts.
+pub fn ending(entries: List<Entry>, at: usize, comment: String) -> List<u8> {
+    var out: List<u8> = []
+    for e in entries {
+        let name = e.name.to_bytes()
+        let note = e.comment.to_bytes()
+        put(mut out, 0x02014B50, 4)
+        put(mut out, version(e), 2)
+        put(mut out, version(e), 2)
+        put(mut out, i64(e.flags), 2)
+        put(mut out, i64(e.method), 2)
+        put(mut out, i64(e.time), 4)
+        put(mut out, e.crc, 4)
+        put(mut out, e.packed, 4)
+        put(mut out, e.size, 4)
+        put(mut out, i64.wrap(name.len()), 2)
+        put(mut out, i64.wrap(e.extra.len()), 2)
+        put(mut out, i64.wrap(note.len()), 2)
+        // Its disk, and what it was there.
+        put(mut out, 0, 8)
+        put(mut out, i64.wrap(e.at), 4)
+        out.extend(name)
+        out.extend(e.extra)
+        out.extend(note)
+    }
+    let size = out.len()
+    let note = comment.to_bytes()
+    put(mut out, 0x06054B50, 4)
+    put(mut out, 0, 4)
+    put(mut out, i64.wrap(entries.len()), 2)
+    put(mut out, i64.wrap(entries.len()), 2)
+    put(mut out, i64.wrap(size), 4)
+    put(mut out, i64.wrap(at), 4)
+    put(mut out, i64.wrap(note.len()), 2)
+    out.extend(note)
+    return out
+}
+
+/// A zip with these files as they are, and the names of some more, which is what the plugin's own jar is read as.
+pub fn stored_zip(files: List<(String, List<u8>)>, names: List<String>) -> List<u8> {
+    var out: List<u8> = []
+    var entries: List<Entry> = []
+    for (name, bytes) in files {
+        let size = i64.wrap(bytes.len())
+        // 1980-02-01, which reproducible builds give every file.
+        let e = Entry { name: name.copy(), method: STORED, flags: 0x800, time: 0x00410000, crc: i64(crc32(bytes)), packed: size, size, at: out.len() }
+        out.extend(local_header(e))
+        out.extend(bytes)
+        entries.push(e)
+    }
+    for name in names {
+        let e = Entry { name: name.copy(), method: LEFT_OUT, flags: 0x800, time: 0x00410000, crc: 0, packed: 0, size: 0, at: out.len() }
+        out.extend(local_header(e))
+        entries.push(e)
+    }
+    let at = out.len()
+    out.extend(ending(entries, at, ""))
+    return out
+}

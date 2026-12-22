@@ -1,0 +1,362 @@
+module jrt.jars
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{byte_array, signed}
+import jrt.classes.{ATTRIBUTES, ATTRIBUTE_NAME, BYTE_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, IOEXCEPTION, JAR_ENTRY, LINKED_HASH_MAP, MANIFEST}
+import jrt.data.{Data}
+import jrt.object.{new_table, table_entries, table_get, table_put}
+import jrt.streams_io.{drain, put_bytes}
+import jrt.table.{Table}
+import jrt.vm.{Vm}
+import jrt.zips.{entry_content, entry_init, entry_name, entry_set_extra, find_entry, next_in, zip_in_init, zip_out_close_entry, zip_out_init, zip_out_next, zip_out_write}
+
+// `java.util.jar`: a jar's manifest, and zips that have one. `jrt.zips` has all that a jar shares with a zip.
+
+const MANIFEST_NAME: str = "META-INF/MANIFEST.MF"
+
+// `Attributes`: a map whose keys are `Attributes.Name`s, which don't care about case.
+
+fn new_name(vm: mut Vm, text: String) -> Ref ! Thrown {
+    let is_right = not text.is_empty() and text.len() <= 70 and text.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-')
+    if not is_right {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, text)
+    }
+    let o = vm.new_object(ATTRIBUTE_NAME)
+    let t = vm.new_text(text.copy())
+    vm.put_r(o, 0, t)
+    return o
+}
+
+//@ java/util/jar/Attributes$Name.<init>(Ljava/lang/String;)V
+pub fn name_init(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    let given = try vm.text(text)
+    _ = try new_name(mut vm, given)
+    vm.put_r(this, 0, text)
+}
+
+//@ java/util/jar/Attributes$Name.*:Ljava/util/jar/Attributes$Name;
+pub fn name_constant(vm: mut Vm, constant: String) -> Ref ! Thrown {
+    // `IMPLEMENTATION_VERSION` is `Implementation-Version`.
+    let text = match constant {
+        "IMPLEMENTATION_URL" => String("Implementation-URL"),
+        "EXTENSION_NAME" => "Extension-Name",
+        _ => constant.split("_").map(|w| "{w[..1]}{w[1..].to_lower_root()}").join("-"),
+    }
+    return try new_name(mut vm, text)
+}
+
+//@ java/util/jar/Attributes$Name.toString()Ljava/lang/String;
+pub fn name_text(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/util/jar/Attributes$Name.hashCode()I
+pub fn name_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.text(try vm.get_r(this, 0))).to_lower_root().java_hash()
+}
+
+//@ java/util/jar/Attributes$Name.equals(Ljava/lang/Object;)Z
+pub fn name_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return vm.is_a(other, ATTRIBUTE_NAME) and (try vm.text(try vm.get_r(this, 0))).to_lower_root() == (try vm.text(try vm.get_r(other, 0))).to_lower_root()
+}
+
+//@ java/util/jar/Attributes.<init>()V
+pub fn attributes_init(vm: mut Vm, this: Ref) {
+    vm.set_data(this, Data.Table(Table.new(true, -1)))
+}
+
+//@ java/util/jar/Attributes.<init>(I)V
+pub fn attributes_init_sized(vm: mut Vm, this: Ref, _size: i32) {
+    attributes_init(mut vm, this)
+}
+
+fn new_attributes(vm: mut Vm) -> Ref {
+    return new_table(mut vm, ATTRIBUTES, true)
+}
+
+//@ java/util/jar/Attributes.getValue(Ljava/util/jar/Attributes$Name;)Ljava/lang/String;
+pub fn attribute_by_name(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    return try table_get(mut vm, this, name)
+}
+
+//@ java/util/jar/Attributes.getValue(Ljava/lang/String;)Ljava/lang/String;
+pub fn attribute(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    let key = try new_name(mut vm, text)
+    return try table_get(mut vm, this, key)
+}
+
+//@ java/util/jar/Attributes.putValue(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+pub fn put_attribute(vm: mut Vm, this: Ref, name: Ref, value: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    let key = try new_name(mut vm, text)
+    return try table_put(mut vm, this, key, value)
+}
+
+// `Manifest`.
+
+//@ java/util/jar/Manifest.<init>()V
+pub fn manifest_init(vm: mut Vm, this: Ref) {
+    let owned = new_attributes(mut vm)
+    vm.put_r(this, 0, owned)
+    let entries = new_table(mut vm, LINKED_HASH_MAP, true)
+    vm.put_r(this, 1, entries)
+}
+
+//@ java/util/jar/Manifest.<init>(Ljava/io/InputStream;)V
+pub fn manifest_init_from(vm: mut Vm, this: Ref, stream: Ref) ! Thrown {
+    manifest_init(mut vm, this)
+    try manifest_read(mut vm, this, stream)
+}
+
+//@ java/util/jar/Manifest.<init>(Ljava/util/jar/Manifest;)V
+pub fn manifest_init_copy(vm: mut Vm, this: Ref, other: Ref) ! Thrown {
+    manifest_init(mut vm, this)
+    for (k, v) in try table_entries(vm, try vm.get_r(other, 0)) {
+        let owned = vm.peek_r(this, 0)
+        _ = try table_put(mut vm, owned, k, v)
+    }
+    for (k, v) in try table_entries(vm, vm.peek_r(other, 1)) {
+        let all = vm.peek_r(this, 1)
+        _ = try table_put(mut vm, all, k, v)
+    }
+}
+
+//@ java/util/jar/Manifest.getMainAttributes()Ljava/util/jar/Attributes;
+pub fn main_attributes(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/util/jar/Manifest.getEntries()Ljava/util/Map;
+pub fn manifest_entries(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ java/util/jar/Manifest.getAttributes(Ljava/lang/String;)Ljava/util/jar/Attributes;
+pub fn attributes_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let all = try vm.get_r(this, 1)
+    return try table_get(mut vm, all, name)
+}
+
+//@ java/util/jar/Manifest.clear()V
+pub fn manifest_clear(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    manifest_init(mut vm, this)
+}
+
+// The lines of a manifest, those that go on after a space at the next one's start put together.
+fn whole_lines(text: String) -> List<String> {
+    var out: List<String> = []
+    for line in text.lines() {
+        if line.starts_with(" ") and not out.is_empty() {
+            let last = out.len() - 1
+            out[last] = "{out[last]}{line[1..]}"
+        } else {
+            out.push(line.copy())
+        }
+    }
+    return out
+}
+
+fn read_text(vm: mut Vm, manifest: Ref, text: String) ! Thrown {
+    var into = vm.peek_r(manifest, 0)
+    var is_between = false
+    for line in whole_lines(text) {
+        if line.is_empty() {
+            is_between = true
+            continue
+        }
+        let (name, value) = line.split_once(": ") else fail vm.raise(IOEXCEPTION, "invalid header field")
+        if is_between {
+            // Every section after the first begins with the name of what it's about.
+            is_between = false
+            if name.to_lower_root() != "name" {
+                fail vm.raise(IOEXCEPTION, "invalid manifest format")
+            }
+            let about = vm.new_text(value.copy())
+            let all = vm.peek_r(manifest, 1)
+            into = try table_get(mut vm, all, about)
+            if into == NULL {
+                into = new_attributes(mut vm)
+                _ = try table_put(mut vm, all, about, into)
+            }
+            continue
+        }
+        let key = try new_name(mut vm, name.copy())
+        let held = vm.new_text(value.copy())
+        _ = try table_put(mut vm, into, key, held)
+    }
+}
+
+//@ java/util/jar/Manifest.read(Ljava/io/InputStream;)V
+pub fn manifest_read(vm: mut Vm, this: Ref, stream: Ref) ! Thrown {
+    let bytes = (try drain(mut vm, stream)).map(|b| u8.wrap(b))
+    let text = String.from_utf8(bytes) else fail vm.raise(IOEXCEPTION, "invalid manifest format")
+    try read_text(mut vm, this, text)
+}
+
+// No line is over 72 bytes, with what ends it.
+fn put_line(out: mut List<u8>, line: String) {
+    let bytes = line.to_bytes()
+    var at: usize = 0
+    var room: usize = 72
+    while at + room < bytes.len() {
+        out.extend(bytes[at..at + room])
+        out.extend([13, 10, 32])
+        at += room
+        room = 71
+    }
+    out.extend(bytes[at..])
+    out.extend([13, 10])
+}
+
+fn put_attributes(vm: Vm, out: mut List<u8>, attributes: Ref, version_first: bool) ! Thrown {
+    let all = try table_entries(vm, attributes)
+    var has_version = not version_first
+    for (k, v) in all {
+        if version_first and (try vm.text(vm.peek_r(k, 0))) == "Manifest-Version" {
+            put_line(mut out, "Manifest-Version: {try vm.text(v)}")
+            has_version = true
+        }
+    }
+    // Java writes nothing of the first section without its version.
+    if has_version {
+        for (k, v) in all {
+            let name = try vm.text(vm.peek_r(k, 0))
+            if not version_first or name != "Manifest-Version" {
+                put_line(mut out, "{name}: {try vm.text(v)}")
+            }
+        }
+    }
+    out.extend([13, 10])
+}
+
+fn manifest_bytes(vm: Vm, this: Ref) -> List<u8> ! Thrown {
+    var out: List<u8> = []
+    try put_attributes(vm, mut out, try vm.get_r(this, 0), true)
+    for (k, v) in try table_entries(vm, vm.peek_r(this, 1)) {
+        put_line(mut out, "Name: {try vm.text(k)}")
+        try put_attributes(vm, mut out, v, false)
+    }
+    return out
+}
+
+//@ java/util/jar/Manifest.write(Ljava/io/OutputStream;)V
+pub fn manifest_write(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let out = try manifest_bytes(vm, this)
+    try put_bytes(mut vm, to, signed(out))
+    try (vm.hooks.flush)(mut vm, to)
+}
+
+// The jars themselves.
+
+fn manifest_from(vm: mut Vm, bytes: List<u8>) -> Ref ! Thrown {
+    let made = vm.new_object(MANIFEST)
+    manifest_init(mut vm, made)
+    let text = String.from_utf8(bytes.copy()) else fail vm.raise(IOEXCEPTION, "invalid manifest format")
+    try read_text(mut vm, made, text)
+    return made
+}
+
+//@ java/util/jar/JarFile.getManifest()Ljava/util/jar/Manifest;
+pub fn jar_manifest(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let entry = try find_entry(mut vm, this, MANIFEST_NAME)
+    if entry == NULL {
+        return NULL
+    }
+    let bytes = try entry_content(mut vm, this, entry)
+    return try manifest_from(mut vm, bytes)
+}
+
+//@ java/util/jar/JarFile.isMultiRelease()Z
+pub fn jar_is_multi(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let manifest = try jar_manifest(mut vm, this)
+    if manifest == NULL {
+        return false
+    }
+    let name = try new_name(mut vm, "Multi-Release")
+    let owned = vm.peek_r(manifest, 0)
+    let value = try table_get(mut vm, owned, name)
+    return value != NULL and (try vm.text(value)).to_lower_root() == "true"
+}
+
+//@ java/util/jar/JarEntry.getAttributes()Ljava/util/jar/Attributes;
+//@ java/util/jar/JarEntry.getCertificates()[Ljava/security/cert/Certificate;
+//@ java/util/jar/JarEntry.getCodeSigners()[Ljava/security/CodeSigner;
+pub fn jar_entry_nothing(vm: Vm, this: Ref) -> Ref ! Thrown {
+    // A plugin's jar isn't signed.
+    try vm.not_null(this)
+    return NULL
+}
+
+// A JarInputStream reads the manifest at its start for itself. refs past a ZipInputStream's: that, and the entry
+// after it, which it had to look at to know.
+const J_MANIFEST: usize = 4
+const J_NEXT: usize = 5
+
+//@ java/util/jar/JarInputStream.<init>(Ljava/io/InputStream;)V
+pub fn jar_in_init(vm: mut Vm, this: Ref, inner: Ref) ! Thrown {
+    try zip_in_init(mut vm, this, inner)
+    var entry = try next_in(mut vm, this, JAR_ENTRY)
+    if entry != NULL and (try vm.text(try entry_name(vm, entry))).to_upper_root() == "META-INF/" {
+        entry = try next_in(mut vm, this, JAR_ENTRY)
+    }
+    if entry != NULL and (try vm.text(try entry_name(vm, entry))).to_upper_root() == MANIFEST_NAME {
+        let bytes = (try drain(mut vm, this)).map(|b| u8.wrap(b))
+        let manifest = try manifest_from(mut vm, bytes)
+        vm.put_r(this, J_MANIFEST, manifest)
+        entry = try next_in(mut vm, this, JAR_ENTRY)
+    }
+    vm.put_r(this, J_NEXT, entry)
+}
+
+//@ java/util/jar/JarInputStream.<init>(Ljava/io/InputStream;Z)V
+pub fn jar_in_init_verify(vm: mut Vm, this: Ref, inner: Ref, _verify: bool) ! Thrown {
+    try jar_in_init(mut vm, this, inner)
+}
+
+//@ java/util/jar/JarInputStream.getManifest()Ljava/util/jar/Manifest;
+pub fn jar_in_manifest(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, J_MANIFEST)
+}
+
+//@ java/util/jar/JarInputStream.getNextEntry()Ljava/util/zip/ZipEntry;
+//@ java/util/jar/JarInputStream.getNextJarEntry()Ljava/util/jar/JarEntry;
+pub fn jar_in_next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let waiting = try vm.get_r(this, J_NEXT)
+    if waiting != NULL {
+        vm.put_r(this, J_NEXT, NULL)
+        return waiting
+    }
+    return try next_in(mut vm, this, JAR_ENTRY)
+}
+
+//@ java/util/jar/JarOutputStream.<init>(Ljava/io/OutputStream;Ljava/util/jar/Manifest;)V
+pub fn jar_out_init(vm: mut Vm, this: Ref, inner: Ref, manifest: Ref) ! Thrown {
+    try zip_out_init(mut vm, this, inner)
+    try vm.not_null(manifest)
+    let entry = vm.new_object(JAR_ENTRY)
+    let name = vm.new_text(MANIFEST_NAME)
+    try entry_init(mut vm, entry, name)
+    try jar_out_next(mut vm, this, entry)
+    let bytes = try manifest_bytes(vm, manifest)
+    let array = vm.new_with(BYTE_ARRAY, Data.Bytes(signed(bytes)))
+    try zip_out_write(mut vm, this, array, 0, i32.wrap(bytes.len()))
+    try zip_out_close_entry(mut vm, this)
+}
+
+//@ java/util/jar/JarOutputStream.putNextEntry(Ljava/util/zip/ZipEntry;)V
+pub fn jar_out_next(vm: mut Vm, this: Ref, entry: Ref) ! Thrown {
+    try vm.not_null(entry)
+    // The first entry has a mark that says it's a jar: 0xCAFE, with nothing in it.
+    if (try table_entries(vm, vm.peek_r(this, 3))).is_empty() {
+        let had = vm.peek_r(entry, 2)
+        var extra: List<u8> = [0xFE, 0xCA, 0, 0]
+        if had != NULL {
+            extra.extend(try byte_array(vm, had))
+        }
+        let array = vm.new_with(BYTE_ARRAY, Data.Bytes(signed(extra)))
+        try entry_set_extra(mut vm, entry, array)
+    }
+    try zip_out_next(mut vm, this, entry)
+}
