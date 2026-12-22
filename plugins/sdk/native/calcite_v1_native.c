@@ -2888,4 +2888,12 @@ int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int
     return t->live_block_boxes(t->host, ctx, world, x, y, z, boxes_ptr, boxes_len, set);
 }
 
+int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len, uint32_t breaks) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 356u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_may_use) + sizeof(t->live_may_use) || t->live_may_use == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_may_use(t->host, ctx, player, x, y, z, stack_ptr, stack_len, breaks);
+}
+
 #endif

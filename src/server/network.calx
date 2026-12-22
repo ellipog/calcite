@@ -127,7 +127,7 @@ import world.synced_slots.{synced_slots}
 import plugin.abi_v1.{LIVE_CALL_CRAFT, LIVE_CALL_ENTITY_TICK, LIVE_CALL_ITEM_COME, LIVE_WATCH_COME, LIVE_WATCH_ITEMS, LIVE_WATCH_TICK}
 import plugin.abi_v1.{LIVE_EXPLOSION_TRIGGER, LIVE_MOVER_SHULKER}
 import plugin.abi_v1.{LIVE_ACT_KIND_EAT, LIVE_ACT_KIND_USE_BLOCK}
-import plugin.abi_v1.{LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_UNSEEN}
+import plugin.abi_v1.{LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_HEAVY, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_UNSEEN}
 
 import plugin.registries.{Def as PluginDef, Entry as CustomEntry, PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.abi_v1.{LIVE_CLIP_FALL_DAMAGE, LIVE_CLIP_FLUID_WATER, LIVE_LIGHT_BLOCK, LIVE_LIGHT_BOTH, LIVE_LIGHT_SKY, LiveHit, LiveWorld, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
@@ -4159,11 +4159,13 @@ struct Player {
     vehicle_floating_ticks: i32 = 0
     vehicle_reset_at: i32 = 0
     // What plugins' live instances have of them, not saved (CAL-2676): whether fire doesn't hurt
-    // them, `fireImmune`; how they breathe, `LiveField.breathes`; whether mobs don't see them; and
-    // the width, height and eyes of their box, 0 where it's their pose's.
+    // them, `fireImmune`; how they breathe, `LiveField.breathes`; whether mobs don't see them;
+    // whether they don't start to swim; and the width, height and eyes of their box, 0 where it's
+    // their pose's.
     unburnt: bool = false
     breathes: i32 = 0
     unseen: bool = false
+    heavy: bool = false
     own_size: (f32, f32, f32) = (0.0f32, 0.0f32, 0.0f32)
     // Their head's yaw, `yHeadRot`, their yaw as their tick last left it, a teleport or their
     // data; and whether their tracker's to send their motion and place on its next run,
@@ -96083,7 +96085,7 @@ impl Network {
             let sprinting = i32(con.player.entity_data.byte(SHARED_FLAGS)) & SPRINTING_FLAG != 0
             if swimming(con) {
                 swim = sprinting and con.player.in_swimmable
-            } else if sprinting and con.player.eye_in_swimmable {
+            } else if sprinting and con.player.eye_in_swimmable and not con.player.heavy {
                 let d = con.player.dim
                 if let shared = self.levels[d].shared_env() {
                     let Env { facts: f, .. } = shared.value
@@ -106810,13 +106812,14 @@ impl Network {
 
     // `ItemStack.canPlaceOnBlockInAdventureMode` (CAL-139): whether `held`'s `can_place_on` has
     // the block state `state` at `x`, `y`, `z` in the level `d`, its `nbt` read from the block
-    // entity there (CAL-597), told what the block entity it last tested saves now (CAL-495).
-    fn may_place_on(mut self, d: usize, f: Facts, held: Tag, state: u32, x: i32, y: i32, z: i32) -> bool {
-        self.kept_now(kept_for(some(held.copy()), CAN_PLACE_ON), CAN_PLACE_ON)
+    // entity there (CAL-597), told what the block entity it last tested saves now (CAL-495). Or its
+    // `can_break`, as `component`.
+    fn may_place_on(mut self, d: usize, f: Facts, held: Tag, state: u32, x: i32, y: i32, z: i32, component: str = CAN_PLACE_ON) -> bool {
+        self.kept_now(kept_for(some(held.copy()), component), component)
         let place = self.adventure_place(d, x, y, z)
         let entity = self.levels[d].saved_block_entity(x, y, z)
         let items = self.items.take() else return false
-        let may = may_use_at(some(held.copy()), f, state, entity, items, CAN_PLACE_ON, mut self.adventure_kept, some(place))
+        let may = may_use_at(some(held.copy()), f, state, entity, items, component, mut self.adventure_kept, some(place))
         self.items = some(items)
         return may
     }
@@ -169165,6 +169168,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_may_use(mut self, ctx: CtxToken, player: AbiHandle, x: i32, y: i32, z: i32, stack: List<u8>, breaks: bool) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_may_use(player, x, y, z, stack, breaks)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_menu_close(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_menu_close(player)
@@ -171481,6 +171491,7 @@ impl Network {
             LIVE_FIELD_FIRE_IMMUNE => con.player.unburnt = on,
             LIVE_FIELD_NEEDS_SYNC => con.player.needs_sync = on,
             LIVE_FIELD_UNSEEN => con.player.unseen = on,
+            LIVE_FIELD_HEAVY => con.player.heavy = on,
             LIVE_FIELD_BREATHES => {
                 if value == 0.0 or value == 1.0 or value == 2.0 { con.player.breathes = i32.saturate(value) } else { status = STATUS_BAD_ARGUMENT }
             },
@@ -173924,6 +173935,33 @@ impl Network {
             }
         }
         return if self.may_interact_at(is_op, d, x, z) { 1 } else { 0 }
+    }
+
+    fn on_live_may_use(mut self, player: AbiHandle, x: i32, y: i32, z: i32, stack: List<u8>, breaks: bool) -> i32 {
+        let slot = self.plugin_slot(player.raw) else return STATUS_STALE_HANDLE
+        let held = match self.live_stack(stack) {
+            ok(s) => s,
+            err(status) => return status,
+        }
+        var may_build = false
+        var spectates = false
+        var d = 0usize
+        if let there = self.connections[slot] {
+            let con = there.value else return STATUS_STALE_HANDLE
+            may_build = con.player.abilities.may_build
+            spectates = con.player.mode == GameType.Spectator
+            d = con.player.dim
+        } else {
+            return STATUS_STALE_HANDLE
+        }
+        if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return STATUS_NOT_FOUND }
+        if breaks and spectates { return 0 }
+        if may_build { return 1 }
+        let given = held else return 0
+        let shared = self.levels[d].shared_env() else return STATUS_UNSUPPORTED
+        let Env { facts: f, .. } = shared.value
+        let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
+        return if self.may_place_on(d, f, given, state, x, y, z, if breaks { CAN_BREAK } else { CAN_PLACE_ON }) { 1 } else { 0 }
     }
 
     fn on_live_craft(mut self, world: AbiHandle, width: u32, height: u32, grid: List<u8>, out: mut List<u8>) -> i32 {

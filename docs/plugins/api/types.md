@@ -806,6 +806,7 @@ A number of an entity's that `live_entity_set` sets.
 | `box_width` | 76 | The width of a player's box in place of their pose's, or 0 for that again. It isn't saved. |
 | `box_height` | 77 | The height of a player's box in place of their pose's, or 0 for that again. It isn't saved. |
 | `box_eyes` | 78 | How far a player's eyes are above their feet in place of their pose's, or 0 for that again. It isn't saved. |
+| `heavy` | 79 | Whether a player under water counts as not under it, `isUnderWater`, so that they walk there and don't start to swim. Their breath and how fast they dig don't go by it. It isn't saved. |
 | `damage_cooldown` | 80 | For how many more ticks a living entity takes only the damage past what last hurt it, `damageCooldownTime`: it counts while it's over 10. |
 | `needs_sync` | 81 | Whether its place and motion are sent at its next update, `needsSync`, though it may not be due one. |
 

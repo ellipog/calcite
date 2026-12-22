@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 8u
 #define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 356u
+#define CALCITE_V1_FN_COUNT 357u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -565,6 +565,7 @@ extern "C" {
 #define CALCITE_V1_LIVE_FIELD_BOX_WIDTH 76u
 #define CALCITE_V1_LIVE_FIELD_BOX_HEIGHT 77u
 #define CALCITE_V1_LIVE_FIELD_BOX_EYES 78u
+#define CALCITE_V1_LIVE_FIELD_HEAVY 79u
 #define CALCITE_V1_LIVE_FIELD_DAMAGE_COOLDOWN 80u
 #define CALCITE_V1_LIVE_FIELD_NEEDS_SYNC 81u
 #define CALCITE_V1_LIVE_SLOT_MAIN_HAND 0u
@@ -2072,6 +2073,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_entity_effects)(void* host, uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_may_build_as)(void* host, uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z);
     int32_t (*live_block_boxes)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
+    int32_t (*live_may_use)(void* host, uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len, uint32_t breaks);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3399,7 +3401,8 @@ CALCITE_V1_IMPORT("live_stack_decode") int32_t calcite_v1_live_stack_decode(uint
  */
 CALCITE_V1_IMPORT("live_stack_json") int32_t calcite_v1_live_stack_json(uint64_t ctx, const uint8_t* json_ptr, size_t json_len, uint8_t* out_ptr, size_t out_cap);
 /* Whether a player may change the block at a position of the world they're in, `mayInteract`: it's
- * outside the spawn's protection, or they're an operator, and within the world border. (ID 326)
+ * outside the spawn's protection, or they're an operator, and within the world border. Their game
+ * mode doesn't count: `live_may_use` is for that. (ID 326)
  */
 CALCITE_V1_IMPORT("live_may_build") int32_t calcite_v1_live_may_build(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z);
 /* Finds what a crafting grid makes, the game's special recipes too: fireworks, dyes, repairs and
@@ -3541,6 +3544,13 @@ CALCITE_V1_IMPORT("live_may_build_as") int32_t calcite_v1_live_may_build_as(uint
  * from the block still goes by its `support`. `not_found` where the chunk isn't loaded. (ID 355)
  */
 CALCITE_V1_IMPORT("live_block_boxes") int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
+/* Whether a player's game mode lets them use a stack on a block or break the block with it,
+ * `mayUseItemAt` and `blockActionRestricted`: always where they may build, and else, in adventure
+ * mode, where the stack's `can_place_on` or `can_break` has the block. A spectator breaks nothing.
+ * Spawn protection and the world border are `live_may_build`'s. `not_found` where the chunk isn't
+ * loaded. (ID 356)
+ */
+CALCITE_V1_IMPORT("live_may_use") int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len, uint32_t breaks);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

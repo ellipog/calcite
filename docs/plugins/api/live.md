@@ -1578,7 +1578,7 @@ Result: `bytes`. The stack.
 
 ## live_may_build
 
-Whether a player may change the block at a position of the world they're in, `mayInteract`: it's outside the spawn's protection, or they're an operator, and within the world border.
+Whether a player may change the block at a position of the world they're in, `mayInteract`: it's outside the spawn's protection, or they're an operator, and within the world border. Their game mode doesn't count: `live_may_use` is for that.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2199,3 +2199,26 @@ int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int
 | `set` | `bool` | False for its state's shape again, with no boxes. |
 
 Returns 0 on success.
+
+## live_may_use
+
+Whether a player's game mode lets them use a stack on a block or break the block with it, `mayUseItemAt` and `blockActionRestricted`: always where they may build, and else, in adventure mode, where the stack's `can_place_on` or `can_break` has the block. A spectator breaks nothing. Spawn protection and the world border are `live_may_build`'s. `not_found` where the chunk isn't loaded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 356 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len, uint32_t breaks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `x` | `i32` | X of the block itself, not of the place beside it. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `stack` | `bytes` | The stack, or nothing for an empty hand. |
+| `breaks` | `bool` | Whether it's to break the block, else to use the stack on it. |
+
+Returns the count. 1 if they may, else 0.
