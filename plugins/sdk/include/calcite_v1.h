@@ -538,6 +538,21 @@ extern "C" {
 #define CALCITE_V1_LIVE_FIELD_NO_PHYSICS 16u
 #define CALCITE_V1_LIVE_FIELD_SNEAKING 17u
 #define CALCITE_V1_LIVE_FIELD_FIRE_IMMUNE 18u
+#define CALCITE_V1_LIVE_FIELD_GLIDING 64u
+#define CALCITE_V1_LIVE_FIELD_CLOSED 65u
+#define CALCITE_V1_LIVE_FIELD_SHAKEN 66u
+#define CALCITE_V1_LIVE_FIELD_SITTING 67u
+#define CALCITE_V1_LIVE_FIELD_FLOAT_TICKS 68u
+#define CALCITE_V1_LIVE_FIELD_FURNACE_FUEL 69u
+#define CALCITE_V1_LIVE_FIELD_STEP_HEIGHT 70u
+#define CALCITE_V1_LIVE_FIELD_XXA 71u
+#define CALCITE_V1_LIVE_FIELD_ZZA 72u
+#define CALCITE_V1_LIVE_FIELD_NO_ACTION_TIME 73u
+#define CALCITE_V1_LIVE_FIELD_BREATHES 74u
+#define CALCITE_V1_LIVE_FIELD_UNSEEN 75u
+#define CALCITE_V1_LIVE_FIELD_BOX_WIDTH 76u
+#define CALCITE_V1_LIVE_FIELD_BOX_HEIGHT 77u
+#define CALCITE_V1_LIVE_FIELD_BOX_EYES 78u
 #define CALCITE_V1_LIVE_SLOT_MAIN_HAND 0u
 #define CALCITE_V1_LIVE_SLOT_OFF_HAND 1u
 #define CALCITE_V1_LIVE_SLOT_FEET 2u
@@ -1480,8 +1495,18 @@ typedef struct CalciteV1LiveEntity {
     int32_t id;
     uint32_t flags;
     uint32_t item;
+    double xo;
+    double yo;
+    double zo;
+    uint64_t leash_holder;
+    float xxa;
+    float zza;
+    float step_base;
+    int32_t air;
+    int32_t no_action_time;
+    uint32_t category;
 } CalciteV1LiveEntity;
-CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveEntity) == 192, "CalciteV1LiveEntity is 192 bytes");
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveEntity) == 248, "CalciteV1LiveEntity is 248 bytes");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, entity) == 0, "CalciteV1LiveEntity.entity is at 0");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, kind) == 8, "CalciteV1LiveEntity.kind is at 8");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, uuid_most) == 16, "CalciteV1LiveEntity.uuid_most is at 16");
@@ -1511,6 +1536,16 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, age) == 176, "CalciteV1Li
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, id) == 180, "CalciteV1LiveEntity.id is at 180");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, flags) == 184, "CalciteV1LiveEntity.flags is at 184");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, item) == 188, "CalciteV1LiveEntity.item is at 188");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, xo) == 192, "CalciteV1LiveEntity.xo is at 192");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, yo) == 200, "CalciteV1LiveEntity.yo is at 200");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, zo) == 208, "CalciteV1LiveEntity.zo is at 208");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, leash_holder) == 216, "CalciteV1LiveEntity.leash_holder is at 216");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, xxa) == 224, "CalciteV1LiveEntity.xxa is at 224");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, zza) == 228, "CalciteV1LiveEntity.zza is at 228");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, step_base) == 232, "CalciteV1LiveEntity.step_base is at 232");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, air) == 236, "CalciteV1LiveEntity.air is at 236");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, no_action_time) == 240, "CalciteV1LiveEntity.no_action_time is at 240");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntity, category) == 244, "CalciteV1LiveEntity.category is at 244");
 
 /* A player as they are now. */
 typedef struct CalciteV1LivePlayer {

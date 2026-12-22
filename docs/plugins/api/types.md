@@ -771,7 +771,22 @@ A number of an entity's that `live_entity_set` sets.
 | `exhaustion` | 15 | What's added to a player's food exhaustion. |
 | `no_physics` | 16 | Whether it goes through blocks. |
 | `sneaking` | 17 | Whether it sneaks. |
-| `fire_immune` | 18 | Whether fire doesn't hurt an item entity. |
+| `fire_immune` | 18 | Whether fire doesn't hurt an item entity or a player. A player's isn't saved. |
+| `gliding` | 64 | Whether a living entity glides, with an elytra or not. The server stops a player who can't glide on their next tick. |
+| `closed` | 65 | Whether nothing gets on it but by `live_entity_ride` with `force` or `/ride`. The plugin's own entities are always so. It isn't saved. |
+| `shaken` | 66 | A boat or a minecart shakes as one that's hit does, with this damage on it, which goes down by 1 a tick: it breaks as the next hit takes it past 40. |
+| `sitting` | 67 | Whether a wolf, a cat, a parrot or a nautilus is in its sitting pose. |
+| `float_ticks` | 68 | For how many ticks a player has floated in the air, by themselves and on what they steer: the server kicks one who floats for longer than 80. Set 0 each tick for one who's held up. |
+| `furnace_fuel` | 69 | A furnace minecart's fuel, in ticks. |
+| `step_height` | 70 | The base value of a living entity's step height attribute. It's saved. |
+| `xxa` | 71 | How a mob walks to its left by itself, till it decides on its next move. |
+| `zza` | 72 | How a mob walks ahead by itself, till it decides on its next move. |
+| `no_action_time` | 73 | How many ticks a mob has done nothing for: past 100 it doesn't stroll. |
+| `breathes` | 74 | How a player breathes: 0 as in vanilla, 1 under water too, as with water breathing, 2 not at all, as with their eyes under water, wherever they are. It isn't saved. |
+| `unseen` | 75 | Whether mobs see a player from no more than 2 blocks away, `getVisibilityPercent` 0. Those that go after them already don't stop by it. It isn't saved. |
+| `box_width` | 76 | The width of a player's box in place of their pose's, or 0 for that again. It isn't saved. |
+| `box_height` | 77 | The height of a player's box in place of their pose's, or 0 for that again. It isn't saved. |
+| `box_eyes` | 78 | How far a player's eyes are above their feet in place of their pose's, or 0 for that again. It isn't saved. |
 
 ### LiveSlot
 
@@ -1372,7 +1387,7 @@ Where a line met a block. 48 bytes, aligned to 8.
 
 ### LiveEntity
 
-An entity as it is now. 192 bytes, aligned to 8.
+An entity as it is now. 248 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
@@ -1403,8 +1418,18 @@ An entity as it is now. 192 bytes, aligned to 8.
 | `step_height` | `f32` | 172 | How high it steps, `maxUpStep`. |
 | `age` | `i32` | 176 | How many ticks it has lived, or an item entity's age. |
 | `id` | `i32` | 180 | Its network ID. |
-| `flags` | `u32` | 184 | Bits: 1 on ground, 2 sneaking, 4 sprinting, 8 on fire, 16 invisible, 32 glowing, 64 living, 128 a player, 256 dead or gone, 512 an item entity, 1024 in water, 2048 a baby, 4096 without gravity, 8192 it has riders, 16384 others collide with it, 32768 others push it, 65536 a spectator, 131072 fire doesn't hurt it, 262144 pistons ignore it. |
+| `flags` | `u32` | 184 | Bits: 1 on ground, 2 sneaking, 4 sprinting, 8 on fire, 16 invisible, 32 glowing, 64 living, 128 a player, 256 dead or gone, 512 an item entity, 1024 in water, 2048 a baby, 4096 without gravity, 8192 it has riders, 16384 others collide with it, 32768 others push it, 65536 a spectator, 131072 fire doesn't hurt it, 262144 pistons ignore it (`PushReaction.IGNORE_ENTITY`; they push every other), 524288 it goes through blocks (`noPhysics`), 1048576 it glides, 2097152 its eyes are in water, 4194304 it's in lava. One that sneaks suppresses bounces too. |
 | `item` | `u32` | 188 | An item entity's item, its runtime ID, else 0. |
+| `xo` | `f64` | 192 | X as its last tick began. |
+| `yo` | `f64` | 200 | Y as its last tick began. |
+| `zo` | `f64` | 208 | Z as its last tick began. |
+| `leash_holder` | `u64` | 216 | The entity that holds its lead, or 0. |
+| `xxa` | `f32` | 224 | How it walks to its left by itself, `xxa`: 0 for one that doesn't, and for players, whose clients move them. |
+| `zza` | `f32` | 228 | How it walks ahead by itself, `zza`, like `xxa`. |
+| `step_base` | `f32` | 232 | The base value of its step height attribute, which `live_entity_set` sets, or `step_height` for one without attributes. |
+| `air` | `i32` | 236 | Its air, in ticks. |
+| `no_action_time` | `i32` | 240 | How many ticks a mob has done nothing for, `getNoActionTime`. |
+| `category` | `u32` | 244 | Its type's mob category: 0 monster, 1 creature, 2 ambient, 3 axolotls, 4 underground water creature, 5 water creature, 6 water ambient, 7 misc. All but the first are friendly. |
 
 ### LivePlayer
 

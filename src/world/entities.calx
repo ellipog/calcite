@@ -62,8 +62,9 @@ import world.minecart.{CartMove, CartNear, CartTicked, Minecart, cart_seat}
 import world.tnt.{PrimedTnt}
 import world.damage.{Aim, Damage, DamageTypes, NO_WOLF_RETALIATION, ShotAim}
 import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motion_direction, cart_top_pose, horse_dismount, strider_dismount}
-import world.entity_data.{AIR_SUPPLY, CROUCHING_FLAG, EntityData, FALL_FLYING_FLAG, GLOWING_FLAG, HOOKED_ENTITY, INVISIBLE_FLAG, NO_GRAVITY, POSE_ID, SHARED_FLAGS, SILENT, SPRINTING_FLAG, STANDING, TICKS_FROZEN, Value}
+import world.entity_data.{AIR_SUPPLY, CROUCHING_FLAG, EntityData, FALL_FLYING_FLAG, GLOWING_FLAG, HOOKED_ENTITY, INVISIBLE_FLAG, NO_GRAVITY, POSE_ID, SHARED_FLAGS, SILENT, SPRINTING_FLAG, STANDING, TICKS_FROZEN, VEHICLE_DAMAGE, VEHICLE_HURT, VEHICLE_HURT_DIR, Value}
 import plugin.abi_v1.{LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_MOVER_PISTON, LIVE_MOVER_SHULKER_BOX, LiveEntity}
+import plugin.abi_v1.{LIVE_FIELD_CLOSED, LIVE_FIELD_FURNACE_FUEL, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_SHAKEN, LIVE_FIELD_SITTING, LIVE_FIELD_STEP_HEIGHT, LIVE_FIELD_XXA, LIVE_FIELD_ZZA}
 import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_ITEM_AGE, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PICKUP_DELAY, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING}
 import world.refs.{EntityRefs}
 import world.scoreboard.{Allegiance, RULE_ALWAYS, same_team, team_pushes}
@@ -12876,6 +12877,7 @@ impl Entities {
             return false
         }
         let e = self.stores[self.source(self.at[vehicle])].rows[self.offset[self.at[vehicle]]] else return false
+        if body_of(e.value!).closed { return false }
         if let Entity.Boat(b) = e.value {
             return b.has_room()
         }
@@ -12912,6 +12914,7 @@ impl Entities {
                 remaining += 1
             }
         }
+        if body_of(e.value!).closed { return false }
         if let Entity.Boat(b) = e.value {
             let most: usize = if b.has_chest() { 1 } else { 2 }
             return remaining < most and not b.body.water_eyes
@@ -36002,12 +36005,13 @@ pub enum LiveTouch {
 }
 
 /// What `live_look` can't write itself of the entity it looked at: its type's name, a plugin's own
-/// type's ID or -1, what it rides or -1, and an item entity's item.
+/// type's ID or -1, what it rides or -1, an item entity's item, and what holds its lead or -1.
 pub struct LiveSeen {
     pub kind: String
     pub custom: i32 = -1
     pub vehicle: i32 = -1
     pub item: String = String()
+    pub leash: i32 = -1
 }
 
 // What a plugin's live instance reads and changes of the entities here (CAL-2676).
@@ -36067,6 +36071,8 @@ impl Entities {
                 if let facts = lf {
                     if t.pushable_peek(facts, f, blocks, true) { out.flags |= 32768 }
                 }
+                out.no_action_time = t.no_action_time
+                if let h = t.leash_holder() { seen.leash = h.id }
                 t.living.body.vehicle
             },
             Entity.Arrow(t) => live_other(t.body, shared, false, mut out),
@@ -36084,6 +36090,7 @@ impl Entities {
             Entity.Boat(t) => {
                 let rides = live_other(t.body, shared, false, mut out)
                 out.flags |= 16384 | 32768
+                if let h = t.leash_holder() { seen.leash = h.id }
                 rides
             },
             Entity.Cart(t) => {
@@ -36107,7 +36114,9 @@ impl Entities {
             },
             Entity.Custom(t) => {
                 seen.custom = t.kind
-                live_other(t.body, shared, t.facts.fire_immune, mut out)
+                let rides = live_other(t.body, shared, t.facts.fire_immune, mut out)
+                out.flags = if t.ghost { out.flags | 524288 } else { out.flags & ~524288u32 }
+                rides
             },
         } ?? -1
         return some(seen)
@@ -36181,7 +36190,12 @@ fn live_body(b: Body, shared: i32, out: mut LiveEntity) {
     out.head_yaw = b.y_rot
     out.eye_height = b.eyes
     out.step_height = b.step
+    out.step_base = b.step
     out.age = b.tick_count
+    out.xo = b.xo
+    out.yo = b.yo
+    out.zo = b.zo
+    out.air = b.air
     if b.on_ground { out.flags |= 1 }
     if shared & CROUCHING_FLAG != 0 { out.flags |= 2 }
     if shared & SPRINTING_FLAG != 0 { out.flags |= 4 }
@@ -36191,6 +36205,10 @@ fn live_body(b: Body, shared: i32, out: mut LiveEntity) {
     if b.in_water { out.flags |= 1024 }
     if b.no_gravity { out.flags |= 4096 }
     if not b.passengers.is_empty() { out.flags |= 8192 }
+    if b.no_physics { out.flags |= 524288 }
+    if shared & FALL_FLYING_FLAG != 0 { out.flags |= 1048576 }
+    if b.water_eyes { out.flags |= 2097152 }
+    if b.lava > 0.0 { out.flags |= 4194304 }
 }
 
 // One that isn't living, `immune` where fire doesn't hurt its type: what it rides.
@@ -36207,7 +36225,13 @@ fn live_living(l: Living, shared: i32, lf: LivingFacts?, out: mut LiveEntity) {
     live_body(l.body, shared, mut out)
     out.head_yaw = l.y_head_rot
     out.health = l.health()
-    if let facts = lf { out.step_height = l.cached_step_height(facts) }
+    out.xxa = l.xxa
+    out.zza = l.zza
+    out.air = l.air()
+    if let facts = lf {
+        out.step_height = l.cached_step_height(facts)
+        out.step_base = f32.nearest(l.attributes.base(facts.step_height))
+    }
 }
 
 // The change `to` made to `e`: whether what it is has what's changed.
@@ -36235,6 +36259,13 @@ fn live_change(e: mut Entity, lf: LivingFacts?, to: LiveTouch) -> bool {
         },
         Entity.Mob(held) => {
             let t = mut held.value else panic("empty mob")
+            if let LiveTouch.Field(what, value) = to {
+                if what == LIVE_FIELD_NO_ACTION_TIME {
+                    t.no_action_time = i32.saturate(value)
+                    return true
+                }
+                if what == LIVE_FIELD_SITTING { return t.sit_pose(value != 0.0) }
+            }
             live_change_living(mut t.living, lf, to)
         },
         Entity.Arrow(t) => live_change_body(mut t.body, mut t.data, to),
@@ -36245,8 +36276,29 @@ fn live_change(e: mut Entity, lf: LivingFacts?, to: LiveTouch) -> bool {
         Entity.Fireball(t) => live_change_body(mut t.body, mut t.data, to),
         Entity.Tnt(t) => live_change_body(mut t.body, mut t.data, to),
         Entity.Falling(t) => live_change_body(mut t.body, mut t.data, to),
-        Entity.Boat(t) => live_change_body(mut t.body, mut t.data, to),
-        Entity.Cart(t) => live_change_body(mut t.body, mut t.data, to),
+        Entity.Boat(t) => {
+            if let LiveTouch.Field(what, value) = to {
+                if what == LIVE_FIELD_SHAKEN {
+                    live_shaken(mut t.data, value)
+                    return true
+                }
+            }
+            live_change_body(mut t.body, mut t.data, to)
+        },
+        Entity.Cart(t) => {
+            if let LiveTouch.Field(what, value) = to {
+                if what == LIVE_FIELD_SHAKEN {
+                    live_shaken(mut t.data, value)
+                    return true
+                }
+                if what == LIVE_FIELD_FURNACE_FUEL {
+                    if t.kind != "minecraft:furnace_minecart" { return false }
+                    t.fuel = i32.saturate(value).max(0)
+                    return true
+                }
+            }
+            live_change_body(mut t.body, mut t.data, to)
+        },
         Entity.Knot(t) => live_change_body(mut t.body, mut t.data, to),
         Entity.Hanging(t) => live_change_body(mut t.body, mut t.data, to),
         Entity.Fangs(t) => live_change_body(mut t.body, mut t.data, to),
@@ -36279,6 +36331,14 @@ fn live_change(e: mut Entity, lf: LivingFacts?, to: LiveTouch) -> bool {
             live_change_body(mut t.body, mut t.data, to)
         },
     }
+}
+
+// `setHurtDir(-getHurtDir())`, `setHurtTime(10)` and `setDamage` of a boat or a minecart.
+fn live_shaken(data: mut EntityData, damage: f64) {
+    let dir = data.number(VEHICLE_HURT_DIR)
+    data.set(VEHICLE_HURT_DIR, Value.Number(-dir))
+    data.set(VEHICLE_HURT, Value.Number(10))
+    data.set(VEHICLE_DAMAGE, Value.Float(f32.nearest(damage)))
 }
 
 // The shared flag the `LiveField` `what` is, where it's one.
@@ -36342,6 +36402,23 @@ fn live_change_living(l: mut Living, lf: LivingFacts?, to: LiveTouch) -> bool {
             l.set_health(facts, f32.nearest(value))
             return true
         }
+        if what == LIVE_FIELD_STEP_HEIGHT {
+            let facts = lf else return false
+            l.attributes.set_base(facts.step_height, value)
+            return true
+        }
+        if what == LIVE_FIELD_XXA {
+            l.xxa = f32.nearest(value)
+            return true
+        }
+        if what == LIVE_FIELD_ZZA {
+            l.zza = f32.nearest(value)
+            return true
+        }
+        if what == LIVE_FIELD_GLIDING {
+            l.data.set_flag(SHARED_FLAGS, FALL_FLYING_FLAG, value != 0.0)
+            return true
+        }
     }
     return live_change_body(mut l.body, mut l.data, to)
 }
@@ -36393,6 +36470,7 @@ fn live_change_body(b: mut Body, data: mut EntityData, to: LiveTouch) -> bool {
                 },
                 LIVE_FIELD_PORTAL_COOLDOWN => b.portal_cooldown = i32.saturate(value),
                 LIVE_FIELD_NO_PHYSICS => b.no_physics = on,
+                LIVE_FIELD_CLOSED => b.closed = on,
                 _ => return false,
             }
         },

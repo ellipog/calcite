@@ -124,6 +124,7 @@ import plugin.abi_v1.{Aabb as AbiAabb, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, 
 import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_EXHAUSTION, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING}
 import world.entities.{CustomLeft, CustomTold, LiveSeen, LiveTouch}
 import plugin.abi_v1.{LIVE_EXPLOSION_TRIGGER, LIVE_MOVER_SHULKER}
+import plugin.abi_v1.{LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_STEP_HEIGHT, LIVE_FIELD_UNSEEN}
 
 import plugin.registries.{Def as PluginDef, Entry as CustomEntry, PluginRegistries, entry_handle, entry_of}
 import plugin.abi_v1.{LIVE_CLIP_FALL_DAMAGE, LIVE_CLIP_FLUID_WATER, LIVE_LIGHT_BLOCK, LIVE_LIGHT_BOTH, LIVE_LIGHT_SKY, LiveHit, LiveWorld, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
@@ -443,7 +444,7 @@ import world.portal.{Heights, PortalSite, Rect, exit_target, free_position, larg
 import world.path_finder.{Node as PathNode}
 import world.pos.{BlockPos, ChunkPos}
 import world.ticks.{ScheduledTick}
-import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
+import world.entity_facts.{CREATURE, MISC, MONSTER, PEACEFUL, category_names, SUMMON, living_types, types as type_facts}
 import world.environment.{BiomeEntry, Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
 import world.natural.{Natural, Mobs, spawn_creaking, MobMaker, MobSettings, SpawnCharges, SpawnChunk, SpawnPlace, SpawnPlayerIndex, SpawnRead, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_for_chunk_span, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in, category_mask, filter_categories_by_mask}
 import world.natural.{SpawnChooser, SpawnReadResult, max_per_chunk, spawn_for_chunk_with, spawn_for_chunk_span_with, spawning_categories_with_caps}
@@ -4151,6 +4152,13 @@ struct Player {
     vehicle_floating: bool = false
     vehicle_floating_ticks: i32 = 0
     vehicle_reset_at: i32 = 0
+    // What plugins' live instances have of them, not saved (CAL-2676): whether fire doesn't hurt
+    // them, `fireImmune`; how they breathe, `LiveField.breathes`; whether mobs don't see them; and
+    // the width, height and eyes of their box, 0 where it's their pose's.
+    unburnt: bool = false
+    breathes: i32 = 0
+    unseen: bool = false
+    own_size: (f32, f32, f32) = (0.0f32, 0.0f32, 0.0f32)
     // Their head's yaw, `yHeadRot`, their yaw as their tick last left it, a teleport or their
     // data; and whether their tracker's to send their motion and place on its next run,
     // `needsSync`, as their data being read, a knockback and a jump have it (CAL-174).
@@ -9391,6 +9399,7 @@ pub struct Network {
     live_plugin: u32 = 0
     live_name: String = ""
     live_kinds: Map<String, u64> = Map<String, u64>()
+    live_categories: Map<u64, u32> = Map<u64, u32>()
     live_items: Map<String, u32> = Map<String, u32>()
     // The packs the repository has on, `selected`, where a find since they last loaded left out
     // those it didn't find, `rebuildSelected`; none where they're the world's, as `level.dat`
@@ -72982,11 +72991,10 @@ impl Network {
     }
 
     fn player_reach(self, c: Connection, resistance: u32) -> Reached {
-        let pose = c.player.entity_data.number(POSE_ID)
-        let bounds = scaled_pose_box(pose, c.player.scale, c.player.x, c.player.y, c.player.z)
+        let bounds = box_of(c.player, c.player.x, c.player.y, c.player.z)
         let mover = Mover { y: c.player.y, fall: c.player.fall, descending: c.player.shift, walks_on_snow: self.player_walks_on_snow(c) }
         let flying = c.player.mode == GameType.Creative and c.player.abilities.flying
-        return Reached { id: c.player.entity_id, bounds: bounds, x: c.player.x, y: c.player.y, z: c.player.z, eyes: scaled_eye_height(pose, c.player.scale), mover: mover, kind: 0, invisible: false, resistance: c.player.attributes.value(resistance), flying: flying }
+        return Reached { id: c.player.entity_id, bounds: bounds, x: c.player.x, y: c.player.y, z: c.player.z, eyes: eyes_of(c.player), mover: mover, kind: 0, invisible: false, resistance: c.player.attributes.value(resistance), flying: flying }
     }
 
     // The entity of `b` the explosion `e` reached in the level `d`, in `es`, hurt and pushed, as
@@ -77397,10 +77405,9 @@ impl Network {
     }
 
     fn follower_of_with(self, c: Connection, lf: LivingFacts, f: Facts, player_illager: bool) -> Follower {
-        let pose = c.player.entity_data.number(POSE_ID)
         let health = c.player.entity_data.float(HEALTH)
-        let (pw, ph) = scaled_pose_size(pose, c.player.scale)
-        let pose_box = scaled_pose_box(pose, c.player.scale, c.player.x, c.player.y, c.player.z)
+        let (pw, ph) = size_of_player(c.player)
+        let pose_box = box_of(c.player, c.player.x, c.player.y, c.player.z)
         let pushable = self.player_pushable_with(c, lf, f, health, pose_box)
         let eq_mask = c.player.inventory.equip_mask
         let it_mask = c.player.inventory.items_mask
@@ -77431,7 +77438,7 @@ impl Network {
             x: c.player.x,
             y: c.player.y,
             z: c.player.z,
-            eyes: f32.nearest(scaled_eye_height(pose, c.player.scale)),
+            eyes: f32.nearest(eyes_of(c.player)),
             height: f32.nearest(f64(ph)),
             spectator: c.player.mode == GameType.Spectator,
             dead: health <= 0.0f32,
@@ -77442,6 +77449,7 @@ impl Network {
             collides: pushable,
             riding: c.player.vehicle != none,
             discrete: c.player.shift,
+            unseen: c.player.unseen,
             tempts: (if main_name.is_empty() { 0u64 } else { lf.tempting.of(main_name.copy()) }) | (if off_name.is_empty() { 0u64 } else { lf.tempting.of(off_name.copy()) }),
             attacked: c.player.hurt_by_mob != none,
             hurt_by: match c.player.hurt_by_mob { some((by, _)) => some(by), none => none },
@@ -95429,7 +95437,7 @@ impl Network {
                 self.reset_fall(mut con)
             }
             self.levels[con.player.dim].cache_chunk_for_reads(ChunkPos.containing(con.player.x, con.player.z).pack())
-            let travel_box = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
+            let travel_box = box_of(con.player, con.player.x, con.player.y, con.player.z)
             self.player_travel_and_steps(mut con)
             self.player_freezing(mut con)
             if let lf = self.living_facts {
@@ -96070,8 +96078,7 @@ impl Network {
     fn player_inside(mut self, con: mut Connection, f: Facts, moves: List<Movement>) {
         let d = con.player.dim
         let asked = self.levels[d].debug_views.server_on(DEBUG_ENTITY_BLOCK_INTERSECTIONS)
-        let pose = con.player.entity_data.number(POSE_ID)
-        let (width, height) = scaled_pose_size(pose, con.player.scale)
+        let (width, height) = size_of_player(con.player)
         let (inside, said) = inside_told(f, self.levels[d], moves, width, height, con.player.fall, asked)
         if not asked and inside.is_empty() and con.player.fire <= 0 and con.player.entity_data.number(TICKS_FROZEN) <= 0 and not self.levels[d].place.raining {
             if con.player.fire != -20 {
@@ -97957,7 +97964,9 @@ impl Network {
         let moving = self.shared_moving_facts(f) else return
         let MovingFacts { lf: lf, m: m, t: t } = moving.value
         let lava = con.player.lava > 0.0
-        if con.player.fire > 0 {
+        if con.player.fire > 0 and con.player.unburnt {
+            con.player.fire = 0
+        } else if con.player.fire > 0 {
             if con.player.fire % 20 == 0 and not lava {
                 _ = self.hurt_player(mut con, lf, Damage.of(lf.damage, "on_fire"), 1.0f32)
             }
@@ -97975,13 +97984,12 @@ impl Network {
         }
         con.player.entity_data.set_flag(SHARED_FLAGS, ON_FIRE_FLAG, con.player.fire > 0 or visual)
         if not con.player.removed and con.player.entity_data.float(HEALTH) > 0.0f32 {
-            let pose = con.player.entity_data.number(POSE_ID)
-            let (width, _) = scaled_pose_size(pose, con.player.scale)
-            let eyes = f32.nearest(scaled_eye_height(pose, con.player.scale))
+            let (width, _) = size_of_player(con.player)
+            let eyes = f32.nearest(eyes_of(con.player))
             if con.player.mode != GameType.Spectator and con.player.sleeping == none and in_wall_at(f, m, lf, self.levels[d], x, y, z, width, eyes) {
                 _ = self.hurt_player(mut con, lf, Damage.of(lf.damage, "in_wall"), 1.0f32)
             } else {
-                let b = scaled_pose_box(pose, con.player.scale, x, y, z)
+                let b = box_of(con.player, x, y, z)
                 let border = self.world.dims[d].border
                 let within = border.within(b.min_x, b.min_z) and border.within(b.max_x - f64(1.0e-5f32), b.max_z - f64(1.0e-5f32))
                 let past = border.distance(x, z) + border.safe_zone
@@ -97997,12 +98005,14 @@ impl Network {
                 let at_eyes = self.levels[d].collision_state(i32.saturate(x.floor()), i32.saturate((y + f64(eyes)).floor()), i32.saturate(z.floor())) ?? 0
                 in_bubble = f.block(at_eyes) == t.bubble_column
             }
-            if con.player.eye_in_water and not in_bubble {
+            // As a plugin has them breathe: 2 as under water wherever they are, 1 there too
+            // (CAL-2676).
+            if con.player.breathes == 2 or (con.player.eye_in_water and not in_bubble) {
                 let tag_breathes = match lf.can_breathe_under_water {
                     some(list) => list.contains(lf.player_kind),
                     none => false,
                 }
-                let breathes = con.player.effects.has(WATER_BREATHING) or con.player.effects.has(CONDUIT_POWER)
+                let breathes = con.player.breathes == 1 or con.player.effects.has(WATER_BREATHING) or con.player.effects.has(CONDUIT_POWER)
                 let nautilus = con.player.effects.has(BREATH_OF_THE_NAUTILUS)
                 if not tag_breathes and not con.player.abilities.invulnerable and not breathes and not nautilus {
                     _ = con.player.attributes.instance(lf.oxygen_bonus)
@@ -139146,7 +139156,7 @@ impl Network {
             self.teleport(mut con, sx, sy, sz, pyr, pxr)
             return true
         }
-        let old = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, sx, sy, sz)
+        let old = box_of(con.player, sx, sy, sz)
         let (lx, ly, lz) = con.player.last_good ?? (sx, sy, sz)
         let dy = ty - ly
         let stands = con.player.vertical_below
@@ -139291,7 +139301,7 @@ impl Network {
         }
         if let m = self.movement {
             let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
-            let now = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, px, py, pz)
+            let now = box_of(con.player, px, py, pz)
             let (ax, ay, az) = (x - px, y - py, z - pz)
             let there = Aabb { min_x: now.min_x + ax, min_y: now.min_y + ay, min_z: now.min_z + az, max_x: now.max_x + ax, max_y: now.max_y + ay, max_z: now.max_z + az }
             let was = old.deflate(f64(1.0e-5f32))
@@ -143698,8 +143708,9 @@ impl Network {
         if self.spares(con, lf.damage, source) {
             return false
         }
-        // `LivingEntity.hurtServer`: none of fire while they have fire resistance (D514).
-        if lf.damage.is(kind, IS_FIRE) and con.player.effects.has(FIRE_RESISTANCE) {
+        // `LivingEntity.hurtServer`: none of fire while they have fire resistance (D514), nor where
+        // a plugin has them `fireImmune` (CAL-2676).
+        if lf.damage.is(kind, IS_FIRE) and (con.player.unburnt or con.player.effects.has(FIRE_RESISTANCE)) {
             return false
         }
         // Asleep, they're woken, `stopSleeping`, forcefully (D574).
@@ -157421,11 +157432,10 @@ fn enchantment_has(e: JavaHashMap<String, Tag>, name: str) -> bool {
 // pose's size, the block they stand on as they last did.
 fn struck_body_of(con: Connection) -> Body {
     var b = tracked_body(con)
-    let pose = con.player.entity_data.number(POSE_ID)
-    let (width, height) = scaled_pose_size(pose, con.player.scale)
+    let (width, height) = size_of_player(con.player)
     b.width = width
     b.height = height
-    b.eyes = f32.nearest(scaled_eye_height(pose, con.player.scale))
+    b.eyes = f32.nearest(eyes_of(con.player))
     b.support = con.player.support
     return b
 }
@@ -157605,7 +157615,7 @@ fn fill_body_of(con: Connection, l: mut Living, lf: LivingFacts, portal: bool) {
     l.body.extinguish_cooldown = con.player.extinguish_cooldown
     l.body.fall_reset = none
     l.body.random = con.player.random ?? l.body.random
-    let (width, height) = scaled_pose_size(pose, con.player.scale)
+    let (width, height) = size_of_player(con.player)
     l.body.x = con.player.x
     l.body.y = con.player.y
     l.body.z = con.player.z
@@ -157616,7 +157626,7 @@ fn fill_body_of(con: Connection, l: mut Living, lf: LivingFacts, portal: bool) {
     l.body.x_rot = con.player.x_rot
     l.body.width = width
     l.body.height = height
-    l.body.eyes = f32.nearest(scaled_eye_height(pose, con.player.scale))
+    l.body.eyes = f32.nearest(eyes_of(con.player))
     // `isNoGravity`, as their data was read (CAL-1353).
     l.body.no_gravity = con.player.entity_data.flag(NO_GRAVITY)
     l.cold_proof = con.player.mode == GameType.Spectator
@@ -170213,8 +170223,7 @@ fn live_inventory_slot(slot: u32) -> i32? {
 
 // A player as `live_entity` has them.
 fn live_as_entity(p: Player, id: Uuid, entity: u64, kind: u64, world: u64) -> LiveEntity {
-    let pose = p.entity_data.number(POSE_ID)
-    let bounds = scaled_pose_box(pose, p.scale, p.x, p.y, p.z)
+    let bounds = box_of(p, p.x, p.y, p.z)
     let shared = i32(p.entity_data.byte(SHARED_FLAGS))
     let health = p.entity_data.float(HEALTH)
     let spectator = p.mode == GameType.Spectator
@@ -170229,16 +170238,44 @@ fn live_as_entity(p: Player, id: Uuid, entity: u64, kind: u64, world: u64) -> Li
     if p.in_water { flags |= 1024 }
     if p.entity_data.flag(NO_GRAVITY) { flags |= 4096 }
     if spectator { flags |= 65536 }
+    if p.unburnt { flags |= 131072 }
+    if p.no_physics { flags |= 524288 }
+    if shared & FALL_FLYING_FLAG != 0 { flags |= 1048576 }
+    if p.eye_in_water { flags |= 2097152 }
+    if p.lava > 0.0 { flags |= 4194304 }
+    let step = attribute_id_str("step_height") ?? 0
     return LiveEntity {
         entity: entity, kind: kind, uuid_most: u64.wrap(id.most), uuid_least: u64.wrap(id.least),
         world: world, vehicle: if let v = p.vehicle { mob_handle(v) } else { 0 },
         x: p.x, y: p.y, z: p.z, vx: p.known_x, vy: p.known_y, vz: p.known_z,
         min_x: bounds.min_x, min_y: bounds.min_y, min_z: bounds.min_z, max_x: bounds.max_x, max_y: bounds.max_y, max_z: bounds.max_z,
         fall_distance: p.fall, yaw: p.y_rot, pitch: p.x_rot, head_yaw: p.y_head_rot,
-        eye_height: f32.nearest(scaled_eye_height(pose, p.scale)), health: health,
-        step_height: f32.nearest(p.attributes.value(attribute_id_str("step_height") ?? 0)),
+        eye_height: f32.nearest(eyes_of(p)), health: health,
+        step_height: f32.nearest(p.attributes.value(step)), step_base: f32.nearest(p.attributes.base(step)),
         age: p.tick_count, id: p.entity_id, flags: flags,
+        xo: p.old_x, yo: p.old_y, zo: p.old_z, air: p.entity_data.number(AIR_SUPPLY), category: u32.wrap(MISC),
     }
+}
+
+// The box of the player `p` at `x`, `y`, `z`: their pose's at their scale, or what a plugin has it
+// (CAL-2676).
+fn box_of(p: Player, x: f64, y: f64, z: f64) -> Aabb {
+    let (width, height) = size_of_player(p)
+    let half = f64(width / 2.0f32)
+    return Aabb { min_x: x - half, min_y: y, min_z: z - half, max_x: x + half, max_y: y + f64(height), max_z: z + half }
+}
+
+// How wide and high that is.
+fn size_of_player(p: Player) -> (f32, f32) {
+    let (width, height) = scaled_pose_size(p.entity_data.number(POSE_ID), p.scale)
+    let (own_width, own_height, _) = p.own_size
+    return (if own_width > 0.0f32 { own_width } else { width }, if own_height > 0.0f32 { own_height } else { height })
+}
+
+// How far the eyes of the player `p` are above their feet.
+fn eyes_of(p: Player) -> f64 {
+    let (_, _, eyes) = p.own_size
+    return if eyes > 0.0f32 { f64(eyes) } else { scaled_eye_height(p.entity_data.number(POSE_ID), p.scale) }
 }
 
 // A player as `live_player` has them.
@@ -170300,6 +170337,31 @@ impl Network {
         return entry.plugin == self.live_plugin
     }
 
+    // The mob category of the entity type of the handle `kind`, a plugin's own `custom` where it's one,
+    // `EntityType.getCategory`.
+    fn live_category(mut self, kind: u64, custom: i32) -> u32 {
+        if let known = self.live_categories.get(kind) { return known }
+        var name = String()
+        if custom >= 0 {
+            if let entry = self.custom_entry(REGISTRY_ENTITY_TYPE, u32.wrap(custom)) {
+                if let PluginDef.Entity(def) = entry.def { name = def.category.copy() }
+            }
+        }
+        var category = u32.wrap(MISC)
+        if name.is_empty() {
+            let all = type_facts()
+            let at = usize(u32.wrap(kind))
+            if at < all.len() { category = u32.wrap(all[at].category) }
+        } else {
+            let names = category_names()
+            for i in 0..names.len() {
+                if names[i] == name { category = u32.wrap(i) }
+            }
+        }
+        self.live_categories.insert(kind, category)
+        return category
+    }
+
     // The entity `id` of the level `d` as it is now, and its type where it's a plugin's, or -1;
     // none where it isn't there.
     fn live_seen(mut self, d: usize, id: i32) -> (LiveEntity, i32)? {
@@ -170314,6 +170376,8 @@ impl Network {
         out.world = self.plugin_world_handle(d)
         out.kind = self.live_kind(seen.kind, seen.custom)
         if seen.vehicle >= 0 { out.vehicle = mob_handle(seen.vehicle) }
+        if seen.leash >= 0 { out.leash_holder = self.live_handle_of(seen.leash) }
+        out.category = self.live_category(out.kind, seen.custom)
         out.item = self.live_item_id(seen.item)
         return some((out, seen.custom))
     }
@@ -170508,7 +170572,7 @@ impl Network {
 
     fn on_live_entity_set(mut self, entity: AbiHandle, what: u32, value: f64) -> i32 {
         let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
-        if what > LIVE_FIELD_FIRE_IMMUNE or not value.is_finite() { return STATUS_BAD_ARGUMENT }
+        if (what > LIVE_FIELD_FIRE_IMMUNE and what < LIVE_FIELD_GLIDING) or what > LIVE_FIELD_BOX_EYES or not value.is_finite() { return STATUS_BAD_ARGUMENT }
         let slot = match found {
             LiveFound.Mob(d, id) => return self.live_touched(d, id, LiveTouch.Field(what, value)),
             LiveFound.Player(s) => s,
@@ -170549,6 +170613,26 @@ impl Network {
             LIVE_FIELD_SNEAKING => {
                 con.player.shift = on
                 con.player.entity_data.set_flag(SHARED_FLAGS, CROUCHING_FLAG, on)
+            },
+            LIVE_FIELD_GLIDING => con.player.entity_data.set_flag(SHARED_FLAGS, FALL_FLYING_FLAG, on),
+            LIVE_FIELD_FLOAT_TICKS => {
+                con.player.floating_ticks = i32.saturate(value)
+                con.player.vehicle_floating_ticks = i32.saturate(value)
+            },
+            LIVE_FIELD_STEP_HEIGHT => con.player.attributes.set_base(attribute_id_str("step_height") ?? 0, value),
+            LIVE_FIELD_FIRE_IMMUNE => con.player.unburnt = on,
+            LIVE_FIELD_UNSEEN => con.player.unseen = on,
+            LIVE_FIELD_BREATHES => {
+                if value == 0.0 or value == 1.0 or value == 2.0 { con.player.breathes = i32.saturate(value) } else { status = STATUS_BAD_ARGUMENT }
+            },
+            LIVE_FIELD_BOX_WIDTH | LIVE_FIELD_BOX_HEIGHT | LIVE_FIELD_BOX_EYES => {
+                let (width, height, eyes) = con.player.own_size
+                let size = f32.nearest(value)
+                if value < 0.0 or value > 64.0 {
+                    status = STATUS_BAD_ARGUMENT
+                } else {
+                    con.player.own_size = if what == LIVE_FIELD_BOX_WIDTH { (size, height, eyes) } else if what == LIVE_FIELD_BOX_HEIGHT { (width, size, eyes) } else { (width, height, size) }
+                }
             },
             _ => status = STATUS_BAD_ARGUMENT,
         }
