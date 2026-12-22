@@ -1,0 +1,360 @@
+module test.cal_2686
+
+// CAL-2686: a command's loot arguments are checked in the context the command gives them, as
+// `ValidationWrapper` checks them: as each is read, `argument.resource.validation_failed` with no
+// place and what's wrong logged, but not as it's read for suggestions; and a function's command by
+// command, or a macro function's together as its instance is made, where a warning is only logged
+// and an error stops it. What's under a condition that can't pass there isn't checked. And
+// `recipe` reads every recipe but suggests those that aren't special.
+
+import chat.component.{Component, Contents}
+import chat.language.{Language}
+import command.dispatcher.{ResourceNames, Tree, entity_types, parse_from, suggestion_context}
+import nbt.snbt.{parse as parse_snbt, units_of}
+import protocol.play.{ClientboundCommandSuggestions, ServerboundCommandSuggestion}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import registry.loot_tables.{LootCodecs}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry, Tag}
+import resources.identifier.{Identifier}
+import rig.registries.{load_vanilla}
+import server.commands.{full_tree, help_node, parse_in, registry_resource_names}
+import server.functions.{Function, Unmade, instantiate, read_function}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import storage.problems.{Problems, Step}
+import test.support.hostile.{Rig, load_vanilla_data, one_player, packet, stopped}
+
+const WRONG: str = "are not provided in this context"
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}:\n  got  {got}\n  want {want}")
+    }
+}
+
+fn named(namespace: str, path: str) -> Identifier {
+    return Identifier { namespace: String(namespace), path: String(path) }
+}
+
+// The registry `path` with the entries given, each by its path in `rig:` and its SNBT.
+fn registry(path: str, entries: List<(str, str)>) -> Registry {
+    var r = Registry.new(named("minecraft", path), false)
+    for (name, snbt) in entries {
+        add(mut r, name, String(snbt))
+    }
+    return r
+}
+
+fn add(r: mut Registry, name: str, snbt: String) {
+    r.add(named("rig", name), none)
+    var bytes = List<u8>()
+    parse_snbt(snbt)!.write_any(mut bytes)!
+    r.contents.push(bytes)
+}
+
+// Every command, with loot data of the test's own: a table that needs a tool in its pool's
+// modifier, one that needs it in an entry's, which is checked twice, one with an entry that's
+// never reached, one that rolls the first, and those `conditions` and `parts` read; and a
+// predicate that needs an attacker, with a tag of it.
+fn loot_tree() -> Tree {
+    var t = full_tree()
+    // A modifier no command has the parameters for, and a provider like it.
+    let modifier = "\{type:\"minecraft:apply_bonus\"\}"
+    let score = "\{type:\"minecraft:score\",target:\"attacker\",score:\"x\"\}"
+    // Conditions that never pass in a chest's context, or always do, or may.
+    let never = "\{type:\"minecraft:match_tool\"\}"
+    let always = "\{type:\"minecraft:survives_explosion\"\}"
+    let maybe = "\{type:\"minecraft:random_chance\",chance:0.5\}"
+    let item = "type:\"minecraft:item\",name:\"minecraft:stone\""
+    var tables = registry("loot_table", [
+        ("pool", "\{pools:[\{entries:[],rolls:1,modifier:\{type:\"minecraft:apply_bonus\"\}\}]\}"),
+        ("entry", "\{pools:[\{entries:[\{type:\"minecraft:item\",name:\"minecraft:stone\",modifier:\{type:\"minecraft:apply_bonus\"\}\}],rolls:1\}]\}"),
+        ("unreached", "\{pools:[\{entries:[\{type:\"minecraft:alternatives\",children:[\{type:\"minecraft:item\",name:\"minecraft:stone\"\},\{type:\"minecraft:item\",name:\"minecraft:dirt\"\}]\}],rolls:1\}]\}"),
+        ("nested", "\{pools:[\{entries:[\{type:\"minecraft:loot_table\",value:\"rig:pool\"\}],rolls:1\}]\}"),
+    ])
+    let pools: List<(str, String)> = [
+        ("pool_never", "condition:{never},modifier:{modifier},entries:[\{{item},modifier:{modifier}\}],rolls:{score}"),
+        ("pool_always", "condition:{always},modifier:{modifier},entries:[],rolls:1"),
+        ("entry_never", "entries:[\{{item},condition:{never},modifier:{modifier}\}],rolls:1"),
+        ("group_never", "entries:[\{type:\"minecraft:group\",children:[\{{item}\}],condition:{never},modifier:{modifier}\}],rolls:1"),
+        ("modifier_never", "entries:[],rolls:1,modifier:\{type:\"minecraft:apply_bonus\",condition:{never}\}"),
+        ("one_side", "entries:[],rolls:\{type:\"minecraft:conditional\",condition:{never},on_true:{score},on_false:1\}"),
+        ("other_side", "entries:[],rolls:\{type:\"minecraft:conditional\",condition:{never},on_true:1,on_false:{score}\}"),
+        ("cases", "entries:[],rolls:\{type:\"minecraft:number_dispatcher\",cases:[\{condition:{never},value:{score}\},\{condition:{always},value:1\},\{condition:{maybe},value:1\}],default:1\}"),
+        ("inverted", "entries:[],rolls:1,condition:\{type:\"minecraft:inverted\",term:{never}\}"),
+        ("all_never", "entries:[],rolls:1,condition:\{type:\"minecraft:all_of\",terms:[{maybe},{never}]\}"),
+        ("all_maybe", "entries:[],rolls:1,condition:\{type:\"minecraft:all_of\",terms:[{maybe},{always}]\}"),
+        ("any_always", "entries:[],rolls:1,condition:\{type:\"minecraft:any_of\",terms:[{maybe},{always}]\}"),
+        ("any_maybe", "entries:[],rolls:1,condition:\{type:\"minecraft:any_of\",terms:[{maybe},{never}]\}"),
+        ("tagged", "entries:[],rolls:1,condition:\{type:\"minecraft:any_of\",terms:\"#rig:those\"\}"),
+        ("dyes", "entries:[],rolls:1,modifier:\{type:\"minecraft:set_random_dyes\",number_of_dyes:{score}\}"),
+    ]
+    for (name, pool) in pools {
+        add(mut tables, name, "\{pools:[\{{pool}\}]\}")
+    }
+    var predicates = registry("predicate", [
+        ("attacked", "\{type:\"minecraft:int_value_check\",value:\{type:\"minecraft:score\",target:\"attacker\",score:\"x\"\},test:1\}"),
+    ])
+    predicates.tags.push(Tag { name: named("rig", "those"), values: [0] })
+    var modifiers = registry("item_modifier", [("bonus", "\{type:\"minecraft:apply_bonus\"\}")])
+    modifiers.tags.push(Tag { name: named("rig", "mods"), values: [0] })
+    var reloadable = List<Registry>()
+    for r in [tables, predicates, modifiers, registry("slot_source", []), registry("context_float_provider", []), registry("context_int_provider", [])] {
+        t.resources.push(ResourceNames { registry: r.name.to_string(), names: r.entries.copy() })
+        reloadable.push(r.copy())
+    }
+    t.loot = some(Shared(LootCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries(), reloadable: reloadable }))))
+    return t
+}
+
+// The key of a translation, or its text.
+fn key_of(c: Component) -> String {
+    return match c.contents {
+        Contents.Translatable(t) => t.key.copy(),
+        _ => c.get_string(Language.empty()),
+    }
+}
+
+// What a command typed fails with, its place and what's logged, or `read`.
+fn typed(t: Tree, input: String) -> String {
+    return match parse_in(t, input, 2, entity_types()) {
+        ok(_) => String("read"),
+        err(f) => "{key_of(f.message)} @{f.cursor} {f.logged ?? "nothing logged"}",
+    }
+}
+
+fn typed_commands(t: Tree) {
+    let failed = "argument.resource.validation_failed @-1 Failed to validate"
+    let tool = "[Error] Parameters [<parameter minecraft:tool>] {WRONG}"
+    check(typed(t, "loot give @s loot rig:pool"), "{failed} rig:pool: \{rig:pool@minecraft:loot_table\}.pools[0].modifier: {tool}", String("a table that needs a tool"))
+    // After redirects, which the parse goes round its loop for (D2521).
+    check(typed(t, "execute as @s at @s run loot give @s loot rig:pool"), "{failed} rig:pool: \{rig:pool@minecraft:loot_table\}.pools[0].modifier: {tool}", String("the table after execute's steps"))
+    check(typed(t, "loot give @s fish rig:pool ~ ~ ~"), String("read"), String("the same table for fishing, which has a tool"))
+    check(typed(t, "loot give @s loot rig:entry"), "{failed} rig:entry: \{rig:entry@minecraft:loot_table\}.pools[0].entries[0].modifier:\n  {tool}\n  {tool}", String("an entry's modifier, checked twice"))
+    check(typed(t, "loot give @s loot rig:nested"), "{failed} rig:nested: \{rig:nested@minecraft:loot_table\}.pools[0].entries[0].value[0]->\{rig:pool@minecraft:loot_table\}.pools[0].modifier: {tool}", String("a table that rolls it"))
+    check(typed(t, "loot give @s loot rig:unreached"), String("read"), String("a warning alone"))
+    // A tag in quotes is a sequence of the modifiers in it, given whole.
+    check(typed(t, "item modify entity @s hotbar.0 \"#rig:mods\""), "{failed} [unregistered]: .functions->\{#rig:mods@ResourceKey[minecraft:root / minecraft:item_modifier]\}[0]->\{rig:bonus@minecraft:item_modifier\}: {tool}", String("a tag of modifiers"))
+    let attacker = "[Error] Parameters [<parameter minecraft:attacking_entity>] {WRONG}"
+    check(typed(t, "execute if predicate rig:attacked"), "{failed} rig:attacked: \{rig:attacked@minecraft:predicate\}.value.target: {attacker}", String("a predicate by its ID"))
+    check(typed(t, "execute if predicate rig:attacked run say hi"), "{failed} rig:attacked: \{rig:attacked@minecraft:predicate\}.value.target: {attacker}", String("a predicate with more after it"))
+    let score = "\{type:\"minecraft:score\",target:\"target_entity\",score:\"x\",fallback:-1\}"
+    let target = "[Error] Parameters [<parameter minecraft:target_entity>] {WRONG}"
+    check(typed(t, "compute default integer {score}"), "{failed} [unregistered]: .target: {target}", String("a provider given whole"))
+    check(typed(t, "compute entity @s integer {score}"), String("read"), String("the same provider for an entity"))
+    check(typed(t, "item modify entity @s hotbar.0 \{type:\"minecraft:copy_name\",source:\"block_entity\"\}"), "{failed} [unregistered]: : [Error] Parameters [<parameter minecraft:block_entity>] {WRONG}", String("an item modifier given whole"))
+    check(typed(t, "item modify entity @s \{type:\"minecraft:slot_range\",slots:\"hotbar.0\",source:\"block_entity\"\} \{type:\"minecraft:set_count\",count:1\}"), "{failed} [unregistered]: : [Error] Parameters [<parameter minecraft:block_entity>] {WRONG}", String("a slot source given whole"))
+}
+
+// The node whose children are suggested after an argument that couldn't be used: a mainhand's
+// parent, the table, and `execute`, which the predicate goes back to.
+fn suggestions(t: Tree) {
+    for (text, want) in [("loot insert ~ ~ ~ loot rig:pool ", "loot_table"), ("execute if predicate rig:attacked ", "execute")] {
+        let p = parse_from(t, String(text), 0, 2, entity_types(), true)
+        let (parent, _) = suggestion_context(p, units_of(String(text)).len())
+        check(t.nodes[parent].name, String(want), "what's read of {text}")
+    }
+}
+
+// The function `t:f` read, or why it isn't, and what's logged.
+fn function_of(t: Tree, text: String, logs: mut List<Entry>) -> Function ! String {
+    return try read_function(named("t", "f"), text, t, entity_types(), 2, Language.empty(), 1, mut logs)
+}
+
+fn logged(logs: List<Entry>) -> String {
+    var out = String()
+    for l in logs {
+        out.push_str("|{l.message}")
+    }
+    return out
+}
+
+fn functions(t: Tree) {
+    let tool = "[Error] Parameters [<parameter minecraft:tool>] {WRONG}"
+    let place = "\{rig:pool@minecraft:loot_table\}.pools[0].modifier"
+    let found = "|Found validation issues in 't:f': {place}: {tool}"
+    var logs = List<Entry>()
+    // The first command with an error ends the reading, before the next, which doesn't read.
+    for text in ["loot give @s loot rig:pool", "execute as @s at @s run loot give @s loot rig:pool", "say hi\nloot give @s loot rig:pool\nfoo"] {
+        logs.clear()
+        let why = match function_of(t, String(text), mut logs) {
+            ok(_) => String("read"),
+            err(e) => e,
+        }
+        check(why, "java.lang.IllegalStateException: Failed to validate function 't:f':  at {place}: {tool}", "why this function isn't read: {text}")
+        check(logged(logs), found, "what's logged for {text}")
+    }
+    // Each command with a warning logs it.
+    logs.clear()
+    let warning = "|Found validation issues in 't:f': \{rig:unreached@minecraft:loot_table\}.pools[0].entries[0]: [Warning] Unreachable entry!"
+    let kept = function_of(t, String("loot give @s loot rig:unreached\nsay hi\nloot give @s loot rig:unreached"), mut logs)!
+    check("{kept.lines.len()} {logged(logs)}", "3 {warning}{warning}", String("a function with a warning twice"))
+    // One command that names it twice in one context has one problem.
+    logs.clear()
+    let both = match function_of(t, String("execute if predicate rig:attacked if predicate rig:attacked run say hi"), mut logs) {
+        ok(_) => "read",
+        err(_) => "failed",
+    }
+    check("{both}{logged(logs)}", "failed|Found validation issues in 't:f': \{rig:attacked@minecraft:predicate\}.value.target: [Error] Parameters [<parameter minecraft:attacking_entity>] {WRONG}", String("a predicate named twice"))
+    // The tree has a problem as often as it was found, the report once.
+    logs.clear()
+    let twice = match function_of(t, String("loot give @s loot rig:entry"), mut logs) {
+        ok(_) => String("read"),
+        err(e) => e,
+    }
+    let entry = "\{rig:entry@minecraft:loot_table\}.pools[0].entries[0].modifier"
+    check(twice, "java.lang.IllegalStateException: Failed to validate function 't:f':  at {entry}: {tool}", String("why a table checked twice isn't read"))
+    check(logged(logs), "|Found validation issues in 't:f': {entry}:\n  {tool}\n  {tool}", String("what's logged for it"))
+    // A command that doesn't read after its loot argument logs what's wrong with that first.
+    logs.clear()
+    let broken = match function_of(t, String("loot give @s loot rig:pool foo"), mut logs) {
+        ok(_) => String("read"),
+        err(e) => e,
+    }
+    check("{broken.starts_with("java.lang.IllegalArgumentException: Whilst parsing command on line 1: ")}", String("true"), "a command with more after its table: {broken}")
+    check(logged(logs), found, String("which logs the table's problem all the same"))
+    logs.clear()
+    _ = function_of(t, String("loot give @s fish rig:pool ~ ~ ~"), mut logs)!
+    check(logged(logs), String(), String("a function with nothing wrong"))
+
+    var macro = function_of(t, String("$loot give @s loot $(t)"), mut logs)!
+    check(logged(logs), String(), String("a macro function read"))
+    check(made(mut macro, t, "\{t:\"rig:pool\"\}"), "threw Failed to validate function 't:f':  at {place}: {tool} {found}", String("a macro function made with it"))
+    let warned = "|Found validation issues in 't:f': \{rig:unreached@minecraft:loot_table\}.pools[0].entries[0]: [Warning] Unreachable entry!"
+    check(made(mut macro, t, "\{t:\"rig:unreached\"\}"), "1 lines {warned}", String("made with a warning"))
+    check(made(mut macro, t, "\{t:\"rig:unreached\"\}"), String("1 lines "), String("the instance kept, which isn't checked again"))
+}
+
+// What's logged of the table `rig:{name}` in a chest's context, from its first pool on.
+fn found_in(t: Tree, name: str) -> String {
+    var logs = List<Entry>()
+    let read = match function_of(t, "loot give @s loot rig:{name}", mut logs) {
+        ok(_) => "read",
+        err(_) => "failed",
+    }
+    return "{read}{logged(logs).replace("|Found validation issues in 't:f': \{rig:{name}@minecraft:loot_table\}.pools[0]", " ")}"
+}
+
+// `validateIfConditionCanPass`: a condition that's always the same where it is is warned of, and
+// what's under one that never passes isn't checked.
+fn conditions(t: Tree) {
+    let place = "in context [!minecraft:origin, minecraft:this_entity]"
+    let never = "[Warning] Condition is always false {place}"
+    let always = "[Warning] Condition is always true {place}"
+    let tool = "[Error] Parameters [<parameter minecraft:tool>] {WRONG}"
+    let attacker = "[Error] Parameters [<parameter minecraft:attacking_entity>] {WRONG}"
+    check(found_in(t, "pool_never"), "read : {never}", String("a pool that never rolls"))
+    check(found_in(t, "pool_always"), "failed :\n  .modifier: {tool}\n  {always}", String("a pool that always does"))
+    // An entry's own check of its modifier is of any, whatever its condition.
+    check(found_in(t, "entry_never"), "failed .entries[0]:\n  .modifier: {tool}\n  {never}", String("an entry that never drops"))
+    check(found_in(t, "group_never"), "read .entries[0]: {never}", String("a group that never drops"))
+    check(found_in(t, "modifier_never"), "read .modifier: {never}", String("a modifier that never applies"))
+    check(found_in(t, "one_side"), "read .rolls: {never}", String("a provider's side that's never taken"))
+    check(found_in(t, "other_side"), "failed .rolls:\n  .on_false.target: {attacker}\n  {never}", String("the side that always is"))
+    check(found_in(t, "cases"), "read .rolls:\n  .cases[0]: {never}\n  .cases[1]: {always}", String("a dispatcher's cases"))
+    check(found_in(t, "inverted"), "read : {always}", String("the inverse of never"))
+    check(found_in(t, "all_never"), "read : {never}", String("all of maybe and never"))
+    check(found_in(t, "all_maybe"), String("read"), String("all of maybe and always"))
+    check(found_in(t, "any_always"), "read : {always}", String("any of maybe and always"))
+    check(found_in(t, "any_maybe"), String("read"), String("any of maybe and never"))
+    check(found_in(t, "tagged"), "failed .condition.terms->\{#rig:those@ResourceKey[minecraft:root / minecraft:predicate]\}[0]->\{rig:attacked@minecraft:predicate\}.value.target: {attacker}", String("a tag of predicates"))
+    check(found_in(t, "dyes"), "failed .modifier.number_of_dyes.target: {attacker}", String("a random number of dyes"))
+}
+
+// Vanilla's own tables: one that only drops for a player and one that needs silk touch have
+// nothing to check in a chest's context, and a cow's needs whoever attacked it.
+fn shipped() {
+    let registries = load_vanilla()!.registries
+    var t = full_tree()
+    registry_resource_names(registries, mut t.resources)
+    t.loot = some(Shared(LootCodecs.new(Shared(registries.copy()))))
+    check(typed(t, "loot give @s loot minecraft:entities/blaze"), String("read"), String("a blaze's drops"))
+    check(typed(t, "loot give @s loot minecraft:blocks/bee_nest"), String("read"), String("a bee nest's drops"))
+    let cow = typed(t, "loot give @s loot minecraft:entities/cow")
+    check("{cow.starts_with("argument.resource.validation_failed @-1 Failed to validate minecraft:entities/cow: ") and cow.contains("[Error] Parameters [<parameter minecraft:attacking_entity>] {WRONG}")}", String("true"), "a cow's drops: {cow}")
+}
+
+// `help` reads the command it's given, which logs what's wrong with it.
+fn help(t: Tree) {
+    let found = help_node(t, String("loot give @s loot rig:pool"), 2, entity_types())
+    check("{found.logged.len()} {found.logged[0]}", "1 Failed to validate rig:pool: \{rig:pool@minecraft:loot_table\}.pools[0].modifier: [Error] Parameters [<parameter minecraft:tool>] {WRONG}", String("what help logs"))
+    check("{help_node(t, String("loot give @s fish rig:pool"), 2, entity_types()).logged.len()}", String("0"), String("help with nothing wrong"))
+}
+
+// `f` made with the arguments in SNBT, or why it can't be, and what's logged.
+fn made(f: mut Function, t: Tree, arguments: str) -> String {
+    var logs = List<Entry>()
+    let what = match instantiate(mut f, parse_snbt(String(arguments))!, t, entity_types(), 2, Language.empty(), 1, mut logs) {
+        ok(m) => "{m.lines.len()} lines",
+        err(Unmade.Failed(c)) => key_of(c),
+        err(Unmade.Threw(message)) => "threw {message}",
+    }
+    return "{what} {logged(logs)}"
+}
+
+// `recipe` on a server with vanilla's data: every recipe is read, and one that's special then
+// refused, but only the others are suggested.
+fn recipes() {
+    let (joined, steve) = one_player(load_vanilla_data(), RsaKey.generate(1024), "cal-2686", "Steve", disable_spawns: true)
+    var rig = joined
+    rig.server.rcon(String("op Steve"))
+    rig.clients[steve].command_packets = some([])
+    check(completed(mut rig, steve, "/recipe take @s map"), String("minecraft:map minecraft:map_cloning"), String("the recipes suggested, without `map_extending`"))
+    let every = completed(mut rig, steve, "/recipe give @s minecraft:firework_star")
+    check(every, String(), String("the firework star recipes, which are both special"))
+    rig.server.rcon(String("recipe give Steve minecraft:map_extending"))
+    let special = rig.server.rcon_reply()
+    rig.server.rcon(String("recipe give Steve minecraft:nope"))
+    let nope = rig.server.rcon_reply()
+    if special == nope {
+        panic("a special recipe is refused as one that isn't there: {special}")
+    }
+    stopped(mut rig)
+}
+
+// What `input` completes to for the player `at`, joined by spaces.
+fn completed(rig: mut Rig, at: usize, input: str) -> String {
+    rig.send(at, packet(ServerboundCommandSuggestion { request: 7, command: String(input) }, State.Play))
+    for _ in 0..3 {
+        rig.tick_step()
+    }
+    var out = List<String>()
+    if let packets = mut rig.clients[at].command_packets {
+        for (name, body) in packets {
+            if name == "command_suggestions" {
+                var r = Reader.new(body.copy())
+                for s in ClientboundCommandSuggestions.read(mut r)!.suggestions {
+                    out.push(s.text.copy())
+                }
+            }
+        }
+        packets.clear()
+    }
+    return out.join(" ")
+}
+
+// A step's errors come before its warnings, and its children before both.
+fn tree_report() {
+    var p = Problems.new(Step.Empty)
+    let a = p.child(0, Step.Field(String("a")))
+    p.report(a, String("first"))
+    p.report(a, String("second"), true)
+    let b = p.child(a, Step.Indexed(3))
+    p.report(b, String("third"), true)
+    check(p.tree(), String(".a:\n  [3]: [Error] third\n  [Error] second\n  [Warning] first"), String("a report with both"))
+}
+
+pub fn main() {
+    let t = loot_tree()
+    typed_commands(t)
+    suggestions(t)
+    functions(t)
+    conditions(t)
+    help(t)
+    shipped()
+    recipes()
+    tree_report()
+    println("ok")
+}

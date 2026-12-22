@@ -1039,3 +1039,42 @@ int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, 
 | `ticks` | `i32` | Duración de la concesión, de 1 a 1200 ticks del servidor, o 0 para retirarla. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## player_set_time
+
+Muestra a un jugador su propia hora del día, en el reloj por defecto del mundo en el que esté, tras una llamada exitosa. Nada cambia para el servidor ni para los demás. Dura hasta que se vuelve a poner, el jugador se va, el servidor se reinicia o el plugin se detiene o se recarga. Si dos plugins la ponen, cuenta la última.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 265 | 1.11 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `mode` | `i32` | 0 para la hora del mundo, 1 para fijarla en `ticks` o 2 para ir `ticks` por delante de la del mundo. |
+| `ticks` | `i32` | Ticks de reloj, 24.000 por día, menores que cero solo en el modo 2. Se ignora en el modo 0. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_set_weather
+
+Muestra a un jugador su propio clima, en los mundos que tienen clima, tras una llamada exitosa. Nada cambia para el servidor ni para los demás, y los rayos siguen cayendo donde caen. Dura lo mismo que `player_set_time`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 266 | 1.11 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `weather` | `i32` | 0 despejado, 1 lluvia, 2 tormenta o -1 para el del mundo. |
+
+Devuelve 0 si la operación se completa correctamente.

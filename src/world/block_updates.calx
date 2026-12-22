@@ -18,6 +18,7 @@ import world.collision.{Aabb}
 import world.push_ups.{PushUps}
 import std.java.math.{pow}
 import world.analog_output.{BLOCK_ENTITY_WAITING, LOOT_TO_COME, analog_output}
+import world.world_causes.{CAUSE_DECAY, CAUSE_DISPENSER, CAUSE_FALLING, CAUSE_FIRE_BURN, CAUSE_FIRE_SPREAD, CAUSE_FLUID_FORM, CAUSE_MELT, CAUSE_REDSTONE, CAUSE_SOIL}
 import world.block_level.{BlockLevel, LAVA_FIZZ, SOUND_RECORDS, TORCH_BURNOUT, destroy_block, destroy_block_with_notice, remove_block, remove_block_with_notice, update_output_signal, update_output_signal_with_notice}
 import world.containers.{items_at}
 import world.experimental_wire.{update_power_strength_with_notice as experimental_power_with_notice}
@@ -1096,6 +1097,19 @@ pub fn eyeblossom_turn<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, lev
 /// is, cactus, sugar cane, kelp and vines, bamboo, chorus, a dripleaf's stem or hanging moss, is
 /// broken; coral with no water by it dies; farmland that can't stay, and a path, turn to dirt;
 /// and fire burns, `FireBlock.tick` (D339).
+/// The cause a scheduled tick of `block` lays its changes to, one of `world.world_causes`.
+pub fn tick_cause(f: Facts, block: u32) -> i32 {
+    if f.tick_kind(block) == TICK_FALLING { return CAUSE_FALLING }
+    let kind = f.tick_class(block)
+    if kind == "FireBlock" { return CAUSE_FIRE_SPREAD }
+    if kind == "FallingBlock" or kind == "ScaffoldingBlock" { return CAUSE_FALLING }
+    if kind.starts_with("Coral") { return CAUSE_DECAY }
+    if kind == "FrostedIceBlock" { return CAUSE_MELT }
+    if kind == "FarmlandBlock" or kind == "PathBlock" { return CAUSE_SOIL }
+    if kind == "DispenserBlock" or kind == "CrafterBlock" { return CAUSE_DISPENSER }
+    return CAUSE_REDSTONE
+}
+
 pub fn tick_block<L: BlockAccess + BlockLevel + RandomSource + PushUps>(e: Env, level: mut L, block: u32, x: i32, y: i32, z: i32) ! Thrown {
     let Env { facts: f, .. } = e
     let state = try level.state(f, x, y, z)
@@ -2251,6 +2265,11 @@ fn burn_out<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, 
         return
     }
     let old = try level.state(f, x, y, z)
+    let was = level.recause(CAUSE_FIRE_BURN)
+    if level.change_refused(x, y, z) {
+        _ = level.recause(was)
+        return
+    }
     if level.next_int_below(age + 10) < 5 and not try level.raining_at(x, y, z) {
         let older = (age + level.next_int_below(5) / 4).min(15)
         let fire = try fire_with_age(f, level, x, y, z, older)
@@ -2258,6 +2277,7 @@ fn burn_out<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, 
     } else {
         _ = try remove_block(f, mut level, x, y, z)
     }
+    _ = level.recause(was)
     if f.is_a(f.block(old), "TntBlock") {
         _ = level.prime_tnt(x, y, z, none, false)
     }
@@ -2361,6 +2381,14 @@ fn liquid_changed<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L.NoticeL
     }
 }
 
+// Whether what a fluid meets may turn it to stone at `x`, `y`, `z`.
+fn forms<L: BlockAccess + BlockLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32) -> bool {
+    let was = level.recause(CAUSE_FLUID_FORM)
+    let refused = level.change_refused(x, y, z)
+    _ = level.recause(was)
+    return not refused
+}
+
 // `LiquidBlock.shouldSpreadLiquid`: lava beside water turns to obsidian if it's a source and to
 // cobblestone if it isn't, and lava over soul soil beside blue ice to basalt, each with a fizz,
 // and doesn't spread; water horizontally beside blue ice turns to brittle ice without a sound and
@@ -2376,13 +2404,21 @@ fn should_spread<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L.NoticeLe
             let there = try level.state(f, x + step_x(d), y + step_y(d), z + step_z(d))
             if f.fluid_in(there, "minecraft:water") {
                 let into = if f.is_source(try level.state(f, x, y, z)) { f.ids.obsidian } else { f.ids.cobblestone }
-                _ = level.set_block_with_notice(x, y, z, f.default_state(into), 3, 512, notify)
-                level.level_event(LAVA_FIZZ, x, y, z, 0)
+                if forms(mut level, x, y, z) {
+                    let was = level.recause(CAUSE_FLUID_FORM)
+                    _ = level.set_block_with_notice(x, y, z, f.default_state(into), 3, 512, notify)
+                    level.level_event(LAVA_FIZZ, x, y, z, 0)
+                    _ = level.recause(was)
+                }
                 return false
             }
             if soul_soil and f.is(there, f.ids.blue_ice) {
-                _ = level.set_block_with_notice(x, y, z, f.default_state(f.ids.basalt), 3, 512, notify)
-                level.level_event(LAVA_FIZZ, x, y, z, 0)
+                if forms(mut level, x, y, z) {
+                    let was = level.recause(CAUSE_FLUID_FORM)
+                    _ = level.set_block_with_notice(x, y, z, f.default_state(f.ids.basalt), 3, 512, notify)
+                    level.level_event(LAVA_FIZZ, x, y, z, 0)
+                    _ = level.recause(was)
+                }
                 return false
             }
             i += 1
@@ -2393,7 +2429,11 @@ fn should_spread<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L.NoticeLe
             let d = opposite(horizontal(i))
             let there = try level.state(f, x + step_x(d), y, z + step_z(d))
             if f.is(there, f.ids.blue_ice) {
-                _ = level.set_block_with_notice(x, y, z, f.default_state(f.ids.brittle_ice), 3, 512, notify)
+                if forms(mut level, x, y, z) {
+                    let was = level.recause(CAUSE_FLUID_FORM)
+                    _ = level.set_block_with_notice(x, y, z, f.default_state(f.ids.brittle_ice), 3, 512, notify)
+                    _ = level.recause(was)
+                }
                 return false
             }
         }

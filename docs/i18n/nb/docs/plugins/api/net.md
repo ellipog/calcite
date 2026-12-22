@@ -517,7 +517,7 @@ Setter om serveren flytter det spilleren på `connection` styrer, for en oversat
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 258 | 1.10 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 267 | 1.12 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);

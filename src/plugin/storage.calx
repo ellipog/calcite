@@ -28,7 +28,7 @@ import plugin.abi_v1.{
 }
 import plugin.manifest.{id_problem}
 import protocol.wire.{DecodeError, Reader, Writer}
-import std.fs.{FsError, read}
+import std.fs.{FsError, list, read}
 import std.nbt.{NbtFile, Tag, decode_any, encode_any}
 import std.path
 import std.text.mutf8
@@ -124,6 +124,12 @@ struct FileData {
 pub interface DataFiles {
     /// The bytes of the file `key`, from the folder the world's is in, or `none` if there's none.
     fn read_file(self, key: String) -> List<u8>? ! String
+}
+
+// The entity whose saved records are in the file `name`.
+fn entity_of(name: String) -> Uuid? {
+    if not name.ends_with(".dat") { return none }
+    return Uuid.parse(name[..name.len() - 4].copy())
 }
 
 /// The plugin data files beside a world, in the folder `root`, the one the world's folder is in.
@@ -303,10 +309,17 @@ impl RegionalWrites {
     }
 
     pub fn end_session(mut self, owner: Owner) {
+        var one = Set<Owner>()
+        one.insert(owner.copy())
+        self.end_sessions(one)
+    }
+
+    /// `end_session` for each of `owners`, in one pass.
+    pub fn end_sessions(mut self, owners: Set<Owner>) {
         for pending in mut self.regions.values() {
             var gone = List<String>()
             for (k, (_, who, lifetime, _, _)) in pending.changes {
-                if lifetime == LIFETIME_SESSION and who == owner { gone.push(k.copy()) }
+                if lifetime == LIFETIME_SESSION and owners.contains(who) { gone.push(k.copy()) }
             }
             for k in gone {
                 _ = pending.changes.remove(k)
@@ -398,6 +411,9 @@ pub struct Store {
     sessions: Map<String, Tag>
     // Keep the fields for owner cleanup and snapshots without parsing the lookup key.
     session_owners: Map<String, (String, Owner, String)>
+    // The entities each plugin has saved records of, on the disk or in `files`, so those of one
+    // that's gone for good can be removed whether or not they were read in this run.
+    entities: Map<String, Set<Uuid>> = Map<String, Set<Uuid>>()
 }
 
 impl Store {
@@ -431,8 +447,74 @@ impl Store {
         return self.load(files, plugin, owner) == none
     }
 
+    /// Whether the file `key` was loaded and its owner hasn't gone since. One let go stays in
+    /// memory until it's written, which a replay never does, so it doesn't count.
     pub fn knows_file(self, key: String) -> bool {
-        return self.files.contains(key) or self.broken.contains(key)
+        return (self.files.contains(key) or self.broken.contains(key)) and not self.departed.contains(key)
+    }
+
+    /// The bytes of the file `key` as the store has it, empty for one with no records left, or
+    /// none where it's not in memory.
+    pub fn file_bytes(self, key: String) -> List<u8>? {
+        let data = self.files.find(key) else return none
+        return some(if data.entries.is_empty() { List<u8>() } else { encode_file(data, plugin_of(key)) })
+    }
+
+    /// Finds the entities `plugin` has saved records of in `files`, once per plugin.
+    pub fn find_entities(mut self, files: DiskFiles, plugin: String) {
+        if self.entities.contains(plugin) { return }
+        let folder = "{FOLDER}/{plugin}/entities"
+        var found = Set<Uuid>()
+        if let ok(names) = list(path.join(files.root.copy(), folder.copy())) {
+            for name in names {
+                if let id = entity_of(name) { found.insert(id) }
+            }
+        }
+        // What a crash left to recover may not be on the disk yet.
+        if let recovered = files.recovered {
+            for (key, bytes) in recovered.value {
+                if not key.starts_with("{folder}/") { continue }
+                let id = entity_of(key[folder.len() + 1..].copy()) else continue
+                if bytes.is_empty() { found.remove(id) } else { found.insert(id) }
+            }
+        }
+        self.entities.insert(plugin.copy(), found)
+    }
+
+    /// Whether any plugin has saved records of an entity.
+    pub fn has_entities(self) -> bool {
+        for (_, ids) in self.entities {
+            if not ids.is_empty() { return true }
+        }
+        return false
+    }
+
+    /// Whether any plugin has saved records of the entity `id`.
+    pub fn knows_entity(self, id: Uuid) -> bool {
+        for (_, ids) in self.entities {
+            if ids.contains(id) { return true }
+        }
+        return false
+    }
+
+    /// Removes every saved record of the entity `id`, of every plugin, as it goes for good. A file
+    /// that doesn't read is left alone.
+    pub fn erase_entity(mut self, id: Uuid) {
+        let owner = Owner.Entity(id)
+        var plugins = List<String>()
+        for (plugin, ids) in self.entities {
+            if ids.contains(id) { plugins.push(plugin.copy()) }
+        }
+        plugins.sort()
+        for plugin in plugins {
+            self.entities[plugin].remove(id)
+            let key = owner.file(plugin)
+            if self.broken.contains(key) { continue }
+            self.files.insert(key.copy(), FileData { entries: SortedMap<String, SortedMap<String, Tag>>() })
+            self.journal_dirty.insert(key.copy())
+            self.dirty.insert(key.copy())
+            self.departed.insert(key)
+        }
     }
 
     /// Loads the file `owner`'s saved records of `plugin` are in, if it isn't already, from
@@ -609,6 +691,10 @@ impl Store {
             some(t) => records.insert(name.copy(), t),
             none => _ = records.remove(name.copy()),
         }
+        if let Owner.Entity(id) = owner {
+            if not self.entities.contains(plugin) { self.entities.insert(plugin.copy(), Set<Uuid>()) }
+            if records.is_empty() { self.entities[plugin].remove(id) } else { self.entities[plugin].insert(id) }
+        }
         if not records.is_empty() {
             self.files[file].entries.insert(entry, records)
         }
@@ -642,9 +728,16 @@ impl Store {
     /// Drops the session records `owner` has, of every plugin, as it goes away: a player logging
     /// out, an entity removed, a chunk unloading.
     pub fn end_session(mut self, owner: Owner) {
+        var one = Set<Owner>()
+        one.insert(owner.copy())
+        self.end_sessions(one)
+    }
+
+    /// `end_session` for each of `owners`, in one pass.
+    pub fn end_sessions(mut self, owners: Set<Owner>) {
         var gone = List<String>()
         for (k, (_, who, _)) in self.session_owners {
-            if who == owner {
+            if owners.contains(who) {
                 gone.push(k.copy())
             }
         }

@@ -1,0 +1,247 @@
+/// Short-lived block identities for one loaded world and one serialized
+/// owner. Feed committed events in order, once. Never use this cache as
+/// proof of ownership: a skipped event or a same-state replacement isn't
+/// visible from block_get. Keep saved identities separately, and clear
+/// this cache on a gap, reload, region handoff or world change.
+module block_instances
+
+import calcite.{AbiError, BlockPos, EVENT_BLOCK_PLACED, EVENT_PISTON_COMMITTED, EVENT_PLAYER_INTERACT_BLOCK, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, World}
+import kit.{Event, one_tag, plugin_id, to_bytes}
+import std.nbt.{Tag}
+
+/// Valid only for the table and revision that issued it. Select a fresh
+/// positive serial for each placement, even when replacing like with like.
+pub struct BlockTicket {
+    pub serial: i64
+    pub revision: i64
+    pub world: World
+    pub pos: BlockPos
+    pub state: u32
+    pub moving: bool
+}
+
+fn same(a: BlockPos, b: BlockPos) -> bool {
+    return a.x == b.x and a.y == b.y and a.z == b.z
+}
+
+fn bad() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+fn location(tag: Tag) -> BlockPos ! AbiError {
+    let Tag.IntArray(p) = tag else fail bad()
+    if p.len() != 3 { fail bad() }
+    return BlockPos { x: p[0], y: p[1], z: p[2] }
+}
+
+fn position(e: Event) -> BlockPos ! AbiError {
+    let pos = e.fields.find("pos") else fail bad()
+    return try location(pos)
+}
+
+fn positions(e: Event, name: str, limit: usize) -> List<BlockPos> ! AbiError {
+    let Tag.List(list) = e.fields.find(String(name)) else fail bad()
+    if list.len() > limit { fail bad() }
+    var out = List<BlockPos>()
+    for tag in list {
+        let p = try location(tag)
+        for q in out {
+            if same(p, q) { fail bad() }
+        }
+        out.push(p)
+    }
+    return out
+}
+
+/// Up to 256 live or moving entries. A table never evicts an unrelated
+/// block to make room. Keep its scope small and dispatch only nearby events.
+pub struct Blocks {
+    world: World
+    entries: List<BlockTicket> = []
+    revision: i64 = 0
+}
+
+impl Blocks {
+    pub fn new(world: World) -> Blocks { return Blocks { world: world } }
+
+    /// A cached ticket, possibly in flight. Validate it before acting.
+    pub fn at(self, pos: BlockPos) -> BlockTicket? {
+        for t in self.entries {
+            if same(t.pos, pos) { return some(t) }
+        }
+        return none
+    }
+
+    pub fn forget(mut self, pos: BlockPos) {
+        self.entries.retain(|t| not same(t.pos, pos))
+    }
+
+    /// Call on a committed removal, including a break made by another
+    /// player. A delayed task must use its original ticket.
+    pub fn retire(mut self, ticket: BlockTicket) -> bool {
+        if not self.current(ticket) { return false }
+        self.forget(ticket.pos)
+        return true
+    }
+
+    pub fn unload(mut self, chunk_x: i32, chunk_z: i32) {
+        self.entries.retain(|t| (t.pos.x >> 4) != chunk_x or (t.pos.z >> 4) != chunk_z)
+    }
+
+    pub fn clear(mut self) { self.entries.clear() }
+
+    pub fn current(self, ticket: BlockTicket) -> bool {
+        let t = self.at(ticket.pos) else return false
+        return ticket.world.raw == self.world.raw and t.revision == ticket.revision and t.serial == ticket.serial and t.state == ticket.state and t.moving == ticket.moving
+    }
+
+    fn advance(mut self) ! AbiError {
+        if self.revision == i64.MAX { fail AbiError { code: STATUS_CONFLICT } }
+        self.revision += 1
+    }
+
+    /// Use serial 0 for an ordinary placement. It still retires the old
+    /// entry. The plugin decides which item and final state qualify.
+    pub fn placed(mut self, e: Event, serial: i64) -> BlockTicket? ! AbiError {
+        if e.id != EVENT_BLOCK_PLACED or e.get<u64>("world") != some(self.world.raw) or serial < 0 {
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        }
+        let pos = try position(e)
+        let state = e.get<u32>("state") else fail bad()
+        // The old block is gone however this ends.
+        self.forget(pos)
+        if serial == 0 { return none }
+        for entry in self.entries {
+            if entry.serial == serial { fail AbiError { code: STATUS_CONFLICT } }
+        }
+        if self.entries.len() == 256 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+        try self.advance()
+        let t = BlockTicket { serial: serial, revision: self.revision, world: self.world, pos: pos, state: state, moving: false }
+        self.entries.push(t)
+        return some(t)
+    }
+
+    /// Apply one committed movement simultaneously. A destination may also
+    /// be another source or a destroyed block. A source state mismatch drops
+    /// the old association. Recheck returned tickets once motion has ended.
+    pub fn piston(mut self, e: Event) -> List<BlockTicket> ! AbiError {
+        if e.id != EVENT_PISTON_COMMITTED or e.get<u64>("world") != some(self.world.raw) {
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        }
+        let sources = try positions(e, "blocks", 12)
+        let targets = try positions(e, "destinations", 12)
+        let destroyed = try positions(e, "destroyed", 64)
+        let Tag.IntArray(states) = e.fields.find("states") else fail bad()
+        if sources.len() != targets.len() or sources.len() != states.len() { fail bad() }
+        var moving = List<BlockTicket>()
+        for (i, p) in sources.enumerate() {
+            for q in destroyed {
+                if same(p, q) { fail bad() }
+            }
+            let q = targets[i]
+            let distance = (i64(p.x) - i64(q.x)).abs() + (i64(p.y) - i64(q.y)).abs() + (i64(p.z) - i64(q.z)).abs()
+            if distance != 1 { fail bad() }
+        }
+        try self.advance()
+        for (i, p) in sources.enumerate() {
+            let q = targets[i]
+            let old = self.at(p) else continue
+            if old.state != u32.wrap(states[i]) { continue }
+            moving.push(BlockTicket { serial: old.serial, revision: self.revision, world: self.world, pos: q, state: old.state, moving: true })
+        }
+        for p in sources { self.forget(p) }
+        for p in targets { self.forget(p) }
+        for p in destroyed { self.forget(p) }
+        for t in moving { self.entries.push(t) }
+        return moving
+    }
+
+    /// Call after settlement from a callback owning the destination. A
+    /// different final state invalidates the ticket. A failed read leaves
+    /// it inactive. Drop unresolved tickets rather than guessing.
+    pub fn settle(mut self, ctx: RegionCtx, ticket: BlockTicket) -> BlockTicket? ! AbiError {
+        if not ticket.moving or not self.current(ticket) { return none }
+        let live = try ctx.block_get(self.world, ticket.pos)
+        if live != ticket.state {
+            self.forget(ticket.pos)
+            return none
+        }
+        try self.advance()
+        var ready = ticket
+        ready.revision = self.revision
+        ready.moving = false
+        self.forget(ticket.pos)
+        self.entries.push(ready)
+        return some(ready)
+    }
+
+    /// An interaction can still be cancelled by a later handler. Only use
+    /// this to select a candidate. The plugin owns activation and rewards.
+    pub fn clicked(mut self, ctx: RegionCtx, e: Event) -> BlockTicket? ! AbiError {
+        if e.id != EVENT_PLAYER_INTERACT_BLOCK or (try ctx.event_cancelled()) { return none }
+        let pos = try position(e)
+        let t = self.at(pos) else return none
+        if t.moving { return none }
+        let player = e.player("player") else fail bad()
+        let at = try ctx.player_location(player)
+        if at.world != self.world.raw { return none }
+        if (try ctx.block_get(self.world, pos)) != t.state {
+            self.forget(pos)
+            return none
+        }
+        return some(t)
+    }
+}
+
+/// A persistent serial on a block entity registered by this plugin. Use a
+/// private type with sync disabled for server-only data. A copied tag at
+/// another position is ignored. A complete restore to the original location
+/// can restore the serial too. Check the plugin's own ledger for rewards.
+pub struct BlockIdentity {
+    pub world: World
+    pub pos: BlockPos
+    pub kind: String
+}
+
+impl BlockIdentity {
+    fn key(self, ctx: RegionCtx) -> String ! AbiError {
+        let owner = try plugin_id(ctx)
+        if not self.kind.starts_with("{owner}:") { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        return "{owner}:block_identity_v1"
+    }
+
+    /// Returns none when the block entity has a different type, is new or
+    /// was copied elsewhere. Missing chunks and denied reads propagate.
+    pub fn read(self, ctx: RegionCtx) -> i64? ! AbiError {
+        let key = try self.key(ctx)
+        let data = try ctx.block_entity_nbt_read(self.world, self.pos)
+        let Tag.Compound(nbt) = try one_tag(data) else fail bad()
+        let Tag.String(kind) = nbt.find("id") else fail bad()
+        if kind != self.kind { return none }
+        let saved = nbt.find(key) else return none
+        let Tag.Compound(identity) = saved else fail bad()
+        let Tag.Long(serial) = identity.find("serial") else fail bad()
+        let Tag.String(world) = identity.find("world") else fail bad()
+        let at = identity.find("pos") else fail bad()
+        if serial <= 0 { fail bad() }
+        if not same(try location(at), self.pos) or world != (try ctx.world_name(self.world)) { return none }
+        return some(serial)
+    }
+
+    /// Submit one merge for a new block from its owning region. A merge is
+    /// deferred. Wait until a later callback reads the same serial before
+    /// activating. Never use this as a compare-and-swap or an owner grant.
+    pub fn initialize(self, ctx: RegionCtx, serial: i64) ! AbiError {
+        if serial <= 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        let key = try self.key(ctx)
+        let data = try ctx.block_entity_nbt_read(self.world, self.pos)
+        let Tag.Compound(nbt) = try one_tag(data) else fail bad()
+        let Tag.String(kind) = nbt.find("id") else fail bad()
+        if kind != self.kind or nbt.contains(key) { fail AbiError { code: STATUS_CONFLICT } }
+        var identity = LinkedMap<String, Tag>()
+        identity.insert("serial", Tag.Long(serial))
+        identity.insert("world", Tag.String(try ctx.world_name(self.world)))
+        identity.insert("pos", Tag.IntArray([self.pos.x, self.pos.y, self.pos.z]))
+        var patch = LinkedMap<String, Tag>()
+        patch.insert(key, Tag.Compound(identity))
+        try ctx.block_entity_nbt_merge(self.world, self.pos, to_bytes(Tag.Compound(patch)))
+    }
+}

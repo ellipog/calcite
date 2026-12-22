@@ -218,6 +218,8 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"command_preprocess"` | ja | `player`?, `command`* |
 | `"player_interact_block"` | ja | `player`, `pos`, `face`, `hand`, `item`? |
 | `"player_interact_entity"` | ja | `player`, `entity`, `hand` |
+| `"player_attack_entity"` | ja | `player`, `entity` |
+| `"player_boxes_changed"` | nej | `player`, `world`, `change` |
 | `"player_use_item"` | ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
 | `"player_swing"` | nej | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | ja | `player`, `old_slot`, `new_slot` |
@@ -370,6 +372,10 @@ Med start nästa tick anropar du `poll_breaks(ctx, ticket, offset)` i en region 
 
 `"inventory_click"` körs på klientens budget. Att avbryta den skickar om menyn och markören utan att tillämpa klicket. Dess inventarium är en skrivskyddad ögonblicksbild i menyns platsordning, giltig bara i den hanteraren. `slot` är -999 för ett klick utanför fönstret, och `carried` är stacken på markören, som saknas när det inte finns någon.
 
+`"player_attack_entity"` utlöses före en spelares eget slag mot en entitet inom räckhåll, även spelare, ramar, rustningsställ och farkoster. Den utlöses inte för projektiler.
+
+`"player_boxes_changed"` utlöses när en spelare går in i eller ut ur en box som denna plugin har märkt i `set_guards`, hur det än sker, högst en gång per tick och efter förflyttningen. `BoxesChanged.of(e)` i `calcite.world_tools` läser märkena. Boxar med samma märke är en plats. Den kan inte avbrytas: neka `ACT_ENTER` eller `ACT_LEAVE` i boxen för det.
+
 API 1.4 kan uppdatera knappar utan att öppna skärmen igen. Prenumerera på `"virtual_menu"` med `events` och `virtual`. I återanropet som anropar `inventory_open_virtual`, anropa `inventory_track_virtual(inventory, key)` en gång. Spara den returnerade `view` med spelarens UUID. Olika spelare kan använda samma `key`.
 
 Vänta på `opened`. Vid `click` förblir ögonblicksbilden skrivskyddad. I ett regionåteranrop för samma spelare, använd `inventory_edit_virtual(player, view)` och `inventory_set` med `world_write` för att bara ändra de översta `size` platserna. Servern tillämpar ändringarna tillsammans och behåller fönstret och markörens stack. En misslyckad skrivning eller ett misslyckat återanrop kastar ändringen. En avbruten `inventory_click` förhindrar ägarens klicknotifiering. Bara en ändring eller stängning kan vänta för en vy. Senare hanterare får `STATUS_CONFLICT` tills servern tillämpar den. Om en hanterare misslyckas eller dess ändring kastas kan nästa hanterare försöka igen.
@@ -397,18 +403,40 @@ En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöse
 | `"entity_heal"` | ja | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | ja | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | nej | `player`, `effect`, `active_again` |
+| `"player_action"` | nej | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
+| `"block_placed"` | nej | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
+| `"piston_committed"` | nej | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | nej | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | nej | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_hit"` | ja | `projectile`, `entity`?, `pos`? |
-| `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities` |
+| `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | ja | `entity`, `target`*? |
-| `"portal_use"` | ja | `entity`, `from`, `to`* |
+| `"portal_use"` | ja | `entity`, `from`, `to` |
 
-Hanterare för `"entity_spawn"`, `"entity_remove"`, `"entity_damage"`, `"entity_heal"`, `"projectile_hit"`, `"explosion"`, `"entity_target"` och `"portal_use"` laddas, men händelserna utlöses aldrig ännu. För att ändra skada gör du anspråk på [leverantören `"combat"`](providers.md).
+Hanterare för `"entity_spawn"`, `"entity_remove"`, `"entity_damage"`, `"projectile_hit"` och `"entity_target"` laddas, men händelserna utlöses aldrig ännu. För att ändra skada gör du anspråk på [leverantören `"combat"`](providers.md).
 
 `"entity_death"` utlöses när en mobb dör. `killer` är spelaren som skadade den under de senaste 100 tickarna, och `weapon` det som hen höll när den dog. `source`, `attacker` och `direct` läses som i `"player_death"`. Att ändra `drops` och `xp` ändrar vad som faller. En spelares död utlöser `"player_death"` i stället.
 
+`"explosion"` utlöses innan en explosion bryter block och skadar entiteter. Ta bort block ur `blocks` för att skona dem; de du lägger till ignoreras. Ändrar du `power` räknas blocken ut på nytt, och `blocks` ignoreras. Avbryter du den stoppas allt, även ljudet. `cause` följer numren i [`world_guards_set`](api/world.md#world_guards_set), som håller explosioner borta från en plats utan ett anrop.
+
 `"falling_block_land"` utlöses när ett fallande block lägger sig på plats, eller blir ett föremål, då `dropped` är true. `state` är blocket som föll. Den fallande entiteten kan fortfarande läsas i hanteraren. En landning som skjuts upp till en senare tick eller ett block som föll för länge utlöser den inte.
+
+Vid nästa spelarbarriär rapporterar `player_action` upp till 64 slutförda handlingar per spelare, i spelarens egen ordning. Ordningen mellan olika spelare är inte garanterad. Avbryt den ursprungliga interaktionen om du vill hindra handlingen. Ett mål-ID är tillfälligt och gäller bara i den världen. Omladdning, död, resor, frånkoppling och budgetgränser kan göra att observationer går förlorade, så se till att belöningar tål upprepning. Matcha nycklarna med `item_triggers.Filter.Action`. Varje projektil och varje stack med fiskefångst räknas för sig.
+
+- `sprint_start`, `sprint_stop`, `sneak_start`, `sneak_stop`, `swim_start`, `swim_stop`, `glide_start`, `glide_stop`, `jump`, `mount`, `dismount`
+- `projectile_release`, `riptide`, `shield_block`, `shield_push`, `shield_break`, `shield_disable`
+- `fishing_cast`, `fishing_empty`, `fishing_ground`, `fishing_hook_item`, `fishing_hook_entity`, `fishing_loot`, `fishing_no_loot`
+- `bucket_fill`, `bucket_empty`, `bucket_capture`, `bucket_milk`, `bucket_evaporate`, `plate_press`, `fertilize`, `brush_complete`, `mending`
+
+Använd `block_placed` för att hitta huvudblocket efter en lyckad placering. Tillståndet kan skilja sig från föremålet. `piston_committed` ger parallella listor med startpositioner, destinationer och tillstånds-ID:n när flytten börjar. Använd `block_instances.Blocks` för att flytta poster tillsammans och bekräfta dem när du har kontrollerat destinationen. Kasta poster vid borttagning, urladdning, överlämning eller luckor. Cachen kan inte bevisa ägarskap efter en ersättning med samma tillstånd.
+
+Använd `BlockIdentity` för ett serienummer som sparas i din egen blockentitet. Välj helst en typ utan synkronisering. Kontrollera med `read` i ett senare återanrop efter `initialize`. En vanlig ersättning saknar serienumret. En säkerhetskopia eller ett kommando kan återställa det, så kontrollera ägarskap separat.
+
+Ge `progression.Track` en stabil nyckel och stigande kumulativa trösklar för sparade framsteg. Anropa `read` och skicka sedan revisionen till `change`. En upprepad revision misslyckas, och saldot kan inte övertrasseras. `unlocked` visar bara nivåer som nås för första gången. Håll externa belöningar åtskilda och säkra att försöka igen.
+
+`"entity_heal"` utlöses när en skadad spelare just ska läka. `reason` är `eating` för mat och mättnad, `peaceful` för svårighetsgraden Fridfull, `regen` för Regenerering, `magic` för omedelbar hälsa, eller `wither` när en witherskalle som spelaren sköt dödar något. Sätt `amount` till ett ändligt antal hälsopoäng, minst 0. Hälsan stannar fortfarande vid spelarens högsta värde. Att avbryta stoppar bara läkningen: drycken förbrukas ändå och naturlig läkning kostar fortfarande mättnad eller mat. Ändringar som en hanterare begär görs efter det pågående steget. En plugins eget anrop till `entity_heal` och spelare med full hälsa utlöser den inte. Mobbar och andra entiteter utlöser den inte ännu.
+
+`"portal_use"` utlöses en gång när en spelare just ska gå genom en Netherportal, en Endportal eller en Endport, eller klickar på en som åskådare. Det sker innan utgången byggs, så om du avbryter skapas varken portal, plattform i End eller utgång från porten. Om du avbryter för en spelare som gick in i portalen måste spelaren gå ut och vänta 10 tick före nästa försök. Vill du skicka spelaren någon annanstans avbryter du och anropar `player_teleport`, som avslutar resan. Använd `"player_teleport"` med orsaken `portal` när du behöver den exakta utgången. Eftertexterna, resor som spelregeln `allow_entering_nether_using_portals` stoppar, mobbar och andra entiteter utlöser den inte.
 
 `"effect_apply"` körs en gång per effekt och mål för förbrukade föremål, stänkbrygder, effektmoln (inklusive dröjande brygder) och doppade pilar som träffar spelare eller mobbar. `cause` är `drink`, `consume`, `splash`, `cloud` eller `arrow`. `potion` skiljer på `minecraft:swiftness`, `minecraft:long_swiftness` och `minecraft:strong_swiftness` även om alla ger snabbhet. En egen blandning kan sakna grundbrygd. För `cloud`-doser identifierar `cloud_uuid` molnet och `source_uuid` identifierar dess ägare när den är känd. Om en bonus bara ska gälla en gång per moln spårar du molnet, målet och effekten tillsammans. Två moln kan ha samma ägare.
 
@@ -503,4 +531,4 @@ En plugin hör `"plugin_enabled"` för andra pluginer som laddats klart efter de
 
 En bekräftad omladdning skickar `"plugin_disabled"` med `reason` satt till `reload`, sedan `"plugin_enabled"`. En nekad laddning eller ersättning ger ingen notifiering om aktivering eller omladdning. När ett fel inaktiverar en plugin hör observatörer `budget` för en gräns för tid eller bränsle och `faults` för en panik eller misslyckad status. Värden levererar dessa utanför det misslyckade anropet, vid nästa tick eller före en omladdning eller avstängning. Ett lyssnarfel väntar tills den aktuella notifieringen är klar. Den slutliga avstängningen körs i omvänd ordning och rapporterar `unload` bara till lyssnare som fortfarande körs. En reversibel överlämning skickar inga urladdningsnotifieringar.
 
-Utlöses i dag: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_move"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. Servern utlöser inte de andra händelserna ännu, och utlöser `"tick_start"` bara i den globala instansen.
+Utlöses i dag: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_death"`, `"entity_heal"`, `"explosion"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. Servern utlöser inte de andra händelserna ännu, och utlöser `"tick_start"` bara i den globala instansen.

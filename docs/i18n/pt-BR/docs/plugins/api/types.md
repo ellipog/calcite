@@ -149,7 +149,7 @@ A que um registro armazenado pertence e o que ele acompanha (D36).
 | --- | --- | --- |
 | `global` | 0 | A instância global do plugin. A chave é 0. |
 | `player` | 1 | Um jogador, identificado pelo handle e armazenado pelo UUID. |
-| `entity` | 2 | Uma entidade, identificada pelo handle. Ainda não disponível: toda chave retorna `stale_handle`. |
+| `entity` | 2 | Uma entidade, identificada pelo handle e armazenada pelo UUID. A entidade de um jogador é o jogador. Seus registros salvos são removidos quando ela morre, some por despawn ou é descartada, e ficam quando ela é descarregada. |
 | `chunk` | 3 | Um chunk identificado pelo seu handle, que se move com as divisões e fusões de regiões. |
 | `world` | 4 | Um mundo, identificado pelo seu handle. |
 
@@ -160,7 +160,7 @@ Quanto tempo dura um registro armazenado.
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `saved` | 0 | É salvo junto ao mundo nos salvamentos automáticos e no desligamento, e também no diário de resgate. |
-| `session` | 1 | Fica na memória até seu jogador sair, seu mundo deixar de existir ou o servidor parar, e é preservado nas reinicializações a quente. O de um chunk permanece depois que ele é descarregado. |
+| `session` | 1 | Fica na memória até seu jogador sair, sua entidade sumir ou ser descarregada, seu chunk ou mundo ser descarregado ou o servidor parar, e é preservado nas reinicializações a quente. |
 
 ### TaskOwner
 
@@ -170,8 +170,8 @@ O que uma tarefa agendada acompanha. Quando dispara, executa na região em que s
 | --- | --- | --- |
 | `global` | 0 | A instância global. A chave é 0. |
 | `player` | 1 | Um jogador, descartado ao sair do servidor. |
-| `entity` | 2 | Uma entidade. Ainda não disponível: toda chave retorna `stale_handle`. |
-| `chunk` | 3 | Um chunk. Uma execução que vence enquanto o chunk não está totalmente carregado é pulada. |
+| `entity` | 2 | Uma entidade; a tarefa é descartada quando a entidade some ou é descarregada. A entidade de um jogador é o jogador. |
+| `chunk` | 3 | Um chunk; a tarefa é descartada quando o chunk é descarregado. Uma execução que vence enquanto o chunk não está totalmente carregado é pulada. |
 
 ### MessageTarget
 
@@ -181,8 +181,8 @@ O destino de uma mensagem. As mensagens são entregues na barreira, em ordem cre
 | --- | --- | --- |
 | `global` | 0 | A instância global do plugin. A chave é 0. |
 | `player` | 1 | A região onde está um jogador. |
-| `entity` | 2 | A região onde está uma entidade. Ainda não disponível: toda chave retorna `stale_handle`. |
-| `chunk` | 3 | A região que contém um chunk. Ainda não há entrega: a mensagem é aceita e nunca chega. |
+| `entity` | 2 | A região onde está uma entidade. A mensagem é descartada se até lá a entidade tiver sumido ou sido descarregada. |
+| `chunk` | 3 | A região que contém um chunk. A mensagem é descartada se até lá o chunk não estiver carregado, a menos que as flags peçam para carregá-lo. |
 
 ### ProviderMode
 

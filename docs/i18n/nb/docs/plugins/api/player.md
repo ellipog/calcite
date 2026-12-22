@@ -1039,3 +1039,42 @@ int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, 
 | `ticks` | `i32` | Hvor lenge profilen varer, 1 til 1200 serverticker, eller 0 for fjerning. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_set_time
+
+Viser én spiller en egen tid på døgnet, på standardklokken i verdenen spilleren er i, når kallet lykkes. Ingenting endres for serveren eller andre. Det varer til tiden settes igjen, spilleren går, serveren starter på nytt eller pluginen stopper eller lastes på nytt. Setter to plugins den, gjelder den siste.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 265 | 1.11 | region | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `mode` | `i32` | 0 for verdenens tid, 1 for å holde den på `ticks`, eller 2 for `ticks` foran verdenens. |
+| `ticks` | `i32` | Klokketicks, 24 000 på et døgn, under null bare i modus 2. Ignoreres i modus 0. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_set_weather
+
+Viser én spiller et eget vær, i verdener som har vær, når kallet lykkes. Ingenting endres for serveren eller andre, og lynet slår fortsatt ned der det gjør. Det varer like lenge som `player_set_time`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 266 | 1.11 | region | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `weather` | `i32` | 0 klart, 1 regn, 2 torden, eller -1 for verdenens. |
+
+Returnerer 0 når kallet lykkes.

@@ -203,9 +203,12 @@ int calcite_connection_heap_try_acquire(uint64_t limit) {
     return 0;
 }
 
+// Stays at 0 where more are given back than were taken, as a count wrapped round would refuse every
+// connection from then on.
 void calcite_connection_heap_release(uint64_t count) {
-    if (count == 0) return;
-    __atomic_sub_fetch(&connection_heaps, count, __ATOMIC_ACQ_REL);
+    uint64_t cur = __atomic_load_n(&connection_heaps, __ATOMIC_RELAXED);
+    while (!__atomic_compare_exchange_n(&connection_heaps, &cur, cur > count ? cur - count : 0, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+    }
 }
 
 uint64_t calcite_connection_heap_count(void) {
