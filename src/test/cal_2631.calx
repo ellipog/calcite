@@ -1,0 +1,234 @@
+module test.cal_2631
+
+// CAL-2631: a hoglin's attack or hurt in the West owner's turn tells the hoglins it remembers that
+// the East owner holds, `HoglinAi.broadcastAttackTarget` and `broadcastRetreat`, where it dropped
+// them. Each hoglin that attacks saw the others in the East owner's area, went to the West owner's
+// and crossed back. The told weigh what they attack or avoid already where the cut has it, not where
+// a cart the East owner ticks first took it, and one told of two in a turn takes up the nearer. One
+// told by the East owner's, 1024 blocks away, of what no other owner's can reach doesn't look for it
+// within the tick, where that has no cut copy (CAL-2305). Each split run gives the same with 1 and 4
+// workers, freezing all or skipping cut copies, which only that last lane has any to skip, as a
+// single-owner run.
+
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.cal_1580.{before_delivery, split_players, tagged}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.living.{Shown}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn passes(rig: mut Rig, command: String) -> bool {
+    return answer(mut rig, command).contains("Test passed")
+}
+
+// The tag of the mob `id` among `tags`, or "nothing".
+fn named(rig: Rig, id: i32?, tags: List<str>) -> String {
+    let found = id else return String("nothing")
+    for tag in tags {
+        if tagged(rig, tag).id == found {
+            return String(tag)
+        }
+    }
+    return String("something else")
+}
+
+fn attack(rig: mut Rig, by: str, target: str) {
+    let id = tagged(rig, by).id
+    let at = tagged(rig, target).id
+    rig.server.stage_mob_callback(0, id, Shown.Attack((at, 0.5, -60.0, 0.5)))
+}
+
+// Ticks until each of `hoglins` has sensed `count` others and none senses again, every 20 ticks,
+// within the next 5.
+fn until_seen(rig: mut Rig, hoglins: List<str>, count: usize) {
+    var since = List<i32>()
+    for _ in hoglins {
+        since.push(-1)
+    }
+    for t in 0..120 {
+        rig.tick()
+        var ready = true
+        for i in 0..hoglins.len() {
+            if since[i] < 0 {
+                let (_, _, seen) = rig.server.hoglin_brain(0, tagged(rig, hoglins[i]).id)!
+                if seen.len() == count {
+                    since[i] = t
+                }
+            }
+            if since[i] < 0 or (t - since[i]) % 20 > 14 {
+                ready = false
+            }
+        }
+        if ready {
+            return
+        }
+    }
+    panic("the hoglins never saw the others: {since}")
+}
+
+fn sees(rig: Rig, tag: str) -> List<i32> {
+    let (_, _, seen) = rig.server.hoglin_brain(0, tagged(rig, tag).id)!
+    return seen
+}
+
+// What a West owner's hoglin attacks once an East owner's that attacks a cow there tells it. The two
+// were together until the attacker went, and the one told remembers nothing of it. It ticks behind
+// more cows, after the one attacked has. The last of those cows presses a pressure plate, and what
+// that shows has the level tell the hoglins it may by then.
+fn told_from_afar(v: Vanilla, rsa: RsaKey, threads: usize, split: bool, mode: str) -> String {
+    set_workers(threads)
+    var rig = if split { split_players(v, rsa, "cal2631-far-{threads}-{split}-{mode}").0 } else { one_player(v, rsa, "cal2631-far-{threads}-{split}-{mode}", "West", true).0 }
+    rig.server.set_mob_skips(mode == "freeze_all", false, false)
+    rig.console("gamemode creative @a")
+    // Near enough in a single-owner run that the one told doesn't give its target up at once.
+    let b = if split { 1024 } else { 10 }
+    let still = "PersistenceRequired:1b,attributes:[\{id:\"minecraft:movement_speed\",base:0d\},\{id:\"minecraft:max_health\",base:100d\}],Health:100f"
+    rig.console("summon hoglin 4.5 -60 4.5 \{IsImmuneToZombification:1b,{still},Tags:[\"hits\",\"goes\"]\}")
+    rig.console("summon cow 4.5 -60 12.5 \{{still},Tags:[\"far_prey\",\"goes\"]\}")
+    for x in 0..8 {
+        rig.console("summon cow {x}.5 -60 -6.5 \{{still}\}")
+    }
+    rig.console("summon hoglin 10.5 -60 4.5 \{IsImmuneToZombification:1b,{still},Tags:[\"told\"]\}")
+    let prey = tagged(rig, "far_prey").id
+    let id = tagged(rig, "told").id
+    until_seen(mut rig, ["hits"], 1)
+    rig.console("execute as @e[tag=goes] at @s run tp @s ~{b} ~ ~")
+    // Loaded again, a brain has none of what it looked at.
+    rig.console("data merge entity @e[tag=told,limit=1] \{Health:90f\}")
+    rig.tick()
+    check((not split or sees(rig, "told").is_empty()) and sees(rig, "hits").contains(id), "{threads} {mode} split={split}: the attacker doesn't remember the one told alone")
+    check((rig.server.entity_region(0, prey) != rig.server.entity_region(0, id)) == split, "split={split}: wrong owners from afar")
+    attack(mut rig, "hits", "far_prey")
+    rig.console("setblock 7 -60 -7 stone_pressure_plate")
+    before_delivery(mut rig)
+    check(rig.server.mob_home_sealed(0, prey) == (split and mode == "skip"), "{threads} {mode} split={split}: the attacked cow's owner sealed is {rig.server.mob_home_sealed(0, prey)}")
+    rig.server.barrier()
+    let (target, _, _) = rig.server.hoglin_brain(0, id)!
+    let name = named(rig, target, ["far_prey"])
+    rig.tick_n(2)
+    check(passes(mut rig, "execute if block 7 -60 -7 stone_pressure_plate[powered=true]"), "{threads} {mode} split={split}: no cow pressed the plate")
+    stopped(mut rig)
+    return "told_from_afar attacks {name}"
+}
+// One string per hoglin told.
+fn told(v: Vanilla, rsa: RsaKey, threads: usize, split: bool, mode: str) -> List<String> {
+    set_workers(threads)
+    var rig = if split { split_players(v, rsa, "cal2631-{threads}-{split}-{mode}").0 } else { one_player(v, rsa, "cal2631-{threads}-{split}-{mode}", "West", true).0 }
+    rig.server.set_mob_skips(mode == "freeze_all", false, false)
+    rig.console("gamemode creative @a")
+    // The lanes are where the East player is, at `b`, and what crosses goes to `s`, where the West
+    // player is, and back. Made first, it ticks first in a single-owner run, behind two cows.
+    let b = if split { 1024 } else { 0 }
+    let s = if split { 6 } else { 30 }
+    for z in [2, 4] {
+        rig.console("summon cow {s}.5 -60 {z}.5 \{NoAI:1b\}")
+    }
+    let hoglin = "IsImmuneToZombification:1b,PersistenceRequired:1b"
+    let still = "attributes:[\{id:\"minecraft:movement_speed\",base:0d\}]"
+    for (tag, z) in [("hits", -24), ("scares", 0), ("hurts", 24)] {
+        rig.console("summon hoglin {b + 4}.5 -60 {z}.5 \{{hoglin},{still},Tags:[\"{tag}\",\"crosses\"]\}")
+    }
+    rig.console("summon iron_golem {b + 2}.5 -60 -24.5 \{NoAI:1b,Tags:[\"prey\",\"crosses\"]\}")
+    rig.console("summon piglin {b + 2}.5 -60 0.5 \{NoAI:1b,{hoglin},Tags:[\"piglin\",\"crosses\"]\}")
+    rig.console("summon iron_golem {b + 2}.5 -60 24.5 \{NoAI:1b,Tags:[\"first\",\"crosses\"]\}")
+    rig.console("summon iron_golem {b + 7}.5 -60 24.5 \{NoAI:1b,Tags:[\"second\",\"crosses\"]\}")
+    // One that takes away the first of two told of, once both were.
+    rig.console("setblock {s} -60 16 activator_rail")
+    rig.console("summon command_block_minecart {s}.5 -59.5 16.5 \{Command:\"tp @e[tag=first] ~ ~ ~20\"\}")
+    // The carts that take away what the told attack and avoid, first in the East owner's queue.
+    for (x, command) in [(4, "tp @e[tag=old_prey] ~ ~ ~40"), (8, "tp @e[tag=old_piglin] ~ ~ ~40")] {
+        rig.console("setblock {b + x} -60 16 activator_rail")
+        rig.console("summon command_block_minecart {b + x}.5 -59.5 16.5 \{Command:\"{command}\"\}")
+    }
+    // Those told, and what they attack or avoid from before.
+    for (tag, x, z) in [("takes", 6, -24), ("keeps", 12, -24), ("flees_new", 6, 0), ("flees_old", 12, 0), ("near_first", 0, 24), ("near_second", 10, 24)] {
+        rig.console("summon hoglin {b + x}.5 -60 {z}.5 \{NoAI:1b,{hoglin},Tags:[\"{tag}\"]\}")
+    }
+    rig.console("summon iron_golem {b + 16}.5 -60 -24.5 \{NoAI:1b,Tags:[\"old_prey\"]\}")
+    rig.console("summon piglin {b + 16}.5 -60 0.5 \{NoAI:1b,{hoglin},Tags:[\"old_piglin\"]\}")
+    // With two more, the piglins outnumber the hoglins.
+    for x in [8, 10] {
+        rig.console("summon piglin {b + x}.5 -60 4.5 \{NoAI:1b,{hoglin}\}")
+    }
+    until_seen(mut rig, ["hits", "scares", "hurts"], 2)
+    attack(mut rig, "hits", "old_prey")
+    attack(mut rig, "scares", "old_piglin")
+    rig.tick()
+    let mobs: List<str> = ["prey", "piglin", "first", "second", "old_prey", "old_piglin"]
+    for (tag, was) in [("takes", "old_prey"), ("keeps", "old_prey")] {
+        let (target, _, _) = rig.server.hoglin_brain(0, tagged(rig, tag).id)!
+        check(named(rig, target, mobs) == was, "{threads} {mode} split={split}: {tag} attacks {named(rig, target, mobs)} at first")
+    }
+    for tag in ["flees_new", "flees_old"] {
+        let (_, avoided, _) = rig.server.hoglin_brain(0, tagged(rig, tag).id)!
+        check(named(rig, avoided, mobs) == "old_piglin", "{threads} {mode} split={split}: {tag} avoids {named(rig, avoided, mobs)} at first")
+    }
+    rig.console("execute as @e[tag=crosses] at @s run tp @s {s}.5 ~ ~")
+    rig.tick()
+    // Back on the tick they attack, and the carts run.
+    for (tag, x) in [("hits", 4), ("scares", 4), ("hurts", 4), ("prey", 2), ("piglin", 2), ("first", 2), ("second", 7)] {
+        rig.console("execute as @e[tag={tag}] at @s run tp @s {b + x}.5 ~ ~")
+    }
+    for x in [b + 4, b + 8, s] {
+        rig.console("setblock {x} -61 16 redstone_block")
+    }
+    for (by, of) in [("hits", "takes"), ("hits", "keeps"), ("scares", "flees_new"), ("scares", "flees_old"), ("hurts", "near_first"), ("hurts", "near_second"), ("prey", "old_prey"), ("piglin", "old_piglin")] {
+        check((rig.server.entity_region(0, tagged(rig, by).id) != rig.server.entity_region(0, tagged(rig, of).id)) == split, "split={split}: wrong owners for {by} and {of}")
+    }
+    for tag in ["hits", "scares", "hurts"] {
+        let (_, _, seen) = rig.server.hoglin_brain(0, tagged(rig, tag).id)!
+        check(seen.len() == 2, "{threads} {mode} split={split}: {tag} forgot the others")
+    }
+    attack(mut rig, "hits", "prey")
+    attack(mut rig, "scares", "piglin")
+    // The one hurt attacks first, so those told hear of the first, then of what hurt it.
+    attack(mut rig, "hurts", "first")
+    attack(mut rig, "second", "hurts")
+    before_delivery(mut rig)
+    rig.server.barrier()
+    check(not passes(mut rig, "execute positioned {b + 16}.5 -60 -24.5 if entity @e[tag=old_prey,distance=..10]") and not passes(mut rig, "execute positioned {b + 16}.5 -60 0.5 if entity @e[tag=old_piglin,distance=..10]") and not passes(mut rig, "execute positioned {b + 2}.5 -60 24.5 if entity @e[tag=first,distance=..10]"), "{threads} {mode} split={split}: the carts did not run")
+    var out = List<String>()
+    for tag in ["takes", "keeps", "near_first", "near_second"] {
+        let (target, _, _) = rig.server.hoglin_brain(0, tagged(rig, tag).id)!
+        out.push("{tag} attacks {named(rig, target, mobs)}")
+    }
+    for tag in ["flees_new", "flees_old"] {
+        let (_, avoided, _) = rig.server.hoglin_brain(0, tagged(rig, tag).id)!
+        out.push("{tag} avoids {named(rig, avoided, mobs)}")
+    }
+    stopped(mut rig)
+    out.push(told_from_afar(v, rsa, threads, split, mode))
+    return out
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let whole = told(v, rsa, 1usize, false, "skip")
+    let expected = ["takes attacks prey", "keeps attacks old_prey", "near_first attacks first", "near_second attacks second", "flees_new avoids piglin", "flees_old avoids old_piglin", "told_from_afar attacks far_prey"]
+    var wrong = String()
+    for i in 0..whole.len() {
+        if whole[i] != expected[i] {
+            wrong = "{wrong}\nsingle owner: {whole[i]}, not {expected[i]}"
+        }
+    }
+    for threads in [1usize, 4usize] {
+        for mode in ["skip", "freeze_all"] {
+            let split = told(v, rsa, threads, true, mode)
+            for i in 0..whole.len() {
+                if split[i] != whole[i] {
+                    wrong = "{wrong}\n{threads} {mode} split: {split[i]}, single owner: {whole[i]}"
+                }
+            }
+        }
+    }
+    set_workers(original)
+    check(wrong.is_empty(), "wrong hoglins told:{wrong}")
+    println("ok")
+}
