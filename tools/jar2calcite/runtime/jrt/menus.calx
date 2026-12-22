@@ -1,0 +1,738 @@
+module jrt.menus
+
+import jrt.bags.{Bag, MenuInfo, Station}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bukkit_text.{coded}
+import jrt.classes.{CLOSE_REASON, CRAFT_ANVIL_VIEW, CRAFT_BEACON_VIEW, CRAFT_BREWING_STAND_VIEW, CRAFT_CRAFTER_VIEW, CRAFT_ENCHANTMENT_VIEW, CRAFT_FURNACE_VIEW, CRAFT_INVENTORY_VIEW, CRAFT_JUKEBOX_VIEW, CRAFT_LECTERN_VIEW, CRAFT_LOOM_VIEW, CRAFT_MERCHANT_VIEW, CRAFT_STONECUTTER_VIEW, ILLEGAL_ARGUMENT_EXCEPTION, INVENTORY_CLOSE_EVENT, INVENTORY_OPEN_EVENT, INVENTORY_TYPE, OPEN_VIEWS, SLOT_TYPE}
+import jrt.data.{Data, Items}
+import jrt.enums_bukkit.{constant_name, find_constant, known}
+import jrt.events.{SUBJECT, new_event}
+import jrt.game.{component, json_of, listed, need, set_listed}
+import jrt.inventories.{block_inventory, default_title, ender_inventory, entity_inventory, menu_for, menu_inventory, player_inventory, stack_or_none, viewers_of}
+import jrt.legacy.{text_json}
+import jrt.materials.{material_name}
+import jrt.outside.{Uuid}
+import jrt.player_events.{tell}
+import jrt.players.{entity_ref, get_game_mode, get_location, has_left, uuid_of}
+import jrt.slots.{BLOCK, CUSTOM, ENTITY, KIND, KIND_REF, MENU, NUMBER, OWNER, PLAYER, SIZE, TITLE, bag_of, item_in, new_item, put_in, refresh, stack_of, stacks_in}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm, int}
+import jrt.worlds.{block_type, id_of, location_block, new_block, world_ref}
+
+// The menus players have open: `InventoryView`, and opening and closing them. A view has an inventory
+// above and the player's own below, and numbers the slots of both in one row, the menu's.
+//
+// A player has one view for as long as they have the menu open. Bukkit's open and close events come
+// while a plugin's call is still running, as on Paper, so they're fired here. What the server says of
+// a menu the library opened or closed is let go by, since the plugin has heard of it: `jrt.menu_events`
+// goes by whether the view is still in the list.
+
+/// The places of a view's references.
+pub const TOP: usize = 0
+pub const BOTTOM: usize = 1
+pub const VIEWER: usize = 2
+const NAME: usize = 3
+const FIRST_NAME: usize = 4
+/// The ID of its menu type, a `String`, or null for a player's own.
+pub const MENU_TYPE: usize = 5
+
+/// The number of the menu: 0 for the player's own, and `NOT_OPEN` for one that isn't open yet.
+pub const VIEW_NUMBER: usize = 0
+/// Whether it works by itself, as a real workbench does.
+const WORKS: usize = 1
+const NOT_OPEN: i64 = -1
+
+/// What a click outside the window has for its slot.
+const OUTSIDE: i32 = -999
+
+// The views there are.
+
+fn views(vm: mut Vm) -> Ref {
+    let all = vm.single(OPEN_VIEWS)
+    if let Items(_) = vm.objects[all.page()].value[all.slot()].data {
+        return all
+    }
+    vm.set_data(all, Data.Items(Items { list: [] }))
+    return all
+}
+
+/// The view a player has of the menu `number`, or null if the library doesn't have it.
+pub fn known_view(vm: mut Vm, player: Ref, number: i64) -> Ref {
+    let all = views(mut vm)
+    for view in listed(vm, all) {
+        if vm.peek_r(view, VIEWER) == player and vm.peek_l(view, VIEW_NUMBER) == number {
+            return view
+        }
+    }
+    return NULL
+}
+
+// A player has at most one view of their own inventory and one of another menu.
+fn remember(vm: mut Vm, view: Ref) {
+    let all = views(mut vm)
+    let player = vm.peek_r(view, VIEWER)
+    let owns = vm.peek_l(view, VIEW_NUMBER) == 0
+    var kept: List<Ref> = []
+    for v in listed(vm, all) {
+        let who = vm.peek_r(v, VIEWER)
+        if v != view and not has_left(vm, who) and (who != player or (vm.peek_l(v, VIEW_NUMBER) == 0) != owns) {
+            kept.push(v)
+        }
+    }
+    kept.push(view)
+    set_listed(mut vm, all, kept)
+}
+
+fn forget(vm: mut Vm, view: Ref) {
+    let all = views(mut vm)
+    let kept = listed(vm, all).filter(|v| v != view)
+    set_listed(mut vm, all, kept)
+}
+
+/// The class a view of an inventory's type has.
+fn view_class(type_name: String) -> i32 {
+    return match type_name {
+        "ANVIL" => CRAFT_ANVIL_VIEW,
+        "BEACON" => CRAFT_BEACON_VIEW,
+        "BREWING" => CRAFT_BREWING_STAND_VIEW,
+        "CRAFTER" => CRAFT_CRAFTER_VIEW,
+        "ENCHANTING" => CRAFT_ENCHANTMENT_VIEW,
+        "FURNACE" | "BLAST_FURNACE" | "SMOKER" => CRAFT_FURNACE_VIEW,
+        "JUKEBOX" => CRAFT_JUKEBOX_VIEW,
+        "LECTERN" => CRAFT_LECTERN_VIEW,
+        "LOOM" => CRAFT_LOOM_VIEW,
+        "MERCHANT" => CRAFT_MERCHANT_VIEW,
+        "STONECUTTER" => CRAFT_STONECUTTER_VIEW,
+        _ => CRAFT_INVENTORY_VIEW,
+    }
+}
+
+/// The inventory's type of a menu, by its own and by what it's the menu of: chests, barrels and ender
+/// chests have the same one.
+fn type_for(menu: String, of: String) -> str {
+    return match menu.trim_prefix("minecraft:") {
+        "inventory" => "CRAFTING",
+        "generic_3x3" => if of.contains("dropper") { "DROPPER" } else { "DISPENSER" },
+        "crafter_3x3" => "CRAFTER",
+        "anvil" => "ANVIL",
+        "beacon" => "BEACON",
+        "blast_furnace" => "BLAST_FURNACE",
+        "brewing_stand" => "BREWING",
+        "crafting" => "WORKBENCH",
+        "enchantment" => "ENCHANTING",
+        "furnace" => "FURNACE",
+        "grindstone" => "GRINDSTONE",
+        "hopper" => "HOPPER",
+        "lectern" => "LECTERN",
+        "loom" => "LOOM",
+        "merchant" => "MERCHANT",
+        "shulker_box" => "SHULKER_BOX",
+        "smithing" => "SMITHING",
+        "smoker" => "SMOKER",
+        "cartography_table" => "CARTOGRAPHY",
+        "stonecutter" => "STONECUTTER",
+        "jukebox" => "JUKEBOX",
+        _ => if of.contains("ender_chest") { "ENDER_CHEST" } else if of.contains("barrel") { "BARREL" } else { "CHEST" },
+    }
+}
+
+/// The type an inventory has, by its name.
+pub fn type_of(vm: Vm, inventory: Ref) -> String {
+    return match constant_name(vm, vm.peek_r(inventory, KIND_REF)) {
+        ok(n) => n,
+        err(_) => String("CHEST"),
+    }
+}
+
+/// A view that isn't open yet, of `top` and what the player has.
+pub fn new_view(vm: mut Vm, top: Ref, player: Ref, title: Ref, menu: String, works: bool) -> Ref {
+    let type_name = type_of(vm, top)
+    let o = vm.new_object(view_class(type_name))
+    vm.put_l(o, VIEW_NUMBER, NOT_OPEN)
+    vm.put_i(o, WORKS, int(works))
+    vm.put_r(o, TOP, top)
+    let below = player_inventory(mut vm, player)
+    vm.put_r(o, BOTTOM, below)
+    vm.put_r(o, VIEWER, player)
+    let shown = if title == NULL { titled(mut vm, type_name) } else { title }
+    vm.put_r(o, NAME, shown)
+    vm.put_r(o, FIRST_NAME, shown)
+    if menu != "inventory" and menu != "mount" {
+        let id = vm.new_text(menu.copy())
+        vm.put_r(o, MENU_TYPE, id)
+    }
+    return o
+}
+
+fn titled(vm: mut Vm, type_name: String) -> Ref {
+    let name = default_title(type_name)
+    return component(mut vm, some("\{\"text\":\"{name}\"\}"))
+}
+
+/// Whether what a menu is of keeps its items when nobody looks, as a chest does and an anvil doesn't.
+fn keeps_items(type_name: str) -> bool {
+    return not ["CRAFTING", "WORKBENCH", "ANVIL", "ENCHANTING", "GRINDSTONE", "SMITHING", "LOOM", "CARTOGRAPHY", "STONECUTTER", "MERCHANT", "BEACON"].contains(type_name)
+}
+
+// The upper inventory of a menu the server opened.
+fn upper(vm: mut Vm, player: Ref, info: MenuInfo) -> Ref {
+    let type_name = type_for(info.menu, info.of)
+    if info.menu == "inventory" {
+        return menu_inventory(mut vm, player, 0, "CRAFTING", 5, player)
+    }
+    if type_name == "ENDER_CHEST" {
+        return ender_inventory(mut vm, player)
+    }
+    if keeps_items(type_name) {
+        if let (world, x, y, z) = info.block.copy() {
+            let there = world_ref(mut vm, world)
+            let block = new_block(mut vm, there, x, y, z)
+            return block_inventory(mut vm, block, type_name, info.size, NULL)
+        }
+        if let who = info.entity {
+            let entity = entity_ref(mut vm, who)
+            return entity_inventory(mut vm, entity, type_name, info.size, info.menu == "mount")
+        }
+    }
+    return menu_inventory(mut vm, player, info.number, type_name, info.size, NULL)
+}
+
+/// The view of the menu a player has open now, made if it's one the server opened.
+pub fn view_now(vm: mut Vm, player: Ref, info: MenuInfo) -> Ref {
+    let had = known_view(mut vm, player, info.number)
+    if had != NULL {
+        return had
+    }
+    let top = upper(mut vm, player, info)
+    let title = if info.number == 0 { NULL } else { component(mut vm, some(info.title.copy())) }
+    let view = new_view(mut vm, top, player, title, info.menu, true)
+    vm.put_l(view, VIEW_NUMBER, info.number)
+    remember(mut vm, view)
+    return view
+}
+
+fn view_of(vm: mut Vm, player: Ref) -> Ref ! Thrown {
+    let who = try uuid_of(vm, player)
+    let info = vm.host.bags.menu(who) ?? MenuInfo { number: 0, menu: "inventory", size: 5 }
+    return view_now(mut vm, player, info)
+}
+
+// Opening.
+
+/// The block a view or a call is about, for the server.
+fn block_place(vm: Vm, block: Ref) -> (String, i32, i32, i32)? {
+    let id = if let ok(t) = id_of(vm, vm.peek_r(block, 0)) { t } else { return none }
+    return some((id, vm.peek_i(block, 0), vm.peek_i(block, 1), vm.peek_i(block, 2)))
+}
+
+/// Shows a player a view that isn't open yet. Whatever they had open closes first. Whether it's open
+/// now: a listener can say no, and a player who's gone sees nothing.
+pub fn show(vm: mut Vm, view: Ref, station: Station) -> bool ! Thrown {
+    let player = vm.peek_r(view, VIEWER)
+    let who = try uuid_of(vm, player)
+    if not vm.host.is_online(who) {
+        return false
+    }
+    try close_for(mut vm, player, String("OPEN_NEW"))
+    let event = new_event(mut vm, INVENTORY_OPEN_EVENT, view)
+    if tell(mut vm, event) {
+        return false
+    }
+    let instead = vm.peek_r(event, 2)
+    let title = (try json_of(vm, if instead != NULL { instead } else { vm.peek_r(view, NAME) })) ?? "\"\""
+    let number = try open_outside(mut vm, view, who, station, title)
+    if number == 0 {
+        return false
+    }
+    vm.put_l(view, VIEW_NUMBER, number)
+    remember(mut vm, view)
+    return true
+}
+
+// Has the server open it, and gives the menu's number, or 0.
+fn open_outside(vm: mut Vm, view: Ref, who: Uuid, station: Station, title: String) -> i64 ! Thrown {
+    let top = vm.peek_r(view, TOP)
+    let menu = if vm.peek_r(view, MENU_TYPE) == NULL { String() } else { try vm.text(vm.peek_r(view, MENU_TYPE)) }
+    let kind = vm.peek_i(top, KIND)
+    if vm.peek_i(view, WORKS) != 0 {
+        var s = station.copy()
+        s.menu = menu
+        s.title = some(title.copy())
+        if kind == CUSTOM {
+            s.slots = stacks_in(mut vm, top)
+        }
+        let number = vm.host.bags.open_station(who, s)
+        if number != 0 and kind == CUSTOM {
+            // What the plugin put in it is the menu's now.
+            vm.put_i(top, KIND, MENU)
+            vm.put_l(top, NUMBER, number)
+            let player = vm.peek_r(view, VIEWER)
+            vm.put_r(top, OWNER, player)
+        }
+        return number
+    }
+    if kind == CUSTOM {
+        if vm.peek_l(top, NUMBER) == 0 {
+            let counts = views(mut vm)
+            let next = vm.peek_l(counts, 0) + 1
+            vm.put_l(counts, 0, next)
+            vm.put_l(top, NUMBER, next)
+        }
+        let slots = stacks_in(mut vm, top)
+        let number = vm.host.bags.open(who, Bag.Container(vm.peek_l(top, NUMBER)), menu, title, slots)
+        if number == 0 {
+            let_go(mut vm, top)
+        }
+        return number
+    }
+    let bag = bag_of(vm, top) else return 0
+    return vm.host.bags.open(who, bag, menu, title, [])
+}
+
+// Takes a plugin's own inventory back from the server once nobody has it open.
+fn let_go(vm: mut Vm, inventory: Ref) {
+    let number = vm.peek_l(inventory, NUMBER)
+    if vm.peek_i(inventory, KIND) != CUSTOM or number == 0 or not vm.host.bags.viewers(Bag.Container(number)).is_empty() {
+        return
+    }
+    refresh(mut vm, inventory)
+    vm.put_l(inventory, NUMBER, 0)
+}
+
+//@ org/bukkit/entity/HumanEntity.openInventory(Lorg/bukkit/inventory/Inventory;)Lorg/bukkit/inventory/InventoryView;
+pub fn open_inventory(vm: mut Vm, this: Ref, inventory: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(inventory)
+    let type_name = type_of(vm, inventory)
+    let kind = vm.peek_i(inventory, KIND)
+    let menu = menu_for(type_name, vm.peek_i(inventory, SIZE))
+    // A menu's upper part isn't something to open again, and some types have no window.
+    if kind == MENU or menu == "" {
+        return NULL
+    }
+    var station = Station()
+    if kind == BLOCK {
+        station.block = block_place(vm, vm.peek_r(inventory, OWNER))
+    }
+    if kind == ENTITY {
+        station.entity = some(try uuid_of(vm, vm.peek_r(inventory, OWNER)))
+    }
+    let title = vm.peek_r(inventory, TITLE)
+    let view = new_view(mut vm, inventory, this, title, String(menu), kind == BLOCK or kind == ENTITY)
+    return if try show(mut vm, view, station) { view } else { NULL }
+}
+
+//@ org/bukkit/entity/HumanEntity.openInventory(Lorg/bukkit/inventory/InventoryView;)V
+pub fn open_view(vm: mut Vm, this: Ref, view: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(view)
+    if vm.peek_r(view, VIEWER) != this {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Player must be the same")
+    }
+    if vm.peek_l(view, VIEW_NUMBER) == NOT_OPEN {
+        _ = try show(mut vm, view, Station())
+        return
+    }
+    // One that was open before opens again over the same inventory.
+    let top = vm.peek_r(view, TOP)
+    let number = vm.peek_l(view, VIEW_NUMBER)
+    if known_view(mut vm, this, number) != view and vm.peek_i(top, KIND) != MENU {
+        _ = try show(mut vm, view, Station())
+    }
+}
+
+//@ org/bukkit/inventory/InventoryView.open()V
+pub fn open(vm: mut Vm, this: Ref) ! Thrown {
+    let player = try vm.get_r(this, VIEWER)
+    try open_view(mut vm, player, this)
+}
+
+// The server's own menus that work without a block. `force` leaves out whether the block is there, and
+// lets them walk away from it.
+fn open_station(vm: mut Vm, player: Ref, at: Ref, force: bool, type_name: str, block_id: str) -> Ref ! Thrown {
+    try vm.not_null(player)
+    let place = if at == NULL { try get_location(mut vm, player) } else { at }
+    let block = try location_block(mut vm, place)
+    if not force {
+        let kind = try block_type(mut vm, block)
+        if not (try material_name(vm, kind)).contains(block_id) {
+            return NULL
+        }
+    }
+    let menu = menu_for(String(type_name), 0)
+    let size = match type_name {
+        "WORKBENCH" => 10,
+        "ENCHANTING" | "STONECUTTER" => 2,
+        "LOOM" | "SMITHING" => 4,
+        _ => 3,
+    }
+    let top = menu_inventory(mut vm, player, NOT_OPEN, type_name, size, NULL)
+    let view = new_view(mut vm, top, player, NULL, String(menu), true)
+    let station = Station { block: block_place(vm, block), strict: not force }
+    if not try show(mut vm, view, station) {
+        return NULL
+    }
+    let number = vm.peek_l(view, VIEW_NUMBER)
+    vm.put_l(top, NUMBER, number)
+    return view
+}
+
+//@ org/bukkit/entity/HumanEntity.openWorkbench(Lorg/bukkit/Location;Z)Lorg/bukkit/inventory/InventoryView; = WORKBENCH CRAFTING_TABLE
+//@ org/bukkit/entity/HumanEntity.openEnchanting(Lorg/bukkit/Location;Z)Lorg/bukkit/inventory/InventoryView; = ENCHANTING ENCHANTING_TABLE
+//@ org/bukkit/entity/HumanEntity.openAnvil(Lorg/bukkit/Location;Z)Lorg/bukkit/inventory/InventoryView; = ANVIL ANVIL
+//@ org/bukkit/entity/HumanEntity.openCartographyTable(Lorg/bukkit/Location;Z)Lorg/bukkit/inventory/InventoryView; = CARTOGRAPHY CARTOGRAPHY_TABLE
+//@ org/bukkit/entity/HumanEntity.openGrindstone(Lorg/bukkit/Location;Z)Lorg/bukkit/inventory/InventoryView; = GRINDSTONE GRINDSTONE
+//@ org/bukkit/entity/HumanEntity.openLoom(Lorg/bukkit/Location;Z)Lorg/bukkit/inventory/InventoryView; = LOOM LOOM
+//@ org/bukkit/entity/HumanEntity.openSmithingTable(Lorg/bukkit/Location;Z)Lorg/bukkit/inventory/InventoryView; = SMITHING SMITHING_TABLE
+//@ org/bukkit/entity/HumanEntity.openStonecutter(Lorg/bukkit/Location;Z)Lorg/bukkit/inventory/InventoryView; = STONECUTTER STONECUTTER
+pub fn open_table(vm: mut Vm, which: str, this: Ref, at: Ref, force: bool) -> Ref ! Thrown {
+    let space = which.find(" ") ?? 0
+    return try open_station(mut vm, this, at, force, which[..space], which[space + 1..])
+}
+
+// Closing.
+
+/// Closes the menu a player has open, if they have one, after the event for it.
+pub fn close_for(vm: mut Vm, player: Ref, reason: String) ! Thrown {
+    let who = try uuid_of(vm, player)
+    let info = vm.host.bags.menu(who) else return
+    if info.number == 0 {
+        return
+    }
+    let view = view_now(mut vm, player, info)
+    tell_closed(mut vm, view, reason)
+    // A listener that closed it too, or opened another, has done what's left.
+    if known_view(mut vm, player, info.number) != view {
+        return
+    }
+    vm.host.bags.close(who)
+    closed(mut vm, view)
+}
+
+pub fn tell_closed(vm: mut Vm, view: Ref, reason: String) {
+    let event = new_event(mut vm, INVENTORY_CLOSE_EVENT, view)
+    let why = find_constant(mut vm, CLOSE_REASON, reason)
+    vm.put_r(event, 2, why)
+    _ = tell(mut vm, event)
+}
+
+/// Notes that a menu isn't open any more.
+pub fn closed(vm: mut Vm, view: Ref) {
+    forget(mut vm, view)
+    let top = vm.peek_r(view, TOP)
+    let_go(mut vm, top)
+}
+
+//@ org/bukkit/entity/HumanEntity.closeInventory()V
+pub fn close_inventory(vm: mut Vm, this: Ref) ! Thrown {
+    try close_for(mut vm, this, String("PLUGIN"))
+}
+
+//@ org/bukkit/entity/HumanEntity.closeInventory(Lorg/bukkit/event/inventory/InventoryCloseEvent$Reason;)V
+pub fn close_inventory_for(vm: mut Vm, this: Ref, reason: Ref) ! Thrown {
+    let name = try constant_name(vm, reason)
+    try close_for(mut vm, this, name)
+}
+
+//@ org/bukkit/inventory/InventoryView.close()V
+pub fn close(vm: mut Vm, this: Ref) ! Thrown {
+    let player = try vm.get_r(this, VIEWER)
+    try close_for(mut vm, player, String("PLUGIN"))
+}
+
+//@ org/bukkit/inventory/Inventory.close()I
+pub fn close_all(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    var n = 0
+    for player in viewers_of(mut vm, this) {
+        // A player's own inventory has them as a viewer, and nothing to close.
+        if vm.peek_i(this, KIND) == PLAYER and player == vm.peek_r(this, OWNER) {
+            continue
+        }
+        try close_for(mut vm, player, String("PLUGIN"))
+        n += 1
+    }
+    return n
+}
+
+// The view.
+
+//@ org/bukkit/entity/HumanEntity.getOpenInventory()Lorg/bukkit/inventory/InventoryView;
+pub fn get_open_inventory(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try view_of(mut vm, this)
+}
+
+/// Sends a player what they have and see again.
+//@ org/bukkit/entity/Player.updateInventory()V
+pub fn update_inventory(vm: mut Vm, this: Ref) ! Thrown {
+    let who = try uuid_of(vm, this)
+    if vm.host.is_online(who) {
+        vm.host.bags.resend(who)
+    }
+}
+
+//@ org/bukkit/inventory/InventoryView.getTopInventory()Lorg/bukkit/inventory/Inventory;
+//@ org/bukkit/inventory/view/AnvilView.getTopInventory()Lorg/bukkit/inventory/AnvilInventory;
+//@ org/bukkit/inventory/view/BeaconView.getTopInventory()Lorg/bukkit/inventory/BeaconInventory;
+//@ org/bukkit/inventory/view/BrewingStandView.getTopInventory()Lorg/bukkit/inventory/BrewerInventory;
+//@ org/bukkit/inventory/view/CrafterView.getTopInventory()Lorg/bukkit/inventory/CrafterInventory;
+//@ org/bukkit/inventory/view/EnchantmentView.getTopInventory()Lorg/bukkit/inventory/EnchantingInventory;
+//@ org/bukkit/inventory/view/FurnaceView.getTopInventory()Lorg/bukkit/inventory/FurnaceInventory;
+//@ org/bukkit/inventory/view/JukeboxView.getTopInventory()Lorg/bukkit/inventory/JukeboxInventory;
+//@ org/bukkit/inventory/view/LecternView.getTopInventory()Lorg/bukkit/inventory/LecternInventory;
+//@ org/bukkit/inventory/view/LoomView.getTopInventory()Lorg/bukkit/inventory/LoomInventory;
+//@ org/bukkit/inventory/view/MerchantView.getTopInventory()Lorg/bukkit/inventory/MerchantInventory;
+//@ org/bukkit/inventory/view/StonecutterView.getTopInventory()Lorg/bukkit/inventory/StonecutterInventory;
+pub fn get_top(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, TOP)
+}
+
+//@ org/bukkit/inventory/InventoryView.getBottomInventory()Lorg/bukkit/inventory/Inventory;
+pub fn get_bottom(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, BOTTOM)
+}
+
+//@ org/bukkit/inventory/InventoryView.getPlayer()Lorg/bukkit/entity/HumanEntity;
+pub fn get_viewer(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, VIEWER)
+}
+
+//@ org/bukkit/inventory/InventoryView.getType()Lorg/bukkit/event/inventory/InventoryType;
+pub fn get_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let top = try vm.get_r(this, TOP)
+    if is_own(vm, this) {
+        let player = vm.peek_r(this, VIEWER)
+        let mode = try get_game_mode(mut vm, player)
+        if (try constant_name(vm, mode)) == "CREATIVE" {
+            return known(mut vm, INVENTORY_TYPE, "CREATIVE")
+        }
+    }
+    return vm.peek_r(top, KIND_REF)
+}
+
+/// Whether it's a player's own menu, which has their crafting grid above and what they wear below.
+pub fn is_own(vm: Vm, view: Ref) -> bool {
+    let top = vm.peek_r(view, TOP)
+    return vm.peek_l(view, VIEW_NUMBER) == 0 and vm.peek_i(top, KIND) == MENU
+}
+
+fn top_size(vm: Vm, view: Ref) -> i32 ! Thrown {
+    return vm.peek_i(try vm.get_r(view, TOP), SIZE)
+}
+
+/// The slot of the upper or the lower inventory that a slot of the menu is.
+pub fn local_slot(vm: Vm, view: Ref, raw: i32) -> i32 ! Thrown {
+    let above = try top_size(vm, view)
+    if raw < above {
+        return raw
+    }
+    var slot = raw - above
+    if is_own(vm, view) {
+        // Head, chest, legs and feet come first, and the off hand last.
+        if slot < 4 {
+            return 39 - slot
+        }
+        if slot > 39 {
+            return slot
+        }
+        slot -= 4
+    }
+    return if slot >= 27 { slot - 27 } else { slot + 9 }
+}
+
+//@ org/bukkit/inventory/InventoryView.convertSlot(I)I
+pub fn convert_slot(vm: Vm, this: Ref, raw: i32) -> i32 ! Thrown {
+    return try local_slot(vm, this, raw)
+}
+
+/// The inventory a slot of the menu is in, or null for none.
+pub fn inventory_at(vm: mut Vm, view: Ref, raw: i32) -> Ref ! Thrown {
+    let above = try top_size(vm, view)
+    if raw == OUTSIDE or raw == -1 {
+        return NULL
+    }
+    let all = above + vm.peek_i(vm.peek_r(view, BOTTOM), SIZE)
+    if raw < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Negative, non outside slot {raw}")
+    }
+    if raw >= all {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Slot {raw} greater than inventory slot count")
+    }
+    return vm.peek_r(view, if raw < above { TOP } else { BOTTOM })
+}
+
+//@ org/bukkit/inventory/InventoryView.getInventory(I)Lorg/bukkit/inventory/Inventory;
+pub fn get_inventory(vm: mut Vm, this: Ref, raw: i32) -> Ref ! Thrown {
+    return try inventory_at(mut vm, this, raw)
+}
+
+//@ org/bukkit/inventory/InventoryView.getItem(I)Lorg/bukkit/inventory/ItemStack;
+pub fn get_item(vm: mut Vm, this: Ref, raw: i32) -> Ref ! Thrown {
+    let inventory = try inventory_at(mut vm, this, raw)
+    let slot = try local_slot(vm, this, raw)
+    return if inventory == NULL { NULL } else { item_in(mut vm, inventory, slot) }
+}
+
+/// Outside the window, the player drops it.
+//@ org/bukkit/inventory/InventoryView.setItem(ILorg/bukkit/inventory/ItemStack;)V
+pub fn set_item(vm: mut Vm, this: Ref, raw: i32, item: Ref) ! Thrown {
+    let inventory = try inventory_at(mut vm, this, raw)
+    let stack = try stack_or_none(vm, item)
+    if inventory == NULL {
+        if let s = stack {
+            let who = try uuid_of(vm, vm.peek_r(this, VIEWER))
+            _ = vm.host.bags.toss(who, s, false)
+        }
+        return
+    }
+    let slot = try local_slot(vm, this, raw)
+    put_in(mut vm, inventory, slot, stack)
+}
+
+/// The type of a slot, by what its menu is.
+pub fn slot_type_of(vm: Vm, view: Ref, raw: i32) -> str ! Thrown {
+    let above = try top_size(vm, view)
+    if raw < 0 {
+        return "OUTSIDE"
+    }
+    if raw >= above {
+        let slot = try local_slot(vm, view, raw)
+        return if slot < 9 { "QUICKBAR" } else if slot >= 36 and slot < 40 { "ARMOR" } else { "CONTAINER" }
+    }
+    return match type_of(vm, vm.peek_r(view, TOP)) {
+        "FURNACE" | "BLAST_FURNACE" | "SMOKER" => match raw {
+            0 => "CRAFTING",
+            1 => "FUEL",
+            _ => "RESULT",
+        },
+        "BREWING" => if raw == 3 { "FUEL" } else { "CRAFTING" },
+        "ENCHANTING" | "BEACON" => "CRAFTING",
+        "WORKBENCH" | "CRAFTING" => if raw == 0 { "RESULT" } else { "CRAFTING" },
+        "ANVIL" | "CARTOGRAPHY" | "GRINDSTONE" | "MERCHANT" => if raw == 2 { "RESULT" } else { "CRAFTING" },
+        "STONECUTTER" => if raw == 1 { "RESULT" } else { "CRAFTING" },
+        "LOOM" | "SMITHING" | "SMITHING_NEW" => if raw == 3 { "RESULT" } else { "CRAFTING" },
+        _ => "CONTAINER",
+    }
+}
+
+//@ org/bukkit/inventory/InventoryView.getSlotType(I)Lorg/bukkit/event/inventory/InventoryType$SlotType;
+pub fn get_slot_type(vm: mut Vm, this: Ref, raw: i32) -> Ref ! Thrown {
+    let name = try slot_type_of(vm, this, raw)
+    return known(mut vm, SLOT_TYPE, name)
+}
+
+//@ org/bukkit/inventory/InventoryView.countSlots()I
+pub fn count_slots(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try top_size(vm, this)) + vm.peek_i(vm.peek_r(this, BOTTOM), SIZE)
+}
+
+// What's on the cursor.
+
+/// The item on a player's cursor, which is air for none.
+pub fn cursor_of(vm: mut Vm, player: Ref) -> Ref ! Thrown {
+    let who = try uuid_of(vm, player)
+    let there = vm.host.bags.cursor(who) ?? Stack()
+    return new_item(mut vm, there)
+}
+
+pub fn set_cursor_of(vm: mut Vm, player: Ref, item: Ref) ! Thrown {
+    let who = try uuid_of(vm, player)
+    let stack = try stack_or_none(vm, item)
+    if vm.host.is_online(who) {
+        vm.host.bags.set_cursor(who, stack)
+    }
+}
+
+//@ org/bukkit/inventory/InventoryView.getCursor()Lorg/bukkit/inventory/ItemStack;
+pub fn get_cursor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let player = try vm.get_r(this, VIEWER)
+    return try cursor_of(mut vm, player)
+}
+
+//@ org/bukkit/inventory/InventoryView.setCursor(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_cursor(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    let player = try vm.get_r(this, VIEWER)
+    try set_cursor_of(mut vm, player, item)
+}
+
+//@ org/bukkit/entity/HumanEntity.getItemOnCursor()Lorg/bukkit/inventory/ItemStack;
+pub fn get_item_on_cursor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try cursor_of(mut vm, this)
+}
+
+//@ org/bukkit/entity/HumanEntity.setItemOnCursor(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_item_on_cursor(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    try set_cursor_of(mut vm, this, item)
+}
+
+// Its title.
+
+//@ org/bukkit/inventory/InventoryView.title()Lnet/kyori/adventure/text/Component;
+pub fn title_component(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+fn title_text(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    let text = coded((try json_of(vm, o)) ?? "\"\"")
+    return vm.new_text(text)
+}
+
+//@ org/bukkit/inventory/InventoryView.getTitle()Ljava/lang/String;
+pub fn get_title(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let held = try vm.get_r(this, NAME)
+    return try title_text(mut vm, held)
+}
+
+//@ org/bukkit/inventory/InventoryView.getOriginalTitle()Ljava/lang/String;
+pub fn get_original_title(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let held = try vm.get_r(this, FIRST_NAME)
+    return try title_text(mut vm, held)
+}
+
+//@ org/bukkit/inventory/InventoryView.setTitle(Ljava/lang/String;)V
+pub fn set_title(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let player = try vm.get_r(this, VIEWER)
+    try need(mut vm, to, "Title cannot be null")
+    if is_own(vm, this) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Only creatable inventories can have their title changed")
+    }
+    let shown = try vm.text(to)
+    let json = try text_json(mut vm, shown)
+    let made = component(mut vm, some(json.copy()))
+    vm.put_r(this, NAME, made)
+    let number = vm.peek_l(this, VIEW_NUMBER)
+    if known_view(mut vm, player, number) == this {
+        let who = try uuid_of(vm, player)
+        vm.host.bags.retitle(who, json)
+    }
+}
+
+/// The view an event is about.
+//@ org/bukkit/event/inventory/InventoryEvent.getView()Lorg/bukkit/inventory/InventoryView;
+pub fn event_view(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SUBJECT)
+}
+
+//@ org/bukkit/event/inventory/InventoryEvent.getInventory()Lorg/bukkit/inventory/Inventory;
+pub fn event_inventory(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(try vm.get_r(this, SUBJECT), TOP)
+}
+
+//@ org/bukkit/event/inventory/InventoryEvent.getViewers()Ljava/util/List;
+pub fn event_viewers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let top = try vm.get_r(try vm.get_r(this, SUBJECT), TOP)
+    let all = viewers_of(mut vm, top)
+    return vm.new_list(all)
+}
+
+//@ org/bukkit/event/inventory/InventoryOpenEvent.getPlayer()Lorg/bukkit/entity/HumanEntity;
+//@ org/bukkit/event/inventory/InventoryCloseEvent.getPlayer()Lorg/bukkit/entity/HumanEntity;
+pub fn event_player(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(try vm.get_r(this, SUBJECT), VIEWER)
+}
+
+/// The item of a view's slot as it is, for an event.
+pub fn stack_at(vm: mut Vm, view: Ref, raw: i32) -> Stack ! Thrown {
+    let item = try get_item(mut vm, view, raw)
+    return if item == NULL { Stack() } else { try stack_of(vm, item) }
+}
