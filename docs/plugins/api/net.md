@@ -548,3 +548,22 @@ int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, 
 | `on` | `bool` | Whether stacks without components are compared by item and count alone. |
 
 Returns 0 on success.
+
+## connection_use_once
+
+Sets whether one click of a translated client uses one thing. A client of the server's version stops at the first hand whose use a block takes. An older one that's shown another block in its place doesn't know that and goes on, so the held item is used too, and then the other hand. While on, a `use_item`, or a `use_item_on` of the off hand, that comes right behind a `use_item_on` a block took does nothing: its sequence is acknowledged, and the inventory and the clicked blocks are sent again. Right behind means in the same tick or the next, with nothing between but swings, answers to keep-alives and pings, and chunk batch receipts. A use a plugin cancelled doesn't count as taken. Off until set, and kept until set again or the connection closes. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 260 | 1.12 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The current connection, claimed by this plugin. |
+| `on` | `bool` | Whether a use right behind one a block took is left out. |
+
+Returns 0 on success.

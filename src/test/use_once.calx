@@ -1,0 +1,129 @@
+/// Checks what `connection_use_once` turns on: a use right behind one a block took does nothing, and
+/// what the client showed of it is put right, while a use behind one no block took, or behind a move,
+/// a look, a tick's end or more than a tick, is one like any other.
+module test.use_once
+
+import protocol.common.{ServerboundPong}
+import protocol.ids.{packet_names}
+import protocol.play.{ServerboundClientTickEnd, ServerboundUseItemOn}
+import protocol.state.{Bound, State}
+import protocol.wire.{Writer}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, answer, load_vanilla_data, named, one_player, packet, stopped, use_item}
+import world.pos.{BlockPos}
+
+const POT: BlockPos = BlockPos { x: 2, y: -60, z: 0 }
+const STONE: BlockPos = BlockPos { x: 0, y: -60, z: 2 }
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let (made, c) = one_player(v, rsa, String("use-once"), String("User"), disable_spawns: true)
+    var rig = made
+    rig.console("setblock {STONE.x} {STONE.y} {STONE.z} stone")
+    var s = 0
+
+    // As it is for every other client: one in the pot, and one thrown.
+    assert(left_after(mut rig, c, mut s, POT, "") == 3, "off, a use behind the pot's wasn't one like any other")
+
+    let id = rig.clients[c].id
+    rig.server.set_use_once_for_test(id, true)
+    rig.clients[c].play_bytes = some([])
+    assert(left_after(mut rig, c, mut s, POT, "") == 4, "a snowball was thrown behind the one the pot took")
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var told = List<String>()
+    if let kept = rig.clients[c].play_bytes { for (p, _) in kept { told.push(names[usize.wrap(p)].copy()) } }
+    rig.clients[c].play_bytes = none
+    for name in ["block_changed_ack", "block_update", "container_set_content"] {
+        assert(told.contains(String(name)), "a use left out wasn't followed by {name}: {told}")
+    }
+    for between in ["punch", "pong", "tick"] {
+        assert(left_after(mut rig, c, mut s, POT, between) == 4, "a snowball was thrown behind the pot's use and a {between}")
+    }
+    // Any of these ends the click, so what's behind it is another.
+    for between in ["move", "look", "end", "slot", "ticks"] {
+        assert(left_after(mut rig, c, mut s, POT, between) == 3, "after a {between} the next use was still left out")
+    }
+    // Nothing took the first use, so the snowball's thrown, as vanilla's client goes on.
+    assert(left_after(mut rig, c, mut s, STONE, "") == 4, "a use behind one that stone didn't take was left out")
+
+    // The other hand's use on the block is left out too, and isn't where the first wasn't taken.
+    assert(not torch_placed(mut rig, c, mut s, POT), "a torch was placed behind the pot's use")
+    assert(torch_placed(mut rig, c, mut s, STONE), "a torch wasn't placed behind a use that stone didn't take")
+
+    rig.server.set_use_once_for_test(id, false)
+    assert(left_after(mut rig, c, mut s, POT, "") == 3, "off again, a use behind the pot's was left out")
+    stopped(mut rig)
+    println("ok")
+}
+
+// An empty pot, and `count` of `item` in the player's main hand.
+fn ready(rig: mut Rig, item: str, count: i32) {
+    rig.console("clear User")
+    rig.console("setblock {POT.x} {POT.y} {POT.z} air")
+    rig.console("setblock {POT.x} {POT.y} {POT.z} decorated_pot")
+    rig.console("item replace entity User hotbar.0 with minecraft:{item} {count}")
+    rig.tick_n(5)
+}
+
+// A use of the hand `hand` on the top of the block at `pos`.
+fn on_block(rig: mut Rig, c: usize, s: mut i32, pos: BlockPos, hand: i32) {
+    s += 1
+    rig.send(c, packet(ServerboundUseItemOn { hand: hand, pos: pos, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: s }, State.Play))
+}
+
+// How many of 5 snowballs the player has left after a use on the block at `pos`, then `between`,
+// then a use of the snowballs by themselves.
+fn left_after(rig: mut Rig, c: usize, s: mut i32, pos: BlockPos, between: str) -> i32 {
+    ready(mut rig, "snowball", 5)
+    on_block(mut rig, c, mut s, pos, 0)
+    if between == "punch" {
+        rig.send(c, named(String("punch"), Writer.new()))
+    } else if between == "pong" {
+        rig.send(c, packet(ServerboundPong { token: 7 }, State.Play))
+    } else if between == "tick" {
+        rig.tick()
+    } else if between == "ticks" {
+        rig.tick_n(3)
+    } else if between == "end" {
+        rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+    } else if between == "move" {
+        var w = Writer.new()
+        w.f64(0.5)
+        w.f64(-60.0)
+        w.f64(0.5)
+        w.u8(1u8)
+        rig.send(c, named(String("move_player_pos"), w))
+    } else if between == "look" {
+        var w = Writer.new()
+        w.f32(10.0f32)
+        w.f32(20.0f32)
+        w.u8(1u8)
+        rig.send(c, named(String("move_player_rot"), w))
+    } else if between == "slot" {
+        var w = Writer.new()
+        w.i16(0i16)
+        rig.send(c, named(String("set_carried_item"), w))
+    }
+    s += 1
+    rig.send(c, use_item(s, 0.0f32, 0.0f32))
+    rig.tick()
+    let said = answer(mut rig, "clear User minecraft:snowball 0")
+    for n in 1..6 {
+        if said.contains("{n} ") { return n }
+    }
+    panic("no count in: {said}")
+}
+
+// Whether a torch in the off hand is placed on the block at `pos`, by a use right behind the main
+// hand's on it with a snowball.
+fn torch_placed(rig: mut Rig, c: usize, s: mut i32, pos: BlockPos) -> bool {
+    rig.console("setblock {pos.x} {pos.y + 1} {pos.z} air")
+    ready(mut rig, "snowball", 5)
+    rig.console("item replace entity User weapon.offhand with minecraft:torch 5")
+    rig.tick()
+    on_block(mut rig, c, mut s, pos, 0)
+    on_block(mut rig, c, mut s, pos, 1)
+    rig.tick()
+    return answer(mut rig, "execute if block {pos.x} {pos.y + 1} {pos.z} minecraft:torch").contains("passed")
+}

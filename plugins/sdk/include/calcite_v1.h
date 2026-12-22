@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 11u
-#define CALCITE_V1_ABI_VERSION 0x1000bu
-#define CALCITE_V1_FN_COUNT 260u
+#define CALCITE_V1_ABI_MINOR 12u
+#define CALCITE_V1_ABI_VERSION 0x1000cu
+#define CALCITE_V1_FN_COUNT 261u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1434,6 +1434,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_set_visibility_profile)(void* host, uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
     int32_t (*connection_server_steers)(void* host, uint64_t ctx, uint64_t connection, uint32_t on);
     int32_t (*connection_clicks_by_item)(void* host, uint64_t ctx, uint64_t connection, uint32_t on);
+    int32_t (*connection_use_once)(void* host, uint64_t ctx, uint64_t connection, uint32_t on);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2606,6 +2607,19 @@ CALCITE_V1_IMPORT("connection_server_steers") int32_t calcite_v1_connection_serv
  * auth-provider calls, and `stale_handle` for another connection. (ID 259)
  */
 CALCITE_V1_IMPORT("connection_clicks_by_item") int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);
+/* Sets whether one click of a translated client uses one thing. A client of the server's version
+ * stops at the first hand whose use a block takes. An older one that's shown another block in its
+ * place doesn't know that and goes on, so the held item is used too, and then the other hand.
+ * While on, a `use_item`, or a `use_item_on` of the off hand, that comes right behind a
+ * `use_item_on` a block took does nothing: its sequence is acknowledged, and the inventory and the
+ * clicked blocks are sent again. Right behind means in the same tick or the next, with nothing
+ * between but swings, answers to keep-alives and pings, and chunk batch receipts. A use a plugin
+ * cancelled doesn't count as taken. Off until set, and kept until set again or the connection
+ * closes. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection
+ * with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and
+ * auth-provider calls, and `stale_handle` for another connection. (ID 260)
+ */
+CALCITE_V1_IMPORT("connection_use_once") int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32_t on);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

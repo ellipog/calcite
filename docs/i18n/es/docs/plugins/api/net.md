@@ -548,3 +548,22 @@ int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, 
 | `on` | `bool` | Si los stacks sin componentes se comparan solo por objeto y cantidad. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## connection_use_once
+
+Establece si un clic de un cliente traducido usa una sola cosa. Un cliente de la versión del servidor se detiene en la primera mano cuyo uso acepta un bloque. Uno más antiguo, al que se le muestra otro bloque en su lugar, no lo sabe y continúa, así que también se usa el objeto de la mano y luego la otra mano. Mientras está activado, un `use_item`, o un `use_item_on` de la mano secundaria, que llega justo detrás de un `use_item_on` que un bloque aceptó no hace nada: se confirma su secuencia y se vuelven a enviar el inventario y los bloques en los que se hizo clic. Justo detrás significa en el mismo tick o en el siguiente, sin nada en medio salvo movimientos del brazo, respuestas a keep-alives y pings, y confirmaciones de lotes de chunks. Un uso cancelado por un plugin no cuenta como aceptado. Está desactivado hasta que se establece, y se mantiene hasta que se vuelve a establecer o se cierra la conexión. Devuelve `denied` en `PRIORITY_OBSERVE` o si este plugin no reclamó la conexión con `connection_translate`, `wrong_phase` fuera de play y en llamadas `closed`, `accepted` o de proveedor de autenticación, y `stale_handle` para otra conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 260 | 1.12 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual, reclamada por este plugin. |
+| `on` | `bool` | Si se omite un uso que llega justo detrás de otro que un bloque aceptó. |
+
+Devuelve 0 si la operación se completa correctamente.

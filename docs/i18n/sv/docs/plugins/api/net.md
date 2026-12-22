@@ -548,3 +548,22 @@ int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, 
 | `on` | `bool` | Om staplar utan komponenter bara jämförs på föremål och antal. |
 
 Returnerar 0 vid framgång.
+
+## connection_use_once
+
+Anger om ett klick från en översatt klient bara använder en sak. En klient på serverns version stannar vid den första handen vars användning ett block tar emot. En äldre klient som får se ett annat block i stället vet inte det och fortsätter, så föremålet i handen används också, och sedan den andra handen. Medan det är på gör en `use_item`, eller en `use_item_on` med den andra handen, ingenting när den kommer direkt efter en `use_item_on` som ett block tog emot: dess sekvens bekräftas, och inventariet och de klickade blocken skickas på nytt. Direkt efter betyder i samma tick eller nästa, utan något annat emellan än armrörelser, svar på keep-alive och ping, och kvittenser för chunkbuntar. En användning som ett plugin avbröt räknas inte som mottagen. Av tills det anges, och behålls tills det anges igen eller anslutningen stängs. Ger `denied` i `PRIORITY_OBSERVE` eller om detta plugin inte tog över anslutningen med `connection_translate`, `wrong_phase` utanför play och vid `closed`, `accepted` och anrop till autentiseringsleverantörer, och `stale_handle` för en annan anslutning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 260 | 1.12 | net | `raw_packets` | `raw_packets` | protokollbunden |
+
+```c
+int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Den aktuella anslutningen, övertagen av detta plugin. |
+| `on` | `bool` | Om en användning direkt efter en som ett block tog emot utelämnas. |
+
+Returnerar 0 vid framgång.

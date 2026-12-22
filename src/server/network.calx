@@ -1038,6 +1038,9 @@ struct Connection {
     filter_key: u64 = 0
     // What plugins' network hooks keep of it, untouched while none are registered (CAL-1565).
     hooks: ConnHooks = ConnHooks()
+    // With `connection_use_once`, the player's tick in which a block last took their use, while
+    // what their client sends may still be the rest of that click.
+    use_taken: i32? = none
     // The plugins' fake blocks it's shown, empty where no plugin shows it one (CAL-2074).
     fakes: FakeView = FakeView {}
     // The plugins' fake entities and holograms it's shown, empty where no plugin shows it one
@@ -8043,6 +8046,23 @@ enum ScheduledPacket {
 }
 
 impl ScheduledPacket {
+    // Whether it can be the rest of a click whose first use a block took, or is what a client sends
+    // whenever it's due, so what comes behind it still can be, `connection_use_once`.
+    fn behind_use(self) -> bool {
+        return match self {
+            ScheduledPacket.Other(bx) => match bx.value {
+                Inbound.Play(PlayIn.UseItem(_)) => true,
+                Inbound.Play(PlayIn.UseItemOn(u)) => u.hand == 1,
+                Inbound.Play(PlayIn.Punch(_)) => true,
+                Inbound.Play(PlayIn.KeepAlive(_)) => true,
+                Inbound.Play(PlayIn.Pong(_)) => true,
+                Inbound.Play(PlayIn.ChunkBatchReceived(_)) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     fn audit_bucket(self) -> usize {
         return match self {
             ScheduledPacket.MovePos(_, _, _, _) => 0usize,
@@ -30699,6 +30719,14 @@ impl Network {
         let slot = self.slot_of_entity(entity_id) ?? panic("no player {entity_id}")
         var con = self.take_conn(slot) ?? panic("no connection {slot}")
         con.hooks.clicks_by_item = on
+        self.put_conn(slot, con)
+    }
+
+    /// Sets `connection_use_once` for the player `entity_id`, as a plugin's call does.
+    pub fn set_use_once_for_test(mut self, entity_id: i32, on: bool) {
+        let slot = self.slot_of_entity(entity_id) ?? panic("no player {entity_id}")
+        var con = self.take_conn(slot) ?? panic("no connection {slot}")
+        con.hooks.use_once = on
         self.put_conn(slot, con)
     }
 
@@ -99129,6 +99157,7 @@ impl Network {
             self.any_use_stack = none
             // A demo that's over uses nothing, `PASS`, `DemoMode.useItemOn` (CAL-507).
             let consumed = if self.demo_over(mut con) { false } else { self.use_on_block(mut con, hand, x, y, z, face, at_x, at_y, at_z, u.inside) }
+            if consumed and con.hooks.use_once { con.use_taken = some(con.player.tick_count) }
             // What it dropped, a full composter's bone meal, is made as it's dropped, before its
             // sound (CAL-160); what the use was heard to do is sent as it's done, before what
             // follows (CAL-142).
@@ -99174,6 +99203,26 @@ impl Network {
         }
         self.resync_use_on(mut con, d, face, x, y, z)
         return true
+    }
+
+    // A use left out with `connection_use_once`, as it's the rest of a click whose first use a
+    // block took, `use_is_over`: vanilla's client wouldn't have sent it, `Minecraft.startUseItem`
+    // returning at the first hand whose use is taken. Its sequence is acked, and what the client
+    // showed of it already is put right: the block `on` it was used on and the one beside the face,
+    // where it's in reach, and what the hand held (D2531).
+    fn leave_out_use(mut self, con: mut Connection, hand: i32, sequence: i32, on: (BlockPos, i32)?) {
+        if sequence > con.player.ack {
+            con.player.ack = sequence
+        }
+        if let (pos, direction) = on {
+            if in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, pos.x, pos.y, pos.z) {
+                let d = con.player.dim
+                self.resync_use_on(mut con, d, ((direction % 6) + 6) % 6, pos.x, pos.y, pos.z)
+            }
+        }
+        if let stack = held_in(con, if hand == 1 { 1 } else { 0 }) {
+            self.take_back_use(mut con, stack)
+        }
     }
 
     fn resync_use_on(mut self, con: mut Connection, d: usize, face: i32, x: i32, y: i32, z: i32) {
@@ -108847,6 +108896,10 @@ impl Network {
                     return true
                 }
                 self.mark_carried(mut con)
+                if use_is_over(con) and u.sequence >= 0 {
+                    self.leave_out_use(mut con, u.hand, u.sequence, some((u.pos, u.direction)))
+                    return true
+                }
                 return self.use_item_on(mut con, u)
             },
             PlayIn.UseItem(u) => {
@@ -108854,6 +108907,10 @@ impl Network {
                     return true
                 }
                 self.mark_carried(mut con)
+                if use_is_over(con) and u.sequence >= 0 {
+                    self.leave_out_use(mut con, u.hand, u.sequence, none)
+                    return true
+                }
                 return self.use_item(mut con, u)
             },
             PlayIn.Interact(i) => {
@@ -117142,12 +117199,19 @@ impl Network {
                 continue
             }
             var active = false
+            var use_over = false
             if let cx_cb_99591 = self.connections[slot] {
                 let existing = cx_cb_99591.value else panic("empty conn")
                 active = existing.conn.id() == id and not existing.closing and not existing.gone
+                use_over = existing.use_taken != none and not s.packet.behind_use()
             }
             if not active {
                 continue
+            }
+            if use_over {
+                if let kept = mut self.connections[slot] {
+                    if let con = mut kept.value { con.use_taken = none }
+                }
             }
             let is_fast_play = match s.packet {
                 ScheduledPacket.Other(bx) => match bx.value {
@@ -144530,6 +144594,13 @@ impl Network {
                 }
             }
         }
+        self.take_back_use(mut con, stack)
+        return false
+    }
+
+    // Puts right what the client of `con` showed by itself as it used `stack`, where the server
+    // didn't: its cooldown, that it's being used, and what it held.
+    fn take_back_use(mut self, con: mut Connection, stack: Tag) {
         // The client can start a cooldown before it hears back (for example
         // when throwing a pearl). Correct only its prediction for this group.
         if self.stack_component(stack.copy(), String("minecraft:use_cooldown")) != none {
@@ -144549,7 +144620,6 @@ impl Network {
         self.send(mut con, ClientboundSetEntityData { entity_id: me, items: update.into_bytes() }, State.Play)
         if con.player.container == none { self.send_inventory(mut con) }
         else { self.send_container(mut con, true) }
-        return false
     }
 
     // `ServerPlayerGameMode.useItem` and `Item.use` of what the player's hand `hand` holds
@@ -158249,6 +158319,14 @@ fn local_chat_text(payload: List<u8>) -> String? {
 
 fn in_world(c: Connection) -> bool {
     return not c.handled and not c.listed_out and (c.phase == Phase.Play or c.registry_configuring) and not c.carried.reconfiguring
+}
+
+// Whether a use `c`'s client sends now is the rest of a click whose first use a block took, with
+// `connection_use_once`: right behind it, which `run_scheduled` sees to, and in the same tick or
+// the next, as a client that stands still may send nothing between two clicks.
+fn use_is_over(c: Connection) -> bool {
+    let at = c.use_taken else return false
+    return c.hooks.use_once and c.player.tick_count - at <= 1
 }
 
 fn pending_quit(c: Connection) -> bool {
