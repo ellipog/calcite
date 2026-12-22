@@ -1,0 +1,225 @@
+/// A mob's turn a worker ran is dropped and run again on the server's thread where a plugin has to
+/// be asked in the middle of it (CAL-2822). Here every worker's turn is, in a crowd that burns,
+/// drowns, falls, fights, heals and splits, and nothing shows it: each player is sent the same raw
+/// play bytes as with no turn dropped, with 1 and with 4 workers, the entities end up the same,
+/// each entity draws the same values from its level's random, and the log and the profile's count
+/// of turns are the same. Hot rows are held against their rows throughout,
+/// CALCITE_CHECK_ENTITIES.
+module test.turns_again
+
+import std.crypto.{RsaKey}
+import std.fs.{read_text}
+import std.json.{Json, parse}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, one_player, stopped}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// What a player at `x` has about them: mobs hurt by each thing that can hurt one in its own turn,
+// mobs that heal, and mobs that fight, push and split.
+fn furnish(rig: mut Rig, x: i32) {
+    let still = "NoAI:1b"
+    // Cows that push each other over magma, one of them on fire.
+    rig.console("fill {x + 2} -61 2 {x + 5} -61 5 minecraft:magma_block")
+    rig.console("fill {x + 2} -60 2 {x + 5} -60 5 minecraft:glass hollow")
+    rig.console("fill {x + 3} -60 3 {x + 4} -60 4 minecraft:air")
+    for i in 0..8 {
+        rig.console("summon cow {x + 3}.{3 + i % 5} -60 3.{3 + i % 4}")
+    }
+    rig.console("summon cow {x + 3}.5 -60 4.5 \{Fire:200s\}")
+    // A tank a villager drowns in, a cactus beside a sheep, a pig in lava and a pig in snow.
+    rig.console("fill {x + 9} -60 2 {x + 11} -57 4 minecraft:glass")
+    rig.console("fill {x + 10} -60 3 {x + 10} -58 3 minecraft:water")
+    rig.console("summon villager {x + 10}.5 -60 3.5 \{Air:5s,{still}\}")
+    rig.console("setblock {x + 9} -60 8 minecraft:cactus")
+    rig.console("summon sheep {x + 10}.2 -60 8.5 \{{still}\}")
+    rig.console("setblock {x + 12} -61 8 minecraft:lava")
+    rig.console("summon pig {x + 12}.5 -61 8.5 \{{still}\}")
+    rig.console("setblock {x + 14} -60 8 minecraft:powder_snow")
+    rig.console("summon pig {x + 14}.5 -60 8.5 \{TicksFrozen:200,{still}\}")
+    // Falls, effects and slow healing.
+    for i in 0..3 {
+        rig.console("summon pig {x - 3 - i} {-52 + i} 3")
+        rig.console("summon slime {x - 3 - i * 2} -56 7 \{Size:1\}")
+    }
+    let poison = "\{id:\"minecraft:poison\",duration:400,amplifier:2b\}"
+    let wither = "\{id:\"minecraft:wither\",duration:400,amplifier:2b\}"
+    let regeneration = "\{id:\"minecraft:regeneration\",duration:400,amplifier:2b\}"
+    rig.console("summon cow {x - 3} -60 -3 \{Health:9f,active_effects:[{poison}]\}")
+    rig.console("summon cow {x - 5} -60 -3 \{Health:4f,active_effects:[{wither}]\}")
+    rig.console("summon cow {x - 7} -60 -3 \{Health:2f,active_effects:[{regeneration}]\}")
+    rig.console("summon allay {x - 9} -60 -3 \{Health:4f\}")
+    rig.console("summon horse {x - 11} -60 -3 \{Health:4f,Tame:1b\}")
+    // Fights, and what splits, teleports or wakes as it's hurt.
+    rig.console("summon wolf {x + 4} -60 -5")
+    rig.console("summon sheep {x + 6} -60 -5")
+    rig.console("summon iron_golem {x + 9} -60 -8")
+    rig.console("summon zombie {x + 11} -60 -8 \{Fire:100s\}")
+    rig.console("summon enderman {x - 14} -60 4 \{Fire:200s\}")
+    rig.console("summon silverfish {x - 14} -60 8 \{Fire:200s\}")
+    rig.console("summon armadillo {x - 14} -60 -8 \{Fire:200s\}")
+    rig.console("summon magma_cube {x + 15} -60 -4 \{Size:2,active_effects:[{wither}]\}")
+    rig.console("summon vex {x + 12} -58 -12 \{life_ticks:3\}")
+    rig.console("summon pig {x - 8} -60 11 \{Fire:200s,Passengers:[\{id:\"minecraft:zombie\",IsBaby:1b\}]\}")
+}
+
+// What a run left: what each player was sent, where the mobs are and how they are, what the server
+// said, and how many turns were kept in case, and dropped.
+struct Run {
+    bytes: List<List<(i32, List<u8>)>>
+    state: String
+    said: List<String>
+    kept: u64
+    again: u64
+}
+
+// The players in place at night, `far` 2000 blocks off where `split`.
+fn start(v: Vanilla, rsa: RsaKey, folder: String, threads: usize, split: bool) -> (Rig, List<usize>) {
+    set_workers(threads)
+    let (first, at) = one_player(v, rsa, folder, String("Hub"), true, some(100))
+    var rig = first
+    var players: List<usize> = [at]
+    if split {
+        rig.server.enable_live_actors()
+        let far = rig.join(String("Far"), some(200))
+        rig.console(String("tp Far 2000 -60 0"))
+        rig.accept_pending(far)
+        players.push(far)
+    }
+    rig.console(String("time set 18000"))
+    rig.console(String("tp Hub 0.5 -60 0.5"))
+    for name in ["Hub", "Far"] {
+        rig.console("gamemode creative {name}")
+    }
+    rig.tick_n(3)
+    let (regions, _) = rig.server.lockstep_region_counts()
+    check(regions == players.len(), "{regions} regions, want {players.len()}")
+    rig.server.check_entities(true)
+    return (rig, players)
+}
+
+fn scene(v: Vanilla, rsa: RsaKey, threads: usize, split: bool, again: bool) -> Run {
+    let (made, players) = start(v, rsa, "turns-again-{threads}-{split}-{again}", threads, split)
+    var rig = made
+    _ = rig.server.take_logs()
+    for c in players {
+        rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    }
+    rig.server.set_turns_again(again)
+    furnish(mut rig, 0)
+    if split {
+        furnish(mut rig, 2000)
+    }
+    rig.tick_n(100)
+    var said = List<String>()
+    for e in rig.server.take_logs() {
+        said.push(e.message.copy())
+    }
+    var state = String()
+    for part in ["Pos", "Health", "HurtTime"] {
+        for kind in ["cow", "pig", "sheep", "villager", "slime", "magma_cube", "allay", "horse", "wolf", "iron_golem", "zombie", "enderman", "silverfish", "armadillo", "vex"] {
+            state.push_str("{answer(mut rig, "execute as @e[type={kind}] run data get entity @s {part}")}\n")
+        }
+    }
+    // The next entity's ID and random show what was drawn and handed out for both so far.
+    rig.console(String("summon pig 0 -50 0 \{Tags:[\"last\"]\}"))
+    rig.tick_n(2)
+    let (kept, ran) = rig.server.turns_again(0)
+    var bytes = List<List<(i32, List<u8>)>>()
+    for c in players {
+        bytes.push(rig.clients[c].play_bytes.take() ?? List<(i32, List<u8>)>())
+    }
+    stopped(mut rig)
+    return Run { bytes: bytes, state: state, said: said, kept: kept, again: ran }
+}
+
+fn same(a: Run, b: Run, what: str) {
+    for c in 0..a.bytes.len() {
+        check(not a.bytes[c].is_empty(), "{what}: player {c} was sent nothing")
+        let n = a.bytes[c].len().min(b.bytes[c].len())
+        for i in 0..n {
+            check(a.bytes[c][i] == b.bytes[c][i], "{what}: player {c}'s packet {i} of {a.bytes[c].len()} and {b.bytes[c].len()} is {a.bytes[c][i].0} with {a.bytes[c][i].1.len()} bytes, and {b.bytes[c][i].0} with {b.bytes[c][i].1.len()}")
+        }
+        check(a.bytes[c].len() == b.bytes[c].len(), "{what}: player {c} was sent {a.bytes[c].len()} packets and {b.bytes[c].len()}")
+    }
+    check(a.state == b.state, "{what}: the entities ended up apart:\n{a.state}\n----\n{b.state}")
+    check(a.said == b.said, "{what}: the server said {a.said} and {b.said}")
+}
+
+// What a level's random drew for each entity, in order, and how many times each kind of entity's
+// turn was timed.
+fn traced(v: Vanilla, rsa: RsaKey, again: bool) -> (Map<String, String>, Map<String, i64>) {
+    let folder = "turns-again-tape-{again}"
+    let (made, _) = start(v, rsa, folder.copy(), 4, true)
+    var rig = made
+    rig.server.set_turns_again(again)
+    furnish(mut rig, 0)
+    furnish(mut rig, 2000)
+    rig.tick()
+    rig.server.tape_levels()
+    rig.server.start_cli_profile("{WORLDS}/{folder}/profile.json")
+    rig.tick_n(60)
+    let report = parse(read_text(rig.server.finish_cli_profile()!)!!)!
+    var drawn = Map<String, String>()
+    for line in rig.server.take_tape(false).split("\n") {
+        // The part of the tick a value was drawn in comes last, `entities:ID` in an entity's turn.
+        let words = line.split(" ")
+        if words.len() < 5 { continue }
+        let site = words[words.len() - 1].copy()
+        if let lines = mut drawn.find(site.copy()) {
+            lines.push_str(line)
+            lines.push_str("\n")
+        } else {
+            drawn.insert(site.copy(), "{line}\n")
+        }
+    }
+    var turns = Map<String, i64>()
+    let Json.Array(rows) = report.get("entities")! else panic("the profile has no entities")
+    for row in rows {
+        turns.insert(row.get("type")!.as_str()!.copy(), row.get("calls")!.as_i64()!)
+    }
+    stopped(mut rig)
+    return (drawn, turns)
+}
+
+fn same_draws(v: Vanilla, rsa: RsaKey) {
+    let (once, counted) = traced(v, rsa, false)
+    let (twice, counted_twice) = traced(v, rsa, true)
+    var entities = 0
+    for (site, lines) in once {
+        if site.starts_with("entities:") { entities += 1 }
+        let other = if let found = twice.find(site.copy()) { found.copy() } else { String() }
+        check(lines == other, "{site} drew\n{lines}with no turn dropped, and\n{other}with each dropped")
+    }
+    check(entities > 20, "only {entities} entities drew from their level's random")
+    check(once.len() == twice.len(), "values were drawn in {once.len()} places with no turn dropped, and in {twice.len()} with each dropped")
+    check(counted == counted_twice, "the profile counted the turns {counted} with none dropped, and {counted_twice} with each dropped")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let original = unsafe { workers() }
+    let plain = scene(v, rsa, 1, true, false)
+    check(plain.kept == 0 and plain.again == 0, "{plain.kept} turns were kept with nobody to ask, and {plain.again} dropped")
+    let one = scene(v, rsa, 1, true, true)
+    let four = scene(v, rsa, 4, true, true)
+    println("turns dropped: {one.again} with 1 worker, {four.again} with 4")
+    for (kept, again) in [(one.kept, one.again), (four.kept, four.again)] {
+        check(again > 1000 and kept == again, "{kept} turns were kept in case, and {again} dropped")
+    }
+    same(plain, one, "no turn dropped, and each with 1 worker")
+    same(plain, four, "no turn dropped, and each with 4 workers")
+    // One region alone runs its mobs on the server's thread, so none is dropped.
+    let whole = scene(v, rsa, 4, false, false)
+    let whole_again = scene(v, rsa, 4, false, true)
+    check(whole_again.again == 0, "{whole_again.again} turns were dropped in one region")
+    same(whole, whole_again, "one region")
+    same_draws(v, rsa)
+    set_workers(original)
+    println("ok")
+}
