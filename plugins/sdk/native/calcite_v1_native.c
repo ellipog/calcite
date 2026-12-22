@@ -2232,4 +2232,44 @@ int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t
     return t->player_show_experience(t->host, ctx, player, level, progress);
 }
 
+int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 274u || (size_t)t->struct_size < offsetof(CalciteHostV1, server_worlds) + sizeof(t->server_worlds) || t->server_worlds == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->server_worlds(t->host, ctx, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 275u || (size_t)t->struct_size < offsetof(CalciteHostV1, chunk_loaded) + sizeof(t->chunk_loaded) || t->chunk_loaded == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->chunk_loaded(t->host, ctx, world, chunk_x, chunk_z);
+}
+
+int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 276u || (size_t)t->struct_size < offsetof(CalciteHostV1, entity_world) + sizeof(t->entity_world) || t->entity_world == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entity_world(t->host, ctx, entity, out);
+}
+
+int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 277u || (size_t)t->struct_size < offsetof(CalciteHostV1, entity_by_uuid) + sizeof(t->entity_by_uuid) || t->entity_by_uuid == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entity_by_uuid(t->host, ctx, uuid_ptr, uuid_len, out);
+}
+
+int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 278u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_has_played) + sizeof(t->player_has_played) || t->player_has_played == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_has_played(t->host, ctx, uuid_ptr, uuid_len);
+}
+
 #endif

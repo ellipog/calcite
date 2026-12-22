@@ -33,7 +33,7 @@ Responde al emisor del comando actual.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 81 | 1.0 | region, global | ninguna | `core` | independiente de la versión del protocolo |
+| 81 | 1.0 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_command_reply(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint32_t failure);
@@ -52,7 +52,7 @@ Ejecuta un comando como la consola en la barrera.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 82 | 1.0 | global | `console` | `core` | independiente de la versión del protocolo |
+| 82 | 1.0 | global, server | `console` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, size_t line_len);

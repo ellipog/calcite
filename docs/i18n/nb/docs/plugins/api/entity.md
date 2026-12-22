@@ -15,7 +15,7 @@ Entitetens posisjon, bevegelse, helse og flagg. Spillerdata er tilgjengelige ove
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 40 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 40 | 1.0 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -33,7 +33,7 @@ Spawner en entitet slik `/summon` gjør når kallet returnerer. Entiteten får I
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 41 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 41 | 1.0 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
@@ -54,7 +54,7 @@ Fjerner en entitet uten å drepe den eller slippe items. Vanlige regionkall legg
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 42 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 42 | 1.0 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
@@ -72,7 +72,7 @@ Ber om å teleportere en entitet. Forlater den regionen, overføres den ved barr
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 43 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 43 | 1.0 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len);
@@ -91,7 +91,7 @@ Setter farten til en entitet. Kan brukes på den aktive moben i `act` for `mob_a
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 44 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 44 | 1.0 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint8_t* velocity_ptr, size_t velocity_len);
@@ -110,7 +110,7 @@ Skader en entitet etter vanillas skaderegler og eventuell kampleverandør. Kan b
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 45 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 45 | 1.0 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, uint64_t source, uint64_t attacker);
@@ -131,7 +131,7 @@ Helbreder en levende entitet opptil maksimal helse. I `act` for `mob_ai` gjelder
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 46 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 46 | 1.0 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
@@ -150,7 +150,7 @@ Gir en levende entitet en mob-effekt. I `act` for `mob_ai` gjelder dette den akt
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 47 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 47 | 1.0 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
@@ -172,7 +172,7 @@ Entitetens fullstendige NBT slik `/data get entity` viser den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 48 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 48 | 1.0 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -190,7 +190,7 @@ Fletter NBT inn i en entitet slik `/data merge entity` gjør.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 49 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 49 | 1.0 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -209,7 +209,7 @@ Henter øyeblikksbilder av alle entiteter i et område med ett kall. Kall fra `m
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 50 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 50 | 1.0 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -323,7 +323,7 @@ Fjerner en mob-effekt fra en levende entitet. I `act` for `mob_ai` gjelder dette
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 152 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 152 | 1.0 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t effect);
@@ -335,3 +335,39 @@ int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t 
 | `effect` | [`handle:registry_entry`](README.md#handles) | Mob-effekten. |
 
 Returnerer 0 når kallet lykkes.
+
+## entity_world
+
+Verdenen en entitet er i. Virker også for entiteten til en spiller.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 276 | 1.16 | region, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten i denne regionen. |
+
+Resultat: [`handle:world`](README.md#handles). Verdenen.
+
+## entity_by_uuid
+
+En innlastet entitet i en hvilken som helst verden, slått opp etter UUID. UUID-en til en pålogget spiller gir entiteten til spilleren. Returnerer `not_found` når ingen slik entitet er lastet inn.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 277 | 1.16 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID-en. |
+
+Resultat: [`handle:entity`](README.md#handles). Entiteten.

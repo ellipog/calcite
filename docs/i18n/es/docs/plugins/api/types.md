@@ -1027,3 +1027,13 @@ La experiencia del jugador al inicio de la llamada. 12 bytes, con alineación de
 | `level` | `i32` | 0 | Nivel actual. |
 | `progress` | `f32` | 4 | Fracción de la barra completada hacia el siguiente nivel. |
 | `total` | `i32` | 8 | El contador `XpTotal` guardado, independiente del nivel y del progreso. |
+
+### WorldInfo
+
+Un mundo cargado y su altura de construcción. 16 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | El identificador del mundo. |
+| `min_y` | `i32` | 8 | La Y más baja de un bloque. |
+| `height` | `i32` | 12 | Su altura en bloques: la Y más alta de un bloque es `min_y + height - 1`. |

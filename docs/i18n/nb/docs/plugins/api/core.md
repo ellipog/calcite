@@ -15,7 +15,7 @@ Hostens ABI-versjon. En plugin bygget mot en nyere underversjon sjekker støtte 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 0 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_abi_version(uint64_t ctx, uint32_t* out);
@@ -29,7 +29,7 @@ Om hosten støtter en funksjon (`host.has(feature)`).
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 1 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_has_feature(uint64_t ctx, uint32_t feature);
@@ -47,7 +47,7 @@ Om pluginen har fått en rettighet.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 2 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 2 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_has_capability(uint64_t ctx, uint32_t capability);
@@ -65,7 +65,7 @@ Grunnen til at det siste funksjonskallet i denne kjøringen mislyktes, i klartek
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 3 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 3 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_last_error(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -79,7 +79,7 @@ Skriver en linje i serverloggen under pluginens navn.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 4 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 4 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_log(uint64_t ctx, uint32_t level, const uint8_t* message_ptr, size_t message_len);
@@ -98,7 +98,7 @@ Pluginens ID fra `plugin.toml`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 5 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 5 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_plugin_id(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ Inndataene til det aktive kallet fra hosten, slik `CallKind` beskriver dem. Plug
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 6 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 6 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_invocation_input(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ Setter utdataene fra det aktive kallet fra hosten. Det kan være resultatet av e
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 7 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 7 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_invocation_output(uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
@@ -144,7 +144,7 @@ Leser opptil `len` byte fra `offset` i en midlertidig buffer, slik at du kan les
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 8 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 8 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Frigjør en midlertidig buffer før kallet avsluttes. Ellers frigjøres den auto
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 9 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 9 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
@@ -182,7 +182,7 @@ Hele resultatet fra siste funksjonskall i denne kjøringen der `str`, `bytes` el
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 135 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 135 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

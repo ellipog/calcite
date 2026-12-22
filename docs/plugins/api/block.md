@@ -15,7 +15,7 @@ The block state at a position, from the world as it is while the call runs. In `
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 58 | 1.0 | region | none | `core` | version-resilient |
+| 58 | 1.0 | region, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -34,7 +34,7 @@ Sets the block state at a position, as vanilla's `setBlock` does with `flags`, w
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 59 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 59 | 1.0 | region, server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -55,7 +55,7 @@ Every block state in a box, in one call, each block as `block_get` reads it. A b
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 60 | 1.0 | region | none | `core` | version-resilient |
+| 60 | 1.0 | region, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ Sets every block state in a box, in one call, each as `block_set` sets it, in Y,
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 61 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 61 | 1.0 | region, server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
@@ -95,7 +95,7 @@ A block entity's NBT, as `/data get block` shows it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 62 | 1.0 | region | none | `core` | version-resilient |
+| 62 | 1.0 | region, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -114,7 +114,7 @@ Merges NBT into a block entity, as `/data merge block` does, and syncs it to cli
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 63 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 63 | 1.0 | region, server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -134,7 +134,7 @@ A whole chunk section's block states and biomes.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 64 | 1.0 | region | none | `core` | version-resilient |
+| 64 | 1.0 | region, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -155,7 +155,7 @@ Replaces a whole chunk section's block states and biomes, relighting it and rese
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 65 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 65 | 1.0 | region, server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, const uint8_t* section_ptr, size_t section_len, uint32_t flags);
@@ -178,7 +178,7 @@ The chunk at chunk coordinates, for chunk data and chunk tasks.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 66 | 1.0 | region | none | `core` | version-resilient |
+| 66 | 1.0 | region, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
@@ -198,7 +198,7 @@ A chunk's uncompressed Anvil NBT in file format, in a scratch buffer.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 67 | 1.0 | region | none | `core` | version-resilient |
+| 67 | 1.0 | region, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
@@ -216,7 +216,7 @@ Sets the unrolled loot table and seed of a loaded block container in this region
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 165 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 165 | 1.0 | region, server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
@@ -237,7 +237,7 @@ Queue one block for a later tick. Subscribe to `player_mined` and `player_break_
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.2 | region | `mine_as_player` | `core` | version-resilient |
+| 205 | 1.2 | region, server | `mine_as_player` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
@@ -259,7 +259,7 @@ Reads one block in a published world's full chunk, including outside the calling
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 224 | 1.5 | region, global | none | `core` | version-resilient |
+| 224 | 1.5 | region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -278,7 +278,7 @@ Mirror a box of block states, then turn it. Positions and states follow vanilla 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 239 | 1.6 | region | none | `core` | version-resilient |
+| 239 | 1.6 | region, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
@@ -299,7 +299,7 @@ Queue 1 to 1024 distinct blocks in order after a direct survival harvest. Subscr
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 244 | 1.6 | region | `mine_as_player` | `core` | version-resilient |
+| 244 | 1.6 | region, server | `mine_as_player` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
@@ -321,7 +321,7 @@ Starting next tick, read up to 64 settled results in order. Advance by the numbe
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 245 | 1.6 | region, global | `mine_as_player` | `core` | version-resilient |
+| 245 | 1.6 | region, global, server | `mine_as_player` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);

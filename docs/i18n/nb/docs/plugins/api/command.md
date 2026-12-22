@@ -33,7 +33,7 @@ Svarer den som sendte den aktive kommandoen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 81 | 1.0 | region, global | ingen | `core` | versjonsuavhengig |
+| 81 | 1.0 | region, global, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_command_reply(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint32_t failure);
@@ -52,7 +52,7 @@ Kjører en kommando som konsollen ved barrieren.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 82 | 1.0 | global | `console` | `core` | versjonsuavhengig |
+| 82 | 1.0 | global, server | `console` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, size_t line_len);

@@ -34,7 +34,7 @@ Verifica se um jogador tem um nó de permissão. Se houver um provedor de permis
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 84 | 1.0 | region, global, net | nenhuma | `core` | independente da versão do protocolo |
+| 84 | 1.0 | region, global, net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);

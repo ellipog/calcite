@@ -15,7 +15,7 @@ Ticks since the world was created, vanilla's game time.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 10 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
+| 10 | 1.0 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
@@ -29,7 +29,7 @@ The wall clock read once at the start of this tick and recorded in the input log
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 11 | 1.0 | region, global, net | none | `core` | version-resilient |
+| 11 | 1.0 | region, global, net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_now_millis(uint64_t ctx, int64_t* out);
@@ -43,7 +43,7 @@ The player directory as of the start of this tick, in a fixed order.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 12 | 1.0 | region, global, net | none | `core` | version-resilient |
+| 12 | 1.0 | region, global, net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -57,7 +57,7 @@ Sends a system message to every online player, or every one with a permission. I
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 13 | 1.0 | region, global | none | `core` | version-resilient |
+| 13 | 1.0 | region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, const uint8_t* permission_ptr, size_t permission_len);
@@ -76,7 +76,7 @@ The protocol version this server speaks.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 14 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
+| 14 | 1.0 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
@@ -90,7 +90,7 @@ The Minecraft version this server runs, such as `26.4`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 15 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
+| 15 | 1.0 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -104,7 +104,7 @@ The next value from the plugin's own random stream in this region, the global in
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 16 | 1.0 | region, global, worldgen | none | `core` | version-resilient |
+| 16 | 1.0 | region, global, worldgen, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
@@ -118,7 +118,7 @@ Bytes from the same stream as `random_u64`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 17 | 1.0 | region, global, worldgen | none | `core` | version-resilient |
+| 17 | 1.0 | region, global, worldgen, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_random_bytes(uint64_t ctx, uint32_t len, uint8_t* out_ptr, size_t out_cap);
@@ -129,3 +129,17 @@ int32_t calcite_v1_random_bytes(uint64_t ctx, uint32_t len, uint8_t* out_ptr, si
 | `len` | `u32` | How many bytes. |
 
 Result: `bytes`. `len` random bytes.
+
+## server_worlds
+
+Every loaded world with its build height, the Overworld first. `world_name` gives a world's name.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 274 | 1.16 | region, global, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: [`layouts:WorldInfo`](types.md#worldinfo). One record per world.

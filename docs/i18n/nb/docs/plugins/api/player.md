@@ -15,7 +15,7 @@ En spiller serveren kjenner, pålogget eller frakoblet, slått opp etter UUID.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 25 | 1.0 | region, global, net | ingen | `core` | versjonsuavhengig |
+| 25 | 1.0 | region, global, net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -33,7 +33,7 @@ En spiller serveren kjenner, slått opp etter navn uten å skille mellom store o
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 26 | 1.0 | region, global, net | ingen | `core` | versjonsuavhengig |
+| 26 | 1.0 | region, global, net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -51,7 +51,7 @@ Spillerens navn.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 27 | 1.0 | region, global, net | ingen | `core` | versjonsuavhengig |
+| 27 | 1.0 | region, global, net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_name(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -69,7 +69,7 @@ Spillerens UUID.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 28 | 1.0 | region, global, net | ingen | `core` | versjonsuavhengig |
+| 28 | 1.0 | region, global, net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_uuid(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -87,7 +87,7 @@ Om spilleren var pålogget ved starten av denne ticken.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 29 | 1.0 | region, global, net | ingen | `core` | versjonsuavhengig |
+| 29 | 1.0 | region, global, net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_online(uint64_t ctx, uint64_t player);
@@ -105,7 +105,7 @@ Sender spilleren en systemmelding eller en linje over hotbaren.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 30 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 30 | 1.0 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_send(uint64_t ctx, uint64_t player, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
@@ -125,7 +125,7 @@ Hvor spilleren er og hvilken vei spilleren ser.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 31 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 31 | 1.0 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_location(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -143,7 +143,7 @@ Ber om å teleportere spilleren. Innenfor regionen skjer det med en gang. Ellers
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 32 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 32 | 1.0 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_teleport(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len);
@@ -162,7 +162,7 @@ Spillerens spillmodus.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 33 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 33 | 1.0 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_game_mode(uint64_t ctx, uint64_t player, uint32_t* out);
@@ -180,7 +180,7 @@ Endrer spillerens spillmodus slik `/gamemode` gjør.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 34 | 1.0 | region | `player_admin` | `core` | versjonsuavhengig |
+| 34 | 1.0 | region, server | `player_admin` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t mode);
@@ -199,7 +199,7 @@ Kobler fra en spiller med en begrunnelse. Finnes ikke i hosten ennå, så kallet
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 35 | 1.0 | region, net | `player_admin` | `core` | versjonsuavhengig |
+| 35 | 1.0 | region, net, server | `player_admin` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_kick(uint64_t ctx, uint64_t player, const uint8_t* reason_ptr, size_t reason_len);
@@ -218,7 +218,7 @@ Språket spillerens klient er satt til.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 36 | 1.0 | region, net | ingen | `core` | versjonsuavhengig |
+| 36 | 1.0 | region, net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_locale(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -236,7 +236,7 @@ Spillerens eget inventar har 41 plasser. Plass 0–8 er hotbaren, 9–35 er rest
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 37 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 37 | 1.0 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_inventory(uint64_t ctx, uint64_t player, uint64_t* out);
@@ -254,7 +254,7 @@ Spillerens tilkobling for egendefinerte nyttelaster og råpakker.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 38 | 1.0 | region, net | ingen | `core` | versjonsuavhengig |
+| 38 | 1.0 | region, net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_connection(uint64_t ctx, uint64_t player, uint64_t* out);
@@ -272,7 +272,7 @@ Sender spilleren til en annen server slik `/transfer` gjør. Overføringen legge
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 39 | 1.0 | region | `player_admin` | `core` | versjonsuavhengig |
+| 39 | 1.0 | region, server | `player_admin` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_transfer(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len, uint32_t port);
@@ -292,7 +292,7 @@ Legger opprettelse av et varig lag på poengtavlen i kø hvis laget mangler.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 137 | 1.0 | global, region | `world_write` | `core` | versjonsuavhengig |
+| 137 | 1.0 | global, region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_team_create(uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
@@ -310,7 +310,7 @@ Legger fjerning av et eksisterende lag og alle medlemskapene i kø hvis laget fi
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 138 | 1.0 | global, region | `world_write` | `core` | versjonsuavhengig |
+| 138 | 1.0 | global, region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_team_remove(uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
@@ -328,7 +328,7 @@ Legger formatering av et faktisk lag i kø. Manglende lag ignoreres. Andre lagin
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 139 | 1.0 | global, region | `world_write` | `core` | versjonsuavhengig |
+| 139 | 1.0 | global, region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_team_format(uint64_t ctx, const uint8_t* team_ptr, size_t team_len, int32_t color, const uint8_t* prefix_ptr, size_t prefix_len, const uint8_t* suffix_ptr, size_t suffix_len);
@@ -349,7 +349,7 @@ Legger en endring av faktisk lagmedlemskap i kø. Dette erstatter eventuelt tidl
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 140 | 1.0 | global, region | `world_write` | `core` | versjonsuavhengig |
+| 140 | 1.0 | global, region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_team(uint64_t ctx, uint64_t player, const uint8_t* team_ptr, size_t team_len);
@@ -368,7 +368,7 @@ Legger et prefiks for denne økten i kø. Det vises ved avsenderen i chatten, i 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 141 | 1.0 | global, region | `virtual` | `core` | versjonsuavhengig |
+| 141 | 1.0 | global, region, server | `virtual` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_prefix(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
@@ -387,7 +387,7 @@ Legger et midlertidig op-nivå i kø. Det gjelder til det fjernes, spilleren kob
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 142 | 1.0 | global, region | `session_op` | `core` | versjonsuavhengig |
+| 142 | 1.0 | global, region, server | `session_op` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_op_level(uint64_t ctx, uint64_t player, int32_t level);
@@ -406,7 +406,7 @@ Legger fjerning av overstyringen din i kø, slik at det gjeldende permanente op-
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 143 | 1.0 | global, region | `session_op` | `core` | versjonsuavhengig |
+| 143 | 1.0 | global, region, server | `session_op` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
@@ -424,7 +424,7 @@ Returnerer entiteten til en lokal spiller for `entity_snapshot`. Handlet blir ug
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 144 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 144 | 1.0 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
@@ -442,7 +442,7 @@ Spillerens evner omfatter flytillatelse, om spilleren flyr, om spilleren er uså
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 145 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 145 | 1.0 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_abilities(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -460,7 +460,7 @@ Endrer spillerens evner og sender dem til klienten når kallet lykkes. Lesing gj
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 146 | 1.0 | region | `player_admin` | `core` | versjonsuavhengig |
+| 146 | 1.0 | region, server | `player_admin` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
@@ -479,7 +479,7 @@ Helbreder en levende spiller i regionen når kallet lykkes, opptil spillerens gj
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 164 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 164 | 1.0 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
@@ -498,7 +498,7 @@ Sender en lyd bare til denne spilleren i den kallende regionen. Serveren sjekker
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 166 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 166 | 1.0 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
@@ -520,7 +520,7 @@ Sender partikler bare til denne spilleren i den kallende regionen. Serveren sjek
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 167 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 167 | 1.0 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
@@ -543,7 +543,7 @@ Leser gjeldende pluginprefiks fra øyeblikksbildet av spilleren, med midlertidig
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 172 | 1.0 | global, region | ingen | `core` | versjonsuavhengig |
+| 172 | 1.0 | global, region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -561,7 +561,7 @@ Legger et midlertidig lag for den kallende pluginen i kø. Det siste laget som b
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 173 | 1.0 | global, region | `virtual` | `core` | versjonsuavhengig |
+| 173 | 1.0 | global, region, server | `virtual` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
@@ -598,7 +598,7 @@ Handelsmannen spilleren har handelsmenyen åpen hos. Gir `not_found` hvis ingen 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 175 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 175 | 1.0 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -616,7 +616,7 @@ Trekker nye tilbud for landsbyboeren spilleren har handelsmenyen åpen hos, slik
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 176 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 176 | 1.0 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
@@ -634,7 +634,7 @@ Gir en levende spiller i denne regionen erfaringspoeng når kallet lykkes, slik 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 177 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 177 | 1.0 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);
@@ -653,7 +653,7 @@ Sender først tidsinnstillinger og deretter undertittel og tittel til én spille
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 185 | 1.1 | region | ingen | `core` | versjonsuavhengig |
+| 185 | 1.1 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
@@ -676,7 +676,7 @@ Fjerner tittelen og undertittelen for én spiller når kallet lykkes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 186 | 1.1 | region | ingen | `core` | versjonsuavhengig |
+| 186 | 1.1 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset);
@@ -695,7 +695,7 @@ Leser spillerens matnivå og metning, inkludert endringer som er lagt klare i de
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 187 | 1.1 | region | ingen | `core` | versjonsuavhengig |
+| 187 | 1.1 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -713,7 +713,7 @@ Setter matnivå og metning når kallet lykkes, og synkroniserer klienten. Utmatt
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 188 | 1.1 | region | `world_write` | `core` | versjonsuavhengig |
+| 188 | 1.1 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation);
@@ -733,7 +733,7 @@ Returnerer 0 når kallet lykkes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 189 | 1.1 | region | `virtual` | `core` | versjonsuavhengig |
+| 189 | 1.1 | region, server | `virtual` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
@@ -752,7 +752,7 @@ Plassen spilleren har valgt på hotbaren (0–8, som på hotbaren i `player_inve
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 198 | 1.1 | region | ingen | `core` | versjonsuavhengig |
+| 198 | 1.1 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
@@ -770,7 +770,7 @@ Banner en spiller etter en vellykket global kommando eller planlagt callback. En
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 202 | 1.1 | global | `moderation` | `core` | versjonsuavhengig |
+| 202 | 1.1 | global, server | `moderation` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_ban_create(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len);
@@ -791,7 +791,7 @@ Leser spillerens aktive ban under en global kommando eller planlagt callback. Ve
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 203 | 1.1 | global | `moderation` | `core` | versjonsuavhengig |
+| 203 | 1.1 | global, server | `moderation` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_ban_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap);
@@ -809,7 +809,7 @@ Opphever en ban etter en vellykket global kommando eller planlagt callback hvis 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 204 | 1.1 | global | `moderation` | `core` | versjonsuavhengig |
+| 204 | 1.1 | global, server | `moderation` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
@@ -828,7 +828,7 @@ Leser den synlige teksturegenskapen til en tilkoblet spiller fra det siste øyeb
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 234 | 1.6 | global, region | ingen | `core` | versjonsuavhengig |
+| 234 | 1.6 | global, region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -846,7 +846,7 @@ Legger et midlertidig teksturlag for denne pluginen i kø. Nye lag kommer først
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 235 | 1.6 | global, region | `virtual` | `virtual` | versjonsuavhengig |
+| 235 | 1.6 | global, region, server | `virtual` | `virtual` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t* skin_ptr, size_t skin_len);
@@ -865,7 +865,7 @@ Fjerner bare teksturlaget til denne pluginen. Lag utløper også ved frakobling,
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 236 | 1.6 | global, region | `virtual` | `virtual` | versjonsuavhengig |
+| 236 | 1.6 | global, region, server | `virtual` | `virtual` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);
@@ -883,7 +883,7 @@ Leser spillerens bekreftede erfaring ved starten av denne callbacken. Ventende e
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 241 | 1.6 | region | ingen | `core` | versjonsuavhengig |
+| 241 | 1.6 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_experience(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -901,7 +901,7 @@ Sjekker om spilleren har fullført en advancement. Returnerer `bad_argument` ved
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 242 | 1.6 | region | ingen | `core` | versjonsuavhengig |
+| 242 | 1.6 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_advancement_done(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
@@ -920,7 +920,7 @@ Legger en teleportering i kø og trekker nivåer bare når flyttingen lykkes. Nu
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 243 | 1.6 | region | `world_write` | `core` | versjonsuavhengig |
+| 243 | 1.6 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
@@ -940,7 +940,7 @@ Erstatter de passive bonusene fra denne pluginen for gjeldende player_equipment_
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 247 | 1.7 | region | `world_write` | `core` | versjonsuavhengig |
+| 247 | 1.7 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
@@ -960,7 +960,7 @@ Les opptil 32 nylige gruveobservasjoner for en tilkoblet spiller i denne regione
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 253 | 1.9 | region | `mining_observer` | `core` | versjonsuavhengig |
+| 253 | 1.9 | region, server | `mining_observer` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
@@ -979,7 +979,7 @@ Les gjeldende innstillinger for malmsynlighet uten å vise verdensfrø eller nø
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 254 | 1.9 | global, region | `mining_observer` | `core` | versjonsuavhengig |
+| 254 | 1.9 | global, region, server | `mining_observer` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -993,7 +993,7 @@ Les samlede tellere for malmsynlighet uten spilleridentiteter eller posisjoner.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 255 | 1.9 | global, region | `mining_observer` | `core` | versjonsuavhengig |
+| 255 | 1.9 | global, region, server | `mining_observer` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1007,7 +1007,7 @@ Les synlighetsprofilen og tilgjengelige begrensninger i regionen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 256 | 1.9 | region | `visibility_control` | `core` | versjonsuavhengig |
+| 256 | 1.9 | region, server | `visibility_control` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1025,7 +1025,7 @@ Legg en midlertidig strengere profil i kø med revisjonen fra `player_visibility
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 257 | 1.9 | region | `visibility_control` | `core` | versjonsuavhengig |
+| 257 | 1.9 | region, server | `visibility_control` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
@@ -1046,7 +1046,7 @@ Viser én spiller en egen tid på døgnet, på standardklokken i verdenen spille
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 265 | 1.11 | region | ingen | `core` | versjonsuavhengig |
+| 265 | 1.11 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
@@ -1066,7 +1066,7 @@ Viser én spiller et eget vær, i verdener som har vær, når kallet lykkes. Ing
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 266 | 1.11 | region | ingen | `core` | versjonsuavhengig |
+| 266 | 1.11 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
@@ -1085,7 +1085,7 @@ Returnerer 0 når kallet lykkes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 270 | 1.15 | region | `world_write` | `core` | versjonsuavhengig |
+| 270 | 1.15 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_teleport_cost_points(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t points);
@@ -1105,7 +1105,7 @@ Gir en levende spiller i denne regionen hele nivåer når kallet lykkes, slik `/
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 271 | 1.15 | region | `world_write` | `core` | versjonsuavhengig |
+| 271 | 1.15 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_give_levels(uint64_t ctx, uint64_t player, int32_t levels);
@@ -1124,7 +1124,7 @@ Erstatter nivået, erfaringslinjen og den lagrede totalen til en levende spiller
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 272 | 1.15 | region | `world_write` | `core` | versjonsuavhengig |
+| 272 | 1.15 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_experience(uint64_t ctx, uint64_t player, const uint8_t* experience_ptr, size_t experience_len);
@@ -1143,7 +1143,7 @@ Viser en spiller et annet nivå og en annen erfaringslinje, for eksempel en nedt
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 273 | 1.15 | region | ingen | `core` | versjonsuavhengig |
+| 273 | 1.15 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t level, float progress);
@@ -1156,3 +1156,21 @@ int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t
 | `progress` | `f32` | Hvor full linjen vises, fra 0 til 1. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_has_played
+
+Om en spiller har vært på denne serveren før, pålogget eller ikke: Spilleren har lagrede data, eller hadde det ved innlogging. `player_by_name` og `player_uuid` gir UUID-en til en spiller som ikke er pålogget.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 278 | 1.16 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID-en til spilleren. |
+
+Returnerer 1 for ja og 0 for nei.

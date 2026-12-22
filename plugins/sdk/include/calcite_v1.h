@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 15u
-#define CALCITE_V1_ABI_VERSION 0x1000fu
-#define CALCITE_V1_FN_COUNT 274u
+#define CALCITE_V1_ABI_MINOR 16u
+#define CALCITE_V1_ABI_VERSION 0x10010u
+#define CALCITE_V1_FN_COUNT 279u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -106,6 +106,7 @@ extern "C" {
 #define CALCITE_V1_SCOPE_WORLDGEN 3u
 #define CALCITE_V1_SCOPE_NET 4u
 #define CALCITE_V1_SCOPE_STORAGE 5u
+#define CALCITE_V1_SCOPE_SERVER 6u
 
 #define CALCITE_V1_FEATURE_CORE 0u
 #define CALCITE_V1_FEATURE_WORLDGEN 1u
@@ -149,6 +150,7 @@ extern "C" {
 #define CALCITE_V1_CAP_MINE_FROM_ORIGIN 25u
 #define CALCITE_V1_CAP_MINING_OBSERVER 26u
 #define CALCITE_V1_CAP_VISIBILITY_CONTROL 27u
+#define CALCITE_V1_CAP_WHOLE_WORLD 28u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -1170,6 +1172,17 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ExperienceStatus, level) == 0, "Calci
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ExperienceStatus, progress) == 4, "CalciteV1ExperienceStatus.progress is at 4");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ExperienceStatus, total) == 8, "CalciteV1ExperienceStatus.total is at 8");
 
+/* A loaded world and its build height. */
+typedef struct CalciteV1WorldInfo {
+    uint64_t world;
+    int32_t min_y;
+    int32_t height;
+} CalciteV1WorldInfo;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1WorldInfo) == 16, "CalciteV1WorldInfo is 16 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldInfo, world) == 0, "CalciteV1WorldInfo.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldInfo, min_y) == 8, "CalciteV1WorldInfo.min_y is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldInfo, height) == 12, "CalciteV1WorldInfo.height is at 12");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -1455,6 +1468,11 @@ typedef struct CalciteHostV1 {
     int32_t (*player_give_levels)(void* host, uint64_t ctx, uint64_t player, int32_t levels);
     int32_t (*player_set_experience)(void* host, uint64_t ctx, uint64_t player, const uint8_t* experience_ptr, size_t experience_len);
     int32_t (*player_show_experience)(void* host, uint64_t ctx, uint64_t player, int32_t level, float progress);
+    int32_t (*server_worlds)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*chunk_loaded)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+    int32_t (*entity_world)(void* host, uint64_t ctx, uint64_t entity, uint64_t* out);
+    int32_t (*entity_by_uuid)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
+    int32_t (*player_has_played)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2759,6 +2777,25 @@ CALCITE_V1_IMPORT("player_set_experience") int32_t calcite_v1_player_set_experie
  * `player_experience` reads to put it back. (ID 273)
  */
 CALCITE_V1_IMPORT("player_show_experience") int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t level, float progress);
+/* Every loaded world with its build height, the Overworld first. `world_name` gives a world's
+ * name. (ID 274)
+ */
+CALCITE_V1_IMPORT("server_worlds") int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Whether a chunk of any loaded world is loaded, so its blocks can be read. It loads nothing: ask
+ * for a chunk with `terrain_request`. (ID 275)
+ */
+CALCITE_V1_IMPORT("chunk_loaded") int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+/* The world an entity is in. A player's entity works too. (ID 276) */
+CALCITE_V1_IMPORT("entity_world") int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
+/* A loaded entity of any world, by its UUID. An online player's UUID gives their entity. Returns
+ * `not_found` where none is loaded. (ID 277)
+ */
+CALCITE_V1_IMPORT("entity_by_uuid") int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
+/* Whether a player has been on this server before, online or not: they have saved data, or did
+ * when they joined. `player_by_name` and `player_uuid` give the UUID of a player who's offline.
+ * (ID 278)
+ */
+CALCITE_V1_IMPORT("player_has_played") int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
