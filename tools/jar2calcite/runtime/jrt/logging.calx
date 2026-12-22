@@ -1,0 +1,332 @@
+module jrt.logging
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{double_value, long_value}
+import jrt.classes.{DATE, DOUBLE, FLOAT, ILLEGAL_ARGUMENT_EXCEPTION, LEVEL, LOGGER, NUMBER}
+import jrt.data.{Data}
+import jrt.lang.{library_enum}
+import jrt.object.{text_of}
+import jrt.throwable.{stack_text}
+import jrt.vm.{Vm, absent}
+
+// `java.util.logging`. The server logs a plugin's lines as `[Name] text`, at `ERROR`, `WARN` or
+// `INFO`, and drops what's below that.
+
+const LEVELS: [(str, i32); 9] = [
+    ("OFF", 2147483647), ("SEVERE", 1000), ("WARNING", 900), ("INFO", 800), ("CONFIG", 700), ("FINE", 500),
+    ("FINER", 400), ("FINEST", 300), ("ALL", -2147483648),
+]
+const SEVERE: i32 = 1000
+const WARNING: i32 = 900
+const INFO: i32 = 800
+
+// `Level`.
+
+//@ java/util/logging/Level.*:Ljava/util/logging/Level;
+pub fn level(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let found = LEVELS.find(|l| name == l.0) else return try absent<Ref>(mut vm, "that java/util/logging/Level")
+    return library_enum(mut vm, LEVEL, found.1, name)
+}
+
+//@ java/util/logging/Level.parse(Ljava/lang/String;)Ljava/util/logging/Level;
+pub fn level_parse(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    if LEVELS.any(|l| text == l.0) {
+        return try level(mut vm, text)
+    }
+    let n = i32.parse(text) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Bad level \"{text}\"")
+    let known = LEVELS.find(|l| l.1 == n)
+    return library_enum(mut vm, LEVEL, n, if let k = known { String(k.0) } else { text })
+}
+
+//@ java/util/logging/Level.<init>(Ljava/lang/String;I)V
+pub fn level_init(vm: mut Vm, this: Ref, name: Ref, value: i32) ! Thrown {
+    try vm.not_null(name)
+    vm.put_r(this, 0, name)
+    vm.put_i(this, 0, value)
+}
+
+//@ java/util/logging/Level.getName()Ljava/lang/String;
+//@ java/util/logging/Level.getLocalizedName()Ljava/lang/String;
+//@ java/util/logging/Level.toString()Ljava/lang/String;
+pub fn level_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/util/logging/Level.intValue()I
+//@ java/util/logging/Level.hashCode()I
+pub fn level_value(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ java/util/logging/Level.equals(Ljava/lang/Object;)Z
+pub fn level_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let value = try vm.get_i(this, 0)
+    return vm.is_a(other, LEVEL) and vm.peek_i(other, 0) == value
+}
+
+// `Logger`. It keeps its name and the level set on it.
+
+/// A plugin's own logger, whose lines start with `[name]`.
+pub fn new_logger(vm: mut Vm, name: String) -> Ref {
+    let o = vm.new_object(LOGGER)
+    let text = vm.new_text(name.copy())
+    vm.put_r(o, 0, text)
+    return o
+}
+
+/// The same one each time for a name.
+//@ java/util/logging/Logger.getLogger(Ljava/lang/String;)Ljava/util/logging/Logger;
+pub fn get_logger(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let wanted = try vm.text(name)
+    let holder = usize(vm.single(LOGGER).id)
+    if let Refs(all) = vm.objects[holder].data {
+        for l in all {
+            if (try vm.text(vm.peek_r(l, 0))) == wanted {
+                return l
+            }
+        }
+    } else {
+        vm.objects[holder].data = Data.Refs([])
+    }
+    let made = new_logger(mut vm, wanted)
+    if let Refs(all) = mut vm.objects[holder].data {
+        all.push(made)
+    }
+    return made
+}
+
+//@ java/util/logging/Logger.getName()Ljava/lang/String;
+pub fn logger_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/util/logging/Logger.getLevel()Ljava/util/logging/Level;
+pub fn logger_level(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ java/util/logging/Logger.setLevel(Ljava/util/logging/Level;)V
+pub fn logger_set_level(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, 1, to)
+}
+
+fn is_logged(vm: Vm, this: Ref, value: i32) -> bool ! Thrown {
+    let set = try vm.get_r(this, 1)
+    let least = if set == NULL { INFO } else { vm.peek_i(set, 0) }
+    return value >= least and least != i32.MAX
+}
+
+//@ java/util/logging/Logger.isLoggable(Ljava/util/logging/Level;)Z
+pub fn logger_is_loggable(vm: Vm, this: Ref, at: Ref) -> bool ! Thrown {
+    return try is_logged(vm, this, try vm.get_i(at, 0))
+}
+
+/// Logs `text` at a `Level`'s value. The server itself drops what's below `INFO`, whatever level
+/// the logger lets through.
+pub fn log_text(vm: mut Vm, logger: Ref, value: i32, text: String) ! Thrown {
+    if value < INFO or not try is_logged(vm, logger, value) {
+        return
+    }
+    let kind = if value >= SEVERE { "ERROR" } else if value >= WARNING { "WARN" } else { "INFO" }
+    let name = vm.peek_r(logger, 0)
+    let shown = if name == NULL { String() } else { try vm.text(name) }
+    // The server's own loggers have no name in front.
+    let is_servers = shown.is_empty() or shown == "Minecraft" or shown.starts_with("net.minecraft.") or shown.starts_with("com.mojang.")
+    vm.host.log(kind, if is_servers { text.copy() } else { "[{shown}] {text}" })
+}
+
+fn log_at(vm: mut Vm, this: Ref, value: i32, message: Ref) ! Thrown {
+    try vm.not_null(this)
+    if value >= INFO {
+        let text = if message == NULL { String("null") } else { try vm.text(message) }
+        try log_text(mut vm, this, value, text)
+    }
+}
+
+//@ java/util/logging/Logger.severe(Ljava/lang/String;)V
+pub fn log_severe(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
+    try log_at(mut vm, this, SEVERE, message)
+}
+
+//@ java/util/logging/Logger.warning(Ljava/lang/String;)V
+pub fn log_warning(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
+    try log_at(mut vm, this, WARNING, message)
+}
+
+//@ java/util/logging/Logger.info(Ljava/lang/String;)V
+pub fn log_info(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
+    try log_at(mut vm, this, INFO, message)
+}
+
+/// The server drops these.
+//@ java/util/logging/Logger.config(Ljava/lang/String;)V
+//@ java/util/logging/Logger.config(Ljava/util/function/Supplier;)V
+//@ java/util/logging/Logger.fine(Ljava/lang/String;)V
+//@ java/util/logging/Logger.fine(Ljava/util/function/Supplier;)V
+//@ java/util/logging/Logger.finer(Ljava/lang/String;)V
+//@ java/util/logging/Logger.finer(Ljava/util/function/Supplier;)V
+//@ java/util/logging/Logger.finest(Ljava/lang/String;)V
+//@ java/util/logging/Logger.finest(Ljava/util/function/Supplier;)V
+pub fn log_nothing(vm: Vm, this: Ref, _message: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+fn log_supplied(vm: mut Vm, this: Ref, value: i32, supplier: Ref) ! Thrown {
+    // The message isn't made if it's not logged.
+    if value >= INFO and try is_logged(vm, this, value) {
+        let message = try (vm.hooks.supply)(mut vm, supplier)
+        try log_at(mut vm, this, value, message)
+    }
+}
+
+//@ java/util/logging/Logger.severe(Ljava/util/function/Supplier;)V
+pub fn log_severe_supplied(vm: mut Vm, this: Ref, supplier: Ref) ! Thrown {
+    try log_supplied(mut vm, this, SEVERE, supplier)
+}
+
+//@ java/util/logging/Logger.warning(Ljava/util/function/Supplier;)V
+pub fn log_warning_supplied(vm: mut Vm, this: Ref, supplier: Ref) ! Thrown {
+    try log_supplied(mut vm, this, WARNING, supplier)
+}
+
+//@ java/util/logging/Logger.info(Ljava/util/function/Supplier;)V
+pub fn log_info_supplied(vm: mut Vm, this: Ref, supplier: Ref) ! Thrown {
+    try log_supplied(mut vm, this, INFO, supplier)
+}
+
+//@ java/util/logging/Logger.log(Ljava/util/logging/Level;Ljava/lang/String;)V
+pub fn log(vm: mut Vm, this: Ref, at: Ref, message: Ref) ! Thrown {
+    let value = try level_value(vm, at)
+    try log_at(mut vm, this, value, message)
+}
+
+//@ java/util/logging/Logger.log(Ljava/util/logging/Level;Ljava/util/function/Supplier;)V
+pub fn log_from(vm: mut Vm, this: Ref, at: Ref, supplier: Ref) ! Thrown {
+    let value = try level_value(vm, at)
+    try log_supplied(mut vm, this, value, supplier)
+}
+
+/// The message, then the exception as `printStackTrace` shows it, in one entry of the log.
+//@ java/util/logging/Logger.log(Ljava/util/logging/Level;Ljava/lang/String;Ljava/lang/Throwable;)V
+pub fn log_thrown(vm: mut Vm, this: Ref, at: Ref, message: Ref, e: Ref) ! Thrown {
+    let value = try level_value(vm, at)
+    if e == NULL {
+        try log_at(mut vm, this, value, message)
+        return
+    }
+    if value >= INFO {
+        let text = if message == NULL { String("null") } else { try vm.text(message) }
+        let stack = try stack_text(mut vm, e)
+        try log_text(mut vm, this, value, "{text}\n{stack}")
+    }
+}
+
+//@ java/util/logging/Logger.log(Ljava/util/logging/Level;Ljava/lang/Throwable;Ljava/util/function/Supplier;)V
+pub fn log_thrown_from(vm: mut Vm, this: Ref, at: Ref, e: Ref, supplier: Ref) ! Thrown {
+    if try logger_is_loggable(vm, this, at) {
+        let message = try (vm.hooks.supply)(mut vm, supplier)
+        try log_thrown(mut vm, this, at, message, e)
+    }
+}
+
+//@ java/util/logging/Logger.log(Ljava/util/logging/Level;Ljava/lang/String;Ljava/lang/Object;)V
+pub fn log_with(vm: mut Vm, this: Ref, at: Ref, message: Ref, value: Ref) ! Thrown {
+    try log_filled(mut vm, this, at, message, [value])
+}
+
+//@ java/util/logging/Logger.log(Ljava/util/logging/Level;Ljava/lang/String;[Ljava/lang/Object;)V
+pub fn log_with_all(vm: mut Vm, this: Ref, at: Ref, message: Ref, values: Ref) ! Thrown {
+    var all: List<Ref> = []
+    if values != NULL {
+        for i in 0..try vm.array_length(values) {
+            all.push(try vm.load_r(values, i))
+        }
+    }
+    try log_filled(mut vm, this, at, message, all)
+}
+
+fn log_filled(vm: mut Vm, this: Ref, at: Ref, message: Ref, values: List<Ref>) ! Thrown {
+    let value = try level_value(vm, at)
+    if value < INFO or message == NULL or values.is_empty() {
+        try log_at(mut vm, this, value, message)
+        return
+    }
+    let pattern = try vm.text(message)
+    let text = try filled(mut vm, pattern, values)
+    try log_text(mut vm, this, value, text)
+}
+
+// `MessageFormat`'s `{0}`, which only a message that has one goes through. A broken one is logged
+// as it is.
+fn filled(vm: mut Vm, pattern: String, values: List<Ref>) -> String ! Thrown {
+    if not ["\{0", "\{1", "\{2", "\{3", "\{4", "\{5", "\{6", "\{7", "\{8", "\{9"].any(|h| pattern.contains(h)) {
+        return pattern.copy()
+    }
+    var out = String()
+    var name = String()
+    var is_inside = false
+    var is_quoted = false
+    var was_quote = false
+    for r in pattern.runes() {
+        if is_inside {
+            if r == '\}' {
+                if name.contains(",") {
+                    return try absent<String>(mut vm, "a format such as \{0,number\} in a log message")
+                }
+                let n = usize.parse(name.trim()) else return pattern.copy()
+                if n < values.len() {
+                    out.push_str(try value_text(mut vm, values[n]))
+                } else {
+                    out.push_str("\{{n}\}")
+                }
+                is_inside = false
+            } else {
+                name.push(r)
+            }
+            continue
+        }
+        if r == '\'' {
+            if was_quote {
+                out.push('\'')
+            }
+            was_quote = not was_quote
+            is_quoted = not is_quoted
+            continue
+        }
+        was_quote = false
+        if r == '\{' and not is_quoted {
+            is_inside = true
+            name.clear()
+        } else {
+            out.push(r)
+        }
+    }
+    return if is_inside { pattern.copy() } else { out }
+}
+
+// A number has commas between its thousands and at most three digits after the point.
+fn value_text(vm: mut Vm, o: Ref) -> String ! Thrown {
+    if vm.is_a(o, DATE) {
+        return try absent<String>(mut vm, "a java/util/Date in a log message's \{0\}")
+    }
+    if not vm.is_a(o, NUMBER) {
+        return try text_of(mut vm, o)
+    }
+    let class = try vm.class_of(o)
+    if class != DOUBLE and class != FLOAT {
+        return "{try long_value(vm, o):,}"
+    }
+    let v = try double_value(vm, o)
+    if v.is_nan() {
+        return "NaN"
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "\u{221E}" } else { "-\u{221E}" }
+    }
+    var text = "{v:,.3}"
+    while text.ends_with("0") {
+        text.truncate(text.len() - 1)
+    }
+    return text.trim_suffix(".").copy()
+}
