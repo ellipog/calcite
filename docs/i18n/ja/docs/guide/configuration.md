@@ -11,18 +11,31 @@ Calcite サーバーのフォルダ構成はバニラサーバーと同じであ
 
 バニラのファイルであり、バニラと同じ仕様で読み込みます。UTF-8（UTF-8 でない場合は ISO-8859-1）で、エスケープ・行継続・コメントは Java のルールに従います。記述がない項目やパースできない項目はデフォルト値が使われます。
 
-サーバー起動時にバニラと同様にファイルを書き戻すため、新規サーバーにはバニラの全設定がデフォルト値で書かれたファイルが生成されます（改行コードを除きバニラの jar が出力するものとバイト単位で同一です）。バニラが読み込まないキーはそのまま保持されます。
+サーバー起動時にバニラと同様にファイルを書き戻すため、新規サーバーにはバニラの全設定がバニラのデフォルト値で書かれたファイルが生成されます。唯一の例外は `white-list` で、バニラでは `true`、Calcite では `false` です（[理由](../../../../../rig/differences/properties-whitelist-default.md)）。バニラが読み込まないキーはそのまま保持されます。
 
-現在 Calcite が読み込む設定は以下のとおりです。
+各設定の内容は以下のとおりです。
 
 | 設定 | 内容 |
 | --- | --- |
 | `server-ip`, `server-port` | 待ち受けアドレスとポート。デフォルトは 25565 |
 | `online-mode` | Mojang でプレイヤーのアカウントを検証します。デフォルトは有効 |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | サーバーリストに表示される情報 |
+| `enable-legacy-status`, `status-contact-details` | 1.7 より前のクライアントのサーバーリストに応答するかどうか（デフォルトは有効）と、ステータスと一緒に送る連絡先 |
 | `white-list` | `whitelist.json` に載っているプレイヤーと OP のみ参加を許可します。デフォルトは無効 |
+| `enforce-whitelist` | ホワイトリストを有効にしたとき、ホワイトリストを再読み込みしたとき、または誰かをホワイトリストから外したときに、すでに参加していてホワイトリストにないプレイヤーもキックします。デフォルトは無効 |
 | `level-name`, `level-seed`, `level-type`, `generate-structures` | ワールドのフォルダ名と、新規ワールド生成時の設定 |
+| `generator-settings` | `level-type=minecraft:flat` で作る新規フラットワールドの層とバイオーム（JSON 形式） |
+| `initial-enabled-packs`, `initial-disabled-packs` | 新規ワールドで最初から有効にするデータパックと無効にするデータパック。ID をカンマ区切りで指定します |
+| `max-world-size` | ワールドボーダーを 0, 0 からどこまで広げられるか（ブロック単位）。デフォルトは上限の 29999984 |
 | `gamemode`, `difficulty`, `hardcore` | `creative` などの名前、またはバニラの数値 |
+| `force-gamemode` | プレイヤーが参加するたびに `gamemode` のゲームモードにします。デフォルトは無効 |
+| `spawn-protection` | スポーン地点からこのブロック数以内では OP だけが建築できます（OP が 1 人以上いる場合のみ）。デフォルトは 16、0 で無効 |
+| `allow-flight` | 有効にすると、サバイバルで飛行しているプレイヤーをキックしません。デフォルトは無効 |
+| `player-idle-timeout` | この分数のあいだ何も操作しないプレイヤーをキックします。デフォルトの 0 ではキックしません |
+| `op-permission-level`, `function-permission-level` | 新しい OP の権限レベル（デフォルトは 4）と、データパックのファンクションの権限レベル（デフォルトは 2） |
+| `broadcast-console-to-ops`, `broadcast-rcon-to-ops` | コンソールや RCON から実行したコマンドの結果を OP に通知します。デフォルトは有効 |
+| `pause-when-empty-seconds` | 誰もオンラインでない状態がこの秒数続くとワールドを一時停止します。デフォルトは 60、0 以下では一時停止しません |
+| `max-chained-neighbor-updates` | 1 つの変更から連鎖できるブロック更新の数。デフォルトは 1000000、0 未満で無制限 |
 | `view-distance`, `simulation-distance` | プレイヤーの描画距離とワールドのシミュレーション距離（チャンク単位） |
 | `network-compression-threshold`, `rate-limit` | 指定サイズを超えるパケットを圧縮します。1 秒あたりのパケット数が `rate-limit` を超えたプレイヤーはキックされます |
 | `enforce-secure-profile`, `prevent-proxy-connections`, `accepts-transfers` | 署名付きチャット、プロキシ検出、サーバー転送（バニラと同様） |
@@ -33,9 +46,17 @@ Calcite サーバーのフォルダ構成はバニラサーバーと同じであ
 | `bug-report-link` | ゲームのポーズ画面に表示されるバグ報告用リンク |
 | `region-file-compression`, `sync-chunk-writes` | リージョンファイルの書き込み方法 |
 | `entity-broadcast-range-percentage` | プレイヤーにエンティティが表示される距離（種別ごとの既定範囲に対する割合） |
-| `max-tick-time` | 1 ティックの遅延がこのミリ秒数を超えるとサーバーを停止し、`crash-reports/` にクラッシュレポートを書き出します。`-1` で無効 |
+| `max-tick-time` | 1 ティックの遅延がこのミリ秒数を超えるとサーバーを停止し、`crash-reports/` にクラッシュレポートを書き出します。デフォルトは 60000、`-1` で無効 |
+| `enable-rcon`, `rcon.port`, `rcon.password` | リモートコンソール。デフォルトは無効で、パスワードが空の間も無効です。ポートは 25575 |
+| `enable-query`, `query.port` | UDP で GameSpy 4 のクエリに応答します。デフォルトは無効。ポートは 25565。プラグインを一覧に載せるかどうかは `calcite.properties` の `query-plugins` で決まります |
+| `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | 管理サーバー。アドレス（デフォルトは `localhost`）、ポート（0 で空いているポートを選択）、クライアントがサインインに使う 40 文字の英数字（ファイルを最初に書き込むときに生成）、許可する Web オリジン、ステータス通知を送る間隔の秒数（0 で送信しない）を設定します。デフォルトは無効 |
+| `management-server-tls-enabled`, `management-server-tls-keystore`, `management-server-tls-keystore-password` | 管理サーバーの TLS。デフォルトは有効で、PKCS #12 のキーストアを使います。パスワードは代わりに環境変数 `MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD` でも指定できます。TLS 1.3 のみに対応します（[理由](../../../../../rig/differences/management-server-tls.md)） |
+| `text-filtering-config`, `text-filtering-version` | チャット、看板、本に使うテキストフィルターサービス。デフォルトのバージョン 0 は動作します。バージョン 1（Player Safety Service）はまだサインインできません |
+| `allowed-connection-ids` | 接続先アドレスの `_id` の値がここにあるものと一致する接続だけを許可します。カンマ区切りで指定し、空の場合はすべて許可します |
+| `key-rotation-period-seconds` | ログインの暗号化に使う鍵を取り替える間隔（秒）。デフォルトは 60、0 ではログインごとに取り替えます |
+| `use-native-transport`, `enable-jmx-monitoring` | Calcite では何もしません。バニラの JVM を設定する項目です |
 
-残りの設定もバニラと同様に書き戻され、対象機能が Calcite に実装され次第有効になります。
+大量の接続への対策として、Calcite が同時に保持するのはゲーム接続が最大 `max-players` + 256、RCON 接続が最大 32、管理クライアントが最大 32 で、それを超える接続は閉じます。
 
 ## calcite.properties {#calciteproperties}
 
@@ -129,11 +150,19 @@ OS やハードウェア情報、プレイヤー数・名前、ワールド名�
 Calcite では同一 Minecraft バージョン内の更新と、新しい Minecraft バージョンへのアップグレードを明確に分けています。
 
 - `update` は現在の Minecraft バージョン向け最新ビルドを取得し、`https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` で SHA-256 チェックサムを直接検証したうえで、現行バイナリとその隣の Wasmtime ライブラリを `calcite.prev` と `libwasmtime.so.prev`（`wasmtime.dll.prev`、`libwasmtime.dylib.prev`）として退避し、新しいものへ一緒に差し替えてプレイヤーを切断せずにホットリスタートします（Linux / macOS 対応。Windows は実行中の `.exe` をリネームしてクリーン再起動します）。26.3 のビルドのように Wasmtime ライブラリを含まないビルドでは、サーバーの隣のライブラリはそのままです。確認のみは `update check`、タグ指定は `update <tag>`、以前のバイナリとライブラリに戻すには `update rollback` を使います。更新が途中で中断されて取り消された場合、実行中のバイナリとライブラリはすでに更新前のものなので、`update rollback` はロールバックする更新がないと表示し、そのままにします。直近のプラグイン更新がロールバックポイントを残している場合、`update rollback` は再起動時に `plugins/` と `plugins-data/` も元に戻します（[アップグレードとロールバックでのプラグイン](../hosting.md#plugins-across-upgrades-and-rollbacks) を参照）。`update --plugins` はまず `calcite.properties` で選んだプラグインディレクトリを確認し（[プラグインディレクトリ](#the-plugin-directory)を参照）、確認に失敗すると更新を中止します。プラグイン更新のインストールはまだ利用できず、公式ディレクトリのルート鍵もまだ組み込まれていないため、公式ディレクトリでは Calcite 本体だけを更新してその旨を表示します。
-- `upgrade`（または `upgrade <version>`）はより新しい Minecraft バージョンへアップグレードします（ダウングレードは拒否されます）。バックアップやダウンロードの前に、`plugins/` 内の各プラグインを対象バージョンと照合します。照合するのは `api_version` のプラグイン API メジャーバージョン、固定された `mc_version`、固定された `protocol` 番号です。対応しないプラグインとその理由を一覧し、対象のプラグイン API バージョンやプロトコルが不明で確認できないプラグインは別の行に出して、中止します。`releases.json` がプロトコルを提供する前のリリースにはプロトコルがないため、そのようなリリースへは `protocol` を固定したプラグインがあると必ず中止されます。`upgrade <version> --force` で強制的に続行できます。`--no-plugins` では確認は省略されません。既定でワールドフォルダを `backups/pre-upgrade-<from>-<timestamp>/` へ、プラグインがある場合は `plugins/` と `plugins-data/` を `backups/pre-upgrade-<from>-<timestamp>-plugins/` へバックアップし（`--no-backup` で両方を省略）、プレイヤーに新バージョン案内を出して切断したあと、新バイナリを起動します。プラグインの更新はまだアップグレードに含まれません。利用可能な新バージョン一覧は `upgrade check` で確認できます。
+- `upgrade`（または `upgrade <version>`）はより新しい Minecraft バージョンへアップグレードします（ダウングレードは拒否されます）。バックアップやダウンロードの前に、`plugins/` 内の各プラグインを対象バージョンと照合します。照合するのは `api_version` のプラグイン API メジャーバージョン、固定された `mc_version`、固定された `protocol` 番号です。対応しないプラグインとその理由を一覧し、対象のプラグイン API バージョンやプロトコルが不明で確認できないプラグインは別の行に出して、中止します。`releases.json` がプロトコルを提供する前のリリースにはプロトコルがないため、そのようなリリースへは `protocol` を固定したプラグインがあると必ず中止されます。`upgrade <version> --force` で強制的に続行できます。`--no-plugins` では確認は省略されません。WASM で動くプラグインがある場合は、続いてリリースをダウンロードし、それぞれがそのリリースの Wasmtime ライブラリでもコンパイルできるかを確認します。できないものが 1 つでもあるとアップグレードは中止され、`--force` でもこの確認は省略されません。その後、既定でワールドフォルダを `backups/pre-upgrade-<from>-<timestamp>/` へ、プラグインがある場合は `plugins/` と `plugins-data/` を `backups/pre-upgrade-<from>-<timestamp>-plugins/` へバックアップし（`--no-backup` で両方を省略）、プレイヤーに新バージョン案内を出して切断したあと、新バイナリを起動します。プラグインの更新はまだアップグレードに含まれません。利用可能な新バージョン一覧は `upgrade check` で確認できます。
 
 Legacy x86-64-v2 ビルド（[ナイトリービルドをダウンロード](start.md#download-a-nightly)を参照）は Legacy ビルドにのみ更新・アップグレードします。インストールするリリースに Legacy アーカイブがない場合、`update` と `upgrade` はバックアップやダウンロードの前にメッセージを出して中止し、AVX2 が必要な Standard x86-64-v3 ビルドをインストールすることはありません。
 
-リリース一覧の取得には `https://calcitemc.com/api/releases.json` を使うため共有ホスティングの IP でも GitHub API のレート制限を避けられ、アーカイブとチェックサム本体は GitHub Releases から直接取得します。`calcite.properties` で `auto-update=off|check|apply`（既定 `check`）、`auto-update-when=anytime|empty`、`auto-upgrade=false` を設定できます。
+リリース一覧の取得には `https://calcitemc.com/api/releases.json` を使うため共有ホスティングの IP でも GitHub API のレート制限を避けられ、アーカイブとチェックサム本体は GitHub Releases から直接取得します。
+
+`calcite.properties` の次の 3 つの設定で、これを自動で実行できます。
+
+- `auto-update` の既定値は `check` で、新しいビルドが出るとコンソールに表示します。`apply` はそれをインストールし、`off` はどちらも行いません。確認するのは起動の 15 秒後と、その後 6 時間ごとです。環境変数 `CI` または `GITHUB_ACTIONS` が設定されている場合はオフになります。
+- `auto-update-when` の既定値は `anytime` です。`empty` にすると、`apply` は誰もオンラインでなくなるまで待ちます。
+- `auto-upgrade` はまだ何もしません。新しい Minecraft バージョンに移るには `upgrade` を使ってください。
+
+RCON から `update` と `upgrade` を実行するには `restart-into-from-rcon=true` が必要です。`update check` と `upgrade check` には必要ありません。
 
 ## プラグイン {#plugins}
 
@@ -154,7 +183,7 @@ Legacy x86-64-v2 ビルド（[ナイトリービルドをダウンロード](sta
 
 WASM プラグインの導入方法は**どちらか一方**を選びます。zip の直下に `plugin.toml` と `plugin.wasm` だけを入れた `plugins/hello.calcite` を置くか、`plugins/hello.wasm` と `plugins/hello.toml` を並べて置きます。
 
-デフォルトでは、`trusted-plugins` にないプラグインは同梱の `plugin.wasm` を優先し、なければ対応するネイティブライブラリを使います。一覧にあるプラグインは対応するネイティブライブラリを優先します。
+デフォルトでは、`trusted-plugins` にないプラグインは同梱の `plugin.wasm` を優先し、なければ対応するネイティブビルドを使います。一覧にあるプラグインは、サーバーの OS と CPU に対応するネイティブビルド（例：`native/linux-x64.so`）を優先します。対応するネイティブビルドがなく、`plugin.wasm` がある場合は、`plugin.wasm` を使います。
 
 `require-trusted-plugins=true` にすると厳格モードになります。一覧にないビルド済みネイティブライブラリを拒否し、昇格権限に `plugins/capabilities.toml` での明示的な許可を必須にし、同梱の `data/` パックは信頼済みネイティブプラグインからのみ読み込みます。このモードでは、`plugin.wasm` が同梱されていても、`wasm-plugins` で WASM を選ばない限り一覧にないネイティブ付きバンドルは拒否されます。
 
@@ -173,9 +202,9 @@ Wasmtime はプラグインのマニフェストとは別の共有ライブラ�
 
 バンドル内の項目名は重複できません。バンドルのサイズは展開前も展開後も 512 MiB 以内、展開後の各項目は 128 MiB 以内（`plugin.toml` は 1 MiB 以内）です。ネイティブプラグインのログは呼び出しごとに最大 128 行、64 KiB で、メッセージ内の改行も数えます。
 
-サーバーの起動時にプラグインは並列に読み込まれ、依存関係に必要な順番でロードされます。それぞれにかかった時間はコンソールに表示されます。パニックしたり `plugin-tick-budget-ms` を超えたりしたプラグインは、サーバーを止めずにそのプラグインだけが停止され、`crash-reports/plugin-<時刻>-<id>.txt` が書き出されます。`plugin-fault-window-seconds` 以内にこうした障害が `plugin-fault-limit` 回起きると無効化され、OP にチャットで通知されます。
+サーバーの起動時にプラグインは並列に読み込まれ、依存関係に必要な順番でロードされます。それぞれにかかった時間はコンソールに表示されます。プラグインの呼び出しがパニックしたり `plugin-tick-budget-ms` を超えたりすると、サーバーを止めずにその呼び出しだけが停止され、`crash-reports/plugin-<time>-<id>.txt` にレポートが残ります。`plugin-fault-window-seconds` 以内にこうした障害が `plugin-fault-limit` 回起きるとそのプラグインは無効化され、OP にチャットで通知されます。
 
-予算が数えるのは、プラグインの呼び出しがそのスレッドで使った CPU 時間です。そのため、マシンが過負荷やスワップでほかの処理に使った時間はプラグインの分になりません。実時間で予算の 4 倍 (最低でも 50 ms) を超えると、CPU 時間にかかわらず予算超過になり、スリープしたりロックや I/O を待ち続けたりするプラグインはこれで捕まります。
+予算が数えるのは、プラグインの呼び出しがそのスレッドで使った CPU 時間です。そのため、マシンが過負荷やスワップでほかの処理に使った時間はプラグインの分になりません。実時間で予算の 4 倍 (最低でも 50 ms) を超えると、CPU 時間にかかわらず予算超過になり、スリープしたりロックや I/O を待ち続けたりするプラグインはこれで捕まります。サーバーが自身のティックの期限を守るために、プラグインの予算が尽きる前に止めた呼び出しは、その効果が破棄されますが、障害には数えません。`plugin-worldgen-budget-ms` (既定値 500) は、プラグインが生成するチャンクの各段階の予算です。
 
 `plugin-terrain-tickets` は、すべてのプラグインの[地形リクエスト](../plugins/api/world.md#terrain_request)について、保留中と有効なチケットの合計数を制限します。既定値は 16 で、最小値は 1 です。各チケットはチャンクの読み込みが完了するまで最大 100 ティック待機します。読み込み完了後、`plugin-terrain-ready-ticks`（既定値 100、最小値 1）がチケットの保持期間を制御します。100 以下の値は残り時間の上限となり延長はされませんが、100 を超える値は読み込み済みのチャンクをそのティック数だけ保持します。短い有効期間はバックグラウンド生成に向きますが、プラグインがチャンクを読み取る前にアンロードされることがあります。どちらの設定も高くすると同時に生成または保持されるチャンクが増え、メモリ使用量やワールドのサイズが増えることがあります。
 

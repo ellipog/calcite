@@ -7,8 +7,6 @@ description: 在游戏刻之外进行 HTTP 请求、文件、SQLite 和套接字
 
 每个游戏刻开始时，服务器会收集已完成的操作，并在 `tick_start` 之前按句柄顺序调用 `@io`。开启 `record-inputs` 即可在回放时重现这些结果。
 
-区域回调跟随发起请求的玩家会话。玩家离线后，回调仍会收到结果，但不能再访问该区域内的玩家。
-
 在 `plugin.toml` 中用 `capabilities = ["files"]` 申请 ABI 要求的 `files`（`CAP_FILES`）权限。将 `hello` 写入 `plugins/notes/files/note.txt`。路径相对于 `plugins/<id>/files/`，读取时无需发送数据，因此传入 `[]`。
 
 ```calx
@@ -46,13 +44,15 @@ pub fn loaded(ctx: GlobalCtx, r: IoResult) ! AbiError {
 
 工作线程负责读取文件，不占用游戏刻线程。操作完成后，先检查 `r.ok` 再使用 `r.data`。文件不存在或大于 16 MiB 时，`r.ok == false`，原因见 `r.error`。空文件也可以读取成功。
 
+区域回调跟随发起请求的玩家会话。玩家离线后，回调仍会收到结果，但不能再访问该区域内的玩家。
+
 如需取消，请保留句柄，在同一插件中调用 `try kit.cancel_io(ctx, op)`。取消生效后，宿主会丢弃迟到的结果，但无法撤销已完成的工作。读取完成后，句柄在下次收集结果时失效。
 
 ## 调用 {#the-calls}
 
 每个发起工作的调用都接受一个回调编号（如 `Loaded.callback()`），并立即返回一个 `AsyncOp`。结果在之后某个游戏刻开始时，以调用该 `@io` 处理函数的形式返回，格式为 NBT 复合标签：`ok`，然后是 HTTP 的 `status`、`headers` 和 `body`，文件和套接字消息的 `data`，SQL 的 `rows`，或 `ok` 为 false 时的 `error`。`IoResult` 会读取它，正文放在 `data` 中。表中列出了封装每个调用的 `kit` 函数。
 
-只有全局实例可以启动 `async_udp_listen`。其余调用也可以在区域中使用。缺少相应能力时，发起调用以 `missing_capability` 失败；插件有 256 个操作正在进行时，以 `denied` 失败。`files` 和 `sqlite` 在申请后即授予。`net_http` 和 `sockets` 需要管理员在 `plugins/capabilities.toml` 中授予。
+只有全局实例可以启动 `async_udp_listen`。其余调用在全局回调和区域回调中都可以使用。缺少相应能力时，发起调用以 `missing_capability` 失败；插件有 256 个操作正在进行时，以 `denied` 失败。设为 `require-trusted-plugins=true` 时，`files` 和 `sqlite` 仍在申请后即授予，但 `net_http`、`sockets` 和 `udp_listen` 需要管理员在 `plugins/capabilities.toml` 中授予。
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
@@ -60,8 +60,8 @@ pub fn loaded(ctx: GlobalCtx, r: IoResult) ! AbiError {
 | `async_file(op, path, data, callback)` | 读取、写入、追加、删除或列出（`FileOp`）`plugins/<id>/files/` 下的某个路径。写入会替换整个文件。写入或追加会创建所需的文件夹。列出会给出排好序的名称，每行一个。`kit.file` 对其进行了封装。需要 `files`。 | 操作未知或数据超过 16 MiB 时返回 `bad_argument`。路径为空、是绝对路径、超过 512 字节，或含有 `.` 或 `..` 部分、`\` 或 `:` 时返回 `denied`。经过符号链接的路径会在结果中失败。 |
 | `async_sql(sql, params, callback)` | 在插件自己的数据库 `plugins/<id>/plugin.sqlite` 上运行一条带 `?` 参数的语句。`params` 是一个由复合标签组成的 NBT 列表，每个复合标签包含 `int`、`real`、`text` 或 `blob` 之一，不含任何键时表示 null。空字节或 NBT 结束标签表示没有参数。`rows` 包含同样的复合标签，`last_insert_id` 是最后插入的行的 ID。`kit.sql` 接受 `SqlValue`。需要 `sqlite`。 | 语句为空、超过 1 MiB，`params` 超过 16 MiB，或参数超过 1,024 个时返回 `bad_argument`。`params` 既不为空，也不是 NBT 列表或结束标签时返回 `bad_layout`。 |
 | `async_socket(kind, address, callback)` | 打开到 `host:port` 或到 `ws://`、`wss://` URL 的 TCP、UDP 或 WebSocket 连接（`kit.Socket`）。它每收到一条消息，操作就再完成一次：TCP 数据每块最多 16 MiB，UDP 的每个数据报都来自打开时指定的地址，WebSocket 的每条消息完整送达。WebSocket 消息超过 16 MiB 时，套接字以失败结束。TCP 套接字在连接建立时还会完成一次，不带数据。关闭或失败时，其最后一个结果的 `ok` 为 false。`kit.socket` 对其进行了封装。需要 `sockets`。 | 地址无法解析，或 UDP 主机不是 IP 地址或 `localhost` 时返回 `bad_argument`。 |
-| `async_udp_listen(address, callback)` | 需明确授予 `udp_listen`，在实时服务器的全局回调中监听。首次成功表示绑定完成。后续批次用 `kit.udp_messages` 读取，用 `kit.udp_reply` 回复。约 1200 次收集未收到数据报时路由失效。玩家身份需另行验证。每个监听器最多保留 1024 个近期通信端点。每个数据报最多 4096 字节。每次收集最多接收 256 条消息和 262144 字节，其中每条消息的附加信息占 10 字节。超出的数据报直接丢弃，不会触发回调。 | 记录或回放期间返回 `denied`。未指定本地 IP 或 `localhost` 以及 1024 至 65535 的端口时返回 `bad_argument`。 |
-| `async_send(op, data)` | 在已打开的套接字上发送字节。`kit.send_bytes` 对其进行了封装。 | 操作不是已打开的套接字时返回 `bad_handle`。操作已不存在时返回 `stale_handle`。操作属于其他插件时返回 `not_found`。 |
+| `async_udp_listen(address, callback)` | 在实时服务器的全局回调中监听 UDP 数据报。需要 `udp_listen`。首次成功表示绑定完成。后续批次用 `kit.udp_messages` 读取，用 `kit.udp_reply` 回复。约 1200 次收集未收到数据报时路由失效。玩家身份需另行验证。每个监听器最多保留 1024 个近期通信端点。每个数据报最多 4096 字节。每次收集最多接收 256 条消息和 262144 字节，其中每条消息的附加信息占 10 字节。超出的数据报直接丢弃，不会触发回调。 | 录制或回放期间，或者一个插件超过 4 个监听器时返回 `denied`。未指定本地 IP 或 `localhost` 以及 1024 至 65535 的端口时返回 `bad_argument`。 |
+| `async_send(op, data)` | 在已打开的套接字上发送字节。`kit.send_bytes` 对其进行了封装。 | 操作不是已打开的套接字时返回 `bad_handle`。操作已不存在时返回 `stale_handle`。操作属于其他插件时返回 `not_found`。对于 UDP 监听器，数据不是 `kit.udp_reply` 能写出的回复时返回 `bad_argument`。 |
 | `async_result(op)` | 输入日志录制的结果。`@io` 会替你读取。一次性操作的结果保留到下次收集，套接字的结果保留到其下一条消息。`kit.result` 对其进行了封装。 | 完成之前返回 `pending`。操作已不存在时返回 `stale_handle`。操作属于其他插件时返回 `not_found`。 |
 | `async_cancel(op)` | 取消一个操作或关闭一个套接字。之后到达的结果会被丢弃。`kit.cancel_io` 对其进行了封装。 | 操作已不存在时返回 `stale_handle`。操作属于其他插件时返回 `not_found`。 |
 

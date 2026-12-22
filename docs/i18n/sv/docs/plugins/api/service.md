@@ -15,7 +15,7 @@ Exporterar en tjänst för andra pluginer. Anrop till den kommer fram som `servi
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 94 | 1.0 | global, bara inläsningsfasen | `messaging` | `services` | versionstålig |
+| 94 | 1.0 | global, bara laddningsfasen | `messaging` | `services` | versionstålig |
 
 ```c
 int32_t calcite_v1_service_export(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* version_ptr, size_t version_len, uint64_t* out);

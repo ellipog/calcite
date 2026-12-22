@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `name` | `str` | O ID da nova dimensão no namespace do plugin. |
-| `settings` | `bytes` | Um composto NBT: strings `dimension_type` e `generator` (ID de configurações de ruído do jogo base), inteiro longo `seed`, string opcional `storage` (padrão `anvil`) e string opcional `source` (nome do modelo Anvil, usado somente se o destino não existir). |
+| `settings` | `bytes` | Um composto NBT: strings `dimension_type` e `generator` (ID de configurações de ruído do jogo base), inteiro longo `seed`, string opcional `storage` (`anvil` por padrão, ou o nome da `storage_claim` de um plugin) e string opcional `source` (nome do modelo Anvil, usado somente com `anvil` e se o destino não existir). |
 
 Resultado: [`handle:world`](README.md#handles). O mundo pendente.
 
@@ -323,7 +323,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## world_snapshot
 
-Descarrega um mundo Anvil dinâmico vazio com uma gravação durável e substitui seu único snapshot fora do tick. Repita a chamada após `pending`. Reabra o mundo pelo nome após a conclusão.
+Descarrega um mundo Anvil dinâmico vazio com uma gravação durável e substitui seu único snapshot fora do tick. Repita a chamada após `pending`. Reabra o mundo pelo nome após a conclusão. Retorna `unsupported` enquanto `rescue-journal` estiver ativado, que é o padrão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## world_rollback
 
-Descarrega um mundo Anvil dinâmico vazio e restaura seu snapshot fora do tick. Repita a chamada após `pending`. Reabra o mundo pelo nome após a conclusão.
+Descarrega um mundo Anvil dinâmico vazio e restaura seu snapshot fora do tick. Repita a chamada após `pending`. Reabra o mundo pelo nome após a conclusão. Retorna `unsupported` enquanto `rescue-journal` estiver ativado, que é o padrão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## world_delete
 
-Descarrega e exclui um mundo Anvil dinâmico vazio e seu snapshot fora do tick. Repita a chamada após `pending`. O modelo não é alterado.
+Descarrega e exclui um mundo Anvil dinâmico vazio e seu snapshot fora do tick. Repita a chamada após `pending`. O modelo não é alterado. Retorna `unsupported` enquanto `rescue-journal` estiver ativado, que é o padrão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -470,13 +470,13 @@ int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | O mundo. |
 | `from` | `i64` | O número da primeira mudança a ler, vindo da última página, ou 0 para a mais antiga guardada. |
-| `most` | `i32` | O máximo de mudanças a ler, de 1 a 16.384. Uma página tem no máximo 1 MiB. |
+| `most` | `i32` | O máximo de mudanças a ler, de 1 a 16.384. Uma página tem no máximo 1 MiB, ou uma única mudança maior. |
 
-Resultado: `bytes`. Em little-endian: o número `i64` de onde continuar, o número `i64` da primeira mudança da página, a quantidade perdida (`i64`), a que ainda espera (`i64`) e as quantidades `i32` de mudanças e de causas. Cada mudança tem 56 bytes: tempo de jogo `i64`, x, y, z `i32`, estados de bloco antigo e novo `u32`, slot `i32` ou -1, tipo `i32` (0 um bloco, 1 dados de uma entidade de bloco, 2 um slot, 3 um item solto no mundo, 4 pego por um jogador, criatura ou funil, 5 unido a outro, 6 perdido), índice `i32` da causa, tamanhos `i32` dos dados antes e depois, e 8 bytes zero. Cada causa é a causa `i32`, sinalizadores `i32` (1 tem autor, 2 tem lugar), o UUID do autor em dois `i64`, x, y, z `i32` de origem e depois o tipo da entidade e o ID do plugin, cada um com tamanho `i32` e UTF-8. Em seguida vêm, em ordem, os dados de cada mudança antes e depois, como NBT. Em um item, os dados de antes são o UUID dele e o do item a que se uniu, ou zeros, cada um em dois `i64`, e os de depois, a pilha. As causas são as de `world_guards_set`, além de 0 outra coisa, 1 um jogador, 2 um plugin, 3 um comando, 19 um funil, 28 redstone, 29 um portal e 30 um item que ficou tempo demais no chão.
+Resultado: `bytes`. Em little-endian: o número `i64` de onde continuar, o número `i64` da primeira mudança da página, a quantidade perdida (`i64`), a que ainda espera (`i64`) e as quantidades `i32` de mudanças e de causas. Cada mudança tem 56 bytes: tempo de jogo `i64`, x, y, z `i32`, estados de bloco antigo e novo `u32`, slot `i32` ou -1, tipo `i32` (0 um bloco, 1 dados de uma entidade de bloco, 2 um slot, 3 um item solto no mundo, 4 pego por um jogador, criatura ou funil, 5 unido a outro, 6 perdido), índice `i32` da causa, tamanhos `i32` dos dados antes e depois, e 8 bytes zero. Cada causa é a causa `i32`, sinalizadores `i32` (1 tem autor, 2 tem lugar), o UUID do autor em dois `i64`, x, y, z `i32` de origem e depois o tipo da entidade e o ID do plugin, cada um com tamanho `i32` e UTF-8. Em seguida vêm, em ordem, os dados de cada mudança antes e depois, como NBT. Em um item, os dados de antes são o UUID dele e o do item a que se uniu, ou zeros, cada um em dois `i64`, e os de depois, a pilha. As causas são as de `world_guards_set`, além de 0 outra coisa, 1 um jogador, 2 um plugin, 3 um comando, com o jogador que o executou como autor, 19 um funil, 28 redstone, 29 um portal e 30 um item que ficou tempo demais no chão.
 
 ## world_guards_set
 
-Substitui as caixas de um mundo que este plugin protege. O servidor recusa sozinho o que uma caixa nega, sem chamar o plugin, em todas as threads que processam o mundo, e continua recusando se o plugin for desativado por uma falha ou pelo orçamento. As caixas valem do próximo tick até serem substituídas ou o plugin ser descarregado; uma recarga as mantém. Entre as caixas de um plugin decide a de maior prioridade que diz algo sobre uma causa, e no empate vence a recusa; nenhuma caixa permite o que a de outro plugin recusa. As causas possíveis são 4 TNT, 5 creepers, 6 bolas de fogo, 7 o wither, 8 outras explosões, 9 fogo se espalhando, 10 fogo consumindo blocos, 11 lava ateando fogo, 12 raios, 13 água, 14 lava, 15 lava ou água virando pedra ou gelo, 16 pistões, 17 blocos caindo, 18 ejetores, 20 criaturas, 21 crescimento, 22 grama, cogumelos e sculk se espalhando, 23 folhas, corais, grama e nílio morrendo, 24 neve e gelo se formando, 25 neve e gelo derretendo, 26 terra arada secando e 27 cobre oxidando. Outras quatro não são mudanças de bloco: 32 um jogador ferindo outro se qualquer um estiver na caixa, 33 criaturas surgindo sozinhas ou de um gerador, 34 qualquer dano a um jogador e 35 molduras, quadros, suportes de armadura, veículos e cristais do End atingidos por um projétil, uma criatura ou uma explosão. As demais são ações de jogadores, que uma caixa recusa a todos menos aos seus membros: 36 quebrar blocos, objetos pendurados, suportes e veículos, 37 colocá-los ou alterá-los, 38 usar portas, botões, alavancas, camas e bancadas, 39 abrir o que guarda itens, embora o livro de um atril possa ser lido, 40 usar criaturas e veículos, 41 ferir animais, 42 ferir monstros, 43 pisotear terra arada, ovos de tartaruga e gelo, e 44 placas de pressão e linhas de tropeço. Uma explosão recusada por uma caixa também poupa as molduras, quadros, suportes, veículos e itens soltos nela. Retorna `bad_argument` para uma caixa malformada ou qualquer outra causa.
+Substitui as caixas de um mundo que este plugin protege. O servidor recusa sozinho o que uma caixa nega, sem chamar o plugin, em todas as threads que processam o mundo, e continua recusando se o plugin for desativado por uma falha ou pelo orçamento. As caixas valem do próximo tick até serem substituídas ou o plugin ser descarregado; uma recarga as mantém. Entre as caixas de um plugin decide a de maior prioridade que diz algo sobre uma causa, e no empate vence a recusa; nenhuma caixa permite o que a de outro plugin recusa. As causas possíveis são 4 TNT, 5 creepers, 6 bolas de fogo, 7 o wither, 8 outras explosões, 9 fogo se espalhando, 10 fogo consumindo blocos, 11 lava ateando fogo, 12 raios, 13 água, 14 lava, 15 lava ou água virando pedra ou gelo, 16 pistões, 17 blocos caindo, 18 ejetores, 20 criaturas, 21 crescimento, também com farinha de osso, 22 grama, cogumelos e sculk se espalhando, 23 folhas, corais, grama e nílio morrendo, 24 neve e gelo se formando, 25 neve e gelo derretendo, 26 terra arada secando e 27 cobre oxidando. Outras quatro não são mudanças de bloco: 32 um jogador ferindo outro se qualquer um estiver na caixa, 33 criaturas surgindo sozinhas ou de um gerador, 34 qualquer dano a um jogador e 35 molduras, quadros, suportes de armadura, veículos e cristais do End atingidos por um projétil, uma criatura ou uma explosão. As demais são ações de jogadores, que uma caixa recusa a todos menos aos seus membros: 36 quebrar blocos, objetos pendurados, suportes e veículos, 37 colocá-los ou alterá-los, 38 usar portas, botões, alavancas, camas e bancadas, 39 abrir o que guarda itens, embora o livro de um atril possa ser lido, 40 usar criaturas e veículos, 41 ferir animais, 42 ferir monstros, 43 pisotear terra arada, ovos de tartaruga e gelo, e 44 placas de pressão e linhas de tropeço. Uma explosão recusada por uma caixa também poupa as molduras, quadros, suportes, veículos e itens soltos nela. Retorna `bad_argument` para uma caixa malformada ou qualquer outra causa.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -489,13 +489,13 @@ int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t*
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | O mundo. |
-| `boxes` | `bytes` | Em little-endian, no máximo 1 MiB, ou nada para não proteger nada. Primeiro, as quantidades `u32` de caixas, grupos, cantos e mensagens, o grupo `u32` que nenhuma caixa recusa e 4 bytes zero. Depois, 72 bytes por caixa: x, y, z mínimos `i32`; x, y, z máximos `i32`, ambos dentro da caixa; a prioridade `i32`; o grupo `u32` dos seus membros; o índice `u32` do primeiro canto do polígono a que ela é recortada e a quantidade `u32` de cantos, de 3 a 1.024, ou 0 para a caixa inteira; a mensagem `u32` mostrada a um jogador recusado; 4 bytes zero; e três máscaras `u64` com um bit por causa, `1 << causa`: as negadas, as permitidas e as negadas só quando vêm de fora da caixa, que não podem ser 36 ou mais. Em seguida, cada grupo: uma quantidade `u32`, 4 bytes zero e os UUIDs dos jogadores em dois `i64`; cada canto: x, z `i32`; e cada mensagem: um tamanho `u32` e UTF-8. Grupos e mensagens são contados a partir de 1, e 0 é nenhum. |
+| `boxes` | `bytes` | Em little-endian, no máximo 65.536 caixas e 8 MiB, ou nada para não proteger nada. Primeiro, as quantidades `u32` de caixas, grupos, cantos e mensagens, o grupo `u32` que nenhuma caixa recusa e 4 bytes zero. Depois, 72 bytes por caixa: x, y, z mínimos `i32`; x, y, z máximos `i32`, ambos dentro da caixa; a prioridade `i32`; o grupo `u32` dos seus membros; o índice `u32` do primeiro canto do polígono a que ela é recortada e a quantidade `u32` de cantos, de 3 a 1.024, ou 0 para a caixa inteira; a mensagem `u32` mostrada a um jogador recusado; 4 bytes zero; e três máscaras `u64` com um bit por causa, `1 << causa`: as negadas, as permitidas e as negadas só quando vêm de fora da caixa, que não podem ser 36 ou mais. Em seguida, cada grupo: uma quantidade `u32`, 4 bytes zero e os UUIDs dos jogadores em dois `i64`; cada canto: x, z `i32`; e cada mensagem: um tamanho `u32` e UTF-8. Grupos e mensagens são contados a partir de 1, e 0 é nenhum. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## world_edit
 
-Coloca na fila uma edição de qualquer número de blocos, biomas e entidades em qualquer lugar de um mundo. Começa no próximo tick, muda os blocos na ordem dada, no máximo `rate` por tick, carrega os chunks de que precisa ao chegar neles e continua mesmo se o plugin for descarregado. Os blocos substituídos não soltam nada, seja o que for que contenham. Um bloco que não é o esperado fica como está e conta como conflito. Acompanhe-a e obtenha as linhas que a desfazem com `world_edit_read`. As mudanças do servidor mostram o plugin e `actor` como causa. Uma edição em andamento quando o servidor para não é concluída depois. Retorna `budget_exceeded` com 64 MiB de edições e linhas de desfazer deste plugin retidos no mundo, e `bad_argument` para linhas malformadas, um estado de bloco desconhecido ou uma altura fora do mundo.
+Coloca na fila uma edição de qualquer número de blocos, biomas e entidades em qualquer lugar de um mundo. Começa no próximo tick, muda os blocos na ordem dada, no máximo `rate` por tick, carrega os chunks de que precisa ao chegar neles e continua mesmo se o plugin for descarregado. Os blocos substituídos não soltam nada, seja o que for que contenham. Um bloco que não é o esperado fica como está e conta como conflito. Acompanhe-a e obtenha as linhas que a desfazem com `world_edit_read`. As mudanças do servidor mostram o plugin e `actor` como causa. Uma edição em andamento quando o servidor para não é concluída depois, e uma cujas linhas de desfazer não cabem mais para ali. Retorna `budget_exceeded` com 64 MiB de edições e linhas de desfazer deste plugin retidos no mundo, e `bad_argument` para linhas malformadas, um estado de bloco desconhecido ou uma altura fora do mundo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -512,7 +512,7 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | `rate` | `i32` | O máximo de blocos a mudar por tick, de 1 a 65.536. As edições de um mundo dividem 65.536. |
 | `actor_most` | `i64` | A metade mais significativa do UUID do jogador para quem ela é feita, ou 0. |
 | `actor_least` | `i64` | A metade menos significativa, ou 0. |
-| `rows` | `bytes` | Os blocos, em little-endian: x, y, z `i32`, o estado `u32` esperado ali ou 0xFFFFFFFF para qualquer um, o estado `u32` a definir e depois o tamanho `i32` dos dados da entidade de bloco e esses dados como composto NBT. Um tamanho negativo indica outro tipo de linha: -1 define uma fileira de blocos, seguida da quantidade `i32` para leste; -2 define um bioma, cujo ID de registro é o estado, em tantas células de 4 por 4 por 4 para cima quanto diz o `i32` seguinte; -3 adiciona uma entidade, seguida do tamanho `i32` do seu NBT e do próprio NBT; e -4 remove uma entidade, seguida do seu UUID em dois `i64`. |
+| `rows` | `bytes` | Os blocos, em little-endian: x, y, z `i32`, o estado `u32` esperado ali ou 0xFFFFFFFF para qualquer um, o estado `u32` a definir e depois o tamanho `i32` dos dados da entidade de bloco e esses dados como composto NBT. Um tamanho negativo indica outro tipo de linha: -1 define uma fileira de blocos, seguida da quantidade `i32` para leste; -2 define um bioma, cujo ID de registro é o estado, em tantas células de 4 por 4 por 4 para cima quanto diz o `i32` seguinte; -3 adiciona uma entidade, seguida do tamanho `i32` do seu NBT e do próprio NBT; e -4 remove uma entidade e tudo que a monta, exceto jogadores, seguida do seu UUID em dois `i64`. |
 
 Resultado: `i64`. O número da edição.
 
@@ -533,7 +533,7 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 | `world` | [`handle:world`](README.md#handles) | O mundo. |
 | `edit` | `i64` | O número da edição. |
 | `from` | `i64` | Quantas linhas de desfazer pular, vindo da última página, ou 0. |
-| `most` | `i32` | O máximo de linhas de desfazer a ler, de 0 a 65.536. Uma página tem no máximo 1 MiB. |
+| `most` | `i32` | O máximo de linhas de desfazer a ler, de 0 a 65.536. Uma página tem no máximo 1 MiB, ou uma única linha maior. |
 
 Resultado: `bytes`. Em little-endian: o estado `i32` (0 esperando, 1 em andamento, 2 concluída, 3 parada), 4 bytes zero e, como `i64`, os blocos percorridos, o total, os mudados, os conflitos, os que falharam, quantas linhas pular da próxima vez e quantas existem ao todo. Seguem as linhas de desfazer como `world_edit` as recebe.
 

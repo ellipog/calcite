@@ -72,7 +72,7 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-取消 `"player_move"` 或 `"player_move_block"` 会像服务器自己拒绝移动那样拒绝这次移动：玩家被放回原处，速度归零。取消 `"player_move"` 还会让玩家转回原来的朝向。移动在此之前已造成的效果（如脚步声或摔落距离重置）会保留。
+取消 `"player_move"` 或 `"player_move_block"` 会像服务器自己拒绝移动那样拒绝这次移动：玩家被放回原处，速度归零。取消 `"player_move"` 还会让玩家转回原来的朝向。两者都只在玩家自己移动时触发，因此 `"player_move_block"` 中的 `cause` 目前始终是 `MOVE_CAUSE_WALK`。移动在此之前已造成的效果（如脚步声或摔落距离重置）会保留。
 
 ## 洪泛 {#floods}
 
@@ -151,38 +151,46 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
-| `event_subscribe` | 在加载时以某个优先级订阅事件。`@on` 会调用它。 | 在同一优先级第二次订阅时返回 `conflict`，订阅插件自己的事件返回 `denied`，加载之后调用返回 `wrong_phase`。 |
-| `event_cancel` | 取消或撤销取消当前事件。 | 在 `Observe` 处理函数中或事件无法取消时返回 `denied`，在事件处理函数之外返回 `wrong_phase`。 |
+| `event_subscribe` | 在加载时以某个优先级订阅事件。`@on` 会调用它。 | 事件[需要某项能力](#events-that-need-another-capability)而插件没有该能力时返回 `missing_capability`，在同一优先级第二次订阅时返回 `conflict`，订阅插件自己的事件返回 `denied`，没有任何插件定义过的插件事件返回 `not_found`，此服务器没有的内置事件返回 `unsupported`，优先级超过 `Observe` 返回 `bad_argument`，加载之后调用返回 `wrong_phase`。 |
+| `event_cancel` | 取消或撤销取消当前事件。 | 在 `Observe` 处理函数中、对无法取消的事件调用，或试图撤回对 `"player_break_check"` 或 `"block_break_check"` 的否决时返回 `denied`，在事件处理函数之外返回 `wrong_phase`。 |
 | `event_cancelled` | 当前事件到目前为止是否已被取消。 | 在事件处理函数之外返回 `wrong_phase`。 |
-| `event_set_field` | 以 NBT 形式修改当前事件的一个可变字段。传入空字节会省略可选字段。 | 事件没有该字段时返回 `not_found`，字段不可变或已无法更改，或在 `Observe` 处理函数中返回 `denied`，值的类型错误时返回 `bad_argument`。 |
+| `event_set_field` | 以 NBT 形式修改当前事件的一个可变字段。传入空字节会省略可选字段。 | 事件没有该字段时返回 `not_found`，字段不可变或已无法更改，或在 `Observe` 处理函数中返回 `denied`，值的类型错误时返回 `bad_argument`，没有 `console` 能力却修改控制台 `"command_preprocess"` 的命令时返回 `missing_capability`。 |
 | `event_define` | 在加载时根据 `@event` 结构体定义插件自己的事件，并返回其 ID。 | 名称或结构无效时返回 `bad_argument`，同一次加载中重复定义同一名称返回 `conflict`，超过 256 个事件返回 `budget_exceeded`。 |
 | `event_lookup` | 在加载时按插件 ID 和事件名查找另一个插件的事件。`@on` 会调用它。 | 该插件未加载或没有该事件时返回 `not_found`。 |
-| `event_fire` | 触发插件自己的某个事件，在当前作用域中运行其订阅者，并返回它最终是否被取消以及它的字段。 | 其他插件的事件，以及在 `on_unload`、权限提供者的调用或 `mob_ai` 调用中，返回 `denied`，未知事件返回 `not_found`，载荷的字段与事件的字段不完全一致、某个字段名出现两次或以超长形式编码、或字符串中含有原始零字节时返回 `bad_argument`，无论是否有订阅者，加载时调用返回 `wrong_phase`。 |
+| `event_fire` | 触发插件自己的某个事件，在当前作用域中运行其订阅者，并返回它最终是否被取消以及它的字段。 | 其他插件的事件，以及在 `on_unload`、权限提供者的调用或 `mob_ai` 调用中，返回 `denied`，未知事件返回 `not_found`，载荷的字段与事件的字段不完全一致、某个值的类型错误、某个字段名出现两次或以超长形式编码、字符串中含有原始零字节、或载荷超过 1 MiB 时返回 `bad_argument`，无论是否有订阅者，加载时调用返回 `wrong_phase`。 |
+
+## 需要其他能力的事件 {#events-that-need-another-capability}
+
+每个处理函数都需要 `events`。以下事件还需要另一项能力，没有它就订阅会返回 `missing_capability`：
+
+| 事件 | 还需要 |
+| --- | --- |
+| `"block_break_check"`、`"block_break_committed"`、`"item_pickup_committed"`、`"world_restore_result"` | `action_audit`，即使只是观察 |
+| `"player_break_check"`，`Observe` 优先级除外 | `protect_mining` |
+| `"player_mined"`、`"player_break_result"` | `mine_as_player` |
+| `"virtual_menu"` | `virtual` |
+
+默认情况下，服务器会授予清单申请的能力，除非管理员拒绝。设为 `require-trusted-plugins=true` 时，`action_audit`、`protect_mining`、`mine_as_player` 和 `mine_from_origin` 各自都需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
 
 ## 事件 {#events}
 
-客户端可以用任一只手发送 `"player_use_item"`，即使刚才与方块或实体的交互没有生效，因此不一定是对空气使用。检查 `hand`、`item` 和 `sneaking`。要替换原行为，将 `handled` 设为 true，可选设 `cooldown_ticks`（0 到 72000）。物品会保留，沿用原冷却组。取消优先，且不开始冷却。空手、旁观模式或冷却中不会触发此事件。
-
-`"player_swing"` 在服务器处理前报告客户端的挥手请求，给出主手、手中物品（如果有）和服务器记录的潜行状态。`"player_slot_change"` 可以拒绝切换快捷栏槽位，服务器会重发原槽位，且不会中断正在使用的物品。
-
-`"player_item_wear"` 在玩家的下一个游戏刻报告附魔和同刻修复（如经验修补）后的净耐久损失。`changes` 列表为每个有净磨损的 `slot`（玩家菜单索引 0-45，或 46 表示打开菜单的光标）保留一条记录，并省略没有净损失的槽位。通过 `item` 查看该物品在本刻首次耐久变化前的物品堆叠，比较 `left` 和 `max` 即可在工具即将损坏时提醒玩家。
-
-`"player_break_check"`、`"block_break"` 和 `"player_mined"` 包含可选的 `input_flags` 字段，记录方块破坏执行刻（包括次级破坏）客户端最后报告的移动输入：前进 1，后退 2，左移 4，右移 8，跳跃 16，潜行 32，疾跑 64。未定义的高位会清零。
-
-`"falling_block_land"` 报告落地时放置的方块或掉落的物品。可在处理器运行时读取下落方块实体。`"resource_pack_status"` 报告资源包 UUID 和客户端报告的操作。配置阶段在网络作用域中提供连接，游戏阶段在区域作用域中提供玩家。要同时处理这两个阶段，可接收 `u64` 令牌并根据存在的字段分支。
-
-每个字段都是一个 NBT 标签：句柄（如 `player`）是长整型，位置是包含 3 个元素的整型数组。带星号的字段可以修改。所有字段见[事件参考](../../../../../docs/plugins/api/events.md)（英文）。
+每个字段都是一个 NBT 标签：句柄（如 `player`）是长整型，位置是包含 3 个元素的整型数组。标有 `*` 的字段可以修改。标有 `?` 的字段可能不存在，因此读取时要准备默认值。所有字段见[事件参考](../../../../../docs/plugins/api/events.md)（英文）。
 
 ### 连接 {#connections}
 
-这些事件在 net 作用域中运行，使用 `NetCtx`。
+这些事件在 net 作用域中运行，使用 `NetCtx`，游戏中的 `"resource_pack_status"` 除外。
 
 | 事件 | 可取消 | 字段 |
 | --- | --- | --- |
-| `"status_ping"` | 否 | `connection`、`protocol`、`motd`*、`online`*、`max_players`*、`version_name`* |
+| `"status_ping"` | 否 | `connection`、`protocol`*、`motd`*、`online`*、`max_players`*、`version_name`* |
 | `"pre_auth"` | 是 | `connection`、`name`、`address`、`reason`* |
 | `"configuration_start"` | 否 | `connection`、`player` |
 | `"player_login"` | 是 | `connection`、`player`、`address`、`transferred`、`reason`* |
+| `"resource_pack_status"` | 否 | `connection`?、`player`?、`pack`、`action` |
+
+在 `"status_ping"` 中，`protocol` 的初始值是客户端声明自己使用的版本。修改它会改变应答中的版本号，客户端根据这个号码决定是否把服务器显示为兼容。
+
+`"resource_pack_status"` 报告客户端声称对资源包做了什么：`pack` 是资源包的 UUID，`action` 是状态。玩家处于配置阶段时，它带有 `connection`，在 net 作用域中运行。在游戏中，它带有 `player`，在玩家所在的区域运行。要同时处理这两种情况，插件应接收原始的 `u64` 上下文令牌，再看存在的是哪个字段。它不会改变服务器对必需资源包的处理。
 
 `"player_login"` 在服务器检查完玩家的封禁、白名单以及是否还有空位之后触发。服务器拒绝登录时，事件一开始就是已取消状态，并带有服务器给出的原因；撤销取消会让玩家通过拒绝他们的那一项检查，但服务器的其他检查仍然有效。取消一个服务器已允许的登录，会以 `reason` 拒绝它。
 
@@ -194,9 +202,9 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 | 事件 | 可取消 | 字段 |
 | --- | --- | --- |
-| `"player_join"` | 否 | `player`、`message`* |
+| `"player_join"` | 否 | `player`、`message`*? |
 | `"hot_restart_adopt"` | 否 | `player`、`how` |
-| `"player_quit"` | 否 | `player`、`message`* |
+| `"player_quit"` | 否 | `player`、`message`*? |
 | `"player_kick"` | 是 | `player`、`reason`* |
 | `"player_transfer"` | 是 | `player`、`host`*、`port`* |
 | `"player_move"` | 是 | `player`、`from`、`to`、`from_yaw`、`from_pitch`、`to_yaw`、`to_pitch` |
@@ -205,13 +213,16 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_teleport"` | 是 | `player`、`from`、`to`*、`to_world`*、`cause` |
 | `"player_change_world"` | 否 | `player`、`from`、`to` |
 | `"player_respawn"` | 否 | `player`、`world`*、`at`* |
-| `"player_death"` | 否 | `player`、`pos`、`drops`*、`xp`* |
-| `"player_chat"` | 是 | `player`、`message`、`filter_mask`* |
-| `"command_preprocess"` | 是 | `player`、`command`* |
-| `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`item` |
+| `"player_death"` | 否 | `player`、`pos`、`drops`*、`xp`*、`source`?、`attacker`?、`direct`?、`killer`?、`weapon`? |
+| `"player_chat"` | 是 | `player`、`message`、`filter_mask`*?、`excluded_recipients`*? |
+| `"command_preprocess"` | 是 | `player`?、`command`* |
+| `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`item`? |
 | `"player_interact_entity"` | 是 | `player`、`entity`、`hand` |
 | `"player_attack_entity"` | 是 | `player`、`entity` |
 | `"player_use_item"` | 是 | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
+| `"player_swing"` | 否 | `player`、`hand`、`item`?、`sneaking` |
+| `"player_slot_change"` | 是 | `player`、`old_slot`、`new_slot` |
+| `"virtual_interact"` | 否 | `player`、`object`、`action`、`hand`?、`hit`?、`secondary`? |
 
 热重启接管过来的玩家会收到 `"hot_restart_adopt"` 而不是 `"player_join"`，两者不会同时出现。`how` 表示他们是留在游戏中、重新经过配置，还是经由转移离开后又回来。不会通知任何人他们加入了，因此没有消息。
 
@@ -229,19 +240,31 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 可选字段 `filter_mask` 是一个复合标签，其 `type` 可为 `pass_through`、`fully_filtered` 或 `partially_filtered`。部分遮蔽的 `mask` 是一个长整型数组，按最低有效位优先标记 UTF-16 代码单元。服务器会忽略无效的遮蔽。
 
-`"command_preprocess"` 也会在全局实例中针对控制台命令运行。
+要对部分玩家隐藏一条消息，将 `excluded_recipients` 设为玩家句柄的列表，例如所有屏蔽了发送者的玩家。发送者也可以在其中。处理函数设置的列表会取代之前的列表，因此请先读取，再往里添加。已失效、重复或不属于玩家的句柄不起作用。
+
+`"command_preprocess"` 在玩家的命令执行之前，在玩家所在的区域运行。它也会在全局实例中针对控制台命令运行，此时没有 `player`。取消会跳过该命令。修改控制台的 `command` 需要 `console` 能力。
+
+方块、物品和实体交互使用客户端预算。取消方块或实体交互会跳过原本的操作。在 `"player_interact_entity"` 处理函数中，`entity_snapshot` 可以读取被点击的实体。
+
+客户端可以用任一只手发送 `"player_use_item"`，即使刚才与方块或实体的交互没有生效，因此不一定是对空气使用。检查 `hand`、`item` 和 `sneaking`。要替换原行为，将 `handled` 设为 true，可选设 `cooldown_ticks`（0 到 72000）。物品会保留，沿用原冷却组。取消优先，且不开始冷却。空手、旁观模式或冷却中不会触发此事件。SDK 的[物品技能](inventories.md#item-abilities)会做这些检查。
+
+`"player_swing"` 在服务器处理前报告客户端的挥手请求，给出主手、手中物品（如果有）和服务器记录的潜行状态。它不能取消。`"player_slot_change"` 可以拒绝切换快捷栏槽位，服务器会重发原槽位，且不会中断正在使用的物品。槽位为 0 到 8。
+
+`"virtual_interact"` 通知生成某个[纯数据包实体](virtual-objects.md)的插件，有玩家攻击或使用了它。`object` 是虚拟对象的句柄。攻击时没有 `hand`、`hit`（相对于实体的位置）和 `secondary`（是否潜行），而且这三个字段都只是客户端的说法，因此重要的内容都要检查。
 
 `"player_respawn"` 在服务器发送重生数据包之前触发，也适用于末地通关字幕之后的重生。处理函数可以修改本次重生的 `world` 和 `at`，不会改变已保存的重生点。`"player_change_world"` 在玩家进入另一个世界后触发，也包括因重生进入另一个世界。
 
-`"player_death"` 在玩家死亡时触发，时机是带有消失诅咒的物品消失之后、任何东西掉落之前。`drops` 是即将掉落的背包和装备物品堆，按槽位顺序排列；`xp` 是即将掉落的经验。开启 `keepInventory`（或处于旁观模式）时，`drops` 为空且 `xp` 为 0。替换 `drops` 会改变落到地上的东西：空列表表示什么都不掉，墓地插件可以在保存物品后这样做。来自其他战利品表的物品不在 `drops` 中。
+`"player_death"` 在玩家死亡时，于其死亡所在的区域触发。`source` 是伤害类型。`attacker` 是造成致命伤害的在线玩家，`killer` 是服务器记为击杀者的玩家，两者可能不同：被击退到熔岩里的玩家有击杀者，但没有攻击者。`weapon` 是击杀者当时所用武器的快照。`direct` 表示造成伤害的一方是否也亲自打出了这次伤害，因此箭矢造成的伤害为 false。这五个字段都可能不存在。
+
+它在带有消失诅咒的物品消失之后、任何东西掉落之前触发。`drops` 是即将掉落的背包和装备物品堆，按槽位顺序排列；`xp` 是即将掉落的经验。开启 `keepInventory`（或处于旁观模式）时，`drops` 为空且 `xp` 为 0。替换 `drops` 会改变落到地上的东西：空列表表示什么都不掉，墓地插件可以在保存物品后这样做。来自其他战利品表的物品不在 `drops` 中。死亡无法取消。
 
 ### 方块、物品和物品栏 {#blocks-items-and-inventories}
 
 | 事件 | 可取消 | 字段 |
 | --- | --- | --- |
-| `"player_break_check"` | 是 | `player`、`world`、`pos`、`state`、`op`、`origin`、`secondary`、`input_flags` |
-| `"block_break"` | 是 | `player`、`pos`、`state`、`drops`*、`xp`*、`input_flags` |
-| `"player_mined"` | 否 | `player`、`world`、`pos`、`state`、`op`、`origin`、`secondary`、`xp`、`instant_xp`*、`input_flags` |
+| `"player_break_check"` | 是 | `player`、`world`、`pos`、`state`、`op`、`origin`、`secondary`、`input_flags`? |
+| `"block_break"` | 是 | `player`、`pos`、`state`、`drops`*、`xp`*、`input_flags`? |
+| `"player_mined"` | 否 | `player`、`world`、`pos`、`state`、`op`、`origin`、`secondary`、`xp`、`instant_xp`*、`input_flags`? |
 | `"block_place"` | 是 | `player`、`pos`、`state`*、`against` |
 | `"item_drop"` | 是 | `player`、`item`* |
 | `"item_pickup"` | 是 | `player`、`entity`、`item` |
@@ -250,12 +273,43 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"item_pickup_committed"` | 否 | `player`、`record` |
 | `"world_restore_result"` | 否 | `request`、`world`、`record` |
 | `"item_consumed"` | 是 | `player`、`item` |
-| `"inventory_click"` | 是 | `player`、`inventory`、`slot`、`button`、`action` |
-| `"virtual_menu"` | 否 | `uuid`、`view`、`key`、`phase`、`size`、`player`、`slot`、`button`、`action`、`carried`、`inventory` |
-| `"container_open"` | 是 | `player`、`pos`、`inventory` |
+| `"inventory_click"` | 是 | `player`、`inventory`、`slot`、`button`、`action`、`carried`? |
+| `"virtual_menu"` | 否 | `uuid`、`view`、`key`、`phase`、`size`、`player`?、`slot`?、`button`?、`action`?、`carried`?、`inventory`? |
+| `"container_open"` | 是 | `player`、`pos`?、`inventory` |
 | `"container_close"` | 否 | `player`、`inventory` |
 | `"craft_item"` | 是 | `player`、`recipe`、`result`*、`grid`、`width`、`batch`、`action`、`button` |
 | `"player_crafted"` | 否 | `player`、`recipe`、`result`、`grid`、`width`、`batch`、`batches`、`action`、`button` |
+| `"player_item_wear"` | 否 | `player`、`changes` |
+
+客户端报告过移动输入时，`"player_break_check"`、`"block_break"` 和 `"player_mined"` 会带有 `input_flags`。它是客户端最后一次报告的输入，在方块破坏的那一刻读取（包括次级破坏）：前进 1，后退 2，左移 4，右移 8，跳跃 16，潜行 32，疾跑 64。未定义的高位会清零。
+
+`"player_item_wear"` 告诉插件玩家的哪些物品在一个游戏刻内损失了耐久。它在玩家的下一个游戏刻触发，此时附魔和同刻修复（如经验修补）已经生效，没有净损失的槽位会被省略。`changes` 是一个列表，每个槽位对应一个复合标签：`slot`（玩家自己的菜单中为 0 到 45，光标为 46）、`item`（该物品在本刻首次耐久变化前的物品堆）、`max` 和 `left`（剩余耐久，损坏时为 0）。下面的插件在工具快要用尽时发出提醒：
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text, compound, field, tell}
+import std.nbt.{Tag}
+
+@plugin(id: "lastuses", name: "Last uses", version: "0.1.0")
+pub struct LastUses {
+    warn: Warn
+}
+
+@on("player_item_wear")
+pub fn warn(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let Tag.List(changes) = e.fields.find("changes") else return
+    for change in changes {
+        let ok(row) = compound(change) else continue
+        let ok(left) = field<i32>(row, ["left"]) else continue
+        let uses = left ?? 0
+        if uses > 0 and uses <= 10 {
+            try tell(ctx, player, Text.plain("{uses} uses left"))
+        }
+    }
+}
+```
 
 玩家能从物品栏合成格或工作台取出产物时，`"inventory_click"` 之后会触发 `"craft_item"`。预览和无法取出物品的点击不会触发事件。按住 Shift 点击或按 Ctrl+Q 时，每批按顺序触发一次。`recipe` 是配方 ID。修改 `result` 会改变玩家收到的物品，不改变材料和剩余物品。主动丢弃时，随后还会触发 `"item_drop"`。如果取消任何一批合成或丢弃、更换菜单或写入玩家物品栏，整次点击的待处理操作都会作废。处理函数自己写入的数据仍然保留。 按住 Shift 点击时，若背包已放不下显示的物品，服务器会检查是否还能放下上次批准的替代产物。每批仍需单独批准。
 
@@ -263,31 +317,31 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 玩家至少能拾取一件物品时会触发 `"item_pickup"`。`item` 包含整堆物品。取消后物品仍在地上，下次还可以拾取。物品栏的修改会在转移前生效，因此即使允许拾取，实际拾取数量也可能减少或为零。如果处理器已请求移除物品实体，也应取消本次拾取。
 
-API 1.4 新增三个带操作记录的事件。请申请 `events` 和 `action_audit`。即使是观察者或受信任的插件，管理员也必须在 `plugins/capabilities.toml` 中显式授予 `action_audit`。记录可能包含容器内容和私人物品栏数据。请仅授权给可信的插件。
+API 1.4 新增三个带操作记录的事件：`"block_break_check"`、`"block_break_committed"` 和 `"item_pickup_committed"`。它们需要 `events` 和 `action_audit`。记录可能包含容器内容和私人物品栏数据，因此管理员如果不放心让某个插件看到这些内容，应拒绝授予它 `action_audit`。
 
 `"player_break_check"` 通过后、模拟开始前会触发 `"block_break_check"`。它适用于直接挖掘和插件请求的挖掘。否决或检查失败都会阻止移除，否决不可撤销。若保护插件因故障被停用，服务器仍会阻止挖掘，直到你修复或移除插件并重启。请在启动时确认插件已加载。没有处理器就没有保护。
 
 三个事件均包含 `player` 和不可修改的 NBT 复合标签 `record`。处理器可读取调用元数据、玩家名称和 UUID、配置和自身数据，也可写入日志。检查事件可取消。只有已确认的事件才能通过 `persistence` 写入插件数据。其他调用返回 `STATUS_WRONG_PHASE`。
 
-* 每条记录包含 `schema`（Int 1）、当前会话的 `op`（Long）、`actor`（UUID 字符串）、`name`、`world`（维度 ID）、`tick` 和 `time`（Unix 毫秒）。只有已确认的操作才带有 `sequence`，它是会话内方块移除与拾取共用的序号。跳过或过大的通知可能造成缺号。仅凭序号无法证明历史完整。
-* 方块破坏记录与普通检查共用 `op`、`origin` 和 `secondary`，包含 `pos`（三个整数）、`before`（方块状态）和可选的 `before_entity`。检查先于战利品生成。`"block_break_committed"` 以 `after` 和可选的 `after_entity` 描述移除时的状态。`spills` 将容器的 `slot` 与生成物品的 `uuid` 和 `stack` 关联。`complete` 只针对生成时已追踪的容器内容，不包括方块自身的掉落物、相邻方块或之后发生的合并。
-* 只有物品栏中物品数量增加时才触发 `"item_pickup_committed"`。字段包括 `uuid`、原物品堆 `stack`、实际拾取数量 `gained`、地上剩余数量 `remaining` 和变化的槽位 `slots`。每项都包含玩家菜单中的 `slot`、可选的 `before` 和 `after`。创造模式下，即使物品栏没有增加物品，掉落物也可能消失。
+- 每条记录包含 `schema`（Int 1）、当前会话的 `op`（Long）、`actor`（UUID 字符串）、`name`、`world`（维度 ID）、`tick` 和 `time`（Unix 毫秒）。只有已确认的操作才带有 `sequence`，它是会话内方块移除与拾取共用的序号。跳过或过大的通知可能造成缺号。仅凭序号无法证明历史完整。
+- 方块破坏记录与普通检查共用 `op`、`origin` 和 `secondary`，包含 `pos`（三个整数）、`before`（方块状态）和可选的 `before_entity`。检查先于战利品生成。`"block_break_committed"` 以 `after` 和可选的 `after_entity` 描述移除时的状态。`spills` 将容器的 `slot` 与生成物品的 `uuid` 和 `stack` 关联。`complete` 只针对生成时已追踪的容器内容，不包括方块自身的掉落物、相邻方块或之后发生的合并。
+- 只有物品栏中物品数量增加时才触发 `"item_pickup_committed"`。字段包括 `uuid`、原物品堆 `stack`、实际拾取数量 `gained`、地上剩余数量 `remaining` 和变化的槽位 `slots`。每项都包含玩家菜单中的 `slot`、可选的 `before` 和 `after`。创造模式下，即使物品栏没有增加物品，掉落物也可能消失。
 
 API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。它只在发起调用的插件的全局实例中触发，带有该调用的 `request` 编号、`world` 句柄和 NBT 复合标签 `record`。订阅它需要 `action_audit`。[恢复更改](worlds-and-blocks.md#restoring-changes)介绍了计划和记录。
 
 要在移除前保护方块，请使用 `"player_break_check"`。它也适用于插件请求的破坏。最初的敲击可能已经触发了方块效果。处理器可以查询、记录日志或取消。后续处理器不能撤销已有的否决。
 
-观察者只需 `events`。能否决破坏的处理器还需显式授予 `protect_mining`，受信任的插件也不例外。处理器出错时服务器会阻止此次破坏。如果插件因多次出错而被停用，挖掘将一直被阻止，直到管理员修复或移除插件并重启服务器。
+观察者只需 `events`。能否决破坏的处理器还需要 `protect_mining`。处理器出错时服务器会阻止此次破坏。如果插件因多次出错而被停用，挖掘将一直被阻止，直到管理员修复或移除插件并重启服务器。
 
 检查时请使用玩家的 UUID 和本地规则。可以读取插件数据或配置，但不能在此调用 `permission_check`、物品栏函数或其他服务。
 
-要请求挖掘其他方块，请在 API 1.2 清单中声明 `events` 和 `mine_as_player`。即使是受信任的插件，管理员也必须在 `plugins/capabilities.toml` 中显式授予 `mine_as_player`。在区域实例中订阅 `"player_mined"`，在全局实例中订阅 `"player_break_result"`。
+要请求挖掘其他方块，请在 API 1.2 清单中声明 `events` 和 `mine_as_player`。在区域实例中订阅 `"player_mined"`，在全局实例中订阅 `"player_break_result"`。
 
 从 API 1.4 起，在每次 `player_mined` 回调中设置 `instant_xp` 可直接领取队列中的 `xp`。每个经验球的数值会先用于经验修补。其他经验球留在世界中。如果未做选择、工具已更换或队列不可用，经验球仍按正常方式掉落。修补手中同一把工具不会改变原请求的有效期。
 
 等待生存模式下 `secondary = false` 的成功采集事件。在区域内调用 `try_break_as_player(player, world, pos, expected, origin)`，传入目标方块的确切状态和原始操作编号。只有最近一次直接采集才能授权请求，有效期最多为 200 个游戏刻。插件负责选择目标并控制节奏。服务器会在之后的游戏刻重新检查玩家、世界、区域、触及距离、方块和工具。
 
-玩家移动后仍可使用正常触及范围。如需继续开采该范围外的一组方块，请在 API 1.6 清单中申请 `events`、`mine_as_player` 和 `mine_from_origin`。即使插件受信任，管理员也必须在 `plugins/capabilities.toml` 中显式授予两项采掘权限。服务器也接受与最初方块中心的三维距离不超过 16 格的目标，距离按方块中心计算。后续采掘不会改变中心或延长 200 刻的期限。传送会中断这一系列操作。加载状态、区域、工具和保护检查仍然有效。
+玩家移动后仍可使用正常触及范围。如需继续开采该范围外的一组方块，请在 API 1.6 清单中申请 `events`、`mine_as_player` 和 `mine_from_origin`。服务器也接受与最初方块中心的三维距离不超过 16 格的目标，距离按方块中心计算。后续采掘不会改变中心或延长 200 刻的期限。传送会中断这一系列操作。加载状态、区域、工具和保护检查仍然有效。
 
 在 API 1.6 中，`player_break_result` 同时包含 `reason = "denied"` 和 `check_failed = true` 时，表示必需的 `player_break_check` 或 `block_break_check` 处理程序失败或无法运行。仅主动拒绝不会添加该字段。跳过观察者也不会设置它。该字段不指明具体的预算。
 
@@ -295,7 +349,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 请保留返回的请求编号。只有提出请求的插件会收到结果。仅当 `reason` 为 `mined` 时才计为成功。请求触发的破坏有自己的 `op`，并沿用原来的 `origin`。开始新一轮请求时，请忽略 `secondary = true` 的事件。重新加载或禁用插件时，请清除尚未收到结果的请求编号。回调预算耗尽时可能收不到结果。没有收到结果并不代表方块还在原处。
 
-**有序批量挖掘（API 1.6）。** 声明 `events` 和 `mine_as_player`，并取得相同的显式授权。在区域内订阅 `player_mined`。批量挖掘不会发送 `player_break_result`。玩家直接挖掘成功后，调用 `queue_breaks(ctx, player, world, origin, targets, reserve)`（来自 `calcite.kit`），或直接调用 `break_blocks_as_player`。请保存返回的票据。
+**有序批量挖掘（API 1.6）。** 声明 `events` 和 `mine_as_player`。在区域内订阅 `player_mined`。批量挖掘不会发送 `player_break_result`。玩家直接挖掘成功后，调用 `queue_breaks(ctx, player, world, origin, targets, reserve)`（来自 `calcite.kit`），或直接调用 `break_blocks_as_player`。请保存返回的票据。
 
 提交 1 至 1024 个位置各异的 `BreakTarget`，指定位置 `pos` 和精确的运行时状态 `expected`。独立目标的 `parent` 填零，否则填写列表中此前与目标共面、共边或共顶点的方块序号，从 1 开始。若该方块挖掘失败，子方块的结果为 `blocked`。用 `reserve` 指定工具须保留的最低耐久度。零表示正常损耗。为保留最低耐久度而拒绝挖掘时，结果为 `tool_reserve`。
 
@@ -307,7 +361,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 从下一刻起，在区域或全局作用域内调用 `poll_breaks(ctx, ticket, offset)`，或直接读取 `break_batch_result`。`offset` 从零开始。每页的 `results` 按提交顺序包含最多 64 条已确定的结果。只有 `mined` 表示成功，但每次都要按 `results.len()` 前进，包括失败项。若页面为空，保持当前偏移量并等到下一刻。当 `complete()` 为真时停止，这表示当前页的末尾已达到提交的目标总数 `count`。票据属于当前插件实例，完成后保留 200 刻。重载或票据过期后，查询可能返回 `not_found`。不要仅因缺少结果就重试挖掘。
 
-这些交互使用客户端预算。取消方块或实体交互会跳过原本的操作。对于 `"player_interact_entity"`，生物和其他非玩家目标也有实体句柄，但在此回调中无法用 `entity_snapshot` 读取它们。取消 `"inventory_click"` 会重新发送菜单和光标物品，不执行点击。其物品栏是按菜单槽位排列的只读快照，仅在该处理函数内有效。
+`"inventory_click"` 使用客户端预算。取消它会重新发送菜单和光标物品，不执行点击。其物品栏是按菜单槽位排列的只读快照，仅在该处理函数内有效。点击窗口外时 `slot` 为 -999。`carried` 是光标上的物品堆，光标上没有物品时该字段不存在。
 
 `"player_attack_entity"` 在玩家亲手攻击触及范围内的任何实体之前触发，包括其他玩家、物品展示框、盔甲架和载具。弹射物不会触发它。
 
@@ -323,6 +377,8 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 `"item_drop"` 在玩家从手中、收纳袋、光标或菜单槽位丢弃物品堆之前触发，创造模式也适用。对于点击操作，只有 `"inventory_click"` 放行后才会触发。取消会保留原处的物品并重新发送菜单。创造模式下新生成的丢弃物被取消时，物品栏不会增加物品。修改 `item` 会改变落到地上的物品堆，原处仍扣除最初要丢弃的数量。死亡掉落和关闭菜单时返还的物品另行处理。如果处理程序重写了来源槽位，即使写入的物品完全相同，服务器也会拒绝本次丢弃操作。点击菜单时，检查范围包括此次点击会写回的所有玩家槽位。
 
+`"container_open"` 在战利品表生成物品后、菜单打开前触发。容器不是方块时（例如运输矿车）没有 `pos`。`inventory` 句柄仅在当前处理函数中有效，可用 `inventory_size` 和 `inventory_get` 读取。对于方块容器、末影箱和带物品栏的载具，如果玩家不是旁观者，非观察型处理函数也可以使用 `inventory_set`。后续处理函数可以看到暂存的写入，但只有菜单成功打开时才会应用这些写入。取消会阻止菜单打开并重新同步玩家的物品栏，但不会撤销战利品生成。
+
 关闭已打开的菜单或切换到其他菜单时，`"container_close"` 触发一次，虚拟菜单也一样。玩家断开连接时，它在 `"player_quit"` 之前触发。只读快照 `inventory` 仅包含关闭时的容器槽位，处理函数返回后即失效。该处理函数不能取消关闭操作，也不能打开虚拟菜单。打开请求遭拒或玩家关闭自己的物品栏时，不会触发此事件。
 
 ### 实体 {#entities}
@@ -331,20 +387,29 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | --- | --- | --- |
 | `"entity_spawn"` | 是 | `entity`、`reason` |
 | `"entity_remove"` | 否 | `entity`、`reason` |
-| `"entity_damage"` | 是 | `entity`、`source`、`attacker`、`amount`*、`knockback`* |
-| `"entity_death"` | 否 | `entity`、`killer`、`weapon`、`drops`*、`xp`* |
+| `"entity_damage"` | 是 | `entity`、`source`、`attacker`?、`amount`*、`knockback`* |
+| `"entity_death"` | 否 | `entity`、`killer`?、`weapon`?、`drops`*、`xp`*、`source`?、`attacker`?、`direct`? |
 | `"entity_heal"` | 是 | `entity`、`amount`*、`reason` |
-| `"effect_apply"` | 是 | `entity`、`effect`、`duration`*、`amplifier`*、`cause`、`instant`、`player`、`potion`、`source_uuid`、`flags`*、`current_duration`、`current_amplifier`、`current_flags`、`cloud_uuid` |
+| `"effect_apply"` | 是 | `entity`、`effect`、`duration`*、`amplifier`*、`cause`、`instant`、`player`?、`potion`?、`source_uuid`?、`flags`*、`current_duration`?、`current_amplifier`?、`current_flags`?、`cloud_uuid`? |
 | `"player_effect_removed"` | 否 | `player`, `effect`, `active_again` |
 | `"player_equipment_changed"` | 否 | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
-| `"projectile_hit"` | 是 | `projectile`、`entity`、`pos` |
+| `"falling_block_land"` | 否 | `entity`、`world`、`pos`、`state`、`dropped` |
+| `"projectile_hit"` | 是 | `projectile`、`entity`?、`pos`? |
 | `"explosion"` | 是 | `world`、`center`、`power`*、`blocks`*、`entities`、`cause`?、`source`?、`actor`? |
-| `"entity_target"` | 是 | `entity`、`target`* |
+| `"entity_target"` | 是 | `entity`、`target`*? |
 | `"portal_use"` | 是 | `entity`、`from`、`to`* |
+
+`"entity_spawn"`、`"entity_remove"`、`"entity_damage"`、`"entity_heal"`、`"projectile_hit"`、`"entity_target"` 和 `"portal_use"` 可以加载，但目前从不触发。要改变伤害，请声明 [`"combat"` 提供者](providers.md)。
+
+`"entity_death"` 在生物死亡时触发。`killer` 是最近 100 个游戏刻内伤害过它的玩家，`weapon` 是它死亡时该玩家手持的物品。`source`、`attacker` 和 `direct` 的含义与 `"player_death"` 中相同。修改 `drops` 和 `xp` 会改变掉落的内容。玩家死亡触发的是 `"player_death"`，而不是此事件。
+
+`"explosion"` 在爆炸破坏方块、伤害实体之前触发。从 `blocks` 中移除的方块不会被破坏；添加的会被忽略。更改 `power` 会重新计算方块，此时忽略 `blocks`。取消会阻止整个爆炸，包括声音。`cause` 的编号与 [`world_guards_set`](api/world.md#world_guards_set) 相同，后者无需调用插件即可让某处免受爆炸影响。
+
+`"falling_block_land"` 在下落的方块落定时触发，或在它变成物品时触发，此时 `dropped` 为 true。`state` 是下落的方块。在处理函数中仍可读取下落方块实体。推迟到之后游戏刻的落地，以及下落时间过长的方块，不会触发它。
 
 消耗物品、喷溅药水命中、区域效果云（包括滞留药水形成的云）施加效果或药箭射中玩家或生物时，`"effect_apply"` 对每个目标的每种效果触发一次。`cause` 为 `drink`、`consume`、`splash`、`cloud` 或 `arrow`。`minecraft:swiftness`、`minecraft:long_swiftness` 和 `minecraft:strong_swiftness` 都会提供速度效果，可以通过 `potion` 区分。仅含自定义效果的药水可能没有基础药水。对于 `cloud` 类型的效果，`cloud_uuid` 标识效果云，`source_uuid` 标识已知的所有者。若每朵云只应提供一次加成，请将云、目标和效果一起记录。不同的云可能属于同一位玩家。
 
-`"player_effect_removed"` 最后一层效果到期或被命令、物品移除后，下次插件同步时会按移除顺序发送此只读通知。隐藏效果接替当前效果、死亡时静默重置和断开连接都不会触发通知。停止计时器前请检查 `active_again`。
+`"player_effect_removed"` 在玩家的效果结束时触发：最后一层到期、被命令清除或被物品移除。它在下一次插件屏障处按数据包顺序送达，不能取消。隐藏效果接替当前效果、死亡时静默重置和断开连接都不会触发通知。停止计时器前请检查 `active_again`。
 
 收到 `"player_equipment_changed"` 时，根据 `after` 重新计算加成，`initial` 为真时也一样。省略的槽位为空。如果 `unavailable` 为真，请丢弃缓存的加成并等待全新快照。获得 `world_write` 授权后，在同一回调中调用 `ctx.player_equipment_effects(player, revision, rows)`。如果 `head` 中的头盔符合条件，将 `{"minecraft:night_vision":0}` 编码为 NBT 复合标签。一次发送完整的效果集合，最多八个受支持的效果。发送空复合标签可清除加成。同类普通效果优先。
 
@@ -352,9 +417,9 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 用 `calcite.equipment.set_count` 统计不同槽位中的套装件数，通过 `Bonuses.offer` 合并效果，再调用一次 `apply`。跳过回调后可能再次收到初始快照，此时只重建状态，不发放奖励。这里使用玩家和装备数据，其他生物的查询需另行调度。在玩家所属区域为每名玩家保留一份 `calcite.item_cooldowns.Cooldowns`，可容纳 64 个正在恢复充能的组。退出或时钟重置时丢弃该表。
 
-`flags` — 与 `entity_add_effect` 的标志位相同。环境效果为 1，粒子为 2，图标为 4，可相加。瞬间效果的标志位只读。
-
 `drink` 表示效果来自 `minecraft:potion_contents`。`consume` 表示效果来自 `minecraft:consumable.on_consume_effects` 中的 `minecraft:apply_effects`，仅在该组通过概率判定后触发。一个物品可同时触发两者。取消一个效果不会影响同组的其他效果。图腾效果单独处理。`consume` 也适用于迷之炖菜和不祥之瓶。取消某个效果仍会消耗物品。
+
+`flags` 的标志位与 `entity_add_effect` 相同：环境效果为 1，粒子为 2，图标为 4。瞬间效果的标志位不能修改。
 
 延长持续时间前，可读取 `current_duration`、`current_amplifier` 和 `current_flags`。这三个只读字段描述当前生效的同类效果，不含隐藏层。目标没有该效果时三个字段均省略。持续时间 -1 表示无限。同一支药箭施加的各项效果都读取命中时的初始状态。
 
@@ -397,7 +462,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 `"block_physics"` 在响应方方块所在的区域内使用 tick 预算，先于其邻居变化处理器运行。即使通知经过转发，`source` 仍是发出通知的位置。取消只会跳过这次响应，不会撤销来源方块的变化，也不会阻止单独的形状更新。
 
-`"redstone_change"` 使用红石粉所在区域的刻预算，在任一求值器写入新的信号强度之前触发。修改后的 `new_power` 会限制在 0–15，并影响下游红石粉。其他红石元件不会触发此事件。
+`"redstone_change"` 使用红石粉所在区域的刻预算，在任一求值器写入新的信号强度之前触发。修改后的 `new_power` 会限制在 0 到 15，并影响下游红石粉。其他红石元件不会触发此事件。
 
 `"weather_change"` 在天气周期、命令、插件世界设置或睡眠改变降雨或雷暴之前触发，使用全局实例和服务器的刻预算。取消会保留原有标志；自然天气周期仍会推进计时器并消耗相同的随机数。可以修改 `raining` 和 `thundering`。仅修改计时器不会触发该事件。
 
@@ -411,19 +476,19 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | --- | --- | --- |
 | `"tick_start"` | 否 | `tick` |
 | `"tick_end"` | 否 | `tick` |
-| `"player_break_result"` | 否 | `request`、`origin`、`op`、`pos`、`reason` |
+| `"player_break_result"` | 否 | `request`、`origin`、`op`、`pos`、`reason`、`check_failed`? |
 | `"datapack_reload"` | 否 | |
-| `"server_started"` | 否 | |
+| `"server_started"` | 否 | `game_port`? |
 | `"server_stopping"` | 否 | |
 | `"autosave"` | 否 | |
 | `"plugin_enabled"` | 否 | `plugin` |
 | `"plugin_disabled"` | 否 | `plugin`、`reason` |
 
-`"tick_start"` 和 `"tick_end"` 为每个区域和全局实例分别定义。其余事件在全局实例中运行。
+这些事件在全局实例中运行。`"tick_end"` 也会在每个区域中运行。区域处理函数可以订阅 `"tick_start"`，但服务器目前只在全局实例中触发它。
 
 世界阶段结束后、进入屏障前，`"tick_end"` 先按维度顺序，再按区域 ID 顺序，在每个活跃区域执行一次，最后在全局实例执行一次。即使没有玩家，模拟区块票也能让区域保持活跃。没有活跃区域时只执行全局调用。冻结模拟时，游戏时间可能连续多刻保持不变。准备世界期间以及服务器因无人在线而暂停时不会触发此事件。所有调用共享本刻剩余的预算。处理函数不能修改 `tick`、取消此事件或递归触发它。
 
-`"server_started"` 在启动完成时触发一次。正常停服或通过转移玩家停服时，`"server_stopping"` 会在卸载插件和最终保存之前触发。热重启中可恢复的冻结阶段不会触发 `"server_stopping"`。两个事件均在全局实例中运行，使用新的刻预算。
+`"server_started"` 在启动完成时触发一次。正常停服或通过转移玩家停服时，`"server_stopping"` 会在卸载插件和最终保存之前触发。热重启中可恢复的冻结阶段不会触发 `"server_stopping"`。两个事件均在全局实例中运行，使用新的刻预算。`game_port` 是 Java 版客户端连接的端口，只有服务器使用本地身份提供者并且知道该端口时才存在。
 
 `"chunk_load"` 在有归属区域的区块首次达到完整状态时触发。新生成的地形中 `generated` 为真，从磁盘读取的区块中为假。`"chunk_unload"` 在运行期间丢弃曾达到完整状态的区块前触发，仅失去完整状态或服务器关闭时不触发。两个处理器都接收 `world` 和 `chunk`，可以在回调期间读取区块，并使用所属区域的 tick 预算。无归属区域（`GLOBAL`）的区块不会触发这两个事件。没有订阅者时处理流程不变；回放保留回调顺序。
 
@@ -437,5 +502,3 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 重新加载成功后，先发送 `reason` 为 `reload` 的 `"plugin_disabled"`，再发送 `"plugin_enabled"`。加载或替换被拒绝时，不会发送启用或重新加载通知。插件因故障停用时，超时或燃料耗尽对应 `budget`，发生 panic 或返回错误状态对应 `faults`。通知会在失败的调用返回后，于下一刻或重新加载、关服之前送达。监听器引发的故障通知会等到当前通知结束。最终关服时按加载的逆序卸载插件，只向仍在运行的监听器发送 `unload`。可撤销的交接不会发送卸载通知。
 
 当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"explosion"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_move"`、`"player_attack_entity"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
-
-`"container_open"` 在战利品表生成物品后、菜单打开前触发。`inventory` 句柄仅在当前处理函数中有效，可用 `inventory_size` 和 `inventory_get` 读取。对于方块容器、末影箱和带物品栏的载具，如果玩家不是旁观者，非观察型处理函数也可以使用 `inventory_set`。后续处理函数可以看到暂存的写入，但只有菜单成功打开时才会应用这些写入。取消会重新同步玩家的物品栏，但不会撤销战利品生成。

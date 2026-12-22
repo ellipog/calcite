@@ -11,7 +11,7 @@ Objetos que solo se representan mediante paquetes y se muestran a jugadores sele
 
 ## virtual_create
 
-Crea un objeto que solo se representa mediante paquetes. Aún no se muestra a nadie.
+Crea un objeto que solo se representa mediante paquetes. Aún no se muestra a nadie. Devuelve `not_found` para un mundo que el servidor no tiene, `wrong_phase` en una llamada `mob_ai` y `denied` al pasar de los 4096 objetos del plugin o de los 128 MiB que comparten los objetos de todos los plugins.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ Resultado: [`handle:virtual_object`](README.md#handles). El objeto.
 
 ## virtual_update
 
-Modifica un objeto representado solo mediante paquetes y lo reenvía a los jugadores que lo ven.
+Modifica un objeto representado solo mediante paquetes y lo reenvía a los jugadores que lo ven. Los campos omitidos se quedan como estaban, salvo en un diálogo, cuya especificación se reemplaza entera.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -49,7 +49,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## virtual_show
 
-Muestra a un jugador un objeto representado solo mediante paquetes.
+Muestra a un jugador un objeto representado solo mediante paquetes. Volver a mostrarlo no hace nada. Devuelve `denied` al pasar de lo que puede ver un jugador, o para un diálogo que otro jugador está viendo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

@@ -45,7 +45,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | --- | --- | --- |
 | `abi_version` | Värdens ABI-version, `major << 16 \| minor`. | |
 | `has_feature` | Om värden erbjuder en feature, som `FEATURE_ASYNC_IO`. | |
-| `has_capability` | Om pluginen fick en behörighet, som `CAP_FILES`. | |
+| `has_capability` | Om pluginen har beviljats en behörighet, som `CAP_FILES`. | |
 | `last_error` | Varför det senaste misslyckade anropet i den här hanteraren misslyckades, i ord, eller en tom sträng. | |
 | `log` | Skriver en rad till serverloggen under pluginens id, på en `LOG_LEVEL_*`. | `budget_exceeded` efter 128 rader eller 64 KiB i en hanterare. |
 | `plugin_id` | Pluginens id från `plugin.toml`. | |
@@ -62,9 +62,9 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Tickar sedan världen skapades, vanillas speltid. | `unsupported` på världsgenereringens arbetare. |
 | `server_now_millis` | Millisekunder sedan Unix-epoken, läst en gång i början av ticken och inspelad, så att varje anropare i ticken ser samma tid. Inte i världsgenereringen. | |
 | `server_players` | En `PlayerInfo` för varje inloggad spelare som vid tickens start, i en fast ordning. Inte i världsgenereringen. | `wrong_phase` där värden inte har någon spelarkatalog, som under laddningen. |
-| `server_broadcast` | Skickar ett systemmeddelande till konsolen och varje inloggad spelare, eller bara till spelare med en behörighet. Bara i region- och globalomfången. | |
+| `server_broadcast` | Skickar ett systemmeddelande till konsolen och varje inloggad spelare, eller bara till spelare med en behörighet. Bara i region- och globalomfången. | `bad_argument` om bytena inte är en textkomponent eller behörigheten inte är en giltig nod. |
 | `server_protocol` | Protokollversionen som servern talar. | |
-| `server_game_version` | Minecraft-versionen, som `26.4`. | |
+| `server_game_version` | Minecraft-versionen, som `26.4.1`. | |
 | `random_u64` | 64 bitar från pluginens egen ström i den här regionen, den globala instansen eller det här chunksteget. Inte i nätomfånget. | |
 | `random_bytes` | `len` byte från samma ström. Inte i nätomfånget. | `bad_argument` över 65 536 byte. |
 
@@ -80,7 +80,7 @@ Register namnges med `REGISTRY_*`-konstanter. Ett handtag från `id_resolve` fö
 | `block_state_resolve` | Körnings-id:t för ett blocktillstånd skrivet som kommandon skriver det, som `minecraft:oak_stairs[facing=east]`. Utelämnade egenskaper får sina standardvärden. | `not_found` för ett block som inte finns. `bad_argument` för text som inte går att läsa. `wrong_phase` vid laddningen för ett eget block vars tillstånd inte har angetts ännu. |
 | `block_state_name` | Ett blocktillstånd utskrivet med varje egenskap, som `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` efter det sista tillståndet. |
 | `text_parse` | En textkomponent, som NBT, från markering som `<green>Hi <bold>{name}`. `kit.Text.parse` omsluter den. | `unsupported` på världsgenereringens arbetare. |
-| `text_plain` | En komponents vanliga text. | `bad_argument` om bytena inte är en textkomponent. `unsupported` på världsgenereringens arbetare. |
+| `text_plain` | En komponents vanliga text, med översättningar på engelska som servern loggar dem. En nyckel som vanilla inte har ger komponentens reservtext, eller själva nyckeln. Medan pluginer laddas vid starten är vanillas texter inte inlästa än, så en översättning ger alltid sin reservtext eller nyckel. | `bad_argument` om bytena inte är en textkomponent. `unsupported` på världsgenereringens arbetare. |
 
 Saknas ännu i värden: `server_protocol`, `server_game_version`, `id_in_tag`. De returnerar `unsupported`.
 

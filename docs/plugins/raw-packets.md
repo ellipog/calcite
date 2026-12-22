@@ -60,7 +60,7 @@ fn announced(data: List<u8>, channel: str) -> bool {
 }
 ```
 
-The plugin requests `modded_clients` in `plugin.toml`, which the operator grants in `plugins/capabilities.toml`. A client with the mod gets one byte, the server's version of it, and every client goes on into the game. The SDK has no attribute for net calls yet, so the part implements `Part` by hand.
+The plugin requests `modded_clients` in `plugin.toml`. With `require-trusted-plugins=true`, the operator also has to grant it in `plugins/capabilities.toml`. A client with the mod gets one byte, the server's version of it, and every client goes on into the game. The SDK has no attribute for net calls yet, so the part implements `Part` by hand.
 
 ## The net scope
 
@@ -77,9 +77,11 @@ A net call runs for every packet its client sends. It runs on the plugin's budge
 | Calls | Capability | Feature |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
 
-Neither capability is granted on request. A call without its capability fails with `missing_capability`. The host offers the `raw_packets` feature only to a plugin whose `plugin.toml` lists the protocols it's built for, so without that list the raw packet calls fail with `unsupported`.
+`connection_player` needs no capability. The [reference](api/net.md) gives the capability of each connection and frame call a protocol translator uses.
+
+With `require-trusted-plugins=true`, neither capability is granted on request. A call without its capability fails with `missing_capability`. The host offers the `raw_packets` feature only to a plugin whose `plugin.toml` lists the protocols it's built for, so without that list the raw packet calls fail with `unsupported`.
 
 ## Packet IDs and protocol versions
 
@@ -189,7 +191,7 @@ In login, a payload the plugin sends goes out as a login query. The client's ans
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registers a channel, at load. A name without a namespace gets `minecraft:`. Registering the same channel again with the same states does nothing. | `bad_argument` for a name that isn't a namespaced ID, no states, or a state other than login, configuration and play. `conflict` for another plugin's channel, the same channel with other states, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` and `velocity:player_info`. `wrong_phase` after load. |
-| `custom_payload_channel()` | Read the full channel name of the current incoming payload. Its numeric target and bytes stay unchanged. | `wrong_phase` outside a network message on this plugin’s own channel. |
+| `custom_payload_channel()` | Read the full channel name of the current incoming payload. Its numeric target and bytes stay unchanged. | `wrong_phase` outside a network message on this plugin's own channel. |
 | `custom_payload_send(connection, channel, payload)` | Sends a payload on one of the plugin's channels. In a net call it goes out once the call returns. | `bad_argument` over 1 MiB. `not_found` for a channel no plugin registered. `denied` for another plugin's channel. In a net call, `wrong_phase` for a channel that isn't open in the connection's state, and `stale_handle` for another connection. |
 | `connection_player(connection)` | The player on the current connection, in play, such as the one who sent a payload. | `wrong_phase` outside play. `stale_handle` for another connection. |
 

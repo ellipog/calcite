@@ -7,7 +7,7 @@ description: Funktionerna i calcite_v1 i gruppen inventory.
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Inventarier efter handtag, virtuella behållare, och föremålsstaplar som NBT.
+Inventarier efter handtag, virtuella behållare, och föremålsstackar som NBT.
 
 ## inventory_size
 
@@ -29,7 +29,7 @@ Returnerar antalet. Hur många platser det har.
 
 ## inventory_get
 
-Föremålsstapeln på en plats.
+Föremålsstacken på en plats.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -44,11 +44,11 @@ int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot
 | `inventory` | [`handle:inventory`](README.md#handles) | Inventariet. |
 | `slot` | `u32` | Platsen. |
 
-Resultat: `bytes`. Föremålsstapeln som NBT, tom för en tom plats.
+Resultat: `bytes`. Föremålsstacken som NBT, tom för en tom plats.
 
 ## inventory_set
 
-Lägger en föremålsstapel på en plats.
+Lägger en föremålsstack på en plats. Returnerar `denied` för en skrivskyddad ögonblicksbild, som den i `inventory_click`, och `conflict` för en spelares inventarium efter `player_grant_items` i samma anrop.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -62,13 +62,13 @@ int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot
 | --- | --- | --- |
 | `inventory` | [`handle:inventory`](README.md#handles) | Inventariet. |
 | `slot` | `u32` | Platsen. |
-| `item` | `bytes` | Föremålsstapeln som NBT, eller tom för att tömma platsen. |
+| `item` | `bytes` | Föremålsstacken som NBT, eller tom för att tömma platsen. |
 
 Returnerar 0 vid framgång.
 
 ## inventory_open_virtual
 
-Ställer en skärm för kista, städ eller tratt i kö utan ett underliggande block. Klick ger `inventory_click` utan att flytta föremål.
+Ställer en skärm för kista, städ eller tratt i kö utan ett underliggande block. Klick ger `inventory_click` utan att flytta föremål. Returnerar `unsupported` för en annan menytyp, och `denied` i en hanterare för `container_open` eller `container_close`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -88,7 +88,7 @@ Resultat: [`handle:inventory`](README.md#handles). Behållarens inventarium, skr
 
 ## item_make
 
-Bygger en föremålsstapel, och kontrollerar dess datakomponenter mot deras kodekar.
+Bygger en föremålsstack, och kontrollerar dess datakomponenter mot deras codecs.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -101,14 +101,14 @@ int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const u
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `item` | [`handle:registry_entry`](README.md#handles) | Föremålet. |
-| `count` | `i32` | Stapelns storlek. |
+| `count` | `i32` | Stackens storlek. |
 | `components` | `bytes` | En NBT-compound med ändringar av datakomponenter, eller tom. |
 
-Resultat: `bytes`. Föremålsstapeln som NBT.
+Resultat: `bytes`. Föremålsstacken som NBT.
 
 ## item_component
 
-En datakomponent i en föremålsstapel, med föremålets standardvärde om stapeln inte ändrar den.
+En datakomponent i en föremålsstack, med föremålets standardvärde om stacken inte ändrar den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -120,10 +120,10 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `stack` | `bytes` | Föremålsstapeln som NBT. |
+| `stack` | `bytes` | Föremålsstacken som NBT. |
 | `component` | [`handle:registry_entry`](README.md#handles) | Datakomponentens typ. |
 
-Resultat: `bytes`. Komponentens värde som NBT, tomt om stapeln inte har någon.
+Resultat: `bytes`. Komponentens värde som NBT, tomt om stacken inte har någon.
 
 ## inventory_track_virtual
 

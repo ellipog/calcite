@@ -61,11 +61,15 @@ The server refuses a reload, and the old version runs on, where:
 - the server is stopping or restarting;
 - another reload is being made ready;
 - the plugin isn't running, its file is gone, or two files have its ID;
+- the running or the new version sets `reloadable = false` in `plugin.toml`;
+- the plugin is the local identity provider in use, or is translating a live connection;
+- crashes have put the plugin in quarantine, or a native plugin has been reloaded 32 times in this run;
 - the new version fails the checks a start makes: its API or protocol version, its trust, or its build;
 - the plugin generates terrain, changes network hooks, removes or replaces custom registry entries, or adds entries while the default registry policy is in use;
 - the new version is granted other capabilities or is trusted differently, or ships other data or resource packs;
 - a plugin that depends on it needs a version the new one isn't, and isn't reloaded after it with a new version that takes it, or the new one needs a plugin that isn't running at the version it asks for;
 - the new version breaks a plugin that calls one of its services, and that plugin isn't reloaded after it;
+- the new version drops a field of an event the plugin defines, or changes a field's type or whether it's mutable;
 - its config file can't be read.
 
 Each refusal that needs a restart says to use `/restart`, and each that `--cascade` would let through says so.
@@ -80,7 +84,7 @@ A native library can't be unloaded, so each native reload maps a copy of its own
 
 At start, a loose native library (`plugins/<id>.so`, `.dylib` or `.dll`) is mapped from the plugins folder. Windows doesn't let a mapped file be replaced or removed, so rename it first, to a name that doesn't end in the library's extension, such as `<id>.dll.old`, then put the new version in its place. Bundles and source plugins are mapped from the cache and can be replaced as they are.
 
-## Hot restarts {#hot-restarts}
+## Hot restarts
 
 During a pre-warmed `/restart`, the new process prepares native builds, compiles WASM modules and warms the data pack cache. It does not execute plugin code until the old process has saved the world and handed it over. The new process runs `on_load` with the restored session data and loads packs only from plugins that started successfully.
 

@@ -15,7 +15,7 @@ Gör anspråk på ett spelsystem för ett mål, för att omsluta eller ersätta 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 99 | 1.0 | global, bara inläsningsfasen | `providers` | `providers` | versionstålig |
+| 99 | 1.0 | global, bara laddningsfasen | `providers` | `providers` | versionstålig |
 
 ```c
 int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint64_t* out);
@@ -32,7 +32,7 @@ Resultat: [`handle:provider`](README.md#handles). Anspråket.
 
 ## provider_call_next
 
-Kör nästa leverantör i kedjan för den aktuella åtgärden: en annan plugins omslutning, en ersättning eller vanillas. En gång per åtgärd, och i en `combat`-åtgärd bara där `provider_call_vanilla` inte har körts.
+Kör nästa leverantör i kedjan för den aktuella åtgärden: en annan plugins omslutning, en ersättning eller vanillas. En gång per åtgärd, och utanför `mob_ai` och `block_rules` bara där `provider_call_vanilla` inte har körts.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Resultat: `bytes`. Åtgärdens utdata.
 
 ## provider_call_vanilla
 
-Kör vanillas implementation av den aktuella åtgärden, och hoppar över resten av kedjan. En gång per åtgärd, och i en `combat`-åtgärd bara där `provider_call_next` inte har körts.
+Kör vanillas implementation av den aktuella åtgärden, och hoppar över resten av kedjan. En gång per åtgärd, och utanför `mob_ai` och `block_rules` bara där `provider_call_next` inte har körts.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -84,11 +84,11 @@ Returnerar 0 vid framgång.
 
 ## goal_remove
 
-Tar ut ett mål ur en målstyrd mobbtyps mål eller målmål, efter dess klassnamn i vanilla, i varje mobb av typen: de som skapas från och med nu, och de som redan är inlästa från nästa tick. Målet behåller sin plats men startar aldrig, och ett som körs stoppar vid mobbens nästa fullständiga måltick genom sitt eget `stop`. Ett namn som inget vanilla-mål har returnerar `not_found`. Ett namn som typen inte lägger till, eller bara lägger till i vissa tillstånd, som `BreakDoorGoal`, som en zombie bara lägger till när den kan bryta dörrar, godtas och gäller överallt där typen lägger till det, även senare, när ett vapen eller svårighetsgraden ändras. En ändring av ett mål som en tidigare ändring från den här pluginen eller en annan aktiverad plugin redan täcker, med samma prioritet eller med någon av dem på -1, returnerar `conflict`. När pluginen inaktiveras får dess mobbar tillbaka målet vid nästa tick. En typ som styrs av en Brain, som en bybo, och en typ som inte är en mobb returnerar `unsupported`.
+Tar ut ett mål ur en måldriven mobbtyps mål eller målmål, efter dess klassnamn i vanilla, i varje mobb av typen: de som skapas från och med nu, och de som redan är inlästa från nästa tick. Målet behåller sin plats men startar aldrig, och ett som körs stoppar vid mobbens nästa fullständiga måltick genom sitt eget `stop`. Ett namn som inget vanilla-mål har returnerar `not_found`. Ett namn som typen inte lägger till, eller bara lägger till i vissa tillstånd, som `BreakDoorGoal`, som en zombie bara lägger till när den kan bryta dörrar, godtas och gäller överallt där typen lägger till det, även senare, när ett vapen eller svårighetsgraden ändras. En ändring av ett mål som en tidigare ändring från den här pluginen eller en annan aktiverad plugin redan täcker, med samma prioritet eller med någon av dem på -1, returnerar `conflict`. När pluginen inaktiveras får dess mobbar tillbaka målet vid nästa tick. En typ som styrs av en Brain, som en bybo, och en typ som inte är en mobb returnerar `unsupported`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 153 | 1.0 | global, bara inläsningsfasen | `providers` | `providers` | versionstålig |
+| 153 | 1.0 | global, bara laddningsfasen | `providers` | `providers` | versionstålig |
 
 ```c
 int32_t calcite_v1_goal_remove(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, const uint8_t* goal_ptr, size_t goal_len, int32_t priority);
@@ -105,11 +105,11 @@ Returnerar 0 vid framgång.
 
 ## goal_move
 
-Ger ett mål bland en målstyrd mobbtyps mål eller målmål en annan prioritet, efter dess klassnamn i vanilla, i varje mobb av typen, som `goal_remove` tillämpar. Målet behåller sin plats i den ordning typen lägger till sina mål, vilket är den ordning väljaren frågar dem i, så att flytta det till en prioritet som ett annat mål har placerar det före eller efter det målet som typen lade till dem. Som i vanilla tar ett mål bara kontrollerna från ett körande mål med ett större prioritetsnummer, så mål med samma prioritet ersätter inte varandra. Namn, konflikter och resultatet av en inaktivering är som för `goal_remove`.
+Ger ett mål bland en måldriven mobbtyps mål eller målmål en annan prioritet, efter dess klassnamn i vanilla, i varje mobb av typen, som `goal_remove` tillämpar. Målet behåller sin plats i den ordning typen lägger till sina mål, vilket är den ordning väljaren frågar dem i, så att flytta det till en prioritet som ett annat mål har placerar det före eller efter det målet som typen lade till dem. Som i vanilla tar ett mål bara kontrollerna från ett körande mål med ett större prioritetsnummer, så mål med samma prioritet ersätter inte varandra. Namn, konflikter och resultatet av en inaktivering är som för `goal_remove`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 154 | 1.0 | global, bara inläsningsfasen | `providers` | `providers` | versionstålig |
+| 154 | 1.0 | global, bara laddningsfasen | `providers` | `providers` | versionstålig |
 
 ```c
 int32_t calcite_v1_goal_move(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, const uint8_t* goal_ptr, size_t goal_len, int32_t priority, int32_t to);
@@ -127,11 +127,11 @@ Returnerar 0 vid framgång.
 
 ## goal_add
 
-Lägger till ett eget mål för pluginen i en målstyrd mobbtyps mål eller målmål, efter dem som typen lägger till, i varje mobb av typen, som `goal_remove` tillämpar. Dess väljare kör det genom `mob_ai`s åtgärd `goal`, med det returnerade handtaget som mål; inget anspråk på `mob_ai` behövs. Mål som flera pluginer lägger till i en typ kommer i inläsningsordning. En typ med ett pluginmål tickar bara på serverns tråd, aldrig på arbetartrådar, vilket kostar en server med många sådana mobbar en del ticktid. Att ta bort eller flytta mål gör det inte. När pluginen inaktiveras tas målet ut ur dess mobbar vid nästa tick utan ett `stop`-anrop; en mobb som det kördes i släpper sin väg och sitt mål där målet höll de kontrollerna. En typ som styrs av en Brain, som en bybo, och en typ som inte är en mobb returnerar `unsupported`.
+Lägger till ett eget mål för pluginen i en måldriven mobbtyps mål eller målmål, efter dem som typen lägger till, i varje mobb av typen, som `goal_remove` tillämpar. Dess väljare kör det genom `mob_ai`s åtgärd `goal`, med det returnerade handtaget som mål; inget anspråk på `mob_ai` behövs. Mål som flera pluginer lägger till i en typ kommer i laddningsordning. En typ med ett pluginmål tickar bara på serverns tråd, aldrig på arbetartrådar, vilket kostar en server med många sådana mobbar en del ticktid. Att ta bort eller flytta mål gör det inte. När pluginen inaktiveras tas målet ut ur dess mobbar vid nästa tick utan ett `stop`-anrop; en mobb som det kördes i släpper sin väg och sitt mål där målet höll de kontrollerna. En typ som styrs av en Brain, som en bybo, och en typ som inte är en mobb returnerar `unsupported`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 155 | 1.0 | global, bara inläsningsfasen | `providers` | `providers` | versionstålig |
+| 155 | 1.0 | global, bara laddningsfasen | `providers` | `providers` | versionstålig |
 
 ```c
 int32_t calcite_v1_goal_add(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, int32_t priority, uint32_t flags, uint32_t every_tick, uint64_t* out);
@@ -153,7 +153,7 @@ Sätter en mobbtyps straff för en vägtyp, vanillas `setPathfindingMalus`, i va
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 158 | 1.0 | global, bara inläsningsfasen | `providers` | `providers` | versionstålig |
+| 158 | 1.0 | global, bara laddningsfasen | `providers` | `providers` | versionstålig |
 
 ```c
 int32_t calcite_v1_path_malus_set(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t path_type, float malus);
@@ -173,7 +173,7 @@ Ger ett blocktillstånd, även ett eget blocks, den vägtyp som vägsökningen g
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 159 | 1.0 | global, bara inläsningsfasen | `providers` | `providers` | versionstålig |
+| 159 | 1.0 | global, bara laddningsfasen | `providers` | `providers` | versionstålig |
 
 ```c
 int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t path_type);
@@ -192,7 +192,7 @@ Begränsar ett anspråk som stöds till de angivna åtgärderna. Åtgärder utan
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 161 | 1.0 | global, bara inläsningsfasen | `providers` | `providers` | versionstålig |
+| 161 | 1.0 | global, bara laddningsfasen | `providers` | `providers` | versionstålig |
 
 ```c
 int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t ops);
@@ -211,7 +211,7 @@ Erbjuder förhandlad lagring för ett namngivet mål. Värden avvisar ett tomt m
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 169 | 1.0 | global, bara inläsningsfasen | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 169 | 1.0 | global, bara laddningsfasen | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_storage_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t format, uint64_t* out);
@@ -388,7 +388,7 @@ Tar bort eller ändrar ordningen på en namngiven native sensor i en mobbtyp som
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 228 | 1.5 | global, bara inläsningsfasen | `providers` | `providers` | versionstålig |
+| 228 | 1.5 | global, bara laddningsfasen | `providers` | `providers` | versionstålig |
 
 ```c
 int32_t calcite_v1_brain_sensor_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
@@ -408,7 +408,7 @@ Tar bort eller ändrar ordningen på ett namngivet native beteende inom en aktiv
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 229 | 1.5 | global, bara inläsningsfasen | `providers` | `providers` | versionstålig |
+| 229 | 1.5 | global, bara laddningsfasen | `providers` | `providers` | versionstålig |
 
 ```c
 int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);

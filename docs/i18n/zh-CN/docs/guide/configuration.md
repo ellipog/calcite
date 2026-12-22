@@ -11,18 +11,31 @@ Calcite 服务端目录结构与原版服务端一致，且按原版方式解析
 
 原版配置文件，按原版规则解析：优先按 UTF-8 读取，非合法 UTF-8 时回退至 ISO-8859-1，遵循 Java 的转义、续行与注释规则。缺失或解析失败的配置项会使用默认值。
 
-服务端启动时会按原版行为回写该文件，因此新建服务端会生成包含全部原版默认配置项的文件，除换行符外与原版服务端 jar 生成的结果逐字节一致。原版不读取的自定义键会被原样保留。
+服务端启动时会按原版行为回写该文件，因此新建服务端会生成包含全部原版配置项的文件，各项均为原版默认值。唯一的例外是 `white-list`：原版默认为 `true`，Calcite 默认为 `false`（[原因](../../../../../rig/differences/properties-whitelist-default.md)）。原版不读取的自定义键会被原样保留。
 
-Calcite 目前实际读取的配置项如下：
+各配置项的作用如下：
 
 | 配置项 | 说明 |
 | --- | --- |
 | `server-ip`, `server-port` | 监听地址与端口，默认端口为 25565 |
 | `online-mode` | 通过 Mojang 验证玩家账号，默认开启 |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | 服务器列表中展示的状态信息 |
+| `enable-legacy-status`, `status-contact-details` | 是否响应 1.7 之前版本客户端的服务器列表查询（默认开启），以及随状态信息一并发送的联系方式 |
 | `white-list` | 仅允许 `whitelist.json` 中的玩家与管理员加入，默认关闭 |
+| `enforce-whitelist` | 开启或重新加载白名单、或有人被移出白名单时，同时踢出已在线但不在白名单中的玩家。默认关闭 |
 | `level-name`, `level-seed`, `level-type`, `generate-structures` | 世界目录名以及新世界的生成参数 |
+| `generator-settings` | 新建超平坦世界的层与生物群系，JSON 格式，配合 `level-type=minecraft:flat` 使用 |
+| `initial-enabled-packs`, `initial-disabled-packs` | 新世界创建时启用和禁用的数据包，按 ID 列出，用逗号分隔 |
+| `max-world-size` | 世界边界距 0, 0 的最远距离（单位：方块），默认 29999984，这也是最大值 |
 | `gamemode`, `difficulty`, `hardcore` | 支持名称（如 `creative`）或原版数字编号 |
+| `force-gamemode` | 玩家每次加入时都切换为 `gamemode` 指定的模式，默认关闭 |
+| `spawn-protection` | 服务端有管理员时，距出生点多少格以内只有管理员可以建造，默认 16，设为 0 关闭 |
+| `allow-flight` | 不因玩家在生存模式中飞行而将其踢出，默认关闭 |
+| `player-idle-timeout` | 踢出连续这么多分钟没有任何操作的玩家。默认 0，即从不踢出 |
+| `op-permission-level`, `function-permission-level` | 新管理员的权限等级（默认 4）与数据包函数的权限等级（默认 2） |
+| `broadcast-console-to-ops`, `broadcast-rcon-to-ops` | 向管理员告知控制台和 RCON 命令的执行结果，默认开启 |
+| `pause-when-empty-seconds` | 无人在线达到该秒数后暂停世界，默认 60，设为 0 或更小则从不暂停 |
+| `max-chained-neighbor-updates` | 一次变更最多可引发多少次方块更新，默认 1000000，小于 0 则不限制 |
 | `view-distance`, `simulation-distance` | 玩家的视距与世界模拟距离（单位：区块） |
 | `network-compression-threshold`, `rate-limit` | 超过阈值的网络包会被压缩；每秒发包数超过 `rate-limit` 的玩家会被踢出 |
 | `enforce-secure-profile`, `prevent-proxy-connections`, `accepts-transfers` | 与原版一致的签名聊天、代理检测与跨服转移设置 |
@@ -33,9 +46,17 @@ Calcite 目前实际读取的配置项如下：
 | `bug-report-link` | 游戏暂停菜单中“报告漏洞”按钮指向的链接 |
 | `region-file-compression`, `sync-chunk-writes` | 区域文件的压缩与写入同步方式 |
 | `entity-broadcast-range-percentage` | 玩家可见实体的距离百分比（相对于各类实体的默认广播距离） |
-| `max-tick-time` | 单个游戏刻耗时超过该毫秒数时停止服务端并向 `crash-reports/` 写入崩溃报告；设为 `-1` 可关闭 |
+| `max-tick-time` | 单个游戏刻延迟达到该毫秒数时停止服务端并向 `crash-reports/` 写入崩溃报告。默认 60000，设为 `-1` 可关闭 |
+| `enable-rcon`, `rcon.port`, `rcon.password` | 远程控制台。默认关闭，密码为空时也保持关闭。端口为 25575 |
+| `enable-query`, `query.port` | 通过 UDP 响应 GameSpy 4 查询。默认关闭。端口为 25565。是否列出插件由 `calcite.properties` 中的 `query-plugins` 决定 |
+| `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | 管理服务器：监听地址（默认 `localhost`）、端口（0 表示自动选择空闲端口）、客户端登录用的 40 位字母和数字（首次写入该文件时生成）、允许的 Web 来源，以及发送状态通知的间隔秒数（0 表示不发送）。默认关闭 |
+| `management-server-tls-enabled`, `management-server-tls-keystore`, `management-server-tls-keystore-password` | 管理服务器的 TLS，默认开启，使用 PKCS #12 密钥库。密码也可以改放在环境变量 `MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD` 中。仅支持 TLS 1.3（[原因](../../../../../rig/differences/management-server-tls.md)） |
+| `text-filtering-config`, `text-filtering-version` | 用于聊天、告示牌和书的文本过滤服务。版本 0（默认）可用。版本 1，即 Player Safety Service，目前还无法登录 |
+| `allowed-connection-ids` | 仅允许地址带有其中某个 `_id` 值的连接，多个值用逗号分隔。留空则允许所有连接 |
+| `key-rotation-period-seconds` | 登录加密所用密钥的更换间隔（秒），默认 60，设为 0 则每次登录都更换 |
+| `use-native-transport`, `enable-jmx-monitoring` | 在 Calcite 中不起作用：它们用于设置原版的 JVM |
 
-其余原版配置项会按原版格式回写，并随着对应功能在 Calcite 中实装而逐步生效。
+为防范洪水攻击，Calcite 同时最多保持 `max-players` + 256 个游戏连接、32 个 RCON 连接和 32 个管理客户端，超出的连接会被关闭。
 
 ## calcite.properties {#calciteproperties}
 
@@ -129,11 +150,19 @@ Calcite 自身的命令、游戏内提示（热重启与崩溃快捷栏提示、
 Calcite 将同版本更新与跨 Minecraft 大版本升级分开处理：
 
 - `update` 会下载当前 Minecraft 版本对应的最新构建，直接根据 `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` 校验 SHA-256 哈希，将当前二进制及其旁边的 Wasmtime 库备份为 `calcite.prev` 和 `libwasmtime.so.prev`（`wasmtime.dll.prev`、`libwasmtime.dylib.prev`），一并替换为新文件并执行热重启而不踢出玩家（支持 Linux 和 macOS；Windows 会重命名正在运行的 `.exe` 并正常重启）。不带 Wasmtime 库的构建（例如 26.3 的构建）不会改动服务器旁边的库。使用 `update check` 仅检查不安装，`update <tag>` 指定构建，`update rollback` 恢复之前的二进制和库。如果某次更新被中断并已撤销，正在运行的二进制和库已经是更新前的版本，`update rollback` 会提示没有可回滚的更新并保持不变。如果上一次插件更新留下了回滚点，`update rollback` 还会在重启时恢复 `plugins/` 和 `plugins-data/`（见[升级与回滚中的插件](../hosting.md#plugins-across-upgrades-and-rollbacks)）。`update --plugins` 会先检查 `calcite.properties` 选定的插件目录（见[插件目录](#the-plugin-directory)），检查失败则停止更新。目前尚不支持安装插件更新，官方目录的根密钥也尚未内置，因此使用官方目录时只更新 Calcite 本身，并会提示这一点。
-- `upgrade`（或 `upgrade <version>`）用于升级到更新的 Minecraft 版本（不允许降级）。在备份或下载任何内容之前，它会将 `plugins/` 中的每个插件与目标版本对照：`api_version` 中的插件 API 主版本、固定的 `mc_version` 以及固定的 `protocol` 编号。它会列出每个不兼容的插件及原因，并把因目标的插件 API 版本或协议未知而无法检查的插件单独列为一行，然后停止。在 `releases.json` 提供协议之前发布的版本没有协议，因此升级到这类版本时，固定了 `protocol` 的插件总会让升级停止。`upgrade <version> --force` 可强制继续；`--no-plugins` 不会跳过检查。默认会将世界目录备份至 `backups/pre-upgrade-<from>-<timestamp>/`，有插件时还会将 `plugins/` 和 `plugins-data/` 备份至 `backups/pre-upgrade-<from>-<timestamp>-plugins/`（`--no-backup` 可同时跳过两者），随后向玩家发送新版本提示并启动升级后的二进制。插件更新目前还不包含在升级中。执行 `upgrade check` 可列出更新的 Minecraft 版本。
+- `upgrade`（或 `upgrade <version>`）用于升级到更新的 Minecraft 版本（不允许降级）。在备份或下载任何内容之前，它会将 `plugins/` 中的每个插件与目标版本对照：`api_version` 中的插件 API 主版本、固定的 `mc_version` 以及固定的 `protocol` 编号。它会列出每个不兼容的插件及原因，并把因目标的插件 API 版本或协议未知而无法检查的插件单独列为一行，然后停止。在 `releases.json` 提供协议之前发布的版本没有协议，因此升级到这类版本时，固定了 `protocol` 的插件总会让升级停止。`upgrade <version> --force` 可强制继续；`--no-plugins` 不会跳过检查。如果有插件以 WASM 运行，它接着会下载要升级到的版本，并检查这些插件能否都用该版本的 Wasmtime 库编译。只要有一个不能，升级就会停止，`--force` 也不会跳过这项检查。之后默认会将世界目录备份至 `backups/pre-upgrade-<from>-<timestamp>/`，有插件时还会将 `plugins/` 和 `plugins-data/` 备份至 `backups/pre-upgrade-<from>-<timestamp>-plugins/`（`--no-backup` 可同时跳过两者），随后向玩家发送新版本提示并启动升级后的二进制。插件更新目前还不包含在升级中。执行 `upgrade check` 可列出更新的 Minecraft 版本。
 
 Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)）只会更新或升级到 Legacy 构建。若要安装的版本没有 Legacy 归档，`update` 和 `upgrade` 会在备份或下载任何内容之前停止并给出提示，绝不会安装需要 AVX2 的 Standard x86-64-v3 构建。
 
-版本发现通过 `https://calcitemc.com/api/releases.json` 读取，避免共享托管 IP 触发 GitHub API 速率限制；所有归档与校验文件仍直接从 GitHub Releases 下载。可在 `calcite.properties` 中配置 `auto-update=off|check|apply`（默认 `check`）、`auto-update-when=anytime|empty` 和 `auto-upgrade=false`。
+版本发现通过 `https://calcitemc.com/api/releases.json` 读取，避免共享托管 IP 触发 GitHub API 速率限制；所有归档与校验文件仍直接从 GitHub Releases 下载。
+
+`calcite.properties` 中有三项设置控制自动运行：
+
+- `auto-update` 默认为 `check`，有更新的构建时在控制台提示。`apply` 会安装它，`off` 则既不提示也不安装。启动 15 秒后检查一次，此后每 6 小时检查一次。设置了环境变量 `CI` 或 `GITHUB_ACTIONS` 时，自动更新处于关闭状态。
+- `auto-update-when` 默认为 `anytime`。设为 `empty` 时，`apply` 会等到无人在线再进行。
+- `auto-upgrade` 目前还不起作用。要升级到更新的 Minecraft 版本，请使用 `upgrade`。
+
+通过 RCON 执行 `update` 和 `upgrade` 需要 `restart-into-from-rcon=true`；`update check` 和 `upgrade check` 则不需要。
 
 ## 插件 {#plugins}
 
@@ -154,7 +183,7 @@ Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)�
 
 安装 WASM 插件时**二选一**：使用 `plugins/hello.calcite`，zip 根目录只放 `plugin.toml` 和 `plugin.wasm`；或将 `plugins/hello.wasm` 和 `plugins/hello.toml` 放在一起。
 
-默认情况下，未列入 `trusted-plugins` 的插件优先运行包内的 `plugin.wasm`，否则使用匹配的原生库。已列入的插件优先使用与服务端系统匹配的原生库。
+默认情况下，未列入 `trusted-plugins` 的插件优先运行包内的 `plugin.wasm`，没有时使用匹配的原生库。已列入的插件优先使用与服务端操作系统和 CPU 匹配的原生库（例如 `native/linux-x64.so`）。没有匹配的原生库时，如果包内有 `plugin.wasm`，则使用它。
 
 设为 `require-trusted-plugins=true` 会启用严格模式：服务端拒绝加载未列入的预编译原生库，要求在 `plugins/capabilities.toml` 中为高权限能力显式授权，并且只加载受信任原生插件自带的 `data/` 包。此模式下，即使包内有 `plugin.wasm`，未列入名单且带匹配原生构建的插件包也会被拒绝，除非通过 `wasm-plugins` 选择 WASM。
 
@@ -173,9 +202,9 @@ Wasmtime 是共享库，与插件清单无关。加载首个 WASM 插件时，�
 
 插件包内的条目名称不能重复。插件包在磁盘上的大小和解压后的总大小均不得超过 512 MiB。解压后每个条目不得超过 128 MiB，`plugin.toml` 不得超过 1 MiB。原生插件每次调用最多可写入 128 行、64 KiB 的日志，消息内的换行也计入行数。
 
-服务端启动时会并行读取插件，并按依赖关系所需的顺序加载，控制台会显示每个插件的耗时。插件崩溃或超出 `plugin-tick-budget-ms` 时只会停止该插件，不会影响服务端，并写出 `crash-reports/plugin-<时间>-<id>.txt`。在 `plugin-fault-window-seconds` 内出现 `plugin-fault-limit` 次此类故障后，插件会被停用，并在聊天中通知管理员。
+服务端启动时会并行读取插件，并按依赖关系所需的顺序加载，控制台会显示每个插件的耗时。插件的某次调用发生 panic 或超出 `plugin-tick-budget-ms` 时，只会停止这次调用，不会停止服务端，并在 `crash-reports/plugin-<time>-<id>.txt` 中留下报告。在 `plugin-fault-window-seconds` 内出现 `plugin-fault-limit` 次此类故障后，插件会被停用，并在聊天中通知管理员。
 
-预算计算的是插件的调用在其线程上占用的 CPU 时间，因此机器忙于其他工作的时间（例如过载或使用交换空间时）不算在插件头上。实际耗时超过预算的四倍（且不少于 50 ms）时，无论 CPU 时间多少，插件都算超出预算，这样休眠或等待锁、I/O 的插件也会被发现。
+预算计算的是插件的调用在其线程上占用的 CPU 时间，因此机器忙于其他工作的时间（例如过载或使用交换空间时）不算在插件头上。实际耗时超过预算的四倍（且不少于 50 ms）时，无论 CPU 时间多少，插件都算超出预算，这样休眠或等待锁、I/O 的插件也会被发现。如果服务端为守住自身的 tick 截止时间而中止某次调用，而插件的预算尚未用完，该调用的效果会被丢弃，但不计为故障。`plugin-worldgen-budget-ms`（默认 500）是插件生成的区块在每个阶段的预算。
 
 `plugin-terrain-tickets` 限制所有插件共享的待处理和生效中的[地形请求](../plugins/api/world.md#terrain_request)总数，默认值为 16，最小值为 1。每张票据最多等待 100 刻让目标区块完全加载。区块完全加载后，`plugin-terrain-ready-ticks`（默认 100，最小 1）控制票据的保留时长：设为 100 或更小时，会缩短剩余时间但不会延长；设为大于 100 时，会将已加载的区块保持对应刻数。较短的保留时间适合后台生成，但也可能导致插件尚未读取区块，区块就已卸载。调高这两项设置会允许同时生成或保留更多区块，也可能增加内存占用和世界存档大小。
 

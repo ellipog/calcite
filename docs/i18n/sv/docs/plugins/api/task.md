@@ -11,7 +11,7 @@ Fördröjda och upprepade uppgifter som följer sin ägare mellan regioner.
 
 ## task_schedule
 
-Schemalägger en uppgift efter en fördröjning, en gång eller upprepat. Dess fångade värden följer med den, så den överlever att dess ägare flyttar till en annan region. Ett regionalt handtag är preliminärt fram till barriären. Om regioner konkurrerar om de sista platserna vinner lägre region-id:n, och sedan inlämningsordningen. Värden loggar varje avvisat handtag, som blir inaktuellt.
+Schemalägger en uppgift efter en fördröjning, en gång eller upprepat. Dess fångster följer med den, så den överlever att dess ägare flyttar till en annan region. Ett regionalt handtag är preliminärt fram till barriären. Om regioner konkurrerar om de sista platserna vinner lägre region-id:n, och sedan inskickningsordningen. Värden loggar varje avvisat handtag, som blir inaktuellt.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

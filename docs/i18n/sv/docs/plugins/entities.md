@@ -28,7 +28,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Vanliga regionhändelser, uppgifter som följer en spelare och regionkommandon kan fråga efter lokala entiteter och ställa ändringar i kö med `world_write`. Läsningar visar det aktuella återanropets ögonblicksbild, inte dess köade skrivningar. Lyckade skrivningar tillämpas i ordning i slutet av steget; en krasch kastar anropets skrivningar. [Mob-AI](providers.md#mob-ai) och [strid](providers.md#combat) behåller sina leverantörsspecifika regler.
+Vanliga regionhändelser, uppgifter som följer en spelare och regionkommandon kan fråga efter lokala entiteter och ställa ändringar i kö med `world_write`. Läsningar visar det aktuella återanropets ögonblicksbild, inte dess köade skrivningar. Lyckade skrivningar tillämpas i ordning i slutet av steget; en krasch kastar anropets skrivningar. [Mobb-AI](providers.md#mob-ai) och [strid](providers.md#combat) behåller sina leverantörsspecifika regler.
 
 ## Ögonblicksbilder {#snapshots}
 
@@ -49,26 +49,64 @@ Den misslyckas med `stale_handle` för en entitet den inte hittar, och `out_of_r
 
 ## Anrop {#calls}
 
+Varje anrop som tar en entitet kan också misslyckas med `stale_handle` för en som är borta och `bad_handle` för ett handtag som inte är en entitets. Anropen som ändrar något kräver `world_write`, och en entitet som ett anrop spawnar kan ändras senare i samma anrop.
+
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Läser entiteten, som ovan. | `stale_handle`, `out_of_region`. |
-| `entities_in_box(world, box)` | Spelare i anslutningsordning, sedan icke-spelare i ordning efter entitets-id. | `out_of_region`, `bad_argument`. |
-| `entity_spawn(world, kind, at, nbt)` | Ställer en framkallning i kö i den här regionen och returnerar dess handtag. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_remove(entity)` | Tar bort en icke-spelare utan att döda den eller släppa föremål. | `denied`, `stale_handle`, `out_of_region`. |
-| `entity_teleport(entity, to)` | Teleporterar en lokal entitet. En spelares teleport ut ur regionen passerar genom barriären. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_set_velocity(entity, velocity)` | Sätter hastigheten. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_damage(entity, amount, source, attacker)` | Tilldelar skada enligt serverns skaderegler. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_heal(entity, amount)` | Läker upp till maximal hälsa. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_add_effect(entity, effect, duration, amplifier, flags)` | Lägger till en mobeffekt. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_remove_effect(entity, effect)` | Tar bort en mobeffekt. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_nbt_read(entity)` | Entitetens NBT, som `/data get entity` visar den. | `stale_handle`, `out_of_region`. |
-| `entity_nbt_merge(entity, nbt)` | Slår ihop NBT med entiteten, som `/data merge entity` gör. Kräver `world_write`. | `stale_handle`, `out_of_region`, `denied`. |
+| `entities_in_box(world, box)` | Spelare i anslutningsordning, sedan icke-spelare i ordning efter entitets-id. | `out_of_region` där någon av lådans chunkar ligger utanför regionen. `bad_argument` för en låda som är vänd åt fel håll eller över 1024 chunkar. |
+| `entity_spawn(world, kind, at, nbt)` | Ställer en framkallning i kö i den här regionen, som `/summon` gör, och returnerar dess handtag. `nbt` är ett NBT-compound med extra data, eller tomt. | `denied` för en typ som inte kan framkallas, eller en som den fredliga svårighetsgraden inte tillåter. `bad_argument` för en position utanför världen eller `nbt` med `Passengers`. `out_of_region`. `wrong_phase` i ett `mob_ai`-anrop, och i en `"player_death"`-hanterare när dödsfallet sker under entiteternas tick. |
+| `entity_remove(entity)` | Tar bort en icke-spelare utan att döda den eller släppa föremål. | `denied` för en spelare. `out_of_region`. |
+| `entity_teleport(entity, to)` | Teleporterar en lokal entitet. En spelares teleport ut ur regionen passerar genom barriären. | `bad_argument` för en position utanför världen eller en vinkel som inte är ändlig. `bad_handle` eller `stale_handle` för världen. `denied` i en `"player_teleport"`-hanterare. `out_of_region`. |
+| `entity_set_velocity(entity, velocity)` | Sätter hastigheten, i block per tick. | `bad_argument` för en axel som inte är ändlig eller är över 10 åt någotdera hållet. `out_of_region`. |
+| `entity_damage(entity, amount, source, attacker)` | Tilldelar skada enligt serverns skaderegler, som `/damage` gör. `source` är en skadetyp och `attacker` en mobb i den här regionen, eller nollhandtaget för ingen. Ingen spelare krediteras, fast en mobb som en spelare skadade under de senaste 100 tickarna räknas ändå som spelarens dödande. | `bad_argument` för en mängd som är negativ eller inte ändlig, en `source` som inte är en skadetyp, eller en anfallare som är en spelare eller ett tämjt djur med en ägare. `out_of_region`. |
+| `entity_heal(entity, amount)` | Läker upp till maximal hälsa. | `bad_argument` för en mängd som är negativ eller inte ändlig. `out_of_region`. |
+| `entity_add_effect(entity, effect, duration, amplifier, flags)` | Lägger till en mobbeffekt. `duration` är tickar, eller -1 för utan slut. `flags`: 1 omgivningseffekt, 2 visa partiklar, 4 visa ikonen. | `bad_argument` för en varaktighet på 0 eller under -1, en förstärkare utanför 0 till 255 eller en annan flagga. `out_of_region`. |
+| `entity_remove_effect(entity, effect)` | Tar bort en mobbeffekt. | `bad_argument` för något som inte är en mobbeffekt. `out_of_region`. |
+| `entity_nbt_read(entity)` | Entitetens NBT, som `/data get entity` visar den. | `out_of_region`. `budget_exceeded` över 1 MiB. |
+| `entity_nbt_merge(entity, nbt)` | Slår ihop NBT med entiteten, som `/data merge entity` gör. | `denied` för en spelare. `bad_layout` för bytes som inte är en enda NBT-tagg, `bad_argument` för en som inte är ett compound. `out_of_region`. `budget_exceeded` över 1 MiB. |
+
+Ändringarna returnerar också `wrong_phase` där ett anrop inte kan ändra entiteter, som i en behörighetskontroll. I ett `"mob_ai"`-anrop fungerar de som gäller en entitet som redan finns bara på mobben som agerar ([Mobb-AI](providers.md#mob-ai)).
 
 Läsningar inkluderar spelares NBT och egna entiteters bevarade nycklar. Sammanslagningar bevarar entitetens UUID och kan, liksom kommandot, inte ändra spelare. Selektorer godtar registrerade typer, till exempel `@e[type=my_plugin:wisp]`. En bevarad nyckel med samma namn som en egen dataplats ger den platsens värde om den matchar platsens codec.
 
+Den här pluginen får varje mobb inom 8 block från en klocka att glöda när en spelare klickar på klockan:
+
+```calx
+import calcite.{AbiError, BlockBox, BlockPos, Entity, REGISTRY_MOB_EFFECT, RegionCtx, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "bellglow", name: "Bell glow", version: "0.1.0")
+pub struct BellGlow {
+    ring: Ring
+}
+
+const LIVING: u32 = 64
+const PLAYER: u32 = 128
+
+@on("player_interact_block")
+pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let at = e.get<BlockPos>("pos") else return
+    let here = try ctx.player_location(player)
+    let world = World { raw: here.world }
+    let clicked = try ctx.block_state_name(try ctx.block_get(world, at))
+    if not clicked.starts_with("minecraft:bell") { return }
+    let glowing = try ctx.id_resolve(REGISTRY_MOB_EFFECT, String("minecraft:glowing"))
+    let box = BlockBox { min_x: at.x - 8, min_y: at.y - 8, min_z: at.z - 8, max_x: at.x + 8, max_y: at.y + 8, max_z: at.z + 8 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & LIVING == 0 or near.flags & PLAYER != 0 { continue }
+        try ctx.entity_add_effect(Entity { raw: near.entity }, glowing, 200, 0, 0)
+    }
+}
+```
+
+Den kräver `events` och `world_write`. Nära kanten av en region kan lådan nå utanför den, och då misslyckas `entities_in_box` med `out_of_region`.
+
 ## Egna entitetstyper {#custom-entity-types}
 
-En entitetstyp som en plugin [registrerar](registries.md) spawnas av `entity_spawn`, och av `/summon` där den är `summonable`. Dess entitet har en position, en rotation, taggar och resten som varje entitet har, i typens storlek, som kan vara 0 gånger 0. Den rör sig inte av sig själv ännu. När den sparas behåller den varje nyckel som servern inte läser, som pluginens egna. En sparad entitet vars plugin inte är laddad kastas när dess chunk läses in, som vanilla kastar en entitet av en typ den inte känner till.
+En entitetstyp som en plugin [registrerar](registries.md) spawnas av `entity_spawn`, och av `/summon` där den är `summonable`. Dess entitet har en position, en rotation, taggar och resten som varje entitet har, i typens storlek, som kan vara 0 gånger 0. Den stannar där den är om inte typen har ett [`physics`-återanrop](registries.md#callbacks), som flyttar den varje tick. När den sparas behåller den varje nyckel som servern inte läser, som pluginens egna. En sparad entitet vars plugin inte är laddad kastas när dess chunk läses in, som vanilla kastar en entitet av en typ den inte känner till.
 
 En klient som känner till den egna typen genom sin [ommappning](raw-packets.md#registry-remapping) får den typen. Andra klienter ser vanilla-`template` i `add_entity`, eller ingen entitet om den utelämnas. Utan `modded_clients` måste `width`, `height` och `eye_height` vara lika med mallens, annars returnerar registreringen `bad_argument`. En egen `data`-plats inom mallens layout måste använda samma serialiserare på det indexet; platser bortom mallen skickas inte till vanilla-klienter. Sparningar behåller den egna typens id.
 

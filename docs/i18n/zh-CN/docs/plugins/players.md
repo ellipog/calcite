@@ -42,7 +42,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 插件在 `plugin.toml` 中申请 `events`、`player_admin` 和 `world_write` 能力，这些能力在申请后即授予。
 
-更改会排入队列，在处理函数返回时按顺序应用。同一调用中之后的读取已能看到这些更改，因此在 `player_set_game_mode` 之后，`player_game_mode` 立即返回新模式。
+更改会排入队列，在处理函数返回时按顺序应用。同一调用中之后的读取已能看到其中大多数更改，因此在 `player_set_game_mode` 之后，`player_game_mode` 立即返回新模式。经验、前缀和皮肤等例外在下文注明。
 
 ## 区域 {#regions}
 
@@ -80,22 +80,61 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | 发送一条系统消息，`overlay` 为 true 时改为在快捷栏上方显示一行。`text` 是 NBT 文本组件，可由 `Text.component` 生成。`tell` 对其进行了封装。 | `text` 不是 NBT 时返回 `bad_layout`，不是文本组件或超过 1 MiB 时返回 `bad_argument`。玩家正在离开时返回 `stale_handle`。 |
-| `player_teleport(player, to)` | 将玩家移动到某个 `Location`。在本区域内会立即完成。否则在目标处的区块加载后，将玩家移交给目标所在的区域。需要 `world_write`。 | 坐标、yaw 或 pitch 不是有限值，或 X、Z 不在 -30,000,000（含）到 30,000,000（不含）之间，或 Y 不在 -20,000,000（含）到 20,000,000（不含）之间时，返回 `bad_argument`。`to.world` 不是世界时返回 `bad_handle`。世界未加载时返回 `stale_handle`。 |
+| `player_teleport(player, to)` | 将玩家移动到某个 `Location`。在本区域内会立即完成。否则在目标处的区块加载后，将玩家移交给目标所在的区域。需要 `world_write`。 | 坐标、yaw 或 pitch 不是有限值，或 X、Z 不在 -30,000,000（含）到 30,000,000（不含）之间，或 Y 不在 -20,000,000（含）到 20,000,000（不含）之间时，返回 `bad_argument`。`to.world` 不是世界时返回 `bad_handle`。世界未加载，或玩家已死亡、正在重生或正在离开时返回 `stale_handle`。在 `"player_teleport"` 处理函数中返回 `denied`，此时应改为修改事件自己的 `to`。 |
 | `player_teleport_cost(player, to, levels)` | 将消耗 `levels` 级经验的传送请求加入队列。需要 `world_write`。费用为零时与 `player_teleport` 相同。付费传送会再次检查等级并且只在到达时扣费。允许在指定世界内更改坐标。传送取消、目标世界改变、目标区块未加载或移动时等级不足均不扣费。 | 除 `player_teleport` 的错误外，费用为负时返回 `bad_argument`，请求时等级不足返回 `denied`，无法获取经验快照时返回 `wrong_phase`。 |
 | `player_set_game_mode(player, mode)` | 更改游戏模式，与 `/gamemode` 相同。需要 `player_admin`。 | 模式未知时返回 `bad_argument`。 |
 | `player_heal(player, amount)` | 调用成功后为本区域内仍存活的玩家恢复生命值，不超过当前上限。需要 `world_write`。变化通过普通生命值数据包发送。可以从 `item_consumed` 调用。 | 负数或非有限数值返回 `bad_argument`。不会复活已死亡的玩家。 |
-| `player_give_experience(player, points)` | 调用成功后为本区域内仍存活的玩家增加经验值，与 `/xp add <玩家> <点数> points` 相同：等级、经验条和总量会更新并重新发送给客户端。负数 `points` 会扣除经验值，最低到 0。需要 `world_write`。 | 玩家不在此处或没有实体时返回 `stale_handle` 或 `not_found`。 |
+| `player_give_experience(player, points)` | 调用成功后为本区域内仍存活的玩家增加经验值，与 `/xp add <player> <points> points` 相同：等级、经验条和总量会更新并重新发送给客户端。负数 `points` 会扣除经验值，最低到 0。需要 `world_write`。 | 玩家不在此处或没有实体时返回 `stale_handle` 或 `not_found`。 |
 | `player_merchant_reset(player)` | 为玩家打开了交易界面的村民重新生成交易，方式与原版按职业和等级生成村民的首批交易相同，并连同价格显示给玩家。在调用返回时应用，前提是界面仍然打开。需要 `world_write`。哪些村民可以重置由插件决定：先读取 `player_merchant`。 | 没有打开交易界面时返回 `not_found`。流浪商人的返回 `bad_argument`。 |
 | `player_set_abilities(player, abilities)` | 更改玩家能力并发送给客户端。需要 `player_admin`。 | flags 大于 15、不可飞行却在飞行，或速度不在 0 到 1 之间时返回 `bad_argument`。 |
 | `player_kick(player, reason)` | 以某个原因断开玩家的连接。 | `unsupported`。 |
 | `player_transfer(player, server, port)` | 将玩家发送到另一台服务器，与 `/transfer` 相同。发送会排队：发起调用的处理器或回调返回后，`"player_transfer"` 会像 `/transfer` 时一样触发，被取消则不发送。调用方在自己的 `"player_transfer"` 处理器中看到结果。需要 `player_admin`。 | `server` 为空或超过 32767 字节，或端口不在 1 到 65535 之间时返回 `bad_argument`。在 `"player_transfer"` 处理器中返回 `denied`。正在离开的玩家返回 `stale_handle`。 |
 | `player_connection(player)` | 玩家的连接，用于[自定义负载和原始数据包](raw-packets.md)。在 `player_login` 和 `configuration_start` 处理器中，也适用于事件所涉及的、尚未在线的玩家。 | 玩家不在线或正在离开时返回 `stale_handle`。 |
+| `connection_player(connection)` | 反向查找，在网络线程上使用：返回当前调用所针对的连接上的玩家，例如自定义负载的发送者。 | 在网络调用之外，或连接进入游戏之前返回 `wrong_phase`。 |
+
+传送会触发 `"player_teleport"`，并带有其 `cause`：命令、末影珍珠、紫颂果、传送门或插件。
 
 宿主尚未实现：`player_kick`。它返回 `unsupported`。
 
 ## 玩家封禁 {#player-bans}
 
-在全局命令和定时回调中，拥有 `moderation` 权限的插件可用 `player_ban_create` 按 UUID 封禁玩家。临时封禁到期后的首次登录会继续进行其余的访问检查。用 `player_ban_read` 读取当前生效的封禁，再将其条目令牌传给 `player_ban_pardon`，仅在该条封禁仍然生效时解除。
+这些调用需要 `moderation`，并且只能在全局实例的命令和定时回调中运行（在其他地方返回 `wrong_phase`）。它们读取和更改的封禁与 `/ban` 和 `/pardon` 的相同，按 UUID 识别，因此玩家可以离线。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `player_ban_create(uuid, name, expires, reason)` | 在调用返回后封禁玩家。`expires` 以 Unix 毫秒表示，向上取整到整秒，0 表示永久。`reason` 为空时使用服务器自己的原因。 | 名称不是玩家名称、原因超过 4096 字节，或 `expires` 已过去或晚于 9999 年时返回 `bad_argument`。玩家已被封禁，或对其封禁的另一项更改正在等待时返回 `conflict`。 |
+| `player_ban_read(uuid)` | 当前生效的封禁，以 NBT 复合标签表示：`entry`、`name`、`source`、`created`，以及有值时的 `expires` 和 `reason`。不包含本次调用中所做的更改。 | 玩家未被封禁时返回 `not_found`。 |
+| `player_ban_pardon(uuid, entry)` | 解除 `player_ban_read` 所给 `entry` 令牌对应的封禁，因此插件无法解除它没有见过的封禁。令牌在服务器重启之前有效。 | 玩家未被封禁时返回 `not_found`。令牌属于另一条封禁，或另一项更改正在等待时返回 `conflict`。 |
+
+临时封禁结束后的首次登录会继续进行其他检查，例如白名单。
+
+`/tempban` 将某人封禁若干分钟：
+
+```calx
+import calcite.{GlobalCtx, Player}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text, now_millis}
+
+@plugin(id: "tempban", name: "Temporary bans", version: "0.1.0")
+pub struct TempBan {
+    use_tempban: UseTempBan
+    tempban: Tempban
+}
+
+@permission("tempban.use", default: Access.Op, level: 3)
+pub struct UseTempBan {}
+
+@command("tempban", requires: "tempban.use")
+pub fn tempban(ctx: GlobalCtx, who: Player, minutes: i32) -> Text ! Text {
+    if minutes < 1 { fail Text.plain("Give at least one minute.") }
+    let name = try ctx.player_name(who)
+    let until = (try now_millis(ctx)) + i64(minutes) * 60000
+    try ctx.player_ban_create(try ctx.player_uuid(who), name.copy(), until, String("Take a break."))
+    return Text.plain("Banned {name} for {minutes} minutes.")
+}
+```
+
+在线的玩家会被断开连接，并看到原版的封禁消息。
 
 ## 队伍、前缀和管理员等级 {#teams-prefixes-and-operator-levels}
 
@@ -108,23 +147,69 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `team_format(team, color, prefix, suffix)` | 设置队伍的颜色（0 到 15，或 -1 表示重置），以及成员名称前后的标记。其他队伍选项保持不变。队伍不存在时忽略。需要 `world_write`。 | 名称无效、颜色超出范围，或前缀、后缀超过 256 字节时返回 `bad_argument`。 |
 | `player_set_team(player, team)` | 将玩家移入某个队伍，传入 `""` 时将其移出所在队伍。队伍不存在时忽略。需要 `world_write`。 | 名称无效时返回 `bad_argument`。玩家不在线时返回 `stale_handle`。 |
 | `player_set_prefix(player, prefix)` | 在聊天、玩家列表和玩家头顶的标签中，于玩家名称前显示标记，直到用 `""` 清除。它既不改变队伍，也不改变签名聊天。需要 `virtual`。 | 超过 256 字节时返回 `bad_argument`。`stale_handle`。 |
-
-用 `player_prefix(player)` 可从玩家快照中读取当前生效的插件前缀，返回 NBT 文本组件。不包括计分板队伍格式或仍在排队的改动。需要 `[AFK]` 等临时前缀时，请用 `virtual` 能力调用 `player_set_prefix_layer(player, prefix)`。新加的层放在旧层和基础前缀之前。更新时保留位置，传入 `""` 只清除自己的层。玩家断线、插件卸载或成功重载时会移除临时层。
+| `player_set_prefix_layer(player, prefix)` | 作用相同，用于 `[AFK]` 等临时前缀，与基础前缀分开保存。最新的层放在旧层和基础前缀之前。更新某一层时保留其位置，传入 `""` 只清除本插件的层。玩家断开连接，或插件卸载或重载时，层会消失。需要 `virtual`。 | 超过 256 字节时返回 `bad_argument`。`stale_handle`。 |
+| `player_prefix(player)` | 插件给玩家设置的前缀（包括各层），以 NBT 文本组件表示。不包括队伍和仍在排队的更改。 | `stale_handle`。 |
 | `player_set_op_level(player, level)` | 授予玩家 0 到 4 的管理员等级，直到该等级被清除、玩家断开连接或插件卸载。不修改 `ops.json`。需要 `session_op`。 | 不在 0 到 4 之间时返回 `bad_argument`。`stale_handle`。 |
 | `player_clear_op_level(player)` | 移除插件设置的管理员等级，恢复为玩家保存的等级。需要 `session_op`。 | `stale_handle`。 |
 
-`session_op` 从不在申请后授予，即使是受信任的插件也不例外。由管理员在 `plugins/capabilities.toml` 中授予。
+`session_op` 在清单申请后即授予，除非管理员拒绝。设为 `require-trusted-plugins=true` 时，它需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
 
-## 标题、饥饿值与成书
+## 标题、饥饿值与成书 {#titles-food-and-books}
 
-ABI 1.1 中，`player_send_title` 依次发送显示时长（以刻为单位）、副标题和标题。文本使用 NBT 文本组件；传入空字节序列将保留该行。`player_clear_title` 清除两行，也可恢复默认时长。
+这些调用需要 API 1.1 清单，作用于调用方区域中的玩家。
 
-`player_food` 返回饥饿值（0 到 20）和饱和度（0 到当前饥饿值），包括本次调用中的修改。`player_set_food` 需要 `world_write`，会同步客户端，但不会修改消耗度。
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `player_send_title(player, title, subtitle, fade_in, stay, fade_out)` | 依次发送显示时长（以刻为单位）、副标题和标题。各行是 NBT 文本组件。空字节使该行保持原样。 | 时长为负、各时长之和超过 2,147,483,647，或某一行不是文本组件时返回 `bad_argument`。 |
+| `player_clear_title(player, reset)` | 清除两行；`reset` 为 true 时，还会将时长恢复为客户端自己的值。 | `out_of_region`、`stale_handle`。 |
+| `player_food(player)` | 一个 `FoodStatus`：`food`（0 到 20）和 `saturation`（0 到 `food`），包含本次调用中此前所做的更改。 | `out_of_region`、`stale_handle`。 |
+| `player_set_food(player, food, saturation)` | 设置这两个值并通知客户端。消耗度保持不变。需要 `world_write`。 | 超出上述范围时返回 `bad_argument`。 |
+| `player_open_book(player, book)` | 在玩家的屏幕上打开一本成书，但不把书交给玩家。`book` 是一个 NBT 物品堆。客户端不会告知翻页或关闭书本，因此需要玩家确认时请使用[对话框](virtual-objects.md)。需要 `virtual`。 | 物品堆不是带有 `written_book_content` 的 `minecraft:written_book`，或超过 1 MiB 时返回 `bad_argument`。 |
 
-具备 `virtual` 能力时，`player_open_book` 可打开以 NBT 物品形式提供的成书，不改变玩家物品栏。客户端不会发送翻页或关闭通知。若需要玩家确认操作，请使用[对话框](virtual-objects.md)。
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text}
 
-## 临时皮肤
+@plugin(id: "titles", name: "Titles", version: "0.1.0")
+pub struct Titles {
+    arrive: Arrive
+}
 
-用 `player_skin` 读取上次快照中可见的皮肤纹理，用 `player_set_skin` 临时更换外观。玩家本人可能要等到重生或切换维度后才能看到变化。`player_reset_skin` 只会移除当前插件设置的纹理层。
+// Half a second in, three seconds on screen, one second out.
+@on("player_join")
+pub fn arrive(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let title = try Text.parse("<gold>Welcome</gold>").component(ctx)
+    let below = try Text.plain("Type /help to get started").component(ctx)
+    try ctx.player_send_title(player, title, below, 10, 60, 20)
+}
+```
+
+## 只发给一名玩家的声音和粒子 {#sounds-and-particles-for-one-player}
+
+`player_play_sound(player, sound, at, volume, pitch)` 和 `player_particles(player, particle, at, spread, count, speed)` 只发送给该玩家，位置是其所在世界中的一个点，无论距离多远。[世界和方块](worlds-and-blocks.md#sounds-and-particles)中的 `world_play_sound` 和 `world_particles` 发送给某个点附近的所有人，错误也列在那里。
+
+## 装备加成 {#gear-bonuses}
+
+`player_equipment_effects(player, revision, rows)` 根据玩家的穿戴给予效果。它只能在 `"player_equipment_changed"` 处理函数中使用，需要 `world_write`。`rows` 是一个 NBT 复合标签，由效果 ID 和 0 到 255 的放大等级组成，会取代插件之前给予的内容。空复合标签会移除加成。
+
+- 最多八个效果，可选 `speed`、`haste`、`strength`、`jump_boost`、`resistance`、`fire_resistance`、`water_breathing`、`night_vision`、`slow_falling` 和 `dolphins_grace`，每个前面都要加上 `minecraft:`。
+- 装备变化、玩家死亡或断开连接，以及插件重载时，这些效果会结束。它们从不保存。
+- 在其他处理函数中返回 `wrong_phase`，玩家不是事件中的玩家时返回 `denied`，`revision` 过旧或事件带有 `unavailable` 时返回 `conflict`，使用其他效果或放大等级时返回 `bad_argument`。
+
+SDK 的[装备辅助函数](inventories.md#equipment-sets-and-stats)根据套装加成构建 `rows`。
+
+## 临时皮肤 {#temporary-skins}
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `player_skin(player)` | 其他人看到的皮肤，以 NBT 复合标签表示，带有字符串 `value`，可能还有 `signature`；默认皮肤为空复合标签。不包含仍在排队的更改。 | `stale_handle`。 |
+| `player_set_skin(player, skin)` | 显示另一套皮肤，格式相同。每个插件有一层，最新的在最上面。需要 `virtual`。 | `value` 超过 8192 字节、`signature` 超过 1024 字节、`value` 不是带有 `SKIN` 的 base64 纹理属性，或纹理不在 `textures.minecraft.net` 上时返回 `bad_argument`。 |
+| `player_reset_skin(player)` | 只移除本插件的层。需要 `virtual`。 | `stale_handle`。 |
+
+账号不会改变；玩家断开连接，或插件卸载或重载时，层会消失。其他人要稍后才能看到新皮肤，因为服务器限制重新发送皮肤的频率。玩家本人在重生或切换维度后看到它。如果纹理的签名未通过验证，客户端可以拒绝该纹理。
+
+`kit.player_head(ctx, player)` 以物品堆的 NBT 形式返回一个玩家头颅，带有其他人看到的皮肤。
 
 参考文档（英文）：[player](../../../../../docs/plugins/api/player.md)。

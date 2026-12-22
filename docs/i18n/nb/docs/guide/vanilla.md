@@ -23,7 +23,7 @@ Hvordan riggen virker, og hvordan du kjører den, står i [README-filen dens](..
 
 Verdener kan flyttes begge veier. Calcite leser og skriver vanilla-formatet, med regionfilene, `level.dat`, spillerdata og resten, så en verden kan flyttes fra vanilla til Calcite og tilbake. Ta sikkerhetskopi likevel, for Calcite er ikke utgitt ennå.
 
-Calcite oppgraderer en verden som er lagret med 1.16 eller nyere, på samme måte som vanilla gjør. En verden fra en eldre versjon må gjennom vanilla først.
+Calcite oppgraderer en verden fra en eldre versjon på samme måte som vanilla gjør, med vanillas datafikser fra 1.9 og oppover. Alt som er eldre, leser den som om det var fra 1.9, akkurat som vanilla. En verden som fortsatt er i McRegion-formatet, fra før 1.2, åpnes ikke.
 
 ## Datapacks {#data-packs}
 
@@ -31,7 +31,7 @@ Datapackene til en verden, i `datapacks`-mappen dens, lastes inn slik vanilla la
 
 ## Bevisste forskjeller {#deliberate-differences}
 
-Hvert sted der Calcite med vilje gjør noe annet enn vanilla, står på listen, sammen med testene i riggen det gjelder. Slik skjuler en rettelse aldri en feil, og en feil blir aldri godkjent som en rettelse. Hver forskjell er en `bug` i vanilla som Calcite retter, en `exploit` som Calcite tetter, at Calcite sier hva det er (`identity`), eller at vanilla avhenger av JVM-en eller systemet sitt (`platform`).
+Hvert sted der Calcite med vilje gjør noe annet enn vanilla, står på listen, sammen med testene i riggen det gjelder. Slik skjuler en rettelse aldri en feil, og en feil blir aldri godkjent som en rettelse. Hver forskjell er en `bug` i vanilla som Calcite retter, en `exploit` som Calcite tetter, en `feature` der Calcite gjør mer enn vanilla, at Calcite sier hva det er (`identity`), en snarvei som spillerne ikke kan merke, men som riggen kan (`performance`), eller at vanilla avhenger av JVM-en eller systemet sitt (`platform`).
 
 <!-- differences -->
 

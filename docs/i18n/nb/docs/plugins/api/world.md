@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `name` | `str` | Den nye dimensjonens ID i pluginens navnerom. |
-| `settings` | `bytes` | En NBT-compound med strengene `dimension_type` og `generator` (ID for støyinnstillinger i vanilla), `seed` som long og eventuelt strengene `storage` (standard er `anvil`) og `source` (navn på en Anvil-mal, bare brukt hvis målet ikke finnes). |
+| `settings` | `bytes` | En NBT-compound med strengene `dimension_type` og `generator` (ID for støyinnstillinger i vanilla), `seed` som long og eventuelt strengene `storage` (standard er `anvil`, ellers navnet fra en plugins `storage_claim`) og `source` (navn på en Anvil-mal, bare brukt med `anvil` og hvis målet ikke finnes). |
 
 Resultat: [`handle:world`](README.md#handles). Verdenen som venter på å bli åpnet.
 
@@ -323,7 +323,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_snapshot
 
-Laster ut en tom, dynamisk Anvil-verden med varig lagring og erstatter det eneste øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Åpne verdenen på nytt etter navn når operasjonen er ferdig.
+Laster ut en tom, dynamisk Anvil-verden med varig lagring og erstatter det eneste øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Åpne verdenen på nytt etter navn når operasjonen er ferdig. Gir `unsupported` når `rescue-journal` er på, og det er standard.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_rollback
 
-Laster ut en tom, dynamisk Anvil-verden og gjenoppretter øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Åpne verdenen på nytt etter navn når operasjonen er ferdig.
+Laster ut en tom, dynamisk Anvil-verden og gjenoppretter øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Åpne verdenen på nytt etter navn når operasjonen er ferdig. Gir `unsupported` når `rescue-journal` er på, og det er standard.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_delete
 
-Laster ut og sletter en tom, dynamisk Anvil-verden og øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Malen forblir uendret.
+Laster ut og sletter en tom, dynamisk Anvil-verden og øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Malen forblir uendret. Gir `unsupported` når `rescue-journal` er på, og det er standard.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -418,7 +418,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_restore
 
-Setter i kø en betinget gjenoppretting av relaterte blokker, gjenstander på bakken og spillerplasser. Krever også `action_audit` og et abonnement på `world_restore_result`. Når neste tick starter, sammenligner serveren hver blokk, gjenstand og plass planen forventer med verdenen, og endrer så alt eller ingenting. Returnerer `conflict` for en plan som ville etterlate mer av en gjenstand enn den finner, `bad_argument` for en ugyldig plan eller flagg som ville latt en beholder miste innholdet, `out_of_region` for en blokk utenfor regionen til kallet, `budget_exceeded` over 4 096 oppføringer eller 1 MiB i ett kall eller med 256 gjenopprettinger som venter, og `wrong_phase` der `block_set` ville gjort det.
+Setter i kø en betinget gjenoppretting av relaterte blokker, items på bakken og spillerplasser. Krever også `action_audit` og et abonnement på `world_restore_result`. Når neste tick starter, sammenligner serveren hver blokk, hvert item og hver plass planen forventer med verdenen, og endrer så alt eller ingenting. Returnerer `conflict` for en plan som ville etterlate mer av et item enn den finner, `bad_argument` for en ugyldig plan eller flagg som ville latt en beholder miste innholdet, `out_of_region` for en blokk utenfor regionen til kallet, `budget_exceeded` over 4 096 oppføringer eller 1 MiB i ett kall eller med 256 gjenopprettinger som venter, og `wrong_phase` der `block_set` ville gjort det.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -437,7 +437,7 @@ Resultat: `i64`. Et forespørselsnummer som gjelder for denne pluginen. Bare `wo
 
 ## world_changes_watch
 
-Angir hva denne pluginen overvåker av endringer i en verden. Så lenge en plugin overvåker, lagrer serveren hver endring av en blokk, og når det er bedt om det, av innholdet i beholdere og andre blokkenheter og av det som skjer med hver gjenstand på bakken, uansett hva som gjorde den, i rekkefølgen de skjedde. Det starter ved neste tick, erstatter det pluginen overvåket der før, beholdes ved omlasting og slutter når pluginen lastes ut eller slås av. Les endringene med `world_changes_read`.
+Angir hva denne pluginen overvåker av endringer i en verden. Så lenge en plugin overvåker, lagrer serveren hver endring av en blokk, og når det er bedt om det, av innholdet i beholdere og andre blokkentiteter og av det som skjer med hver gjenstand på bakken, uansett hva som gjorde den, i rekkefølgen de skjedde. Det starter ved neste tick, erstatter det pluginen overvåket der før, beholdes ved omlasting og slutter når pluginen lastes ut eller slås av. Les endringene med `world_changes_read`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -450,7 +450,7 @@ int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t ki
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `kinds` | `u32` | 1 for blokker, pluss 2 for plasser i beholdere og blokkenhetsdata og 4 for gjenstander på bakken, eller 0 for å stoppe. |
+| `kinds` | `u32` | 1 for blokker, pluss 2 for plasser i beholdere og blokkentitetsdata og 4 for gjenstander på bakken, eller 0 for å stoppe. |
 
 Returnerer 0 når kallet lykkes.
 
@@ -470,13 +470,13 @@ int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
 | `from` | `i64` | Nummeret på den første endringen som skal leses, fra forrige side, eller 0 for den eldste. |
-| `most` | `i32` | Høyst så mange endringer, fra 1 til 16 384. En side er høyst 1 MiB. |
+| `most` | `i32` | Høyst så mange endringer, fra 1 til 16 384. En side er høyst 1 MiB, eller én større endring alene. |
 
-Resultat: `bytes`. Little-endian: `i64`-nummeret å lese videre fra, `i64`-nummeret til den første endringen her, antall tapte (`i64`), antall som venter (`i64`), og `i32`-antallene endringer og årsaker. Hver endring er 56 byte: spilltid `i64`, x, y, z `i32`, gammel og ny blokktilstand `u32`, plass `i32` eller -1, slag `i32` (0 en blokk, 1 blokkenhetsdata, 2 en plass, 3 en gjenstand som havner i verdenen, 4 tatt av en spiller, mob eller trakt, 5 slått sammen med en annen, 6 tapt), indeksen `i32` til årsaken, lengdene `i32` på dataene før og etter, og 8 nullbyte. Hver årsak er årsaken `i32`, flagg `i32` (1 har en aktør, 2 har et sted), aktørens UUID som to `i64`, x, y, z `i32` den kom fra, og så enhetstypen og plugin-ID-en, hver med lengde `i32` og UTF-8. Deretter følger dataene før og etter for hver endring, i rekkefølge, som NBT. For en gjenstand er dataene før i stedet dens UUID og UUID-en til den den ble slått sammen med, eller nuller, hver som to `i64`, og dataene etter er stabelen. Årsakene er de i `world_guards_set`, samt 0 noe annet, 1 en spiller, 2 en plugin, 3 en kommando, 19 en trakt, 28 redstone, 29 en portal og 30 en gjenstand som lå for lenge.
+Resultat: `bytes`. Little-endian: `i64`-nummeret å lese videre fra, `i64`-nummeret til den første endringen her, antall tapte (`i64`), antall som venter (`i64`), og `i32`-antallene endringer og årsaker. Hver endring er 56 byte: spilltid `i64`, x, y, z `i32`, gammel og ny blokktilstand `u32`, plass `i32` eller -1, slag `i32` (0 en blokk, 1 blokkentitetsdata, 2 en plass, 3 en gjenstand som havner i verdenen, 4 tatt av en spiller, mob eller trakt, 5 slått sammen med en annen, 6 tapt), indeksen `i32` til årsaken, lengdene `i32` på dataene før og etter, og 8 nullbyte. Hver årsak er årsaken `i32`, flagg `i32` (1 har en aktør, 2 har et sted), aktørens UUID som to `i64`, x, y, z `i32` den kom fra, og så entitetstypen og plugin-ID-en, hver med lengde `i32` og UTF-8. Deretter følger dataene før og etter for hver endring, i rekkefølge, som NBT. For en gjenstand er dataene før i stedet dens UUID og UUID-en til den den ble slått sammen med, eller nuller, hver som to `i64`, og dataene etter er stabelen. Årsakene er de i `world_guards_set`, samt 0 noe annet, 1 en spiller, 2 en plugin, 3 en kommando, med spilleren som kjørte den som aktør, 19 en trakt, 28 redstone, 29 en portal og 30 en gjenstand som lå for lenge.
 
 ## world_guards_set
 
-Erstatter boksene i en verden denne pluginen beskytter. Serveren avviser selv det en boks nekter, uten å kalle pluginen, på hver tråd som kjører verdenen, og fortsetter med det om pluginen slås av etter en feil eller av budsjettet. Boksene gjelder fra neste tick til de erstattes eller pluginen lastes ut; en omlasting beholder dem. Blant en plugins bokser avgjør den med høyest prioritet som sier noe om en årsak, og en avvisning vinner ved likhet; ingen boks kan tillate det en annen plugins boks avviser. Årsakene en boks kan nevne, er 4 TNT, 5 creepere, 6 ildkuler, 7 wither, 8 andre eksplosjoner, 9 ild som sprer seg, 10 ild som brenner bort blokker, 11 lava som tenner ild, 12 lyn, 13 vann, 14 lava, 15 lava eller vann som blir til stein eller is, 16 stempler, 17 fallende blokker, 18 utskytere, 20 mobber, 21 vekst, 22 gress, sopp og sculk som sprer seg, 23 løv, koraller, gress og nylium som dør, 24 snø og is som dannes, 25 snø og is som smelter, 26 dyrket jord som tørker, og 27 kobber som anløper. Fire til er ikke blokkendringer: 32 en spiller som skader en annen når en av dem er i boksen, 33 mobber som dukker opp av seg selv eller fra en mobskaper, 34 all skade på en spiller, og 35 rammer, malerier, rustningsstativer, fartøyer og End-krystaller som skades av et prosjektil, en mob eller en eksplosjon. Resten er det spillere gjør, som en boks avviser for alle andre enn medlemmene: 36 å ødelegge blokker, det som henger, stativer og fartøyer, 37 å plassere eller endre dem, 38 å bruke dører, knapper, spaker, senger og arbeidsbenker, 39 å åpne det som holder gjenstander, selv om boka på en lesepult kan leses, 40 å bruke mobber og fartøyer, 41 å skade dyr, 42 å skade monstre, 43 å tråkke ned dyrket jord, skilpaddeegg og is, og 44 trykkplater og snubletråder. En eksplosjon en boks avviser, sparer også rammene, maleriene, stativene, fartøyene og gjenstandene på bakken i den. Returnerer `bad_argument` for en feilformet boks eller en annen årsak.
+Erstatter boksene i en verden denne pluginen beskytter. Serveren avviser selv det en boks nekter, uten å kalle pluginen, på hver tråd som kjører verdenen, og fortsetter med det om pluginen slås av etter en feil eller av budsjettet. Boksene gjelder fra neste tick til de erstattes eller pluginen lastes ut; en omlasting beholder dem. Blant en plugins bokser avgjør den med høyest prioritet som sier noe om en årsak, og en avvisning vinner ved likhet; ingen boks kan tillate det en annen plugins boks avviser. Årsakene en boks kan nevne, er 4 TNT, 5 creepere, 6 ildkuler, 7 wither, 8 andre eksplosjoner, 9 ild som sprer seg, 10 ild som brenner bort blokker, 11 lava som tenner ild, 12 lyn, 13 vann, 14 lava, 15 lava eller vann som blir til stein eller is, 16 stempler, 17 fallende blokker, 18 utskytere, 20 mobber, 21 vekst, også med beinmel, 22 gress, sopp og sculk som sprer seg, 23 løv, koraller, gress og nylium som dør, 24 snø og is som dannes, 25 snø og is som smelter, 26 dyrket jord som tørker, og 27 kobber som anløper. Fire til er ikke blokkendringer: 32 en spiller som skader en annen når en av dem er i boksen, 33 mobber som dukker opp av seg selv eller fra en mobskaper, 34 all skade på en spiller, og 35 rammer, malerier, rustningsstativer, fartøyer og End-krystaller som skades av et prosjektil, en mob eller en eksplosjon. Resten er det spillere gjør, som en boks avviser for alle andre enn medlemmene: 36 å ødelegge blokker, det som henger, stativer og fartøyer, 37 å plassere eller endre dem, 38 å bruke dører, knapper, spaker, senger og arbeidsbenker, 39 å åpne det som holder gjenstander, selv om boka på en lesepult kan leses, 40 å bruke mobber og fartøyer, 41 å skade dyr, 42 å skade monstre, 43 å tråkke ned dyrket jord, skilpaddeegg og is, og 44 trykkplater og snubletråder. En eksplosjon en boks avviser, sparer også rammene, maleriene, stativene, fartøyene og gjenstandene på bakken i den. Returnerer `bad_argument` for en feilformet boks eller en annen årsak.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -489,13 +489,13 @@ int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t*
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `boxes` | `bytes` | Little-endian, høyst 1 MiB, eller ingenting for ikke å beskytte noe. Først antallene `u32` av bokser, grupper, hjørner og meldinger, gruppen `u32` ingen boks avviser, og 4 nullbyte. Så 72 byte per boks: laveste x, y, z `i32`, høyeste x, y, z `i32`, begge inne i boksen, prioriteten `i32`, gruppen `u32` av medlemmer, indeksen `u32` til første hjørne i polygonet den er skåret til og antallet `u32` hjørner, 3 til 1 024, eller 0 for hele boksen, meldingen `u32` en avvist spiller får se, 4 nullbyte og så tre `u64`-masker med én bit per årsak, `1 << årsak`: de nektede, de tillatte og de som nektes bare når de kommer utenfra, som ikke kan være 36 eller mer. Deretter hver gruppe, et antall `u32`, 4 nullbyte og spillernes UUID-er som to `i64`; hvert hjørne, x, z `i32`; og hver melding, en lengde `u32` og UTF-8. Grupper og meldinger telles fra 1, og 0 er ingen. |
+| `boxes` | `bytes` | Little-endian, høyst 65 536 bokser og 8 MiB, eller ingenting for ikke å beskytte noe. Først antallene `u32` av bokser, grupper, hjørner og meldinger, gruppen `u32` ingen boks avviser, og 4 nullbyte. Så 72 byte per boks: laveste x, y, z `i32`, høyeste x, y, z `i32`, begge inne i boksen, prioriteten `i32`, gruppen `u32` av medlemmer, indeksen `u32` til første hjørne i polygonet den er skåret til og antallet `u32` hjørner, 3 til 1 024, eller 0 for hele boksen, meldingen `u32` en avvist spiller får se, 4 nullbyte og så tre `u64`-masker med én bit per årsak, `1 << årsak`: de nektede, de tillatte og de som nektes bare når de kommer utenfra, som ikke kan være 36 eller mer. Deretter hver gruppe, et antall `u32`, 4 nullbyte og spillernes UUID-er som to `i64`; hvert hjørne, x, z `i32`; og hver melding, en lengde `u32` og UTF-8. Grupper og meldinger telles fra 1, og 0 er ingen. |
 
 Returnerer 0 når kallet lykkes.
 
 ## world_edit
 
-Setter en redigering av et hvilket som helst antall blokker, biomer og enheter hvor som helst i en verden i kø. Den starter ved neste tick, endrer blokkene i oppgitt rekkefølge, høyst `rate` per tick, laster chunkene den trenger når den når dem, og fortsetter selv om pluginen lastes ut. Blokker som erstattes, slipper ingenting, uansett hva de inneholder. En blokk som ikke er den forventede, blir stående og telles som en konflikt. Følg den og hent radene som angrer den med `world_edit_read`. Serverens endringer viser pluginen og `actor` som årsak. En redigering som pågår når serveren stopper, fullføres ikke senere. Returnerer `budget_exceeded` med 64 MiB av pluginens redigeringer og angrerader i verdenen, og `bad_argument` for feilformede rader, en ukjent blokktilstand eller en høyde utenfor verdenen.
+Setter en redigering av et hvilket som helst antall blokker, biomer og entiteter hvor som helst i en verden i kø. Den starter ved neste tick, endrer blokkene i oppgitt rekkefølge, høyst `rate` per tick, laster chunkene den trenger når den når dem, og fortsetter selv om pluginen lastes ut. Blokker som erstattes, slipper ingenting, uansett hva de inneholder. En blokk som ikke er den forventede, blir stående og telles som en konflikt. Følg den og hent radene som angrer den med `world_edit_read`. Serverens endringer viser pluginen og `actor` som årsak. En redigering som pågår når serveren stopper, fullføres ikke senere, og en som ikke får plass til flere angrerader, stopper der. Returnerer `budget_exceeded` med 64 MiB av pluginens redigeringer og angrerader i verdenen, og `bad_argument` for feilformede rader, en ukjent blokktilstand eller en høyde utenfor verdenen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -512,7 +512,7 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | `rate` | `i32` | Høyst så mange blokker per tick, fra 1 til 65 536. Redigeringene i en verden deler 65 536. |
 | `actor_most` | `i64` | Den mest signifikante halvdelen av UUID-en til spilleren den er for, eller 0. |
 | `actor_least` | `i64` | Den minst signifikante halvdelen, eller 0. |
-| `rows` | `bytes` | Blokkene, little-endian: x, y, z `i32`, tilstanden `u32` som forventes der nå, eller 0xFFFFFFFF for hvilken som helst, tilstanden `u32` som skal settes, og så lengden `i32` på blokkenhetens data og disse dataene som et NBT-compound. En negativ lengde er en annen slags rad: -1 setter en linje med blokker, fulgt av antallet `i32` østover; -2 setter et biom, der tilstanden er biomets register-ID, i så mange celler på 4 x 4 x 4 oppover som `i32` etter den sier; -3 legger til en enhet, fulgt av lengden `i32` på dens NBT og selve NBT-en; og -4 fjerner en enhet, fulgt av dens UUID som to `i64`. |
+| `rows` | `bytes` | Blokkene, little-endian: x, y, z `i32`, tilstanden `u32` som forventes der nå, eller 0xFFFFFFFF for hvilken som helst, tilstanden `u32` som skal settes, og så lengden `i32` på blokkentitetens data og disse dataene som et NBT-compound. En negativ lengde er en annen slags rad: -1 setter en linje med blokker, fulgt av antallet `i32` østover; -2 setter et biom, der tilstanden er biomets register-ID, i så mange celler på 4 x 4 x 4 oppover som `i32` etter den sier; -3 legger til en entitet, fulgt av lengden `i32` på dens NBT og selve NBT-en; og -4 fjerner en entitet og alt som rir på den unntatt spillere, fulgt av dens UUID som to `i64`. |
 
 Resultat: `i64`. Nummeret på redigeringen.
 
@@ -533,7 +533,7 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
 | `edit` | `i64` | Nummeret på redigeringen. |
 | `from` | `i64` | Hvor mange angrerader som skal hoppes over, fra forrige side, eller 0. |
-| `most` | `i32` | Høyst så mange angrerader, fra 0 til 65 536. En side er høyst 1 MiB. |
+| `most` | `i32` | Høyst så mange angrerader, fra 0 til 65 536. En side er høyst 1 MiB, eller én større rad alene. |
 
 Resultat: `bytes`. Little-endian: tilstanden `i32` (0 venter, 1 pågår, 2 ferdig, 3 stoppet), 4 nullbyte, og så som `i64` antall blokker gjennomgått, alle blokkene, de endrede, konflikter, de som mislyktes, hvor mange angrerader som skal hoppes over neste gang, og hvor mange det er i alt. Så følger angreradene slik `world_edit` tar dem.
 
@@ -572,7 +572,7 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
 | `box` | [`layout:BlockBox`](types.md#blockbox) | Boksen, med begge hjørnene i den. |
-| `kinds` | `u32` | Hva som kopieres i tillegg til blokker og blokkenhetsdata: 1 for biomer, 2 for enheter unntatt spillere. |
+| `kinds` | `u32` | Hva som kopieres i tillegg til blokker og blokkentitetsdata: 1 for biomer, 2 for entiteter unntatt spillere. |
 | `rate` | `i32` | Det meste av blokker å lese per tick, fra 1 til 65 536. Redigeringer og kopier i en verden deler 65 536. |
 
 Resultat: `i64`. Nummeret på kopien, som for en redigering.

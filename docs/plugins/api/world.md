@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | The new dimension's ID, in the plugin's namespace. |
-| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (defaults to `anvil`), and optional string `source` (an Anvil template name, used only when the destination does not exist). |
+| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (`anvil` by default, or the name of a plugin's `storage_claim`), and optional string `source` (an Anvil template name, used only with `anvil` and when the destination does not exist). |
 
 Result: [`handle:world`](README.md#handles). The pending world.
 
@@ -323,7 +323,7 @@ Returns 0 on success.
 
 ## world_snapshot
 
-Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion.
+Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion. Returns `unsupported` while `rescue-journal` is on, which is the default.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ Returns 0 on success.
 
 ## world_rollback
 
-Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion.
+Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion. Returns `unsupported` while `rescue-journal` is on, which is the default.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ Returns 0 on success.
 
 ## world_delete
 
-Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call after `pending`. The template is unchanged.
+Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call after `pending`. The template is unchanged. Returns `unsupported` while `rescue-journal` is on, which is the default.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -470,13 +470,13 @@ int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
 | `from` | `i64` | The number of the first change to read, from the last page, or 0 for the oldest kept. |
-| `most` | `i32` | The most changes to read, from 1 to 16,384. A page is at most 1 MiB. |
+| `most` | `i32` | The most changes to read, from 1 to 16,384. A page is at most 1 MiB, or one larger change alone. |
 
-Result: `bytes`. Little-endian: the `i64` number to read from next, the `i64` number of the first change here, the `i64` count missed, the `i64` count still waiting, and the `i32` counts of changes and causes. Each change is 56 bytes: `i64` game time, `i32` x, y and z, `u32` old and new block states, `i32` slot or -1, `i32` kind (0 a block, 1 block entity data, 2 a slot, 3 an item dropped into the world, 4 taken by a player, mob or hopper, 5 joined to another, 6 lost), `i32` index of its cause, `i32` lengths of its data before and after, and 8 zero bytes. Each cause is the `i32` cause, `i32` flags (1 has an actor, 2 has a place), the actor's UUID as two `i64`s, `i32` x, y and z it came from, then the entity type and the plugin ID, each an `i32` length and UTF-8. Every change's data before and after follows, in order, as NBT. An item's before is instead its UUID and that of the one it joined, or zeros, each as two `i64`s, and its after the stack. Causes are those of `world_guards_set`, and 0 something else, 1 a player, 2 a plugin, 3 a command, 19 a hopper, 28 redstone, 29 a portal and 30 an item that lay too long.
+Result: `bytes`. Little-endian: the `i64` number to read from next, the `i64` number of the first change here, the `i64` count missed, the `i64` count still waiting, and the `i32` counts of changes and causes. Each change is 56 bytes: `i64` game time, `i32` x, y and z, `u32` old and new block states, `i32` slot or -1, `i32` kind (0 a block, 1 block entity data, 2 a slot, 3 an item dropped into the world, 4 taken by a player, mob or hopper, 5 joined to another, 6 lost), `i32` index of its cause, `i32` lengths of its data before and after, and 8 zero bytes. Each cause is the `i32` cause, `i32` flags (1 has an actor, 2 has a place), the actor's UUID as two `i64`s, `i32` x, y and z it came from, then the entity type and the plugin ID, each an `i32` length and UTF-8. Every change's data before and after follows, in order, as NBT. An item's before is instead its UUID and that of the one it joined, or zeros, each as two `i64`s, and its after the stack. Causes are those of `world_guards_set`, and 0 something else, 1 a player, 2 a plugin, 3 a command, with the player who ran it as its actor, 19 a hopper, 28 redstone, 29 a portal and 30 an item that lay too long.
 
 ## world_guards_set
 
-Replaces the boxes of a world this plugin guards. The server refuses what a box denies by itself, without calling the plugin, on every thread that ticks the world, and goes on doing so if the plugin is disabled by a fault or its budget. The boxes hold from the next tick until they're replaced or the plugin unloads; a reload keeps them. Among a plugin's boxes the highest priority that says anything of a cause decides, and a refusal wins a tie; no plugin's box can allow what another's refuses. The causes a box may name are 4 TNT, 5 creepers, 6 fireballs, 7 the wither, 8 other explosions, 9 fire spreading, 10 fire burning blocks away, 11 lava lighting fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17 falling blocks, 18 dispensers, 20 mobs, 21 growth, 22 grass, mushrooms and sculk spreading, 23 leaves, coral, grass and nylium dying, 24 snow and ice forming, 25 snow and ice melting, 26 farmland drying and 27 copper weathering. Four more aren't changes of a block: 32 a player hurting another where either is in the box, 33 mobs spawning by themselves or from a spawner, 34 a player being hurt at all, and 35 item frames, paintings, armor stands, vehicles and end crystals being hurt by a projectile, a mob or an explosion. The rest are what players do, which a box refuses all but its members: 36 breaking blocks, hanging entities, stands and vehicles, 37 placing or altering them, 38 using doors, buttons, levers, beds and workstations, 39 opening what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41 hurting animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, and 44 pressure plates and tripwires. An explosion a box refuses also leaves the item frames, paintings, stands, vehicles and dropped items in it. Returns `bad_argument` for a malformed box or any other cause.
+Replaces the boxes of a world this plugin guards. The server refuses what a box denies by itself, without calling the plugin, on every thread that ticks the world, and goes on doing so if the plugin is disabled by a fault or its budget. The boxes hold from the next tick until they're replaced or the plugin unloads; a reload keeps them. Among a plugin's boxes the highest priority that says anything of a cause decides, and a refusal wins a tie; no plugin's box can allow what another's refuses. The causes a box may name are 4 TNT, 5 creepers, 6 fireballs, 7 the wither, 8 other explosions, 9 fire spreading, 10 fire burning blocks away, 11 lava lighting fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17 falling blocks, 18 dispensers, 20 mobs, 21 growth, by bone meal too, 22 grass, mushrooms and sculk spreading, 23 leaves, coral, grass and nylium dying, 24 snow and ice forming, 25 snow and ice melting, 26 farmland drying and 27 copper weathering. Four more aren't changes of a block: 32 a player hurting another where either is in the box, 33 mobs spawning by themselves or from a spawner, 34 a player being hurt at all, and 35 item frames, paintings, armor stands, vehicles and end crystals being hurt by a projectile, a mob or an explosion. The rest are what players do, which a box refuses all but its members: 36 breaking blocks, hanging entities, stands and vehicles, 37 placing or altering them, 38 using doors, buttons, levers, beds and workstations, 39 opening what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41 hurting animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, and 44 pressure plates and tripwires. An explosion a box refuses also leaves the item frames, paintings, stands, vehicles and dropped items in it. Returns `bad_argument` for a malformed box or any other cause.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -489,13 +489,13 @@ int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t*
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
-| `boxes` | `bytes` | Little-endian, at most 1 MiB, or none to guard nothing. First the `u32` counts of boxes, groups, corners and messages, the `u32` group no box refuses, and 4 zero bytes. Then 72 bytes for each box: the `i32` lowest x, y and z, the `i32` highest x, y and z, both inside the box, the `i32` priority, the `u32` group of its members, the `u32` index of the first corner of a polygon it's cut down to and the `u32` count of those, 3 to 1,024, or 0 for the whole box, the `u32` message a refused player is shown, 4 zero bytes, then three `u64` masks with one bit for each cause, `1 << cause`: those denied, those allowed, and those denied only where they come from outside the box, which can't be 36 or more. Then each group, a `u32` count, 4 zero bytes and its players' UUIDs as two `i64`s, each corner, `i32` x and z, and each message, a `u32` length and UTF-8. Groups and messages count from 1, and 0 is none. |
+| `boxes` | `bytes` | Little-endian, at most 65,536 boxes and 8 MiB, or none to guard nothing. First the `u32` counts of boxes, groups, corners and messages, the `u32` group no box refuses, and 4 zero bytes. Then 72 bytes for each box: the `i32` lowest x, y and z, the `i32` highest x, y and z, both inside the box, the `i32` priority, the `u32` group of its members, the `u32` index of the first corner of a polygon it's cut down to and the `u32` count of those, 3 to 1,024, or 0 for the whole box, the `u32` message a refused player is shown, 4 zero bytes, then three `u64` masks with one bit for each cause, `1 << cause`: those denied, those allowed, and those denied only where they come from outside the box, which can't be 36 or more. Then each group, a `u32` count, 4 zero bytes and its players' UUIDs as two `i64`s, each corner, `i32` x and z, and each message, a `u32` length and UTF-8. Groups and messages count from 1, and 0 is none. |
 
 Returns 0 on success.
 
 ## world_edit
 
-Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with the next tick, changes the blocks in the order given, at most `rate` in a tick, loads the chunks it needs as it reaches them, and goes on if the plugin unloads. Blocks it replaces drop nothing, whatever they hold. A block that isn't the expected one is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit still running when the server stops isn't finished later. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in the world, and `bad_argument` for malformed rows, an unknown block state or a height outside the world.
+Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with the next tick, changes the blocks in the order given, at most `rate` in a tick, loads the chunks it needs as it reaches them, and goes on if the plugin unloads. Blocks it replaces drop nothing, whatever they hold. A block that isn't the expected one is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit still running when the server stops isn't finished later, and one whose undo rows find no more room stops there. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in the world, and `bad_argument` for malformed rows, an unknown block state or a height outside the world.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -512,7 +512,7 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | `rate` | `i32` | The most blocks to change in a tick, from 1 to 65,536. A world's edits share 65,536. |
 | `actor_most` | `i64` | The most significant half of the UUID of the player it's for, or 0. |
 | `actor_least` | `i64` | The least significant half, or 0. |
-| `rows` | `bytes` | The blocks, little-endian: `i32` x, y and z, the `u32` state expected there now or 0xFFFFFFFF for any, the `u32` state to set, then the `i32` length of its block entity's data and that data as an NBT compound. A negative length is another kind of row: -1 sets a line of blocks, whose `i32` count going east follows; -2 sets a biome, the state being its registry ID, in as many 4 by 4 by 4 cells going up as the `i32` that follows; -3 adds an entity, the `i32` length of its NBT and the NBT following; and -4 removes one, its UUID following as two `i64`s. |
+| `rows` | `bytes` | The blocks, little-endian: `i32` x, y and z, the `u32` state expected there now or 0xFFFFFFFF for any, the `u32` state to set, then the `i32` length of its block entity's data and that data as an NBT compound. A negative length is another kind of row: -1 sets a line of blocks, whose `i32` count going east follows; -2 sets a biome, the state being its registry ID, in as many 4 by 4 by 4 cells going up as the `i32` that follows; -3 adds an entity, the `i32` length of its NBT and the NBT following; and -4 removes one and all that rides it but players, its UUID following as two `i64`s. |
 
 Result: `i64`. The edit's number.
 
@@ -533,7 +533,7 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 | `world` | [`handle:world`](README.md#handles) | The world. |
 | `edit` | `i64` | The edit's number. |
 | `from` | `i64` | How many undo rows to skip, from the last page, or 0. |
-| `most` | `i32` | The most undo rows to read, from 0 to 65,536. A page is at most 1 MiB. |
+| `most` | `i32` | The most undo rows to read, from 0 to 65,536. A page is at most 1 MiB, or one larger row alone. |
 
 Result: `bytes`. Little-endian: the `i32` state (0 waiting, 1 running, 2 done, 3 stopped), 4 zero bytes, then as `i64`s the blocks gone through, all its blocks, those changed, conflicts, those that failed, how many undo rows to skip next time, and how many there are in all. Undo rows as `world_edit` takes them follow.
 

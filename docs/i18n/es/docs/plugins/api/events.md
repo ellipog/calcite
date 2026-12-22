@@ -173,7 +173,7 @@ Un jugador envió un mensaje de chat firmado. Se puede cancelar u ocultar con la
 
 ## command_preprocess
 
-Un comando está por ejecutarse: el de un jugador en su región, o el de la consola en la barrera de sincronización.
+Un comando está por ejecutarse: el de un jugador en su región, o el de la consola en la barrera de sincronización. Cambiar el `command` de la consola requiere `console`, y sin ella devuelve `missing_capability`.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -216,7 +216,7 @@ Un jugador usó un objeto en una entidad o hizo clic en ella con la mano vacía.
 
 ## block_break
 
-Un jugador rompió un bloque. Cancelar lo restaura. No se puede cancelar la rotura si las recompensas de progreso que activa hacen algo que el servidor no puede deshacer, como ejecutar un comando de un plugin o cambiar a otro jugador u otra entidad. Para entonces ya no está el bloque, la función de recompensa se ha ejecutado y `event_cancel` devuelve `denied`. Aún se pueden cambiar `drops` y `xp`, excepto si ya se generó algo de esa clase, como el contenido de un cofre o la experiencia de un horno: `event_set_field` devuelve `denied` para esa clase.
+Un jugador rompió un bloque. Cancelar conserva el bloque. No se puede cancelar una rotura que actualiza un bloque que un plugin reclama con `block_rules`. Tampoco se puede si las recompensas de progreso que activa hacen algo que el servidor no puede deshacer, como ejecutar un comando de un plugin o cambiar a otro jugador u otra entidad. Para entonces ya no está el bloque, la función de recompensa se ha ejecutado y `event_cancel` devuelve `denied`. Aún se pueden cambiar `drops` y `xp`, excepto si ya se generó algo de esa clase, como el contenido de un cofre o la experiencia de un horno: `event_set_field` devuelve `denied` para esa clase.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -233,7 +233,7 @@ Un jugador rompió un bloque. Cancelar lo restaura. No se puede cancelar la rotu
 
 ## block_place
 
-Un jugador colocó un bloque. Cancelar quita el bloque y devuelve el objeto.
+Un jugador está colocando un bloque. Se dispara antes de que el servidor escriba el bloque o gaste el objeto, así que cancelar deja sin cambios el mundo y la pila que tiene en la mano.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -248,7 +248,7 @@ Un jugador colocó un bloque. Cancelar quita el bloque y devuelve el objeto.
 
 ## item_drop
 
-Un jugador soltó un objeto. Cancelar lo mantiene en su inventario.
+Un jugador está soltando un objeto. Cancelar lo deja donde estaba. Cuando un jugador en creativo suelta algo se crea un objeto nuevo, así que cancelarlo no añade nada a su inventario.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -351,7 +351,7 @@ Un jugador está recogiendo el resultado de una fabricación.
 
 ## entity_spawn
 
-Una entidad está a punto de aparecer. Cancelar impide su aparición.
+Una entidad está a punto de aparecer. Cancelar impide su aparición. El servidor aún no dispara este evento.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ Una entidad está a punto de aparecer. Cancelar impide su aparición.
 
 ## entity_remove
 
-Se eliminó una entidad por muerte, descarte o desaparición.
+Se eliminó una entidad por muerte, descarte o desaparición. El servidor aún no dispara este evento.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -377,7 +377,7 @@ Se eliminó una entidad por muerte, descarte o desaparición.
 
 ## entity_damage
 
-Una entidad está a punto de recibir daño.
+Una entidad está a punto de recibir daño. El servidor aún no dispara este evento.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -412,7 +412,7 @@ Murió una criatura.
 
 ## entity_heal
 
-Una entidad viva está a punto de recuperar salud.
+Una entidad viva está a punto de recuperar salud. El servidor aún no dispara este evento.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -451,7 +451,7 @@ Antes de aplicar un efecto de poción o de un objeto consumible a un objetivo. C
 
 ## projectile_hit
 
-Un proyectil impactó en una entidad o un bloque. Cancelar deja que lo atraviese.
+Un proyectil impactó en una entidad o un bloque. Cancelar deja que lo atraviese. El servidor aún no dispara este evento.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -465,7 +465,7 @@ Un proyectil impactó en una entidad o un bloque. Cancelar deja que lo atraviese
 
 ## explosion
 
-Una explosión está a punto de romper bloques y dañar entidades.
+Una explosión está a punto de romper bloques y dañar entidades. Cancelarla lo detiene todo, también su sonido. Un manejador puede quitar bloques de `blocks`; los que añada se ignoran. Al cambiar `power` se vuelven a calcular los bloques, y entonces `blocks` se ignora. Para mantener las explosiones fuera de un lugar, `world_guards_set` lo hace sin una llamada.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -484,7 +484,7 @@ Una explosión está a punto de romper bloques y dañar entidades.
 
 ## entity_target
 
-Una criatura está eligiendo un nuevo objetivo.
+Una criatura está eligiendo un nuevo objetivo. El servidor aún no dispara este evento.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -497,7 +497,7 @@ Una criatura está eligiendo un nuevo objetivo.
 
 ## portal_use
 
-Una entidad va a atravesar un portal.
+Una entidad va a atravesar un portal. El servidor aún no dispara este evento.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -553,7 +553,7 @@ Un bloque va a reaccionar al cambio de un vecino. Cancelar omite la actualizaci�
 
 ## redstone_change
 
-Está cambiando la potencia de un componente de redstone.
+Está cambiando la potencia del polvo de redstone. Los demás componentes no disparan este evento. Un `new_power` modificado se limita a valores de 0 a 15.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -599,7 +599,7 @@ Está cambiando el clima de un mundo.
 
 ## tick_start
 
-Comienza un tick, en cada región y en la fase global.
+Comienza un tick. Un manejador de región puede suscribirse, pero hoy el servidor solo lo dispara en la fase global.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -623,7 +623,7 @@ Terminó la fase de procesamiento del mundo de un tick, en cada región y en la 
 
 ## datapack_reload
 
-Se recargaron los paquetes de datos con `/reload`. Las etiquetas resueltas pueden haber cambiado.
+Se recargaron los paquetes de datos, con `/reload` o al cambiar qué paquetes están seleccionados. Las etiquetas resueltas pueden haber cambiado.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

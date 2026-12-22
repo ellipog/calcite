@@ -24,7 +24,7 @@ The x86-64 builds above need a processor with AVX2 (x86-64-v3: Intel Haswell fro
 
 On Linux, `grep -c avx2 /proc/cpuinfo` prints `0` on a processor without AVX2. A Legacy server's `update` and `upgrade` install only Legacy builds.
 
-A nightly has passed Calcite's tests and nothing more, so back up a world before you open it with one. Each archive unpacks to a folder, `calcite`, with the server, its `LICENSE`, `NOTICE` and a short readme. Start the server in that folder, or copy it to the folder you want the server's files in, and go on at [Start it](#start-it).
+A nightly has passed Calcite's tests and nothing more, so back up a world before you open it with one. Each archive unpacks to a folder, `calcite`, with the server, the Wasmtime library that WASM plugins run on (`libwasmtime.so`, `wasmtime.dll` or `libwasmtime.dylib`), `LICENSE`, `NOTICE`, `THIRD_PARTY.txt` and a short readme, and on Windows `start.cmd`. Keep the Wasmtime library beside the server. The 26.3 builds don't run WASM plugins and come without it. Start the server in that folder, or copy it to the folder you want the server's files in, and go on at [Start it](#start-it).
 
 The download page can also [set the server up first](https://calcitemc.com/download#setup). Pick a preset, such as survival with friends or a flat creative world, change what you like, list the players who may join, and the archive comes with `server.properties`, `whitelist.json`, `ops.json`, `calcite.properties` and a `server-icon.png` in it, unpacking to a folder named after the server. It's put together in your browser.
 
@@ -79,6 +79,8 @@ calx build --release src/calcite.calx -o server/calcite
 
 On Windows, name it `server/calcite.exe`. The release build is the one to run: a debug build is many times slower.
 
+To see what the build is doing, add `--verbose`, which prints the clang and linker commands, or `--timings`, which prints how long each step took.
+
 ## Start it
 
 Calcite reads and writes its files in the folder it's started in, as vanilla does:
@@ -90,7 +92,7 @@ cd server
 
 On Windows, run `.\start.cmd` from the archive instead of `calcite.exe`. Keep both files together so the script can restore the executable after an interrupted update. If your service or panel needs an executable, run the script through `cmd.exe /c`. For an existing install, copy the script from a newer Windows archive; the in-server updater does not install it.
 
-The first time, it writes `server.properties` with every setting vanilla has, at its default, and `eula.txt`, and stops, as vanilla does. To agree to [Minecraft's EULA](https://aka.ms/MinecraftEULA), set `eula=true` in `eula.txt`, and start it again. Then it:
+The first time, it writes `server.properties` with every setting vanilla has, at vanilla's default except `white-list`, which is off, and `eula.txt`, and stops, as vanilla does. To agree to [Minecraft's EULA](https://aka.ms/MinecraftEULA), set `eula=true` in `eula.txt`, and start it again. Then it:
 
 - writes `calcite.properties` with Calcite's own settings ([Configuration](configuration.md));
 - reads vanilla's data from Minecraft's client jar: from the game, if Mojang's launcher, Prism Launcher or the Modrinth App has installed it, or else by downloading only the 5.6 MB of the jar that hold it from Mojang, checked against its pinned hash and kept in `cache/`;

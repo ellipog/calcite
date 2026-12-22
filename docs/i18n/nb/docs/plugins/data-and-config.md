@@ -64,14 +64,14 @@ En post identifiseres av eier, levetid og navn. Eieren angis med en `DataOwner` 
 | `chunk` | Chunkhandle | Verdenen og posisjonen til chunken. Posten følger chunken når regioner deles eller slås sammen. |
 | `world` | Verdenshandle | Navnet på verdenen. |
 
-Datakallene kjenner ennå ikke igjen entiteter og chunker. En nøkkel av typen `entity` eller `chunk` gir derfor `stale_handle`. Foreløpig virker bare poster av typene `global`, `player` og `world`. Tabellen viser hvordan poster for entiteter og chunker skal lagres.
+Poster for entiteter virker ikke ennå. Datakallene kan ikke se hvilken entitet et handle viser til, så alle nøkler av typen `entity` gir `stale_handle`. Tabellen viser hvordan de skal lagres. En chunknøkkel er et handle fra [`chunk_at`](worlds-and-blocks.md#chunks) eller en chunkhendelse.
 
 Levetiden angis med `Lifetime`.
 
 | Levetid | Varighet |
 | --- | --- |
 | `saved` | Til posten fjernes. Skrives ved siden av verdenen ved hver autolagring og når serveren stopper. Posten føres også i rescue-journalen, så den alltid følger verdenen ved et krasj. |
-| `session` | I minnet til eieren forsvinner (en spiller logger ut, en entitet fjernes eller en chunk lastes ut) eller serveren stopper. Posten blir med gjennom en hot restart. |
+| `session` | I minnet til eieren forsvinner (en spiller logger ut eller en verden lastes ut) eller serveren stopper. Posten blir med gjennom en hot restart. Poster for en chunk blir værende til serveren stopper, også etter at chunken er lastet ut. |
 
 Varige poster ligger i `plugins-data/<id>/` ved siden av verdensmappen, aldri inni den. Dermed forblir filene til verdenen slik vanilla skriver dem.
 
@@ -81,7 +81,7 @@ Et kall kan lese det det selv skriver, med en gang. Senere kall i samme region s
 
 ## Poster med @save og @session {#records-with-save-and-session}
 
-Med `@save(per: Owner.Player)` på en struktur får du én varig post per eier. `@session` gir en øktpost. `per` kan være `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` eller `Owner.World`, men poster for entiteter og chunker virker ennå ikke. Hvert felt trenger en standardverdi fordi en post som ikke finnes ennå, leses som en tom post.
+Med `@save(per: Owner.Player)` på en struktur får du én varig post per eier. `@session` gir en øktpost. `per` kan være `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` eller `Owner.World`, men poster for entiteter virker ikke ennå. Hvert felt trenger en standardverdi fordi en post som ikke finnes ennå, leses som en tom post.
 
 Strukturen får tre metoder. For `Owner.Global` utelates eierparameteren.
 
@@ -101,11 +101,11 @@ Disse virker i en region og i den globale instansen og krever `persistence`.
 
 | Kall | Hva det gjør | Mulige feil |
 | --- | --- | --- |
-| `data_read(owner, key, lifetime, name)` | Henter posten som en NBT-compound eller en tom bytesekvens hvis den mangler. | `bad_argument` for ukjent eier eller en `global`-nøkkel som ikke er 0. `bad_handle` for feil type handle for eieren. `stale_handle` for en ukjent spiller eller verden og for alle entiteter og chunker. |
+| `data_read(owner, key, lifetime, name)` | Henter posten som en NBT-compound eller en tom bytesekvens hvis den mangler. | `bad_argument` for ukjent eier eller en `global`-nøkkel som ikke er 0. `bad_handle` for feil type handle for eieren. `stale_handle` for en spiller, chunk eller verden serveren ikke kjenner, og for alle entiteter. |
 | `data_write(owner, key, lifetime, name, nbt)` | Lagrer posten. | Som `data_read`, i tillegg `bad_argument` for tomt navn, navn over 256 byte, post over 1 MiB eller ukjent levetid. `bad_layout` hvis `nbt` ikke er én NBT-compound, hvis en ny skriving gir en nøkkel eller streng over 65 535 byte eller en post over 1 MiB, eller hvis en varig post er nøstet for dypt til å lagres. `io_error` hvis eierens lagringsfil finnes, men ikke kan leses. |
 | `data_remove(owner, key, lifetime, name)` | Fjerner posten. | Som `data_read`, i tillegg `bad_argument` for ukjent levetid. `io_error` som for `data_write`. I den globale instansen gis `not_found` hvis posten mangler. I en region lykkes det å fjerne en post som mangler. |
 
-I en global kontekst med `persistence` kan `player_data_read(uuid, name)` og `player_data_write(uuid, name, nbt)` lese og skrive pluginens varige poster etter UUID, også mens spilleren er frakoblet. En manglende post gir en tom bytesekvens. Skriver du data for en spiller som aldri har logget inn, opprettes verken profil eller økt.
+`player_data_read(uuid, name)` og `player_data_write(uuid, name, nbt)` leser og skriver de varige postene til en spiller etter UUID, også mens spilleren er frakoblet, men bare fra den globale instansen. Det er de samme postene du får med `Owner.Player` og `saved`, og kallene gir de samme feilene som `data_read` og `data_write`. En manglende post gir en tom bytesekvens. Skriver du data for en spiller som aldri har logget inn, opprettes verken profil eller økt. Øktposter krever at spilleren er pålogget.
 
 ## Konfigurasjon {#config}
 
@@ -120,6 +120,6 @@ Hosten leser filen ved innlasting og på nytt når en [omlasting under drift](re
 | `config_read()` | Henter teksten i `config.toml` for denne ticken. Regional eller global instans. | |
 | `config_write_default(toml)` | Skriver `toml` som konfigurasjon hvis filen ikke finnes, ellers legges manglende nøkler til. Filen skrives når innlastingen lykkes. Kalles av `@config`. Bare i den globale instansen ved innlasting. | `bad_argument` hvis `toml` ikke er TOML. `io_error` hvis den eksisterende filen ikke kan leses. Skrivefeil logges. `wrong_phase` etter innlasting. |
 
-Plugindata lagres separat fra chunkene i verdenen. En plugin som selv skal lagre chunker, må være en leverandør for chunklagring. Den er beskrevet i [kontrakten for lagring av verdener](../../../../../docs/plugins/STORAGE.md), men er ikke implementert ennå.
+Plugindata lagres separat fra chunkene i verdenen. En plugin kan også lagre chunkene i verdener som er laget med `world_create`. Se [å opprette verdener](worlds-and-blocks.md#storage) og [kontrakten for lagring av verdener](../../../../../docs/plugins/STORAGE.md).
 
 Se referansen for [data](../../../../../docs/plugins/api/data.md) og [konfigurasjon](../../../../../docs/plugins/api/config.md).

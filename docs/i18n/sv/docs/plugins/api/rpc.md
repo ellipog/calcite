@@ -15,7 +15,7 @@ Registrerar en metod i hanteringsserverns JSON-RPC-API som `plugin:<id>/<name>`,
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 157 | 1.0 | global, bara inläsningsfasen | `management_rpc` | `management_rpc` | versionstålig |
+| 157 | 1.0 | global, bara laddningsfasen | `management_rpc` | `management_rpc` | versionstålig |
 
 ```c
 int32_t calcite_v1_rpc_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* description_ptr, size_t description_len, uint64_t* out);

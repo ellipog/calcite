@@ -7,7 +7,7 @@ description: Poner la nueva versión de un plugin en un servidor en marcha con /
 
 `/plugin reload <id>` pone la nueva versión de un plugin en marcha, tal como está ahora su archivo en `plugins/`, en lugar de la versión que se ejecuta, con los jugadores conectados. `/plugin reload <id> --cascade` recarga después de él los plugins que dependen de él, como explica [servicios](#services). `/plugin reload all` lo hace con cada plugin en marcha, en orden de carga. Pueden ejecutarlo los dueños del servidor (nivel de permiso 4) y la consola.
 
-## Qué pasa
+## Qué pasa {#what-happens}
 
 1. El comando responde al momento. La nueva versión se prepara fuera del tick: el host encuentra el archivo del plugin por su ID, lo comprueba y decide sus capacidades como hace un arranque, y extrae, compila o copia su biblioteca nativa, o compila su módulo WASM.
 2. Al final de un tick se ejecuta el `on_unload` de la versión antigua y luego el `on_load` de la nueva.
@@ -16,7 +16,7 @@ description: Poner la nueva versión de un plugin en un servidor en marcha con /
 
 Si la nueva versión no llega a estar lista, o su `on_load` falla o da un fallo, la versión antigua sigue como estaba: se le devuelven sus comandos, nodos de permiso, tareas, eventos, reclamos de mobs y configuración, y se descarta lo que la nueva versión guardó o envió, y los números aleatorios que sacó. Para entonces su `on_unload` ya se ejecutó, y no se vuelve a cargar, igual que cuando falla un reinicio en caliente.
 
-## Qué conserva la nueva versión
+## Qué conserva la nueva versión {#what-the-new-version-keeps}
 
 | Se conserva | No se conserva |
 | --- | --- |
@@ -53,7 +53,7 @@ Una nueva versión que no vuelve a exportar un servicio, o lo exporta en una ver
 
 Si la recarga de un plugin que llama falla después de buscar un servicio, el host restaura sus requisitos de versión anteriores. Esos requisitos se siguen aplicando en recargas posteriores del proveedor.
 
-## Cuándo se niega
+## Cuándo se niega {#when-its-refused}
 
 El servidor se niega a recargar, y la versión antigua sigue funcionando, cuando:
 
@@ -61,11 +61,15 @@ El servidor se niega a recargar, y la versión antigua sigue funcionando, cuando
 - el servidor se está deteniendo o reiniciando;
 - ya se está preparando otra recarga;
 - el plugin no está en marcha, su archivo ya no está, o dos archivos tienen su ID;
+- la versión en marcha o la nueva pone `reloadable = false` en `plugin.toml`;
+- el plugin es el proveedor de identidad local en uso, o está traduciendo una conexión activa;
+- los fallos del servidor han puesto el plugin en cuarentena, o un plugin nativo ya se ha recargado 32 veces en esta ejecución;
 - la nueva versión no pasa las comprobaciones de un arranque: su versión de API o de protocolo, su confianza o su compilación;
 - el plugin genera terreno, cambia hooks de red, elimina o sustituye entradas de registros personalizados, o añade entradas con la política predeterminada;
 - a la nueva versión se le conceden otras capacidades o no tiene la misma confianza, o trae otros paquetes de datos o de recursos;
 - un plugin que depende de él necesita una versión que la nueva no es, y no se recarga después con una nueva versión que la acepte, o la nueva necesita un plugin que no está en marcha en la versión que pide;
 - la nueva versión rompe a un plugin que llama a uno de sus servicios, y ese plugin no se recarga después;
+- la nueva versión quita un campo de un evento que define el plugin, o cambia el tipo de un campo o si es modificable;
 - no se puede leer su archivo de configuración.
 
 Cada negativa que necesita un reinicio dice que se use `/restart`, y cada una que `--cascade` dejaría pasar lo dice.
@@ -74,7 +78,7 @@ La versión antigua ejecuta `on_unload` antes de que la nueva ejecute `on_load`.
 
 El valor predeterminado `plugin-reload-registry-policy=refuse` exige `/restart` para cambiar los registros sincronizados. Con `reconfigure` puedes añadir entradas sin desconectar a los jugadores. Los ID, los rangos de estados de bloques y los identificadores de referencia existentes no cambian. Las eliminaciones, las sustituciones y los cambios en los hooks de red siguen requiriendo `/restart`. No se permiten recargas durante la grabación ni la reproducción.
 
-## Bibliotecas nativas
+## Bibliotecas nativas {#native-libraries}
 
 Una biblioteca nativa no se puede descargar, así que cada recarga nativa mapea una copia propia, en `cache/plugins/reload/<run>/`. La copia se escribe junto a su nombre y se renombra a su sitio, así que un fallo no deja una biblioteca a medio escribir que mapear. Cada copia se mapea al final de un tick, al ponerla en su sitio, así que los constructores de la biblioteca se ejecutan ahí y nunca fuera del tick. Las versiones antiguas siguen en memoria hasta que el servidor se detiene, por eso un plugin nativo se puede recargar como mucho 32 veces en una ejecución; una versión rechazada después de mapear su copia también cuenta. Un arranque borra las copias de los servidores que se detuvieron, y conserva las de un servidor que sigue en marcha y comparte la carpeta de caché. El host no detiene los hilos que un plugin nativo inicia por su cuenta: termínalos en `on_unload`, o seguirán ejecutando el código de la versión antigua.
 

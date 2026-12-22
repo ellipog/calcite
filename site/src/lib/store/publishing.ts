@@ -1,6 +1,7 @@
 // The Publishing & MCP tab's calls. MCP clients send a creator key as a bearer token to the
-// directory's POST /mcp; the signed-in account lists, issues and revokes its keys here. Nothing
-// here approves a release: every upload is staged for review as one from the upload form is.
+// directory's POST /mcp; the signed-in account lists, issues and revokes its keys here. An
+// upload over MCP goes through the same review as one from the upload form: an admin's, or none for
+// a verified creator.
 
 import { api } from './admin';
 

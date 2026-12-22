@@ -1,6 +1,6 @@
 ---
 title: 世界和方块
-description: 查找世界，读取和设置方块与方块实体、整个区块段、声音和粒子。
+description: 查找和创建世界，更改世界的边界和规则，读取和设置方块，以及整个区块段、声音和粒子。
 ---
 
 # 世界和方块
@@ -39,29 +39,141 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_by_name(name)` | 某个维度 ID（如 `minecraft:the_nether`）对应的已加载世界。 | `not_found`。在宿主没有世界列表的地方返回 `wrong_phase`。 |
 | `world_name(world)` | 世界的维度 ID。在世界生成调用中同样可用。 | 世界未加载时返回 `stale_handle`。 |
 | `world_top_y(world, x, z, heightmap)` | 按原版的某个高度图（`HEIGHTMAP_WORLD_SURFACE` 等），某一列中最高方块上方的 Y。读取的方块与 `block_get` 相同。 | 对 `HEIGHTMAP_WORLD_SURFACE_WG` 和 `HEIGHTMAP_OCEAN_FLOOR_WG` 返回 `bad_argument`，只有正在生成的区块才保留这两种高度图。其他世界或调用区域之外的列返回 `out_of_region`。该列的区块未完全加载时返回 `not_found`。未加载的世界返回 `stale_handle`。在权限提供者的调用中返回 `wrong_phase`。 |
-| `world_play_sound(world, sound, at, volume, pitch)` | 向范围内的玩家播放一个声音事件。音量和音调为 1 表示正常。 | |
-| `world_particles(world, particle, at, spread, count, speed)` | 向范围内的玩家显示粒子，与 `/particle` 相同。 | |
-| `world_create(name, settings)` | 在插件的命名空间中创建或加载一个世界，从下一个游戏刻起可用。`settings` 是一个 NBT 复合标签：`dimension_type`、`generator`、`storage` 和 `seed`。仅限全局实例。需要 `dynamic_worlds` 功能和能力。 用 `world_name` 查询返回的句柄：结果为 `pending`、已就绪的世界名称或 `io_error`。 | 同名世界已加载或正在等待打开时返回 `conflict`。 |
-| `world_open_state(world)` | 返回 `pending`、`ready` 或 `failed`。世界在成功打开后的第一个游戏刻边界发布；发布前无法按名称查找。如果打开操作仍在准备，句柄在下一个游戏刻后可能仍处于等待状态。 | `stale_handle` |
-| `world_unload(world, save)` | 卸载插件创建的世界。如果世界内有任何玩家，则拒绝卸载，不会移动玩家。请将玩家传送到其他世界后重试。只有在写入持久化之后才报告成功。需要 `dynamic_worlds`。 请将 `save` 设为 `true`，收到 `pending` 后再次调用以查询结果。 | 有玩家或待处理工作时返回 `conflict`。 |
 
-未受信任的插件只有在管理员于 `plugins/capabilities.toml` 中授予时，才能获得 `dynamic_worlds` 能力。受信任的插件在请求时即可获得。输入日志记录打开和卸载世界的结果。回放使用这些结果，无需打开存储或将更改写入磁盘。 启用 `rescue-journal=true`（默认值）时，服务器会为动态 Anvil 世界写入救援日志，并在插件重新打开世界前恢复其存储。
+## 创建世界 {#creating-worlds}
 
-`storage_claim(target, format)` 在加载时注册命名的存储选项，格式版本必须非零。`anvil` 和 `memory` 是保留名称。协商选择存储提供方的功能仍未启用，注册不会打开存储。
+插件可以在服务器运行时创建世界、从模板克隆世界，以及保存、重置或删除世界。这些调用在全局实例中运行，需要 `dynamic_worlds` 能力。只要清单申请了该能力，服务器就会授予，除非管理员拒绝。设为 `require-trusted-plugins=true` 时，需要用 `grant` 授予，或将插件加入 `trusted-plugins`（见[能力](capabilities-and-budgets.md#capabilities)）。
 
-在固定存储提供方的回调中，`storage_file_read`、`storage_file_replace`、`storage_file_rename`、`storage_file_remove` 和 `storage_file_sync` 使用打开请求中的不透明句柄。只有存储工作线程持有该实例的有效句柄时才能调用这些函数。名称相对于存储目录，并遵循插件文件沙箱规则。
+每个调用只把工作加入队列，实际工作在游戏刻之外进行。请保留 `World` 句柄，并在之后的游戏刻再次查询。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `world_create(name, settings)` | 在插件的命名空间中创建一个世界，如果该名称下已有保存的世界，则打开它。返回的句柄起初处于等待状态。 | 命名空间属于其他插件时返回 `denied`。名称超过 255 字节或不能用作文件夹名，或者设置缺少某个键或类型错误时返回 `bad_argument`。世界已加载或正在打开时返回 `conflict`。`source` 与其他 `storage` 一起使用时返回 `unsupported`。在加载期间或服务调用中返回 `wrong_phase`。 |
+| `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`、`WORLD_OPEN_STATE_READY` 或 `WORLD_OPEN_STATE_FAILED`，以上一个游戏刻边界时的状态为准。失败原因记录在服务器日志中。尚未就绪的世界无法按名称查找。 | 句柄不是这类句柄，或世界已不存在时返回 `stale_handle`。 |
+| `world_unload(world, save)` | 保存并卸载插件创建的世界。`save` 必须为 true。完成之前返回 `pending`：请在之后的游戏刻再次调用。 | 世界中有玩家，或仍在加载或保存区块时返回 `conflict`。不会移动任何人，因此请先将玩家传送出去，再重新调用。`save` 为 false 时返回 `bad_argument`。世界属于其他插件时返回 `denied`。无法保存时返回 `io_error`。 |
+| `world_snapshot(world)` | 保存并卸载世界，然后保留它的一份副本，取代上一份。 | 与 `world_unload` 相同，另见下文。 |
+| `world_rollback(world)` | 卸载世界并恢复快照。 | 同上。 |
+| `world_delete(world)` | 卸载世界，并删除它及其快照。模板会保留。 | 同上。 |
+
+`settings` 是一个 NBT 复合标签：
+
+| 键 | 内容 |
+| --- | --- |
+| `dimension_type` | 维度类型的 ID，例如 `minecraft:overworld`。 |
+| `generator` | 噪声设置的 ID，例如 `minecraft:overworld`。 |
+| `seed` | 一个 long。 |
+| `storage` | 可选。默认的 `anvil`，或某个插件的[存储声明](../../../../../docs/plugins/STORAGE.md)的名称。 |
+| `source` | 可选，仅适用于 `anvil`。世界尚不存在时要复制的模板名称。 |
+
+已经保存过的世界只能用创建时的 `dimension_type`、`generator`、`seed` 和 `storage` 打开。所创建世界中的玩家和地形与其他世界中的一样。重启后它会从列表中消失，直到插件再次创建它，届时已保存的区块仍在。
+
+`/duel` 打开模板 `duel` 的一份副本，就绪后插件为它设置一个较小的边界：
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_READY, World}
+import calcite.attrs.{Access, Owner, command, every, permission, plugin, session}
+import calcite.kit.{Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "arenas", name: "Arenas", version: "0.1.0")
+pub struct Arenas {
+    open_arena: OpenArena
+    opening: Opening
+    duel: Duel
+    watch: Watch
+}
+
+@permission("arenas.open", default: Access.Op, level: 2)
+pub struct OpenArena {}
+
+// The world on its way, or 0.
+@session(per: Owner.Global)
+pub struct Opening {
+    pub world: u64 = 0
+}
+
+@command("duel", requires: "arenas.open")
+pub fn duel(ctx: GlobalCtx) -> Text ! Text {
+    var settings = LinkedMap<String, Tag>()
+    settings.insert(String("dimension_type"), Tag.String(String("minecraft:overworld")))
+    settings.insert(String("generator"), Tag.String(String("minecraft:overworld")))
+    settings.insert(String("seed"), Tag.Long(0))
+    settings.insert(String("source"), Tag.String(String("duel")))
+    let world = try ctx.world_create(String("arenas:duel"), to_bytes(Tag.Compound(settings)))
+    try (Opening { world: world.raw }).put(ctx)
+    return Text.plain("Opening the arena.")
+}
+
+@every(ticks: 10)
+pub fn watch(ctx: GlobalCtx) ! AbiError {
+    let opening = try Opening.of(ctx)
+    if opening.world == 0 { return }
+    let world = World { raw: opening.world }
+    let state = try ctx.world_open_state(world)
+    if state == WORLD_OPEN_STATE_READY {
+        try ctx.world_set_border_size(world, 60.0, 0)
+        try ctx.log(LOG_LEVEL_INFO, String("The arena is ready."))
+        try Opening.clear(ctx)
+    } else if state == WORLD_OPEN_STATE_FAILED {
+        try ctx.log(LOG_LEVEL_WARN, String("The arena didn't open."))
+        try Opening.clear(ctx)
+    }
+}
+```
+
+它申请 `commands`、`dynamic_worlds`、`persistence` 和 `world_write`。
+
+### 模板 {#templates}
 
 要克隆模板，请在 `calcite.properties` 中将 `world-templates` 设为绝对目录或相对于服务器存档目录的路径。将离线 Anvil 世界放在子目录中，并将子目录名称作为可选 NBT 字符串 `source` 传给 `world_create`。名称只能含 ASCII 小写字母、数字、`_` 和 `-`。Calcite 在 tick 线程之外复制 `region`、`entities`、`poi` 和 `data`，并在 tick 屏障发布世界。目标已存在时直接重新打开，不会覆盖。不会复制 `level.dat` 或玩家文件；维度和生成器仍由创建设置决定。
 
-`world_snapshot(world)` 保存并卸载空世界，然后替换其唯一的快照。`world_rollback(world)` 卸载世界并恢复快照。`world_delete(world)` 卸载并删除实例和快照，不改变模板。这些操作需要动态 Anvil 世界和 `rescue-journal=false`，仅适用于服务器新建或从模板克隆的世界。收到 `pending` 后重复调用查询结果。已有文件夹没有服务器的所有权标记时会返回 `conflict`。世界中有玩家或仍在处理任务时也会返回 `conflict`，不会移动玩家。关闭后，用 `world_create` 按名称重新打开以获取新句柄。回放使用已记录的结果，不执行文件操作。
+### 快照、回滚和删除 {#snapshots-rollback-and-deletion}
+
+`world_snapshot`、`world_rollback` 和 `world_delete` 仅在 `calcite.properties` 中设置了 `rescue-journal=false` 时可用。该设置默认为 `true`，此时它们返回 `unsupported`；对于保存在插件存储中的世界，也返回 `unsupported`。世界必须由服务器创建，无论是全新创建还是来自模板：之前就已存在的文件夹会返回 `conflict`。世界中有玩家或正忙，或者已有另一个此类操作或卸载在等待时，也返回 `conflict`。
+
+每个操作在完成之前都返回 `pending`，因此请在之后的游戏刻再次调用同一个函数。完成后句柄即失效。请用 `world_create` 按名称重新打开世界，以获取新句柄。
+
+### 存储 {#storage}
+
+启用 `rescue-journal=true` 时，服务器会为动态 Anvil 世界写入日志，并在崩溃后先恢复其文件，插件才能再次打开它们。保存在插件存储中的世界需要该日志，没有它就无法打开。输入日志记录每次打开、卸载和文件操作的结果，回放使用这些结果，不会访问文件。
+
+自行存储世界的插件在加载时调用 `storage_claim(target, format)`，传入一个名称和一个大于 0 的格式版本。`anvil` 和 `memory` 已被占用。`storage` 为该名称的 `world_create` 会使用它。当服务器运行该插件的某个存储调用时，`storage_current_handle` 返回已打开的存储，`storage_file_read`、`storage_file_read_at`、`storage_file_write_at`、`storage_file_replace`、`storage_file_rename`、`storage_file_remove`、`storage_file_size` 和 `storage_file_sync` 只能操作其文件夹中的文件，不能操作其他位置的文件。具体约定见[世界存储提供者](../../../../../docs/plugins/STORAGE.md)。
 
 ## 真实世界边界 {#real-world-borders}
 
-在全局上下文中调用 `world_border(world)` 可读取真实边界的中心、当前和目标直径以及过渡剩余刻数。有 `world_write` 权限时，可调用 `world_set_border_center(world, x, z)` 和 `world_set_border_size(world, diameter, ticks)`。要在 30 秒内缩至直径 40 方块，请传入 `40.0, 600`；传入零刻则立即调整。两种调用都不需要 `console` 权限。设置函数会验证并将更改入队，调用成功后在刻屏障处应用，调用失败则丢弃。更改仅影响指定世界。与虚拟边界不同，真实边界会影响游戏玩法。
+这些调用在全局实例中运行，适用于任何已加载的世界，且只更改该世界。更改需要 `world_write`。更改会立即检查，在调用成功后的刻屏障处应用，调用失败则丢弃。
 
-有 `world_write` 权限时，全局插件还可修改指定世界的 PvP（`world_set_pvp`）、生物生成规则（`world_set_spawning`）、难度（`world_set_difficulty`）、默认时钟（`world_set_time`）和天气（`world_set_weather`）。这些更改也会在调用成功后的刻屏障处应用。
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `world_border(world)` | 一个 `WorldBorderState`：中心、当前直径、正在变化到的 `target` 和 `remaining_ticks`。同一调用中先前排队的更改也包含在内。 | 世界未加载时返回 `stale_handle`。 |
+| `world_set_border_center(world, x, z)` | 移动中心。 | 任一方向超过 29,999,984 时返回 `bad_argument`。 |
+| `world_set_border_size(world, diameter, ticks)` | 在 `ticks` 刻内调整边界大小，为 0 时立即调整。`40.0, 600` 会在 30 秒内将其缩小到 40 格。 | 直径不在 1 到 59,999,968 之间，或刻数为负时返回 `bad_argument`。 |
 
-`terrain_block_get` 和 `terrain_top_y` 可查询调用区域以外的目标。区块尚不完整时返回 `pending`，且不会加载区块。具有 `world_write` 时，`terrain_request` 可在不移动玩家的情况下排入临时加载票据。请在之后的刻重新查询。
+与[虚拟边界](virtual-objects.md#camera-and-border)不同，真实边界会阻挡玩家并对其造成伤害。
+
+## 规则、时间和天气 {#rules-time-and-weather}
+
+以下调用也在全局实例中运行，适用于任何已加载的世界，需要 `world_write`，并在调用成功后的刻屏障处应用：
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `world_set_pvp(world, enabled)` | 玩家在该世界中能否互相伤害。 | `stale_handle`。 |
+| `world_set_spawning(world, enabled)` | 生物是否在该世界中生成。 | `stale_handle`。 |
+| `world_set_difficulty(world, difficulty)` | 0 为和平，1 为简单，2 为普通，3 为困难。 | 其他数字返回 `bad_argument`。 |
+| `world_set_time(world, ticks)` | 设置该世界的默认时钟。 | 刻数为负时返回 `bad_argument`。世界没有时钟时返回 `unsupported`。 |
+| `world_set_weather(world, weather, ticks)` | 0 为晴天，1 为下雨，2 为雷暴，持续指定的时长。会触发 `"weather_change"`。 | 其他数字，或时长小于 1 时返回 `bad_argument`。世界没有天气时返回 `unsupported`。 |
+
+## 在传送前查看某个地点 {#looking-at-a-place-before-a-teleport}
+
+`block_get` 只能看到调用区域。以下调用可以从区域或全局实例查看任何已加载的世界，因此插件可以先找到安全的位置，再传送玩家：
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `terrain_request(world, x, z)` | 请求服务器在调用成功后加载方块 `x`、`z` 所在的区块。不会移动任何人。再次请求同一区块没有额外开销。需要 `world_write`。 | 所有插件合计持有的区块达到 `plugin-terrain-tickets`（默认 16）个后返回 `budget_exceeded`。在加载期间或服务调用中返回 `wrong_phase`。 |
+| `terrain_top_y(world, x, z, heightmap)` | 该列中最高方块上方的 Y。 | 区块完全加载之前返回 `pending`。对于只有正在生成的区块才有的两种高度图，返回 `bad_argument`。 |
+| `terrain_block_get(world, pos)` | 该位置的方块状态。 | 区块完全加载之前返回 `pending`。位置在世界上方或下方时返回 `bad_argument`。 |
+
+请在一个游戏刻请求，在之后的游戏刻读取。切勿在调用中等待。区块加载完成 `plugin-terrain-ready-ticks` 刻（默认 100）后，服务器会释放它。这两项设置都在 `calcite.properties` 中。X 和 Z 的范围从 -30,000,000 到 30,000,000，不包括 30,000,000。
 
 ## 方块 {#blocks}
 
@@ -74,7 +186,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `blocks_read(world, box)` | 某个 `BlockBox` 内的所有方块状态（包括两个角），以小端序 `u32` 按先 Y、再 Z、再 X 的顺序排列，X 变化最快。最多 4,096 个方块，例如 16×16×16 的立方体。每个方块与 `block_get` 读取的相同。 | 超过 4,096 个方块或某条边方向颠倒时返回 `bad_argument`。其他世界或框延伸到调用区域之外的区块时返回 `out_of_region`。框内某个区块未完全加载时返回 `not_found`，不读取任何内容。未加载的世界返回 `stale_handle`。在权限提供者的调用中返回 `wrong_phase`。 |
 | `blocks_write(world, box, states, flags)` | 按相同顺序设置框内的所有方块状态，每个方块的设置方式与 `block_set` 相同。最多 4,096 个方块。 | 超过 4,096 个方块、某条边方向颠倒或状态不是每个方块 4 字节时返回 `bad_argument`。`block_set` 对其中任一方块会给出的拒绝都会拒绝整个框，什么都不会设置。 |
 | `block_entity_nbt_read(world, pos)` | 方块实体的 NBT，与 `/data get block` 显示的相同。 | `out_of_region`、`not_found`。 |
-| `block_entity_nbt_merge(world, pos, nbt)` | 将 NBT 合并到方块实体中，与 `/data merge block` 相同，并发送给客户端。 | `out_of_region`、`not_found`。 |
+| `block_entity_nbt_merge(world, pos, nbt)` | 将 NBT 合并到方块实体中，与 `/data merge block` 相同，并发送给客户端。 | `out_of_region`。该位置没有方块实体时返回 `not_found`。字节不是单个 NBT 标签时返回 `bad_layout`，标签不是复合标签时返回 `bad_argument`。对于原版只允许管理员设置数据的方块（命令方块、讲台、告示牌、悬挂式告示牌、刷怪笼和试炼刷怪笼），没有 `console` 时返回 `denied`。超过 1 MiB 时返回 `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | 像 `/data merge block` 一样，为本区域内已加载的容器方块设置尚未生成的战利品表和种子。需要 `world_write`。可以在同一次调用中先用 `block_set` 放置容器，再调用此函数。种子为零时使用常规随机源。 | 战利品表 ID 无效或方块不支持战利品表时返回 `bad_argument`。 |
 
 ## 方块何时被设置 {#when-blocks-are-set}
@@ -91,7 +203,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 API 1.5 新增 `world_restore(world, plan)`，用于撤销一组相关的更改，例如被破坏的箱子、它散落的物品以及玩家从中捡起的物品。只有当方块、物品和槽位仍然是计划所预期的内容时，它才会更改它们。否则它会报告冲突，什么都不更改。
 
-该调用需要 `world_write` 和 `action_audit`（由运营者在 `plugins/capabilities.toml` 中授予），还需要一个 `"world_restore_result"` 处理函数，结果只会送到那里。请从区域调用中发起它，例如命令或任务。[操作记录事件](events.md#blocks-items-and-inventories)的处理函数无法发起它，因此请用 `data_write` 保存它们的记录，之后再据此构建计划。
+该调用需要 `world_write` 和 `action_audit`（设为 `require-trusted-plugins=true` 时，后者需要管理员[授予](events.md#events-that-need-another-capability)），还需要一个 `"world_restore_result"` 处理函数，结果只会送到那里。请从区域调用中发起它，例如命令或任务。[操作记录事件](events.md#blocks-items-and-inventories)的处理函数无法发起它，因此请用 `data_write` 保存它们的记录，之后再据此构建计划。
 
 计划是一个 NBT 复合标签：
 
@@ -105,16 +217,16 @@ API 1.5 新增 `world_restore(world, plan)`，用于撤销一组相关的更改�
 
 一个计划最多包含 4,096 项，且同一项不能出现两次。宿主在调用时检查计划：
 
-* 计划为空或格式错误、状态无法解析、物品堆无效、`take` 超出范围、槽位的 `set` 与其 `expect` 相同，或 `flags` 不含 `BLOCK_UPDATE_SUPPRESS_DROPS` 和 `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS` 时返回 `bad_argument`。`entity` 的 `Items` 不全是各有独立 `Slot` 且数量至少为 1 的物品堆，或 `entity` 会自行填充（带有 `LootTable` 或 `ejecting_loot_table`，或带有 `container` 或 `container_loot` 组件，不论是否带 `minecraft:`）时，也返回 `bad_argument`。
-* 计划会使某种物品比找到的更多时返回 `conflict`。对每种物品（按其 ID 和组件区分），计划的 `entity` 标签超出 `expect_entity` 的数量，加上 `set` 物品堆超出 `expect` 的数量，不能超过 `items` 收回的数量。`entity` 所含的物品堆是其 `Items`、`Book`、`RecordItem` 和 `item` 中的物品堆，以及 `minecraft:vault` 的 `server_data.items_to_eject` 中的物品堆；没有 `entity` 的方块不计入；`entity` 没有 `server_data` 时，`expect_entity` 的 `server_data` 也不计入，因为 `minecraft:vault` 会保留它。方块本身不计入，构成方块的东西（例如饰纹陶罐的 `sherds`）也不计入，物品内部的物品（例如潜影盒的内容物）也不计入。因此，除了容器的内容物，也要收回被破坏容器自身的掉落物。这项检查防止撤销复制物品，并不限制 `world_write` 在其他情况下能创建的东西。
-* 方块在调用区域之外时返回 `out_of_region`。在 `block_set` 会返回 `wrong_phase` 和 `stale_handle` 的情况下，也返回这些状态。物品可以在世界中的任何位置，槽位可以属于任何在线玩家。插件没有订阅 `"world_restore_result"`，或调用不能发起恢复时，也返回 `wrong_phase`。
-* 计划超过 4,096 项或 1 MiB，或已有 256 个恢复在等待时，返回 `budget_exceeded`。
+- 计划为空或格式错误、状态无法解析、物品堆无效、`take` 超出范围、槽位的 `set` 与其 `expect` 相同，或 `flags` 不含 `BLOCK_UPDATE_SUPPRESS_DROPS` 和 `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS` 时返回 `bad_argument`。`entity` 的 `Items` 不全是各有独立 `Slot` 且数量至少为 1 的物品堆，或 `entity` 会自行填充（带有 `LootTable` 或 `ejecting_loot_table`，或带有 `container` 或 `container_loot` 组件，不论是否带 `minecraft:`）时，也返回 `bad_argument`。
+- 计划会使某种物品比找到的更多时返回 `conflict`。对每种物品（按其 ID 和组件区分），计划的 `entity` 标签超出 `expect_entity` 的数量，加上 `set` 物品堆超出 `expect` 的数量，不能超过 `items` 收回的数量。`entity` 所含的物品堆是其 `Items`、`Book`、`RecordItem` 和 `item` 中的物品堆，以及 `minecraft:vault` 的 `server_data.items_to_eject` 中的物品堆；没有 `entity` 的方块不计入；`entity` 没有 `server_data` 时，`expect_entity` 的 `server_data` 也不计入，因为 `minecraft:vault` 会保留它。方块本身不计入，构成方块的东西（例如饰纹陶罐的 `sherds`）也不计入，物品内部的物品（例如潜影盒的内容物）也不计入。因此，除了容器的内容物，也要收回被破坏容器自身的掉落物。这项检查防止撤销复制物品，并不限制 `world_write` 在其他情况下能创建的东西。
+- 方块在调用区域之外时返回 `out_of_region`。在 `block_set` 会返回 `wrong_phase` 和 `stale_handle` 的情况下，也返回这些状态。物品可以在世界中的任何位置，槽位可以属于任何在线玩家。插件没有订阅 `"world_restore_result"`，或调用不能发起恢复时，也返回 `wrong_phase`。
+- 计划超过 4,096 项或 1 MiB，或已有 256 个恢复在等待时，返回 `budget_exceeded`。
 
 计划在下一个游戏刻开始时运行，每个游戏刻最多 16 个，按发起顺序执行，所有插件合计最多 256 个等待，本游戏刻要运行的计划和尚未送达的结果也计入。然后服务器将每一项与世界进行比较：
 
-* 方块所在区块未完全加载（`unloaded`），其状态或方块实体不是计划所预期的（`changed`），或者它带有 `entity` 但其 `state` 没有可接收数据的方块实体（`no_block_entity`）时，该方块冲突。
-* 该世界中没有该 UUID 的掉落物（`missing`），或其物品堆不是 `expect`（`changed`）时，该物品冲突。已合并到其他物品中、进入漏斗或已消失的物品视为缺失。
-* 玩家不在线（`offline`），或槽位中不是 `expect`（`changed`）时，该槽位冲突。
+- 方块所在区块未完全加载（`unloaded`），其状态或方块实体不是计划所预期的（`changed`），或者它带有 `entity` 但其 `state` 没有可接收数据的方块实体（`no_block_entity`）时，该方块冲突。
+- 该世界中没有该 UUID 的掉落物（`missing`），或其物品堆不是 `expect`（`changed`）时，该物品冲突。已合并到其他物品中、进入漏斗或已消失的物品视为缺失。
+- 玩家不在线（`offline`），或槽位中不是 `expect`（`changed`）时，该槽位冲突。
 
 如果有冲突，服务器什么都不更改。否则它会收回物品、设置槽位，然后按顺序设置方块，每个方块都带上其 `entity`。所有方块都设置完毕后，若 `flags` 含 `BLOCK_UPDATE_NEIGHBORS`，才按同样的顺序通知它们的相邻方块，因此一个方块的消失不会破坏计划要设置的另一个方块，例如活塞头之后的活塞底座。形状更新仍在每个方块设置时进行，因此计划同时移除一个方块和立在它上面的东西时，应先列出上面的东西。无论哪种情况，插件的每个 `"world_restore_result"` 处理函数都会收到一次 `record`（插件的预算已没有剩余时间的处理函数晚一个游戏刻收到），包含：
 
@@ -131,11 +243,22 @@ API 1.5 新增 `world_restore(world, plan)`，用于撤销一组相关的更改�
 | `trimmed` | 记录会超过 1 MiB 的事件上限时为 Byte 1，此时每个冲突的 `found` 都被省略。 |
 
 ```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "undo", name: "Undo", version: "0.1.0")
+pub struct Undo {
+    restored: Restored
+}
+
 @on("world_restore_result")
 pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
-    let Tag.Compound(record) = e.fields["record"] else fail AbiError { code: -1 }
-    let Tag.String(outcome) = record["outcome"] else fail AbiError { code: -1 }
-    try ctx.log(LOG_LEVEL_INFO, "restore {outcome}")
+    let Tag.Compound(record) = e.fields.find("record") else return
+    let Tag.String(outcome) = record.find("outcome") else return
+    let request: i64? = e.get("request")
+    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0}: {outcome}")
 }
 ```
 
@@ -221,15 +344,58 @@ fn list(ctx: RegionCtx) ! AbiError {
 | --- | --- | --- |
 | `chunk_section_read(world, chunk_x, section_y, chunk_z)` | 整个区块段的方块状态和生物群系，以 `ChunkSection` 形式返回。 | `out_of_region`、`not_found`。 |
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | 替换整个区块段，重新计算其光照并发送给客户端。需要 `world_write`。 | `out_of_region`、`not_found`。 |
-| `chunk_at(world, chunk_x, chunk_z)` | 某个区块坐标处的区块，用于读取其 NBT。 | `out_of_region`、`not_found`。 |
-| `chunk_nbt_read(chunk)` | 区块按 Anvil 格式保存的 NBT，放在临时缓冲区中，供 `scratch_read` 读取。 | `out_of_region`、`not_found`。 |
-
-`player_play_sound` 和 `player_particles` 只向指定玩家发送，不在服务端检查距离。两个粒子函数都只接受不需要选项的类型。
+| `chunk_at(world, chunk_x, chunk_z)` | 某个区块坐标处的区块，用于访问其 NBT、[记录](data-and-config.md#owners-and-lifetimes)和任务。 | `out_of_region`、`not_found`。服务器的区块句柄用尽时返回 `budget_exceeded`。 |
+| `chunk_nbt_read(chunk)` | 区块按 Anvil 格式保存的 NBT，放在临时缓冲区中，供 `scratch_read` 读取。 | `out_of_region`、`not_found`。区块句柄已失效时返回 `stale_handle`。临时缓冲区过多时返回 `budget_exceeded`。 |
 
 方块实体和区块数据调用需要在普通区域调用中操作该区域内已完整加载的区块。写入仅在调用成功后生效；读取只能看到已提交的数据。`chunk_at` 返回的句柄可以跨调用保留。区块事件提供的句柄仅在回调期间有效。每次读取都会检查区块是否仍在调用方区域内完整加载。用 `scratch_read` 读取未压缩的 Anvil NBT，用 `scratch_free` 释放缓冲区。
 
-## 镜像和旋转选区
+## 镜像和旋转选区 {#mirror-and-rotate-a-selection}
 
-用 `blocks_transform` 对长方体区域中的方块状态先做镜像变换，再做旋转。检查返回的缓冲区后再写入世界。方块实体数据需要单独处理。
+`blocks_transform(box, states, mirror, rotation)` 接受 `blocks_read` 为某个框返回的字节，先镜像，再旋转，然后返回可供 `blocks_write` 使用的字节。楼梯、门等方块会随框一起转动，与原版的结构相同。它不更改任何方块。这些字节不包含方块实体和实体，因此箱子会变成空的。
+
+- `mirror` 为 `BLOCK_MIRROR_NONE`、`BLOCK_MIRROR_LEFT_RIGHT` 或 `BLOCK_MIRROR_FRONT_BACK`，`rotation` 为 `BLOCK_ROTATION_NONE`、`BLOCK_ROTATION_CLOCKWISE_90`、`BLOCK_ROTATION_CLOCKWISE_180` 或 `BLOCK_ROTATION_COUNTERCLOCKWISE_90`。
+- 只有 `box` 的大小起作用，最多 4,096 个方块。旋转四分之一圈会交换其 X 和 Z 方向的大小，因此写入时使用的框也必须交换这两个大小。
+- 框、字节数、状态、镜像或旋转不正确时返回 `bad_argument`，在区域之外返回 `wrong_phase`。
+
+`/turned` 将玩家周围 5×5×5 的方块旋转四分之一圈，复制到向东 8 格的位置：
+
+```calx
+import calcite.{BLOCK_MIRROR_NONE, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockBox, RegionCtx, World}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "turner", name: "Turner", version: "0.1.0")
+pub struct Turner {
+    use_turned: UseTurned
+    turned: Turned
+}
+
+@permission("turner.use", default: Access.Op, level: 2)
+pub struct UseTurned {}
+
+@command("turned", requires: "turner.use")
+pub fn turned(ctx: RegionCtx, src: Source) -> Text ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let at = try ctx.player_location(player)
+    let world = World { raw: at.world }
+    let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()))
+    let from = BlockBox { min_x: x - 2, min_y: y, min_z: z - 2, max_x: x + 2, max_y: y + 4, max_z: z + 2 }
+    let to = BlockBox { min_x: x + 6, min_y: y, min_z: z - 2, max_x: x + 10, max_y: y + 4, max_z: z + 2 }
+    let states = try ctx.blocks_transform(from, try ctx.blocks_read(world, from), BLOCK_MIRROR_NONE, BLOCK_ROTATION_CLOCKWISE_90)
+    try ctx.blocks_write(world, to, states, BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS)
+    return Text.plain("Copied.")
+}
+```
+
+## 声音和粒子 {#sounds-and-particles}
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `world_play_sound(world, sound, at, volume, pitch)` | 向处于原版可听范围内的玩家播放一个声音事件。音量和音调为 1 表示正常。 | 音量或音调为负数或非有限值，或者位置在世界之外时返回 `bad_argument`。不是声音事件时返回 `bad_handle`。`out_of_region`。 |
+| `world_particles(world, particle, at, spread, count, speed)` | 向 32 格以内的玩家显示粒子。 | 数量或速度为负，或者位置在世界之外时返回 `bad_argument`。不是粒子类型时返回 `bad_handle`。`out_of_region`。粒子需要选项时返回 `unsupported`。 |
+
+`player_play_sound(player, sound, at, volume, pitch)` 和 `player_particles(player, particle, at, spread, count, speed)` 只向一名玩家发送，无论该位置有多远，失败情况也相同。位置位于该玩家所在的世界中。
+
+需要选项的粒子无法用上述任何调用指定，它们是 `block`、`block_marker`、`falling_dust`、`dust_pillar`、`block_crumble`、`dust`、`dust_color_transition`、`effect`、`instant_effect`、`entity_effect`、`tinted_leaves`、`flash`、`item`、`vibration`、`trail`、`shriek`、`sculk_charge`、`dragon_breath`、`current_down`、`bubble_column_up` 和四种 `geyser` 粒子。
 
 参考文档（英文）：[world](../../../../../docs/plugins/api/world.md)、[block](../../../../../docs/plugins/api/block.md)。

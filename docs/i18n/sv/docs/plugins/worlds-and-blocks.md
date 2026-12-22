@@ -1,6 +1,6 @@
 ---
 title: Världar och block
-description: Hitta världar, läsa och sätta block och blockentiteter, hela chunksektioner, ljud och partiklar.
+description: Hitta och skapa världar, ändra deras gränser och regler, läsa och sätta block, hela chunksektioner, ljud och partiklar.
 ---
 
 # Världar och block
@@ -30,7 +30,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Värden slår upp världar, läser block och höjdkartor i regionanrop, och sätter block i andra regionanrop än en leverantörs för [mob-AI](providers.md#mob-ai), [strid](providers.md#combat) eller [blockregler](providers.md#block-rules). En [behörighetskontroll](providers.md#permission-checks) gör ingetdera, och de anropen returnerar `wrong_phase` där.
+Värden slår upp världar, läser block och höjdkartor i regionanrop, och sätter block i andra regionanrop än en leverantörs för [mobb-AI](providers.md#mob-ai), [strid](providers.md#combat) eller [blockregler](providers.md#block-rules). En [behörighetskontroll](providers.md#permission-checks) gör ingetdera, och de anropen returnerar `wrong_phase` där.
 
 ## Världar {#worlds}
 
@@ -39,29 +39,141 @@ Värden slår upp världar, läser block och höjdkartor i regionanrop, och sät
 | `world_by_name(name)` | Den inlästa världen för ett dimensions-id, som `minecraft:the_nether`. | `not_found`. `wrong_phase` där värden inte har någon världslista. |
 | `world_name(world)` | Världens dimensions-id. Det fungerar också i världsgenereringsanrop. | `stale_handle` för en värld som inte är inläst. |
 | `world_top_y(world, x, z, heightmap)` | Y ovanför det högsta blocket i en kolumn enligt en av vanillas höjdkartor, `HEIGHTMAP_WORLD_SURFACE` och så vidare, från samma block som `block_get` läser. | `bad_argument` för `HEIGHTMAP_WORLD_SURFACE_WG` och `HEIGHTMAP_OCEAN_FLOOR_WG`, som bara en chunk under generering behåller. `out_of_region` för en annan värld eller en kolumn utanför den anropande regionen. `not_found` där kolumnens chunk inte är helt inläst. `stale_handle` för en värld som inte är inläst. `wrong_phase` i en behörighetsleverantörs anrop. |
-| `world_play_sound(world, sound, at, volume, pitch)` | Spelar en ljudhändelse för spelarna inom räckhåll. Volym och tonhöjd är 1 för normalt. | |
-| `world_particles(world, particle, at, spread, count, speed)` | Visar partiklar för spelarna inom räckhåll, som `/particle` gör. | |
-| `world_create(name, settings)` | Ställer en Anvil-värld i kö i pluginens namnrymd. Fråga det returnerade handtaget med `world_name`: `pending`, den färdiga världens namn, eller `io_error`. `settings` är ett NBT-compound: strängen `dimension_type`, strängen `generator` (id för brusinställningar), long `seed`, och valfri sträng `storage` (`anvil`). Bara global instans. | `conflict` för ett namn som redan är inläst eller väntar. |
-| `world_open_state(world)` | Returnerar `pending`, `ready` eller `failed`. Världen publiceras vid den första tickgränsen efter en lyckad öppning; den syns inte via namn innan dess. Handtaget kan förbli väntande efter nästa tick medan öppningen fortfarande förbereds. | `stale_handle` |
-| `world_unload(world, save)` | Ställer urladdning i kö av en värld som pluginen skapat. Skicka `true` för `save`. Fråga med samma anrop efter `pending`. Framgång kräver en beständig tömning. | `conflict` medan världen är upptagen eller bebodd. Ingen spelare flyttas; teleportera ut dem och försök igen. |
 
-Båda anropen kräver featuren och behörigheten `dynamic_worlds`. En obetrodd plugin behöver ett beviljande i `plugins/capabilities.toml`; en betrodd plugin får behörigheten på begäran. Indataloggar spelar in resultaten av öppning och urladdning. Uppspelning använder de resultaten utan att öppna eller tömma världens lager. Med `rescue-journal=true` (standard) journalför servern dynamiska Anvil-världar och återställer deras lager innan pluginer kan öppna dem igen.
+## Skapa världar {#creating-worlds}
 
-`storage_claim(target, format)` registrerar ett namngivet lagringserbjudande vid laddningen med en formatversion som inte är noll. `anvil` och `memory` är reserverade. Förhandlat leverantörsval är fortfarande avstängt; ett anspråk öppnar inget lager.
+En plugin kan skapa världar medan servern körs, klona dem från en mall, och spara, återställa eller ta bort dem. De här anropen körs i den globala instansen och kräver behörigheten `dynamic_worlds`, som beviljas när manifestet ber om den om inte operatören nekar den. Med `require-trusted-plugins=true` krävs en `grant`, eller att pluginen står i `trusted-plugins` ([behörigheter](capabilities-and-budgets.md#capabilities)).
 
-I ett återanrop från en låst leverantör använder `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove` och `storage_file_sync` det ogenomskinliga handtaget från öppningsbegäran. De är bara tillgängliga på lagringsarbetaren med den instansens aktiva handtag. Namn är relativa till lagerkatalogen och följer reglerna för pluginens filsandlåda.
+Varje anrop ställer bara arbetet i kö, och det görs utanför ticken. Behåll `World`-handtaget och fråga igen i en senare tick.
+
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `world_create(name, settings)` | Skapar en värld i pluginens namnrymd, eller öppnar den som redan är sparad under det namnet. Returnerar ett handtag som börjar som väntande. | `denied` för en annan plugins namnrymd. `bad_argument` för ett namn över 255 byte eller ett som inte kan vara en mapp, eller inställningar där en nyckel saknas eller har fel typ. `conflict` för en värld som är inläst eller på väg. `unsupported` för en `source` med en annan `storage`. `wrong_phase` under laddningen eller i ett tjänsteanrop. |
+| `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` eller `WORLD_OPEN_STATE_FAILED`, som det var vid den senaste tickgränsen. Orsaken till ett misslyckande står i serverloggen. En värld som inte är klar går inte att hitta via namn. | `stale_handle` för ett handtag som inte är ett av de här eller en värld som är borta. |
+| `world_unload(world, save)` | Sparar och laddar ur en värld som pluginen har skapat. `save` måste vara true. Det misslyckas med `pending` tills det är klart: anropa det igen i senare tickar. | `conflict` medan en spelare är i världen eller den fortfarande läser in eller sparar chunkar. Ingen flyttas, så teleportera ut dem och anropa det igen. `bad_argument` när `save` är false. `denied` för en annan plugins värld. `io_error` när den inte kunde sparas. |
+| `world_snapshot(world)` | Sparar och laddar ur världen, och behåller sedan en kopia av den i stället för den förra. | Som `world_unload`, och se nedan. |
+| `world_rollback(world)` | Laddar ur världen och lägger tillbaka ögonblicksbilden. | Samma. |
+| `world_delete(world)` | Laddar ur världen och tar bort den och dess ögonblicksbild. Mallen finns kvar. | Samma. |
+
+`settings` är ett NBT-compound:
+
+| Nyckel | Håller |
+| --- | --- |
+| `dimension_type` | En dimensionstyps id, som `minecraft:overworld`. |
+| `generator` | Ett id för brusinställningar, som `minecraft:overworld`. |
+| `seed` | En long. |
+| `storage` | Valfri. `anvil`, som är standard, eller namnet på en plugins [lagringsanspråk](../../../../../docs/plugins/STORAGE.md) (på engelska). |
+| `source` | Valfri, bara med `anvil`. Namnet på en mall att kopiera när världen inte finns ännu. |
+
+En värld som redan är sparad öppnas bara med den `dimension_type`, `generator`, `seed` och `storage` som den skapades med. Spelare och terräng i en skapad värld fungerar som i vilken annan som helst, och efter en omstart är den borta från listan tills pluginen skapar den igen, med sina sparade chunkar.
+
+`/duel` öppnar en kopia av mallen `duel`, och när den är klar ger pluginen den en liten gräns:
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_READY, World}
+import calcite.attrs.{Access, Owner, command, every, permission, plugin, session}
+import calcite.kit.{Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "arenas", name: "Arenas", version: "0.1.0")
+pub struct Arenas {
+    open_arena: OpenArena
+    opening: Opening
+    duel: Duel
+    watch: Watch
+}
+
+@permission("arenas.open", default: Access.Op, level: 2)
+pub struct OpenArena {}
+
+// The world on its way, or 0.
+@session(per: Owner.Global)
+pub struct Opening {
+    pub world: u64 = 0
+}
+
+@command("duel", requires: "arenas.open")
+pub fn duel(ctx: GlobalCtx) -> Text ! Text {
+    var settings = LinkedMap<String, Tag>()
+    settings.insert(String("dimension_type"), Tag.String(String("minecraft:overworld")))
+    settings.insert(String("generator"), Tag.String(String("minecraft:overworld")))
+    settings.insert(String("seed"), Tag.Long(0))
+    settings.insert(String("source"), Tag.String(String("duel")))
+    let world = try ctx.world_create(String("arenas:duel"), to_bytes(Tag.Compound(settings)))
+    try (Opening { world: world.raw }).put(ctx)
+    return Text.plain("Opening the arena.")
+}
+
+@every(ticks: 10)
+pub fn watch(ctx: GlobalCtx) ! AbiError {
+    let opening = try Opening.of(ctx)
+    if opening.world == 0 { return }
+    let world = World { raw: opening.world }
+    let state = try ctx.world_open_state(world)
+    if state == WORLD_OPEN_STATE_READY {
+        try ctx.world_set_border_size(world, 60.0, 0)
+        try ctx.log(LOG_LEVEL_INFO, String("The arena is ready."))
+        try Opening.clear(ctx)
+    } else if state == WORLD_OPEN_STATE_FAILED {
+        try ctx.log(LOG_LEVEL_WARN, String("The arena didn't open."))
+        try Opening.clear(ctx)
+    }
+}
+```
+
+Den begär `commands`, `dynamic_worlds`, `persistence` och `world_write`.
+
+### Mallar {#templates}
 
 För att klona en mall, sätt `world-templates` i `calcite.properties` till en katalog (absolut eller relativ till serverns universum). Lägg en offline Anvil-värld i en namngiven underkatalog och skicka det namnet som den valfria NBT-strängen `source` till `world_create`. Namn använder gemena ASCII-bokstäver, siffror, `_` och `-`. Calcite förbereder `region`, `entities`, `poi` och `data` utanför ticken, och publicerar sedan världen vid en tickbarriär. Befintliga mål öppnas igen, skrivs inte över. Mallens `level.dat` och spelarfiler kopieras inte; skapandeinställningarna avgör fortfarande dimensionen och generatorn.
 
-`world_snapshot(world)` sparar och laddar ur en tom värld, och ersätter sedan dess enda ögonblicksbild. `world_rollback(world)` laddar ur världen och återställer ögonblicksbilden. `world_delete(world)` laddar ur den och tar bort instansen och ögonblicksbilden, inte mallen. De här åtgärderna kräver en dynamisk Anvil-värld och `rescue-journal=false`. Bara världar som värden skapade nya eller klonade från en mall kommer i fråga. Fråga med samma anrop efter `pending`. En befintlig katalog utan värdens ägarmarkör returnerar `conflict`. En bebodd eller upptagen värld returnerar också `conflict`; ingen flyttas. När världen har stängts, öppna den igen via namn med `world_create` för att få ett nytt handtag. Uppspelning använder de inspelade resultaten utan att utföra filåtgärderna.
+### Ögonblicksbilder, återställning och borttagning {#snapshots-rollback-and-deletion}
+
+`world_snapshot`, `world_rollback` och `world_delete` fungerar bara med `rescue-journal=false` i `calcite.properties`. Standardvärdet är `true`, och då misslyckas de med `unsupported`, som de gör för en värld i en plugins lagring. Världen måste vara en som servern har skapat, ny eller från en mall: en mapp som fanns där innan misslyckas med `conflict`. Detsamma gäller en bebodd eller upptagen värld, eller en där en annan av de här åtgärderna eller en urladdning väntar.
+
+Vart och ett misslyckas med `pending` tills det är klart, så gör samma anrop igen i senare tickar. Efteråt går handtaget inte att använda längre. Öppna världen igen via namn med `world_create` för att få ett nytt.
+
+### Lagring {#storage}
+
+Med `rescue-journal=true` journalför servern dynamiska Anvil-världar, och återställer deras filer efter en krasch innan en plugin kan öppna dem igen. En värld i en plugins lagring behöver journalen och öppnas inte utan den. Indataloggar spelar in vad varje öppning, urladdning och filåtgärd gav, och en uppspelning använder de resultaten utan att röra filerna.
+
+En plugin som lagrar världar själv anropar `storage_claim(target, format)` när den laddas, med ett namn och en formatversion över 0. `anvil` och `memory` är upptagna. En `world_create` vars `storage` är det namnet använder pluginens lagring. Medan servern kör ett av pluginens lagringsanrop ger `storage_current_handle` det öppna lagret, och `storage_file_read`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_size` och `storage_file_sync` fungerar på filer i dess mapp och ingen annanstans. [Leverantörer av världslagring](../../../../../docs/plugins/STORAGE.md) (på engelska) har kontraktet.
 
 ## Verkliga världsgränser {#real-world-borders}
 
-Anropa `world_border(world)` från en global kontext för att läsa den verkliga gränsens mitt, nuvarande diameter och måldiameter, och återstående tickar av övergången. Med `world_write`, anropa `world_set_border_center(world, x, z)` och `world_set_border_size(world, diameter, ticks)`. För en krympning på 30 sekunder till 40 block, skicka `40.0, 600`; skicka noll tickar för att ändra storlek direkt. Inget av anropen kräver `console`. Sättarna validerar och ställer ändringen i kö; den träder i kraft vid tickbarriären efter ett lyckat pluginanrop, och kastas om anropet kraschar. Bara den världen ändras. Till skillnad från den virtuella gränsen gäller den verkliga gränsen för spelet.
+De här körs i den globala instansen på vilken inläst värld som helst, och ändrar bara den världen. Ändringarna kräver `world_write`. De kontrolleras direkt, tillämpas vid tickbarriären efter att anropet har lyckats, och kastas om det misslyckas.
 
-Med `world_write` kan en global plugin också ändra den valda världens PvP (`world_set_pvp`), regel för mobspawning (`world_set_spawning`), svårighetsgrad (`world_set_difficulty`), standardklocka (`world_set_time`) och väder (`world_set_weather`). De här ändringarna tillämpas också vid tickbarriären efter ett lyckat anrop.
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `world_border(world)` | Ett `WorldBorderState`: mitten, diametern just nu, `target` som den är på väg mot och `remaining_ticks`. Ändringar som ställts i kö tidigare i anropet är med. | `stale_handle` för en värld som inte är inläst. |
+| `world_set_border_center(world, x, z)` | Flyttar mitten. | `bad_argument` bortom 29 999 984 åt något håll. |
+| `world_set_border_size(world, diameter, ticks)` | Ändrar gränsens storlek under `ticks`, eller direkt för 0. `40.0, 600` krymper den till 40 block på 30 sekunder. | `bad_argument` för en diameter utanför 1 till 59 999 968 eller ett negativt antal tickar. |
 
-`terrain_block_get` och `terrain_top_y` kan granska ett mål utanför den anropande regionen. De returnerar `pending` tills målchunken är färdig och läser aldrig in den. Med `world_write` kan `terrain_request` ställa en kortlivad laddningsbiljett i kö utan att flytta en spelare. Fråga igen i en senare tick i stället för att vänta i ett återanrop.
+Till skillnad från den [virtuella gränsen](virtual-objects.md#camera-and-border) stoppar och skadar den verkliga spelare.
+
+## Regler, tid och väder {#rules-time-and-weather}
+
+De här körs också i den globala instansen på vilken inläst värld som helst, kräver `world_write` och tillämpas vid tickbarriären efter att anropet har lyckats:
+
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `world_set_pvp(world, enabled)` | Om spelare kan skada varandra där. | `stale_handle`. |
+| `world_set_spawning(world, enabled)` | Om mobbar spawnar där. | `stale_handle`. |
+| `world_set_difficulty(world, difficulty)` | 0 fredlig, 1 lätt, 2 normal eller 3 svår. | `bad_argument` för ett annat tal. |
+| `world_set_time(world, ticks)` | Ställer världens standardklocka. | `bad_argument` för ett negativt antal tickar. `unsupported` för en värld utan klocka. |
+| `world_set_weather(world, weather, ticks)` | 0 klart, 1 regn eller 2 åska, så länge. Utlöser `"weather_change"`. | `bad_argument` för ett annat tal eller en längd under 1. `unsupported` för en värld utan väder. |
+
+## Titta på en plats före en teleport {#looking-at-a-place-before-a-teleport}
+
+`block_get` ser bara den anropande regionen. De här ser vilken inläst värld som helst, från en region eller den globala instansen, så en plugin kan hitta en säker plats innan den teleporterar någon:
+
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `terrain_request(world, x, z)` | Ber servern läsa in chunken med blocket `x`, `z`, när anropet har lyckats. Ingen flyttas. Att be om samma chunk igen kostar ingenting. Kräver `world_write`. | `budget_exceeded` när pluginerna tillsammans håller `plugin-terrain-tickets` chunkar (16 som standard). `wrong_phase` under laddningen eller i ett tjänsteanrop. |
+| `terrain_top_y(world, x, z, heightmap)` | Y ovanför det högsta blocket i kolumnen. | `pending` tills chunken är helt inläst. `bad_argument` för de två höjdkartorna som bara en chunk under generering har. |
+| `terrain_block_get(world, pos)` | Blocktillståndet där. | `pending` tills chunken är helt inläst. `bad_argument` ovanför eller under världen. |
+
+Be om chunken i en tick och läs i en senare. Vänta aldrig inne i ett anrop. Servern släpper en chunk `plugin-terrain-ready-ticks` tickar efter att den har lästs in (100 som standard). Båda inställningarna finns i `calcite.properties`. X och Z går från -30 000 000 upp till men inte med 30 000 000.
 
 ## Block {#blocks}
 
@@ -74,7 +186,7 @@ Skrivningar tar [`BlockUpdate`](api/types.md#blockupdate)-flaggor, som vanillas 
 | `blocks_read(world, box)` | Varje tillstånd i en `BlockBox`, båda hörnen inräknade, som little-endian `u32` i ordningen Y, sedan Z, sedan X, så att X ändras snabbast. Högst 4 096 block, som en kub på 16 gånger 16 gånger 16. Varje block som `block_get` läser det. | `bad_argument` för mer än 4 096 block eller en sida åt fel håll. `out_of_region` för en annan värld eller en låda som når en chunk utanför den anropande regionen. `not_found`, utan att något läses, där en chunk i lådan inte är helt inläst. `stale_handle` för en värld som inte är inläst. `wrong_phase` i en behörighetsleverantörs anrop. |
 | `blocks_write(world, box, states, flags)` | Sätter varje tillstånd i en låda, i samma ordning, vart och ett som `block_set` sätter det. Högst 4 096 block. | `bad_argument` för mer än 4 096 block, en sida åt fel håll eller tillstånd som inte är 4 byte per block. Varje nekande som `block_set` skulle ge ett av blocken nekar hela lådan, och inget sätts. |
 | `block_entity_nbt_read(world, pos)` | En blockentitets NBT, som `/data get block` visar den. | `out_of_region`, `not_found`. |
-| `block_entity_nbt_merge(world, pos, nbt)` | Slår ihop NBT med en blockentitet, som `/data merge block` gör, och skickar den till klienter. | `out_of_region`, `not_found`. |
+| `block_entity_nbt_merge(world, pos, nbt)` | Slår ihop NBT med en blockentitet, som `/data merge block` gör, och skickar den till klienter. | `out_of_region`. `not_found` där det inte finns någon blockentitet. `bad_layout` för bytes som inte är en NBT-tagg, `bad_argument` för en som inte är ett compound. `denied` utan `console` för blocken som vanilla bara låter operatörer sätta data på: kommandoblock, läspulpeter, skyltar, hängande skyltar, spawners och trial spawners. `budget_exceeded` över 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Sätter den oslagna loot-tabellen och seeden för en inläst blockbehållare i den här regionen, som `/data merge block` gör. Kräver `world_write`. Ställ den i kö efter `block_set` för att utrusta en nyss placerad behållare i samma anrop. Noll använder den vanliga slumpkällan. | `bad_argument` för ett ogiltigt tabell-id eller ett block som inte behåller en loot-tabell. |
 
 ## När block sätts {#when-blocks-are-set}
@@ -91,7 +203,7 @@ Så varken anropet eller hanterarna efter det i samma steg läser dess skrivning
 
 API 1.5 lägger till `world_restore(world, plan)`, som ångrar en grupp relaterade ändringar, som en bruten kista, föremålen den spillde och vad spelare plockade upp av dem. Den ändrar dem bara om blocken, föremålen och platserna fortfarande håller det planen förväntar sig. Annars rapporterar den en konflikt och ändrar ingenting.
 
-Anropet kräver `world_write` och `action_audit`, som operatören beviljar i `plugins/capabilities.toml`, och en `"world_restore_result"`-hanterare, den enda platsen där utfallet kommer. Gör det från ett regionanrop, som ett kommando eller en uppgift. Hanterarna för [åtgärdsposthändelserna](events.md#blocks-items-and-inventories) kan inte göra det, så spara deras poster med `data_write` och bygg planen utifrån dem senare.
+Anropet kräver `world_write` och `action_audit`, som operatören måste [bevilja](events.md#events-that-need-another-capability) med `require-trusted-plugins=true`, och en `"world_restore_result"`-hanterare, den enda platsen där utfallet kommer. Gör det från ett regionanrop, som ett kommando eller en uppgift. Hanterarna för [åtgärdsposthändelserna](events.md#blocks-items-and-inventories) kan inte göra det, så spara deras poster med `data_write` och bygg planen utifrån dem senare.
 
 Planen är ett NBT-compound:
 
@@ -105,16 +217,16 @@ Planen är ett NBT-compound:
 
 En plan namnger högst 4 096 poster, och ingen två gånger. Värden kontrollerar planen när anropet görs:
 
-* `bad_argument` för en tom eller felaktig plan, ett tillstånd som inte går att tolka, en stack som inte är en stack, en `take` utanför intervallet, en plats vars `set` är dess `expect`, eller `flags` utan `BLOCK_UPDATE_SUPPRESS_DROPS` och `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`. Även för en `entity` vars `Items` inte är var sin stack med en egen `Slot` och ett antal på 1 eller mer, eller som skulle fylla sig själv: en med en `LootTable` eller en `ejecting_loot_table`, eller en `container`- eller `container_loot`-komponent, med eller utan `minecraft:`.
-* `conflict` för en plan som skulle lämna mer av något föremål än den hittar. För varje sort av föremål (dess id och komponenter) får det som planens `entity`-taggar håller utöver deras `expect_entity`, plus det som dess `set`-stackar håller utöver deras `expect`, inte överstiga det som dess `items` tar tillbaka. En `entity` håller stackarna i sina `Items`, `Book`, `RecordItem` och `item`, och ett valvs i dess `server_data.items_to_eject`; ett block utan sådan räknas som inget, och detsamma gäller en `expect_entity`s `server_data` där `entity` saknar den, eftersom valvet behåller den. Blocken själva räknas inte, inte heller vad de är gjorda av, som en dekorerad krukas `sherds`, eller föremål inuti andra föremål, som innehållet i en shulkerlåda. Ta alltså tillbaka en bruten behållares eget drop liksom dess innehåll. Kontrollen hindrar en ångring från att kopiera föremål; den begränsar inte vad `world_write` kan skapa i övrigt.
-* `out_of_region` för ett block utanför den anropande regionen, och `wrong_phase` och `stale_handle` där `block_set` skulle ge dem. Föremål kan vara var som helst i världen, och platser kan tillhöra vilken inloggad spelare som helst. En plugin utan prenumeration på `"world_restore_result"`, eller ett anrop som inte kan göra en, får också `wrong_phase`.
-* `budget_exceeded` för en plan med mer än 4 096 poster eller 1 MiB, eller med 256 återställningar som redan väntar.
+- `bad_argument` för en tom eller felaktig plan, ett tillstånd som inte går att tolka, en stack som inte är en stack, en `take` utanför intervallet, en plats vars `set` är dess `expect`, eller `flags` utan `BLOCK_UPDATE_SUPPRESS_DROPS` och `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`. Även för en `entity` vars `Items` inte är var sin stack med en egen `Slot` och ett antal på 1 eller mer, eller som skulle fylla sig själv: en med en `LootTable` eller en `ejecting_loot_table`, eller en `container`- eller `container_loot`-komponent, med eller utan `minecraft:`.
+- `conflict` för en plan som skulle lämna mer av något föremål än den hittar. För varje sort av föremål (dess id och komponenter) får det som planens `entity`-taggar håller utöver deras `expect_entity`, plus det som dess `set`-stackar håller utöver deras `expect`, inte överstiga det som dess `items` tar tillbaka. En `entity` håller stackarna i sina `Items`, `Book`, `RecordItem` och `item`, och ett valvs i dess `server_data.items_to_eject`; ett block utan sådan räknas som inget, och detsamma gäller en `expect_entity`s `server_data` där `entity` saknar den, eftersom valvet behåller den. Blocken själva räknas inte, inte heller vad de är gjorda av, som en dekorerad krukas `sherds`, eller föremål inuti andra föremål, som innehållet i en shulkerlåda. Ta alltså tillbaka en bruten behållares eget drop liksom dess innehåll. Kontrollen hindrar en ångring från att kopiera föremål; den begränsar inte vad `world_write` kan skapa i övrigt.
+- `out_of_region` för ett block utanför den anropande regionen, och `wrong_phase` och `stale_handle` där `block_set` skulle ge dem. Föremål kan vara var som helst i världen, och platser kan tillhöra vilken inloggad spelare som helst. En plugin utan prenumeration på `"world_restore_result"`, eller ett anrop som inte kan göra en, får också `wrong_phase`.
+- `budget_exceeded` för en plan med mer än 4 096 poster eller 1 MiB, eller med 256 återställningar som redan väntar.
 
 Planen körs när nästa tick startar, högst 16 per tick i den ordning de skapades, och högst 256 väntar över alla pluginer, inräknat de som ska köras den här ticken och resultat som ännu inte levererats. Då jämför servern varje post med världen:
 
-* Ett block får konflikt om dess chunk inte är helt inläst (`unloaded`), om dess tillstånd eller blockentitet inte är vad planen förväntar sig (`changed`), eller om det har en `entity` och dess `state` inte har någon blockentitet som kan ta emot den (`no_block_entity`).
-* Ett föremål får konflikt om inget släppt föremål med dess UUID finns i den världen (`missing`), eller om dess stack inte är `expect` (`changed`). Ett föremål som slogs ihop med ett annat, gick in i en tratt eller försvann räknas som saknat.
-* En plats får konflikt om dess spelare inte är inloggad (`offline`), eller om platsen inte håller `expect` (`changed`).
+- Ett block får konflikt om dess chunk inte är helt inläst (`unloaded`), om dess tillstånd eller blockentitet inte är vad planen förväntar sig (`changed`), eller om det har en `entity` och dess `state` inte har någon blockentitet som kan ta emot den (`no_block_entity`).
+- Ett föremål får konflikt om inget släppt föremål med dess UUID finns i den världen (`missing`), eller om dess stack inte är `expect` (`changed`). Ett föremål som slogs ihop med ett annat, gick in i en tratt eller försvann räknas som saknat.
+- En plats får konflikt om dess spelare inte är inloggad (`offline`), eller om platsen inte håller `expect` (`changed`).
 
 Om något får konflikt ändrar servern ingenting. Annars tar den föremålen, sätter platserna och sätter sedan blocken i ordning, vart och ett med sin `entity`. Först när alla är satta, och där flaggorna innehåller `BLOCK_UPDATE_NEIGHBORS`, meddelas deras grannar i samma ordning, så att ett blocks försvinnande inte kan bryta ett annat som planen sätter, som en kolvs bas efter dess huvud. Formuppdateringar körs ändå när varje block sätts, så där en plan tar bort ett block och det som står på det ska det som står på det listas först. I båda fallen får var och en av pluginens `"world_restore_result"`-hanterare ett `record` en gång, en tick senare för en hanterare vars plugins budget inte hade någon tid kvar, med:
 
@@ -131,11 +243,22 @@ Om något får konflikt ändrar servern ingenting. Annars tar den föremålen, s
 | `trimmed` | Byte 1 när posten skulle passera händelsegränsen på 1 MiB, så att varje konflikts `found` utelämnas. |
 
 ```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "undo", name: "Undo", version: "0.1.0")
+pub struct Undo {
+    restored: Restored
+}
+
 @on("world_restore_result")
 pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
-    let Tag.Compound(record) = e.fields["record"] else fail AbiError { code: -1 }
-    let Tag.String(outcome) = record["outcome"] else fail AbiError { code: -1 }
-    try ctx.log(LOG_LEVEL_INFO, "restore {outcome}")
+    let Tag.Compound(record) = e.fields.find("record") else return
+    let Tag.String(outcome) = record.find("outcome") else return
+    let request: i64? = e.get("request")
+    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0}: {outcome}")
 }
 ```
 
@@ -221,15 +344,58 @@ fn list(ctx: RegionCtx) ! AbiError {
 | --- | --- | --- |
 | `chunk_section_read(world, chunk_x, section_y, chunk_z)` | En hel sektions tillstånd och biomer, som en `ChunkSection`. | `out_of_region`, `not_found`. |
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Ersätter en hel sektion, ljussätter den på nytt och skickar den till klienter. Kräver `world_write`. | `out_of_region`, `not_found`. |
-| `chunk_at(world, chunk_x, chunk_z)` | Chunken på chunkkoordinater, för dess NBT. | `out_of_region`, `not_found`. |
-| `chunk_nbt_read(chunk)` | Chunkens NBT som Anvil sparar den, i en kladdbuffert för `scratch_read`. | `out_of_region`, `not_found`. |
-
-`player_play_sound` och `player_particles` skickar bara till den valda spelaren, utan avståndskontroll på serversidan. Båda partikelanropen godtar bara typer utan alternativ.
+| `chunk_at(world, chunk_x, chunk_z)` | Chunken på chunkkoordinater, för dess NBT, dess [poster](data-and-config.md#owners-and-lifetimes) och dess uppgifter. | `out_of_region`, `not_found`. `budget_exceeded` när servern har slut på chunkhandtag. |
+| `chunk_nbt_read(chunk)` | Chunkens NBT som Anvil sparar den, i en kladdbuffert för `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` för ett chunkhandtag som inte gäller längre. `budget_exceeded` med för många kladdbuffertar. |
 
 Anrop för blockentitets- och chunkdata kräver ett vanligt regionanrop och en färdig chunk i den regionen. Skrivningar träder i kraft först efter ett lyckat anrop; läsningar ser bekräftad data. Ett handtag som returneras av `chunk_at` kan behållas mellan anrop; ett handtag som ges av en chunkhändelse är giltigt bara under dess återanrop. Varje läsning kontrollerar att chunken fortfarande är helt inläst i anroparens region. Läs den okomprimerade Anvil-NBT:n med `scratch_read` och släpp den med `scratch_free`.
 
 ## Spegla och vrida ett urval {#mirror-and-rotate-a-selection}
 
-Använd `blocks_transform` för att spegla en låda med blocktillstånd och sedan vrida den. Granska den resulterande bufferten innan du skriver den till världen. Hantera blockentitetsdata separat.
+`blocks_transform(box, states, mirror, rotation)` tar bytes som `blocks_read` gav för en låda, speglar dem, vrider dem sedan och ger tillbaka bytes för `blocks_write`. Trappor, dörrar och liknande vrids med lådan, som i vanillas strukturer. Anropet ändrar inga block. Blockentiteter och entiteter finns inte med i dessa bytes, så en kista blir tom.
+
+- `mirror` är `BLOCK_MIRROR_NONE`, `BLOCK_MIRROR_LEFT_RIGHT` eller `BLOCK_MIRROR_FRONT_BACK`, och `rotation` är `BLOCK_ROTATION_NONE`, `BLOCK_ROTATION_CLOCKWISE_90`, `BLOCK_ROTATION_CLOCKWISE_180` eller `BLOCK_ROTATION_COUNTERCLOCKWISE_90`.
+- Bara storleken på `box` räknas, högst 4 096 block. Ett kvarts varv byter plats på dess storlek i X och Z, så lådan som du skriver måste också ha dem ombytta.
+- Det misslyckas med `bad_argument` för en låda, ett antal bytes, ett tillstånd, en spegling eller en vridning som inte stämmer, och med `wrong_phase` utanför en region.
+
+`/turned` kopierar de 5 gånger 5 gånger 5 blocken runt spelaren till en plats 8 block österut, vridna ett kvarts varv:
+
+```calx
+import calcite.{BLOCK_MIRROR_NONE, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockBox, RegionCtx, World}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "turner", name: "Turner", version: "0.1.0")
+pub struct Turner {
+    use_turned: UseTurned
+    turned: Turned
+}
+
+@permission("turner.use", default: Access.Op, level: 2)
+pub struct UseTurned {}
+
+@command("turned", requires: "turner.use")
+pub fn turned(ctx: RegionCtx, src: Source) -> Text ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let at = try ctx.player_location(player)
+    let world = World { raw: at.world }
+    let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()))
+    let from = BlockBox { min_x: x - 2, min_y: y, min_z: z - 2, max_x: x + 2, max_y: y + 4, max_z: z + 2 }
+    let to = BlockBox { min_x: x + 6, min_y: y, min_z: z - 2, max_x: x + 10, max_y: y + 4, max_z: z + 2 }
+    let states = try ctx.blocks_transform(from, try ctx.blocks_read(world, from), BLOCK_MIRROR_NONE, BLOCK_ROTATION_CLOCKWISE_90)
+    try ctx.blocks_write(world, to, states, BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS)
+    return Text.plain("Copied.")
+}
+```
+
+## Ljud och partiklar {#sounds-and-particles}
+
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `world_play_sound(world, sound, at, volume, pitch)` | Spelar en ljudhändelse för spelarna inom vanillas räckvidd för den. Volym och tonhöjd är 1 för normalt. | `bad_argument` för en volym eller tonhöjd som är negativ eller inte ändlig, eller en position utanför världen. `bad_handle` för något som inte är en ljudhändelse. `out_of_region`. |
+| `world_particles(world, particle, at, spread, count, speed)` | Visar partiklar för spelarna inom 32 block. | `bad_argument` för ett negativt antal eller en negativ hastighet, eller en position utanför världen. `bad_handle` för något som inte är en partikeltyp. `out_of_region`. `unsupported` för en partikel som behöver alternativ. |
+
+`player_play_sound(player, sound, at, volume, pitch)` och `player_particles(player, particle, at, spread, count, speed)` skickar till en spelare, hur långt bort punkten än är, och misslyckas på samma sätt. Positionen är i spelarens värld.
+
+Partiklar som behöver alternativ, vilket inget av de här anropen kan ge, är `block`, `block_marker`, `falling_dust`, `dust_pillar`, `block_crumble`, `dust`, `dust_color_transition`, `effect`, `instant_effect`, `entity_effect`, `tinted_leaves`, `flash`, `item`, `vibration`, `trail`, `shriek`, `sculk_charge`, `dragon_breath`, `current_down`, `bubble_column_up` och de fyra `geyser`-partiklarna.
 
 Referens: [world](api/world.md), [block](api/block.md).
