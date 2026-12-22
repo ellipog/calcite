@@ -86,7 +86,8 @@ const MAX_BLOCK_STATES: u32 = 65536
 /// through it; `picked`, the item it's picked as; `has_block_entity`, false for a state without the
 /// block's block entity; `weathers`, the block it weathers into at random as copper does, `age`, how
 /// weathered it is, from 0 to 3, which other copper near it counts, and `waxed`, the block a honeycomb
-/// makes of it;
+/// makes of it; `turned`, `left_right` and `front_back`, a number for each of its states, which of
+/// them that one is after `Rotation.CLOCKWISE_90`, `Mirror.LEFT_RIGHT` and `Mirror.FRONT_BACK`;
 /// `callbacks`, a list of `BLOCK_CALLBACK_NAMES`; `block_entity`,
 /// its block entity type; `item`, its
 /// block item; and its states, `properties`, `default` and `states`, as `block_states_register`
@@ -120,6 +121,11 @@ pub struct BlockDef {
     pub burn: i32? = none
     /// Whether it's a rail that does only what every rail does.
     pub plain_rail: bool = false
+    /// Which of its states each one is after a quarter turn clockwise, and mirrored left to right
+    /// and front to back, or none where none changes.
+    pub turned: List<i32>? = none
+    pub left_right: List<i32>? = none
+    pub front_back: List<i32>? = none
     /// Its properties in name order, each with its values, its default state's offset, and its
     /// states' settings, one for each, with the overrides `states` gives applied.
     pub properties: List<(String, List<String>)> = List<(String, List<String>)>()
@@ -1259,7 +1265,8 @@ impl PluginRegistries {
         var remaining = left - retained
         if let Def.Block(b) = mut def {
             // Validate and pay for the default state now, even if numbered later.
-            match read_states(mut b, tag, mut remaining) {
+            let known = if let Tag.Compound(m) = tag { m.contains("properties") } else { false }
+            match read_states(mut b, tag, mut remaining, known) {
                 ok(false) => return (STATUS_BUDGET_EXCEEDED, AbiHandle { raw: 0 }),
                 ok(true) => {},
                 err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s states: {e}"),
@@ -1268,12 +1275,10 @@ impl PluginRegistries {
                 return self.failed(STATUS_BAD_ARGUMENT, message)
             }
             self.number_last_block()
-            if let Tag.Compound(m) = tag {
-                if m.contains("properties") {
-                    b.first_state = self.states
-                    b.numbered = true
-                    self.states += u32.wrap(b.states.len())
-                }
+            if known {
+                b.first_state = self.states
+                b.numbered = true
+                self.states += u32.wrap(b.states.len())
             }
         }
         left = remaining
@@ -1583,7 +1588,7 @@ impl PluginRegistries {
             for (name, _) in b.properties {
                 if name == "waterlogged" { waterlogged = true }
             }
-            extra.push(ExtraBlockFacts { template: block, block_entity: b.block_entity.copy(), states: states, hardness: b.hardness, resistance: b.resistance, sound: b.sound.copy(), callbacks: b.callbacks, push: b.push, analog: b.analog, loot_table: b.loot_table.copy(), waterlogged: waterlogged, bounce: b.bounce, tool: b.tool, weathers: b.weathers.copy(), age: b.age, waxed: b.waxed.copy(), plain_rail: b.plain_rail, counts_as: b.counts_as.copy(), own_shape: b.own_shape, door: b.door, ignite: b.ignite, burn: b.burn })
+            extra.push(ExtraBlockFacts { template: block, block_entity: b.block_entity.copy(), states: states, hardness: b.hardness, resistance: b.resistance, sound: b.sound.copy(), callbacks: b.callbacks, push: b.push, analog: b.analog, loot_table: b.loot_table.copy(), waterlogged: waterlogged, bounce: b.bounce, tool: b.tool, weathers: b.weathers.copy(), age: b.age, waxed: b.waxed.copy(), plain_rail: b.plain_rail, counts_as: b.counts_as.copy(), own_shape: b.own_shape, door: b.door, ignite: b.ignite, burn: b.burn, turned: b.turned.copy(), left_right: b.left_right.copy(), front_back: b.front_back.copy() })
         }
         return facts.with_blocks(codec.copy(), table.copy(), extra)
     }
@@ -1708,7 +1713,7 @@ impl PluginRegistries {
         let retained = tag_bytes(tag)
         if retained > left { return (STATUS_BUDGET_EXCEEDED, 0) }
         var remaining = left - retained
-        match read_states(mut def, tag, mut remaining) {
+        match read_states(mut def, tag, mut remaining, true) {
             ok(false) => return (STATUS_BUDGET_EXCEEDED, 0),
             ok(true) => {},
             err(message) => {
@@ -1740,6 +1745,10 @@ impl PluginRegistries {
         }
         if let Def.Block(b) = mut self.entries[usize(REGISTRY_BLOCK)][n - 1].def {
             if not b.numbered {
+                // Given for states it never got.
+                if b.turned != none and b.turned!.len() != b.states.len() { b.turned = none }
+                if b.left_right != none and b.left_right!.len() != b.states.len() { b.left_right = none }
+                if b.front_back != none and b.front_back!.len() != b.states.len() { b.front_back = none }
                 b.first_state = self.states
                 b.numbered = true
                 self.states += u32.wrap(b.states.len())
@@ -1961,11 +1970,42 @@ fn odds_of(m: JavaHashMap<String, Tag>, key: str) -> i32? ! String {
     return some(odds)
 }
 
+// The list of whole numbers under `key`, or none.
+fn numbers_of(m: JavaHashMap<String, Tag>, key: str) -> List<i32>? ! String {
+    if not m.contains(key) { return none }
+    let items = match m[key] {
+        Tag.IntArray(v) => return some(v.copy()),
+        Tag.List(items) => items.copy(),
+        _ => fail "{key} isn't a list of numbers",
+    }
+    var out = List<i32>()
+    for x in items {
+        let v = x.number_int() else fail "one of {key} isn't a number"
+        out.push(v)
+    }
+    return some(out)
+}
+
+// Refuses a list `key` that hasn't one of the block's `count` states for each of them.
+fn each_state(list: List<i32>?, key: str, count: u32) ! String {
+    let states = list else return
+    if states.len() != usize(count) {
+        fail "{key} has {states.len()} numbers, not one for each of the {count} states"
+    }
+    for s in states {
+        if s < 0 or i64(s) >= i64(count) { fail "{key} has {s}, which isn't from 0 to {count - 1}" }
+    }
+}
+
+fn list_bytes(list: List<i32>?) -> usize {
+    return if let l = list { 4 * l.capacity() } else { 0 }
+}
+
 // Entry keeps the entire compound, including ignored fields, alongside Def.
 // Count the actual typed copies, including any nested NBT they own.
 fn typed_bytes(def: Def) -> usize {
     match def {
-        Def.Block(b) => return text_bytes(b.template) + optional_bytes(b.display) + optional_bytes(b.sound) + optional_bytes(b.block_entity) + optional_bytes(b.item) + optional_bytes(b.counts_as) + nested_bytes(b.base),
+        Def.Block(b) => return text_bytes(b.template) + optional_bytes(b.display) + optional_bytes(b.sound) + optional_bytes(b.block_entity) + optional_bytes(b.item) + optional_bytes(b.counts_as) + list_bytes(b.turned) + list_bytes(b.left_right) + list_bytes(b.front_back) + nested_bytes(b.base),
         Def.Item(i) => {
             var bytes = optional_bytes(i.block) + optional_bytes(i.base) + optional_bytes(i.crafting_remainder)
             if let components = i.components { bytes += tag_bytes(components) }
@@ -2054,6 +2094,9 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         b.weathers = try opt_id(m, "weathers")
         b.waxed = try opt_id(m, "waxed")
         b.plain_rail = try bool_or(m, "plain_rail", false)
+        b.turned = try numbers_of(m, "turned")
+        b.left_right = try numbers_of(m, "left_right")
+        b.front_back = try numbers_of(m, "front_back")
         if m.contains("door") {
             b.door = match try str_key(m, "door") {
                 "wooden" => DOOR_WOODEN,
@@ -2265,7 +2308,7 @@ fn command_word(text: String) -> bool {
     return true
 }
 
-fn read_states(b: mut BlockDef, tag: Tag, left: mut usize) -> bool ! String {
+fn read_states(b: mut BlockDef, tag: Tag, left: mut usize, known: bool) -> bool ! String {
     let Tag.Compound(m) = tag else fail "not a compound"
     var props = List<(String, List<String>)>()
     if m.contains("properties") {
@@ -2324,6 +2367,11 @@ fn read_states(b: mut BlockDef, tag: Tag, left: mut usize) -> bool ! String {
             fail "more than {MAX_BLOCK_STATES} states"
         }
         count *= u32.wrap(values.len())
+    }
+    if known {
+        try each_state(b.turned, "turned", count)
+        try each_state(b.left_right, "left_right", count)
+        try each_state(b.front_back, "front_back", count)
     }
     var default_offset: u32 = 0
     if m.contains("default") {

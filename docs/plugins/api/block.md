@@ -274,7 +274,7 @@ Result: `u32`. The runtime block-state ID.
 
 ## blocks_transform
 
-Mirror a box of block states, then turn it. Positions and states follow vanilla structure placement. Custom states keep their IDs. No blocks are read or written. The buffer carries no block entity data or entities. Returns `wrong_phase` without the region's live registry and `bad_argument` for an invalid box, buffer length, state ID, mirror or rotation.
+Mirror a box of block states, then turn it. Positions and states follow vanilla structure placement. A plugin's blocks turn as their definitions say, or stay as they are. No blocks are read or written. The buffer carries no block entity data or entities. Returns `wrong_phase` without the region's live registry and `bad_argument` for an invalid box, buffer length, state ID, mirror or rotation.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

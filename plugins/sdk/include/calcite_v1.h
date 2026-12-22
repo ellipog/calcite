@@ -3131,9 +3131,10 @@ CALCITE_V1_IMPORT("player_grant_sequence") int32_t calcite_v1_player_grant_seque
  */
 CALCITE_V1_IMPORT("player_grant_items") int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
 /* Mirror a box of block states, then turn it. Positions and states follow vanilla structure
- * placement. Custom states keep their IDs. No blocks are read or written. The buffer carries no
- * block entity data or entities. Returns `wrong_phase` without the region's live registry and
- * `bad_argument` for an invalid box, buffer length, state ID, mirror or rotation. (ID 239)
+ * placement. A plugin's blocks turn as their definitions say, or stay as they are. No blocks are
+ * read or written. The buffer carries no block entity data or entities. Returns `wrong_phase`
+ * without the region's live registry and `bad_argument` for an invalid box, buffer length, state
+ * ID, mirror or rotation. (ID 239)
  */
 CALCITE_V1_IMPORT("blocks_transform") int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
 /* Identifies the channel of the current custom payload. The numeric target and payload bytes stay
