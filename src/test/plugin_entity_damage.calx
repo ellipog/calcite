@@ -40,9 +40,9 @@ import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes
 // sets the speed of what a projectile hits as it hears of the hit, and again as it hears of the
 // damage. In lane 19 what the players of a hit have is read, and changed. A mob's heals it takes the
 // same way, and leaves players' alone. And a redstone lamp told of a change beside it says what stands
-// about it and how the first player is.
+// about it. In lane 14 what each player has then is read, and one more put in.
 const WARD: str = #"
-import calcite.{AbiError, BLOCK_RULE_ACTION_VANILLA, BlockBox, BlockNeighborCall, BlockPos, BlockRuleAnswer, Entity, EntitySnapshot, LOG_LEVEL_INFO, Player, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, Vec3, World}
+import calcite.{AbiError, BLOCK_RULE_ACTION_VANILLA, BlockBox, BlockNeighborCall, BlockPos, BlockRuleAnswer, Entity, EntitySnapshot, LOG_LEVEL_INFO, Player, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_OUT_OF_REGION, Vec3, World}
 import calcite.attrs.{Priority, on, override, plugin}
 import calcite.kit.{Event, from_bytes, str_required, to_bytes}
 import std.nbt.{Tag}
@@ -115,12 +115,45 @@ fn item_in(ctx: RegionCtx, player: Player, slot: u32) -> String ! AbiError {
     return id.replace("minecraft:", "")
 }
 
+// Of each player, how many there are in their second slot, by their inventory and by their NBT, and what's
+// on their chest, then one more put in; of one in another region, that they're refused.
+fn count_held(ctx: RegionCtx) ! AbiError {
+    for one in try ctx.server_players() {
+        let player = Player { raw: one.player }
+        let name = String.from_utf8(one.name.copy()) ?? String("?")
+        let inventory = match ctx.player_inventory(player) {
+            ok(found) => found,
+            err(refused) => {
+                assert(refused.code == STATUS_OUT_OF_REGION)
+                try ctx.log(LOG_LEVEL_INFO, "{name} is elsewhere")
+                continue
+            },
+        }
+        let second = try ctx.inventory_get(inventory, 1)
+        if second.is_empty() { continue }
+        let Tag.Compound(held) = try from_bytes(second) else fail AbiError { code: -1 }
+        let Tag.Int(count) = held["count"] else fail AbiError { code: -1 }
+        let Tag.Compound(saved) = try from_bytes(try ctx.entity_nbt_read(try ctx.player_entity(player))) else fail AbiError { code: -1 }
+        let Tag.List(kept) = saved["Inventory"] else fail AbiError { code: -1 }
+        var by_nbt = String("none")
+        for slot in kept {
+            let Tag.Compound(stack) = slot else continue
+            if stack["Slot"] == Tag.Byte(1) { by_nbt = stack["count"].to_snbt() }
+        }
+        let chest = (try from_bytes(try ctx.inventory_get(inventory, 38))).to_snbt()
+        try ctx.log(LOG_LEVEL_INFO, "{name} has {count} {by_nbt} {chest}")
+        var more = held.copy()
+        more.insert(String("count"), Tag.Int(count % 50 + 1))
+        try ctx.inventory_set(inventory, 1, to_bytes(Tag.Compound(more)))
+    }
+}
+
 // What `player`, who's the entity `body`, has in their first two slots and whether their NBT has the
-// first's too, then that put in the second.
+// first's too and what they ride, then the first put in the second.
 fn read_held(ctx: RegionCtx, player: Player, body: Entity) ! AbiError {
     let first = try item_in(ctx, player, 0)
     let saved = (try from_bytes(try ctx.entity_nbt_read(body))).to_snbt()
-    try ctx.log(LOG_LEVEL_INFO, "{first} {try item_in(ctx, player, 1)} {saved.contains("minecraft:{first}")}")
+    try ctx.log(LOG_LEVEL_INFO, "{first} {try item_in(ctx, player, 1)} {saved.contains("minecraft:{first}")} {saved.contains("RootVehicle")}")
     let inventory = try ctx.player_inventory(player)
     try ctx.inventory_set(inventory, 1, try ctx.inventory_get(inventory, 0))
 }
@@ -132,9 +165,7 @@ pub fn lamp(ctx: RegionCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiError {
     for one in try ctx.entities_in_box(World { raw: told.world }, BlockBox { min_x: told.x - 1, min_y: told.y, min_z: told.z, max_x: told.x + 1, max_y: told.y + 2, max_z: told.z }) {
         about.push("{try kind_of(ctx, one.entity)} {one.health}")
     }
-    let players = try ctx.server_players()
-    let Tag.Compound(saved) = try from_bytes(try ctx.entity_nbt_read(try ctx.player_entity(Player { raw: players[0].player }))) else fail AbiError { code: -1 }
-    try ctx.log(LOG_LEVEL_INFO, "lamp: {about.join(", ")}, {saved["Health"].to_snbt()}")
+    try ctx.log(LOG_LEVEL_INFO, "lamp: {about.join(", ")}")
     return BlockRuleAnswer { action: BLOCK_RULE_ACTION_VANILLA }.encode()
 }
 
@@ -156,6 +187,7 @@ pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
     if lane == 17 and at.flags & 128 != 0 {
         if let attacker = e.get<u64>("attacker") { try read_striker(ctx, at, attacker) }
     }
+    if lane == 14 { try count_held(ctx) }
     if lane == 18 { try speed_up(ctx, raw, 0.7) }
     if lane == 19 {
         for one in try ctx.server_players() {
@@ -533,15 +565,15 @@ fn orders(rig: mut Rig, trace: mut List<String>) {
     clear(mut rig, mut trace)
 }
 
-// What a claim's call about a block reads of the mobs and the players, though what's asked about hits
-// reads them another way.
+// What a claim's call about a block reads of the mobs, though what's asked about hits reads them another
+// way.
 fn ruled(rig: mut Rig, trace: mut List<String>) {
     rig.console("setblock 7 -51 2 minecraft:redstone_lamp")
     stands(mut rig, "pig", 2)
     rig.tick_n(2)
     _ = heard(mut rig)
     rig.console("setblock 8 -51 2 minecraft:gold_block")
-    expect(mut rig, mut trace, "lamp: pig 10.0, 20.0f")
+    expect(mut rig, mut trace, "lamp: pig 10.0")
     rig.console("fill 7 -51 2 8 -51 2 minecraft:air")
     clear(mut rig, mut trace)
 }
@@ -786,7 +818,7 @@ fn strikers(rig: mut Rig, trace: mut List<String>, steve: usize) {
     let target = rig.clients[steve].id
     rig.send(alex, packet(ServerboundAttack { entity_id: target }, State.Play))
     rig.tick_n(2)
-    expect(mut rig, mut trace, "stick nothing true, bone nothing true, then stick, then bone, player player_attack player 1.0 40 false")
+    expect(mut rig, mut trace, "stick nothing true false, bone nothing true false, then stick, then bone, player player_attack player 1.0 40 false")
     had(mut rig, "Steve", "stick")
     had(mut rig, "Alex", "bone")
     heal(mut rig)
@@ -794,14 +826,19 @@ fn strikers(rig: mut Rig, trace: mut List<String>, steve: usize) {
     rig.console("item replace entity Steve hotbar.0 with minecraft:paper")
     rig.console("effect give Steve minecraft:poison 2 0 true")
     rig.tick_n(30)
-    expect(mut rig, mut trace, "paper nothing true, then paper, then nothing, player magic no_one 1.0 0 false")
+    expect(mut rig, mut trace, "paper nothing true false, then paper, then nothing, player magic no_one 1.0 0 false")
     had(mut rig, "Steve", "paper")
     heal(mut rig)
+    // What they ride may be out of the level then, so it's never in their NBT.
     stands(mut rig, "pig", 19)
+    rig.console("summon horse 8.5 -60 19.5 \{NoAI:1b,Silent:1b\}")
     rig.tick()
+    rig.console("ride Steve mount @e[type=horse,limit=1]")
     rig.console("item replace entity Steve hotbar.0 with minecraft:brick")
     rig.console("damage {at("pig", 19)} 1 minecraft:player_attack by Steve")
-    expect(mut rig, mut trace, "brick nothing true, then brick, then nothing, pig player_attack player 1.0 40 false")
+    expect(mut rig, mut trace, "brick nothing true false, then brick, then nothing, pig player_attack player 1.0 40 false")
+    passes(mut rig, "if data entity Steve RootVehicle")
+    rig.console("ride Steve dismount")
     rig.tick()
     had(mut rig, "Steve", "brick")
     clear(mut rig, mut trace)
@@ -880,6 +917,59 @@ fn before_barrier(rig: mut Rig) {
     rig.server.world_phase(rig.now)
 }
 
+// What's read of a player is how they are at that moment, which is the same on any number of workers:
+// with what the handlers before it in the tick put in their inventory, and their armor as worn as the hits
+// before it left it. Each tick two pigs burn for each player, one with its turn before the zombie's that
+// hits them and one with its after. A player in another region is refused.
+fn moments(rig: mut Rig, trace: mut List<String>, players: List<usize>, threads: usize) {
+    let (_, before) = rig.server.turns_again(0)
+    for (name, x) in [("West", 0), ("East", APART)] {
+        rig.console("tp {name} {x}.5 -60 14.5")
+        rig.console("item replace entity {name} hotbar.1 with minecraft:dirt")
+        rig.console("item replace entity {name} armor.chest with minecraft:iron_chestplate")
+        rig.console("gamemode survival {name}")
+    }
+    for c in players { rig.accept_pending(c) }
+    rig.tick_n(80)
+    _ = heard(mut rig)
+    for x in [APART, 0] {
+        for zombie in [true, false] {
+            for i in 0..20 { rig.console("summon pig {x + 6}.5 -50 14.5 \{NoAI:1b,NoGravity:1b,Silent:1b,Fire:{200 + i}s\}") }
+            if zombie { rig.console("summon zombie {x + 1}.7 -60 14.5 \{IsBaby:0b\}") }
+        }
+    }
+    var last = Map<String, (i32, String)>()
+    var worn = Map<String, usize>()
+    var refused = 0
+    for tick in 0..60 {
+        rig.tick()
+        let got = heard(mut rig)
+        trace.push("moment {tick}: {got.join(", ")}")
+        var seen = Set<String>()
+        for line in got {
+            if line.ends_with(" is elsewhere") { refused += 1 }
+            let parts = line.split(" ")
+            if parts.len() < 5 or parts[1] != "has" { continue }
+            let name = parts[0].copy()
+            let count = i32.parse(parts[2])!
+            check(parts[2] == parts[3], "{threads} workers: an inventory and NBT that differ: {line}")
+            let chest = parts[4..].join(" ")
+            if let (was, wore) = last.find(name) {
+                check(count == was % 50 + 1, "{threads} workers: {was} in the slot, one put in, then: {line}")
+                // Hit since the last read, in the same tick.
+                if chest != wore and seen.contains(name) { worn.insert(name.copy(), (worn.get(name) ?? 0) + 1) }
+            }
+            last.insert(name.copy(), (count, chest))
+            seen.insert(name)
+        }
+    }
+    let (_, after) = rig.server.turns_again(0)
+    check(after - before >= 200, "{threads} workers: {after - before} turns run again")
+    check(refused >= 200, "{threads} workers: refused {refused} times")
+    for name in ["West", "East"] { check((worn.get(String(name)) ?? 0) > 0, "{threads} workers: {name}'s armor worn between two reads of a tick: {trace[trace.len() - 60..].join("\n")}") }
+    for name in ["West", "East"] { rig.console("gamemode creative {name}") }
+}
+
 // Two players far apart, each with a crowd that's hurt every way, asked about in turn, and an arrow
 // that hits another owner's pig, asked about as it's dealt at the barrier.
 fn split(dir: String) {
@@ -954,6 +1044,7 @@ fn split(dir: String) {
         rig.tick()
         trace.push("after {tick}: {heard(mut rig).join(", ")}")
     }
+    moments(mut rig, mut trace, [west, east], threads)
     check(not rig.server.went_unasked(), "{threads} workers: the plugin wasn't asked about a hurt on the server's thread")
     let names = packet_names(State.Play, Bound.Clientbound)
     for c in [west, east] {
