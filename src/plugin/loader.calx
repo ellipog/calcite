@@ -29,6 +29,7 @@ module plugin.loader
 import chat.component.{Component}
 import chat.language.{Language}
 import plugin.abi_v1.{EVENT_PLAYER_LEVEL_CHANGE}
+import plugin.abi_v1.{CALL_KIND_DIALOG, CAP_WHOLE_WORLD, SCOPE_SERVER}
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_RESOURCE_PACKS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
@@ -488,7 +489,22 @@ pub struct Plugin {
     cache_entry: String
 }
 
+// The calls a plugin granted `whole_world` has in the server scope (CAL-2839). Its providers,
+// services, loading and network calls keep the scopes any plugin's have.
+fn whole_kind(kind: u32) -> bool {
+    return match kind {
+        CALL_KIND_EVENT | CALL_KIND_COMMAND | CALL_KIND_TASK | CALL_KIND_MESSAGE | CALL_KIND_ASYNC => true,
+        CALL_KIND_CALLBACK | CALL_KIND_DIALOG | CALL_KIND_RPC => true,
+        _ => false,
+    }
+}
+
 impl Plugin {
+    /// Whether it's granted `whole_world` (CAL-2839).
+    pub fn whole(self) -> bool {
+        return self.granted & (1u64 << CAP_WHOLE_WORLD) != 0
+    }
+
     pub fn replay_hash(self) -> String {
         return if self.artifact.kind == Kind.Source { self.cache_entry.copy() } else { self.artifact.hash.copy() }
     }
@@ -1940,6 +1956,7 @@ impl ProviderFrame {
             }
         }
         b.subject = some(subject)
+        b.whole = false
         b.event = none
         b.menu_owner = none
         b.menu_serial = 0
@@ -2533,8 +2550,16 @@ fn frame_act_failed(at: u64) -> bool {
 impl Router {
     // Runs `lending`, the call of the plugin lent at `k` of `frame`, `owner`, handed `given`, from
     // the call whose token with the services is `parent`: what it came to (CAL-1760, CAL-1800).
-    fn run_lent(self, frame: own Box<ServiceFrame>, k: usize, scope: u32, lending: Lending, given: List<u8>, parent: CtxToken, owner: String) -> Routed {
+    fn run_lent(self, frame: own Box<ServiceFrame>, k: usize, called_in: u32, lending: Lending, given: List<u8>, parent: CtxToken, owner: String) -> Routed {
         let cell: [u64; 1] = [self.at]
+        // What a call in the server scope calls runs in the region that call is for, or the global
+        // scope where it's for none, as the plugin called may not have asked for more (CAL-2839).
+        let scope = if called_in == SCOPE_SERVER {
+            let bound = unsafe { frame.value.bindings() }
+            let region = bound.value.region
+            unsafe { _ = bound.into_ptr() }
+            if region != 0 { SCOPE_REGION } else { SCOPE_GLOBAL }
+        } else { called_in }
         // A layer's time is its own, on its own tick budget, never its caller's (CAL-1800).
         let layer = lending.mob != none
         let parent_act_failed = frame.value.act_failed
@@ -2645,6 +2670,7 @@ impl Router {
         b.act_service = lending.act_service
         if query != none { b.voter = none }
         b.lent = true
+        b.whole = false
         b.menu_owner = none
         b.menu_serial = 0
         if layer { b.mob = lending.mob.copy() }
@@ -3783,6 +3809,10 @@ pub struct PluginHost {
     /// if its call succeeded, for the server to set at the end of the step that made them
     /// (CAL-2200).
     pub block_writes: List<BlockWrite> = List<BlockWrite>()
+    /// The moves calls in the server scope asked for since the last barrier, which makes them.
+    pub waiting_moves: List<PlayerChange> = []
+    // The states among the first of them, as calls in the server scope read them (CAL-2839).
+    waiting_blocks: (usize, Shared<Map<(u64, i32, i32, i32), u32>>)? = none
     pub terrain_requests: List<TerrainRequest> = []
     pub terrain_tickets: List<TerrainTicket> = []
     terrain_held_cache: Shared<Set<TerrainRequest>>? = none
@@ -5702,10 +5732,18 @@ impl PluginHost {
         return shared
     }
 
-    pub fn call(mut self, i: usize, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, slot: usize = SLOT_BY_KIND, tick_limited: bool = true) -> Outcome {
+    pub fn call(mut self, i: usize, handler: String, fired_in: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, slot: usize = SLOT_BY_KIND, tick_limited: bool = true) -> Outcome {
         if i >= self.plugins.len() or not self.calls_run(i) {
             return Outcome { status: none, fault: none, micros: 0 }
         }
+        // A plugin granted `whole_world` has these calls in the server scope, whichever region or
+        // phase they're made in (CAL-2839). A region's call keeps what the region gives it, such as
+        // the player it's for.
+        let whole = (fired_in == SCOPE_REGION or fired_in == SCOPE_GLOBAL) and whole_kind(kind) and self.plugins[i].whole()
+        let scope = if whole { SCOPE_SERVER } else { fired_in }
+        self.bindings.whole = whole
+        let directory = self.bindings.online.copy()
+        if whole { self.bind_waiting() }
         self.bindings.plugin = u32.wrap(i)
         self.bindings.terrain_ticket_limit = self.settings.terrain_ticket_limit
         self.bindings.terrain_requests_open = (self.bindings.levels != none or self.bindings.terrain_levels != none) and slot != SLOT_SUGGEST
@@ -5726,7 +5764,7 @@ impl PluginHost {
         if for_client { self.plugins[i].guard.client = self.client }
         let taped = if budget == Budget.Tick or budget == Budget.Outbound or for_client { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
         let saved_cutoff = if tick_limited { 0u64 } else { self.plugins[i].guard.swap_tick_cutoff(0) }
-        if scope == SCOPE_REGION and self.plugins[i].granted & (1u64 << CAP_MINE_AS_PLAYER) != 0 and
+        if fired_in == SCOPE_REGION and self.plugins[i].granted & (1u64 << CAP_MINE_AS_PLAYER) != 0 and
             (kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND) or
                 (kind == CALL_KIND_EVENT and u32.wrap(subject) == EVENT_PLAYER_MINED and not self.bindings.secondary_break)) and
             self.subscribed_to(i, EVENT_PLAYER_MINED) {
@@ -5741,14 +5779,14 @@ impl PluginHost {
         // this tick runs and results not yet told among them, a call has no room, and fails with
         // `budget_exceeded`.
         let restorer = (1u64 << CAP_ACTION_AUDIT) | (1u64 << CAP_WORLD_WRITE)
-        if scope == SCOPE_REGION and self.plugins[i].granted & restorer == restorer and kind != CALL_KIND_PROVIDER and
+        if (fired_in == SCOPE_REGION or whole) and self.plugins[i].granted & restorer == restorer and kind != CALL_KIND_PROVIDER and
             self.subscribed_to(i, EVENT_WORLD_RESTORE_RESULT) {
             let waiting = self.restores.len() + self.ready_restores.len() + self.restore_results.len() + self.restores_in_hand
             let room = if waiting < 256 { 256usize - waiting } else { 0usize }
             self.bindings.restoring = some((id.copy(), room))
         }
         self.bindings.edit_serial = 0
-        if self.plugins[i].granted & (1u64 << CAP_WORLD_WRITE) != 0 and (scope == SCOPE_REGION or scope == SCOPE_GLOBAL) and kind != CALL_KIND_PROVIDER {
+        if self.plugins[i].granted & (1u64 << CAP_WORLD_WRITE) != 0 and (fired_in == SCOPE_REGION or fired_in == SCOPE_GLOBAL) and kind != CALL_KIND_PROVIDER {
             self.bindings.edit_serial = self.edit_serial
             self.edit_serial += i64.wrap(MAX_CALL_EDITS)
         }
@@ -5761,7 +5799,7 @@ impl PluginHost {
             for (key, _) in self.watches { if key.0 == id { self.bindings.watching.push(key.1) } }
         }
         // A service or permission provider called by the owner cannot act on its views.
-        if scope == SCOPE_REGION and self.hooks.has(EVENT_VIRTUAL_MENU) and
+        if (fired_in == SCOPE_REGION or whole) and self.hooks.has(EVENT_VIRTUAL_MENU) and
             (kind == CALL_KIND_EVENT or kind == CALL_KIND_TASK or (kind == CALL_KIND_COMMAND and slot == SLOT_COMMAND)) and
             not self.bindings.lent and not self.bindings.serving and self.bindings.subject == none {
             let epoch = self.plugins[i].reload_epoch
@@ -5882,11 +5920,14 @@ impl PluginHost {
                 self.bindings.world_opens = some(Shared(opens))
             }
         }
+        if whole { self.bindings.online = directory }
         // A change a service made stays its plugin's, so it can undo it and loses it on a disable.
         for (owner, change) in ordered_players(out.effects, i) {
             // A command can reply with a failure even when its ABI call succeeded.
             if paid_travel(change) and (out.fault != none or out.status == none or out.code() < 0 or out.effects.replies.position(|r| r.1) != none) { continue }
-            self.bindings.project_player(change)
+            // The barrier makes it, and only calls in the server scope see it till then.
+            let moves = if let PlayerChange.Handoff(_, _) = change { whole } else { false }
+            if moves { self.waiting_moves.push(change.copy()) } else { self.bindings.project_player(change) }
             self.player_changes.push((owner, change.copy()))
         }
         if not out.effects.inventory.is_empty() { self.take_inventory(out.effects.inventory) }
@@ -5906,7 +5947,69 @@ impl PluginHost {
             }
         }
         self.resolve_after_disables(claims)
+        self.bindings.whole = false
+        self.bindings.placed = none
+        self.bindings.ordered = none
         return out
+    }
+
+    /// Whether an enabled plugin's calls run in the server scope, so the server lends every call it
+    /// makes what that scope reads (CAL-2839).
+    pub fn whole_world(self) -> bool {
+        for p in self.plugins {
+            if p.enabled and p.whole() { return true }
+        }
+        return false
+    }
+
+    /// Where the players' saved data is, for `player_has_played`.
+    pub fn know_players(mut self, folder: own String) {
+        if let s = mut self.services { s.value.players_folder = some(folder) }
+    }
+
+    /// Whether the player `id` is known to have been here before.
+    pub fn visited(self, id: Uuid) -> bool {
+        return if let s = self.services { s.value.visited.contains(id) } else { false }
+    }
+
+    /// The blocks the calls so far set, for the server to set.
+    pub fn take_block_writes(mut self) -> List<BlockWrite> {
+        let writes = self.block_writes.copy()
+        self.block_writes.clear()
+        self.waiting_blocks = none
+        return writes
+    }
+
+    // Lends the next call the blocks and entity orders of those before it that the server hasn't
+    // made yet (CAL-2839), and shows it the players where the barrier will move them. The server
+    // makes the rest once the calls it's making together are done.
+    fn bind_waiting(mut self) {
+        for change in self.waiting_moves { self.bindings.project_player(change) }
+        self.bindings.placed = none
+        self.bindings.ordered = if self.entity_orders.is_empty() { none } else { some(Shared(self.entity_orders.copy())) }
+        if self.block_writes.is_empty() {
+            self.waiting_blocks = none
+            return
+        }
+        // `take_block_writes` forgets what was read, so a longer list goes on from it.
+        var read = 0usize
+        var states = Map<(u64, i32, i32, i32), u32>()
+        if let (count, kept) = self.waiting_blocks.copy() {
+            if count == self.block_writes.len() {
+                self.bindings.placed = some(kept.copy())
+                return
+            }
+            if count < self.block_writes.len() {
+                read = count
+                states = kept.value.copy()
+            }
+        }
+        for w in self.block_writes[read..] {
+            if w.loot == none and w.nbt == none and w.biomes == none { states.insert((w.world, w.x, w.y, w.z), w.state) }
+        }
+        let shared = Shared(states)
+        self.waiting_blocks = some((self.block_writes.len(), shared.copy()))
+        self.bindings.placed = some(shared)
     }
 
     // Whether plugin `i`'s calls run: it's enabled, and so is the account of its terrain pool
@@ -6337,6 +6440,8 @@ impl PluginHost {
                 let (plugin, mask) = self.events[at][i]
                 if let wanted = only { if wanted != plugin { continue } }
                 if mask & bit == 0 { continue }
+                // A tick ends once for the whole server, not once for each region (CAL-2839).
+                if event == EVENT_TICK_END and scope == SCOPE_REGION and self.plugins[plugin].whole() { continue }
                 if let n = notice {
                     // No self notification. During reverse shutdown, later plugins
                     // have already run on_unload and cannot be called again.
@@ -7545,6 +7650,7 @@ impl PluginHost {
             if self.present.get(id) != some(handle) { came.push(id) }
         }
         self.present = now
+        let whole = self.whole_world()
         var problems = List<String>()
         if let s = mut self.services {
             s.value.set_world(world.copy())
@@ -7564,6 +7670,7 @@ impl PluginHost {
                 self.carried_due.retain(|f| f.follows != Follows.Player(id))
             }
             for id in came {
+                if whole { s.value.visited.insert(id) }
                 problems.extend(s.value.joined_with_inputs(Owner.Player(id), mut tape))
             }
         }
