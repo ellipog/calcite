@@ -250,7 +250,8 @@ public static class Server {
     $console = Open-Installer "-Dir `"$work\second`""
     Send-Answers $console @('Start the server now', '')
     Wait-Screen $console 'calcitemc.com/discord'
-    Assert ($console.Screen() -like "*the reason it failed*it isn't running*It stopped while it was starting*") 'and shows the log of one that fails'
+    $screen = $console.Screen()
+    Assert ($screen -like "*the reason it failed*it isn't running*It stopped while it was starting*") "and shows the log of one that fails`n$screen"
     $console.Type(''); [void]$console.Ended(5000)
 
     # ---- start.cmd
@@ -320,6 +321,10 @@ public static class Server {
     Assert ($console.Ended(5000) -and -not (Test-Path "$work\b")) 'uninstall.cmd deletes it all when asked to'
     Assert ((Get-Content "$work\elsewhere\file") -eq 'precious') 'but nothing a link in it points to'
     Write-Host 'All passed.'
+} catch {
+    # Reading a window takes this process off its own console, and PowerShell's own report with it.
+    Write-Host "$_`n$($_.InvocationInfo.PositionMessage)"
+    exit 1
 } finally {
     Stop-Opened
     Start-Sleep -Milliseconds 300
