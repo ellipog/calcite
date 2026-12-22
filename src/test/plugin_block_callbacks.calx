@@ -16,7 +16,7 @@
 /// in two regions, recorded as they tick randomly with a wisp beside each, replays the same on
 /// one worker and on four. A pad's `tick` shows a block's particles and an item's, which are the
 /// ones `/particle` sends, and spawns a cow, without the item codecs being made again (CAL-2852,
-/// CAL-2873).
+/// CAL-2873), before a `/reload` and after it, with no command read in between (CAL-2924).
 module test.plugin_block_callbacks
 
 import plugin.abi_v1.{REGISTRY_BLOCK}
@@ -33,6 +33,7 @@ import protocol.play.{ClientboundLevelChunkWithLight, ClientboundLevelParticles,
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import registry.components.{ItemCodecs}
+import pack.repository.{Setup as PackSetup}
 import pack.resources.{KnownPack}
 import nbt.tag.{Tag}
 import resources.identifier.{Identifier}
@@ -46,6 +47,8 @@ import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe}
+import storage.level.{DataPacks, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
 import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data_for, open_server, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.block_entity_updates.{block_entity_ids}
@@ -547,10 +550,17 @@ fn particles_sent(rig: Rig, at: usize) -> List<List<u8>> {
 }
 
 // The pad's particles against `/particle`'s: sent once the level's blocks have ticked, and, where
-// its tick teleports Steve, while they still tick and the item codecs are lent out.
+// its tick teleports Steve, while they still tick and the item codecs are lent out. Then once more
+// with the codecs that `/reload` made, and before any command is read again.
 fn pad_particles(v: Vanilla, dir: String, host: own PluginHost, state: u32) {
     let net = Net.new()!
-    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world-pad"), true)
+    let packs = join(dir.copy(), "pad-packs")
+    make_dir_all(packs.copy())!
+    var packed = v.copy()
+    packed.world.packs_setup = some(PackSetup { datapacks: packs, make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    packed.world.allow = some(AllowList.nothing())
+    var server = open_server(packed, net, RsaKey.generate(1024), join(dir, "world-pad"), true)
+    server.find_packs_at_start()
     server.install_plugins(host)
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
@@ -566,12 +576,18 @@ fn pad_particles(v: Vanilla, dir: String, host: own PluginHost, state: u32) {
     rig.settle()
     let vanilla = particles_sent(rig, steve)
     check(vanilla.len() == 2, "/particle sent {vanilla.len()} packets")
-    let made = plugin_codecs(rig.server)
-    for above in [false, true] {
+    var made = plugin_codecs(rig.server)
+    for (above, reload) in [(false, false), (true, false), (true, true)] {
         if above {
             rig.console("tp Steve 2.5 -59 2.5")
             rig.accept_pending(steve)
             rig.tick()
+        }
+        if reload {
+            rig.console("reload")
+            let again = plugin_codecs(rig.server)
+            check(unsafe { addr_of(again.value) != addr_of(made.value) }, String("/reload didn't make the item codecs again"))
+            made = again
         }
         _ = said(mut rig)
         rig.clients[steve].play_bytes = some([])
@@ -583,11 +599,11 @@ fn pad_particles(v: Vanilla, dir: String, host: own PluginHost, state: u32) {
         check(got.lines.join("; ") == told and got.faults.is_empty(), "the pad: {got.shown()}")
         check(particles_sent(rig, steve) == vanilla, "the pad's particles aren't /particle's, Steve on it: {above}: {particles_sent(rig, steve)}, not {vanilla}")
         let now = plugin_codecs(rig.server)
-        check(unsafe { addr_of(now.value) == addr_of(made.value) }, "the item codecs were made again for the pad's particles or its cow, Steve on it: {above}")
+        check(unsafe { addr_of(now.value) == addr_of(made.value) }, "the item codecs were made again for the pad's particles or its cow, Steve on it: {above}, after a reload: {reload}")
         set(mut rig, 2, -60, 2, 0)
     }
     let cows = answer(mut rig, String("execute if entity @e[type=minecraft:cow]"))
-    check(cows.contains("passed") and cows.contains("2"), "the pad's two cows aren't there: {cows}")
+    check(cows.contains("Count: 3"), "the pad's three cows aren't there: {cows}")
     stopped(mut rig)
 }
 
