@@ -599,11 +599,11 @@ A world's weather is changing.
 
 ## tick_start
 
-A tick is starting. A region handler can subscribe, but the server fires it only in the global phase today.
+A tick is starting.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 39 | 1.0 | region, global | no | `core` |
+| 39 | 1.0 | global | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

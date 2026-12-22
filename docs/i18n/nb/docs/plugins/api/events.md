@@ -599,11 +599,11 @@ Været i en verden endres.
 
 ## tick_start
 
-En tick starter. En regionhåndterer kan abonnere, men foreløpig utløser serveren hendelsen bare i den globale fasen.
+En tick starter.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 39 | 1.0 | region, global | nei | `core` |
+| 39 | 1.0 | global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |

@@ -599,11 +599,11 @@ En världs väder ändras.
 
 ## tick_start
 
-En tick börjar. En regionhanterare kan prenumerera, men servern utlöser den bara i den globala fasen i dag.
+En tick börjar.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 39 | 1.0 | region, global | nej | `core` |
+| 39 | 1.0 | global | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
