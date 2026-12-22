@@ -65,10 +65,7 @@ Só a instância global pode iniciar `async_udp_listen`. As demais chamadas func
 | `async_result(op)` | O resultado que o log de entradas gravou. `@io` o lê por você. O de uma operação única dura até a próxima coleta, e o de um socket até a próxima mensagem dele. `kit.result` a envolve. | `pending` antes de ela ser concluída. `stale_handle` quando ela não existe mais. `not_found` para a operação de outro plugin. |
 | `async_cancel(op)` | Cancela uma operação ou fecha um socket. Um resultado que chega depois é descartado. `kit.cancel_io` a envolve. | `stale_handle` quando ela não existe mais. `not_found` para a operação de outro plugin. |
 
-Na instância global, `async_send`, `async_result` e `async_cancel` dão esses erros na hora. Em uma região, o host só conhece as operações iniciadas naquele tick na barreira, então verifica depois:
-
-- `async_send` e `async_cancel` falham na hora apenas com `bad_handle` para um handle que não é uma operação e `not_found` para a operação de outro plugin, e nos outros casos dão certo. Na barreira, o host envia os bytes ou cancela se a operação for do plugin e, no caso de um envio, for um socket aberto. Se não for, ele descarta a solicitação sem resultado.
-- `async_result` dá `stale_handle`, e não `pending`, para uma operação iniciada nessa região neste tick, até a barreira.
+`async_send`, `async_result` e `async_cancel` dão esses erros na hora, também em uma região, e as três dão `bad_handle` para um handle que não é de uma operação. O que uma região pede acontece na barreira, mas as chamadas do plugin veem isso antes: a própria chamada, e todas as seguintes depois que ela termina bem. Uma operação iniciada neste tick está em `pending`, um socket aberto neste tick aceita envios e uma operação cancelada dá `stale_handle`. Se um socket já tiver fechado quando a barreira chegar, os envios que esperavam por ele são descartados e o servidor registra um aviso no log.
 
 ## Gravação e replay {#recording-and-replay}
 

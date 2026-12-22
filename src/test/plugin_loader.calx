@@ -15,7 +15,7 @@ import java.uuid.{Uuid as ProfileId}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Accounter, Tag, put_byte_array_entry, put_entry, read_unnamed}
 import plugin.abi_v1.{EntitySnapshot, ExperienceStatus, HANDLE_ENTITY, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_EXPLOSION, EVENT_PLAYER_QUIT}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_EXPLOSION, EVENT_PLAYER_DEATH, EVENT_PLAYER_QUIT}
 import plugin.abi_v1.{EVENT_PLAYER_INTERACT_ENTITY}
 import plugin.abi_v1.{BlockPos, FN_BREAK_BATCH_RESULT, FN_BREAK_BLOCKS_AS_PLAYER}
 import plugin.host.{EventCall, EventEntity, MineRequest, MineUpdate, mob_handle}
@@ -1398,13 +1398,29 @@ fn event_fields() {
     check(collect_effects(state, true).event_input == expected, "only the normalized component is staged")
     h.end()
 
-    for event in [EVENT_BLOCK_BREAK, EVENT_EXPLOSION] {
+    // Stack and components plus 508 nested compounds fit the event at depth 512, but not the
+    // saved item entity at depth 513.
+    let data = "{"\{a:".repeat(508)}0{"\}".repeat(508)}"
+    let deep = parse_compound(#"{id:"minecraft:stone",components:{"minecraft:custom_data":"#{data}"}}"#)!
+    let unspawnable = [parse_compound(#"{}"#)!, parse_compound(#"{id:"rig:missing"}"#)!, deep]
+    for event in [EVENT_BLOCK_BREAK, EVENT_EXPLOSION, EVENT_ENTITY_DEATH, EVENT_PLAYER_DEATH] {
         bindings.event = some(EventCall { event: event, mutable: true, writable: true, cancelled: false })
         _ = h.attach(bindings)
-        let token = h.begin(SCOPE_REGION, false, [10, 0])
         let blocks = event == EVENT_EXPLOSION
+        let given: List<u8> = if blocks { [10, 0] } else { message_nbt(#"{drops:[{id:"minecraft:dirt",count:2}],xp:3}"#) }
+        let token = h.begin(SCOPE_REGION, false, given)
         let field = if blocks { String("blocks") } else { String("drops") }
         let item = parse_compound(#"{id:"minecraft:stone"}"#)!
+        if not blocks {
+            for (n, invalid) in unspawnable.enumerate() {
+                var bytes = List<u8>()
+                Tag.List([item.copy(), invalid.copy()]).write_any(mut bytes)!
+                check(host.event_set_field(token, field, bytes) == STATUS_BAD_ARGUMENT, "event {event}: invalid stack {n}")
+                var kept = List<u8>()
+                _ = host.invocation_input(token, mut kept)
+                check(kept == given and collect_effects(state, true).touched.is_empty(), "event {event}: invalid stack {n} left the drops as they were")
+            }
+        }
         let valid = if blocks { Tag.IntArray([1, 2, 3]) } else { item.copy() }
         let wrong = if blocks { Tag.IntArray([1, 2]) } else { Tag.Str("stone") }
         var bad = List<u8>()
@@ -1416,11 +1432,7 @@ fn event_fields() {
         if not blocks {
             var before = List<u8>()
             _ = host.invocation_input(token, mut before)
-            // Stack and components plus 508 nested compounds fit the event
-            // at depth 512, but not the saved item entity at depth 513.
-            let data = "{"\{a:".repeat(508)}0{"\}".repeat(508)}"
-            let deep = parse_compound(#"{id:"minecraft:stone",components:{"minecraft:custom_data":"#{data}"}}"#)!
-            for invalid in [parse_compound(#"{}"#)!, parse_compound(#"{id:"rig:missing"}"#)!, deep] {
+            for invalid in unspawnable {
                 var bytes = List<u8>()
                 Tag.List([item.copy(), invalid.copy()]).write_any(mut bytes)!
                 check(host.event_set_field(token, field, bytes) == STATUS_BAD_ARGUMENT, "invalid entity drop")

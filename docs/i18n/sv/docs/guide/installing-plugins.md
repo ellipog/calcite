@@ -39,7 +39,7 @@ Bara en återställning startar om servern av sig själv. Annars använder du `/
 
 ## Innan du installerar {#before-you-install}
 
-- **Andra pluginer den behöver** installeras tillsammans med den och nämns först. Om butiken saknar en version av någon av dem som passar din server installeras ingenting.
+- **Andra pluginer den behöver** installeras tillsammans med den, i versioner som fungerar ihop, och nämns först. Om det inte finns versioner som passar både din server och varandra installeras ingenting.
 - **Vad den ber om** får du veta innan filen läggs in. Vid en uppdatering nämns bara det som versionen du har inte bad om.
 - **Med `require-trusted-plugins=true`** säger servern till om pluginen inte läses in förrän du lägger till den i `trusted-plugins`, eller vilka behörigheter du måste ge den. Se [Pluginer](configuration.md#plugins).
 

@@ -29,7 +29,8 @@ module tools.check_docs
 // Calcite's, Calcite's commands and the levels they need, how many capabilities there are, the
 // fields of each plugin event and whether it can be cancelled, the versions in `values`, and the
 // commits the recorded benchmarks are of. The website's texts about the settings give the numbers
-// the English comments in config.calx do.
+// the English comments in config.calx do. The plugin store and the schema of a directory entry know
+// every capability the server does.
 //
 // A translated page has the same headings, table rows, list items, code blocks and paragraphs as
 // the English one, and its tables start their rows with the same code. check_i18n.calx sees to it
@@ -41,6 +42,7 @@ module tools.check_docs
 import std.cli.{cli}
 import std.env.{variable}
 import std.fs.{FsError, append_text, copy, exists, make_dir_all, read_text, remove_dir_all, rename, temp_dir, write_text}
+import std.json.{Json, parse as json_parse}
 import std.path
 import std.process.{Command, exit}
 import std.regex.{Regex}
@@ -1677,6 +1679,176 @@ pub fn check_capabilities(file: String, lines: List<Line>, counts: (usize, usize
     }
 }
 
+const CAPABILITY_CODE: str = "src/plugin/capabilities.calx"
+const MEMBERS_CODE: str = "src/plugin/directory_members.calx"
+const ENTRY_SCHEMA: str = "plugins/directory/entry-v1.schema.json"
+const STORE_LIST: str = "site/src/lib/store/directory.ts"
+const STORE_TEXTS: [str; 7] = ["site/src/lib/i18n/store-en.ts", "site/src/lib/i18n/store-zh.ts", "site/src/lib/i18n/store-ja.ts", "site/src/lib/i18n/store-es.ts", "site/src/lib/i18n/store-pt.ts", "site/src/lib/i18n/store-nb.ts", "site/src/lib/i18n/store-sv.ts"]
+
+/// The names in `name == "a" or name == "b"`, or none if there's anything else in it.
+pub fn names_compared(condition: String) -> List<String> {
+    var term = regex(#"\bname == "(\w+)""#)
+    var out: List<String> = []
+    for caps in term.captures_all(condition.copy()) {
+        out.push(caps.get(1) ?? String())
+    }
+    return if term.replace_all(condition, String("")).replace("or", "").trim().is_empty() { out } else { [] }
+}
+
+/// The server's capabilities, each with who gets it in strict mode as the store puts it: a plugin
+/// that `asked`, a `trusted` one, or only one the `owner` grants it. None if they aren't written as
+/// they were.
+pub fn capability_grants(code: String, schema: String) -> List<(String, String)> {
+    let (_, after) = code.split_once("const CAPABILITY_NAMES") else return []
+    let (names, _) = after.split_once("\n]") else return []
+    let (_, from) = code.split_once("let explicit_only") else return []
+    let (_, rest) = from.split_once("= ") else return []
+    let owner = names_compared((rest.split_once("let ") ?? (rest.copy(), String())).0)
+    var asked = Map<String, bool>()
+    let ok(Toml.Table(doc)) = toml_parse(schema) else return []
+    let Toml.Array(described) = doc.find("capability") else return []
+    for one in described {
+        let Toml.Table(t) = one else continue
+        let Toml.Str(name) = t.find("name") else continue
+        asked.insert(name.copy(), is_set(t, "granted"))
+    }
+    var out: List<(String, String)> = []
+    var word = regex(#""(\w+)""#)
+    for caps in word.captures_all(names) {
+        let name = caps.get(1) ?? String()
+        let on_request = asked.get(name.copy()) else return []
+        out.push((name.copy(), String(if owner.contains(name) { "owner" } else if on_request { "asked" } else { "trusted" })))
+    }
+    return if owner.is_empty() { [] } else { out }
+}
+
+/// What's in an object in one of the website's files.
+pub struct Object {
+    /// The line that opens it, or 0 if there's no such line.
+    line: usize = 0
+    /// Its keys and their texts. A key with an empty text is left out.
+    pairs: List<(String, String)> = []
+    /// The first line in it that isn't a key and a text, or 0.
+    odd: usize = 0
+}
+
+pub fn object_in(source: String, opening: str) -> Object {
+    var key = regex(#"^['"]?(\w+)['"]?:\s*(.*)$"#)
+    var text = regex(#"^(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|`((?:[^`\\]|\\.)*)`),?\s*(?://.*)?$"#)
+    var found = Object {}
+    var waiting = String()
+    var n: usize = 0
+    for raw in source.lines() {
+        n += 1
+        if found.line == 0 {
+            found.line = if raw.trim_end() == opening { n } else { 0 }
+            continue
+        }
+        var said = raw.trim()
+        if said.starts_with("\}") {
+            return found
+        }
+        if said.is_empty() or said.starts_with("//") {
+            continue
+        }
+        if waiting.is_empty() {
+            if let caps = key.captures(said.copy()) {
+                waiting = caps.get(1) ?? String()
+                said = caps.get(2) ?? String()
+                if said.is_empty() {
+                    continue
+                }
+            }
+        }
+        let caps = text.captures(said) else {
+            found.odd = n
+            return found
+        }
+        let value = caps.get(1) ?? caps.get(2) ?? caps.get(3) ?? String()
+        if waiting.is_empty() {
+            found.odd = n
+            return found
+        }
+        if not value.is_empty() {
+            found.pairs.push((waiting.copy(), value))
+        }
+        waiting = String()
+    }
+    return found
+}
+
+/// Holds the capabilities in one of the store's files against the server's.
+pub fn check_store_capabilities(file: str, source: String, grants: List<(String, String)>, code: String, out: mut List<Problem>) {
+    let there = object_in(source, if file == STORE_LIST { "export const CAPABILITIES = \{" } else { "\tcapabilities: \{" })
+    if there.line == 0 or there.odd > 0 {
+        let line = if there.odd > 0 { there.odd } else { 1 }
+        out.push(Problem { file: String(file), line: line, text: "doesn't have the capabilities as the docs check reads them, a key and its text at a time. {POINT_IT}", weight: Weight.Lost })
+        return
+    }
+    var said: List<String> = []
+    var real: List<String> = []
+    for (name, _) in there.pairs {
+        said.push(name.copy())
+    }
+    for (name, _) in grants {
+        real.push(name.copy())
+    }
+    compare(file, there.line, said, real, "capability", CAPABILITY_CODE, code, mut out)
+    if file != STORE_LIST {
+        return
+    }
+    for (name, who) in there.pairs {
+        for (n, right) in grants {
+            if n == name and who != right {
+                out.push(Problem { file: String(file), line: there.line, text: "has `{name}` as `{who}`. {CAPABILITY_CODE} and {SCHEMA} make it `{right}`. Change it" })
+            }
+        }
+    }
+}
+
+/// Holds the two lists of capabilities a directory entry may have against the server's: `owner`,
+/// which it keeps in `owner_granted_capabilities`, and the rest.
+pub fn check_entry_schema(source: String, grants: List<(String, String)>, owner: List<String>, out: mut List<Problem>) {
+    let schema = match json_parse(source.copy()) {
+        ok(j) => j,
+        err(_) => Json.Null,
+    }
+    for list in ["capabilities", "owner_granted_capabilities"] {
+        var line: usize = 1
+        var n: usize = 0
+        for raw in source.lines() {
+            n += 1
+            if raw.trim().starts_with("\"{list}\": \{") {
+                line = n
+            }
+        }
+        let Json.Array(names) = schema.pointer("/properties/{list}/items/enum") ?? Json.Null else {
+            out.push(Problem { file: String(ENTRY_SCHEMA), line: line, text: "doesn't have the names in `{list}` where the docs check looks for them. {POINT_IT}", weight: Weight.Lost })
+            continue
+        }
+        var said: List<String> = []
+        for name in names {
+            said.push(name.as_str() ?? String())
+        }
+        var real: List<String> = []
+        for (name, _) in grants {
+            if owner.contains(name.copy()) == (list == "owner_granted_capabilities") {
+                real.push(name.copy())
+            }
+        }
+        for name in real {
+            if not said.contains(name.copy()) {
+                out.push(Problem { file: String(ENTRY_SCHEMA), line: line, text: "leaves `{name}` out of `{list}`, where the directory puts it. Add it" })
+            }
+        }
+        for name in said {
+            if not real.contains(name.copy()) {
+                out.push(Problem { file: String(ENTRY_SCHEMA), line: line, text: "has `{name}` in `{list}`, where the directory never puts it. Remove it, or give its new name" })
+            }
+        }
+    }
+}
+
 const EVENTS_PAGE: str = "docs/plugins/events.md"
 
 /// An event as its row in the guide's tables should show it.
@@ -1999,7 +2171,7 @@ fn translated(page: String, language: str) -> String {
 }
 
 /// The files whose facts are checked, and the pages that give them.
-const LOOKED_AT: [str; 14] = [CONFIG, PROPERTIES, COMMANDS, SCHEMA, SETTINGS_PAGE, CONSOLE_PAGE, OWN_COMMANDS_PAGE, EVENTS_PAGE, "docs/plugins/capabilities-and-budgets.md", BENCH_PAGE, GUIDE, HOST_API, REFERENCE, SETTINGS_TEXT]
+const LOOKED_AT: [str; 18] = [CONFIG, PROPERTIES, COMMANDS, SCHEMA, SETTINGS_PAGE, CONSOLE_PAGE, OWN_COMMANDS_PAGE, EVENTS_PAGE, "docs/plugins/capabilities-and-budgets.md", BENCH_PAGE, GUIDE, HOST_API, REFERENCE, SETTINGS_TEXT, CAPABILITY_CODE, MEMBERS_CODE, ENTRY_SCHEMA, STORE_LIST]
 
 /// How a message about one of the check's own places ends.
 const POINT_IT: str = "If that's as it should be, point tools/check_docs.calx at the new place"
@@ -2017,7 +2189,9 @@ fn text_of(repo: String, file: String, tree: Tree) -> String {
 }
 
 fn check_facts(repo: String, pages: List<Page>, paths: List<String>, tree: Tree, re: mut Patterns, out: mut List<Problem>) {
-    for f in LOOKED_AT {
+    var looked_at = LOOKED_AT.to_list()
+    looked_at.extend(STORE_TEXTS.to_list())
+    for f in looked_at {
         if not tree.has(String(f)) {
             out.push(Problem { file: String(f), line: 1, text: "is gone, and the docs check reads it. {POINT_IT}", weight: Weight.Lost })
         }
@@ -2037,16 +2211,35 @@ fn check_facts(repo: String, pages: List<Page>, paths: List<String>, tree: Tree,
     let vanilla = vanilla_settings(properties.copy())
     let schema = text_of(repo.copy(), String(SCHEMA), tree)
     let counts = capability_counts(schema.copy())
-    let events = event_rows(schema)
+    let events = event_rows(schema.copy())
+    let capability_code = text_of(repo.copy(), String(CAPABILITY_CODE), tree)
+    let grants = capability_grants(capability_code.copy(), schema)
+    let (_, by_owner) = body_of(text_of(repo.copy(), String(MEMBERS_CODE), tree), "pub fn owner_granted_capability(").split_once("return ") ?? (String(), String())
+    let owner = names_compared(by_owner)
     let comments = setting_comments(config.copy())
     let texts = settings_texts(text_of(repo.copy(), String(SETTINGS_TEXT), tree))
     expect(not commands.is_empty(), COMMANDS, "Calcite's own commands", tree, mut out)
     expect(not defaults.is_empty(), CONFIG, "the settings' defaults", tree, mut out)
     expect(not vanilla.is_empty(), PROPERTIES, "vanilla's settings", tree, mut out)
     expect(not events.is_empty(), SCHEMA, "the plugin events", tree, mut out)
+    expect(not grants.is_empty(), CAPABILITY_CODE, "the capabilities and those that need an explicit grant", tree, mut out)
+    expect(not owner.is_empty(), MEMBERS_CODE, "the capabilities an entry lists apart", tree, mut out)
     expect(not comments.is_empty(), CONFIG, "the comments on the settings", tree, mut out)
     expect(not texts.is_empty(), SETTINGS_TEXT, "the texts about the settings", tree, mut out)
     check_settings_numbers(comments, texts, mut out)
+    if not grants.is_empty() {
+        if tree.has(String(ENTRY_SCHEMA)) and not owner.is_empty() {
+            check_entry_schema(read(path.join(repo.copy(), ENTRY_SCHEMA)), grants, owner, mut out)
+        }
+        if tree.has(String(STORE_LIST)) {
+            check_store_capabilities(STORE_LIST, read(path.join(repo.copy(), STORE_LIST)), grants, capability_code.copy(), mut out)
+        }
+        for f in STORE_TEXTS {
+            if tree.has(String(f)) {
+                check_store_capabilities(f, read(path.join(repo.copy(), f)), grants, capability_code.copy(), mut out)
+            }
+        }
+    }
     var at = Map<String, usize>()
     for i in 0..pages.len() {
         at.insert(pages[i].file.copy(), i)
@@ -2879,6 +3072,48 @@ fn capability_counts_come_from_the_schema() {
     assert(out.is_empty(), "one as a word: {shown(out)}")
     check_capabilities(String("a.md"), lines_of(String("Few are granted.\n")), counts, mut out)
     assert(out.len() == 1 and out[0].weight == Weight.Lost, "written another way: {shown(out)}")
+}
+
+@test
+fn the_store_knows_the_servers_capabilities() {
+    let code = String("pub const CAPABILITY_NAMES: [str; 3] = [\n    \"files\", \"console\",\n    \"session_op\",\n]\n\nfn decide() \{\n    let explicit_only = name == \"session_op\"\n    let strict = false\n\}\n")
+    let schema = String("[[capability]]\nname = \"files\"\nbit = 0\ngranted = true\n\n[[capability]]\nbit = 1\nname = \"console\"\n\ngranted = false\n\n[[capability]]\nname = \"session_op\"\ngranted = false\n\n[[event]]\nname = \"e\"\ngranted = true\n")
+    let grants = capability_grants(code.copy(), schema.copy())
+    assert(grants == [(String("files"), String("asked")), (String("console"), String("trusted")), (String("session_op"), String("owner"))], "who gets each: {grants}")
+    let two_lines = code.replace("= name == \"session_op\"", ": bool = name == \"console\" or\n        name == \"session_op\"")
+    assert(capability_grants(two_lines, schema.copy())[1] == (String("console"), String("owner")), "over two lines")
+    assert(capability_grants(code.replace("name == \"session_op\"", "name == \"session_op\" or RARE.contains(name)"), schema.copy()).is_empty(), "written another way")
+    assert(capability_grants(code.copy(), schema.replace("\"console\"", "\"terminal\"")).is_empty() and capability_grants(code.copy(), String()).is_empty(), "one the ABI's schema doesn't have")
+
+    let list = String("// A list.\nexport const CAPABILITIES = \{\n\tfiles: 'asked',\n\tconsole: 'trusted',\n\tsession_op: 'owner',\n\} as const;\n")
+    let texts = String("\tpage: \{\n\t\tcapabilities: 'Capabilities',\n\t\},\n\tcapabilities: \{\n\t\tfiles: 'Reads files',\n\t\t// The console.\n\t\tconsole: \"Runs the console's commands\", // all of them\n\t\t'session_op':\n\t\t\t'Makes operators, the server\\'s too',\n\t\},\n\tother: \{\n\t\tauth: 'Not one of them',\n\t\},\n")
+    let entries = String("\{\n  \"properties\": \{\n    \"capabilities\": \{\n      \"items\": \{ \"enum\": [\"files\", \"console\"] \}\n    \},\n    \"owner_granted_capabilities\": \{ \"items\": \{ \"enum\": [\"session_op\"] \} \}\n  \}\n\}\n")
+    let owner: List<String> = ["session_op"]
+    var out: List<Problem> = []
+    check_store_capabilities(STORE_LIST, list.copy(), grants, code.copy(), mut out)
+    check_store_capabilities(STORE_TEXTS[0], texts.copy(), grants, code.copy(), mut out)
+    check_entry_schema(entries.copy(), grants, owner, mut out)
+    assert(out.is_empty(), "all three level: {shown(out)}")
+
+    check_store_capabilities(STORE_LIST, list.replace("\tconsole: 'trusted',\n", ""), grants, code.copy(), mut out)
+    check_store_capabilities(STORE_TEXTS[0], texts.replace("'Reads files'", "''"), grants, code.copy(), mut out)
+    check_entry_schema(entries.replace("\"files\", ", ""), grants, owner, mut out)
+    assert(out.len() == 3 and out[0].line == 2 and out[0].text.starts_with("leaves out the capability `console`"), "one missing from each: {shown(out)}")
+    assert(out[1].line == 4 and out[1].text.contains("`files`") and out[2].line == 3 and out[2].text.starts_with("leaves `files` out"), "an empty text, and the schema: {shown(out)}")
+
+    out = []
+    check_store_capabilities(STORE_LIST, list.replace("console: 'trusted'", "console: 'owner'"), grants, code.copy(), mut out)
+    check_store_capabilities(STORE_TEXTS[0], texts.replace("\t\tfiles:", "\t\tflies: 'Buzzes',\n\t\tfiles:"), grants, code.copy(), mut out)
+    check_entry_schema(entries.replace("\"console\"]", "\"console\", \"session_op\"]"), grants, owner, mut out)
+    assert(out.len() == 3 and out.all(|p| p.weight == Weight.Fails), "all fail: {shown(out)}")
+    assert(out[0].text.contains("make it `trusted`") and out[1].text.starts_with("has the capability `flies`") and out[2].text.starts_with("has `session_op` in `capabilities`"), "a wrong grant, one the server doesn't have, and one in the other list: {shown(out)}")
+
+    out = []
+    check_store_capabilities(STORE_LIST, list.replace("CAPABILITIES", "ASKS"), grants, code.copy(), mut out)
+    check_store_capabilities(STORE_LIST, list.replace("'asked',\n", "'asked', "), grants, code.copy(), mut out)
+    check_store_capabilities(STORE_TEXTS[0], texts.replace("files:", "...shared,\n\t\tfiles:"), grants, code, mut out)
+    check_entry_schema(entries.replace("\"enum\": [\"session_op\"]", "\"$ref\": \"x\""), grants, owner, mut out)
+    assert(out.len() == 4 and out.all(|p| p.weight == Weight.Lost), "written another way: {shown(out)}")
 }
 
 fn events_on(file: str, text: String, events: List<EventRow>) -> List<Problem> {

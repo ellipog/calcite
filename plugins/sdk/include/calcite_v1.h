@@ -1747,8 +1747,12 @@ CALCITE_V1_IMPORT("event_cancelled") int32_t calcite_v1_event_cancelled(uint64_t
 /* Changes one of the current event's mutable fields, which later handlers see, and for a plugin
  * event its firer too. Returns `denied` in an `observe` handler, for a plugin event's read-only
  * field, or for a field that can't be changed any more, such as a `block_break`'s `drops` once
- * some have spawned. For a plugin event, returns `not_found` for a field its schema doesn't name
- * and `bad_argument` for a value whose NBT tag differs from the field's. (ID 77)
+ * some have spawned. For a built-in event, returns `bad_argument` for a value of the wrong type or
+ * out of the field's range, and for an item, alone or in a list, that isn't valid or can't be
+ * saved, such as one with no `id`, an unknown one or one with data nested too deeply. A
+ * `block_break`'s `drops` can't have a tool with no durability left either. For a plugin event,
+ * returns `not_found` for a field its schema doesn't name and `bad_argument` for a value whose NBT
+ * tag differs from the field's. (ID 77)
  */
 CALCITE_V1_IMPORT("event_set_field") int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
 /* Defines a plugin event other plugins can subscribe to. An event keeps its ID across the plugin's
@@ -2728,12 +2732,12 @@ CALCITE_V1_IMPORT("connection_clicks_by_item") int32_t calcite_v1_connection_cli
  * do nothing: their sequence is acknowledged, and the inventory and the clicked blocks are sent
  * again. Where a use passes, the next has its turn. They count as the same click in the same tick
  * or the next, with nothing between but swings, answers to keep-alives and pings, chunk batch
- * receipts and, before a `use_item`, one `move_player_pos_rot` to where the player is, with its
- * `client_tick_end`. A use a plugin cancelled doesn't count as taken. Off until set, and kept
- * until set again or the connection closes. Returns `denied` in `PRIORITY_OBSERVE` or if this
- * plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and
- * on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection. (ID
- * 269)
+ * receipts and, before a `use_item`, one `move_player_pos_rot` to where the player is, or to
+ * anywhere while they ride something, with its `client_tick_end`. A use a plugin cancelled doesn't
+ * count as taken. Off until set, and kept until set again or the connection closes. Returns
+ * `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with
+ * `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider
+ * calls, and `stale_handle` for another connection. (ID 269)
  */
 CALCITE_V1_IMPORT("connection_use_once") int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32_t on);
 /* `player_teleport_cost` with a price in experience points, which are worth the same at every

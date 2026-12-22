@@ -10,7 +10,7 @@ import { fill } from '@/lib/i18n/store-en';
 import { bundleUrl, type Project, type ProjectRelease } from '@/lib/store/catalogue';
 import { INSTALL_COMMAND, tabPath } from '@/lib/store/config';
 import { creatorPath, displayName, type Publisher } from '@/lib/store/creators';
-import { listedCapabilities, loadedBadges, mcVersions, runsOn, type Capability, type ClientMod, type Entry } from '@/lib/store/directory';
+import { CAPABILITIES, listedCapabilities, loadedBadges, mcVersions, runsOn, type ClientMod, type Entry } from '@/lib/store/directory';
 import { date, downloadCount, size } from '@/lib/store/format';
 import { hostOf, httpsUrl } from '@/lib/store/safe';
 import { tagsOf } from '@/lib/store/search';
@@ -24,10 +24,6 @@ import { AllTags, SaveButton, Select, StatusText } from './parts';
 import { TrailerButton } from './player';
 import { browseUrl, useSaved } from './prefs';
 import { arrivedFrom, countView } from '@/lib/store/visits';
-
-// Capabilities a WASM build gets only when the server owner grants them.
-const GRANTED: ReadonlySet<Capability> = new Set(['registries', 'providers', 'dynamic_worlds', 'console', 'net_http', 'sockets', 'raw_packets', 'auth', 'modded_clients']);
-const OWNER_GRANTED: ReadonlySet<Capability> = new Set(['session_op', 'management_rpc']);
 
 /** An outside link from publisher text: https only, else just the text. */
 function Out({ href, children }: { href: string | undefined; children: ReactNode }) {
@@ -269,14 +265,15 @@ function Capabilities({ entry }: { entry: Entry }) {
 	const { d } = useStore();
 	const listed = listedCapabilities(entry);
 	if (!listed.length) return null;
+	const notes = { asked: null, trusted: d.page.grant, owner: d.page.ownerGrant };
 	return (
 		<section>
 			<h2>{d.page.capabilities}</h2>
 			<ul className="capabilities">
 				{listed.map((c) => (
 					<li key={c}>
-						{d.capabilities[c]}
-						{(OWNER_GRANTED.has(c) || GRANTED.has(c)) && <small> {OWNER_GRANTED.has(c) ? d.page.ownerGrant : d.page.grant}</small>}
+						{d.capabilities[c] ?? <code>{c}</code>}
+						{notes[CAPABILITIES[c]] && <small> {notes[CAPABILITIES[c]]}</small>}
 					</li>
 				))}
 			</ul>

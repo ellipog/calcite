@@ -599,11 +599,11 @@ Está cambiando el clima de un mundo.
 
 ## tick_start
 
-Comienza un tick. Un manejador de región puede suscribirse, pero hoy el servidor solo lo dispara en la fase global.
+Comienza un tick.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 39 | 1.0 | region, global | no | `core` |
+| 39 | 1.0 | global | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

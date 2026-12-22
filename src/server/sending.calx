@@ -531,8 +531,8 @@ pub struct Outbox {
     // The connection's encoder, or `none` while it's away on a codec thread.
     encoder: Encoder?
     steps: Deque<Step>?
-    // Pre-framed wire bytes accumulated directly at the tail of an unencrypted connection,
-    // avoiding per-recipient `Step` queue entries and `Shared` atomic refcount traffic.
+    // Pre-framed wire bytes accumulated directly at the tail of what's queued, before they're
+    // encrypted, avoiding per-recipient `Step` queue entries and `Shared` atomic refcount traffic.
     // When `raw_gated` is true, bytes 0..5 hold the pending `DATA` record header so `dispatch()`
     // can patch the length and write `raw_buf` directly without copying into `inline_buf`.
     raw_buf: List<u8> = List<u8>()
@@ -598,7 +598,8 @@ impl Outbox {
     }
 
     /// Queues a packet's frame body, compressed already with `threshold`, as another
-    /// connection's encoder compressed it.
+    /// connection's encoder compressed it. An encrypted connection's isn't copied into a frame
+    /// here: its encoder frames it as it encrypts it.
     pub fn compressed(mut self, body: own List<u8>, threshold: i32) {
         let norm = if threshold < 0 { -1 } else { threshold }
         if not self.ending and not self.ended and not self.effective_encrypted and self.effective_threshold == norm and body.len() <= MAX_FRAME {
@@ -766,10 +767,12 @@ impl Outbox {
         return not self.has_steps() and not self.ending and not self.now
     }
 
-    /// Returns `(can_fast_append, is_idle_only, effective_threshold, is_gated)` for `Network.fast_send`.
+    /// Returns `(can_fast_append, is_idle_only, effective_threshold, is_gated)` for
+    /// `Network.fast_send`. An encrypted connection is never idle, as what's framed for an idle one
+    /// may be written to its socket as it is, past the encoder (CAL-1873).
     pub fn is_fast_plain(self) -> (bool, bool, i32, bool) {
-        let can_append = not self.ending and not self.ended and not self.effective_encrypted
-        let idle_only = can_append and self.encoder != none and not self.has_steps() and not self.has_raw() and not self.now
+        let can_append = not self.ending and not self.ended
+        let idle_only = can_append and not self.effective_encrypted and self.encoder != none and not self.has_steps() and not self.has_raw() and not self.now
         return (can_append, idle_only, self.effective_threshold, self.gated)
     }
 
@@ -797,7 +800,7 @@ impl Outbox {
 
     pub fn push_preframed_wire_slice(mut self, framed: List<u8>, start: usize, threshold: i32) -> bool {
         let norm = if threshold < 0 { -1 } else { threshold }
-        if self.ending or self.ended or self.effective_encrypted or self.effective_threshold != norm {
+        if self.ending or self.ended or self.effective_threshold != norm {
             return false
         }
         if start >= framed.len() {
@@ -816,11 +819,11 @@ impl Outbox {
         return true
     }
 
-    /// Appends already-framed wire bytes (plain or pre-compressed) directly when this outbox is
-    /// unencrypted, not ending, and matches `threshold`, sharing large frames without copying.
+    /// Appends already-framed wire bytes (plain or pre-compressed) when this outbox isn't ending and
+    /// matches `threshold`, sharing large frames without copying.
     pub fn push_shared_preframed(mut self, framed: own Shared<List<u8>>, threshold: i32) -> bool {
         let norm = if threshold < 0 { -1 } else { threshold }
-        if self.ending or self.ended or self.effective_encrypted or self.effective_threshold != norm {
+        if self.ending or self.ended or self.effective_threshold != norm {
             return false
         }
         let n = framed.value.len()
@@ -841,11 +844,11 @@ impl Outbox {
         return true
     }
 
-    /// Appends already-framed wire bytes (plain or pre-compressed) directly when this outbox is
-    /// unencrypted, not ending, and matches `threshold`.
+    /// Appends already-framed wire bytes (plain or pre-compressed) when this outbox isn't ending and
+    /// matches `threshold`.
     pub fn push_preframed_wire(mut self, framed: List<u8>, threshold: i32) -> bool {
         let norm = if threshold < 0 { -1 } else { threshold }
-        if self.ending or self.ended or self.effective_encrypted or self.effective_threshold != norm {
+        if self.ending or self.ended or self.effective_threshold != norm {
             return false
         }
         self.ensure_raw_header()
@@ -861,11 +864,11 @@ impl Outbox {
         return true
     }
 
-    /// Appends already-framed wire bytes directly when this outbox is plain, unencrypted,
-    /// not ending, and shares `threshold` with `payload_len` below threshold.
+    /// Appends already-framed wire bytes directly when this outbox isn't ending and shares
+    /// `threshold` with `payload_len` below threshold.
     pub fn push_preframed(mut self, framed: List<u8>, payload_len: usize, threshold: i32) -> bool {
         let norm = if threshold < 0 { -1 } else { threshold }
-        if self.ending or self.ended or self.effective_encrypted or self.effective_threshold != norm {
+        if self.ending or self.ended or self.effective_threshold != norm {
             return false
         }
         if norm < 0 {
@@ -888,13 +891,13 @@ impl Outbox {
         return true
     }
 
-    /// Appends a small, unencrypted, below-threshold packet directly into `raw_buf` as wire
-    /// bytes without flushing prior pre-framed bytes into `steps`. False, with nothing queued,
+    /// Appends a small, below-threshold packet directly into `raw_buf` as wire bytes, without
+    /// flushing prior pre-framed bytes into `steps`. False, with nothing queued,
     /// where it doesn't take it. On a gated connection what it takes goes in the gate's `Data`
     /// records as a queued packet does, so the gate's records that follow the packet are queued
     /// after it with `record` whether it took it or not (CAL-1874).
     pub fn push_plain(mut self, body: List<u8>) -> bool {
-        if self.ending or self.ended or self.effective_encrypted {
+        if self.ending or self.ended {
             return false
         }
         self.ensure_raw_header()
@@ -924,8 +927,7 @@ impl Outbox {
             return
         }
         let buf = if self.raw_gated { self.raw_buf[5..] } else { self.raw_buf.copy() }
-        self.raw_buf.clear()
-        self.raw_gated = false
+        self.clear_raw_buf()
         self.bytes += buf.len()
         if self.steps == none {
             self.steps = some(Deque<Step>())
@@ -1414,6 +1416,29 @@ fn write_preframed_into(bytes: List<u8>, gated: bool, w: mut Enveloped) {
     }
 }
 
+// Frames made already, in order after what's encoded so far. Where the encoder encrypts, they wait
+// in `enc_buf` as those it makes do, and the gate's `Data` records split where they would had it
+// made them (CAL-1873).
+fn encode_framed_step(encoder: mut Encoder, bytes: List<u8>, gated: bool, w: mut Enveloped, enc_buf: mut List<u8>) {
+    if not encoder.is_encrypted() {
+        write_preframed_into(bytes, gated, mut w)
+        return
+    }
+    let open = w.open_data_bytes()
+    let hdr: usize = if open == 0 { 5 } else { 0 }
+    if not gated or open + hdr + enc_buf.len() + bytes.len() < DATA_SPLIT {
+        enc_buf.extend(bytes)
+        return
+    }
+    var pos: usize = 0
+    while pos < bytes.len() {
+        let end = next_wire_frame(bytes, pos) ?? bytes.len()
+        enc_buf.extend(bytes[pos..end])
+        finish_encoded_frame(mut encoder, gated, mut w, mut enc_buf)
+        pos = end
+    }
+}
+
 // The steps, taken in order, as the bytes to send through `encoder`. A packet that can't be
 // sent, such as one too big, is left out, with why in `problems`. The shared packets compressed
 // on the way go in `compressed`.
@@ -1450,14 +1475,8 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                 flush_encrypted(mut encoder, mut w, mut ws.enc_buf)
                 w.frames(bytes)
             },
-            Step.Preframed(bytes) => {
-                flush_encrypted(mut encoder, mut w, mut ws.enc_buf)
-                write_preframed_into(bytes, gated, mut w)
-            },
-            Step.SharedPreframed(bytes) => {
-                flush_encrypted(mut encoder, mut w, mut ws.enc_buf)
-                write_preframed_into(bytes.value, gated, mut w)
-            },
+            Step.Preframed(bytes) => encode_framed_step(mut encoder, bytes, gated, mut w, mut ws.enc_buf),
+            Step.SharedPreframed(bytes) => encode_framed_step(mut encoder, bytes.value, gated, mut w, mut ws.enc_buf),
             Step.Compress(threshold) => {
                 if gated {
                     flush_encrypted(mut encoder, mut w, mut ws.enc_buf)
@@ -1731,8 +1750,10 @@ impl Sending {
         if out.encoder == none {
             return
         }
+        // Nothing but frames go as they are, except an encrypted connection's, which its encoder
+        // takes as a batch (CAL-1873).
         if not out.has_steps() and out.has_raw() {
-            if not self.contain_test {
+            if not self.contain_test and not out.effective_encrypted {
                 if out.gated {
                     if out.raw_gated and out.raw_buf.len() < DATA_SPLIT {
                         let n = u32.wrap(out.raw_buf.len() - 4usize)
@@ -1851,7 +1872,10 @@ impl Sending {
                     }
                 }
             }
-            if not out.now and not out.plain_inline() and (out.bytes + out.raw_buf.len() > INLINE_BYTES or out.compresses()) and self.can_hand_over(link, out.bytes + out.raw_buf.len()) {
+            // Without the gate's header, which `take_steps` leaves out, so the thread that's started
+            // is the one the batch goes to.
+            let waiting = out.bytes + out.raw_payload_len()
+            if not out.now and not out.plain_inline() and (waiting > INLINE_BYTES or out.compresses()) and self.can_hand_over(link, waiting) {
                 let steps = out.take_steps()
                 let encoder = out.encoder.take()!
                 let size = out.bytes
