@@ -37,6 +37,7 @@ Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console
 | Chamada | Orçamento |
 |---|---|
 | A maioria das chamadas em um tick: eventos, comandos, tarefas | O orçamento de tick, 10 ms por padrão, dividido entre as chamadas do plugin no tick. Cada chamada recebe o que resta dele no tick. |
+| As mesmas chamadas de um plugin com [`hold_tick`](#plugins-that-may-be-slow), e as que respondem ao que um cliente enviou | 5 s, ou um quinto de `crash-hang-seconds` se for menos |
 | Uma chamada pelo que um cliente enviou, como um handler de `"player_move"`, ou a chamada de um cliente de gerenciamento a um [método RPC](services.md#management-rpc-methods) de um plugin | O orçamento de tick para cada chamada, com as chamadas de cada cliente limitadas a uma parte de mais um orçamento de tick ([enxurradas](events.md#floods)) |
 | Uma etapa de geração do mundo | O orçamento de geração do mundo, 500 ms por padrão, para cada etapa de um chunk |
 | A chamada de um hook de rede bruto para um pacote que o servidor envia | O orçamento de tick, dividido entre as chamadas do plugin para pacotes que o servidor envia no tick, separado das outras chamadas dele ([pacotes brutos](raw-packets.md#budget)) |
@@ -58,6 +59,14 @@ heap-mb = 512
 ```
 
 Em um tradutor de protocolos, `frame-budget-ms` limita cada quadro de entrada ou saída e o aviso de encerramento (de 1 a 60000 ms). Uma instalação nova permite 20 ms por quadro e 10 ms para o trabalho normal do tick. Sem `frame-budget-ms`, vale o `tick-budget-ms` explícito do plugin ou, na ausência dele, o limite de tick personalizado do servidor. Os quadros recebidos continuam contando na cota do cliente que os enviou. Uma falha do tradutor desconecta o cliente.
+
+### Plugins que podem ser lentos {#plugins-that-may-be-slow}
+
+Código escrito para o Paper segura o servidor enquanto trabalha, e nada o interrompe. Por isso, um plugin convertido de Java pede `hold_tick`. O servidor então espera até 5 segundos pelas chamadas dele em um tick, em vez de interromper uma aos 10 ms, e o prazo do tick também não as interrompe. Um `tick-budget-ms` que você der ao plugin pelo nome vale no lugar dos 5 segundos. Os outros plugins mantêm o orçamento que tinham.
+
+Quando um plugin assim segura o servidor por 50 ms ou mais em um tick, o log diz por quanto tempo e em qual handler, no máximo uma vez a cada 10 segundos. Uma chamada que nunca termina é interrompida depois dos 5 segundos, bem antes de `crash-hang-seconds` reiniciar o servidor. Quando esses plugins já seguraram um tick por um segundo no total, as chamadas seguintes deles nesse tick são puladas, como depois de um orçamento esgotado.
+
+Com `require-trusted-plugins=true`, `hold_tick` precisa da sua concessão ou de um plugin confiável. Sem ele, o plugin ainda carrega, com os 10 ms de sempre, e o console avisa que ele pode parar de funcionar.
 
 ### O que um orçamento mede {#what-a-budget-measures}
 

@@ -37,6 +37,7 @@ En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsoll
 | Kall | Budsjett |
 |---|---|
 | De fleste kall i en tick, som hendelser, kommandoer og oppgaver | Pluginens kall deler tick-budsjettet på normalt 10 ms. Hvert kall får det som er igjen i ticken. |
+| De samme kallene for en plugin med [`hold_tick`](#plugins-that-may-be-slow), og kall for det en klient har sendt | 5 s, eller en femdel av `crash-hang-seconds` hvis det er mindre |
 | Kall utløst av noe en klient har sendt, som en håndterer for `"player_move"`, eller når en administrasjonsklient kaller en [RPC-metode](services.md#management-rpc-methods) i en plugin | Hvert kall får et tick-budsjett. I tillegg må kallene fra hver klient holde seg innenfor sin andel av ett ekstra tick-budsjett (se [store mengder kall](events.md#floods)). |
 | Et trinn i verdensgenereringen | Hvert trinn for hver chunk får budsjettet for verdensgenerering, normalt 500 ms. |
 | En nettverkskrok for en råpakke serveren sender | Pluginens kall for utgående pakker i samme tick deler et eget tick-budsjett uavhengig av andre kall (se [råpakker](raw-packets.md#budget)). |
@@ -58,6 +59,14 @@ heap-mb = 512
 ```
 
 For en protokolloversetter setter `frame-budget-ms` en egen grense for hver innkommende og utgående ramme og for varselet om lukking (1 til 60000 ms). En ny installasjon gir 20 ms per ramme og 10 ms til vanlig arbeid per tick. Uten `frame-budget-ms` gjelder først en eksplisitt `tick-budget-ms` for pluginen, deretter en eventuell endret tickgrense for serveren. Innkommende rammer teller fortsatt mot avsenderens andel. Ved feil i oversetteren kobles klienten fra.
+
+### Plugins som kan være trege {#plugins-that-may-be-slow}
+
+Kode skrevet for Paper holder serveren igjen mens den jobber, og ingenting stopper den. En plugin som er konvertert fra Java, ber derfor om `hold_tick`. Serveren venter da opptil 5 sekunder på kallene dens i en tick, i stedet for å stoppe et kall etter 10 ms, og tickfristen stopper dem heller ikke. En `tick-budget-ms` du gir pluginen ved navn, gjelder i stedet for de 5 sekundene. Alle andre plugins beholder budsjettet de hadde.
+
+Når en slik plugin holder serveren igjen i 50 ms eller mer i én tick, sier loggen hvor lenge og i hvilken håndterer, høyst én gang per 10 sekunder. Et kall som aldri blir ferdig, stoppes etter de 5 sekundene, lenge før `crash-hang-seconds` starter serveren på nytt. Når disse pluginene har holdt en tick igjen i ett sekund til sammen, hoppes de senere kallene deres i den ticken over, som når et budsjett er brukt opp.
+
+Med `require-trusted-plugins=true` må du gi `hold_tick`, eller pluginen må være klarert. Uten den lastes pluginen likevel inn, med de vanlige 10 ms, og konsollen advarer om at den kan slutte å virke.
 
 ### Hva budsjettet måler {#what-a-budget-measures}
 

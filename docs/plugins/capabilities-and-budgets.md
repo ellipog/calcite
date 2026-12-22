@@ -37,6 +37,7 @@ A plugin that asks for a capability it isn't granted still loads. The console na
 | Call | Budget |
 |---|---|
 | Most calls in a tick: events, commands, tasks | The tick budget, 10 ms by default, shared by the plugin's calls in the tick. Each call gets what the tick has left of it. |
+| The same calls of a plugin with [`hold_tick`](#plugins-that-may-be-slow), and those for what a client sent | 5 s, or a fifth of `crash-hang-seconds` where that's less |
 | A call for what a client sent, such as a `"player_move"` handler, or a management client's call of a plugin's [RPC method](services.md#management-rpc-methods) | The tick budget for each call, with each client's calls held to a share of one more tick budget ([floods](events.md#floods)) |
 | A world generation stage | The worldgen budget, 500 ms by default, for each chunk stage |
 | A raw network hook's call for a packet the server sends | The tick budget, shared by the plugin's calls for packets the server sends in the tick, apart from its other calls ([raw packets](raw-packets.md#budget)) |
@@ -58,6 +59,14 @@ heap-mb = 512
 ```
 
 For a protocol translator, `frame-budget-ms` sets a separate limit for each incoming or outgoing frame and the close notice (1 to 60000 ms). A fresh install allows 20 ms per translator frame and 10 ms for ordinary tick work. If `frame-budget-ms` is absent, an explicit `tick-budget-ms` for this plugin still applies, followed by a non-default server tick limit. Incoming frames still count against the sending client's share. A translator fault still disconnects the client.
+
+### Plugins that may be slow
+
+Code written for Paper holds the server up while it works, and nothing stops it. A plugin converted from Java therefore asks for `hold_tick`. The server then waits up to 5 seconds for its calls in a tick instead of stopping one at 10 ms, and its tick deadline doesn't stop them either. A `tick-budget-ms` you give the plugin by name counts in place of the 5 seconds. Every other plugin keeps the budget it had.
+
+When such a plugin holds the server up for 50 ms or more in a tick, the log says for how long and in which handler, at most once in 10 seconds. A call that never ends is stopped after the 5 seconds, which is well before `crash-hang-seconds` restarts the server. Once these plugins have held a tick up for a second in all, their later calls in it are skipped, as after a spent budget.
+
+With `require-trusted-plugins=true`, `hold_tick` needs your grant or a trusted plugin. Without it the plugin still loads, on the usual 10 ms, and the console warns that it may stop working.
 
 ### What a budget measures
 

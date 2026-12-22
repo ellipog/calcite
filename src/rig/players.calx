@@ -23,7 +23,7 @@ import protocol.common.{ChatVisibility, ClientInformation, ClientboundDisconnect
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
-import protocol.login.{ClientboundLoginFinished, FLAG_COMPRESSION, ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.login.{ClientboundLoginFinished, FLAG_COMPRESSION, ServerboundHello, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
 import protocol.play.{ClientboundCommandSuggestions, ClientboundSound, ClientboundSystemChat, ON_GROUND, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundPlayerLoaded}
 import protocol.state.{Bound, State}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
@@ -56,11 +56,15 @@ struct Player {
     first: List<u8>? = none
     placed: bool = false
     loaded: bool = false
+    /// How many ticks it has stood still, as a real client says where it is every second.
+    still: u32 = 0
     at: (f64, f64, f64) = (0.0, 0.0, 0.0)
     // What's left of a walk.
     ahead: (f64, f64) = (0.0, 0.0)
     asked: i32 = 0
     said: List<String> = []
+    // The last packet it was sent, for a join that stops.
+    last: String = String()
 }
 
 impl Player {
@@ -86,6 +90,7 @@ impl Player {
             var r = Reader.new(body)
             let id = usize.wrap(r.varint()!)
             let name = packet_names(self.state, Bound.Clientbound)[id].copy()
+            self.last = name.copy()
             match self.state {
                 State.Login => self.login(net, name, mut r),
                 State.Configuration => self.configure(net, name, mut r),
@@ -98,6 +103,7 @@ impl Player {
     fn login(mut self, net: Net, name: String, r: mut Reader) {
         match name {
             "setup_compression" => self.compression = r.varint()!,
+            "apply_options" => self.send(net, packet(ServerboundOptionsApplied {}, State.Login)),
             "login_finished" => {
                 let done = ClientboundLoginFinished.read(mut r)!
                 self.send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
@@ -179,7 +185,9 @@ impl Player {
             self.loaded = true
         }
         let far = (self.ahead.0 * self.ahead.0 + self.ahead.1 * self.ahead.1).sqrt()
-        if far > 0.0 {
+        self.still += 1
+        if far > 0.0 or self.still >= 20 {
+            self.still = 0
             let part = if far <= WALK { 1.0 } else { WALK / far }
             let step = (self.ahead.0 * part, self.ahead.1 * part)
             self.ahead = (self.ahead.0 - step.0, self.ahead.1 - step.1)
@@ -292,11 +300,12 @@ impl Stage {
                 self.players.push(Player { name: rest.copy(), conn: conn, codec: Codec.new() })
                 let at = self.players.len() - 1
                 self.players[at].send(self.net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: self.port, intention: ClientIntent.Login }, State.Handshake))
-                self.players[at].send(self.net, packet(ServerboundHello { name: rest, profile_id: Uuid.new(0, 0) }, State.Login))
+                self.players[at].send(self.net, packet(ServerboundHello { name: rest.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
                 for _ in 0..200 {
                     if self.players[at].loaded or self.players[at].closed { break }
                     self.run(1)
                 }
+                if not self.players[at].loaded { panic("{rest} couldn't join: {self.players[at].last}, {self.players[at].chunks} chunks, closed {self.players[at].closed}") }
             },
             "leave" => {
                 let at = self.player(rest) ?? panic("{line}: they aren't here")

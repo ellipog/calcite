@@ -37,6 +37,7 @@ En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnge
 | Anrop | Budget |
 |---|---|
 | De flesta anrop i en tick: händelser, kommandon, uppgifter | Tickbudgeten, 10 ms som standard, delad av pluginens anrop i ticken. Varje anrop får det som återstår av den i ticken. |
+| Samma anrop för ett plugin med [`hold_tick`](#plugins-that-may-be-slow), och anrop för det en klient har skickat | 5 s, eller en femtedel av `crash-hang-seconds` om det är mindre |
 | Ett anrop för något som en klient skickade, som en `"player_move"`-hanterare, eller en hanteringsklients anrop av en plugins [RPC-metod](services.md#management-rpc-methods) | Tickbudgeten för varje anrop, där varje klients anrop hålls till en andel av ytterligare en tickbudget ([flöden](events.md#floods)) |
 | Ett steg i världsgenereringen | Världsgenereringsbudgeten, 500 ms som standard, för varje chunksteg |
 | En rå nätverkskroks anrop för ett paket som servern skickar | Tickbudgeten, delad av pluginens anrop för paket som servern skickar i ticken, skild från dess andra anrop ([råa paket](raw-packets.md#budget)) |
@@ -58,6 +59,14 @@ heap-mb = 512
 ```
 
 För en protokollöversättare sätter `frame-budget-ms` en separat gräns för varje inkommande eller utgående ram och stängningsbeskedet (1 till 60000 ms). En ny installation tillåter 20 ms per översättarram och 10 ms för vanligt tickarbete. Om `frame-budget-ms` saknas gäller fortfarande en uttrycklig `tick-budget-ms` för den här pluginen, följt av en servergräns för tick som inte är standard. Inkommande ramar räknas fortfarande mot den sändande klientens andel. Ett översättarfel kopplar fortfarande från klienten.
+
+### Plugins som kan vara långsamma {#plugins-that-may-be-slow}
+
+Kod skriven för Paper håller upp servern medan den arbetar, och inget stoppar den. Ett plugin som är konverterat från Java begär därför `hold_tick`. Servern väntar då upp till 5 sekunder på dess anrop under en tick, i stället för att stoppa ett efter 10 ms, och tickens tidsgräns stoppar dem inte heller. En `tick-budget-ms` som du ger pluginet vid namn gäller i stället för de 5 sekunderna. Alla andra plugins behåller den budget de hade.
+
+När ett sådant plugin håller upp servern i 50 ms eller mer under en tick säger loggen hur länge och i vilken hanterare, högst en gång per 10 sekunder. Ett anrop som aldrig blir klart stoppas efter de 5 sekunderna, långt innan `crash-hang-seconds` startar om servern. När dessa plugins har hållit upp en tick i sammanlagt en sekund hoppas deras senare anrop i den ticken över, som när en budget är slut.
+
+Med `require-trusted-plugins=true` krävs att du beviljar `hold_tick`, eller att pluginet är betrott. Utan den läses pluginet ändå in, med de vanliga 10 ms, och konsolen varnar för att det kan sluta fungera.
 
 ### Vad en budget mäter {#what-a-budget-measures}
 
