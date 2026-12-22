@@ -7,7 +7,7 @@ import { getServerDict } from './server';
 import { getStoreDict } from './store';
 import { profileText } from './profile';
 import { profileCharts } from './profile-charts';
-import { LOCALES, localePath, openGraphLocale, pickLocale, stripLocale } from './config';
+import { LOCALES, localePath, openGraphLocale, pickLocale, preferredLocale, stripLocale } from './config';
 
 test('Norwegian browser tags select Bokmål and respect language priorities', () => {
 	for (const tag of ['nb', 'nb-NO', 'no', 'no-NO', 'nn-NO']) {
@@ -18,6 +18,14 @@ test('Norwegian browser tags select Bokmål and respect language priorities', ()
 	assert.equal(openGraphLocale('nb'), 'nb');
 	assert.equal(localePath('nb', '/docs'), '/nb/docs');
 	assert.deepEqual(stripLocale('/nb/docs'), { locale: 'nb', path: '/docs' });
+});
+
+test('the picker suggests the first supported browser language, and none where there is none', () => {
+	assert.equal(preferredLocale(['de-DE', 'sv-FI', 'en']), 'sv');
+	assert.equal(preferredLocale(['nn-NO', 'sv-SE']), 'nb');
+	assert.equal(preferredLocale(['NO_no']), 'nb');
+	assert.equal(preferredLocale(['de', 'it-IT']), undefined);
+	assert.equal(preferredLocale([]), undefined);
 });
 
 test('Swedish browser tags select Swedish and respect language priorities', () => {

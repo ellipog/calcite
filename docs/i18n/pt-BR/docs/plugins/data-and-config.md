@@ -64,7 +64,7 @@ Um registro é encontrado pelo seu dono, seu tempo de vida e seu nome. O dono é
 | `chunk` | Um handle de chunk | O mundo e a posição do chunk. Ele acompanha o chunk quando as regiões se dividem e se juntam. |
 | `world` | Um handle de mundo | O nome do mundo. |
 
-Uma chave `entity` é o handle de uma entidade de qualquer mundo, ou de uma que a mesma chamada acabou de gerar. A entidade de um jogador conta como o jogador, e uma parte de um dragão do End como o dragão. Os registros salvos de uma entidade são removidos quando ela deixa de existir de vez: morta, sumida por despawn ou descartada. Eles ficam quando ela é descarregada com o chunk ou muda de dimensão. Um papagaio que pousa no ombro de um jogador é descartado, então os registros dele são removidos. Uma chave de chunk é um handle de [`chunk_at`](worlds-and-blocks.md#chunks) ou de um evento de chunk.
+Uma chave `entity` é o handle de uma entidade de qualquer mundo, ou de uma que a mesma chamada acabou de gerar. A entidade de um jogador conta como o jogador, e uma parte de um dragão do End como o dragão. Os registros salvos de uma entidade são removidos quando ela deixa de existir de vez: morta, sumida por despawn ou descartada, esteja o plugin carregado nesse momento ou não. Se o mundo recusar uma entidade gerada por uma chamada, os registros salvos dela são removidos depois de 30 segundos. Eles ficam quando ela é descarregada com o chunk ou muda de dimensão. Um papagaio que pousa no ombro de um jogador é descartado, então os registros dele são removidos. Uma chave de chunk é um handle de [`chunk_at`](worlds-and-blocks.md#chunks) ou de um evento de chunk.
 
 O tempo de vida é um `Lifetime`:
 

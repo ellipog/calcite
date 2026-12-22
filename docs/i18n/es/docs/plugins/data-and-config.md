@@ -64,7 +64,7 @@ Un registro se encuentra por su dueño, su duración y su nombre. El dueño es u
 | `chunk` | Un handle de chunk | El mundo y la posición del chunk. Se mueve con el chunk cuando las regiones se dividen y se unen. |
 | `world` | Un handle de mundo | El nombre del mundo. |
 
-Una clave `entity` es el handle de una entidad de cualquier mundo, o de una que la misma llamada acaba de generar. La entidad de un jugador cuenta como el jugador, y una parte de un dragón del End como el dragón. Los registros guardados de una entidad se eliminan cuando desaparece para siempre: muerta, desaparecida por despawn o descartada. Se conservan cuando se descarga con su chunk o cambia de dimensión. Un loro que se posa en el hombro de un jugador se descarta, así que sus registros se eliminan. Una clave de chunk es un handle de [`chunk_at`](worlds-and-blocks.md#chunks) o de un evento de chunk.
+Una clave `entity` es el handle de una entidad de cualquier mundo, o de una que la misma llamada acaba de generar. La entidad de un jugador cuenta como el jugador, y una parte de un dragón del End como el dragón. Los registros guardados de una entidad se eliminan cuando desaparece para siempre: muerta, desaparecida por despawn o descartada, esté o no cargado el plugin en ese momento. Si el mundo rechaza una entidad generada por una llamada, sus registros guardados se eliminan a los 30 segundos. Se conservan cuando se descarga con su chunk o cambia de dimensión. Un loro que se posa en el hombro de un jugador se descarta, así que sus registros se eliminan. Una clave de chunk es un handle de [`chunk_at`](worlds-and-blocks.md#chunks) o de un evento de chunk.
 
 La duración es un `Lifetime`:
 

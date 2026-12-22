@@ -64,7 +64,7 @@ A record is found by its owner, its lifetime and its name. The owner is a `DataO
 | `chunk` | A chunk handle | The chunk's world and position. It moves with the chunk when regions split and merge. |
 | `world` | A world handle | The world's name. |
 
-An `entity` key is the handle of an entity in any world, or of one the same call has just spawned. A player's entity counts as the player, and a part of an ender dragon as the dragon. An entity's saved records are removed when it's gone for good: killed, despawned or discarded. They stay when it unloads with its chunk or changes dimension. A parrot that lands on a player's shoulder is discarded, so its records are removed. A chunk key is a handle from [`chunk_at`](worlds-and-blocks.md#chunks) or a chunk event.
+An `entity` key is the handle of an entity in any world, or of one the same call has just spawned. A player's entity counts as the player, and a part of an ender dragon as the dragon. An entity's saved records are removed when it's gone for good: killed, despawned or discarded, whether or not the plugin is loaded at the time. If the world refuses an entity a call spawned, its saved records are removed after 30 seconds. They stay when it unloads with its chunk or changes dimension. A parrot that lands on a player's shoulder is discarded, so its records are removed. A chunk key is a handle from [`chunk_at`](worlds-and-blocks.md#chunks) or a chunk event.
 
 The lifetime is a `Lifetime`:
 

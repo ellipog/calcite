@@ -64,7 +64,7 @@ En post hittas via sin ägare, sin livslängd och sitt namn. Ägaren är en `Dat
 | `chunk` | Ett chunkhandtag | Chunkens värld och position. Den flyttar med chunken när regioner delas och slås ihop. |
 | `world` | Ett världshandtag | Världens namn. |
 
-En `entity`-nyckel är handtaget för en entitet i vilken värld som helst, eller för en som samma anrop nyss har spawnat. En spelares entitet räknas som spelaren, och en del av en enderdrake som draken. En entitets sparade poster tas bort när den är borta för gott: dödad, despawnad eller kasserad. De finns kvar när den laddas ur med sin chunk eller byter dimension. En papegoja som sätter sig på en spelares axel kasseras, så dess poster tas bort. En chunknyckel är ett handtag från [`chunk_at`](worlds-and-blocks.md#chunks) eller en chunkhändelse.
+En `entity`-nyckel är handtaget för en entitet i vilken värld som helst, eller för en som samma anrop nyss har spawnat. En spelares entitet räknas som spelaren, och en del av en enderdrake som draken. En entitets sparade poster tas bort när den är borta för gott: dödad, despawnad eller kasserad, oavsett om pluginen är inläst just då. Om världen avvisar en entitet som ett anrop har spawnat tas dess sparade poster bort efter 30 sekunder. De finns kvar när den laddas ur med sin chunk eller byter dimension. En papegoja som sätter sig på en spelares axel kasseras, så dess poster tas bort. En chunknyckel är ett handtag från [`chunk_at`](worlds-and-blocks.md#chunks) eller en chunkhändelse.
 
 Livslängden är en `Lifetime`:
 

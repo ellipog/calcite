@@ -47,18 +47,20 @@ jobs:
           if ! [[ "$title" =~ ^rig-deep\ [0-9a-f]{40}\ \(main\)\ rig:[0-9]+$ ]]; then exit 0; fi
 
           conclusion=$(jq -er '.conclusion' <<< "$run")
-          # A run cancelled by concurrency coalescing when a newer main deep run started must not
-          # be retried, or the two runs would cancel each other in a loop.
+          # A run that a newer main deep run replaced while it waited isn't retried, as the newer one
+          # tests what it would have. That one tests something only if its Rig run was a passing push.
           if [ "$conclusion" = "cancelled" ]; then
             newer=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rig-deep.yml/runs?event=workflow_run&per_page=100" \
               | jq -r --argjson cur "$RUN_ID" '
-                  [.workflow_runs[]
-                    | select(.id > $cur and (.display_title | test("^rig-deep [0-9a-f]{40} \\(main\\) rig:[0-9]+$")))
-                  ] | length')
-            if [ "$newer" -gt 0 ]; then
-              echo "Skipping retry for superseded cancelled Rig-deep run $RUN_ID ($newer newer main run(s))."
-              exit 0
-            fi
+                  .workflow_runs[] | select(.id > $cur) | .display_title
+                    | capture("^rig-deep [0-9a-f]{40} \\(main\\) rig:(?<rig>[0-9]+)$") | .rig')
+            for rig in $newer; do
+              tested=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$rig" | jq -r '.event == "push" and .conclusion == "success"')
+              if [ "$tested" = "true" ]; then
+                echo "Skipping retry for cancelled Rig-deep run $RUN_ID, replaced by the one for Rig run $rig."
+                exit 0
+              fi
+            done
           fi
 
           scope="unsuccessful jobs and their dependents"
@@ -77,3 +79,25 @@ jobs:
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
           note="Requested the one automatic retry for [Rig-deep run $RUN_ID]($url/attempts/1): \`$conclusion\`, retrying $scope."
           printf '%s\n' "$note" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # A passing deep run starts main's nightly itself, unless the last one is from after 03:00 UTC.
+      # Its commit then has to wait for the next 03:00, and GitHub runs `schedule` hours late. So the
+      # first deep run to fail or be cancelled after 03:00 has nightly.yml look for a commit that
+      # already passed. One look is enough unless it fails, as only a passing run adds a commit
+      # (CAL-2790).
+      - name: Start main's nightly if none has run since 03:00 UTC
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          start=$(date -u -d "$(date -u +%F) 03:00" +%s)
+          if [ "$(date -u +%s)" -lt "$start" ]; then start=$((start - 86400)); fi
+          since=$(date -u -d "@$start" +%FT%TZ)
+          looked=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs" -f "created=>=$since" -F per_page=100 | jq -r '
+            [.workflow_runs[] | select(.display_title == "nightly main" and .conclusion != "cancelled")] |
+            length >= 3 or any(.status != "completed" or .conclusion == "success")')
+          if [ "$looked" = "true" ]; then exit 0; fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/dispatches" \
+            -f ref="main" -f "inputs[branch]=main" -f "inputs[auto]=true"
+          echo "Started main's nightly, as none has run since $since." | tee -a "$GITHUB_STEP_SUMMARY"

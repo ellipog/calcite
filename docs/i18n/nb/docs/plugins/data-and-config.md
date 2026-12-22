@@ -64,7 +64,7 @@ En post identifiseres av eier, levetid og navn. Eieren angis med en `DataOwner` 
 | `chunk` | Chunkhandle | Verdenen og posisjonen til chunken. Posten følger chunken når regioner deles eller slås sammen. |
 | `world` | Verdenshandle | Navnet på verdenen. |
 
-En `entity`-nøkkel er handlet til en entitet i en hvilken som helst verden, eller til en som det samme kallet nettopp har spawnet. Entiteten til en spiller regnes som spilleren, og en del av en enderdrage som dragen. De varige postene til en entitet fjernes når den er borte for godt, altså drept, despawnet eller forkastet. De blir værende når den lastes ut sammen med chunken sin eller bytter dimensjon. En papegøye som setter seg på skulderen til en spiller, forkastes, så postene fjernes. En chunknøkkel er et handle fra [`chunk_at`](worlds-and-blocks.md#chunks) eller en chunkhendelse.
+En `entity`-nøkkel er handlet til en entitet i en hvilken som helst verden, eller til en som det samme kallet nettopp har spawnet. Entiteten til en spiller regnes som spilleren, og en del av en enderdrage som dragen. De varige postene til en entitet fjernes når den er borte for godt, altså drept, despawnet eller forkastet, enten pluginen er lastet inn da eller ikke. Hvis verdenen avviser en entitet som et kall har spawnet, fjernes de varige postene etter 30 sekunder. De blir værende når den lastes ut sammen med chunken sin eller bytter dimensjon. En papegøye som setter seg på skulderen til en spiller, forkastes, så postene fjernes. En chunknøkkel er et handle fra [`chunk_at`](worlds-and-blocks.md#chunks) eller en chunkhendelse.
 
 Levetiden angis med `Lifetime`.
 

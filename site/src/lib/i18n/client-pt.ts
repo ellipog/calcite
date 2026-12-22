@@ -117,6 +117,8 @@ export const CLIENT_PT: ClientDict = {
 		menu: 'menu',
 		close: 'fechar',
 		language: 'Idioma',
+		chooseLanguage: 'Escolher idioma',
+		suggestedLanguage: 'Sugerido',
 	},
 	code: {
 		copy: 'copiar',

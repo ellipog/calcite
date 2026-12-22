@@ -32,11 +32,9 @@ export function SiteFooter({ locale = DEFAULT_LOCALE }: { locale?: Locale }) {
 					<Link href={localePath(locale, '/')} aria-label={c.nav.homeAria} className="shrink-0">
 						<Mark size={40} />
 					</Link>
-					<div className="grid gap-3">
+					<div className="grid min-w-0 justify-items-start gap-3">
 						<p className="max-w-[34ch] text-[15px] leading-normal">{d.footer.blurb}</p>
-						<div className="-my-2">
-							<LangSwitcher variant="row" />
-						</div>
+						<LangSwitcher />
 					</div>
 				</div>
 				<div className="grid grid-cols-2 gap-10">
