@@ -7,16 +7,19 @@ import jrt.big_integer.{held as big_in, init_magnitude}
 import jrt.boxes.{byte_box, short_box}
 import jrt.chars.{value_of as char_box}
 import jrt.charsets.{Coding, decode_as}
-import jrt.classes.{ARRAY_DEQUE, ATOMIC_BOOLEAN, ATOMIC_INTEGER, ATOMIC_LONG, BIG_INTEGER, BUFFERED_INPUT_STREAM, BYTE_ARRAY, BYTE_ARRAY_INPUT_STREAM, CLASS_NOT_FOUND_EXCEPTION, DATE, ENUM_MAP, EOFEXCEPTION, FILE, FIRST_PLUGIN_CLASS, FILE_INPUT_STREAM, GZIPINPUT_STREAM, HASH_MAP, HASH_SET, INFLATER_INPUT_STREAM, INDEX_OUT_OF_BOUNDS_EXCEPTION, INVALID_OBJECT_EXCEPTION, IOEXCEPTION, LINKED_HASH_MAP, LINKED_HASH_SET, LINKED_LIST, OBJECT_ARRAY, OPTIONAL_DATA_EXCEPTION, READ_CLASS, SERIAL_PROXY, SQL_DATE, TIME, STREAM_CORRUPTED_EXCEPTION, TIMESTAMP, TREE_MAP, TREE_SET, UTFDATA_FORMAT_EXCEPTION, UUID, WRAPPER}
+import jrt.classes.{ARRAY_DEQUE, ATOMIC_BOOLEAN, ATOMIC_INTEGER, ATOMIC_LONG, BIG_INTEGER, BUFFERED_INPUT_STREAM, BYTE_ARRAY, BYTE_ARRAY_INPUT_STREAM, BUKKIT_OBJECT_INPUT_STREAM, CLASS, CLASS_CAST_EXCEPTION, CLASS_NOT_FOUND_EXCEPTION, DATE, ENUM_MAP, EOFEXCEPTION, FILE, FIRST_PLUGIN_CLASS, FILE_INPUT_STREAM, GET_FIELD, GZIPINPUT_STREAM, HASH_MAP, HASH_SET, INFLATER_INPUT_STREAM, INDEX_OUT_OF_BOUNDS_EXCEPTION, INVALID_CLASS_EXCEPTION, INVALID_OBJECT_EXCEPTION, IOEXCEPTION, LINKED_HASH_MAP, LINKED_HASH_SET, LINKED_LIST, NOT_ACTIVE_EXCEPTION, NO_SUCH_METHOD_ERROR, OBJECT_ARRAY, OBJECT_INPUT_STREAM, OPTIONAL_DATA_EXCEPTION, READ_CLASS, SERIALIZABLE, SERIAL_PROXY, SQL_DATE, TIME, STREAM_CORRUPTED_EXCEPTION, TIMESTAMP, TREE_MAP, TREE_SET, UTFDATA_FORMAT_EXCEPTION, UUID, WRAPPER}
 import jrt.config.{deserialize_object}
 import jrt.data.{Data, Items}
 import jrt.lang.{enum_constants, enum_value_of}
 import jrt.lists.{empty_list, of_array as list_of, singleton_list, unmodifiable_collection, unmodifiable_list}
 import jrt.maps.{copy_of as map_copy_of, empty_map, singleton_map, unmodifiable_map}
 import jrt.net.{new_uri}
+import jrt.meta.{SavedInfo}
+import jrt.object_fields.{new_values, set_held, set_number}
+import jrt.object_out.{level_of, place_in}
 import jrt.object.{box_bool, box_double, box_float, box_int, box_long, new_table}
 import jrt.queues.{init as queue_init}
-import jrt.serial.{FIRST_HANDLE, MAGIC, SC_BLOCK_DATA, SC_EXTERNALIZABLE, SC_SERIALIZABLE, SC_WRITE_METHOD, Slot, TC_ARRAY, TC_BLOCKDATA, TC_BLOCKDATALONG, TC_CLASS, TC_CLASSDESC, TC_ENDBLOCKDATA, TC_ENUM, TC_EXCEPTION, TC_LONGSTRING, TC_NULL, TC_OBJECT, TC_PROXYCLASSDESC, TC_REFERENCE, TC_RESET, TC_STRING, add_item, item_at, item_count, known, new_items, set_item}
+import jrt.serial.{FIRST_HANDLE, MAGIC, SC_BLOCK_DATA, SC_EXTERNALIZABLE, SC_SERIALIZABLE, SC_WRITE_METHOD, Slot, TC_ARRAY, TC_BLOCKDATA, TC_BLOCKDATALONG, TC_CLASS, TC_CLASSDESC, TC_ENDBLOCKDATA, TC_ENUM, TC_EXCEPTION, TC_LONGSTRING, TC_NULL, TC_OBJECT, TC_PROXYCLASSDESC, TC_REFERENCE, TC_RESET, TC_STRING, add_item, class_description, item_at, item_count, known, new_items, set_item}
 import jrt.serial_time.{time_from}
 import jrt.sets.{empty_set, of_array as set_of, singleton, unmodifiable_set}
 import jrt.streams_io.{ready_bytes, take_bytes}
@@ -32,6 +35,9 @@ import std.text.mutf8.{decode as decode_mutf8}
 // The stream's refs: the stream it reads, and its numbered objects in order.
 const INNER: usize = 0
 const HANDLES: usize = 1
+// The object a `readObject` of the plugin's is at, and the description of the class it's in.
+const CURRENT: usize = 2
+const ABOUT: usize = 3
 // Its numbers: whether it's reading blocks, how much of the block is left, a byte it has looked at already and
 // put back or -1, how deep in objects it is, and whether it asks `resolveObject`.
 const IN_BLOCK: usize = 0
@@ -454,6 +460,16 @@ fn read_class(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     vm.put_r(about, D_SLOTS, slots)
     vm.put_i(about, 0, flags)
     try skip_rest(mut vm, this)
+    // A stream of the plugin's own can say which class it is, or that it may not be.
+    if vm.class_at(this) != OBJECT_INPUT_STREAM and vm.class_at(this) != BUKKIT_OBJECT_INPUT_STREAM {
+        let described = class_description(mut vm, name.replace(".", "/"))
+        let class = try (vm.hooks.resolve_class)(mut vm, this, described)
+        if class != NULL {
+            let its_name = vm.classes[usize.wrap(vm.peek_i(class, 0))].name.copy()
+            let chosen = vm.new_text(its_name)
+            vm.put_r(about, D_NAME, chosen)
+        }
+    }
     let above = try read_class(mut vm, this)
     vm.put_r(about, D_ABOVE, above)
     return about
@@ -557,6 +573,7 @@ fn read_array(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 // What one of an object's fields was read as.
 struct Got {
     name: String
+    desc: String = ""
     number: i64 = 0
     held: Ref = NULL
 }
@@ -568,6 +585,7 @@ fn read_ordinary(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     }
     let name = name_in(vm, about)
     var o = try blank(mut vm, name)
+    let its = if known(name) == none { vm.class_at(o) } else { -1 }
     let at = number_of_next(mut vm, this, o)
     var levels: List<Ref> = []
     var next = about
@@ -579,12 +597,12 @@ fn read_ordinary(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     for i in (0..levels.len()).rev() {
         let level = levels[i]
         let flags = vm.peek_i(level, 0)
-        let its = name_in(vm, level)
+        let its_name = name_in(vm, level)
         if flags & SC_EXTERNALIZABLE != 0 {
             if flags & SC_BLOCK_DATA == 0 {
-                fail corrupted(mut vm, "{its}: an old way to write objects")
+                fail corrupted(mut vm, "{its_name}: an old way to write objects")
             }
-            if its == "java/time/Ser" {
+            if its_name == "java/time/Ser" {
                 var bytes: List<u8> = []
                 loop {
                     let part = try some_data(mut vm, this, i32.MAX)
@@ -600,32 +618,188 @@ fn read_ordinary(vm: mut Vm, this: Ref) -> Ref ! Thrown {
             try skip_rest(mut vm, this)
             continue
         }
-        var numbers: List<Got> = []
-        let slots = slots_in(vm, level)
-        for s in slots {
-            if s.is_number() {
-                let v = try raw_number(mut vm, this, usize.wrap(s.size()))
-                numbers.push(Got { name: s.name.copy(), number: v })
+        // The plugin's own `readObject` reads the fields itself, if it wants them.
+        let class = if its >= 0 { vm.find_class(its_name) ?? -1 } else { -1 }
+        let reader = if class >= 0 and vm.extends(its, class) { saved_of(mut vm, class).reads } else { -1 }
+        if reader >= 0 {
+            let before = (vm.peek_r(this, CURRENT), vm.peek_r(this, ABOUT))
+            vm.put_r(this, CURRENT, o)
+            vm.put_r(this, ABOUT, level)
+            vm.put_i(this, IN_BLOCK, 1)
+            let call = vm.call_member
+            _ = try call(mut vm, reader, o, [this], [0])
+            vm.put_r(this, CURRENT, before.0)
+            vm.put_r(this, ABOUT, before.1)
+            vm.put_i(this, IN_BLOCK, 0)
+            if flags & SC_WRITE_METHOD != 0 {
+                try skip_rest(mut vm, this)
             }
+            continue
         }
-        for s in slots {
-            if not s.is_number() {
-                let r = try read_one(mut vm, this)
-                numbers.push(Got { name: s.name.copy(), held: r })
-            }
+        var numbers = try read_fields(mut vm, this, level)
+        if class >= 0 and vm.extends(its, class) {
+            try fill_in(mut vm, o, class, numbers)
         }
         if flags & SC_WRITE_METHOD != 0 {
-            try read_more(mut vm, this, o, its, mut numbers)
+            try read_more(mut vm, this, o, its_name, mut numbers)
             try skip_rest(mut vm, this)
         }
         got.extend(numbers)
     }
-    let made = try finished(mut vm, o, name, got)
+    let made = if its >= 0 { try plugins_done(mut vm, o, its, got) } else { try finished(mut vm, o, name, got) }
     let handles = vm.peek_r(this, HANDLES)
     if made != o or item_at(vm, handles, at) != made {
         set_item(mut vm, handles, at, made)
     }
     return try resolved(mut vm, this, at, made)
+}
+
+// The values of one class's fields, numbers first.
+fn read_fields(vm: mut Vm, this: Ref, about: Ref) -> List<Got> ! Thrown {
+    var out: List<Got> = []
+    let slots = slots_in(vm, about)
+    for s in slots {
+        if s.is_number() {
+            let v = try raw_number(mut vm, this, usize.wrap(s.size()))
+            out.push(Got { name: s.name.copy(), desc: s.desc.copy(), number: v })
+        }
+    }
+    for s in slots {
+        if not s.is_number() {
+            let r = try read_one(mut vm, this)
+            out.push(Got { name: s.name.copy(), desc: s.desc.copy(), held: r })
+        }
+    }
+    return out
+}
+
+// Puts them in the plugin's object. One the class hasn't got any more is left out, and one that's new stays 0 or null.
+fn fill_in(vm: mut Vm, o: Ref, class: i32, got: List<Got>) ! Thrown {
+    for g in got {
+        let at = place_in(mut vm, class, g.name, g.desc) else continue
+        match g.desc {
+            "F" => vm.put_f(o, at, f32.from_bits(u32.wrap(g.number))),
+            "D" => vm.put_d(o, at, f64.from_bits(u64.wrap(g.number))),
+            // A char has no sign, and the format doesn't say so.
+            "C" => vm.put_l(o, at, g.number & 0xFFFF),
+            _ => {
+                if not g.desc.starts_with("L") and not g.desc.starts_with("[") {
+                    vm.put_l(o, at, g.number)
+                    continue
+                }
+                try check_fits(mut vm, g, class)
+                vm.put_r(o, at, g.held)
+            },
+        }
+    }
+}
+
+// A stream can have anything in it, and a field only what's of its type.
+fn check_fits(vm: mut Vm, g: Got, class: i32) ! Thrown {
+    if g.held == NULL {
+        return
+    }
+    let notes = vm.meta.of(class)
+    let f = notes.value.fields.find(|x| x.name == g.name) else return
+    let wanted = if f.desc.starts_with("L") { f.desc[1..f.desc.len() - 1].copy() } else { f.desc.copy() }
+    let id = vm.find_class(wanted) else return
+    if not vm.is_a(g.held, id) {
+        let given = vm.class_name(vm.class_at(g.held))
+        let owner = vm.class_name(class)
+        fail vm.raise(CLASS_CAST_EXCEPTION, "cannot assign instance of {given} to field {owner}.{g.name} of type {wanted.replace("/", ".")} in instance of {owner}")
+    }
+}
+
+fn saved_of(vm: mut Vm, class: i32) -> SavedInfo {
+    let notes = vm.meta.of(class)
+    return notes.value.saved ?? SavedInfo { uid: 0, writes: -1, reads: -1, replaces: -1, resolves: -1, makes: -1 }
+}
+
+// One of the plugin's objects once it's read: a record is made of its parts now, and `readResolve` can give another.
+fn plugins_done(vm: mut Vm, o: Ref, class: i32, got: List<Got>) -> Ref ! Thrown {
+    let saved = saved_of(mut vm, class)
+    let notes = vm.meta.of(class)
+    let call = vm.call_member
+    if not notes.value.components.is_empty() and saved.makes >= 0 {
+        var refs: List<Ref> = []
+        var numbers: List<i64> = []
+        for c in notes.value.components {
+            let g = got.find(|x| x.name == c.name and x.desc[..1] == c.desc[..1]) ?? Got { name: c.name.copy(), desc: c.desc.copy() }
+            try check_fits(mut vm, g, class)
+            refs.push(g.held)
+            numbers.push(if c.desc == "C" { g.number & 0xFFFF } else { g.number })
+        }
+        _ = try call(mut vm, saved.makes, o, refs, numbers)
+    }
+    return if saved.resolves >= 0 { try call(mut vm, saved.resolves, o, [], []) } else { o }
+}
+
+fn current_level(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_r(this, CURRENT)) == NULL or vm.peek_r(this, ABOUT) == NULL {
+        fail vm.raise(NOT_ACTIVE_EXCEPTION, "not in call to readObject")
+    }
+    return vm.peek_r(this, ABOUT)
+}
+
+//@ java/io/ObjectInputStream.defaultReadObject()V
+pub fn default_read(vm: mut Vm, this: Ref) ! Thrown {
+    let about = try current_level(mut vm, this)
+    let o = vm.peek_r(this, CURRENT)
+    let got = try read_fields(mut vm, this, about)
+    let name = name_in(vm, about)
+    let class = vm.find_class(name) ?? -1
+    try fill_in(mut vm, o, class, got)
+}
+
+//@ java/io/ObjectInputStream.readFields()Ljava/io/ObjectInputStream$GetField;
+pub fn get_fields(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let about = try current_level(mut vm, this)
+    let got = try read_fields(mut vm, this, about)
+    let made = new_values(mut vm, GET_FIELD, got.map(|g| Slot { name: g.name.copy(), desc: g.desc.copy() }))
+    for (i, g) in got.enumerate() {
+        set_held(mut vm, made, i, g.held)
+        set_number(mut vm, made, i, g.number)
+    }
+    return made
+}
+
+//@ java/io/ObjectInputStream.resolveClass(Ljava/io/ObjectStreamClass;)Ljava/lang/Class;
+pub fn resolve_class(vm: mut Vm, _this: Ref, about: Ref) -> Ref ! Thrown {
+    let name = (try vm.text(try vm.get_r(about, 0))).replace(".", "/")
+    if known(name) != none {
+        let class = vm.class_named(name)
+        return vm.class_object(class)
+    }
+    return try class_for(mut vm, name)
+}
+
+//@ java/io/ObjectStreamClass.getName()Ljava/lang/String;
+pub fn described_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/io/ObjectStreamClass.forClass()Ljava/lang/Class;
+pub fn described_class(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    match resolve_class(mut vm, NULL, this) {
+        ok(class) => return class,
+        err(_) => return NULL,
+    }
+}
+
+//@ java/io/ObjectStreamClass.lookup(Ljava/lang/Class;)Ljava/io/ObjectStreamClass;
+pub fn look_up(vm: mut Vm, class: Ref) -> Ref ! Thrown {
+    let id = try vm.get_i(class, 0)
+    if not vm.extends(id, SERIALIZABLE) {
+        return NULL
+    }
+    let name = vm.classes[usize.wrap(id)].name.copy()
+    return class_description(mut vm, name)
+}
+
+//@ java/io/ObjectStreamClass.getSerialVersionUID()J
+pub fn described_uid(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let name = (try vm.text(try vm.get_r(this, 0))).replace(".", "/")
+    return (try level_of(mut vm, name)).suid
 }
 
 fn number_named(got: List<Got>, name: str) -> i64 {
@@ -671,13 +845,38 @@ fn blank(vm: mut Vm, name: String) -> Ref ! Thrown {
         "java/util/concurrent/atomic/AtomicBoolean" => vm.new_object(ATOMIC_BOOLEAN),
         _ => {
             if known(name) == none {
-                fail vm.raise(CLASS_NOT_FOUND_EXCEPTION, name.replace("/", "."))
+                return try plugins_blank(mut vm, name)
             }
             vm.new_object(SERIAL_PROXY)
         },
     }
     if name == "java/util/ArrayDeque" {
         queue_init(mut vm, made)
+    }
+    return made
+}
+
+// One of the plugin's, with only what the nearest class above it that isn't saved makes.
+fn plugins_blank(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let dotted = name.replace("/", ".")
+    let class = vm.find_class(name) ?? -1
+    if class < 0 or not vm.classes[usize.wrap(class)].is_known {
+        fail vm.raise(CLASS_NOT_FOUND_EXCEPTION, dotted)
+    }
+    let notes = vm.meta.of(class)
+    if notes.value.saved == none {
+        if not vm.extends(class, SERIALIZABLE) {
+            fail vm.raise(INVALID_CLASS_EXCEPTION, "{dotted}; class invalid for deserialization")
+        }
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "reading a {dotted} from an object stream, whose fields the converter left out")
+    }
+    let set_up = vm.set_up
+    _ = try set_up(mut vm, class)
+    let made = try vm.create(class)
+    let saved = saved_of(mut vm, class)
+    if notes.value.components.is_empty() and saved.makes >= 0 {
+        let call = vm.call_member
+        _ = try call(mut vm, saved.makes, made, [], [])
     }
     return made
 }
@@ -734,7 +933,8 @@ fn read_more(vm: mut Vm, this: Ref, o: Ref, name: String, got: mut List<Got>) ! 
             if name == "java/util/HashMap" {
                 _ = try data(mut vm, this, 4)
             } else if name == "java/util/EnumMap" {
-                try init_enum(mut vm, o, held_named(got, "keyType"))
+                let of = try class_held(mut vm, got, "keyType")
+                try init_enum(mut vm, o, of)
             } else if held_named(got, "comparator") == NULL {
                 tree_init(mut vm, o)
             } else {
@@ -758,6 +958,14 @@ fn read_more(vm: mut Vm, this: Ref, o: Ref, name: String, got: mut List<Got>) ! 
         },
         _ => {},
     }
+}
+
+fn class_held(vm: mut Vm, got: List<Got>, name: str) -> Ref ! Thrown {
+    let class = held_named(got, name)
+    if not vm.is_a(class, CLASS) {
+        fail vm.raise(INVALID_OBJECT_EXCEPTION, "a class was expected")
+    }
+    return class
 }
 
 fn need_array(vm: mut Vm, o: Ref) -> List<Ref> ! Thrown {
@@ -846,7 +1054,8 @@ fn finished(vm: mut Vm, o: Ref, name: String, got: List<Got>) -> Ref ! Thrown {
             }
         },
         "java/util/EnumSet$SerializationProxy" => {
-            let set = try enum_set_none(mut vm, held_named(got, "elementType"))
+            let of = try class_held(mut vm, got, "elementType")
+            let set = try enum_set_none(mut vm, of)
             for x in try need_array(mut vm, held_named(got, "elements")) {
                 _ = try (vm.hooks.add)(mut vm, set, x)
             }

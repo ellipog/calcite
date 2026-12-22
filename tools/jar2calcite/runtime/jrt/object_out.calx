@@ -4,12 +4,14 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.big_decimal.{decimal_of as decimal_in}
 import jrt.big_integer.{new_big}
 import jrt.charsets.{Coding, encode_as, units_of}
-import jrt.classes.{BYTE_ARRAY, CLASS, CONFIGURATION_SERIALIZABLE, ENUM, ENUM_ARRAY, ENUM_SET, INDEX_OUT_OF_BOUNDS_EXCEPTION, LIST_N, MAP_N, NOT_SERIALIZABLE_EXCEPTION, OBJECT_ARRAY, OBJECT_OUTPUT_STREAM, SERIALIZABLE, SERIAL_PROXY, SET_N, STRING, UTFDATA_FORMAT_EXCEPTION}
+import jrt.classes.{BYTE_ARRAY, CLASS, CONFIGURATION_SERIALIZABLE, ENUM, ENUM_ARRAY, ENUM_SET, INDEX_OUT_OF_BOUNDS_EXCEPTION, EXTERNALIZABLE, LIST_N, MAP_N, NOT_ACTIVE_EXCEPTION, NOT_SERIALIZABLE_EXCEPTION, NO_SUCH_METHOD_ERROR, OBJECT_ARRAY, OBJECT_OUTPUT_STREAM, PUT_FIELD, SERIALIZABLE, SERIAL_PROXY, SET_N, STRING, UTFDATA_FORMAT_EXCEPTION}
 import jrt.config.{pairs_of, typed_pairs}
 import jrt.data.{Data}
 import jrt.lang.{enum_declaring}
+import jrt.mirrors.{STATIC}
+import jrt.object_fields.{held_at, new_values, number_at}
 import jrt.object.{box_int, identity_hash}
-import jrt.serial.{FIRST_HANDLE, Level, MAGIC, SC_ENUM, SC_EXTERNALIZABLE, SC_SERIALIZABLE, SC_WRITE_METHOD, Slot, TC_ARRAY, TC_BLOCKDATA, TC_BLOCKDATALONG, TC_CLASS, TC_CLASSDESC, TC_ENDBLOCKDATA, TC_ENUM, TC_LONGSTRING, TC_NULL, TC_OBJECT, TC_REFERENCE, TC_RESET, TC_STRING, array_suid, class_description, known, new_proxy, proxy_name, proxy_values}
+import jrt.serial.{FIRST_HANDLE, Level, MAGIC, SC_BLOCK_DATA, SC_ENUM, SC_EXTERNALIZABLE, SC_SERIALIZABLE, SC_WRITE_METHOD, Slot, TC_ARRAY, TC_BLOCKDATA, TC_BLOCKDATALONG, TC_CLASS, TC_CLASSDESC, TC_ENDBLOCKDATA, TC_ENUM, TC_LONGSTRING, TC_NULL, TC_OBJECT, TC_REFERENCE, TC_RESET, TC_STRING, array_suid, class_description, known, new_proxy, proxy_name, proxy_values}
 import jrt.serial_time.{is_time, time_bytes}
 import jrt.streams_io.{put_bytes}
 import jrt.strings.{intern}
@@ -27,6 +29,9 @@ const INNER: usize = 0
 const BLOCK: usize = 1
 const HANDLES: usize = 2
 const INSTEAD: usize = 3
+// The object a `writeObject` of the plugin's is at, and the values its `putFields` has.
+const CURRENT: usize = 4
+const FIELDS: usize = 5
 
 // Its numbers: whether it's writing a block, how many objects it has numbered, how deep it is in them, and
 // whether it asks `replaceObject`.
@@ -34,6 +39,10 @@ const IN_BLOCK: usize = 0
 const COUNT: usize = 1
 const DEPTH: usize = 2
 const REPLACES: usize = 3
+/// `ACC_TRANSIENT`.
+const TRANSIENT: i32 = 0x80
+// The class whose `writeObject` that is.
+const LEVEL: usize = 4
 
 const MOST_IN_BLOCK: usize = 1024
 // What one object inside another takes of the stack, by a guess.
@@ -392,12 +401,63 @@ pub fn level_of(vm: mut Vm, name: String) -> Level ! Thrown {
     if name.starts_with("[") {
         return Level { name: name.copy(), suid: array_suid(name, true), flags: SC_SERIALIZABLE, above: "", slots: [] }
     }
-    if let id = vm.classes.position(|c| c.name == name) {
-        if vm.extends(i32.wrap(id), ENUM) {
-            return Level { name: name.copy(), suid: 0, flags: SC_SERIALIZABLE | SC_ENUM, above: "java/lang/Enum", slots: [] }
+    let id = vm.find_class(name) else fail vm.raise(NOT_SERIALIZABLE_EXCEPTION, name.replace("/", "."))
+    if vm.extends(id, ENUM) {
+        return Level { name: name.copy(), suid: 0, flags: SC_SERIALIZABLE | SC_ENUM, above: "java/lang/Enum", slots: [] }
+    }
+    return try plugins_level(mut vm, id, name)
+}
+
+// One of the plugin's own classes, by what the converter wrote down of it.
+fn plugins_level(vm: mut Vm, class: i32, name: String) -> Level ! Thrown {
+    let notes = vm.meta.of(class)
+    let saved = notes.value.saved else {
+        // Java's own that can't be written yet, or one the converter didn't see go into a stream.
+        let message = "saving a {name.replace("/", ".")} in an object stream, whose fields the converter left out"
+        fail vm.raise(NO_SUCH_METHOD_ERROR, message)
+    }
+    let parent = vm.classes[usize.wrap(class)].parent
+    let above = if parent >= 0 and vm.extends(parent, SERIALIZABLE) { class_name_of(vm, parent) } else { String() }
+    if vm.extends(class, EXTERNALIZABLE) {
+        return Level { name: name.copy(), suid: saved.uid, flags: SC_EXTERNALIZABLE | SC_BLOCK_DATA, above, slots: [] }
+    }
+    var numbers: List<(String, String)> = []
+    var refs: List<(String, String)> = []
+    for f in notes.value.fields {
+        if f.flags & (STATIC | TRANSIENT) != 0 {
+            continue
+        }
+        if f.desc.starts_with("L") or f.desc.starts_with("[") {
+            refs.push((f.name.copy(), f.desc.copy()))
+        } else {
+            numbers.push((f.name.copy(), f.desc.copy()))
         }
     }
-    fail vm.raise(NOT_SERIALIZABLE_EXCEPTION, name.replace("/", "."))
+    numbers.sort()
+    refs.sort()
+    numbers.extend(refs)
+    return Level {
+        name: name.copy(),
+        suid: saved.uid,
+        flags: if saved.writes >= 0 { SC_SERIALIZABLE | SC_WRITE_METHOD } else { SC_SERIALIZABLE },
+        above,
+        slots: numbers.map(|f| Slot { name: f.0.copy(), desc: f.1.copy() }),
+    }
+}
+
+/// Where a field of the plugin's is among its object's references or numbers, if the class has it.
+pub fn place_in(vm: mut Vm, class: i32, slot: String, desc: String) -> usize? {
+    let notes = vm.meta.of(class)
+    for f in notes.value.fields {
+        if f.name == slot and f.flags & STATIC == 0 and (f.desc == desc or (is_reference(f.desc) and is_reference(desc))) {
+            return some(usize.wrap(f.at))
+        }
+    }
+    return none
+}
+
+fn is_reference(desc: String) -> bool {
+    return desc.starts_with("L") or desc.starts_with("[")
 }
 
 fn write_class(vm: mut Vm, this: Ref, name: String) ! Thrown {
@@ -516,6 +576,22 @@ fn write_ordinary(vm: mut Vm, this: Ref, o: Ref) ! Thrown {
             hold(mut vm, this, [TC_ENDBLOCKDATA])
             continue
         }
+        let its_own = writer_of(mut vm, levels[i].name)
+        if its_own >= 0 {
+            // The plugin's `writeObject` asks for the fields itself, if it wants them there.
+            _ = set_blocks(mut vm, this, true)
+            let before = (vm.peek_r(this, CURRENT), vm.peek_i(this, LEVEL))
+            let class = vm.find_class(levels[i].name) ?? -1
+            vm.put_r(this, CURRENT, o)
+            vm.put_i(this, LEVEL, class)
+            let call = vm.call_member
+            _ = try call(mut vm, its_own, o, [this], [0])
+            vm.put_r(this, CURRENT, before.0)
+            vm.put_i(this, LEVEL, before.1)
+            _ = set_blocks(mut vm, this, false)
+            hold(mut vm, this, [TC_ENDBLOCKDATA])
+            continue
+        }
         try write_fields(mut vm, this, o, levels[i])
         if levels[i].flags & SC_WRITE_METHOD != 0 {
             _ = set_blocks(mut vm, this, true)
@@ -524,6 +600,71 @@ fn write_ordinary(vm: mut Vm, this: Ref, o: Ref) ! Thrown {
             hold(mut vm, this, [TC_ENDBLOCKDATA])
         }
     }
+}
+
+// The number of a class's own `writeObject`, or -1.
+fn writer_of(vm: mut Vm, name: String) -> i32 {
+    if known(name) != none {
+        return -1
+    }
+    let class = vm.find_class(name) else return -1
+    let notes = vm.meta.of(class)
+    return if let s = notes.value.saved { s.writes } else { -1 }
+}
+
+//@ java/io/ObjectOutputStream.defaultWriteObject()V
+pub fn default_write(vm: mut Vm, this: Ref) ! Thrown {
+    let o = try vm.get_r(this, CURRENT)
+    if o == NULL {
+        fail vm.raise(NOT_ACTIVE_EXCEPTION, "not in call to writeObject")
+    }
+    let name = class_name_of(vm, vm.peek_i(this, LEVEL))
+    let l = try level_of(mut vm, name)
+    _ = set_blocks(mut vm, this, false)
+    try write_fields(mut vm, this, o, l)
+    _ = set_blocks(mut vm, this, true)
+}
+
+//@ java/io/ObjectOutputStream.putFields()Ljava/io/ObjectOutputStream$PutField;
+pub fn put_fields(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let o = try vm.get_r(this, CURRENT)
+    if o == NULL {
+        fail vm.raise(NOT_ACTIVE_EXCEPTION, "not in call to writeObject")
+    }
+    let had = vm.peek_r(this, FIELDS)
+    if had != NULL {
+        return had
+    }
+    let name = class_name_of(vm, vm.peek_i(this, LEVEL))
+    let l = try level_of(mut vm, name)
+    let made = new_values(mut vm, PUT_FIELD, l.slots)
+    vm.put_r(this, FIELDS, made)
+    return made
+}
+
+//@ java/io/ObjectOutputStream.writeFields()V
+pub fn write_put_fields(vm: mut Vm, this: Ref) ! Thrown {
+    let values = try vm.get_r(this, FIELDS)
+    if values == NULL {
+        fail vm.raise(NOT_ACTIVE_EXCEPTION, "no current PutField object")
+    }
+    vm.put_r(this, FIELDS, NULL)
+    let name = class_name_of(vm, vm.peek_i(this, LEVEL))
+    let l = try level_of(mut vm, name)
+    _ = set_blocks(mut vm, this, false)
+    for (i, s) in l.slots.enumerate() {
+        if s.is_number() {
+            let v = number_at(vm, values, i)
+            hold(mut vm, this, big_endian(v, s.size()))
+        }
+    }
+    for (i, s) in l.slots.enumerate() {
+        if not s.is_number() {
+            let r = held_at(vm, values, i)
+            try write_one(mut vm, this, r)
+        }
+    }
+    _ = set_blocks(mut vm, this, true)
 }
 
 // What a field has.
@@ -607,7 +748,22 @@ fn value_of(vm: mut Vm, o: Ref, l: Level, s: Slot, at: usize) -> Value ! Thrown 
             let (k, v) = (try pairs_of(mut vm, o))[0]
             Value.Held(if s.name == "k" { k } else { v })
         },
-        _ => if s.is_number() { Value.Number(vm.peek_l(o, 0)) } else { Value.Held(vm.peek_r(o, 0)) },
+        _ => {
+            if known(l.name) == none {
+                return try plugins_value(mut vm, o, l, s)
+            }
+            if s.is_number() { Value.Number(vm.peek_l(o, 0)) } else { Value.Held(vm.peek_r(o, 0)) }
+        },
+    }
+}
+
+fn plugins_value(vm: mut Vm, o: Ref, l: Level, s: Slot) -> Value ! Thrown {
+    let class = vm.find_class(l.name) ?? -1
+    let at = place_in(mut vm, class, s.name, s.desc) else return if s.is_number() { Value.Number(0) } else { Value.Held(NULL) }
+    return match s.desc {
+        "F" => Value.Number(i64(vm.peek_f(o, at).to_bits())),
+        "D" => Value.Number(i64.wrap(vm.peek_d(o, at).to_bits())),
+        _ => if s.is_number() { Value.Number(vm.peek_l(o, at)) } else { Value.Held(vm.peek_r(o, at)) },
     }
 }
 
@@ -710,7 +866,23 @@ fn replaced(vm: mut Vm, o: Ref) -> Ref ! Thrown {
     if is_time(class) {
         return new_proxy(mut vm, "java/time/Ser", [o])
     }
-    return o
+    // The plugin's `writeReplace`, and that of what it gives, as long as it's of another class.
+    var now = o
+    for _ in 0..100 {
+        let its = vm.class_at(now)
+        let notes = vm.meta.of(its)
+        let saved = notes.value.saved else return now
+        if saved.replaces < 0 {
+            return now
+        }
+        let call = vm.call_member
+        let next = try call(mut vm, saved.replaces, now, [], [])
+        if next == NULL or vm.class_at(next) == its {
+            return next
+        }
+        now = next
+    }
+    return now
 }
 
 // Data between objects.
