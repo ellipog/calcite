@@ -40,6 +40,9 @@ pub const FIELDS: i32 = 1
 pub const METHODS: i32 = 2
 pub const CONSTRUCTORS: i32 = 4
 
+/// What an object stream calls on an object, though most of these are private.
+pub const SAVES: [(str, str); 4] = [("writeObject", "(Ljava/io/ObjectOutputStream;)V"), ("readObject", "(Ljava/io/ObjectInputStream;)V"), ("writeReplace", "()Ljava/lang/Object;"), ("readResolve", "()Ljava/lang/Object;")]
+
 /// How many classes can get to a place before it counts as a library's that looks at anything.
 const MANY: usize = 40
 /// How many names are said to be missing at one place.
@@ -86,7 +89,7 @@ fn size_of(r: Reflected, p: Program) -> List<usize> {
     for (_, b) in r.kept {
         bits += usize.wrap(b)
     }
-    return [p.functions.len(), p.enums.len(), p.classes.filter(|c| c.made).len(), bits, r.heads.len(), r.callables.len(), r.proxied.len(), r.set_up.len(), r.elsewhere.len()]
+    return [p.functions.len(), p.enums.len(), p.classes.filter(|c| c.made).len(), bits, r.heads.len(), r.saved.len(), r.callables.len(), r.proxied.len(), r.set_up.len(), r.elsewhere.len()]
 }
 
 /// The library's methods and static fields by their name, each with its class and its type.
@@ -132,6 +135,8 @@ struct Keeper {
     /// The classes Gson gets, and what for, and those of the library's that it can't do.
     bound: Map<i32, i32> = Map()
     not_bound: SortedMap<String, bool> = SortedMap()
+    /// The classes an object stream gets, and -1 once what's in its lists is looked at.
+    saved: Set<i32> = Set()
     /// Whether what's bound now is only there as nothing says what is.
     is_guess: bool = false
 }
@@ -324,8 +329,112 @@ impl Keeper {
             Beans => self.keep_properties(mut p, who, s.where_at),
             Reads => self.keep_bound(mut p, who, READ, s.where_at),
             Writes => self.keep_bound(mut p, who, WRITTEN, s.where_at),
+            Saves => self.keep_saved(mut p, who, s.where_at),
             Constants => keep_constants(mut p, who, "values", s.where_at),
             Constant => keep_constants(mut p, who, "valueOf", s.where_at),
+        }
+    }
+
+    // Object streams.
+
+    // What an object stream writes, with everything the fields of it say they hold. What one reads is what the
+    // plugin has written with another.
+    fn keep_saved(mut self, p: mut Program, who: Who, where_at: String) {
+        if who.is_many {
+            note(mut p, "{dotted(where_at)} writes an object that can be of any of {who.plugins.len()} classes to a stream, and their fields are kept for it")
+        }
+        for c in who.plugins {
+            self.save(mut p, c, where_at)
+        }
+        for c in who.others {
+            if holds_others(p, c) and not self.saved.contains(-1) {
+                self.saved.insert(-1)
+                let all = self.flow.in_lists()
+                let inside = self.who_of(p, all)
+                if inside.is_many {
+                    note(mut p, "{dotted(where_at)} writes a list or a map to a stream, and what's in it isn't known, so only the classes it writes some other way can be in it")
+                } else {
+                    for x in inside.plugins {
+                        self.save(mut p, x, where_at)
+                    }
+                }
+            } else if not who.is_many {
+                self.save(mut p, c, where_at)
+            }
+        }
+    }
+
+    fn save(mut self, p: mut Program, class: i32, where_at: String) {
+        if self.saved.contains(class) {
+            return
+        }
+        self.saved.insert(class)
+        let is_enum = p.is_a(class, p.class_ids.get("java/lang/Enum") ?? -1)
+        let k = plugin_file(p, class) else {
+            let name = name_of(p, class)
+            if name.starts_with("[") {
+                self.save_named(mut p, name, where_at)
+            } else if is_enum {
+                keep_constants(mut p, Who { others: [class] }, "valueOf", where_at)
+            }
+            return
+        }
+        let serializable = p.class_ids.get("java/io/Serializable") ?? -1
+        if is_enum {
+            need_enum(mut p, class)
+        }
+        if is_enum or p.files[k].flags & ACC_INTERFACE != 0 or not p.is_a(class, serializable) {
+            for c in self.kin_of(p, class) {
+                self.save(mut p, c, where_at)
+            }
+            return
+        }
+        p.reflected.saved.insert(class, true)
+        p.reflected.heads.insert(class, true)
+        for x in p.files[k].fields.copy() {
+            if x.flags & (ACC_STATIC | ACC_TRANSIENT) == 0 {
+                self.save_named(mut p, if x.signature.is_empty() { x.desc.copy() } else { x.signature.copy() }, where_at)
+            }
+        }
+        keep_bits(mut p, class, FIELDS)
+        for (name, desc) in SAVES {
+            if p.files[k].find_method(name, desc) != none {
+                _ = p.need_callable(class, name, desc, false)
+            }
+        }
+        // The nearest class above that isn't saved makes its part of an object itself, and a record all of it.
+        var above_it = p.classes[usize.wrap(class)].parent
+        while above_it >= 0 and p.is_a(above_it, serializable) {
+            self.save(mut p, above_it, where_at)
+            above_it = p.classes[usize.wrap(above_it)].parent
+        }
+        // One that writes itself is made by its own.
+        if p.is_a(class, p.class_ids.get("java/io/Externalizable") ?? -1) {
+            above_it = class
+        }
+        if above_it >= 0 {
+            if let up = plugin_file(p, above_it) {
+                if p.files[up].find_method("<init>", "()V") != none {
+                    _ = p.need_callable(above_it, "<init>", "()V", false)
+                }
+            }
+        }
+        if let all = p.files[k].components.copy() {
+            _ = p.need_callable(class, "<init>", "({all.map(|c| c.desc.copy()).join("")})V", false)
+        }
+        if can_be_made(p, class) {
+            set_up(mut p, class)
+            p.make(class)
+        }
+        for c in self.kin_of(p, class) {
+            self.save(mut p, c, where_at)
+        }
+    }
+
+    fn save_named(mut self, p: mut Program, said: String, where_at: String) {
+        for name in names_in(said) {
+            let id = p.class_id(name)
+            self.save(mut p, id, where_at)
         }
     }
 

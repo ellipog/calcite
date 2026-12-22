@@ -1,8 +1,9 @@
 module tools.jar2calcite.mirror
 
+import std.hash.{sha1}
 import tools.jar2calcite.classfile.{Annotation, ClassFile, Element, Field, Method}
 import tools.jar2calcite.program.{Program, is_library}
-import tools.jar2calcite.reflect.{GSON_NOTES}
+import tools.jar2calcite.reflect.{GSON_NOTES, SAVES}
 
 // Writes down what reflection can ask of a class, as text that `jrt/meta.calx` reads and describes.
 // Only what the plugin can ask for is in it: `Reflected` has that.
@@ -97,6 +98,9 @@ fn plugins(p: Program, class: i32, k: usize) -> String {
     for inner in p.member_classes(class) {
         lines.push("i\t{inner}")
     }
+    if p.reflected.saved.contains(class) {
+        lines.push(saved_line(p, class, k, flags))
+    }
     if bits & 1 != 0 {
         for f in p.files[k].fields {
             lines.push(field_line(p, p.files[k], f))
@@ -115,6 +119,95 @@ fn plugins(p: Program, class: i32, k: usize) -> String {
         }
     }
     return lines.join("\n")
+}
+
+// What an object stream has to know of a class: its number, and what of its own it calls.
+fn saved_line(p: Program, class: i32, k: usize, flags: u16) -> String {
+    var parts = [String("s"), "{suid_of(p.files[k], flags)}"].to_list()
+    for (name, desc) in SAVES {
+        parts.push(number_or_none(p, "{class}.{name}{desc}"))
+    }
+    let takes = if let all = p.files[k].components { all.map(|c| c.desc.copy()).join("") } else { String() }
+    // A record's constructor, or the one of the nearest class above that isn't saved.
+    var maker = class
+    if p.files[k].components == none and not p.is_a(class, p.class_ids.get("java/io/Externalizable") ?? -1) {
+        let serializable = p.class_ids.get("java/io/Serializable") ?? -1
+        while maker >= 0 and p.is_a(maker, serializable) {
+            maker = p.classes[usize.wrap(maker)].parent
+        }
+    }
+    parts.push(number_or_none(p, "{maker}.<init>({takes})V"))
+    return line(parts)
+}
+
+fn number_or_none(p: Program, key: String) -> String {
+    return if let n = p.reflected.callable_ids.get(key) { "{n}" } else { "-1" }
+}
+
+// A class's `serialVersionUID`: the one it says, or what Java works out from the class, by its serialization
+// specification: the start of a SHA-1 hash of its name, its flags, and what of it others can see.
+fn suid_of(f: ClassFile, flags: u16) -> i64 {
+    for x in f.fields {
+        if x.name == "serialVersionUID" and x.flags & 0x18 == 0x18 and x.constant != 0 {
+            match f.constant(x.constant) {
+                ok(Long(v)) => return v,
+                ok(Int(v)) => return i64(v),
+                _ => {},
+            }
+        }
+    }
+    if f.components != none {
+        return 0
+    }
+    var out: List<u8> = []
+    put_text(mut out, f.name.replace("/", "."))
+    put_number(mut out, i32(flags & 0x611))
+    var ups = f.interfaces.map(|i| i.replace("/", "."))
+    ups.sort()
+    for i in ups {
+        put_text(mut out, i)
+    }
+    // Everything private that another class can't come to know of is left out.
+    var fields = f.fields.filter(|x| x.flags & 2 == 0 or x.flags & 0x88 == 0).map(|x| (x.name.copy(), x.desc.copy(), i32(x.flags & 0xDF)))
+    fields.sort()
+    for (name, desc, bits) in fields {
+        put_text(mut out, name)
+        put_number(mut out, bits)
+        put_text(mut out, desc)
+    }
+    if f.find_method("<clinit>", "()V") != none {
+        put_text(mut out, "<clinit>")
+        put_number(mut out, 8)
+        put_text(mut out, "()V")
+    }
+    for is_maker in [true, false] {
+        var methods = f.methods.filter(|m| m.flags & 2 == 0 and m.name != "<clinit>" and (m.name == "<init>") == is_maker).map(|m| (m.name.copy(), m.desc.copy(), i32(m.flags & 0xD3F)))
+        methods.sort()
+        for (name, desc, bits) in methods {
+            put_text(mut out, name)
+            put_number(mut out, bits)
+            put_text(mut out, desc.replace("/", "."))
+        }
+    }
+    let hash = sha1(out)
+    var v = 0i64
+    for i in (0usize..8usize).rev() {
+        v = v << 8 | i64(hash[i])
+    }
+    return v
+}
+
+fn put_number(out: mut List<u8>, v: i32) {
+    for shift in [24, 16, 8, 0] {
+        out.push(u8.wrap(v >> shift))
+    }
+}
+
+fn put_text(out: mut List<u8>, text: String) {
+    let bytes = text.to_bytes()
+    out.push(u8.wrap(bytes.len() >> 8))
+    out.push(u8.wrap(bytes.len()))
+    out.extend(bytes)
 }
 
 fn field_line(p: Program, of: ClassFile, f: Field) -> String {
