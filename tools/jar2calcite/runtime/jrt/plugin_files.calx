@@ -1,0 +1,125 @@
+module jrt.plugin_files
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BYTE_ARRAY_INPUT_STREAM, ILLEGAL_ARGUMENT_EXCEPTION, IOEXCEPTION}
+import jrt.config.{load_file, load_resource, make_folders, save_path, set_defaults, write_bytes}
+import jrt.data.{Data}
+import jrt.vm.{MESSAGE, PLUGIN_CONFIG, PLUGIN_FOLDER, PLUGIN_NAME, Vm}
+
+// `JavaPlugin`'s own files: its folder, its `config.yml` over the one in the jar, and what else is
+// in the jar.
+
+const CONFIG_FILE: str = "config.yml"
+
+//@ org/bukkit/plugin/Plugin.getDataFolder()Ljava/io/File;
+pub fn get_data_folder(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PLUGIN_FOLDER)
+}
+
+// The path of `name` in the plugin's folder.
+fn path_in(vm: Vm, this: Ref, name: String) -> String ! Thrown {
+    let folder = try vm.text(try vm.get_r(try vm.get_r(this, PLUGIN_FOLDER), 0))
+    return if folder.is_empty() or folder.ends_with("/") { "{folder}{name}" } else { "{folder}/{name}" }
+}
+
+// Writes to the log as the plugin's logger does.
+fn note(vm: mut Vm, this: Ref, level: str, text: String) ! Thrown {
+    let name = try vm.text(try vm.get_r(this, PLUGIN_NAME))
+    vm.host.log(level, "[{name}] {text}")
+}
+
+// An exception as its `toString` has it. Those here are the runtime's own.
+fn shown(vm: Vm, e: Ref) -> String ! Thrown {
+    return "{vm.class_name(try vm.class_of(e))}: {try vm.text(try vm.get_r(e, MESSAGE))}"
+}
+
+//@ org/bukkit/plugin/Plugin.getConfig()Lorg/bukkit/configuration/file/FileConfiguration;
+pub fn get_config(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_r(this, PLUGIN_CONFIG)) == NULL {
+        // The plugin can have a `reloadConfig` of its own.
+        try (vm.hooks.reload_config)(mut vm, this)
+    }
+    return vm.peek_r(this, PLUGIN_CONFIG)
+}
+
+//@ org/bukkit/plugin/Plugin.reloadConfig()V
+pub fn reload_config(vm: mut Vm, this: Ref) ! Thrown {
+    let path = try path_in(vm, this, CONFIG_FILE)
+    let config = try load_file(mut vm, path)
+    vm.put_r(this, PLUGIN_CONFIG, config)
+    if let found = resource(vm, CONFIG_FILE) {
+        let defaults = try load_resource(mut vm, found)
+        try set_defaults(mut vm, config, defaults)
+    }
+}
+
+//@ org/bukkit/plugin/Plugin.saveConfig()V
+pub fn save_config(vm: mut Vm, this: Ref) ! Thrown {
+    let config = try (vm.hooks.get_config)(mut vm, this)
+    try vm.not_null(config)
+    let path = try path_in(vm, this, CONFIG_FILE)
+    if let err(e) = save_path(mut vm, config, path) {
+        try note_io(mut vm, this, "Could not save config to {path}", e)
+    }
+}
+
+// Logs an `IOException`, and lets any other through.
+fn note_io(vm: mut Vm, this: Ref, what: String, e: Thrown) ! Thrown {
+    let o = vm.caught(e)
+    if not vm.is_a(o, IOEXCEPTION) {
+        fail e
+    }
+    let why = try shown(vm, o)
+    try note(mut vm, this, "ERROR", "{what}\n{why}")
+}
+
+//@ org/bukkit/plugin/Plugin.saveDefaultConfig()V
+pub fn save_default_config(vm: mut Vm, this: Ref) ! Thrown {
+    let path = try path_in(vm, this, CONFIG_FILE)
+    if vm.host.file_info(path) == none {
+        try save_to_folder(mut vm, this, CONFIG_FILE, false)
+    }
+}
+
+fn resource(vm: Vm, name: String) -> List<u8>? {
+    let found = vm.resources.find(name) else return none
+    return some(found.copy())
+}
+
+//@ org/bukkit/plugin/Plugin.getResource(Ljava/lang/String;)Ljava/io/InputStream;
+pub fn get_resource(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if name == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Filename cannot be null")
+    }
+    let found = resource(vm, try vm.text(name)) else return NULL
+    return vm.new_with(BYTE_ARRAY_INPUT_STREAM, Data.Bytes(found.map(|b| i8.wrap(b))))
+}
+
+//@ org/bukkit/plugin/Plugin.saveResource(Ljava/lang/String;Z)V
+pub fn save_resource(vm: mut Vm, this: Ref, name: Ref, replaces: bool) ! Thrown {
+    try vm.not_null(this)
+    let wanted = if name == NULL { String() } else { try vm.text(name) }
+    if wanted.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "ResourcePath cannot be null or empty")
+    }
+    try save_to_folder(mut vm, this, wanted.replace("\\", "/"), replaces)
+}
+
+fn save_to_folder(vm: mut Vm, this: Ref, name: String, replaces: bool) ! Thrown {
+    let found = resource(vm, name) else {
+        // Java names the jar's file, which the server knows only by the plugin's name.
+        let plugin = try vm.text(try vm.get_r(this, PLUGIN_NAME))
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The embedded resource '{name}' cannot be found in plugins/{plugin}.jar")
+    }
+    let path = try path_in(vm, this, name)
+    let short = path[path.find_last("/") ?? 0..].trim_prefix("/").copy()
+    _ = make_folders(mut vm, path[..path.find_last("/") ?? 0].copy())
+    if not replaces and vm.host.file_info(path) != none {
+        try note(mut vm, this, "WARN", "Could not save {short} to {path} because {short} already exists.")
+        return
+    }
+    if let err(e) = write_bytes(mut vm, path, found) {
+        try note_io(mut vm, this, "Could not save {short} to {path}", e)
+    }
+}
