@@ -7090,6 +7090,82 @@ struct SpawnMakingFacts {
     hard: List<Aabb>
 }
 
+// The item stacks the entity tag `tag` holds as vanilla's codecs read them and write them
+// back (CAL-330), so an ID or a registry key without its namespace, a level of the wrong
+// kind of number or a missing count is saved as vanilla saves it: `equipment`'s, each slot's
+// by `ItemStack.CODEC`, as `EntityEquipment.CODEC` reads them, one that doesn't read left out;
+// `Inventory`'s, `InventoryCarrier`'s, each by `ItemStack.CODEC`, and `Items`', a chested
+// horse's or a container's, each by `ItemStackWithSlot.CODEC`, as `listOrEmpty` reads them,
+// one that doesn't read skipped.
+fn stacks_through(codecs: ItemCodecs, tag: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var out = tag
+    if out.contains("equipment") {
+        if let Tag.Compound(worn) = out["equipment"].copy() {
+            var kept = JavaHashMap<String, Tag>()
+            for (slot, stack) in worn {
+                if let s = codecs.stack(stack, true) {
+                    kept.insert(slot.copy(), s)
+                }
+            }
+            out.insert(String("equipment"), Tag.Compound(kept))
+        }
+    }
+    if out.contains("Inventory") {
+        if let Tag.List(held) = out["Inventory"].copy() {
+            var kept = List<Tag>()
+            for stack in held {
+                if let s = codecs.stack(stack, true) {
+                    kept.push(s)
+                }
+            }
+            out.insert(String("Inventory"), Tag.List(kept))
+        }
+    }
+    if out.contains("Items") {
+        if let Tag.List(held) = out["Items"].copy() {
+            var kept = List<Tag>()
+            for stack in held {
+                if let s = codecs.slotted(stack) {
+                    kept.push(s)
+                }
+            }
+            out.insert(String("Items"), Tag.List(kept))
+        }
+    }
+    // A merchant's offers as `MerchantOffers.CODEC` reads them, as `AbstractVillager` and
+    // `ZombieVillager` read them, an offer's fields at their defaults left out, one of the
+    // wrong kind of number read as that number, and one that doesn't read its default; left
+    // out where nothing reads, as they're none then (CAL-601).
+    if out.contains("Offers") {
+        if let o = codecs.offers(out["Offers"].copy()) {
+            out.insert(String("Offers"), o)
+        } else {
+            _ = out.remove("Offers")
+        }
+    }
+    // A mannequin's profile as `ResolvableProfile.CODEC` reads it, and its description as
+    // `ComponentSerialization.CODEC` reads it, each left out where it doesn't read (CAL-485).
+    // No other entity reads either.
+    if out.contains("profile") {
+        if let p = codecs.owner(out["profile"].copy()) {
+            out.insert(String("profile"), p)
+        } else {
+            _ = out.remove("profile")
+        }
+    }
+    if out.contains("description") {
+        match Component.from_nbt(out["description"].copy()) {
+            ok(text) => {
+                out.insert(String("description"), text.to_nbt())
+            },
+            err(_) => {
+                _ = out.remove("description")
+            },
+        }
+    }
+    return out
+}
+
 pub struct MobMaking {
     lf: LivingFacts? = none
     facts: MobFacts? = none
@@ -7112,6 +7188,9 @@ pub struct MobMaking {
     riders: List<Mob> = List<Mob>()
     // The world's loot, which spawn equipment is enchanted from (D522).
     loot: Shared<Loot>? = none
+    // The item codecs a spawning plugin's mobs' stacks are read through (CAL-2609), lent only where
+    // one may choose the mobs.
+    items: Shared<ItemCodecs>? = none
     // The level's chickens a baby zombie may ride, and each baby zombie that rode one as it was
     // finalized with that chicken, for the level to seat it in as it's added (D709).
     chickens: List<FreeChicken> = List<FreeChicken>()
@@ -7202,7 +7281,8 @@ impl MobMaker for MobMaking {
         if not choice.nbt.is_empty() {
             let lf = self.lf else return none
             var lines = List<Entry>()
-            if not mob.load_onto(lf, choice.nbt, mut lines) { return none }
+            let nbt = if let items = self.items { stacks_through(items.value, choice.nbt.copy()) } else { choice.nbt.copy() }
+            if not mob.load_onto(lf, nbt, mut lines) { return none }
             mob.living.shown.clear()
             mob.living.shown_after.clear()
         }
@@ -26802,6 +26882,10 @@ impl Network {
             place = some(self.spawn_place(d, players.copy(), spawning))
             self.making = some(self.level_making(d))
         }
+        if ROUTED == 2 and self.making != none {
+            let items = self.shared_items()
+            if let maker = mut self.making { maker.items = items }
+        }
         self.levels[d].keep_tick_light(keep_ticking, extra)
         let p_sp_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
         let audit_spawn_at = if let at = audit_at {
@@ -27129,6 +27213,7 @@ impl Network {
             let kind = maker.choice_kind(choice) else return none
             kinds.push(kind)
         }
+        maker.items = self.shared_items()
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
         maker.lf = self.living_facts.take()
@@ -85895,81 +85980,10 @@ impl Network {
         }
     }
 
-    // The item stacks the entity tag `tag` holds as vanilla's codecs read them and write them
-    // back (CAL-330), so an ID or a registry key without its namespace, a level of the wrong
-    // kind of number or a missing count is saved as vanilla saves it: `equipment`'s, each slot's
-    // by `ItemStack.CODEC`, as `EntityEquipment.CODEC` reads them, one that doesn't read left out;
-    // `Inventory`'s, `InventoryCarrier`'s, each by `ItemStack.CODEC`, and `Items`', a chested
-    // horse's or a container's, each by `ItemStackWithSlot.CODEC`, as `listOrEmpty` reads them,
-    // one that doesn't read skipped. Without the item codecs, as it was.
+    // `stacks_through` with the server's item codecs. Without them, `tag` as it was.
     fn stacks_read(self, tag: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
-        var out = tag
-        let codecs = self.items else return out
-        if out.contains("equipment") {
-            if let Tag.Compound(worn) = out["equipment"].copy() {
-                var kept = JavaHashMap<String, Tag>()
-                for (slot, stack) in worn {
-                    if let s = codecs.stack(stack, true) {
-                        kept.insert(slot.copy(), s)
-                    }
-                }
-                out.insert(String("equipment"), Tag.Compound(kept))
-            }
-        }
-        if out.contains("Inventory") {
-            if let Tag.List(held) = out["Inventory"].copy() {
-                var kept = List<Tag>()
-                for stack in held {
-                    if let s = codecs.stack(stack, true) {
-                        kept.push(s)
-                    }
-                }
-                out.insert(String("Inventory"), Tag.List(kept))
-            }
-        }
-        if out.contains("Items") {
-            if let Tag.List(held) = out["Items"].copy() {
-                var kept = List<Tag>()
-                for stack in held {
-                    if let s = codecs.slotted(stack) {
-                        kept.push(s)
-                    }
-                }
-                out.insert(String("Items"), Tag.List(kept))
-            }
-        }
-        // A merchant's offers as `MerchantOffers.CODEC` reads them, as `AbstractVillager` and
-        // `ZombieVillager` read them, an offer's fields at their defaults left out, one of the
-        // wrong kind of number read as that number, and one that doesn't read its default; left
-        // out where nothing reads, as they're none then (CAL-601).
-        if out.contains("Offers") {
-            if let o = codecs.offers(out["Offers"].copy()) {
-                out.insert(String("Offers"), o)
-            } else {
-                _ = out.remove("Offers")
-            }
-        }
-        // A mannequin's profile as `ResolvableProfile.CODEC` reads it, and its description as
-        // `ComponentSerialization.CODEC` reads it, each left out where it doesn't read (CAL-485).
-        // No other entity reads either.
-        if out.contains("profile") {
-            if let p = codecs.owner(out["profile"].copy()) {
-                out.insert(String("profile"), p)
-            } else {
-                _ = out.remove("profile")
-            }
-        }
-        if out.contains("description") {
-            match Component.from_nbt(out["description"].copy()) {
-                ok(text) => {
-                    out.insert(String("description"), text.to_nbt())
-                },
-                err(_) => {
-                    _ = out.remove("description")
-                },
-            }
-        }
-        return out
+        let codecs = self.items else return tag
+        return stacks_through(codecs, tag)
     }
 
     // The tag `tag` an arrow or a trident reads, with its `SoundEvent` left out where that doesn't
