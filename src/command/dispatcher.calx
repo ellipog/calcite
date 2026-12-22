@@ -20,7 +20,7 @@ import java.uuid.{Uuid}
 import command.tree.{NODES, node_facts, node_names, node_parents, node_properties, node_redirects, suggestion_literal_nodes, suggestion_literal_values, suggestion_names}
 import math.mth.{round_double}
 import std.regex.{Regex}
-import nbt.path.{NbtPath, PathError, read as read_path}
+import nbt.path.{NbtPath, PathError, read_in as read_path_in}
 import nbt.snbt.{SyntaxError, compound_at, from_units, tag_at, units_of}
 import nbt.tag.{Tag}
 import registry.builtin.{builtin_entries, builtin_names}
@@ -421,7 +421,7 @@ impl Tree {
     /// place, up to a space, if there is one; else its arguments.
     fn relevant(self, node: usize, r: Reader) -> List<usize> {
         var word_end = r.at
-        while word_end < r.units.len() and r.units[word_end] != ' ' {
+        while word_end < r.units.value.len() and r.units.value[word_end] != ' ' {
             word_end += 1
         }
         var has_literals = false
@@ -432,7 +432,7 @@ impl Tree {
                 Kind.Literal => {
                     if not has_literals {
                         has_literals = true
-                        word = some(from_units(r.units, r.at, word_end))
+                        word = some(from_units(r.units.value, r.at, word_end))
                     }
                     if let w = word {
                         if w == self.nodes[c].name {
@@ -652,7 +652,7 @@ pub fn parse_from(t: Tree, input: String, at: usize, level: i32, types: Registry
     r.at = at
     var checks = LootChecks { at_once: not unchecked, collects: false, given: List<LootGiven>() }
     let start = Context { root: 0, start: at, nodes: [], arguments: [], command: none }
-    return parse_nodes(t, 0, r, start, level, types, false, mut checks)
+    return whole(t, r, start, level, types, false, mut checks)
 }
 
 /// `parse` of a function's command, each loot argument read put in `given`, once in each context,
@@ -661,7 +661,7 @@ pub fn parse_from(t: Tree, input: String, at: usize, level: i32, types: Registry
 pub fn parse_collecting(t: Tree, input: String, level: i32, types: Registry, given: mut List<LootGiven>) -> Parse {
     var checks = LootChecks { at_once: false, collects: true, given: List<LootGiven>() }
     let start = Context { root: 0, start: 0, nodes: [], arguments: [], command: none }
-    let p = parse_nodes(t, 0, Reader.new(input), start, level, types, false, mut checks)
+    let p = whole(t, Reader.new(input), start, level, types, false, mut checks)
     for g in checks.given {
         if not given.contains(g) {
             given.push(g.copy())
@@ -712,6 +712,14 @@ fn check_loot_argument(reads: ArgType, value: Value, loot: Shared<LootCodecs>?, 
     fail SyntaxError { message: Component.translatable("argument.resource.validation_failed", []), input: String(), cursor: NOWHERE, logged: some("Failed to validate {name}: {issues.tree}") }
 }
 
+// The parse of what's in `r` from its place, from the root.
+fn whole(t: Tree, first: own Reader, begun: own Context, level: i32, types: Registry, literal_messages: bool, checks: mut LootChecks) -> Parse {
+    var r = first
+    let found = parse_nodes(t, 0, mut r, begun, level, types, literal_messages, mut checks)
+    r.at = found.at
+    return Parse { contexts: found.contexts, reader: r, errors: found.errors }
+}
+
 /// `Commands.finishParsing`: the context whose command runs, or why there's none.
 /// `getParseException`: where reading stopped short, the one node's failure there, or else an
 /// unknown command where nothing was read and an unknown argument where something was; then
@@ -750,7 +758,7 @@ pub fn signable(t: Tree, p: Parse) -> List<(String, String)> {
         }
         for n in c.nodes {
             if is_message(t.nodes[n.node].kind) {
-                out.push((t.nodes[n.node].name.copy(), from_units(p.reader.units, n.start, n.end)))
+                out.push((t.nodes[n.node].name.copy(), from_units(p.reader.units.value, n.start, n.end)))
             }
         }
     }
@@ -762,7 +770,7 @@ pub fn signable(t: Tree, p: Parse) -> List<(String, String)> {
 pub fn signed_spans(t: Tree, input: String, level: i32, types: Registry) -> List<(String, String)> {
     let start = Context { root: 0, start: 0, nodes: [], arguments: [], command: none }
     var checks = LootChecks { at_once: false, collects: false, given: List<LootGiven>() }
-    return signable(t, parse_nodes(t, 0, Reader.new(input), start, level, types, true, mut checks))
+    return signable(t, whole(t, Reader.new(input), start, level, types, true, mut checks))
 }
 
 /// A suggestion, brigadier's `Suggestion`: the text that would take the place of `start` to
@@ -1347,7 +1355,7 @@ fn item_suggestion(r: mut Reader, items: ItemCodecs) -> i32 {
             wants = ITEM_NOTHING
             r.skip_whitespace()
             let at = r.at
-            let (tag, end) = match tag_at(r.units, r.text, r.at) {
+            let (tag, end) = match tag_at(r.units, r.text.value, r.at) {
                 ok(read) => read,
                 err(_) => return wants,
             }
@@ -1703,35 +1711,44 @@ fn is_message(k: Kind) -> bool {
     }
 }
 
+// What `parse_nodes` found, as a `Parse` says it, with where in the text it stopped.
+struct Found {
+    contexts: List<Context>
+    at: usize
+    errors: List<(usize, SyntaxError)>
+}
+
 // `parseNodes`: each child of `node` the source may use and the reader's place lets in, read
-// on a copy of the reader and the context. One that fails is kept with its failure. One that
+// from that place on a copy of the context. One that fails is kept with its failure. One that
 // reads, with more after it, goes on to its children, or, where it redirects, to the node it
 // redirects to in a context of its own, which is the parse. Of the rest, the first that read to
 // the end, else the first with no failures, else the first.
 //
 // A redirect, or the only child left to try, is the whole answer, so it goes round the loop
-// instead of deeper: a long `execute as @s as @s ...` would overflow the stack (D2521).
-fn parse_nodes(t: Tree, from: usize, first: Reader, begun: Context, level: i32, types: Registry, literal_messages: bool, checks: mut LootChecks) -> Parse {
+// instead of deeper: a long `execute as @s as @s ...` would overflow the stack (D2521). All of it
+// reads with the one reader, whose place is put back before each child, as a copy of the whole
+// text for each made such a command take time by the square of its length (CAL-2735).
+fn parse_nodes(t: Tree, from: usize, r: mut Reader, begun: own Context, level: i32, types: Registry, literal_messages: bool, checks: mut LootChecks) -> Found {
     var node = from
-    var original = first.copy()
-    var so_far = begun.copy()
+    var so_far = begun
     var before = List<Context>()
     loop {
+        let place = r.at
         var errors = List<(usize, SyntaxError)>()
-        var potentials = List<Parse>()
+        var potentials = List<Found>()
         var usable = List<usize>()
-        for child in t.relevant(node, original) {
+        for child in t.relevant(node, r) {
             if t.nodes[child].level <= level {
                 usable.push(child)
             }
         }
-        var onward: (usize, Reader, Context)? = none
+        var onward: (usize, Context)? = none
         for i in 0..usable.len() {
             let child = usable[i]
             var context = so_far.copy()
-            var reader = original.copy()
+            r.at = place
             let read_level = if literal_messages and is_message(t.nodes[child].kind) { 0 } else { level }
-            match read_node(t, child, mut reader, mut context, read_level, types, mut checks) {
+            match read_node(t, child, mut r, mut context, read_level, types, mut checks) {
                 ok => {},
                 err(e) => {
                     errors.push((child, e))
@@ -1741,43 +1758,40 @@ fn parse_nodes(t: Tree, from: usize, first: Reader, begun: Context, level: i32, 
             context.command = if t.nodes[child].executable { some(child) } else { none }
             let redirect = t.nodes[child].redirect
             let need: usize = if redirect == none { 2 } else { 1 }
-            if reader.at + need <= reader.units.len() {
-                reader.skip()
+            if r.at + need <= r.units.value.len() {
+                r.skip()
                 if let to = redirect {
-                    let inner = Context { root: to, start: reader.at, nodes: [], arguments: [], command: none }
+                    let inner = Context { root: to, start: r.at, nodes: [], arguments: [], command: none }
                     before.push(context)
-                    onward = some((to, reader, inner))
+                    onward = some((to, inner))
                     break
                 }
                 if potentials.is_empty() and i + 1 == usable.len() {
-                    onward = some((child, reader, context))
+                    onward = some((child, context))
                     break
                 }
-                potentials.push(parse_nodes(t, child, reader, context, level, types, literal_messages, mut checks))
+                potentials.push(parse_nodes(t, child, mut r, context, level, types, literal_messages, mut checks))
             } else {
-                potentials.push(Parse { contexts: [context], reader: reader, errors: [] })
+                potentials.push(Found { contexts: [context], at: r.at, errors: [] })
             }
         }
-        if let (to, reader, context) = onward {
+        if let (to, context) = onward {
             node = to
-            original = reader.copy()
-            so_far = context.copy()
+            so_far = context
             continue
         }
-        var found = Parse { contexts: [so_far.copy()], reader: original.copy(), errors: errors }
+        var found = Found { contexts: [so_far], at: place, errors: errors }
         if not potentials.is_empty() {
             var best: usize = 0
             for i in 1..potentials.len() {
-                if rank(potentials[i]) < rank(potentials[best]) {
+                if rank(potentials[i], r) < rank(potentials[best], r) {
                     best = i
                 }
             }
             found = potentials.swap_remove(best)
         }
         if not before.is_empty() {
-            for c in found.contexts {
-                before.push(c.copy())
-            }
+            before.extend(found.contexts)
             found.contexts = before
         }
         return found
@@ -1786,15 +1800,15 @@ fn parse_nodes(t: Tree, from: usize, first: Reader, begun: Context, level: i32, 
 
 // How brigadier sorts the potential parses: those read to the end first, then those with no
 // failures.
-fn rank(p: Parse) -> i32 {
-    var r = 0
-    if p.reader.can_read() {
-        r += 2
+fn rank(p: Found, r: Reader) -> i32 {
+    var score = 0
+    if p.at < r.units.value.len() {
+        score += 2
     }
     if not p.errors.is_empty() {
-        r += 1
+        score += 1
     }
-    return r
+    return score
 }
 
 // `CommandNode.parse`, then `parseNodes`' check that a space or the end comes after it.
@@ -1887,7 +1901,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
         ArgType.Phrase => return Value.Text(try r.read_string()),
         ArgType.Greedy => {
             let rest = r.remaining()
-            r.at = r.units.len()
+            r.at = r.units.value.len()
             return Value.Text(rest)
         },
         ArgType.Entity(single, players) => {
@@ -1947,7 +1961,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
         ArgType.TextComponent => {
             // `CommandArgumentParser.withCodec`: the tag, then the component it holds, as the
             // text codec reads it where the tree has its codecs, or why not where the tag starts.
-            let (tag, end) = try tag_at(r.units, r.text, r.at)
+            let (tag, end) = try tag_at(r.units, r.text.value, r.at)
             if let codecs = items {
                 return match codecs.value.text_component(tag) {
                     ok(c) => {
@@ -2007,14 +2021,14 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
                     return try read_resource(mut r, registry, resources[i].names)
                 }
             }
-            fail SyntaxError { message: Component.literal("Calcite can't read {registry} resources yet"), input: r.text.copy(), cursor: r.at }
+            fail SyntaxError { message: Component.literal("Calcite can't read {registry} resources yet"), input: r.text.value.copy(), cursor: r.at }
         },
         ArgType.Item => {
-            let codecs = items else fail SyntaxError { message: Component.literal("Calcite can't read items yet"), input: r.text.copy(), cursor: r.at }
+            let codecs = items else fail SyntaxError { message: Component.literal("Calcite can't read items yet"), input: r.text.value.copy(), cursor: r.at }
             return Value.Stack(try read_item(mut r, codecs.value))
         },
         ArgType.ItemPredicate => {
-            let codecs = items else fail SyntaxError { message: Component.literal("Calcite can't read items yet"), input: r.text.copy(), cursor: r.at }
+            let codecs = items else fail SyntaxError { message: Component.literal("Calcite can't read items yet"), input: r.text.value.copy(), cursor: r.at }
             return Value.ItemTest(try read_item_test(mut r, codecs.value))
         },
         ArgType.ResourceSelector(registry) => {
@@ -2029,7 +2043,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
                 }
                 r.skip()
             }
-            let written = from_units(r.units, begun, r.at)
+            let written = from_units(r.units.value, begun, r.at)
             let pattern = if written.contains(":") { written } else { "minecraft:{written}" }
             var out = List<Identifier>()
             for n in resources {
@@ -2048,13 +2062,13 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
         ArgType.Vec2 => return Value.Place(try vec2(mut r, true)),
         ArgType.Vec2Uncentered => return Value.Place(try vec2(mut r, false)),
         ArgType.Block => {
-            let names = blocks else fail SyntaxError { message: Component.literal("Calcite can't read blocks yet"), input: r.text.copy(), cursor: r.at }
+            let names = blocks else fail SyntaxError { message: Component.literal("Calcite can't read blocks yet"), input: r.text.value.copy(), cursor: r.at }
             return Value.Block(try read_block(mut r, names.value))
         },
         ArgType.Compound => {
             // `TagParser.parseCompoundAsArgument`: a tag, which must be a compound, else
             // `argument.nbt.expected.compound` where it ends.
-            let (tag, end) = try compound_at(r.units, r.text, r.at)
+            let (tag, end) = try compound_at(r.units, r.text.value, r.at)
             r.at = end
             return Value.Nbt(tag)
         },
@@ -2075,7 +2089,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             if custom_criteria().contains(id) {
                 return Value.Text(id)
             }
-            let codecs = items else fail SyntaxError { message: Component.literal("Calcite can't read criteria yet"), input: r.text.copy(), cursor: r.at }
+            let codecs = items else fail SyntaxError { message: Component.literal("Calcite can't read criteria yet"), input: r.text.value.copy(), cursor: r.at }
             match stat_criteria(id.copy(), codecs.value) {
                 ok(found) => {
                     if let stat = found {
@@ -2132,7 +2146,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
         ArgType.Style => {
             // `CommandArgumentParser.withCodec` with `Style.Serializer.CODEC`: the tag, then the
             // style it holds, as the codec writes it again, or why not where the tag starts.
-            let (tag, end) = try tag_at(r.units, r.text, r.at)
+            let (tag, end) = try tag_at(r.units, r.text.value, r.at)
             let m = match tag {
                 Tag.Compound(c) => c.copy(),
                 other => fail r.error_here("argument.style.invalid", [Component.literal("Not a map: {other.to_snbt()}")]),
@@ -2151,7 +2165,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             // `NbtPathArgument.parse`, up to a space. Where it reads past the end, as at a `[`
             // that ends the input, `peek` throws, and brigadier makes that `command.exception`
             // with the exception's message, at the reader's place.
-            return match read_path(r.text, r.at) {
+            return match read_path_in(r.units, r.text, r.at) {
                 ok((path, end)) => {
                     r.at = end
                     Value.Path(path)
@@ -2159,13 +2173,13 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
                 err(PathError.Syntax(e)) => fail e,
                 err(PathError.PastEnd(at)) => {
                     r.at = at
-                    fail r.error_here("command.exception", [Component.literal("Index {at} out of bounds for length {r.units.len()}")])
+                    fail r.error_here("command.exception", [Component.literal("Index {at} out of bounds for length {r.units.value.len()}")])
                 },
             }
         },
         ArgType.NbtTag => {
             // `NbtTagArgument.parse`: one tag, as SNBT.
-            let (tag, end) = try tag_at(r.units, r.text, r.at)
+            let (tag, end) = try tag_at(r.units, r.text.value, r.at)
             r.at = end
             return Value.Nbt(tag)
         },
@@ -2194,7 +2208,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             fail r.error_here("argument.enum.invalid", [Component.literal(name)])
         },
         ArgType.BlockPredicate => {
-            let names = blocks else fail SyntaxError { message: Component.literal("Calcite can't read blocks yet"), input: r.text.copy(), cursor: r.at }
+            let names = blocks else fail SyntaxError { message: Component.literal("Calcite can't read blocks yet"), input: r.text.value.copy(), cursor: r.at }
             return Value.BlockTest(try read_block_test(mut r, names.value))
         },
         ArgType.Function => {
@@ -2222,7 +2236,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             // reads them, else `argument.uuid.invalid` here.
             let rest = r.remaining()
             var n: usize = 0
-            while r.at + n < r.units.len() and uuid_unit(r.units[r.at + n]) {
+            while r.at + n < r.units.value.len() and uuid_unit(r.units.value[r.at + n]) {
                 n += 1
             }
             if n > 0 {
@@ -2251,7 +2265,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
                 }
             }
             if let msg = custom_error {
-                fail SyntaxError { message: msg.value.copy(), input: r.text.copy(), cursor: r.at }
+                fail SyntaxError { message: msg.value.copy(), input: r.text.value.copy(), cursor: r.at }
             }
             fail r.error_here("argument.pattern.not_matched", [])
         },
@@ -2266,7 +2280,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
                     tags = n.tags.copy()
                 }
             }
-            let entries = names else fail SyntaxError { message: Component.literal("Calcite can't read {registry} resources yet"), input: r.text.copy(), cursor: r.at }
+            let entries = names else fail SyntaxError { message: Component.literal("Calcite can't read {registry} resources yet"), input: r.text.value.copy(), cursor: r.at }
             let tag = r.can_read() and r.peek() == '#'
             if tag {
                 r.skip()
@@ -2294,7 +2308,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             while r.can_read() and r.peek() != ' ' {
                 r.skip()
             }
-            let name = from_units(r.units, from, r.at)
+            let name = from_units(r.units.value, from, r.at)
             if range_slots(name.copy()) != none {
                 var m = JavaHashMap<String, Tag>()
                 m.insert(String("slots"), Tag.Str(name.copy()))
@@ -2331,13 +2345,13 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             }
             var options = JavaHashMap<String, Tag>()
             if r.can_read() and r.peek() == '{' {
-                let (tag, end) = try compound_at(r.units, r.text, r.at)
+                let (tag, end) = try compound_at(r.units, r.text.value, r.at)
                 r.at = end
                 if let Tag.Compound(m) = tag {
                     options = m.copy()
                 }
             }
-            let codecs = loot else fail SyntaxError { message: Component.literal("Calcite can't read particles' options yet"), input: r.text.copy(), cursor: r.at }
+            let codecs = loot else fail SyntaxError { message: Component.literal("Calcite can't read particles' options yet"), input: r.text.value.copy(), cursor: r.at }
             return match codecs.value.read_particle(name.copy(), Tag.Compound(options)) {
                 ok(read) => Value.Particle(name, read),
                 err(why) => fail SyntaxError { message: Component.translatable("particle.invalidOptions", [Component.literal(why)]), input: String(), cursor: NOWHERE },
@@ -2350,14 +2364,14 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             while r.can_read() and r.peek() != ' ' {
                 r.skip()
             }
-            let name = from_units(r.units, from, r.at)
+            let name = from_units(r.units.value, from, r.at)
             let ids = range_slots(name.copy()) else fail r.error_here("slot.unknown", [Component.literal(name)])
             if ids.len() != 1 {
                 fail r.error_here("slot.only_single_allowed", [Component.literal(name)])
             }
             return Value.Int(ids[0])
         },
-        ArgType.Unread(name) => fail SyntaxError { message: Component.literal("Calcite can't read {name} arguments yet"), input: r.text.copy(), cursor: r.at },
+        ArgType.Unread(name) => fail SyntaxError { message: Component.literal("Calcite can't read {name} arguments yet"), input: r.text.value.copy(), cursor: r.at },
     }
 }
 
@@ -2368,7 +2382,7 @@ fn to_space(r: mut Reader) -> String {
     while r.can_read() and r.peek() != ' ' {
         r.at += 1
     }
-    return from_units(r.units, start, r.at)
+    return from_units(r.units.value, start, r.at)
 }
 
 /// The operations `scoreboard players operation` may do, `OperationArgument`'s, in the order it
@@ -2416,7 +2430,7 @@ fn read_item(r: mut Reader, items: ItemCodecs) -> ItemInput ! SyntaxError {
             try r.expect('=')
             r.skip_whitespace()
             let at = r.at
-            let (tag, end) = try tag_at(r.units, r.text, r.at)
+            let (tag, end) = try tag_at(r.units, r.text.value, r.at)
             r.at = end
             match items.read_component(name.copy(), tag) {
                 ok(v) => patch.push((name.copy(), v)),
@@ -2483,7 +2497,7 @@ fn read_block_test(r: mut Reader, blocks: BlockNames) -> BlockTest ! SyntaxError
     }
     var nbt: Tag? = none
     if r.can_read() and r.peek() == '{' {
-        let (tag, end) = try compound_at(r.units, r.text, r.at)
+        let (tag, end) = try compound_at(r.units, r.text.value, r.at)
         r.at = end
         nbt = some(tag)
     }
@@ -2569,20 +2583,20 @@ fn repeated(name: String) -> SyntaxError {
 // A number argument's bound error at the reader's place, with the bound and what was found as
 // numbers.
 fn number_error(r: Reader, key: str, bound: own Tag, found: own Tag) -> SyntaxError {
-    return SyntaxError { message: Component.translatable_args(String(key), [TextArgument.Number(bound), TextArgument.Number(found)]), input: r.text.copy(), cursor: r.at }
+    return SyntaxError { message: Component.translatable_args(String(key), [TextArgument.Number(bound), TextArgument.Number(found)]), input: r.text.value.copy(), cursor: r.at }
 }
 
 // `MessageArgument.Message.parseText`: the rest, of at most `MESSAGE_MOST` units, else a
 // failure with no place; with the selectors in it where the source may use them, each `@`
 // that isn't one's start passed by.
 fn read_message(r: mut Reader, selectors: bool, types: Registry) -> Message ! SyntaxError {
-    let left = r.units.len() - r.at
+    let left = r.units.value.len() - r.at
     if left > MESSAGE_MOST {
         fail SyntaxError { message: Component.translatable_args(String("argument.message.too_long"), [TextArgument.Number(Tag.Int(i32.wrap(left))), TextArgument.Number(Tag.Int(i32.wrap(MESSAGE_MOST)))]), input: String(), cursor: NOWHERE }
     }
     let text = r.remaining()
     if not selectors {
-        r.at = r.units.len()
+        r.at = r.units.value.len()
         return Message { text: text, parts: [] }
     }
     let offset = r.at
@@ -2966,7 +2980,7 @@ fn read_loot(registry: String, r: mut Reader, resources: List<ResourceNames>, lo
         if let _ = loot_identifier(mut r) {
             fail r.error_here("command.exception", [Component.literal("Registry {registry} not found")])
         }
-        let (_, end) = try tag_at(r.units, r.text, r.at)
+        let (_, end) = try tag_at(r.units, r.text.value, r.at)
         r.at = end
         fail r.error_here("command.exception", [Component.literal("Registry {registry} not found")])
     }
@@ -2976,8 +2990,8 @@ fn read_loot(registry: String, r: mut Reader, resources: List<ResourceNames>, lo
             known = some(n.names.copy())
         }
     }
-    let names = known else fail SyntaxError { message: Component.literal("Calcite can't read {registry} entries yet"), input: r.text.copy(), cursor: r.at }
-    let codecs = loot else fail SyntaxError { message: Component.literal("Calcite can't read {registry} entries yet"), input: r.text.copy(), cursor: r.at }
+    let names = known else fail SyntaxError { message: Component.literal("Calcite can't read {registry} entries yet"), input: r.text.value.copy(), cursor: r.at }
+    let codecs = loot else fail SyntaxError { message: Component.literal("Calcite can't read {registry} entries yet"), input: r.text.value.copy(), cursor: r.at }
     if let id = loot_identifier(mut r) {
         for n in names {
             if n.namespace == id.namespace and n.path == id.path {
@@ -2986,7 +3000,7 @@ fn read_loot(registry: String, r: mut Reader, resources: List<ResourceNames>, lo
         }
         fail r.error_here("argument.resource_or_id.no_such_element", [Component.literal(id.to_string()), Component.literal(registry)])
     }
-    let (tag, end) = try tag_at(r.units, r.text, r.at)
+    let (tag, end) = try tag_at(r.units, r.text.value, r.at)
     r.at = end
     return match codecs.value.read(registry, tag) {
         ok(v) => v,
@@ -3013,7 +3027,7 @@ fn read_feature_arg(r: mut Reader, resources: List<ResourceNames>, features: Sha
         }
         fail r.error_here("argument.resource_or_id.no_such_element", [Component.literal(id.to_string()), Component.literal(registry)])
     }
-    let (tag, end) = try tag_at(r.units, r.text, r.at)
+    let (tag, end) = try tag_at(r.units, r.text.value, r.at)
     r.at = end
     if let Tag.Compound(_) = tag {
         if let check = features {
@@ -3040,7 +3054,7 @@ fn loot_identifier(r: mut Reader) -> Identifier? {
         r.at = start
         return none
     }
-    match Identifier.parse(from_units(r.units, from, r.at)) {
+    match Identifier.parse(from_units(r.units.value, from, r.at)) {
         ok(id) => return some(id),
         err(_) => {
             r.at = start
