@@ -218,7 +218,7 @@ Un tipo de característica del plugin. El destino de la reclamación es el ID de
 
 | ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
-| 15 | 1.19 | worldgen | `feature_types` | sí |
+| 15 | 1.20 | worldgen | `feature_types` | sí |
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |

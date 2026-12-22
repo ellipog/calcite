@@ -240,7 +240,7 @@ Vad en asynkron filåtgärd gör, i pluginens egen mapp.
 | `append` | 2 | Lägger till i slutet av filen. |
 | `delete` | 3 | Tar bort filen. |
 | `list` | 4 | Listar en mapps namn, ett per rad. |
-| `entries` | 5 | Listar det som finns i en mapp efter namn, ett per rad: storleken i byte, -1 för en mapp, när det senast ändrades i millisekunder sedan 1970, och namnet, med ett mellanslag mellan dem. Länkar utelämnas. Sedan 1.19. |
+| `entries` | 5 | Listar det som finns i en mapp efter namn, ett per rad: storleken i byte, -1 för en mapp, när det senast ändrades i millisekunder sedan 1970, och namnet, med ett mellanslag mellan dem. Länkar utelämnas. Sedan 1.20. |
 
 ### PackSource
 

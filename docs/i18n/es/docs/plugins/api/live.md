@@ -15,7 +15,7 @@ Toma una función de retorno pendiente para los bloques del plugin, provocada po
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 278 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_event(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -29,7 +29,7 @@ El estado de bloque de una posición. Da `not_found` si su chunk no está comple
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 279 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_block_get(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
@@ -50,7 +50,7 @@ Todos los estados de bloque de una caja de 4096 bloques como máximo. Da `not_fo
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 280 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -69,7 +69,7 @@ Pone el estado de bloque de una posición como `setBlock` de vanilla con `flags`
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 281 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_block_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t flags);
@@ -92,7 +92,7 @@ Rompe el bloque de una posición como `destroyBlock` de vanilla, con sus partíc
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 282 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_block_break(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t drop);
@@ -114,7 +114,7 @@ Avisa a los bloques de alrededor de una posición, o a los clientes, de que ha c
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 283 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_block_update(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side, uint32_t source);
@@ -138,7 +138,7 @@ Una señal de redstone en una posición, de 0 a 15.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 284 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_signal(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side);
@@ -161,7 +161,7 @@ Fija las señales de redstone que da un bloque del plugin a partir de ahora, en 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 285 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_signal_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t weak, uint32_t strong, int32_t analog);
@@ -185,7 +185,7 @@ Programa un tick para el bloque de una posición, como `scheduleTick`. Si ya esp
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 286 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_tick_schedule(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t delay, int32_t priority);
@@ -208,7 +208,7 @@ Los datos guardados de la entidad de bloque de una posición. Da `not_found` si 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 287 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_block_entity_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -229,7 +229,7 @@ Establece los datos de la entidad de bloque de una posición. Su tipo y su lugar
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 287 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 288 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
@@ -253,7 +253,7 @@ Hasta qué punto está cargado un chunk. Bits: 1 completamente cargado, 2 sus bl
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 288 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 289 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -273,7 +273,7 @@ Todos los mundos abiertos, el overworld primero.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 289 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 290 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -287,7 +287,7 @@ La hora, el tiempo y la altura de un mundo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 290 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 291 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_world(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -305,7 +305,7 @@ El primer bloque o fluido con el que se topa una línea, como hace `Level.clip`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 291 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 292 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_clip(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
@@ -327,7 +327,7 @@ Cuánto puede moverse una caja, según `Entity.collideBoundingBox`: contra los b
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 293 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_collide(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* motion_ptr, size_t motion_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -348,7 +348,7 @@ Envía un evento de nivel, `levelEvent`, a los jugadores cercanos a una posició
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 294 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_level_event(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t event, int32_t data, uint64_t except);
@@ -372,7 +372,7 @@ Muestra cuánto se ha roto un bloque, `destroyBlockProgress`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 295 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_destroy_progress(uint64_t ctx, uint64_t world, int32_t breaker, int32_t x, int32_t y, int32_t z, int32_t progress);
@@ -395,7 +395,7 @@ Reproduce un sonido en una posición para los jugadores cercanos, como `Level.pl
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 295 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 296 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_sound(uint64_t ctx, uint64_t world, uint64_t sound, uint32_t source, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, uint64_t except);
@@ -419,7 +419,7 @@ Muestra partículas, como `ServerLevel.sendParticles`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 297 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, float speed, int32_t count, uint32_t far, uint64_t only);
@@ -444,7 +444,7 @@ Avisa de un evento de juego a los sensores de sculk y a otros oyentes.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 297 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 298 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_game_event(uint64_t ctx, uint64_t world, const uint8_t* event_ptr, size_t event_len, const uint8_t* at_ptr, size_t at_len, uint64_t entity);
@@ -465,7 +465,7 @@ Provoca una explosión, como `Level.explode`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 298 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 299 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_explode(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len);
@@ -489,7 +489,7 @@ Lo que suelta un bloque, `Block.getDrops`, sin romperlo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 299 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 300 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_drops(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -513,7 +513,7 @@ Sortea una tabla de botín.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 300 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 301 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_loot(uint64_t ctx, uint64_t world, const uint8_t* table_ptr, size_t table_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -535,7 +535,7 @@ La luz de una posición.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 301 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 302 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_light(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t kind);
@@ -557,7 +557,7 @@ El bioma de una posición.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 302 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 303 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_biome(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -578,7 +578,7 @@ Si un estado de bloque podría mantenerse en una posición, `canSurvive`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 303 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 304 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_survives(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state);
@@ -600,7 +600,7 @@ Las entidades cuyas cajas tocan una caja, como las encuentra `Level.getEntities`
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 304 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 305 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entities(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t what, uint8_t* out_ptr, size_t out_cap);
@@ -620,7 +620,7 @@ Una entidad tal como está ahora. Da `not_found` cuando ya no existe.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 305 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 306 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -638,7 +638,7 @@ La entidad con un UUID, también la de un jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 306 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 307 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -656,7 +656,7 @@ Añade una entidad a un mundo al instante, como `addFreshEntity`. Un tipo de ent
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 307 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 308 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
@@ -677,7 +677,7 @@ Suelta una pila como entidad de objeto.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 308 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 309 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_item_spawn(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* motion_ptr, size_t motion_len, const uint8_t* stack_ptr, size_t stack_len, int32_t delay, uint64_t* out);
@@ -699,7 +699,7 @@ Saca una entidad del mundo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 309 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 310 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_remove(uint64_t ctx, uint64_t entity, uint32_t how);
@@ -718,7 +718,7 @@ Mueve una entidad a una posición sin mirar qué hay en medio.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 310 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 311 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_place(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, uint32_t how);
@@ -738,7 +738,7 @@ Mueve una entidad una distancia, como `Entity.move`: la detiene lo que encuentra
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 311 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 312 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_move(uint64_t ctx, uint64_t entity, uint32_t mover, const uint8_t* motion_ptr, size_t motion_len, uint8_t* out_ptr, size_t out_cap);
@@ -758,7 +758,7 @@ Cambia la velocidad de una entidad.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 312 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 313 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8_t* motion_ptr, size_t motion_len, uint32_t sync);
@@ -778,7 +778,7 @@ Cambia un número de una entidad.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 313 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 314 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_set(uint64_t ctx, uint64_t entity, uint32_t what, double value);
@@ -798,7 +798,7 @@ Los datos guardados de una entidad, como los muestra `/data get entity`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 314 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 315 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -816,7 +816,7 @@ Combina datos con los de una entidad, como `/data merge entity`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 315 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 316 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_write(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -835,7 +835,7 @@ Lo que conserva el plugin en una entidad. En una entidad de un tipo propio es lo
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 316 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 317 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_kept(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -853,7 +853,7 @@ Conserva datos propios del plugin en una entidad. Se guardan con ella: en el niv
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 317 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 318 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_keep(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -872,7 +872,7 @@ Lo que recibe un cliente de una entidad de un tipo del plugin cuando empieza a v
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 318 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 319 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_client(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -892,7 +892,7 @@ Cambia una ranura de datos sincronizados de una entidad de un tipo del plugin.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 319 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 320 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_slot(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* value_ptr, size_t value_len);
@@ -912,7 +912,7 @@ Hace daño a una entidad, como `hurtServer`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 320 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 321 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_hurt(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, float amount, uint64_t source, uint64_t direct);
@@ -934,7 +934,7 @@ Hace que una entidad monte otra, como `startRiding`. False si no lo hizo, tambi�
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 321 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 322 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_ride(uint64_t ctx, uint64_t entity, uint64_t vehicle, uint32_t force);
@@ -954,7 +954,7 @@ Las entidades que montan una, en su orden.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 322 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 323 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_riders(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -972,7 +972,7 @@ Lo que una entidad sostiene o lleva puesto, o la pila que es o muestra.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 323 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 324 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_stack(uint64_t ctx, uint64_t entity, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -991,7 +991,7 @@ Cambia lo que una entidad sostiene o lleva puesto, o la pila que es o muestra. Q
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 324 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 325 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_stack_set(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1011,7 +1011,7 @@ Los jugadores que ven una entidad.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 325 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 326 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_watchers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -1029,7 +1029,7 @@ Los jugadores que ven un chunk.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 326 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 327 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_chunk_watchers(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1049,7 +1049,7 @@ Un jugador tal como está ahora.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 327 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 328 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_player(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1067,7 +1067,7 @@ Una pila del inventario de un jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 328 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 329 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_player_stack(uint64_t ctx, uint64_t player, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -1086,7 +1086,7 @@ Cambia una pila del inventario de un jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 329 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 330 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_player_stack_set(uint64_t ctx, uint64_t player, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1106,7 +1106,7 @@ Pone una pila en el inventario de un jugador, `Inventory.add`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 330 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 331 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_player_give(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
@@ -1126,7 +1126,7 @@ Lee y cambia cuánto tiempo no puede usar un jugador un objeto.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 331 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 332 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t item, int32_t ticks);
@@ -1146,7 +1146,7 @@ Concede a un jugador un criterio de un avance.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 332 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 333 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_player_grant(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
@@ -1166,7 +1166,7 @@ Suma a una estadística de un jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 333 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 334 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_player_stat_add(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
@@ -1187,7 +1187,7 @@ Hace que un jugador empiece o deje de usar lo que sostiene, durante el tiempo de
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 334 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 335 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_player_using(uint64_t ctx, uint64_t player, uint32_t hand, uint32_t on);
@@ -1207,7 +1207,7 @@ Abre un menú del plugin para un jugador y cierra el que tenía abierto. `unsupp
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 335 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 336 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_menu_open(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len);
@@ -1227,7 +1227,7 @@ Indica todo lo que hay en el menú del plugin que tiene abierto un jugador. Al c
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 336 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 337 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_menu_slots(uint64_t ctx, uint64_t player, const uint8_t* stacks_ptr, size_t stacks_len, const uint8_t* carried_ptr, size_t carried_len);
@@ -1247,7 +1247,7 @@ Envía una pila del menú del plugin que tiene abierto un jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 337 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 338 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_menu_slot(uint64_t ctx, uint64_t player, int32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1267,7 +1267,7 @@ Envía uno de los números del menú del plugin que tiene abierto un jugador, `C
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 338 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 339 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_menu_number(uint64_t ctx, uint64_t player, uint32_t index, int32_t value);
@@ -1287,7 +1287,7 @@ Cierra el menú del plugin que tiene abierto un jugador, sin la llamada live `me
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 339 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 340 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
@@ -1305,7 +1305,7 @@ El contenedor del bloque de una posición, como un cofre, con las dos mitades si
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 340 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 341 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
@@ -1326,7 +1326,7 @@ Lo que hay en las ranuras de un contenedor.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 341 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 342 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -1347,7 +1347,7 @@ Cambia una ranura de un contenedor y avisa a lo que lo observa. `conflict` si ot
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 342 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 343 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1370,7 +1370,7 @@ Las ranuras de un contenedor a las que se llega desde un lado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 343 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 344 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_container_side(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
@@ -1392,7 +1392,7 @@ Si una pila puede ponerse en una ranura de un contenedor o sacarse de ella.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 344 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 345 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_container_may(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len, uint32_t side, uint32_t take);
@@ -1417,7 +1417,7 @@ Lo que contiene una etiqueta.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 345 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 346 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_tag(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -1436,7 +1436,7 @@ Los archivos de los paquetes de datos en una carpeta y en las que hay dentro.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 346 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 347 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_resources(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
@@ -1454,7 +1454,7 @@ Un archivo de los paquetes de datos, como lo da el paquete de mayor prioridad qu
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 347 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 348 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_resource(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1472,7 +1472,7 @@ Los componentes predeterminados de un objeto.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 348 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 349 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_item(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
@@ -1490,7 +1490,7 @@ Cuánto arde un objeto como combustible de un horno, 0 si no arde.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 349 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 350 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_burn_time(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len);
@@ -1508,7 +1508,7 @@ Hace lo que haría un jugador con una pila en la mano, sin jugador: la usa, o ro
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 350 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 351 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
@@ -1528,7 +1528,7 @@ Una pila como la escriben los paquetes del juego, `ItemStack.OPTIONAL_STREAM_COD
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 351 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 352 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_stack_encode(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
@@ -1546,7 +1546,7 @@ Lee una pila como la escriben los paquetes del juego. `bad_argument` si los byte
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 352 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 353 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_stack_decode(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
@@ -1564,7 +1564,7 @@ Lee una pila de JSON como la escriben los paquetes de datos, por ejemplo el resu
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 353 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 354 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_stack_json(uint64_t ctx, const uint8_t* json_ptr, size_t json_len, uint8_t* out_ptr, size_t out_cap);
@@ -1582,7 +1582,7 @@ Si un jugador puede cambiar el bloque de una posición del mundo en el que está
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 354 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 355 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_may_build(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z);
@@ -1603,7 +1603,7 @@ Busca qué produce una cuadrícula de fabricación, también con las recetas esp
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 355 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 356 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_craft(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
@@ -1624,7 +1624,7 @@ Todas las pilas del inventario de un jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 356 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 357 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_player_stacks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1642,7 +1642,7 @@ En qué se convertiría un estado de bloque en una posición cuando cambia de fo
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 357 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 358 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_block_shape(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t side);
@@ -1665,7 +1665,7 @@ Lo que reciben los clientes de cualquier entidad de bloque, `getUpdateTag`, con 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 358 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 359 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_block_entity_client(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -1686,7 +1686,7 @@ A dónde lleva el bloque de un portal del Nether a lo que entra por él. Para el
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 359 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 360 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_portal_exit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
@@ -1708,7 +1708,7 @@ Da un efecto a una entidad viva al instante, también a un jugador, `addEffect`,
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 360 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 361 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
@@ -1730,7 +1730,7 @@ Programa un tick del fluido que hay en una posición, o quita los ticks de fluid
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 361 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 362 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
@@ -1752,7 +1752,7 @@ Las puntuaciones de un objetivo del marcador. `not_found` si no existe ese objet
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 362 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 363 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_scores(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
@@ -1770,7 +1770,7 @@ Añade un objetivo del marcador: false si ya hay uno con ese nombre, que queda c
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 363 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 364 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
@@ -1790,7 +1790,7 @@ Cambia una puntuación. `not_found` si no existe ese objetivo, `conflict` para u
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 364 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 365 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_score_set(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, int32_t value);
@@ -1810,7 +1810,7 @@ Lee una estadística de un jugador, 0 para una que nunca contó. `not_found` par
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 365 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 366 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_player_stat_value(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len);
@@ -1830,7 +1830,7 @@ Sustituye las puntuaciones, los selectores y el NBT de un componente de texto po
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 366 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 367 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t* text_ptr, size_t text_len, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -1852,7 +1852,7 @@ Lleva una entidad a una posición de otro mundo, `teleportTo`, también a un jug
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 367 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 368 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* at_ptr, size_t at_len, uint64_t* out);
@@ -1872,7 +1872,7 @@ Cambia la caja de una entidad de un tipo del plugin, `setBoundingBox`. Se mueve 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 368 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 369 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_box(uint64_t ctx, uint64_t entity, const uint8_t* box_ptr, size_t box_len);
@@ -1891,7 +1891,7 @@ Fija dónde están los pies de un pasajero en una entidad de un tipo del plugin,
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 369 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 370 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_seat(uint64_t ctx, uint64_t vehicle, uint64_t rider, const uint8_t* offset_ptr, size_t offset_len);
@@ -1911,7 +1911,7 @@ A qué altura sobre sus pies sujeta a una entidad aquello que monta, `getVehicle
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 370 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 371 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_held(uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
@@ -1930,7 +1930,7 @@ Lo que reciben los clientes que conocen el tipo en lugar de `add_entity` cuando 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 371 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 372 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_spawn_data(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
@@ -1951,7 +1951,7 @@ La entidad con un ID de red en un mundo, también la de un jugador, `Level.getEn
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 372 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 373 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
@@ -1970,7 +1970,7 @@ Da a una entidad que no es del plugin un valor sincronizado además de los que t
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 373 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 374 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
@@ -1991,7 +1991,7 @@ Pide más llamadas live sobre las entidades de vanilla de un tipo: de una criatu
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 374 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 375 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);
@@ -2010,7 +2010,7 @@ Hace que un bloque de vanilla reaccione al proyectil que lo golpea, `onProjectil
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 375 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 376 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_block_projectile(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, const uint8_t* at_ptr, size_t at_len, uint64_t projectile, uint64_t owner);
@@ -2035,7 +2035,7 @@ Hace lo que viene después de que una entidad viva haga daño a otra, aparte del
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 376 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 377 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_attacked(uint64_t ctx, uint64_t victim, uint64_t attacker, uint64_t direct, const uint8_t* damage_ptr, size_t damage_len);
@@ -2056,7 +2056,7 @@ Envía un evento de una entidad a quienes la ven, también al jugador del que se
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 377 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 378 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_event(uint64_t ctx, uint64_t entity, uint32_t event);
@@ -2075,7 +2075,7 @@ En qué se convertiría un brote ahí, sin hacerlo crecer: su árbol crece en un
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 378 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 379 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_tree(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -2097,7 +2097,7 @@ Deja pasar a una entidad a través de un bloque, con el que entonces no choca. E
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 379 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 380 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
@@ -2119,7 +2119,7 @@ Dispensa una unidad de una pila como lo haría allí un dispensador, según el `
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 380 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 381 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_dispense(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
@@ -2142,7 +2142,7 @@ Hace que los bloques actúen sobre una entidad propia del plugin, `applyEffectsF
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 381 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 382 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_block_effects(uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
@@ -2161,7 +2161,7 @@ Resultado: `bytes`. Lo que le haría daño, en orden: cada elemento es el ID en 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 382 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 383 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z);
@@ -2183,7 +2183,7 @@ Da a un bloque del plugin cajas propias donde está, en lugar de `collision` y `
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 383 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 384 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
@@ -2206,7 +2206,7 @@ Si el modo de juego de un jugador le permite usar una pila en un bloque o romper
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 384 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 385 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len, uint32_t breaks);
@@ -2229,7 +2229,7 @@ Balancea el brazo de un jugador, una criatura o un soporte para armaduras para q
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 385 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 386 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t to_self);
@@ -2249,7 +2249,7 @@ Lo que tiene un mapa. `not_found` para uno sin datos.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 386 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 387 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_map(uint64_t ctx, int32_t map, uint8_t* out_ptr, size_t out_cap);
@@ -2267,7 +2267,7 @@ Pone una marca en un mapa, o cambia la del plugin con esa clave: devuelve si se 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 387 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 388 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_map_mark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint64_t kind, double x, double z, const uint8_t* label_ptr, size_t label_len, const uint8_t* data_ptr, size_t data_len);
@@ -2291,7 +2291,7 @@ Quita de un mapa una de las marcas del plugin: devuelve si había una con esa cl
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 388 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 389 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_map_unmark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len);
@@ -2310,7 +2310,7 @@ Los bytes propios del plugin de una de sus marcas. `not_found` si el mapa no tie
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 389 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 390 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_map_mark_data(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -2329,7 +2329,7 @@ Actualiza un valor de una versión anterior del juego a la de esta, como hace el
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 394 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 395 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_data_fix(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* nbt_ptr, size_t nbt_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -2349,7 +2349,7 @@ Hace lo que hace el bloque de una posición una vez colocado, `Block.setPlacedBy
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 395 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 396 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
@@ -2371,7 +2371,7 @@ Si lo que otros plugins protegen con `world_guards_set` impide que este plugin c
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 397 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+| 398 | 1.20 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);

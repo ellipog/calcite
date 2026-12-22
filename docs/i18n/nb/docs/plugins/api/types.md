@@ -240,7 +240,7 @@ Hva en asynkron filoperasjon gjør i pluginens egen mappe.
 | `append` | 2 | Legger til innhold på slutten av filen. |
 | `delete` | 3 | Fjerner filen. |
 | `list` | 4 | Lister navnene i en mappe, ett per linje. |
-| `entries` | 5 | Lister det som er i en mappe etter navn, ett per linje: størrelsen i byte, -1 for en mappe, når det sist ble endret i millisekunder siden 1970, og navnet, med mellomrom mellom. Lenker utelates. Siden 1.19. |
+| `entries` | 5 | Lister det som er i en mappe etter navn, ett per linje: størrelsen i byte, -1 for en mappe, når det sist ble endret i millisekunder siden 1970, og navnet, med mellomrom mellom. Lenker utelates. Siden 1.20. |
 
 ### PackSource
 

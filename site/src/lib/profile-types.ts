@@ -63,6 +63,26 @@ export const FLAG_AUTOSAVE = 2;
 export const FLAG_JOURNAL = 4;
 export const FLAG_PAUSED = 8;
 
+/** What the server was built from. Its commit and branch are empty where the build doesn't say. */
+export interface ProfileBuild {
+	mode: string;
+	commit: string;
+	branch: string;
+	changed: boolean;
+	built_at: number;
+	calx_version: string;
+	calx_commit: string;
+}
+
+export interface ProfilePool {
+	id: string;
+	threads: number;
+	per_dimension: boolean;
+}
+
+/** Settings or game rules by name. */
+export type ProfileSettings = Record<string, number | boolean | string>;
+
 export interface ProfileServer {
 	brand: string;
 	mc_version: string;
@@ -81,6 +101,15 @@ export interface ProfileServer {
 	rss_bytes: number;
 	memory_limit_bytes: number;
 	uptime_ms: number;
+	/** What it ran with, from revision 3 on. */
+	build?: ProfileBuild;
+	cpu_model?: string;
+	container?: boolean;
+	pools?: ProfilePool[];
+	settings?: ProfileSettings;
+	game_rules?: ProfileSettings;
+	packs?: string[];
+	other_packs?: number;
 }
 
 export interface ProfileSummary {
@@ -374,6 +403,44 @@ function optionalNumbers<K extends string>(raw: Partial<Record<K, unknown>>, key
 	return out;
 }
 
+// Settings' names and values kept to numbers, switches and single short words, at most 128 of them, so
+// a made-up file can't put text of its own on the page.
+function sanitizeSettings(raw: Record<string, unknown>): ProfileSettings {
+	const out: ProfileSettings = {};
+	for (const [key, value] of Object.entries(raw).slice(0, 128)) {
+		if (!/^[a-z][a-z_-]{0,63}$/.test(key)) continue;
+		if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) || (typeof value === 'string' && /^[a-z0-9_]{1,32}$/.test(value))) out[key] = value;
+	}
+	return out;
+}
+
+// What the server ran with, each part only where the file has it.
+function sanitizeRun(srv: Record<string, unknown>): Partial<ProfileServer> {
+	const { build, pools, settings, game_rules: rules, packs } = srv;
+	return {
+		...(isObj(build) && {
+			build: {
+				mode: str(build.mode, '', 16),
+				commit: str(build.commit, '', 64),
+				branch: str(build.branch, '', 128),
+				changed: build.changed === true,
+				built_at: Math.max(0, Math.floor(num(build.built_at))),
+				calx_version: str(build.calx_version, '', 64),
+				calx_commit: str(build.calx_commit, '', 64),
+			},
+		}),
+		...(typeof srv.cpu_model === 'string' && { cpu_model: str(srv.cpu_model, '', 96) }),
+		...(typeof srv.container === 'boolean' && { container: srv.container }),
+		...(Array.isArray(pools) && {
+			pools: pools.slice(0, 32).filter(isObj).map((p) => ({ id: str(p.id, 'other', 48), threads: Math.max(0, Math.floor(num(p.threads))), per_dimension: p.per_dimension === true })),
+		}),
+		...(isObj(settings) && { settings: sanitizeSettings(settings) }),
+		...(isObj(rules) && { game_rules: sanitizeSettings(rules) }),
+		...(Array.isArray(packs) && { packs: packs.slice(0, 16).filter((p): p is string => typeof p === 'string' && /^[a-z_]{1,48}$/.test(p)) }),
+		...optionalNumbers(srv, ['other_packs']),
+	};
+}
+
 const TICK_CPU = ['run_ns', 'wait_ns', 'throttled_us', 'stolen_us'] as const;
 const CPU = ['ticks', 'tick_run_ns', 'tick_wait_ns', 'quota_cpus', 'quota_period_us', 'periods', 'throttled_periods', 'throttled_us', 'processors', 'stolen_us'] as const;
 
@@ -544,6 +611,7 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			rss_bytes: Math.max(0, num(srv.rss_bytes)),
 			memory_limit_bytes: Math.max(0, num(srv.memory_limit_bytes)),
 			uptime_ms: Math.max(0, num(srv.uptime_ms)),
+			...sanitizeRun(srv),
 		},
 		summary: {
 			tps_avg: Math.max(0, num(sum.tps_avg)),

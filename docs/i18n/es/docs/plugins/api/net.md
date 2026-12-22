@@ -592,7 +592,7 @@ Envía a un cliente en configuración un registro de paquetes de datos de su mod
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 396 | 1.19 | net | `modded_clients` | `modded_clients` | independiente de la versión del protocolo |
+| 397 | 1.20 | net | `modded_clients` | `modded_clients` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);

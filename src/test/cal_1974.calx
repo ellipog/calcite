@@ -12,6 +12,9 @@
 /// - `words`: each reason names the store in all six languages, and the two differ.
 /// - `prewarm`: the prewarm's flush ends at the first store that says it couldn't write, so it
 ///   leaves no chunk to its saves, whatever the rest say.
+/// - `failed_prewarm`: a prewarm whose flush fails leaves the chunk to the freeze.
+/// - `provider_prewarm`: so does one of a world a storage provider keeps, which gets its chunks
+///   from the journal's batches alone (CAL-2901).
 module test.cal_1974
 
 import auth.services.{Services}
@@ -39,6 +42,7 @@ import storage.level.{Spawn}
 import storage.players.{PlayerFiles}
 import storage.rescue.{JournalSetup, journal_files, read_journal, spatial_key}
 import storage.store.{InstanceRead, RecordKind, StorageInstance, StoreId, StoreOwners}
+import test.cal_1975.{journal_chunk_holds}
 import test.disconnect_journal_save.{stop_server}
 import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data}
 import world.pos.{BlockPos, ChunkPos}
@@ -441,17 +445,10 @@ fn prewarm_chunk_dirty(rig: Rig) -> bool {
     return rig.server.preflush_dirty_keys().any(|d| d.0 == 0 and d.1.contains(packed_chunk(0, 0)))
 }
 
-fn failed_prewarm(v: Vanilla) {
-    if os() != "linux" and os() != "macos" { return }
-    let what = "prewarm_failure"
-    let net = Net.new()!
-    var owners = StoreOwners.new()
-    make_dir_all(String(WORLDS))!
-    let told = Told { mode: "{folder_of(what)}/mode" }
-    var rig = served(v, net, mut owners, what, some(told.copy()))
+// Changes the chunk at 0 0, then runs a prewarm to where its freeze would come, no tick between.
+fn prewarmed(rig: mut Rig, net: Net, what: str) {
     rig.console(String("setblock 0 -55 0 minecraft:emerald_block"))
     check(prewarm_chunk_dirty(rig), "{what}: target chunk not dirty before prewarm")
-    tell(told, "prewarm-fails")
     var restart = Restarter.new(current_exe(), [String("cal_1974")], -1)
     restart.port = rig.port
     var log = Log.console()
@@ -469,6 +466,18 @@ fn failed_prewarm(v: Vanilla) {
         rig.wait_step()
     }
     restart.cancel_prewarm()
+}
+
+fn failed_prewarm(v: Vanilla) {
+    if os() != "linux" and os() != "macos" { return }
+    let what = "prewarm_failure"
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    make_dir_all(String(WORLDS))!
+    let told = Told { mode: "{folder_of(what)}/mode" }
+    var rig = served(v, net, mut owners, what, some(told.copy()))
+    tell(told, "prewarm-fails")
+    prewarmed(mut rig, net, what)
     check(is_file("{told.mode}.prewarm-failed"), "{what}: store did not fail the prewarm flush")
     check(prewarm_chunk_dirty(rig), "{what}: failed prewarm did not restore the dirty chunk")
     check(journal_holds(rescue_of(what), chunk_key()), "{what}: prewarm let go of the journal record")
@@ -483,6 +492,32 @@ fn failed_prewarm(v: Vanilla) {
     println("ok failed prewarm")
 }
 
+// The journal's newest record of the chunk at 0 0 has the block `prewarmed` placed.
+fn journal_has_placed(what: str) -> bool {
+    let rescue = rescue_of(what)
+    return journal_holds(rescue.copy(), chunk_key()) and journal_chunk_holds(rescue, "minecraft:emerald_block")
+}
+
+fn provider_prewarm(v: Vanilla) {
+    if os() != "linux" and os() != "macos" { return }
+    let what = "prewarm_provider"
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    make_dir_all(String(WORLDS))!
+    var rig = served(v, net, mut owners, what, none)
+    rig.server.checkpoint_chunks_for_test(0)
+    prewarmed(mut rig, net, what)
+    check(not journal_has_placed(what), "{what}: a batch took the chunk before the freeze")
+    rig.server.freeze_for_restart(rig.now)
+    let (got, _) = settle(mut rig, 30000, what)
+    check(shown(got) == "settled", "{what}: freeze did not settle")
+    check(journal_has_placed(what), "{what}: the freeze's batch lacks the block placed before the prewarm")
+    stop_server(mut rig)
+    rig.server.stop_listening_on(rig.port)
+    remove_dir_all(folder_of(what))!
+    println("ok provider prewarm")
+}
+
 pub fn main() {
     let argv = args()
     if argv.any(|a| a == "--prewarm") { prewarm_child(argv) }
@@ -492,5 +527,6 @@ pub fn main() {
     instance(v)
     anvil(v)
     failed_prewarm(v)
+    provider_prewarm(v)
     println("ok")
 }

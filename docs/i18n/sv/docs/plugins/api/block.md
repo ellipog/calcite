@@ -333,3 +333,23 @@ int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offs
 | `offset` | `i32` | Nollbaserat startindex. Utanför 0 till `count` returnerar `bad_argument`. Vid eller förbi det avgjorda prefixet är sidan tom. |
 
 Resultat: `bytes`. Ett namnlöst NBT-compound med `origin:Long`, `count:Int`, `offset:Int` och `results:List<Compound>`. Varje post har `pos:IntArray`, `op:Long` och `reason:String`. Orsakerna matchar `player_break_result` plus `blocked` för en misslyckad förälder och `tool_reserve` för hållbarhetsgränsen.
+
+## block_decay_leaves
+
+Köar ett naturligt tick för löv med persistent=false och avstånd 7. Samma kontroller, budget och ordning som block_set. Ett lyckat anrop köar bara begäran. Ändrade tillstånd, andra block, löv med stöd, permanenta löv och skyddade platser hoppas över. Vanliga tickregler och föremålsdroppar gäller.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 277 | 1.19 | region, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Positionen, i den här regionen. |
+| `state` | `u32` | Blocktillståndets id vid körning. |
+
+Returnerar 0 vid framgång.

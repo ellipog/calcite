@@ -592,7 +592,7 @@ Sends a client in configuration a data pack registry of its mod's, which the cli
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 396 | 1.19 | net | `modded_clients` | `modded_clients` | version-resilient |
+| 397 | 1.20 | net | `modded_clients` | `modded_clients` | version-resilient |
 
 ```c
 int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);

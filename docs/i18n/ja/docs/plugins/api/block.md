@@ -333,3 +333,23 @@ int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offs
 | `offset` | `i32` | 0 始まりの開始位置です。負の値または `count` を超える値は `bad_argument` を返します。確定済みの件数以上の有効な位置を指定すると空のページになります。 |
 
 結果: `bytes`. `origin:Long`、`count:Int`、`offset:Int`、`results:List<Compound>` を含む無名の NBT コンパウンドです。各項目には `pos:IntArray`、`op:Long`、`reason:String` が入ります。`player_break_result` の理由に加え、親の失敗は `blocked`、耐久値の下限による中止は `tool_reserve` です。
+
+## block_decay_leaves
+
+距離 7 の永続化されていない葉に自然なティックを予約します。検査、上限、順序は block_set と同じです。成功は予約のみを示します。実行時に状態が変わっていた場合、他のブロック、支えのある葉、永続化された葉、保護された位置は対象外です。通常のティックとドロップの規則に従います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 277 | 1.19 | region, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
+| `state` | `u32` | 実行時のブロック状態 ID。 |
+
+成功時は 0 を返します。

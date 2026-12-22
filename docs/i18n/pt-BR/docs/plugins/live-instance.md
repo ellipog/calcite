@@ -7,7 +7,7 @@ description: Como manter a memória de um plugin nativo do início até o descar
 
 Um plugin com a capacidade `live` tem uma instância live: um valor próprio do plugin que fica na memória entre as chamadas. O servidor a chama na thread do servidor, e o que ela muda com as funções `live_*` muda na hora, então a linha seguinte já lê o novo bloco, entidade ou pilha. Ela é feita para mods com máquinas, redes ou veículos próprios, em que uma mudança leva a outra dentro do mesmo tick.
 
-Só plugins nativos compilados com o SDK 1.19 ou posterior podem ter uma: `abi.live_call` precisa da parte nativa do SDK. O servidor não carrega nenhum outro plugin ao qual `live` tenha sido concedida.
+Só plugins nativos compilados com o SDK 1.20 ou posterior podem ter uma: `abi.live_call` precisa da parte nativa do SDK. O servidor não carrega nenhum outro plugin ao qual `live` tenha sido concedida.
 
 ## Quando usar uma {#when-to-use-one}
 
@@ -39,7 +39,7 @@ import calcite.attrs.{plugin}
 import calcite.kit.{Part, to_bytes}
 import std.nbt.{parse_snbt}
 
-@plugin(id: "crystals", name: "Crystals", version: "0.1.0", api: "1.19")
+@plugin(id: "crystals", name: "Crystals", version: "0.1.0", api: "1.20")
 pub struct Crystals {
     crystal: Crystal
 }
@@ -120,13 +120,13 @@ O [exemplo live showcase](../../../../../plugins/samples/live_showcase/live_show
 ```toml
 id = "crystals"
 version = "0.1.0"
-api_version = "1.19"
+api_version = "1.20"
 capabilities = ["live", "registries"]
 ```
 
 `live` cobre todas as funções `live_*`. As outras funções precisam das próprias capacidades, como sempre: `registries` para registrar blocos e itens, `modded_clients` para blocos e menus que só um cliente com o seu mod conhece e para payloads para ele, `files` para `async_file`.
 
-Com `require-trusted-plugins=true`, o operador precisa listar o plugin em `trusted-plugins` ou conceder `live` ([capacidades](capabilities-and-budgets.md#capabilities)). Sem a capacidade o plugin ainda carrega, mas o servidor nunca chama uma instância live. Para avisar o operador, consulte `has_capability(CAP_LIVE)` em `part_load`. `has_feature(FEATURE_LIVE)` diz se o servidor tem instâncias live, que chegaram com a ABI 1.19.
+Com `require-trusted-plugins=true`, o operador precisa listar o plugin em `trusted-plugins` ou conceder `live` ([capacidades](capabilities-and-budgets.md#capabilities)). Sem a capacidade o plugin ainda carrega, mas o servidor nunca chama uma instância live. Para avisar o operador, consulte `has_capability(CAP_LIVE)` em `part_load`. `has_feature(FEATURE_LIVE)` diz se o servidor tem instâncias live, que chegaram com a ABI 1.20.
 
 `calx.toml` deixa o pacote usar o módulo `calcite.abi`, que tem `LiveInstance` e `live_call`:
 

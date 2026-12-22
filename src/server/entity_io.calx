@@ -33,6 +33,10 @@ pub const WRITE_COALESCE_NS: u64 = 250000000
 pub const WRITE_HARD_CAP: usize = 1024
 const IDLE_TRIM_NANOS: u64 = 2000000000
 
+// How many chunks are read before the next region's written, where a save is being written and reads
+// wait (CAL-1902).
+const READS_BETWEEN: usize = 256
+
 extern "C" fn cx_alloc_idle()
 
 // What the thread's asked: a chunk to read, a chunk's NBT to write, or none to clear it, every
@@ -451,6 +455,14 @@ pub struct EntityIoState {
     pub deferred_reads: usize = 0
     dirty_mem: bool = false
     last_was_write: bool = false
+    // What was asked that needs all it holds written first, while that's written a region at a time and
+    // the reads that wait are answered in between; and whether the journal took all of it (CAL-1902).
+    finishing: Ask? = none
+    finish_wrote: bool = true
+    // How many chunks were read since a region was last written as it finishes that.
+    finish_reads: usize = 0
+    // How many were read ahead of a notice or a question asked before them, since one was last taken up.
+    reads_past: usize = 0
     wal_failed_at: u64? = none
     began: Instant
     pub clock_override: u64? = none
@@ -479,14 +491,24 @@ impl EntityIoState {
 
     // Pops the earliest waiting read (`Read`, `ReadBatch`, or `ReadNow`) ahead of queued writes
     // without crossing any non-write ordering barrier or any queued write for a requested chunk.
-    fn pop_ready_read(mut self) -> Ask? {
+    fn pop_ready_read(mut self, writing: bool) -> Ask? {
         var blocked = Set<i64>()
-        let (from_def, stop) = pop_ready_read_from(mut self.deferred, mut self.deferred_reads, mut blocked)
-        if from_def != none or stop {
-            return from_def
+        // After `READS_BETWEEN` chunks what they'd pass goes first, so reads that keep coming can't keep a
+        // question from being taken up either. Not between the regions of a save, as nothing else is taken
+        // up then, nor while the rescue journal can't be written, as a write with no room keeps what's
+        // behind it from being taken up (CAL-1902).
+        let may_pass = writing or self.reads_past < READS_BETWEEN or self.wal_backoff()
+        var past = false
+        let (from_def, stop) = pop_ready_read_from(mut self.deferred, mut self.deferred_reads, mut blocked, may_pass, mut past)
+        var found = from_def
+        if found == none and not stop {
+            let (from_in, _) = pop_ready_read_from(mut self.inbox, mut self.inbox_reads, mut blocked, may_pass, mut past)
+            found = from_in
         }
-        let (from_in, _) = pop_ready_read_from(mut self.inbox, mut self.inbox_reads, mut blocked)
-        return from_in
+        if past and not writing {
+            if let ask = found { self.reads_past += chunks_read_by(ask) }
+        }
+        return found
     }
 
     pub fn drain_asks(mut self, asks: mut Receiver<Ask>) {
@@ -496,6 +518,36 @@ impl EntityIoState {
                 self.inbox_reads += 1
             }
             self.inbox.push_last(next)
+        }
+    }
+
+    // Between two regions, answers the first read that waits, where it may go before what was asked ahead of
+    // it: how many chunks it read.
+    fn answer_read(mut self) -> usize {
+        if not self.read_waiting() { return 0 }
+        let ready = self.pop_ready_read(true) else return 0
+        match ready {
+            Ask.Read(pos) => {
+                self.read_one(pos)
+                self.waker.wake()
+                return 1
+            },
+            Ask.ReadBatch(positions) => {
+                for pos in positions {
+                    self.read_one(pos)
+                }
+                self.waker.wake()
+                return positions.len().max(1)
+            },
+            Ask.ReadNow(chunks, to) => {
+                var reply = to
+                reply.send(self.read_now_chunks(chunks))
+                return chunks.len().max(1)
+            },
+            other => {
+                self.deferred.push_first(other)
+                return 0
+            },
         }
     }
 
@@ -718,6 +770,95 @@ impl EntityIoState {
         }
         _ = self.flush_one_pending_region()
         return true
+    }
+
+    // `write_all` a region at a time: one more region of what's ready is written, whether there was one.
+    fn write_more(mut self) -> bool {
+        if self.flush_one_pending_region() { return true }
+        if not self.finish_wrote or not self.writes.has_ready(self.gated, self.durable) { return false }
+        self.finish_wrote = self.write_one_region()
+        return self.finish_wrote
+    }
+
+    // Has all that's ready written, then `ask` answered, with reads in between (CAL-1902).
+    fn finish(mut self, ask: own Ask) {
+        self.finishing = some(ask)
+        self.finish_wrote = true
+        self.finish_reads = 0
+    }
+
+    // One step of what `finish` was handed: the reads that wait, up to `READS_BETWEEN` chunks of them,
+    // then a region, and so on till there's no more to write. So a read waits for a region at most, and
+    // reads that keep coming don't keep the writes from the disk.
+    fn finish_step(mut self, ask: own Ask) {
+        if self.finish_reads < READS_BETWEEN {
+            let read = self.answer_read()
+            if read > 0 {
+                self.finish_reads += read
+                self.finishing = some(ask)
+                return
+            }
+        }
+        self.finish_reads = 0
+        if self.write_more() {
+            self.finishing = some(ask)
+            return
+        }
+        self.finished(ask)
+    }
+
+    // Answers what `finish` was handed, everything ready written.
+    fn finished(mut self, ask: own Ask) {
+        let wrote = self.finish_wrote
+        match ask {
+            Ask.Flush(to) => {
+                self.sync_instance()
+                var reply = to
+                reply.send(wrote and self.seal_good())
+            },
+            Ask.FlushReady(to) => {
+                self.sync_instance()
+                var reply = to
+                reply.send(wrote and self.base_good())
+            },
+            Ask.FlushAt(seq, _, to) => {
+                self.sync_instance()
+                var reply = to
+                reply.send(wrote and self.base_good() and self.probe_covers_writes(seq))
+            },
+            Ask.Sync(to) => {
+                match self.storage.sync() {
+                    none => self.sync_failed = false,
+                    some(e) => {
+                        self.sync_failed = true
+                        var lines = List<Entry>()
+                        var logged = self.storage.untold()
+                        logged.push(Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}"))
+                        on_io(logged, mut lines)
+                        self.done.send(EntityDone.Wrote(lines))
+                        self.waker.wake()
+                    },
+                }
+                var reply = to
+                reply.send(wrote and self.seal_good())
+            },
+            Ask.Durable(_) => {
+                self.sync_instance()
+                let good = wrote and self.base_good()
+                var still = List<(u64, bool, Sender<bool>)>()
+                while let (need, replaced, wto) = self.waiting_flushes.pop() {
+                    if not self.flush_waits(need, replaced) {
+                        var wreply = wto
+                        wreply.send(good and self.probe_covers_writes(need))
+                    } else {
+                        still.push((need, replaced, wto))
+                    }
+                }
+                still.reverse()
+                self.waiting_flushes = still
+            },
+            _ => {},
+        }
     }
 
     fn write_all(mut self) -> bool {
@@ -993,7 +1134,28 @@ fn any_blocked(positions: List<ChunkPos>, blocked: Set<i64>) -> bool {
     return false
 }
 
-fn pop_ready_read_from(queue: mut Deque<Ask>, reads: mut usize, blocked: mut Set<i64>) -> (Ask?, bool) {
+// Whether a read may go before `ask`, asked ahead of it: one that's only about when what's held is on
+// the disk, which changes nothing a read gives, as that comes from what's held first (CAL-1902).
+fn reads_pass(ask: Ask) -> bool {
+    return match ask {
+        Ask.Durable(_) | Ask.Failed(_) | Ask.Base(_) | Ask.Prune(_) => true,
+        Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _, _) | Ask.Sync(_) => true,
+        _ => false,
+    }
+}
+
+// How many chunks a read is of, at least 1.
+fn chunks_read_by(ask: Ask) -> usize {
+    return match ask {
+        Ask.ReadBatch(positions) => positions.len().max(1),
+        Ask.ReadNow(positions, _) => positions.len().max(1),
+        _ => 1,
+    }
+}
+
+// The first read in `queue` that may go now, and whether nothing after what was looked at may. With
+// `may_pass`, reads go before what `reads_pass` lets them, and `past` says one did.
+fn pop_ready_read_from(queue: mut Deque<Ask>, reads: mut usize, blocked: mut Set<i64>, may_pass: bool, past: mut bool) -> (Ask?, bool) {
     if reads == 0 {
         // Still record any writes / check for barriers ahead of a read in the next queue.
         var prefix = List<Ask>()
@@ -1021,7 +1183,12 @@ fn pop_ready_read_from(queue: mut Deque<Ask>, reads: mut usize, blocked: mut Set
                     prefix.push(Ask.WriteBatchGated(items))
                 },
                 other => {
+                    let passes = may_pass and reads_pass(other)
                     prefix.push(other)
+                    if passes {
+                        past = true
+                        continue
+                    }
                     hit_barrier = true
                     break
                 },
@@ -1084,7 +1251,12 @@ fn pop_ready_read_from(queue: mut Deque<Ask>, reads: mut usize, blocked: mut Set
                 prefix.push(Ask.WriteBatchGated(items))
             },
             other => {
+                let passes = may_pass and reads_pass(other)
                 prefix.push(other)
+                if passes {
+                    past = true
+                    continue
+                }
                 restore_prefix(mut queue, prefix)
                 return (none, true)
             },
@@ -1160,30 +1332,16 @@ fn wait_backoff_or_disconnect(s: mut EntityIoState, asks: mut Receiver<Ask>) -> 
 pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> bool {
     if not s.sealed {
         s.drain_asks(mut asks)
+        if let ask = s.finishing.take() {
+            s.dirty_mem = true
+            s.finish_step(ask)
+            return true
+        }
         if not s.pending_regions.is_empty() {
-            if s.read_waiting() and s.last_was_write {
-                if let ready = s.pop_ready_read() {
-                    s.last_was_write = false
-                    s.dirty_mem = true
-                    match ready {
-                        Ask.Read(pos) => {
-                            s.read_one(pos)
-                            s.waker.wake()
-                        },
-                        Ask.ReadBatch(positions) => {
-                            for pos in positions {
-                                s.read_one(pos)
-                            }
-                            s.waker.wake()
-                        },
-                        Ask.ReadNow(chunks, to) => {
-                            var reply = to
-                            reply.send(s.read_now_chunks(chunks))
-                        },
-                        other => s.deferred.push_first(other),
-                    }
-                    return true
-                }
+            if s.last_was_write and s.answer_read() > 0 {
+                s.last_was_write = false
+                s.dirty_mem = true
+                return true
             }
             if s.flush_one_pending_region() {
                 s.last_was_write = true
@@ -1202,7 +1360,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
     }
     var got: Ask? = none
     if not s.sealed and s.read_waiting() {
-        got = s.pop_ready_read()
+        got = s.pop_ready_read(false)
     }
     if got == none and not s.sealed {
         got = s.pop_deferred()
@@ -1286,6 +1444,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
         s.while_sealed(ask)
         return true
     }
+    if reads_pass(ask) { s.reads_past = 0 }
     match ask {
         Ask.Seal(to) => {
             _ = s.write_all()
@@ -1335,48 +1494,19 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             var reply = to
             reply.send(s.read_now_chunks(chunks))
         },
-        Ask.Flush(to) => {
-            let wrote = s.write_all()
-            s.sync_instance()
-            var reply = to
-            reply.send(wrote and s.seal_good())
-        },
-        Ask.FlushReady(to) => {
-            let wrote = s.write_all()
-            s.sync_instance()
-            var reply = to
-            reply.send(wrote and s.base_good())
-        },
+        Ask.Flush(to) => s.finish(Ask.Flush(to)),
+        Ask.FlushReady(to) => s.finish(Ask.FlushReady(to)),
         Ask.FlushAt(seq, replaced, to) => {
             if s.gated and s.gate_failed_from > 0 and seq >= s.gate_failed_from {
                 var reply = to
                 reply.send(false)
             } else if not s.flush_waits(seq, replaced) {
-                let wrote = s.write_all()
-                s.sync_instance()
-                var reply = to
-                reply.send(wrote and s.base_good() and s.probe_covers_writes(seq))
+                s.finish(Ask.FlushAt(seq, replaced, to))
             } else {
                 s.waiting_flushes.push((seq, replaced, to))
             }
         },
-        Ask.Sync(to) => {
-            let wrote = s.write_all()
-            match s.storage.sync() {
-                none => s.sync_failed = false,
-                some(e) => {
-                    s.sync_failed = true
-                    var lines = List<Entry>()
-                    var logged = s.storage.untold()
-                    logged.push(Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}"))
-                    on_io(logged, mut lines)
-                    s.done.send(EntityDone.Wrote(lines))
-                    s.waker.wake()
-                },
-            }
-            var reply = to
-            reply.send(wrote and s.seal_good())
-        },
+        Ask.Sync(to) => s.finish(Ask.Sync(to)),
         Ask.Write(pos, tag, tick) => {
             if not s.closed {
                 let key = chunk_key(pos.x, pos.z)
@@ -1530,22 +1660,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                         break
                     }
                 }
-                if any_ready {
-                    let wrote = s.write_all()
-                    s.sync_instance()
-                    let good = wrote and s.base_good()
-                    var still = List<(u64, bool, Sender<bool>)>()
-                    while let (need, replaced, wto) = s.waiting_flushes.pop() {
-                        if not s.flush_waits(need, replaced) {
-                            var wreply = wto
-                            wreply.send(good and s.probe_covers_writes(need))
-                        } else {
-                            still.push((need, replaced, wto))
-                        }
-                    }
-                    still.reverse()
-                    s.waiting_flushes = still
-                }
+                if any_ready { s.finish(Ask.Durable(seq)) }
             } else if s.writes.ready_len(s.gated, s.durable) >= WRITE_BATCH {
                 _ = s.write_one_region()
             }
@@ -1873,6 +1988,9 @@ pub struct EntityJobs {
     gate_before_start: Receiver<EntityGateStart>? = none
     // What `take_lines` took that wasn't lines, which `take_done` gives first (CAL-1886).
     held_done: Deque<EntityDone>? = none
+    // For a test: the chunks whose reads `take_done` keeps back, and those it did (CAL-1902).
+    slow: Set<i64> = Set<i64>()
+    kept_back: Deque<EntityDone> = Deque<EntityDone>()
 }
 
 impl EntityJobs {
@@ -2293,10 +2411,25 @@ impl EntityJobs {
         return self.away
     }
 
+    /// Of those, how many aren't kept back for a test, `slow_read_for_test`.
+    pub fn reads_to_come(self) -> usize {
+        return self.away - self.kept_back.len()
+    }
+
     /// What's come back since this was last asked, in the order it came.
     pub fn take_done(mut self) -> Deque<EntityDone> {
         var back = self.held_done.take() ?? Deque<EntityDone>()
+        if self.slow.is_empty() {
+            while let d = self.kept_back.pop_first() {
+                self.away -= 1
+                back.push_last(d)
+            }
+        }
         while let d = self.done.next() {
+            if not self.slow.is_empty() and self.slow_read(d) {
+                self.kept_back.push_last(d)
+                continue
+            }
             match d {
                 EntityDone.Read(_, _, _) | EntityDone.Decoded(_, _, _, _) => self.away -= 1,
                 EntityDone.Wrote(_) => {},
@@ -2305,6 +2438,25 @@ impl EntityJobs {
             back.push_last(d)
         }
         return back
+    }
+
+    fn slow_read(self, d: EntityDone) -> bool {
+        return match d {
+            EntityDone.Read(pos, _, _) => self.slow.contains(pos.pack()),
+            EntityDone.Decoded(pos, _, _, _) => self.slow.contains(pos.pack()),
+            _ => false,
+        }
+    }
+
+    /// For a test: reads of the chunk at `pos` stay out till it's called with none, as on a disk that
+    /// doesn't answer (CAL-1902).
+    pub fn slow_read_for_test(mut self, pos: ChunkPos?) {
+        if let at = pos {
+            self.slow.insert(at.pack())
+        } else {
+            self.slow.clear()
+            self.waker.wake()
+        }
     }
 
     /// The lines of what's come back since this was last asked, for a server that won't take in

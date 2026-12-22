@@ -333,3 +333,23 @@ int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offs
 | `offset` | `i32` | Zero-based starting index. Outside 0 through `count` returns `bad_argument`. At or beyond the settled prefix the page is empty. |
 
 Result: `bytes`. An unnamed NBT compound with `origin:Long`, `count:Int`, `offset:Int` and `results:List<Compound>`. Each entry has `pos:IntArray`, `op:Long` and `reason:String`. Reasons match `player_break_result` plus `blocked` for a failed parent and `tool_reserve` for the durability floor.
+
+## block_decay_leaves
+
+Queues a natural tick for nonpersistent leaves at distance 7. Uses the checks, write budget and ordering of `block_set`. A successful call only queues the request. At execution, a changed state, other blocks, supported or persistent leaves and guarded positions are skipped. Normal tick rules and drops apply.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 277 | 1.19 | region, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position, in this region. |
+| `state` | `u32` | The expected runtime block-state ID. |
+
+Returns 0 on success.
