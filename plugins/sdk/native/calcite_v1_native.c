@@ -2032,4 +2032,36 @@ int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out) {
     return t->storage_current_handle(t->host, ctx, out);
 }
 
+int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t source, const uint8_t* data_ptr, size_t data_len, const uint8_t* file_name_ptr, size_t file_name_len, uint32_t callback, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 249u || (size_t)t->struct_size < offsetof(CalciteHostV1, resource_pack_publish) + sizeof(t->resource_pack_publish) || t->resource_pack_publish == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->resource_pack_publish(t->host, ctx, name_ptr, name_len, source, data_ptr, data_len, file_name_ptr, file_name_len, callback, out);
+}
+
+int32_t calcite_v1_resource_pack_withdraw(uint64_t ctx, const uint8_t* name_ptr, size_t name_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 250u || (size_t)t->struct_size < offsetof(CalciteHostV1, resource_pack_withdraw) + sizeof(t->resource_pack_withdraw) || t->resource_pack_withdraw == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->resource_pack_withdraw(t->host, ctx, name_ptr, name_len);
+}
+
+int32_t calcite_v1_resource_pack_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 251u || (size_t)t->struct_size < offsetof(CalciteHostV1, resource_pack_list) + sizeof(t->resource_pack_list) || t->resource_pack_list == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->resource_pack_list(t->host, ctx, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_resource_pack_url(uint64_t ctx, uint64_t connection, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 252u || (size_t)t->struct_size < offsetof(CalciteHostV1, resource_pack_url) + sizeof(t->resource_pack_url) || t->resource_pack_url == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->resource_pack_url(t->host, ctx, connection, name_ptr, name_len, out_ptr, out_cap);
+}
+
 #endif

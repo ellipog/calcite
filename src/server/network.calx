@@ -82,6 +82,7 @@ import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VI
 import plugin.abi_v1.{EVENT_FALLING_BLOCK_LAND, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
 import plugin.loader.{AheadAsk, EventOutcome}
 import plugin.escape.{escaped as escape_log_text}
+import plugin.packs.{Pack as PublishedPack}
 import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plugin_assets}
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_DATAPACK_RELOAD}
@@ -211,6 +212,7 @@ import server.terrain_loan.{BlockChange, TerrainDestination, TerrainLoan, barrie
 import std.mail.{Mail}
 import server.rpc.{Admin, Code as RpcCode, IpBan, Operator, RpcError, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
 import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as target_answers, REMOUNT_REACH, REMOUNT_TICKS, Place, Rejection, Rejoin, Restarts, Secret, from_unsigned, open as open_token, parse_address, read_secret, seal, secret_at, token_for, transfer_host, unsigned}
+import server.pack_serving.{Downloads, Found as PackFound, asks_http, found as pack_found}
 import server.proxy.{CLOSE, DATA, INFO, Offer, PHASE, PROFILE, Records, Resume, gate_hello, phase_byte}
 import server.rays.{Eyes as RayEyes, NEVER as RAY_NEVER, RayStats, Reach as RayReach, ReachStats, Reached as RayReached, Watch as RayWatch, section_of as ray_section_of}
 import server.ray_work.{RayDone, RayJob, RayOp, Rays as RayThreads}
@@ -9028,6 +9030,13 @@ pub struct Network {
     registry_join_gate: bool = false
     plugin_pack_settings: PluginPackSettings? = none
     plugin_pack_listener: PluginPackListener? = none
+    // Whether it's stopped for a restart, and the packs plugins publish that it was last told of, by
+    // how often they'd changed.
+    plugin_pack_stopped: bool = false
+    plugin_packs_told: u64? = none
+    // The connections that download a resource pack, and one that just turned out to ask for one.
+    downloads: Downloads = Downloads {}
+    asks_pack: Conn? = none
     plugin_asset_pack: PluginPackZip? = none
     display_models: DisplayModels = DisplayModels {}
     plugin_asset_offer: Uuid? = none
@@ -16560,7 +16569,7 @@ impl Network {
         if threshold <= 0 or self.empty_ticks <= threshold {
             return false
         }
-        if self.stopping() or self.stop_queued() or self.restart_in_progress() or self.link.replaying() {
+        if self.stopping() or self.stop_queued() or self.restart_in_progress() or self.link.replaying() or not self.downloads.is_empty() {
             return false
         }
         if self.players_online() > 0 or not self.pregens.is_empty() or self.tick_rate.sprinting() {
@@ -16807,6 +16816,12 @@ impl Network {
                 return (true, false)
             },
             Event.Received(c) => {
+                if self.downloads.has(c) {
+                    self.link.received(c, now)
+                    let bytes = self.link.read(c)
+                    self.pack_asked(c, bytes, now)
+                    return (true, false)
+                }
                 if not self.owns(c) {
                     return (false, false)
                 }
@@ -16821,6 +16836,11 @@ impl Network {
                 return (true, true)
             },
             Event.Closed(c) => {
+                if self.downloads.has(c) {
+                    self.link.closed(c, now)
+                    self.downloads.closed(c)
+                    return (true, false)
+                }
                 if not self.owns(c) {
                     return (false, false)
                 }
@@ -31126,6 +31146,7 @@ impl Network {
             self.sync_fast_send(slot, con)
         }
         self.connections[slot] = some(con_box)
+        if let asks = self.asks_pack.take() { self.begin_download(asks, now) }
         self.expire_network_changes()
         self.run_queued()
     }
@@ -31152,6 +31173,7 @@ impl Network {
             self.sync_fast_send(slot, con)
         }
         self.connections[slot] = some(con_box)
+        if let asks = self.asks_pack.take() { self.begin_download(asks, now) }
         self.expire_network_changes()
         self.run_queued()
     }
@@ -31365,6 +31387,10 @@ impl Network {
 
     fn serve_after_read(mut self, con: mut Connection, now: u64) -> bool {
         con.last_read = now
+        if con.phase == Phase.Handshake and con.pending_handshake == none and self.publishes_packs() and asks_http(con.codec.peek()) {
+            self.asks_pack = some(con.conn)
+            return true
+        }
         if not con.started {
             con.started = true
             if self.status.enabled and self.status.legacy_enabled {
@@ -31384,6 +31410,67 @@ impl Network {
             }
         }
         return self.decode(mut con, now)
+    }
+
+    fn publishes_packs(self) -> bool {
+        let d = self.driver.value else return false
+        return d.host.publishes_packs()
+    }
+
+    // The connection `c` asks for a resource pack rather than to play: from here on it's one of the
+    // downloads, which the server neither ticks nor counts among those that may join.
+    fn begin_download(mut self, c: Conn, now: u64) {
+        let con = self.take_conn(c.slot()) else return
+        let origin = if let peer = con.peer { origin_key(peer.ip) } else { 0 }
+        if self.downloads.take(self.link.sockets(), c, origin, con.out.is_gated(), now) { self.pack_asked(c, con.codec.peek(), now) }
+    }
+
+    // What came on a download's connection.
+    fn pack_asked(mut self, c: Conn, bytes: List<u8>, now: u64) {
+        let path = if let d = self.driver.value { d.host.pack_path() } else { String("/") }
+        let (hash, whole) = self.downloads.received(self.link.sockets(), c, bytes, path) else return
+        var pack: PackFound? = none
+        if let d = self.driver.value {
+            if let p = d.host.published_pack(hash) { pack = some(pack_found(p)) }
+        }
+        self.downloads.serve(self.link.sockets(), c, pack, whole, now)
+    }
+
+    /// The most resource packs one address may download at once, 0 for no limit.
+    pub fn set_pack_downloads(mut self, most: i32) {
+        self.downloads.per_address = usize.wrap(most.max(0))
+    }
+
+    /// Whether the gate can send a client a file.
+    pub fn set_gate_sends(mut self, sends: bool) {
+        self.downloads.gate_sends = sends
+    }
+
+    /// How many connections download a resource pack, or have just done.
+    pub fn pack_downloads(self) -> usize {
+        return self.downloads.len()
+    }
+
+    /// Sends the downloads of resource packs on, and has `plugin-resource-pack-bind`'s listener serve
+    /// what plugins have published since. Run often, on a live server alone. Gives why the listener
+    /// couldn't start, to be logged.
+    pub fn serve_packs(mut self, now: u64) -> String? {
+        if not self.downloads.is_empty() {
+            if let net = self.link.sockets() { self.downloads.step(net, now) }
+        }
+        let settings = self.plugin_pack_settings.copy() else return none
+        let changes = if let d = self.driver.value { d.host.pack_changes() } else { return none }
+        if self.plugin_pack_stopped or self.plugin_packs_told == some(changes) { return none }
+        self.plugin_packs_told = some(changes)
+        let packs = if let d = self.driver.value { d.host.published_packs() } else { List<PublishedPack>() }
+        if self.plugin_pack_listener == none and not packs.is_empty() {
+            match PluginPackListener.start(settings, none) {
+                ok(listener) => self.plugin_pack_listener = some(listener),
+                err(e) => return some(e),
+            }
+        }
+        if let listener = mut self.plugin_pack_listener { listener.publish(packs) }
+        return none
     }
 
     // Reads the packets that have come on the connection, each handled as it's read or held for
@@ -33551,14 +33638,21 @@ impl Network {
     }
 
     pub fn stop_plugin_resource_pack(mut self) {
+        self.plugin_pack_stopped = true
+        self.stop_pack_listener()
+    }
+
+    fn stop_pack_listener(mut self) {
         if let listener = self.plugin_pack_listener.take() { listener.stop() }
+        self.plugin_packs_told = none
     }
 
     pub fn resume_plugin_resource_pack(mut self) {
+        self.plugin_pack_stopped = false
         if self.plugin_pack_listener != none { return }
         if let settings = self.plugin_pack_settings.copy() {
             if let pack = self.plugin_asset_pack.copy() {
-                match PluginPackListener.start(settings, pack) {
+                match PluginPackListener.start(settings, some(pack)) {
                     ok(listener) => self.plugin_pack_listener = some(listener),
                     err(e) => self.logs.push(Entry.warn(log_plugin_resource_pack(self.locale, e))),
                 }
@@ -33601,9 +33695,9 @@ impl Network {
                 }
             } else {
                 if let listener = mut self.plugin_pack_listener {
-                    listener.update(pack)
+                    listener.update(some(pack.copy()))
                 } else {
-                    match PluginPackListener.start(settings, pack) {
+                    match PluginPackListener.start(settings, some(pack.copy())) {
                         ok(listener) => self.plugin_pack_listener = some(listener),
                         err(e) => {
                             self.logs.push(pack_publication(false, log_plugin_resource_pack(self.locale, e)))
@@ -33615,8 +33709,10 @@ impl Network {
                     self.logs.push(pack_publication(true, log_plugin_resource_pack(self.locale, plugin_pack_url(settings, pack.hash))))
                 }
             }
+        } else if self.publishes_packs() {
+            if let listener = mut self.plugin_pack_listener { listener.update(none) }
         } else {
-            self.stop_plugin_resource_pack()
+            self.stop_pack_listener()
         }
         let previous = self.plugin_asset_offer
         self.display_models = if let pack = next { self.type_display_models(pack) } else { DisplayModels {} }

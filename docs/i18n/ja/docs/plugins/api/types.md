@@ -231,6 +231,17 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `delete` | 3 | ファイルを削除する。 |
 | `list` | 4 | フォルダー内の名前を 1 行に 1 件ずつ列挙する。 |
 
+### PackSource
+
+`resource_pack_publish` がパックを作る元。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `file` | 0 | `plugins/<id>/files/` 内の完成した zip。そのまま配信します。 |
+| `folder` | 1 | `plugins/<id>/files/` 内のフォルダー。Calcite が zip にまとめます。ドットで始まる名前は含めません。 |
+| `zip` | 2 | 完成した zip のバイト列。そのまま配信します。 |
+| `entries` | 3 | Calcite が zip にまとめるファイル。`assets/minecraft/lang/en_us.json` のようなパック内のパスから、内容のバイト配列への名前なし NBT 複合タグです。 |
+
 ### SocketKind
 
 非同期ソケットの種類。

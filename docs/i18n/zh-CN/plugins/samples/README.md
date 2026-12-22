@@ -31,6 +31,12 @@ description: 家园传送、聊天过滤器、传送请求、僵尸之心和空�
 
 空投补给在在线玩家附近放置战利品箱，移除到期仍未打开的箱子。在 `supplydrop/` 中运行 `calx build --plugin supplydrop.calx` 或 `calx build --target wasm32 supplydrop.calx`。将 [`supplydrop.toml`](../../../../../plugins/samples/supplydrop/supplydrop.toml) 作为 `plugin.toml`，与[构建结果一起打包](../../docs/plugins/packaging.md)。将附带的 `data/` 目录放入原生包，或复制到 `plugins/supplydrop/data/` 供任一运行时使用。设为 `require-trusted-plugins=true` 时，只有插件列在 `trusted-plugins` 中，才会加载包自带的 `data/`。在 `plugins/supplydrop/config.toml` 中设置以刻为单位的 `every` 和 `lifetime`、`min_players`、以方块为单位的 `radius`，以及 `loot`。如果选定的列不可用，空投会改用玩家所在的列。过期的箱子会等到有玩家位于可以编辑它的区域时再移除。
 
+## Pack links {#pack-links}
+
+Pack links 发布资源包并向玩家提供下载链接。`/pack` 列出资源包，点击即可在浏览器中下载。该命令使用 `packlink.use`。
+
+在 `packlink/` 中使用 `calx build --plugin packlink.calx` 或 `calx build --target wasm32 packlink.calx` 构建 [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx)，并将二进制文件放在 [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml) 旁边。将已打包好的 zip 或包含 `pack.mcmeta` 的目录放入 `plugins/packlink/files/`，并在 `plugins/packlink/config.toml` 中写明名称，例如 `packs = ["blocks.zip", "sounds"]`。玩家从游戏自身的端口下载。参见[资源包](../../docs/plugins/resource-packs.md)。
+
 ## 模组客户端示例 {#modded-client-showcase}
 
 在 `modded_showcase/` 目录用 `calx build --plugin modded_showcase.calx` 或 `calx build --target wasm32 modded_showcase.calx` 构建 [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx)。将二进制文件放在 [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml) 旁。它需要在 `plugins/capabilities.toml` 的 `[plugins.modded_showcase]` 下授予 `registries` 和 `modded_clients`。
