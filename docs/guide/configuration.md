@@ -229,24 +229,26 @@ Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust 
 
 ### Plugin resource packs
 
-Plugins can give players resource packs in two ways.
+Plugins can give players resource packs in two ways. Players download both from the game's own port, so there's nothing to set up.
 
-**Packs a plugin publishes** while the server runs are downloaded from the game's own port, so there's nothing to set up. Calcite keeps a copy of each in `cache/plugins/packs/` and deletes it when the plugin takes the pack back or stops running, so removing a plugin leaves none behind. For plugin authors, see [Resource packs](../plugins/resource-packs.md). Two settings in `calcite.properties` cover them:
+**The pack made from plugins' `assets/` folders** is offered to every player who joins, separately from the server's `resource-pack`. A player can decline it. Calcite merges `assets/` from enabled plugins' bundles or source folders. If two plugins supply the same path, the last loaded wins and Calcite logs the conflict. A plugin reload replaces the pack if its contents change. Vanilla `/reload` doesn't rebuild it. To go without the pack, set `plugin-resource-pack-assets` to `false`.
+
+**Packs a plugin publishes** while the server runs go to the players the plugin gives the address to. For plugin authors, see [Resource packs](../plugins/resource-packs.md).
+
+Calcite keeps a copy of each pack that the game's port serves, in `cache/plugins/packs/`, and deletes it when the pack is replaced or withdrawn, its plugin stops running or the server stops, so removing a plugin leaves none behind. These settings in `calcite.properties` are for these packs:
 
 | Setting | Default | What it sets |
 | --- | --- | --- |
-| `plugin-resource-pack-url` | empty | The start of every published pack's address, for when players can't download from the address they join by. The game's port answers requests under it, and so does the listener on `plugin-resource-pack-bind` if that's set |
-| `plugin-resource-pack-downloads-per-address` | `16` | How many published packs one IP address can download at once from the game's port. `0` means no limit |
+| `plugin-resource-pack-assets` | `true` | Whether players are offered the pack made from plugins' `assets/` folders |
+| `plugin-resource-pack-url` | empty | The start of every pack's address, for when players can't download from the address they join by. The game's port answers requests under it, or the address in `plugin-resource-pack-bind` if that's set |
+| `plugin-resource-pack-bind` | empty | An address and port of its own for the packs, such as `127.0.0.1:8660`, for a web server or reverse proxy that passes requests on to it. Set `plugin-resource-pack-url` too, to the address players reach. The proxy must leave the URL's path unchanged |
+| `plugin-resource-pack-downloads-per-address` | `16` | How many packs one IP address can download at once from the game's port. `0` means no limit |
 
-- **Velocity:** Players' clients connect to the proxy, which can't hand out packs, so plugins get no address until you set `plugin-resource-pack-url`. Give it an address that reaches this server directly, such as `http://203.0.113.5:25566/`, or a web server that passes requests on to it.
-- **Tunnels and other TCP proxies:** These need no setup if they pass connections on unchanged. If they make all players seem to come from one IP address, raise `plugin-resource-pack-downloads-per-address` or set it to `0`.
+- **Velocity:** Players' clients connect to the proxy, which can't hand out packs. Until you set `plugin-resource-pack-url`, players aren't offered the pack made from `assets/` folders, and plugins get no address for theirs. Give it an address that reaches this server directly, such as `http://203.0.113.5:25566/`, or a web server that passes requests on to it.
+- **Tunnels and other TCP proxies:** These need no setup if they pass connections on unchanged. If they make all players seem to come from one IP address, raise `plugin-resource-pack-downloads-per-address` or set it to `0`. If they let only Minecraft traffic through, downloads fail, and you need `plugin-resource-pack-url`.
 - **Bandwidth:** Downloads share the server's connection with the game. All of them together get at most 80 MiB per second, and at most 256 run at once. This is the limit that protects the server. The one per address only keeps one client from taking every place.
 - **Restarts:** With `crash-keep-players` on, a download goes on through a hot restart. Without it the download is cut, and the player has to start it again.
 - **Access:** The game's port sends packs over plain HTTP, and anyone who has a pack's address can download it.
-
-**Packs made from plugins' `assets/` folders** need a listener of their own. Set both `plugin-resource-pack-bind` (for example, `127.0.0.1:8660`) and `plugin-resource-pack-url` (for example, `https://packs.example.org/`) in `calcite.properties` to serve plugin assets. Both are empty by default. The bind address is local to the server; the URL must be reachable by players. If using a reverse proxy, forward the URL's path unchanged to the listener.
-
-Calcite merges `assets/` from enabled plugins' bundles or source folders. If two plugins supply the same path, the last loaded wins and Calcite logs the conflict. Players receive the generated pack when they join, separately from the server's `resource-pack`. A successful plugin reload replaces only the generated pack if its contents change. Changes to `data/` still require a restart for plugin reload; vanilla `/reload` does not rebuild the generated pack.
 
 ### The plugin directory
 

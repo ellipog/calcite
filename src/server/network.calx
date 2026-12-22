@@ -231,7 +231,7 @@ import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{anti_xray_layers, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
-import server.i18n.{log_boxes_unread, log_plugin_asset_conflict, log_plugin_resource_pack, plugin_invalid_provider_starts}
+import server.i18n.{log_boxes_unread, log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, plugin_invalid_provider_starts}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
@@ -9428,6 +9428,9 @@ pub struct Network {
     registry_reload_allowed: bool = false
     registry_reloaded: bool = false
     registry_join_gate: bool = false
+    // Whether players get the pack made of the plugins' assets: from the listener of
+    // `plugin_pack_settings`, or from the game's own port without them.
+    plugin_assets_offered: bool = false
     plugin_pack_settings: PluginPackSettings? = none
     plugin_pack_listener: PluginPackListener? = none
     // Whether it's stopped for a restart, and the packs plugins publish that it was last told of, by
@@ -34338,14 +34341,29 @@ impl Network {
         }
     }
 
+    /// Has the listener of `settings` serve the pack made of the plugins' assets, and those plugins
+    /// publish.
     pub fn start_plugin_resource_pack(mut self, settings: PluginPackSettings) {
+        self.serve_packs_with(settings)
+        self.offer_plugin_assets()
+    }
+
+    /// Has the listener of `settings` serve the packs plugins publish, and the one made of their
+    /// assets once that's offered.
+    pub fn serve_packs_with(mut self, settings: PluginPackSettings) {
+        self.plugin_pack_settings = some(settings.copy())
+    }
+
+    /// Offers players the pack made of the plugins' assets, from the listener where there is one and
+    /// from the game's own port otherwise.
+    pub fn offer_plugin_assets(mut self) {
         if let vanilla = self.configuration.pack.copy() {
             if vanilla.id == plugin_pack_id() {
                 self.logs.push(Entry.warn(log_plugin_resource_pack(self.locale, "UUID conflicts with resource-pack-id")))
                 return
             }
         }
-        self.plugin_pack_settings = some(settings.copy())
+        self.plugin_assets_offered = true
         self.refresh_plugin_resource_pack()
     }
 
@@ -34372,8 +34390,24 @@ impl Network {
         }
     }
 
+    // Serves `pack`, made of the plugins' assets, and gives its address, without the host where that
+    // depends on the player, or why it can't be served.
+    fn publish_plugin_assets(mut self, pack: PluginPackZip) -> String ! String {
+        let settings = self.plugin_pack_settings.copy() else {
+            if let d = mut self.driver.value { try d.host.serve_assets(some(pack.copy()), true) }
+            return "/{pack.hash}.zip"
+        }
+        if let listener = mut self.plugin_pack_listener {
+            listener.update(some(pack.copy()))
+        } else {
+            self.plugin_pack_listener = some(try PluginPackListener.start(settings, some(pack.copy())))
+        }
+        return plugin_pack_url(settings, pack.hash)
+    }
+
     fn refresh_plugin_resource_pack(mut self) {
-        let settings = self.plugin_pack_settings.copy() else return
+        if not self.plugin_assets_offered { return }
+        let here = self.plugin_pack_settings == none
         var assets = List<(String, Assets)>()
         if let driver = self.driver.value {
             for id in driver.host.load_order {
@@ -34405,21 +34439,29 @@ impl Network {
                     self.logs.push(publication)
                     if not ready { return }
                 }
-            } else {
-                if let listener = mut self.plugin_pack_listener {
-                    listener.update(some(pack.copy()))
-                } else {
-                    match PluginPackListener.start(settings, some(pack.copy())) {
-                        ok(listener) => self.plugin_pack_listener = some(listener),
-                        err(e) => {
-                            self.logs.push(pack_publication(false, log_plugin_resource_pack(self.locale, e)))
-                            return
-                        },
+                if here {
+                    if let d = mut self.driver.value {
+                        if let err(_) = d.host.serve_assets(some(pack.copy()), false) {}
                     }
                 }
-                if self.link.recording() {
-                    self.logs.push(pack_publication(true, log_plugin_resource_pack(self.locale, plugin_pack_url(settings, pack.hash))))
+            } else {
+                match self.publish_plugin_assets(pack) {
+                    ok(address) => {
+                        if self.link.recording() { self.logs.push(pack_publication(true, log_plugin_resource_pack(self.locale, address))) }
+                    },
+                    err(e) => {
+                        self.logs.push(pack_publication(false, log_plugin_resource_pack(self.locale, e)))
+                        return
+                    },
                 }
+            }
+            if here and before.is_empty() and self.settings.velocity_secret != none {
+                let set = if let d = self.driver.value { d.host.has_pack_base() } else { false }
+                if not set { self.logs.push(Entry.warn(log_plugin_assets_behind_velocity(self.locale))) }
+            }
+        } else if here {
+            if let d = mut self.driver.value {
+                if let err(_) = d.host.serve_assets(none, false) {}
             }
         } else if self.publishes_packs() {
             if let listener = mut self.plugin_pack_listener { listener.update(none) }
@@ -34459,14 +34501,21 @@ impl Network {
     }
 
     fn push_plugin_resource_pack(mut self, con: mut Connection) {
-        if let settings = self.plugin_pack_settings.copy() {
-            if let pack = self.plugin_asset_pack.copy() {
-                let id = self.plugin_asset_offer ?? plugin_pack_id()
-                if not self.display_models.is_empty() { con.type_displays.offer = some(id) }
-                let push = ClientboundResourcePackPush { pack: id, url: plugin_pack_url(settings, pack.hash), hash: pack.hash.copy(), required: false, prompt: none }
-                self.send(mut con, push, State.Play)
-            }
-        }
+        let pack = self.plugin_asset_pack.copy() else return
+        // A client whose address for it can't be known gets no pack.
+        let url = self.plugin_asset_url(con, pack.hash) else return
+        let id = self.plugin_asset_offer ?? plugin_pack_id()
+        if not self.display_models.is_empty() { con.type_displays.offer = some(id) }
+        let push = ClientboundResourcePackPush { pack: id, url: url, hash: pack.hash.copy(), required: false, prompt: none }
+        self.send(mut con, push, State.Play)
+    }
+
+    // Where `con`'s client downloads the pack made of the plugins' assets, whose SHA-1 is `hash`.
+    fn plugin_asset_url(self, con: Connection, hash: String) -> String? {
+        if let settings = self.plugin_pack_settings { return some(plugin_pack_url(settings, hash)) }
+        let d = self.driver.value else return none
+        let (host, port) = connected_to(con)
+        return d.host.address_of_pack(host, port, self.settings.velocity_secret != none, hash)
     }
 
     fn type_display_models(self, pack: PluginPackZip) -> DisplayModels {
@@ -41139,8 +41188,7 @@ impl Network {
         let handle = connection_handle(con.conn.slot(), con.accepted).raw
         let state = phase_protocol_state(con.phase)
         let proto = if con.hooks.client_protocol != 0 { con.hooks.client_protocol } else { con.status_protocol }
-        let host = if let hs = con.hooks.handshake { hs.host.copy() } else { con.rejoin.host.copy() }
-        let port = if let hs = con.hooks.handshake { hs.port } else { con.rejoin.port }
+        let (host, port) = connected_to(con)
         let peer_port = if let peer = con.peer { peer.port } else { 0u16 }
         return ConnSnapshot {
             handle: handle,
@@ -111045,7 +111093,7 @@ impl Network {
                     }
                     return true
                 }
-                if self.plugin_pack_settings != none and r.pack == plugin_pack_id() { return true }
+                if self.plugin_assets_offered and r.pack == plugin_pack_id() { return true }
                 var required = false
                 if let pack = self.configuration.pack {
                     required = pack.required and (self.plugin_asset_epoch == 0 or r.pack == pack.id)
@@ -163070,6 +163118,12 @@ fn state_word(state: State) -> str {
         State.Configuration => "configuration",
         State.Play => "play",
     }
+}
+
+// The host and port the client of `con` says it connected to.
+fn connected_to(con: Connection) -> (String, u16) {
+    if let hs = con.hooks.handshake { return (hs.host.copy(), hs.port) }
+    return (con.rejoin.host.copy(), con.rejoin.port)
 }
 
 // Who a connection's close is logged for: the player's name, else the address.

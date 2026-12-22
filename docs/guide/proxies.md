@@ -24,6 +24,8 @@ velocity-secret=the text of forwarding.secret
 
 Then add the server to Velocity's `[servers]` as any other. Keep Calcite's port closed to everyone but the proxy: with forwarding on, it lets players in only through it.
 
+Players can't download plugins' resource packs through the proxy. If your plugins have any, set `plugin-resource-pack-url` to an address players can reach. See [Plugin resource packs](configuration.md#plugin-resource-packs).
+
 ## What it does
 
 - After a player's hello, Calcite asks the proxy for the player's data on `velocity:player_info`, version 4, and checks its signature with the secret.

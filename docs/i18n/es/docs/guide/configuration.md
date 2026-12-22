@@ -229,24 +229,26 @@ Las [cámaras y los bordes](../plugins/virtual-objects.md#camera-and-border) son
 
 ### Paquetes de recursos de plugins {#plugin-resource-packs}
 
-Los plugins pueden dar paquetes de recursos a los jugadores de dos maneras.
+Los plugins pueden dar paquetes de recursos a los jugadores de dos maneras. En ambos casos se descargan desde el propio puerto del juego, así que no hay que configurar nada.
 
-**Los paquetes que publica un plugin** con el servidor en marcha se descargan desde el propio puerto del juego, así que no hay que configurar nada. Calcite guarda una copia de cada uno en `cache/plugins/packs/` y la borra cuando el plugin retira el paquete o deja de ejecutarse, por lo que al quitar un plugin no queda ninguna. Si escribes plugins, consulta [Paquetes de recursos](../plugins/resource-packs.md). Dos ajustes de `calcite.properties` se aplican a estos paquetes:
+**El paquete creado con las carpetas `assets/` de los plugins** se ofrece a cada jugador que entra, aparte del `resource-pack` del servidor. El jugador puede rechazarlo. Calcite combina `assets/` de los paquetes o carpetas de código fuente de los plugins activos. Si dos plugins proporcionan la misma ruta, prevalece el último en cargarse y Calcite registra el conflicto. Una recarga de plugins sustituye el paquete si cambia su contenido. El comando original `/reload` no vuelve a generarlo. Para prescindir de este paquete, pon `plugin-resource-pack-assets` en `false`.
+
+**Los paquetes que publica un plugin** con el servidor en marcha llegan a los jugadores a los que el plugin da la dirección. Si escribes plugins, consulta [Paquetes de recursos](../plugins/resource-packs.md).
+
+Calcite guarda en `cache/plugins/packs/` una copia de cada paquete que sirve el puerto del juego y la borra cuando el paquete se sustituye o se retira, su plugin deja de ejecutarse o el servidor se detiene, por lo que al quitar un plugin no queda ninguna. Estos ajustes de `calcite.properties` son para estos paquetes:
 
 | Ajuste | Por defecto | Qué define |
 | --- | --- | --- |
-| `plugin-resource-pack-url` | vacío | El principio de la dirección de todos los paquetes publicados, para cuando los jugadores no pueden descargar desde la dirección con la que entran. El puerto del juego responde a las peticiones que empiezan por ella, y también la dirección de `plugin-resource-pack-bind` si está configurada |
-| `plugin-resource-pack-downloads-per-address` | `16` | Cuántos paquetes publicados puede descargar a la vez una dirección IP desde el puerto del juego. `0` significa sin límite |
+| `plugin-resource-pack-assets` | `true` | Si se ofrece a los jugadores el paquete creado con las carpetas `assets/` de los plugins |
+| `plugin-resource-pack-url` | vacío | El principio de la dirección de todos los paquetes, para cuando los jugadores no pueden descargar desde la dirección con la que entran. El puerto del juego responde a las peticiones que empiezan por ella, o la dirección de `plugin-resource-pack-bind` si está configurada |
+| `plugin-resource-pack-bind` | vacío | Una dirección y un puerto propios para los paquetes, como `127.0.0.1:8660`, para un servidor web o proxy inverso que le reenvíe las peticiones. Configura también `plugin-resource-pack-url` con la dirección a la que llegan los jugadores. El proxy no debe cambiar la ruta de la URL |
+| `plugin-resource-pack-downloads-per-address` | `16` | Cuántos paquetes puede descargar a la vez una dirección IP desde el puerto del juego. `0` significa sin límite |
 
-- **Velocity:** Los clientes se conectan al proxy, que no puede entregar paquetes, así que los plugins no obtienen ninguna dirección hasta que configures `plugin-resource-pack-url`. Usa una dirección que llegue directamente a este servidor, como `http://203.0.113.5:25566/`, o un servidor web que le reenvíe las peticiones.
-- **Túneles y otros proxies TCP:** No hay que configurar nada si reenvían las conexiones sin cambiarlas. Si hacen que todos los jugadores parezcan venir de una misma dirección IP, aumenta `plugin-resource-pack-downloads-per-address` o ponlo en `0`.
+- **Velocity:** Los clientes se conectan al proxy, que no puede entregar paquetes. Hasta que configures `plugin-resource-pack-url`, no se ofrece a los jugadores el paquete creado con las carpetas `assets/`, y los plugins no obtienen ninguna dirección para los suyos. Usa una dirección que llegue directamente a este servidor, como `http://203.0.113.5:25566/`, o un servidor web que le reenvíe las peticiones.
+- **Túneles y otros proxies TCP:** No hay que configurar nada si reenvían las conexiones sin cambiarlas. Si hacen que todos los jugadores parezcan venir de una misma dirección IP, aumenta `plugin-resource-pack-downloads-per-address` o ponlo en `0`. Si solo dejan pasar tráfico de Minecraft, las descargas fallan y necesitas `plugin-resource-pack-url`.
 - **Ancho de banda:** Las descargas comparten la conexión del servidor con el juego. Entre todas reciben como máximo 80 MiB por segundo, y puede haber hasta 256 a la vez. Este es el límite que protege al servidor. El límite por dirección solo evita que un cliente ocupe todos los puestos.
 - **Reinicios:** Con `crash-keep-players` activado, una descarga continúa durante un reinicio en caliente. Sin él se corta, y el jugador tiene que empezarla de nuevo.
 - **Acceso:** El puerto del juego envía los paquetes por HTTP sin cifrar, y cualquiera que tenga la dirección de un paquete puede descargarlo.
-
-**Los paquetes creados con las carpetas `assets/` de los plugins** necesitan su propia dirección de escucha. Para servir los recursos de plugins, configura `plugin-resource-pack-bind` (por ejemplo, `127.0.0.1:8660`) y `plugin-resource-pack-url` (por ejemplo, `https://packs.example.org/`) en `calcite.properties`. Ambos valores están vacíos por defecto. La dirección de escucha es local al servidor; los jugadores deben poder acceder a la URL. Si usas un proxy inverso, reenvía la ruta de la URL sin cambiarla.
-
-Calcite combina `assets/` de los paquetes o carpetas de código fuente de los plugins activos. Si dos plugins proporcionan la misma ruta, prevalece el último en cargarse y Calcite registra el conflicto. Los jugadores reciben el paquete generado al entrar, aparte de `resource-pack`. Una recarga de plugins correcta sustituye solo el paquete generado si cambia su contenido. Los cambios en `data/` siguen requiriendo un reinicio para la recarga de plugins; el comando original `/reload` no vuelve a generar el paquete.
 
 ### El directorio de plugins {#the-plugin-directory}
 

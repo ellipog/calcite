@@ -24,6 +24,8 @@ velocity-secret=the text of forwarding.secret
 
 然后像添加其他后端服一样将该服务端加入 Velocity 的 `[servers]`。请确保 Calcite 的端口仅对代理开放，拒绝外部直接访问：启用转发后，服务端只允许通过代理进入的连接。
 
+玩家无法通过代理下载插件的资源包。如果你的插件带有资源包，请将 `plugin-resource-pack-url` 设为玩家能够访问的地址。请参阅[插件资源包](configuration.md#plugin-resource-packs)。
+
 ## 工作方式 {#what-it-does}
 
 - 玩家发起登录握手后，Calcite 会通过 `velocity:player_info`（版本 4）向代理请求玩家信息，并使用共享密钥验证其签名。
