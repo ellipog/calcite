@@ -1,214 +1,814 @@
-/// Java class files written by hand, so a test of `tools/jar2calcite.calx` has a plugin to convert
-/// that needs neither Java nor somebody's jar (CAL-2839). It writes what such a test calls for and no
-/// more: methods with straight code and jumps, and Bukkit's `@EventHandler`. There's no stack map, so
-/// a real Java machine would refuse them.
+/// Java class files from text, so tests of `tools/jar2calcite.calx` have plugins to convert that need
+/// neither Java nor somebody's jar (CAL-2839). `jar_of` makes a jar of what a text describes, a line
+/// for each thing:
+///
+///     file plugin.yml
+///     name: Probe
+///     endfile
+///     class probe/Main extends java/lang/Object implements a/B c/D flags public final
+///     field COUNT I public static = int 5
+///     method run (I)V public
+///     annotation Lorg/bukkit/event/EventHandler; priority=e:Lorg/bukkit/event/EventPriority;:HIGH
+///     label top
+///     iload_1
+///     ifeq top
+///     return
+///     catch top end handler java/lang/Exception
+///     end
+///     endclass
+///
+/// Words are split by spaces, and `%20` in one is the byte 0x20. An instruction has the name Java's
+/// specification gives it, and is written in the form its name says: `iload_0`, `iload 0` and
+/// `wide iload 0` are three different ones. What they take:
+///
+/// - `ldc`, `ldc_w` and `ldc2_w`: `int 5`, `long 5`, `float 1.5`, `double 1.5`, `class NAME`,
+///   `type (I)V`, `float-bits N`, `double-bits N`, or `text "...`, which goes on to the line's end.
+/// - A field or method: `OWNER.NAME DESCRIPTOR`, and `interface` after it where the method is an
+///   interface's and the instruction isn't `invokeinterface`.
+/// - A jump: a label. `tableswitch LOW DEFAULT LABEL...` and `lookupswitch DEFAULT N:LABEL...`.
+/// - `invokedynamic NAME DESCRIPTOR HANDLE OWNER.NAME DESCRIPTOR ARGUMENT...`, where a handle's kind
+///   is `getfield`, `virtual`, `static`, `special`, `new` or `interface`, and an argument is
+///   `int:5`, `text:word`, `class:NAME`, `type:DESCRIPTOR` or `HANDLE:OWNER.NAME:DESCRIPTOR`.
+///
+/// Three lines stand for the calls javac sets up, since they're long:
+///
+/// - `lambda INTERFACE.METHOD (CAPTURES) ERASED HANDLE OWNER.NAME DESCRIPTOR EXACT [bridge TYPE...]`
+/// - `concat DESCRIPTOR "recipe` with `@` for each value and `^` for each constant, which go before
+///   the recipe as `text:word` or `int:5`.
+/// - `record METHOD CLASS NAME:TYPE...` for a record's `toString`, `hashCode` or `equals`.
+///
+/// `raw 1 2 3` writes bytes as they are, `stack STACK LOCALS` says how much a method needs (20 and
+/// 20 without it), `attribute NAME BYTE...` adds one to the class, or to the field or method being
+/// written, and `version N` sets the class's Java. There are no stack maps, so a real Java machine
+/// would refuse these.
 module test.support.java_class
 
-import std.bytes.{put_u16_be, put_u32_be}
+import std.bytes.{put_u16_be, put_u32_be, put_u64_be}
 import std.zip.{Writer}
 
-/// An instruction. A method or field is `OWNER.NAME` and its descriptor.
-pub enum Op {
-    Load(u8)
-    Store(u8)
-    /// A string constant.
-    Text(str)
-    /// A small whole number.
-    Number(i16)
-    Virtual(str, str)
-    Special(str, str)
-    Static(str, str)
-    /// An interface's method, with how many places its object and arguments take.
-    Interface(str, str, u8)
-    New(str)
-    Dup
-    Pop
-    Cast(str)
-    /// The element of an array of objects.
-    Element
-    Return
-    ReturnRef
-    ReturnNumber
-    /// A place to jump to.
-    Label(i32)
-    /// Jumps if the boolean or number on the stack is 0.
-    IfZero(i32)
-    Jump(i32)
+/// Every instruction in order, so its place is its number.
+const NAMES: str = "nop aconst_null iconst_m1 iconst_0 iconst_1 iconst_2 iconst_3 iconst_4 iconst_5 lconst_0 lconst_1 fconst_0 fconst_1 fconst_2 dconst_0 dconst_1 bipush sipush ldc ldc_w ldc2_w iload lload fload dload aload iload_0 iload_1 iload_2 iload_3 lload_0 lload_1 lload_2 lload_3 fload_0 fload_1 fload_2 fload_3 dload_0 dload_1 dload_2 dload_3 aload_0 aload_1 aload_2 aload_3 iaload laload faload daload aaload baload caload saload istore lstore fstore dstore astore istore_0 istore_1 istore_2 istore_3 lstore_0 lstore_1 lstore_2 lstore_3 fstore_0 fstore_1 fstore_2 fstore_3 dstore_0 dstore_1 dstore_2 dstore_3 astore_0 astore_1 astore_2 astore_3 iastore lastore fastore dastore aastore bastore castore sastore pop pop2 dup dup_x1 dup_x2 dup2 dup2_x1 dup2_x2 swap iadd ladd fadd dadd isub lsub fsub dsub imul lmul fmul dmul idiv ldiv fdiv ddiv irem lrem frem drem ineg lneg fneg dneg ishl lshl ishr lshr iushr lushr iand land ior lor ixor lxor iinc i2l i2f i2d l2i l2f l2d f2i f2l f2d d2i d2l d2f i2b i2c i2s lcmp fcmpl fcmpg dcmpl dcmpg ifeq ifne iflt ifge ifgt ifle if_icmpeq if_icmpne if_icmplt if_icmpge if_icmpgt if_icmple if_acmpeq if_acmpne goto jsr ret tableswitch lookupswitch ireturn lreturn freturn dreturn areturn return getstatic putstatic getfield putfield invokevirtual invokespecial invokestatic invokeinterface invokedynamic new newarray anewarray arraylength athrow checkcast instanceof monitorenter monitorexit wide multianewarray ifnull ifnonnull goto_w jsr_w"
+
+const METAFACTORY: str = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;"
+const ALT_METAFACTORY: str = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
+const CONCAT: str = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
+const RECORD: str = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;"
+
+/// A jump waiting for its label: the instruction's place, where the distance goes, how many bytes
+/// it takes and the label.
+struct Jump {
+    from: usize
+    at: usize
+    wide: bool
+    to: String
 }
 
-impl Op {
-    fn size(self) -> usize {
-        return match self {
-            Load(_) | Store(_) => 2,
-            Text(_) | Number(_) | Virtual(_, _) | Special(_, _) | Static(_, _) | New(_) | Cast(_) | IfZero(_) | Jump(_) => 3,
-            Interface(_, _, _) => 5,
-            Label(_) => 0,
-            _ => 1,
+/// The method being written.
+struct Code {
+    name: String = ""
+    desc: String = ""
+    flags: u16 = 0
+    bytes: List<u8> = []
+    stack: u16 = 20
+    locals: u16 = 20
+    labels: Map<String, usize> = Map()
+    jumps: List<Jump> = []
+    catches: List<(String, String, String, String)> = []
+    annotations: List<List<u8>> = []
+    attributes: List<List<u8>> = []
+}
+
+struct Class {
+    name: String = ""
+    above: String = "java/lang/Object"
+    interfaces: List<String> = []
+    flags: u16 = 0x21
+    version: u16 = 65
+    pool: List<u8> = []
+    places: Map<String, u16> = Map()
+    next: u16 = 1
+    fields: List<List<u8>> = []
+    methods: List<List<u8>> = []
+    boots: List<List<u8>> = []
+    attributes: List<List<u8>> = []
+    method: Code? = none
+    /// The number of each instruction's name.
+    ops: Map<String, u8> = Map()
+}
+
+fn hex(b: u8) -> u8 {
+    return if b <= b'9' { b - b'0' } else { (b | 32) - b'a' + 10 }
+}
+
+/// A word with its `%20`s as the bytes they stand for.
+fn plain(w: String) -> String {
+    if not w.contains("%") {
+        return w.copy()
+    }
+    let b = w.to_bytes()
+    var out: List<u8> = []
+    var i: usize = 0
+    while i < b.len() {
+        if b[i] == b'%' and i + 2 < b.len() {
+            out.push(hex(b[i + 1]) * 16 + hex(b[i + 2]))
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
         }
     }
+    return String.from_utf8(out) ?? panic("{w} isn't UTF-8")
 }
 
-pub struct JavaClass {
-    pub name: String
-    above: String
-    interfaces: List<String> = []
-    pool: List<u8> = []
-    places: Map<String, u16> = Map<String, u16>()
-    next: u16 = 1
-    methods: List<List<u8>> = []
-}
-
-impl JavaClass {
-    /// A public class named `name`, such as `probe/Main`.
-    pub fn new(name: str, above: str, interfaces: List<str>) -> JavaClass {
-        return JavaClass { name: String(name), above: String(above), interfaces: interfaces.map(|i| String(i)) }
+fn flag_of(w: String) -> u16 {
+    return match w {
+        "public" => 1,
+        "private" => 2,
+        "protected" => 4,
+        "static" => 8,
+        "final" => 0x10,
+        "super" | "synchronized" => 0x20,
+        "bridge" | "volatile" => 0x40,
+        "varargs" | "transient" => 0x80,
+        "native" => 0x100,
+        "interface" => 0x200,
+        "abstract" => 0x400,
+        "synthetic" => 0x1000,
+        "annotation" => 0x2000,
+        "enum" => 0x4000,
+        _ => panic("unknown flag {w}"),
     }
+}
 
-    fn entry(mut self, key: String, bytes: List<u8>) -> u16 {
-        if let at = self.places.get(key) { return at }
+fn number(w: String) -> i64 {
+    return i64.parse(w) ?? panic("{w} isn't a whole number")
+}
+
+fn handle_kind(w: String) -> u8 {
+    return match w {
+        "getfield" => 1,
+        "virtual" => 5,
+        "static" => 6,
+        "special" => 7,
+        "new" => 8,
+        "interface" => 9,
+        _ => panic("unknown kind of handle {w}"),
+    }
+}
+
+/// The text after the first `"` in a line, to its end.
+fn text_in(line: String) -> String {
+    let at = line.find("\"") ?? panic("no text in {line}")
+    return plain(line[at + 1..].copy())
+}
+
+fn two_bytes(v: u16) -> List<u8> {
+    var b: List<u8> = []
+    put_u16_be(mut b, v)
+    return b
+}
+
+fn put_text(b: mut List<u8>, s: String) {
+    // Java's own UTF-8 writes the zero byte in two.
+    var n: List<u8> = []
+    for c in s.to_bytes() {
+        if c == 0 {
+            n.extend([0xC0, 0x80])
+        } else {
+            n.push(c)
+        }
+    }
+    assert(n.len() < 65536, "a class file's text is up to 65,535 bytes, and this has {n.len()}")
+    put_u16_be(mut b, u16.wrap(n.len()))
+    b.extend(n)
+}
+
+impl Class {
+    fn entry(mut self, key: String, bytes: List<u8>, places: u16) -> u16 {
+        if let at = self.places.get(key) {
+            return at
+        }
+        assert(u32(self.next) + u32(places) < 65536, "{self.name} has too many constants")
         self.pool.extend(bytes)
         self.places.insert(key.copy(), self.next)
-        self.next += 1
-        return self.next - 1
+        self.next += places
+        return self.next - places
     }
 
     fn utf8(mut self, s: String) -> u16 {
+        let key = "u {s}"
+        if let at = self.places.get(key) {
+            return at
+        }
         var b: List<u8> = [1]
-        put_u16_be(mut b, u16.wrap(s.len()))
-        b.extend(s.to_bytes())
-        return self.entry("u {s}", b)
+        put_text(mut b, s)
+        return self.entry(key, b, 1)
     }
 
+    // A constant that names one text: a class, a string or a method's type.
     fn one(mut self, tag: u8, s: String) -> u16 {
         let at = self.utf8(s)
         var b: List<u8> = [tag]
         put_u16_be(mut b, at)
-        return self.entry("{tag} {s}", b)
+        return self.entry("{tag} {at}", b, 1)
     }
 
     fn two(mut self, tag: u8, x: u16, y: u16) -> u16 {
         var b: List<u8> = [tag]
         put_u16_be(mut b, x)
         put_u16_be(mut b, y)
-        return self.entry("{tag} {x} {y}", b)
+        return self.entry("{tag} {x} {y}", b, 1)
     }
 
-    fn member(mut self, tag: u8, of: str, desc: str) -> u16 {
+    fn member(mut self, tag: u8, of: String, desc: String) -> u16 {
         let cut = of.find_last(".") ?? panic("{of} has no owner")
-        let owner = self.one(7, String(of[..cut]))
-        let name = self.utf8(String(of[cut + 1..]))
-        let kind = self.utf8(String(desc))
+        let owner = self.one(7, of[..cut].copy())
+        let name = self.utf8(of[cut + 1..].copy())
+        let kind = self.utf8(desc)
         let named = self.two(12, name, kind)
         return self.two(tag, owner, named)
     }
 
-    /// Adds a public method. `handles` makes it one of Bukkit's event handlers.
-    pub fn method(mut self, name: str, desc: str, code: List<Op>, handles: bool = false) {
-        var at = Map<i32, usize>()
-        var size: usize = 0
-        for op in code {
-            if let Op.Label(n) = op { at.insert(n, size) }
-            size += op.size()
+    fn handle(mut self, kind: u8, of: String, desc: String) -> u16 {
+        let m = self.member(if kind < 5 { 9 } else if kind == 9 { 11 } else { 10 }, of, desc)
+        var b: List<u8> = [15, kind]
+        put_u16_be(mut b, m)
+        return self.entry("15 {kind} {m}", b, 1)
+    }
+
+    // What `ldc` takes, from its words. `line` has the text of a string.
+    fn constant(mut self, w: List<String>, line: String) -> u16 {
+        let kind = w[0].copy()
+        if kind == "text" {
+            return self.one(8, text_in(line))
         }
+        assert(w.len() > 1, "{line} says no value")
+        let value = w[1].copy()
         var b: List<u8> = []
-        for op in code {
-            let from = b.len()
-            match op {
-                Load(n) => b.extend([25, n]),
-                Store(n) => b.extend([58, n]),
-                Text(s) => self.wide(mut b, 19, 8, s),
-                Number(n) => {
-                    b.push(17)
-                    put_u16_be(mut b, u16.wrap(n))
-                },
-                Virtual(of, d) => self.call(mut b, 182, 10, of, d),
-                Special(of, d) => self.call(mut b, 183, 10, of, d),
-                Static(of, d) => self.call(mut b, 184, 10, of, d),
-                Interface(of, d, n) => {
-                    self.call(mut b, 185, 11, of, d)
-                    b.extend([n, 0])
-                },
-                New(c) => self.wide(mut b, 187, 7, c),
-                Cast(c) => self.wide(mut b, 192, 7, c),
-                Dup => b.push(89),
-                Pop => b.push(87),
-                Element => b.push(50),
-                Return => b.push(177),
-                ReturnRef => b.push(176),
-                ReturnNumber => b.push(172),
-                Label(_) => {},
-                IfZero(n) => {
-                    b.push(153)
-                    put_u16_be(mut b, u16.wrap(i32.wrap(at[n]) - i32.wrap(from)))
-                },
-                Jump(n) => {
-                    b.push(167)
-                    put_u16_be(mut b, u16.wrap(i32.wrap(at[n]) - i32.wrap(from)))
-                },
+        var places: u16 = 1
+        match kind {
+            "class" => return self.one(7, value),
+            "type" => return self.one(16, value),
+            "int" => {
+                b.push(3)
+                put_u32_be(mut b, u32.wrap(number(value)))
+            },
+            "float" | "float-bits" => {
+                b.push(4)
+                put_u32_be(mut b, if kind == "float" { (f32.parse(value) ?? panic("bad float {value}")).to_bits() } else { u32.wrap(number(value)) })
+            },
+            "long" => {
+                b.push(5)
+                put_u64_be(mut b, u64.wrap(number(value)))
+                places = 2
+            },
+            "double" | "double-bits" => {
+                b.push(6)
+                put_u64_be(mut b, if kind == "double" { (f64.parse(value) ?? panic("bad double {value}")).to_bits() } else { u64.wrap(number(value)) })
+                places = 2
+            },
+            _ => panic("unknown constant: {line}"),
+        }
+        return self.entry("{kind} {value}", b, places)
+    }
+
+    // A bootstrap method's argument, such as `int:5` or `static:a/B.c:()V`.
+    fn argument(mut self, word: String) -> u16 {
+        let (kind, rest) = word.split_once(":") ?? panic("{word} isn't an argument")
+        if kind == "text" {
+            return self.one(8, rest.copy())
+        }
+        if ["int", "long", "float", "double", "class", "type"].any(|k| kind == k) {
+            return self.constant([kind.copy(), rest.copy()], word)
+        }
+        let (of, desc) = rest.split_once(":") ?? panic("{word} has no descriptor")
+        return self.handle(handle_kind(kind.copy()), of.copy(), desc.copy())
+    }
+
+    fn boot(mut self, handle: u16, given: List<u16>) -> u16 {
+        var b: List<u8> = []
+        put_u16_be(mut b, handle)
+        put_u16_be(mut b, u16.wrap(given.len()))
+        for a in given {
+            put_u16_be(mut b, a)
+        }
+        self.boots.push(b)
+        return u16.wrap(self.boots.len() - 1)
+    }
+
+    fn call_site(mut self, name: String, desc: String, maker: u16, given: List<u16>) {
+        let b = self.boot(maker, given)
+        let n = self.utf8(name)
+        let d = self.utf8(desc)
+        let named = self.two(12, n, d)
+        let site = self.two(18, b, named)
+        self.op_u16(186, site)
+        self.bytes([0, 0])
+    }
+
+    fn attribute(mut self, name: String, bytes: List<u8>) -> List<u8> {
+        var b: List<u8> = []
+        put_u16_be(mut b, self.utf8(name))
+        put_u32_be(mut b, u32.wrap(bytes.len()))
+        b.extend(bytes)
+        return b
+    }
+
+    fn bytes(mut self, bytes: List<u8>) {
+        if let m = mut self.method {
+            m.bytes.extend(bytes)
+        } else {
+            panic("an instruction outside a method, in {self.name}")
+        }
+    }
+
+    fn op_u16(mut self, op: u8, v: u16) {
+        self.bytes([op])
+        self.bytes(two_bytes(v))
+    }
+
+    fn at(self) -> usize {
+        return if let m = self.method { m.bytes.len() } else { 0 }
+    }
+
+    // Leaves room for the distance from the instruction at `from` to a label.
+    fn distance(mut self, from: usize, to: String, wide: bool) {
+        if let m = mut self.method {
+            m.jumps.push(Jump { from: from, at: m.bytes.len(), wide: wide, to: to.copy() })
+            m.bytes.extend([0, 0])
+            if wide {
+                m.bytes.extend([0, 0])
             }
         }
-        var m: List<u8> = []
-        put_u16_be(mut m, 1)
-        put_u16_be(mut m, self.utf8(String(name)))
-        put_u16_be(mut m, self.utf8(String(desc)))
-        put_u16_be(mut m, if handles { 2 } else { 1 })
-        put_u16_be(mut m, self.utf8("Code"))
-        put_u32_be(mut m, u32.wrap(b.len() + 12))
-        // How deep its stack goes, and its locals: more than any here needs.
-        put_u16_be(mut m, 12)
-        put_u16_be(mut m, 12)
-        put_u32_be(mut m, u32.wrap(b.len()))
-        m.extend(b)
-        put_u32_be(mut m, 0)
-        if handles {
-            put_u16_be(mut m, self.utf8("RuntimeVisibleAnnotations"))
-            put_u32_be(mut m, 6)
-            put_u16_be(mut m, 1)
-            put_u16_be(mut m, self.utf8("Lorg/bukkit/event/EventHandler;"))
-            put_u16_be(mut m, 0)
+    }
+
+    fn instruction(mut self, line: String, w: List<String>) {
+        let op = self.ops.get(w[0]) ?? panic("unknown line: {line}")
+        let from = self.at()
+        match op {
+            16 => self.bytes([op, u8.wrap(number(w[1]))]),
+            17 => self.op_u16(op, u16.wrap(number(w[1]))),
+            18 => {
+                let c = self.constant(w[1..], line)
+                assert(c < 256, "`ldc` reaches 255 constants, and this is number {c}: use `ldc_w`")
+                self.bytes([op, u8.wrap(c)])
+            },
+            19 | 20 => {
+                let c = self.constant(w[1..], line)
+                self.op_u16(op, c)
+            },
+            21..=25 | 54..=58 | 169 => self.bytes([op, u8.wrap(number(w[1]))]),
+            132 => self.bytes([op, u8.wrap(number(w[1])), u8.wrap(number(w[2]))]),
+            153..=168 | 198 | 199 => {
+                self.bytes([op])
+                self.distance(from, w[1], false)
+            },
+            200 | 201 => {
+                self.bytes([op])
+                self.distance(from, w[1], true)
+            },
+            170 | 171 => self.switch(op, from, w),
+            178..=184 => {
+                let tag: u8 = if op < 182 { 9 } else if w.len() > 3 and w[3] == "interface" { 11 } else { 10 }
+                let m = self.member(tag, w[1], w[2])
+                self.op_u16(op, m)
+            },
+            185 => {
+                let m = self.member(11, w[1], w[2])
+                self.op_u16(op, m)
+                self.bytes([argument_places(w[2]) + 1, 0])
+            },
+            186 => {
+                let maker = self.handle(handle_kind(w[3]), w[4], w[5])
+                var given: List<u16> = []
+                for a in w[6..] {
+                    given.push(self.argument(a))
+                }
+                self.call_site(w[1], w[2], maker, given)
+            },
+            187 | 189 | 192 | 193 => {
+                let c = self.one(7, w[1])
+                self.op_u16(op, c)
+            },
+            188 => {
+                let kinds = "boolean char float double byte short int long".split(" ")
+                let k = kinds.position(|x| x == w[1])
+                self.bytes([op, if let i = k { u8.wrap(i) + 4 } else { u8.wrap(number(w[1])) }])
+            },
+            196 => {
+                let inner = self.ops.get(w[1]) ?? panic("unknown line: {line}")
+                self.bytes([op])
+                self.op_u16(inner, u16.wrap(number(w[2])))
+                if inner == 132 {
+                    self.bytes(two_bytes(u16.wrap(number(w[3]))))
+                }
+            },
+            197 => {
+                let c = self.one(7, w[1])
+                self.op_u16(op, c)
+                self.bytes([u8.wrap(number(w[2]))])
+            },
+            _ => {
+                assert(w.len() == 1, "{w[0]} takes nothing: {line}")
+                self.bytes([op])
+            },
         }
-        self.methods.push(m)
     }
 
-    fn wide(mut self, b: mut List<u8>, code: u8, tag: u8, s: str) {
-        b.push(code)
-        put_u16_be(mut b, self.one(tag, String(s)))
+    fn switch(mut self, op: u8, from: usize, w: List<String>) {
+        self.bytes([op])
+        while self.at() % 4 != 0 {
+            self.bytes([0])
+        }
+        let first: usize = if op == 170 { 2 } else { 1 }
+        self.distance(from, w[first], true)
+        let cases = w[first + 1..]
+        if op == 170 {
+            let low = number(w[1])
+            self.long(low)
+            self.long(low + i64.wrap(cases.len()) - 1)
+        } else {
+            self.long(i64.wrap(cases.len()))
+        }
+        for c in cases {
+            if op == 170 {
+                self.distance(from, c, true)
+            } else {
+                let (n, to) = c.split_once(":") ?? panic("{c} isn't NUMBER:LABEL")
+                self.long(number(n.copy()))
+                self.distance(from, to.copy(), true)
+            }
+        }
     }
 
-    fn call(mut self, b: mut List<u8>, code: u8, tag: u8, of: str, desc: str) {
-        b.push(code)
-        put_u16_be(mut b, self.member(tag, of, desc))
+    fn long(mut self, v: i64) {
+        var b: List<u8> = []
+        put_u32_be(mut b, u32.wrap(v))
+        self.bytes(b)
     }
 
-    /// The class file, for Java 21.
-    pub fn bytes(mut self) -> List<u8> {
-        let (its_name, its_parent) = (self.name.copy(), self.above.copy())
+    // The lines that stand for more than one instruction or for none.
+    fn line(mut self, line: String, w: List<String>) {
+        match w[0] {
+            "raw" => self.bytes(w[1..].map(|x| u8.wrap(number(x)))),
+            "label" => {
+                let at = self.at()
+                if let m = mut self.method {
+                    assert(not m.labels.contains(w[1]), "{m.name} has the label {w[1]} twice")
+                    m.labels.insert(w[1].copy(), at)
+                }
+            },
+            "stack" => {
+                if let m = mut self.method {
+                    m.stack = u16.wrap(number(w[1]))
+                    m.locals = u16.wrap(number(w[2]))
+                }
+            },
+            "catch" => {
+                if let m = mut self.method {
+                    m.catches.push((w[1].copy(), w[2].copy(), w[3].copy(), w[4].copy()))
+                }
+            },
+            "annotation" => {
+                let a = self.annotation(w)
+                if let m = mut self.method {
+                    m.annotations.push(a)
+                }
+            },
+            "lambda" => self.lambda(w),
+            "concat" => {
+                var given: List<u16> = []
+                let recipe = text_in(line).replace("@", "\u{1}").replace("^", "\u{2}")
+                given.push(self.one(8, recipe))
+                for a in w[2..] {
+                    if a.starts_with("\"") {
+                        break
+                    }
+                    given.push(self.argument(a))
+                }
+                let maker = self.handle(6, "java/lang/invoke/StringConcatFactory.makeConcatWithConstants", CONCAT)
+                self.call_site("makeConcatWithConstants", w[1], maker, given)
+            },
+            "record" => {
+                var given: List<u16> = [self.one(7, w[2])]
+                var names: List<String> = []
+                var handles: List<u16> = []
+                for f in w[3..] {
+                    let (name, desc) = f.split_once(":") ?? panic("{f} isn't NAME:TYPE")
+                    names.push(name.copy())
+                    handles.push(self.handle(1, "{w[2]}.{name}", desc.copy()))
+                }
+                given.push(self.one(8, names.join(";")))
+                given.extend(handles)
+                let maker = self.handle(6, "java/lang/runtime/ObjectMethods.bootstrap", RECORD)
+                let desc = match w[1] {
+                    "toString" => "(L{w[2]};)Ljava/lang/String;",
+                    "hashCode" => "(L{w[2]};)I",
+                    _ => "(L{w[2]};Ljava/lang/Object;)Z",
+                }
+                self.call_site(w[1], desc, maker, given)
+            },
+            _ => self.instruction(line, w),
+        }
+    }
+
+    fn lambda(mut self, w: List<String>) {
+        let cut = w[1].find_last(".") ?? panic("{w[1]} has no method")
+        let site = "{w[2]}L{w[1][..cut]};"
+        let erased = self.one(16, w[3])
+        let target = self.handle(handle_kind(w[4]), w[5], w[6])
+        let exact = self.one(16, w[7])
+        var given: List<u16> = [erased, target, exact]
+        var maker: u16 = 0
+        if w.len() > 8 {
+            // `FLAG_BRIDGES`, then how many there are.
+            given.push(self.constant(["int", "4"], w[8]))
+            given.push(self.constant(["int", "{w.len() - 9}"], w[8]))
+            for t in w[9..] {
+                given.push(self.one(16, t))
+            }
+            maker = self.handle(6, "java/lang/invoke/LambdaMetafactory.altMetafactory", ALT_METAFACTORY)
+        } else {
+            maker = self.handle(6, "java/lang/invoke/LambdaMetafactory.metafactory", METAFACTORY)
+        }
+        self.call_site(w[1][cut + 1..].copy(), site, maker, given)
+    }
+
+    // `annotation TYPE NAME=VALUE...`
+    fn annotation(mut self, w: List<String>) -> List<u8> {
+        var b: List<u8> = []
+        put_u16_be(mut b, self.utf8(w[1]))
+        put_u16_be(mut b, u16.wrap(w.len() - 2))
+        for pair in w[2..] {
+            let (name, value) = pair.split_once("=") ?? panic("{pair} isn't NAME=VALUE")
+            put_u16_be(mut b, self.utf8(name.copy()))
+            self.element(mut b, value.copy())
+        }
+        return b
+    }
+
+    // `Z:1`, `s:word`, `c:TYPE`, `e:TYPE:NAME`, `@:TYPE` for one with no values, or `[A,B]`.
+    fn element(mut self, b: mut List<u8>, value: String) {
+        if value.starts_with("[") {
+            let inside = value[1..value.len() - 1].copy()
+            let parts = if inside.is_empty() { List<String>() } else { inside.split(",") }
+            b.push(b'[')
+            put_u16_be(mut b, u16.wrap(parts.len()))
+            for p in parts {
+                self.element(mut b, p)
+            }
+            return
+        }
+        let (tag, rest) = value.split_once(":") ?? panic("{value} has no kind")
+        b.push(tag.byte_at(0))
+        match tag {
+            "s" | "c" => put_u16_be(mut b, self.utf8(rest.copy())),
+            "e" => {
+                let (kind, name) = rest.split_once(":") ?? panic("{value} has no constant")
+                put_u16_be(mut b, self.utf8(kind.copy()))
+                put_u16_be(mut b, self.utf8(name.copy()))
+            },
+            "@" => {
+                put_u16_be(mut b, self.utf8(rest.copy()))
+                put_u16_be(mut b, 0)
+            },
+            _ => {
+                let kind = match tag {
+                    "J" => "long",
+                    "F" => "float",
+                    "D" => "double",
+                    _ => "int",
+                }
+                put_u16_be(mut b, self.constant([String(kind), rest.copy()], value))
+            },
+        }
+    }
+
+    // `field NAME TYPE FLAGS... [= KIND VALUE]`
+    fn field(mut self, line: String, w: List<String>) {
+        var flags: u16 = 0
+        var constant: u16 = 0
+        for (i, x) in w.enumerate() {
+            if x == "=" {
+                constant = self.constant(w[i + 1..], line)
+                break
+            }
+            if i > 2 {
+                flags |= flag_of(x)
+            }
+        }
+        var f: List<u8> = []
+        put_u16_be(mut f, flags)
+        put_u16_be(mut f, self.utf8(w[1]))
+        put_u16_be(mut f, self.utf8(w[2]))
+        put_u16_be(mut f, if constant == 0 { 0 } else { 1 })
+        if constant != 0 {
+            f.extend(self.attribute("ConstantValue", two_bytes(constant)))
+        }
+        self.fields.push(f)
+    }
+
+    fn end_method(mut self) {
+        var m = self.method.take() ?? panic("`end` outside a method, in {self.name}")
+        for j in m.jumps {
+            let to = m.labels.get(j.to) ?? panic("{self.name}.{m.name} has no label {j.to}")
+            let by = i64.wrap(to) - i64.wrap(j.from)
+            assert(j.wide or (by >= -32768 and by < 32768), "{m.name}: {j.to} is too far for a short jump")
+            let v = u32.wrap(by)
+            let bytes: List<u8> = [u8.wrap(v >> 24), u8.wrap(v >> 16), u8.wrap(v >> 8), u8.wrap(v)]
+            let part = if j.wide { bytes.copy() } else { bytes[2..] }
+            for (i, x) in part.enumerate() {
+                m.bytes[j.at + i] = x
+            }
+        }
+        var attributes: List<List<u8>> = m.attributes.copy()
+        if m.flags & 0x500 == 0 {
+            var c: List<u8> = []
+            put_u16_be(mut c, m.stack)
+            put_u16_be(mut c, m.locals)
+            put_u32_be(mut c, u32.wrap(m.bytes.len()))
+            c.extend(m.bytes)
+            put_u16_be(mut c, u16.wrap(m.catches.len()))
+            for (from, to, handler, kind) in m.catches {
+                for l in [from.copy(), to.copy(), handler.copy()] {
+                    put_u16_be(mut c, u16.wrap(m.labels.get(l) ?? panic("{self.name}.{m.name} has no label {l}")))
+                }
+                put_u16_be(mut c, if kind == "any" { 0 } else { self.one(7, kind) })
+            }
+            put_u16_be(mut c, 0)
+            attributes.push(self.attribute("Code", c))
+        }
+        if not m.annotations.is_empty() {
+            var a: List<u8> = []
+            put_u16_be(mut a, u16.wrap(m.annotations.len()))
+            for x in m.annotations {
+                a.extend(x)
+            }
+            attributes.push(self.attribute("RuntimeVisibleAnnotations", a))
+        }
+        var b: List<u8> = []
+        put_u16_be(mut b, m.flags)
+        put_u16_be(mut b, self.utf8(m.name))
+        put_u16_be(mut b, self.utf8(m.desc))
+        put_u16_be(mut b, u16.wrap(attributes.len()))
+        for a in attributes {
+            b.extend(a)
+        }
+        self.methods.push(b)
+    }
+
+    fn done(mut self) -> List<u8> {
+        assert(self.method == none, "{self.name} ends inside a method")
+        let its_name = self.name.copy()
         let this = self.one(7, its_name)
-        let above = self.one(7, its_parent)
+        let parent = self.above.copy()
+        let above: u16 = if parent == "none" { 0 } else { self.one(7, parent) }
         var kinds: List<u16> = []
-        for i in self.interfaces.copy() { kinds.push(self.one(7, i)) }
-        var b: List<u8> = [0xCA, 0xFE, 0xBA, 0xBE]
-        put_u16_be(mut b, 0)
-        put_u16_be(mut b, 65)
+        for i in self.interfaces.copy() {
+            kinds.push(self.one(7, i))
+        }
+        var attributes = self.attributes.copy()
+        if not self.boots.is_empty() {
+            var all: List<u8> = []
+            put_u16_be(mut all, u16.wrap(self.boots.len()))
+            for x in self.boots {
+                all.extend(x)
+            }
+            attributes.push(self.attribute("BootstrapMethods", all))
+        }
+        var b: List<u8> = [0xCA, 0xFE, 0xBA, 0xBE, 0, 0]
+        put_u16_be(mut b, self.version)
         put_u16_be(mut b, self.next)
         b.extend(self.pool)
-        put_u16_be(mut b, 0x21)
+        put_u16_be(mut b, self.flags)
         put_u16_be(mut b, this)
         put_u16_be(mut b, above)
         put_u16_be(mut b, u16.wrap(kinds.len()))
-        for k in kinds { put_u16_be(mut b, k) }
-        put_u16_be(mut b, 0)
-        put_u16_be(mut b, u16.wrap(self.methods.len()))
-        for m in self.methods { b.extend(m) }
-        put_u16_be(mut b, 0)
+        for k in kinds {
+            put_u16_be(mut b, k)
+        }
+        for part in [self.fields.copy(), self.methods.copy(), attributes] {
+            put_u16_be(mut b, u16.wrap(part.len()))
+            for x in part {
+                b.extend(x)
+            }
+        }
         return b
     }
 }
 
-/// A jar of `classes` and the text files `files`.
-pub fn jar_of(classes: own List<JavaClass>, files: List<(str, str)>) -> List<u8> {
+/// How many places a method's arguments take: two for a `long` or `double`.
+fn argument_places(desc: String) -> u8 {
+    var n: u8 = 0
+    var i: usize = 1
+    while desc.byte_at(i) != b')' {
+        n += if desc.byte_at(i) == b'J' or desc.byte_at(i) == b'D' { 2 } else { 1 }
+        while desc.byte_at(i) == b'[' {
+            i += 1
+        }
+        if desc.byte_at(i) == b'L' {
+            while desc.byte_at(i) != b';' {
+                i += 1
+            }
+        }
+        i += 1
+    }
+    return n
+}
+
+fn new_class(w: List<String>, ops: Map<String, u8>) -> Class {
+    var c = Class { name: w[1].copy(), ops: ops.copy() }
+    var part = String("flags")
+    var flags: u16 = 0
+    for x in w[2..] {
+        if ["extends", "implements", "flags"].any(|k| x == k) {
+            part = x.copy()
+        } else if part == "extends" {
+            c.above = x.copy()
+        } else if part == "implements" {
+            c.interfaces.push(x.copy())
+        } else {
+            flags |= flag_of(x)
+        }
+    }
+    if flags != 0 {
+        // javac marks every class but an interface `super`.
+        c.flags = if flags & 0x200 != 0 { flags | 0x400 } else { flags | 0x20 }
+    }
+    return c
+}
+
+/// Every class and file the text describes, by its path in the jar.
+pub fn files_of(text: String) -> List<(String, List<u8>)> {
+    var ops = Map<String, u8>()
+    for (i, name) in NAMES.split(" ").enumerate() {
+        ops.insert(name.copy(), u8.wrap(i))
+    }
+    var out: List<(String, List<u8>)> = []
+    var c = Class {}
+    var in_class = false
+    var file = String()
+    var body = String()
+    for raw in text.lines() {
+        let line = raw.trim()
+        if not file.is_empty() {
+            if line == "endfile" {
+                out.push((file, body.to_bytes()))
+                file = String()
+                body = String()
+            } else {
+                body.push_str("{raw}\n")
+            }
+            continue
+        }
+        if line.is_empty() or line.starts_with("#") {
+            continue
+        }
+        let w = line.split_whitespace().map(|x| plain(x))
+        if w[0] == "file" {
+            file = w[1].copy()
+        } else if w[0] == "class" {
+            assert(not in_class, "{w[1]} starts inside another class")
+            c = new_class(w, ops)
+            in_class = true
+        } else if not in_class {
+            panic("a line outside a class: {line}")
+        } else if w[0] == "endclass" {
+            out.push(("{c.name}.class", c.done()))
+            in_class = false
+        } else if w[0] == "field" {
+            c.field(line, w)
+        } else if w[0] == "version" {
+            c.version = u16.wrap(number(w[1]))
+        } else if w[0] == "method" {
+            assert(c.method == none, "{w[1]} starts inside another method")
+            var flags: u16 = 0
+            for x in w[3..] {
+                flags |= flag_of(x)
+            }
+            c.method = some(Code { name: w[1].copy(), desc: w[2].copy(), flags: flags })
+        } else if w[0] == "end" {
+            c.end_method()
+        } else if w[0] == "attribute" {
+            let a = c.attribute(w[1], w[2..].map(|x| u8.wrap(number(x))))
+            if let m = mut c.method {
+                m.attributes.push(a)
+            } else {
+                c.attributes.push(a)
+            }
+        } else {
+            c.line(line, w)
+        }
+    }
+    assert(not in_class and file.is_empty(), "the text ends inside a class or a file")
+    return out
+}
+
+/// A jar of the classes and files the text describes.
+pub fn jar_of(text: String) -> List<u8> {
     var w = Writer.new()
-    for (name, text) in files { w.add(String(name), text.to_bytes()) }
-    for c in mut classes { w.add("{c.name}.class", c.bytes()) }
+    for (name, bytes) in files_of(text) {
+        w.add(name, bytes)
+    }
     return w.finish()
 }
