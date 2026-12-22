@@ -128,7 +128,7 @@ int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound
 
 ## world_particles
 
-バニラで通常使われる 32 ブロックの範囲内にパーティクルを表示します。位置は呼び出し元のリージョン内でなければなりません。オプションが必要なパーティクルの種類では `unsupported` を返します。
+バニラで通常使われる 32 ブロックの範囲内にパーティクルを表示します。位置は呼び出し元のリージョン内でなければなりません。オプションのあるパーティクルの種類では `unsupported` を返します。その場合は `particle_show` を使います。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -576,3 +576,28 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | `rate` | `i32` | 1ティックに読む最大ブロック数。1～65,536。1つのワールドの編集とコピーは合わせて 65,536 を分け合います。 |
 
 結果: `i64`. コピーの番号。編集の番号と同じように使います。
+
+## particle_show
+
+バニラのすべての種類のパーティクルを、`/particle` で指定できるオプション付きで表示します。たとえば `minecraft:dust` の色や `minecraft:block` のブロックです。`player` を指定しない場合、位置は呼び出し元のリージョン内でなければなりません。バニラが読み取れない種類やオプション、送信できないアイテムでは `bad_argument`、プラグインが登録したパーティクルの種類では `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 276 | 1.18 | region, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `particle` | `bytes` | 名前のないバイナリ NBT の compound。`type` と、その種類のオプションを `/particle` と同じ形で入れます。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
+| `spread` | [`layout:Vec3`](types.md#vec3) | 各軸方向の広がり。 |
+| `count` | `i32` | パーティクルの数。0 の場合は、`spread` の方向へ `speed` の速さで動くパーティクルを 1 つ表示します。 |
+| `speed` | `f32` | パーティクルの速さ。 |
+| `flags` | [`enum:ParticleFlag`](types.md#particleflag) | `ParticleFlag` のビット、または 0。ほかのビットでは `bad_argument` を返します。 |
+| `player` | [`handle:player`](README.md#handles) | パーティクルを送る唯一のプレイヤー。このリージョンと `world` にいる必要があります。null の場合は 32 ブロック以内、`force` があれば 512 ブロック以内のすべてのプレイヤーに送ります。 ヌルハンドルを指定できます。 |
+
+成功時は 0 を返します。

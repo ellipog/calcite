@@ -128,7 +128,7 @@ Returns 0 on success.
 
 ## world_particles
 
-Shows particles within vanilla's normal 32-block range. The position must be in the calling region. Particle types that need options return `unsupported`.
+Shows particles within vanilla's normal 32-block range. The position must be in the calling region. Particle types with options return `unsupported`: show those with `particle_show`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -576,3 +576,28 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | `rate` | `i32` | The most blocks to read in a tick, from 1 to 65,536. A world's edits and copies share 65,536. |
 
 Result: `i64`. The copy's number, as an edit's.
+
+## particle_show
+
+Shows particles of any vanilla type, with the options `/particle` takes, such as the color of `minecraft:dust` or the block of `minecraft:block`. The position must be in the calling region unless `player` is given. Returns `bad_argument` for a type or options that vanilla doesn't read or an item that can't be sent, and `unsupported` for a particle type that a plugin registered.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 276 | 1.18 | region, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `particle` | `bytes` | A nameless binary NBT compound: `type`, and the type's options, as in `/particle`. |
+| `at` | [`layout:Vec3`](types.md#vec3) | The center. |
+| `spread` | [`layout:Vec3`](types.md#vec3) | The spread along each axis. |
+| `count` | `i32` | How many. With 0, one particle that moves along `spread` at `speed`. |
+| `speed` | `f32` | Their speed. |
+| `flags` | [`enum:ParticleFlag`](types.md#particleflag) | `ParticleFlag` bits, or 0. Other bits return `bad_argument`. |
+| `player` | [`handle:player`](README.md#handles) | The only player to send them to, who must be in this region and in `world`. Null for every player within 32 blocks, or 512 with `force`. May be the null handle. |
+
+Returns 0 on success.

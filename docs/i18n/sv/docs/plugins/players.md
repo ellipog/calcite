@@ -196,7 +196,7 @@ pub fn arrive(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## Ljud och partiklar för en spelare {#sounds-and-particles-for-one-player}
 
-`player_play_sound(player, sound, at, volume, pitch)` och `player_particles(player, particle, at, spread, count, speed)` skickar till bara den spelaren, på en punkt i hens värld, hur långt bort den än är. `world_play_sound` och `world_particles` i [Världar och block](worlds-and-blocks.md#sounds-and-particles) skickar till alla nära en punkt, och felen står där.
+`player_play_sound(player, sound, at, volume, pitch)` och `player_particles(player, particle, at, spread, count, speed)` skickar till bara den spelaren, på en punkt i hens värld, hur långt bort den än är. `world_play_sound` och `world_particles` i [Världar och block](worlds-and-blocks.md#sounds-and-particles) skickar till alla nära en punkt, och felen står där. För en partikel med alternativ, som färgat damm, ger du spelaren till `particle_show`.
 
 ## Utrustningsbonusar {#gear-bonuses}
 

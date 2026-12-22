@@ -14,7 +14,8 @@
 /// budget is stopped and counted as a fault, placed all the same, and at the fault limit the
 /// plugin is disabled, after which nothing is called and the server ticks on. A world with lamps
 /// in two regions, recorded as they tick randomly with a wisp beside each, replays the same on
-/// one worker and on four.
+/// one worker and on four. A pad's `tick` shows a block's particles and an item's, which are the
+/// ones `/particle` sends, without the item codecs being made again (CAL-2852).
 module test.plugin_block_callbacks
 
 import plugin.abi_v1.{REGISTRY_BLOCK}
@@ -27,9 +28,10 @@ import plugin.wasm_sidecar.{locate}
 import protocol.ids.{packet_names}
 import protocol.common.{ClientInformation, ServerboundClientInformation, ServerboundCustomPayload}
 import protocol.configuration.{ServerboundSelectKnownPacks}
-import protocol.play.{ClientboundLevelChunkWithLight, ServerboundAttack, ServerboundInteract, ServerboundPlayerAction, ServerboundUseItemOn}
+import protocol.play.{ClientboundLevelChunkWithLight, ClientboundLevelParticles, ServerboundAttack, ServerboundInteract, ServerboundPlayerAction, ServerboundUseItemOn}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
+import registry.components.{ItemCodecs}
 import pack.resources.{KnownPack}
 import nbt.tag.{Tag}
 import resources.identifier.{Identifier}
@@ -57,9 +59,9 @@ const SEEDS: i64 = 7919
 
 const TICKER: str = #"
 import calcite.block_instances.{BlockIdentity}
-import calcite.{BLOCK_CALLBACK_TICK, BLOCK_TICK_CALL_SIZE, BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockPos, BlockTickCall, BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, CooldownOut, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, GlobalCtx, LOG_LEVEL_INFO, NetCtx, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_COMBAT_OP_INVULNERABILITY, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, RegionCtx, Vec3, World}
-import calcite.attrs.{block, entity, override, plugin}
-import calcite.kit.{Part, matches_target}
+import calcite.{BLOCK_CALLBACK_TICK, BLOCK_TICK_CALL_SIZE, BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockPos, BlockTickCall, BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, CooldownOut, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, GlobalCtx, LOG_LEVEL_INFO, Location, NetCtx, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_COMBAT_OP_INVULNERABILITY, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, RegionCtx, Vec3, World}
+import calcite.attrs.{block, entity, on, override, plugin}
+import calcite.kit.{Event, Part, matches_target}
 import std.bytes.{put_f32_le, put_u32_le, u32_le}
 import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
 
@@ -69,6 +71,8 @@ pub struct Ticker {
     jelly: Jelly
     spinner: Spinner
     namesake: Namesake
+    pad: Pad
+    teleported: Teleported
     wisp: Wisp
     counter: Counter
     mover: Mover
@@ -214,6 +218,35 @@ fn namesake_break(ctx: RegionCtx, call: BlockBreakCall) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "namesake break {call.x} {call.y} {call.z}")
 }
 
+@block("ticker:pad", template: "minecraft:stone", on_place: "pad_place", on_tick: "pad_tick")
+pub struct Pad {}
+
+fn pad_place(_ctx: RegionCtx, _call: BlockPlaceCall) -> u32 ! AbiError {
+    return 2
+}
+
+// Shows its particles, then sends Steve up three blocks where he stands on it.
+fn pad_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
+    let world = World { raw: call.world }
+    let at = Vec3 { x: f64(call.x) + 0.5, y: f64(call.y) + 1.0, z: f64(call.z) + 0.5 }
+    let spread = Vec3 { x: 0.25, y: 0.5, z: 0.75 }
+    for shown in ["\{type:'minecraft:block',block_state:'minecraft:stone'\}", "\{type:'minecraft:item',item:\{id:'minecraft:diamond_sword',components:\{'minecraft:damage':5\}\}\}"] {
+        try ctx.particle_show(world, nbt(shown), at, spread, 3, 0.125f32, 0, none)
+    }
+    let steve = try ctx.player_by_name("Steve")
+    let here = try ctx.player_location(steve)
+    let above = here.x == at.x and here.y == at.y and here.z == at.z
+    if above { try ctx.entity_teleport(try ctx.player_entity(steve), Location { world: call.world, x: at.x, y: at.y + 3.0, z: at.z }) }
+    try ctx.log(LOG_LEVEL_INFO, "pad {above}")
+    return 0
+}
+
+// With an event to call back for, what the pad showed is sent before Steve is teleported.
+@on("player_teleport")
+fn teleported(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "teleported")
+}
+
 @entity("ticker:wisp", on_tick: "wisp_tick", on_interact: "wisp_interact")
 pub struct Wisp {
     pub width: f32 = 0.5f32
@@ -320,6 +353,7 @@ struct States {
     jelly: u32
     spinner: u32
     namesake: u32
+    pad: u32
     counter: u32
 }
 
@@ -493,6 +527,63 @@ fn counter_sync(v: Vanilla, dir: String, host: own PluginHost, state: u32, chest
     rig.tick_n(2)
     let reset = said(mut rig)
     check(reset.faults.is_empty() and reset.starting("counter ") == [String("counter 9 0"), String("counter 9 1")], "replaced counter kept its identity: {reset.shown()}")
+    stopped(mut rig)
+}
+
+// The item codecs the server's plugins read, which are others once the server makes its own again.
+fn plugin_codecs(server: Network) -> Shared<ItemCodecs> {
+    let d = server.driver.value else panic("no plugins")
+    return d.host.bindings.items.copy() ?? panic("no item codecs")
+}
+
+fn particles_sent(rig: Rig, at: usize) -> List<List<u8>> {
+    var out = List<List<u8>>()
+    for (id, body) in rig.clients[at].play_bytes! {
+        if id == ClientboundLevelParticles.id(State.Play) { out.push(body.copy()) }
+    }
+    return out
+}
+
+// The pad's particles against `/particle`'s: sent once the level's blocks have ticked, and, where
+// its tick teleports Steve, while they still tick and the item codecs are lent out.
+fn pad_particles(v: Vanilla, dir: String, host: own PluginHost, state: u32) {
+    let net = Net.new()!
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world-pad"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    rig.tick_n(20)
+    let steve = rig.join(String("Steve"))
+    rig.tick_n(5)
+    rig.clients[steve].play_bytes = some([])
+    for what in ["block\{block_state:'minecraft:stone'\}", "item\{item:\{id:'minecraft:diamond_sword',components:\{'minecraft:damage':5\}\}\}"] {
+        rig.console("particle minecraft:{what} 2.5 -59 2.5 0.25 0.5 0.75 0.125 3")
+    }
+    rig.tick()
+    rig.settle()
+    let vanilla = particles_sent(rig, steve)
+    check(vanilla.len() == 2, "/particle sent {vanilla.len()} packets")
+    let made = plugin_codecs(rig.server)
+    for above in [false, true] {
+        if above {
+            rig.console("tp Steve 2.5 -59 2.5")
+            rig.accept_pending(steve)
+            rig.tick()
+        }
+        _ = said(mut rig)
+        rig.clients[steve].play_bytes = some([])
+        set(mut rig, 2, -60, 2, state)
+        rig.tick_n(4)
+        rig.settle()
+        let got = said(mut rig)
+        let told = if above { "pad true; teleported" } else { "pad false" }
+        check(got.lines.join("; ") == told and got.faults.is_empty(), "the pad: {got.shown()}")
+        check(particles_sent(rig, steve) == vanilla, "the pad's particles aren't /particle's, Steve on it: {above}: {particles_sent(rig, steve)}, not {vanilla}")
+        let now = plugin_codecs(rig.server)
+        check(unsafe { addr_of(now.value) == addr_of(made.value) }, "the item codecs were made again for the pad's particles, Steve on it: {above}")
+        set(mut rig, 2, -60, 2, 0)
+    }
     stopped(mut rig)
 }
 
@@ -858,13 +949,17 @@ fn exercise(dir: String, runtime: String) {
         let attacked = without_plugin(v.copy(), join(dir.copy(), "without-plugin-attacked"), true)
         check(control == attacked, "without a plugin, attack or damage changed the next entity ID or seed: {control} vs {attacked}")
     }
-    let s = States { lamp: state_of(host, "ticker:lamp"), jelly: state_of(host, "ticker:jelly"), spinner: state_of(host, "ticker:spinner"), namesake: state_of(host, "ticker:wisp"), counter: state_of(host, "ticker:counter") }
+    let s = States { lamp: state_of(host, "ticker:lamp"), jelly: state_of(host, "ticker:jelly"), spinner: state_of(host, "ticker:spinner"), namesake: state_of(host, "ticker:wisp"), pad: state_of(host, "ticker:pad"), counter: state_of(host, "ticker:counter") }
     live(v.copy(), dir.copy(), host, s, wasm)
 
     var sync_host = host_for(dir.copy(), String("counter-sync"), wasm, 5000, false, false)
     sync_host.bind_registries(v.registries.copy())
     let chest_state = state_of(sync_host, "ticker:chest_counter")
     counter_sync(v.copy(), dir.copy(), sync_host, s.counter, chest_state)
+
+    var shower = host_for(dir.copy(), String("pad"), wasm, 5000, false, false)
+    shower.bind_registries(v.registries.copy())
+    pad_particles(v.copy(), dir.copy(), shower, s.pad)
 
     var maker = host_for(dir.copy(), String("lamps"), wasm, 5000, false, false)
     maker.bind_registries(v.registries.copy())
@@ -901,7 +996,7 @@ fn exercise(dir: String, runtime: String) {
         same_lines(lines.copy(), again, "replayed on {threads} workers against the recording")
         check(regions.len() == 2 and regions[0] != none and regions[1] != none and regions[0] != regions[1], "on {threads} workers the wisps are in regions {regions}")
     }
-    println("{runtime}: placed, ticked, told of a neighbour, ticked randomly, used, broken, a wisp ticked and used, faults counted to the limit, and replayed alike on 1 and 4 workers")
+    println("{runtime}: placed, ticked, told of a neighbour, ticked randomly, used, broken, a wisp ticked and used, a pad's particles sent, faults counted to the limit, and replayed alike on 1 and 4 workers")
 }
 
 pub fn main() {
@@ -917,7 +1012,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            check(build_plugin(dir.copy(), ID, String(TICKER), "\"registries\", \"modded_clients\", \"world_write\", \"providers\"", runtime == "wasm"), String("building ticker needs calx"))
+            check(build_plugin(dir.copy(), ID, String(TICKER), "\"registries\", \"modded_clients\", \"world_write\", \"providers\", \"events\"", runtime == "wasm"), String("building ticker needs calx"))
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!

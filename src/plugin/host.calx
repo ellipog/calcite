@@ -30,10 +30,12 @@ import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
-import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_LIVE, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_TRADES}
+import plugin.item_stacks.{checked_stack}
+import plugin.particles.{read_particle}
 import plugin.loot.{LOOT_OPS, LootFallback, loot_answer, loot_target}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
@@ -122,6 +124,10 @@ pub const LOG_LINES: usize = 128
 // Charge staged data separately from the guest heap. Even an empty send needs
 // list capacity, an entry and allocator headers.
 pub const EFFECT_BYTES: usize = 8 * 1048576
+
+/// The same for a load, as the server starts or the plugin is reloaded: a mod the size of Create
+/// has 32,000 block states, 256 bytes each before their shapes, and 1,500 registry entries.
+pub const LOAD_EFFECT_BYTES: usize = 64 * 1048576
 const EFFECT_OVERHEAD: usize = 256
 /// What a call of a plugin with the `live` capability can use in their place. Its live calls
 /// change the world at once, and it may register a whole mod's blocks and items as it loads.
@@ -869,7 +875,13 @@ impl Fare {
 
 pub enum PacketFx {
     Sound(String, f32, f32)
-    Particles(String, Vec3, i32, f32)
+    // A particle type, its options (`End` for none), spread, count and speed, and whether it's forced.
+    Particles(String, Tag, Vec3, i32, f32, bool)
+}
+
+// Whether particles can be sent `count` at once, spread this far, at `speed`.
+fn valid_burst(spread: Vec3, count: i32, speed: f32) -> bool {
+    return count >= 0 and speed.is_finite() and speed >= 0.0f32 and f32.nearest(spread.x).is_finite() and f32.nearest(spread.y).is_finite() and f32.nearest(spread.z).is_finite()
 }
 
 /// The longest host name `player_transfer` takes, in bytes: the packet's string limit.
@@ -1394,19 +1406,8 @@ fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
 
 fn checked_result(tag: Tag, bindings: Bindings, depth: i32) -> Tag ! i32 {
     let codecs = bindings.items.copy() ?? bindings.text_codecs.copy() else fail STATUS_WRONG_PHASE
-    let Tag.Compound(raw) = tag else fail STATUS_BAD_ARGUMENT
-    if let Tag.Compound(patch) = raw.find("components") {
-        for (key, _) in patch {
-            if codecs.value.wire_only(key) { fail STATUS_BAD_ARGUMENT }
-        }
-    }
-    let stack = codecs.value.stack(tag, false) else fail STATUS_BAD_ARGUMENT
-    if strict_error(codecs.value, stack.copy()) != none or not stack.fits_depth(MAX_DEPTH - depth) or not codecs.value.fits_in_save(stack, depth) {
-        fail STATUS_BAD_ARGUMENT
-    }
-    if let data = codecs.value.component(stack.copy(), String(CUSTOM_DATA)) {
-        if has_marker(data) { fail STATUS_BAD_ARGUMENT }
-    }
+    let stack = try checked_stack(tag, codecs.value)
+    if not stack.fits_depth(MAX_DEPTH - depth) or not codecs.value.fits_in_save(stack, depth) { fail STATUS_BAD_ARGUMENT }
     return stack
 }
 
@@ -2092,7 +2093,8 @@ pub struct CoreState {
     // Host-owned until collect_effects takes the box, including on failure.
     effects: u64 = 0
     effect_left: usize = 0
-    effect_budget: usize = 0
+    // What `effect_left` started the invocation at.
+    effect_most: usize = 0
     // The token of the invocation running now, or 0 between calls.
     live: u64 = 0
     serial: u32 = 0
@@ -2219,10 +2221,10 @@ impl CoreState {
         let token = CtxToken.make(scope, load, self.serial, 0)
         self.live = token.raw
         if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
-        let budget = if wide { LIVE_EFFECT_BYTES } else { EFFECT_BYTES }
-        self.scratch_left = budget
-        self.effect_left = budget
-        self.effect_budget = budget
+        // What a live call writes adds up over the whole of it, and a load registers a mod's content.
+        self.scratch_left = if wide { LIVE_EFFECT_BYTES } else { EFFECT_BYTES }
+        self.effect_most = if wide { LIVE_EFFECT_BYTES } else if load { LOAD_EFFECT_BYTES } else { EFFECT_BYTES }
+        self.effect_left = self.effect_most
         if not self.input.is_empty() { self.input.clear() }
         if not input.is_empty() { self.input.extend(input) }
         if not self.out.is_empty() { self.out.clear() }
@@ -2518,7 +2520,7 @@ pub unsafe fn services_at(addr: u64) -> Box<ServiceHost> {
 pub fn reserved_only(addr: u64) -> usize? {
     if addr == 0 { return some(0) }
     let s = unsafe { state_at(addr) }
-    let reserved = if s.value.effects == 0 { some(s.value.effect_budget - s.value.effect_left) } else { none }
+    let reserved = if s.value.effects == 0 { some(s.value.effect_most - s.value.effect_left) } else { none }
     unsafe { _ = s.into_ptr() }
     return reserved
 }
@@ -2551,7 +2553,7 @@ pub fn collect_effects(addr: u64, keep: bool) -> Effects {
         if keep { result = e.value.copy() }
         else { result.reload_registration_rejected = e.value.reload_registration_rejected }
     }
-    if keep { result.reserved = s.value.effect_budget - s.value.effect_left }
+    if keep { result.reserved = s.value.effect_most - s.value.effect_left }
     unsafe { _ = s.into_ptr() }
     return result
 }
@@ -3189,13 +3191,13 @@ impl CoreHost {
     }
 
     fn queue_particles(self, player: AbiHandle?, world: AbiHandle, particle: AbiHandle, at: Vec3, spread: Vec3, count: i32, speed: f32) -> i32 {
-        if count < 0 or not speed.is_finite() or speed < 0.0f32 or not f32.nearest(spread.x).is_finite() or not f32.nearest(spread.y).is_finite() or not f32.nearest(spread.z).is_finite() { return STATUS_BAD_ARGUMENT }
+        if not valid_burst(spread, count, speed) { return STATUS_BAD_ARGUMENT }
         let name = self.entry_name(particle, REGISTRY_PARTICLE_TYPE) else return STATUS_BAD_HANDLE
         match name.trim_prefix("minecraft:") {
             "block" | "block_marker" | "falling_dust" | "dust_pillar" | "block_crumble" | "geyser" | "geyser_plume" | "geyser_base" | "geyser_poof" | "dragon_breath" | "dust" | "dust_color_transition" | "effect" | "instant_effect" | "entity_effect" | "tinted_leaves" | "flash" | "item" | "vibration" | "trail" | "shriek" | "sculk_charge" | "current_down" | "bubble_column_up" => return STATUS_UNSUPPORTED,
             _ => {},
         }
-        return self.queue_fx(player, world, at, PacketFx.Particles(name.copy(), spread, count, speed), name.len())
+        return self.queue_fx(player, world, at, PacketFx.Particles(name.copy(), Tag.End, spread, count, speed, false), name.len())
     }
 
     fn inventory_player(self, inventory: AbiHandle) -> u64 ! i32 {
@@ -6697,6 +6699,26 @@ impl HostV1 for CoreHost {
         return self.queue_particles(none, world, particle, at, spread, count, speed)
     }
 
+    fn particle_show(mut self, ctx: CtxToken, world: AbiHandle, particle: List<u8>, at: Vec3, spread: Vec3, count: i32, speed: f32, flags: u32, player: AbiHandle) -> i32 {
+        if not valid_burst(spread, count, speed) { return STATUS_BAD_ARGUMENT }
+        let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
+        let given = match read_particle(particle, codecs.value) {
+            ok(p) => p,
+            err(status) => return status,
+        }
+        var only: AbiHandle? = none
+        if player.raw != 0 {
+            if not world.is(HANDLE_WORLD) or not player.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+            let p = match self.local_player(player, require_entity: true) {
+                ok(v) => v,
+                err(status) => return status,
+            }
+            if p.info.world != world.raw { return STATUS_BAD_ARGUMENT }
+            only = some(player)
+        }
+        return self.queue_fx(only, world, at, PacketFx.Particles(given.name.copy(), given.options.copy(), spread, count, speed, (flags & PARTICLE_FLAG_FORCE) != 0), given.name.len() + given.size)
+    }
+
     fn player_play_sound(mut self, ctx: CtxToken, player: AbiHandle, sound: AbiHandle, at: Vec3, volume: f32, pitch: f32) -> i32 {
         return self.queue_sound(some(player), AbiHandle { raw: 0 }, sound, at, volume, pitch)
     }
@@ -8276,8 +8298,9 @@ impl HostV1 for CoreHost {
         if mob { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         let (states, worlds) = self.virtual_limits()
+        let items = self.item_codecs()
         var h = unsafe { services_at(at) }
-        let status = h.value.stage_virtual_create(token, kind, spec, states, worlds, mut out)
+        let status = h.value.stage_virtual_create(token, kind, spec, states, worlds, items, mut out)
         unsafe { _ = h.into_ptr() }
         return status
     }
@@ -8287,8 +8310,9 @@ impl HostV1 for CoreHost {
         if mob { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         let (states, worlds) = self.virtual_limits()
+        let items = self.item_codecs()
         var h = unsafe { services_at(at) }
-        let status = h.value.stage_virtual_update(token, object, spec, states, worlds)
+        let status = h.value.stage_virtual_update(token, object, spec, states, worlds, items)
         unsafe { _ = h.into_ptr() }
         return status
     }

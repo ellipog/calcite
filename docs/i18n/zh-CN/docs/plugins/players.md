@@ -196,7 +196,7 @@ pub fn arrive(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 只发给一名玩家的声音和粒子 {#sounds-and-particles-for-one-player}
 
-`player_play_sound(player, sound, at, volume, pitch)` 和 `player_particles(player, particle, at, spread, count, speed)` 只发送给该玩家，位置是其所在世界中的一个点，无论距离多远。[世界和方块](worlds-and-blocks.md#sounds-and-particles)中的 `world_play_sound` 和 `world_particles` 发送给某个点附近的所有人，错误也列在那里。
+`player_play_sound(player, sound, at, volume, pitch)` 和 `player_particles(player, particle, at, spread, count, speed)` 只发送给该玩家，位置是其所在世界中的一个点，无论距离多远。[世界和方块](worlds-and-blocks.md#sounds-and-particles)中的 `world_play_sound` 和 `world_particles` 发送给某个点附近的所有人，错误也列在那里。要显示带选项的粒子，例如彩色粉尘，请将该玩家传给 `particle_show`。
 
 ## 装备加成 {#gear-bonuses}
 

@@ -7,7 +7,7 @@ description: Plugin-ABI-et calcite_v1, generert fra den felles definisjonen i pl
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
-Versjon 1.18 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
+Versjon 1.19 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
 
 Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (som kjører direkte på maskinen) bruker hosttabellen de får gjennom `calcite_v1_bind`. WASM-plugins importerer de samme funksjonene fra modulen `calcite_v1`. Argumentene er enkle C- og WASM-verdier som heltall, flyttall, 64-biters handles, et konteksttoken og par av pekere og lengder som viser til pluginens eget minne.
 
@@ -144,8 +144,8 @@ Et handle er en `u64` med plassindeksen i bit 0–31, generasjonen til plassen i
 | `plugin_events` | 10 | 1.0 | Hendelser som én plugin definerer og utløser, og som andre plugins abonnerer på. Dette støttes av native plugins og WebAssembly-plugins. Det støttes ikke i andre kjøremiljøer. |
 | `management_rpc` | 11 | 1.0 | Metoder en plugin legger til i administrasjonsserverens JSON-RPC-API. |
 | `resource_packs` | 12 | 1.8 | Ressurspakker en plugin publiserer mens serveren kjører, og som spillerne laster ned fra serverens egen port eller fra adressen driftsansvarlig har satt. |
-| `live` | 13 | 1.18 | En live-instans: minne som varer mellom pluginens kall, unntatt dem for worldgen og råpakker, og funksjoner som leser og endrer verdenen med en gang. Bare for native plugins. |
-| `feature_types` | 14 | 1.18 | Feature-typer fra pluginen som datapacks kan bruke i verdensgenereringen. Et native-bibliotek i `trusted-plugins` har dette også, men ikke `worldgen`. |
+| `live` | 13 | 1.19 | En live-instans: minne som varer mellom pluginens kall, unntatt dem for worldgen og råpakker, og funksjoner som leser og endrer verdenen med en gang. Bare for native plugins. |
+| `feature_types` | 14 | 1.19 | Feature-typer fra pluginen som datapacks kan bruke i verdensgenereringen. Et native-bibliotek i `trusted-plugins` har dette også, men ikke `worldgen`. |
 
 ## Rettigheter {#capabilities}
 
@@ -181,7 +181,7 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `mine_from_origin` | 25 | nei | Lar `try_break_as_player` nå blokker utenfor vanlig rekkevidde inntil 16 blokker fra den opprinnelige blokken. Krever også `mine_as_player`. Med `require-trusted-plugins=true` må begge rettighetene gis eksplisitt, også til klarerte plugins. |
 | `mining_observer` | 26 | nei | Les en avgrenset historikk over utvinning og blokker vist i nærheten. I streng modus må også klarerte pluginer ha uttrykkelig tillatelse. |
 | `visibility_control` | 27 | nei | Styr midlertidig strengere synlighet for en spiller i regionen. I streng modus må også klarerte pluginer ha uttrykkelig tillatelse. |
-| `live` | 28 | nei | Ta vare på minne mellom kall, og endre alle verdener, entiteter og spillere med en gang, på servertråden og uten tick-budsjett. En plugin som får dette og ikke er native, eller er bygd med en SDK fra før 1.18, lastes ikke. |
+| `live` | 28 | nei | Ta vare på minne mellom kall, og endre alle verdener, entiteter og spillere med en gang, på servertråden og uten tick-budsjett. En plugin som får dette og ikke er native, eller er bygd med en SDK fra før 1.19, lastes ikke. |
 
 ### Importer etter rettighet {#imports-by-capability}
 

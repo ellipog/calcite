@@ -196,7 +196,7 @@ pub fn arrive(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## Sounds and particles for one player
 
-`player_play_sound(player, sound, at, volume, pitch)` and `player_particles(player, particle, at, spread, count, speed)` send to that player alone, at a point in their world, however far away it is. `world_play_sound` and `world_particles` in [Worlds and blocks](worlds-and-blocks.md#sounds-and-particles) send to everyone near a point, and list the errors.
+`player_play_sound(player, sound, at, volume, pitch)` and `player_particles(player, particle, at, spread, count, speed)` send to that player alone, at a point in their world, however far away it is. `world_play_sound` and `world_particles` in [Worlds and blocks](worlds-and-blocks.md#sounds-and-particles) send to everyone near a point, and list the errors. For a particle with options, such as colored dust, give `particle_show` the player.
 
 ## Gear bonuses
 

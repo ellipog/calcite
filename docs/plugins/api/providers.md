@@ -218,7 +218,7 @@ A feature type of the plugin's. The claim's target is the type's ID, such as `cr
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
-| 15 | 1.18 | worldgen | `feature_types` | yes |
+| 15 | 1.19 | worldgen | `feature_types` | yes |
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |

@@ -240,7 +240,7 @@ description: calcite_v1 的枚举及批量记录布局。
 | `append` | 2 | 追加到文件末尾。 |
 | `delete` | 3 | 删除文件。 |
 | `list` | 4 | 列出目录中的名称，每行一个。 |
-| `entries` | 5 | 按名称列出文件夹中的内容，每行一项：以字节为单位的大小（文件夹为 -1）、自 1970 年以来以毫秒计的最后修改时间，以及名称，之间以空格分隔。不包括链接。自 1.18 起。 |
+| `entries` | 5 | 按名称列出文件夹中的内容，每行一项：以字节为单位的大小（文件夹为 -1）、自 1970 年以来以毫秒计的最后修改时间，以及名称，之间以空格分隔。不包括链接。自 1.19 起。 |
 
 ### PackSource
 
@@ -313,7 +313,7 @@ description: calcite_v1 的枚举及批量记录布局。
 | `reload` | 9 | 插件已热重载：新版的 `calcite_v1_on_load` 成功运行，且新版已经接管。目标为 0，输入是用 UTF-8 编码的旧版本号。 |
 | `rpc` | 10 | 管理服务器客户端调用了通过 `rpc_register` 注册的方法。目标是方法句柄，输入是请求的 `params` JSON 文本，没有参数时为空。用 `invocation_output` 设置的结果是 JSON 文本，未设置时回复 `null`。负状态码返回错误 -32603，将最多 1 KiB 的输出文本作为 `data`，与服务失败一样不算故障。发生 panic 或因预算耗尽而停止时，返回同一错误但不带 `data`。 |
 | `callback` | 11 | 自定义方块、物品或实体类型的回调，是其 `callbacks` 列出的一项，在注册该类型的插件上调用。目标是该类型的注册表条目句柄。输入先是回调的位，即 `BlockCallback`、`ItemCallback` 或 `EntityCallback` 之一，以小端序 u32 表示，然后是该回调指定的布局。它在刻线程上、在方块或实体所在的区域内运行，使用刻预算：`use`、`before_break`、`break` 和 `interact` 在玩家操作时调用，实体的 `tick` 及随后的 `physics` 在其回合结束时调用，`hurt` 在战斗链之后调用，方块的 `neighbor`、`place`、`tick` 和 `random_tick` 在引发它们的步骤结束时按引发顺序调用。它可以读取和设置所在区域的方块。回答为空；或者，`use`、`fall_on`、`before_break`、`interact`、`finish` 和 `release` 回答一个字节，1 表示插件已处理，不再运行模板自身逻辑；`drops`、`pick`、`stacked_on` 和 `stacked_on_me` 回答物品堆；`hurt` 回答一个字节，1 表示接受该次攻击；`physics` 回答一个 `Vec3`；`neighbor`、`tick`、`random_tick` 和 `place` 回答小端序 u32 延迟（1 至 72000 刻），若届时该方块仍是该状态，则在其位置安排一次刻。其他任何回答都算失败，失败的调用不再产生任何效果。 |
-| `dialog` | 12 | 玩家对虚拟对话框的首次有效回答仅发送给拥有该对话框的插件，并在客户端预算内处理。目标是虚拟对象句柄。输入是一个 NBT 复合标签，包含 `player`（Long 类型的玩家句柄）、`button`（从 0 开始编号的 Int）和 `fields`（由不可信 String 组成的复合标签）。返回值是状态，而不是数据包。 |
+| `dialog` | 12 | 玩家对虚拟对话框的首次有效回答仅发送给拥有该对话框的插件，并在客户端预算内处理。目标是虚拟对象句柄。输入是一个 NBT 复合标签，包含 `player`（Long 类型的玩家句柄）、`button`（从 0 开始编号的 Int）和 `fields`（按名称列出对话框输入项的复合标签：文本框为不可信的 String，选项为所选 ID 的 String，复选框为 0 或 1 的 Byte，滑块为 Float）。返回值是状态，而不是数据包。 |
 | `service_undo` | 13 | 已启用通知的服务调用被撤销。最外层调用结束后，通知会在原调用的作用域内发出，并携带原服务句柄和输入。 |
 | `frame` | 14 | 此插件通过 `connection_translate` 接管的连接上的原始协议帧，或其关闭或登录获准通知。`target` 打包了协议状态（`target & 0xFF`）、`FrameDirection`（`(target >> 8) & 0xFF`：0 为发往服务端，1 为发往客户端，2 为关闭，3 为获准）以及线上包 ID（`target >> 16`，`closed` 和 `accepted` 时为 0）。输入（`packet_read` 或 `invocation_input`）为不含长度与包 ID 的包体，`closed` 时为空，`accepted` 时为最终 NBT 档案。可用 `packet_cancel` 丢弃、`packet_replace` 保留原 ID 替换包体、`frame_replace` 同时替换 ID 与包体、`frame_emit` 向任意方向额外发送帧（`accepted` 时仅限 `clientbound`）。`closed` 调用只读。若 `frame` 调用失败，Calcite 按失败即关闭断开客户端。 |
 | `live` | 15 | 对插件的 live 实例的一次调用。目标是一个 `LiveCall`，输入由该调用规定。 |
@@ -422,6 +422,14 @@ description: calcite_v1 的枚举及批量记录布局。
 | `cancellable` | 1 | 处理程序可以取消该事件。没有此位时，`event_cancel` 返回 `denied`。即便如此，`player_break_check` 或 `block_break_check` 中的否决也不可撤销。 |
 | `writable` | 2 | 处理程序至少可以修改一个字段。`event_set_field` 仍可能拒绝其他字段，例如已经生成了部分掉落物的 `block_break` 的 `drops`。 |
 | `cancelled` | 4 | 该事件目前已被取消，与 `event_cancelled` 一致。 |
+
+### ParticleFlag
+
+`particle_show` 显示粒子的方式。 位集合。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `force` | 1 | 与 `/particle` 的 `force` 相同：最远 512 格，调低了粒子效果的玩家也能看到。没有此位时，客户端不显示 32 格以外的粒子。 |
 
 ### BlockCallback
 

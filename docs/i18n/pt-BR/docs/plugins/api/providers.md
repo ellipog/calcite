@@ -218,7 +218,7 @@ Um tipo de característica do plugin. O alvo da reivindicação é o ID do tipo,
 
 | ID | Desde | Escopo | Recurso | Exclusivo |
 | --- | --- | --- | --- | --- |
-| 15 | 1.18 | worldgen | `feature_types` | sim |
+| 15 | 1.19 | worldgen | `feature_types` | sim |
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |

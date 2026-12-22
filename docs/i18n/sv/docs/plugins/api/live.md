@@ -15,7 +15,7 @@ Tar ett återanrop som pluginens block har att få, som dess egna ändringar ors
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 276 | 1.18 | live | `live` | `live` | versionstålig |
+| 277 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_event(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -29,7 +29,7 @@ Blocktillståndet på en position. Ger `not_found` när dess chunk inte är fär
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.18 | live | `live` | `live` | versionstålig |
+| 278 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_block_get(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
@@ -50,7 +50,7 @@ Alla blocktillstånd i en låda på högst 4 096 block. Ger `not_found` när en 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.18 | live | `live` | `live` | versionstålig |
+| 279 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -69,7 +69,7 @@ Sätter blocktillståndet på en position som vanillas `setBlock` gör med `flag
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.18 | live | `live` | `live` | versionstålig |
+| 280 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_block_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t flags);
@@ -92,7 +92,7 @@ Bryter blocket på en position som vanillas `destroyBlock` gör, med partiklar o
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.18 | live | `live` | `live` | versionstålig |
+| 281 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_block_break(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t drop);
@@ -114,7 +114,7 @@ Meddelar blocken omkring en position, eller klienter, att den har ändrats.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.18 | live | `live` | `live` | versionstålig |
+| 282 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_block_update(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side, uint32_t source);
@@ -138,7 +138,7 @@ En redstonesignal på en position, 0 till 15.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.18 | live | `live` | `live` | versionstålig |
+| 283 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_signal(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side);
@@ -161,7 +161,7 @@ Sätter redstonesignalerna som ett av pluginens block ger från och med nu, i st
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.18 | live | `live` | `live` | versionstålig |
+| 284 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_signal_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t weak, uint32_t strong, int32_t analog);
@@ -185,7 +185,7 @@ Schemalägger en tick för blocket på en position, som `scheduleTick` gör. En 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.18 | live | `live` | `live` | versionstålig |
+| 285 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_tick_schedule(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t delay, int32_t priority);
@@ -208,7 +208,7 @@ Sparade data för blockentiteten på en position. Ger `not_found` när det inte 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.18 | live | `live` | `live` | versionstålig |
+| 286 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_block_entity_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -229,7 +229,7 @@ Sätter data för blockentiteten på en position. Typen och platsen förblir som
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.18 | live | `live` | `live` | versionstålig |
+| 287 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
@@ -253,7 +253,7 @@ Hur långt en chunk är laddad. Bitar: 1 färdigladdad, 2 dess block tickar, 4 d
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 287 | 1.18 | live | `live` | `live` | versionstålig |
+| 288 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -273,7 +273,7 @@ Alla öppna världar, Övervärlden först.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 288 | 1.18 | live | `live` | `live` | versionstålig |
+| 289 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -287,7 +287,7 @@ En världs tid, väder och höjd.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 289 | 1.18 | live | `live` | `live` | versionstålig |
+| 290 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_world(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -305,7 +305,7 @@ Det första blocket eller den första vätskan som en linje möter, som `Level.c
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 290 | 1.18 | live | `live` | `live` | versionstålig |
+| 291 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_clip(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
@@ -327,7 +327,7 @@ Hur långt en låda kan röra sig, som `Entity.collideBoundingBox` säger: mot b
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 291 | 1.18 | live | `live` | `live` | versionstålig |
+| 292 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_collide(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* motion_ptr, size_t motion_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -348,7 +348,7 @@ Skickar en nivåhändelse, `levelEvent`, till spelarna nära en position.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.18 | live | `live` | `live` | versionstålig |
+| 293 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_level_event(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t event, int32_t data, uint64_t except);
@@ -372,7 +372,7 @@ Visar hur långt ett block är brutet, `destroyBlockProgress`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.18 | live | `live` | `live` | versionstålig |
+| 294 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_destroy_progress(uint64_t ctx, uint64_t world, int32_t breaker, int32_t x, int32_t y, int32_t z, int32_t progress);
@@ -395,7 +395,7 @@ Spelar upp ett ljud på en position för spelarna nära den, som `Level.playSoun
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.18 | live | `live` | `live` | versionstålig |
+| 295 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_sound(uint64_t ctx, uint64_t world, uint64_t sound, uint32_t source, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, uint64_t except);
@@ -419,7 +419,7 @@ Visar partiklar, som `ServerLevel.sendParticles` gör.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 295 | 1.18 | live | `live` | `live` | versionstålig |
+| 296 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, float speed, int32_t count, uint32_t far, uint64_t only);
@@ -444,7 +444,7 @@ Meddelar sculk-sensorer och andra lyssnare en spelhändelse.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.18 | live | `live` | `live` | versionstålig |
+| 297 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_game_event(uint64_t ctx, uint64_t world, const uint8_t* event_ptr, size_t event_len, const uint8_t* at_ptr, size_t at_len, uint64_t entity);
@@ -465,7 +465,7 @@ Utlöser en explosion, som `Level.explode` gör.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 297 | 1.18 | live | `live` | `live` | versionstålig |
+| 298 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_explode(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len);
@@ -489,7 +489,7 @@ Det som ett block släpper, `Block.getDrops`, utan att bryta det.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 298 | 1.18 | live | `live` | `live` | versionstålig |
+| 299 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_drops(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -513,7 +513,7 @@ Slår en loot-tabell.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 299 | 1.18 | live | `live` | `live` | versionstålig |
+| 300 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_loot(uint64_t ctx, uint64_t world, const uint8_t* table_ptr, size_t table_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -535,7 +535,7 @@ Ljuset på en position.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 300 | 1.18 | live | `live` | `live` | versionstålig |
+| 301 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_light(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t kind);
@@ -557,7 +557,7 @@ Biomet på en position.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 301 | 1.18 | live | `live` | `live` | versionstålig |
+| 302 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_biome(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -578,7 +578,7 @@ Om ett blocktillstånd kan stå på en position, `canSurvive`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 302 | 1.18 | live | `live` | `live` | versionstålig |
+| 303 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_survives(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state);
@@ -600,7 +600,7 @@ Entiteterna vars lådor rör vid en låda, så som `Level.getEntities` hittar de
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 303 | 1.18 | live | `live` | `live` | versionstålig |
+| 304 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entities(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t what, uint8_t* out_ptr, size_t out_cap);
@@ -620,7 +620,7 @@ En entitet som den är nu. Ger `not_found` när den är borta.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 304 | 1.18 | live | `live` | `live` | versionstålig |
+| 305 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -638,7 +638,7 @@ Entiteten med ett UUID, även en spelares.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 305 | 1.18 | live | `live` | `live` | versionstålig |
+| 306 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -656,7 +656,7 @@ Lägger till en entitet i en värld direkt, som `addFreshEntity` gör. En entite
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 306 | 1.18 | live | `live` | `live` | versionstålig |
+| 307 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
@@ -677,7 +677,7 @@ Släpper en stack som en föremålsentitet.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 307 | 1.18 | live | `live` | `live` | versionstålig |
+| 308 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_item_spawn(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* motion_ptr, size_t motion_len, const uint8_t* stack_ptr, size_t stack_len, int32_t delay, uint64_t* out);
@@ -699,7 +699,7 @@ Tar en entitet ur världen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 308 | 1.18 | live | `live` | `live` | versionstålig |
+| 309 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_remove(uint64_t ctx, uint64_t entity, uint32_t how);
@@ -718,7 +718,7 @@ Flyttar en entitet till en position utan att titta på det som finns emellan.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 309 | 1.18 | live | `live` | `live` | versionstålig |
+| 310 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_place(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, uint32_t how);
@@ -738,7 +738,7 @@ Flyttar en entitet ett stycke, som `Entity.move` gör: stoppad av det som den m�
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 310 | 1.18 | live | `live` | `live` | versionstålig |
+| 311 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_move(uint64_t ctx, uint64_t entity, uint32_t mover, const uint8_t* motion_ptr, size_t motion_len, uint8_t* out_ptr, size_t out_cap);
@@ -758,7 +758,7 @@ Sätter en entitets hastighet.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 311 | 1.18 | live | `live` | `live` | versionstålig |
+| 312 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8_t* motion_ptr, size_t motion_len, uint32_t sync);
@@ -778,7 +778,7 @@ Sätter ett tal hos en entitet.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 312 | 1.18 | live | `live` | `live` | versionstålig |
+| 313 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_set(uint64_t ctx, uint64_t entity, uint32_t what, double value);
@@ -798,7 +798,7 @@ En entitets sparade data, som `/data get entity` visar dem.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 313 | 1.18 | live | `live` | `live` | versionstålig |
+| 314 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -816,7 +816,7 @@ Slår ihop data med en entitets, som `/data merge entity` gör.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 314 | 1.18 | live | `live` | `live` | versionstålig |
+| 315 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_write(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -835,7 +835,7 @@ Det som pluginen sparar på en entitet. För en entitet av en egen typ är det s
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 315 | 1.18 | live | `live` | `live` | versionstålig |
+| 316 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_kept(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -853,7 +853,7 @@ Sparar pluginens egna data på en entitet. De sparas med entiteten: överst i de
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 316 | 1.18 | live | `live` | `live` | versionstålig |
+| 317 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_keep(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -872,7 +872,7 @@ Det som en klient får av en entitet av pluginens typ när den börjar se den, e
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 317 | 1.18 | live | `live` | `live` | versionstålig |
+| 318 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_client(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -892,7 +892,7 @@ Sätter en synkad dataplats för en entitet av pluginens typ.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 318 | 1.18 | live | `live` | `live` | versionstålig |
+| 319 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_slot(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* value_ptr, size_t value_len);
@@ -912,7 +912,7 @@ Skadar en entitet, som `hurtServer` gör.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 319 | 1.18 | live | `live` | `live` | versionstålig |
+| 320 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_hurt(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, float amount, uint64_t source, uint64_t direct);
@@ -934,7 +934,7 @@ Låter en entitet rida en annan, som `startRiding` gör.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 320 | 1.18 | live | `live` | `live` | versionstålig |
+| 321 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_ride(uint64_t ctx, uint64_t entity, uint64_t vehicle, uint32_t force);
@@ -954,7 +954,7 @@ Entiteterna som rider en entitet, i sin ordning.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 321 | 1.18 | live | `live` | `live` | versionstålig |
+| 322 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_riders(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -972,7 +972,7 @@ Det som en entitet håller eller bär, eller stacken den är eller visar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 322 | 1.18 | live | `live` | `live` | versionstålig |
+| 323 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_stack(uint64_t ctx, uint64_t entity, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -991,7 +991,7 @@ Sätter det som en entitet håller eller bär, eller stacken den är eller visar
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 323 | 1.18 | live | `live` | `live` | versionstålig |
+| 324 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_stack_set(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1011,7 +1011,7 @@ Spelarna som ser en entitet.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 324 | 1.18 | live | `live` | `live` | versionstålig |
+| 325 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_watchers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -1029,7 +1029,7 @@ Spelarna som ser en chunk.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 325 | 1.18 | live | `live` | `live` | versionstålig |
+| 326 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_chunk_watchers(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1049,7 +1049,7 @@ En spelare som den är nu.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 326 | 1.18 | live | `live` | `live` | versionstålig |
+| 327 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_player(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1067,7 +1067,7 @@ En stack i en spelares inventarium.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 327 | 1.18 | live | `live` | `live` | versionstålig |
+| 328 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_player_stack(uint64_t ctx, uint64_t player, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -1086,7 +1086,7 @@ Sätter en stack i en spelares inventarium.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 328 | 1.18 | live | `live` | `live` | versionstålig |
+| 329 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_player_stack_set(uint64_t ctx, uint64_t player, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1106,7 +1106,7 @@ Lägger en stack i en spelares inventarium, `Inventory.add`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 329 | 1.18 | live | `live` | `live` | versionstålig |
+| 330 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_player_give(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
@@ -1126,7 +1126,7 @@ Läser och sätter hur länge en spelare inte kan använda ett föremål.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 330 | 1.18 | live | `live` | `live` | versionstålig |
+| 331 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t item, int32_t ticks);
@@ -1146,7 +1146,7 @@ Ger en spelare ett kriterium i ett framsteg.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 331 | 1.18 | live | `live` | `live` | versionstålig |
+| 332 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_player_grant(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
@@ -1166,7 +1166,7 @@ Lägger till i en spelares statistik.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 332 | 1.18 | live | `live` | `live` | versionstålig |
+| 333 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_player_stat_add(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
@@ -1187,7 +1187,7 @@ Låter en spelare börja eller sluta använda det som handen håller, så länge
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 333 | 1.18 | live | `live` | `live` | versionstålig |
+| 334 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_player_using(uint64_t ctx, uint64_t player, uint32_t hand, uint32_t on);
@@ -1207,7 +1207,7 @@ Returnerar 0 vid framgång.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 334 | 1.18 | live | `live` | `live` | versionstålig |
+| 335 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_menu_open(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len);
@@ -1227,7 +1227,7 @@ Anger allt som finns i pluginens meny som en spelare har öppen. Klienten får d
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 335 | 1.18 | live | `live` | `live` | versionstålig |
+| 336 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_menu_slots(uint64_t ctx, uint64_t player, const uint8_t* stacks_ptr, size_t stacks_len, const uint8_t* carried_ptr, size_t carried_len);
@@ -1247,7 +1247,7 @@ Skickar en stack i pluginens meny som en spelare har öppen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 336 | 1.18 | live | `live` | `live` | versionstålig |
+| 337 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_menu_slot(uint64_t ctx, uint64_t player, int32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1267,7 +1267,7 @@ Skickar ett av talen i pluginens meny som en spelare har öppen, `ContainerData`
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 337 | 1.18 | live | `live` | `live` | versionstålig |
+| 338 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_menu_number(uint64_t ctx, uint64_t player, uint32_t index, int32_t value);
@@ -1287,7 +1287,7 @@ Stänger pluginens meny som en spelare har öppen, utan liveanropet `menu_close`
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 338 | 1.18 | live | `live` | `live` | versionstålig |
+| 339 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
@@ -1305,7 +1305,7 @@ Behållaren i blocket på en position, till exempel en kista, med båda halvorna
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 339 | 1.18 | live | `live` | `live` | versionstålig |
+| 340 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
@@ -1326,7 +1326,7 @@ Det som finns i en behållares platser.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 340 | 1.18 | live | `live` | `live` | versionstålig |
+| 341 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -1347,7 +1347,7 @@ Sätter en plats i en behållare och meddelar det som bevakar den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 341 | 1.18 | live | `live` | `live` | versionstålig |
+| 342 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1370,7 +1370,7 @@ Platserna i en behållare som kan nås från en sida.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 342 | 1.18 | live | `live` | `live` | versionstålig |
+| 343 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_container_side(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
@@ -1392,7 +1392,7 @@ Om en stack får läggas i en plats i en behållare, eller tas ur den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 343 | 1.18 | live | `live` | `live` | versionstålig |
+| 344 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_container_may(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len, uint32_t side, uint32_t take);
@@ -1417,7 +1417,7 @@ Det som finns i en tagg.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 344 | 1.18 | live | `live` | `live` | versionstålig |
+| 345 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_tag(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -1436,7 +1436,7 @@ Datapaketens filer i en mapp och mapparna under den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 345 | 1.18 | live | `live` | `live` | versionstålig |
+| 346 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_resources(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
@@ -1454,7 +1454,7 @@ En fil från datapaketen, så som det högsta paketet som har den ger den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 346 | 1.18 | live | `live` | `live` | versionstålig |
+| 347 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_resource(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1472,7 +1472,7 @@ Ett föremåls standardkomponenter.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 347 | 1.18 | live | `live` | `live` | versionstålig |
+| 348 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_item(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
@@ -1490,7 +1490,7 @@ Hur länge ett föremål brinner som bränsle i en ugn, 0 när det inte gör det
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 348 | 1.18 | live | `live` | `live` | versionstålig |
+| 349 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_burn_time(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len);
@@ -1508,7 +1508,7 @@ Gör det som en spelare skulle göra med en stack i handen, utan en spelare: anv
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 349 | 1.18 | live | `live` | `live` | versionstålig |
+| 350 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
@@ -1528,7 +1528,7 @@ En stack så som spelets paket skriver den, `ItemStack.OPTIONAL_STREAM_CODEC`, f
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 350 | 1.18 | live | `live` | `live` | versionstålig |
+| 351 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_stack_encode(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
@@ -1546,7 +1546,7 @@ Läser en stack så som spelets paket skriver den. `bad_argument` när byten int
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 351 | 1.18 | live | `live` | `live` | versionstålig |
+| 352 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_stack_decode(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
@@ -1564,7 +1564,7 @@ Läser en stack från JSON så som datapaket skriver den, till exempel ett recep
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 352 | 1.18 | live | `live` | `live` | versionstålig |
+| 353 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_stack_json(uint64_t ctx, const uint8_t* json_ptr, size_t json_len, uint8_t* out_ptr, size_t out_cap);
@@ -1582,7 +1582,7 @@ Om en spelare får ändra blocket på en position i världen spelaren är i, `ma
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 353 | 1.18 | live | `live` | `live` | versionstålig |
+| 354 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_may_build(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z);
@@ -1603,7 +1603,7 @@ Hittar det som ett tillverkningsrutnät ger, även med spelets specialrecept: fy
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 354 | 1.18 | live | `live` | `live` | versionstålig |
+| 355 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_craft(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
@@ -1624,7 +1624,7 @@ Alla stackar i en spelares inventarium.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 355 | 1.18 | live | `live` | `live` | versionstålig |
+| 356 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_player_stacks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1642,7 +1642,7 @@ Vad ett blocktillstånd skulle bli på en position när blocket på en av dess s
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 356 | 1.18 | live | `live` | `live` | versionstålig |
+| 357 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_block_shape(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t side);
@@ -1665,7 +1665,7 @@ Det som klienter får av vilken blockentitet som helst, `getUpdateTag`, med dess
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 357 | 1.18 | live | `live` | `live` | versionstålig |
+| 358 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_block_entity_client(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -1686,7 +1686,7 @@ Vart ett netherportalblock leder något som går in i det. Servern laddar chunka
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 358 | 1.18 | live | `live` | `live` | versionstålig |
+| 359 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_portal_exit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
@@ -1708,7 +1708,7 @@ Ger en levande entitet en effekt direkt, även en spelare, `addEffect`, eller ta
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 359 | 1.18 | live | `live` | `live` | versionstålig |
+| 360 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
@@ -1730,7 +1730,7 @@ Schemalägger en tick för vätskan som finns på en position, eller tar bort v�
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 360 | 1.18 | live | `live` | `live` | versionstålig |
+| 361 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
@@ -1752,7 +1752,7 @@ Poängen i ett mål på poängtavlan. `not_found` när det inte finns något så
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 361 | 1.18 | live | `live` | `live` | versionstålig |
+| 362 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_scores(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
@@ -1770,7 +1770,7 @@ Lägger till ett mål på poängtavlan: false när det finns ett med det namnet,
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 362 | 1.18 | live | `live` | `live` | versionstålig |
+| 363 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
@@ -1790,7 +1790,7 @@ Sätter en poäng. `not_found` när det inte finns något sådant mål, `conflic
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 363 | 1.18 | live | `live` | `live` | versionstålig |
+| 364 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_score_set(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, int32_t value);
@@ -1810,7 +1810,7 @@ Läser en spelares statistik, 0 för en som aldrig har räknats. `not_found` fö
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 364 | 1.18 | live | `live` | `live` | versionstålig |
+| 365 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_player_stat_value(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len);
@@ -1830,7 +1830,7 @@ Sätter in det som poäng, väljare och NBT i en textkomponent står för, `Comp
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 365 | 1.18 | live | `live` | `live` | versionstålig |
+| 366 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t* text_ptr, size_t text_len, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -1852,7 +1852,7 @@ Tar en entitet till en position i en annan värld, `teleportTo`, även en spelar
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 366 | 1.18 | live | `live` | `live` | versionstålig |
+| 367 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* at_ptr, size_t at_len, uint64_t* out);
@@ -1872,7 +1872,7 @@ Sätter lådan för en entitet av pluginens typ, `setBoundingBox`. Den följer m
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 367 | 1.18 | live | `live` | `live` | versionstålig |
+| 368 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_box(uint64_t ctx, uint64_t entity, const uint8_t* box_ptr, size_t box_len);
@@ -1891,7 +1891,7 @@ Sätter var en ryttares fötter är på en entitet av pluginens typ, i stället 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 368 | 1.18 | live | `live` | `live` | versionstålig |
+| 369 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_seat(uint64_t ctx, uint64_t vehicle, uint64_t rider, const uint8_t* offset_ptr, size_t offset_len);
@@ -1911,7 +1911,7 @@ Hur högt över fötterna en entitet hålls av det som den rider, `getVehicleAtt
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 369 | 1.18 | live | `live` | `live` | versionstålig |
+| 370 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_held(uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
@@ -1930,7 +1930,7 @@ Det som klienter som känner till typen får i stället för `add_entity` när d
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 370 | 1.18 | live | `live` | `live` | versionstålig |
+| 371 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_spawn_data(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
@@ -1951,7 +1951,7 @@ Entiteten med ett nätverks-id i en värld, även en spelares, `Level.getEntity`
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 371 | 1.18 | live | `live` | `live` | versionstålig |
+| 372 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
@@ -1970,7 +1970,7 @@ Ger en entitet som inte är pluginens ett synkat värde efter dem som dess klass
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 372 | 1.18 | live | `live` | `live` | versionstålig |
+| 373 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
@@ -1991,7 +1991,7 @@ Ber om fler liveanrop om vanillas entiteter av en typ: en mobbs, en minecarts el
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 373 | 1.18 | live | `live` | `live` | versionstålig |
+| 374 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);
@@ -2010,7 +2010,7 @@ Låter ett vanilla-block göra det som det gör när en projektil träffar det, 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 374 | 1.18 | live | `live` | `live` | versionstålig |
+| 375 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_block_projectile(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, const uint8_t* at_ptr, size_t at_len, uint64_t projectile, uint64_t owner);
@@ -2035,7 +2035,7 @@ Gör det som följer när en levande entitet skadar en annan, utöver skadan: an
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 375 | 1.18 | live | `live` | `live` | versionstålig |
+| 376 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_attacked(uint64_t ctx, uint64_t victim, uint64_t attacker, uint64_t direct, const uint8_t* damage_ptr, size_t damage_len);
@@ -2056,7 +2056,7 @@ Skickar en entitets händelse till dem som ser den, även spelaren den gäller, 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 376 | 1.18 | live | `live` | `live` | versionstålig |
+| 377 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_event(uint64_t ctx, uint64_t entity, uint32_t event);
@@ -2075,7 +2075,7 @@ Vad en planta skulle växa till där, utan att den växer: dess träd växer i e
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 377 | 1.18 | live | `live` | `live` | versionstålig |
+| 378 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_tree(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -2097,7 +2097,7 @@ Släpper en entitet genom ett block, som den då inte kolliderar med. Det är et
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 378 | 1.18 | live | `live` | `live` | versionstålig |
+| 379 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
@@ -2119,7 +2119,7 @@ Släpper ut ett föremål ur en stack som en dispenser där skulle göra, enligt
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 379 | 1.18 | live | `live` | `live` | versionstålig |
+| 380 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_dispense(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
@@ -2142,7 +2142,7 @@ Låter block verka på en av pluginens egna entiteter, `applyEffectsFromBlocks`,
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 380 | 1.18 | live | `live` | `live` | versionstålig |
+| 381 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_block_effects(uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
@@ -2161,7 +2161,7 @@ Resultat: `bytes`. Det som skulle skada den, i ordning: vart och ett en skadetyp
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 381 | 1.18 | live | `live` | `live` | versionstålig |
+| 382 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z);
@@ -2183,7 +2183,7 @@ Ger ett av pluginens block egna lådor där det står, i stället för tillstån
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 382 | 1.18 | live | `live` | `live` | versionstålig |
+| 383 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
@@ -2206,7 +2206,7 @@ Om en spelares spelläge låter spelaren använda en stack på ett block eller b
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 383 | 1.18 | live | `live` | `live` | versionstålig |
+| 384 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len, uint32_t breaks);
@@ -2229,7 +2229,7 @@ Svingar en spelares, en mobbs eller ett rustningsställs arm för dem som ser de
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 384 | 1.18 | live | `live` | `live` | versionstålig |
+| 385 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t to_self);
@@ -2249,7 +2249,7 @@ Det som en karta har. `not_found` för en utan data.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 385 | 1.18 | live | `live` | `live` | versionstålig |
+| 386 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_map(uint64_t ctx, int32_t map, uint8_t* out_ptr, size_t out_cap);
@@ -2267,7 +2267,7 @@ Sätter ett märke på en karta, eller ändrar det som pluginen har med den nyck
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 386 | 1.18 | live | `live` | `live` | versionstålig |
+| 387 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_map_mark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint64_t kind, double x, double z, const uint8_t* label_ptr, size_t label_len, const uint8_t* data_ptr, size_t data_len);
@@ -2291,7 +2291,7 @@ Tar bort ett av pluginens märken från en karta. Svaret är om det fanns ett me
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 387 | 1.18 | live | `live` | `live` | versionstålig |
+| 388 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_map_unmark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len);
@@ -2310,7 +2310,7 @@ Pluginens egna byte för ett av sina märken. `not_found` när kartan inte har n
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 388 | 1.18 | live | `live` | `live` | versionstålig |
+| 389 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_map_mark_data(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -2329,7 +2329,7 @@ Uppdaterar ett värde från en äldre version av spelet till den här, som serve
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 393 | 1.18 | live | `live` | `live` | versionstålig |
+| 394 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_data_fix(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* nbt_ptr, size_t nbt_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -2349,7 +2349,7 @@ Gör det som blocket på en position gör när det har placerats, `Block.setPlac
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 394 | 1.18 | live | `live` | `live` | versionstålig |
+| 395 | 1.19 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);

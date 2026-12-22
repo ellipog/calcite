@@ -218,7 +218,7 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 
 | ID | 引入版本 | 作用域 | 特性 | 独占 |
 | --- | --- | --- | --- | --- |
-| 15 | 1.18 | worldgen | `feature_types` | 是 |
+| 15 | 1.19 | worldgen | `feature_types` | 是 |
 
 | 操作 | ID | 说明 | 输入 | 输出 |
 | --- | --- | --- | --- | --- |

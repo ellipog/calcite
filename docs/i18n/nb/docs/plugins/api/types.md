@@ -240,7 +240,7 @@ Hva en asynkron filoperasjon gjør i pluginens egen mappe.
 | `append` | 2 | Legger til innhold på slutten av filen. |
 | `delete` | 3 | Fjerner filen. |
 | `list` | 4 | Lister navnene i en mappe, ett per linje. |
-| `entries` | 5 | Lister det som er i en mappe etter navn, ett per linje: størrelsen i byte, -1 for en mappe, når det sist ble endret i millisekunder siden 1970, og navnet, med mellomrom mellom. Lenker utelates. Siden 1.18. |
+| `entries` | 5 | Lister det som er i en mappe etter navn, ett per linje: størrelsen i byte, -1 for en mappe, når det sist ble endret i millisekunder siden 1970, og navnet, med mellomrom mellom. Lenker utelates. Siden 1.19. |
 
 ### PackSource
 
@@ -313,7 +313,7 @@ Hvorfor hosten kaller pluginens `calcite_v1_on_call`. Les eventuelle inndata med
 | `reload` | 9 | Pluginen ble lastet på nytt under kjøring. Den nye versjonens `calcite_v1_on_load` lyktes, og den nye versjonen overtok. Målet er 0. Inndataene er versjonen som ble erstattet, i UTF-8. |
 | `rpc` | 10 | En klient på administrasjonsserveren kalte en metode registrert med `rpc_register`. Målet er metodehandlet. Inndataene er forespørselens `params` som JSON-tekst, eller tomt hvis feltet mangler. Resultatet settes med `invocation_output` som JSON-tekst. Uten resultat blir svaret `null`. Negativ status gir feil -32603 med utdatateksten på opptil 1 KiB som `data`. Som ved et avvist tjenestekall teller dette ikke som en kjørefeil. Ved panikk eller overskredet budsjett returneres feilen uten `data`. |
 | `callback` | 11 | En callback for en egendefinert blokk, et item eller en entitetstype fra listen `callbacks`. Den kalles på pluginen som registrerte typen. Målet er handlet til typens registeroppføring. Inndataene er callbackens bit, en `BlockCallback`, `ItemCallback` eller `EntityCallback` som en u32 i little-endian-format, etterfulgt av posten som callbacken angir. Callbacken kjører på tick-tråden i blokkens eller entitetens region og bruker tick-budsjettet. `use`, `before_break`, `break` og `interact` kjører når spilleren utfører handlingen. En entitets `tick` og deretter `physics` kjører når turen avsluttes, og `hurt` kjører etter kampkjeden. En blokks `neighbor`, `place`, `tick` og `random_tick` kjører i utløsningsrekkefølge ved slutten av steget som utløste dem. Callbacken kan lese og endre blokker i sin region. Svaret kan være tomt. For `use`, `fall_on`, `before_break`, `interact`, `finish` og `release` kan det også være én byte med verdien 1 når pluginen har håndtert handlingen og malens egen kode skal hoppes over. For `drops`, `pick`, `stacked_on` og `stacked_on_me` kan det være stabler. For `hurt` kan det være én byte med verdien 1 for å godta treffet, og for `physics` en `Vec3`. For `neighbor`, `tick`, `random_tick` og `place` kan det være en forsinkelse på 1–72 000 tick som en u32 i little-endian-format. Det planlegger en tick på blokkens posisjon hvis blokken fortsatt har samme tilstand. Andre svar regnes som feil, og et kall som mislykkes, gjør ikke noe mer. |
-| `dialog` | 12 | Spillerens første gyldige svar på en virtuell dialog sendes bare til eieren og belastes klientbudsjettet. Målet er det virtuelle objektets handle. Inndataene er en NBT-compound med player (spillerhandle som Long), button (Int, fra 0) og fields (compound med Strings du ikke kan stole på). Returverdien er en statuskode og inneholder ingen pakke. |
+| `dialog` | 12 | Spillerens første gyldige svar på en virtuell dialog sendes bare til eieren og belastes klientbudsjettet. Målet er det virtuelle objektets handle. Inndataene er en NBT-compound med player (spillerhandle som Long), button (Int, fra 0) og fields (compound med feltene i dialogen etter navn: en String du ikke kan stole på for et tekstfelt, ID-en som er valgt som String for et valg, 0 eller 1 som Byte for en avkrysningsboks og en Float for en glidebryter). Returverdien er en statuskode og inneholder ingen pakke. |
 | `service_undo` | 13 | Et tjenestekall som hadde bedt om varsling, ble angret. Varselet leveres etter det ytterste kallet i tjenestekallets kontekst med opprinnelig tjenestehandle og inndata. |
 | `frame` | 14 | En rå protokollramme på en tilkobling denne pluginen har tatt over med `connection_translate`, eller et varsel om lukking eller godkjent innlogging. `target` pakker protokolltilstand (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 mot server, 1 mot klient, 2 lukket, 3 godkjent) og pakke-ID på linjen (`target >> 16`, eller 0 ved `closed` og `accepted`). Inndata (`packet_read` eller `invocation_input`) er pakkekroppen uten lengde og ID, tom ved `closed`, eller den endelige NBT-profilen ved `accepted`. Bruk `packet_cancel` for å droppe, `packet_replace` for å bytte kropp med samme ID, `frame_replace` for å bytte både ID og kropp, og `frame_emit` for å sende ekstra rammer i begge retninger (bare `clientbound` ved `accepted`). Ved `closed` er kallet skrivebeskyttet. Hvis et `frame`-kall feiler, feiler Calcite lukket og kobler fra klienten. |
 | `live` | 15 | Et kall til pluginens live-instans. Målet er en `LiveCall`, og inndataene er det som står under det kallet. |
@@ -422,6 +422,14 @@ Hva `event_flags` sier om den aktive hendelsen. Et sett med bitflagg.
 | `cancellable` | 1 | Håndtereren kan avbryte den. Uten denne biten gir `event_cancel` `denied`. Et veto i `player_break_check` eller `block_break_check` kan likevel ikke trekkes tilbake. |
 | `writable` | 2 | Håndtereren kan endre minst ett av feltene. `event_set_field` kan likevel avvise et annet, for eksempel `drops` i `block_break` når noen items allerede har spawnet. |
 | `cancelled` | 4 | Den er avbrutt så langt, som `event_cancelled` sier. |
+
+### ParticleFlag
+
+Hvordan `particle_show` viser en partikkel. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `force` | 1 | Som `/particle` med `force`: opptil 512 blokker unna, også for spillere som har skrudd ned partikler. Uten denne biten viser en klient ingen som er over 32 blokker unna. |
 
 ### BlockCallback
 

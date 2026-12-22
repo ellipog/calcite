@@ -516,7 +516,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## player_particles
 
-Envía partículas solo a este jugador de la región que hace la llamada, sin comprobar la distancia en el servidor. Los tipos de partículas que requieren opciones devuelven `unsupported`.
+Envía partículas solo a este jugador de la región que hace la llamada, sin comprobar la distancia en el servidor. Los tipos de partículas con opciones devuelven `unsupported`: muéstralos con `particle_show`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

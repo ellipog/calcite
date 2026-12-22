@@ -240,7 +240,7 @@ Lo que hace una operación asíncrona de archivo dentro de la carpeta del plugin
 | `append` | 2 | Añade datos al final del archivo. |
 | `delete` | 3 | Elimina el archivo. |
 | `list` | 4 | Enumera los nombres de una carpeta, uno por línea. |
-| `entries` | 5 | Enumera lo que hay en una carpeta por nombre, uno por línea: su tamaño en bytes, -1 si es una carpeta, cuándo cambió por última vez en milisegundos desde 1970 y su nombre, separados por un espacio. Los enlaces se omiten. Desde 1.18. |
+| `entries` | 5 | Enumera lo que hay en una carpeta por nombre, uno por línea: su tamaño en bytes, -1 si es una carpeta, cuándo cambió por última vez en milisegundos desde 1970 y su nombre, separados por un espacio. Los enlaces se omiten. Desde 1.19. |
 
 ### PackSource
 
@@ -313,7 +313,7 @@ Por qué el host llama a `calcite_v1_on_call` de un plugin. Si hay entrada, se l
 | `reload` | 9 | El plugin se recargó en caliente tras ejecutarse correctamente `calcite_v1_on_load` y tomar el control la nueva versión. El objetivo es 0 y la entrada es la versión que se reemplazó, en UTF-8. |
 | `rpc` | 10 | Un cliente del servidor de administración llamó a un método registrado con `rpc_register`. El objetivo es el identificador del método y la entrada es el texto JSON de `params` de la solicitud, vacío si no hay parámetros. El resultado se fija con `invocation_output` como texto JSON. Si no se fija, se devuelve `null`. Un estado negativo devuelve el error -32603 con el texto de salida, de hasta 1 KiB, como `data`. Al igual que un fallo de servicio, no se considera un fallo del plugin. Un pánico o un agotamiento del presupuesto devuelve el mismo error sin `data`. |
 | `callback` | 11 | Una función de retorno de un bloque, objeto o tipo de entidad personalizado, una de las que indica su `callbacks`, llamada en el plugin que registró el tipo. El destino es el identificador de la entrada de registro del tipo. La entrada es el bit de la función, un `BlockCallback`, `ItemCallback` o `EntityCallback`, como u32 little-endian, seguido de la estructura que indica esa función. Se ejecuta en el hilo de ticks, en la región del bloque o de la entidad, con el presupuesto de tick: `use`, `before_break`, `break` e `interact` cuando actúa el jugador; `tick` y luego `physics` de una entidad al terminar su turno; su `hurt` después de la cadena de combate; y `neighbor`, `place`, `tick` y `random_tick` de un bloque al terminar el paso que los provocó, en el orden en que se provocaron. Puede leer y cambiar los bloques de su región. La respuesta está vacía, o bien es, para `use`, `fall_on`, `before_break`, `interact`, `finish` y `release`, un byte, 1 cuando el plugin se encargó y la lógica de la plantilla no se ejecuta; para `drops`, `pick`, `stacked_on` y `stacked_on_me`, pilas; para `hurt`, un byte, 1 para aceptar el golpe; para `physics`, un `Vec3`; o para `neighbor`, `tick`, `random_tick` y `place`, un retraso de 1 a 72000 ticks como u32 little-endian, que programa un tick en la posición del bloque si este sigue en ese estado. Cualquier otra respuesta es un fallo, y una llamada que falla no hace nada más. |
-| `dialog` | 12 | La primera respuesta válida del jugador a un diálogo virtual se envía solo al plugin propietario y se procesa con el presupuesto de cliente. El objetivo es el identificador del objeto virtual. La entrada es un compuesto NBT con `player` (un Long con el identificador del jugador), `button` (un Int, con índice desde cero) y `fields` (un compuesto de Strings no confiables). Devuelve un estado, no un paquete. |
+| `dialog` | 12 | La primera respuesta válida del jugador a un diálogo virtual se envía solo al plugin propietario y se procesa con el presupuesto de cliente. El objetivo es el identificador del objeto virtual. La entrada es un compuesto NBT con `player` (un Long con el identificador del jugador), `button` (un Int, con índice desde cero) y `fields` (un compuesto con los campos del diálogo por nombre: un String no confiable para un cuadro de texto, el ID elegido como String para una elección, 0 o 1 como Byte para una casilla y un Float para un control deslizante). Devuelve un estado, no un paquete. |
 | `service_undo` | 13 | Se deshizo una llamada a un servicio que solicitó el aviso. Se entrega al terminar la llamada exterior, en el ámbito de la llamada original, con su identificador de servicio y su entrada. |
 | `frame` | 14 | Una trama de protocolo en bruto en una conexión reclamada por este plugin con `connection_translate`, o su aviso de cierre o de inicio de sesión aceptado. `target` empaqueta el estado del protocolo (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 hacia el servidor, 1 hacia el cliente, 2 cerrada, 3 aceptada) y el ID de paquete en red (`target >> 16`, o 0 en `closed` y `accepted`). La entrada (`packet_read` o `invocation_input`) es el cuerpo del paquete sin longitud ni ID, vacío en `closed`, o el perfil NBT definitivo en `accepted`. Usa `packet_cancel` para descartar, `packet_replace` para mantener el mismo ID con otro cuerpo, `frame_replace` para cambiar ID y cuerpo, y `frame_emit` para emitir tramas extra en cualquier dirección (solo `clientbound` en `accepted`). En `closed`, la llamada es de solo lectura. Si una llamada `frame` falla, Calcite falla en modo cerrado y desconecta al cliente. |
 | `live` | 15 | Una llamada a la instancia live del plugin. El destino es un `LiveCall` y la entrada es lo que indique esa llamada. |
@@ -422,6 +422,14 @@ Lo que `event_flags` indica sobre el evento actual. Un conjunto de bits.
 | `cancellable` | 1 | El manejador puede cancelarlo. Sin este bit, `event_cancel` devuelve `denied`. Aun así, un veto de `player_break_check` o `block_break_check` no se puede retirar. |
 | `writable` | 2 | El manejador puede cambiar al menos uno de sus campos. `event_set_field` aún puede rechazar otro, como `drops` de `block_break` una vez aparecido algún objeto. |
 | `cancelled` | 4 | Está cancelado hasta el momento, como indica `event_cancelled`. |
+
+### ParticleFlag
+
+Cómo muestra `particle_show` una partícula. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `force` | 1 | Como `/particle` con `force`: hasta a 512 bloques, y también a los jugadores que han reducido las partículas. Sin este bit, un cliente no muestra las que están a más de 32 bloques. |
 
 ### BlockCallback
 

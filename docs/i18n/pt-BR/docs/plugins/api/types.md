@@ -240,7 +240,7 @@ O que uma operação assíncrona de arquivo faz dentro da pasta do próprio plug
 | `append` | 2 | Acrescenta dados ao fim do arquivo. |
 | `delete` | 3 | Remove o arquivo. |
 | `list` | 4 | Lista os nomes em uma pasta, um por linha. |
-| `entries` | 5 | Lista por nome o que há em uma pasta, um item por linha: o tamanho em bytes, -1 para uma pasta, a última alteração em milissegundos desde 1970 e o nome, separados por um espaço. Links ficam de fora. Desde 1.18. |
+| `entries` | 5 | Lista por nome o que há em uma pasta, um item por linha: o tamanho em bytes, -1 para uma pasta, a última alteração em milissegundos desde 1970 e o nome, separados por um espaço. Links ficam de fora. Desde 1.19. |
 
 ### PackSource
 
@@ -313,7 +313,7 @@ Por que o host chama `calcite_v1_on_call` de um plugin. Se houver entrada, ela �
 | `reload` | 9 | O plugin foi recarregado a quente depois que `calcite_v1_on_load` da nova versão concluiu com sucesso e ela assumiu a operação. O alvo é 0 e a entrada é a versão substituída, em UTF-8. |
 | `rpc` | 10 | Um cliente do servidor de administração chamou um método registrado com `rpc_register`. O alvo é o handle do método e a entrada é o texto JSON de `params` da solicitação, vazio se não houver parâmetros. O resultado é definido com `invocation_output` como texto JSON. Se não for definido, a resposta é `null`. Um status negativo retorna o erro -32603 com até 1 KiB do texto de saída em `data`. Assim como uma falha de serviço, isso não é uma falha do plugin. Um pânico ou interrupção por esgotar o orçamento retorna o mesmo erro sem `data`. |
 | `callback` | 11 | Um callback de um bloco, item ou tipo de entidade personalizado, um dos que seu `callbacks` nomeia, chamado no plugin que registrou o tipo. O alvo é o identificador da entrada de registro do tipo. A entrada é o bit do callback, um `BlockCallback`, `ItemCallback` ou `EntityCallback`, como u32 little-endian, seguido do layout que o callback indica. Executa na thread do tick, na região do bloco ou da entidade, com o orçamento do tick: `use`, `before_break`, `break` e `interact` quando o jogador age, o `tick` de uma entidade e depois seu `physics` quando seu turno termina, seu `hurt` depois da cadeia de combate, e os `neighbor`, `place`, `tick` e `random_tick` de um bloco quando termina o passo que os causou, na ordem em que foram causados. Pode ler e alterar os blocos da sua região. A resposta é vazia; ou, para `use`, `fall_on`, `before_break`, `interact`, `finish` e `release`, um byte, 1 se o plugin tratou a ação e a lógica do modelo não executa; ou, para `drops`, `pick`, `stacked_on` e `stacked_on_me`, pilhas; ou, para `hurt`, um byte, 1 para aceitar o golpe; ou, para `physics`, um `Vec3`; ou, para `neighbor`, `tick`, `random_tick` e `place`, um atraso u32 little-endian de 1 a 72000 ticks, que agenda um tick na posição do bloco se o bloco ainda tem esse estado. Qualquer outra resposta é uma falha, e uma chamada que falha não faz mais nada. |
-| `dialog` | 12 | A primeira resposta válida do jogador a um diálogo virtual é enviada apenas ao plugin proprietário e processada no orçamento do cliente. O alvo é o handle do objeto virtual. A entrada é um composto NBT com `player` (um Long com o handle do jogador), `button` (um Int com índice a partir de zero) e `fields` (um composto de Strings não confiáveis). O retorno é um status, não um pacote. |
+| `dialog` | 12 | A primeira resposta válida do jogador a um diálogo virtual é enviada apenas ao plugin proprietário e processada no orçamento do cliente. O alvo é o handle do objeto virtual. A entrada é um composto NBT com `player` (um Long com o handle do jogador), `button` (um Int com índice a partir de zero) e `fields` (um composto com os campos do diálogo por nome: uma String não confiável para uma caixa de texto, o ID escolhido como String para uma escolha, 0 ou 1 como Byte para uma caixa de seleção e um Float para um controle deslizante). O retorno é um status, não um pacote. |
 | `service_undo` | 13 | Uma chamada a um serviço que optou pela notificação foi desfeita. O aviso é entregue após a chamada externa terminar, no escopo da chamada original, com seu handle de serviço e sua entrada. |
 | `frame` | 14 | Um quadro bruto de protocolo em uma conexão reivindicada por este plugin com `connection_translate`, ou seu aviso de fechamento ou de login aceito. `target` empacota o estado do protocolo (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 servidor, 1 cliente, 2 fechada, 3 aceita) e o ID do pacote na rede (`target >> 16`, ou 0 em `closed` e `accepted`). A entrada (`packet_read` ou `invocation_input`) é o corpo do pacote sem comprimento nem ID, vazio em `closed`, ou o perfil NBT final em `accepted`. Use `packet_cancel` para descartar, `packet_replace` para manter o mesmo ID com novo corpo, `frame_replace` para trocar ID e corpo, e `frame_emit` para emitir quadros extras em qualquer direção (somente `clientbound` em `accepted`). Em `closed`, a chamada é somente leitura. Se uma chamada `frame` falhar, o Calcite falha em modo fechado e desconecta o cliente. |
 | `live` | 15 | Uma chamada da instância live do plugin. O alvo é um `LiveCall` e a entrada, o que essa chamada diz. |
@@ -422,6 +422,14 @@ O que `event_flags` informa sobre o evento atual. Um conjunto de bits.
 | `cancellable` | 1 | O manipulador pode cancelá-lo. Sem este bit, `event_cancel` retorna `denied`. Mesmo assim, um veto em `player_break_check` ou `block_break_check` não pode ser desfeito. |
 | `writable` | 2 | O manipulador pode alterar pelo menos um dos campos. `event_set_field` ainda pode recusar outro, como `drops` de `block_break` depois que algum item já apareceu. |
 | `cancelled` | 4 | Está cancelado até o momento, como informa `event_cancelled`. |
+
+### ParticleFlag
+
+Como `particle_show` mostra uma partícula. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `force` | 1 | Como `/particle` com `force`: a até 512 blocos, e também para jogadores que reduziram as partículas. Sem este bit, um cliente não mostra as que estão a mais de 32 blocos. |
 
 ### BlockCallback
 

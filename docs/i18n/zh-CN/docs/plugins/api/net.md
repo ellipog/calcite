@@ -592,7 +592,7 @@ int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 395 | 1.18 | net | `modded_clients` | `modded_clients` | 不绑定协议版本 |
+| 396 | 1.19 | net | `modded_clients` | `modded_clients` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);

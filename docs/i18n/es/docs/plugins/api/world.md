@@ -128,7 +128,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_particles
 
-Muestra partículas en el alcance habitual de 32 bloques de vanilla. La posición debe estar en la región que hace la llamada. Los tipos de partículas que requieren opciones devuelven `unsupported`.
+Muestra partículas en el alcance habitual de 32 bloques de vanilla. La posición debe estar en la región que hace la llamada. Los tipos de partículas con opciones devuelven `unsupported`: muéstralos con `particle_show`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -576,3 +576,28 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | `rate` | `i32` | El máximo de bloques que leer por tick, de 1 a 65.536. Las ediciones y copias de un mundo comparten 65.536. |
 
 Resultado: `i64`. El número de la copia, como el de una edición.
+
+## particle_show
+
+Muestra partículas de cualquier tipo de vanilla, con las opciones que acepta `/particle`, como el color de `minecraft:dust` o el bloque de `minecraft:block`. La posición debe estar en la región que hace la llamada, salvo que se indique `player`. Devuelve `bad_argument` si vanilla no puede leer el tipo o las opciones o si un objeto no se puede enviar, y `unsupported` para un tipo de partícula registrado por un plugin.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 276 | 1.18 | region, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `particle` | `bytes` | Un compuesto NBT binario sin nombre: `type` y las opciones del tipo, como en `/particle`. |
+| `at` | [`layout:Vec3`](types.md#vec3) | El centro. |
+| `spread` | [`layout:Vec3`](types.md#vec3) | La dispersión a lo largo de cada eje. |
+| `count` | `i32` | La cantidad de partículas. Con 0, una sola partícula que se mueve en la dirección de `spread` a la velocidad `speed`. |
+| `speed` | `f32` | La velocidad de las partículas. |
+| `flags` | [`enum:ParticleFlag`](types.md#particleflag) | Bits de `ParticleFlag`, o 0. Otros bits devuelven `bad_argument`. |
+| `player` | [`handle:player`](README.md#handles) | El único jugador que las recibe. Debe estar en esta región y en `world`. Nulo para todos los jugadores a menos de 32 bloques, o de 512 con `force`. Puede ser un identificador nulo. |
+
+Devuelve 0 si la operación se completa correctamente.

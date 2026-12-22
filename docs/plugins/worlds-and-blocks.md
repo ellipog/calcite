@@ -396,9 +396,34 @@ pub fn turned(ctx: RegionCtx, src: Source) -> Text ! Text {
 | --- | --- | --- |
 | `world_play_sound(world, sound, at, volume, pitch)` | Plays a sound event to the players in vanilla's range of it. Volume and pitch are 1 for normal. | `bad_argument` for a volume or pitch that's negative or not finite, or a position outside the world. `bad_handle` for something that isn't a sound event. `out_of_region`. |
 | `world_particles(world, particle, at, spread, count, speed)` | Shows particles to the players within 32 blocks. | `bad_argument` for a negative count or speed, or a position outside the world. `bad_handle` for something that isn't a particle type. `out_of_region`. `unsupported` for a particle that needs options. |
+| `particle_show(world, particle, at, spread, count, speed, flags, player)` | Shows a particle with its options to the players within 32 blocks, or to one `player`. With `PARTICLE_FLAG_FORCE` in `flags`, it shows up to 512 blocks away and to players who have particles turned down, as `/particle` with `force` does. Without it, a client shows none that are over 32 blocks away. | `bad_argument` for a type or options that vanilla doesn't read, an item that can't be sent, a particle over 1 MiB, an unknown flag, a negative count or speed, a position outside the world, or a `world` that isn't the `player`'s. `bad_layout` for broken NBT. `out_of_region`, also for a `player` in another region or world. `stale_handle` for a `player` who left or died. `unsupported` for a particle type that a plugin registered. |
 
 `player_play_sound(player, sound, at, volume, pitch)` and `player_particles(player, particle, at, spread, count, speed)` send to one player, however far away the point is, and fail the same way. The position is in the player's world.
 
-Particles that need options, which none of these calls can give, are `block`, `block_marker`, `falling_dust`, `dust_pillar`, `block_crumble`, `dust`, `dust_color_transition`, `effect`, `instant_effect`, `entity_effect`, `tinted_leaves`, `flash`, `item`, `vibration`, `trail`, `shriek`, `sculk_charge`, `dragon_breath`, `current_down`, `bubble_column_up` and the four `geyser` ones.
+The particles that take options are `block`, `block_marker`, `falling_dust`, `dust_pillar`, `block_crumble`, `dust`, `dust_color_transition`, `effect`, `instant_effect`, `entity_effect`, `tinted_leaves`, `flash`, `item`, `vibration`, `trail`, `shriek`, `sculk_charge`, `dragon_breath`, `current_down`, `bubble_column_up` and the four `geyser` ones. Only `particle_show` can show them. `particle` is an NBT compound of the `type` and its options, named as in `/particle`, and `calcite.kit.Particle` makes it:
+
+| Method | Particle |
+| --- | --- |
+| `Particle.dust(color, scale: 1.0)` | Dust of the color `0xRRGGBB`, at a scale from 0.01 to 4. |
+| `Particle.dust_transition(from, to, scale: 1.0)` | Dust that fades from one color to another. |
+| `Particle.block(state, name: "minecraft:block")` | Bits of a block, its state written as `block_state_name` gives it. `name` picks another of the particles made of a block. |
+| `Particle.item(stack)` | Bits of an item, as `item_make` gives it. |
+| `Particle.of(name)` | Any type. `set(option, value)` gives it an option. |
+
+This shows orange dust around the player, to everyone near:
+
+```calx
+@command("glow")
+pub fn glow(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let here = try ctx.player_location(player)
+    let at = Vec3 { x: here.x, y: here.y + 1.0, z: here.z }
+    let spread = Vec3 { x: 0.3, y: 0.5, z: 0.3 }
+    let dust = Particle.dust(0xff8000)
+    try ctx.particle_show(World { raw: here.world }, dust.bytes(), at, spread, 20, 0.0, 0, none)
+}
+```
+
+`particle_show` is from API 1.18. An older server still loads the plugin, native or WASM, but the call returns `unsupported` there and shows nothing. `unsupported` is also what a plugin's own particle type gives, so check first that `ctx.abi_version()` is at least `0x10012`, which is 1.18.
 
 Reference: [world](api/world.md), [block](api/block.md).

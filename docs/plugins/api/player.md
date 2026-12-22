@@ -516,7 +516,7 @@ Returns 0 on success.
 
 ## player_particles
 
-Sends particles only to this player in the calling region, without a server-side distance check. Particle types that need options return `unsupported`.
+Sends particles only to this player in the calling region, without a server-side distance check. Particle types with options return `unsupported`: show those with `particle_show`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

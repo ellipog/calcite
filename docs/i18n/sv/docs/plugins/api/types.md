@@ -240,7 +240,7 @@ Vad en asynkron filåtgärd gör, i pluginens egen mapp.
 | `append` | 2 | Lägger till i slutet av filen. |
 | `delete` | 3 | Tar bort filen. |
 | `list` | 4 | Listar en mapps namn, ett per rad. |
-| `entries` | 5 | Listar det som finns i en mapp efter namn, ett per rad: storleken i byte, -1 för en mapp, när det senast ändrades i millisekunder sedan 1970, och namnet, med ett mellanslag mellan dem. Länkar utelämnas. Sedan 1.18. |
+| `entries` | 5 | Listar det som finns i en mapp efter namn, ett per rad: storleken i byte, -1 för en mapp, när det senast ändrades i millisekunder sedan 1970, och namnet, med ett mellanslag mellan dem. Länkar utelämnas. Sedan 1.19. |
 
 ### PackSource
 
@@ -313,7 +313,7 @@ Varför värden anropar en plugins `calcite_v1_on_call`. Eventuell indata läses
 | `reload` | 9 | Pluginen laddades om under drift, efter att dess nya versions `calcite_v1_on_load` lyckats och den tagit över. Målet är 0 och indata versionen den ersatte, som UTF-8. |
 | `rpc` | 10 | En klient till hanteringsservern anropade en metod som registrerats med `rpc_register`. Målet är metodens handtag och indata förfrågans `params` som JSON-text, tom när den inte har några. Resultatet, som sätts med `invocation_output`, är JSON-text, och inget resultat svarar `null`. En negativ status svarar fel -32603, med utdatatexten, högst 1 KiB, som dess `data`, och är inget fel för pluginen, liksom en tjänsts misslyckande inte är det; en panik eller ett budgetstopp svarar utan `data`. |
 | `callback` | 11 | Ett återanrop för ett eget block, ett eget föremål eller en egen entitetstyp, ett som dess `callbacks` anger, anropat på pluginen som registrerade typen. Målet är typens registerposthandtag. Indata är återanropets bit, ett `BlockCallback`, `ItemCallback` eller `EntityCallback`, som en little-endian u32, och sedan den layout som återanropet anger. Det körs på ticktråden, i blockets eller entitetens region, på tickbudgeten: `use`, `before_break`, `break` och `interact` när spelaren agerar, en entitets `tick` och sedan `physics` när dess tur slutar, dess `hurt` efter stridskedjan, och ett blocks `neighbor`, `place`, `tick` och `random_tick` när steget som orsakade dem slutar, i den ordning de orsakades. Det kan läsa och sätta blocken i sin region. Svaret är tomt, eller för `use`, `fall_on`, `before_break`, `interact`, `finish` och `release` en byte, 1 när pluginen hanterade det och mallens egen metod inte ska köras, eller för `drops`, `pick`, `stacked_on` och `stacked_on_me` stackar, eller för `hurt` en byte, 1 för att godta träffen, eller för `physics` en `Vec3`, eller för `neighbor`, `tick`, `random_tick` och `place` en fördröjning som en little-endian u32 på 1 till 72 000 tickar, som schemalägger en tick på blockets position när blocket där fortfarande har det tillståndet. Alla andra svar är ett fel, och ett anrop som misslyckas gör inget mer. |
-| `dialog` | 12 | Spelarens första giltiga svar på en virtuell dialog, skickat bara till dess ägare på klientbudgeten. Målet är det virtuella objektets handtag. Indata är en NBT-compound med player (ett Long-spelarhandtag), button (en Int, nollbaserad) och fields (en compound av obetrodda Strings). Dess returvärde är en status, inte ett paket. |
+| `dialog` | 12 | Spelarens första giltiga svar på en virtuell dialog, skickat bara till dess ägare på klientbudgeten. Målet är det virtuella objektets handtag. Indata är en NBT-compound med player (ett Long-spelarhandtag), button (en Int, nollbaserad) och fields (en compound av dialogens fält efter namn: en obetrodd String för ett textfält, det valda ID:t som String för ett val, 0 eller 1 som Byte för en kryssruta och en Float för ett skjutreglage). Dess returvärde är en status, inte ett paket. |
 | `service_undo` | 13 | Ett tjänsteanrop som valt att delta ångrades. Levereras efter att det yttersta anropet slutat, i anropets omfång, med det ursprungliga tjänstehandtaget och indata. |
 | `frame` | 14 | En rå protokollram på en anslutning som den här pluginen gjort anspråk på med `connection_translate`, eller dess besked om stängning eller godkänd inloggning. `target` packar protokolltillståndet (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 till servern, 1 till klienten, 2 stängd, 3 godkänd) och paket-id:t på tråden (`target >> 16`, eller 0 vid `closed` och `accepted`). Indata (`packet_read` eller `invocation_input`) är paketets kropp utan dess längd eller paket-id, tom vid `closed`, eller den färdiga NBT-profilen vid `accepted`. Använd `packet_cancel` för att släppa, `packet_replace` för att behålla samma paket-id med en ny kropp, `frame_replace` för att ändra både paket-id och kropp, och `frame_emit` för att skicka extra ramar i endera riktningen (bara `clientbound` vid `accepted`). Vid `closed` är anropet skrivskyddat. Om ett `frame`-anrop misslyckas eller får en trap stänger Calcite säkert och kopplar från klienten. |
 | `live` | 15 | Ett anrop till pluginens liveinstans. Målet är en `LiveCall` och indata är det som anropet anger. |
@@ -422,6 +422,14 @@ Vad `event_flags` säger om den aktuella händelsen. En bitmängd.
 | `cancellable` | 1 | Hanteraren kan avbryta den. Utan den här biten returnerar `event_cancel` `denied`. Ett veto i `player_break_check` eller `block_break_check` kan ändå inte hävas. |
 | `writable` | 2 | Hanteraren kan ändra minst ett av dess fält. `event_set_field` kan ändå neka ett annat, som en `block_break`s `drops` när en del har spawnat. |
 | `cancelled` | 4 | Den är hittills avbruten, som `event_cancelled` säger. |
+
+### ParticleFlag
+
+Hur `particle_show` visar en partikel. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `force` | 1 | Som `/particle` med `force`: upp till 512 block bort, även för spelare som har dragit ner på partiklar. Utan den här biten visar en klient inga som är över 32 block bort. |
 
 ### BlockCallback
 

@@ -592,7 +592,7 @@ Sender en klient i konfigurasjon et datapakkeregister fra moden dens, som klient
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 395 | 1.18 | net | `modded_clients` | `modded_clients` | versjonsuavhengig |
+| 396 | 1.19 | net | `modded_clients` | `modded_clients` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
