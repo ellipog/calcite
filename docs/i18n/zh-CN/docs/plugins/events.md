@@ -218,6 +218,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"command_preprocess"` | 是 | `player`?、`command`* |
 | `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`item`? |
 | `"player_interact_entity"` | 是 | `player`、`entity`、`hand` |
+| `"player_attack_entity"` | 是 | `player`、`entity` |
+| `"player_boxes_changed"` | 否 | `player`、`world`、`change` |
 | `"player_use_item"` | 是 | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
 | `"player_swing"` | 否 | `player`、`hand`、`item`?、`sneaking` |
 | `"player_slot_change"` | 是 | `player`、`old_slot`、`new_slot` |
@@ -370,6 +372,10 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 `"inventory_click"` 使用客户端预算。取消它会重新发送菜单和光标物品，不执行点击。其物品栏是按菜单槽位排列的只读快照，仅在该处理函数内有效。点击窗口外时 `slot` 为 -999。`carried` 是光标上的物品堆，光标上没有物品时该字段不存在。
 
+`"player_attack_entity"` 在玩家亲手攻击触及范围内的任何实体之前触发，包括其他玩家、物品展示框、盔甲架和载具。弹射物不会触发它。
+
+当玩家以任何方式进入或离开本插件在 `set_guards` 中设置了标签的区域框时，`"player_boxes_changed"` 会在移动之后触发，每刻最多一次。`calcite.world_tools` 中的 `BoxesChanged.of(e)` 可读取标签。标签相同的区域框视为同一个地方。它不能取消：若要阻止，请在区域框中拒绝 `ACT_ENTER` 或 `ACT_LEAVE`。
+
 从 API 1.4 开始，更新按钮无需重新打开界面。使用 `events` 和 `virtual` 订阅 `"virtual_menu"`。在调用 `inventory_open_virtual` 的同一回调中调用一次 `inventory_track_virtual(inventory, key)`。将返回的 `view` 与玩家 UUID 一起保存。不同玩家可以使用相同的 `key`。
 
 等待 `opened`。`click` 提供的快照仍为只读。在同一玩家的区域回调中，使用 `inventory_edit_virtual(player, view)` 和 `inventory_set`，凭 `world_write` 权限只修改上方的 `size` 个槽位。服务器一次性应用全部更改，保留窗口和光标上的物品堆。写入或回调失败时会丢弃这次编辑。取消 `inventory_click` 后，菜单所属插件不会收到点击通知。同一视图一次只能有一个待处理的编辑或关闭请求。在服务器执行请求前，后续处理程序会收到 `STATUS_CONFLICT`。如果处理程序失败或编辑被丢弃，下一个处理程序可以重试。
@@ -397,18 +403,40 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"entity_heal"` | 是 | `entity`、`amount`*、`reason` |
 | `"effect_apply"` | 是 | `entity`、`effect`、`duration`*、`amplifier`*、`cause`、`instant`、`player`?、`potion`?、`source_uuid`?、`flags`*、`current_duration`?、`current_amplifier`?、`current_flags`?、`cloud_uuid`? |
 | `"player_effect_removed"` | 否 | `player`, `effect`, `active_again` |
+| `"player_action"` | 否 | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
+| `"block_placed"` | 否 | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
+| `"piston_committed"` | 否 | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | 否 | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | 否 | `entity`、`world`、`pos`、`state`、`dropped` |
 | `"projectile_hit"` | 是 | `projectile`、`entity`?、`pos`? |
-| `"explosion"` | 是 | `world`、`center`、`power`*、`blocks`*、`entities` |
+| `"explosion"` | 是 | `world`、`center`、`power`*、`blocks`*、`entities`、`cause`?、`source`?、`actor`? |
 | `"entity_target"` | 是 | `entity`、`target`*? |
-| `"portal_use"` | 是 | `entity`、`from`、`to`* |
+| `"portal_use"` | 是 | `entity`、`from`、`to` |
 
-`"entity_spawn"`、`"entity_remove"`、`"entity_damage"`、`"entity_heal"`、`"projectile_hit"`、`"explosion"`、`"entity_target"` 和 `"portal_use"` 可以加载，但目前从不触发。要改变伤害，请声明 [`"combat"` 提供者](providers.md)。
+`"entity_spawn"`、`"entity_remove"`、`"entity_damage"`、`"projectile_hit"` 和 `"entity_target"` 可以加载，但目前从不触发。要改变伤害，请声明 [`"combat"` 提供者](providers.md)。
 
 `"entity_death"` 在生物死亡时触发。`killer` 是最近 100 个游戏刻内伤害过它的玩家，`weapon` 是它死亡时该玩家手持的物品。`source`、`attacker` 和 `direct` 的含义与 `"player_death"` 中相同。修改 `drops` 和 `xp` 会改变掉落的内容。玩家死亡触发的是 `"player_death"`，而不是此事件。
 
+`"explosion"` 在爆炸破坏方块、伤害实体之前触发。从 `blocks` 中移除的方块不会被破坏；添加的会被忽略。更改 `power` 会重新计算方块，此时忽略 `blocks`。取消会阻止整个爆炸，包括声音。`cause` 的编号与 [`world_guards_set`](api/world.md#world_guards_set) 相同，后者无需调用插件即可让某处免受爆炸影响。
+
 `"falling_block_land"` 在下落的方块落定时触发，或在它变成物品时触发，此时 `dropped` 为 true。`state` 是下落的方块。在处理函数中仍可读取下落方块实体。推迟到之后游戏刻的落地，以及下落时间过长的方块，不会触发它。
+
+在下一个玩家同步点，`player_action` 按顺序报告已完成的操作，每名玩家最多64次。要阻止操作，请取消原交互。目标 ID 仅在该世界内临时有效。重载、死亡、传送、断线和执行预算限制可能导致漏报。避免重复发放奖励。用 `item_triggers.Filter.Action` 筛选操作键。每个投射物和每组钓鱼战利品分别计数。
+
+- `sprint_start`, `sprint_stop`, `sneak_start`, `sneak_stop`, `swim_start`, `swim_stop`, `glide_start`, `glide_stop`, `jump`, `mount`, `dismount`
+- `projectile_release`, `riptide`, `shield_block`, `shield_push`, `shield_break`, `shield_disable`
+- `fishing_cast`, `fishing_empty`, `fishing_ground`, `fishing_hook_item`, `fishing_hook_entity`, `fishing_loot`, `fishing_no_loot`
+- `bucket_fill`, `bucket_empty`, `bucket_capture`, `bucket_milk`, `bucket_evaporate`, `plate_press`, `fertilize`, `brush_complete`, `mending`
+
+通过 `block_placed` 确认成功放置的主方块。最终状态可能与物品不同。`piston_committed` 在移动开始时提供一一对应的源位置、目标位置和状态数组。使用 `block_instances.Blocks` 同步移动记录，检查目标后再确认。移除、卸载、移交或漏报时应使记录失效。同状态替换后，缓存无法证明所有权。
+
+使用 `BlockIdentity` 在自己的自定义方块实体上保存序列号。建议关闭该类型的同步。在 `initialize` 后的另一次回调中用 `read` 确认。普通替换不会保留序列号，但备份或命令可以恢复它，因此应单独验证所有权。
+
+为 `progression.Track` 设置固定键和递增的累计阈值以保存玩家进度。将 `read` 的版本传给 `change`。重复版本或透支会被拒绝。`unlocked` 只报告首次解锁的等级。重试时应避免重复发放外部奖励。
+
+`"entity_heal"` 在受伤的玩家即将恢复生命值时触发。`reason` 的取值：饥饿值和饱和度为 `eating`，和平难度为 `peaceful`，生命恢复为 `regen`，瞬间治疗为 `magic`，玩家发射的凋灵之首杀死目标时为 `wither`。`amount` 须为不小于 0 的有限生命值点数，恢复后仍不会超过玩家的上限。取消只会阻止恢复：饮品照样消耗，自然恢复仍会消耗饱和度或饥饿值。处理函数请求的更改会在当前步骤结束后应用。插件自己调用 `entity_heal` 以及玩家满生命值时不会触发。生物和其他实体目前还不会触发。
+
+`"portal_use"` 在玩家即将穿过下界传送门、末地传送门或末地折跃门，或以旁观者身份点击它们时触发一次。此时出口尚未建造，因此取消后不会留下新的传送门、末地平台或折跃门出口。走进传送门而被取消的玩家须先离开传送门并等待 10 刻，才能再次尝试。要把玩家送往别处，请取消事件并调用 `player_teleport`，这会结束本次传送。需要确切出口时，请使用原因为 `portal` 的 `"player_teleport"`。终末之诗、被游戏规则 `allow_entering_nether_using_portals` 阻止的传送、生物和其他实体都不会触发。
 
 消耗物品、喷溅药水命中、区域效果云（包括滞留药水形成的云）施加效果或药箭射中玩家或生物时，`"effect_apply"` 对每个目标的每种效果触发一次。`cause` 为 `drink`、`consume`、`splash`、`cloud` 或 `arrow`。`minecraft:swiftness`、`minecraft:long_swiftness` 和 `minecraft:strong_swiftness` 都会提供速度效果，可以通过 `potion` 区分。仅含自定义效果的药水可能没有基础药水。对于 `cloud` 类型的效果，`cloud_uuid` 标识效果云，`source_uuid` 标识已知的所有者。若每朵云只应提供一次加成，请将云、目标和效果一起记录。不同的云可能属于同一位玩家。
 
@@ -504,4 +532,4 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 重新加载成功后，先发送 `reason` 为 `reload` 的 `"plugin_disabled"`，再发送 `"plugin_enabled"`。加载或替换被拒绝时，不会发送启用或重新加载通知。插件因故障停用时，超时或燃料耗尽对应 `budget`，发生 panic 或返回错误状态对应 `faults`。通知会在失败的调用返回后，于下一刻或重新加载、关服之前送达。监听器引发的故障通知会等到当前通知结束。最终关服时按加载的逆序卸载插件，只向仍在运行的监听器发送 `unload`。可撤销的交接不会发送卸载通知。
 
-当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_move"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
+当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"entity_heal"`、`"explosion"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。

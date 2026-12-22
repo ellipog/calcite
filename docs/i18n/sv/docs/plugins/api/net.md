@@ -517,7 +517,7 @@ Anger om servern flyttar det som spelaren på `connection` styr, för en översa
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 258 | 1.10 | net | `raw_packets` | `raw_packets` | protokollbunden |
+| 267 | 1.12 | net | `raw_packets` | `raw_packets` | protokollbunden |
 
 ```c
 int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);
@@ -536,7 +536,7 @@ Anger om en stapel som en `container_click` på `connection` inte ger några kom
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 259 | 1.11 | net | `raw_packets` | `raw_packets` | protokollbunden |
+| 268 | 1.13 | net | `raw_packets` | `raw_packets` | protokollbunden |
 
 ```c
 int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);

@@ -64,14 +64,14 @@ A record is found by its owner, its lifetime and its name. The owner is a `DataO
 | `chunk` | A chunk handle | The chunk's world and position. It moves with the chunk when regions split and merge. |
 | `world` | A world handle | The world's name. |
 
-Entity records don't work yet: the data calls can't tell which entity a handle names, so every `entity` key fails with `stale_handle`. The table says how they will be kept. A chunk key is a handle from [`chunk_at`](worlds-and-blocks.md#chunks) or a chunk event.
+An `entity` key is the handle of an entity in any world, or of one the same call has just spawned. A player's entity counts as the player, and a part of an ender dragon as the dragon. An entity's saved records are removed when it's gone for good: killed, despawned or discarded. They stay when it unloads with its chunk or changes dimension. A parrot that lands on a player's shoulder is discarded, so its records are removed. A chunk key is a handle from [`chunk_at`](worlds-and-blocks.md#chunks) or a chunk event.
 
 The lifetime is a `Lifetime`:
 
 | Lifetime | Lasts |
 | --- | --- |
 | `saved` | Until removed. Written beside the world with each autosave and at shutdown, and through the rescue journal, so a crash never leaves it out of step with the world. |
-| `session` | In memory until its owner goes away (a player logs out or a world unloads) or the server stops. A hot restart carries it over. A chunk's stays until the server stops, even after the chunk unloads. |
+| `session` | In memory until its owner goes away (a player logs out, an entity is gone or unloads, or a chunk or world unloads) or the server stops. A hot restart carries it over. One for an entity or a chunk that isn't loaded at the time goes after 30 seconds if the entity or chunk still isn't. |
 
 Saved records are in `plugins-data/<id>/` beside the world's folder, never inside it, so the world's own files stay as vanilla writes them.
 
@@ -81,7 +81,7 @@ A call's own reads see its writes at once. In a region, later calls in that regi
 
 ## Records with @save and @session
 
-`@save(per: Owner.Player)` goes on a struct and makes it a saved record, one per owner. `@session` makes a session record. `per` is `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` or `Owner.World`, though entity records don't work yet. Every field needs a default, since a record that isn't there yet is read as a blank one.
+`@save(per: Owner.Player)` goes on a struct and makes it a saved record, one per owner. `@session` makes a session record. `per` is `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` or `Owner.World`. Every field needs a default, since a record that isn't there yet is read as a blank one.
 
 The struct gets three methods. The owner parameter is left out for `Owner.Global`:
 
@@ -101,7 +101,7 @@ These work in a region and the global instance, and need `persistence`.
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `data_read(owner, key, lifetime, name)` | The record as an NBT compound, or empty bytes if there's none. | `bad_argument` for an unknown owner, or a `global` key other than 0. `bad_handle` for a key that isn't the owner's kind of handle. `stale_handle` for a player, chunk or world the server doesn't know, and for every entity. |
+| `data_read(owner, key, lifetime, name)` | The record as an NBT compound, or empty bytes if there's none. | `bad_argument` for an unknown owner, or a `global` key other than 0. `bad_handle` for a key that isn't the owner's kind of handle. `stale_handle` for a player, entity, chunk or world the server doesn't know. |
 | `data_write(owner, key, lifetime, name, nbt)` | Stores the record. | As `data_read`, and `bad_argument` for a name that's empty or over 256 bytes, a record over 1 MiB or an unknown lifetime. `bad_layout` if `nbt` isn't one NBT compound, if writing it out again would make a key or string over 65535 bytes or the record over 1 MiB, or if a saved one nests too deep to save. `io_error` if the owner's saved file is there but can't be read. |
 | `data_remove(owner, key, lifetime, name)` | Removes the record. | As `data_read`, and `bad_argument` for an unknown lifetime. `io_error` as for `data_write`. From the global instance, `not_found` if there's no record. In a region, removing a missing record succeeds. |
 

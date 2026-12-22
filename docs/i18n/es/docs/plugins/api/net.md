@@ -517,7 +517,7 @@ Establece si el servidor mueve lo que conduce el jugador de `connection`, para u
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 258 | 1.10 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+| 267 | 1.12 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
 
 ```c
 int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);
@@ -536,7 +536,7 @@ Establece si un stack al que un `container_click` en `connection` no da componen
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 259 | 1.11 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+| 268 | 1.13 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
 
 ```c
 int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);

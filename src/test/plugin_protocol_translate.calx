@@ -15,7 +15,7 @@ import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.tag.{Accounter, Tag, read_any}
-import plugin.isolation.{FaultKind, MAX_CONNECTION_HEAPS, connection_heap_count}
+import plugin.isolation.{FaultKind, MAX_CONNECTION_HEAPS, REFUSAL_WINDOW, connection_heap_count}
 import plugin.abi_v1.{
     STATUS_NOT_FOUND,
     AbiHandle, CALL_KIND_FRAME, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CAP_EVENTS, CAP_NET_HTTP,
@@ -2167,7 +2167,7 @@ fn native_plugin_sdk_e2e() {
     let sdk = join(current_dir()!, "plugins/sdk").replace("\\", "/")
     write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"refract_e2e\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
     write_text(join(src.copy(), "refract_e2e.calx"), NATIVE_TRANSLATOR_SRC)!
-    write_text(join(plugins.copy(), "refract_e2e.toml"), "id = \"refract_e2e\"\nversion = \"1.0.0\"\napi_version = \"1.11\"\nprotocol = [779]\ncapabilities = [\"events\", \"raw_packets\"]\n")!
+    write_text(join(plugins.copy(), "refract_e2e.toml"), "id = \"refract_e2e\"\nversion = \"1.0.0\"\napi_version = \"1.13\"\nprotocol = [779]\ncapabilities = [\"events\", \"raw_packets\"]\n")!
     write_text(join(cfg_dir, "config.toml"), "greeting = \"hello_net\"\n")!
     // Never disabled for its faults, as 7h3 has more of them than the default allows.
     write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.refract_e2e]\nfault-limit = 0\n")!
@@ -2593,6 +2593,18 @@ fn exercise_native_translator(dir: String) {
     }
     yes(saw_cap_warn, "cap rejection logged clear operator warning: {cap_logs}")
 
+    // More of them in the next minute are counted, not logged one by one (CAL-2607).
+    for _ in 0..4 {
+        let c = rig.connect()
+        rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), c)
+        rig.send(packet_bytes(0x56, [0xDDu8]), c)
+        yes(rig.clients[c].closed, String("each excess connection is closed"))
+        rig.settle()
+    }
+    rig.tick(50)
+    let flood_logs = plugin_logs(mut rig).filter(|line| line.contains("connection heap"))
+    yes(flood_logs.is_empty(), "a flood of connections past the cap filled the log: {flood_logs}")
+
     // Existing c_cap1 still runs, then closes cleanly.
     rig.send(packet_bytes(0x56, [0x00u8]), c_cap1)
     let r_c1b = rig.clients[c_cap1].frame() ?? panic("expected 0x79 reply 2 for c_cap1")
@@ -2606,6 +2618,13 @@ fn exercise_native_translator(dir: String) {
     yes(rig.server.driver.value!.host.plugins[0].guard.heap_used() == 0, "heap_used == 0 after closing c_cap1")
     yes(connection_heap_count() == 0, "connection_heap_count == 0 after closing c_cap1")
     _ = plugin_logs(mut rig)
+    // The minute's end tells of them, whether or not the cap still holds.
+    var counted = List<String>()
+    for _ in 0..REFUSAL_WINDOW {
+        rig.tick(50)
+        counted.extend(plugin_logs(mut rig))
+    }
+    yes(counted == [String("closed 4 more connections that got no connection heap")], "the connections counted: {counted}")
     _ = rig.server.take_logs()
 
     // 7i. Native SDK 1.7 FRAME_DIRECTION_ACCEPTED: player_login refusal suppresses accepted,

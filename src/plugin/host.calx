@@ -24,7 +24,7 @@ import world.implicit_components.{op_only}
 import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
 import plugin.abi_v1.{EVENT_PLAYER_EQUIPMENT_CHANGED}
 import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
@@ -51,6 +51,7 @@ import plugin.pathfinding.{PATH_OPS, path_answer_valid, vanilla_path}
 import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_TERRAIN}
 import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, FN_HAS_FEATURE, PLUGIN_EVENT_BASE}
+import plugin.abi_v1.{DATA_OWNER_ENTITY, DATA_OWNER_PLAYER, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_PLAYER, TASK_OWNER_ENTITY, TASK_OWNER_PLAYER}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable}
@@ -68,6 +69,8 @@ import plugin.abi_v1.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_RO
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DENSITY_FUNCTION, SCOPE_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
+import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, count_rows}
+import world.guards.{GuardSet, read_guards}
 import world.chunk.{Chunk}
 import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_SHUTDOWN, WORLDGEN_STAGE_OPS, WORLDGEN_TARGETS, valid_target}
 import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs}
@@ -75,6 +78,7 @@ import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.registries.{Registries, builtin_registries}
 import registry.streams.{Streams}
 import protocol.play.{Abilities as PlayerAbilities}
+import random.legacy.{LegacyRandom}
 import registry.builtin.{builtin_entries}
 import resources.identifier.{Identifier}
 import server.access.{Ban, active_entry}
@@ -96,6 +100,8 @@ import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
 import world.item.{ItemStack, SentStack}
 import world.strict_stack.{strict_error}
 import world.modes.{GameType}
+import world.uuids.{uuid_of}
+import world.body.{insecure_uuid}
 import world.brain.{BrainEdit}
 import world.mob.{ENDER_DRAGON, MANNEQUIN, MobOrder, brain_driven, goal_driven, queue_order, species_named}
 import worldgen.facts.{Facts}
@@ -111,6 +117,9 @@ pub const LOG_LINES: usize = 128
 // list capacity, an entry and allocator headers.
 pub const EFFECT_BYTES: usize = 8 * 1048576
 const EFFECT_OVERHEAD: usize = 256
+
+/// The most edits one call queues, for which the loader sets numbers aside.
+pub const MAX_CALL_EDITS: usize = 256
 
 /// A plugin's memory as a native plugin has it: the process's own, read and written in place.
 /// Nothing can check a native pointer, so only a null pointer with bytes, or a range that wraps
@@ -408,6 +417,22 @@ impl NetCall {
     }
 }
 
+// The UUID in an entity's snapshot, none in one without it.
+fn snapshot_uuid(s: EntitySnapshot) -> ProfileId? {
+    if s.uuid_most == 0 and s.uuid_least == 0 { return none }
+    return some(ProfileId.new(i64.wrap(s.uuid_most), i64.wrap(s.uuid_least)))
+}
+
+// The UUID the entity `spawn` adds has: its NBT's, else the one its random draws first.
+fn spawn_uuid(spawn: SpawnOrder) -> ProfileId {
+    if let Tag.Compound(m) = spawn.nbt {
+        if let (most, least) = uuid_of(m, "UUID") { return ProfileId.new(most, least) }
+    }
+    var random = LegacyRandom.new(spawn.seed)
+    let (most, least) = insecure_uuid(mut random)
+    return ProfileId.new(most, least)
+}
+
 /// The generation of a mob's entity handle, apart from the sequence players' handles count in
 /// (CAL-1568).
 pub const MOB_HANDLE_GENERATION: u32 = 0x800000
@@ -599,6 +624,8 @@ pub struct BlockWrite {
     pub loot: (String, i64)? = none
     pub nbt: (String, Tag)? = none
     pub biomes: List<u32>? = none
+    /// The plugin whose call it was.
+    pub plugin: String = ""
 }
 
 pub const DEFAULT_TERRAIN_TICKETS: usize = 16
@@ -613,6 +640,9 @@ pub struct TerrainTicket {
     pub request: TerrainRequest
     pub left: u64
     pub ready: bool = false
+    /// Whether only plugin messages asked for it, which let it go once none waits for its chunk
+    /// (CAL-2712).
+    pub mail: bool = false
 }
 
 /// The levels of the server's worlds, by world index, which a region call reads where they are
@@ -652,6 +682,19 @@ pub interface LentWorlds {
     fn chunk_nbt(self, dim: usize, cx: i32, cz: i32) -> List<u8>? {
         return none
     }
+    /// A page of the changes kept of world `dim`, as `ChangeLog.page` gives it; none where nobody
+    /// watches it.
+    fn changes(self, dim: usize, from: i64, most: usize) -> List<u8>? {
+        return none
+    }
+    /// How far an edit of `plugin`'s got in world `dim`, as `Edits.page` says.
+    fn edit(self, dim: usize, plugin: String, id: i64, from: i64, most: usize) -> List<u8>? {
+        return none
+    }
+    /// How many more bytes of edits `plugin` may queue in world `dim`.
+    fn edit_room(self, dim: usize, plugin: String) -> usize {
+        return 0
+    }
 }
 
 pub enum EntityNbtRead {
@@ -664,6 +707,17 @@ pub interface LentRegionEntities {
     fn entity(self, raw: u64, region_world: u64) -> EventEntity?
     fn entity_nbt(self, raw: u64, region_world: u64) -> EntityNbtRead
     fn in_box(self, dim: usize, region: u32, region_world: u64, box: BlockBox, out: mut List<EntitySnapshot>)
+    /// The UUID of the entity `raw` names in any world, none for one that isn't there. A part of an
+    /// ender dragon is the dragon.
+    fn uuid(self, raw: u64) -> ProfileId? {
+        _ = raw
+        return none
+    }
+    /// Where the entity with the UUID `id` is: its world's index and its chunk.
+    fn find(self, id: ProfileId) -> (usize, i32, i32)? {
+        _ = id
+        return none
+    }
 }
 
 /// What a `mob_ai` call reads of the blocks of its mob's world: the world's level itself, read
@@ -733,6 +787,10 @@ pub enum PlayerChange {
     ItemLore(u64, u64, JavaHashMap<String, Tag>)
     EquipmentEffects(u64, u64, i64, List<(i32, i32)>)
     ClearTitle(u64, bool)
+    // The time and the weather only they see, with the epoch of the plugin that set it: a mode and
+    // its ticks, and a kind of weather, -1 for the world's.
+    OwnTime(u64, u64, i32, i32)
+    OwnWeather(u64, u64, i32)
     OpenBook(u64, SentStack)
     // Where to, as `/tp` takes them, into another world too.
     Teleport(u64, Location)
@@ -1004,6 +1062,8 @@ pub struct EntityOrder {
     pub owners: Shared<Owners>
     pub target: u64
     pub player: u64 = 0
+    // Whose it is, for the guards.
+    pub plugin: String = ""
     pub action: EntityAction
 }
 
@@ -1244,6 +1304,13 @@ pub struct Effects {
     pub batch_mines: List<MineRequest> = []
     /// The restores the call queued, in call order (CAL-2537).
     pub restores: List<RestoreRequest> = []
+    /// What the call set of the worlds its plugin watches and guards, and how far it has read.
+    pub watches: List<(u64, u32)> = []
+    pub changes_read: List<(u64, i64)> = []
+    pub guards: List<(u64, GuardSet)> = []
+    /// The edits it queued and ended, each with its world.
+    pub edits: List<(u64, EditJob)> = []
+    pub edits_ended: List<(u64, i64)> = []
 }
 
 fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
@@ -1377,6 +1444,10 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
                 let Tag.Int(ticks) = tag else fail STATUS_BAD_ARGUMENT
                 if ticks < 1 or ticks > 32767 { fail STATUS_BAD_ARGUMENT }
             }
+            if call.event == EVENT_ENTITY_HEAL {
+                let Tag.Float(amount) = tag else fail STATUS_BAD_ARGUMENT
+                if not amount.is_finite() or amount < 0.0f32 { fail STATUS_BAD_ARGUMENT }
+            }
             if call.event == EVENT_EFFECT_APPLY {
                 let Tag.Int(number) = tag else fail STATUS_BAD_ARGUMENT
                 if name == "duration" or name == "flags" {
@@ -1472,6 +1543,9 @@ pub struct OnlinePlayer {
     pub experience: ExperienceStatus? = none
     pub advancements: (Shared<Advancements>, Shared<Set<usize>>)? = none
     pub snapshot: EntitySnapshot = EntitySnapshot {}
+    // The handle of the player's entity, 0 before a plugin was given one. The global phase's
+    // directory has it, and no snapshot.
+    pub entity: u64 = 0
     pub region: u32 = 0
     pub info: PlayerInfo
     pub name: String
@@ -1624,6 +1698,12 @@ pub struct Bindings {
     // How many more restores the plugin owning this top-level call may queue, none where it may
     // queue none (CAL-2537).
     pub restoring: (String, usize)? = none
+    /// The number of the first edit this top-level call may queue; 0 where it may queue none.
+    pub edit_serial: i64 = 0
+    /// The bytes of the edits the plugin's calls before this one queued since the last tick, by world.
+    pub edits_waiting: List<(u64, usize)> = []
+    /// The worlds the plugin watches the changes of.
+    pub watching: List<u64> = []
     pub secondary_break: bool = false
     pub bans: BanFrame? = none
     pub world_borders: Shared<Map<u64, WorldBorderState>>? = none
@@ -2874,6 +2954,13 @@ impl CoreHost {
         return profiles
     }
 
+    fn reload_epoch(self) -> u64 {
+        let state = unsafe { state_at(self.state) }
+        let epoch = state.value.reload_epoch
+        unsafe { _ = state.into_ptr() }
+        return epoch
+    }
+
     fn local_player(self, player: AbiHandle, require_entity: bool = false) -> OnlinePlayer ! i32 {
         let p = self.lookup(player) else fail STATUS_STALE_HANDLE
         if require_entity and p.removed { fail STATUS_STALE_HANDLE }
@@ -3278,6 +3365,65 @@ impl CoreHost {
         fail STATUS_STALE_HANDLE
     }
 
+    // What a services call's `owner` and `key` are to the services, of whose owners `entity` is an
+    // entity and `player` a player (CAL-2713): an entity goes by the UUID it has where the call can
+    // see it, in its event, its `mob_ai` frame or the levels, in any world, or among what the call
+    // has spawned; a player's entity goes as the player. It's `stale_handle` where it isn't there,
+    // and `unsupported` in a call that can see no entities.
+    fn named_owner(self, owner: u32, key: u64, entity: u32, player: u32) -> (u32, u64, (u64, ProfileId)?) ! i32 {
+        let h = AbiHandle { raw: key }
+        if owner != entity or not h.is(HANDLE_ENTITY) { return (owner, key, none) }
+        if h.generation() != MOB_HANDLE_GENERATION {
+            let online = self.directory() else fail STATUS_UNSUPPORTED
+            for p in online.value {
+                if p.entity == key or p.snapshot.entity == key { return (player, p.info.player, none) }
+            }
+            fail STATUS_STALE_HANDLE
+        }
+        var s = unsafe { state_at(self.state) }
+        var status = STATUS_UNSUPPORTED
+        var id: ProfileId? = none
+        var lent: dyn LentRegionEntities? = none
+        if let b = s.value.bindings {
+            if let e = b.event {
+                if let target = e.entity {
+                    status = STATUS_STALE_HANDLE
+                    if target.snapshot.entity == key { id = snapshot_uuid(target.snapshot) }
+                }
+            }
+            if id == none {
+                if let call = b.mob {
+                    status = STATUS_STALE_HANDLE
+                    if call.acting and call.entity == key {
+                        id = snapshot_uuid(call.live)
+                    } else if let v = call.view(key) {
+                        id = snapshot_uuid(v.snapshot)
+                    }
+                }
+            }
+            lent = b.region_entities.copy()
+        }
+        if let entities = lent {
+            status = STATUS_STALE_HANDLE
+            if id == none { id = entities.uuid(key) }
+            if id == none and s.value.effects != 0 {
+                let e = s.value.changes()
+                for order in e.value.entity_orders {
+                    if order.target != key { continue }
+                    if let EntityAction.Spawn(spawn) = order.action { id = some(spawn_uuid(spawn)) }
+                }
+                unsafe { _ = e.into_ptr() }
+                // The world refuses a spawn whose UUID is taken.
+                if let given = id {
+                    if entities.find(given) != none { id = none }
+                }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let found = id else fail status
+        return (owner, key, some((key, found)))
+    }
+
     fn queue_entity(self, entity: AbiHandle, action: own EntityAction, valid: bool, extra: usize = 0) -> i32 {
         let (world, region, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
         if not valid { return STATUS_BAD_ARGUMENT }
@@ -3291,8 +3437,9 @@ impl CoreHost {
             return STATUS_WRONG_PHASE
         }
         if not s.value.reserve(MOB_ORDER_BYTES + extra) { return exhausted(s) }
+        let plugin = s.value.id.copy()
         var e = s.value.changes()
-        e.value.entity_orders.push(EntityOrder { world: world, region: region, owners: owners, target: entity.raw, player: player, action: action })
+        e.value.entity_orders.push(EntityOrder { world: world, region: region, owners: owners, target: entity.raw, player: player, plugin: plugin, action: action })
         return leave(s, e, STATUS_OK)
     }
 
@@ -4066,6 +4213,39 @@ fn too_many_blocks(st: mut Box<CoreState>, routed: Routed) -> bool {
     return over
 }
 
+impl CoreHost {
+    // The world a call of the plugin's own may watch, guard or edit, and what reads it.
+    fn own_world(self, world: AbiHandle) -> (dyn LentWorlds, usize, String) ! i32 {
+        let s = unsafe { state_at(self.state) }
+        let bindings = s.value.bindings.copy()
+        let id = s.value.id.copy()
+        unsafe { _ = s.into_ptr() }
+        let b = bindings else fail STATUS_UNSUPPORTED
+        // A service acts for whoever calls it, so its guards would be theirs.
+        if b.subject != none or b.mob != none or b.serving or b.lent { fail STATUS_WRONG_PHASE }
+        let worlds = b.worlds else fail STATUS_WRONG_PHASE
+        let dim = world_slot(worlds.value, world) else fail STATUS_STALE_HANDLE
+        let levels = b.levels.copy() ?? b.terrain_levels.copy() else fail STATUS_WRONG_PHASE
+        return (levels, dim, id)
+    }
+}
+
+// How many of `room` bytes of edits a call may still queue in `world`: `queued` are its own so far,
+// and `waiting` what its plugin queued since the last tick.
+fn edits_left(room: usize, waiting: List<(u64, usize)>, queued: List<(u64, EditJob)>, world: u64) -> usize {
+    var held = JOB_BYTES
+    for (at, bytes) in waiting { if at == world { held += bytes } }
+    for (at, job) in queued { if at == world { held += JOB_BYTES + job.rows.len() } }
+    return if held >= room { 0 } else { room - held }
+}
+
+@test
+fn edits_queued_before_the_next_tick_take_room() {
+    let queued: List<(u64, EditJob)> = [(1u64, EditJob { id: 2, plugin: "ward", flags: 0, rate: 1, rows: [1, 2, 3], total: 1 }), (2u64, EditJob { id: 3, plugin: "ward", flags: 0, rate: 1, rows: [1], total: 1 })]
+    assert(edits_left(4000, [(1, 1000), (2, 5000)], queued, 1) == 4000 - 1000 - 3 - 2 * JOB_BYTES)
+    assert(edits_left(4000, [(1, 1000), (2, 5000)], queued, 2) == 0 and edits_left(4000, [], [], 3) == 4000 - JOB_BYTES)
+}
+
 impl HostV1 for CoreHost {
     fn player_abilities(mut self, ctx: CtxToken, player: AbiHandle, out: mut Abilities) -> i32 {
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
@@ -4726,6 +4906,20 @@ impl HostV1 for CoreHost {
     fn player_clear_title(mut self, ctx: CtxToken, player: AbiHandle, reset: bool) -> i32 {
         if let err(e) = self.local_player(player) { return e }
         return self.queue_player(PlayerChange.ClearTitle(player.raw, reset), 0, some(player))
+    }
+
+    fn player_set_time(mut self, ctx: CtxToken, player: AbiHandle, mode: i32, ticks: i32) -> i32 {
+        if mode < 0 or mode > 2 or (mode == 1 and ticks < 0) { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player) { return e }
+        let epoch = self.reload_epoch()
+        return self.queue_player(PlayerChange.OwnTime(player.raw, epoch, mode, ticks), 0, some(player))
+    }
+
+    fn player_set_weather(mut self, ctx: CtxToken, player: AbiHandle, weather: i32) -> i32 {
+        if weather < -1 or weather > 2 { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player) { return e }
+        let epoch = self.reload_epoch()
+        return self.queue_player(PlayerChange.OwnWeather(player.raw, epoch, weather), 0, some(player))
     }
 
     fn player_food(mut self, ctx: CtxToken, player: AbiHandle, out: mut FoodStatus) -> i32 {
@@ -5438,7 +5632,7 @@ impl HostV1 for CoreHost {
         var e = s.value.changes()
         let region = s.value.bindings!.region
         let owners = s.value.bindings!.owners.copy()!
-        e.value.entity_orders.push(EntityOrder { world: world.raw, region: region, owners: owners, target: mob_handle(id),
+        e.value.entity_orders.push(EntityOrder { world: world.raw, region: region, owners: owners, target: mob_handle(id), plugin: s.value.id.copy(),
             action: EntityAction.Spawn(SpawnOrder { world: world.raw, kind: name, x: at.x, y: at.y, z: at.z, nbt: tag, id: id, seed: seed, parts: parts }) })
         e.value.draws = some(left)
         out = AbiHandle { raw: mob_handle(id) }
@@ -5696,6 +5890,125 @@ impl HostV1 for CoreHost {
         e.value.restores.push(RestoreRequest { world: world.raw, request: out, plan: parsed })
         return leave(s, e, STATUS_OK)
     }
+    fn world_changes_watch(mut self, ctx: CtxToken, world: AbiHandle, kinds: u32) -> i32 {
+        if kinds > 15 { return STATUS_BAD_ARGUMENT }
+        if let err(status) = self.own_world(world) { return status }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.watches.push((world.raw, kinds))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn world_changes_read(mut self, ctx: CtxToken, world: AbiHandle, from: i64, most: i32, out: mut List<u8>) -> i32 {
+        if from < 0 or most < 1 or most > 16384 { return STATUS_BAD_ARGUMENT }
+        let (levels, dim, _) = match self.own_world(world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        let s = unsafe { state_at(self.state) }
+        let watched = s.value.bindings!.watching.contains(world.raw)
+        unsafe { _ = s.into_ptr() }
+        if not watched { return STATUS_NOT_FOUND }
+        let page = levels.changes(dim, from, usize.wrap(most)) else return STATUS_NOT_FOUND
+        out = page
+        if from > 0 {
+            var t = unsafe { state_at(self.state) }
+            if not t.value.reserve(0) { return exhausted(t) }
+            var e = t.value.changes()
+            e.value.changes_read.push((world.raw, from))
+            return leave(t, e, STATUS_OK)
+        }
+        return STATUS_OK
+    }
+
+    fn world_guards_set(mut self, ctx: CtxToken, world: AbiHandle, boxes: List<u8>) -> i32 {
+        if let err(status) = self.own_world(world) { return status }
+        let read = read_guards(boxes) else return STATUS_BAD_ARGUMENT
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(boxes.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.guards.push((world.raw, read))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn world_edit(mut self, ctx: CtxToken, world: AbiHandle, flags: u32, rate: i32, actor_most: i64, actor_least: i64, rows: List<u8>, out: mut i64) -> i32 {
+        if rate < 1 or rate > MAX_EDIT_RATE or flags & 0x7FFFFC00 != 0 { return STATUS_BAD_ARGUMENT }
+        if rows.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let (levels, dim, id) = match self.own_world(world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        let (low, high) = levels.height(dim) else return STATUS_STALE_HANDLE
+        let total = count_rows(rows, levels.states(dim), levels.biome_count(dim), low, high) else return STATUS_BAD_ARGUMENT
+        if total == 0 { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        let serial = s.value.bindings!.edit_serial
+        if serial == 0 {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        var e = s.value.changes()
+        let left = edits_left(levels.edit_room(dim, id), s.value.bindings!.edits_waiting, e.value.edits, world.raw)
+        if e.value.edits.len() >= MAX_CALL_EDITS or rows.len() > left or not s.value.reserve(rows.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        out = serial + i64.wrap(e.value.edits.len())
+        let actor: (i64, i64)? = if actor_most == 0 and actor_least == 0 { none } else { some((actor_most, actor_least)) }
+        e.value.edits.push((world.raw, EditJob { id: out, plugin: id, actor: actor, flags: i32.wrap(flags & 0x3FF), rate: rate, rows: rows.copy(), total: total, keep: flags & 0x80000000 == 0 }))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn world_copy(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, kinds: u32, rate: i32, out: mut i64) -> i32 {
+        if rate < 1 or rate > MAX_EDIT_RATE or kinds > 3 { return STATUS_BAD_ARGUMENT }
+        let (levels, dim, id) = match self.own_world(world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        let (low, high) = levels.height(dim) else return STATUS_STALE_HANDLE
+        if box.min_x > box.max_x or box.min_y > box.max_y or box.min_z > box.max_z or box.min_y < low or box.max_y >= high { return STATUS_BAD_ARGUMENT }
+        if box.min_x < -30000000 or box.max_x >= 30000000 or box.min_z < -30000000 or box.max_z >= 30000000 { return STATUS_BAD_ARGUMENT }
+        let floor_blocks = (i64(box.max_x) - i64(box.min_x) + 1) * (i64(box.max_z) - i64(box.min_z) + 1)
+        let tall = i64(box.max_y) - i64(box.min_y) + 1
+        if floor_blocks > MAX_COPY / tall { return STATUS_BUDGET_EXCEEDED }
+        var s = unsafe { state_at(self.state) }
+        let serial = s.value.bindings!.edit_serial
+        if serial == 0 {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        var e = s.value.changes()
+        let left = edits_left(levels.edit_room(dim, id), s.value.bindings!.edits_waiting, e.value.edits, world.raw)
+        if e.value.edits.len() >= MAX_CALL_EDITS or left == 0 or not s.value.reserve(64) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        out = serial + i64.wrap(e.value.edits.len())
+        let area = Copying { min: (box.min_x, box.min_y, box.min_z), max: (box.max_x, box.max_y, box.max_z), kinds: kinds, chunk: (box.min_x >> 4, box.min_z >> 4), next: (box.min_x, box.min_y, box.min_z) }
+        e.value.edits.push((world.raw, EditJob { id: out, plugin: id, flags: 0, rate: rate, rows: [], total: floor_blocks * tall, copying: some(area) }))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn world_edit_read(mut self, ctx: CtxToken, world: AbiHandle, edit: i64, from: i64, most: i32, out: mut List<u8>) -> i32 {
+        if from < 0 or most < 0 or most > MAX_EDIT_RATE { return STATUS_BAD_ARGUMENT }
+        let (levels, dim, id) = match self.own_world(world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        let page = levels.edit(dim, id, edit, from, usize.wrap(most)) else return STATUS_NOT_FOUND
+        out = page
+        return STATUS_OK
+    }
+
+    fn world_edit_end(mut self, ctx: CtxToken, world: AbiHandle, edit: i64) -> i32 {
+        let (levels, dim, id) = match self.own_world(world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        let held: List<u8>? = levels.edit(dim, id, edit, 0, 0)
+        if held == none { return STATUS_NOT_FOUND }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.edits_ended.push((world.raw, edit))
+        return leave(s, e, STATUS_OK)
+    }
+
     // Region calls read blocks in their own region, from the level as it is while the call runs:
     // a `mob_ai` call its mob's, another its world's (CAL-1832, CAL-2200). Not what the call set,
     // which waits until it returns. A chunk that isn't full reads as `not_found`.
@@ -6204,9 +6517,16 @@ impl HostV1 for CoreHost {
                 if part.is_empty() or part == "." or part == ".." or part.ends_with(".") { return STATUS_BAD_ARGUMENT }
             }
             let fields = match generation_nbt(settings) { ok(v) => v, err(e) => return e }
-            let Tag.Str(_) = fields.find(String("dimension_type")) else return STATUS_BAD_ARGUMENT
-            let Tag.Str(_) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
-            let Tag.Long(_) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
+            if let given = fields.find(String("like")) {
+                let Tag.Str(like) = given else return STATUS_BAD_ARGUMENT
+                if fields.contains("dimension_type") or fields.contains("generator") or fields.contains("seed") { return STATUS_BAD_ARGUMENT }
+                let worlds = self.worlds() else return STATUS_WRONG_PHASE
+                if not worlds.value.any(|entry| entry.0 != 0 and entry.1 == like) { return STATUS_NOT_FOUND }
+            } else {
+                let Tag.Str(_) = fields.find(String("dimension_type")) else return STATUS_BAD_ARGUMENT
+                let Tag.Str(_) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
+                let Tag.Long(_) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
+            }
             var anvil = true
             if let given = fields.find(String("storage")) {
                 let Tag.Str(kind) = given else return STATUS_BAD_ARGUMENT
@@ -7544,8 +7864,11 @@ impl HostV1 for CoreHost {
 
     fn data_read(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String, out: mut List<u8>) -> i32 {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let (kind, whose, named) = match self.named_owner(owner, key, DATA_OWNER_ENTITY, DATA_OWNER_PLAYER) { ok(v) => v, err(e) => return e }
         var h = unsafe { services_at(at) }
-        let status = h.value.data_read(token, owner, key, lifetime, name, mut out)
+        h.value.name_entity(named)
+        let status = h.value.data_read(token, kind, whose, lifetime, name, mut out)
+        h.value.name_entity(none)
         unsafe { _ = h.into_ptr() }
         return status
     }
@@ -7553,8 +7876,11 @@ impl HostV1 for CoreHost {
     fn data_write(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
         if self.sensing() { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let (kind, whose, named) = match self.named_owner(owner, key, DATA_OWNER_ENTITY, DATA_OWNER_PLAYER) { ok(v) => v, err(e) => return e }
         var h = unsafe { services_at(at) }
-        let status = h.value.data_write(token, owner, key, lifetime, name, nbt)
+        h.value.name_entity(named)
+        let status = h.value.data_write(token, kind, whose, lifetime, name, nbt)
+        h.value.name_entity(none)
         unsafe { _ = h.into_ptr() }
         return status
     }
@@ -7579,8 +7905,11 @@ impl HostV1 for CoreHost {
     fn data_remove(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String) -> i32 {
         if self.sensing() { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let (kind, whose, named) = match self.named_owner(owner, key, DATA_OWNER_ENTITY, DATA_OWNER_PLAYER) { ok(v) => v, err(e) => return e }
         var h = unsafe { services_at(at) }
-        let status = h.value.data_remove(token, owner, key, lifetime, name)
+        h.value.name_entity(named)
+        let status = h.value.data_remove(token, kind, whose, lifetime, name)
+        h.value.name_entity(none)
         unsafe { _ = h.into_ptr() }
         return status
     }
@@ -7605,8 +7934,11 @@ impl HostV1 for CoreHost {
     fn task_schedule(mut self, ctx: CtxToken, owner: u32, key: u64, delay: u32, period: u32, callback: u32, captures: List<u8>, out: mut AbiHandle) -> i32 {
         if self.sensing() { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let (kind, whose, named) = match self.named_owner(owner, key, TASK_OWNER_ENTITY, TASK_OWNER_PLAYER) { ok(v) => v, err(e) => return e }
         var h = unsafe { services_at(at) }
-        let status = h.value.task_schedule(token, owner, key, delay, period, callback, captures, mut out)
+        h.value.name_entity(named)
+        let status = h.value.task_schedule(token, kind, whose, delay, period, callback, captures, mut out)
+        h.value.name_entity(none)
         unsafe { _ = h.into_ptr() }
         return status
     }
@@ -7664,8 +7996,11 @@ impl HostV1 for CoreHost {
     fn message_send(mut self, ctx: CtxToken, target: u32, key: u64, channel: u32, payload: List<u8>, flags: u32) -> i32 {
         if self.sensing() { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let (kind, whose, named) = match self.named_owner(target, key, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_PLAYER) { ok(v) => v, err(e) => return e }
         var h = unsafe { services_at(at) }
-        let status = h.value.message_send(token, target, key, channel, payload, flags)
+        h.value.name_entity(named)
+        let status = h.value.message_send(token, kind, whose, channel, payload, flags)
+        h.value.name_entity(none)
         unsafe { _ = h.into_ptr() }
         return status
     }
