@@ -62,7 +62,7 @@ Varje anrop ställer bara arbetet i kö, och det görs utanför ticken. Behåll 
 | `dimension_type` | En dimensionstyps id, som `minecraft:overworld`. |
 | `generator` | Ett id för brusinställningar, som `minecraft:overworld`. |
 | `seed` | En long. |
-| `like` | Från API 1.8, i stället för de tre ovan. Namnet på en laddad värld. Den nya genereras som den, utan att pluginen får veta fröet. |
+| `like` | Från API 1.11, i stället för de tre ovan. Namnet på en laddad värld. Den nya genereras som den, utan att pluginen får veta fröet. |
 | `storage` | Valfri. `anvil`, som är standard, eller namnet på en plugins [lagringsanspråk](../../../../../docs/plugins/STORAGE.md) (på engelska). |
 | `source` | Valfri, bara med `anvil`. Namnet på en mall att kopiera när världen inte finns ännu. |
 
@@ -265,7 +265,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## Skydda, logga och redigera en värld {#protect-log-and-edit}
 
-API 1.8 har egna anrop för att skydda områden, logga ändringar och göra stora redigeringar. `calcite.world_tools` ger dem typer. Begär `action_audit` för att läsa ändringar och `world_write` för resten. De råa anropen är `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
+API 1.11 har egna anrop för att skydda områden, logga ändringar och göra stora redigeringar. `calcite.world_tools` ger dem typer. Begär `action_audit` för att läsa ändringar och `world_write` för resten. De råa anropen är `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
 
 `set_guards` ersätter boxarna som pluginen skyddar i en värld. Servern tillämpar dem själv, utan att anropa pluginen, på explosioner, eld, vätskor, kolvar, mobbar, växt och de andra orsakerna i [`world_guards_set`](api/world.md#world_guards_set). Använd `deny_from_outside` för att stoppa vatten eller en kolv vid gränsen utan att röra dem på insidan. Där boxar överlappar gäller den med högst prioritet som nämner orsaken. Boxarna överlever en omladdning och ett fel som stänger av pluginen, så sätt dem igen bara när de ändras. De sparas med världen, så de gäller från första ticken efter en omstart, och boxarna för en plugin som inte är där väntar på den.
 

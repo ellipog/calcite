@@ -17,7 +17,9 @@
 ///   gate needs to carry the connection on by itself: the encryption's key where encryption
 ///   starts in the stream, the compression threshold where it starts, the state the client is in
 ///   once it's read what came before (login, configuration or play), the profile the server let it
-///   in with, what it said of itself, and that the server closes it.
+///   in with, what it said of itself, and that the server closes it. `File` has the gate send a
+///   file, a resource pack a client downloads, and close the connection after it: the server
+///   can't tell how fast the client reads, and the gate would have to hold what it doesn't.
 /// - **What the gate keeps** of each connection: the last 16 bytes of ciphertext it wrote, which
 ///   are where the outgoing cipher is, and a copy of what the client sends, decrypted, read as far
 ///   as where each packet ends, which is where the incoming cipher is and what of a packet has
@@ -39,6 +41,7 @@ import protocol.status.{ClientboundPongResponse, ClientboundStatusResponse, Serv
 import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
 import chat.component.{Component}
 import server.config.{CRASH_LOOP_MESSAGE, CRASH_MESSAGE_HELD, CRASH_MESSAGE_REJOIN}
+import server.pack_feed.{Allowance, Body, Fed, Feed, read_file_body}
 import server.i18n.{Locale, crash_held, crash_loop, crash_rejoin, log_proxy_holding, log_proxy_holding_one, log_proxy_resumed}
 import std.bytes.{find_byte, from_hex, hex, put_u32_be, set_u32_be, u32_be}
 import std.crypto.{random_bytes}
@@ -57,6 +60,7 @@ pub const PROFILE: u8 = 5
 pub const INFO: u8 = 6
 pub const CLOSE: u8 = 7
 pub const HELLO: u8 = 8
+pub const FILE: u8 = 9
 
 /// The most a record may hold: a `Data` record is split where a frame ends once it's past
 /// `DATA_SPLIT`, and a frame is at most 2 MiB, so this is room to spare.
@@ -817,6 +821,8 @@ pub enum Stage {
     Resuming
     /// Answered by the gate itself, the server list's status while no server is up.
     Answering
+    /// Sent a file, which goes on where the server dies.
+    Sending
     /// Closing: what's queued goes, then it's closed.
     Closing
 }
@@ -850,6 +856,8 @@ pub struct Gated {
     /// The keep-alive the gate sent it that it hasn't answered, and when the gate last sent one.
     pub keep_alive: i64? = none
     pub keep_alive_at: Instant? = none
+    /// The file it's sent.
+    feed: Feed? = none
     /// Whether the server said, as it closed it, to wait for the client to close.
     pub linger: bool = false
     /// How many times it was held, and offered to a server since it was last bound.
@@ -902,6 +910,9 @@ pub struct Proxy {
     last_shrink_check: Instant? = none
     // Set when an oversized (> RECORDS_KEEP_CAP) proxy buffer was released since the last check.
     large_burst: bool = false
+    // The clock the feeds go by, and what they may send together.
+    began: Instant
+    allowance: Allowance = Allowance {}
 }
 
 /// How long a client offered to a server waits before it's offered again, in ms: a server in a
@@ -953,7 +964,7 @@ impl Proxy {
                 fail "the local socket: {e}"
             },
         }
-        return Proxy { net: net, port: bound, local: name, rejoin_message: String("The server restarted. Join again.") }
+        return Proxy { net: net, port: bound, local: name, rejoin_message: String("The server restarted. Join again."), began: unsafe { Instant.now() } }
     }
 
     /// Whether `e` was the gate's, handled.
@@ -1350,6 +1361,15 @@ impl Proxy {
             g.profile = body
         } else if kind == INFO {
             g.information = body
+        } else if kind == FILE {
+            g.since = unsafe { Instant.now() }
+            if let (path, size) = read_file_body(body) { g.feed = Feed.open(Body.File(path), size, self.elapsed()) }
+            if g.feed != none {
+                g.stage = Stage.Sending
+            } else {
+                g.stage = Stage.Closing
+                self.net.close(g.client)
+            }
         } else if kind == CLOSE {
             g.linger = not body.is_empty() and body[0] == 1
             g.stage = Stage.Closing
@@ -1378,7 +1398,8 @@ impl Proxy {
     // The client closed: so does its server's connection.
     fn client_closed(mut self, c: Conn) {
         let slot = c.slot()
-        let g = self.gated[slot].take() else return
+        var g = self.gated[slot].take() else return
+        if let f = g.feed.take() { f.stop() }
         if let s = g.server {
             self.net.close(s)
         }
@@ -1463,6 +1484,7 @@ impl Proxy {
                 Stage.Held => {},
                 Stage.Acking => {},
                 Stage.Answering => {},
+                Stage.Sending => {},
                 Stage.Closing => {
                     self.net.close(g.client)
                 },
@@ -1619,9 +1641,11 @@ impl Proxy {
         }
     }
 
-    /// Run often: keep-alives to those held, resumes offered once a server's up and each is
-    /// ready, clients offered again where a server didn't take them, and the stragglers closed.
+    /// Run often: files sent on, keep-alives to those held, resumes offered once a server's up and
+    /// each is ready, clients offered again where a server didn't take them, and the stragglers
+    /// closed.
     pub fn tick(mut self) {
+        self.send_files()
         for slot in 0..self.gated.len() {
             var g = self.gated[slot].take() else continue
             match g.stage {
@@ -1764,6 +1788,63 @@ impl Proxy {
         g.keep_alive_at = none
     }
 
+    // Nanoseconds since the gate opened.
+    fn elapsed(self) -> u64 {
+        return unsafe { Instant.now() }.nanos_since(self.began)
+    }
+
+    /// Whether it's sending any client a file, which `tick` then has to run often for.
+    pub fn sending(self) -> bool {
+        for c in self.gated {
+            if let g = c {
+                if g.feed != none { return true }
+            }
+        }
+        return false
+    }
+
+    // Sends the files on, and closes each connection as its file has gone, or its client's stuck.
+    fn send_files(mut self) {
+        var n: usize = 0
+        for c in self.gated {
+            if let g = c {
+                if g.feed != none { n += 1 }
+            }
+        }
+        if n == 0 { return }
+        let now = self.elapsed()
+        let share = self.allowance.share(n, now)
+        let first = self.allowance.turn
+        let slots = self.gated.len()
+        for k in 0..slots {
+            let i = (first + k) % slots
+            var g = self.gated[i].take() else continue
+            if let feed = g.feed.take() {
+                var f = feed
+                let room = if self.allowance.left() { share } else { 0u64 }
+                if room > 0 { self.allowance.turn = (i + 1) % slots }
+                let (fed, used) = f.step(self.net, g.client, now, room)
+                self.allowance.spend(used)
+                match fed {
+                    Fed.More => g.feed = some(f),
+                    Fed.Sent => {
+                        f.stop()
+                        g.stage = Stage.Closing
+                        self.net.close(g.client)
+                    },
+                    Fed.Stuck => {
+                        f.stop()
+                        g.stage = Stage.Closing
+                        // What waits to go would keep it open.
+                        _ = self.net.unsent(g.client)
+                        self.net.close(g.client, 0)
+                    },
+                }
+            }
+            self.gated[i] = some(g)
+        }
+    }
+
     /// How many clients the gate has, and how many of those it's holding.
     pub fn counts(self) -> (usize, usize) {
         var all: usize = 0
@@ -1804,6 +1885,10 @@ impl Proxy {
     /// Forgets every client and server connection, as a parked supervisor's loop takes their
     /// last events.
     pub fn forget_all(mut self) {
+        for i in 0..self.gated.len() {
+            var g = self.gated[i].take() else continue
+            if let f = g.feed.take() { f.stop() }
+        }
         self.gated = List<Gated?>()
         self.locals = List<(Conn, u32?, Records)?>()
         self.read_buf = ScratchBuf.new()

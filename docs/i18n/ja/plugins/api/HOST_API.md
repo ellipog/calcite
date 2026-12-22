@@ -86,7 +86,7 @@ capabilities = ["files", "net_http"]
 
 デフォルトでは、サーバー管理者が `plugins/capabilities.toml` の `deny` に挙げたものを除き、プラグインが要求したすべての権限が付与されます。
 
-`calcite.properties` で `require-trusted-plugins=true` を設定すると、26 個の権限のうち、`files` のように要求するだけで付与されるのは 9 個だけになります。`providers`、`console`、`net_http` などの残り 17 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
+`calcite.properties` で `require-trusted-plugins=true` を設定すると、28 個の権限のうち、`files` のように要求するだけで付与されるのは 9 個だけになります。`providers`、`console`、`net_http` などの残り 19 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
 
 ```toml
 [plugins.notes]
@@ -97,11 +97,11 @@ grant = ["net_http"]
 
 ## バージョン {#versions}
 
-ABI の現在のバージョンは 1.8 です。`calcite_v1` 向けにビルドしたプラグインは、ABI メジャーバージョンが 1 のどの Calcite でも読み込めます。サーバーは `api_version` のメジャーバージョンしか確認しないため、どのプラグインでも `"1.0"` で問題ありません。マイナーバージョンでは関数、イベント、プロバイダーが追加されるだけで、それぞれが追加されたバージョンはリファレンスに載っています。古いサーバーでは新しい関数が `unsupported` を返すため、プラグインは新しいものに依存する前に `has_feature` または `abi_version` で確認します。ID はコンパイル時に埋め込まれず、読み込み時に名前で解決されるため、Minecraft のアップデート後もプラグインは動作し続けます。
+ABI の現在のバージョンは 1.11 です。`calcite_v1` 向けにビルドしたプラグインは、ABI メジャーバージョンが 1 のどの Calcite でも読み込めます。サーバーは `api_version` のメジャーバージョンしか確認しないため、どのプラグインでも `"1.0"` で問題ありません。マイナーバージョンでは関数、イベント、プロバイダーが追加されるだけで、それぞれが追加されたバージョンはリファレンスに載っています。古いサーバーでは新しい関数が `unsupported` を返すため、プラグインは新しいものに依存する前に `has_feature` または `abi_version` で確認します。ID はコンパイル時に埋め込まれず、読み込み時に名前で解決されるため、Minecraft のアップデート後もプラグインは動作し続けます。
 
 ## 実装状況 {#status}
 
-各ページは ABI 1.8 を説明しています。ホストはまだすべての関数を実装しておらず、すべてのイベントを発火してもいません。実装されていない関数は `unsupported` を返します。各ページでは、そのページの呼び出し、イベント、プロバイダーのうちまだ動作しないものを 1 行で示しています。
+各ページは ABI 1.11 を説明しています。ホストはまだすべての関数を実装しておらず、すべてのイベントを発火してもいません。実装されていない関数は `unsupported` を返します。各ページでは、そのページの呼び出し、イベント、プロバイダーのうちまだ動作しないものを 1 行で示しています。
 
 ## ページ {#pages}
 
@@ -122,8 +122,9 @@ ABI の現在のバージョンは 1.8 です。`calcite_v1` 向けにビルド�
 15. [ワールド生成](../../docs/plugins/worldgen.md)
 16. [生のパケットと Mod 入りクライアント](../../docs/plugins/raw-packets.md)
 17. [非同期 I/O](../../docs/plugins/async-io.md)
-18. [ネイティブプラグインのパッケージ化](../../docs/plugins/packaging.md)
-19. [WASM プラグインのビルド](../../docs/plugins/wasm.md)
-20. [ライブリロード](../../docs/plugins/reloading.md)
-21. [権限と予算](../../docs/plugins/capabilities-and-budgets.md)
-22. [プラグインのテスト](../../docs/plugins/testing.md)
+18. [リソースパック](../../docs/plugins/resource-packs.md)
+19. [ネイティブプラグインのパッケージ化](../../docs/plugins/packaging.md)
+20. [WASM プラグインのビルド](../../docs/plugins/wasm.md)
+21. [ライブリロード](../../docs/plugins/reloading.md)
+22. [権限と予算](../../docs/plugins/capabilities-and-budgets.md)
+23. [プラグインのテスト](../../docs/plugins/testing.md)

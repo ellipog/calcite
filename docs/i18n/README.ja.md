@@ -32,6 +32,22 @@ Calcite は、[Calx](https://calxlang.com) でゼロから書かれた Minecraft
 
 ## サーバーを動かす
 
+コマンド 1 つで最新のナイトリーをダウンロードして検証し、Minecraft の EULA を含むいくつかの質問（英語）に答えるだけで設定できます。
+
+Windows（PowerShell）：
+
+```powershell
+irm https://calcitemc.com/install.ps1 | iex
+```
+
+Linux：
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh
+```
+
+ほかの人が参加する方法は[フレンドと遊ぶ](ja/docs/guide/friends.md)で説明しています。手動で行う手順は以下のとおりです。
+
 以下のコマンドの `eula=true` は、[Minecraft の EULA](https://aka.ms/MinecraftEULA) に同意することを意味します。
 
 **Linux と macOS**
@@ -149,7 +165,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## ドキュメント
 
-**サーバーを動かす：** [はじめに](ja/docs/guide/start.md) · [設定](ja/docs/guide/configuration.md) · [Docker とホスティングパネル](ja/docs/guide/docker.md) · [再起動・クラッシュ・ホスティング](ja/docs/hosting.md) · [チャンクの事前生成](ja/docs/pregen.md) · [プロキシの背後での運用](ja/docs/guide/proxies.md) · [コンソール](ja/docs/guide/console.md) · [プロファイリング](ja/docs/guide/profiling.md) · [録画とリプレイ](ja/docs/guide/recording.md) · [ワールドとバニラ互換性](ja/docs/guide/vanilla.md)
+**サーバーを動かす：** [はじめに](ja/docs/guide/start.md) · [フレンドと遊ぶ](ja/docs/guide/friends.md) · [設定](ja/docs/guide/configuration.md) · [Docker とホスティングパネル](ja/docs/guide/docker.md) · [再起動・クラッシュ・ホスティング](ja/docs/hosting.md) · [チャンクの事前生成](ja/docs/pregen.md) · [プロキシの背後での運用](ja/docs/guide/proxies.md) · [コンソール](ja/docs/guide/console.md) · [プロファイリング](ja/docs/guide/profiling.md) · [録画とリプレイ](ja/docs/guide/recording.md) · [ワールドとバニラ互換性](ja/docs/guide/vanilla.md)
 
 **プラグインを書く：** [初めてのプラグイン](ja/docs/plugins/first-plugin.md) · [プラグイン API（全ガイド）](ja/plugins/api/HOST_API.md) · [API リファレンス](ja/docs/plugins/api/README.md) · [パッケージ化](ja/docs/plugins/packaging.md) · [WebAssembly](ja/docs/plugins/wasm.md) · [テスト](ja/docs/plugins/testing.md) · [サンプル](ja/plugins/samples/README.md)
 

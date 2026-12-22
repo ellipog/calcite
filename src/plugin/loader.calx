@@ -28,7 +28,7 @@ module plugin.loader
 
 import chat.component.{Component}
 import chat.language.{Language}
-import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_RESOURCE_PACKS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
@@ -85,7 +85,8 @@ import plugin.clocks.{ClockTape, call_begin, call_end, gate, unfollowed_at}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.act_service.{MAX_ACT_JOURNAL, decode as decode_act_journal, encode as encode_act_journal}
 import plugin.registries.{PluginRegistries, entry_handle}
-import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, run_name}
+import plugin.packs.{FOLDER as PACKS_FOLDER, Pack as PublishedPack, read_base}
+import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, prune_folders, run_name}
 import plugin.rpc_methods.{RpcMethod}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_INIT, PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, PROVIDER_WORLDGEN_OP_SHUTDOWN, PROVIDER_WORLDGEN_OP_SPAWN_POSITION}
@@ -145,6 +146,8 @@ pub struct Settings {
     pub dir: String = "plugins"
     /// Where extracted libraries and builds go.
     pub cache: String = "cache/plugins"
+    /// `plugin-resource-pack-url`, for the addresses of the packs plugins publish.
+    pub pack_url: String = String()
     /// Where fault reports go.
     pub reports: String = "crash-reports"
     /// `compile-source-plugins`, or `--dev`.
@@ -3964,7 +3967,7 @@ impl PluginHost {
         var ready = warm
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
         host.settings.replays = host.settings.replays or tape.tape_replays()
-        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL) | (1u64 << FEATURE_MANAGEMENT_RPC)
+        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL) | (1u64 << FEATURE_MANAGEMENT_RPC) | (1u64 << FEATURE_RESOURCE_PACKS)
         let (found, unreadable) = discover(host.settings.dir.copy())
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
@@ -5798,7 +5801,9 @@ impl PluginHost {
             if not f.deferred { self.notices.push(Notice.Faulted(f.copy())) }
         }
         if let reason = out.reject_reason {
-            self.notices.push(Notice.Log(self.plugins[i].manifest.id.copy(), LOG_LEVEL_WARN, reason.copy()))
+            if let line = self.plugins[i].guard.refusal_line(self.permission_tick, reason) {
+                self.notices.push(Notice.Log(self.plugins[i].manifest.id.copy(), LOG_LEVEL_WARN, line))
+            }
         }
         self.resolve_after_disables(claims)
         return out
@@ -6627,6 +6632,7 @@ impl PluginHost {
         for p in mut self.plugins {
             p.guard.new_tick(cutoff_ns)
             if let more = p.guard.due_untold(self.permission_tick, window) { self.notices.push(Notice.MoreFaults(p.manifest.id.copy(), more)) }
+            if let line = p.guard.due_refusals(self.permission_tick) { self.notices.push(Notice.Log(p.manifest.id.copy(), LOG_LEVEL_WARN, line)) }
         }
         if self.late.is_empty() { self.late_full = false }
         // They go ahead of what was sent since, so each sender's messages stay in order.
@@ -6777,6 +6783,7 @@ impl PluginHost {
             return
         }
         prune_copies(self.settings.cache.copy(), self.reloads.run.copy())
+        prune_folders(join(self.settings.cache.copy(), PACKS_FOLDER), if let s = self.services { s.value.io.packs.run.copy() } else { String() })
         var keep = Set<String>()
         for p in self.plugins {
             if not p.cache_entry.is_empty() {
@@ -6942,6 +6949,11 @@ impl PluginHost {
         let live = tape.allows_live_services() and not self.settings.terrain_inputs
         var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {}, live_services: live)
         services.use_recovered_data(self.settings.recovered_data.copy())
+        if not replay and not self.settings.cache.is_empty() { services.io.packs.folder = join(self.settings.cache.copy(), PACKS_FOLDER) }
+        // The server warns of one that can't be read as it starts.
+        if not self.settings.pack_url.is_empty() {
+            if let ok(base) = read_base(self.settings.pack_url.copy()) { services.io.packs.base = some(base) }
+        }
         if let l = self.language { services.language = l.copy() }
         services.player_files = tape.player_file_tape()
         var clock = List<u8>()
@@ -7004,7 +7016,8 @@ impl PluginHost {
             }
             let (virtual_next, virtual_eids, virtuals) = s.value.virtuals.snapshot()
             let (retained, queued) = s.value.post.carry()
-            carried = some(Carried { elapsed: elapsed, sessions: s.value.store.session_records(), tasks: tasks, retained: retained, queued: queued, routed: routed, due: due, streams: s.value.randoms.snapshot(), global_io: s.value.io.serial(), regional_io: s.value.regional_serials(), virtual_next: virtual_next, virtuals: virtuals, virtual_eids: virtual_eids, chunks: s.value.carried_chunks() })
+            let (pack_run, packs) = s.value.io.packs.carry()
+            carried = some(Carried { elapsed: elapsed, sessions: s.value.store.session_records(), tasks: tasks, retained: retained, queued: queued, routed: routed, due: due, streams: s.value.randoms.snapshot(), global_io: s.value.io.serial(), regional_io: s.value.regional_serials(), virtual_next: virtual_next, virtuals: virtuals, virtual_eids: virtual_eids, chunks: s.value.carried_chunks(), pack_run: pack_run, packs: packs })
         }
         self.drain_service_logs()
         let c = carried else return none
@@ -7018,6 +7031,7 @@ impl PluginHost {
         services.inherit_work(carried.global_io, carried.regional_io, self.settings.probation)
         services.virtuals.restore(carried.virtual_next, carried.virtual_eids, carried.virtuals, carried.trimmed)
         services.restore_chunks(carried.chunks)
+        services.io.packs.restore(carried.pack_run, carried.packs)
         self.carried_streams = carried.streams
         self.carried_due = carried.due
         if services.store.restore_session_records(carried.sessions) != STATUS_OK {
@@ -7118,6 +7132,7 @@ impl PluginHost {
                 s.value.post.drop_plugin(p)
             }
             s.value.virtuals.drop_unloaded(loaded)
+            s.value.io.drop_unloaded_packs(loaded)
         }
         for _ in 0..self.mail.len() {
             let d = self.mail.pop_first()!
@@ -7496,6 +7511,60 @@ impl PluginHost {
         self.released = true
     }
 
+    /// Publishes `pack` as `plugin`'s `name`, and takes what it has as `name` back, giving the copies
+    /// to be removed, as the cut does for `resource_pack_publish` and `resource_pack_withdraw`.
+    pub fn publish_pack_for_test(mut self, plugin: str, name: str, pack: own PublishedPack) {
+        if self.services == none {
+            var tape = LiveInputs {}
+            self.open_services(mut tape)
+        }
+        if let s = mut self.services { _ = s.value.io.packs.put(plugin, name, pack) }
+    }
+
+    pub fn withdraw_pack_for_test(mut self, plugin: str, name: str) -> List<String> {
+        if let s = mut self.services { return s.value.io.packs.take(plugin, name) }
+        return []
+    }
+
+    /// Leaves the published resource packs to the process a hot restart started, before `shutdown`.
+    pub fn hand_over_packs(mut self) {
+        if let s = mut self.services { s.value.io.packs.hand_over() }
+    }
+
+    /// Whether any plugin has a resource pack published.
+    pub fn publishes_packs(self) -> bool {
+        let s = self.services else return false
+        return not s.value.io.packs.is_empty()
+    }
+
+    /// The published resource pack whose SHA-1 is `hash`.
+    pub fn published_pack(self, hash: String) -> PublishedPack? {
+        let s = self.services else return none
+        return s.value.io.packs.with_hash(hash)
+    }
+
+    /// Every published resource pack, and how many times that has changed.
+    pub fn published_packs(self) -> List<PublishedPack> {
+        var out = List<PublishedPack>()
+        if let s = self.services {
+            for (_, _, pack) in s.value.io.packs.all() { out.push(pack.copy()) }
+        }
+        return out
+    }
+
+    pub fn pack_changes(self) -> u64 {
+        let s = self.services else return 0
+        return s.value.io.packs.changes
+    }
+
+    /// The path of `plugin-resource-pack-url`, where published packs are asked for too.
+    pub fn pack_path(self) -> String {
+        if let s = self.services {
+            if let base = s.value.io.packs.base { return base.path.copy() }
+        }
+        return String("/")
+    }
+
     // --- Routed calls' verdicts (CAL-1760) ---------------------------------------------------------
 
     pub fn keep_player_files(mut self, link: mut Link) {
@@ -7868,9 +7937,11 @@ impl PluginHost {
         return out
     }
 
-    // Says how many faults plugin `i` had that the log hasn't told of, before its guard goes.
+    // Says how many faults plugin `i` had, and connections it was refused a heap for, that the log
+    // hasn't told of, before its guard goes.
     fn tell_untold(mut self, i: usize) {
         if let more = self.plugins[i].guard.take_untold() { self.notices.push(Notice.MoreFaults(self.plugins[i].manifest.id.copy(), more)) }
+        if let line = self.plugins[i].guard.take_refusals() { self.notices.push(Notice.Log(self.plugins[i].manifest.id.copy(), LOG_LEVEL_WARN, line)) }
     }
 
     // Each line `p` logged, as a notice.

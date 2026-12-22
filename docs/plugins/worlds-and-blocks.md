@@ -62,7 +62,7 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 | `dimension_type` | A dimension type's ID, such as `minecraft:overworld`. |
 | `generator` | A noise settings ID, such as `minecraft:overworld`. |
 | `seed` | A long. |
-| `like` | From API 1.8, in place of the three above. The name of a loaded world. The new one is generated as it was, without telling the plugin the seed. |
+| `like` | From API 1.11, in place of the three above. The name of a loaded world. The new one is generated as it was, without telling the plugin the seed. |
 | `storage` | Optional. `anvil`, the default, or the name of a plugin's [storage claim](STORAGE.md). |
 | `source` | Optional, with `anvil` only. The name of a template to copy when the world doesn't exist yet. |
 
@@ -265,7 +265,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## Protect, log and edit a world {#protect-log-and-edit}
 
-API 1.8 gives region protection, change logging and large edits their own calls. `calcite.world_tools` wraps them in types. Ask for `action_audit` to read changes and `world_write` for the rest. The raw calls are `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
+API 1.11 gives region protection, change logging and large edits their own calls. `calcite.world_tools` wraps them in types. Ask for `action_audit` to read changes and `world_write` for the rest. The raw calls are `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
 
 `set_guards` replaces the boxes this plugin guards in a world. The server applies them itself, without calling the plugin, to explosions, fire, fluids, pistons, mobs, growth and the other causes in [`world_guards_set`](api/world.md#world_guards_set). Use `deny_from_outside` to stop water or a piston at the border while leaving those inside alone. Overlapping boxes use the highest priority that mentions the cause. The boxes survive a reload and a fault that disables the plugin, so set them again only when they change. They're saved with the world, so they hold from the first tick after a restart, and those of a plugin that isn't there wait for it.
 

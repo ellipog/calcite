@@ -62,7 +62,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `dimension_type` | ディメンションの種類の ID。`minecraft:overworld` など。 |
 | `generator` | ノイズ設定の ID。`minecraft:overworld` など。 |
 | `seed` | Long。 |
-| `like` | API 1.8 以降。上の3つの代わりに、読み込み済みのワールドの名前を指定します。新しいワールドは、シード値をプラグインに知らせずに、そのワールドと同じように生成されます。 |
+| `like` | API 1.11 以降。上の3つの代わりに、読み込み済みのワールドの名前を指定します。新しいワールドは、シード値をプラグインに知らせずに、そのワールドと同じように生成されます。 |
 | `storage` | 任意。既定値の `anvil`、またはプラグインの[ストレージの取得](../../../../../docs/plugins/STORAGE.md)の名前。 |
 | `source` | 任意。`anvil` でのみ使えます。ワールドがまだないときにコピーするテンプレートの名前。 |
 
@@ -265,7 +265,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## ワールドの保護・記録・編集 {#protect-log-and-edit}
 
-API 1.8 には、範囲の保護、変更の記録、大規模な編集のための専用の呼び出しがあります。`calcite.world_tools` が型付きで提供します。変更を読むには `action_audit`、それ以外には `world_write` を要求してください。元の呼び出しは `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_copy` です。
+API 1.11 には、範囲の保護、変更の記録、大規模な編集のための専用の呼び出しがあります。`calcite.world_tools` が型付きで提供します。変更を読むには `action_audit`、それ以外には `world_write` を要求してください。元の呼び出しは `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_copy` です。
 
 `set_guards` は、このプラグインがワールドで保護する範囲を置き換えます。サーバーはプラグインを呼ばずに、爆発、火、液体、ピストン、モブ、成長など [`world_guards_set`](api/world.md#world_guards_set) の原因に自ら適用します。`deny_from_outside` を使うと、内側のものには影響せず、水やピストンを境界で止められます。範囲が重なる場合は、その原因に触れている最も優先度の高いものが有効です。範囲はリロードや、プラグインを無効にするエラーの後も残るので、変わったときだけ設定し直してください。ワールドとともに保存されるので、再起動後も最初のティックから有効です。いないプラグインの範囲は、戻るまで待ちます。
 

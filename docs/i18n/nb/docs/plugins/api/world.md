@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `name` | `str` | Den nye dimensjonens ID i pluginens navnerom. |
-| `settings` | `bytes` | En NBT-compound med strengene `dimension_type` og `generator` (ID for støyinnstillinger i vanilla), `seed` som long og eventuelt strengene `storage` (standard er `anvil`, ellers navnet fra en plugins `storage_claim`) og `source` (navn på en Anvil-mal, bare brukt med `anvil` og hvis målet ikke finnes). Fra API 1.8 kan strengen `like` navngi en lastet verden i stedet for `dimension_type`, `generator` og `seed`. Den nye verdenen genereres da som den, uten at pluginen får vite seedet. |
+| `settings` | `bytes` | En NBT-compound med strengene `dimension_type` og `generator` (ID for støyinnstillinger i vanilla), `seed` som long og eventuelt strengene `storage` (standard er `anvil`, ellers navnet fra en plugins `storage_claim`) og `source` (navn på en Anvil-mal, bare brukt med `anvil` og hvis målet ikke finnes). Fra API 1.11 kan strengen `like` navngi en lastet verden i stedet for `dimension_type`, `generator` og `seed`. Den nye verdenen genereres da som den, uten at pluginen får vite seedet. |
 
 Resultat: [`handle:world`](README.md#handles). Verdenen som venter på å bli åpnet.
 
@@ -441,7 +441,7 @@ Angir hva denne pluginen overvåker av endringer i en verden. Så lenge en plugi
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 249 | 1.8 | region, global | `action_audit` | `core` | versjonsuavhengig |
+| 258 | 1.11 | region, global | `action_audit` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t kinds);
@@ -460,7 +460,7 @@ Leser en side av de lagrede endringene i en overvåket verden, eldste først, ut
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 250 | 1.8 | region, global | `action_audit` | `core` | versjonsuavhengig |
+| 259 | 1.11 | region, global | `action_audit` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -480,7 +480,7 @@ Erstatter boksene i en verden denne pluginen beskytter. Serveren avviser selv de
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 251 | 1.8 | region, global | `world_write` | `core` | versjonsuavhengig |
+| 260 | 1.11 | region, global | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
@@ -499,7 +499,7 @@ Setter en redigering av et hvilket som helst antall blokker, biomer og entiteter
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 252 | 1.8 | region, global | `world_write` | `core` | versjonsuavhengig |
+| 261 | 1.11 | region, global | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
@@ -522,7 +522,7 @@ Hvor langt en av pluginens redigeringer er kommet og, når den er ferdig, radene
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 253 | 1.8 | region, global | `world_write` | `core` | versjonsuavhengig |
+| 262 | 1.11 | region, global | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -543,7 +543,7 @@ Stopper en av pluginens redigeringer der den er når neste tick starter, og beho
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 254 | 1.8 | region, global | `world_write` | `core` | versjonsuavhengig |
+| 263 | 1.11 | region, global | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_edit_end(uint64_t ctx, uint64_t world, int64_t edit);
@@ -562,7 +562,7 @@ Setter i kø en kopi av en boks hvor som helst i en verden til rader `world_edit
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 255 | 1.8 | region, global | `world_write` | `core` | versjonsuavhengig |
+| 264 | 1.11 | region, global | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);

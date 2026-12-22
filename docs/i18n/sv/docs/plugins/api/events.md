@@ -412,7 +412,7 @@ En mobb dog.
 
 ## entity_heal
 
-En levande entitet ska just läka. Servern utlöser inte den här händelsen ännu.
+En spelare ska just läka. Andra entiteter utlöser den inte ännu.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -421,8 +421,8 @@ En levande entitet ska just läka. Servern utlöser inte den här händelsen än
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
-| `amount` | `f32` | ja | Hälsopoäng. |
-| `reason` | `str` | nej | Varför, som `regen`, `eating` eller `magic`. |
+| `amount` | `f32` | ja | Hälsopoäng, ändligt och minst 0. |
+| `reason` | `str` | nej | Orsaken: `eating`, `peaceful`, `regen`, `magic` eller `wither`. |
 
 ## effect_apply
 
@@ -478,9 +478,9 @@ En explosion ska just bryta block och skada entiteter. Avbryts den stoppas allt,
 | `power` | `f32` | ja | Dess styrka. |
 | `blocks` | `list:block_pos` | ja | Blocken den bryter. |
 | `entities` | [`list:handle:entity`](README.md#handles) | nej | Entiteterna den når. |
-| `cause` | `i32` | nej | Vilken sorts explosion det är, med orsaksnumren i `world_guards_set`: 4 för TNT, 5 för creeper, 6 för eldklot, 7 för wither och 8 för alla andra. Skickas av värdar från 1.8. Valfritt. |
-| `source` | `str` | nej | Typen på entiteten som exploderade, till exempel `minecraft:tnt`, eller tom utan någon, som med en säng. Skickas av värdar från 1.8. Valfritt. |
-| `actor` | `nbt` | nej | Den som utlöste den, som en compound med `uuid` i fyra heltal, när servern vet det. Skickas av värdar från 1.8. Valfritt. |
+| `cause` | `i32` | nej | Vilken sorts explosion det är, med orsaksnumren i `world_guards_set`: 4 för TNT, 5 för creeper, 6 för eldklot, 7 för wither och 8 för alla andra. Skickas av värdar från 1.11. Valfritt. |
+| `source` | `str` | nej | Typen på entiteten som exploderade, till exempel `minecraft:tnt`, eller tom utan någon, som med en säng. Skickas av värdar från 1.11. Valfritt. |
+| `actor` | `nbt` | nej | Den som utlöste den, som en compound med `uuid` i fyra heltal, när servern vet det. Skickas av värdar från 1.11. Valfritt. |
 
 ## entity_target
 
@@ -497,7 +497,7 @@ En mobb väljer ett nytt mål. Servern utlöser inte den här händelsen ännu.
 
 ## portal_use
 
-En entitet ska just gå genom en portal. Servern utlöser inte den här händelsen ännu.
+En spelare ska just gå genom en portal, innan utgången byggs. Andra entiteter utlöser den inte ännu.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -507,7 +507,7 @@ En entitet ska just gå genom en portal. Servern utlöser inte den här händels
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nej | Världen den lämnar. |
-| `to` | [`handle:world`](README.md#handles) | ja | Världen den går till. |
+| `to` | [`handle:world`](README.md#handles) | nej | Världen spelaren går till. |
 
 ## chunk_load
 
@@ -1102,13 +1102,74 @@ En spelares slutliga utrustning vid pluginbarriären. Den första observationen,
 | `after` | `nbt` | nej | Aktuella stackar med nycklarna mainhand, offhand, feet, legs, chest, head, body och saddle. |
 | `unavailable` | `bool` | nej | Sant om den aktuella utrustningen inte får plats i en händelse. Båda compounden är tomma. Kasta tidigare bonusar och vänta på en ny ögonblicksbild. Valfritt. |
 
+## player_action
+
+En slutförd spelarhandling som inte kan avbrytas. Valfria fält gäller bara den här handlingen. Ett mål-ID är en ögonblicksbild för världen, aldrig ett varaktigt handtag.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 73 | 1.10 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som handlade. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där det hände. |
+| `action` | `str` | nej | Handlingens nyckel. Se händelseguiden för de värden som stöds. |
+| `tick` | `i64` | nej | Servertick för handlingen. |
+| `x` | `f64` | nej | Spelarens x-koordinat. |
+| `y` | `f64` | nej | Spelarens y-koordinat. |
+| `z` | `f64` | nej | Spelarens z-koordinat. |
+| `target` | `i32` | nej | Entitetens ID vid handlingen. Valfritt. |
+| `item` | `str` | nej | Registernyckeln för föremålet i handlingen. Valfritt. |
+| `weapon` | `str` | nej | Registernyckeln för bågen eller armborstet som sköt projektilen, om den är känd. Valfritt. |
+| `slot` | `str` | nej | Utrustningsplatsen för det reparerade föremålet. Valfritt. |
+| `amount` | `i32` | nej | Hållbarhetspoäng som reparationen gav tillbaka. Valfritt. |
+| `block` | `block_pos` | nej | Målblocket, om åtgärden har ett. Valfritt. |
+
+## block_placed
+
+Ett blockföremål har placerat sitt huvudblock. Visar tillståndet efter placeringens återanrop. Använd block_place för att avbryta före skrivningen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 74 | 1.10 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som handlade. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där det hände. |
+| `pos` | `block_pos` | nej | Huvudblockets position. |
+| `state` | `u32` | nej | Blockets tillstånds-ID efter placeringen. |
+| `against` | `block_pos` | nej | Blocket som spelaren klickade på. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som användes. |
+| `item` | `str` | nej | Det ursprungliga föremålets registernyckel. |
+| `tick` | `i64` | nej | Servertick för handlingen. |
+
+## piston_committed
+
+En kolv har börjat flytta block. Destinationerna kan innehålla rörliga block tills flytten är klar. Kontrollera sluttillståndet innan du aktiverar en anordning.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 75 | 1.10 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där det hände. |
+| `pos` | `block_pos` | nej | Kolven. |
+| `extending` | `bool` | nej | Om kolven skjuts ut. |
+| `blocks` | `list:block_pos` | nej | Startpositioner i flyttordning. |
+| `destinations` | `list:block_pos` | nej | Destinationen för varje startposition. |
+| `states` | `nbt` | nej | Int-array med ursprungliga tillstånds-ID:n i samma ordning. |
+| `destroyed` | `list:block_pos` | nej | Positioner som förstördes av flytten. |
+
 ## player_attack_entity
 
 En spelare är på väg att slå en entitet inom räckhåll med egen hand: en mobb, en annan spelare, en ram, en tavla, ett rustningsställ, en farkost eller något annat som kan slås. Ett svep och en stöt frågar en gång för varje entitet de träffar. Avbryts det förblir entiteten som den är, utan skada, knuff eller eld. Projektiler frågar inte.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 73 | 1.8 | region | ja | `core` |
+| 76 | 1.11 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1121,7 +1182,7 @@ En spelare är i andra märkta boxar från denna plugins egen `world_guards_set`
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 74 | 1.8 | region | nej | `core` |
+| 77 | 1.11 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |

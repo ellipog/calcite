@@ -32,6 +32,22 @@ Calcite 是一个 Minecraft: Java Edition 26.4.1 服务端，使用 [Calx](https
 
 ## 运行服务端
 
+一条命令即可下载最新的每夜构建、完成校验，并通过几个问题（英文，包括 Minecraft 的 EULA）完成设置。
+
+在 Windows 的 PowerShell 中：
+
+```powershell
+irm https://calcitemc.com/install.ps1 | iex
+```
+
+在 Linux 上：
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh
+```
+
+其他人如何加入见[与好友一起玩](zh-CN/docs/guide/friends.md)。以下是手动操作的步骤。
+
 以下命令中的 `eula=true` 表示你同意 [Minecraft 的 EULA](https://aka.ms/MinecraftEULA)。
 
 **Linux 和 macOS**
@@ -149,7 +165,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 文档
 
-**运行服务端：** [快速开始](zh-CN/docs/guide/start.md) · [配置](zh-CN/docs/guide/configuration.md) · [Docker 与托管面板](zh-CN/docs/guide/docker.md) · [重启、崩溃与托管](zh-CN/docs/hosting.md) · [预生成区块](zh-CN/docs/pregen.md) · [在代理后运行](zh-CN/docs/guide/proxies.md) · [控制台](zh-CN/docs/guide/console.md) · [性能分析](zh-CN/docs/guide/profiling.md) · [录制与回放](zh-CN/docs/guide/recording.md) · [世界与原版兼容性](zh-CN/docs/guide/vanilla.md)
+**运行服务端：** [快速开始](zh-CN/docs/guide/start.md) · [与好友一起玩](zh-CN/docs/guide/friends.md) · [配置](zh-CN/docs/guide/configuration.md) · [Docker 与托管面板](zh-CN/docs/guide/docker.md) · [重启、崩溃与托管](zh-CN/docs/hosting.md) · [预生成区块](zh-CN/docs/pregen.md) · [在代理后运行](zh-CN/docs/guide/proxies.md) · [控制台](zh-CN/docs/guide/console.md) · [性能分析](zh-CN/docs/guide/profiling.md) · [录制与回放](zh-CN/docs/guide/recording.md) · [世界与原版兼容性](zh-CN/docs/guide/vanilla.md)
 
 **编写插件：** [编写第一个插件](zh-CN/docs/plugins/first-plugin.md) · [插件 API（含全部指南）](zh-CN/plugins/api/HOST_API.md) · [API 参考](zh-CN/docs/plugins/api/README.md) · [打包](zh-CN/docs/plugins/packaging.md) · [WebAssembly](zh-CN/docs/plugins/wasm.md) · [测试](zh-CN/docs/plugins/testing.md) · [示例](zh-CN/plugins/samples/README.md)
 

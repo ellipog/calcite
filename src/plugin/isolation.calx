@@ -47,6 +47,9 @@ import std.time.{Instant, Timestamp}
 /// the Calx runtime's 1024 plugin heap slots so unauthenticated connections
 /// cannot starve worldgen, storage, or plugin loads and reloads.
 pub const MAX_CONNECTION_HEAPS: usize = 256
+/// The ticks after a warning about a connection that got no heap in which more of them are only
+/// counted, a minute (CAL-2607).
+pub const REFUSAL_WINDOW: u64 = 1200
 /// How many ticks of fuel a millisecond of budget is: about what `--plugin` code counts in a
 /// millisecond of loop turns and calls. Clock checks also account for time spent in the host.
 pub const FUEL_PER_MS: i64 = 1000000
@@ -724,6 +727,10 @@ pub struct Guard {
     connections: Map<u64, ConnectionHeap> = Map<u64, ConnectionHeap>()
     /// Process-wide cap enforced for this guard's persistent connection heaps, clamped to `MAX_CONNECTION_HEAPS`.
     pub connection_heap_limit: usize = MAX_CONNECTION_HEAPS
+    // The tick of the last warning about a connection that got no heap, till its window ends, and
+    // how many more there were since.
+    refusal_told: u64? = none
+    refusals: u64 = 0
     heap: Heap? = none
     slots: Slots? = none
     worker_setter: u64 = 0
@@ -2188,6 +2195,35 @@ impl Guard {
         return if tick.wrapping_sub(since) < window { none } else { self.take_untold() }
     }
 
+    /// The warning to log about a connection that got no heap for `reason` at `tick`, or none in
+    /// the window of an earlier one, as anyone can open connections. `due_refusals` counts those.
+    pub fn refusal_line(mut self, tick: u64, reason: String) -> String? {
+        if self.refusal_told != none {
+            self.refusals += 1
+            return none
+        }
+        self.refusal_told = some(tick)
+        return some(reason.copy())
+    }
+
+    /// The warning about the connections `refusal_line` only counted, or none. They count as told
+    /// from here on.
+    pub fn take_refusals(mut self) -> String? {
+        let more = self.refusals
+        self.refusals = 0
+        if more == 0 { return none }
+        return some("closed {more} more connection{if more == 1 { "" } else { "s" }} that got no connection heap")
+    }
+
+    /// `take_refusals` once a warning's window is over, which starts another if there were any.
+    /// Called each `tick`.
+    pub fn due_refusals(mut self, tick: u64) -> String? {
+        let since = self.refusal_told else return none
+        if tick.wrapping_sub(since) < REFUSAL_WINDOW { return none }
+        self.refusal_told = if self.refusals == 0 { none } else { some(tick) }
+        return self.take_refusals()
+    }
+
     pub fn publish_report(self, fault: mut Fault, pending: own FaultReport?) {
         if let data = pending {
             if fault.held() { return }
@@ -2367,6 +2403,39 @@ fn unsettled_worker_faults_get_a_few_reports() {
     assert(reports == FAULTS_LOGGED, "{reports} reports")
     account.set_fault_time_for_test(60000000000)
     assert(unsettled_report(account), "the next window has reports of its own")
+}
+
+@test
+fn connection_heaps_given_back_too_often_stay_at_none() {
+    let before = connection_heap_count()
+    unsafe { calcite_connection_heap_release(u64(before) + 3) }
+    assert(connection_heap_count() == 0, "{connection_heap_count()} heaps after more given back than taken")
+    var g = Guard.new(String("translator"), Budgets {}, 5, 60)!
+    assert(g.prepare_connection(1, 1048576, FUEL_PER_MS) == PrepareConnection.Ready)
+    assert(connection_heap_count() == 1)
+    g.disable()
+    assert(connection_heap_count() == 0)
+}
+
+@test
+fn refused_connections_are_warned_of_once_a_window() {
+    var g = Guard.new(String("translator"), Budgets {}, 5, 60)!
+    let why = String("no heap")
+    assert(g.due_refusals(9) == none and g.take_refusals() == none)
+    assert(g.refusal_line(10, why) == some(why.copy()))
+    for _ in 0..3 { assert(g.refusal_line(11, why) == none) }
+    assert(g.due_refusals(9 + REFUSAL_WINDOW) == none)
+    assert(g.due_refusals(10 + REFUSAL_WINDOW) == some(String("closed 3 more connections that got no connection heap")))
+    // That line starts a window of its own.
+    assert(g.refusal_line(11 + REFUSAL_WINDOW, why) == none)
+    assert(g.due_refusals(9 + 2 * REFUSAL_WINDOW) == none)
+    assert(g.due_refusals(10 + 2 * REFUSAL_WINDOW) == some(String("closed 1 more connection that got no connection heap")))
+    // One with nothing to count ends it.
+    assert(g.due_refusals(10 + 3 * REFUSAL_WINDOW) == none)
+    assert(g.refusal_line(11 + 3 * REFUSAL_WINDOW, why) == some(why.copy()))
+    // A guard that goes tells of them before its window is over.
+    assert(g.refusal_line(12 + 3 * REFUSAL_WINDOW, why) == none)
+    assert(g.take_refusals() == some(String("closed 1 more connection that got no connection heap")) and g.take_refusals() == none)
 }
 
 @test

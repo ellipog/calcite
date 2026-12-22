@@ -954,13 +954,99 @@ int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64
 
 Retorna 0 se a operação for bem-sucedida.
 
+## player_mining_views
+
+Leia até 32 observações de mineração recentes de um jogador conectado nesta região. Um pacote na fila não confirma recebimento, visibilidade nem intenção. Observações indisponíveis permanecem desconhecidas.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 253 | 1.9 | region | `mining_observer` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador conectado nesta região. |
+| `after` | `i64` | Leia após este número de sequência. Comece em zero. Valores negativos são inválidos. |
+
+Resultado: `bytes`. Um composto NBT sem nome com sessão, mundo, cursor, indicador de lacunas e registros em ordem. O guia de eventos descreve os campos.
+
+## mining_visibility_settings
+
+Leia as configurações ativas de visibilidade de minérios sem revelar sementes nem chaves de iscas.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 254 | 1.9 | global, region | `mining_observer` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Um composto NBT sem nome com as configurações.
+
+## mining_visibility_stats
+
+Leia os contadores agregados de visibilidade de minérios sem identidades nem posições.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 255 | 1.9 | global, region | `mining_observer` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Um composto NBT sem nome com os contadores.
+
+## player_visibility_profile
+
+Lê o perfil de visibilidade e as restrições disponíveis na região.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 256 | 1.9 | region | `visibility_control` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | A sessão atual do jogador. |
+
+Resultado: `bytes`. Composto NBT sem nome com mundo, revisão, perfil, ticks restantes, raios, iscas e disponibilidade do modo restrito.
+
+## player_set_visibility_profile
+
+Coloca na fila um perfil temporário mais restrito com a revisão retornada por `player_visibility_profile`. Só o plugin titular pode renovar ou remover a concessão. As configurações de mundo do operador continuam sendo o mínimo. Leia de novo no próximo ciclo para confirmar.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 257 | 1.9 | region | `visibility_control` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | A sessão atual do jogador. |
+| `revision` | `i64` | Revisão atual no mundo. Divergências retornam conflict. |
+| `profile` | [`enum:VisibilityProfile`](types.md#visibilityprofile) | `ordinary` remove a sua concessão. Um valor que este servidor não tenha retorna `bad_argument`, e `strict_rays` sem `hide-ores-raycast` retorna `unsupported`. |
+| `ticks` | `i32` | Duração da concessão, de 1 a 1200 ticks do servidor, ou 0 para remover. |
+
+Retorna 0 se a operação for bem-sucedida.
+
 ## player_set_time
 
 Mostra a um jogador uma hora do dia própria, no relógio padrão do mundo em que ele estiver, após uma chamada bem-sucedida. Nada muda para o servidor nem para os outros. Dura até ser definida de novo, o jogador sair, o servidor reiniciar ou o plugin parar ou ser recarregado. Se dois plugins a definirem, vale a última.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 256 | 1.8 | region | nenhuma | `core` | independente da versão do protocolo |
+| 265 | 1.11 | region | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
@@ -980,7 +1066,7 @@ Mostra a um jogador um clima próprio, em mundos que têm clima, após uma chama
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 257 | 1.8 | region | nenhuma | `core` | independente da versão do protocolo |
+| 266 | 1.11 | region | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);

@@ -12,7 +12,7 @@
 [abi]
 name = "calcite_v1"
 major = 1
-minor = 8
+minor = 11
 import_module = "calcite_v1"
 c_prefix = "calcite_v1_"
 plugin_event_base = 65536
@@ -253,6 +253,12 @@ name = "management_rpc"
 bit = 11
 doc = "Methods a plugin adds to the management server's JSON-RPC API."
 
+[[feature]]
+name = "resource_packs"
+bit = 12
+since = "1.8"
+doc = "Resource packs a plugin publishes while the server runs, which players download from the server's own port or the operator's address."
+
 # Capabilities. A plugin requests them in `plugin.toml`. `granted = true` ones are granted on
 # request in either mode; with `require-trusted-plugins=true` the rest need the operator to grant
 # them in `plugins/capabilities.toml` (D15, D2514).
@@ -413,6 +419,20 @@ bit = 25
 granted = false
 since = "1.6"
 doc = "Allow `try_break_as_player` outside ordinary reach within 16 blocks of the original harvest. Also needs `mine_as_player`. With `require-trusted-plugins=true`, both need explicit grants, even for trusted plugins."
+
+[[capability]]
+name = "mining_observer"
+bit = 26
+granted = false
+since = "1.9"
+doc = "Read bounded observations of mining and nearby block presentations. In strict mode, even trusted plugins need an explicit grant."
+
+[[capability]]
+name = "visibility_control"
+bit = 27
+granted = false
+since = "1.9"
+doc = "Manage temporary stricter visibility for a local player. In strict mode, even trusted plugins need an explicit grant."
 
 # Handle kinds. `storable` handles can be kept across ticks, saved in session data and sent in
 # messages (D24, D43); the others are only valid in the invocation that produced them.
@@ -726,6 +746,17 @@ values = [
 ]
 
 [[enum]]
+name = "PackSource"
+since = "1.8"
+doc = "What `resource_pack_publish` makes the pack from."
+values = [
+    { name = "file", value = 0, doc = "A finished zip under `plugins/<id>/files/`, served exactly as it is." },
+    { name = "folder", value = 1, doc = "A folder under `plugins/<id>/files/`, which Calcite zips. Names that start with a dot are left out." },
+    { name = "zip", value = 2, doc = "A finished zip's bytes, served exactly as they are." },
+    { name = "entries", value = 3, doc = "Files Calcite zips: an unnamed NBT compound from each path in the pack, such as `assets/minecraft/lang/en_us.json`, to its bytes as a byte array." },
+]
+
+[[enum]]
 name = "SocketKind"
 doc = "The kinds of async sockets."
 values = [
@@ -1021,6 +1052,15 @@ values = [
     { name = "click", value = 1, since = "1.4", doc = "The current menu received a click that was not cancelled." },
     { name = "closed", value = 2, since = "1.4", doc = "The view closed and is no longer valid." },
     { name = "rejected", value = 3, since = "1.4", doc = "The requested menu did not open." },
+]
+
+[[enum]]
+name = "VisibilityProfile"
+since = "1.9"
+doc = "How much `hide-ores-raycast` shows one player, for `player_set_visibility_profile`. A profile only ever shows them less than the operator's settings do. Later versions may add more."
+values = [
+    { name = "ordinary", value = 0, doc = "The operator's settings." },
+    { name = "strict_rays", value = 1, doc = "Lines are drawn from where the player's eyes are, and not from where they'll soon be." },
 ]
 
 # Layouts are fixed little-endian records that cross the ABI as bytes. Offsets are explicit and
@@ -1682,6 +1722,11 @@ name = "rpc"
 title = "Management RPC"
 doc = "Methods a plugin adds to the management server's JSON-RPC API, which its clients call."
 
+[[group]]
+name = "resource_pack"
+title = "Resource packs"
+doc = "Packs a plugin publishes while the server runs, and the address a player downloads each from."
+
 # Functions. `ret` is what a non-negative return means: `status` (always 0), `count` or `bool`;
 # a function with a `result` returns its length in bytes for `str`, `bytes` and layouts, and 0
 # otherwise. `api = "protocol"` marks protocol-pinned functions.
@@ -2273,7 +2318,7 @@ capability = "dynamic_worlds"
 doc = "Creates or loads a world at run time. The returned handle starts pending. Query it with `world_open_state`; the world is published at the first tick barrier after a successful open. If the open is still being prepared, the handle can remain pending beyond the next tick."
 params = [
     { name = "name", type = "str", doc = "The new dimension's ID, in the plugin's namespace." },
-    { name = "settings", type = "bytes", doc = "An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (`anvil` by default, or the name of a plugin's `storage_claim`), and optional string `source` (an Anvil template name, used only with `anvil` and when the destination does not exist). From API 1.8, string `like` may name a loaded world in place of `dimension_type`, `generator` and `seed`. The new world is then generated as that one was, without telling the plugin its seed." },
+    { name = "settings", type = "bytes", doc = "An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (`anvil` by default, or the name of a plugin's `storage_claim`), and optional string `source` (an Anvil template name, used only with `anvil` and when the destination does not exist). From API 1.11, string `like` may name a loaded world in place of `dimension_type`, `generator` and `seed`. The new world is then generated as that one was, without telling the plugin its seed." },
 ]
 result = { type = "handle:world", doc = "The pending world." }
 
@@ -4889,11 +4934,129 @@ result = { type = "u64", doc = "The live store handle." }
 
 [[function]]
 id = 249
+name = "resource_pack_publish"
+group = "resource_pack"
+scopes = ["region", "global"]
+feature = "resource_packs"
+since = "1.8"
+doc = "Publishes a resource pack for players to download, off the tick. Calcite reads or zips it, checks that it is a zip with a `pack.mcmeta` at its root, hashes it and keeps its own copy, so later changes to the plugin's files don't change what is served. The pack is up when the callback runs, and stays up until it is withdrawn, replaced or the plugin unloads. A live reload and a hot restart keep it; publish it again after an ordinary start. Publishing the same name again replaces the pack once the new one is ready, and leaves the old one up if it fails. No player is offered the pack: give them the address from `resource_pack_url`. A pack can be 64 MiB, and a plugin can have 128 packs of 512 MiB together. Returns `denied` for a path outside the folder or with 256 operations in flight."
+params = [
+    { name = "name", type = "str", doc = "The plugin's own name for the pack: 1 to 64 of `a` to `z`, `0` to `9`, `_`, `-` and `.`, else `bad_argument`." },
+    { name = "source", type = "enum:PackSource", doc = "What to make it from." },
+    { name = "data", type = "bytes", doc = "For `file` and `folder`, the UTF-8 path relative to `plugins/<id>/files/`. For `zip`, the zip. For `entries`, the compound." },
+    { name = "file_name", type = "str", doc = "The name a browser saves the pack under, or empty for `<name>.zip`. Characters other than ASCII letters, digits, spaces and `._-()+` become `_`." },
+    { name = "callback", type = "u32", doc = "The callback number the plugin's `on_call` gets on completion. `async_result` then gives an unnamed NBT compound: `ok` and `name`, then `sha1` (String, lowercase hex), `size` (Long) and `path` (String, `/<sha1>.zip`), or `error`." },
+]
+result = { type = "handle:async_op", doc = "The operation. `async_cancel` stops it before it completes." }
+
+[[function]]
+id = 250
+name = "resource_pack_withdraw"
+group = "resource_pack"
+scopes = ["region", "global"]
+feature = "resource_packs"
+since = "1.8"
+doc = "Takes back one of this plugin's published packs, or all of them. From the region scope it takes effect at the end of the tick. A download that has started finishes; a new request gets 404. Players who have loaded the pack keep it. A name with no pack is no error."
+params = [
+    { name = "name", type = "str", doc = "The pack's name, or empty for all of this plugin's packs." },
+]
+
+[[function]]
+id = 251
+name = "resource_pack_list"
+group = "resource_pack"
+scopes = ["region", "global", "net"]
+feature = "resource_packs"
+since = "1.8"
+doc = "Lists this plugin's published packs by name."
+params = []
+result = { type = "bytes", doc = "An unnamed NBT list of compounds: `name`, `sha1` (lowercase hex) and `file_name` strings and `size` (Long)." }
+
+[[function]]
+id = 252
+name = "resource_pack_url"
+group = "resource_pack"
+scopes = ["region", "global", "net"]
+feature = "resource_packs"
+since = "1.8"
+doc = "The address a player downloads one of this plugin's packs from. It is `plugin-resource-pack-url` followed by `<sha1>.zip` when the operator has set that. Otherwise it is `http://<host>:<port>/<sha1>.zip`, with the host and port that player's client connected to, and the game port answers it. Returns `not_found` for a name with no pack. Returns `denied` without the setting when the address can't be known: behind Velocity forwarding, or when the client sent a host that isn't a plain name or IP address."
+params = [
+    { name = "connection", type = "handle:connection", doc = "The player's connection, or the handle for the current one." },
+    { name = "name", type = "str", doc = "The pack's name." },
+]
+result = { type = "str", doc = "The address." }
+
+[[function]]
+id = 253
+name = "player_mining_views"
+group = "player"
+scopes = ["region"]
+capability = "mining_observer"
+since = "1.9"
+doc = "Read up to 32 recent mining observations for one online player in this region. Packet evidence describes a queued presentation, without confirming receipt, vision or intent. Unsupported or missing observations remain unknown."
+params = [
+    { name = "player", type = "handle:player", doc = "The live player in this region." },
+    { name = "after", type = "i64", doc = "Read after this sequence number. Start at zero. Negative values are invalid." },
+]
+result = { type = "bytes", doc = "An unnamed NBT compound with the session, world, cursor, gap flag and ordered entries. The events guide describes the fields." }
+
+[[function]]
+id = 254
+name = "mining_visibility_settings"
+group = "player"
+scopes = ["global", "region"]
+capability = "mining_observer"
+since = "1.9"
+doc = "Read the active ore visibility settings without revealing world seeds or decoy keys."
+params = []
+result = { type = "bytes", doc = "An unnamed NBT compound of settings." }
+
+[[function]]
+id = 255
+name = "mining_visibility_stats"
+group = "player"
+scopes = ["global", "region"]
+capability = "mining_observer"
+since = "1.9"
+doc = "Read aggregate ore visibility counters, without player identities or positions."
+params = []
+result = { type = "bytes", doc = "An unnamed NBT compound of counters." }
+
+[[function]]
+id = 256
+name = "player_visibility_profile"
+group = "player"
+scopes = ["region"]
+capability = "visibility_control"
+since = "1.9"
+doc = "Read the current visibility lease and supported restrictions for one player in this region."
+params = [
+    { name = "player", type = "handle:player", doc = "The current player session." },
+]
+result = { type = "bytes", doc = "Unnamed NBT with world, revision, profile, remaining ticks, ray and decoy settings and strict-ray availability." }
+
+[[function]]
+id = 257
+name = "player_set_visibility_profile"
+group = "player"
+scopes = ["region"]
+capability = "visibility_control"
+since = "1.9"
+doc = "Queue a temporary stricter profile using the revision returned by player_visibility_profile. Only the owning plugin can renew or clear its lease. The operator's world settings remain the minimum. Read back the next frame to confirm."
+params = [
+    { name = "player", type = "handle:player", doc = "The current player session." },
+    { name = "revision", type = "i64", doc = "The profile revision in the current world. A mismatch returns conflict." },
+    { name = "profile", type = "enum:VisibilityProfile", doc = "`ordinary` clears your lease. A value this server doesn't have returns `bad_argument`, and `strict_rays` without `hide-ores-raycast` returns `unsupported`." },
+    { name = "ticks", type = "i32", doc = "Lease duration from 1 through 1200 server ticks, or zero when clearing." },
+]
+
+[[function]]
+id = 258
 name = "world_changes_watch"
 group = "world"
 scopes = ["region", "global"]
 capability = "action_audit"
-since = "1.8"
+since = "1.11"
 doc = "Sets what this plugin watches of a world's changes. While any plugin watches, the server keeps every change of a block, and where asked of what containers and other block entities hold and of what becomes of each dropped item, whatever made it, in the order it happened. It starts with the next tick, replaces what the plugin watched there before, goes on through a reload, and ends when the plugin unloads or is disabled. Read the changes with `world_changes_read`."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -4901,12 +5064,12 @@ params = [
 ]
 
 [[function]]
-id = 250
+id = 259
 name = "world_changes_read"
 group = "world"
 scopes = ["region", "global"]
 capability = "action_audit"
-since = "1.8"
+since = "1.11"
 doc = "Reads a page of the changes kept for a watched world, oldest first, without using them up for another plugin. Asking for changes from a number on says this plugin is done with those before it, which the server forgets once every plugin watching the world is. It keeps at most 262,144 changes or 32 MiB of data and drops the oldest past that, which the page counts as missed. Returns `not_found` for a world this plugin doesn't watch yet and `wrong_phase` in a call that can't read the world."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -4916,12 +5079,12 @@ params = [
 result = { type = "bytes", doc = "Little-endian: the `i64` number to read from next, the `i64` number of the first change here, the `i64` count missed, the `i64` count still waiting, and the `i32` counts of changes and causes. Each change is 56 bytes: `i64` game time, `i32` x, y and z, `u32` old and new block states, `i32` slot or -1, `i32` kind (0 a block, 1 block entity data, 2 a slot, 3 an item dropped into the world, 4 taken by a player, mob or hopper, 5 joined to another, 6 lost, 7 an item frame, painting, armor stand, boat, minecart or end crystal put up, 8 one gone), `i32` index of its cause, `i32` lengths of its data before and after, and 8 zero bytes. Each cause is the `i32` cause, `i32` flags (1 has an actor, 2 has a place), the actor's UUID as two `i64`s, `i32` x, y and z it came from, then the entity type and the plugin ID, each an `i32` length and UTF-8. Every change's data before and after follows, in order, as NBT. An item's before is instead its UUID and that of the one it joined, or zeros, each as two `i64`s, and its after the stack. Causes are those of `world_guards_set`, and 0 something else, 1 a player, 2 a plugin, 3 a command, with the player who ran it as its actor, 19 a hopper, 28 redstone, 29 a portal and 30 an item that lay too long. Kinds 7 and 8 give the entity's UUID as an item's, and its data as after." }
 
 [[function]]
-id = 251
+id = 260
 name = "world_guards_set"
 group = "world"
 scopes = ["region", "global"]
 capability = "world_write"
-since = "1.8"
+since = "1.11"
 doc = "Replaces the boxes of a world this plugin guards. The server refuses what a box denies by itself, without calling the plugin, on every thread that ticks the world, and goes on doing so if the plugin is disabled by a fault or its budget. The boxes hold from the next tick until they're replaced or the plugin unloads. A reload keeps them, and so does a restart: they're saved with the world and hold before its first tick. Those of a plugin that isn't there wait for it. Among a plugin's boxes the highest priority that says anything of a cause decides, and a refusal wins a tie; no plugin's box can allow what another's refuses. The causes a box may name are 2 what another plugin changes, 3 what a command changes, 4 TNT, 5 creepers, 6 fireballs, 7 the wither, 8 other explosions, 9 fire spreading, 10 fire burning blocks away, 11 lava lighting fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17 falling blocks, 18 dispensers, 20 mobs, 21 growth, by bone meal too, 22 grass, mushrooms and sculk spreading, 23 leaves, coral, grass and nylium dying, 24 snow and ice forming, 25 snow and ice melting, 26 farmland drying and 27 copper weathering. Four more aren't changes of a block: 32 a player hurting another where either is in the box, 33 mobs spawning by themselves or from a spawner, 34 a player being hurt at all, and 35 item frames, paintings, armor stands, vehicles and end crystals being hurt by a projectile, a mob or an explosion. The rest are what players do, which a box refuses all but its members: 36 breaking blocks, hanging entities, stands and vehicles, 37 placing or altering them, 38 using doors, buttons, levers, beds and workstations, 39 opening what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41 hurting animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure plates and tripwires, 45 going into the box and 46 out of it, on foot, riding, through a portal or moved by another plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or chorus fruit from there or to there. So is 53, arriving in the box by a command's teleport, joining or respawning. Someone who would join or respawn there goes to the world's spawn, even if a box refuses that too. Members are spared 2 and 3 as well, and no plugin's box stops that plugin. The last are 50 a player hurt by a fall, 51 a player hurt by a mob, 52 monsters spawning where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these for members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than players, and changing their data and items. An explosion a box refuses also leaves the item frames, paintings, stands, vehicles and dropped items in it. Returns `bad_argument` for a malformed box or any other cause."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -4929,12 +5092,12 @@ params = [
 ]
 
 [[function]]
-id = 252
+id = 261
 name = "world_edit"
 group = "world"
 scopes = ["region", "global"]
 capability = "world_write"
-since = "1.8"
+since = "1.11"
 doc = "Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with the next tick, changes the blocks in the order given, at most `rate` in a tick, loads the chunks it needs as it reaches them, and goes on if the plugin unloads. Blocks it replaces drop nothing, whatever they hold. A block that isn't the expected one, or that another plugin's box refuses, is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit still running when the server stops isn't finished later, and one whose undo rows find no more room stops there. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in the world, and `bad_argument` for malformed rows, an unknown block state or a height outside the world."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -4947,12 +5110,12 @@ params = [
 result = { type = "i64", doc = "The edit's number." }
 
 [[function]]
-id = 253
+id = 262
 name = "world_edit_read"
 group = "world"
 scopes = ["region", "global"]
 capability = "world_write"
-since = "1.8"
+since = "1.11"
 doc = "How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the last block changed first, or for a `world_copy` what it copied. Give those rows to `world_edit` to undo it; each expects the block the edit left, so what changed since stays. An ended edit is kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's queued."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -4963,12 +5126,12 @@ params = [
 result = { type = "bytes", doc = "Little-endian: the `i32` state (0 waiting, 1 running, 2 done, 3 stopped), 4 zero bytes, then as `i64`s the blocks gone through, all its blocks, those changed, conflicts, those that failed, how many undo rows to skip next time, and how many there are in all. Undo rows as `world_edit` takes them follow." }
 
 [[function]]
-id = 254
+id = 263
 name = "world_edit_end"
 group = "world"
 scopes = ["region", "global"]
 capability = "world_write"
-since = "1.8"
+since = "1.11"
 doc = "Stops one of this plugin's edits where it is as the next tick starts, keeping the rows that undo what it did, or forgets one that has ended."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -4976,12 +5139,12 @@ params = [
 ]
 
 [[function]]
-id = 255
+id = 264
 name = "world_copy"
 group = "world"
 scopes = ["region", "global"]
 capability = "world_write"
-since = "1.8"
+since = "1.11"
 doc = "Queues a copy of a box anywhere in a world into rows `world_edit` takes. It starts with the next tick, reads at most `rate` blocks in a tick and loads the chunks it needs as it reaches them, one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the first copied first, and forget it with `world_edit_end`. What changes behind it while it runs isn't in it. Add the same offset to every row's place to paste them elsewhere. A copy that would hold more than 64 MiB with this plugin's edits stops there. Returns `budget_exceeded` for more than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round or outside the world."
 params = [
     { name = "world", type = "handle:world", doc = "The world." },
@@ -4992,11 +5155,11 @@ params = [
 result = { type = "i64", doc = "The copy's number, as an edit's." }
 
 [[function]]
-id = 256
+id = 265
 name = "player_set_time"
 group = "player"
 scopes = ["region"]
-since = "1.8"
+since = "1.11"
 doc = "Shows one player their own time of day, on the default clock of whichever world they're in, after a successful call. Nothing changes for the server or anyone else. It lasts until it's set again, they leave, the server restarts or the plugin stops or reloads. Where two plugins set it, the last one counts."
 params = [
     { name = "player", type = "handle:player", doc = "The player, in this region." },
@@ -5005,11 +5168,11 @@ params = [
 ]
 
 [[function]]
-id = 257
+id = 266
 name = "player_set_weather"
 group = "player"
 scopes = ["region"]
-since = "1.8"
+since = "1.11"
 doc = "Shows one player their own weather, in worlds that have weather, after a successful call. Nothing changes for the server or anyone else, and lightning still strikes where it does. It lasts as long as `player_set_time` does."
 params = [
     { name = "player", type = "handle:player", doc = "The player, in this region." },
@@ -5362,11 +5525,11 @@ id = 27
 name = "entity_heal"
 scopes = ["region"]
 cancellable = true
-doc = "A living entity is about to heal. The server doesn't fire this event yet."
+doc = "A player is about to heal. Other entities don't fire it yet."
 fields = [
     { name = "entity", type = "handle:entity", doc = "The entity." },
-    { name = "amount", type = "f32", mutable = true, doc = "Health points." },
-    { name = "reason", type = "str", doc = "Why, such as `regen`, `eating` or `magic`." },
+    { name = "amount", type = "f32", mutable = true, doc = "Health points, finite and at least 0." },
+    { name = "reason", type = "str", doc = "Why: `eating`, `peaceful`, `regen`, `magic` or `wither`." },
 ]
 
 [[event]]
@@ -5416,9 +5579,9 @@ fields = [
     { name = "power", type = "f32", mutable = true, doc = "Its power." },
     { name = "blocks", type = "list:block_pos", mutable = true, doc = "The blocks it breaks." },
     { name = "entities", type = "list:handle:entity", doc = "The entities it reaches." },
-    { name = "cause", type = "i32", optional = true, doc = "What kind of explosion it is, as `world_guards_set` numbers causes: 4 for TNT, 5 for a creeper, 6 for a fireball, 7 for the wither and 8 for any other. Hosts from 1.8 on send it." },
-    { name = "source", type = "str", optional = true, doc = "The type of the entity that exploded, such as `minecraft:tnt`, or empty for none, as with a bed. Hosts from 1.8 on send it." },
-    { name = "actor", type = "nbt", optional = true, doc = "Whoever set it off, as a compound with the `uuid` as four ints, where the server knows. Hosts from 1.8 on send it." },
+    { name = "cause", type = "i32", optional = true, doc = "What kind of explosion it is, as `world_guards_set` numbers causes: 4 for TNT, 5 for a creeper, 6 for a fireball, 7 for the wither and 8 for any other. Hosts from 1.11 on send it." },
+    { name = "source", type = "str", optional = true, doc = "The type of the entity that exploded, such as `minecraft:tnt`, or empty for none, as with a bed. Hosts from 1.11 on send it." },
+    { name = "actor", type = "nbt", optional = true, doc = "Whoever set it off, as a compound with the `uuid` as four ints, where the server knows. Hosts from 1.11 on send it." },
 ]
 
 [[event]]
@@ -5437,11 +5600,11 @@ id = 32
 name = "portal_use"
 scopes = ["region"]
 cancellable = true
-doc = "An entity is about to go through a portal. The server doesn't fire this event yet."
+doc = "A player is about to go through a portal, before the way out is built. Other entities don't fire it yet."
 fields = [
     { name = "entity", type = "handle:entity", doc = "The entity." },
     { name = "from", type = "handle:world", doc = "The world it leaves." },
-    { name = "to", type = "handle:world", mutable = true, doc = "The world it goes to." },
+    { name = "to", type = "handle:world", doc = "The world it goes to." },
 ]
 
 [[event]]
@@ -5953,8 +6116,63 @@ fields = [
 
 [[event]]
 id = 73
+name = "player_action"
+since = "1.10"
+scopes = ["region"]
+doc = "A committed gameplay action. This observation cannot cancel the action. Optional context belongs to this action only. A target ID is a world-local snapshot, never a persistent handle."
+fields = [
+    { name = "player", type = "handle:player", doc = "The player who acted." },
+    { name = "world", type = "handle:world", doc = "The world where it happened." },
+    { name = "action", type = "str", doc = "The action key. See the events guide for supported values." },
+    { name = "tick", type = "i64", doc = "The server tick of the action." },
+    { name = "x", type = "f64", doc = "Player x coordinate." },
+    { name = "y", type = "f64", doc = "Player y coordinate." },
+    { name = "z", type = "f64", doc = "Player z coordinate." },
+    { name = "target", type = "i32", optional = true, doc = "Runtime entity ID at the time of the action." },
+    { name = "item", type = "str", optional = true, doc = "Item registry key associated with the action." },
+    { name = "weapon", type = "str", optional = true, doc = "Registry key of the bow or crossbow that fired the projectile, when provided." },
+    { name = "slot", type = "str", optional = true, doc = "Equipment slot of the repaired item." },
+    { name = "amount", type = "i32", optional = true, doc = "Durability restored by this repair, in points." },
+    { name = "block", type = "block_pos", optional = true, doc = "The target block, when the action has one." },
+]
+
+[[event]]
+id = 74
+name = "block_placed"
+since = "1.10"
+scopes = ["region"]
+doc = "A block item successfully placed its primary block. Reports the resulting state after placement callbacks. Use block_place to cancel before the write."
+fields = [
+    { name = "player", type = "handle:player", doc = "The player who acted." },
+    { name = "world", type = "handle:world", doc = "The world where it happened." },
+    { name = "pos", type = "block_pos", doc = "The primary placement position." },
+    { name = "state", type = "u32", doc = "The live runtime state after placement." },
+    { name = "against", type = "block_pos", doc = "The clicked block." },
+    { name = "hand", type = "enum:Hand", doc = "The hand used." },
+    { name = "item", type = "str", doc = "The original item registry key." },
+    { name = "tick", type = "i64", doc = "The server tick of the action." },
+]
+
+[[event]]
+id = 75
+name = "piston_committed"
+since = "1.10"
+scopes = ["region"]
+doc = "A piston started moving blocks. Destinations may contain moving blocks until the movement settles. Recheck the final state before activating a device."
+fields = [
+    { name = "world", type = "handle:world", doc = "The world where it happened." },
+    { name = "pos", type = "block_pos", doc = "The piston." },
+    { name = "extending", type = "bool", doc = "Whether the piston extends." },
+    { name = "blocks", type = "list:block_pos", doc = "Source positions in move order." },
+    { name = "destinations", type = "list:block_pos", doc = "The destination of each source." },
+    { name = "states", type = "nbt", doc = "Int array of source runtime state IDs in the same order." },
+    { name = "destroyed", type = "list:block_pos", doc = "Positions destroyed by the move." },
+]
+
+[[event]]
+id = 76
 name = "player_attack_entity"
-since = "1.8"
+since = "1.11"
 scopes = ["region"]
 cancellable = true
 doc = "A player is about to hit an entity in reach with their own hand: a mob, another player, an item frame, a painting, an armor stand, a vehicle or anything else that can be hit. A sweep and a stab ask once for each entity they meet. Cancelling leaves the entity as it is, with no damage, knockback or fire. Projectiles don't ask."
@@ -5964,9 +6182,9 @@ fields = [
 ]
 
 [[event]]
-id = 74
+id = 77
 name = "player_boxes_changed"
-since = "1.8"
+since = "1.11"
 scopes = ["region"]
 doc = "A player is in other tagged boxes of this plugin's own `world_guards_set` than a tick ago: they walked, rode, were teleported, changed worlds or joined, or the boxes themselves changed. Only the plugin whose boxes they are is told, once a tick at most, after the move. A player who leaves the server isn't told of as leaving boxes; `player_quit` is. To keep them in or out, refuse 45 or 46 in the box."
 fields = [

@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `name` | `str` | プラグインの名前空間内にある新しいディメンションの ID。 |
-| `settings` | `bytes` | NBT コンパウンド: 文字列の `dimension_type` と `generator`（バニラのノイズ設定 ID）、long 型の `seed`、任意の文字列 `storage`（既定値の `anvil`、またはプラグインの `storage_claim` の名前）、任意の文字列 `source`（`anvil` を使い、保存先が存在しない場合にだけ使う Anvil テンプレート名）。API 1.8 以降は、`dimension_type`、`generator`、`seed` の代わりに、文字列 `like` で読み込み済みのワールドを指定できます。新しいワールドは、シード値をプラグインに知らせずに、そのワールドと同じように生成されます。 |
+| `settings` | `bytes` | NBT コンパウンド: 文字列の `dimension_type` と `generator`（バニラのノイズ設定 ID）、long 型の `seed`、任意の文字列 `storage`（既定値の `anvil`、またはプラグインの `storage_claim` の名前）、任意の文字列 `source`（`anvil` を使い、保存先が存在しない場合にだけ使う Anvil テンプレート名）。API 1.11 以降は、`dimension_type`、`generator`、`seed` の代わりに、文字列 `like` で読み込み済みのワールドを指定できます。新しいワールドは、シード値をプラグインに知らせずに、そのワールドと同じように生成されます。 |
 
 結果: [`handle:world`](README.md#handles). 保留中のワールド。
 
@@ -441,7 +441,7 @@ int32_t calcite_v1_world_restore(uint64_t ctx, uint64_t world, const uint8_t* pl
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 249 | 1.8 | region, global | `action_audit` | `core` | プロトコルバージョンに非依存 |
+| 258 | 1.11 | region, global | `action_audit` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t kinds);
@@ -460,7 +460,7 @@ int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t ki
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 250 | 1.8 | region, global | `action_audit` | `core` | プロトコルバージョンに非依存 |
+| 259 | 1.11 | region, global | `action_audit` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -480,7 +480,7 @@ int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 251 | 1.8 | region, global | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 260 | 1.11 | region, global | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
@@ -499,7 +499,7 @@ int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t*
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 252 | 1.8 | region, global | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 261 | 1.11 | region, global | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
@@ -522,7 +522,7 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 253 | 1.8 | region, global | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 262 | 1.11 | region, global | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -543,7 +543,7 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 254 | 1.8 | region, global | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 263 | 1.11 | region, global | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_edit_end(uint64_t ctx, uint64_t world, int64_t edit);
@@ -562,7 +562,7 @@ int32_t calcite_v1_world_edit_end(uint64_t ctx, uint64_t world, int64_t edit);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 255 | 1.8 | region, global | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 264 | 1.11 | region, global | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);

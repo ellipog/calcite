@@ -32,6 +32,22 @@ Calcite es un servidor para Minecraft: Java Edition 26.4.1, escrito desde cero e
 
 ## Pon en marcha un servidor
 
+Un solo comando descarga la nightly más reciente, la comprueba y la configura con unas pocas preguntas en inglés, la del EULA de Minecraft incluida.
+
+En Windows, en PowerShell:
+
+```powershell
+irm https://calcitemc.com/install.ps1 | iex
+```
+
+En Linux:
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh
+```
+
+[Jugar con amigos](es/docs/guide/friends.md) explica cómo entran los demás. Los pasos siguientes hacen lo mismo a mano.
+
 En estos comandos, `eula=true` significa que aceptas el [EULA de Minecraft](https://aka.ms/MinecraftEULA).
 
 **Linux y macOS**
@@ -149,7 +165,7 @@ Calcite debe hacer lo mismo que vanilla en todo lo que un jugador, una granja o 
 
 ## Documentación
 
-**Lleva un servidor:** [Primeros pasos](es/docs/guide/start.md) · [Configuración](es/docs/guide/configuration.md) · [Docker y paneles de alojamiento](es/docs/guide/docker.md) · [Reinicios, fallos y alojamiento](es/docs/hosting.md) · [Pregenerar chunks](es/docs/pregen.md) · [Detrás de un proxy](es/docs/guide/proxies.md) · [La consola](es/docs/guide/console.md) · [Perfilado](es/docs/guide/profiling.md) · [Grabación y reproducción](es/docs/guide/recording.md) · [Mundos y vanilla](es/docs/guide/vanilla.md)
+**Lleva un servidor:** [Primeros pasos](es/docs/guide/start.md) · [Jugar con amigos](es/docs/guide/friends.md) · [Configuración](es/docs/guide/configuration.md) · [Docker y paneles de alojamiento](es/docs/guide/docker.md) · [Reinicios, fallos y alojamiento](es/docs/hosting.md) · [Pregenerar chunks](es/docs/pregen.md) · [Detrás de un proxy](es/docs/guide/proxies.md) · [La consola](es/docs/guide/console.md) · [Perfilado](es/docs/guide/profiling.md) · [Grabación y reproducción](es/docs/guide/recording.md) · [Mundos y vanilla](es/docs/guide/vanilla.md)
 
 **Escribe plugins:** [Tu primer plugin](es/docs/plugins/first-plugin.md) · [API de plugins, con todas las guías](es/plugins/api/HOST_API.md) · [Referencia de la API](es/docs/plugins/api/README.md) · [Empaquetado](es/docs/plugins/packaging.md) · [WebAssembly](es/docs/plugins/wasm.md) · [Pruebas](es/docs/plugins/testing.md) · [Ejemplos](es/plugins/samples/README.md)
 

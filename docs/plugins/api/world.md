@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | The new dimension's ID, in the plugin's namespace. |
-| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (`anvil` by default, or the name of a plugin's `storage_claim`), and optional string `source` (an Anvil template name, used only with `anvil` and when the destination does not exist). From API 1.8, string `like` may name a loaded world in place of `dimension_type`, `generator` and `seed`. The new world is then generated as that one was, without telling the plugin its seed. |
+| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (`anvil` by default, or the name of a plugin's `storage_claim`), and optional string `source` (an Anvil template name, used only with `anvil` and when the destination does not exist). From API 1.11, string `like` may name a loaded world in place of `dimension_type`, `generator` and `seed`. The new world is then generated as that one was, without telling the plugin its seed. |
 
 Result: [`handle:world`](README.md#handles). The pending world.
 
@@ -441,7 +441,7 @@ Sets what this plugin watches of a world's changes. While any plugin watches, th
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 249 | 1.8 | region, global | `action_audit` | `core` | version-resilient |
+| 258 | 1.11 | region, global | `action_audit` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t kinds);
@@ -460,7 +460,7 @@ Reads a page of the changes kept for a watched world, oldest first, without usin
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 250 | 1.8 | region, global | `action_audit` | `core` | version-resilient |
+| 259 | 1.11 | region, global | `action_audit` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -480,7 +480,7 @@ Replaces the boxes of a world this plugin guards. The server refuses what a box 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 251 | 1.8 | region, global | `world_write` | `core` | version-resilient |
+| 260 | 1.11 | region, global | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
@@ -499,7 +499,7 @@ Queues an edit of any number of blocks, biomes and entities anywhere in a world.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 252 | 1.8 | region, global | `world_write` | `core` | version-resilient |
+| 261 | 1.11 | region, global | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
@@ -522,7 +522,7 @@ How far one of this plugin's edits has got and, once it has ended, the rows that
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 253 | 1.8 | region, global | `world_write` | `core` | version-resilient |
+| 262 | 1.11 | region, global | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -543,7 +543,7 @@ Stops one of this plugin's edits where it is as the next tick starts, keeping th
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 254 | 1.8 | region, global | `world_write` | `core` | version-resilient |
+| 263 | 1.11 | region, global | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_edit_end(uint64_t ctx, uint64_t world, int64_t edit);
@@ -562,7 +562,7 @@ Queues a copy of a box anywhere in a world into rows `world_edit` takes. It star
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 255 | 1.8 | region, global | `world_write` | `core` | version-resilient |
+| 264 | 1.11 | region, global | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);

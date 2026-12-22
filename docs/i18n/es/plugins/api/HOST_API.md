@@ -86,7 +86,7 @@ capabilities = ["files", "net_http"]
 
 Por defecto, un plugin recibe todas las capacidades que solicita, salvo que el operador las incluya en `deny` en `plugins/capabilities.toml`.
 
-Con `require-trusted-plugins=true` en `calcite.properties`, solo 9 de las 26 capacidades se conceden al solicitarlas, como `files`. Las otras 17, como `providers`, `console` o `net_http`, además requieren que el operador las conceda en `plugins/capabilities.toml`:
+Con `require-trusted-plugins=true` en `calcite.properties`, solo 9 de las 28 capacidades se conceden al solicitarlas, como `files`. Las otras 19, como `providers`, `console` o `net_http`, además requieren que el operador las conceda en `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
@@ -97,11 +97,11 @@ En ese modo, un ID en `trusted-plugins` las recibe sin una concesión, salvo las
 
 ## Versiones {#versions}
 
-La ABI está en la versión 1.8. Un plugin compilado para `calcite_v1` carga en cualquier Calcite con la versión mayor 1 de la ABI: el servidor solo comprueba la versión mayor de `api_version`, así que `"1.0"` es correcto para todos los plugins. Las versiones menores solo añaden funciones, eventos y proveedores, y la referencia indica en qué versión llegó cada uno. En un servidor más antiguo, una función más nueva devuelve `unsupported`, así que un plugin comprueba `has_feature` o `abi_version` antes de depender de una. Los identificadores se resuelven por nombre al cargar, nunca se incrustan al compilar, así que los plugins siguen funcionando tras las actualizaciones de Minecraft.
+La ABI está en la versión 1.11. Un plugin compilado para `calcite_v1` carga en cualquier Calcite con la versión mayor 1 de la ABI: el servidor solo comprueba la versión mayor de `api_version`, así que `"1.0"` es correcto para todos los plugins. Las versiones menores solo añaden funciones, eventos y proveedores, y la referencia indica en qué versión llegó cada uno. En un servidor más antiguo, una función más nueva devuelve `unsupported`, así que un plugin comprueba `has_feature` o `abi_version` antes de depender de una. Los identificadores se resuelven por nombre al cargar, nunca se incrustan al compilar, así que los plugins siguen funcionando tras las actualizaciones de Minecraft.
 
 ## Estado {#status}
 
-Las páginas describen la ABI 1.8. El host todavía no implementa todas las funciones ni dispara todos los eventos. Una función que no implementa devuelve `unsupported`, y cada página indica en una línea cuáles de sus llamadas, eventos y proveedores aún no funcionan.
+Las páginas describen la ABI 1.11. El host todavía no implementa todas las funciones ni dispara todos los eventos. Una función que no implementa devuelve `unsupported`, y cada página indica en una línea cuáles de sus llamadas, eventos y proveedores aún no funcionan.
 
 ## Páginas {#pages}
 
@@ -122,8 +122,9 @@ Las páginas describen la ABI 1.8. El host todavía no implementa todas las func
 15. [Generación de mundos](../../docs/plugins/worldgen.md)
 16. [Paquetes sin procesar y clientes con mods](../../docs/plugins/raw-packets.md)
 17. [E/S asíncrona](../../docs/plugins/async-io.md)
-18. [Empaquetar un plugin nativo](../../docs/plugins/packaging.md)
-19. [Compilar un plugin WASM](../../docs/plugins/wasm.md)
-20. [Recargar en vivo](../../docs/plugins/reloading.md)
-21. [Capacidades y presupuestos](../../docs/plugins/capabilities-and-budgets.md)
-22. [Probar un plugin](../../docs/plugins/testing.md)
+18. [Paquetes de recursos](../../docs/plugins/resource-packs.md)
+19. [Empaquetar un plugin nativo](../../docs/plugins/packaging.md)
+20. [Compilar un plugin WASM](../../docs/plugins/wasm.md)
+21. [Recargar en vivo](../../docs/plugins/reloading.md)
+22. [Capacidades y presupuestos](../../docs/plugins/capabilities-and-budgets.md)
+23. [Probar un plugin](../../docs/plugins/testing.md)

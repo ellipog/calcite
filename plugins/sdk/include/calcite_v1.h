@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 8u
-#define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 258u
+#define CALCITE_V1_ABI_MINOR 11u
+#define CALCITE_V1_ABI_VERSION 0x1000bu
+#define CALCITE_V1_FN_COUNT 267u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -119,6 +119,7 @@ extern "C" {
 #define CALCITE_V1_FEATURE_SERVICES 9u
 #define CALCITE_V1_FEATURE_PLUGIN_EVENTS 10u
 #define CALCITE_V1_FEATURE_MANAGEMENT_RPC 11u
+#define CALCITE_V1_FEATURE_RESOURCE_PACKS 12u
 
 #define CALCITE_V1_CAP_EVENTS 0u
 #define CALCITE_V1_CAP_COMMANDS 1u
@@ -146,6 +147,8 @@ extern "C" {
 #define CALCITE_V1_CAP_ACTION_AUDIT 23u
 #define CALCITE_V1_CAP_UDP_LISTEN 24u
 #define CALCITE_V1_CAP_MINE_FROM_ORIGIN 25u
+#define CALCITE_V1_CAP_MINING_OBSERVER 26u
+#define CALCITE_V1_CAP_VISIBILITY_CONTROL 27u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -266,6 +269,10 @@ extern "C" {
 #define CALCITE_V1_FILE_OP_APPEND 2u
 #define CALCITE_V1_FILE_OP_DELETE 3u
 #define CALCITE_V1_FILE_OP_LIST 4u
+#define CALCITE_V1_PACK_SOURCE_FILE 0u
+#define CALCITE_V1_PACK_SOURCE_FOLDER 1u
+#define CALCITE_V1_PACK_SOURCE_ZIP 2u
+#define CALCITE_V1_PACK_SOURCE_ENTRIES 3u
 #define CALCITE_V1_SOCKET_KIND_TCP 0u
 #define CALCITE_V1_SOCKET_KIND_UDP 1u
 #define CALCITE_V1_SOCKET_KIND_WEBSOCKET 2u
@@ -413,6 +420,8 @@ extern "C" {
 #define CALCITE_V1_VIRTUAL_MENU_PHASE_CLICK 1u
 #define CALCITE_V1_VIRTUAL_MENU_PHASE_CLOSED 2u
 #define CALCITE_V1_VIRTUAL_MENU_PHASE_REJECTED 3u
+#define CALCITE_V1_VISIBILITY_PROFILE_ORDINARY 0u
+#define CALCITE_V1_VISIBILITY_PROFILE_STRICT_RAYS 1u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -487,8 +496,11 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_EFFECT_REMOVED 70u
 #define CALCITE_V1_EVENT_PLAYER_ITEM_WEAR 71u
 #define CALCITE_V1_EVENT_PLAYER_EQUIPMENT_CHANGED 72u
-#define CALCITE_V1_EVENT_PLAYER_ATTACK_ENTITY 73u
-#define CALCITE_V1_EVENT_PLAYER_BOXES_CHANGED 74u
+#define CALCITE_V1_EVENT_PLAYER_ACTION 73u
+#define CALCITE_V1_EVENT_BLOCK_PLACED 74u
+#define CALCITE_V1_EVENT_PISTON_COMMITTED 75u
+#define CALCITE_V1_EVENT_PLAYER_ATTACK_ENTITY 76u
+#define CALCITE_V1_EVENT_PLAYER_BOXES_CHANGED 77u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1416,6 +1428,15 @@ typedef struct CalciteHostV1 {
     int32_t (*player_item_lore)(void* host, uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
     int32_t (*player_equipment_effects)(void* host, uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
     int32_t (*storage_current_handle)(void* host, uint64_t ctx, uint64_t* out);
+    int32_t (*resource_pack_publish)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t source, const uint8_t* data_ptr, size_t data_len, const uint8_t* file_name_ptr, size_t file_name_len, uint32_t callback, uint64_t* out);
+    int32_t (*resource_pack_withdraw)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*resource_pack_list)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*resource_pack_url)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_mining_views)(void* host, uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*mining_visibility_settings)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*mining_visibility_stats)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_visibility_profile)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_visibility_profile)(void* host, uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
     int32_t (*world_changes_watch)(void* host, uint64_t ctx, uint64_t world, uint32_t kinds);
     int32_t (*world_changes_read)(void* host, uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_guards_set)(void* host, uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
@@ -2532,11 +2553,55 @@ CALCITE_V1_IMPORT("player_equipment_effects") int32_t calcite_v1_player_equipmen
  * can use it instead of keeping the handle between calls. (ID 248)
  */
 CALCITE_V1_IMPORT("storage_current_handle") int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out);
+/* Publishes a resource pack for players to download, off the tick. Calcite reads or zips it,
+ * checks that it is a zip with a `pack.mcmeta` at its root, hashes it and keeps its own copy, so
+ * later changes to the plugin's files don't change what is served. The pack is up when the
+ * callback runs, and stays up until it is withdrawn, replaced or the plugin unloads. A live reload
+ * and a hot restart keep it; publish it again after an ordinary start. Publishing the same name
+ * again replaces the pack once the new one is ready, and leaves the old one up if it fails. No
+ * player is offered the pack: give them the address from `resource_pack_url`. A pack can be 64
+ * MiB, and a plugin can have 128 packs of 512 MiB together. Returns `denied` for a path outside
+ * the folder or with 256 operations in flight. (ID 249)
+ */
+CALCITE_V1_IMPORT("resource_pack_publish") int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t source, const uint8_t* data_ptr, size_t data_len, const uint8_t* file_name_ptr, size_t file_name_len, uint32_t callback, uint64_t* out);
+/* Takes back one of this plugin's published packs, or all of them. From the region scope it takes
+ * effect at the end of the tick. A download that has started finishes; a new request gets 404.
+ * Players who have loaded the pack keep it. A name with no pack is no error. (ID 250)
+ */
+CALCITE_V1_IMPORT("resource_pack_withdraw") int32_t calcite_v1_resource_pack_withdraw(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+/* Lists this plugin's published packs by name. (ID 251) */
+CALCITE_V1_IMPORT("resource_pack_list") int32_t calcite_v1_resource_pack_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* The address a player downloads one of this plugin's packs from. It is `plugin-resource-pack-url`
+ * followed by `<sha1>.zip` when the operator has set that. Otherwise it is
+ * `http://<host>:<port>/<sha1>.zip`, with the host and port that player's client connected to, and
+ * the game port answers it. Returns `not_found` for a name with no pack. Returns `denied` without
+ * the setting when the address can't be known: behind Velocity forwarding, or when the client sent
+ * a host that isn't a plain name or IP address. (ID 252)
+ */
+CALCITE_V1_IMPORT("resource_pack_url") int32_t calcite_v1_resource_pack_url(uint64_t ctx, uint64_t connection, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Read up to 32 recent mining observations for one online player in this region. Packet evidence
+ * describes a queued presentation, without confirming receipt, vision or intent. Unsupported or
+ * missing observations remain unknown. (ID 253)
+ */
+CALCITE_V1_IMPORT("player_mining_views") int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
+/* Read the active ore visibility settings without revealing world seeds or decoy keys. (ID 254) */
+CALCITE_V1_IMPORT("mining_visibility_settings") int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Read aggregate ore visibility counters, without player identities or positions. (ID 255) */
+CALCITE_V1_IMPORT("mining_visibility_stats") int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Read the current visibility lease and supported restrictions for one player in this region. (ID
+ * 256)
+ */
+CALCITE_V1_IMPORT("player_visibility_profile") int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Queue a temporary stricter profile using the revision returned by player_visibility_profile.
+ * Only the owning plugin can renew or clear its lease. The operator's world settings remain the
+ * minimum. Read back the next frame to confirm. (ID 257)
+ */
+CALCITE_V1_IMPORT("player_set_visibility_profile") int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
 /* Sets what this plugin watches of a world's changes. While any plugin watches, the server keeps
  * every change of a block, and where asked of what containers and other block entities hold and of
  * what becomes of each dropped item, whatever made it, in the order it happened. It starts with
  * the next tick, replaces what the plugin watched there before, goes on through a reload, and ends
- * when the plugin unloads or is disabled. Read the changes with `world_changes_read`. (ID 249)
+ * when the plugin unloads or is disabled. Read the changes with `world_changes_read`. (ID 258)
  */
 CALCITE_V1_IMPORT("world_changes_watch") int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t kinds);
 /* Reads a page of the changes kept for a watched world, oldest first, without using them up for
@@ -2544,7 +2609,7 @@ CALCITE_V1_IMPORT("world_changes_watch") int32_t calcite_v1_world_changes_watch(
  * it, which the server forgets once every plugin watching the world is. It keeps at most 262,144
  * changes or 32 MiB of data and drops the oldest past that, which the page counts as missed.
  * Returns `not_found` for a world this plugin doesn't watch yet and `wrong_phase` in a call that
- * can't read the world. (ID 250)
+ * can't read the world. (ID 259)
  */
 CALCITE_V1_IMPORT("world_changes_read") int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
 /* Replaces the boxes of a world this plugin guards. The server refuses what a box denies by
@@ -2577,7 +2642,7 @@ CALCITE_V1_IMPORT("world_changes_read") int32_t calcite_v1_world_changes_read(ui
  * members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than
  * players, and changing their data and items. An explosion a box refuses also leaves the item
  * frames, paintings, stands, vehicles and dropped items in it. Returns `bad_argument` for a
- * malformed box or any other cause. (ID 251)
+ * malformed box or any other cause. (ID 260)
  */
 CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
 /* Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with
@@ -2589,18 +2654,18 @@ CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64
  * still running when the server stops isn't finished later, and one whose undo rows find no more
  * room stops there. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows
  * held in the world, and `bad_argument` for malformed rows, an unknown block state or a height
- * outside the world. (ID 252)
+ * outside the world. (ID 261)
  */
 CALCITE_V1_IMPORT("world_edit") int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
 /* How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the
  * last block changed first, or for a `world_copy` what it copied. Give those rows to `world_edit`
  * to undo it; each expects the block the edit left, so what changed since stays. An ended edit is
  * kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's queued. (ID
- * 253)
+ * 262)
  */
 CALCITE_V1_IMPORT("world_edit_read") int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
 /* Stops one of this plugin's edits where it is as the next tick starts, keeping the rows that undo
- * what it did, or forgets one that has ended. (ID 254)
+ * what it did, or forgets one that has ended. (ID 263)
  */
 CALCITE_V1_IMPORT("world_edit_end") int32_t calcite_v1_world_edit_end(uint64_t ctx, uint64_t world, int64_t edit);
 /* Queues a copy of a box anywhere in a world into rows `world_edit` takes. It starts with the next
@@ -2610,18 +2675,18 @@ CALCITE_V1_IMPORT("world_edit_end") int32_t calcite_v1_world_edit_end(uint64_t c
  * isn't in it. Add the same offset to every row's place to paste them elsewhere. A copy that would
  * hold more than 64 MiB with this plugin's edits stops there. Returns `budget_exceeded` for more
  * than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round
- * or outside the world. (ID 255)
+ * or outside the world. (ID 264)
  */
 CALCITE_V1_IMPORT("world_copy") int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
 /* Shows one player their own time of day, on the default clock of whichever world they're in,
  * after a successful call. Nothing changes for the server or anyone else. It lasts until it's set
  * again, they leave, the server restarts or the plugin stops or reloads. Where two plugins set it,
- * the last one counts. (ID 256)
+ * the last one counts. (ID 265)
  */
 CALCITE_V1_IMPORT("player_set_time") int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
 /* Shows one player their own weather, in worlds that have weather, after a successful call.
  * Nothing changes for the server or anyone else, and lightning still strikes where it does. It
- * lasts as long as `player_set_time` does. (ID 257)
+ * lasts as long as `player_set_time` does. (ID 266)
  */
 CALCITE_V1_IMPORT("player_set_weather") int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
 

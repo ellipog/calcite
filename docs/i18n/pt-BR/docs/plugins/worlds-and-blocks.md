@@ -62,7 +62,7 @@ Cada chamada só enfileira o trabalho, que acontece fora do tick. Guarde o handl
 | `dimension_type` | O ID de um tipo de dimensão, como `minecraft:overworld`. |
 | `generator` | O ID de configurações de ruído, como `minecraft:overworld`. |
 | `seed` | Um long. |
-| `like` | Desde a API 1.8, no lugar das três acima. O nome de um mundo carregado. O novo é gerado como ele, sem revelar a semente ao plugin. |
+| `like` | Desde a API 1.11, no lugar das três acima. O nome de um mundo carregado. O novo é gerado como ele, sem revelar a semente ao plugin. |
 | `storage` | Opcional. `anvil`, o padrão, ou o nome da [oferta de armazenamento](../../../../../docs/plugins/STORAGE.md) de um plugin. |
 | `source` | Opcional, só com `anvil`. O nome de um modelo a copiar quando o mundo ainda não existe. |
 
@@ -265,7 +265,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## Proteger, registrar e editar um mundo {#protect-log-and-edit}
 
-A API 1.8 tem chamadas próprias para proteção de regiões, registro de mudanças e edições grandes. `calcite.world_tools` as oferece com tipos. Peça `action_audit` para ler as mudanças e `world_write` para o resto. As chamadas diretas são `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
+A API 1.11 tem chamadas próprias para proteção de regiões, registro de mudanças e edições grandes. `calcite.world_tools` as oferece com tipos. Peça `action_audit` para ler as mudanças e `world_write` para o resto. As chamadas diretas são `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
 
 `set_guards` substitui as caixas que este plugin protege num mundo. O servidor as aplica sozinho, sem chamar o plugin, a explosões, fogo, fluidos, pistões, criaturas, crescimento e às outras causas de [`world_guards_set`](api/world.md#world_guards_set). Use `deny_from_outside` para parar a água ou um pistão na borda sem afetar os de dentro. Em caixas sobrepostas, vale a de maior prioridade que menciona a causa. As caixas sobrevivem a uma recarga e a uma falha que desative o plugin, então defina-as de novo só quando mudarem. Elas são salvas com o mundo, então valem desde o primeiro tick após um reinício, e as de um plugin ausente esperam por ele.
 

@@ -170,7 +170,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_mined"`、`"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-既定では、サーバー管理者が拒否しない限り、サーバーはマニフェストが要求する権限を付与します。`require-trusted-plugins=true` の場合、`action_audit`、`protect_mining`、`mine_as_player`、`mine_from_origin` は、`trusted-plugins` にあるプラグインでも、それぞれ `plugins/capabilities.toml` の `grant` が必要です。[権限](capabilities-and-budgets.md#capabilities)を参照してください。
+既定では、サーバー管理者が拒否しない限り、サーバーはマニフェストが要求する権限を付与します。`require-trusted-plugins=true` の場合、`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`mine_as_player`、`mine_from_origin` は、`trusted-plugins` にあるプラグインでも、それぞれ `plugins/capabilities.toml` の `grant` が必要です。[権限](capabilities-and-budgets.md#capabilities)を参照してください。
 
 ## イベント {#events}
 
@@ -350,6 +350,14 @@ API 1.6 の `player_break_result` で `reason = "denied"` かつ `check_failed =
 
 返された要求番号を記録します。結果は要求元のプラグインだけに届きます。`reason` が `mined` の場合だけ成功として数えます。追加の破壊には固有の `op` と元と同じ `origin` があります。新しい一連の要求を始めるときは `secondary = true` のイベントを無視してください。再読み込み時や無効化時には未処理の番号を破棄します。コールバックの実行予算を使い切ると結果が届かないことがあります。結果がなくてもブロックが残っているとは限りません。
 
+**採掘の観測（API 1.9）。** マニフェストで `mining_observer` を要求します。`require-trusted-plugins=true` では、信頼済みプラグインでも管理者の明示的な許可が必要です。それ以外では、`deny` に書かれていない限り付与されます。読み取り専用です。履歴が保存されるのは、この権限を持つプラグインが動いている間だけで、なくなると破棄されます。プレイヤーのリージョンで `player_mining_views(player, after)` を呼び出し、初回はゼロ、以降は同じセッションとワールドの `next` を渡します。NBT の各ページには直近 128 件のうち最大 32 件が入ります。空のページで終了します。欠落や無効化、セッションやワールドの変更があれば、それまでの判断を破棄します。
+
+各行は採掘操作か、送信キューに入った近くの表示更新です。近くとは、プレイヤーが最後に掘った位置から各軸 6 ブロック以内、その 3 ティック後までです。プラグインが変換や横取りをしたパケットや、偽のブロックを重ねたパケットは読み取られず、`invalidated` の行になります。受信や視認、意図の証拠にはなりません。不明なデータは不明として扱います。偽の鉱石が本物を覆う場合があります。ローカルのグループ ID が付くのはまばらな鉱脈だけです。全面モード、曖昧なグループ、原因不明の修正は除外します。`mining_visibility_settings()` と `mining_visibility_stats()` はグローバルまたはリージョンで読み取れます。20 ティックごとに更新されます。記録・再生時は統計を取得できません。アンチ X-ray がオンの場合は、`player_mining_views` と設定の 2 つの呼び出しも `not_found` を返します。プレイヤーに何が表示されたかは、記録に残らないタイミングに左右されるためです。設定の変更には再起動が必要です。
+
+各行のフィールドは `tick`, `type`, `pos`, `actor`, `op`, `prior`, `current`, `cause`, `cause_pos` で、サーバーが把握しているものだけが入ります。`prior` と `current` は表示内容を `real`, `concealed`, `fake` 、`unknown` のいずれかで示します。`cause` は `direct`, `other_player`, `secondary`, `explosion`, `piston`, `ray`, `proximity`, `refresh`, `unknown` のいずれかです。おとりが取り除かれると、`prior` にはその `state`、鉱脈の `group`、下に貴重なブロックがなければ `underlay = "ground_only"`、チャンクが送信キューに入った `tick` が入ります。`kit.read_mining_views` でページをデコードできます。`type` は `start`, `stop`, `abort`, `mined`, `update`, `invalidated` のいずれかです。各行には `seq`、`gamemode`、`secondary`、`origin`、`restored` も入ります。`restored` は、隠されていたものが本来の姿で表示されたとき 1 です。表示内容には `packet`、`tick`、`source`（`single`、`section`、`chunk`、`chunk_repair` のいずれか）もあり、そのチャンクのパケットが記録されていれば `chunk_packet` も入ります。`fake` の場合は `mode`（`veins` か `full`）と `underlay` もあり、`ground_only` でなければ `mixed_or_unknown` です。無効化の後は `kind` と行の `cause` が `invalidated` になります。
+
+**厳格な光線設定（API 1.9）。** 別の権限 `visibility_control`（付与の条件は同じ）があると、プレイヤーの地域で `player_visibility_profile(player)` と `player_set_visibility_profile(player, revision, profile, ticks)` を利用できます。読み取った直後のリビジョンを使います。`strict_supported` が有効な場合、`strict_rays` は 1〜1200 ティックの間予測を無効にします。次の計算後に確認してください。所有者は `ordinary` と 0 ティックで解除できます。プレイヤーがワールドを移動するかスペクテイターになったとき、プラグインが無効になるか権限を失ったとき、プラグインが再読み込みされたときにも終了します。共有のおとりの符号化は変わりません。変更の重複や記録不足では `cause` は不明です。時刻から行為者を推定しないでください。
+
 **順序付きの一括処理（API 1.6）。** `events` と `mine_as_player` を宣言します。リージョンで `player_mined` を購読します。一括処理では `player_break_result` は届きません。プレイヤーが直接採掘した後、`queue_breaks(ctx, player, world, origin, targets, reserve)` を `calcite.kit` から呼び出すか、`break_blocks_as_player` を直接呼び出します。返されたチケットを保存してください。
 
 重複のない 1～1024 個の `BreakTarget` に、位置 `pos` と実行時の正確な状態 `expected` を指定します。`parent` は独立した対象なら 0、依存する場合は面、辺、頂点のいずれかで接する先行ブロックの番号（1 始まり）です。そのブロックの採掘に失敗すると、子の結果は `blocked` になります。`reserve` はツールに残す耐久値の下限です。0 なら通常どおり消耗します。下限を保つために採掘が拒否されると `tool_reserve` になります。
@@ -395,20 +403,40 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"entity_heal"` | はい | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | はい | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | いいえ | `player`, `effect`, `active_again` |
+| `"player_action"` | いいえ | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
+| `"block_placed"` | いいえ | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
+| `"piston_committed"` | いいえ | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | いいえ | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | いいえ | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_hit"` | はい | `projectile`, `entity`?, `pos`? |
 | `"explosion"` | はい | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | はい | `entity`, `target`*? |
-| `"portal_use"` | はい | `entity`, `from`, `to`* |
+| `"portal_use"` | はい | `entity`, `from`, `to` |
 
-`"entity_spawn"`、`"entity_remove"`、`"entity_damage"`、`"entity_heal"`、`"projectile_hit"`、`"entity_target"`、`"portal_use"` は、ハンドラーを読み込めますが、まだ発火しません。ダメージを変更するには、[`"combat"` プロバイダー](providers.md)を取得します。
+`"entity_spawn"`、`"entity_remove"`、`"entity_damage"`、`"projectile_hit"`、`"entity_target"` は、ハンドラーを読み込めますが、まだ発火しません。ダメージを変更するには、[`"combat"` プロバイダー](providers.md)を取得します。
 
 `"entity_death"` はモブが死亡したときに発火します。`killer` は直近 100 ティックの間にそのモブを傷つけたプレイヤー、`weapon` はモブが死亡した時点でそのプレイヤーが持っていたものです。`source`、`attacker`、`direct` の意味は `"player_death"` と同じです。`drops` と `xp` を変更すると、落ちるものが変わります。プレイヤーの死亡では代わりに `"player_death"` が発火します。
 
 `"explosion"` は、爆発がブロックを壊し、エンティティを傷つける前に発火します。`blocks` から取り除いたブロックは壊れません。追加したものは無視されます。`power` を変えるとブロックが計算し直され、`blocks` は無視されます。キャンセルすると、音も含めてすべて止まります。`cause` の番号は [`world_guards_set`](api/world.md#world_guards_set) と同じです。`world_guards_set` を使えば、プラグインを呼ばずに場所を爆発から守れます。
 
 `"falling_block_land"` は、落下ブロックが着地して定着するとき、または `dropped` が真の場合はアイテムになるときに発火します。`state` は落下したブロックです。ハンドラーの中では、落下していたエンティティをまだ読み取れます。着地が後のティックに延期された場合や、ブロックが長く落下しすぎた場合は発火しません。
+
+次のプレイヤーバリアで `player_action` は確定した行動をプレイヤーごとに最大64件、順番に通知します。防ぐには元の操作をキャンセルしてください。対象 ID はそのワールドで一時的にのみ有効です。再読み込み、死亡、移動、切断、実行時間制限により通知が失われる場合があります。報酬の二重付与を避けてください。キーの絞り込みには `item_triggers.Filter.Action` を使います。発射体と釣りの戦利品スタックは個別に通知されます。
+
+- `sprint_start`, `sprint_stop`, `sneak_start`, `sneak_stop`, `swim_start`, `swim_stop`, `glide_start`, `glide_stop`, `jump`, `mount`, `dismount`
+- `projectile_release`, `riptide`, `shield_block`, `shield_push`, `shield_break`, `shield_disable`
+- `fishing_cast`, `fishing_empty`, `fishing_ground`, `fishing_hook_item`, `fishing_hook_entity`, `fishing_loot`, `fishing_no_loot`
+- `bucket_fill`, `bucket_empty`, `bucket_capture`, `bucket_milk`, `bucket_evaporate`, `plate_press`, `fertilize`, `brush_complete`, `mending`
+
+設置に成功した主ブロックは `block_placed` で確認します。状態はアイテムと異なる場合があります。`piston_committed` は移動開始時に移動元、移動先、状態の対応する配列を通知します。`block_instances.Blocks` で記録をまとめて移し、移動先の確認後に確定してください。撤去、アンロード、管理の引き継ぎ、通知欠落時は破棄します。同じ状態で置換された場合、キャッシュで所有権は証明できません。
+
+独自のブロックエンティティにシリアル番号を保存するには `BlockIdentity` を使います。同期を無効にした型を推奨します。`initialize` 後、次回以降のコールバックで `read` を確認します。通常の置換で番号は消えますが、バックアップやコマンドで復元できるため所有権は別に確認してください。
+
+プレイヤーの進行状況を保存するには `progression.Track` に固定キーと昇順の累積しきい値を設定します。`read` のリビジョンを `change` に渡します。重複するリビジョンや残高を超える支出は拒否されます。`unlocked` は初回到達のみを示します。再試行で報酬が重複しないようにします。
+
+`"entity_heal"` は、負傷したプレイヤーが回復する直前に発火します。`reason` は、満腹度と隠し満腹度なら `eating`、難易度ピースフルなら `peaceful`、再生能力なら `regen`、即時回復なら `magic`、自分が撃ったウィザースカルが何かを倒したときは `wither` です。`amount` には 0 以上の有限の体力ポイントを設定します。体力はプレイヤーの最大値を超えません。キャンセルで止まるのは回復だけです。飲んだものは消費され、自然回復は隠し満腹度や満腹度を消費します。ハンドラーが求めた変更は、実行中の処理が終わってから適用されます。プラグイン自身の `entity_heal` 呼び出しと、体力が満タンのプレイヤーでは発火しません。モブやその他のエンティティでは、まだ発火しません。
+
+`"portal_use"` は、プレイヤーがネザーポータル、エンドポータル、エンドゲートウェイを通る直前、またはスペクテイターとしてクリックしたときに 1 回発火します。出口が作られる前なので、キャンセルすれば新しいポータル、エンドの足場、ゲートウェイの出口は残りません。歩いて入ってキャンセルされたプレイヤーがもう一度試すには、ポータルから出て 10 ティック待つ必要があります。別の場所へ送るには、キャンセルして `player_teleport` を呼びます。これで移動は終わります。正確な出口が必要なら、原因が `portal` の `"player_teleport"` を使ってください。エンドクレジット、ゲームルール `allow_entering_nether_using_portals` が止める移動、モブやその他のエンティティでは発火しません。
 
 `"effect_apply"` は消費アイテム、スプラッシュポーション、効果の雲（残留ポーションを含む）、プレイヤーやモブに命中した効果付きの矢について、対象ごとに効果 1 つにつき 1 回発火します。`cause` は `drink`、`consume`、`splash`、`cloud`、`arrow` のいずれかです。`minecraft:swiftness`、`minecraft:long_swiftness`、`minecraft:strong_swiftness` は `potion` で区別できます。カスタム効果だけの場合は元のポーションがないこともあります。`cloud` の場合、`cloud_uuid` は雲を示し、所有者が分かる場合は `source_uuid` が所有者を示します。同じ雲によるボーナスを 1 回に限るなら、雲、対象、効果を組にして記録してください。複数の雲が同じ所有者を持つことがあります。
 
@@ -503,4 +531,4 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 再読み込みが確定すると、`reason` が `reload` の`"plugin_disabled"`、続いて`"plugin_enabled"`が届きます。読み込みや置き換えが拒否された場合、有効化や再読み込みの通知は届きません。障害で無効になった場合、時間または燃料の上限超過は `budget`、パニックやエラーの戻り値は `faults` です。通知は失敗した呼び出しを抜けた後、次のティック、または再読み込みや停止の前に届きます。リスナーの障害による通知は現在の通知が終わるまで待ちます。最終停止は逆順で行い、まだ動作しているリスナーだけに `unload` を通知します。取り消し可能な引き継ぎではアンロードを通知しません。
 
-現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"explosion"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_move"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`。サーバーはほかのイベントをまだ発火せず、`"world_restore_result"` もグローバルインスタンスでしか発火しません。
+現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"entity_heal"`、`"explosion"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。

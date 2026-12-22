@@ -170,7 +170,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_mined"`、`"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-默认情况下，服务器会授予清单申请的能力，除非管理员拒绝。设为 `require-trusted-plugins=true` 时，`action_audit`、`protect_mining`、`mine_as_player` 和 `mine_from_origin` 各自都需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
+默认情况下，服务器会授予清单申请的能力，除非管理员拒绝。设为 `require-trusted-plugins=true` 时，`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `mine_from_origin` 各自都需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
 
 ## 事件 {#events}
 
@@ -350,6 +350,14 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 请保留返回的请求编号。只有提出请求的插件会收到结果。仅当 `reason` 为 `mined` 时才计为成功。请求触发的破坏有自己的 `op`，并沿用原来的 `origin`。开始新一轮请求时，请忽略 `secondary = true` 的事件。重新加载或禁用插件时，请清除尚未收到结果的请求编号。回调预算耗尽时可能收不到结果。没有收到结果并不代表方块还在原处。
 
+**采矿观察（API 1.9）。** 在清单中请求 `mining_observer`。在 `require-trusted-plugins=true` 下，即使是受信任的插件，管理员也必须明确授权；否则除非 `deny` 中列出，都会授予。此权限仅允许读取。只有在拥有此权限的插件运行时，服务器才会保存历史，没有这样的插件时就会清除。在玩家所在区域调用 `player_mining_views(player, after)`，首次传零，之后传入同一会话和世界的 `next`。每页 NBT 最多返回最近 128 条记录中的 32 条。遇到空页即停止。记录缺失、失效或会话、世界变更时，请丢弃之前的判断。
+
+每条记录表示采矿操作或附近已排队发送的显示更新，即距玩家上次挖掘位置每个轴不超过 6 格、且在其后 3 刻之内的更新。被插件转换、拦截或叠加了假方块的数据包不会被读取，而会产生一条 `invalidated` 记录。数据包无法证明玩家已收到、看见或有何意图。未知数据应保持未知。假矿石可能覆盖真实矿石。只有稀疏矿脉才有本地分组编号。请忽略全覆盖模式、分组不明确的情况以及原因不明的更正。可在全局或区域中读取 `mining_visibility_settings()` 和 `mining_visibility_stats()`。样本每 20 刻更新一次。录制或回放时无法获取统计数据。启用反矿透时，`player_mining_views` 和两个配置调用此时也返回 `not_found`，因为玩家看到了什么取决于录制不会保存的时序。更改设置需要重启。
+
+记录的字段有 `tick`, `type`, `pos`, `actor`, `op`, `prior`, `current`, `cause`, `cause_pos`，只有服务器知道的才会出现。`prior` 和 `current` 把显示内容描述为 `real`, `concealed`, `fake`或 `unknown`。`cause` 是 `direct`, `other_player`, `secondary`, `explosion`, `piston`, `ray`, `proximity`, `refresh`, `unknown` 之一。诱饵被撤回后，`prior` 会给出诱饵的 `state`、所属矿脉的 `group`、下方没有贵重方块时的 `underlay = "ground_only"`，以及区块进入发送队列的 `tick`。`kit.read_mining_views` 可解码一页。`type` 是 `start`, `stop`, `abort`, `mined`, `update`, `invalidated` 之一。记录还包含 `seq`、`gamemode`、`secondary`、`origin` 和 `restored`，其中 `restored` 为 1 表示原本隐藏的内容已按真实样子显示。显示内容还有 `packet`、`tick` 和 `source`（`single`、`section`、`chunk` 或 `chunk_repair`），如果记录了所在区块的数据包，还有 `chunk_packet`。假的显示内容有 `mode`（`veins` 或 `full`）和 `underlay`，后者不是 `ground_only` 时为 `mixed_or_unknown`。失效之后，`kind` 和该记录的 `cause` 都为 `invalidated`。
+
+**严格射线配置（API 1.9）。** 获得单独的 `visibility_control` 能力（授予方式相同）后，可以在玩家区域内调用 `player_visibility_profile(player)` 和 `player_set_visibility_profile(player, revision, profile, ticks)`。使用刚读取的修订号。`strict_supported` 有效时，`strict_rays` 可禁用预测 1 到 1200 刻。下一次计算后再次读取确认。所有者可用 `ordinary` 和 0 刻清除。玩家切换世界或进入旁观模式、插件被禁用或失去该能力，以及插件重新加载时，此配置也会结束。共享诱饵编码不变。变更重叠或证据不完整时，`cause` 为未知。请勿根据时间推测操作者。
+
 **有序批量挖掘（API 1.6）。** 声明 `events` 和 `mine_as_player`。在区域内订阅 `player_mined`。批量挖掘不会发送 `player_break_result`。玩家直接挖掘成功后，调用 `queue_breaks(ctx, player, world, origin, targets, reserve)`（来自 `calcite.kit`），或直接调用 `break_blocks_as_player`。请保存返回的票据。
 
 提交 1 至 1024 个位置各异的 `BreakTarget`，指定位置 `pos` 和精确的运行时状态 `expected`。独立目标的 `parent` 填零，否则填写列表中此前与目标共面、共边或共顶点的方块序号，从 1 开始。若该方块挖掘失败，子方块的结果为 `blocked`。用 `reserve` 指定工具须保留的最低耐久度。零表示正常损耗。为保留最低耐久度而拒绝挖掘时，结果为 `tool_reserve`。
@@ -395,20 +403,40 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"entity_heal"` | 是 | `entity`、`amount`*、`reason` |
 | `"effect_apply"` | 是 | `entity`、`effect`、`duration`*、`amplifier`*、`cause`、`instant`、`player`?、`potion`?、`source_uuid`?、`flags`*、`current_duration`?、`current_amplifier`?、`current_flags`?、`cloud_uuid`? |
 | `"player_effect_removed"` | 否 | `player`, `effect`, `active_again` |
+| `"player_action"` | 否 | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
+| `"block_placed"` | 否 | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
+| `"piston_committed"` | 否 | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | 否 | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | 否 | `entity`、`world`、`pos`、`state`、`dropped` |
 | `"projectile_hit"` | 是 | `projectile`、`entity`?、`pos`? |
 | `"explosion"` | 是 | `world`、`center`、`power`*、`blocks`*、`entities`、`cause`?、`source`?、`actor`? |
 | `"entity_target"` | 是 | `entity`、`target`*? |
-| `"portal_use"` | 是 | `entity`、`from`、`to`* |
+| `"portal_use"` | 是 | `entity`、`from`、`to` |
 
-`"entity_spawn"`、`"entity_remove"`、`"entity_damage"`、`"entity_heal"`、`"projectile_hit"`、`"entity_target"` 和 `"portal_use"` 可以加载，但目前从不触发。要改变伤害，请声明 [`"combat"` 提供者](providers.md)。
+`"entity_spawn"`、`"entity_remove"`、`"entity_damage"`、`"projectile_hit"` 和 `"entity_target"` 可以加载，但目前从不触发。要改变伤害，请声明 [`"combat"` 提供者](providers.md)。
 
 `"entity_death"` 在生物死亡时触发。`killer` 是最近 100 个游戏刻内伤害过它的玩家，`weapon` 是它死亡时该玩家手持的物品。`source`、`attacker` 和 `direct` 的含义与 `"player_death"` 中相同。修改 `drops` 和 `xp` 会改变掉落的内容。玩家死亡触发的是 `"player_death"`，而不是此事件。
 
 `"explosion"` 在爆炸破坏方块、伤害实体之前触发。从 `blocks` 中移除的方块不会被破坏；添加的会被忽略。更改 `power` 会重新计算方块，此时忽略 `blocks`。取消会阻止整个爆炸，包括声音。`cause` 的编号与 [`world_guards_set`](api/world.md#world_guards_set) 相同，后者无需调用插件即可让某处免受爆炸影响。
 
 `"falling_block_land"` 在下落的方块落定时触发，或在它变成物品时触发，此时 `dropped` 为 true。`state` 是下落的方块。在处理函数中仍可读取下落方块实体。推迟到之后游戏刻的落地，以及下落时间过长的方块，不会触发它。
+
+在下一个玩家同步点，`player_action` 按顺序报告已完成的操作，每名玩家最多64次。要阻止操作，请取消原交互。目标 ID 仅在该世界内临时有效。重载、死亡、传送、断线和执行预算限制可能导致漏报。避免重复发放奖励。用 `item_triggers.Filter.Action` 筛选操作键。每个投射物和每组钓鱼战利品分别计数。
+
+- `sprint_start`, `sprint_stop`, `sneak_start`, `sneak_stop`, `swim_start`, `swim_stop`, `glide_start`, `glide_stop`, `jump`, `mount`, `dismount`
+- `projectile_release`, `riptide`, `shield_block`, `shield_push`, `shield_break`, `shield_disable`
+- `fishing_cast`, `fishing_empty`, `fishing_ground`, `fishing_hook_item`, `fishing_hook_entity`, `fishing_loot`, `fishing_no_loot`
+- `bucket_fill`, `bucket_empty`, `bucket_capture`, `bucket_milk`, `bucket_evaporate`, `plate_press`, `fertilize`, `brush_complete`, `mending`
+
+通过 `block_placed` 确认成功放置的主方块。最终状态可能与物品不同。`piston_committed` 在移动开始时提供一一对应的源位置、目标位置和状态数组。使用 `block_instances.Blocks` 同步移动记录，检查目标后再确认。移除、卸载、移交或漏报时应使记录失效。同状态替换后，缓存无法证明所有权。
+
+使用 `BlockIdentity` 在自己的自定义方块实体上保存序列号。建议关闭该类型的同步。在 `initialize` 后的另一次回调中用 `read` 确认。普通替换不会保留序列号，但备份或命令可以恢复它，因此应单独验证所有权。
+
+为 `progression.Track` 设置固定键和递增的累计阈值以保存玩家进度。将 `read` 的版本传给 `change`。重复版本或透支会被拒绝。`unlocked` 只报告首次解锁的等级。重试时应避免重复发放外部奖励。
+
+`"entity_heal"` 在受伤的玩家即将恢复生命值时触发。`reason` 的取值：饥饿值和饱和度为 `eating`，和平难度为 `peaceful`，生命恢复为 `regen`，瞬间治疗为 `magic`，玩家发射的凋灵之首杀死目标时为 `wither`。`amount` 须为不小于 0 的有限生命值点数，恢复后仍不会超过玩家的上限。取消只会阻止恢复：饮品照样消耗，自然恢复仍会消耗饱和度或饥饿值。处理函数请求的更改会在当前步骤结束后应用。插件自己调用 `entity_heal` 以及玩家满生命值时不会触发。生物和其他实体目前还不会触发。
+
+`"portal_use"` 在玩家即将穿过下界传送门、末地传送门或末地折跃门，或以旁观者身份点击它们时触发一次。此时出口尚未建造，因此取消后不会留下新的传送门、末地平台或折跃门出口。走进传送门而被取消的玩家须先离开传送门并等待 10 刻，才能再次尝试。要把玩家送往别处，请取消事件并调用 `player_teleport`，这会结束本次传送。需要确切出口时，请使用原因为 `portal` 的 `"player_teleport"`。终末之诗、被游戏规则 `allow_entering_nether_using_portals` 阻止的传送、生物和其他实体都不会触发。
 
 消耗物品、喷溅药水命中、区域效果云（包括滞留药水形成的云）施加效果或药箭射中玩家或生物时，`"effect_apply"` 对每个目标的每种效果触发一次。`cause` 为 `drink`、`consume`、`splash`、`cloud` 或 `arrow`。`minecraft:swiftness`、`minecraft:long_swiftness` 和 `minecraft:strong_swiftness` 都会提供速度效果，可以通过 `potion` 区分。仅含自定义效果的药水可能没有基础药水。对于 `cloud` 类型的效果，`cloud_uuid` 标识效果云，`source_uuid` 标识已知的所有者。若每朵云只应提供一次加成，请将云、目标和效果一起记录。不同的云可能属于同一位玩家。
 
@@ -504,4 +532,4 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 重新加载成功后，先发送 `reason` 为 `reload` 的 `"plugin_disabled"`，再发送 `"plugin_enabled"`。加载或替换被拒绝时，不会发送启用或重新加载通知。插件因故障停用时，超时或燃料耗尽对应 `budget`，发生 panic 或返回错误状态对应 `faults`。通知会在失败的调用返回后，于下一刻或重新加载、关服之前送达。监听器引发的故障通知会等到当前通知结束。最终关服时按加载的逆序卸载插件，只向仍在运行的监听器发送 `unload`。可撤销的交接不会发送卸载通知。
 
-当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"explosion"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_move"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
+当前已触发：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"entity_heal"`、`"explosion"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。

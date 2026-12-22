@@ -4,7 +4,7 @@
 module protocol.frame
 
 import protocol.wire.{DecodeError}
-import std.net.{Net, Conn}
+import std.net.{Conn, Event, Net}
 
 extern "C" {
     fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
@@ -28,6 +28,7 @@ impl FrameReader {
     /// Takes the bytes that arrived on `c`, and says how many there were. Frames are then taken
     /// with `next`.
     pub fn read_from(mut self, net: Net, c: Conn) -> usize {
+        self.compact()
         return net.read(c, mut self.data)
     }
 
@@ -37,6 +38,7 @@ impl FrameReader {
         if n == 0usize {
             return
         }
+        self.compact()
         let cur = self.data.len()
         self.data.reserve(n)
         unsafe {
@@ -157,6 +159,8 @@ impl FrameReader {
     }
 
     // Drops the bytes already taken once they're most of the buffer, so it doesn't grow forever.
+    // Each arrival does too, as a reader that always has whole frames left over, a client that
+    // sends faster than it's read, never runs out of them in `next` (CAL-2575).
     fn compact(mut self) {
         if self.at == 0 {
             return
@@ -175,6 +179,37 @@ impl FrameReader {
         }
         self.data.truncate(keep)
         self.at = 0
+    }
+}
+
+// A reader whose frames are taken as fast as more come, but never all of them, keeps what's
+// unread and not what was taken (CAL-2575).
+@test
+fn a_backlog_drops_what_was_taken() {
+    let body: List<u8> = [7; 5000]
+    let one = frame(body)!
+    var some_frames = List<u8>()
+    for _ in 0..20 { some_frames.extend(one) }
+    let net = Net.new()!
+    let client = net.connect("127.0.0.1", net.listen("127.0.0.1", 0)!)!
+    var events = List<Event>()
+    for from in ["push", "read_from"] {
+        var r = FrameReader.new()
+        for round in 0..200 {
+            let want = r.waiting() + some_frames.len()
+            if from == "push" { r.push(some_frames) } else { net.write(client, some_frames) }
+            for _ in 0..1000 {
+                if r.waiting() == want { break }
+                net.poll(100, mut events)
+                for e in events {
+                    if let Event.Received(c) = e { _ = r.read_from(net, c) }
+                }
+            }
+            assert(r.waiting() == want, "{from}: {r.waiting()} of {want} bytes came")
+            if round < 5 { continue }
+            for _ in 0..20 { assert(r.next()! == some(body.copy())) }
+            assert(r.data.len() <= 2 * r.waiting() + some_frames.len(), "{from}: {r.data.len()} bytes kept for {r.waiting()} unread")
+        }
     }
 }
 
