@@ -57,7 +57,9 @@ rows (CAL-2677).
 ## When mobs run on workers
 
 A split tick lends mobs to workers only while two or more regions each have a mob
-ready at the same moment, and then one mob from each region at a time. Where only
+ready at the same moment, and then one mob from each region at a time. Mobs tick
+in the order they came into the level, with the players among them, so mobs that
+came before a player joined never run beside ones that came after. Where only
 one region has mobs, they all tick on the tick thread, however many workers there
 are. So one player far away from a hub, with no mobs near them, splits the level
 without moving any of the hub's mobs to a worker.
