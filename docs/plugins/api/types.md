@@ -410,7 +410,7 @@ A custom entity type's callbacks, a bit each, as its definition's `callbacks` na
 
 ### ItemCallback
 
-A custom item's callbacks, a bit each, as its definition's `callbacks` names them. Each is called as a player acts, on the tick budget.
+A custom item's callbacks, a bit each, as its definition's `callbacks` names them. Each is called as a player acts, and `dispense` as a dispenser's tick ends, on the tick budget.
 
 | Value | Number | Means |
 | --- | --- | --- |
@@ -419,6 +419,7 @@ A custom item's callbacks, a bit each, as its definition's `callbacks` names the
 | `release` | 4 | `releaseUsing`: the player let go of it before its use ended, still holding the same item. Input `ItemUseCall`. Answer 1 where it did something, and its cooldown and `minecraft:use_remainder` come after. |
 | `stacked_on` | 8 | `overrideStackedOnOther`: a player clicked a slot with it on the cursor. Input `ItemClickCall`. Answer nothing for the click's own effect, or what the slot and then the cursor hold instead, each a stack with its length before it as a little-endian `u32`. A change the slot doesn't allow isn't made, and the click does nothing. |
 | `stacked_on_me` | 16 | `overrideOtherStackedOnMe`: a player clicked a slot it's in, with another stack or nothing on the cursor, and that stack didn't take the click. Input and answer as `stacked_on`. |
+| `dispense` | 32 | `DispenseBehavior.execute`: a dispenser picked it to let go of. Input `ItemDispenseCall`. Answer 1 where one of the stack is used up, with a dispenser's sound and smoke; else what its `minecraft:dispense_behavior` says comes of it. |
 
 ### GoalSelector
 
@@ -1026,6 +1027,20 @@ A click in a menu a custom item is asked about, after the 4-byte callback bit. W
 | `slot` | `u32` | 16 | The menu's slot that was clicked. |
 | `button` | `u32` | 20 | 0 for the primary button, 1 for the secondary. |
 | `changeable` | `u32` | 24 | 1 where the player can take what's in the slot and put it back, `allowModification`, else 0. |
+| `reserved` | `u32` | 28 | Zero. |
+
+### ItemDispenseCall
+
+A dispenser about to let go of a custom item, after the 4-byte callback bit. The whole stack in its slot comes after it. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `x` | `i32` | 8 | The dispenser's X. |
+| `y` | `i32` | 12 | The dispenser's Y. |
+| `z` | `i32` | 16 | The dispenser's Z. |
+| `side` | `u32` | 20 | The side it faces, in `Direction` order. |
+| `slot` | `u32` | 24 | The dispenser's slot. |
 | `reserved` | `u32` | 28 | Zero. |
 
 ### BlockUseCall

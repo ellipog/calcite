@@ -41,7 +41,7 @@ import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import resources.identifier.{Identifier}
 import world.attributes.{attribute_id, attribute_id_str}
 import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
-import world.callbacks.{BLOCK_CALLBACK_NAMES, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_USE, ITEM_CALLBACK_NAMES}
+import world.callbacks.{BLOCK_CALLBACK_NAMES, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, ITEM_DISPENSE, BLOCK_USE, ITEM_CALLBACK_NAMES}
 import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
 import world.effects.{SPEED, effect_id}
@@ -66,7 +66,9 @@ const MAX_BLOCK_STATES: u32 = 65536
 /// it, and `fluid_level`; `occludes`, `occlusion`, the faces its occlusion shape covers as bits in
 /// `Direction` order, and `shape_occludes`, which are how it hides light and its neighbours;
 /// `skylight`, whether the sky's light falls through it whole; `solid`, `suffocates`, `burns`,
-/// whether lava sets it alight, `air` and `map_color`; `push`, what a piston does to it,
+/// whether lava sets it alight, `air` and `map_color`; `support`, boxes as `collision`'s, the shape
+/// what stands on it or hangs from it goes by, where it's not its collision's; `ignite` and `burn`,
+/// from 0 to 255, how likely fire beside it catches it and burns it away; `push`, what a piston does to it,
 /// `push_pull`, `push`, `popped`, `immoveable` or `ignore_entity`; `bounce`, how much of a fall it
 /// gives back; `analog`, whether a comparator reads it; `loot_table`; `tool`, whether it only
 /// drops for the right tool, which its own block tags then say, not its template's; `shown`, the vanilla
@@ -105,6 +107,8 @@ pub struct BlockDef {
     pub weathers: String? = none
     pub age: i32? = none
     pub waxed: String? = none
+    pub ignite: i32? = none
+    pub burn: i32? = none
     /// Whether it's a rail that does only what every rail does.
     pub plain_rail: bool = false
     /// Its properties in name order, each with its values, its default state's offset, and its
@@ -126,6 +130,7 @@ pub struct StateSettings {
     pub opacity: i32? = none
     pub collision: List<List<f64>>? = none
     pub outline: List<List<f64>>? = none
+    pub support: List<List<f64>>? = none
     pub weak: List<u8>? = none
     pub strong: List<u8>? = none
     pub conductor: bool? = none
@@ -172,7 +177,9 @@ pub struct StateSettings {
 /// item a vanilla client is shown in its place, and `creative`, whether a creative client's stack
 /// can make it (default true).
 /// `use_duration`, how many ticks a use of it lasts, its `getUseDuration`; `crafting_remainder`, the
-/// item one of it leaves as it's used up, its `getCraftingRemainder`; and `callbacks`, a list of
+/// item one of it leaves as it's used up, its `getCraftingRemainder`; `swings`, false where the
+/// arm that holds it doesn't swing, and `breaks_blocks`, false where nothing breaks with it in the
+/// main hand, its `canDestroyBlock`; and `callbacks`, a list of
 /// `ITEM_CALLBACK_NAMES` (CAL-2676).
 pub struct ItemDef {
     pub max_stack: i32 = 64
@@ -182,6 +189,8 @@ pub struct ItemDef {
     pub creative: bool = true
     pub use_duration: i32? = none
     pub crafting_remainder: String? = none
+    pub swings: bool = true
+    pub breaks_blocks: bool = true
     pub callbacks: u32 = 0
 }
 
@@ -843,6 +852,7 @@ impl PluginRegistries {
                         if let left = item.crafting_remainder {
                             ext.remainders.insert(e.name.copy(), left.copy())
                         }
+                        if item.callbacks & ITEM_DISPENSE != 0 { ext.dispensed.push(e.name.copy()) }
                     },
                     Def.Component(part) => {
                         ext.components.insert(e.name.copy(), part.copy())
@@ -1418,8 +1428,9 @@ impl PluginRegistries {
     }
 
     /// Whether any custom block handles callbacks of block changes and random ticks, which regional
-    /// weather ticks may trigger.
+    /// weather ticks may trigger, or a custom item one a dispenser's tick does.
     pub fn has_weather_block_callbacks(self) -> bool {
+        if self.item_callbacks & ITEM_DISPENSE != 0 { return true }
         for e in self.entries[usize(REGISTRY_BLOCK)] {
             let Def.Block(b) = e.def else continue
             if (b.callbacks & (BLOCK_NEIGHBOR | BLOCK_RANDOM_TICK | BLOCK_PLACE | BLOCK_REMOVE | BLOCK_SHAPE | BLOCK_CONTAINER | BLOCK_DROPS)) != 0 { return true }
@@ -1528,7 +1539,7 @@ impl PluginRegistries {
             for (name, _) in b.properties {
                 if name == "waterlogged" { waterlogged = true }
             }
-            extra.push(ExtraBlockFacts { template: block, block_entity: b.block_entity.copy(), states: states, hardness: b.hardness, resistance: b.resistance, sound: b.sound.copy(), callbacks: b.callbacks, push: b.push, analog: b.analog, loot_table: b.loot_table.copy(), waterlogged: waterlogged, bounce: b.bounce, tool: b.tool, weathers: b.weathers.copy(), age: b.age, waxed: b.waxed.copy(), plain_rail: b.plain_rail })
+            extra.push(ExtraBlockFacts { template: block, block_entity: b.block_entity.copy(), states: states, hardness: b.hardness, resistance: b.resistance, sound: b.sound.copy(), callbacks: b.callbacks, push: b.push, analog: b.analog, loot_table: b.loot_table.copy(), waterlogged: waterlogged, bounce: b.bounce, tool: b.tool, weathers: b.weathers.copy(), age: b.age, waxed: b.waxed.copy(), plain_rail: b.plain_rail, ignite: b.ignite, burn: b.burn })
         }
         return facts.with_blocks(codec.copy(), table.copy(), extra)
     }
@@ -1898,6 +1909,14 @@ fn field_bytes(fields: List<(String, Codec)>) -> usize {
     return bytes
 }
 
+// How likely fire does something to a block, `FireBlock.setFlammable`'s number, or none.
+fn odds_of(m: JavaHashMap<String, Tag>, key: str) -> i32? ! String {
+    if not m.contains(key) { return none }
+    let odds = try int_or(m, key, 0)
+    if odds < 0 or odds > 255 { fail "{key} {odds} isn't from 0 to 255" }
+    return some(odds)
+}
+
 // Entry keeps the entire compound, including ignored fields, alongside Def.
 // Count the actual typed copies, including any nested NBT they own.
 fn typed_bytes(def: Def) -> usize {
@@ -1935,7 +1954,7 @@ fn typed_bytes(def: Def) -> usize {
 /// The keys `read_def` reads in an item's definition. The SDK's `@item` takes exactly these as
 /// fields. test.plugin_sdk_content checks both that list and `read_def`'s item branch against it,
 /// so a key read here and missing there fails that test.
-pub const ITEM_KEYS: [str; 8] = ["max_stack", "components", "block", "base", "creative", "use_duration", "crafting_remainder", "callbacks"]
+pub const ITEM_KEYS: [str; 10] = ["max_stack", "components", "block", "base", "creative", "use_duration", "crafting_remainder", "swings", "breaks_blocks", "callbacks"]
 
 /// The keys `read_def` reads in an entity type's definition, which the SDK's `@entity` takes as
 /// fields, checked against both as `ITEM_KEYS` is.
@@ -1991,6 +2010,8 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         b.weathers = try opt_id(m, "weathers")
         b.waxed = try opt_id(m, "waxed")
         b.plain_rail = try bool_or(m, "plain_rail", false)
+        b.ignite = try odds_of(m, "ignite")
+        b.burn = try odds_of(m, "burn")
         if m.contains("age") {
             let age = try int_or(m, "age", 0)
             if age < 0 or age > 3 { fail "age {age} isn't from 0 to 3" }
@@ -2046,6 +2067,8 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
             i.use_duration = some(ticks)
         }
         i.crafting_remainder = try opt_id(m, "crafting_remainder")
+        i.swings = try bool_or(m, "swings", true)
+        i.breaks_blocks = try bool_or(m, "breaks_blocks", true)
         i.callbacks = try flags_of(m, "callbacks", ITEM_CALLBACK_NAMES[..])
         if let Tag.Compound(components) = i.components {
             if let data = components.find(CUSTOM_DATA) {
@@ -2294,6 +2317,7 @@ fn nested_bytes(settings: StateSettings) -> usize {
     }
     if let boxes = settings.collision { bytes += box_bytes(boxes) }
     if let boxes = settings.outline { bytes += box_bytes(boxes) }
+    if let boxes = settings.support { bytes += box_bytes(boxes) }
     if let weak = settings.weak { bytes += weak.capacity() }
     if let strong = settings.strong { bytes += strong.capacity() }
     return bytes
@@ -2485,6 +2509,9 @@ fn merged(base: StateSettings, over: StateSettings) -> StateSettings {
     if over.outline != none {
         out.outline = over.outline.copy()
     }
+    if over.support != none {
+        out.support = over.support.copy()
+    }
     if over.weak != none {
         out.weak = over.weak.copy()
     }
@@ -2584,6 +2611,9 @@ fn read_settings(m: JavaHashMap<String, Tag>) -> StateSettings ! String {
     }
     if m.contains("outline") {
         s.outline = some(try boxes_of(m["outline"], "outline"))
+    }
+    if m.contains("support") {
+        s.support = some(try boxes_of(m["support"], "support"))
     }
     if m.contains("weak") {
         s.weak = some(try signal_of(m["weak"], "weak"))
@@ -2938,6 +2968,7 @@ fn state_facts(template: u32, s: StateSettings, b: BlockDef, fluid: u8?) -> Extr
         conductor: s.conductor,
         collision: s.collision.copy(),
         outline: s.outline.copy(),
+        support: s.support.copy(),
         weak: s.weak.copy(),
         strong: s.strong.copy(),
         fluid: fluid,
