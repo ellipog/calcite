@@ -1,0 +1,379 @@
+module jrt.ids
+
+import jrt.base.{Ref, Thrown}
+import jrt.classes.{FIRST_PLUGIN_CLASS, ILLEGAL_ARGUMENT_EXCEPTION, NUMBER_FORMAT_EXCEPTION, RANDOM, SECURE_RANDOM, THREAD_LOCAL_RANDOM, UNSUPPORTED_OPERATION_EXCEPTION, UUID}
+import jrt.lang.{next_down, unit_double}
+import jrt.vm.{Vm}
+import std.java.math as jm
+import std.uuid.{Uuid}
+
+// `UUID`, and the random numbers of `Random`, `ThreadLocalRandom` and `SecureRandom`.
+
+// `UUID`. Its numbers are the high and the low half.
+
+pub fn new_uuid(vm: mut Vm, high: i64, low: i64) -> Ref {
+    let o = vm.new_object(UUID)
+    vm.put_l(o, 0, high)
+    vm.put_l(o, 1, low)
+    return o
+}
+
+/// A UUID as Java writes it.
+pub fn uuid_text(high: i64, low: i64) -> String {
+    let h = u64.wrap(high)
+    let l = u64.wrap(low)
+    return "{h >> 32:08x}-{(h >> 16) & 0xFFFF:04x}-{h & 0xFFFF:04x}-{l >> 48:04x}-{l & 0xFFFFFFFFFFFF:012x}"
+}
+
+//@ java/util/UUID.<init>(JJ)V
+pub fn uuid_init(vm: mut Vm, this: Ref, high: i64, low: i64) {
+    vm.put_l(this, 0, high)
+    vm.put_l(this, 1, low)
+}
+
+//@ java/util/UUID.randomUUID()Ljava/util/UUID;
+pub fn random_uuid(vm: mut Vm) -> Ref {
+    let high = i64.wrap((vm.host.random_bits() & ~0xF000u64) | 0x4000)
+    let low = i64.wrap((vm.host.random_bits() & 0x3FFFFFFFFFFFFFFF) | 0x8000000000000000)
+    return new_uuid(mut vm, high, low)
+}
+
+//@ java/util/UUID.nameUUIDFromBytes([B)Ljava/util/UUID;
+pub fn uuid_from_name(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    var bytes: List<u8> = []
+    for i in 0..try vm.array_length(name) {
+        bytes.push(u8.wrap(try vm.load_b(name, i)))
+    }
+    let id = Uuid.from_name(bytes)
+    return new_uuid(mut vm, i64.wrap(id.high), i64.wrap(id.low))
+}
+
+// One group of a UUID's digits. Java reads it as a `long`, so it can be short, long or start with a `+`.
+fn group(vm: mut Vm, text: String) -> i64 ! Thrown {
+    if text.is_empty() {
+        fail vm.raise(NUMBER_FORMAT_EXCEPTION, "For input string: \"\" under radix 16")
+    }
+    var value: i64 = 0
+    var at = 0
+    for r in text.runes() {
+        let is_sign = at == 0 and r == '+' and text.len() > 1
+        let d = if is_sign { 0 } else { i32.parse_radix("{r}", 16) ?? -1 }
+        // Another digit has to fit in a `long`.
+        if d < 0 or value >= 1i64 << 59 {
+            fail vm.raise(NUMBER_FORMAT_EXCEPTION, "Error at index {at} in: \"{text}\"")
+        }
+        value = value * 16 + i64(d)
+        at += 1
+    }
+    return value
+}
+
+/// Java takes any four dashes with hex digits between them, so `1-2-3-4-5` is a UUID, and keeps the
+/// low digits of a group that's too long.
+//@ java/util/UUID.fromString(Ljava/lang/String;)Ljava/util/UUID;
+pub fn uuid_from_text(vm: mut Vm, s: Ref) -> Ref ! Thrown {
+    let text = try vm.text(s)
+    if text.utf16_len() > 36 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "UUID string too large")
+    }
+    let parts = text.split("-")
+    if parts.len() != 5 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid UUID string: {text}")
+    }
+    var high = (try group(mut vm, parts[0])) & 0xFFFFFFFF
+    high = (high << 16) | ((try group(mut vm, parts[1])) & 0xFFFF)
+    high = (high << 16) | ((try group(mut vm, parts[2])) & 0xFFFF)
+    var low = (try group(mut vm, parts[3])) & 0xFFFF
+    low = (low << 48) | ((try group(mut vm, parts[4])) & 0xFFFFFFFFFFFF)
+    return new_uuid(mut vm, high, low)
+}
+
+//@ java/util/UUID.toString()Ljava/lang/String;
+pub fn describe_uuid(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = uuid_text(try vm.get_l(this, 0), try vm.get_l(this, 1))
+    return vm.new_text(text)
+}
+
+//@ java/util/UUID.getMostSignificantBits()J
+pub fn uuid_high(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, 0)
+}
+
+//@ java/util/UUID.getLeastSignificantBits()J
+pub fn uuid_low(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, 1)
+}
+
+//@ java/util/UUID.hashCode()I
+pub fn uuid_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let mixed = (try vm.get_l(this, 0)) ^ vm.peek_l(this, 1)
+    return i32.wrap(mixed >> 32) ^ i32.wrap(mixed)
+}
+
+//@ java/util/UUID.equals(Ljava/lang/Object;)Z
+pub fn uuid_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, UUID) and vm.peek_l(this, 0) == vm.peek_l(other, 0) and vm.peek_l(this, 1) == vm.peek_l(other, 1)
+}
+
+/// Java compares the halves as signed numbers.
+//@ java/util/UUID.compareTo(Ljava/util/UUID;)I
+//@ java/util/UUID.compareTo(Ljava/lang/Object;)I
+pub fn uuid_compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(try vm.cast(other, UUID))
+    for i in 0usize..2 {
+        let a = vm.peek_l(this, i)
+        let b = vm.peek_l(other, i)
+        if a != b {
+            return if a < b { -1 } else { 1 }
+        }
+    }
+    return 0
+}
+
+//@ java/util/UUID.version()I
+pub fn uuid_version(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(((try vm.get_l(this, 0)) >> 12) & 0xF)
+}
+
+//@ java/util/UUID.variant()I
+pub fn uuid_variant(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let low = try vm.get_l(this, 1)
+    return i32.wrap((low >>> i32.wrap(64 - (low >>> 62))) & (low >> 63))
+}
+
+//@ java/util/UUID.timestamp()J
+pub fn uuid_time(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    if (try uuid_version(vm, this)) != 1 {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Not a time-based UUID")
+    }
+    let high = vm.peek_l(this, 0)
+    return ((high & 0xFFF) << 48) | (((high >> 16) & 0xFFFF) << 32) | (high >>> 32)
+}
+
+// `Random`, whose numbers follow from its seed as Java's documentation says. The other two take
+// theirs from the host.
+
+const SEED: usize = 0
+const HAS_GAUSSIAN: usize = 1
+const GAUSSIAN: usize = 2
+const SEED_MASK: i64 = 0xFFFFFFFFFFFF
+
+//@ java/util/Random.<init>()V
+//@ java/security/SecureRandom.<init>()V
+pub fn random_init(vm: mut Vm, this: Ref) {
+    let seed = i64.wrap(vm.host.random_bits())
+    random_seed(mut vm, this, seed)
+}
+
+//@ java/util/Random.<init>(J)V
+pub fn random_init_seed(vm: mut Vm, this: Ref, seed: i64) {
+    random_seed(mut vm, this, seed)
+}
+
+fn random_seed(vm: mut Vm, this: Ref, seed: i64) {
+    vm.put_l(this, SEED, (seed ^ 0x5DEECE66D) & SEED_MASK)
+    vm.put_l(this, HAS_GAUSSIAN, 0)
+}
+
+//@ java/util/Random.setSeed(J)V
+pub fn random_set_seed(vm: mut Vm, this: Ref, seed: i64) ! Thrown {
+    if try is_seeded(vm, this) {
+        random_seed(mut vm, this, seed)
+    } else if vm.is_a(this, THREAD_LOCAL_RANDOM) {
+        fail Thrown.Ex(vm.new_object(UNSUPPORTED_OPERATION_EXCEPTION))
+    }
+    // A `SecureRandom` only adds the seed to what it has.
+}
+
+/// Every thread shares it here.
+//@ java/util/concurrent/ThreadLocalRandom.current()Ljava/util/concurrent/ThreadLocalRandom;
+pub fn random_current(vm: mut Vm) -> Ref {
+    return vm.single(THREAD_LOCAL_RANDOM)
+}
+
+fn is_seeded(vm: Vm, this: Ref) -> bool ! Thrown {
+    let class = try vm.class_of(this)
+    return class == RANDOM or (class >= FIRST_PLUGIN_CLASS and not vm.is_a(this, SECURE_RANDOM))
+}
+
+// The next `bits` bits, as `Random.next` gives them.
+fn next(vm: mut Vm, this: Ref, bits: i32) -> i32 ! Thrown {
+    if not try is_seeded(vm, this) {
+        return i32.wrap(vm.host.random_bits() >> 32) >> (32 - bits)
+    }
+    let seed = (vm.peek_l(this, SEED) * 0x5DEECE66D + 0xB) & SEED_MASK
+    vm.put_l(this, SEED, seed)
+    return i32.wrap(seed >> (48 - bits))
+}
+
+//@ java/util/Random.next(I)I
+pub fn random_next(vm: mut Vm, this: Ref, bits: i32) -> i32 ! Thrown {
+    return try next(mut vm, this, bits.max(1).min(32))
+}
+
+//@ java/util/Random.nextInt()I
+pub fn next_int(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return try next(mut vm, this, 32)
+}
+
+//@ java/util/Random.nextInt(I)I
+pub fn next_int_below(vm: mut Vm, this: Ref, bound: i32) -> i32 ! Thrown {
+    if bound <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bound must be positive")
+    }
+    var bits = try next(mut vm, this, 31)
+    if bound & (bound - 1) == 0 {
+        return i32.wrap((i64(bound) * i64(bits)) >> 31)
+    }
+    var v = bits % bound
+    // Drawn again at the top of the range, where some results would come up more often.
+    while bits - v + (bound - 1) < 0 {
+        bits = try next(mut vm, this, 31)
+        v = bits % bound
+    }
+    return v
+}
+
+//@ java/util/Random.nextInt(II)I
+pub fn next_int_between(vm: mut Vm, this: Ref, low: i32, high: i32) -> i32 ! Thrown {
+    if low >= high {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bound must be greater than origin")
+    }
+    var r = try next(mut vm, this, 32)
+    let n = high - low
+    if n > 0 and n & (n - 1) == 0 {
+        return (r & (n - 1)) + low
+    }
+    if n > 0 {
+        var u = r >>> 1
+        r = u % n
+        while u + (n - 1) - r < 0 {
+            u = (try next(mut vm, this, 32)) >>> 1
+            r = u % n
+        }
+        return r + low
+    }
+    // The range is wider than an `int` counts.
+    while r < low or r >= high {
+        r = try next(mut vm, this, 32)
+    }
+    return r
+}
+
+//@ java/util/Random.nextLong()J
+pub fn next_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let high = try next(mut vm, this, 32)
+    return (i64(high) << 32) + i64(try next(mut vm, this, 32))
+}
+
+//@ java/util/Random.nextLong(J)J
+pub fn next_long_below(vm: mut Vm, this: Ref, bound: i64) -> i64 ! Thrown {
+    if bound <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bound must be positive")
+    }
+    return try long_between(mut vm, this, 0, bound)
+}
+
+//@ java/util/Random.nextLong(JJ)J
+pub fn next_long_between(vm: mut Vm, this: Ref, low: i64, high: i64) -> i64 ! Thrown {
+    if low >= high {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bound must be greater than origin")
+    }
+    return try long_between(mut vm, this, low, high)
+}
+
+fn long_between(vm: mut Vm, this: Ref, low: i64, high: i64) -> i64 ! Thrown {
+    var r = try next_long(mut vm, this)
+    let n = high - low
+    if n > 0 and n & (n - 1) == 0 {
+        return (r & (n - 1)) + low
+    }
+    if n > 0 {
+        var u = r >>> 1
+        r = u % n
+        while u + (n - 1) - r < 0 {
+            u = (try next_long(mut vm, this)) >>> 1
+            r = u % n
+        }
+        return r + low
+    }
+    while r < low or r >= high {
+        r = try next_long(mut vm, this)
+    }
+    return r
+}
+
+//@ java/util/Random.nextBoolean()Z
+pub fn next_bool(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try next(mut vm, this, 1)) != 0
+}
+
+//@ java/util/Random.nextFloat()F
+pub fn next_float(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    return f32.nearest(try next(mut vm, this, 24)) / 16777216.0f32
+}
+
+//@ java/util/Random.nextDouble()D
+pub fn next_double(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    if not try is_seeded(vm, this) {
+        return unit_double(vm.host.random_bits())
+    }
+    let high = i64(try next(mut vm, this, 26))
+    return f64.nearest((high << 27) + i64(try next(mut vm, this, 27))) * f64.from_bits(0x3CA0000000000000)
+}
+
+//@ java/util/Random.nextDouble(D)D
+pub fn next_double_below(vm: mut Vm, this: Ref, bound: f64) -> f64 ! Thrown {
+    if not (bound > 0.0 and bound.is_finite()) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bound must be finite and positive")
+    }
+    let r = (try next_double(mut vm, this)) * bound
+    return if r >= bound { next_down(bound) } else { r }
+}
+
+//@ java/util/Random.nextDouble(DD)D
+pub fn next_double_between(vm: mut Vm, this: Ref, low: f64, high: f64) -> f64 ! Thrown {
+    if not (low < high and (high - low).is_finite()) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bound must be greater than origin")
+    }
+    let r = (try next_double(mut vm, this)) * (high - low) + low
+    return if r >= high { next_down(high) } else { r }
+}
+
+/// Two at a time, by Marsaglia's polar method, as Java's documentation gives it.
+//@ java/util/Random.nextGaussian()D
+pub fn next_gaussian(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    if (try vm.get_l(this, HAS_GAUSSIAN)) != 0 {
+        vm.put_l(this, HAS_GAUSSIAN, 0)
+        return vm.peek_d(this, GAUSSIAN)
+    }
+    loop {
+        let a = (try next_double(mut vm, this)) * 2.0 - 1.0
+        let b = (try next_double(mut vm, this)) * 2.0 - 1.0
+        let s = a * a + b * b
+        if s < 1.0 and s != 0.0 {
+            let scale = (jm.log(s) * -2.0 / s).sqrt()
+            vm.put_d(this, GAUSSIAN, b * scale)
+            vm.put_l(this, HAS_GAUSSIAN, 1)
+            return a * scale
+        }
+    }
+}
+
+//@ java/util/Random.nextBytes([B)V
+pub fn next_bytes(vm: mut Vm, this: Ref, out: Ref) ! Thrown {
+    let n = try vm.array_length(out)
+    var i = 0
+    while i < n {
+        var word = try next(mut vm, this, 32)
+        for _ in 0..4 {
+            if i < n {
+                try vm.store_b(out, i, word)
+                word = word >> 8
+                i += 1
+            }
+        }
+    }
+}

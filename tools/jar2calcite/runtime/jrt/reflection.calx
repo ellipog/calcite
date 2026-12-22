@@ -1,0 +1,377 @@
+module jrt.reflection
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CLASS_CAST_EXCEPTION, CLASS_NOT_FOUND_EXCEPTION, ENUM, ILLEGAL_ARGUMENT_EXCEPTION, INVOCATION_TARGET_EXCEPTION, METHOD, NO_SUCH_METHOD_EXCEPTION, PACKAGE}
+import jrt.data.{Data}
+import jrt.lang.{enum_constants}
+import jrt.throwable.{init_wrapping}
+import jrt.vm.{Vm, absent}
+
+// `Class`, `Package` and `Method`. A class's object keeps its number.
+//
+// The converter turns each call into a direct one, so there's nothing to look a method up in. The
+// ones plugins are known to look up are in `METHODS`, each with a hook in `jrt.vm` that calls it.
+// `getMethod` throws `NoSuchMethodException` for the rest, which such code expects on some servers.
+
+const METHODS: [(str, str, str); 1] = [
+    // bStats counts the players with it.
+    ("org/bukkit/Server", "getOnlinePlayers", "()Ljava/util/Collection;"),
+]
+
+const PRIMITIVES: [(str, str); 9] = [
+    ("boolean", "Z"), ("byte", "B"), ("short", "S"), ("char", "C"), ("int", "I"), ("long", "J"), ("float", "F"),
+    ("double", "D"), ("void", "V"),
+]
+
+fn number_of(vm: Vm, of: Ref) -> i32 ! Thrown {
+    return try vm.get_i(of, 0)
+}
+
+fn slashed(vm: Vm, class: i32) -> String {
+    return vm.classes[usize.wrap(class)].name.copy()
+}
+
+fn is_primitive_name(name: String) -> bool {
+    return PRIMITIVES.any(|p| name == p.0)
+}
+
+// `Class`.
+
+//@ java/lang/Class.forName(Ljava/lang/String;)Ljava/lang/Class;
+pub fn for_name(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    let wanted = text.replace(".", "/")
+    let found = vm.classes.position(|c| c.is_known and c.name == wanted)
+    if text.contains("/") or is_primitive_name(text) or found == none {
+        fail vm.raise(CLASS_NOT_FOUND_EXCEPTION, text)
+    }
+    return vm.class_object(i32.wrap(found ?? 0))
+}
+
+//@ java/lang/Class.forName(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;
+pub fn for_name_in(vm: mut Vm, name: Ref, _set_up: bool, _loader: Ref) -> Ref ! Thrown {
+    return try for_name(mut vm, name)
+}
+
+//@ java/lang/Class.getName()Ljava/lang/String;
+pub fn get_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = vm.class_name(try number_of(vm, this))
+    return vm.new_text(name)
+}
+
+// The name in Java's own words, `int[]` for `[I`.
+fn type_name(name: String) -> String {
+    let element = name[array_depth(name)..].copy()
+    if element.len() == name.len() {
+        return name.replace("/", ".")
+    }
+    var out = String()
+    if let p = PRIMITIVES.find(|p| element == p.1) {
+        out.push_str(p.0)
+    } else {
+        out.push_str(element[1..element.len() - 1].replace("/", "."))
+    }
+    return "{out}{"[]".repeat(name.len() - element.len())}"
+}
+
+fn array_depth(name: String) -> usize {
+    var n: usize = 0
+    while n < name.len() and name.byte_at(n) == b'[' {
+        n += 1
+    }
+    return n
+}
+
+//@ java/lang/Class.getTypeName()Ljava/lang/String;
+pub fn get_type_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = type_name(slashed(vm, try number_of(vm, this)))
+    return vm.new_text(name)
+}
+
+/// A class's name without its package or the classes it's in. A nested class's name comes after the
+/// last `$`, without the number a class inside a method has, so an anonymous one has no name.
+pub fn simple_name(name: String) -> String {
+    let shown = type_name(name)
+    var from: usize = 0
+    if let dot = shown.find_last(".") {
+        from = dot + 1
+    }
+    if let dollar = shown.find_last("$") {
+        if dollar + 1 > from and dollar + 1 < shown.len() {
+            from = dollar + 1
+            while from < shown.len() and shown.byte_at(from) >= b'0' and shown.byte_at(from) <= b'9' {
+                from += 1
+            }
+        }
+    }
+    return shown[from..].copy()
+}
+
+//@ java/lang/Class.getSimpleName()Ljava/lang/String;
+pub fn get_simple_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = simple_name(slashed(vm, try number_of(vm, this)))
+    return vm.new_text(name)
+}
+
+//@ java/lang/Class.getCanonicalName()Ljava/lang/String;
+pub fn get_canonical_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = slashed(vm, try number_of(vm, this))
+    // A class inside a method has none.
+    if name.split("$")[1..].any(|part| not part.is_empty() and part.byte_at(0) <= b'9') {
+        return NULL
+    }
+    return vm.new_text(type_name(name).replace("$", "."))
+}
+
+//@ java/lang/Class.toString()Ljava/lang/String;
+pub fn describe_class(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = try number_of(vm, this)
+    let name = vm.class_name(class)
+    let kind = if is_primitive_name(name) { "" } else if vm.classes[usize.wrap(class)].is_interface { "interface " } else { "class " }
+    return vm.new_text("{kind}{name}")
+}
+
+//@ java/lang/Class.isInstance(Ljava/lang/Object;)Z
+pub fn is_instance(vm: Vm, this: Ref, o: Ref) -> bool ! Thrown {
+    return vm.is_a(o, try number_of(vm, this))
+}
+
+//@ java/lang/Class.isAssignableFrom(Ljava/lang/Class;)Z
+pub fn is_assignable_from(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let above = try number_of(vm, this)
+    return vm.extends(try number_of(vm, other), above)
+}
+
+//@ java/lang/Class.cast(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn cast(vm: mut Vm, this: Ref, o: Ref) -> Ref ! Thrown {
+    let class = try number_of(vm, this)
+    if o != NULL and not vm.is_a(o, class) {
+        let message = "Cannot cast {vm.class_name(try vm.class_of(o))} to {vm.class_name(class)}"
+        fail vm.raise(CLASS_CAST_EXCEPTION, message)
+    }
+    return o
+}
+
+//@ java/lang/Class.isInterface()Z
+pub fn is_interface(vm: Vm, this: Ref) -> bool ! Thrown {
+    return vm.classes[usize.wrap(try number_of(vm, this))].is_interface
+}
+
+//@ java/lang/Class.isArray()Z
+pub fn is_array(vm: Vm, this: Ref) -> bool ! Thrown {
+    return slashed(vm, try number_of(vm, this)).starts_with("[")
+}
+
+//@ java/lang/Class.isPrimitive()Z
+pub fn is_primitive(vm: Vm, this: Ref) -> bool ! Thrown {
+    return is_primitive_name(slashed(vm, try number_of(vm, this)))
+}
+
+//@ java/lang/Class.isEnum()Z
+pub fn is_enum(vm: Vm, this: Ref) -> bool ! Thrown {
+    let class = try number_of(vm, this)
+    // A constant with a body has a class of its own, which isn't an enum.
+    let name = slashed(vm, class)
+    let last = name[(name.find_last("$") ?? 0)..].trim_prefix("$")
+    return class != ENUM and vm.extends(class, ENUM) and i32.parse(last) == none
+}
+
+//@ java/lang/Class.getEnumConstants()[Ljava/lang/Object;
+pub fn get_enum_constants(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if not try is_enum(vm, this) {
+        return NULL
+    }
+    let class = try number_of(vm, this)
+    let all = enum_constants(vm, class)
+    if all.is_empty() {
+        return try absent<Ref>(mut vm, "java/lang/Class.getEnumConstants of an enum nothing has used yet")
+    }
+    let name = slashed(vm, class)
+    let array = vm.class_named("[L{name};")
+    return vm.new_array_of(array, all)
+}
+
+//@ java/lang/Class.getComponentType()Ljava/lang/Class;
+pub fn get_component_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = slashed(vm, try number_of(vm, this))
+    if not name.starts_with("[") {
+        return NULL
+    }
+    return class_of_descriptor(mut vm, name[1..].copy())
+}
+
+/// Assertions are off, as they are on a server.
+//@ java/lang/Class.desiredAssertionStatus()Z
+pub fn asserts(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+fn class_of_descriptor(vm: mut Vm, desc: String) -> Ref {
+    var name = desc.copy()
+    if let p = PRIMITIVES.find(|p| desc == p.1) {
+        name = String(p.0)
+    } else if desc.starts_with("L") {
+        name = desc[1..desc.len() - 1].copy()
+    }
+    let class = vm.class_named(name)
+    return vm.class_object(class)
+}
+
+fn descriptor(name: String) -> String {
+    if let p = PRIMITIVES.find(|p| name == p.0) {
+        return String(p.1)
+    }
+    return if name.starts_with("[") { name.copy() } else { "L{name};" }
+}
+
+// `Package`. A class's package is the same object each time.
+
+//@ java/lang/Class.getPackageName()Ljava/lang/String;
+pub fn get_package_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = slashed(vm, try number_of(vm, this))
+    let depth = array_depth(name)
+    if is_primitive_name(name) or (depth > 0 and name.len() == depth + 1) {
+        return vm.new_text("java.lang")
+    }
+    // An array of objects has the package of what's in it, after the `L`.
+    return vm.new_text(package_of(if depth > 0 { name[depth + 1..] } else { name[..] }))
+}
+
+fn package_of(name: String) -> String {
+    return name[..name.find_last("/") ?? 0].replace("/", ".")
+}
+
+//@ java/lang/Class.getPackage()Ljava/lang/Package;
+pub fn get_package(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = slashed(vm, try number_of(vm, this))
+    if is_primitive_name(name) or name.starts_with("[") {
+        return NULL
+    }
+    let package = package_of(name)
+    let holder = usize(vm.single(PACKAGE).id)
+    if let Refs(all) = vm.objects[holder].data {
+        for p in all {
+            if (try vm.text(vm.peek_r(p, 0))) == package {
+                return p
+            }
+        }
+    } else {
+        vm.objects[holder].data = Data.Refs([])
+    }
+    let made = vm.new_object(PACKAGE)
+    let text = vm.new_text(package)
+    vm.put_r(made, 0, text)
+    if let Refs(all) = mut vm.objects[holder].data {
+        all.push(made)
+    }
+    return made
+}
+
+//@ java/lang/Package.getName()Ljava/lang/String;
+pub fn package_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/lang/Package.toString()Ljava/lang/String;
+pub fn describe_package(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.text(try vm.get_r(this, 0))
+    return vm.new_text("package {name}")
+}
+
+// `Method`.
+
+//@ java/lang/Class.getMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;
+pub fn get_method(vm: mut Vm, this: Ref, name: Ref, types: Ref) -> Ref ! Thrown {
+    let class = try number_of(vm, this)
+    let wanted = try vm.text(name)
+    var given = String()
+    var shown: List<String> = []
+    if types != NULL {
+        for i in 0..try vm.array_length(types) {
+            let of = try vm.load_r(types, i)
+            if of == NULL {
+                shown.push("null")
+                given.push('?')
+                continue
+            }
+            let n = try number_of(vm, of)
+            shown.push(vm.class_name(n))
+            given.push_str(descriptor(slashed(vm, n)))
+        }
+    }
+    for (i, (owner, method, desc)) in METHODS.enumerate() {
+        let at = vm.classes.position(|c| c.name == owner) else continue
+        if wanted == method and desc.starts_with("({given})") and vm.extends(class, i32.wrap(at)) {
+            let made = vm.new_object(METHOD)
+            let declaring = vm.class_object(i32.wrap(at))
+            let text = vm.new_text(String(desc))
+            vm.put_r(made, 0, declaring)
+            vm.put_r(made, 1, name)
+            vm.put_r(made, 2, text)
+            vm.put_i(made, 0, i32.wrap(i))
+            return made
+        }
+    }
+    let message = "{vm.class_name(class)}.{wanted}({shown.join(",")})"
+    fail vm.raise(NO_SUCH_METHOD_EXCEPTION, message)
+}
+
+//@ java/lang/reflect/Method.getName()Ljava/lang/String;
+pub fn method_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ java/lang/reflect/Method.getDeclaringClass()Ljava/lang/Class;
+pub fn method_class(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/lang/reflect/Method.getReturnType()Ljava/lang/Class;
+pub fn method_result(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let desc = try vm.text(try vm.get_r(this, 2))
+    return class_of_descriptor(mut vm, desc[(desc.find(")") ?? 0) + 1..].copy())
+}
+
+/// None of the methods in the table takes anything.
+//@ java/lang/reflect/Method.getParameterCount()I
+pub fn method_parameters(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return 0
+}
+
+//@ java/lang/reflect/Method.toString()Ljava/lang/String;
+pub fn describe_method(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let owner = vm.class_name(try number_of(vm, try vm.get_r(this, 0)))
+    let name = try vm.text(vm.peek_r(this, 1))
+    let desc = try vm.text(vm.peek_r(this, 2))
+    let result = type_name("[{desc[(desc.find(")") ?? 0) + 1..]}").trim_suffix("[]").copy()
+    return vm.new_text("public abstract {result} {owner}.{name}()")
+}
+
+//@ java/lang/reflect/Method.invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
+pub fn invoke(vm: mut Vm, this: Ref, on: Ref, args: Ref) -> Ref ! Thrown {
+    let which = try vm.get_i(this, 0)
+    try vm.not_null(on)
+    let declaring = try number_of(vm, vm.peek_r(this, 0))
+    if not vm.is_a(on, declaring) {
+        let message = "object of type {vm.class_name(try vm.class_of(on))} is not an instance of {vm.class_name(declaring)}"
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+    }
+    let count = if args == NULL { 0 } else { try vm.array_length(args) }
+    if count != 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "wrong number of arguments: {count} expected: 0")
+    }
+    if which != 0 {
+        return try absent<Ref>(mut vm, "java/lang/reflect/Method.invoke of a method with no hook")
+    }
+    match (vm.hooks.online_players)(mut vm, on) {
+        ok(v) => return v,
+        err(e) => {
+            let target = vm.caught(e)
+            let wrapped = vm.new_object(INVOCATION_TARGET_EXCEPTION)
+            init_wrapping(mut vm, wrapped, target)
+            fail Thrown.Ex(wrapped)
+        },
+    }
+}
