@@ -2154,3 +2154,25 @@ int32_t calcite_v1_live_entity_effects(uint64_t ctx, uint64_t entity, uint32_t a
 | `alive` | `bool` | Whether it counts as a living entity, which stone pressure plates, berry bushes, campfires and magma blocks act on. |
 
 Result: `bytes`. What would hurt it, in order: each a damage type's runtime ID, a little-endian `u32`, and how much, a little-endian `f32`. It isn't hurt by them, and its `fire_ticks` are set and put out but not counted down: both are the plugin's to do.
+
+## live_may_build_as
+
+`live_may_build` for someone who needn't be on the server, by their UUID: whether they're an operator, or the position is outside the spawn's protection, and within the world border and the world's height.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 354 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Their UUID. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Returns the count. 1 if they may, else 0.

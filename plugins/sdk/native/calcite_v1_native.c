@@ -2872,4 +2872,12 @@ int32_t calcite_v1_live_entity_effects(uint64_t ctx, uint64_t entity, uint32_t a
     return t->live_entity_effects(t->host, ctx, entity, alive, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 354u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_may_build_as) + sizeof(t->live_may_build_as) || t->live_may_build_as == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_may_build_as(t->host, ctx, world, uuid_ptr, uuid_len, x, y, z);
+}
+
 #endif

@@ -15988,7 +15988,7 @@ impl Entities {
             Entity.Bolt(k) => reached_body(k.body, 32768, false, 0.0),
             Entity.Omen(k) => reached_body(k.body, OMENS, false, 0.0),
             Entity.Prop(k) => reached_body(k.body, PROPS, false, 0.0),
-            Entity.Custom(k) => reached_body(k.body, PROPS, false, 0.0),
+            Entity.Custom(k) => reached_body(k.body, if k.facts.attached { HANGING } else { PROPS }, false, 0.0),
         }
     }
 
@@ -16258,6 +16258,7 @@ impl Entities {
                             Entity.Bolt(_) => 32768,
                             Entity.Omen(_) => OMENS,
                             Entity.Prop(_) => PROPS,
+                            Entity.Custom(c) => if c.facts.callbacks & ENTITY_HURT != 0 { PROPS } else { 0 },
                             _ => 0,
                         }
                         if kind & kinds == 0 {
@@ -16285,6 +16286,7 @@ impl Entities {
                             Entity.Knot(k) => reached_body(k.body, 2048, false, 0.0),
                             Entity.Hanging(k) => reached_body(k.body, HANGING, false, 0.0),
                             Entity.Prop(k) => reached_body(k.body, PROPS, false, 0.0),
+                            Entity.Custom(k) => reached_body(k.body, if k.facts.attached { HANGING } else { PROPS }, false, 0.0),
                             _ => continue,
                         }
                         if (r.kind == 4 or r.kind == 2048 or r.kind == HANGING) and not affects_blocklike {
@@ -30740,7 +30742,7 @@ impl Entities {
     }
 
     /// Whether the entity `id` ignores an explosion, `ignoreExplosion`: a warden digging or
-    /// emerging (CAL-207), or a marker-like custom entity.
+    /// emerging (CAL-207), or a plugin's entity that nothing hurts (CAL-2676).
     pub fn ignores_explosion(self, id: i32) -> bool {
         if not self.at.contains(id) {
             return false
@@ -30752,7 +30754,7 @@ impl Entities {
                 let m = __mb407.value else panic("empty mob")
                 m.ignores_explosion()
             },
-            Entity.Custom(_) => true,
+            Entity.Custom(c) => c.facts.callbacks & ENTITY_HURT == 0,
             _ => false,
         }
     }
@@ -32031,9 +32033,12 @@ impl Entities {
     /// on it, and what isn't alive landing or bouncing heard, `HIT_GROUND` and `BOUNCE` (CAL-426).
     /// Each is moved into the section it's in then.
     pub fn lid_push<B: CollisionBlocks + EntityTicking + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: mut B, players: List<Follower>, b: Aabb, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
-        for id in self.found(b, -1, PUSHED | HANGING | KNOTS) {
+        for id in self.found(b, -1, PUSHED | HANGING | KNOTS | PROPS) {
             if self.attached(id) {
                 self.push_broken(id, sounds.len())
+                continue
+            }
+            if self.is_prop(id) {
                 continue
             }
             if self.is_mob(id) and self.mob(id).species == SHULKER {
@@ -32210,13 +32215,16 @@ impl Entities {
     /// lightning too. What hangs and leash knots break instead, as it gets to them, `push_broken`.
     pub fn peek_push<B: CollisionBlocks + EntityTicking + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: mut B, players: List<Follower>, shulker: i32, b: Aabb, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
         let root = self.root_vehicle(shulker)
-        for id in self.found(b, shulker, PUSHED | FANGS | BOLTS | HANGING | KNOTS) {
+        for id in self.found(b, shulker, PUSHED | FANGS | BOLTS | HANGING | KNOTS | PROPS) {
             let body = self.body_at(id) else continue
-            if body.no_physics or self.root_vehicle(id) == root {
+            if self.goes_through(id, body) or self.root_vehicle(id) == root {
                 continue
             }
             if self.attached(id) {
                 self.push_broken(id, sounds.len())
+                continue
+            }
+            if self.is_prop(id) {
                 continue
             }
             if self.is_mob(id) and self.mob(id).species == SHULKER {
@@ -32226,10 +32234,27 @@ impl Entities {
         }
     }
 
-    // Whether the entity `id` is a hanging entity or a leash knot, a `BlockAttachedEntity`, which
-    // a push breaks instead of moving (CAL-790).
+    // Whether the entity `id` is a hanging entity, a leash knot or a plugin's that hangs on a
+    // block, a `BlockAttachedEntity`, which a push breaks instead of moving (CAL-790, CAL-2676).
     fn attached(self, id: i32) -> bool {
-        return self.is_knot(id) or self.is_hanging(id)
+        let i = self.at.get(id) else return false
+        let row = self.stores[self.source(i)].rows[self.offset[i]] else return false
+        return match row.value! {
+            Entity.Knot(_) | Entity.Hanging(_) => true,
+            Entity.Custom(c) => c.facts.attached,
+            _ => false,
+        }
+    }
+
+    // Whether the entity `id` is a marker, an interaction, a display or a plugin's, which `found`
+    // gives as `PROPS` and pushes leave where they are.
+    fn is_prop(self, id: i32) -> bool {
+        let i = self.at.get(id) else return false
+        let row = self.stores[self.source(i)].rows[self.offset[i]] else return false
+        return match row.value! {
+            Entity.Prop(_) | Entity.Custom(_) => true,
+            _ => false,
+        }
     }
 
     // The hanging entity or leash knot `id` a push gets to, `BlockAttachedEntity.move`: killed
@@ -32256,7 +32281,7 @@ impl Entities {
     /// `carried`, those in its `stuck_area` found first, moved as far as it goes.
     pub fn piston_push<B: CollisionBlocks + EntityTicking + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: mut B, players: List<Follower>, p: PistonPush, boxes: List<Aabb>, top: f64, now: i64, fast_lava: bool, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
         if let area = push_area(boxes, p) {
-            for id in self.found(area, -1, PUSHED | HANGING | KNOTS) {
+            for id in self.found(area, -1, PUSHED | HANGING | KNOTS | PROPS) {
                 let had = self.body_at(id) else continue
                 // What hangs and leash knots broken as the push gets to them, where it moves them
                 // at all, a piston's limit not cutting it (CAL-790).
@@ -32266,7 +32291,7 @@ impl Entities {
                     }
                     continue
                 }
-                if self.ignores_pistons(id) {
+                if self.is_prop(id) or self.ignores_pistons(id) {
                     continue
                 }
                 var body = had
