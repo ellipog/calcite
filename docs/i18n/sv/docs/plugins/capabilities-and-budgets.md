@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Som standard (`require-trusted-plugins=false`) beviljas varje känd behörighet som listas i `plugin.toml` om den inte står under `deny` i `plugins/capabilities.toml`. När en plugin automatiskt får utökade behörigheter (utöver de 9 grundläggande och inte redan beviljade av operatören) loggar Calcite dem vid start.
 
-Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 28 behörigheterna på begäran, och de övriga 19 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
+Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 29 behörigheterna på begäran, och de övriga 20 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
 
 ```toml
 [plugins.notes]

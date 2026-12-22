@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Som standard (`require-trusted-plugins=false`) gis alle kjente rettigheter som står i `plugin.toml`, med mindre de står under `deny` i `plugins/capabilities.toml`. Når en plugin automatisk får utvidede rettigheter (utenfor de 9 grunnleggende, og uten eksplisitt godkjenning), skriver Calcite dem til oppstartsloggen.
 
-Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 28 rettigheter på forespørsel, mens de andre 19 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
+Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 29 rettigheter på forespørsel, mens de andre 20 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
 
 ```toml
 [plugins.notes]

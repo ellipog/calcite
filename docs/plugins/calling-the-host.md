@@ -82,6 +82,48 @@ Registries are named by `REGISTRY_*` constants. A handle from `id_resolve` stays
 | `text_parse` | A text component, as NBT, from markup such as `<green>Hi <bold>{name}`. `kit.Text.parse` wraps it. | `unsupported` on worldgen workers. |
 | `text_plain` | A component's plain text, with translations in English as the server logs them. A key vanilla doesn't have gives the component's fallback, or the key itself. While plugins load at startup, vanilla's texts aren't read yet, so a translation always gives its fallback or key. | `bad_argument` if the bytes aren't a text component. `unsupported` on worldgen workers. |
 
+## The whole world
+
+A plugin's calls run in one region, or in the global scope with none, and reach the rest of the server through [messages](tasks-and-messages.md#messages). Code written for a server with one thread, such as a converted Bukkit plugin, needs any player, block or entity from any call. It asks for `whole_world` in `plugin.toml`:
+
+```toml
+api_version = "1.16"
+capabilities = ["commands", "events", "world_write", "whole_world"]
+```
+
+Its events, commands, tasks, messages, async results, dialogs, callbacks and RPC methods then run in the server scope and take a `ServerCtx`, which has the calls of both `RegionCtx` and `GlobalCtx`. Where the reference says "in this region", any region and world will do. Loading, unloading, providers and services keep their usual scopes. The calls run on the server's thread while no region ticks, and the regions still tick in parallel between them.
+
+```calx
+import calcite.{AbiError, Location, Player, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.16")
+pub struct VisitPlugin {
+    visit: Visit
+}
+
+@command("visit")
+pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("Only players can visit.")
+    let entity = try ctx.player_entity(target)
+    let there = try ctx.entity_snapshot(entity)
+    let world = try ctx.entity_world(entity)
+    try ctx.player_teleport(me, Location { world: world.raw, x: there.x, y: there.y, z: there.z, yaw: there.yaw, pitch: there.pitch })
+    return Text.plain("Visiting {try ctx.player_name(target)} in {try ctx.world_name(world)}.")
+}
+```
+
+A call sees its own changes at once: players and entities where it moved them, blocks it set, entities it spawned or removed, and the items, game modes, abilities, food and experience it set. Damage, healing, effects, block entity data and heightmaps show in later calls. The host makes the changes once the call returns, if it succeeded, and moves players at the end of the tick, loading the chunks they arrive in.
+
+| Call | Returns | Fails with |
+| --- | --- | --- |
+| `server_worlds` | A `WorldInfo` for each loaded world: its handle, lowest Y and height. Also in the region and global scopes. | `wrong_phase` during the load. |
+| `chunk_loaded` | Whether a chunk is loaded, in any world. Also in the region and global scopes. [`terrain_request`](worlds-and-blocks.md) asks for one that isn't, which comes a few ticks later. | `stale_handle` for a world that isn't loaded. |
+| `entity_world` | The world an entity is in. Also in the region scope. | `stale_handle` |
+| `entity_by_uuid` | A loaded entity, or an online player's, by its UUID. Only in the server scope. | `not_found` |
+| `player_has_played` | Whether a player has been on the server before. Only in the server scope. | |
+
 Not in the host yet: `server_protocol`, `server_game_version`, `id_in_tag`. They return `unsupported`.
 
 Signatures, scopes and layouts are in the reference: [Core](api/core.md), [Server, time and randomness](api/server.md), [Namespaced IDs](api/id.md) and [Text](api/text.md).

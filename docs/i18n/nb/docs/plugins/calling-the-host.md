@@ -82,6 +82,48 @@ Registrene har navn fra `REGISTRY_*`-konstantene. Et handle fra `id_resolve` er 
 | `text_parse` | En tekstkomponent i NBT-format fra formatering som `<green>Hi <bold>{name}`. `kit.Text.parse` pakker inn kallet. | `unsupported` på arbeidstråder for verdensgenerering. |
 | `text_plain` | Ren tekst fra en komponent, med oversettelser på engelsk slik serveren logger dem. En nøkkel vanilla ikke har, gir reserveteksten fra komponenten eller selve nøkkelen. Mens plugins lastes inn ved oppstart, er tekstene til vanilla ikke lest ennå, så da gir en oversettelse alltid reserveteksten eller nøkkelen. | `bad_argument` hvis bytene ikke utgjør en tekstkomponent. `unsupported` på arbeidstråder for verdensgenerering. |
 
+## Hele verdenen {#the-whole-world}
+
+Kallene til en plugin kjører i én region, eller i den globale konteksten uten region, og når resten av serveren med [meldinger](tasks-and-messages.md#messages). Kode skrevet for en server med én tråd, for eksempel en konvertert Bukkit-plugin, må kunne nå alle spillere, blokker og entiteter fra alle kall. Da ber den om `whole_world` i `plugin.toml`:
+
+```toml
+api_version = "1.16"
+capabilities = ["commands", "events", "world_write", "whole_world"]
+```
+
+Hendelser, kommandoer, oppgaver, meldinger, asynkrone resultater, dialoger, tilbakekall og RPC-metoder kjører da i serverkonteksten og tar en `ServerCtx`, som har kallene til både `RegionCtx` og `GlobalCtx`. Der referansen sier «i denne regionen», gjelder alle regioner og verdener. Innlasting, avlasting, leverandører og tjenester beholder sine vanlige kontekster. Kallene kjører på serverens tråd mens ingen region ticker, og regionene ticker fortsatt parallelt mellom dem.
+
+```calx
+import calcite.{AbiError, Location, Player, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.16")
+pub struct VisitPlugin {
+    visit: Visit
+}
+
+@command("visit")
+pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("Only players can visit.")
+    let entity = try ctx.player_entity(target)
+    let there = try ctx.entity_snapshot(entity)
+    let world = try ctx.entity_world(entity)
+    try ctx.player_teleport(me, Location { world: world.raw, x: there.x, y: there.y, z: there.z, yaw: there.yaw, pitch: there.pitch })
+    return Text.plain("Visiting {try ctx.player_name(target)} in {try ctx.world_name(world)}.")
+}
+```
+
+Et kall ser sine egne endringer med en gang: spillere og entiteter der det flyttet dem, blokker det satte, entiteter det opprettet eller fjernet, og gjenstandene, spillmodusene, evnene, maten og erfaringen det satte. Skade, helbredelse, effekter, blokkentitetsdata og høydekart vises i senere kall. Hosten utfører endringene når kallet har returnert, hvis det lyktes, og flytter spillere på slutten av ticken etter å ha lastet inn chunkene de kommer til.
+
+| Kall | Resultat | Mulige feil |
+| --- | --- | --- |
+| `server_worlds` | En `WorldInfo` for hver innlastede verden: handlet, laveste Y og høyden. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
+| `chunk_loaded` | Om en chunk er lastet inn, i en hvilken som helst verden. Finnes også i region- og global-konteksten. [`terrain_request`](worlds-and-blocks.md) ber om en som ikke er det. Den kommer noen ticker senere. | `stale_handle` for en verden som ikke er lastet inn. |
+| `entity_world` | Verdenen en entitet er i. Finnes også i regionkonteksten. | `stale_handle` |
+| `entity_by_uuid` | En innlastet entitet, eller entiteten til en pålogget spiller, slått opp etter UUID. Bare i serverkonteksten. | `not_found` |
+| `player_has_played` | Om en spiller har vært på serveren før. Bare i serverkonteksten. | |
+
 Mangler fortsatt i hosten: `server_protocol`, `server_game_version` eller `id_in_tag`. De returnerer `unsupported`.
 
 Du finner signaturer, virkeområder og dataoppsett i referansen for [kjernen](../../../../../docs/plugins/api/core.md), [serveren, tid og tilfeldige tall](../../../../../docs/plugins/api/server.md), [ID-er med navnerom](../../../../../docs/plugins/api/id.md) og [tekst](../../../../../docs/plugins/api/text.md).
