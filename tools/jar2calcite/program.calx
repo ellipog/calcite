@@ -1,12 +1,15 @@
 module tools.jar2calcite.program
 
-import tools.jar2calcite.classfile.{ClassFile, Member}
+import tools.jar2calcite.classfile.{ACC_PRIVATE, ACC_STATIC, ClassFile, Member}
 import tools.jar2calcite.ir.{Body, CallKind, Kind, Lambda, kind_of, translate}
 import tools.jar2calcite.library.{Lib, LibFn}
 
 // Finds the part of a plugin that can run, from its main class and the methods the server calls.
 // A method counts once something calls it on a class the plugin makes, so a library packed into
 // the jar costs only what the plugin uses of it.
+
+/// What every array is.
+const ARRAY_TYPES: [str; 3] = ["java/lang/Object", "java/lang/Cloneable", "java/io/Serializable"]
 
 /// Where a class comes from.
 pub enum Origin {
@@ -142,6 +145,7 @@ pub fn build(lib: own Lib, files: own List<ClassFile>, main_class: String) -> Pr
     while let next = p.queue.pop() {
         try p.follow(next)
     }
+    p.link_arrays()
     for (v, where_at) in p.unsure.copy() {
         if not p.is_answered(v) {
             let call = p.virtuals[v].copy()
@@ -270,12 +274,57 @@ impl Program {
         let i = usize.wrap(id)
         self.classes[i].parent = object
         self.classes[i].above = [id, object]
-        if name.starts_with("[L") or name.starts_with("[[") {
-            if let objects = self.class_ids.get("[Ljava/lang/Object;") {
-                self.classes[i].above.push(objects)
+        return id
+    }
+
+    /// Says what each array is: an array of whatever its elements are. Once every class is known.
+    pub fn link_arrays(mut self) {
+        for i in 0..self.classes.len() {
+            let name = self.classes[i].name.copy()
+            if not name.starts_with("[") {
+                continue
+            }
+            for up in self.array_ups(name) {
+                if let id = self.class_ids.get(up) {
+                    if not self.classes[i].above.contains(id) {
+                        self.classes[i].above.push(id)
+                    }
+                }
             }
         }
-        return id
+    }
+
+    // The names of the types the array class `name` is, but for itself.
+    fn array_ups(self, name: String) -> List<String> {
+        var depth: usize = 0
+        while depth < name.len() and name.byte_at(depth) == b'[' {
+            depth += 1
+        }
+        let element = name[depth..].copy()
+        // What every array is, so also what the elements of a nested one are.
+        var out: List<String> = []
+        for t in ARRAY_TYPES {
+            out.push(String(t))
+        }
+        // Java has no array of more than 255.
+        if depth > 255 {
+            return out
+        }
+        for n in 1..depth {
+            for t in ARRAY_TYPES {
+                out.push("{"[".repeat(n)}L{t};")
+            }
+        }
+        if element.starts_with("L") {
+            // The program may not have the class of what's in it.
+            out.push("{"[".repeat(depth)}Ljava/lang/Object;")
+            if let id = self.class_ids.get(element[1..].trim_suffix(";").copy()) {
+                for up in self.classes[usize.wrap(id)].above {
+                    out.push("{"[".repeat(depth)}L{self.classes[usize.wrap(up)].name};")
+                }
+            }
+        }
+        return out
     }
 
     pub fn is_a(self, class: i32, above: i32) -> bool {
@@ -445,24 +494,71 @@ impl Program {
         return Target.Nothing
     }
 
-    // What calling `name` on an object of exactly this `class` runs. A `Function` here still has
-    // the number `method_key` gives, which `need_target` turns into its place in `functions`.
+    // What calling `name` on an object of exactly this `class` runs: its own method, the nearest its
+    // parents have, or else an interface's default. A `Function` here still has the number
+    // `method_key` gives, which `need_target` turns into its place in `functions`.
     fn resolve(self, class: i32, name: String, desc: String) -> Target {
         var c = class
+        var library = -1
         while c >= 0 {
             let t = self.found_in(c, name, desc)
-            if not is_nothing(t) {
+            // A parent's private method is only its own.
+            if not is_nothing(t) and (c == class or self.flags_of(t) & ACC_PRIVATE == 0) {
                 return t
+            }
+            if library < 0 and is_library(self.classes[usize.wrap(c)].origin) {
+                library = c
             }
             c = self.classes[usize.wrap(c)].parent
         }
-        for up in self.classes[usize.wrap(class)].above {
-            let t = self.found_in(up, name, desc)
+        // The library has a method once, on the highest type where it's right, so what its nearest
+        // class gets from an interface counts as that class's own.
+        if library >= 0 and library != class {
+            let t = self.default_of(library, name, desc)
             if not is_nothing(t) {
                 return t
             }
         }
+        return self.default_of(class, name, desc)
+    }
+
+    // The default method a `class` gets from its interfaces: the one of those with it that no other
+    // of them is below. One that's abstract again there hides those above it.
+    fn default_of(self, class: i32, name: String, desc: String) -> Target {
+        var found: List<(i32, Target)> = []
+        for up in self.classes[usize.wrap(class)].above {
+            match self.classes[usize.wrap(up)].origin {
+                Plugin(k) => {
+                    if not self.classes[usize.wrap(up)].is_interface {
+                        continue
+                    }
+                    let m = self.files[k].find_method(name, desc) else continue
+                    if self.files[k].methods[m].flags & (ACC_PRIVATE | ACC_STATIC) == 0 {
+                        found.push((up, self.found_in(up, name, desc)))
+                    }
+                },
+                _ => {
+                    let t = self.found_in(up, name, desc)
+                    if not is_nothing(t) {
+                        found.push((up, t))
+                    }
+                },
+            }
+        }
+        for (up, t) in found {
+            if not is_nothing(t) and not found.any(|other| other.0 != up and self.is_a(other.0, up)) {
+                return t.copy()
+            }
+        }
         return Target.Nothing
+    }
+
+    // The flags of the plugin's method a `Function` from `found_in` is, and none for the rest.
+    fn flags_of(self, t: Target) -> u16 {
+        if let Function(key) = t {
+            return self.files[key / 65536].methods[key % 65536].flags
+        }
+        return 0
     }
 
     /// `resolve`, with a `Function`'s place in `functions`.
@@ -652,12 +748,8 @@ impl Program {
         let call = self.virtuals[v].copy()
         let owner = self.class_ids.get(call.owner) else return false
         for (i, c) in self.classes.enumerate() {
-            let is_library = match c.origin {
-                Library(_) => true,
-                _ => false,
-            }
             let id = i32.wrap(i)
-            if (c.made or is_library) and self.is_a(id, owner) and not is_nothing(self.resolve(id, call.name, call.desc)) {
+            if (c.made or is_library(c.origin)) and self.is_a(id, owner) and not is_nothing(self.resolve(id, call.name, call.desc)) {
                 return true
             }
         }
@@ -711,6 +803,13 @@ impl Program {
 // A plugin method's own number, whether or not it's needed yet.
 fn method_key(file: usize, method: usize) -> usize {
     return file * 65536 + method
+}
+
+pub fn is_library(o: Origin) -> bool {
+    return match o {
+        Library(_) => true,
+        _ => false,
+    }
 }
 
 pub fn is_nothing(t: Target) -> bool {
