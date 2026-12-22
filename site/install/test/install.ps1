@@ -31,6 +31,9 @@ public class HiddenConsole {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateFileW(string name, uint access, int share, IntPtr a, int how, int flags, IntPtr t);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool WriteConsoleInputW(IntPtr h, Record[] r, int n, out int done);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool ReadConsoleOutputCharacterW(IntPtr h, StringBuilder s, int n, int at, out int done);
+    [StructLayout(LayoutKind.Sequential)]
+    struct BufferInfo { public short width, height, x, y, colour, left, top, right, bottom, mostWide, mostHigh; }
+    [DllImport("kernel32.dll")] static extern bool GetConsoleScreenBufferInfo(IntPtr h, out BufferInfo b);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32.dll")] static extern int WaitForSingleObject(IntPtr h, int ms);
     [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr h, out int code);
@@ -47,11 +50,13 @@ public class HiddenConsole {
     public string Screen() {
         if (!Attach()) return "";
         var h = CreateFileW("CONOUT$", 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
-        var s = new StringBuilder(40001); int n; ReadConsoleOutputCharacterW(h, s, 40000, 0, out n);
+        // A window can be narrower than what was asked for.
+        BufferInfo b; int wide = GetConsoleScreenBufferInfo(h, out b) ? b.width : 200;
+        int all = wide * 200; var s = new StringBuilder(all + 1); int n; ReadConsoleOutputCharacterW(h, s, all, 0, out n);
         CloseHandle(h); FreeConsole();
         var text = s.ToString(); var lines = new StringBuilder();
-        for (int i = 0; i + 200 <= text.Length; i += 200) { var l = text.Substring(i, 200).TrimEnd(); if (l != "") lines.Append(l + "\n"); }
-        return lines.ToString();
+        for (int i = 0; i + wide <= text.Length; i += wide) { var l = text.Substring(i, wide); lines.Append(l.TrimEnd() + (l[wide - 1] == ' ' ? "\n" : "")); }
+        return System.Text.RegularExpressions.Regex.Replace(lines.ToString(), "\n+", "\n");
     }
     public void Type(string text) {
         if (!Attach()) throw new Exception("the window is gone");
@@ -84,6 +89,15 @@ function Wait-Screen($console, $text) {
 # Answers each question in turn: question, answer, question, answer...
 function Send-Answers($console, $pairs) {
     for ($i = 0; $i -lt $pairs.Count; $i += 2) { Wait-Screen $console $pairs[$i]; $console.Type($pairs[$i + 1]) }
+}
+
+# Presses Enter until the window closes: its wait drops keys pressed before it began.
+function Close-Window($console) {
+    for ($i = 0; $i -lt 20; $i++) {
+        try { $console.Type('') } catch { }
+        if ($console.Ended(500)) { return $true }
+    }
+    return $false
 }
 
 # As Explorer starts a double-clicked file.
@@ -262,24 +276,24 @@ public static class Server {
     Send-Answers $console @('called in the server list', '', 'your Minecraft name', '', 'Let only people you list', 'n', 'Put new builds', '', 'Change more settings', '', 'do you agree', '')
     Wait-Screen $console "isn't running now"
     Assert (-not (Test-Path "$e\eula.txt") -and -not (Test-Path "$e\started.txt")) 'start.cmd stops when the EULA is declined, and the window stays'
-    $console.Type(''); Assert ($console.Ended(5000)) 'a key closes it'
+    Assert (Close-Window $console) 'a key closes it'
     $console = Open-Start $e
     Send-Answers $console @('do you agree', 'yes')
     Wait-Screen $console 'fake server is up'
     Assert (($console.Screen()) -notlike '*called in the server list*') 'the next start keeps the settings and asks only for the EULA'
-    $console.Type('stop'); Wait-Screen $console "isn't running now"; $console.Type('')
-    Assert ($console.Ended(5000) -and $console.Code() -eq 7) "start.cmd ends with the server's status"
+    $console.Type('stop'); Wait-Screen $console "isn't running now"
+    Assert ((Close-Window $console) -and $console.Code() -eq 7) "start.cmd ends with the server's status"
     $console = Open-Start $e
     Wait-Screen $console 'fake server is up'
     Assert ($console.Screen() -notlike '*Welcome*') 'a server that was set up starts at once'
-    $console.Type('stop'); Wait-Screen $console "isn't running now"; $console.Type(''); [void]$console.Ended(5000)
+    $console.Type('stop'); Wait-Screen $console "isn't running now"; [void](Close-Window $console)
 
     $console = Open-Start $e
     Wait-Screen $console 'fake server is up'; $console.Type('update'); Wait-Screen $console 'updated server is up'
     Start-Sleep 3
     Assert ($console.Screen() -notlike "*isn't running now*") "after an update the window doesn't say the server stopped"
-    $console.Type('stop'); Wait-Screen $console "isn't running now"; $console.Type('')
-    Assert ($console.Ended(5000)) 'and does once the updated one has'
+    $console.Type('stop'); Wait-Screen $console "isn't running now"
+    Assert (Close-Window $console) 'and does once the updated one has'
 
     # As a service, a panel or a script starts it: nothing asked and nothing waited for.
     $s = Join-Path $work 'service'
