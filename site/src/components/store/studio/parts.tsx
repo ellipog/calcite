@@ -5,10 +5,11 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import { size } from '@/lib/store/format';
-import { iconOf, mediaOf, mediaSrc, type ProjectStatus, type Said, type Staged } from '@/lib/store/studio';
+import { iconOf, mediaOf, mediaSrc, type MediaItem, type ProjectStatus, type Said, type Staged } from '@/lib/store/studio';
 import { Requirement } from '../admin/shell';
 import { Crystal } from '../art';
 import { useStore } from '../context';
+import { SharpImage } from '../sharp-image';
 import { useStudio } from './shell';
 
 export function StatusMark({ status }: { status: ProjectStatus }) {
@@ -24,22 +25,22 @@ export function StatusMark({ status }: { status: ProjectStatus }) {
  *  approved; before that, and when it can't be read, it's the crystal drawn from the ID. It's read again when `edits` changes. */
 export function Mark({ id, owned, edits = 0 }: { id: string; owned: boolean; edits?: number }) {
 	const { version } = useStudio();
-	const [src, setSrc] = useState<string | null>(null);
+	const [icon, setIcon] = useState<MediaItem | null>(null);
 	useEffect(() => {
 		if (!owned) return;
 		let live = true;
 		mediaOf(id).then(
-			(media) => live && setSrc(mediaSrc(iconOf(media)?.url ?? null)),
+			(media) => live && setIcon(iconOf(media)),
 			() => {},
 		);
 		return () => {
 			live = false;
 		};
 	}, [id, owned, version, edits]);
+	const src = icon && mediaSrc(icon.url);
 	return (
 		<span className="mark">
-			{/* eslint-disable-next-line @next/next/no-img-element */}
-			{src ? <img className="emblem" alt="" src={src} /> : <Crystal icon seed={id} className="emblem" />}
+			{src ? <SharpImage className="emblem" alt="" src={src} width={icon.width} height={icon.height} pixels={icon.pixels} /> : <Crystal icon seed={id} className="emblem" />}
 		</span>
 	);
 }

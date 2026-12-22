@@ -48,6 +48,8 @@ export interface Image {
 	height: number;
 	/** Where a gallery image is cropped as the banner, from 0 at its left or top edge to FOCUS_MAX. */
 	focus?: number;
+	/** How wide it is in pixels of its own when it's pixel art. */
+	pixels?: number;
 }
 
 /** The furthest a banner's crop goes, as the directory's FOCUS_MAX. */
@@ -179,7 +181,7 @@ export function translationsOf(value: unknown): Translations {
 export function imageOf(v: unknown): Image | null {
 	if (!isObject(v) || !count(v.width) || !count(v.height)) return null;
 	const url = imageSrc(text(v.url) ?? null);
-	return url ? { url, alt: text(v.alt) ?? '', width: v.width, height: v.height, ...(isFocus(v.focus) ? { focus: v.focus } : {}) } : null;
+	return url ? { url, alt: text(v.alt) ?? '', width: v.width, height: v.height, ...(isFocus(v.focus) ? { focus: v.focus } : {}), ...(count(v.pixels) ? { pixels: v.pixels } : {}) } : null;
 }
 
 /** A LISTING from the service, or null when it is malformed. Only what the pages read is checked;

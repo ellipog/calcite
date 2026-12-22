@@ -35,6 +35,15 @@ export function world(cam: keyof typeof CAMS) {
 	return url(bitsToPNG(ordered(tone, cols, rows, 8), cols, rows, 2, INK, PAPER));
 }
 
+/** `title` a word at a time, so `mark` stays beside the last one when it takes two lines. */
+const marked = (title: string, mark: React.ReactNode) =>
+	title.split(' ').map((word, i, words) => (
+		<div key={i} style={{ display: 'flex', alignItems: 'center', gap: 20 }}>
+			{word}
+			{i === words.length - 1 ? mark : null}
+		</div>
+	));
+
 export async function card({
 	kicker = '',
 	title,
@@ -42,6 +51,7 @@ export async function card({
 	cam = 'social',
 	headers,
 	art,
+	mark: beside,
 }: {
 	kicker?: string;
 	title: string;
@@ -50,6 +60,8 @@ export async function card({
 	headers?: HeadersInit;
 	/** A square picture beside the title: a plugin's icon, a creator's avatar. */
 	art?: React.ReactNode;
+	/** A small mark after the title, on a card with `art`. */
+	mark?: React.ReactNode;
 }) {
 	const strip = world(cam);
 	const mark = url(bitsToPNG(markBits(32), 32, 32, 2, INK, null));
@@ -76,7 +88,9 @@ export async function card({
 					<div style={{ display: 'flex', alignItems: 'center', gap: 40, padding: '48px 72px 0' }}>
 						{art}
 						<div style={{ display: 'flex', flexDirection: 'column', maxWidth: 840 }}>
-							<div style={{ display: 'flex', fontFamily: 'Bricolage', fontSize: title.length > 14 ? 64 : 84, lineHeight: 0.92, letterSpacing: '-0.045em' }}>{snippet(title, 40)}</div>
+							<div style={{ display: 'flex', flexWrap: 'wrap', columnGap: '0.2em', fontFamily: 'Bricolage', fontSize: title.length > 14 ? 64 : 84, lineHeight: 0.92, letterSpacing: '-0.045em' }}>
+								{beside ? marked(snippet(title, 40), beside) : snippet(title, 40)}
+							</div>
 							<div style={{ display: 'flex', paddingTop: 20, fontFamily: 'DM Mono', fontSize: 24, lineHeight: 1.4 }}>{snippet(line, 140)}</div>
 						</div>
 					</div>
