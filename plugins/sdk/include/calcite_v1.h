@@ -2872,7 +2872,9 @@ CALCITE_V1_IMPORT("data_folder_rename") int32_t calcite_v1_data_folder_rename(ui
 /* Loads a chunk before it returns, making it if nothing has, so its blocks can be read. The server
  * waits for it, as Paper does, and that time doesn't count toward the plugin's budgets. Returns 0
  * where the server can't wait, as for an event in the middle of an entity's tick. The chunk isn't
- * kept: it can unload again a few ticks later. (ID 287)
+ * kept: it can unload again a few ticks later. Only WebAssembly plugins can wait for one: a native
+ * plugin gets `unsupported` for a chunk that isn't loaded, and asks with `terrain_request`. (ID
+ * 287)
  */
 CALCITE_V1_IMPORT("chunk_load") int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
 /* Whether the server checks players' accounts with Mojang, `online-mode`. (ID 288) */

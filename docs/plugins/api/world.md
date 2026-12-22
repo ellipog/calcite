@@ -599,7 +599,7 @@ Returns 1 for yes and 0 for no.
 
 ## chunk_load
 
-Loads a chunk before it returns, making it if nothing has, so its blocks can be read. The server waits for it, as Paper does, and that time doesn't count toward the plugin's budgets. Returns 0 where the server can't wait, as for an event in the middle of an entity's tick. The chunk isn't kept: it can unload again a few ticks later.
+Loads a chunk before it returns, making it if nothing has, so its blocks can be read. The server waits for it, as Paper does, and that time doesn't count toward the plugin's budgets. Returns 0 where the server can't wait, as for an event in the middle of an entity's tick. The chunk isn't kept: it can unload again a few ticks later. Only WebAssembly plugins can wait for one: a native plugin gets `unsupported` for a chunk that isn't loaded, and asks with `terrain_request`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

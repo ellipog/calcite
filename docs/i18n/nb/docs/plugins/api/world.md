@@ -599,7 +599,7 @@ Returnerer 1 for ja og 0 for nei.
 
 ## chunk_load
 
-Laster inn en chunk før kallet returnerer, og lager den hvis den ikke finnes, slik at blokkene kan leses. Serveren venter på den, slik Paper gjør, og den tiden teller ikke mot pluginens budsjetter. Gir 0 når serveren ikke kan vente, for eksempel for en hendelse midt i ticken til en entitet. Chunken holdes ikke inne: den kan lastes ut igjen noen tick senere.
+Laster inn en chunk før kallet returnerer, og lager den hvis den ikke finnes, slik at blokkene kan leses. Serveren venter på den, slik Paper gjør, og den tiden teller ikke mot pluginens budsjetter. Gir 0 når serveren ikke kan vente, for eksempel for en hendelse midt i ticken til en entitet. Chunken holdes ikke inne: den kan lastes ut igjen noen tick senere. Bare WebAssembly-plugins kan vente på en: en native plugin får `unsupported` for en chunk som ikke er lastet inn, og ber om den med `terrain_request`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
