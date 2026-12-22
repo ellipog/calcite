@@ -480,6 +480,7 @@ It doesn't ask about these rolls:
 - What a dispenser gets by using an item on a block, such as shearing a beehive.
 - A table inside another table. Claim the outer one.
 - A table written inline, and the item a vault shows.
+- What a [live instance](live-instance.md) rolls or kills in its own calls.
 
 Claiming a vanilla table under `blocks/`, `chests/`, `barrels/`, `dispensers/` or `pots/` fails with `unsupported`, except the vault rewards `minecraft:chests/trial_chambers/reward` and `minecraft:chests/trial_chambers/reward_ominous`. The server can't tell where a data pack rolls its own tables, so a claim on one loads even if it's never asked about.
 

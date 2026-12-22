@@ -480,6 +480,7 @@ Ele não pergunta sobre estes sorteios:
 - O que um ejetor obtém ao usar um item em um bloco, como tosquiar uma colmeia.
 - Uma tabela dentro de outra. Reivindique a de fora.
 - Uma tabela escrita diretamente no local e o item que um cofre mostra.
+- O que uma [instância live](live-instance.md) sorteia ou mata nas próprias chamadas.
 
 Reivindicar uma tabela da vanilla em `blocks/`, `chests/`, `barrels/`, `dispensers/` ou `pots/` falha com `unsupported`, exceto as recompensas de cofre `minecraft:chests/trial_chambers/reward` e `minecraft:chests/trial_chambers/reward_ominous`. O servidor não tem como saber onde um pacote de dados sorteia as próprias tabelas, então uma reivindicação sobre uma delas carrega mesmo que o servidor nunca pergunte sobre ela.
 

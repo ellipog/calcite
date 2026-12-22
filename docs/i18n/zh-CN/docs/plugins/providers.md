@@ -480,6 +480,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 - 发射器对方块使用物品所得的物品，例如剪蜂巢。
 - 嵌套在另一张表中的表。请声明外层的表。
 - 内联写出的表，以及宝库展示的物品。
+- [live 实例](live-instance.md)在自己的调用中进行的抽取，以及它在其中杀死的生物的掉落。
 
 声明 `blocks/`、`chests/`、`barrels/`、`dispensers/` 或 `pots/` 下的原版表会以 `unsupported` 失败，但宝库奖励 `minecraft:chests/trial_chambers/reward` 和 `minecraft:chests/trial_chambers/reward_ominous` 除外。服务器无法得知数据包在哪里抽取自己的表，因此即使从不询问，对这类表的声明也能加载。
 

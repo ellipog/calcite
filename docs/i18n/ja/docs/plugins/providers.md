@@ -480,6 +480,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 - ディスペンサーがブロックにアイテムを使って得るもの（ハチの巣の刈り取りなど）。
 - 別のテーブルの中にあるテーブル。外側のテーブルを取得してください。
 - 直接書かれたテーブルと、宝物庫が表示するアイテム。
+- [live インスタンス](live-instance.md)が自分の呼び出しの中で行う抽選と、その中で倒したもののドロップ。
 
 `blocks/`、`chests/`、`barrels/`、`dispensers/`、`pots/` にあるバニラのテーブルの取得は `unsupported` で失敗します。ただし、宝物庫の報酬 `minecraft:chests/trial_chambers/reward` と `minecraft:chests/trial_chambers/reward_ominous` は取得できます。データパック独自のテーブルがどこで抽選されるかはサーバーには分からないため、問い合わせのないテーブルでも取得は読み込まれます。
 

@@ -480,6 +480,7 @@ Den frågar inte om dessa slag:
 - Det som en utmatare får när den använder ett föremål på ett block, till exempel när den klipper en bikupa.
 - En tabell inuti en annan tabell. Gör anspråk på den yttre.
 - En tabell som skrivs direkt på plats, och föremålet som ett valv visar upp.
+- Det som en [liveinstans](live-instance.md) slår fram eller dödar i sina egna anrop.
 
 Ett anspråk på en vanilla-tabell under `blocks/`, `chests/`, `barrels/`, `dispensers/` eller `pots/` misslyckas med `unsupported`, utom valvbelöningarna `minecraft:chests/trial_chambers/reward` och `minecraft:chests/trial_chambers/reward_ominous`. Servern kan inte veta var ett datapaket slår i sina egna tabeller, så ett anspråk på en av dem laddas även om servern aldrig frågar om den.
 

@@ -480,6 +480,7 @@ No pregunta por estas tiradas:
 - Lo que obtiene un dispensador al usar un objeto en un bloque, como esquilar una colmena.
 - Una tabla dentro de otra. Reclama la exterior.
 - Una tabla escrita en línea y el objeto que muestra una bóveda.
+- Lo que una [instancia live](live-instance.md) tira o mata en sus propias llamadas.
 
 Reclamar una tabla de vanilla de `blocks/`, `chests/`, `barrels/`, `dispensers/` o `pots/` falla con `unsupported`, salvo las recompensas de bóveda `minecraft:chests/trial_chambers/reward` y `minecraft:chests/trial_chambers/reward_ominous`. El servidor no puede saber dónde tira un paquete de datos sus propias tablas, así que una reclamación sobre una de ellas carga aunque nunca se pregunte por ella.
 
