@@ -93,7 +93,7 @@ import world.portal.{PortalLevel}
 import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
 import world.blocks.{STATE_COUNT}
 import world.callbacks.{BLOCK_DATA, BLOCK_FIT, HolderAsk, ITEM_DISPENSED}
-import world.callbacks.{BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BlockAsk, DropAsk, NO_ORIENTATION}
+import world.callbacks.{BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_NEIGHBOR, BLOCK_OPEN, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BlockAsk, DropAsk, NO_ORIENTATION}
 import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.registries.{Def as PluginDef, PluginRegistries}
 import world.block_entity_ticks.{PLUGIN_TICKER}
@@ -141,6 +141,7 @@ import world.attributes.{broken, stack_modifiers}
 import resources.identifier.{Identifier}
 import world.dispenser.{dispense_answered, dispense_from, drop_out, worn_by}
 import world.transformers.{Transformers, transform_at}
+import world.trees.{tree_for}
 import world.uuids.{uuid_of}
 import world.drops.{DropLevel, SimpleDropOutcome, award_experience, drop_block_resources, drop_block_resources_drawn, get_drops, get_drops_at, interaction_drops, loot_too_deep, pop_resource, spill_stack}
 import world.vault.{reloaded_vault}
@@ -3412,6 +3413,10 @@ pub struct Level {
     // something places (CAL-372).
     place_gen: GenSetup? = none
     placer: Generator? = none
+    /// Whether a plugin's live call runs, which can use nothing another thread has: what a worker
+    /// would place then is placed here, by a generator made the first time (CAL-2676).
+    pub in_call: bool = false
+    call_placer: Generator? = none
     // Each huge mushroom feature's least height a mushroom's bone meal needs, by its ID, read once,
     // -1 for none (CAL-1309).
     mushroom_heights: Map<String, i32> = Map<String, i32>()
@@ -14540,7 +14545,7 @@ impl Level {
     /// it's still a door that isn't so, set with flags 10, its other half following as its shape
     /// updates, as a player's use sets it; the villager plays its sound and posts its
     /// `BLOCK_OPEN` or `BLOCK_CLOSE`, `Mob.swing_door` (CAL-275).
-    pub fn swing_door(mut self, x: i32, y: i32, z: i32, open: bool) {
+    pub fn swing_door(mut self, x: i32, y: i32, z: i32, open: bool, by: i32) {
         let shared = self.env.copy() else return
         let Env { facts: f, .. } = shared.value
         let state = match self.state(f, x, y, z) {
@@ -14550,7 +14555,7 @@ impl Level {
                 return
             },
         }
-        if not f.is_a(f.block(state), "DoorBlock") or f.get_bool(state, "open") == open {
+        if not f.is_door(f.block(state)) or f.get_bool(state, "open") == open or self.ask_open(f, state, x, y, z, open, by) {
             return
         }
         match f.with_bool(state, "open", open) {
@@ -14687,7 +14692,7 @@ impl Level {
                 return
             },
         }
-        if not f.is_a(f.block(state), "DoorBlock") or f.get_bool(state, "open") == open {
+        if not f.is_door(f.block(state)) or f.get_bool(state, "open") == open or self.ask_open(f, state, x, y, z, open, by.id) {
             return
         }
         match f.with_bool(state, "open", open) {
@@ -14781,7 +14786,7 @@ impl Level {
                     if f.is_air(state) or f.in_set(state, transparent) {
                         continue
                     }
-                    if griefing and not f.in_set(state, immune) {
+                    if griefing and not f.in_set(self.counted_at(f, state, x, y, z), immune) {
                         match remove_block(f, mut self, x, y, z) {
                             ok(changed) => {
                                 if changed {
@@ -14811,7 +14816,14 @@ impl Level {
                 return false
             },
         }
-        return not f.is_air(state) and not f.in_set(state, immune)
+        let seen = self.counted_at(f, state, x, y, z)
+        return not f.is_air(seen) and not f.in_set(seen, immune)
+    }
+
+    /// What the block `state` at x, y, z counts as, `Facts.counted_as` (CAL-2676).
+    pub fn counted_at(self, f: Facts, state: u32, x: i32, y: i32, z: i32) -> u32 {
+        if not f.may_count_as(state) { return state }
+        return f.counted_as(state, self.block_entity_at(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), BlockPos { x: x, y: y, z: z }))
     }
 
     /// The block at x, y, z broken with its drops by `breaker`, `destroyBlock`; whether it was.
@@ -23825,7 +23837,14 @@ impl Level {
             none => true,
         }
         var back: PlaceBack? = none
-        if flat {
+        if self.in_call {
+            self.make_call_placer(mut lines)
+            if let held = self.call_placer.take() {
+                var g = held
+                back = some(g.place(job))
+                self.call_placer = some(g)
+            }
+        } else if flat {
             // A flat level places with its placer, here, as its workers have no generator.
             self.make_placer(mut lines)
             if let held = self.placer.take() {
@@ -24595,6 +24614,107 @@ impl Level {
             err(e) => lines.push(Entry.error("Can't place in the flat world: {e}")),
         }
         self.place_gen = some(setup)
+    }
+
+    // The generator that places within a plugin's live call, made where there's none yet. It has no
+    // way to the templates' service, another thread, so a feature made of a template finds only
+    // vanilla's (CAL-2676).
+    fn make_call_placer(mut self, lines: mut List<Entry>) {
+        if self.call_placer != none { return }
+        let setup = self.gen.copy() ?? self.place_gen.copy() else return
+        var made = List<Entry>()
+        match setup_data(setup, mut made) {
+            ok(zip) => {
+                match Generator.new(zip, setup) {
+                    ok(g) => self.call_placer = some(g),
+                    err(e) => lines.push(Entry.error("Can't place for a plugin: {e}")),
+                }
+            },
+            err(e) => lines.push(Entry.error("Can't place for a plugin: {e}")),
+        }
+    }
+
+    /// What the sapling of the state `state` at x, y, z would grow to in a world of its own
+    /// (CAL-2676): the tree feature `tree_for` draws of it and those of its kind about it, placed
+    /// over the block below it with nothing else there. Each block it sets, its place from the
+    /// sapling's and its last state, in the order they're first set, but podzol, and air where the
+    /// saplings it grows from are; none where it grows to none. The level's random goes on as it
+    /// leaves it.
+    pub fn grown_tree(mut self, x: i32, y: i32, z: i32, state: u32) -> List<(i32, i32, i32, u32)> {
+        var out = List<(i32, i32, i32, u32)>()
+        let shared = self.env.copy() else return out
+        let Env { facts: f, .. } = shared.value
+        let kind = f.block(state)
+        let dirt = f.block_named(String("minecraft:dirt")) else return out
+        let soil = self.read_block(x, y - 1, z) ?? f.ids.air_state
+        let ground = if f.in_set(soil, f.tag(String("minecraft:dirt"))) or soil > 65535 { f.default_state(dirt) } else { soil }
+        var beside = List<(i32, i32)>()
+        for dx in -1..2 {
+            for dz in -1..2 {
+                if (dx, dz) == (0, 0) { continue }
+                let there = self.read_block(x + dx, y, z + dz) else continue
+                if f.block(there) == kind { beside.push((dx, dz)) }
+            }
+        }
+        let (feature, four) = tree_for(mut self, f.codec.blocks.name(kind), beside) else return out
+        if not self.has_feature(String(feature)) { return out }
+        var gone: List<(i32, i32)> = [(0, 0)]
+        var (gx, gz) = (0, 0)
+        if let (dx, dz) = four {
+            gone = [(dx, dz), (dx + 1, dz), (dx, dz + 1), (dx + 1, dz + 1)]
+            gx = dx
+            gz = dz
+        }
+        // The sapling stands at 7, 7 of the middle chunk, 10 above the world's bottom.
+        let low = self.min_section * 16
+        let count = usize.wrap(self.sections)
+        var chunks = List<RegionChunk>()
+        var biomes = List<List<i32>>()
+        for cz in -1..2 {
+            for cx in -1..2 {
+                var states: List<u16> = [u16.wrap(f.ids.air_state); count * 4096]
+                for i in 0usize..10 * 256 { states[i] = u16.wrap(ground) }
+                if cx == 0 and cz == 0 {
+                    for (dx, dz) in beside {
+                        if not gone.contains((dx, dz)) { states[usize.wrap(10 * 256 + (7 + dz) * 16 + 7 + dx)] = u16.wrap(state) }
+                    }
+                }
+                var marked = List<List<u16>>()
+                for _ in 0..count { marked.push(List<u16>()) }
+                chunks.push(RegionChunk.live(f, Filled { min_y: low, height: self.sections * 16, states: states, ocean_floor: [low; 256], world_surface: [low; 256], marked: marked }))
+                biomes.push([0; count * 64])
+            }
+        }
+        let random = self.lend_random()
+        let job = PlaceJob { what: Placement.Feature(Json.Str(String(feature))), x: 7 + gx, y: low + 10, z: 7 + gz, cx: 0, cz: 0, reach: 1, chunks: chunks, biomes: biomes, random: random.copy() }
+        var lines = List<Entry>()
+        let back = self.run_place_job(job, mut lines)
+        for l in lines { self.lines.push(l.copy()) }
+        let got = back else {
+            self.set_random(random)
+            return out
+        }
+        self.set_random(got.random.copy())
+        if let why = got.thrown { self.report(why.message) }
+        if not got.placed { return out }
+        var at = Map<(i32, i32, i32), usize>()
+        for (dx, dz) in gone {
+            at.insert((dx, 0, dz), out.len())
+            out.push((dx, 0, dz, f.ids.air_state))
+        }
+        let podzol = f.block_named(String("minecraft:podzol"))
+        for step in got.done {
+            let Placing.Set(bx, by, bz, now, _) = step else continue
+            if podzol == some(f.block(now)) { continue }
+            let place = (bx - 7, by - low - 10, bz - 7)
+            if let i = at.get(place) {
+                out[i] = (place.0, place.1, place.2, now)
+                continue
+            }
+            at.insert(place, out.len())
+            out.push((place.0, place.1, place.2, now))
+        }
+        return out
     }
 
     fn make_generator(mut self, lines: mut List<Entry>) {
@@ -28201,6 +28321,7 @@ impl Level {
     /// The caller must not dispatch ordinary level work between readiness and installation.
     pub fn install_registries(mut self, fence: own LevelRegistryFence) {
         let LevelRegistryFence { context: context, tables: tables, generator: generator, placer: placer, chunks: chunks, light: light } = fence
+        self.call_placer = none
         if let barrier = chunks {
             let jobs = mut self.jobs else panic("fenced chunk workers disappeared")
             assert(jobs.refresh_registry_workers(context.copy(), barrier, some(tables.copy())))
@@ -31278,6 +31399,7 @@ impl Level {
     /// clears what it holds (CAL-826). One made after reads them as it's made.
     pub fn templates_reloaded(mut self, data: Shared<Data>) {
         self.transformers = none
+        self.call_placer = none
         self.template_reloads += 1
         // The server's one service told here, before anything after the reload asks it, as its
         // generator's thread tells it too, later; it lets go once for each (CAL-1000).
@@ -31317,6 +31439,7 @@ impl Level {
     /// from them, `mob_facts`, as every `HolderSet.Named` and `is(TagKey)` of vanilla's worldgen
     /// reads the tags bound now (CAL-880). One made after is made with them.
     pub fn generators_retagged(mut self, registries: Shared<Registries>, mob_facts: MobFacts?) {
+        self.call_placer = none
         if let held = self.jobs.take() {
             var jobs = held
             jobs.retagged(registries, mob_facts)
@@ -32362,7 +32485,7 @@ impl Warding for Level {
         if block == f.block_named(String("minecraft:twisting_vines")) or block == f.block_named(String("minecraft:twisting_vines_plant")) {
             return TWISTING_VINES_FALL
         }
-        if block == f.block_named(String("minecraft:scaffolding")) {
+        if block == f.block_named(String("minecraft:scaffolding")) or f.is_scaffold(f.block(state)) {
             return SCAFFOLDING_FALL
         }
         return OTHER_CLIMBABLE_FALL
@@ -33732,6 +33855,16 @@ impl Level {
 
 impl BlockLevel for Level {
     type NoticeLevel = Level
+
+    fn counted_state(self, f: Facts, state: u32, x: i32, y: i32, z: i32) -> u32 {
+        return self.counted_at(f, state, x, y, z)
+    }
+
+    fn ask_open(mut self, f: Facts, state: u32, x: i32, y: i32, z: i32, open: bool, by: i32) -> bool {
+        if not f.calls_back(state, BLOCK_OPEN) { return false }
+        self.queue.push(QueueEntry.Callback(BlockAsk { bit: BLOCK_OPEN, x: x, y: y, z: z, state: state, amount: if open { 1.0 } else { 0.0 }, drop: some(DropAsk { breaker: if by == -1 { none } else { some(by) }, tool: none, saved: none }) }))
+        return true
+    }
 
     fn set_block_with_notice<F: FnMut(Level)>(mut self, x: i32, y: i32, z: i32, state: u32, flags: i32, limit: i32, notify: F) -> bool {
         return self.set_block_limited_with_notice(x, y, z, state, flags, limit, notify)
@@ -37684,6 +37817,10 @@ pub enum Push {
 }
 
 impl CollisionBlocks for Level {
+    fn collision_entity(self, x: i32, y: i32, z: i32) -> Tag? {
+        return self.block_entity_at(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), BlockPos { x: x, y: y, z: z })
+    }
+
     fn has_path_calls(self) -> bool {
         return self.plugin_paths != none
     }
@@ -42753,6 +42890,13 @@ impl Gateways for RoLevel {
 }
 
 impl CollisionBlocks for RoLevel {
+    fn collision_entity(self, x: i32, y: i32, z: i32) -> Tag? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.collision_entity(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
     fn claims_travel(self, kind: u32) -> bool {
         _ = kind
         return false

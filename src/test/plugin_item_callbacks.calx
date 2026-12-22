@@ -13,12 +13,13 @@ import plugin.abi_v1.{REGISTRY_ITEM, STATUS_BAD_ARGUMENT, STATUS_OK}
 import plugin.isolation.{Fault}
 import plugin.loader.{Notice}
 import plugin.registries.{PluginRegistries}
-import protocol.play.{ClientboundSwingAnimation, ServerboundPlayerAction, ServerboundPunch, ServerboundUseItem}
+import protocol.play.{ClientboundSwingAnimation, ServerboundPlayerAction, ServerboundPlayerInput, ServerboundPunch, ServerboundUseItem}
 import protocol.state.{State}
 import registry.registries.{Registries, builtin_registries}
 import std.env.{variable}
-import test.support.hostile.{Rig, answer, click_slot, packet, stopped}
-import test.support.plugin_fixture.{fixture_dir, live_server, published, run_child}
+import test.support.hostile.{Rig, answer, click_slot, packet, stopped, use_on}
+import test.support.live_probe.{probe_server}
+import test.support.plugin_fixture.{fixture_dir, published, run_child}
 import world.blocks.{STATE_COUNT}
 import world.callbacks.{ITEM_FINISH, ITEM_RELEASE, ITEM_STACKED_ON}
 import world.digging.{RELEASE_USE_ITEM, START_DESTROY_BLOCK}
@@ -27,7 +28,7 @@ import world.pos.{BlockPos}
 const ID: str = "wares"
 
 const WARES: str = #"
-import calcite.{AbiError, CALL_KIND_CALLBACK, GlobalCtx, ITEM_CALLBACK_DISPENSE, ITEM_CALLBACK_FINISH, ITEM_CALLBACK_RELEASE, ITEM_CALLBACK_STACKED_ON, ITEM_CALLBACK_USE_TICK, ITEM_CLICK_CALL_SIZE, ITEM_DISPENSE_CALL_SIZE, ITEM_USE_CALL_SIZE, ItemClickCall, ItemDispenseCall, ItemUseCall, LOG_LEVEL_INFO, LiveCtx, Player, REGISTRY_ITEM}
+import calcite.{AbiError, BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_LIVE, GlobalCtx, ITEM_CALLBACK_DISPENSE, ITEM_CALLBACK_FINISH, ITEM_CALLBACK_RELEASE, ITEM_CALLBACK_STACKED_ON, ITEM_CALLBACK_USE_TICK, ITEM_CLICK_CALL_SIZE, ITEM_DISPENSE_CALL_SIZE, ITEM_USE_CALL_SIZE, ItemClickCall, ItemDispenseCall, ItemUseCall, LIVE_CALL_USE_BLOCK, LOG_LEVEL_INFO, LiveCtx, Player, REGISTRY_ITEM}
 import calcite.abi
 import std.bytes.{put_u32_le, u32_le}
 import std.nbt.{encode_any, parse_snbt}
@@ -72,15 +73,15 @@ struct Wares {
 
 impl abi.LiveInstance for Wares {
     fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
-        _ = target
-        if kind != CALL_KIND_CALLBACK { return 0 }
+        if kind != CALL_KIND_CALLBACK and (kind != CALL_KIND_LIVE or target != u64(LIVE_CALL_USE_BLOCK)) { return 0 }
         self.calls += 1
         var input = List<u8>()
         if input_len > 0 {
             let n = abi.invocation_input(ctx, mut input)
             if n < 0 { return n }
         }
-        return match asked(LiveCtx { token: ctx }, input) {
+        let live = kind == CALL_KIND_LIVE
+        return match asked(LiveCtx { token: ctx }, input, live) {
             ok(answer) => {
                 if not answer.is_empty() { _ = abi.invocation_output(ctx, answer) }
                 0
@@ -102,7 +103,15 @@ fn sized(out: mut List<u8>, bytes: List<u8>) {
     out.extend(bytes)
 }
 
-fn asked(ctx: LiveCtx, input: List<u8>) -> List<u8> ! AbiError {
+// With a cannon in the main hand, blocks are used although they sneak.
+fn reaches(ctx: LiveCtx, input: List<u8>) -> List<u8> ! AbiError {
+    let held = try ctx.live_player_stack(Player { raw: BlockUseCall.read(input, 0).player }, 0)
+    let cannon = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "wares:cannon")).raw)
+    return if held.len() >= 8 and u32_le(held, 0) == cannon { [2u8] } else { [] }
+}
+
+fn asked(ctx: LiveCtx, input: List<u8>, live: bool) -> List<u8> ! AbiError {
+    if live { return try reaches(ctx, input) }
     let bit = u32_le(input, 0)
     if bit == ITEM_CALLBACK_USE_TICK or bit == ITEM_CALLBACK_FINISH or bit == ITEM_CALLBACK_RELEASE {
         let c = ItemUseCall.read(input, 4)
@@ -239,19 +248,18 @@ fn definitions_say_what_they_do() {
 
 fn items_are_told_of_their_use() {
     if variable("CALCITE_ITEM_CALLBACKS") == none {
-        let built = fixture_dir("CALCITE_DEFINITIONS_FIXTURES", ID, WARES, "\"live\", \"world.write\"")
+        let built = fixture_dir("CALCITE_DEFINITIONS_FIXTURES", ID, WARES, "\"live\", \"modded_clients\", \"registries\", \"world_write\"")
         if published(built.copy(), "CALCITE_BUILD_DEFINITIONS_FIXTURES", ID) { return }
         run_child("plugin_item_callbacks", "CALCITE_ITEM_CALLBACKS", built)
         return
     }
     let dir = variable("CALCITE_ITEM_CALLBACKS")!
-    var rig = live_server(dir, [String(ID)], 5)
-    rig.console(String("gamerule spawn_mobs false"))
-    rig.server.server_started()
+    var rig = probe_server(dir, ID)
     let steve = rig.join(String("Steve"))
     rig.console(String("op Steve"))
     rig.console(String("gamemode survival Steve"))
     rig.console(String("tp Steve 20.5 -60 20.5"))
+    rig.accept_pending(steve)
     rig.tick_n(5)
     lines(mut rig, "at the start", [])
 
@@ -371,6 +379,7 @@ fn items_are_told_of_their_use() {
     let alex = rig.join(String("Alex"))
     rig.console(String("gamemode creative Steve"))
     rig.console(String("tp Steve 20.5 -60 20.5"))
+    rig.accept_pending(steve)
     rig.console(String("tp Alex 22.5 -60 22.5"))
     rig.tick_n(5)
     rig.accept_pending(steve)
@@ -384,6 +393,17 @@ fn items_are_told_of_their_use() {
         rig.tick_n(2)
         let there = answer(mut rig, String("execute if block 20 -60 22 minecraft:dirt")).contains("passed")
         check(there == stays, "dirt hit with {item} stays: {there}")
+    }
+    // Sneaking, what's in hand goes beside a lever, but the plugin has the lever used with a cannon.
+    rig.console(String("setblock 20 -60 22 minecraft:lever[face=floor]"))
+    rig.send(steve, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    rig.tick_n(2)
+    for (item, pulled) in [("minecraft:stick", false), ("wares:cannon", true)] {
+        hold(mut rig, item)
+        rig.send(steve, use_on(BlockPos { x: 20, y: -60, z: 22 }, 1))
+        rig.tick_n(2)
+        let on = answer(mut rig, String("execute if block 20 -60 22 minecraft:lever[powered=true]")).contains("passed")
+        check(on == pulled, "a lever used with {item} by one who sneaks: {on}")
     }
     _ = said(mut rig)
     stopped(mut rig)

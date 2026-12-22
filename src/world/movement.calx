@@ -57,6 +57,8 @@ const SHULKER: u8 = 5
 // (CAL-392).
 const LAVA_SOURCE: u8 = 6
 const LAVA_FLOWING: u8 = 7
+// A custom block's whose shape isn't the same for all, `Facts.shapes_for`.
+const BY_WHO: u8 = 8
 
 // Per-state flags for `MovementStates.colliders`, combining empty/air, face-reach and special
 // cases into one lookup per swept block.
@@ -104,9 +106,16 @@ pub struct DirectMove {
     pub support: (i32, i32, i32)? = none
 }
 
+/// What an entity is to a custom block's `collision_for` (CAL-2676).
+pub const WHO_PLAYER: u8 = 1
+pub const WHO_ITEM: u8 = 2
+pub const WHO_MINECART: u8 = 3
+
 pub struct Mover {
     pub y: f64
     pub fall: f64
+    /// `WHO_PLAYER` and so on, or 0.
+    pub who: u8 = 0
     pub descending: bool = false
     pub walks_on_snow: bool = false
     pub falling_block: bool = false
@@ -221,6 +230,8 @@ pub struct MovementStates {
     sweep: List<u8>
     // The way each shulker box state's lid opens, its `facing`'s steps (D695).
     lids: Map<u32, (i32, i32, i32)>
+    // Each `BY_WHO` state's shape for a player, an item and a minecart.
+    by_who: Map<u32, (u32, u32, u32)>
     // Where each shape's boxes start in `boxes`, in boxes, and the boxes, six coordinates each.
     starts: List<u32>
     boxes: List<f64>
@@ -383,6 +394,7 @@ impl MovementStates {
         var kinds = List<u8>()
         var sweep = List<u8>()
         var lids = Map<u32, (i32, i32, i32)>()
+        var by_who = Map<u32, (u32, u32, u32)>()
         kinds.reserve(shapes.len())
         sweep.reserve(shapes.len())
         for s in 0..shapes.len() {
@@ -390,9 +402,16 @@ impl MovementStates {
             let block = f.block(state)
             let shape = shapes[s]
             let state_flags = f.flags(state)
-            let face = if state_flags & LARGE_COLLISION != 0 { SWEEP_FACE } else { 0u8 }
+            var face = if state_flags & LARGE_COLLISION != 0 { SWEEP_FACE } else { 0u8 }
             var kind = PLAIN
-            if block == scaffolding {
+            if let (p, i, c) = f.shapes_for(state) {
+                kind = BY_WHO
+                by_who.insert(state, (p, i, c))
+                // One of them may reach out of its block where its own doesn't.
+                face = SWEEP_FACE
+            } else if f.scaffolds(state) {
+                kind = SCAFFOLD
+            } else if block == scaffolding {
                 let distance = f.get_int(state, "distance") ?? 0
                 kind = if distance != 0 and f.get_bool(state, "bottom") { SCAFFOLD_UNSTABLE } else { SCAFFOLD }
             } else if block == powder_snow {
@@ -435,7 +454,7 @@ impl MovementStates {
             visuals.push(seen)
         }
         let interactions = interaction_shapes(f, shapes.len())
-        return MovementStates { shapes: shapes, kinds: kinds, sweep: sweep, lids: lids, starts: rows.starts, boxes: rows.boxes, factors: BlockFactors.new(f), outlines: Outlines.with_table(some(f.table.copy())), visuals: visuals, grids: grids, interactions: interactions }
+        return MovementStates { shapes: shapes, kinds: kinds, sweep: sweep, lids: lids, by_who: by_who, starts: rows.starts, boxes: rows.boxes, factors: BlockFactors.new(f), outlines: Outlines.with_table(some(f.table.copy())), visuals: visuals, grids: grids, interactions: interactions }
     }
 
     /// The boxes of `state`'s interaction shape, `getInteractionShape`, from its block's least
@@ -804,6 +823,9 @@ impl MovementStates {
         if kind == PLAIN {
             return self.shapes[usize(state)] == 0
         }
+        if kind == BY_WHO {
+            return self.shape_for(state, mover) == 0
+        }
         if kind == LAVA_SOURCE {
             return not self.on_lava(blocks, state, x, y, z, mover)
         }
@@ -833,6 +855,18 @@ impl MovementStates {
             return true
         }
         return true
+    }
+
+    // The shape of `state`, a `BY_WHO` one, for what `mover` is.
+    fn shape_for(self, state: u32, mover: Mover) -> usize {
+        let usual = self.shapes[usize(state)]
+        let (p, i, c) = self.by_who.get(state) ?? (usual, usual, usual)
+        return usize(match mover.who {
+            WHO_PLAYER => p,
+            WHO_ITEM => i,
+            WHO_MINECART => c,
+            _ => usual,
+        })
     }
 
     // Whether `mover` stands on the lava `state` at x, y, z, as `LiquidBlock.getCollisionShape`
@@ -877,6 +911,11 @@ impl MovementStates {
         if kind == MOVED {
             let (ox, oy, oz) = f.offset(state, x, z)
             self.push_boxes(mut out, shape, ox, oy, oz)
+            return out
+        }
+        if kind == BY_WHO {
+            let theirs = self.shape_for(state, mover)
+            if theirs != 0 { self.push_boxes(mut out, theirs, 0.0, 0.0, 0.0) }
             return out
         }
         if mover.placement and (kind == SCAFFOLD or kind == SCAFFOLD_UNSTABLE or kind == POWDER_SNOW) {
@@ -1981,6 +2020,10 @@ impl MovementStates {
             let (ox, oy, oz) = f.offset(state, x, z)
             return self.boxes_meet(shape, ox, oy, oz, fx, fy, fz, b, sized)
         }
+        if kind == BY_WHO {
+            let theirs = self.shape_for(state, mover)
+            return theirs != 0 and self.boxes_meet(theirs, 0.0, 0.0, 0.0, fx, fy, fz, b, sized)
+        }
         if mover.placement and (kind == SCAFFOLD or kind == SCAFFOLD_UNSTABLE or kind == POWDER_SNOW) {
             return false
         }
@@ -2084,6 +2127,11 @@ impl MovementStates {
         if kind == MOVED {
             let (ox, oy, oz) = f.offset(state, x, z)
             self.add_boxes(mut out, shape, ox, oy, oz, fx, fy, fz, b, sized)
+            return
+        }
+        if kind == BY_WHO {
+            let theirs = self.shape_for(state, mover)
+            if theirs != 0 { self.add_boxes(mut out, theirs, 0.0, 0.0, 0.0, fx, fy, fz, b, sized) }
             return
         }
         // A placement's context, `isPlacement`, as before a player's move (D698): none of
