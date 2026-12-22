@@ -1,0 +1,256 @@
+module jrt.spliterators
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, ITERATOR_SPLITERATOR, LINKED_HASH_SET, LIST, SET, SORTED_SET, SPLITERATOR_ITR}
+import jrt.iterators.{for_each_remaining, no_element}
+import jrt.vm.{Vm}
+
+// `Spliterator`. The library's goes over an iterator, or over anything it can ask for one once it
+// starts, and never splits, which Java allows any of them to do.
+
+const ORDERED: i32 = 0x10
+const DISTINCT: i32 = 0x01
+const SORTED: i32 = 0x04
+const SIZED: i32 = 0x40
+const SUBSIZED: i32 = 0x4000
+const CONCURRENT: i32 = 0x1000
+
+/// How many there are left, `i64.MAX` for nobody knows, or -1 for as many as the collection has.
+const LEFT: usize = 0
+const FEATURES: usize = 1
+
+fn over(vm: mut Vm, it: Ref, left: i64, features: i32) -> Ref {
+    let o = vm.new_object(ITERATOR_SPLITERATOR)
+    vm.put_r(o, 1, it)
+    vm.put_l(o, LEFT, left)
+    vm.put_i(o, FEATURES, features)
+    return o
+}
+
+//@ java/lang/Iterable.spliterator()Ljava/util/Spliterator;
+pub fn spliterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let o = over(mut vm, NULL, i64.MAX, 0)
+    vm.put_r(o, 0, this)
+    return o
+}
+
+//@ java/util/Collection.spliterator()Ljava/util/Spliterator;
+pub fn collection_spliterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var features = SIZED | SUBSIZED
+    if vm.is_a(this, LIST) {
+        features |= ORDERED
+    } else if vm.is_a(this, SORTED_SET) {
+        features = SIZED | DISTINCT | SORTED | ORDERED
+    } else if vm.is_a(this, SET) {
+        features = SIZED | DISTINCT | (if vm.is_a(this, LINKED_HASH_SET) { ORDERED | SUBSIZED } else { 0 })
+    }
+    let o = over(mut vm, NULL, -1, features)
+    vm.put_r(o, 0, this)
+    return o
+}
+
+//@ java/util/Spliterators.spliteratorUnknownSize(Ljava/util/Iterator;I)Ljava/util/Spliterator;
+pub fn unknown_size(vm: mut Vm, it: Ref, features: i32) -> Ref ! Thrown {
+    try vm.not_null(it)
+    return over(mut vm, it, i64.MAX, features & ~(SIZED | SUBSIZED))
+}
+
+fn sized(features: i32) -> i32 {
+    return if features & CONCURRENT == 0 { features | SIZED | SUBSIZED } else { features }
+}
+
+//@ java/util/Spliterators.spliterator(Ljava/util/Iterator;JI)Ljava/util/Spliterator;
+pub fn known_size(vm: mut Vm, it: Ref, n: i64, features: i32) -> Ref ! Thrown {
+    try vm.not_null(it)
+    return over(mut vm, it, n, sized(features))
+}
+
+//@ java/util/Spliterators.spliterator(Ljava/util/Collection;I)Ljava/util/Spliterator;
+pub fn of_collection(vm: mut Vm, c: Ref, features: i32) -> Ref ! Thrown {
+    try vm.not_null(c)
+    let o = over(mut vm, NULL, -1, sized(features))
+    vm.put_r(o, 0, c)
+    return o
+}
+
+fn of_items(vm: mut Vm, xs: own List<Ref>, features: i32) -> Ref {
+    let n = i64.wrap(xs.len())
+    let list = vm.new_list(xs)
+    let o = over(mut vm, NULL, n, features | SIZED | SUBSIZED)
+    vm.put_r(o, 0, list)
+    return o
+}
+
+//@ java/util/Spliterators.spliterator([Ljava/lang/Object;I)Ljava/util/Spliterator;
+pub fn of_array(vm: mut Vm, a: Ref, features: i32) -> Ref ! Thrown {
+    let n = try vm.array_length(a)
+    return try of_array_part(mut vm, a, 0, n, features)
+}
+
+//@ java/util/Spliterators.spliterator([Ljava/lang/Object;III)Ljava/util/Spliterator;
+pub fn of_array_part(vm: mut Vm, a: Ref, from: i32, to: i32, features: i32) -> Ref ! Thrown {
+    let n = try vm.array_length(a)
+    if from > to {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "origin({from}) > fence({to})")
+    }
+    if from < 0 or to > n {
+        fail Thrown.Bounds(if from < 0 { from } else { to }, n)
+    }
+    var xs: List<Ref> = []
+    for i in from..to {
+        xs.push(try vm.load_r(a, i))
+    }
+    return of_items(mut vm, xs, features)
+}
+
+//@ java/util/Arrays.spliterator([Ljava/lang/Object;)Ljava/util/Spliterator;
+pub fn array_spliterator(vm: mut Vm, a: Ref) -> Ref ! Thrown {
+    return try of_array(mut vm, a, ORDERED | 0x400)
+}
+
+//@ java/util/Arrays.spliterator([Ljava/lang/Object;II)Ljava/util/Spliterator;
+pub fn array_part_spliterator(vm: mut Vm, a: Ref, from: i32, to: i32) -> Ref ! Thrown {
+    return try of_array_part(mut vm, a, from, to, ORDERED | 0x400)
+}
+
+//@ java/util/Spliterators.emptySpliterator()Ljava/util/Spliterator;
+pub fn empty(vm: mut Vm) -> Ref {
+    return of_items(mut vm, [], 0)
+}
+
+/// The iterator of a `Spliterator`, which starts it. A plugin's own gives one element at a time to an
+/// object that keeps it until it's asked for.
+pub fn spliterator_iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(this, ITERATOR_SPLITERATOR) {
+        let o = vm.new_object(SPLITERATOR_ITR)
+        vm.put_r(o, 0, this)
+        return o
+    }
+    if vm.peek_r(this, 1) == NULL {
+        let from = vm.peek_r(this, 0)
+        if vm.peek_l(this, LEFT) < 0 {
+            let n = try (vm.hooks.size)(mut vm, from)
+            vm.put_l(this, LEFT, i64(n))
+        }
+        let it = try (vm.hooks.iterator)(mut vm, from)
+        vm.put_r(this, 1, it)
+    }
+    return vm.peek_r(this, 1)
+}
+
+//@ java/util/Spliterators.iterator(Ljava/util/Spliterator;)Ljava/util/Iterator;
+pub fn iterator_over(vm: mut Vm, from: Ref) -> Ref ! Thrown {
+    return try spliterator_iterator(mut vm, from)
+}
+
+//@ java/util/Spliterators$Adapter.hasNext()Z
+pub fn adapter_has_next(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    if vm.peek_i(this, 0) == 0 {
+        let from = vm.peek_r(this, 0)
+        _ = try (vm.hooks.try_advance)(mut vm, from, this)
+    }
+    return vm.peek_i(this, 0) != 0
+}
+
+//@ java/util/Spliterators$Adapter.accept(Ljava/lang/Object;)V
+pub fn adapter_accept(vm: mut Vm, this: Ref, x: Ref) {
+    vm.put_r(this, 1, x)
+    vm.put_i(this, 0, 1)
+}
+
+//@ java/util/Spliterators$Adapter.next()Ljava/lang/Object;
+pub fn adapter_next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if not try adapter_has_next(mut vm, this) {
+        fail no_element(mut vm)
+    }
+    let x = vm.peek_r(this, 1)
+    vm.put_r(this, 1, NULL)
+    vm.put_i(this, 0, 0)
+    return x
+}
+
+fn one_less(vm: mut Vm, this: Ref) {
+    let left = vm.peek_l(this, LEFT)
+    if left > 0 and left < i64.MAX {
+        vm.put_l(this, LEFT, left - 1)
+    }
+}
+
+//@ java/util/Spliterators$IteratorSpliterator.tryAdvance(Ljava/util/function/Consumer;)Z
+pub fn advance(vm: mut Vm, this: Ref, f: Ref) -> bool ! Thrown {
+    try vm.not_null(f)
+    let it = try spliterator_iterator(mut vm, this)
+    if (try (vm.hooks.has_next)(mut vm, it)) == 0 {
+        return false
+    }
+    let x = try (vm.hooks.next)(mut vm, it)
+    one_less(mut vm, this)
+    try (vm.hooks.accept)(mut vm, f, x)
+    return true
+}
+
+//@ java/util/Spliterators$IteratorSpliterator.forEachRemaining(Ljava/util/function/Consumer;)V
+//~ pausable
+pub fn give_rest(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(f)
+    let it = try spliterator_iterator(mut vm, this)
+    try for_each_remaining(mut vm, it, f)
+}
+
+//@ java/util/Spliterator.forEachRemaining(Ljava/util/function/Consumer;)V
+pub fn advance_all(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(this)
+    while (try (vm.hooks.try_advance)(mut vm, this, f)) != 0 {
+    }
+}
+
+//@ java/util/Spliterators$AbstractSpliterator.<init>(JI)V
+pub fn abstract_init(vm: mut Vm, this: Ref, left: i64, features: i32) {
+    vm.put_l(this, LEFT, left)
+    vm.put_i(this, FEATURES, if features & SIZED != 0 { features | SUBSIZED } else { features })
+}
+
+//@ java/util/Spliterators$AbstractSpliterator.estimateSize()J
+//@ java/util/Spliterators$IteratorSpliterator.estimateSize()J
+pub fn estimate(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let left = try vm.get_l(this, LEFT)
+    if left >= 0 or not vm.is_a(this, ITERATOR_SPLITERATOR) {
+        return left
+    }
+    let from = vm.peek_r(this, 0)
+    return i64(try (vm.hooks.size)(mut vm, from))
+}
+
+//@ java/util/Spliterators$AbstractSpliterator.characteristics()I
+//@ java/util/Spliterators$IteratorSpliterator.characteristics()I
+pub fn features_of(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, FEATURES)
+}
+
+//@ java/util/Spliterators$AbstractSpliterator.trySplit()Ljava/util/Spliterator;
+//@ java/util/Spliterators$IteratorSpliterator.trySplit()Ljava/util/Spliterator;
+pub fn cannot_split(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return NULL
+}
+
+//@ java/util/Spliterator.hasCharacteristics(I)Z
+pub fn has_features(vm: mut Vm, this: Ref, wanted: i32) -> bool ! Thrown {
+    return (try (vm.hooks.spliterator_features)(mut vm, this)) & wanted == wanted
+}
+
+//@ java/util/Spliterator.getExactSizeIfKnown()J
+pub fn exact_size(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    if not try has_features(mut vm, this, SIZED) {
+        return -1
+    }
+    return try (vm.hooks.estimate_size)(mut vm, this)
+}
+
+//@ java/util/Spliterator.getComparator()Ljava/util/Comparator;
+pub fn no_order(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    fail Thrown.Ex(vm.new_object(ILLEGAL_STATE_EXCEPTION))
+}

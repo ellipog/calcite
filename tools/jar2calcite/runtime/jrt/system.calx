@@ -1,0 +1,550 @@
+module jrt.system
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IOEXCEPTION, NULL_POINTER_EXCEPTION, PROCESS_HANDLE_IMPL, PROPERTIES, RUNTIME, RUNTIME_VERSION, STRING, SYSTEM, UNSATISFIED_LINK_ERROR, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.data.{Data}
+import jrt.iterators.{array_items}
+import jrt.jobs.{uncaught}
+import jrt.lists.{fixed_list}
+import jrt.maps.{unmodifiable_map}
+import jrt.object.{box_int, new_table, table_put, table_remove}
+import jrt.optionals.{empty}
+import jrt.properties
+import jrt.streams_io.{new_input}
+import jrt.threads.{thread_is_alive, thread_join, thread_start}
+import jrt.vm.{Vm}
+
+// What `System`, `Runtime` and `ProcessHandle` say about where a plugin runs, and what they won't do for
+// one: Calcite runs no other programs and no machine code for a plugin.
+
+// Properties, which are a real `Properties` once the plugin asks for them all or sets one.
+
+// What a plugin's Java 25 says it is on a Linux server.
+const PROPERTIES_THERE: [(str, str); 22] = [
+    ("java.version", "25.0.1"),
+    ("java.specification.version", "25"),
+    ("java.vm.specification.version", "25"),
+    ("java.class.version", "69.0"),
+    ("java.vendor", "Calcite"),
+    ("java.vm.vendor", "Calcite"),
+    ("java.vm.name", "Calcite"),
+    ("java.io.tmpdir", "/tmp"),
+    ("os.name", "Linux"),
+    ("os.arch", "amd64"),
+    ("os.version", "unknown"),
+    ("file.separator", "/"),
+    ("path.separator", ":"),
+    ("line.separator", "\n"),
+    ("user.dir", "."),
+    ("file.encoding", "UTF-8"),
+    ("native.encoding", "UTF-8"),
+    ("sun.jnu.encoding", "UTF-8"),
+    ("stdout.encoding", "UTF-8"),
+    ("stderr.encoding", "UTF-8"),
+    ("user.language", "en"),
+    ("user.name", "calcite"),
+]
+
+fn new_properties(vm: mut Vm) -> Ref ! Thrown {
+    let o = vm.new_object(PROPERTIES)
+    try properties.init(mut vm, o)
+    for (name, value) in PROPERTIES_THERE {
+        let k = vm.new_text(String(name))
+        let v = vm.new_text(String(value))
+        _ = try table_put(mut vm, o, k, v)
+    }
+    return o
+}
+
+//@ java/lang/System.getProperties()Ljava/util/Properties;
+pub fn all_properties(vm: mut Vm) -> Ref ! Thrown {
+    let holder = vm.single(SYSTEM)
+    if vm.peek_r(holder, 0) == NULL {
+        let made = try new_properties(mut vm)
+        vm.put_r(holder, 0, made)
+    }
+    return vm.peek_r(holder, 0)
+}
+
+//@ java/lang/System.setProperties(Ljava/util/Properties;)V
+pub fn set_properties(vm: mut Vm, given: Ref) ! Thrown {
+    let now = if given == NULL { try new_properties(mut vm) } else { given }
+    let holder = vm.single(SYSTEM)
+    vm.put_r(holder, 0, now)
+}
+
+fn check_name(vm: mut Vm, name: Ref) -> String ! Thrown {
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "key can't be null")
+    }
+    let text = try vm.text(name)
+    if text.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "key can't be empty")
+    }
+    return text
+}
+
+//@ java/lang/System.getProperty(Ljava/lang/String;)Ljava/lang/String;
+pub fn get_property(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = try check_name(mut vm, name)
+    let all = vm.peek_r(vm.single(SYSTEM), 0)
+    if all != NULL {
+        return try properties.get_property(mut vm, all, name)
+    }
+    let known = PROPERTIES_THERE.find(|p| text == p.0) else return NULL
+    return vm.new_text(String(known.1))
+}
+
+//@ java/lang/System.getProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+pub fn get_property_or(vm: mut Vm, name: Ref, other: Ref) -> Ref ! Thrown {
+    let had = try get_property(mut vm, name)
+    return if had == NULL { other } else { had }
+}
+
+//@ java/lang/System.setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+pub fn set_property(vm: mut Vm, name: Ref, value: Ref) -> Ref ! Thrown {
+    _ = try check_name(mut vm, name)
+    try vm.not_null(value)
+    let all = try all_properties(mut vm)
+    let had = try table_put(mut vm, all, name, value)
+    return try vm.cast(had, STRING)
+}
+
+//@ java/lang/System.clearProperty(Ljava/lang/String;)Ljava/lang/String;
+pub fn clear_property(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    _ = try check_name(mut vm, name)
+    let all = try all_properties(mut vm)
+    let had = try table_remove(mut vm, all, name)
+    return try vm.cast(had, STRING)
+}
+
+// The environment. A plugin can't see the server's, so nothing is set.
+
+//@ java/lang/System.getenv(Ljava/lang/String;)Ljava/lang/String;
+pub fn get_env(vm: Vm, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(name)
+    return NULL
+}
+
+//@ java/lang/System.getenv()Ljava/util/Map;
+pub fn all_env(vm: mut Vm) -> Ref ! Thrown {
+    let map = new_table(mut vm, HASH_MAP, false)
+    return try unmodifiable_map(mut vm, map)
+}
+
+/// What's typed there goes to the server, so a plugin that reads it finds it at its end.
+//@ java/lang/System.in:Ljava/io/InputStream;
+pub fn standard_input(vm: mut Vm) -> Ref {
+    let holder = vm.single(SYSTEM)
+    if vm.peek_r(holder, 1) == NULL {
+        let made = new_input(mut vm, [])
+        vm.put_r(holder, 1, made)
+    }
+    return vm.peek_r(holder, 1)
+}
+
+/// None of these is there on a server whose output goes to a file or another program, or in Java 25.
+//@ java/lang/System.console()Ljava/io/Console;
+//@ java/lang/System.inheritedChannel()Ljava/nio/channels/Channel;
+//@ java/lang/System.getSecurityManager()Ljava/lang/SecurityManager;
+pub fn nothing_there() -> Ref {
+    return NULL
+}
+
+//@ java/lang/System.setSecurityManager(Ljava/lang/SecurityManager;)V
+pub fn no_security_manager(vm: mut Vm, _manager: Ref) ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Setting a Security Manager is not supported")
+}
+
+// Machine code. A plugin that has a way without it goes on with that when this throws.
+
+//@ java/lang/System.loadLibrary(Ljava/lang/String;)V
+pub fn load_library(vm: mut Vm, name: Ref) ! Thrown {
+    let wanted = try vm.text(name)
+    fail vm.raise(UNSATISFIED_LINK_ERROR, "no {wanted} in java.library.path: /usr/java/packages/lib:/usr/lib64:/lib64:/lib:/usr/lib")
+}
+
+//@ java/lang/System.load(Ljava/lang/String;)V
+pub fn load_file(vm: mut Vm, path: Ref) ! Thrown {
+    let wanted = try vm.text(path)
+    fail vm.raise(UNSATISFIED_LINK_ERROR, if wanted.starts_with("/") { "Can't load library: {wanted}" } else { "Expecting an absolute path of the library: {wanted}" })
+}
+
+//@ java/lang/Runtime.loadLibrary(Ljava/lang/String;)V
+pub fn runtime_load_library(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    try vm.not_null(this)
+    try load_library(mut vm, name)
+}
+
+//@ java/lang/Runtime.load(Ljava/lang/String;)V
+pub fn runtime_load(vm: mut Vm, this: Ref, path: Ref) ! Thrown {
+    try vm.not_null(this)
+    try load_file(mut vm, path)
+}
+
+//@ java/lang/System.mapLibraryName(Ljava/lang/String;)Ljava/lang/String;
+pub fn library_file(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let wanted = try vm.text(name)
+    return vm.new_text("lib{wanted}.so")
+}
+
+// `Runtime`.
+
+/// The most memory a plugin can have.
+const MEMORY: i64 = 268435456
+/// About how much an object takes, with what's in it.
+const OBJECT: i64 = 128
+
+//@ java/lang/Runtime.getRuntime()Ljava/lang/Runtime;
+pub fn get_runtime(vm: mut Vm) -> Ref {
+    return vm.single(RUNTIME)
+}
+
+/// A plugin runs on one thread, however many the server has.
+//@ java/lang/Runtime.availableProcessors()I
+pub fn processors(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return 1
+}
+
+//@ java/lang/Runtime.maxMemory()J
+//@ java/lang/Runtime.totalMemory()J
+pub fn max_memory(vm: Vm, this: Ref) -> i64 ! Thrown {
+    try vm.not_null(this)
+    return MEMORY
+}
+
+/// Worked out from how many objects there are.
+//@ java/lang/Runtime.freeMemory()J
+pub fn free_memory(vm: Vm, this: Ref) -> i64 ! Thrown {
+    try vm.not_null(this)
+    let used = i64.wrap(vm.live_count()) * OBJECT
+    return if used > MEMORY { 0 } else { MEMORY - used }
+}
+
+//@ java/lang/Runtime.gc()V
+pub fn runtime_gc(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+// Hooks for when the server stops, which run once the plugin is disabled: that's when this ends.
+
+fn hooks_of(vm: mut Vm) -> List<Ref> {
+    let holder = vm.single(RUNTIME)
+    if let Refs(xs) = vm.objects[usize(holder.id)].data {
+        return xs.copy()
+    }
+    return []
+}
+
+fn put_hooks(vm: mut Vm, hooks: own List<Ref>) {
+    let holder = vm.single(RUNTIME)
+    vm.objects[usize(holder.id)].data = Data.Refs(hooks)
+}
+
+fn check_running(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if vm.peek_i(vm.single(RUNTIME), 0) != 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Shutdown in progress")
+    }
+}
+
+//@ java/lang/Runtime.addShutdownHook(Ljava/lang/Thread;)V
+pub fn add_hook(vm: mut Vm, this: Ref, hook: Ref) ! Thrown {
+    try check_running(mut vm, this)
+    try vm.not_null(hook)
+    var hooks = hooks_of(mut vm)
+    if hooks.contains(hook) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Hook previously registered")
+    }
+    if try thread_is_alive(vm, hook) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Hook already running")
+    }
+    hooks.push(hook)
+    put_hooks(mut vm, hooks)
+}
+
+//@ java/lang/Runtime.removeShutdownHook(Ljava/lang/Thread;)Z
+pub fn remove_hook(vm: mut Vm, this: Ref, hook: Ref) -> bool ! Thrown {
+    try check_running(mut vm, this)
+    try vm.not_null(hook)
+    var hooks = hooks_of(mut vm)
+    let at = hooks.position(|h| h == hook) else return false
+    _ = hooks.remove(at)
+    put_hooks(mut vm, hooks)
+    return true
+}
+
+/// Runs them all, each to its end, once the plugin is disabled.
+//~ boundary
+pub fn run_hooks(vm: mut Vm) {
+    let hooks = hooks_of(mut vm)
+    if hooks.is_empty() {
+        return
+    }
+    let holder = vm.single(RUNTIME)
+    vm.put_i(holder, 0, 1)
+    let hidden = vm.pin()
+    for hook in hooks {
+        // One the plugin started itself meanwhile runs already.
+        if let err(e) = thread_start(mut vm, hook) {
+            uncaught(mut vm, hook, e)
+        }
+    }
+    for hook in hooks {
+        if let err(e) = thread_join(mut vm, hook) {
+            uncaught(mut vm, hook, e)
+        }
+    }
+    vm.unpin(hidden)
+    vm.put_i(holder, 0, 0)
+    put_hooks(mut vm, [])
+}
+
+// `Runtime.Version`. Its payload is its numbers.
+
+const VERSION: [i32; 3] = [25, 0, 1]
+
+//@ java/lang/Runtime.version()Ljava/lang/Runtime$Version;
+pub fn version(vm: mut Vm) -> Ref {
+    let o = vm.single(RUNTIME_VERSION)
+    vm.objects[usize(o.id)].data = Data.Ints(VERSION.to_list())
+    return o
+}
+
+fn version_part(vm: Vm, this: Ref, at: usize) -> i32 ! Thrown {
+    try vm.not_null(this)
+    if let Ints(xs) = vm.objects[usize(this.id)].data {
+        return if at < xs.len() { xs[at] } else { 0 }
+    }
+    return 0
+}
+
+//@ java/lang/Runtime$Version.feature()I
+//@ java/lang/Runtime$Version.major()I
+pub fn version_feature(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try version_part(vm, this, 0)
+}
+
+//@ java/lang/Runtime$Version.interim()I
+//@ java/lang/Runtime$Version.minor()I
+pub fn version_interim(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try version_part(vm, this, 1)
+}
+
+//@ java/lang/Runtime$Version.update()I
+//@ java/lang/Runtime$Version.security()I
+pub fn version_update(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try version_part(vm, this, 2)
+}
+
+//@ java/lang/Runtime$Version.patch()I
+pub fn version_patch(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try version_part(vm, this, 3)
+}
+
+//@ java/lang/Runtime$Version.version()Ljava/util/List;
+pub fn version_numbers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var out: List<Ref> = []
+    for n in VERSION {
+        out.push(box_int(mut vm, n))
+    }
+    return try fixed_list(mut vm, out)
+}
+
+//@ java/lang/Runtime$Version.pre()Ljava/util/Optional;
+//@ java/lang/Runtime$Version.build()Ljava/util/Optional;
+//@ java/lang/Runtime$Version.optional()Ljava/util/Optional;
+pub fn version_nothing(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return empty(mut vm)
+}
+
+//@ java/lang/Runtime$Version.toString()Ljava/lang/String;
+pub fn version_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_text(VERSION.map(|n| "{n}").join("."))
+}
+
+// `ProcessHandle`: the server's own, which has no number a plugin could do anything with.
+
+//@ java/lang/ProcessHandle.current()Ljava/lang/ProcessHandle;
+pub fn own_process(vm: mut Vm) -> Ref {
+    return vm.single(PROCESS_HANDLE_IMPL)
+}
+
+//@ java/lang/ProcessHandleImpl.pid()J
+pub fn process_id(vm: Vm, this: Ref) -> i64 ! Thrown {
+    try vm.not_null(this)
+    return 1
+}
+
+//@ java/lang/ProcessHandleImpl.isAlive()Z
+pub fn process_is_alive(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ java/lang/ProcessHandleImpl.toString()Ljava/lang/String;
+pub fn describe_process(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = try process_id(vm, this)
+    return vm.new_text("{id}")
+}
+
+// `ProcessBuilder`, which has everything but a program to start. refs: the command, a List, the folder
+// it would run in and its environment. prims: whether its errors would go with the rest.
+
+const COMMAND: usize = 0
+const FOLDER: usize = 1
+const ENVIRONMENT: usize = 2
+
+fn cannot_run(vm: mut Vm, command: List<Ref>) -> Thrown {
+    let first = if command.is_empty() { String() } else { match vm.text(command[0]) {
+        ok(text) => text,
+        err(_) => String(),
+    } }
+    return vm.raise(IOEXCEPTION, "Cannot run program \"{first}\": Calcite runs no other programs for a plugin")
+}
+
+//@ java/lang/ProcessBuilder.<init>([Ljava/lang/String;)V
+pub fn builder_init(vm: mut Vm, this: Ref, command: Ref) ! Thrown {
+    let words = try array_items(vm, command)
+    let list = vm.new_list(words)
+    vm.put_r(this, COMMAND, list)
+}
+
+//@ java/lang/ProcessBuilder.<init>(Ljava/util/List;)V
+pub fn builder_init_list(vm: mut Vm, this: Ref, command: Ref) ! Thrown {
+    try vm.not_null(command)
+    vm.put_r(this, COMMAND, command)
+}
+
+//@ java/lang/ProcessBuilder.command()Ljava/util/List;
+pub fn builder_command(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, COMMAND)
+}
+
+//@ java/lang/ProcessBuilder.command([Ljava/lang/String;)Ljava/lang/ProcessBuilder;
+pub fn builder_set_command(vm: mut Vm, this: Ref, command: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try builder_init(mut vm, this, command)
+    return this
+}
+
+//@ java/lang/ProcessBuilder.command(Ljava/util/List;)Ljava/lang/ProcessBuilder;
+pub fn builder_set_command_list(vm: mut Vm, this: Ref, command: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try builder_init_list(mut vm, this, command)
+    return this
+}
+
+//@ java/lang/ProcessBuilder.directory()Ljava/io/File;
+pub fn builder_folder(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, FOLDER)
+}
+
+//@ java/lang/ProcessBuilder.directory(Ljava/io/File;)Ljava/lang/ProcessBuilder;
+pub fn builder_set_folder(vm: mut Vm, this: Ref, folder: Ref) -> Ref ! Thrown {
+    try vm.set_r(this, FOLDER, folder)
+    return this
+}
+
+//@ java/lang/ProcessBuilder.environment()Ljava/util/Map;
+pub fn builder_environment(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_r(this, ENVIRONMENT)) == NULL {
+        let map = new_table(mut vm, HASH_MAP, false)
+        vm.put_r(this, ENVIRONMENT, map)
+    }
+    return vm.peek_r(this, ENVIRONMENT)
+}
+
+//@ java/lang/ProcessBuilder.redirectErrorStream()Z
+pub fn builder_joins(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) != 0
+}
+
+//@ java/lang/ProcessBuilder.redirectErrorStream(Z)Ljava/lang/ProcessBuilder;
+pub fn builder_set_joins(vm: mut Vm, this: Ref, joins: bool) -> Ref ! Thrown {
+    try vm.set_i(this, 0, if joins { 1 } else { 0 })
+    return this
+}
+
+//@ java/lang/ProcessBuilder.inheritIO()Ljava/lang/ProcessBuilder;
+pub fn builder_inherit(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return this
+}
+
+//@ java/lang/ProcessBuilder.start()Ljava/lang/Process;
+pub fn builder_start(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let list = try vm.get_r(this, COMMAND)
+    let a = try (vm.hooks.to_array)(mut vm, list)
+    let words = try array_items(vm, a)
+    if words.is_empty() {
+        fail Thrown.Bounds(0, 0)
+    }
+    fail cannot_run(mut vm, words)
+}
+
+//@ java/lang/Runtime.exec(Ljava/lang/String;)Ljava/lang/Process;
+pub fn exec(vm: mut Vm, this: Ref, command: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = try vm.text(command)
+    if text.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Empty command")
+    }
+    var words: List<Ref> = []
+    for w in text.split_whitespace() {
+        words.push(vm.new_text(w.copy()))
+    }
+    fail cannot_run(mut vm, words)
+}
+
+//@ java/lang/Runtime.exec([Ljava/lang/String;)Ljava/lang/Process;
+pub fn exec_words(vm: mut Vm, this: Ref, command: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let words = try array_items(vm, command)
+    fail cannot_run(mut vm, words)
+}
+
+// Nothing makes a `Process`, so whatever a plugin asks of one, it asks of null.
+
+//@ java/lang/Process.waitFor()I
+//@ java/lang/Process.exitValue()I
+pub fn no_process_int(_this: Ref) -> i32 ! Thrown {
+    fail Thrown.NullPointer
+}
+
+//@ java/lang/Process.waitFor(JLjava/util/concurrent/TimeUnit;)Z
+pub fn no_process_wait(_this: Ref, _n: i64, _unit: Ref) -> bool ! Thrown {
+    fail Thrown.NullPointer
+}
+
+//@ java/lang/Process.isAlive()Z
+pub fn no_process_alive(_this: Ref) -> bool ! Thrown {
+    fail Thrown.NullPointer
+}
+
+//@ java/lang/Process.pid()J
+pub fn no_process_id(_this: Ref) -> i64 ! Thrown {
+    fail Thrown.NullPointer
+}
+
+//@ java/lang/Process.getInputStream()Ljava/io/InputStream;
+//@ java/lang/Process.getErrorStream()Ljava/io/InputStream;
+//@ java/lang/Process.getOutputStream()Ljava/io/OutputStream;
+//@ java/lang/Process.inputReader()Ljava/io/BufferedReader;
+//@ java/lang/Process.errorReader()Ljava/io/BufferedReader;
+//@ java/lang/Process.outputWriter()Ljava/io/BufferedWriter;
+//@ java/lang/Process.destroyForcibly()Ljava/lang/Process;
+//@ java/lang/Process.toHandle()Ljava/lang/ProcessHandle;
+//@ java/lang/Process.onExit()Ljava/util/concurrent/CompletableFuture;
+pub fn no_process(_this: Ref) -> Ref ! Thrown {
+    fail Thrown.NullPointer
+}
+
+//@ java/lang/Process.destroy()V
+pub fn no_process_end(_this: Ref) ! Thrown {
+    fail Thrown.NullPointer
+}

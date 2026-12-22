@@ -1,0 +1,522 @@
+module jrt.bundles
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chars.{from_units, give}
+import jrt.charsets.{units_of as text_units}
+import jrt.classes.{BUNDLE_CONTROL, HASH_MAP, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, MISSING_RESOURCE_EXCEPTION, PROPERTY_RESOURCE_BUNDLE, RESOURCE_BUNDLE, STRING}
+import jrt.data.{Data, Items}
+import jrt.iterators.{enumeration}
+import jrt.lists.{unmodifiable_list}
+import jrt.locales.{bundle_locales, default_locale, locale_equals, locale_suffix, locale_text}
+import jrt.object.{new_table, table_entries, table_get, table_put}
+import jrt.properties.{read_properties}
+import jrt.streams_io.{drain, read_text}
+import jrt.throwable.{init_cause, init_message}
+import jrt.vm.{Vm, absent}
+
+// `ResourceBundle` and the properties files it reads from the plugin's jar. refs: the bundle it falls
+// back on, its name and its locale. A `PropertyResourceBundle` also has a HashMap of what it says.
+
+const PARENT: usize = 0
+const NAME: usize = 1
+const LOCALE_AT: usize = 2
+const LOOKUP: usize = 3
+
+//@ java/util/ResourceBundle.<init>()V
+//@ java/util/ResourceBundle$Control.<init>()V
+pub fn init(_this: Ref) {
+}
+
+//@ java/util/ResourceBundle.setParent(Ljava/util/ResourceBundle;)V
+pub fn set_parent(vm: mut Vm, this: Ref, parent: Ref) ! Thrown {
+    try vm.set_r(this, PARENT, parent)
+}
+
+//@ java/util/ResourceBundle.getLocale()Ljava/util/Locale;
+pub fn get_locale(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, LOCALE_AT)
+}
+
+//@ java/util/ResourceBundle.getBaseBundleName()Ljava/lang/String;
+pub fn get_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+// Reading one.
+
+fn fill(vm: mut Vm, this: Ref, units: List<u16>) ! Thrown {
+    let pairs = read_properties(units) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Malformed \\uxxxx encoding.")
+    let map = new_table(mut vm, HASH_MAP, false)
+    for (key, value) in pairs {
+        let k = give(mut vm, from_units(key.copy()))
+        let v = give(mut vm, from_units(value.copy()))
+        _ = try table_put(mut vm, map, k, v)
+    }
+    vm.put_r(this, LOOKUP, map)
+}
+
+// A file of properties is UTF-8, or Latin-1 if it can't be.
+fn file_units(bytes: List<u8>) -> List<u16> {
+    if let text = String.from_utf8(bytes.copy()) {
+        return text_units(text)
+    }
+    return bytes.map(|b| u16(b))
+}
+
+//@ java/util/PropertyResourceBundle.<init>(Ljava/io/InputStream;)V
+pub fn init_stream(vm: mut Vm, this: Ref, stream: Ref) ! Thrown {
+    try vm.not_null(stream)
+    let bytes = try drain(mut vm, stream)
+    try fill(mut vm, this, file_units(bytes.map(|b| u8.wrap(b))))
+}
+
+//@ java/util/PropertyResourceBundle.<init>(Ljava/io/Reader;)V
+pub fn init_reader(vm: mut Vm, this: Ref, reader: Ref) ! Thrown {
+    try vm.not_null(reader)
+    let text = try read_text(mut vm, reader)
+    try fill(mut vm, this, text_units(text))
+}
+
+// What's in one.
+
+//@ java/util/PropertyResourceBundle.handleGetObject(Ljava/lang/String;)Ljava/lang/Object;
+pub fn property_object(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(key)
+    let map = try vm.get_r(this, LOOKUP)
+    return try table_get(mut vm, map, key)
+}
+
+fn missing(vm: mut Vm, message: String, class: String, key: String) -> Thrown {
+    let e = vm.new_throwable(MISSING_RESOURCE_EXCEPTION, message)
+    let c = vm.new_text(class.copy())
+    let k = vm.new_text(key.copy())
+    vm.put_r(e, MISSING_CLASS, c)
+    vm.put_r(e, MISSING_KEY, k)
+    return Thrown.Ex(e)
+}
+
+/// Where a `MissingResourceException` keeps its class and its key, after what every exception has.
+const MISSING_CLASS: usize = 3
+const MISSING_KEY: usize = 4
+
+//@ java/util/MissingResourceException.<init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+pub fn missing_init(vm: mut Vm, this: Ref, message: Ref, class: Ref, key: Ref) {
+    init_message(mut vm, this, message)
+    vm.put_r(this, MISSING_CLASS, class)
+    vm.put_r(this, MISSING_KEY, key)
+}
+
+//@ java/util/MissingResourceException.getClassName()Ljava/lang/String;
+pub fn missing_class(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, MISSING_CLASS)
+}
+
+//@ java/util/MissingResourceException.getKey()Ljava/lang/String;
+pub fn missing_key(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, MISSING_KEY)
+}
+
+// The value of `key` in a bundle or the ones it falls back on, or null.
+fn looked_up(vm: mut Vm, first: Ref, key: Ref) -> Ref ! Thrown {
+    var at = first
+    while at != NULL {
+        let value = try (vm.hooks.bundle_object)(mut vm, at, key)
+        if value != NULL {
+            return value
+        }
+        at = vm.peek_r(at, PARENT)
+    }
+    return NULL
+}
+
+//@ java/util/ResourceBundle.getObject(Ljava/lang/String;)Ljava/lang/Object;
+pub fn get_object(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(key)
+    let value = try looked_up(mut vm, this, key)
+    if value == NULL {
+        let class = vm.class_name(try vm.class_of(this))
+        let wanted = try vm.text(key)
+        fail missing(mut vm, "Can't find resource for bundle {class}, key {wanted}", class, wanted)
+    }
+    return value
+}
+
+//@ java/util/ResourceBundle.getString(Ljava/lang/String;)Ljava/lang/String;
+pub fn get_string(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try vm.cast(try get_object(mut vm, this, key), STRING)
+}
+
+//@ java/util/ResourceBundle.getStringArray(Ljava/lang/String;)[Ljava/lang/String;
+pub fn get_string_array(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let value = try get_object(mut vm, this, key)
+    let class = vm.class_named("[Ljava/lang/String;")
+    return try vm.cast(value, class)
+}
+
+//@ java/util/ResourceBundle.containsKey(Ljava/lang/String;)Z
+pub fn contains_key(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(key)
+    return (try looked_up(mut vm, this, key)) != NULL
+}
+
+// The keys of one bundle alone. A plugin's own says them, and the ones it falls back on, in `getKeys`.
+fn own_keys(vm: mut Vm, of: Ref) -> List<Ref> ! Thrown {
+    if vm.is_a(of, PROPERTY_RESOURCE_BUNDLE) {
+        return (try table_entries(vm, vm.peek_r(of, LOOKUP))).map(|e| e.0)
+    }
+    let e = try (vm.hooks.bundle_keys)(mut vm, of)
+    var out: List<Ref> = []
+    while (try (vm.hooks.has_more)(mut vm, e)) != 0 {
+        out.push(try (vm.hooks.next_element)(mut vm, e))
+    }
+    return out
+}
+
+// Every key, its own first, each once.
+fn all_keys(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let found = new_table(mut vm, HASH_MAP, true)
+    var at = this
+    while at != NULL {
+        for key in try own_keys(mut vm, at) {
+            _ = try table_put(mut vm, found, key, NULL)
+        }
+        at = vm.peek_r(at, PARENT)
+    }
+    return found
+}
+
+//@ java/util/ResourceBundle.keySet()Ljava/util/Set;
+pub fn key_set(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let found = try all_keys(mut vm, this)
+    let set = new_table(mut vm, HASH_SET, false)
+    for (key, _) in try table_entries(vm, found) {
+        _ = try table_put(mut vm, set, key, NULL)
+    }
+    return set
+}
+
+//@ java/util/ResourceBundle.getKeys()Ljava/util/Enumeration;
+pub fn get_keys(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let found = try all_keys(mut vm, this)
+    let keys = (try table_entries(vm, found)).map(|e| e.0)
+    let list = vm.new_list(keys)
+    return try enumeration(mut vm, list)
+}
+
+// Finding one.
+
+fn bundle_name(vm: Vm, base: String, locale: Ref) -> String ! Thrown {
+    let end = try locale_suffix(vm, locale)
+    return if end.is_empty() { base.copy() } else { "{base}_{end}" }
+}
+
+fn file_name(name: String, kind: String) -> String {
+    return "{name.replace(".", "/")}.{kind}"
+}
+
+// The bundle a properties file in the plugin's jar has, or null.
+fn from_file(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let path = file_name(name, "properties")
+    var bytes: List<u8> = []
+    if let found = vm.resources.find(path) {
+        bytes = found.copy()
+    } else {
+        // Java looks for a class by this name first. The converter would have to make one.
+        let class = name.replace(".", "/")
+        if vm.classes.any(|c| c.name == class) {
+            return try absent<Ref>(mut vm, "java/util/ResourceBundle.getBundle of a class")
+        }
+        return NULL
+    }
+    let made = vm.new_object(PROPERTY_RESOURCE_BUNDLE)
+    try fill(mut vm, made, file_units(bytes))
+    return made
+}
+
+// Goes through what can be there for a locale, the closest first, and gives the closest, with each
+// falling back on the next. `cause` gets what a plugin's own control threw.
+fn chain(vm: mut Vm, base: Ref, locale: Ref, loader: Ref, control: Ref, cause: mut List<Ref>) -> Ref ! Thrown {
+    let name = try vm.text(base)
+    var all: List<Ref> = []
+    var formats: List<Ref> = [NULL]
+    if control == NULL {
+        all = try bundle_locales(mut vm, locale)
+    } else {
+        let list = try (vm.hooks.bundle_locales)(mut vm, control, base, locale)
+        all = try collected(mut vm, list)
+        let looked_for = try (vm.hooks.bundle_formats)(mut vm, control, base)
+        formats = try collected(mut vm, looked_for)
+    }
+    var first = NULL
+    var last = NULL
+    for at in all {
+        var bundle = NULL
+        for format in formats {
+            if control == NULL {
+                let file = try bundle_name(vm, name, at)
+                bundle = try from_file(mut vm, file)
+            } else {
+                match (vm.hooks.new_bundle)(mut vm, control, base, at, format, loader, 0) {
+                    ok(made) => bundle = made,
+                    err(e) => cause.push(try vm.landed(e)),
+                }
+            }
+            if bundle != NULL {
+                break
+            }
+        }
+        if bundle == NULL {
+            continue
+        }
+        vm.put_r(bundle, NAME, base)
+        vm.put_r(bundle, LOCALE_AT, at)
+        if first == NULL {
+            first = bundle
+        } else {
+            vm.put_r(last, PARENT, bundle)
+        }
+        last = bundle
+    }
+    return first
+}
+
+fn collected(vm: mut Vm, list: Ref) -> List<Ref> ! Thrown {
+    try vm.not_null(list)
+    let a = try (vm.hooks.to_array)(mut vm, list)
+    var out: List<Ref> = []
+    for i in 0..try vm.array_length(a) {
+        out.push(try vm.load_r(a, i))
+    }
+    return out
+}
+
+fn find_bundle(vm: mut Vm, base: Ref, given: Ref, loader: Ref, control: Ref) -> Ref ! Thrown {
+    try vm.not_null(base)
+    let locale = if given == NULL { try default_locale(mut vm) } else { given }
+    let name = try vm.text(base)
+    let wanted = try locale_text(vm, locale)
+    let key = "{name}\n{wanted}\n{loader.id}"
+    // Java keeps every bundle it has found, and only looks once.
+    let holder = vm.single(RESOURCE_BUNDLE)
+    var known: List<Ref> = []
+    if let Items(xs) = vm.objects[usize(holder.id)].data {
+        known = xs.list.copy()
+    }
+    var i: usize = 0
+    while i < known.len() {
+        if (try vm.text(known[i])) == key {
+            return known[i + 1]
+        }
+        i += 2
+    }
+    var cause: List<Ref> = []
+    var root = NULL
+    var found = NULL
+    var target = locale
+    while target != NULL {
+        found = try chain(mut vm, base, target, loader, control, mut cause)
+        if found != NULL {
+            let whose = vm.peek_r(found, LOCALE_AT)
+            if not (try locale_text(vm, whose)).is_empty() or (try locale_equals(vm, whose, locale)) {
+                break
+            }
+            if root == NULL {
+                root = found
+            }
+            found = NULL
+        }
+        target = if control == NULL { try fallback(mut vm, target) } else { try (vm.hooks.bundle_fallback)(mut vm, control, base, target) }
+    }
+    if found == NULL {
+        found = root
+    }
+    if found == NULL {
+        let e = missing(mut vm, "Can't find bundle for base name {name}, locale {wanted}", "{name}_{wanted}", String())
+        if let Ex(o) = e {
+            if not cause.is_empty() {
+                _ = try init_cause(mut vm, o, cause[0])
+            }
+        }
+        fail e
+    }
+    let kept = vm.new_text(key)
+    known.extend([kept, found])
+    vm.objects[usize(holder.id)].data = Data.Items(Items { list: known })
+    return found
+}
+
+// The server's own locale, for one that has nothing, or null if that was it.
+fn fallback(vm: mut Vm, locale: Ref) -> Ref ! Thrown {
+    let ours = try default_locale(mut vm)
+    return if try locale_equals(vm, ours, locale) { NULL } else { ours }
+}
+
+//@ java/util/ResourceBundle.getBundle(Ljava/lang/String;)Ljava/util/ResourceBundle;
+pub fn get_bundle(vm: mut Vm, base: Ref) -> Ref ! Thrown {
+    return try find_bundle(mut vm, base, NULL, NULL, NULL)
+}
+
+//@ java/util/ResourceBundle.getBundle(Ljava/lang/String;Ljava/util/Locale;)Ljava/util/ResourceBundle;
+pub fn get_bundle_in(vm: mut Vm, base: Ref, locale: Ref) -> Ref ! Thrown {
+    try vm.not_null(locale)
+    return try find_bundle(mut vm, base, locale, NULL, NULL)
+}
+
+//@ java/util/ResourceBundle.getBundle(Ljava/lang/String;Ljava/util/Locale;Ljava/lang/ClassLoader;)Ljava/util/ResourceBundle;
+pub fn get_bundle_from(vm: mut Vm, base: Ref, locale: Ref, loader: Ref) -> Ref ! Thrown {
+    try vm.not_null(locale)
+    try vm.not_null(loader)
+    return try find_bundle(mut vm, base, locale, loader, NULL)
+}
+
+//@ java/util/ResourceBundle.getBundle(Ljava/lang/String;Ljava/util/ResourceBundle$Control;)Ljava/util/ResourceBundle;
+pub fn get_bundle_by(vm: mut Vm, base: Ref, control: Ref) -> Ref ! Thrown {
+    try vm.not_null(control)
+    return try find_bundle(mut vm, base, NULL, NULL, control)
+}
+
+//@ java/util/ResourceBundle.getBundle(Ljava/lang/String;Ljava/util/Locale;Ljava/util/ResourceBundle$Control;)Ljava/util/ResourceBundle;
+pub fn get_bundle_in_by(vm: mut Vm, base: Ref, locale: Ref, control: Ref) -> Ref ! Thrown {
+    try vm.not_null(locale)
+    try vm.not_null(control)
+    return try find_bundle(mut vm, base, locale, NULL, control)
+}
+
+//@ java/util/ResourceBundle.getBundle(Ljava/lang/String;Ljava/util/Locale;Ljava/lang/ClassLoader;Ljava/util/ResourceBundle$Control;)Ljava/util/ResourceBundle;
+pub fn get_bundle_from_by(vm: mut Vm, base: Ref, locale: Ref, loader: Ref, control: Ref) -> Ref ! Thrown {
+    try vm.not_null(locale)
+    try vm.not_null(loader)
+    try vm.not_null(control)
+    return try find_bundle(mut vm, base, locale, loader, control)
+}
+
+//@ java/util/ResourceBundle.clearCache()V
+pub fn clear_cache(vm: mut Vm) {
+    let holder = vm.single(RESOURCE_BUNDLE)
+    vm.objects[usize(holder.id)].data = Data.Nothing
+}
+
+//@ java/util/ResourceBundle.clearCache(Ljava/lang/ClassLoader;)V
+pub fn clear_cache_of(vm: mut Vm, loader: Ref) ! Thrown {
+    try vm.not_null(loader)
+    clear_cache(mut vm)
+}
+
+// `ResourceBundle.Control`: how one's looked for, which a plugin can change. Its numbers say whether
+// it's one that looks nowhere else, and which kinds of file it looks for.
+
+const NO_FALLBACK: usize = 0
+const KINDS: usize = 1
+const BOTH: i32 = 0
+const CLASSES: i32 = 1
+const FILES: i32 = 2
+
+fn kinds(vm: mut Vm, which: i32) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    if which != FILES {
+        out.push(vm.new_text("java.class"))
+    }
+    if which != CLASSES {
+        out.push(vm.new_text("java.properties"))
+    }
+    let list = vm.new_list(out)
+    return try unmodifiable_list(mut vm, list)
+}
+
+//@ java/util/ResourceBundle$Control.*:Ljava/util/List;
+pub fn control_formats(vm: mut Vm, name: String) -> Ref ! Thrown {
+    return try kinds(mut vm, match name {
+        "FORMAT_CLASS" => CLASSES,
+        "FORMAT_PROPERTIES" => FILES,
+        _ => BOTH,
+    })
+}
+
+fn new_control(vm: mut Vm, formats: Ref, no_fallback: bool) -> Ref ! Thrown {
+    var has_class = false
+    var has_files = false
+    for f in try collected(mut vm, formats) {
+        let name = try vm.text(f)
+        has_class = has_class or name == "java.class"
+        has_files = has_files or name == "java.properties"
+    }
+    if not has_class and not has_files {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    let o = vm.new_object(BUNDLE_CONTROL)
+    vm.put_i(o, NO_FALLBACK, if no_fallback { 1 } else { 0 })
+    vm.put_i(o, KINDS, if has_class and has_files { BOTH } else if has_class { CLASSES } else { FILES })
+    return o
+}
+
+//@ java/util/ResourceBundle$Control.getControl(Ljava/util/List;)Ljava/util/ResourceBundle$Control;
+pub fn get_control(vm: mut Vm, formats: Ref) -> Ref ! Thrown {
+    return try new_control(mut vm, formats, false)
+}
+
+//@ java/util/ResourceBundle$Control.getNoFallbackControl(Ljava/util/List;)Ljava/util/ResourceBundle$Control;
+pub fn get_control_alone(vm: mut Vm, formats: Ref) -> Ref ! Thrown {
+    return try new_control(mut vm, formats, true)
+}
+
+//@ java/util/ResourceBundle$Control.getFormats(Ljava/lang/String;)Ljava/util/List;
+pub fn get_formats(vm: mut Vm, this: Ref, base: Ref) -> Ref ! Thrown {
+    try vm.not_null(base)
+    let which = try vm.get_i(this, KINDS)
+    return try kinds(mut vm, which)
+}
+
+//@ java/util/ResourceBundle$Control.getCandidateLocales(Ljava/lang/String;Ljava/util/Locale;)Ljava/util/List;
+pub fn get_candidates(vm: mut Vm, _this: Ref, base: Ref, locale: Ref) -> Ref ! Thrown {
+    try vm.not_null(base)
+    let all = try bundle_locales(mut vm, locale)
+    return vm.new_list(all)
+}
+
+//@ java/util/ResourceBundle$Control.getFallbackLocale(Ljava/lang/String;Ljava/util/Locale;)Ljava/util/Locale;
+pub fn get_fallback(vm: mut Vm, this: Ref, base: Ref, locale: Ref) -> Ref ! Thrown {
+    try vm.not_null(base)
+    try vm.not_null(locale)
+    return if (try vm.get_i(this, NO_FALLBACK)) != 0 { NULL } else { try fallback(mut vm, locale) }
+}
+
+//@ java/util/ResourceBundle$Control.newBundle(Ljava/lang/String;Ljava/util/Locale;Ljava/lang/String;Ljava/lang/ClassLoader;Z)Ljava/util/ResourceBundle;
+pub fn new_bundle(vm: mut Vm, this: Ref, base: Ref, locale: Ref, format: Ref, _loader: Ref, _reload: bool) -> Ref ! Thrown {
+    let name = try to_bundle_name(mut vm, this, base, locale)
+    let kind = try vm.text(format)
+    if kind == "java.properties" {
+        let file = try vm.text(name)
+        return try from_file(mut vm, file)
+    }
+    if kind != "java.class" {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "unknown format: {kind}")
+    }
+    return NULL
+}
+
+//@ java/util/ResourceBundle$Control.toBundleName(Ljava/lang/String;Ljava/util/Locale;)Ljava/lang/String;
+pub fn to_bundle_name(vm: mut Vm, _this: Ref, base: Ref, locale: Ref) -> Ref ! Thrown {
+    let name = try bundle_name(vm, try vm.text(base), locale)
+    return vm.new_text(name)
+}
+
+//@ java/util/ResourceBundle$Control.toResourceName(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+pub fn to_resource_name(vm: mut Vm, _this: Ref, name: Ref, kind: Ref) -> Ref ! Thrown {
+    let path = file_name(try vm.text(name), try vm.text(kind))
+    return vm.new_text(path)
+}
+
+//@ java/util/ResourceBundle$Control.getTimeToLive(Ljava/lang/String;Ljava/util/Locale;)J
+pub fn time_to_live(vm: Vm, _this: Ref, base: Ref, locale: Ref) -> i64 ! Thrown {
+    try vm.not_null(base)
+    try vm.not_null(locale)
+    return -2
+}
+
+//@ java/util/ResourceBundle$Control.needsReload(Ljava/lang/String;Ljava/util/Locale;Ljava/lang/String;Ljava/lang/ClassLoader;Ljava/util/ResourceBundle;J)Z
+pub fn needs_reload(_this: Ref, _base: Ref, _locale: Ref, _format: Ref, _loader: Ref, _bundle: Ref, _at: i64) -> bool {
+    return false
+}
