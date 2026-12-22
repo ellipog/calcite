@@ -39387,17 +39387,21 @@ impl Network {
         }
         let id = i32.wrap(AbiHandle { raw: order.target }.index())
         if not self.plugin_entity_is_local(d, id, order) { return }
-        // Where a mob walks and looks, and what it goes for, isn't a change to it.
-        let alters = match order.action {
-            EntityAction.Remove | EntityAction.MergeNbt(_) | EntityAction.Teleport(_) => true,
-            EntityAction.Modify(MobOrder.Velocity(_, _, _)) | EntityAction.Modify(MobOrder.Hurt(_, _, _)) => true,
-            _ => false,
+        // Where a mob walks and looks, and what it goes for, isn't a change to it, and its hit is
+        // one to what it hits.
+        let altered: i32? = match order.action {
+            EntityAction.Modify(MobOrder.Navigate(_, _, _, _)) | EntityAction.Modify(MobOrder.Stop) | EntityAction.Modify(MobOrder.LookAt(_, _, _)) => none,
+            EntityAction.Modify(MobOrder.Target(_)) | EntityAction.Modify(MobOrder.Goals) => none,
+            EntityAction.Modify(MobOrder.Attack(hit)) => some(hit),
+            _ => some(id),
         }
-        if alters and not self.levels[d].guards_idle(CAUSE_PLUGIN) {
-            let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
-            let kept = self.entity_guarded(d, id)
-            self.levels[d].end_cause(was)
-            if kept { return }
+        if let changed = altered {
+            if not self.levels[d].guards_idle(CAUSE_PLUGIN) {
+                let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
+                let kept = self.entity_guarded(d, changed)
+                self.levels[d].end_cause(was)
+                if kept { return }
+            }
         }
         match order.action {
             EntityAction.Teleport(to) => {
@@ -96192,10 +96196,9 @@ impl Network {
         }
         let (max_health, _) = player_maxes(con.player.attributes)
         let peaceful = self.difficulty_in(con.player.dim) == Difficulty.Peaceful
-        var regenerates = self.world.natural_regeneration
-        if regenerates and not self.levels[con.player.dim].guards_idle(ACT_HEAL) and con.player.entity_data.float(HEALTH) < max_health { regenerates = not self.act_guarded(con, ACT_HEAL) }
         if not con.player.removed {
             let ticks = con.player.own_ticks
+            let regenerates = self.regenerates(con, max_health)
             if regeneration_step(mut con.player.status, con.player.entity_data.float(HEALTH), ticks, peaceful, regenerates, max_health) {
                 self.heal_player(mut con, 1.0f32, max_health, "peaceful")
             }
@@ -96320,6 +96323,8 @@ impl Network {
         // (CAL-1111).
         let difficulty = self.difficulty_in(con.player.dim).id()
         if con.player.status.exhaustion > 4.0f32 and self.act_guarded(con, ACT_HUNGER) { con.player.status.exhaustion = 0.0f32 }
+        // Asked again, as they may have been moved into a box or out of one since.
+        let regenerates = self.regenerates(con, max_health)
         let (starves, fed) = food_step(mut con.player.status, con.player.entity_data.float(HEALTH), difficulty, regenerates, max_health)
         if fed > 0.0f32 {
             self.heal_player(mut con, fed, max_health, "eating")
@@ -116570,6 +116575,12 @@ impl Network {
         return self.levels[con.player.dim].refuse_player(act, x, y, z, some((who.most, who.least)))
     }
 
+    // Whether the player `con`, of `max_health`, heals from food or in peaceful where they are now.
+    fn regenerates(self, con: Connection, max_health: f32) -> bool {
+        if not self.world.natural_regeneration { return false }
+        return con.player.entity_data.float(HEALTH) >= max_health or not self.act_guarded(con, ACT_HEAL)
+    }
+
     // Whether a guard refuses the act `act` where the player `con` is, a member or not.
     fn act_guarded(self, con: Connection, act: i32) -> bool {
         let guards = self.levels[con.player.dim].guards else return false
@@ -127737,7 +127748,7 @@ impl Network {
         let d = source.dim
         let bottom = self.world.dims[d].min_y
         let height = max_height ?? (bottom + self.world.dims[d].height)
-        let found = try self.entities_picked(source, targets)
+        let found = self.unguarded(try self.entities_picked(source, targets))
         if found.is_empty() {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
@@ -127895,7 +127906,9 @@ impl Network {
                 },
                 Picked.Entity(ed, id) => {
                     if let pose = self.picked_pose(found[k]) {
-                        try self.entity_teleport(ed, id, d, x, y, z, 0, pose.y_rot, pose.x_rot, none, false, source.client)
+                        if not self.levels[d].change_guarded(mth_floor(x), mth_floor(y), mth_floor(z)) {
+                            try self.entity_teleport(ed, id, d, x, y, z, 0, pose.y_rot, pose.x_rot, none, false, source.client)
+                        }
                     }
                 },
             }
@@ -131946,7 +131959,11 @@ impl Network {
     // description, the entity and the value, as each command words it; a change sent with the
     // entity's next tick, as any change of its attributes is.
     fn attribute_entity_command(mut self, source: Source, target: own Selector, attribute: own Identifier, action: own AttributeAction) -> i32 ! Failure {
-        let found = try self.entities_picked(source, target)
+        let picked_all = try self.entities_picked(source, target)
+        let found = match action {
+            AttributeAction.Get(_) | AttributeAction.BaseGet(_) | AttributeAction.ModifierGet(_, _) => picked_all,
+            _ => self.unguarded(picked_all),
+        }
         if found.is_empty() {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
@@ -132089,7 +132106,7 @@ impl Network {
     // given, its not living, its hand empty or its stack not taking it fails. Then the source
     // told, and the operators, or failed where none was enchanted.
     fn enchant_command(mut self, source: Source, targets: own Selector, enchantment: own Identifier, level: i32) -> i32 ! Failure {
-        let who = try self.entities_picked(source, targets)
+        let who = self.unguarded(try self.entities_picked(source, targets))
         if who.is_empty() {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
@@ -132237,7 +132254,7 @@ impl Network {
     // a place or an entity, `LookAt.perform`, from the source's anchor. Then the source told, and
     // the operators.
     fn rotate_command(mut self, source: Source, target: own Selector, rotation: own Coordinates?, facing: own Facing?) -> i32 ! Failure {
-        let found = try self.entities_picked(source, target)
+        let found = self.unguarded(try self.entities_picked(source, target))
         if found.is_empty() {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
@@ -134205,7 +134222,7 @@ impl Network {
     // its vehicle as its dragon's type, and what rides one is never ticked. A player onto one,
     // whose client has nothing of it, is said to be missing.
     fn ride_command(mut self, source: Source, target: own Selector, vehicle: own Selector?) -> i32 ! Failure {
-        let found = try self.entities_picked(source, target)
+        let found = self.unguarded(try self.entities_picked(source, target))
         if found.is_empty() {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
@@ -134259,7 +134276,7 @@ impl Network {
             self.success(source, Component.translatable("commands.ride.dismount.success", [name, vname]), true)
             return 1
         }
-        let mounts = try self.entities_picked(source, named)
+        let mounts = self.unguarded(try self.entities_picked(source, named))
         if mounts.is_empty() {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
@@ -134900,7 +134917,8 @@ impl Network {
     // `formatList`: the source alone told of the one with any where there's one, else of how many
     // have any, none where none do, as `NON_ZERO` counts them; it gives how many tags.
     fn tag_command(mut self, source: Source, targets: own Selector, name: own String?, add: bool) -> i32 ! Failure {
-        let who = try self.entities_picked(source, targets)
+        let picked = try self.entities_picked(source, targets)
+        let who = if name == none { picked } else { self.unguarded(picked) }
         if who.is_empty() {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
@@ -135048,7 +135066,7 @@ impl Network {
     }
 
     fn effect_give(mut self, source: Source, targets: own Selector, effect: Identifier, is_tag: bool, seconds: i32?, amplifier: i32, particles: bool) -> i32 ! Failure {
-        let who = try self.entities_picked(source, targets)
+        let who = self.unguarded(try self.entities_picked(source, targets))
         if who.is_empty() {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
@@ -135130,14 +135148,15 @@ impl Network {
         var who = List<Picked>()
         if let s = targets {
             who = try self.entities_picked(source, s)
-            if who.is_empty() {
-                fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
-            }
         } else if let (od, oid) = source.other {
             who.push(Picked.Entity(od, oid))
         } else {
             let slot = source.entity else fail Failure.alone(Component.translatable("permissions.requires.entity", []))
             who.push(Picked.Player(slot))
+        }
+        who = self.unguarded(who)
+        if who.is_empty() {
+            fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
         if let (id, is_tag) = effect {
             let kinds = self.resolve_effects(id, is_tag)
