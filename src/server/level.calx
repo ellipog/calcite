@@ -187,6 +187,7 @@ import world.pos.{BlockPos, ChunkPos, pack_chunk}
 import world.spawn.{respawn_pos_in_cave_live, respawn_pos_live, standing_y_live}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
 import world.states.{StateCodec}
+import world.swept.{Swept}
 import world.chunk_reads.{ChunkReads, FullReads, HELD_CHUNK, HELD_NONE, NOT_HELD, READ_BIOMES, READ_FULL, READ_STARTS, READ_STRUCTURES, read_level}
 import world.ticks.{ChunkTicks, ScheduledTick}
 import server.region_ticks.{TickQueues}
@@ -778,6 +779,32 @@ impl TerrainColumns {
                 }
             },
             SlotView.Loading => {},
+        }
+        return true
+    }
+
+    // As `Columns.sweep`, where the chunk is full.
+    fn sweep(self, k: i64, table: List<u8>, box: mut Swept) -> bool {
+        if self.buckets.is_empty() {
+            return false
+        }
+        let ct = self.buckets[terrain_bucket_of(k)].value.chunks.find(k) else return false
+        if not ct.value.full {
+            return false
+        }
+        let (cx, cz) = (i32.wrap(k), i32.wrap(k >> 32))
+        if let c = ct.value.live {
+            c.value.sweep(cx, cz, table, mut box)
+            return true
+        }
+        let slot = ct.value.slot else return false
+        match slot {
+            SlotView.Saved(c) => c.value.sweep(cx, cz, table, mut box),
+            SlotView.Flat => {
+                let f = self.flat else return false
+                f.value.sweep(cx, cz, table, mut box)
+            },
+            SlotView.Loading => return false,
         }
         return true
     }
@@ -38326,72 +38353,62 @@ impl CollisionBlocks for Level {
         if cx0 == cx1 and cz0 == cz1 {
             return self.peek_block_chunk(x0, z0)
         }
-        for cz in cz0..=cz1 {
-            for cx in cx0..=cx1 {
-                if not self.peek_block_chunk(cx * 16, cz * 16) {
+        return self.ask_across(x0, y0, z0, x1, y1, z1)
+    }
+
+    // The blocks of `box` a move may meet, by `table`'s flags, read from the sections they're in
+    // (CAL-2849), where each of its chunks is full and none is one the chunk cache remembers as
+    // none, whose blocks a move doesn't meet; nothing's asked of the cache.
+    fn swept_box(self, table: List<u8>, box: mut Swept) -> bool {
+        if self.region != none or self.post_center != none {
+            return false
+        }
+        for cz in (box.z0 >> 4)..=(box.z1 >> 4) {
+            for cx in (box.x0 >> 4)..=(box.x1 >> 4) {
+                let k = pack_chunk(cx, cz)
+                if self.read_cache_peek_full(k) == HELD_NONE {
+                    return false
+                }
+                if let t = self.terrain {
+                    if not t.value.columns.sweep(k, table, mut box) {
+                        return false
+                    }
+                } else if not self.full_k(k) or not self.columns.sweep(k, table, mut box) {
                     return false
                 }
             }
+        }
+        if self.check_terrain {
+            self.check_swept(table, box)
         }
         return true
     }
 
-    fn swept_flat_box(self, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
-        if not self.columns.flat_uniform_blocks or self.region != none or self.post_center != none or self.terrain != none or self.has_moving() {
+    // What `swept_state` and `swept_edge` ask of the chunks of `box`, all of them full.
+    fn ask_swept(self, box: Swept) {
+        if box.x0 >> 4 == box.x1 >> 4 and box.z0 >> 4 == box.z1 >> 4 {
+            _ = self.peek_block_chunk(box.x0, box.z0)
+        } else {
+            _ = self.ask_across(box.x0, box.y0, box.z0, box.x1, box.y1, box.z1)
+        }
+    }
+
+    fn swept_flat(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        if not self.flat_chunks(x0, z0, x1, z1) {
             return false
         }
-        let cx0 = x0 >> 4
-        let cx1 = x1 >> 4
-        let cz0 = z0 >> 4
-        let cz1 = z1 >> 4
-        if self.columns.rtick_flat_around and cx0 >= self.columns.rtick_cx - 1 and cx1 <= self.columns.rtick_cx + 1 and cz0 >= self.columns.rtick_cz - 1 and cz1 <= self.columns.rtick_cz + 1 {
-            if cx0 == cx1 and cz0 == cz1 {
-                if (cx0 == self.columns.rtick_cx and cz0 == self.columns.rtick_cz) or self.full_k(ChunkPos { x: cx0, z: cz0 }.pack()) {
-                    return self.peek_block_chunk(x0, z0)
-                }
-                return false
-            }
-            for cz in cz0..=cz1 {
-                for cx in cx0..=cx1 {
-                    if (cx != self.columns.rtick_cx or cz != self.columns.rtick_cz) and not self.full_k(ChunkPos { x: cx, z: cz }.pack()) {
-                        return false
-                    }
-                }
-            }
-            for cz in cz0..=cz1 {
-                for cx in cx0..=cx1 {
-                    if not self.peek_block_chunk(cx * 16, cz * 16) {
-                        return false
-                    }
-                }
-            }
-            return true
-        }
-        if cx0 == cx1 and cz0 == cz1 {
-            let k = ChunkPos { x: cx0, z: cz0 }.pack()
-            if self.opened {
-                if (self.columns.cf_get(k) & (CF_FULL | CF_FLAT | CF_LIVE)) != (CF_FULL | CF_FLAT) {
-                    return false
-                }
-            } else if not self.full_k(k) or not self.columns.is_flat_template_k(k) {
-                return false
-            }
+        if x0 >> 4 == x1 >> 4 and z0 >> 4 == z1 >> 4 {
             return self.peek_block_chunk(x0, z0)
         }
-        for cz in cz0..=cz1 {
-            for cx in cx0..=cx1 {
-                let k = ChunkPos { x: cx, z: cz }.pack()
-                if self.opened {
-                    if (self.columns.cf_get(k) & (CF_FULL | CF_FLAT | CF_LIVE)) != (CF_FULL | CF_FLAT) {
-                        return false
-                    }
-                } else if not self.full_k(k) or not self.columns.is_flat_template_k(k) {
-                    return false
-                }
-            }
+        return self.ask_across(x0, y0, z0, x1, y1, z1)
+    }
+
+    fn swept_flat_box(self, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+        if not self.flat_chunks(x0, z0, x1, z1) {
+            return false
         }
-        for cz in cz0..=cz1 {
-            for cx in cx0..=cx1 {
+        for cz in (z0 >> 4)..=(z1 >> 4) {
+            for cx in (x0 >> 4)..=(x1 >> 4) {
                 if not self.peek_block_chunk(cx * 16, cz * 16) {
                     return false
                 }
@@ -38740,6 +38757,105 @@ impl Level {
             return t.value.columns.rows_lack(k, y0, y1, |state| f.in_set(state, want))
         }
         return self.columns.rows_lack(k, y0, y1, |state| f.in_set(state, want))
+    }
+
+    // Whether every chunk with a block from `x0`, `z0` to `x1`, `z1` is full and as the flat world
+    // has it, all of a height the same block, and no block is a moving piston.
+    fn flat_chunks(self, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+        if not self.columns.flat_uniform_blocks or self.region != none or self.post_center != none or self.terrain != none or self.has_moving() {
+            return false
+        }
+        let (cx0, cx1, cz0, cz1) = (x0 >> 4, x1 >> 4, z0 >> 4, z1 >> 4)
+        let (rx, rz) = (self.columns.rtick_cx, self.columns.rtick_cz)
+        let around = self.columns.rtick_flat_around and cx0 >= rx - 1 and cx1 <= rx + 1 and cz0 >= rz - 1 and cz1 <= rz + 1
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                if around and cx == rx and cz == rz {
+                    continue
+                }
+                let k = pack_chunk(cx, cz)
+                if around {
+                    if not self.full_k(k) {
+                        return false
+                    }
+                } else if self.opened {
+                    if (self.columns.cf_get(k) & (CF_FULL | CF_FLAT | CF_LIVE)) != (CF_FULL | CF_FLAT) {
+                        return false
+                    }
+                } else if not self.full_k(k) or not self.columns.is_flat_template_k(k) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    // Asks the chunk cache for the chunks a box from `x0`, `y0`, `z0` to `x1`, `y1`, `z1` is in, all
+    // full, as `BlockCollisions` does going over its blocks (CAL-2849): row after row, a chunk of a
+    // row asked for as the row comes to it, whether or not a row before had it, as others may have
+    // pushed it out since. False, with nothing asked, where it remembers one of them as none.
+    fn ask_across(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        for cz in (z0 >> 4)..=(z1 >> 4) {
+            for cx in (x0 >> 4)..=(x1 >> 4) {
+                if self.read_cache_peek_full(pack_chunk(cx, cz)) == HELD_NONE {
+                    return false
+                }
+            }
+        }
+        for cz in (z0 >> 4)..=(z1 >> 4) {
+            var found = false
+            for z in (cz << 4).max(z0)..=((cz << 4) + 15).min(z1) {
+                var y = y0
+                while y <= y1 and not found {
+                    // A row on two edges has none of the box's corners, `Cursor3D`'s, asked for.
+                    let on_edges = (z == z0 or z == z1) and (y == y0 or y == y1)
+                    let inset = if on_edges { 1 } else { 0 }
+                    var missed = false
+                    for cx in ((x0 + inset) >> 4)..=((x1 - inset) >> 4) {
+                        if self.ask_missed(pack_chunk(cx, cz), true) {
+                            missed = true
+                        }
+                    }
+                    // Once a whole row finds all its chunks among the 4, so do those after it.
+                    found = not on_edges and not missed
+                    y += 1
+                }
+            }
+        }
+        return true
+    }
+
+    // With CALCITE_CHECK_TERRAIN, `swept_box`'s blocks checked against those read each on its own,
+    // and what `ask_swept` leaves in the chunk cache against what their reads do (CAL-2849).
+    fn check_swept(self, table: List<u8>, box: Swept) {
+        let before = self.read_slots()
+        self.ask_swept(box)
+        let after = self.read_slots()
+        self.put_read_slots(before.copy())
+        for z in box.z0..=box.z1 {
+            for y in box.y0..=box.y1 {
+                for x in box.x0..=box.x1 {
+                    let edges = (if x == box.x0 or x == box.x1 { 1 } else { 0 }) + (if y == box.y0 or y == box.y1 { 1 } else { 0 }) + (if z == box.z0 or z == box.z1 { 1 } else { 0 })
+                    if edges == 3 {
+                        continue
+                    }
+                    if edges == 2 {
+                        self.swept_edge(x, y, z)
+                        continue
+                    }
+                    let state = self.swept_state(x, y, z) else panic("a move read the block at ({x}, {y}, {z}), which isn't there")
+                    let flags = table[usize(state)]
+                    let met = if flags != 0u8 and (edges == 0 or flags & box.face != 0u8) { some(state) } else { none }
+                    if box.state_at(x, y, z) != met {
+                        panic("a move from ({box.x0}, {box.y0}, {box.z0}) to ({box.x1}, {box.y1}, {box.z1}) was told of another block than {state} at ({x}, {y}, {z})")
+                    }
+                }
+            }
+        }
+        if after != self.read_slots() {
+            panic("a move from ({box.x0}, {box.y0}, {box.z0}) to ({box.x1}, {box.y1}, {box.z1}) asked the chunk cache for other chunks than block by block")
+        }
+        self.put_read_slots(before)
     }
 
     // Asks the chunk cache for the chunk at `k`, full, as a block's read does, or, where it
@@ -39226,6 +39342,29 @@ impl Columns {
                 }
             },
             Body.Loading => {},
+        }
+        return true
+    }
+
+    // `Chunk.sweep` of the chunk at `k`; false where its blocks aren't here (CAL-2849).
+    fn sweep(self, k: i64, table: List<u8>, box: mut Swept) -> bool {
+        let (cx, cz) = (i32.wrap(k), i32.wrap(k >> 32))
+        if self.rtick_kind == RTICK_LIVE and self.rtick_key == k {
+            self.live_chunks[self.rtick_live_idx].sweep(cx, cz, table, mut box)
+            return true
+        }
+        if let i = self.live_idx.get(k) {
+            self.live_chunks[i].sweep(cx, cz, table, mut box)
+            return true
+        }
+        let slot = self.slots.find(k) else return false
+        match slot {
+            Body.Saved(s) => s.chunk.value.sweep(cx, cz, table, mut box),
+            Body.Flat => {
+                let f = self.flat else return false
+                f.chunk.sweep(cx, cz, table, mut box)
+            },
+            Body.Loading => return false,
         }
         return true
     }
@@ -43609,6 +43748,13 @@ impl CollisionBlocks for RoLevel {
         let cell: [u64; 1] = [self.addr]
         let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
         let out = lv.value.swept_air(x0, y0, z0, x1, y1, z1)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn swept_box(self, table: List<u8>, box: mut Swept) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.swept_box(table, mut box)
         unsafe { _ = lv.into_ptr() }
         return out
     }
