@@ -568,16 +568,16 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 
 Returnerar 0 vid framgång.
 
-## connection_resend_chunks
+## connection_resend
 
-Skickar en översatt klient de chunkar den har en gång till, för en som får se dem annorlunda från och med nu, till exempel när den har tagit emot ett resurspaket. Efter ett lyckat anrop går de närmaste först, i den takt klienten tar emot chunkar, på den plats som de chunkar den ännu inte har fått lämnar. Var och en är en `level_chunk_with_light` med det chunken innehåller när den skickas, och når pluginet som en frame som alla andra. Klienten behåller sina chunkar under tiden, så det som ändras och rör sig i dem skickas som förut. Chunkar mer än 33 från spelaren längs någon av axlarna skickas inte igen. Ett anrop medan några fortfarande återstår börjar om. Ger `denied` i `PRIORITY_OBSERVE` eller om detta plugin inte tog över anslutningen med `connection_translate`, `wrong_phase` utanför play och vid `closed`, `accepted` och anrop till autentiseringsleverantörer, och `stale_handle` för en annan anslutning.
+Skickar en översatt klient de chunkar och föremål den har en gång till, för en som får se dem annorlunda från och med nu, till exempel när den har tagit emot ett resurspaket. Efter ett lyckat anrop går de närmaste först, i den takt klienten tar emot chunkar, på den plats som de chunkar den ännu inte har fått lämnar. Föremålen i dess inventarie, och i menyn den har öppen, går med en gång. Var och en är en `level_chunk_with_light` med det chunken innehåller när den skickas, och når pluginet som en frame som alla andra. Klienten behåller sina chunkar under tiden, så det som ändras och rör sig i dem skickas som förut. Chunkar mer än 33 från spelaren längs någon av axlarna skickas inte igen. Ett anrop medan några fortfarande återstår börjar om. Ger `denied` i `PRIORITY_OBSERVE` eller om detta plugin inte tog över anslutningen med `connection_translate`, `wrong_phase` utanför play och vid `closed`, `accepted` och anrop till autentiseringsleverantörer, och `stale_handle` för en annan anslutning.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
 | 274 | 1.16 | net | `raw_packets` | `raw_packets` | protokollbunden |
 
 ```c
-int32_t calcite_v1_connection_resend_chunks(uint64_t ctx, uint64_t connection);
+int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
 ```
 
 | Parameter | Typ | Beskrivning |

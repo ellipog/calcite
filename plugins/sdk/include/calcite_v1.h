@@ -1455,7 +1455,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_give_levels)(void* host, uint64_t ctx, uint64_t player, int32_t levels);
     int32_t (*player_set_experience)(void* host, uint64_t ctx, uint64_t player, const uint8_t* experience_ptr, size_t experience_len);
     int32_t (*player_show_experience)(void* host, uint64_t ctx, uint64_t player, int32_t level, float progress);
-    int32_t (*connection_resend_chunks)(void* host, uint64_t ctx, uint64_t connection);
+    int32_t (*connection_resend)(void* host, uint64_t ctx, uint64_t connection);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2760,18 +2760,19 @@ CALCITE_V1_IMPORT("player_set_experience") int32_t calcite_v1_player_set_experie
  * `player_experience` reads to put it back. (ID 273)
  */
 CALCITE_V1_IMPORT("player_show_experience") int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t level, float progress);
-/* Sends a translated client the chunks it has once more, for one that's shown them otherwise from
- * now on, such as when it has taken a resource pack. After a successful call they go nearest
- * first, at the pace the client takes chunks, in the room the chunks it's still to get leave. Each
- * is a `level_chunk_with_light` with what the chunk holds when it's sent, and reaches the plugin
- * as a frame like any other. The client keeps its chunks meanwhile, so what changes and moves in
- * them is sent as before. Chunks more than 33 from the player on either axis aren't sent again. A
- * call while some are still to go starts over. Returns `denied` in `PRIORITY_OBSERVE` or if this
- * plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and
- * on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection. (ID
+/* Sends a translated client the chunks and items it has once more, for one that's shown them
+ * otherwise from now on, such as when it has taken a resource pack. After a successful call they
+ * go nearest first, at the pace the client takes chunks, in the room the chunks it's still to get
+ * leave. The items of its inventory, and of the menu it has open, go at once. Each is a
+ * `level_chunk_with_light` with what the chunk holds when it's sent, and reaches the plugin as a
+ * frame like any other. The client keeps its chunks meanwhile, so what changes and moves in them
+ * is sent as before. Chunks more than 33 from the player on either axis aren't sent again. A call
+ * while some are still to go starts over. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin
+ * didn't claim the connection with `connection_translate`, `wrong_phase` outside play and on
+ * `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection. (ID
  * 274)
  */
-CALCITE_V1_IMPORT("connection_resend_chunks") int32_t calcite_v1_connection_resend_chunks(uint64_t ctx, uint64_t connection);
+CALCITE_V1_IMPORT("connection_resend") int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
