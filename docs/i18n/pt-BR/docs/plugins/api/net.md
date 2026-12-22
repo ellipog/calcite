@@ -567,3 +567,23 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 | `on` | `bool` | Se os usos depois de um que foi aceito são deixados de fora, até o clique terminar. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## pack_registry_send
+
+Envia a um cliente em configuração um registro de pacotes de dados do mod dele, que o cliente espera de qualquer servidor: um que um mod adiciona a `RegistryDataLoader.SYNCHRONIZED_REGISTRIES`. As entradas são os arquivos `.json` em `data/<namespace>/<folder>/` dos pacotes de dados ativados, e nas pastas abaixo dela. O ID de um arquivo é `<namespace>:<path>` sem `.json`. Vale o arquivo do último pacote com cada ID, e o cliente os recebe ordenados por ID, com o JSON como NBT. Os campos nulos ficam de fora. Um arquivo que não pode ser enviado é anotado no log e fica de fora: o que não é JSON, tem um nulo em uma lista ou passa de 1 MiB. Sem arquivos, o cliente recebe um registro vazio. É enviado quando a chamada termina, na ordem com os payloads personalizados dela, e uma vez por configuração, mesmo que seja chamada mais vezes. `bad_argument` para um nome ou uma pasta que não pode ser um, `wrong_phase` fora da configuração e `denied` para um registro que o próprio servidor envia.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 393 | 1.16 | net | `modded_clients` | `modded_clients` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão. |
+| `registry` | `str` | O nome do registro, como `mymod:gem_type`. |
+| `folder` | `str` | A pasta em cada namespace, como `mymod/gem_type`. |
+
+Retorna 0 se a operação for bem-sucedida.

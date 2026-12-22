@@ -77,7 +77,7 @@ A net call runs for every packet its client sends. It runs on the plugin's budge
 | Calls | Capability | Feature |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 
 `connection_player` needs no capability. The [reference](api/net.md) gives the capability of each connection and frame call a protocol translator uses.
 
@@ -220,6 +220,18 @@ A client whose mods add registry entries may number them differently from the se
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | Remaps a registry's network IDs for one connection. Works in any net call but a packet call. | `bad_argument` for an unknown registry, a length that isn't a multiple of 8, a server ID listed twice, two server IDs mapped to one client ID, a client ID out of range, or a data-driven registry whose pairs don't swap IDs among themselves. For blocks, also `bad_argument` for an ID that isn't a block, a block other than air mapped to air (0), or a block mapped onto one with a different number of states, unless the blocks swap IDs in a cycle. `wrong_phase` in a packet call. `stale_handle` for another connection. |
 | `registry_remap_fallback(connection, registry, mapping)` | Sets a many-to-one outbound fallback mapping for one connection (for example mapping newer block states to stone). Requires `raw_packets`. For `block`, pairs are `(server_block_state_id, client_block_state_id)`; for other registries, `(server_id, client_id)`. Empty clears it. | `bad_argument` for an unknown registry, a length not divisible by 8, a duplicate server ID or an out-of-range client ID. `stale_handle` for another connection. |
+
+## Data pack registries
+
+A mod can add a data pack registry of its own that the server sends every client, as vanilla does with biomes and enchantments: on Fabric and NeoForge, one the mod syncs. Such a client expects the registry from any server, and fails on the first ID it looks up in one it never got. `pack_registry_send(connection, registry, folder)` sends it from the enabled data packs, the plugin's own [`data` folder](packaging.md) among them. Call it in a configuration task, for a client whose channels say it has the mod.
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `pack_registry_send(connection, registry, folder)` | Sends the registry `registry`, such as `mymod:gem_type`, once the call returns, in order with its custom payloads. Its entries are the `.json` files in `data/<namespace>/<folder>/` and the folders below it. Calling it again for the same registry in one configuration does nothing. | `bad_argument` for a registry or folder that can't be a name. `denied` for a registry the server sends itself. `wrong_phase` outside configuration. `stale_handle` for another connection. `budget_exceeded` once the call's queued changes pass 8 MiB. |
+
+An entry's ID is `<namespace>:<path>` without the folder and `.json`. Where more than one pack has a file, the last pack's counts. The entries are sorted by ID, which is also the order the client numbers them in. Each is the file's JSON as NBT: whole numbers in the smallest type that holds them, `true` and `false` as bytes, and fields that are null left out. A mod's codec reads that as it would read the file. A file that isn't JSON, has a null in a list, or is over 1 MiB is left out, and the server log says why. A registry with no files is sent empty.
+
+The server reads the files for the first client and again at each `/reload`. Clients that are connected keep what they got until they go through configuration again.
 
 ## Protocol translation and connection state
 

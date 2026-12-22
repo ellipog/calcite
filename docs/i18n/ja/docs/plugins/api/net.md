@@ -567,3 +567,23 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 | `on` | `bool` | 受け付けられた使用より後の使用を、クリックが終わるまで省くかどうか。 |
 
 成功時は 0 を返します。
+
+## pack_registry_send
+
+コンフィグレーション中のクライアントに、その Mod のデータパックレジストリを送ります。Mod が `RegistryDataLoader.SYNCHRONIZED_REGISTRIES` に追加するレジストリで、クライアントはどのサーバーからも送られることを前提としています。エントリは、有効なデータパックの `data/<namespace>/<folder>/` とその下のフォルダーにある `.json` ファイルです。ファイルの ID は `.json` を除いた `<namespace>:<path>` です。各 ID について最後のパックのファイルが使われ、クライアントは JSON を NBT にしたものを ID 順に受け取ります。null のフィールドは省かれます。送れないファイルはログに記録され、除外されます。JSON でないもの、リストに null を含むもの、1 MiB を超えるものです。ファイルがなければ、クライアントは空のレジストリを受け取ります。呼び出しが終わった後に、その呼び出しのカスタムペイロードと順番どおりに送られ、何度呼び出しても 1 回のコンフィグレーションにつき 1 回だけです。名前やフォルダーとして使えない場合は `bad_argument`、コンフィグレーション以外では `wrong_phase`、サーバー自身が送るレジストリには `denied` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 393 | 1.16 | net | `modded_clients` | `modded_clients` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 接続。 |
+| `registry` | `str` | レジストリの名前。例: `mymod:gem_type`。 |
+| `folder` | `str` | 各名前空間の中のフォルダー。例: `mymod/gem_type`。 |
+
+成功時は 0 を返します。

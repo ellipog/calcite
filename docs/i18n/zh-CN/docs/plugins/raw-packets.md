@@ -77,7 +77,7 @@ fn announced(data: List<u8>, channel: str) -> bool {
 | 调用 | 能力 | 功能 |
 | --- | --- | --- |
 | `packet_intercept`、`packet_intercept_for`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`、`custom_payload_channel`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`、`custom_payload_channel`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap`、`pack_registry_send` | `modded_clients` | `modded_clients` |
 
 `connection_player` 不需要任何能力。协议转换插件所用的各个连接调用和帧调用需要的能力，见[参考文档](../../../../../docs/plugins/api/net.md)（英文）。
 
@@ -220,6 +220,18 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | 为一个连接重映射某个注册表的网络 ID。可在除数据包调用外的任何 net 调用中使用。 | 注册表未知、长度不是 8 的倍数、某个服务器 ID 出现两次、两个服务器 ID 映射到同一个客户端 ID、客户端 ID 超出范围，或数据驱动注册表的映射对不是在彼此之间交换 ID 时返回 `bad_argument`。对于方块，ID 不是方块、空气以外的方块映射到空气（0），或方块映射到状态数量不同的方块时，也返回 `bad_argument`，除非这些方块在一个循环中交换 ID。在数据包调用中返回 `wrong_phase`。其他连接返回 `stale_handle`。 |
 | `registry_remap_fallback(connection, registry, mapping)` | 为一个连接设置多对一的出站回退映射（例如将较新的方块状态映射到石头）。需要 `raw_packets`。对于 `block`，每对为 `(server_block_state_id, client_block_state_id)`；其他注册表为 `(server_id, client_id)`。传入空映射会清除。 | 注册表未知、长度不能被 8 整除、服务器 ID 重复或客户端 ID 超出范围时返回 `bad_argument`。其他连接返回 `stale_handle`。 |
+
+## 数据包注册表 {#data-pack-registries}
+
+模组可以添加自己的数据包注册表，由服务器发送给每个客户端，就像原版发送生物群系和附魔那样：在 Fabric 和 NeoForge 上，就是由模组同步的注册表。这样的客户端期望任何服务器都会发送该注册表，如果从未收到，在其中查找第一个 ID 时就会出错。`pack_registry_send(connection, registry, folder)` 用已启用的数据包发送它，其中包括插件自己的 [`data` 文件夹](packaging.md)。请在配置任务中调用它，对象是通道表明其装有该模组的客户端。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `pack_registry_send(connection, registry, folder)` | 在调用返回后发送注册表 `registry`，例如 `mymod:gem_type`，并与该调用的自定义负载保持顺序。其条目是 `data/<namespace>/<folder>/` 及其子文件夹中的 `.json` 文件。在同一次配置中对同一注册表再次调用不起作用。 | 注册表或文件夹不能作为名称时为 `bad_argument`。服务器自己会发送的注册表为 `denied`。不在配置阶段时为 `wrong_phase`。其他连接为 `stale_handle`。调用排队的更改超过 8 MiB 时为 `budget_exceeded`。 |
+
+条目的 ID 是 `<namespace>:<path>`，不含该文件夹和 `.json`。如果多个数据包都有同一个文件，以最后一个数据包的为准。条目按 ID 排序，客户端也按这个顺序为它们编号。每个条目都是文件的 JSON 转成的 NBT：整数使用能容纳它的最小类型，`true` 和 `false` 为字节，值为 null 的字段被省略。模组的编解码器读取它的方式与读取文件相同。不是 JSON、列表中含有 null 或超过 1 MiB 的文件会被省略，服务器日志会说明原因。没有文件的注册表会以空注册表发送。
+
+服务器在第一个客户端需要时读取这些文件，并在每次 `/reload` 时重新读取。已连接的客户端保留收到的内容，直到再次进入配置阶段。
 
 ## 协议转换与连接状态 {#protocol-translation-and-connection-state}
 

@@ -567,3 +567,23 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 | `on` | `bool` | Si se omiten los usos que siguen a uno aceptado, hasta que termine el clic. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## pack_registry_send
+
+Envía a un cliente en configuración un registro de paquetes de datos de su mod, que el cliente espera de cualquier servidor: uno que un mod añade a `RegistryDataLoader.SYNCHRONIZED_REGISTRIES`. Sus entradas son los archivos `.json` de `data/<namespace>/<folder>/` de los paquetes de datos activados, y de las carpetas que contiene. El ID de un archivo es `<namespace>:<path>` sin `.json`. Cuenta el archivo del último paquete con cada ID, y el cliente los recibe ordenados por ID, con su JSON como NBT. Los campos nulos se omiten. Un archivo que no se puede enviar se anota en el registro del servidor y se omite: el que no es JSON, tiene un nulo en una lista o supera 1 MiB. Sin archivos, el cliente recibe un registro vacío. Se envía cuando la llamada ha terminado, en orden con sus payloads personalizados, y una vez por configuración, aunque se llame más veces. `bad_argument` para un nombre o una carpeta que no puede serlo, `wrong_phase` fuera de la configuración y `denied` para un registro que envía el propio servidor.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 393 | 1.16 | net | `modded_clients` | `modded_clients` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión. |
+| `registry` | `str` | El nombre del registro, como `mymod:gem_type`. |
+| `folder` | `str` | La carpeta en cada espacio de nombres, como `mymod/gem_type`. |
+
+Devuelve 0 si la operación se completa correctamente.

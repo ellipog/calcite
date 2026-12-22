@@ -77,7 +77,7 @@ Ett nätanrop körs för varje paket som dess klient skickar. Det körs på plug
 | Anrop | Behörighet | Feature |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 
 `connection_player` kräver ingen behörighet. [Referensen](api/net.md) anger behörigheten för varje anslutnings- och ramanrop som en protokollöversättare använder.
 
@@ -220,6 +220,18 @@ En klient vars moddar lägger till registerposter kan numrera dem annorlunda än
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | Mappar om ett registers nätverks-id:n för en anslutning. Fungerar i varje nätanrop utom ett paketanrop. | `bad_argument` för ett okänt register, en längd som inte är en multipel av 8, ett server-id som listas två gånger, två server-id:n mappade till ett klient-id, ett klient-id utanför intervallet, eller ett datadrivet register vars par inte byter id:n sinsemellan. För block också `bad_argument` för ett id som inte är ett block, ett annat block än luft mappat till luft (0), eller ett block mappat på ett med ett annat antal tillstånd, om inte blocken byter id:n i en cykel. `wrong_phase` i ett paketanrop. `stale_handle` för en annan anslutning. |
 | `registry_remap_fallback(connection, registry, mapping)` | Sätter en utgående reservmappning, många till en, för en anslutning (till exempel att mappa nyare blocktillstånd till sten). Kräver `raw_packets`. För `block` är paren `(server_block_state_id, client_block_state_id)`; för andra register `(server_id, client_id)`. Tom rensar den. | `bad_argument` för ett okänt register, en längd som inte är delbar med 8, ett dubblerat server-id eller ett klient-id utanför intervallet. `stale_handle` för en annan anslutning. |
+
+## Datapaketsregister {#data-pack-registries}
+
+En modd kan lägga till ett eget datapaketsregister som servern skickar till varje klient, som vanilla gör med biomer och förtrollningar. På Fabric och NeoForge är det ett register som modden synkroniserar. En sådan klient väntar sig registret från vilken server som helst, och misslyckas med det första id den slår upp i ett register som den aldrig fick. `pack_registry_send(connection, registry, folder)` skickar det från de aktiverade datapaketen, även från pluginens egen [`data`-mapp](packaging.md). Anropa den i en konfigurationsuppgift, för en klient vars kanaler visar att den har modden.
+
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `pack_registry_send(connection, registry, folder)` | Skickar registret `registry`, till exempel `mymod:gem_type`, när anropet är klart, i ordning med anropets egna payloads. Posterna är `.json`-filerna i `data/<namespace>/<folder>/` och mapparna under den. Att anropa den igen för samma register i samma konfiguration gör ingenting. | `bad_argument` för ett register eller en mapp som inte kan vara ett namn. `denied` för ett register som servern själv skickar. `wrong_phase` utanför konfigurationen. `stale_handle` för en annan anslutning. `budget_exceeded` när anropets köade ändringar överstiger 8 MiB. |
+
+En posts id är `<namespace>:<path>`, utan mappen och `.json`. När flera paket har samma fil gäller det sista paketets. Posterna sorteras efter id, och klienten numrerar dem i samma ordning. Var och en är filens JSON som NBT: heltal i den minsta typ som rymmer dem, `true` och `false` som byte, och utan fält som är null. En modds codec läser det som den skulle ha läst filen. En fil som inte är JSON, har null i en lista eller är över 1 MiB utelämnas, och serverloggen säger varför. Ett register utan filer skickas tomt.
+
+Servern läser filerna för den första klienten och igen vid varje `/reload`. Klienter som är anslutna behåller det de fick tills de går igenom konfigurationen igen.
 
 ## Protokollöversättning och anslutningstillstånd {#protocol-translation-and-connection-state}
 

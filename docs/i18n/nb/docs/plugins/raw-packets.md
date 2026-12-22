@@ -77,7 +77,7 @@ Et nettverkskall kjører for hver pakke klienten sender. Det bruker pluginens kl
 | Kall | Rettighet | Funksjon |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 
 `connection_player` krever ingen rettighet. [Referansen](../../../../../docs/plugins/api/net.md) viser hvilken rettighet hvert av tilkoblings- og rammekallene til en protokolloversetter krever.
 
@@ -220,6 +220,18 @@ En klient med mods som legger til registeroppføringer, kan nummerere dem annerl
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | Tilordner nye nettverks-ID-er i et register for én tilkobling. Fungerer i alle nettverkskall unntatt pakkekall. | `bad_argument` for et ukjent register, en lengde som ikke er delelig med 8, en gjentatt server-ID, to server-ID-er tilordnet samme klient-ID, en klient-ID utenfor området eller et datadrevet register der parene ikke bytter ID-er seg imellom. For blokker gis også `bad_argument` for en ID som ikke viser til en blokk, en annen blokk enn luft tilordnet luft (0) eller en blokk tilordnet en med et annet antall tilstander, med mindre blokkene bytter ID-er i en syklus. `wrong_phase` i et pakkekall. `stale_handle` for en annen tilkobling. |
 | `registry_remap_fallback(connection, registry, mapping)` | Setter en utgående mange-til-en-reservetilordning for én tilkobling (for eksempel nyere blokktilstander til stein). Krever `raw_packets`. For `block` er parene `(server_block_state_id, client_block_state_id)`; for andre registre `(server_id, client_id)`. Tomt fjerner den. | `bad_argument` for et ukjent register, en lengde som ikke er delelig med 8, en gjentatt server-ID eller en klient-ID utenfor området. `stale_handle` for en annen tilkobling. |
+
+## Datapakkeregistre {#data-pack-registries}
+
+En mod kan legge til et eget datapakkeregister som serveren sender til alle klienter, slik vanilla gjør med biomer og fortryllelser. På Fabric og NeoForge er det et register moden synkroniserer. En slik klient venter å få registeret fra enhver server, og feiler på den første ID-en den slår opp i et register den aldri fikk. `pack_registry_send(connection, registry, folder)` sender det fra datapakkene som er slått på, også fra pluginens egen [`data`-mappe](packaging.md). Kall den i en konfigurasjonsoppgave, for en klient med kanaler som viser at den har moden.
+
+| Kall | Virkning | Mulige feil |
+| --- | --- | --- |
+| `pack_registry_send(connection, registry, folder)` | Sender registeret `registry`, for eksempel `mymod:gem_type`, når kallet er ferdig, i rekkefølge med de egendefinerte dataene fra kallet. Oppføringene er `.json`-filene i `data/<namespace>/<folder>/` og mappene under den. Å kalle den igjen for samme register i samme konfigurasjon gjør ingenting. | `bad_argument` for et register eller en mappe som ikke kan være et navn. `denied` for et register serveren sender selv. `wrong_phase` utenfor konfigurasjonen. `stale_handle` for en annen tilkobling. `budget_exceeded` når endringene kallet har i kø, går over 8 MiB. |
+
+ID-en til en oppføring er `<namespace>:<path>`, uten mappen og `.json`. Når flere pakker har samme fil, gjelder den siste pakkens. Oppføringene er sortert etter ID, og klienten nummererer dem i samme rekkefølge. Hver av dem er JSON-en i filen som NBT: heltall i den minste typen som rommer dem, `true` og `false` som byte, og uten felter som er null. Kodeken til en mod leser dette slik den ville lest filen. En fil som ikke er JSON, har null i en liste eller er over 1 MiB, utelates, og serverloggen forteller hvorfor. Et register uten filer sendes tomt.
+
+Serveren leser filene for den første klienten og på nytt ved hver `/reload`. Klienter som er tilkoblet, beholder det de fikk, til de går gjennom konfigurasjonen igjen.
 
 ## Protokolloversettelse og tilkoblingstilstand {#protocol-translation-and-connection-state}
 

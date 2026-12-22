@@ -567,3 +567,23 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 | `on` | `bool` | 在点击结束之前，是否略去排在被接受的使用之后的使用。 |
 
 成功时返回 0。
+
+## pack_registry_send
+
+向处于配置阶段的客户端发送其模组的数据包注册表，客户端期望任何服务器都会发送它：即模组添加到 `RegistryDataLoader.SYNCHRONIZED_REGISTRIES` 的注册表。其条目是已启用数据包的 `data/<namespace>/<folder>/` 及其子文件夹中的 `.json` 文件。文件的 ID 是不含 `.json` 的 `<namespace>:<path>`。每个 ID 以最后一个数据包的文件为准，客户端收到的条目按 ID 排序，内容是转成 NBT 的 JSON。值为 null 的字段被省略。无法发送的文件会记入日志并省略：不是 JSON、列表中含有 null 或超过 1 MiB 的文件。没有文件时，客户端收到空注册表。它在调用结束后发送，与该调用的自定义负载保持顺序；无论调用多少次，每次配置只发送一次。名称或文件夹无效时为 `bad_argument`，不在配置阶段时为 `wrong_phase`，服务器自己会发送的注册表为 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 393 | 1.16 | net | `modded_clients` | `modded_clients` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 连接。 |
+| `registry` | `str` | 注册表的名称，例如 `mymod:gem_type`。 |
+| `folder` | `str` | 每个命名空间中的文件夹，例如 `mymod/gem_type`。 |
+
+成功时返回 0。

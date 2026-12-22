@@ -77,7 +77,7 @@ Uma chamada net roda para cada pacote que o cliente dela envia. Ela usa o orçam
 | Chamadas | Capacidade | Recurso |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 
 `connection_player` não precisa de capacidade. A [referência](../../../../../docs/plugins/api/net.md) (em inglês) indica a capacidade de cada chamada de conexão e de frame que um tradutor de protocolo usa.
 
@@ -220,6 +220,18 @@ Um cliente cujos mods adicionam entradas de registro pode numerá-las de forma d
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | Remapeia os IDs de rede de um registro para uma conexão. Funciona em qualquer chamada net, menos em uma chamada de pacote. | `bad_argument` para um registro desconhecido, um comprimento que não é múltiplo de 8, um ID do servidor listado duas vezes, dois IDs do servidor mapeados para um mesmo ID do cliente, um ID do cliente fora do intervalo, ou um registro definido por dados cujos pares não trocam IDs apenas entre si. Para blocos, também `bad_argument` para um ID que não é um bloco, um bloco que não seja ar mapeado para ar (0), ou um bloco mapeado sobre outro com um número diferente de estados, a menos que os blocos troquem IDs em um ciclo. `wrong_phase` em uma chamada de pacote. `stale_handle` para outra conexão. |
 | `registry_remap_fallback(connection, registry, mapping)` | Define um mapeamento de fallback de saída muitos-para-um para uma conexão (por exemplo, mapear estados de blocos mais novos para pedra). Requer `raw_packets`. Para `block`, os pares são `(server_block_state_id, client_block_state_id)`; para outros registros, `(server_id, client_id)`. Vazio limpa o mapeamento. | `bad_argument` para um registro desconhecido, comprimento não divisível por 8, ID do servidor duplicado ou ID do cliente fora do intervalo. `stale_handle` para outra conexão. |
+
+## Registros de pacotes de dados {#data-pack-registries}
+
+Um mod pode adicionar um registro próprio de pacotes de dados que o servidor envia a cada cliente, como o vanilla faz com os biomas e os encantamentos: no Fabric e no NeoForge, um que o mod sincroniza. Um cliente assim espera o registro de qualquer servidor e falha no primeiro ID que procura em um que nunca recebeu. `pack_registry_send(connection, registry, folder)` o envia a partir dos pacotes de dados ativados, entre eles a [pasta `data`](packaging.md) do próprio plugin. Chame-a em uma tarefa de configuração, para um cliente cujos canais indicam que ele tem o mod.
+
+| Chamada | Faz | Falha com |
+| --- | --- | --- |
+| `pack_registry_send(connection, registry, folder)` | Envia o registro `registry`, como `mymod:gem_type`, quando a chamada termina, na ordem com os payloads personalizados dela. As entradas são os arquivos `.json` em `data/<namespace>/<folder>/` e nas pastas abaixo dela. Chamá-la de novo para o mesmo registro em uma mesma configuração não faz nada. | `bad_argument` para um registro ou uma pasta que não pode ser um nome. `denied` para um registro que o próprio servidor envia. `wrong_phase` fora da configuração. `stale_handle` para outra conexão. `budget_exceeded` quando as alterações enfileiradas da chamada passam de 8 MiB. |
+
+O ID de uma entrada é `<namespace>:<path>`, sem a pasta e sem `.json`. Quando mais de um pacote tem um arquivo, vale o do último pacote. As entradas são ordenadas por ID, que é também a ordem em que o cliente as numera. Cada uma é o JSON do arquivo como NBT: os números inteiros no menor tipo que os comporta, `true` e `false` como bytes, e sem os campos nulos. O codec de um mod lê isso como leria o arquivo. Um arquivo que não é JSON, tem um nulo em uma lista ou passa de 1 MiB fica de fora, e o log do servidor diz por quê. Um registro sem arquivos é enviado vazio.
+
+O servidor lê os arquivos para o primeiro cliente e de novo a cada `/reload`. Os clientes conectados ficam com o que receberam até passarem pela configuração de novo.
 
 ## Tradução de protocolo e estado da conexão {#protocol-translation-and-connection-state}
 

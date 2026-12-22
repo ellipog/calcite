@@ -567,3 +567,23 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 | `on` | `bool` | Om användningarna bakom en som togs emot utelämnas tills klicket är över. |
 
 Returnerar 0 vid framgång.
+
+## pack_registry_send
+
+Skickar en klient i konfiguration ett datapaketsregister från dess modd, som klienten väntar sig från vilken server som helst: ett som en modd lägger till i `RegistryDataLoader.SYNCHRONIZED_REGISTRIES`. Posterna är `.json`-filerna i `data/<namespace>/<folder>/` i de aktiverade datapaketen, och i mapparna under den. En fils id är `<namespace>:<path>` utan `.json`. Filen i det sista paketet med varje id gäller, och klienten får dem sorterade efter id, med sin JSON som NBT. Fält som är null utelämnas. En fil som inte kan skickas loggas och utelämnas: en som inte är JSON, har null i en lista eller är över 1 MiB. Utan filer får klienten ett tomt register. Det skickas när anropet är klart, i ordning med anropets egna payloads, och en gång per konfiguration, hur många gånger det än anropas. `bad_argument` för ett namn eller en mapp som inte kan vara det, `wrong_phase` utanför konfigurationen och `denied` för ett register som servern själv skickar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 393 | 1.16 | net | `modded_clients` | `modded_clients` | versionstålig |
+
+```c
+int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Anslutningen. |
+| `registry` | `str` | Registrets namn, till exempel `mymod:gem_type`. |
+| `folder` | `str` | Mappen i varje namnrymd, till exempel `mymod/gem_type`. |
+
+Returnerar 0 vid framgång.

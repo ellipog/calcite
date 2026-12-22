@@ -77,7 +77,7 @@ net の呼び出しは、クライアントが送るパケットごとに実行�
 | 呼び出し | 権限 | 機能 |
 | --- | --- | --- |
 | `packet_intercept`、`packet_intercept_for`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`、`custom_payload_channel`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`、`custom_payload_channel`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap`、`pack_registry_send` | `modded_clients` | `modded_clients` |
 
 `connection_player` に権限は必要ありません。プロトコル変換プラグインが使う接続とフレームの各呼び出しに必要な権限は、[リファレンス](../../../../../docs/plugins/api/net.md)（英語）にあります。
 
@@ -220,6 +220,18 @@ Mod がレジストリエントリを追加するクライアントは、サー�
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | 1 つの接続について、レジストリのネットワーク ID をリマップします。パケットの呼び出し以外のどの net の呼び出しでも使えます。 | 不明なレジストリ、8 の倍数でない長さ、2 回含まれたサーバー ID、1 つのクライアント ID に対応付けられた 2 つのサーバー ID、範囲外のクライアント ID、または組が自分たちの間で ID を入れ替えるだけになっていないデータ駆動のレジストリは `bad_argument`。ブロックでは、ブロックでない ID、空気以外のブロックを空気（0）に対応付けた場合、または状態の数が異なるブロックに対応付けた場合も、ブロックが循環して ID を入れ替える場合を除き `bad_argument`。パケットの呼び出しでは `wrong_phase`。ほかの接続は `stale_handle`。 |
 | `registry_remap_fallback(connection, registry, mapping)` | 1 つの接続に対して多対一の送信フォールバックリマップ（例: 新しいブロック状態を石へ対応付け）を設定します。`raw_packets` が必要です。`block` では `(server_block_state_id, client_block_state_id)` の組、ほかのレジストリでは `(server_id, client_id)` の組です。空にすると解除します。 | 不明なレジストリ、8 の倍数でない長さ、重複したサーバー ID、範囲外のクライアント ID は `bad_argument`。ほかの接続は `stale_handle`。 |
+
+## データパックのレジストリ {#data-pack-registries}
+
+Mod は、バニラのバイオームやエンチャントのように、サーバーがすべてのクライアントに送る独自のデータパックレジストリを追加できます。Fabric や NeoForge では、Mod が同期するレジストリがこれにあたります。そのようなクライアントは、どのサーバーからもそのレジストリが送られることを前提としており、受け取っていないレジストリで最初の ID を探したときに失敗します。`pack_registry_send(connection, registry, folder)` は、有効なデータパックからそのレジストリを送ります。プラグイン自身の [`data` フォルダー](packaging.md) も含まれます。チャンネルから Mod があると分かるクライアントに対して、コンフィグレーションタスクの中で呼び出してください。
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `pack_registry_send(connection, registry, folder)` | `mymod:gem_type` のようなレジストリ `registry` を、呼び出しが戻った後に、その呼び出しのカスタムペイロードと順番どおりに送ります。エントリは `data/<namespace>/<folder>/` とその下のフォルダーにある `.json` ファイルです。1 回のコンフィグレーションの中で同じレジストリについて再び呼び出しても、何も起こりません。 | レジストリやフォルダーが名前として使えない場合は `bad_argument`。サーバー自身が送るレジストリは `denied`。コンフィグレーション以外では `wrong_phase`。別の接続は `stale_handle`。呼び出しがキューに入れた変更が 8 MiB を超えると `budget_exceeded`。 |
+
+エントリの ID は、フォルダーと `.json` を除いた `<namespace>:<path>` です。複数のパックに同じファイルがある場合は、最後のパックのものが使われます。エントリは ID 順に並び、クライアントもこの順に番号を付けます。各エントリはファイルの JSON を NBT にしたものです。整数は収まる最小の型、`true` と `false` はバイトになり、null のフィールドは省かれます。Mod のコーデックは、ファイルを読むときと同じようにこれを読みます。JSON でないファイル、リストに null を含むファイル、1 MiB を超えるファイルは除外され、理由がサーバーログに出ます。ファイルのないレジストリは空のまま送られます。
+
+サーバーは、最初のクライアントのときと `/reload` のたびにファイルを読みます。接続中のクライアントは、もう一度コンフィグレーションを通るまで、受け取った内容を保ちます。
 
 ## プロトコル変換と接続状態 {#protocol-translation-and-connection-state}
 
