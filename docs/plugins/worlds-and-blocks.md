@@ -184,6 +184,7 @@ Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBl
 | --- | --- | --- |
 | `block_get(world, pos)` | The block state at a position, from the world as it is while the call runs. In `mob_ai`'s `sense` that's as it was before any entity moved this tick, in `act` as it is when the mob's turn begins, with what earlier turns changed, and in a `combat` call as it is at the hit. Above and below the world it's `minecraft:void_air`. | `out_of_region` for another world or a position outside the calling region. `not_found` where its chunk isn't fully loaded. `stale_handle` for a world that isn't loaded. `wrong_phase` in a permission provider's call. |
 | `block_set(world, pos, state, flags)` | Sets the block state at a position, as vanilla's `setBlock` does with `flags`, once the call has succeeded. See [When blocks are set](#when-blocks-are-set). | `bad_argument` for a position above or below the world, a state that isn't one or an unknown flag. `out_of_region` for another world or a position outside the calling region. `not_found` where its chunk isn't fully loaded. `budget_exceeded` past 32,768 blocks in one call, its services' included. `stale_handle` for a world that isn't loaded. `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. |
+| `block_decay_leaves(world, pos, state)` | Queues a natural tick for nonpersistent leaves at distance 7. The state must still match when the write runs. Normal guards, tick rules and drops apply. Asked for while the chunks get their random ticks, it runs after them. | The same as `block_set`. |
 | `blocks_read(world, box)` | Every state in a `BlockBox`, both corners included, as little-endian `u32`s in Y, then Z, then X order, so X changes fastest. At most 4,096 blocks, such as a 16 by 16 by 16 cube. Each block as `block_get` reads it. | `bad_argument` for more than 4,096 blocks or a side the wrong way round. `out_of_region` for another world or a box reaching a chunk outside the calling region. `not_found`, with nothing read, where a chunk in the box isn't fully loaded. `stale_handle` for a world that isn't loaded. `wrong_phase` in a permission provider's call. |
 | `blocks_write(world, box, states, flags)` | Sets every state in a box, in the same order, each as `block_set` sets it. At most 4,096 blocks. | `bad_argument` for more than 4,096 blocks, a side the wrong way round or states that aren't 4 bytes a block. Any refusal `block_set` would give one of the blocks refuses the whole box, and nothing is set. |
 | `block_entity_nbt_read(world, pos)` | A block entity's NBT, as `/data get block` shows it. | `out_of_region`, `not_found`. |
@@ -396,9 +397,34 @@ pub fn turned(ctx: RegionCtx, src: Source) -> Text ! Text {
 | --- | --- | --- |
 | `world_play_sound(world, sound, at, volume, pitch)` | Plays a sound event to the players in vanilla's range of it. Volume and pitch are 1 for normal. | `bad_argument` for a volume or pitch that's negative or not finite, or a position outside the world. `bad_handle` for something that isn't a sound event. `out_of_region`. |
 | `world_particles(world, particle, at, spread, count, speed)` | Shows particles to the players within 32 blocks. | `bad_argument` for a negative count or speed, or a position outside the world. `bad_handle` for something that isn't a particle type. `out_of_region`. `unsupported` for a particle that needs options. |
+| `particle_show(world, particle, at, spread, count, speed, flags, player)` | Shows a particle with its options to the players within 32 blocks, or to one `player`. With `PARTICLE_FLAG_FORCE` in `flags`, it shows up to 512 blocks away and to players who have particles turned down, as `/particle` with `force` does. Without it, a client shows none that are over 32 blocks away. | `bad_argument` for a type or options that vanilla doesn't read, an item that can't be sent, a particle over 1 MiB, an unknown flag, a negative count or speed, a position outside the world, or a `world` that isn't the `player`'s. `bad_layout` for broken NBT. `out_of_region`, also for a `player` in another region or world. `stale_handle` for a `player` who left or died. `unsupported` for a particle type that a plugin registered. |
 
 `player_play_sound(player, sound, at, volume, pitch)` and `player_particles(player, particle, at, spread, count, speed)` send to one player, however far away the point is, and fail the same way. The position is in the player's world.
 
-Particles that need options, which none of these calls can give, are `block`, `block_marker`, `falling_dust`, `dust_pillar`, `block_crumble`, `dust`, `dust_color_transition`, `effect`, `instant_effect`, `entity_effect`, `tinted_leaves`, `flash`, `item`, `vibration`, `trail`, `shriek`, `sculk_charge`, `dragon_breath`, `current_down`, `bubble_column_up` and the four `geyser` ones.
+The particles that take options are `block`, `block_marker`, `falling_dust`, `dust_pillar`, `block_crumble`, `dust`, `dust_color_transition`, `effect`, `instant_effect`, `entity_effect`, `tinted_leaves`, `flash`, `item`, `vibration`, `trail`, `shriek`, `sculk_charge`, `dragon_breath`, `current_down`, `bubble_column_up` and the four `geyser` ones. Only `particle_show` can show them. `particle` is an NBT compound of the `type` and its options, named as in `/particle`, and `calcite.kit.Particle` makes it:
+
+| Method | Particle |
+| --- | --- |
+| `Particle.dust(color, scale: 1.0)` | Dust of the color `0xRRGGBB`, at a scale from 0.01 to 4. |
+| `Particle.dust_transition(from, to, scale: 1.0)` | Dust that fades from one color to another. |
+| `Particle.block(state, name: "minecraft:block")` | Bits of a block, its state written as `block_state_name` gives it. `name` picks another of the particles made of a block. |
+| `Particle.item(stack)` | Bits of an item, as `item_make` gives it. |
+| `Particle.of(name)` | Any type. `set(option, value)` gives it an option. |
+
+This shows orange dust around the player, to everyone near:
+
+```calx
+@command("glow")
+pub fn glow(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let here = try ctx.player_location(player)
+    let at = Vec3 { x: here.x, y: here.y + 1.0, z: here.z }
+    let spread = Vec3 { x: 0.3, y: 0.5, z: 0.3 }
+    let dust = Particle.dust(0xff8000)
+    try ctx.particle_show(World { raw: here.world }, dust.bytes(), at, spread, 20, 0.0, 0, none)
+}
+```
+
+`particle_show` is from API 1.18. An older server still loads the plugin, native or WASM, but the call returns `unsupported` there and shows nothing. `unsupported` is also what a plugin's own particle type gives, so check first that `ctx.abi_version()` is at least `0x10012`, which is 1.18.
 
 Reference: [world](api/world.md), [block](api/block.md).

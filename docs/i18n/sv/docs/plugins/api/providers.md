@@ -80,7 +80,7 @@ Naturliga och särskilda spawners: vad som spawnar var och när.
 | `special` | 1 | Kör en särskild spawner. | Åtgärdens id i little-endian, sedan ett namnlöst binärt NBT-compound: `world` (long), `spawner` (sträng med namnrymd) och valfri `origin` (XYZ-lista med double). | Byte `0` för vanilla, eller en namnlös binär NBT-lista med upp till 16 compounds med `type` (sträng), `pos` (XYZ-lista med double) och `nbt` (compound). En tom lista undertrycker försöket. |
 | `spawner_block` | 2 | Körs en gång per förfallen cykel för ett `minecraft:spawner`-block, inte en gruvvagn. En ersättning gäller bara den här cykeln. Servern behåller fördröjningar, gränser i närheten och effekter; att hoppa över räknas som misslyckade försök. | Åtgärdens id i little-endian, sedan ett namnlöst binärt NBT-compound: `world` (long), `pos` (XYZ-int-array) och `spawn_data` (compound). | Byte `0` för vanilla, byte `1` för att hoppa över, eller ett namnlöst binärt NBT-compound med SpawnData (högst 16384 byte). |
 | `trial_spawner` | 3 | Körs en gång per förfallet försök för ett `minecraft:trial_spawner`-block. En ersättning gäller bara det här försöket. Servern behåller effekter, fördröjningar och spårning av UUID; att hoppa över räknas som ett misslyckat försök. | Åtgärdens id i little-endian, sedan ett namnlöst binärt NBT-compound: `world` (long), `pos` (XYZ-int-array), `spawn_data` (compound) och `ominous` (byte). | Byte `0` för vanilla, byte `1` för att hoppa över, eller ett namnlöst binärt NBT-compound med SpawnData (högst 16384 byte). |
-| `caps` | 4 | Sätter en kategoris naturliga mobbtak en gång per nivåtick innan chunkar filtreras, när det finns anspråk på kategorin. Regiongränser gäller bara på en delad nivå. Välj den här åtgärden uttryckligen med `provider_claim_ops`. | Åtgärdens id i little-endian, sedan ett namnlöst binärt NBT-compound: `world` (long), `category` (sträng med namnrymd), `count`, `global`, `region` och `local` (int) och `regional` (byte). | Byte `0` för vanilla, eller ett namnlöst binärt NBT-compound med valfria int-gränser `global`, `region` och `local` i 0..1024. Utelämnade gränser förblir vanilla. |
+| `caps` | 4 | Sätter en kategoris naturliga mobbtak en gång per nivåtick innan chunkar filtreras, när det finns anspråk på kategorin. Regiongränser gäller bara på en nivå som `--live-region-actors` delar upp. Välj den här åtgärden uttryckligen med `provider_claim_ops`. | Åtgärdens id i little-endian, sedan ett namnlöst binärt NBT-compound: `world` (long), `category` (sträng med namnrymd), `count`, `global`, `region` och `local` (int) och `regional` (byte). | Byte `0` för vanilla, eller ett namnlöst binärt NBT-compound med valfria int-gränser `global`, `region` och `local` i 0..1024. Utelämnade gränser förblir vanilla. |
 | `raid_wave` | 5 | Gör anspråk på `minecraft:raid`. Anropas en gång efter att en våg har valt sitt spawnblock, innan vanilla slumpar sammansättningen. Delegering returnerar vanilla-markören; krascher och ogiltiga svar faller tillbaka på vanilla. Att hoppa över räknar en våg och behåller den vanliga nedräkningen. En ersättning valideras i sin helhet mot vågens gränser per typ, inklusive ryttarna som servern lägger till och sätter upp. Servern behåller rädens tillstånd, kaptener och vågornas bokföring. | Åtgärdens id i little-endian, sedan ett namnlöst binärt NBT-compound: `world` (long), `raid`, `wave` (räknat från ett), `difficulty` och `omen` (int), `bonus` (byte), `pos` (XYZ-int-array) och `limits` (int-array i ordningen vindicator, evoker, pillager, häxa, ravager, ryttare inräknade). | Byte `0` för vanilla, byte `1` för att hoppa över, eller byte `2` följt av en eller flera poster på nio byte: ett typindex för en plundrare i gränsernas ordning, sedan little-endian f32-förskjutningar för X och Z i [0, 1) relativt spawnblocket. Y stannar på vanillas spawnhöjd. |
 
 ## combat
@@ -128,7 +128,7 @@ Blockbeteende, för vanilla- och egna block. Ett anspråks mål är ett blocks i
 
 ## loot
 
-Slag i loot-tabeller.
+Slag i loot-tabellen som ett anspråk namnger.
 
 | ID | Sedan | Omfång | Feature | Exklusiv |
 | --- | --- | --- | --- | --- |
@@ -136,7 +136,7 @@ Slag i loot-tabeller.
 
 | Åtgärd | ID | Gör | Indata | Utdata |
 | --- | --- | --- | --- | --- |
-| `roll` | 0 | Slår en loot-tabell. | Åtgärdens id, sedan ett NBT-compound: `table`, `seed` och loot-kontexten. | En NBT-lista med föremålsstackar. |
+| `roll` | 0 | Anropas efter att vanilla har slagit i tabellen. Vid fel använder värden vanillas stackar. | Åtgärdens id, sedan ett namnlöst binärt NBT-compound: `table` (sträng), `seed` och `world` (longs), `luck` (float) och, när slaget har dem, `origin`, `tool`, `state`, `damage_type` och loot-kontextens entiteter med sina vanilla-namn. | En namnlös binär NBT-lista med sparade föremålsstackar. En tom lista släpper ingenting. |
 
 ## recipes
 

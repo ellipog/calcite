@@ -24,12 +24,14 @@ velocity-secret=the text of forwarding.secret
 
 Después añade el servidor a `[servers]` de Velocity como cualquier otro. Mantén el puerto de Calcite cerrado para todos excepto el proxy: con el reenvío activado, solo deja entrar jugadores a través de él.
 
+Los jugadores no pueden descargar a través del proxy los paquetes de recursos de los plugins. Si alguno de tus plugins tiene uno, pon en `plugin-resource-pack-url` una dirección a la que lleguen los jugadores. Consulta [Paquetes de recursos de plugins](configuration.md#plugin-resource-packs).
+
 ## Qué hace {#what-it-does}
 
 - Tras el saludo inicial del jugador, Calcite solicita los datos del jugador al proxy mediante `velocity:player_info`, versión 4, y verifica su firma con el secreto.
 - El jugador recibe la dirección, UUID, nombre y skin que envía el proxy. El registro muestra esa dirección.
 - Como el proxy ya verificó la cuenta, `online-mode` se ignora y no se registra su advertencia.
-- `login-throttle` se ignora, ya que todos los jugadores llegan desde la dirección del proxy.
+- `login-throttle` y `pending-connections-per-address` se ignoran, ya que todos los jugadores llegan desde la dirección del proxy.
 
 A un cliente que se conecta directamente al servidor sin pasar por el proxy se le muestra `This server only lets players in through its Velocity proxy`. Los datos firmados con otro secreto o que no se puedan leer son rechazados con una línea en el registro que indica el motivo.
 

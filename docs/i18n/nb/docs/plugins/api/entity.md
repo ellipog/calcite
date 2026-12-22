@@ -342,7 +342,7 @@ Verdenen en entitet er i. Virker også for entiteten til en spiller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 276 | 1.16 | region, server | ingen | `core` | versjonsuavhengig |
+| 280 | 1.20 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
@@ -360,7 +360,7 @@ En innlastet entitet i en hvilken som helst verden, slått opp etter UUID. UUID-
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.16 | server | ingen | `core` | versjonsuavhengig |
+| 281 | 1.20 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);

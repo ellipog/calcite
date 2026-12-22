@@ -21,7 +21,7 @@ Godkännandet gäller exakt plugin-id, manifestets versionssträng (inklusive et
 
 ## Katalogpost {#directory-listing}
 
-En utgåva i katalogen behöver också en `[directory]`-tabell i `plugin.toml`. Laddaren läser den inte. Katalogen bygger utgåvans offentliga post från den här tabellen och resten av arkivet, aldrig från något som skickas bredvid uppladdningen.
+En utgåva i katalogen behöver också en `[directory]`-tabell i `plugin.toml`. Laddaren läser den inte. Katalogen bygger utgåvans offentliga post från den här tabellen och resten av arkivet, aldrig från något som skickas bredvid uppladdningen. Den lägger till dig som utvecklare, med ditt GitHub-kontos ID, ditt användarnamn och namnet på din butiksprofil. Posten behåller namnen den publicerades med. Om du byter namn får bara senare utgåvor det nya, och ett nytt användarnamn först när du har loggat in i butiken igen.
 
 ```toml
 [directory]

@@ -7,25 +7,29 @@ module test.directory_api
 // webhooks and featured shelves included. directory_e2e takes releases through it.
 
 import directory.ci_gate.{FETCH_GAP, KEYS_TRUSTED_FOR, KeyRing, KeyStep, key_set, trigger_ok}
-import directory.ci_token.{verify_ci_token}
+import directory.ci_token.{CiTokenProblem, verify_ci_token}
 import directory.limits.{Over}
 import directory.routes.{BODY_MAX, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, bearer, body_json, decision_in, event_in, forced_in, hook_in, locale_of, long_body_json, origin_of, over_limit, owner_in, page_of, path_of, refused_upload, repositories_in, route, same_site, state_name, activity_days, activity_json, view_source}
 import plugin.directory_store.{DayCounts, Source}
 import directory.sign_in.{store_return}
 import directory.webhooks.{EventKind}
-import server.i18n.{Locale, directory_signed_out}
+import server.i18n.{Locale, directory_log_ci_key_skipped, directory_signed_out}
 import std.bytes.{base64_url}
 import std.crypto.{RsaKey}
+import std.env.{variable}
 import std.fs.{read, remove_dir_all, temp_dir}
 import std.http
 import std.http.{Header}
 import std.json
 import std.json.{Json}
+import std.process.{Command, current_exe}
 import std.sqlite.{Database, Value}
 import test.support.directory_web.{AUDIENCE, DISK_BLOBS, PUBLIC, REVIEWED, WORKFLOW, h, header, json_of, refused, send, service_settings, session_of, set_cookie_of, sign_in_as, sign_in_callback, started, unix_now, write_headers}
 import test.support.fake_github.{FakeGitHub, key_set_of, mint_with, tag_push, with}
 
 const NOW: i64 = 1797206400
+// Set for the process `skipped_key_log` starts.
+const BAD_KEY_CHILD: str = "CALCITE_DIRECTORY_BAD_KEY"
 
 fn check(good: bool, what: String) {
     if not good {
@@ -295,7 +299,7 @@ fn job_ref() -> String {
 
 fn ci_keys() {
     let k = RsaKey.generate(2048)
-    let keys = key_set(key_set_of([(String("kid-1"), k.copy())]))!
+    let keys = key_set(key_set_of([(String("kid-1"), k.copy())]))!.keys
     let now = unix_now()
     let claims = tag_push(now, AUDIENCE, "jti-1", job_ref(), REVIEWED)
 
@@ -319,10 +323,10 @@ fn ci_keys() {
     let branch_type = with(claims.copy(), "ref_type", "branch")
     check(not trigger_ok(verify_ci_token(mint_with(branch_type, k, String("kid-1")), keys.copy(), String(AUDIENCE), now)!), "a branch type with a tag ref")
 
-    // Keys that aren't RS256 signing keys are passed over; a key with another exponent fails the set.
+    // Keys that aren't RS256 signing keys are passed over.
     let ec = #"{"kty":"EC","kid":"ec-1","crv":"P-256","x":"AA","y":"AA"}"#
     let mixed = key_set_of([(String("kid-1"), k.copy())]).replace(#"{"keys":["#, "\{\"keys\":[{ec},")
-    _ = key_set(mixed)!
+    check(key_set(mixed)!.skipped.is_empty(), "a key for something else isn't a bad one")
     check(bad_set(String(#"{"keys":[{"kty":"EC","kid":"ec-1"}]}"#)), "a set with no RSA key")
     check(bad_set(key_set_of([(String("kid-1"), k.copy())]).replace("AQAB", "AAEAAQ")), "another exponent")
     check(bad_set(key_set_of([(String("kid-1"), k.copy())]).replace("\"n\":\"", "\"n\":\"*")), "a modulus that isn't base64url")
@@ -335,6 +339,29 @@ fn ci_keys() {
     check(bad_set(jwk_set(RsaKey.generate(1024).public_der()[29..157].copy())), "a 1024-bit key")
     check(bad_set(String(#"{"keys":[{"kty":"RSA","kid":"k","e":"AQAB","n":"AQAB"}]}"#)), "a 24-bit key")
     check(bad_set(String("<html>")) and bad_set(String("[]")), "not a key set")
+
+    // A key that can't be used is skipped, saying which and why, and the rest are taken (CAL-2033).
+    let good = key_set_of([(String("kid-1"), k.copy())]).trim_prefix("\{\"keys\":[").trim_suffix("]\}").copy()
+    let odd = good.replace("kid-1", "kid-2").replace("AQAB", "AAEAAQ")
+    let short = good.replace("kid-1", "kid-3").replace("\"n\":\"", "\"n\":\"*")
+    let bare = String(#"{"kty":"RSA","kid":"kid-4","e":"AQAB"}"#)
+    let tiny = String(#"{"kty":"RSA","kid":"kid-5","e":"AQAB","n":"AQAB"}"#)
+    let unnamed = good.replace("kid-1", "kid 6\\n")
+    let again = key_set_of([(String("kid-1"), RsaKey.generate(2048))]).trim_prefix("\{\"keys\":[").trim_suffix("]\}").copy()
+    let some_bad = key_set("\{\"keys\":[{odd},{short},{bare},{good},{tiny},{unnamed},{again}]\}")!
+    let whys = some_bad.skipped.copy()
+    check(whys.len() == 6, "six skipped: {whys}")
+    for (i, says) in ["`kid-2` doesn't have 65537 as its exponent", "`kid-3`'s modulus isn't base64url", "`kid-4` has no modulus", "`kid-5` isn't an RSA public key", "key 6 of the set has an ID that isn't", "`kid-1` twice"].enumerate() {
+        check(whys[i].contains(says), "skipped {i}: {whys[i]}")
+    }
+    check(verify_ci_token(mint_with(claims.copy(), k, String("kid-1")), some_bad.keys.copy(), String(AUDIENCE), now)!.token_id == "jti-1", "the first `kid-1` checks tokens")
+    for kid in ["kid-2", "kid-3", "kid-4"] {
+        check(match verify_ci_token(mint_with(claims.copy(), k, String(kid)), some_bad.keys.copy(), String(AUDIENCE), now) { err(CiTokenProblem.UnknownKey(_)) => true, _ => false }, "a token under {kid} is refused")
+    }
+    match key_set("\{\"keys\":[{odd},{bare}]\}") {
+        ok(_) => panic("a set with no key that can be used"),
+        err(why) => check(why.contains("kid-2") and why.contains("kid-4"), "none left, and why: {why}"),
+    }
     println("ok ci_keys")
 }
 
@@ -360,7 +387,7 @@ fn step_of(s: KeyStep) -> String {
 }
 
 fn key_ring() {
-    let keys = key_set(key_set_of([(String("kid-1"), RsaKey.generate(2048))]))!
+    let keys = key_set(key_set_of([(String("kid-1"), RsaKey.generate(2048))]))!.keys
     var ring = KeyRing.new()
     check(step_of(ring.step(NOW)) == "fetch", "no set yet")
     ring.fetch_started(NOW)
@@ -785,6 +812,30 @@ fn service() {
     println("ok service")
 }
 
+// A key the service can't use is in its log, and tokens under the others are checked as before
+// (CAL-2033).
+fn with_a_bad_key() {
+    var gh = FakeGitHub.start("kid-1")
+    gh.serve_key_beside(String(#"{"kty":"RSA","kid":"kid-bad","e":"AQAB","n":"AQAB"}"#))
+    let dir = temp_dir()!
+    let svc = started(service_settings(dir.copy(), gh, true, String(DISK_BLOBS)))
+    let token = gh.mint(tag_push(unix_now(), AUDIENCE, "jti-1", job_ref(), REVIEWED))
+    refused(send("POST", svc.port, String("/api/v1/ci/uploads"), [h("Authorization", "Bearer {token}")], String("not a bundle").to_bytes()), 400, "bad_upload", "a CI upload under the other key")
+    svc.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+}
+
+// Runs `with_a_bad_key` in a process of its own, and checks its log.
+fn skipped_key_log() {
+    let out = Command.new(current_exe()).arg("directory_api").env(BAD_KEY_CHILD, "1").timeout(300000).output()!
+    let log = String.from_utf8(out.stderr) ?? panic("a log that isn't UTF-8")
+    eprintln(log)
+    check(out.status.success(), "with_a_bad_key: {out.status}")
+    let line = directory_log_ci_key_skipped(Locale.detect_system(), String("key `kid-bad`"))
+    check(log.lines().filter(|l| l.starts_with(line)).len() == 1, "the skipped key is in the log once")
+}
+
 fn waiting_after_store_errors() {
     let gh = FakeGitHub.start("kid-1")
     let dir = temp_dir()!
@@ -830,6 +881,10 @@ fn sign_in_returns() {
 }
 
 pub fn main() {
+    if variable(BAD_KEY_CHILD) != none {
+        with_a_bad_key()
+        return
+    }
     routes()
     bodies()
     sign_in_returns()
@@ -837,5 +892,6 @@ pub fn main() {
     key_ring()
     service()
     waiting_after_store_errors()
+    skipped_key_log()
     println("ok")
 }

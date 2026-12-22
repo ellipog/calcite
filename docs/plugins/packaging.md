@@ -21,7 +21,7 @@ Approval covers the exact plugin ID, manifest version string (including any `+bu
 
 ## Directory listing
 
-A directory release also needs a `[directory]` table in `plugin.toml`. The loader doesn't read it. The directory builds the release's public entry from this table and the rest of the archive, never from anything sent beside the upload.
+A directory release also needs a `[directory]` table in `plugin.toml`. The loader doesn't read it. The directory builds the release's public entry from this table and the rest of the archive, never from anything sent beside the upload. It adds you as the creator, by your GitHub account ID, your login and the name on your store profile. An entry keeps the names it was published with. If you change yours, only later releases have the new one, and a new login only once you sign in to the store again.
 
 ```toml
 [directory]

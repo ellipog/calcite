@@ -21,7 +21,7 @@ La aprobación requiere que coincidan exactamente el ID del plugin, la cadena de
 
 ## Ficha en el directorio {#directory-listing}
 
-Una versión para el directorio también necesita una tabla `[directory]` en `plugin.toml`. El cargador no la lee. El directorio crea la entrada pública de la versión a partir de esta tabla y del resto del archivo, nunca a partir de lo que se envíe junto a la subida.
+Una versión para el directorio también necesita una tabla `[directory]` en `plugin.toml`. El cargador no la lee. El directorio crea la entrada pública de la versión a partir de esta tabla y del resto del archivo, nunca a partir de lo que se envíe junto a la subida. Te añade como creador, con el ID de tu cuenta de GitHub, tu nombre de usuario y el nombre de tu perfil de la tienda. Una entrada conserva los nombres con los que se publicó. Si cambias el tuyo, solo las versiones posteriores llevan el nuevo, y un nombre de usuario nuevo solo cuando vuelvas a iniciar sesión en la tienda.
 
 ```toml
 [directory]

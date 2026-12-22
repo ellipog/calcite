@@ -189,3 +189,17 @@ int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 结果： `bytes`. 保留的结果字节。
+
+## plugin_limits
+
+此插件在这里可以使用多少内存和栈，运营者可以用 `heap-mb` 更改。自行管理内存的插件（例如从 Java 转换来的插件）会在加载时查询，并在被服务器停止之前以自己的方式报告资源耗尽。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 300 | 1.20 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： [`layout:PluginLimits`](types.md#pluginlimits). 上限。

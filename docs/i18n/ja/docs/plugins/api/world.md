@@ -128,7 +128,7 @@ int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound
 
 ## world_particles
 
-バニラで通常使われる 32 ブロックの範囲内にパーティクルを表示します。位置は呼び出し元のリージョン内でなければなりません。オプションが必要なパーティクルの種類では `unsupported` を返します。
+バニラで通常使われる 32 ブロックの範囲内にパーティクルを表示します。位置は呼び出し元のリージョン内でなければなりません。オプションのあるパーティクルの種類では `unsupported` を返します。その場合は `particle_show` を使います。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -577,13 +577,38 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 
 結果: `i64`. コピーの番号。編集の番号と同じように使います。
 
+## particle_show
+
+バニラのすべての種類のパーティクルを、`/particle` で指定できるオプション付きで表示します。たとえば `minecraft:dust` の色や `minecraft:block` のブロックです。`player` を指定しない場合、位置は呼び出し元のリージョン内でなければなりません。バニラが読み取れない種類やオプション、送信できないアイテムでは `bad_argument`、プラグインが登録したパーティクルの種類では `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 276 | 1.18 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `particle` | `bytes` | 名前のないバイナリ NBT の compound。`type` と、その種類のオプションを `/particle` と同じ形で入れます。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
+| `spread` | [`layout:Vec3`](types.md#vec3) | 各軸方向の広がり。 |
+| `count` | `i32` | パーティクルの数。0 の場合は、`spread` の方向へ `speed` の速さで動くパーティクルを 1 つ表示します。 |
+| `speed` | `f32` | パーティクルの速さ。 |
+| `flags` | [`enum:ParticleFlag`](types.md#particleflag) | `ParticleFlag` のビット、または 0。ほかのビットでは `bad_argument` を返します。 |
+| `player` | [`handle:player`](README.md#handles) | パーティクルを送る唯一のプレイヤー。このリージョンと `world` にいる必要があります。null の場合は 32 ブロック以内、`force` があれば 512 ブロック以内のすべてのプレイヤーに送ります。 ヌルハンドルを指定できます。 |
+
+成功時は 0 を返します。
+
 ## chunk_loaded
 
 ロード済みワールドのチャンクがロードされていて、ブロックを読めるかどうかを返します。何もロードしません。チャンクは `terrain_request` で要求してください。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 275 | 1.16 | region, global, server | なし | `core` | プロトコルバージョンに非依存 |
+| 279 | 1.20 | region, global, server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -599,11 +624,11 @@ int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, i
 
 ## chunk_load
 
-ブロックを読めるように、戻る前にチャンクを読み込みます。まだなければ生成します。Paper と同じくサーバーは読み込みを待ち、その時間はプラグインの予算に数えません。エンティティのティック中のイベントなど、サーバーが待てないときは 0 を返します。チャンクは保持されず、数ティック後にアンロードされることがあります。待てるのは WebAssembly プラグインだけです。ネイティブプラグインは、ロードされていないチャンクには `unsupported` を受け取るので、`terrain_request` で要求してください。
+ブロックを読めるように、戻る前にチャンクを読み込みます。まだなければ生成します。Paper と同じくサーバーは読み込みを待ち、その時間はプラグインの予算に数えません。エンティティのティック中のイベントなど、サーバーが待てないときは 0 を返します。ティックがプラグインのファイルとチャンクをすでに 15 秒待ったときも同じで、`crash-hang-seconds` が 25 未満ならこれより短くなります。チャンクは後のティックで読み込まれていることがあります。チャンクは保持されず、数ティック後にアンロードされることがあります。待てるのは WebAssembly プラグインだけです。ネイティブプラグインは、ロードされていないチャンクには `unsupported` を受け取るので、`terrain_request` で要求してください。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 287 | 1.16 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 291 | 1.20 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -623,7 +648,7 @@ int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 291 | 1.16 | region, global, server | なし | `core` | プロトコルバージョンに非依存 |
+| 295 | 1.20 | region, global, server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -641,7 +666,7 @@ int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, si
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.16 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+| 298 | 1.20 | region, server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);

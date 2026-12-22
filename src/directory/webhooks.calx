@@ -21,6 +21,7 @@
 /// address when it connects, whatever the name resolved to.
 module directory.webhooks
 
+import directory.live_db.{LiveDb}
 import plugin.directory_canonical.{canonical}
 import plugin.directory_handover.{Owner}
 import plugin.directory_listing.{text_problem}
@@ -31,11 +32,12 @@ import std.crypto.{random_bytes}
 import std.env.{os}
 import std.fs
 import std.hash.{hmac_sha256}
-import std.http.{Header}
+import std.http
+import std.http.{Header, Request}
 import std.json
 import std.json.{Json}
 import std.net.{Ip}
-import std.sqlite.{Database, SqliteError, Value}
+import std.sqlite.{SqliteError, Value}
 import std.url.{Url}
 
 /// The most webhooks the directory keeps.
@@ -46,9 +48,9 @@ pub const NAME_MAX: usize = 80
 pub const URL_MAX: usize = 2048
 /// How many times a delivery is tried before it waits for an admin's Retry.
 pub const ATTEMPTS_MAX: i64 = 6
-/// How long one attempt may take, in milliseconds, and how long its connection may take.
-pub const SEND_TIMEOUT_MS: u32 = 10000
-pub const CONNECT_TIMEOUT_MS: u32 = 5000
+// How long one attempt may take, in milliseconds, and how long its connection may take.
+const SEND_TIMEOUT_MS: u32 = 10000
+const CONNECT_TIMEOUT_MS: u32 = 5000
 /// The most of a destination's answer that's read, in bytes. Only its status is used.
 pub const ANSWER_MAX: usize = 65536
 /// How long events and finished deliveries are kept, in seconds: 30 days.
@@ -169,6 +171,25 @@ impl Attempt {
             Header { name: String("Calcite-Webhook-Timestamp"), value: "{self.timestamp}" },
             Header { name: String("Calcite-Webhook-Signature"), value: self.signature.copy() },
         ].to_list()
+    }
+
+    /// Sends it, following no redirect. The HTTP client connects only to a public address,
+    /// checked on the address it connects to, whatever the name resolved to. Where it can't
+    /// check (Windows, CLX-695) the attempt fails without connecting. Only a test, whose
+    /// receiver is on this machine, passes false for `public_only`.
+    pub fn send(self, public_only: bool = true) -> Request {
+        return http.post(self.url.copy(), self.headers(), self.body.to_bytes(), SEND_TIMEOUT_MS, ANSWER_MAX,
+            redirects: 0, connect_timeout_ms: CONNECT_TIMEOUT_MS, public_only: public_only)
+    }
+}
+
+/// The status of the answer to an attempt that's over, or none when none came. An answer over
+/// `ANSWER_MAX` counts as none.
+pub fn answer_status(sent: own Request) -> u32? {
+    var r = sent
+    return match r.wait() {
+        ok(answer) => some(answer.status),
+        err(_) => none,
     }
 }
 
@@ -375,7 +396,7 @@ fn public_v6(b: [u8; 16]) -> bool {
 
 /// The webhooks' database.
 pub struct WebhookDb {
-    db: Database
+    db: LiveDb
 }
 
 impl WebhookDb {
@@ -406,11 +427,7 @@ impl WebhookDb {
                 }
             }
         }
-        let db = try Database.open(path, not windows)
-        if let err(e) = db.execute_script(#"
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = FULL;
-            PRAGMA foreign_keys = ON;
+        let db = try LiveDb.open(path, "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;", #"
             CREATE TABLE IF NOT EXISTS hooks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -443,16 +460,23 @@ impl WebhookDb {
                 PRIMARY KEY (hook, event)
             );
             CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries (due) WHERE due IS NOT NULL;
-            "#) {
-            if let err(_) = db.close() {}
-            fail e
-        }
+            "#)
         return WebhookDb { db: db }
     }
 
     /// Closes it.
     pub fn close(own self) ! SqliteError {
         try self.db.close()
+    }
+
+    /// See `LiveDb.mend`.
+    pub fn mend(mut self) {
+        self.db.mend()
+    }
+
+    /// Tests only: see `LiveDb.jam`.
+    pub fn jam(self) ! SqliteError {
+        try self.db.jam("DELETE FROM hooks")
     }
 
     /// Saves a webhook named `name` that's sent `events` at `url`, at `now`, or says why not.
@@ -519,7 +543,7 @@ impl WebhookDb {
 
     /// Keeps an event of `kind` with `data` at `now`, and queues it for each webhook that's sent
     /// that kind, paused or not. Gives the event's ID.
-    pub fn emit(self, kind: EventKind, data: Json, now: i64) -> String ! SqliteError {
+    pub fn emit(mut self, kind: EventKind, data: Json, now: i64) -> String ! SqliteError {
         let id = new_event_id()
         var m = LinkedMap<String, Json>()
         m.insert(String("id"), Json.Str(id.copy()))
@@ -532,7 +556,7 @@ impl WebhookDb {
         }
         try self.db.begin()
         if let err(e) = self.queue(id.copy(), kind, body, now) {
-            if let err(_) = self.db.rollback() {}
+            self.db.undo()
             fail e
         }
         try self.db.commit()
@@ -607,10 +631,11 @@ impl WebhookDb {
 
     /// Up to `limit` attempts due at `now`, for webhooks that aren't paused, oldest first, each
     /// counted and moved `LEASE_SECONDS` on, so an attempt the service stops during is made again.
-    pub fn take_due(self, now: i64, limit: usize) -> List<Attempt> ! SqliteError {
-        var out: List<Attempt> = []
+    /// All of them or none: each commit waits for the disk, which held up the service's other work
+    /// when each attempt had its own (CAL-2104).
+    pub fn take_due(mut self, now: i64, limit: usize) -> List<Attempt> ! SqliteError {
         if limit == 0 {
-            return out
+            return []
         }
         let rows = try self.db.query(#"
             SELECT d.hook, d.event, h.url, h.secret, e.body
@@ -618,6 +643,23 @@ impl WebhookDb {
             WHERE d.due IS NOT NULL AND d.due <= ? AND h.paused = 0
             ORDER BY d.due, e.created, d.hook LIMIT ?
             "#, [Value.Int(now), Value.Int(i64.wrap(u64(limit)))])
+        if rows.is_empty() {
+            return []
+        }
+        try self.db.begin()
+        let taken = match self.leased(rows, now) {
+            ok(attempts) => attempts,
+            err(e) => {
+                self.db.undo()
+                fail e
+            },
+        }
+        try self.db.commit()
+        return taken
+    }
+
+    fn leased(self, rows: List<List<Value>>, now: i64) -> List<Attempt> ! SqliteError {
+        var out: List<Attempt> = []
         for row in rows {
             let hook = row[0].as_int() else continue
             let event = row[1].as_text() else continue

@@ -1,0 +1,305 @@
+module test.cal_2641
+
+// CAL-2641 and CAL-2608: what an owner's turn reads by place, where a thing it moved this tick
+// is by then, may be past what any row's span at the cut covers (CAL-2305). A mob's mace smash
+// pushes what's around the player it hit, whose totem may have taken them anywhere first, and a
+// ravager's roars add up on what they push, 126.5 blocks each at most, so an ender dragon they push
+// strikes far off in its own turn. Two regions 720 blocks apart. Six ravagers roar at once 0.0325
+// blocks west of a dragon, which flies among the East pigs in its turn and pushes them. A zombie
+// falling with a mace kills the West player, whose totem takes them beside other East pigs, which
+// the smash pushes. The East owner isn't sealed in either tick, and the skipping run sends the same
+// raw play bytes and keeps the same entity state as a run that keeps every cut copy, as
+// CALCITE_FREEZE_ALL does, and the 4-worker run, its entities checked each tick. One roar unseals
+// nobody so far apart, nor does a goat with Speed II or a mob with a mace that has fallen no more
+// than 1.5. A goat with more Speed, 30 wardens or 50 hoglins, which may all push one thing, and a
+// mob that has fallen farther and whose food leaves it a mace do. With the rows' reach left out,
+// the roars and the smash each stop the server at a row of the East owner that kept no cut copy.
+
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+struct Run {
+    west: List<(i32, List<u8>)>
+    east: List<(i32, List<u8>)>
+    state: String
+    skips: u64
+    // Each phase's name, then for each of its ticks whether the owners the West and East players
+    // are homed in were sealed: "W" or "-", then "E" or "-".
+    marks: List<String>
+}
+
+// The phases, in the order `run_split` runs them, by their place in `Run.marks`.
+const QUIET: usize = 0
+const LONE: usize = 1
+const GOAT: usize = 2
+const QUICK_GOAT: usize = 3
+const BOOMS: usize = 4
+const THROWS: usize = 5
+const ROARS: usize = 6
+const CARRIED: usize = 7
+const LEFT: usize = 8
+const SMASH: usize = 9
+
+const MACE: str = #"{id:"minecraft:mace",count:1}"#
+
+struct Seen {
+    west: i32
+    east: i32
+    marks: List<String> = List<String>()
+}
+
+fn mark(rig: Rig, seen: Seen) -> String {
+    let w = if rig.server.mob_home_sealed(0, seen.west) { "W" } else { "-" }
+    let e = if rig.server.mob_home_sealed(0, seen.east) { "E" } else { "-" }
+    return "{w}{e}"
+}
+
+// Runs `commands` at once, then `ticks` ticks, marking after each which players' owners were
+// sealed.
+fn phase(rig: mut Rig, seen: mut Seen, name: str, commands: List<String>, ticks: i32) {
+    for c in commands {
+        rig.console(c.copy())
+    }
+    var line = String(name)
+    for _ in 0..ticks {
+        rig.tick_n(1)
+        line = "{line} {mark(rig, seen)}"
+    }
+    seen.marks.push(line)
+}
+
+// Kills what a phase tagged "p" and lets it go, unchecked, as each tick's check goes over every row
+// after every turn.
+fn clear(rig: mut Rig) {
+    rig.server.check_entities(false)
+    rig.console(String("kill @e[tag=p]"))
+    rig.tick_n(25)
+    rig.server.check_entities(true)
+}
+
+fn passed(rig: mut Rig, test: str) -> bool {
+    return answer(mut rig, String(test)).contains("passed")
+}
+
+// A zombie holding `held`, 1 above the ground at x 1.5, z 0.5, having fallen `fell` blocks, which
+// neither falls nor walks.
+fn falling(fell: str, held: str, extra: str) -> String {
+    return #"summon zombie 1.5 -59 0.5 {NoGravity:1b,fall_distance:#{fell}d,PersistenceRequired:1b,equipment:{mainhand:#{held}},attributes:[{id:"minecraft:movement_speed",base:0.0d},{id:"minecraft:attack_damage",base:100.0d}],Tags:["p"]#{extra}}"#
+}
+
+// Two creative players 720 blocks apart at night, each with quiet mobs around them, then the
+// phases. "freeze_all" keeps every cut copy, "roars" and "smash" leave out the rows' reach and stop
+// at that phase. An owner's mobs tick one after another, each with one of the other's, and a row
+// is only without its copy once it has ticked, so the East pigs to be reached come before the
+// East's other mobs, and more mobs than the East has before the West's that reach them.
+fn run_split(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) -> Run {
+    set_workers(threads)
+    let (made, west_at) = one_player(v, rsa, "cal2641-{mode}-{threads}", "West", true, some(100))
+    var rig = made
+    rig.server.split_entities_for_test()
+    let east_at = rig.join("East", some(200))
+    rig.console(String("tp West 0.5 -60 0.5"))
+    rig.accept_pending(west_at)
+    rig.console(String("tp East 720 -60 0"))
+    rig.accept_pending(east_at)
+    rig.console(String("gamemode creative West"))
+    rig.console(String("gamemode creative East"))
+    rig.console(String("time set 18000"))
+    rig.console(String("gamerule mob_drops false"))
+    rig.tick_n(3)
+    let west = rig.clients[west_at].id
+    let east = rig.clients[east_at].id
+    rig.server.set_mob_skips(mode == "freeze_all", false, mode == "roars" or mode == "smash")
+    rig.server.check_entities(true)
+    rig.clients[west_at].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[east_at].play_bytes = some(List<(i32, List<u8>)>())
+    var seen = Seen { west: west, east: east }
+
+    // Three pigs around where the totem takes West, then one every block from x 700 to 736 along
+    // z 20.5, where the dragon's pushed to, as high as its wings beat.
+    var base = List<String>()
+    for (x, z) in [("722.5", "-2.5"), ("725.5", "-4.5"), ("723.5", "-5.5")] {
+        base.push(#"summon pig #{x} -60 #{z} {NoAI:1b,PersistenceRequired:1b,Tags:["e_near"]}"#)
+    }
+    for x in 700..737 {
+        base.push(#"summon pig #{x}.5 -57 20.5 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b,Tags:["e_line"]}"#)
+    }
+    base.push(String(#"summon cow 712 -60 -28 {Tags:["e_cow"]}"#))
+    for n in 0..60 {
+        base.push(#"summon pig #{20 + n % 10 * 2}.5 -60 #{n / 10 * 2 - 30}.5 {NoAI:1b,PersistenceRequired:1b}"#)
+    }
+    base.push(String(#"summon pig 2 -60 12 {Tags:["w_pig"]}"#))
+    base.push(String(#"summon cow 4 -60 16 {Tags:["w_cow"]}"#))
+    phase(mut rig, mut seen, "quiet", base, 6)
+    check(rig.server.mob_turn_width(0) == 2, String("CAL-2641 test never split into two mob waves"))
+
+    // A ravager that roars in its third tick.
+    phase(mut rig, mut seen, "lone", [String(#"summon ravager -20.5 -60 -20.5 {NoAI:1b,RoarTick:13,PersistenceRequired:1b,Tags:["p"]}"#)], 5)
+    clear(mut rig)
+    // A goat with Speed II, then with the highest.
+    phase(mut rig, mut seen, "goat", [String(#"summon goat -20.5 -60 -20.5 {NoAI:1b,PersistenceRequired:1b,Tags:["p"]}"#), String("effect give @e[tag=p] minecraft:speed 60 1")], 2)
+    phase(mut rig, mut seen, "quick_goat", [String("effect give @e[tag=p] minecraft:speed 60 255")], 2)
+    clear(mut rig)
+
+    // Wardens, then hoglins, enough that what they may all push one thing by reaches East's mobs.
+    for (name, kind, count) in [("booms", "warden", 30), ("throws", "hoglin", 50)] {
+        var crowd = List<String>()
+        for _ in 0..count {
+            crowd.push(#"summon #{kind} -20.5 -60 -20.5 {NoAI:1b,PersistenceRequired:1b,Tags:["p"]}"#)
+        }
+        phase(mut rig, mut seen, name, crowd, 2)
+        clear(mut rig)
+    }
+
+    // Six ravagers which roar in their next turns, then a dragon, whose turn comes after theirs.
+    // Each pushes it 4 / 0.0325 = 123.1 blocks east, 738 in all.
+    var state = String()
+    if mode != "smash" {
+        var roars = List<String>()
+        for _ in 0..6 {
+            roars.push(String(#"summon ravager -20.5325 -60 20.5 {NoAI:1b,RoarTick:11,PersistenceRequired:1b,Tags:["p"]}"#))
+        }
+        roars.push(String(#"summon ender_dragon -20.5 -58 20.5 {Tags:["p","dragon"]}"#))
+        phase(mut rig, mut seen, "roars", roars, 1)
+        check(passed(mut rig, "execute if entity @e[tag=dragon,x=690,y=-100,z=-20,dx=60,dy=300,dz=80]"), "the ravagers' roars didn't push the dragon among the East pigs: {answer(mut rig, String("data get entity @e[tag=dragon,limit=1] Pos"))}")
+        // It hovers, so its wings push what they beat and don't hurt it.
+        check(passed(mut rig, "execute if entity @e[tag=e_line,nbt=!\{Motion:[0.0d,0.0d,0.0d]\}]"), String("the dragon pushed none of the East pigs"))
+        state = "{state}{answer(mut rig, String("data get entity @e[tag=dragon,limit=1] Pos"))}\n"
+        for x in 700..737 {
+            state = "{state}{answer(mut rig, "data get entity @e[tag=e_line,x={x},y=-58,z=20,dx=0.9,dy=2,dz=1,limit=1] Motion")}\n"
+        }
+        clear(mut rig)
+    }
+
+    // A mace carried by a zombie that hasn't fallen far enough to smash, then food that leaves one
+    // held by one that has.
+    phase(mut rig, mut seen, "carried", [falling("1.5", MACE, ",NoAI:1b")], 2)
+    clear(mut rig)
+    phase(mut rig, mut seen, "left", [falling("3.0", #"{id:"minecraft:cooked_beef",count:1,components:{"minecraft:use_remainder":{id:"minecraft:mace"}}}"#, ",NoAI:1b")], 2)
+    clear(mut rig)
+
+    // The border's corner at x 724, z -4, so the totem's teleports, up to 10000 blocks off each
+    // way, go to its corners, of which only this one's chunk is loaded.
+    rig.console(String("worldborder center -1276 1996"))
+    rig.console(String("worldborder set 4000"))
+    rig.console(String(#"item replace entity West weapon.offhand with minecraft:totem_of_undying[death_protection={death_effects:[{type:"minecraft:teleport_randomly",diameter:20000.0f},{type:"minecraft:teleport_randomly",diameter:20000.0f},{type:"minecraft:teleport_randomly",diameter:20000.0f},{type:"minecraft:teleport_randomly",diameter:20000.0f}]}]"#))
+    rig.console(String("gamemode survival West"))
+    rig.console(falling("3.0", MACE, ""))
+    var line = String("smash")
+    var moved = false
+    for _ in 0..200 {
+        rig.tick_n(1)
+        line = "{line} {mark(rig, seen)}"
+        if passed(mut rig, "execute if entity @a[name=West,x=700,y=-100,z=-60,dx=60,dy=300,dz=120]") {
+            moved = true
+            break
+        }
+    }
+    seen.marks.push(line)
+    check(moved, "the zombie never killed West, or the totem took them elsewhere: {answer(mut rig, String("data get entity West Pos"))}, {answer(mut rig, String("data get entity West Health"))}")
+    let pushed = answer(mut rig, String("data get entity @e[tag=e_near,limit=1] Motion"))
+    check(not pushed.contains("[0.0d, 0.0d, 0.0d]"), "the smash pushed no East pig: {pushed}")
+    state = "{state}{answer(mut rig, String("data get entity West Pos"))}\n{pushed}\n"
+    rig.accept_pending(west_at)
+    rig.tick_n(3)
+
+    for tag in ["w_pig", "w_cow", "e_cow", "e_near"] {
+        state = "{state}{answer(mut rig, "data get entity @e[tag={tag},limit=1] Pos")}\n"
+    }
+    let skips = rig.server.mob_skips(0).0
+    let w_bytes = rig.clients[west_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    let e_bytes = rig.clients[east_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    stopped(mut rig)
+    return Run { west: w_bytes, east: e_bytes, state: state, skips: skips, marks: seen.marks }
+}
+
+// Phase `at`'s marks, without its name.
+fn ticks_of(r: Run, at: usize) -> List<String> {
+    var out = List<String>()
+    let parts = r.marks[at].split(" ")
+    for j in 1..parts.len() {
+        out.push(parts[j].copy())
+    }
+    return out
+}
+
+fn every_tick(r: Run, at: usize, want: str, what: str) {
+    for m in ticks_of(r, at) {
+        check(m == want, "{what}: {r.marks[at]}, want {want} each tick")
+    }
+}
+
+// Where two clients' play packets first differ: its place and each one's ID and size.
+fn first_diff(a: List<(i32, List<u8>)>, b: List<(i32, List<u8>)>) -> String {
+    var i: usize = 0
+    while i < a.len() and i < b.len() and a[i] == b[i] {
+        i += 1
+    }
+    let left = if i < a.len() { "ID {a[i].0}, {a[i].1.len()} bytes" } else { String("none") }
+    let right = if i < b.len() { "ID {b[i].0}, {b[i].1.len()} bytes" } else { String("none") }
+    return "first at packet {i} ({left} vs {right})"
+}
+
+fn check_same(a: Run, b: Run, what: str) {
+    check(a.west == b.west, "{what} differed on West raw play packet bytes ({a.west.len()} vs {b.west.len()} packets), {first_diff(a.west, b.west)}")
+    check(a.east == b.east, "{what} differed on East raw play packet bytes ({a.east.len()} vs {b.east.len()} packets), {first_diff(a.east, b.east)}")
+    check(a.state == b.state, "{what} differed on entity state:\n{a.state}\n----\n{b.state}")
+}
+
+// A run of this test in `mode`, the rows' reach left out, which must stop at a row that kept no
+// cut copy.
+fn check_child(mode: str) {
+    let child = Command.new(current_exe()).arg("cal_2641").env("CALCITE_CAL2641_MODE", String(mode)).output()!
+    let combined = "{child.text()}\n{child.error_text()}"
+    check(not child.status.success(), "{mode} with the rows' reach left out never read a sealed row:\n{combined}")
+    check(combined.contains("kept no cut copy, as no other owner could read it, but one did"), "{mode} with the rows' reach left out stopped elsewhere:\n{combined}")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    if let mode = variable("CALCITE_CAL2641_MODE") {
+        println("{run_split(v, RsaKey.generate(1024), 1usize, if mode == "roars" { "roars" } else { "smash" }).marks}")
+        return
+    }
+    let original = unsafe { workers() }
+    let rsa = RsaKey.generate(1024)
+    let skip1 = run_split(v, rsa, 1usize, "skip")
+    let skip4 = run_split(v, rsa, 4usize, "skip")
+    let full1 = run_split(v, rsa, 1usize, "freeze_all")
+    set_workers(original)
+
+    check(not skip1.west.is_empty() and not skip1.east.is_empty(), String("clients received no play packets"))
+    check(skip1.skips > 0u64 and skip4.skips == skip1.skips, "skipping runs kept every cut copy or differed: {skip1.skips} vs {skip4.skips}")
+    check(full1.skips == 0u64, "CALCITE_FREEZE_ALL skipped: {full1.skips}")
+    check(skip1.marks.len() == SMASH + 1, "phases ran: {skip1.marks}")
+    every_tick(skip1, QUIET, "WE", "the quiet regions weren't both sealed")
+    every_tick(skip1, LONE, "WE", "one ravager that roars")
+    every_tick(skip1, GOAT, "WE", "a goat with Speed II")
+    every_tick(skip1, QUICK_GOAT, "W-", "a goat with the highest Speed")
+    every_tick(skip1, BOOMS, "W-", "30 wardens")
+    every_tick(skip1, THROWS, "W-", "50 hoglins")
+    every_tick(skip1, ROARS, "W-", "six ravagers roaring at an ender dragon")
+    every_tick(skip1, CARRIED, "WE", "a mace carried by a mob that has fallen 1.5")
+    every_tick(skip1, LEFT, "--", "food that leaves a falling mob a mace")
+    every_tick(skip1, SMASH, "--", "a mace that can smash")
+    check(skip1.marks == skip4.marks, "1 and 4 workers sealed differently: {skip1.marks} vs {skip4.marks}")
+    for i in 0..full1.marks.len() {
+        every_tick(full1, i, "--", "CALCITE_FREEZE_ALL sealed an owner")
+    }
+    check_same(skip1, full1, "skip vs CALCITE_FREEZE_ALL (1 worker)")
+    check_same(skip1, skip4, "skip 1 worker vs 4 workers")
+
+    check_child("roars")
+    check_child("smash")
+    println("cal_2641: {skip1.skips} lent mobs kept no cut copy; marks {skip1.marks}; West {skip1.west.len()} and East {skip1.east.len()} packets identical (skip 1w vs 4w vs freeze-all); a dragon six roars pushed and a smash after a totem's teleport both reached the East pigs, and with the rows' reach left out both stopped the server")
+    println("ok")
+}

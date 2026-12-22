@@ -157,14 +157,38 @@ export function differences(): Difference[] {
 		});
 }
 
-let DECISIONS: Map<string, string> | undefined;
+export interface Decision {
+	/** What's shown when its id is pointed at. */
+	said: string;
+	/** The file in the repo that has it. */
+	path: string;
+}
 
-/** The decision log's entries by id, as "Topic: the decision", for the pages that cite them. */
-export function decisions(): Map<string, string> {
-	if (!DECISIONS) {
-		DECISIONS = new Map();
-		for (const m of read('docs/decisions.md').matchAll(/^\| (D\d+) \| [^|]+ \| ([^|]+) \| ([^|]+) \|/gm)) DECISIONS.set(m[1], `${m[2].trim()}: ${m[3].trim()}`);
-	}
+/** The decisions that are rows of docs/decisions.md, by id. A long one is told by its topic alone,
+ *  which then says what was decided. */
+export function decisionRows(text: string): [string, Decision][] {
+	return [...text.matchAll(/^\| (D\d+) \| [^|]+ \| ([^|]+) \| ([^|]+) \|/gm)].map((m) => {
+		const [topic, choice] = [m[2].trim(), m[3].trim()];
+		return [m[1], { said: choice.length > 300 ? topic : `${topic}: ${choice}`, path: 'docs/decisions.md' }];
+	});
+}
+
+/** The decision in a file of its own in docs/decisions/, by its heading: "# D2560: What was decided". */
+export function decisionFile(text: string, path: string): [string, Decision][] {
+	const m = /^# (D\d+): (.+)/.exec(text);
+	return m ? [[m[1], { said: m[2].trim(), path }]] : [];
+}
+
+let DECISIONS: Map<string, Decision> | undefined;
+
+/** Every decision by id, for the pages that cite them. */
+export function decisions(): Map<string, Decision> {
+	DECISIONS ??= new Map([
+		...decisionRows(read('docs/decisions.md')),
+		...readdirSync(join(ROOT, 'docs/decisions'))
+			.filter((f) => /^D\d+\.md$/.test(f))
+			.flatMap((f) => decisionFile(read(`docs/decisions/${f}`), `docs/decisions/${f}`)),
+	]);
 	return DECISIONS;
 }
 

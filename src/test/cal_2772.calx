@@ -1,0 +1,518 @@
+module test.cal_2772
+
+// CAL-2772: a trial spawner or a vault that does nothing till a tick it can tell isn't ticked until
+// then, a hive whose bees all stay counts their ticks in place, and nothing that players, commands,
+// plugins or the save can see differs. The same script is run with every one of them ticked in full
+// each tick and with those left alone that can be, on one level and on a split one, and everything is
+// compared tick by tick: the packets each client was sent, the
+// entities, the entity IDs and seeds taken, the level's random, the chunks marked unsaved, what's
+// logged and what the commands answered; and, at every seventh tick and the end, the blocks and what
+// `/data` reads; and last the saved world.
+//
+// The script has trial spawners in each of their states and vaults in each of theirs, near a player
+// and far from one, with hoppers, a hive, a furnace, a campfire, a brewing stand, a spawner and sculk
+// placed between them. It wakes them in each way there is, between the ticks they'd wake on their own:
+// their players come, go and change game mode; their data, blocks and game rules are changed; they're
+// cloned, filled over and set again; data packs reload; the game freezes and steps; a key and a spawn
+// egg are used on them; and a chunk of them unloads and loads again. Its hives have bees that go at once
+// and later, that wait for the night or the rain to end, and one that a block keeps in.
+
+import nbt.tag.{Tag}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import server.link.{Link}
+import server.log.{Entry}
+import std.fs.{Kind, read, walk}
+import std.hash.{sha256}
+import std.net.{Net}
+import std.path.{file_name, parent_dir}
+import std.pool.{set_workers, workers}
+import std.time.{Timestamp}
+import storage.level.{DataPacks, LevelData}
+import storage.players.{PlayerFiles}
+import storage.region.{RegionFile}
+import storage.world.{WorldFolder}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, hex, load_vanilla_data, open_server_with, stopped, use_on}
+import world.modes.{Difficulty, GameType}
+import world.pos.{BlockPos, ChunkPos}
+import world.trial_spawner.{COOLDOWN, TrialData, WAITING_FOR_PLAYERS}
+import world.vault.{VAULT_ACTIVE, VAULT_INACTIVE, VAULT_UNLOCKING, VaultServer}
+
+const TICKS: i32 = 640
+
+// Where the script reads what each trial spawner and vault holds.
+const READ: [(i32, i32); 17] = [(10, 0), (0, 12), (30, 0), (30, 4), (30, 8), (34, 0), (34, 4), (34, 8), (38, 4), (2, 0), (2, 3), (30, -4), (34, -4), (26, 0), (22, 0), (22, 4), (22, 8)]
+
+const PIGS: str = "normal_config:\{spawn_potentials:[\{data:\{entity:\{id:\"minecraft:pig\"\}\},weight:1\}],total_mobs:2.0f,simultaneous_mobs:1.0f,ticks_between_spawn:20\},ominous_config:\{spawn_potentials:[\{data:\{entity:\{id:\"minecraft:pig\"\}\},weight:1\}],total_mobs:1.0f,simultaneous_mobs:1.0f,ticks_between_spawn:20\}"
+const ZOMBIES: str = "normal_config:\"minecraft:trial_chamber/melee/zombie/normal\",ominous_config:\"minecraft:trial_chamber/melee/zombie/ominous\""
+
+fn check(good: bool, what: String) {
+    if not good { panic(what) }
+}
+
+struct Site {
+    client: usize
+    x: i32
+    name: String
+}
+
+struct Session {
+    rig: Rig
+    sites: List<Site>
+    keep_alive: i32
+    chunk: i32
+    // What each tick did, a line for each thing.
+    ticks: List<List<String>>
+    said: List<String>
+    used: i32 = 0
+    // The most trial spawners and vaults left alone at once, and how many are while their chunks are
+    // out of everyone's reach.
+    rested: usize = 0
+    away: usize = 0
+}
+
+impl Session {
+    fn run(mut self, command: String) {
+        let said = answer(mut self.rig, command.copy())
+        self.said.push("said {command}: {said.trim()}")
+    }
+
+    // `command` at each site: `@me` is its player, and `<n>` n blocks east of its start.
+    fn each(mut self, command: String) {
+        for s in 0..self.sites.len() {
+            let (x, name) = (self.sites[s].x, self.sites[s].name.copy())
+            var line = command.replace("@me", name)
+            while let (before, rest) = line.split_once("<") {
+                let (n, after) = rest.split_once(">")!
+                line = "{before}{x + i32.parse(n)!}{after}"
+            }
+            self.run(line)
+        }
+    }
+
+    // Each site's player uses `item` on the block at x, z.
+    fn uses(mut self, item: str, x: i32, z: i32) {
+        self.each("item replace entity @me weapon.mainhand with {item} 4")
+        for s in 0..self.sites.len() {
+            self.used += 1
+            self.rig.send(self.sites[s].client, use_on(BlockPos { x: self.sites[s].x + x, y: -60, z: z }, self.used))
+        }
+    }
+
+    // Each site's player goes to x, z of it, with the game frozen for `ticks` while the chunks there
+    // load and those left unload. Which tick a chunk comes in is up to the threads that load it, so
+    // what's sent meanwhile isn't compared.
+    fn goes(mut self, x: f64, z: f64, ticks: i32) {
+        self.run(String("tick freeze"))
+        for s in 0..self.sites.len() {
+            let (name, to) = (self.sites[s].name.copy(), f64(self.sites[s].x) + x)
+            self.run("tp {name} {to} -60 {z} 0 0")
+            self.rig.accept_pending(self.sites[s].client)
+            for _ in 0..ticks {
+                self.rig.tick()
+                for each in self.sites.copy() {
+                    check(not self.rig.clients[each.client].closed, "{each.name} was disconnected")
+                    if self.rig.clients[each.client].pending { self.rig.accept_pending(each.client) }
+                    self.rig.clients[each.client].play_bytes = some(List<(i32, List<u8>)>())
+                }
+            }
+        }
+        for s in self.sites.copy() {
+            let c = ChunkPos.containing(f64(s.x) + x, z)
+            for dx in -2..=2 {
+                for dz in -2..=2 { check(self.rig.server.chunk_full_for_test(0, c.x + dx, c.z + dz), "the chunk {c.x + dx}, {c.z + dz} never came") }
+            }
+        }
+        self.run(String("tick unfreeze"))
+    }
+
+    // `goes` so far that every chunk here unloads. No entity may be left to come back with them, as
+    // each gets its ID in the order the chunks load. One that walked past the 2 chunks a player sees
+    // each way is out of the game, so no command finds it, and it doesn't come back.
+    fn leaves(mut self, x: f64, z: f64, ticks: i32) {
+        var left = List<String>()
+        for (e, _, _, _, _) in self.rig.server.entity_turns(0) {
+            let at = ChunkPos.containing(e.x, e.z)
+            if self.sites.any(|s| at.x - (s.x >> 4) >= -2 and at.x - (s.x >> 4) <= 2) and at.z >= -2 and at.z <= 2 { left.push("{e.kind} at {e.x} {e.z}") }
+        }
+        check(left.is_empty(), "{left.len()} entities are left: {left}")
+        self.goes(x, z, ticks)
+    }
+
+    fn tick(mut self, at: i32) {
+        self.rig.tick()
+        var lines = self.said.copy()
+        self.said.clear()
+        let names = packet_names(State.Play, Bound.Clientbound)
+        for s in self.sites.copy() {
+            check(not self.rig.clients[s.client].closed, "{s.name} was disconnected")
+            if self.rig.clients[s.client].pending { self.rig.accept_pending(s.client) }
+            var chunks = List<String>()
+            for (id, body) in self.rig.clients[s.client].play_bytes.replace(List<(i32, List<u8>)>()) ?? panic("{s.name} keeps no packets") {
+                // Its value is the wall clock's.
+                if id == self.keep_alive { continue }
+                if id == self.chunk {
+                    chunks.push("{s.name} chunk {hex(sha256(body))}")
+                } else {
+                    lines.push("{s.name} {names[usize.wrap(id)]} {hex(body)}")
+                }
+            }
+            chunks.sort()
+            lines.extend(chunks)
+        }
+        for (p, owner, age, _, _) in self.rig.server.entity_turns(0) {
+            lines.push("entity {p.id} {p.kind} {p.x} {p.y} {p.z} {p.alive} {owner} {age}")
+        }
+        lines.push("ids {self.rig.server.identity_counters()}")
+        lines.push("random {self.rig.server.peek_level_random_for_test(0)}")
+        for (d, keys) in self.rig.server.preflush_dirty_keys() {
+            var sorted = keys.copy()
+            sorted.sort()
+            lines.push("unsaved {d} {sorted}")
+        }
+        for entry in self.rig.server.take_logs() { lines.push("log {entry.message}") }
+        if at % 7 == 3 or at == TICKS - 1 { self.read_all(mut lines) }
+        self.rested = self.rested.max(self.rig.server.resting_tickers_for_test(0))
+        if at == 565 { self.away = self.rig.server.resting_tickers_for_test(0) }
+        self.ticks.push(lines)
+    }
+
+    fn read_all(mut self, lines: mut List<String>) {
+        for s in self.sites.copy() {
+            for (x, z) in READ { lines.push(answer(mut self.rig, "data get block {s.x + x} -60 {z}")) }
+            for state in self.rig.server.block_box_snapshot(0, s.x - 4, -61, -8, s.x + 40, -58, 14).0.split(";") { lines.push("block {state}") }
+        }
+    }
+}
+
+fn game_time(s: mut Session) -> i64 {
+    return i64(s.rig.game_time())
+}
+
+// What's set before the script starts, in the order it ticks in.
+fn build(s: mut Session) {
+    let now = game_time(mut s)
+    let commands: List<String> = [
+        "setblock <30> -60 0 trial_spawner\{{ZOMBIES}\}",
+        "setblock <28> -60 -4 chest",
+        "setblock <28> -59 -4 hopper[facing=down]",
+        "setblock <30> -60 -4 vault",
+        "setblock <26> -60 0 beehive\{bees:[\{entity_data:\{id:\"minecraft:bee\"\},min_ticks_in_hive:90,ticks_in_hive:0\},\{entity_data:\{id:\"minecraft:bee\",HasNectar:1b\},min_ticks_in_hive:260,ticks_in_hive:3\}]\}",
+        "setblock <22> -60 -1 stone",
+        "setblock <22> -60 0 bee_nest\{flower_pos:[I;1,-60,1],bees:[\{entity_data:\{id:\"minecraft:bee\"\},min_ticks_in_hive:20,ticks_in_hive:0\},\{entity_data:\{id:\"minecraft:pig\"\},min_ticks_in_hive:60,ticks_in_hive:9\}]\}",
+        // Bees saved without all their numbers.
+        "setblock <22> -60 4 beehive\{bees:[\{entity_data:\{id:\"minecraft:bee\"\},ticks_in_hive:-300\},\{entity_data:\{id:\"minecraft:bee\"\},min_ticks_in_hive:900\}]\}",
+        "setblock <22> -60 8 beehive\{bees:[\{entity_data:\{id:\"minecraft:bee\"\},ticks_in_hive:-200\}]\}",
+        "setblock <30> -60 4 trial_spawner\{{PIGS},spawn_data:\{entity:\{id:\"minecraft:cow\"\}\}\}",
+        "setblock <30> -59 4 hopper[facing=down]\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:3\}]\}",
+        "setblock <4> -60 8 spawner\{Delay:30s,MinSpawnDelay:40s,MaxSpawnDelay:70s,MaxNearbyEntities:3s,SpawnData:\{entity:\{id:\"minecraft:chicken\"\}\}\}",
+        "setblock <10> -60 0 trial_spawner\{{PIGS},target_cooldown_length:60\}",
+        "setblock <26> -60 -4 furnace\{Items:[\{Slot:0b,id:\"minecraft:beef\",count:2\},\{Slot:1b,id:\"minecraft:stick\",count:9\}]\}",
+        "setblock <2> -60 0 vault",
+        "setblock <2> -60 -2 redstone_block",
+        "setblock <2> -60 -1 comparator[facing=north]",
+        "setblock <26> -60 4 campfire\{Items:[\{Slot:0b,id:\"minecraft:beef\",count:1\}],CookingTimes:[I;0,0,0,0],CookingTotalTimes:[I;77,0,0,0]\}",
+        "setblock <0> -60 12 trial_spawner\{{ZOMBIES},target_cooldown_length:100\}",
+        "setblock <26> -60 8 brewing_stand\{BrewTime:83s,Fuel:9b,Items:[\{Slot:0b,id:\"minecraft:potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:water\"\}\}\},\{Slot:3b,id:\"minecraft:nether_wart\",count:2\}]\}",
+        "setblock <2> -60 3 vault[ominous=true]\{config:\{loot_table:\"minecraft:chests/trial_chambers/reward_ominous\",key_item:\{id:\"minecraft:ominous_trial_key\",count:1\}\}\}",
+        "setblock <6> -60 -6 sculk_sensor",
+        "setblock <7> -60 -6 sculk_shrieker",
+        "setblock <30> -60 8 trial_spawner\{{PIGS}\}",
+        "setblock <34> -60 0 trial_spawner\{{ZOMBIES}\}",
+        "setblock <34> -60 -4 vault",
+        "setblock <34> -60 4 trial_spawner[trial_spawner_state=cooldown]\{{PIGS},cooldown_ends_at:{now + 133}L\}",
+        "setblock <34> -60 8 trial_spawner[trial_spawner_state=cooldown,ominous=true]\{{PIGS},cooldown_ends_at:{now + 151}L\}",
+        // What the campfire drops is made before the hive's bees are heard, with a trial spawner that
+        // waits all along between them.
+        "setblock <35> -60 12 campfire\{Items:[\{Slot:0b,id:\"minecraft:beef\",count:1\},\{Slot:1b,id:\"minecraft:cod\",count:1\},\{Slot:2b,id:\"minecraft:potato\",count:1\}],CookingTimes:[I;0,0,0,0],CookingTotalTimes:[I;50,120,190,0]\}",
+        "setblock <36> -60 12 trial_spawner\{{PIGS}\}",
+        "setblock <37> -60 12 beehive\{bees:[\{entity_data:\{id:\"minecraft:bee\"\},min_ticks_in_hive:5000,ticks_in_hive:0\}]\}",
+    ]
+    for command in commands { s.each(command.copy()) }
+}
+
+fn kill(s: mut Session) {
+    for kind in ["pig", "zombie", "cow", "chicken", "husk"] { s.run("kill @e[type={kind}]") }
+}
+
+fn act(s: mut Session, t: i32) {
+    match t {
+        // Idle till here, with no one a trial spawner or a vault looks for.
+        41 => s.each("gamemode survival @me"),
+        95 | 125 | 155 | 185 => kill(mut s),
+        170 => s.uses("trial_key", 2, 0),
+        173 => s.uses("trial_key", 2, 0),
+        205 => {
+            s.each("summon item <28>.5 -57.5 -3.5 \{Item:\{id:\"minecraft:dirt\",count:9\}\}")
+            s.run(String("time set midnight"))
+        },
+        // The second bee's time is up at night, and it goes as the day comes.
+        288 => s.run(String("time set noon")),
+        310 => s.each("setblock <22> -60 -1 air"),
+        320 => s.run(String("weather rain 200")),
+        323 => s.each("data merge block <26> -60 0 \{bees:[\{entity_data:\{id:\"minecraft:bee\"\},min_ticks_in_hive:5,ticks_in_hive:0\},\{entity_data:\{id:\"minecraft:bee\"\},min_ticks_in_hive:300,ticks_in_hive:1\}]\}"),
+        349 => s.run(String("weather clear 6000")),
+        216 => s.each("setblock <38> -60 0 trial_spawner[trial_spawner_state=active]\{{PIGS}\}"),
+        223 => s.each("setblock <38> -60 0 air"),
+        231 => s.uses("trial_key", 2, 0),
+        236 => s.uses("trial_key", 2, 3),
+        240 => s.each("effect give @me bad_omen 600 1"),
+        268 | 299 | 327 => kill(mut s),
+        333 => s.uses("ominous_trial_key", 2, 3),
+        345 => s.each("gamemode creative @me"),
+        // Waiting ones, far off, written between the ticks they look for players.
+        352 => s.each("data merge block <30> -60 0 \{required_player_range:40\}"),
+        353 => s.each("gamemode survival @me"),
+        366 => {
+            s.each("data merge block <30> -60 0 \{required_player_range:3\}")
+            kill(mut s)
+        },
+        371 => s.run(String("gamerule spawner_blocks_work false")),
+        387 => s.run(String("gamerule spawner_blocks_work true")),
+        389 => s.run(String("gamerule spawn_mobs false")),
+        391 => s.run(String("gamerule spawn_mobs true")),
+        393 => s.run(String("difficulty peaceful")),
+        404 => s.run(String("difficulty normal")),
+        409 => s.each("data merge block <30> -60 8 \{total_mobs_spawned:3,next_mob_spawns_at:5L\}"),
+        415 => s.run(String("gamerule spawner_blocks_work false")),
+        421 => s.run(String("gamerule spawner_blocks_work true")),
+        425 => {
+            s.each("setblock <30> -60 4 air")
+            s.each("setblock <30> -60 4 trial_spawner\{{PIGS}\}")
+            s.each("data merge block <34> -60 4 \{spawn_data:\{entity:\{\}\}\}")
+        },
+        428 => s.each("clone <30> -60 8 <30> -60 8 <38> -60 4"),
+        431 => {
+            s.each("fill <34> -60 0 <34> -60 0 vault")
+            s.each("data merge block <34> -60 -4 \{server_data:\{state_updating_resumes_at:0L\}\}")
+        },
+        434 => s.run(String("reload")),
+        440 => s.goes(31.5, -2.5, 12),
+        463 => kill(mut s),
+        471 => s.goes(0.5, 0.5, 12),
+        475 => s.run(String("tick freeze")),
+        480 => s.run(String("tick step 5")),
+        490 => s.run(String("tick unfreeze")),
+        494 => {
+            s.goes(9.5, 2.5, 12)
+            s.uses("husk_spawn_egg", 10, 0)
+        },
+        // Out of the trial spawners' and vaults' chunks, till they've unloaded, and back, with every
+        // mob dead and gone before, and none spawning by a spectator.
+        498 => {
+            s.each("gamemode spectator @me")
+            s.run(String("gamerule spawn_mobs false"))
+            s.run(String("kill @e[type=!player]"))
+        },
+        499 => s.run(String("gamerule spawn_mobs true")),
+        // What they dropped goes too. Block entities tick in the order their chunks came, and which of
+        // several comes first is up to the threads that load and light them, so only those in one
+        // chunk of each site stay.
+        519 => {
+            s.each("fill <-4> -60 -8 <31> -58 14 air")
+            s.each("fill <32> -60 -8 <40> -58 -1 air")
+            s.run(String("kill @e[type=!player]"))
+        },
+        520 => s.leaves(0.5, 4000.5, 60),
+        566 => {
+            s.goes(24.5, 2.5, 40)
+            s.each("gamemode survival @me")
+        },
+        603 => s.each("data merge block <34> -60 0 \{server_data:\{state_updating_resumes_at:0L\}\}"),
+        611 => s.each("tp @me <36> -60 2"),
+        _ => {},
+    }
+}
+
+struct Run {
+    ticks: List<List<String>>
+    rested: usize
+    away: usize
+    saves: List<(String, String)>
+}
+
+fn run(v: Vanilla, quick: bool, split: bool) -> Run {
+    let folder = "{WORLDS}/cal2772-{quick}-{split}"
+    // One thread to load chunks on, as what's loaded with several comes in the order they finish.
+    set_workers(1)
+    let net = Net.new()!
+    var server = open_server_with(v, Link.live(net), "{folder}/world", true, true, none, deterministic_saves: true)
+    if split { server.enable_live_actors() }
+    server.set_quick_tickers_for_test(quick)
+    server.set_clock(Timestamp { unix_ms: 1700000000000 })
+    server.seed_entities(2772)
+    server.reseed_levels(0, 2772)
+    var lines = List<Entry>()
+    let files = WorldFolder.open(folder.copy(), String("world"), mut lines)!
+    server.set_level(some(LevelData.new_world(String("Resting"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: ["vanilla"], disabled: [] }, 0)), String("Resting"), String("calcite"))
+    server.open_saving(PlayerFiles.open(files), "{folder}/world")
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for command in ["gamerule spawn_phantoms false", "gamerule spawn_patrols false", "gamerule spawn_wandering_traders false", "gamerule spawn_monsters false", "defaultgamemode creative", "time set noon"] { rig.console(String(command)) }
+    let id = |name: str| i32.wrap(packet_names(State.Play, Bound.Clientbound).position(|n| n == name)!)
+    var s = Session { rig: rig, sites: List<Site>(), keep_alive: id("keep_alive"), chunk: id("level_chunk_with_light"), ticks: List<List<String>>(), said: List<String>() }
+    for i in 0..(if split { 2 } else { 1 }) {
+        let (name, x) = ("P{i}", i * 1024)
+        let c = s.rig.join(name.copy(), some((i + 1) * 100))
+        s.rig.console("tp {name} {x}.5 -60 0.5 0 0")
+        s.rig.accept_pending(c)
+        s.rig.console("effect give {name} resistance infinite 4 true")
+        s.rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+        s.sites.push(Site { client: c, x: x, name: name })
+    }
+    s.rig.tick_n(10)
+    if split {
+        check(s.rig.server.live_actor_count() == 2, "{s.rig.server.live_actor_count()} regions, not 2")
+        // The regions tick at once.
+        set_workers(4)
+    }
+    // Those of the players joining have their ports.
+    _ = s.rig.server.take_logs()
+    build(mut s)
+    for t in 0..TICKS {
+        act(mut s, t)
+        s.tick(t)
+    }
+    stopped(mut s.rig)
+    files.close(mut lines)
+    return Run { ticks: s.ticks, rested: s.rested, away: s.away, saves: saved("{folder}/world") }
+}
+
+// The hash of every file in the saved world, and of every chunk in its region files. Where in a region
+// file a chunk is depends on which others were written with it, so on how long the ticks took.
+fn saved(folder: String) -> List<(String, String)> {
+    var saves = List<(String, String)>()
+    for entry in walk(folder.copy())! {
+        if entry.kind != Kind.File or entry.path.ends_with("session.lock") { continue }
+        let name = entry.path[folder.len() + 1..].copy()
+        if not name.ends_with(".mca") {
+            saves.push((name, hex(sha256(read(entry.path.copy())!))))
+            continue
+        }
+        let parts = file_name(name)!.split(".")
+        let (rx, rz) = (i32.parse(parts[1])!, i32.parse(parts[2])!)
+        var lines = List<Entry>()
+        var region = RegionFile.open(entry.path.copy(), parent_dir(entry.path)!, mut lines)!
+        for x in rx * 32..(rx + 1) * 32 {
+            for z in rz * 32..(rz + 1) * 32 {
+                if let chunk = region.read(ChunkPos { x: x, z: z }, mut lines)! { saves.push(("{name} {x} {z}", hex(sha256(chunk)))) }
+            }
+        }
+        region.close()!
+        check(lines.is_empty(), "{name} can't be read cleanly")
+    }
+    saves.sort_by(|a, b| a.0.cmp(b.0))
+    return saves
+}
+
+// What a tick's line is of: what's before its first space.
+fn kind_of(line: String) -> String {
+    return if let (kind, _) = line.split_once(" ") { kind } else { line.copy() }
+}
+
+// The first tick that differs in each kind of line, with the first line of it that does, and each file
+// and chunk whose saved bytes differ or that only one saved.
+fn differences(a: Run, b: Run) -> List<String> {
+    var found = List<String>()
+    var kinds = List<String>()
+    for t in 0..a.ticks.len() {
+        if a.ticks[t] == b.ticks[t] { continue }
+        var both = a.ticks[t].copy()
+        both.extend(b.ticks[t].copy())
+        for line in both {
+            let kind = kind_of(line)
+            if kinds.contains(kind) { continue }
+            let (one, two) = (a.ticks[t].filter(|l| kind_of(l) == kind), b.ticks[t].filter(|l| kind_of(l) == kind))
+            if one == two { continue }
+            var at = 0usize
+            while at < one.len().min(two.len()) and one[at] == two[at] { at += 1 }
+            let (left, right) = (if at < one.len() { one[at].copy() } else { String("nothing") }, if at < two.len() { two[at].copy() } else { String("nothing") })
+            found.push("tick {t}, {kind} {at} of {one.len()} and {two.len()}, each ticked:\n{shown(left)}\nand left alone:\n{shown(right)}")
+            kinds.push(kind)
+        }
+    }
+    for (name, hash) in a.saves {
+        if let i = b.saves.position(|s| s.0 == name) {
+            if b.saves[i].1 != hash { found.push("saved {name} differs") }
+        } else {
+            found.push("saved {name} only with each ticked")
+        }
+    }
+    for (name, _) in b.saves {
+        if not a.saves.any(|s| s.0 == name) { found.push("saved {name} only with some left alone") }
+    }
+    return found
+}
+
+fn shown(line: String) -> String {
+    return if line.len() > 600 { "{line[..600]}..." } else { line.copy() }
+}
+
+// That the script did what the comparison is for: each state there is was come to, with mobs, rewards
+// and display items.
+fn check_busy(r: Run) {
+    let all = r.ticks.map(|t| t.join("\n")).join("\n")
+    for want in ["add_entity", "level_event", "block_entity_data", "remove_entities", "has no detected players", "registered_players", "current_mobs", "cooldown_ends_at", "ejecting_loot_table", "rewarded_players", "items_to_eject", "display_item", "connected_players", "minecraft:husk"] {
+        check(all.contains(want), "the script never came to {want}")
+    }
+}
+
+// The ticks `TrialData.idle_until` and `VaultServer.idle_until` give, and when they give none.
+fn sums() {
+    var waiting = TrialData()
+    var spawn = JavaHashMap<String, Tag>()
+    var pig = JavaHashMap<String, Tag>()
+    pig.insert(String("id"), Tag.Str(String("minecraft:pig")))
+    spawn.insert(String("entity"), Tag.Compound(pig))
+    check(waiting.idle_until(String(WAITING_FOR_PLAYERS), 0, 45) == none, "a trial spawner that has no next spawn has to be ticked")
+    waiting.spawn_data = some(spawn)
+    for (place, time, want) in [(0i64, 45i64, 60i64), (0, 60, 80), (0, 59, 60), (3, 45, 57), (-3, 45, 63), (-3, 63, 83), (0, -5, 0)] {
+        let got = waiting.idle_until(String(WAITING_FOR_PLAYERS), place, time)
+        check(got == some(want), "at {time} a trial spawner at {place} waits till {got}, not {want}")
+        check((place + want) % 20 == 0, "{want} isn't when the one at {place} looks for players")
+    }
+    for state in ["inactive", "active", "waiting_for_reward_ejection", "ejecting_reward"] {
+        check(waiting.idle_until(String(state), 0, 45) == none, "one that's {state} has to be ticked")
+    }
+    var cooling = waiting.copy()
+    cooling.cooldown_ends_at = 52
+    check(waiting.idle_until(String(COOLDOWN), 0, 45) == some(0i64), "a cooldown that's over waits")
+    check(cooling.idle_until(String(COOLDOWN), 0, 45) == some(52i64), "one cooling down waits past its end")
+    check(cooling.idle_until(String(WAITING_FOR_PLAYERS), 0, 45) == none, "one with its statistics left to reset waits")
+    cooling.cooldown_ends_at = 500
+    check(cooling.idle_until(String(COOLDOWN), 0, 45) == some(60i64), "one cooling down doesn't look for players")
+    cooling.ominous = true
+    check(cooling.idle_until(String(COOLDOWN), 0, 45) == some(500i64), "an ominous one looks for players")
+    cooling.mobs = [(1i64, 2i64)]
+    check(cooling.idle_until(String(COOLDOWN), 0, 45) == none, "one with a mob to look at waits")
+    waiting.players = [(1i64, 2i64)]
+    check(waiting.idle_until(String(WAITING_FOR_PLAYERS), 0, 45) == none, "one that knows a player waits")
+
+    let vault = VaultServer { resumes_at: 70 }
+    check(vault.idle_until(String(VAULT_INACTIVE), 45) == 70, "an inactive vault")
+    check(vault.idle_until(String(VAULT_UNLOCKING), 45) == 70, "an unlocking vault")
+    check(vault.idle_until(String(VAULT_ACTIVE), 45) == 60, "an active vault's next display item")
+    check(vault.idle_until(String(VAULT_ACTIVE), 60) == 70, "an active vault")
+    check(vault.idle_until(String(VAULT_ACTIVE), -5) == 0, "an active vault before the world's start")
+}
+
+pub fn main() {
+    sums()
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    var wrong = List<String>()
+    for split in [false, true] {
+        let each = run(v, false, split)
+        let left = run(v, true, split)
+        println("split={split}: {each.ticks.len()} ticks, {left.rested} left alone at once, {each.saves.len()} files and chunks saved")
+        check_busy(each)
+        check(each.rested == 0, "{each.rested} were left alone with that off")
+        check(not each.saves.is_empty(), "nothing was saved")
+        for what in differences(each, left) { wrong.push("split={split}: {what}") }
+        if left.rested < 9 { wrong.push("split={split}: only {left.rested} were left alone at once") }
+        if left.away != 0 { wrong.push("split={split}: {left.away} are left alone in chunks that unloaded") }
+    }
+    set_workers(original)
+    check(wrong.is_empty(), wrong.join("\n"))
+    println("ok")
+}

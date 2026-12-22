@@ -46,6 +46,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `abi_version` | La versión de la ABI del host, `major << 16 \| minor`. | |
 | `has_feature` | Si el host ofrece una característica, como `FEATURE_ASYNC_IO`. | |
 | `has_capability` | Si al plugin se le concedió una capacidad, como `CAP_FILES`. | |
+| `plugin_limits` | Cuánta memoria puede tener el plugin y cuánta pila puede usar una llamada, ambas en bytes. La pila es 0 para un plugin nativo. | |
 | `last_error` | Por qué falló la última llamada fallida de este manejador, en palabras, o una cadena vacía. | |
 | `log` | Escribe una línea en el registro del servidor con el ID del plugin, a un nivel `LOG_LEVEL_*`. | `budget_exceeded` al pasar de 128 líneas o 64 KiB en un manejador. |
 | `plugin_id` | El ID del plugin según `plugin.toml`. | |
@@ -87,7 +88,7 @@ Los registros se identifican con constantes `REGISTRY_*`. Un handle de `id_resol
 Las llamadas de un plugin se ejecutan en una región, o en el ámbito global sin ninguna, y llegan al resto del servidor mediante [mensajes](tasks-and-messages.md#messages). El código escrito para un servidor de un solo hilo, como un plugin de Bukkit convertido, necesita llegar a cualquier jugador, bloque o entidad desde cualquier llamada. Para eso pide `whole_world` en `plugin.toml`:
 
 ```toml
-api_version = "1.16"
+api_version = "1.20"
 capabilities = ["commands", "events", "world_write", "whole_world"]
 ```
 
@@ -98,7 +99,7 @@ import calcite.{AbiError, Location, Player, ServerCtx}
 import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text}
 
-@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.16")
+@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.20")
 pub struct VisitPlugin {
     visit: Visit
 }
@@ -123,7 +124,7 @@ Una llamada ve sus propios cambios al momento: los jugadores y entidades donde l
 | `entity_world` | El mundo en el que está una entidad. También en el ámbito de región. | `stale_handle` |
 | `entity_by_uuid` | Una entidad cargada, o la de un jugador conectado, por su UUID. Solo en el ámbito del servidor. | `not_found` |
 | `player_has_played` | Si un jugador ya ha estado en el servidor. Solo en el ámbito del servidor. | |
-| `chunk_load` | Carga un chunk antes de volver, y lo genera si no existe. El servidor lo espera, sin contar para los presupuestos del plugin. 0 cuando no puede esperar, como en medio del tick de una entidad. Requiere `world_write`. Solo en el ámbito del servidor. | `stale_handle` para un mundo que no está cargado. `bad_argument` más allá del borde del mundo. `unsupported` en un plugin nativo, para un chunk que no está cargado. |
+| `chunk_load` | Carga un chunk antes de volver, y lo genera si no existe. El servidor lo espera, sin contar para los presupuestos del plugin. 0 cuando no puede esperar, como en medio del tick de una entidad, o cuando este tick ya ha esperado 15 segundos por los [archivos](data-and-config.md) y chunks de los plugins. El chunk puede estar en un tick posterior. Requiere `world_write`. Solo en el ámbito del servidor. | `stale_handle` para un mundo que no está cargado. `bad_argument` más allá del borde del mundo. `unsupported` en un plugin nativo, para un chunk que no está cargado. |
 | `world_uuid` | El UUID propio de un mundo, el mismo tras un reinicio. Lo da el `uid.dat` de Bukkit en la carpeta del mundo, si existe. También en los ámbitos de región y global. | `wrong_phase` durante la carga. `stale_handle` |
 | `player_op_level` | El nivel de un operador por su UUID, conectado o no, y 0 para cualquier otro. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
 | `player_sound`, `world_sound` | Reproducen un sonido con el nombre que usa `/playsound`, en un control `SOUND_CATEGORY_*`. También en el ámbito de región. | `bad_argument` para un nombre que no es un ID o un control desconocido. |

@@ -72,7 +72,7 @@ Om en spelare har en behörighetsnod, som `permission_check` svarar, men med anr
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 295 | 1.16 | region, global, server | ingen | `core` | versionstålig |
+| 299 | 1.20 | region, global, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);

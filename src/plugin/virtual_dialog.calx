@@ -1,16 +1,98 @@
+/// A plugin's dialog: what its spec holds, vanilla's inline dialog made from it, and the answers
+/// one showing of it can give.
 module plugin.virtual_dialog
 
-import nbt.tag.{Tag as WireTag}
-import plugin.abi_v1.{STATUS_BAD_ARGUMENT}
-import std.nbt.{Tag}
+import nbt.tag.{MAX_DEPTH, Tag as WireTag}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_WRONG_PHASE}
+import plugin.item_stacks.{checked_stack}
+import plugin.virtual_hud.{wire_tag}
+import registry.components.{ItemCodecs}
+import std.nbt.{Tag, encode_any}
+
+/// The most buttons a dialog has.
+pub const MAX_BUTTONS: usize = 8
+/// The most text boxes `fields` names.
+pub const MAX_FIELDS: usize = 8
+/// The most inputs a dialog has, those `fields` names included.
+pub const MAX_INPUTS: usize = 16
+/// The most texts and items a dialog's body has besides its message.
+pub const MAX_PARTS: usize = 16
+/// The most options one choice has.
+pub const MAX_OPTIONS: usize = 64
+/// The most lines a text box has.
+pub const MAX_LINES: i32 = 64
+/// The most UTF-16 units the text boxes of one dialog take in all. An answer is one custom click
+/// payload, of which the server reads 32768 bytes as `NbtAccounter` counts them, two a unit, and
+/// disconnects a client that sends more.
+pub const MAX_TEXT: i32 = 8192
+// `TextInput`'s own `max_length` where it's given none.
+const DEFAULT_LENGTH: i32 = 32
+// How far a slider's answer may be from a value it has, over the range's largest: a client works
+// in floats, each good to about 1.2e-7 of its value.
+const SLACK: f64 = 1e-6
+// The compounds and the list around an item in the packet's dialog.
+const ITEM_DEPTH: i32 = 3
+
+/// A text box: the most UTF-16 units and lines an answer in it has, and what it starts with.
+pub struct TextInput {
+    pub max_length: i32 = DEFAULT_LENGTH
+    pub lines: i32 = 1
+    pub initial: String = ""
+}
+
+/// A choice between options, each an ID and its label, with the one it starts on, else the first.
+pub struct ChoiceInput {
+    pub options: List<(String, String)>
+    pub initial: usize? = none
+}
+
+/// A slider from `start` to `end`, on every `step` from `initial` where it has one.
+pub struct NumberInput {
+    pub start: f32
+    pub end: f32
+    pub step: f32? = none
+    pub initial: f32
+}
+
+pub enum Control {
+    Text(TextInput)
+    Checkbox(bool)
+    Choice(ChoiceInput)
+    Number(NumberInput)
+}
+
+pub struct Input {
+    pub name: String
+    pub label: String
+    pub control: Control
+}
+
+/// An item in a dialog's body, as `ItemStack.CODEC` writes it, with the text beside it.
+pub struct ItemPart {
+    pub stack: WireTag
+    pub description: String = ""
+    pub tooltip: bool = true
+    pub decorations: bool = true
+}
+
+pub enum Part {
+    Text(String)
+    Item(ItemPart)
+}
 
 pub struct Dialog {
     pub title: String
     pub message: String
+    pub body: List<Part> = []
     pub buttons: List<String>
-    pub fields: List<(String, String)>
+    pub inputs: List<Input>
     pub bytes: usize
     pub kind: String = "multi_action"
+}
+
+fn required(m: LinkedMap<String, Tag>, key: str) -> Tag ! i32 {
+    let value = m.find(key) else fail STATUS_BAD_ARGUMENT
+    return value.copy()
 }
 
 fn label(t: Tag) -> String ! i32 {
@@ -19,33 +101,213 @@ fn label(t: Tag) -> String ! i32 {
     return s.copy()
 }
 
-pub fn read_dialog(m: LinkedMap<String, Tag>, bytes: usize) -> Dialog ! i32 {
-    var d = Dialog { title: "", message: "", buttons: [], fields: [], bytes: bytes }
+// An input's name or an option's ID.
+fn checked_name(name: String) -> String ! i32 {
+    if name.is_empty() or name.len() > 32 { fail STATUS_BAD_ARGUMENT }
+    for b in name.to_bytes() {
+        if not ((b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_') { fail STATUS_BAD_ARGUMENT }
+    }
+    return name.copy()
+}
+
+fn flag(t: Tag) -> bool ! i32 {
+    let Tag.Byte(b) = t else fail STATUS_BAD_ARGUMENT
+    if b != 0i8 and b != 1i8 { fail STATUS_BAD_ARGUMENT }
+    return b == 1i8
+}
+
+fn float(t: Tag) -> f32 ! i32 {
+    let Tag.Float(v) = t else fail STATUS_BAD_ARGUMENT
+    if not v.is_finite() { fail STATUS_BAD_ARGUMENT }
+    return v
+}
+
+fn integer(t: Tag, most: i32) -> i32 ! i32 {
+    let Tag.Int(n) = t else fail STATUS_BAD_ARGUMENT
+    if n < 1 or n > most { fail STATUS_BAD_ARGUMENT }
+    return n
+}
+
+// Whether a box with `lines` lines holding `max_length` units can hold `value`.
+fn fits_box(t: TextInput, value: String) -> bool {
+    if value.utf16_len() > usize.wrap(t.max_length) { return false }
+    var breaks = 0i32
+    for b in value.to_bytes() {
+        if b == b'\n' { breaks += 1 }
+    }
+    return breaks < t.lines
+}
+
+// The options of a choice, `[{id, label}, ...]`, each ID once.
+fn read_options(t: Tag) -> List<(String, String)> ! i32 {
+    let Tag.List(list) = t else fail STATUS_BAD_ARGUMENT
+    if list.is_empty() or list.len() > MAX_OPTIONS { fail STATUS_BAD_ARGUMENT }
+    var options = List<(String, String)>()
+    for item in list {
+        let Tag.Compound(m) = item else fail STATUS_BAD_ARGUMENT
+        if m.len() != 2 { fail STATUS_BAD_ARGUMENT }
+        let id = try checked_name(try label(try required(m, "id")))
+        for (other, _) in options {
+            if other == id { fail STATUS_BAD_ARGUMENT }
+        }
+        options.push((id, try label(try required(m, "label"))))
+    }
+    return options
+}
+
+fn read_control(kind: String, m: LinkedMap<String, Tag>) -> Control ! i32 {
+    match kind {
+        "text" => {
+            var t = TextInput {}
+            for (key, value) in m {
+                match key {
+                    "kind" | "name" | "label" => {},
+                    "max_length" => t.max_length = try integer(value, MAX_TEXT),
+                    "lines" => t.lines = try integer(value, MAX_LINES),
+                    "initial" => {
+                        let Tag.String(s) = value else fail STATUS_BAD_ARGUMENT
+                        t.initial = s.copy()
+                    },
+                    _ => fail STATUS_BAD_ARGUMENT,
+                }
+            }
+            if not fits_box(t, t.initial) { fail STATUS_BAD_ARGUMENT }
+            return Control.Text(t)
+        },
+        "checkbox" => {
+            var on = false
+            for (key, value) in m {
+                match key {
+                    "kind" | "name" | "label" => {},
+                    "initial" => on = try flag(value),
+                    _ => fail STATUS_BAD_ARGUMENT,
+                }
+            }
+            return Control.Checkbox(on)
+        },
+        "choice" => {
+            var c = ChoiceInput { options: try read_options(try required(m, "options")) }
+            for (key, value) in m {
+                match key {
+                    "kind" | "name" | "label" | "options" => {},
+                    "initial" => {
+                        let first = try label(value)
+                        for (i, option) in c.options.enumerate() {
+                            if option.0 == first { c.initial = some(i) }
+                        }
+                        if c.initial == none { fail STATUS_BAD_ARGUMENT }
+                    },
+                    _ => fail STATUS_BAD_ARGUMENT,
+                }
+            }
+            return Control.Choice(c)
+        },
+        "number" => {
+            let start = try float(try required(m, "start"))
+            // A slider with no first value starts in the middle, and its steps count from there,
+            // so 1 to 10 by 1 would give 1.5, 2.5 and so on.
+            var n = NumberInput { start: start, end: try float(try required(m, "end")), initial: start }
+            for (key, value) in m {
+                match key {
+                    "kind" | "name" | "label" | "start" | "end" => {},
+                    "step" => n.step = some(try float(value)),
+                    "initial" => n.initial = try float(value),
+                    _ => fail STATUS_BAD_ARGUMENT,
+                }
+            }
+            let range = n.end - n.start
+            if not (range > 0.0f32) or not range.is_finite() or n.initial < n.start or n.initial > n.end { fail STATUS_BAD_ARGUMENT }
+            if let step = n.step {
+                if step <= 0.0f32 or step > range { fail STATUS_BAD_ARGUMENT }
+            }
+            return Control.Number(n)
+        },
+        _ => fail STATUS_BAD_ARGUMENT,
+    }
+}
+
+fn read_input(t: Tag) -> Input ! i32 {
+    let Tag.Compound(m) = t else fail STATUS_BAD_ARGUMENT
+    let kind = try label(try required(m, "kind"))
+    return Input {
+        name: try checked_name(try label(try required(m, "name"))),
+        label: try label(try required(m, "label")),
+        control: try read_control(kind, m),
+    }
+}
+
+// One part of the body: `{text}`, or `{item}` with its `description`, `tooltip` and `decorations`.
+fn read_part(t: Tag, items: Shared<ItemCodecs>?) -> Part ! i32 {
+    let Tag.Compound(m) = t else fail STATUS_BAD_ARGUMENT
+    if let text = m.find("text") {
+        if m.len() != 1 { fail STATUS_BAD_ARGUMENT }
+        return Part.Text(try label(text))
+    }
+    let item = m.find("item") else fail STATUS_BAD_ARGUMENT
+    let codecs = items else fail STATUS_WRONG_PHASE
+    let stack = try checked_stack(try wire_tag(item), codecs.value)
+    if not stack.fits_depth(MAX_DEPTH - ITEM_DEPTH) { fail STATUS_BAD_ARGUMENT }
+    let template = codecs.value.template(stack) else fail STATUS_BAD_ARGUMENT
+    var part = ItemPart { stack: template }
+    for (key, value) in m {
+        match key {
+            "item" => {},
+            "description" => part.description = try label(value),
+            "tooltip" => part.tooltip = try flag(value),
+            "decorations" => part.decorations = try flag(value),
+            _ => fail STATUS_BAD_ARGUMENT,
+        }
+    }
+    return Part.Item(part)
+}
+
+/// The dialog the spec `m` holds, which took `bytes`, with the items' codecs `items` for those in
+/// its body: `wrong_phase` for an item where there are none yet, `bad_argument` for anything else
+/// wrong with it.
+pub fn read_dialog(m: LinkedMap<String, Tag>, bytes: usize, items: Shared<ItemCodecs>?) -> Dialog ! i32 {
+    var d = Dialog { title: "", message: "", buttons: [], inputs: [], bytes: bytes }
+    // `fields` come before `inputs`, wherever the spec has them.
+    var inputs = List<Input>()
     for (key, value) in m {
         match key {
             "kind" => d.kind = try label(value),
             "title" => d.title = try label(value),
             "message" => d.message = try label(value),
+            "body" => {
+                let Tag.List(list) = value else fail STATUS_BAD_ARGUMENT
+                if list.len() > MAX_PARTS { fail STATUS_BAD_ARGUMENT }
+                for item in list { d.body.push(try read_part(item, items)) }
+            },
             "buttons" => {
                 let Tag.List(list) = value else fail STATUS_BAD_ARGUMENT
-                if list.len() > 8 { fail STATUS_BAD_ARGUMENT }
+                if list.len() > MAX_BUTTONS { fail STATUS_BAD_ARGUMENT }
                 for item in list { d.buttons.push(try label(item)) }
             },
             "fields" => {
                 let Tag.Compound(fields) = value else fail STATUS_BAD_ARGUMENT
-                if fields.len() > 8 { fail STATUS_BAD_ARGUMENT }
+                if fields.len() > MAX_FIELDS { fail STATUS_BAD_ARGUMENT }
                 for (name, text) in fields {
-                    if name.is_empty() or name.len() > 32 { fail STATUS_BAD_ARGUMENT }
-                    for b in name.to_bytes() {
-                        if not ((b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_') { fail STATUS_BAD_ARGUMENT }
-                    }
-                    d.fields.push((name.copy(), try label(text)))
+                    d.inputs.push(Input { name: try checked_name(name), label: try label(text), control: Control.Text(TextInput {}) })
                 }
+            },
+            "inputs" => {
+                let Tag.List(list) = value else fail STATUS_BAD_ARGUMENT
+                if list.len() > MAX_INPUTS { fail STATUS_BAD_ARGUMENT }
+                for item in list { inputs.push(try read_input(item)) }
             },
             _ => fail STATUS_BAD_ARGUMENT,
         }
     }
-    if d.title.is_empty() or d.buttons.is_empty() { fail STATUS_BAD_ARGUMENT }
+    for input in inputs { d.inputs.push(input.copy()) }
+    if d.title.is_empty() or d.buttons.is_empty() or d.inputs.len() > MAX_INPUTS { fail STATUS_BAD_ARGUMENT }
+    var names = Set<String>()
+    var units = 0i32
+    for input in d.inputs {
+        if names.contains(input.name) { fail STATUS_BAD_ARGUMENT }
+        names.insert(input.name.copy())
+        if let Control.Text(t) = input.control { units += t.max_length }
+    }
+    if units > MAX_TEXT { fail STATUS_BAD_ARGUMENT }
     match d.kind {
         "notice" if d.buttons.len() == 1 => {},
         "confirmation" if d.buttons.len() == 2 => {},
@@ -61,6 +323,66 @@ fn compound(fields: List<(String, WireTag)>) -> WireTag {
     return WireTag.Compound(m)
 }
 
+fn wire_message(text: String) -> WireTag {
+    return compound([("type", WireTag.Str("minecraft:plain_message")), ("contents", WireTag.Str(text.copy()))])
+}
+
+// `Input.CODEC` of `input`, each field left out where it's vanilla's default, as the codec does.
+fn wire_input(input: Input) -> WireTag {
+    var m = List<(String, WireTag)>()
+    m.push(("key", WireTag.Str(input.name.copy())))
+    m.push(("label", WireTag.Str(input.label.copy())))
+    match input.control {
+        Control.Text(t) => {
+            m.push(("type", WireTag.Str("minecraft:text")))
+            if t.max_length != DEFAULT_LENGTH { m.push(("max_length", WireTag.Int(t.max_length))) }
+            if not t.initial.is_empty() { m.push(("initial", WireTag.Str(t.initial.copy()))) }
+            if t.lines > 1 { m.push(("multiline", compound([("max_lines", WireTag.Int(t.lines))]))) }
+        },
+        Control.Checkbox(on) => {
+            m.push(("type", WireTag.Str("minecraft:boolean")))
+            if on { m.push(("initial", WireTag.Byte(1i8))) }
+        },
+        Control.Choice(c) => {
+            m.push(("type", WireTag.Str("minecraft:single_option")))
+            var options = List<WireTag>()
+            for (i, option) in c.options.enumerate() {
+                var entry = List<(String, WireTag)>()
+                entry.push(("id", WireTag.Str(option.0.copy())))
+                entry.push(("display", WireTag.Str(option.1.copy())))
+                if c.initial == some(i) { entry.push(("initial", WireTag.Byte(1i8))) }
+                options.push(compound(entry))
+            }
+            m.push(("options", WireTag.List(options)))
+        },
+        Control.Number(n) => {
+            m.push(("type", WireTag.Str("minecraft:number_range")))
+            m.push(("start", WireTag.Float(n.start)))
+            m.push(("end", WireTag.Float(n.end)))
+            m.push(("initial", WireTag.Float(n.initial)))
+            if let step = n.step { m.push(("step", WireTag.Float(step))) }
+        },
+    }
+    return compound(m)
+}
+
+fn wire_part(part: Part) -> WireTag {
+    match part {
+        Part.Text(text) => return wire_message(text),
+        Part.Item(item) => {
+            var m = List<(String, WireTag)>()
+            m.push(("type", WireTag.Str("minecraft:item")))
+            m.push(("item", item.stack.copy()))
+            if not item.description.is_empty() {
+                m.push(("description", compound([("contents", WireTag.Str(item.description.copy()))])))
+            }
+            if not item.tooltip { m.push(("show_tooltip", WireTag.Byte(0i8))) }
+            if not item.decorations { m.push(("show_decorations", WireTag.Byte(0i8))) }
+            return compound(m)
+        },
+    }
+}
+
 pub fn action_path(id: u64, sequence: u64, index: usize) -> String {
     return "dialog/{id}/{sequence}/{index}"
 }
@@ -69,23 +391,27 @@ pub fn wire_dialog(d: Dialog, id: u64, sequence: u64) -> WireTag {
     var buttons = List<WireTag>()
     for (index, text) in d.buttons.enumerate() {
         let action = compound([
-            ("type", WireTag.Str(if d.fields.is_empty() { "minecraft:custom" } else { "minecraft:dynamic/custom" })),
+            ("type", WireTag.Str(if d.inputs.is_empty() { "minecraft:custom" } else { "minecraft:dynamic/custom" })),
             ("id", WireTag.Str("calcite:{action_path(id, sequence, index)}")),
         ])
         buttons.push(compound([("label", WireTag.Str(text.copy())), ("action", action)]))
     }
-    var fields = List<WireTag>()
-    for (key, text) in d.fields {
-        fields.push(compound([("type", WireTag.Str("minecraft:text")), ("key", WireTag.Str(key.copy())), ("label", WireTag.Str(text.copy()))]))
-    }
+    var inputs = List<WireTag>()
+    for input in d.inputs { inputs.push(wire_input(input)) }
+    var body = List<WireTag>()
+    if not d.message.is_empty() { body.push(wire_message(d.message)) }
+    for part in d.body { body.push(wire_part(part)) }
     var entries = List<(String, WireTag)>()
     entries.push(("title", WireTag.Str(d.title.copy())))
     entries.push(("pause", WireTag.Byte(0)))
-    if not d.message.is_empty() {
-        entries.push(("body", compound([("type", WireTag.Str("minecraft:plain_message")), ("contents", WireTag.Str(d.message.copy()))])))
+    // `ExtraCodecs.compactListCodec`: one alone, or a list of several.
+    if body.len() == 1 {
+        entries.push(("body", body[0].copy()))
+    } else if body.len() > 1 {
+        entries.push(("body", WireTag.List(body)))
     }
-    if not fields.is_empty() {
-        entries.push(("inputs", WireTag.List(fields)))
+    if not inputs.is_empty() {
+        entries.push(("inputs", WireTag.List(inputs)))
     }
     match d.kind {
         "notice" => entries.push(("action", buttons[0].copy())),
@@ -97,4 +423,78 @@ pub fn wire_dialog(d: Dialog, id: u64, sequence: u64) -> WireTag {
     }
     entries.push(("type", WireTag.Str("minecraft:{d.kind}")))
     return compound(entries)
+}
+
+// The value of the slider `n` that `value` is, or none where it hasn't one so near.
+fn slider_value(n: NumberInput, value: f32) -> f32? {
+    if not value.is_finite() { return none }
+    let (low, high, given) = (f64(n.start), f64(n.end), f64(value))
+    let slack = low.abs().max(high.abs()) * SLACK
+    let inside = given.max(low).min(high)
+    var near = inside
+    if let step = n.step {
+        let first = f64(n.initial)
+        near = first + ((inside - first) / f64(step) + 0.5).floor() * f64(step)
+        // The step nearest an end can be past it, which the slider never stops on. It's the end
+        // itself where it's past by no more than the client's floats are off.
+        if near > high + slack / 2.0 { near -= f64(step) }
+        if near < low - slack / 2.0 { near += f64(step) }
+    }
+    if (near - given).abs() > slack { return none }
+    return some(f32.nearest(near.max(low).min(high)))
+}
+
+/// What `payload`, the custom click of a client shown `d`, answers in each of its inputs, by name:
+/// a string for a text box and a choice, a byte for a checkbox, a float for a slider. None where
+/// the dialog can't have given it: another input or one missing, another type, or a value the
+/// input doesn't have.
+pub fn read_answer(d: Dialog, payload: WireTag?) -> LinkedMap<String, Tag>? {
+    var values = LinkedMap<String, Tag>()
+    if d.inputs.is_empty() {
+        return if payload == none { some(values) } else { none }
+    }
+    let WireTag.Compound(given) = payload else return none
+    if given.len() != d.inputs.len() { return none }
+    for input in d.inputs {
+        let value = given.find(input.name) else return none
+        match input.control {
+            Control.Text(t) => {
+                let WireTag.Str(s) = value else return none
+                if not fits_box(t, s) { return none }
+                values.insert(input.name.copy(), Tag.String(s.copy()))
+            },
+            Control.Checkbox(_) => {
+                let WireTag.Byte(b) = value else return none
+                if b != 0i8 and b != 1i8 { return none }
+                values.insert(input.name.copy(), Tag.Byte(b))
+            },
+            Control.Choice(c) => {
+                let WireTag.Str(id) = value else return none
+                var known = false
+                for (option, _) in c.options {
+                    if option == id { known = true }
+                }
+                if not known { return none }
+                values.insert(input.name.copy(), Tag.String(id.copy()))
+            },
+            Control.Number(n) => {
+                let WireTag.Float(v) = value else return none
+                let near = slider_value(n, v) else return none
+                values.insert(input.name.copy(), Tag.Float(near))
+            },
+        }
+    }
+    return some(values)
+}
+
+/// What a plugin's dialog handler is given: `player`'s handle, the `button` they pressed, counted
+/// from 0, and what they `answered` in each input, as `read_answer` reads it.
+pub fn answer_bytes(player: u64, button: usize, answered: own LinkedMap<String, Tag>) -> List<u8> {
+    var values = LinkedMap<String, Tag>()
+    values.insert("player", Tag.Long(i64.wrap(player)))
+    values.insert("button", Tag.Int(i32.wrap(button)))
+    values.insert("fields", Tag.Compound(answered))
+    var out = List<u8>()
+    encode_any(Tag.Compound(values), mut out)
+    return out
 }

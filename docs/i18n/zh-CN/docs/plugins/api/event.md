@@ -135,3 +135,17 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
 | `name` | `str` | 事件名称。 |
 
 结果： `u32`. 事件 ID。
+
+## event_flags
+
+处理程序可以对当前事件做什么：能否取消它或修改它的某个字段，以及它目前是否已被取消。有些事件并非总能取消，例如 `block_break`，因此在执行以取消事件为前提的操作之前请先读取。`observe` 处理程序不会得到 `cancellable` 或 `writable`。在事件处理程序之外返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 275 | 1.17 | region, global, net, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
+```
+
+结果： [`enum:EventFlag`](types.md#eventflag). `EventFlag` 位。
