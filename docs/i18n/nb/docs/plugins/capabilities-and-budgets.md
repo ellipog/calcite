@@ -79,7 +79,7 @@ Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjone
 
 ## Minne {#memory}
 
-`plugin-heap-mb` i `calcite.properties` (normalt 256 MiB, fra 1 til 1 024) eller pluginens egen `heap-mb` setter minnegrensen.
+`plugin-heap-mb` i `calcite.properties` (normalt 256 MiB, fra 1 til 1 024) eller pluginens egen `heap-mb` setter minnegrensen. Så lenge `plugin-heap-mb` er 256, har en plugin med `hold_tick` og uten egen `heap-mb` 512.
 
 - **Native.** Hvert kall kjører med en egen heap for pluginen. Den rommer opptil minnegrensen og nullstilles når kallet returnerer. Fylles den opp, får kallet panikk. Det teller som en feil. Mellom kall lagrer pluginen det den trenger hos hosten, som [data og konfigurasjon](data-and-config.md), og i registreringshandlene den setter i `on_load`.
 - **WebAssembly.** Grensen gjelder det lineære minnet til hver instans. Minnet beholdes mellom kall og krymper aldri. Pluginens kall deler én instans. En terrengplugin har opptil 16 til for trinnene i verdensgenereringen. Modulen kan ikke utvide minnet utover grensen. En Calx-plugin får da panikk, som teller som en feil.

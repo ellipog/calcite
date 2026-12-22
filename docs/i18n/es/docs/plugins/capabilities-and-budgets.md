@@ -79,7 +79,7 @@ Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamad
 
 ## Memoria {#memory}
 
-`plugin-heap-mb` en `calcite.properties` (256 MiB por defecto, de 1 a 1024) o el `heap-mb` propio de un plugin limita su memoria.
+`plugin-heap-mb` en `calcite.properties` (256 MiB por defecto, de 1 a 1024) o el `heap-mb` propio de un plugin limita su memoria. Mientras `plugin-heap-mb` sea 256, un plugin con `hold_tick` y sin `heap-mb` propio tiene 512.
 
 - **Nativo.** Cada llamada se ejecuta en un heap propio del plugin que admite hasta el límite y se vacía cuando la llamada vuelve. Una llamada que lo llena entra en pánico, lo que es un fallo. Lo que un plugin conserva entre llamadas vive en el host, como sus [datos y configuración](data-and-config.md), y en los handles de registro que fija en `on_load`.
 - **WebAssembly.** El límite se aplica a la memoria lineal de cada instancia, que se conserva entre llamadas y nunca se reduce. Las llamadas del plugin comparten una instancia, y un plugin de terreno tiene hasta 16 más para sus etapas de generación del mundo. El módulo no puede ampliar su memoria por encima del límite: un plugin en Calx entra en pánico, lo que es un fallo.

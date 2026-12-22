@@ -275,7 +275,7 @@ See [Packaging a native plugin](packaging.md) for commands to create and inspect
 - **Capabilities and default budgets (all configurable in `calcite.properties` / `plugins/capabilities.toml`):**
   - Tick handler budget: **10 ms** default per plugin per tick.
   - Worldgen chunk-stage budget: **500 ms** default per chunk stage.
-  - Memory cap (`plugin-heap-mb`, or `heap-mb` for one plugin in `plugins/capabilities.toml`): **256 MiB** default, for a native plugin's heap or the linear memory of each of a WASM plugin's instances (its global one and each worker's).
+  - Memory cap (`plugin-heap-mb`, or `heap-mb` for one plugin in `plugins/capabilities.toml`): **256 MiB** default, for a native plugin's heap or the linear memory of each of a WASM plugin's instances (its global one and each worker's). A plugin with `hold_tick` has 512 where the operator left both as they are. `plugin_limits` tells a plugin its cap and how much stack a call may use. Wasmtime sets that for the whole engine, 2 MiB (`WASM_STACK`). Calls nest five deep on the server's 8 MiB, so `may_lend` refuses one once those before it have used `NESTED_STACK`.
   - Fault auto-disable threshold (`plugin-fault-limit`, or `fault-limit` for one plugin in `plugins/capabilities.toml`; 0 for never): **5 panics or budget timeouts in 60 seconds** disables the plugin cleanly, writes `crash-reports/plugin-<time>-<id>.txt`, frees its heap, and broadcasts a **loud alert to terminal, logs, and in-game chat for OPs**.
 
 ## 6. Wasmtime runtime (`P7.10`, `CAL-1571`)

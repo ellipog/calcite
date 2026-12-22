@@ -1093,6 +1093,15 @@ A loaded world and its build height. 16 bytes, aligned to 8.
 | `min_y` | `i32` | 8 | The lowest block Y. |
 | `height` | `i32` | 12 | How many blocks high it is: the highest block Y is `min_y + height - 1`. |
 
+### PluginLimits
+
+What a plugin's code may use on this server. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `memory_bytes` | `u64` | 0 | The most memory it may have, in bytes. One that needs more is stopped. |
+| `stack_bytes` | `u64` | 8 | How much of the stack a call may use, in bytes, 0 for a native plugin, whose calls run on the server's own. A call that goes deeper is stopped. |
+
 ### DataFolderStat
 
 What `data_folder_stat` found. 24 bytes, aligned to 8.

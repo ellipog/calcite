@@ -2432,4 +2432,12 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
     return t->permission_check_default(t->host, ctx, player, node_ptr, node_len, granted_to);
 }
 
+int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 299u || (size_t)t->struct_size < offsetof(CalciteHostV1, plugin_limits) + sizeof(t->plugin_limits) || t->plugin_limits == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->plugin_limits(t->host, ctx, out_ptr, out_cap);
+}
+
 #endif

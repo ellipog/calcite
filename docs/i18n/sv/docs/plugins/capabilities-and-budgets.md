@@ -79,7 +79,7 @@ En budget räknar processortiden som pluginens tråd lägger på anropet, värdf
 
 ## Minne {#memory}
 
-`plugin-heap-mb` i `calcite.properties` (256 MiB som standard, 1 till 1024) eller en plugins egen `heap-mb` begränsar dess minne.
+`plugin-heap-mb` i `calcite.properties` (256 MiB som standard, 1 till 1024) eller en plugins egen `heap-mb` begränsar dess minne. Så länge `plugin-heap-mb` är 256 har en plugin med `hold_tick` och utan egen `heap-mb` 512.
 
 - **Native.** Varje anrop körs i en egen heap för pluginen som rymmer upp till taket och nollställs när anropet returnerar. Ett anrop som fyller den får panik, vilket är en krasch. Det som en plugin behåller mellan anrop finns i värden, som dess [data och konfiguration](data-and-config.md), och i registreringshandtagen som den sätter i `on_load`.
 - **WebAssembly.** Taket gäller varje instans linjära minne, som finns kvar mellan anrop och aldrig krymper. Pluginens anrop delar en instans, och en terrängplugin har upp till 16 till för sina världsgenereringssteg. Modulen kan inte växa sitt minne förbi taket: en Calx-plugin får panik, vilket är en krasch.

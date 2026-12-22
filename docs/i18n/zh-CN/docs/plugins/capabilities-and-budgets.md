@@ -79,7 +79,7 @@ heap-mb = 512
 
 ## 内存 {#memory}
 
-`calcite.properties` 中的 `plugin-heap-mb`（默认 256 MiB，1 到 1024）或单个插件的 `heap-mb` 限制它的内存。
+`calcite.properties` 中的 `plugin-heap-mb`（默认 256 MiB，1 到 1024）或单个插件的 `heap-mb` 限制它的内存。当 `plugin-heap-mb` 为 256 时，拥有 `hold_tick` 且没有自己的 `heap-mb` 的插件上限为 512 MiB。
 
 - **原生。** 每次调用都在插件自己的堆中运行，这个堆最多容纳到上限，并在调用返回时重置。把堆用满的调用会 panic，算作故障。插件在调用之间保留的内容存放在主机中，例如它的[数据和配置](data-and-config.md)，以及它在 `on_load` 中设置的注册句柄。
 - **WebAssembly。** 上限作用于每个实例的线性内存，这块内存在调用之间保留，并且不会缩小。插件的调用共用一个实例，地形插件还为世界生成阶段另有最多 16 个实例。模块无法让内存增长到超过上限：Calx 插件会 panic，算作故障。

@@ -1093,6 +1093,15 @@ En inläst värld och dess bygghöjd. 16 byte, justerat till 8.
 | `min_y` | `i32` | 8 | Lägsta Y för ett block. |
 | `height` | `i32` | 12 | Hur många block hög den är: högsta Y för ett block är `min_y + height - 1`. |
 
+### PluginLimits
+
+Vad ett plugins kod får använda på den här servern. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `memory_bytes` | `u64` | 0 | Hur mycket minne det får ha, i byte. Behöver det mer stoppas det. |
+| `stack_bytes` | `u64` | 8 | Hur mycket av stacken ett anrop får använda, i byte, 0 för ett native plugin, vars anrop använder serverns egen. Ett anrop som går djupare stoppas. |
+
 ### DataFolderStat
 
 Det `data_folder_stat` hittade. 24 byte, justerat till 8.

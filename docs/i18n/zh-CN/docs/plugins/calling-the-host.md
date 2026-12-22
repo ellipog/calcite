@@ -46,6 +46,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `abi_version` | 宿主的 ABI 版本，`major << 16 \| minor`。 | |
 | `has_feature` | 宿主是否提供某项功能，如 `FEATURE_ASYNC_IO`。 | |
 | `has_capability` | 插件是否获授予某项能力，如 `CAP_FILES`。 | |
+| `plugin_limits` | 插件可以拥有多少内存，以及一次调用可以使用多少栈，均以字节计。原生插件的栈为 0。 | |
 | `last_error` | 本处理函数中上一次失败调用的原因（文字），或空字符串。 | |
 | `log` | 以某个 `LOG_LEVEL_*` 级别，在插件 ID 下向服务器日志写入一行。 | 单个处理函数中超过 128 行或 64 KiB 时返回 `budget_exceeded`。 |
 | `plugin_id` | `plugin.toml` 中的插件 ID。 | |

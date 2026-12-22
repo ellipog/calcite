@@ -46,6 +46,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `abi_version` | Värdens ABI-version, `major << 16 \| minor`. | |
 | `has_feature` | Om värden erbjuder en feature, som `FEATURE_ASYNC_IO`. | |
 | `has_capability` | Om pluginen har beviljats en behörighet, som `CAP_FILES`. | |
+| `plugin_limits` | Hur mycket minne pluginen får ha och hur mycket av stacken ett anrop får använda, båda i byte. Stacken är 0 för en native plugin. | |
 | `last_error` | Varför det senaste misslyckade anropet i den här hanteraren misslyckades, i ord, eller en tom sträng. | |
 | `log` | Skriver en rad till serverloggen under pluginens id, på en `LOG_LEVEL_*`. | `budget_exceeded` efter 128 rader eller 64 KiB i en hanterare. |
 | `plugin_id` | Pluginens id från `plugin.toml`. | |

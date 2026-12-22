@@ -189,3 +189,17 @@ int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 Result: `bytes`. The kept result bytes.
+
+## plugin_limits
+
+How much memory and stack this plugin may use here, which its operator can change with `heap-mb`. A plugin with a memory manager of its own, as one converted from Java has, asks as it loads and reports running out in its own way, before the server stops it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 299 | 1.19 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: [`layout:PluginLimits`](types.md#pluginlimits). The limits.

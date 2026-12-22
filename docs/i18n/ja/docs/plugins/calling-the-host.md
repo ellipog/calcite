@@ -46,6 +46,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `abi_version` | ホストの ABI バージョン（`major << 16 \| minor`）。 | |
 | `has_feature` | ホストが `FEATURE_ASYNC_IO` などの機能を提供しているかどうか。 | |
 | `has_capability` | プラグインに `CAP_FILES` などの権限が付与されているかどうか。 | |
+| `plugin_limits` | プラグインが使えるメモリと、1 回の呼び出しで使えるスタックの量。どちらもバイト単位です。ネイティブプラグインではスタックは 0 です。 | |
 | `last_error` | このハンドラー内で最後に失敗した呼び出しの失敗理由を表す文章。なければ空文字列。 | |
 | `log` | `LOG_LEVEL_*` のレベルで、プラグインの ID の下にサーバーログへ 1 行書き込みます。 | 1 つのハンドラーで 128 行または 64 KiB を超えると `budget_exceeded`。 |
 | `plugin_id` | `plugin.toml` に書かれたプラグインの ID。 | |

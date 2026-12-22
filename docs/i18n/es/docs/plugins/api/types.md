@@ -1093,6 +1093,15 @@ Un mundo cargado y su altura de construcción. 16 bytes, con alineación de 8.
 | `min_y` | `i32` | 8 | La Y más baja de un bloque. |
 | `height` | `i32` | 12 | Su altura en bloques: la Y más alta de un bloque es `min_y + height - 1`. |
 
+### PluginLimits
+
+Lo que el código de un plugin puede usar en este servidor. 16 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `memory_bytes` | `u64` | 0 | La memoria máxima que puede tener, en bytes. Si necesita más, se detiene. |
+| `stack_bytes` | `u64` | 8 | Cuánta pila puede usar una llamada, en bytes; 0 para un plugin nativo, cuyas llamadas usan la del servidor. Una llamada que baje más se detiene. |
+
 ### DataFolderStat
 
 Lo que encontró `data_folder_stat`. 24 bytes, con alineación de 8.

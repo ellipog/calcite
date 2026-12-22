@@ -68,7 +68,7 @@ import std.bytes.{put_u32_le, put_u64_le, u64_le}
 import std.net.{Net}
 import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
-import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
+import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, WASM_STACK, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
 import plugin.host.{BanChange, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, WorldChange}
@@ -581,7 +581,7 @@ impl Plugin {
                     var guard = made_guard
                     if let s = scope { guard.use_worker(s.copy()) } else { guard.as_worker() }
                     guard.ahead()
-                    var host = HostBox.new(self.manifest.id.copy(), self.granted, features)
+                    var host = HostBox.new(self.manifest.id.copy(), self.granted, features, self.guard.budgets.limits(native))
                     host.restore_targets(targets.copy())
                     // Only a native library calls the host through a table.
                     let table = if native { native_table(host.addr(), features) } else { List<u64>() }
@@ -785,7 +785,7 @@ fn ahead_in_turn(p: Plugin, bindings: Bindings, input: List<u8>, claim: u64, ms:
     var guard = made
     guard.as_worker()
     guard.ahead()
-    var host = HostBox.new(p.manifest.id.copy(), p.granted, features)
+    var host = HostBox.new(p.manifest.id.copy(), p.granted, features, p.guard.budgets.limits(false))
     host.restore_targets(targets)
     let services = unsafe { services_at(bindings.services) }
     let clock = AheadCall { tick: services.value.clock.tick, now_ms: services.value.clock.now_ms }
@@ -1745,7 +1745,7 @@ impl TerrainSlot {
             StageRunner.Native(scope, _) => guard.use_worker(scope.copy()),
             StageRunner.Wasm(_) => guard.as_worker(),
         }
-        var host = HostBox.new(self.id.copy(), self.granted, self.features)
+        var host = HostBox.new(self.id.copy(), self.granted, self.features, self.budgets.limits(self.native()))
         host.restore_targets(self.targets.copy())
         // Only a native library calls the host through a table.
         let words = if self.native() { native_table(host.addr(), self.features) } else { List<u64>() }
@@ -2022,8 +2022,12 @@ fn plugin_output(p: Plugin) -> List<u8> {
 }
 
 // The deepest a chain of service calls goes (CAL-1760). Each WASM service in the chain runs in
-// its own store with its own 512 KiB stack on the tick thread's 8 MiB.
+// its own store with its own `WASM_STACK` on the tick thread's 8 MiB.
 const MAX_SERVICE_DEPTH: u32 = 4
+// How much of the thread's stack the calls so far may have used when another starts in them. Of the
+// 8 MiB that leaves the new one its own, 1 MiB for the host's work in it, and 2 MiB for what the
+// server had used before the first. Only calls that recurse for long come near it (CAL-2839).
+const NESTED_STACK: u64 = 5 * 1048576 - u64(WASM_STACK)
 
 // What a caller keeps of its time and fuel when it calls a service, to go on with once the call
 // returns (CAL-1760): a caller with less left is refused, and the service runs on the rest.
@@ -2082,6 +2086,8 @@ struct ServiceFrame {
     bindings_at: u64
     service_clock: u64
     depth: u32 = 0
+    // Where the thread's stack was as the first of the calls started. It grows down from there.
+    stack_at: u64 = 0
     faults: List<(usize, Fault)> = []
     // When the call that runs now must end, in nanoseconds of charged time: since `began` on
     // `call_clock`, which times every call routed here, less what the service clock holds, and no
@@ -2395,6 +2401,8 @@ struct Lending {
 fn may_lend(frame: ServiceFrame, found: usize?) -> i32? {
     let k = found else return some(STATUS_DENIED)
     if frame.depth >= MAX_SERVICE_DEPTH or not frame.available(k) { return some(STATUS_DENIED) }
+    var here: u64 = 0
+    if frame.stack_at.saturating_sub(unsafe { u64(addr_of(mut here).addr()) }) > NESTED_STACK { return some(STATUS_DENIED) }
     let p = unsafe { frame.plugins.at(k) }
     var refused: i32? = none
     if let Backend.Foreign(_, _) = p.value.backend { refused = some(STATUS_DENIED) }
@@ -4417,6 +4425,7 @@ impl PluginHost {
         if let (cached, ms) = c.compiled {
             self.notices.push(Notice.Compiled(id.copy(), cached, ms))
         }
+        let budgets = policy.budgets_with(id.copy(), c.granted, self.settings.hold_ms)
         // Only the selected owner takes an open heap. Release it before its guard
         // claims a slot, so the last slot always goes to the first ready plugin.
         var native: NativeLib? = none
@@ -4424,7 +4433,7 @@ impl PluginHost {
         if let mapped = c.mapped.take() {
             if self.settings.live_terrain and mapped.supports_terrain() { features |= 1u64 << FEATURE_WORLDGEN }
             let start = unsafe { Instant.now() }
-            match mapped.start(c.granted, features) {
+            match mapped.start(c.granted, features, budgets.limits(true)) {
                 ok(lib) => native = some(lib),
                 err(e) => {
                     self.notices.push(Notice.Refused(id.copy(), open_problem(e)))
@@ -4433,7 +4442,6 @@ impl PluginHost {
             }
             c.micros += unsafe { Instant.now() }.nanos_since(start) / 1000
         }
-        let budgets = policy.budgets_with(id.copy(), c.granted, self.settings.hold_ms)
         var guard = Guard.new(id.copy(), budgets, policy.fault_limit(id.copy(), self.settings.fault_limit), self.settings.fault_window_seconds, native != none) else {
             self.notices.push(Notice.Refused(id.copy(), Problem.HeapUnavailable))
             return false
@@ -4481,7 +4489,7 @@ impl PluginHost {
                 if self.settings.live_terrain { features |= 1u64 << FEATURE_WORLDGEN }
                 match self.open_compiled_or_wasm(c.artifact, id, precompiled, c.granted, budgets) {
                     ok(instance) => {
-                        backend = Backend.Wasm(instance, HostBox.new(id.copy(), c.granted, features))
+                        backend = Backend.Wasm(instance, HostBox.new(id.copy(), c.granted, features, budgets.limits(false)))
                         loaded = true
                     },
                     err(e) => {
@@ -7718,6 +7726,7 @@ impl PluginHost {
         active[0] = i
         var frame = ServiceFrame { plugins: plugins, active: active, bindings_at: unsafe { u64(addr_of(mut self.bindings).addr()) }, service_clock: self.bindings.service_clock, call_clock: self.call_clock, began: self.call_clock.stamp(), deadline_ns: left, room_ns: self.plugins[i].guard.backstop_left_ns(budget), tape: self.routes_at, subs: self.plugin_subs.copy() }
         let lent_at = unsafe { u64(addr_of(mut frame).addr()) }
+        frame.stack_at = lent_at
         var provider: Box<ProviderFrame>? = none
         if let owner = voter {
             var bindings = self.bindings.copy()
@@ -9651,7 +9660,7 @@ impl PluginHost {
                 err(e) => return self.refused(r, from, open_problem(e)),
             }
             if self.settings.live_terrain and mapped.supports_terrain() { features |= 1u64 << FEATURE_WORLDGEN }
-            match mapped.start(r.granted, features) {
+            match mapped.start(r.granted, features, r.budgets.limits(true)) {
                 ok(lib) => backend = Backend.Native(lib),
                 err(e) => return self.not_reloaded(id, from, open_problem(e)),
             }
@@ -9659,7 +9668,7 @@ impl PluginHost {
         } else if r.foreign and self.settings.wasm != none {
             runtime = String("wasm")
             match self.open_compiled_or_wasm(a, id, precompiled, r.granted, r.budgets) {
-                ok(instance) => backend = Backend.Wasm(instance, HostBox.new(id.copy(), r.granted, features)),
+                ok(instance) => backend = Backend.Wasm(instance, HostBox.new(id.copy(), r.granted, features, r.budgets.limits(false))),
                 err(e) => return self.not_reloaded(id, from, Problem.LoadFailed(e)),
             }
         } else {

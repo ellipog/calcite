@@ -189,3 +189,17 @@ int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 結果: `bytes`. 保持された結果のバイト列。
+
+## plugin_limits
+
+このプラグインがここで使えるメモリとスタックの量を返します。サーバーの運営者は `heap-mb` で変更できます。Java から変換したプラグインのように独自のメモリ管理を持つものは、ロード時にこれを調べ、サーバーに停止される前に自分のやり方で不足を知らせます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 299 | 1.19 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: [`layout:PluginLimits`](types.md#pluginlimits). 上限。

@@ -21,7 +21,7 @@ pub const ABI_VERSION: u32 = 0x10013
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 299
+pub const FN_COUNT: u32 = 300
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 80
 /// How many providers the ABI defines.
@@ -2031,6 +2031,8 @@ pub const FN_PLAYER_SOUND: u32 = 296
 pub const FN_WORLD_SOUND: u32 = 297
 /// The `permission_check_default` function's ID.
 pub const FN_PERMISSION_CHECK_DEFAULT: u32 = 298
+/// The `plugin_limits` function's ID.
+pub const FN_PLUGIN_LIMITS: u32 = 299
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -4723,6 +4725,70 @@ impl WorldInfo {
     }
 }
 
+/// The size of a `PluginLimits` record, in bytes.
+pub const PLUGIN_LIMITS_SIZE: usize = 16
+
+/// What a plugin's code may use on this server.
+pub struct PluginLimits {
+    /// The most memory it may have, in bytes. One that needs more is stopped.
+    pub memory_bytes: u64 = 0
+    /// How much of the stack a call may use, in bytes, 0 for a native plugin, whose calls run on
+    /// the server's own. A call that goes deeper is stopped.
+    pub stack_bytes: u64 = 0
+}
+
+impl PluginLimits {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_u64_le(mut out, self.memory_bytes)
+        bytes.put_u64_le(mut out, self.stack_bytes)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 16 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> PluginLimits {
+        return PluginLimits { memory_bytes: bytes.u64_le(b, at + 0), stack_bytes: bytes.u64_le(b, at + 8) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> PluginLimits? {
+        if b.len() != PLUGIN_LIMITS_SIZE {
+            return none
+        }
+        return some(PluginLimits.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<PluginLimits>? {
+        if b.len() % PLUGIN_LIMITS_SIZE != 0 {
+            return none
+        }
+        var out: List<PluginLimits> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(PluginLimits.read(b, at))
+            at += PLUGIN_LIMITS_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<PluginLimits>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * PLUGIN_LIMITS_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
 /// The size of a `DataFolderStat` record, in bytes.
 pub const DATA_FOLDER_STAT_SIZE: usize = 24
 
@@ -5541,6 +5607,7 @@ pub fn fn_info(id: u32) -> FnInfo? {
         296 => some(FnInfo { id: 296, name: "player_sound", group: "player", scopes: 33, load_only: false, feature: 0, capability: -1, since_minor: 19, protocol: false, arity: 8, wire: "u64 u64 cptr len u32 cptr len f32 f32" }),
         297 => some(FnInfo { id: 297, name: "world_sound", group: "world", scopes: 33, load_only: false, feature: 0, capability: -1, since_minor: 19, protocol: false, arity: 8, wire: "u64 u64 cptr len u32 cptr len f32 f32" }),
         298 => some(FnInfo { id: 298, name: "permission_check_default", group: "permission", scopes: 35, load_only: false, feature: 0, capability: -1, since_minor: 19, protocol: false, arity: 4, wire: "u64 u64 cptr len u32" }),
+        299 => some(FnInfo { id: 299, name: "plugin_limits", group: "core", scopes: 63, load_only: false, feature: 0, capability: -1, since_minor: 19, protocol: false, arity: 2, wire: "u64 mptr len" }),
         _ => none,
     }
 }
@@ -5847,6 +5914,7 @@ pub fn fn_by_name(name: String) -> u32? {
         "player_sound" => some(296),
         "world_sound" => some(297),
         "permission_check_default" => some(298),
+        "plugin_limits" => some(299),
         _ => none,
     }
 }
@@ -8806,6 +8874,13 @@ pub interface HostV1 {
     fn permission_check_default(mut self, ctx: CtxToken, player: AbiHandle, node: String, granted_to: u32) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// How much memory and stack this plugin may use here, which its operator can change with
+    /// `heap-mb`. A plugin with a memory manager of its own, as one converted from Java has, asks
+    /// as it loads and reports running out in its own way, before the server stops it.
+    fn plugin_limits(mut self, ctx: CtxToken, out: mut PluginLimits) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -9179,6 +9254,7 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         296 => call_player_sound(mut host, mem, ctx, args),
         297 => call_world_sound(mut host, mem, ctx, args),
         298 => call_permission_check_default(mut host, mem, ctx, args),
+        299 => call_plugin_limits(mut host, mut mem, ctx, args),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -13060,4 +13136,13 @@ fn call_permission_check_default(host: mut dyn HostV1, mem: dyn Memory, ctx: Ctx
     }
     let granted_to = u32.wrap(args[3])
     return host.permission_check_default(ctx, player, node, granted_to)
+}
+
+fn call_plugin_limits(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    if not mem.fits(args[0], args[1]) {
+        return STATUS_BAD_ARGUMENT
+    }
+    var out = PluginLimits {}
+    let status = host.plugin_limits(ctx, mut out)
+    return give(mut host, mut mem, ctx, status, args[0], args[1], out.encode())
 }

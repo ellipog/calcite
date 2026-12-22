@@ -1093,6 +1093,15 @@ En innlastet verden og byggehøyden dens. 16 byte, justert til 8 byte.
 | `min_y` | `i32` | 8 | Laveste Y for en blokk. |
 | `height` | `i32` | 12 | Hvor mange blokker høy den er: høyeste Y for en blokk er `min_y + height - 1`. |
 
+### PluginLimits
+
+Hva koden til en plugin kan bruke på denne serveren. 16 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `memory_bytes` | `u64` | 0 | Hvor mye minne den kan ha, i byte. Trenger den mer, stoppes den. |
+| `stack_bytes` | `u64` | 8 | Hvor mye av stacken et kall kan bruke, i byte, 0 for en native plugin, der kallene bruker serverens egen. Et kall som går dypere, stoppes. |
+
 ### DataFolderStat
 
 Det `data_folder_stat` fant. 24 byte, justert til 8 byte.

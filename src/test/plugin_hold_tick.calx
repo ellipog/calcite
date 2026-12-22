@@ -2,12 +2,12 @@
 /// the tick budget finishes and does what it asked, and the log says how long the server waited; one
 /// that never ends is still stopped, in time for the hang restart; what it holds up between two ticks
 /// counts in the next; and a plugin beside it keeps the budget it had. In strict mode it takes a grant
-/// or trust, and the operator is told what it means to leave it out. Its memory may be 256 MiB, as any
-/// plugin's.
+/// or trust, and the operator is told what it means to leave it out. It may have 512 MiB of memory where
+/// another has 256, and each is told what it has.
 module test.plugin_hold_tick
 
 import plugin.abi_v1.{CAP_HOLD_TICK}
-import plugin.capabilities.{Budgets, Policy, capability_bit}
+import plugin.capabilities.{Budgets, DEFAULT_HEAP_MB, HOLD_HEAP_MB, Policy, WASM_STACK, capability_bit}
 import plugin.data_folder.{TICK_WAIT_NS}
 import plugin.isolation.{Budget, FRAME_BACKSTOP_NS, Guard, HOLD_START_NS, HOLD_TICK_MS, backstop_ns, hold_start_ns, hold_tick_ms, tick_wait_ns}
 import plugin.loader.{Notice, PluginHost, Settings}
@@ -39,6 +39,7 @@ pub struct Spins {
     forever: Forever
     quick: Quick
     fill: Fill
+    limits: Limits
 }
 
 fn turn(times: i64) -> i64 {
@@ -63,6 +64,12 @@ pub fn forever(ctx: GlobalCtx) -> Text ! Text {
 @command("quick")
 pub fn quick(ctx: GlobalCtx) -> Text ! Text {
     return Text.plain("quick at {try ctx.server_tick() > 0}")
+}
+
+@command("limits")
+pub fn limits(ctx: GlobalCtx) -> Text ! Text {
+    let has = try ctx.plugin_limits()
+    return Text.plain("limits {has.memory_bytes >> 20} {has.stack_bytes}")
 }
 
 /// Takes `mib` MiB of memory.
@@ -135,20 +142,23 @@ fn run(rig: mut Rig, at: usize, line: String) -> List<String> {
     return got
 }
 
-// A plugin made for WebAssembly may take 256 MiB of memory where the operator says nothing, and no
-// more.
+// Where the operator says nothing, the slow plugin may take 512 MiB of memory, and no more. The other
+// has 256.
 fn memory(dir: String) {
     var rig = started(dir, "wasm")
     rig.tick_n(2)
     _ = heard(mut rig)
-    let fits = typed(mut rig, "slow:fill 200")
-    assert(fits.contains("filled 200 true true"), "200 MiB: {fits}, {heard(mut rig).faults}")
-    let much = typed(mut rig, "slow:fill 300")
+    let fits = typed(mut rig, "slow:fill 400")
+    assert(fits.contains("filled 400 true true"), "400 MiB: {fits}, {heard(mut rig).faults}")
+    let much = typed(mut rig, "slow:fill 550")
     let full = heard(mut rig)
-    assert(not much.contains("filled") and full.faults.len() == 1, "300 MiB: {much}, {full.faults}")
+    assert(not much.contains("filled") and full.faults.len() == 1 and full.faults[0].contains("512 MiB"), "550 MiB: {much}, {full.faults}")
+    let more = typed(mut rig, "plain:fill 300")
+    let other = heard(mut rig)
+    assert(not more.contains("filled") and other.faults.len() == 1 and other.faults[0].contains("256 MiB"), "300 MiB: {more}, {other.faults}")
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
-    println("a wasm plugin has 256 MiB")
+    println("a wasm plugin has 256 MiB, and one that may be slow 512")
 }
 
 // What the server answers `line` from RCON, which it runs at once.
@@ -161,6 +171,12 @@ fn exercise(dir: String, runtime: String) {
     var rig = started(dir, runtime)
     let ann = rig.join("Ann")
     _ = heard(mut rig)
+    // Each is told what it has. A native one runs on the server's own stack.
+    let stack = if runtime == "wasm" { WASM_STACK } else { 0 }
+    for (line, wanted) in [("slow:limits", "limits 512 {stack}"), ("plain:limits", "limits 256 {stack}")] {
+        let said = typed(mut rig, String(line))
+        assert(said.contains(wanted), "{line}: {said}, not {wanted}")
+    }
 
     // Enough turns to hold the server for over a tick on this machine, whatever its speed, and far
     // past the budget and the fuel another plugin has.
@@ -236,6 +252,13 @@ fn policy() {
     assert(b.holds and b.tick_ms == 5000 and b.frame_limit_ms() == 20 and b.worldgen_ms == 500, "five seconds of a tick and nothing else")
     let named = usual.budgets_with("named", bit, 5000)
     assert(named.holds and named.tick_ms == 40, "the operator's own limit counts")
+    // Twice the memory too, unless the operator said how much, for it or for every plugin.
+    assert(b.heap_mb == HOLD_HEAP_MB and usual.budgets_with("homes", 0, 5000).heap_mb == DEFAULT_HEAP_MB, "512 MiB in place of 256")
+    let sized = Policy.parse("[plugins.homes]\nheap-mb = 256", [], Budgets {})!
+    assert(sized.budgets_with("homes", bit, 5000).heap_mb == 256 and sized.budgets_with("other", bit, 5000).heap_mb == HOLD_HEAP_MB, "its own heap-mb counts")
+    for mb in [64, 1024] {
+        assert(Policy.parse("", [], Budgets { heap_mb: mb })!.budgets_with("homes", bit, 5000).heap_mb == mb, "plugin-heap-mb = {mb} counts")
+    }
     assert(usual.decide("no", ["hold_tick"]).granted == 0 and not usual.budgets_with("no", 0, 5000).holds and usual.budgets_with("no", 0, 5000).tick_ms == 10, "a deny leaves the usual budget")
     let strict = Policy.parse("[plugins.homes]\ngrant = [\"hold_tick\"]", ["known"], Budgets {}, true)!
     assert(strict.decide("homes", ["hold_tick"]).granted == bit and strict.decide("known", ["hold_tick"]).granted == bit, "a grant or trust in strict mode")

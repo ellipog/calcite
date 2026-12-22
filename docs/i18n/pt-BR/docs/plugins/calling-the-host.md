@@ -46,6 +46,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `abi_version` | A versão da ABI do host, `major << 16 \| minor`. | |
 | `has_feature` | Se o host oferece um recurso, como `FEATURE_ASYNC_IO`. | |
 | `has_capability` | Se o plugin recebeu uma capacidade, como `CAP_FILES`. | |
+| `plugin_limits` | Quanta memória o plugin pode ter e quanto da pilha uma chamada pode usar, ambos em bytes. A pilha é 0 para um plugin nativo. | |
 | `last_error` | Por que a última chamada que falhou neste handler falhou, por extenso, ou uma string vazia. | |
 | `log` | Escreve uma linha no log do servidor com o ID do plugin, em um nível `LOG_LEVEL_*`. | `budget_exceeded` acima de 128 linhas ou 64 KiB em um handler. |
 | `plugin_id` | O ID do plugin em `plugin.toml`. | |

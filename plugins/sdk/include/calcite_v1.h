@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 19u
 #define CALCITE_V1_ABI_VERSION 0x10013u
-#define CALCITE_V1_FN_COUNT 299u
+#define CALCITE_V1_FN_COUNT 300u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1206,6 +1206,15 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldInfo, world) == 0, "CalciteV1Wor
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldInfo, min_y) == 8, "CalciteV1WorldInfo.min_y is at 8");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldInfo, height) == 12, "CalciteV1WorldInfo.height is at 12");
 
+/* What a plugin's code may use on this server. */
+typedef struct CalciteV1PluginLimits {
+    uint64_t memory_bytes;
+    uint64_t stack_bytes;
+} CalciteV1PluginLimits;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1PluginLimits) == 16, "CalciteV1PluginLimits is 16 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PluginLimits, memory_bytes) == 0, "CalciteV1PluginLimits.memory_bytes is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PluginLimits, stack_bytes) == 8, "CalciteV1PluginLimits.stack_bytes is at 8");
+
 /* What `data_folder_stat` found. */
 typedef struct CalciteV1DataFolderStat {
     uint64_t size;
@@ -1529,6 +1538,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_sound)(void* host, uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
     int32_t (*world_sound)(void* host, uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
     int32_t (*permission_check_default)(void* host, uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+    int32_t (*plugin_limits)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2939,6 +2949,11 @@ CALCITE_V1_IMPORT("world_sound") int32_t calcite_v1_world_sound(uint64_t ctx, ui
  * can, passes the default it gave each. (ID 298)
  */
 CALCITE_V1_IMPORT("permission_check_default") int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+/* How much memory and stack this plugin may use here, which its operator can change with
+ * `heap-mb`. A plugin with a memory manager of its own, as one converted from Java has, asks as it
+ * loads and reports running out in its own way, before the server stops it. (ID 299)
+ */
+CALCITE_V1_IMPORT("plugin_limits") int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
