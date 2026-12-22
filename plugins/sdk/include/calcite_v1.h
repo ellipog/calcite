@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 8u
 #define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 355u
+#define CALCITE_V1_FN_COUNT 356u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2070,6 +2070,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_dispense)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_entity_effects)(void* host, uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_may_build_as)(void* host, uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z);
+    int32_t (*live_block_boxes)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3531,6 +3532,14 @@ CALCITE_V1_IMPORT("live_entity_effects") int32_t calcite_v1_live_entity_effects(
  * world's height. (ID 354)
  */
 CALCITE_V1_IMPORT("live_may_build_as") int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z);
+/* Gives a block of the plugin's boxes of its own where it is, in place of its state's `collision`
+ * and `outline`: what moves is stopped by them, projectiles hit them, and lines that go by
+ * outlines, `live_clip`'s too, meet them. For a block whose definition has `own_shape`, else
+ * `unsupported`. They go with its block entity and its chunk, and aren't saved or sent to clients:
+ * set them as the block entity loads and as what decides them changes. What stands on or hangs
+ * from the block still goes by its `support`. `not_found` where the chunk isn't loaded. (ID 355)
+ */
+CALCITE_V1_IMPORT("live_block_boxes") int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -2176,3 +2176,26 @@ int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t
 | `z` | `i32` | Z. |
 
 Returns the count. 1 if they may, else 0.
+
+## live_block_boxes
+
+Gives a block of the plugin's boxes of its own where it is, in place of its state's `collision` and `outline`: what moves is stopped by them, projectiles hit them, and lines that go by outlines, `live_clip`'s too, meet them. For a block whose definition has `own_shape`, else `unsupported`. They go with its block entity and its chunk, and aren't saved or sent to clients: set them as the block entity loads and as what decides them changes. What stands on or hangs from the block still goes by its `support`. `not_found` where the chunk isn't loaded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 355 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `boxes` | `bytes` | Up to 64 boxes, each `x0`, `y0`, `z0`, `x1`, `y1`, `z1` as little-endian `f32`s in sixteenths of a block, from -16 to 32. None for a block that nothing meets. |
+| `set` | `bool` | False for its state's shape again, with no boxes. |
+
+Returns 0 on success.
