@@ -2248,4 +2248,12 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out) {
     return t->event_flags(t->host, ctx, out);
 }
 
+int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 276u || (size_t)t->struct_size < offsetof(CalciteHostV1, particle_show) + sizeof(t->particle_show) || t->particle_show == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->particle_show(t->host, ctx, world, particle_ptr, particle_len, at_ptr, at_len, spread_ptr, spread_len, count, speed, flags, player);
+}
+
 #endif

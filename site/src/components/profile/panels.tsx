@@ -10,9 +10,10 @@ import { useToast } from '@/components/ui/overlay';
 import { t as tpl } from '@/lib/i18n/client-en';
 import { profileNumbers, profileText } from '@/lib/i18n/profile';
 import { profilePhases } from '@/lib/i18n/profile-charts';
+import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
 import { spacesUnits } from '@/lib/i18n/config';
 import { cn } from '@/lib/cn';
-import { FLAG_AUTOSAVE, FLAG_JOURNAL, fmtDuration, fmtMs, fmtRam, shortId, TICK_PHASE_IDS, type CalciteProfile, type DiagnosticFinding, type DiffRow, type PhaseId, type ProfileDiff, type ProfileMode } from '@/lib/profile-types';
+import { FLAG_AUTOSAVE, FLAG_JOURNAL, fmtDuration, fmtMs, fmtRam, shortId, tickCause, TICK_PHASE_IDS, type CalciteProfile, type DiagnosticFinding, type DiffRow, type PhaseId, type ProfileDiff, type ProfileMode } from '@/lib/profile-types';
 import { DataTable, Empty, Flag, Head, Meter, niceStep, PhaseBar, Search, Seg, Swatch, type Fill, type Fills } from './parts';
 
 const ACCEPT = '.json,.zip,application/json,application/zip';
@@ -621,6 +622,8 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 				cols={[{ label: 'Tick' }, { label: ui.took, num: true }, { label: ui.mostly }, { label: ui.split }, { label: ui.during }, { label: '', num: true }]}
 				rows={profile.spikes.map((sp, i) => {
 					const took = sp.ns / 1e6;
+					const cause = tickCause(sp, profile.cpu?.processors);
+					const steps = sp.steps?.slice(0, 3) ?? [];
 					return {
 						key: `${sp.t}-${i}`,
 						cells: [
@@ -634,9 +637,15 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 							</span>,
 							<span key="d" className="flex items-center gap-2 text-[14px] whitespace-nowrap">
 								<Swatch fill={fills[sp.dominant as PhaseId] ?? 3} />
-								{sp.plugin || xrayNamed(sp) ? (
+								{sp.plugin || xrayNamed(sp) || cause || steps.length > 0 ? (
 									<span className="grid gap-0.5">
 										<span>{phaseLabel(sp.dominant)}</span>
+										{cause && <b className="text-[12px] font-medium">{stepText(locale)[cause]}</b>}
+										{steps.map((s) => (
+											<span key={s.id} className="text-[12px] tabular-nums">
+												{stepLabel(locale, s.id)}: {fmtMs(s.ns, locale)}
+											</span>
+										))}
 										{sp.plugin && (
 											<span className="font-mono text-[11px]">
 												{dict.profilePlugins.plugin}: {sp.plugin}{sp.handler ? ` (${sp.handler})` : ''}
@@ -671,6 +680,22 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 			/>
 			<PhaseKey fills={fills} />
 		</div>
+	);
+}
+
+export function StepsPanel({ profile, ticks }: { profile: CalciteProfile; ticks: number }) {
+	const { locale, intl, phaseLabel, fixed } = usePanel();
+	const { dict } = useLocale();
+	const text = stepText(locale), cols = dict.profileXray;
+	const count = new Intl.NumberFormat(intl);
+	return (
+		<DataTable
+			cols={[{ label: text.step }, { label: text.phase }, { label: cols.time, num: true }, { label: cols.aTick, num: true }, { label: cols.ticks, num: true }, { label: cols.longestCol, num: true }]}
+			rows={[...(profile.steps ?? [])].sort((a, b) => b.total_ns - a.total_ns).map((s) => ({
+				key: s.id,
+				cells: [stepLabel(locale, s.id), phaseLabel(s.phase), fmtMs(s.total_ns, locale), `${fixed(s.total_ns / 1e6 / ticks, 3)} ms`, count.format(s.ticks), fmtMs(s.max_ns, locale)],
+			}))}
+		/>
 	);
 }
 
@@ -813,6 +838,17 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 		[ui.workers, sv.chunk_workers > 0 ? `${sv.chunk_workers}` : 'auto'],
 		[ui.uptime, fmtDuration(sv.uptime_ms, locale)],
 	];
+	const cpu = profile.cpu, text = stepText(locale);
+	if (cpu) {
+		const { ticks: counted, tick_run_ns: ran, tick_wait_ns: waited, quota_cpus: quota, stolen_us: stolen } = cpu;
+		if (counted) {
+			const perTick = (ns = 0) => tpl(text.aTick, { time: fmtMs(ns / counted, locale) });
+			env.push([text.ran, perTick(ran)], [text.waited, perTick(waited)]);
+		}
+		if (quota !== undefined) env.push([text.quota, quota > 0 ? tpl(text.cpus, { count: quota.toLocaleString(intl, { maximumFractionDigits: 2 }) }) : text.none]);
+		if (quota) env.push([text.usedUp, tpl(text.periods, { count: fixed(cpu.throttled_periods ?? 0), total: fixed(cpu.periods ?? 0) })]);
+		if (stolen) env.push([text.stolen, `${fixed(stolen / 1e3)} ms`]);
+	}
 	return (
 		<div className="grid min-w-0 grid-cols-1 gap-12">
 			{profile.dimensions.length > 0 && (

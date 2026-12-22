@@ -329,7 +329,7 @@ API 1.4 新增三个带操作记录的事件：`"block_break_check"`、`"block_b
 
 `"player_break_check"` 通过后、模拟开始前会触发 `"block_break_check"`。它适用于直接挖掘和插件请求的挖掘。否决或检查失败都会阻止移除，否决不可撤销。若保护插件因故障被停用，服务器仍会阻止挖掘，直到你修复或移除插件并重启。请在启动时确认插件已加载。没有处理器就没有保护。
 
-三个事件均包含 `player` 和不可修改的 NBT 复合标签 `record`。处理器可读取调用元数据、`event_flags`、玩家名称和 UUID、配置和自身数据，也可写入日志。检查事件可取消。只有已确认的事件才能通过 `persistence` 写入插件数据。其他调用返回 `STATUS_WRONG_PHASE`。
+三个事件均包含 `player` 和不可修改的 NBT 复合标签 `record`。处理器可读取调用元数据、`event_flags`、`event_cancelled`、玩家名称和 UUID、配置和自身数据，也可写入日志。检查事件可取消。对于已确认的事件，`event_cancel` 返回 `denied`。只有已确认的事件才能通过 `persistence` 写入插件数据。其他调用返回 `STATUS_WRONG_PHASE`。
 
 - 每条记录包含 `schema`（Int 1）、当前会话的 `op`（Long）、`actor`（UUID 字符串）、`name`、`world`（维度 ID）、`tick` 和 `time`（Unix 毫秒）。只有已确认的操作才带有 `sequence`，它是会话内方块移除与拾取共用的序号。跳过或过大的通知可能造成缺号。仅凭序号无法证明历史完整。
 - 方块破坏记录与普通检查共用 `op`、`origin` 和 `secondary`，包含 `pos`（三个整数）、`before`（方块状态）和可选的 `before_entity`。检查先于战利品生成。`"block_break_committed"` 以 `after` 和可选的 `after_entity` 描述移除时的状态。`spills` 将容器的 `slot` 与生成物品的 `uuid` 和 `stack` 关联。`complete` 只针对生成时已追踪的容器内容，不包括方块自身的掉落物、相邻方块或之后发生的合并。

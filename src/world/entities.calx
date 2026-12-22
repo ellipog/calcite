@@ -2292,6 +2292,45 @@ pub struct CompactFalling {
     pub viewers: u64
 }
 
+/// An entity whose turn stopped after its enchantments, as they may have changed a player, and goes on
+/// with its step: its ID, and how far the nearest player was from it before them, squared. Whether a mob
+/// despawns goes by that, as vanilla looks before the mob's tick (CAL-2810).
+pub struct Enchanted {
+    pub id: i32
+    pub nearest: f64?
+}
+
+// What mobs keep of a list of players: where those who are no spectators stand, in order of x, and
+// about them all; where in the list each is by ID, and their boxes that may be pushed; and what a
+// villager reads of each. `same_place` compares what goes into it.
+struct PlayerPlaces {
+    near_players_ready: bool = false
+    near_players_x: List<f64> = List<f64>()
+    near_players_y: List<f64> = List<f64>()
+    near_players_z: List<f64> = List<f64>()
+    near_min_x: f64 = 0.0
+    near_max_x: f64 = 0.0
+    near_min_y: f64 = 0.0
+    near_max_y: f64 = 0.0
+    near_min_z: f64 = 0.0
+    near_max_z: f64 = 0.0
+    player_idx_ready: bool = false
+    player_idx_by_id: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
+    player_idx_fast: List<i32> = List<i32>()
+    player_push_boxes: List<Aabb?> = List<Aabb?>()
+    villager_player_nears_ready: bool = false
+    villager_player_nears_kind: i32 = -1
+    villager_player_nears: List<Shared<Near>> = List<Shared<Near>>()
+}
+
+impl PlayerPlaces {
+    fn forget(mut self) {
+        self.near_players_ready = false
+        self.player_idx_ready = false
+        self.villager_player_nears_ready = false
+    }
+}
+
 pub struct Entities {
     // Whether the level had a boat as its tick began, so its mobs look for boats to collide with
     // only then (CAL-315); and the IDs of its boats, shulkers and happy ghasts then, which a
@@ -2477,6 +2516,14 @@ pub struct Entities {
     /// Test-only: `plan_skips` widens no row by its own reach, its follow range, blast, speed or
     /// enchantments, so a turn reaching past the gap reaches the stop (CAL-2305).
     pub debug_skip_reach: bool = false
+    /// Test-only: no read that asks `reads_hot` goes by a hot row, so what it finds is held against
+    /// the row itself, byte for byte (CAL-2812). These read theirs without asking: the order of the
+    /// turns, `entered_at_row` and `peek_next_reg_entered`; which species is where,
+    /// `section_species`; whether one that doesn't tick has anything to send,
+    /// `track_non_player_send`; items merging; the runs of items and falling blocks; and, only in a
+    /// level that isn't split, the mobs ticked apart, `collect_iso_mob_wave`, and the chunk a turn
+    /// is in.
+    pub debug_no_hot_reads: bool = false
     /// Track entity moves and hopper transfers for the next rescue batch (CAL-1040).
     pub journaling: bool = false
     /// Whether what happens to items is to be told, and what did since it was last taken.
@@ -2512,27 +2559,18 @@ pub struct Entities {
     creaking_ids: List<i32> = List<i32>()
     copper_golem_ids: List<i32> = List<i32>()
     iron_golem_ids: List<i32> = List<i32>()
-    near_players_ready: bool = false
-    near_players_x: List<f64> = List<f64>()
-    near_players_y: List<f64> = List<f64>()
-    near_players_z: List<f64> = List<f64>()
-    near_min_x: f64 = 0.0
-    near_max_x: f64 = 0.0
-    near_min_y: f64 = 0.0
-    near_max_y: f64 = 0.0
-    near_min_z: f64 = 0.0
-    near_max_z: f64 = 0.0
-    player_idx_ready: bool = false
-    villager_player_nears_ready: bool = false
-    villager_player_nears_kind: i32 = -1
-    villager_player_nears: List<Shared<Near>> = List<Shared<Near>>()
-    player_idx_by_id: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
-    player_idx_fast: List<i32> = List<i32>()
-    player_push_boxes: List<Aabb?> = List<Aabb?>()
-    // Which list of players the above are of: 0 for the one the tick began with, else an owner's own,
-    // its place and one, where a player of its own left or came since, `own_lists` (CAL-2682).
+    // What's kept of the list of players the running owner's turns are given, first, and which list
+    // that is, `kept_list`: 0 for the one the tick began with, else an owner's own, its place and one,
+    // where a player of its own left, came or changed since, `own_lists` (CAL-2682, CAL-2810). The
+    // other lists' come after it, each at its number and one, so owners taking turns don't make them
+    // again each time.
+    places: List<PlayerPlaces> = [PlayerPlaces()]
     kept_list: usize = 0
     own_lists: List<bool> = List<bool>()
+    // How many times where players are in their list was made, for tests.
+    pub player_index_builds: usize = 0
+    // The mob whose turn goes on after its enchantments, `Enchanted`.
+    pub enchanted: Enchanted? = none
     item_ids: OpenHashSet<i32> = OpenHashSet<i32>()
     llama_ids: List<i32> = List<i32>()
     pearl_ids: List<i32> = List<i32>()
@@ -3836,7 +3874,7 @@ impl Entities {
     // Whether the hot row `i`, where it's valid, may answer for a read of the row: it follows the
     // live row, so not where `source` gives the cut's (CAL-2677).
     fn reads_hot(self, i: usize) -> bool {
-        return i < self.hot.len() and not (self.cut_active and self.reads_cut(i))
+        return i < self.hot.len() and not self.debug_no_hot_reads and not (self.cut_active and self.reads_cut(i))
     }
 
     /// Whether a read of the entity `id` now goes by its hot row, for a test (CAL-2677).
@@ -18203,7 +18241,7 @@ impl Entities {
 
     fn scan_found_section_cached(self, sec: List<(i32, u32)>, b: Aabb, except: i32, kinds: i32, remote: bool, has_thrown: bool, has_players: bool, plain_source: bool, all_local: bool, filter_player_push: bool, out: mut List<i32>) {
         let want_players = (kinds & PLAYERS) != 0
-        let fast_local_player_push = want_players and has_players and not remote and self.area_players.is_empty() and filter_player_push and self.player_idx_ready
+        let fast_local_player_push = want_players and has_players and not remote and self.area_players.is_empty() and filter_player_push and self.places[0].player_idx_ready
         for (id, cached_idx) in sec {
             if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
                 continue
@@ -18214,7 +18252,7 @@ impl Entities {
 
     fn scan_found_section(self, sec: List<i32>, b: Aabb, except: i32, kinds: i32, remote: bool, has_thrown: bool, has_players: bool, plain_source: bool, all_local: bool, filter_player_push: bool, out: mut List<i32>) {
         let want_players = (kinds & PLAYERS) != 0
-        let fast_local_player_push = want_players and has_players and not remote and self.area_players.is_empty() and filter_player_push and self.player_idx_ready
+        let fast_local_player_push = want_players and has_players and not remote and self.area_players.is_empty() and filter_player_push and self.places[0].player_idx_ready
         for id in sec {
             if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
                 continue
@@ -18229,17 +18267,17 @@ impl Entities {
             if id >= 0 {
                 let u = usize.wrap(id)
                 if u < 8192usize {
-                    if u < self.player_idx_fast.len() {
-                        p_hit = self.player_idx_fast[u]
+                    if u < self.places[0].player_idx_fast.len() {
+                        p_hit = self.places[0].player_idx_fast[u]
                     }
-                } else if let pi = self.player_idx_by_id.get(id) {
+                } else if let pi = self.places[0].player_idx_by_id.get(id) {
                     p_hit = i32.wrap(pi)
                 }
-            } else if let pi = self.player_idx_by_id.get(id) {
+            } else if let pi = self.places[0].player_idx_by_id.get(id) {
                 p_hit = i32.wrap(pi)
             }
             if p_hit >= 0 {
-                if let pb = self.player_push_boxes[usize.wrap(p_hit)] {
+                if let pb = self.places[0].player_push_boxes[usize.wrap(p_hit)] {
                     if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                         out.push(id)
                     }
@@ -18248,9 +18286,9 @@ impl Entities {
             }
         } else if want_players and has_players and (if remote { self.area_players.contains(id) } else { self.players_in.contains(id) }) {
             if (self.remote_player(id) != none) == remote {
-                if filter_player_push and not remote and self.player_idx_ready {
-                    if let pi = self.player_idx_by_id.get(id) {
-                        if let pb = self.player_push_boxes[pi] {
+                if filter_player_push and not remote and self.places[0].player_idx_ready {
+                    if let pi = self.places[0].player_idx_by_id.get(id) {
+                        if let pb = self.places[0].player_push_boxes[pi] {
                             if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                                 out.push(id)
                             }
@@ -18750,7 +18788,9 @@ impl Entities {
         self.end = self.tick_list.len()
         self.compact_cursor = 0
         self.compact_end = self.compact_falling.len()
-        self.invalidate_near_players()
+        for kept in mut self.places {
+            kept.forget()
+        }
         self.kept_list = 0
         self.own_lists.clear()
         self.iso_early_ran = false
@@ -19997,10 +20037,10 @@ impl Entities {
             min_y: min_y,
             fast_lava: fast_lava,
             profile: profile,
-            near_ready: self.near_players_ready,
-            near_x: if self.near_players_ready { self.near_players_x.copy() } else { List<f64>() },
-            near_y: if self.near_players_ready { self.near_players_y.copy() } else { List<f64>() },
-            near_z: if self.near_players_ready { self.near_players_z.copy() } else { List<f64>() },
+            near_ready: self.places[0].near_players_ready,
+            near_x: if self.places[0].near_players_ready { self.places[0].near_players_x.copy() } else { List<f64>() },
+            near_y: if self.places[0].near_players_ready { self.places[0].near_players_y.copy() } else { List<f64>() },
+            near_z: if self.places[0].near_players_ready { self.places[0].near_players_z.copy() } else { List<f64>() },
         }
         if max_lanes <= 1usize or self.compact_live > 0usize or self.cut_active or self.any_boats or not self.raids.is_empty() or self.tracing or self.frozen or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or self.ticking != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.mob_claims.is_empty() or self.cursor >= self.end {
             return (0usize, empty_cfg)
@@ -20235,13 +20275,13 @@ impl Entities {
     }
 
     fn any_player_within_8(self, mx: f64, my: f64, mz: f64, players: List<Follower>) -> bool {
-        if self.near_players_ready {
-            if mx < self.near_min_x - 8.0 or mx > self.near_max_x + 8.0 or mz < self.near_min_z - 8.0 or mz > self.near_max_z + 8.0 {
+        if self.places[0].near_players_ready {
+            if mx < self.places[0].near_min_x - 8.0 or mx > self.places[0].near_max_x + 8.0 or mz < self.places[0].near_min_z - 8.0 or mz > self.places[0].near_max_z + 8.0 {
                 return false
             }
-            let n = self.near_players_x.len()
+            let n = self.places[0].near_players_x.len()
             for i in 0..n {
-                let px = self.near_players_x[i]
+                let px = self.places[0].near_players_x[i]
                 let dx = mx - px
                 if dx < -8.0 {
                     break
@@ -20249,11 +20289,11 @@ impl Entities {
                 if dx > 8.0 {
                     continue
                 }
-                let dz = mz - self.near_players_z[i]
+                let dz = mz - self.places[0].near_players_z[i]
                 if dz < -8.0 or dz > 8.0 {
                     continue
                 }
-                let dy = my - self.near_players_y[i]
+                let dy = my - self.places[0].near_players_y[i]
                 if dx * dx + dy * dy + dz * dz <= 64.0 {
                     return true
                 }
@@ -27483,6 +27523,12 @@ impl Entities {
         return self.tick_prepared(mut a, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed)
     }
 
+    /// How far the nearest of `players` is from the entity `id`, squared.
+    pub fn nearest_player(self, id: i32, players: List<Follower>) -> f64? {
+        let (x, y, z) = self.place(id) else return none
+        return nearest_player_sq_ro(x, y, z, players)
+    }
+
     /// Gives the players in this level where they are now, `players_now`.
     pub fn set_players_now(mut self, players: own List<Follower>) {
         self.players_now = players
@@ -27494,82 +27540,88 @@ impl Entities {
         self.region_players_now = some(players.copy())
     }
 
-    /// Lets go of all that's kept from the players mobs are given, all of it at once. That holds their
-    /// places in the list, so it has to go whenever who's in the list changes (CAL-2682).
+    /// Lets go of all that's kept from the players the running owner's mobs are given, all of it at
+    /// once. That holds their places in the list, so it has to go whenever who's in the list changes
+    /// (CAL-2682).
     pub fn invalidate_near_players(mut self) {
-        self.near_players_ready = false
-        self.player_idx_ready = false
-        self.villager_player_nears_ready = false
+        self.places[0].forget()
     }
 
-    /// The owner `k` has a new list of the players, `moved` where one of its own left or came since
-    /// the tick began, so the places in it aren't the ones other owners' lists have.
-    pub fn new_owner_players(mut self, k: usize, moved: bool) {
+    /// The owner `k` has a new list of the players, `changed` where one of its own left or came since the
+    /// tick began, or isn't where or as they were then, `same_place`. Other owners' lists have them as
+    /// they were, so what's kept of this one is its own.
+    pub fn new_owner_players(mut self, k: usize, changed: bool) {
         while self.own_lists.len() <= k {
             self.own_lists.push(false)
         }
-        if self.kept_list == k + 1 {
+        self.own_lists[k] = changed
+        self.keep_players_for(k)
+        if changed {
             self.invalidate_near_players()
         }
-        self.own_lists[k] = moved
-        self.keep_players_for(k)
     }
 
     fn keep_players_for(mut self, k: usize) {
         let list = if k < self.own_lists.len() and self.own_lists[k] { k + 1 } else { 0usize }
-        if list != self.kept_list {
-            self.invalidate_near_players()
-            self.kept_list = list
+        if list == self.kept_list {
+            return
         }
+        while self.places.len() <= list.max(self.kept_list) + 1 {
+            self.places.push(PlayerPlaces())
+        }
+        self.places.swap(0, self.kept_list + 1)
+        self.places.swap(0, list + 1)
+        self.kept_list = list
     }
 
     fn ensure_villager_player_nears(mut self, kind: i32, players: List<Follower>) {
-        if self.villager_player_nears_ready and self.villager_player_nears_kind == kind and self.villager_player_nears.len() == players.len() {
+        if self.places[0].villager_player_nears_ready and self.places[0].villager_player_nears_kind == kind and self.places[0].villager_player_nears.len() == players.len() {
             return
         }
-        self.villager_player_nears.clear()
-        self.villager_player_nears.reserve(players.len())
+        self.places[0].villager_player_nears.clear()
+        self.places[0].villager_player_nears.reserve(players.len())
         for pi in 0..players.len() {
-            self.villager_player_nears.push(Shared(player_near_tagged(players[pi], kind, PlayerTags {})))
+            self.places[0].villager_player_nears.push(Shared(player_near_tagged(players[pi], kind, PlayerTags {})))
         }
-        self.villager_player_nears_kind = kind
-        self.villager_player_nears_ready = true
+        self.places[0].villager_player_nears_kind = kind
+        self.places[0].villager_player_nears_ready = true
     }
 
     fn ensure_player_push_index(mut self, players: List<Follower>) {
-        if self.player_idx_ready {
+        if self.places[0].player_idx_ready {
             return
         }
-        self.player_idx_by_id.clear()
-        for j in 0..self.player_idx_fast.len() {
-            self.player_idx_fast[j] = -1
+        self.player_index_builds += 1
+        self.places[0].player_idx_by_id.clear()
+        for j in 0..self.places[0].player_idx_fast.len() {
+            self.places[0].player_idx_fast[j] = -1
         }
-        self.player_push_boxes.clear()
-        self.player_push_boxes.reserve(players.len())
+        self.places[0].player_push_boxes.clear()
+        self.places[0].player_push_boxes.reserve(players.len())
         for i in 0..players.len() {
             let pid = players[i].id
-            self.player_idx_by_id.insert(pid, i)
+            self.places[0].player_idx_by_id.insert(pid, i)
             if pid >= 0 {
                 let u = usize.wrap(pid)
                 if u < 8192usize {
-                    while self.player_idx_fast.len() <= u {
-                        self.player_idx_fast.push(-1)
+                    while self.places[0].player_idx_fast.len() <= u {
+                        self.places[0].player_idx_fast.push(-1)
                     }
-                    self.player_idx_fast[u] = i32.wrap(i)
+                    self.places[0].player_idx_fast[u] = i32.wrap(i)
                 }
             }
-            self.player_push_boxes.push(players[i].pushable)
+            self.places[0].player_push_boxes.push(players[i].pushable)
         }
-        self.player_idx_ready = true
+        self.places[0].player_idx_ready = true
     }
 
     fn ensure_near_players_cache(mut self, players: List<Follower>) {
-        if self.near_players_ready {
+        if self.places[0].near_players_ready {
             return
         }
-        self.near_players_x.clear()
-        self.near_players_y.clear()
-        self.near_players_z.clear()
+        self.places[0].near_players_x.clear()
+        self.places[0].near_players_y.clear()
+        self.places[0].near_players_z.clear()
         var first = true
         for p in players {
             if p.spectator {
@@ -27579,39 +27631,44 @@ impl Entities {
             let py = p.y
             let pz = p.z
             if first {
-                self.near_min_x = px
-                self.near_max_x = px
-                self.near_min_y = py
-                self.near_max_y = py
-                self.near_min_z = pz
-                self.near_max_z = pz
+                self.places[0].near_min_x = px
+                self.places[0].near_max_x = px
+                self.places[0].near_min_y = py
+                self.places[0].near_max_y = py
+                self.places[0].near_min_z = pz
+                self.places[0].near_max_z = pz
                 first = false
             } else {
-                if px < self.near_min_x { self.near_min_x = px }
-                if px > self.near_max_x { self.near_max_x = px }
-                if py < self.near_min_y { self.near_min_y = py }
-                if py > self.near_max_y { self.near_max_y = py }
-                if pz < self.near_min_z { self.near_min_z = pz }
-                if pz > self.near_max_z { self.near_max_z = pz }
+                if px < self.places[0].near_min_x { self.places[0].near_min_x = px }
+                if px > self.places[0].near_max_x { self.places[0].near_max_x = px }
+                if py < self.places[0].near_min_y { self.places[0].near_min_y = py }
+                if py > self.places[0].near_max_y { self.places[0].near_max_y = py }
+                if pz < self.places[0].near_min_z { self.places[0].near_min_z = pz }
+                if pz > self.places[0].near_max_z { self.places[0].near_max_z = pz }
             }
-            var pos = self.near_players_x.len()
-            self.near_players_x.push(px)
-            self.near_players_y.push(py)
-            self.near_players_z.push(pz)
-            while pos > 0 and self.near_players_x[pos - 1] > px {
-                self.near_players_x[pos] = self.near_players_x[pos - 1]
-                self.near_players_y[pos] = self.near_players_y[pos - 1]
-                self.near_players_z[pos] = self.near_players_z[pos - 1]
+            var pos = self.places[0].near_players_x.len()
+            self.places[0].near_players_x.push(px)
+            self.places[0].near_players_y.push(py)
+            self.places[0].near_players_z.push(pz)
+            while pos > 0 and self.places[0].near_players_x[pos - 1] > px {
+                self.places[0].near_players_x[pos] = self.places[0].near_players_x[pos - 1]
+                self.places[0].near_players_y[pos] = self.places[0].near_players_y[pos - 1]
+                self.places[0].near_players_z[pos] = self.places[0].near_players_z[pos - 1]
                 pos -= 1
             }
-            self.near_players_x[pos] = px
-            self.near_players_y[pos] = py
-            self.near_players_z[pos] = pz
+            self.places[0].near_players_x[pos] = px
+            self.places[0].near_players_y[pos] = py
+            self.places[0].near_players_z[pos] = pz
         }
-        self.near_players_ready = true
+        self.places[0].near_players_ready = true
     }
 
     fn nearest_for_despawn(mut self, a: Mob, players: List<Follower>) -> f64? {
+        if let e = self.enchanted {
+            if e.id == a.living.body.id {
+                return e.nearest
+            }
+        }
         if players.len() <= 12 {
             return nearest_to(a, players)
         }
@@ -27620,18 +27677,18 @@ impl Entities {
     }
 
     fn nearest_for_despawn_cached(self, a: Mob, players: List<Follower>) -> f64? {
-        if players.len() <= 12 or not self.near_players_ready {
+        if players.len() <= 12 or not self.places[0].near_players_ready {
             return nearest_to(a, players)
         }
-        if self.near_players_x.is_empty() {
+        if self.places[0].near_players_x.is_empty() {
             return none
         }
         let ax = a.living.body.x
         let ay = a.living.body.y
         let az = a.living.body.z
-        let dx_lo = if ax < self.near_min_x { self.near_min_x - ax } else if ax > self.near_max_x { ax - self.near_max_x } else { 0.0 }
-        let dy_lo = if ay < self.near_min_y { self.near_min_y - ay } else if ay > self.near_max_y { ay - self.near_max_y } else { 0.0 }
-        let dz_lo = if az < self.near_min_z { self.near_min_z - az } else if az > self.near_max_z { az - self.near_max_z } else { 0.0 }
+        let dx_lo = if ax < self.places[0].near_min_x { self.places[0].near_min_x - ax } else if ax > self.places[0].near_max_x { ax - self.places[0].near_max_x } else { 0.0 }
+        let dy_lo = if ay < self.places[0].near_min_y { self.places[0].near_min_y - ay } else if ay > self.places[0].near_max_y { ay - self.places[0].near_max_y } else { 0.0 }
+        let dz_lo = if az < self.places[0].near_min_z { self.places[0].near_min_z - az } else if az > self.places[0].near_max_z { az - self.places[0].near_max_z } else { 0.0 }
         let lb = dx_lo * dx_lo + dy_lo * dy_lo + dz_lo * dz_lo
         let far = despawn_distance(a.category)
         let far2 = f64(far * far)
@@ -27639,9 +27696,9 @@ impl Entities {
         if lb > raider_cut and lb > 1024.0 {
             return some(lb)
         }
-        let dx_hi = (ax - self.near_min_x).abs().max((ax - self.near_max_x).abs())
-        let dy_hi = (ay - self.near_min_y).abs().max((ay - self.near_max_y).abs())
-        let dz_hi = (az - self.near_min_z).abs().max((az - self.near_max_z).abs())
+        let dx_hi = (ax - self.places[0].near_min_x).abs().max((ax - self.places[0].near_max_x).abs())
+        let dy_hi = (ay - self.places[0].near_min_y).abs().max((ay - self.places[0].near_max_y).abs())
+        let dz_hi = (az - self.places[0].near_min_z).abs().max((az - self.places[0].near_max_z).abs())
         let ub = dx_hi * dx_hi + dy_hi * dy_hi + dz_hi * dz_hi
         if ub < 1024.0 {
             return some(ub)
@@ -27657,10 +27714,10 @@ impl Entities {
     }
 
     fn nearest_xyz_cached(self, ax: f64, ay: f64, az: f64, players: List<Follower>) -> f64? {
-        if players.len() <= 12 or not self.near_players_ready {
+        if players.len() <= 12 or not self.places[0].near_players_ready {
             return nearest_player_sq_ro(ax, ay, az, players)
         }
-        let n = self.near_players_x.len()
+        let n = self.places[0].near_players_x.len()
         if n == 0 {
             return none
         }
@@ -27668,7 +27725,7 @@ impl Entities {
         var hi: usize = n
         while lo < hi {
             let mid = lo + ((hi - lo) >> 1)
-            if self.near_players_x[mid] < ax {
+            if self.places[0].near_players_x[mid] < ax {
                 lo = mid + 1
             } else {
                 hi = mid
@@ -27678,13 +27735,13 @@ impl Entities {
         var has_best = false
         var r = lo
         while r < n {
-            let dx = self.near_players_x[r] - ax
+            let dx = self.places[0].near_players_x[r] - ax
             let dx2 = dx * dx
             if has_best and dx2 >= best {
                 break
             }
-            let dy = self.near_players_y[r] - ay
-            let dz = self.near_players_z[r] - az
+            let dy = self.places[0].near_players_y[r] - ay
+            let dz = self.places[0].near_players_z[r] - az
             let d = dx2 + dy * dy + dz * dz
             if not has_best or d < best {
                 best = d
@@ -27695,13 +27752,13 @@ impl Entities {
         var l = lo
         while l > 0 {
             l -= 1
-            let dx = ax - self.near_players_x[l]
+            let dx = ax - self.places[0].near_players_x[l]
             let dx2 = dx * dx
             if has_best and dx2 >= best {
                 break
             }
-            let dy = self.near_players_y[l] - ay
-            let dz = self.near_players_z[l] - az
+            let dy = self.places[0].near_players_y[l] - ay
+            let dz = self.places[0].near_players_z[l] - az
             let d = dx2 + dy * dy + dz * dz
             if not has_best or d < best {
                 best = d
@@ -30165,7 +30222,7 @@ impl Entities {
                     continue
                 }
                 var in_box = false
-                if not self.cut_active and row < self.hot.len() {
+                if self.reads_hot(row) {
                     let h = self.hot[row]
                     if h.valid {
                         if not (h.min_x < wide.max_x and h.max_x > wide.min_x and h.min_z < wide.max_z and h.max_z > wide.min_z and h.min_y < wide.max_y and h.max_y > wide.min_y) {
@@ -30540,12 +30597,12 @@ impl Entities {
     // Where the player `id` is among `players`, by their index where it's made, none where they
     // aren't.
     fn player_index(self, id: i32, players: List<Follower>) -> usize? {
-        if self.player_idx_ready {
-            if id >= 0 and usize.wrap(id) < self.player_idx_fast.len() {
-                let raw = self.player_idx_fast[usize.wrap(id)]
+        if self.places[0].player_idx_ready {
+            if id >= 0 and usize.wrap(id) < self.places[0].player_idx_fast.len() {
+                let raw = self.places[0].player_idx_fast[usize.wrap(id)]
                 return if raw >= 0 { some(usize.wrap(raw)) } else { none }
             }
-            return self.player_idx_by_id.get(id)
+            return self.places[0].player_idx_by_id.get(id)
         }
         for pi in 0..players.len() {
             if players[pi].id == id {
@@ -30558,8 +30615,8 @@ impl Entities {
     // What a brain mob of the species and kind reads of the player at `pi`, `Near`: a villager's
     // kept for all of them.
     fn player_near_of(self, pi: usize, players: List<Follower>, species: i32, kind: i32, tags: PlayerTags) -> Shared<Near> {
-        if species == VILLAGER and self.villager_player_nears_ready and self.villager_player_nears_kind == kind and self.villager_player_nears.len() == players.len() {
-            return self.villager_player_nears[pi].copy()
+        if species == VILLAGER and self.places[0].villager_player_nears_ready and self.places[0].villager_player_nears_kind == kind and self.places[0].villager_player_nears.len() == players.len() {
+            return self.places[0].villager_player_nears[pi].copy()
         }
         return Shared(player_near_tagged(players[pi], kind, tags))
     }
@@ -31156,7 +31213,7 @@ impl Entities {
         let has_players = not self.players_in.is_empty()
         for other in candidates {
             if has_players and self.players_in.contains(other) {
-                if let pi = self.player_idx_by_id.get(other) {
+                if let pi = self.places[0].player_idx_by_id.get(other) {
                     if self.team_lets_push(mine, players[pi].side.team) {
                         if let pb = players[pi].pushable {
                             if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
@@ -38164,6 +38221,25 @@ impl PlayerTags {
         let kind = lf.player_kind
         return PlayerTags { axolotl_hostile: lf.axolotl_hostiles.contains(kind), axolotl_prey: lf.axolotl_prey.contains(kind), frog_food: lf.frog_food.contains(kind), followable: lf.followable_friendly.contains(kind), nautilus_hostile: lf.nautilus_hostiles.contains(kind) }
     }
+}
+
+/// Whether two lists have the same players in the same order, each `same_place`.
+pub fn same_places(a: List<Follower>, b: List<Follower>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].id != b[i].id or not same_place(a[i], b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether all `PlayerPlaces` holds of a player is the same of `a` and `b`. Their motion isn't, as it
+/// holds none, and a push changes only that.
+pub fn same_place(a: Follower, b: Follower) -> bool {
+    return a.x == b.x and a.y == b.y and a.z == b.z and a.spectator == b.spectator and a.pushable == b.pushable and a.bounds == b.bounds and a.hitbox == b.hitbox and a.uuid == b.uuid and a.eyes == b.eyes and a.dead == b.dead and a.invulnerable == b.invulnerable and a.enemy == b.enemy and a.creative == b.creative and a.riding == b.riding and a.sprinting == b.sprinting and a.discrete == b.discrete and a.invisible == b.invisible and a.in_water == b.in_water and a.armor_cover == b.armor_cover and a.y_rot == b.y_rot and a.tempts == b.tempts and a.main_hand == b.main_hand and a.hand_object == b.hand_object and a.hand_left == b.hand_left and a.gold_safe == b.gold_safe and a.loved == b.loved and a.masks == b.masks and a.effects == b.effects and a.side == b.side
 }
 
 fn player_near_tagged(p: Follower, kind: i32, tags: PlayerTags) -> Near {
