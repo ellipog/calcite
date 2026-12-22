@@ -22,7 +22,7 @@ Formas de iniciar uno:
 
 SIGTERM, SIGINT y SIGHUP siguen deteniendo el servidor.
 
-Los reinicios en caliente requieren Linux o macOS, y están probados en Linux. En Windows, cuando el servidor graba sus entradas (`record-inputs`) y mientras haya un jugador conectado a través de un plugin que traduce su versión del protocolo, `restart` reinicia por transferencia en su lugar (ver abajo).
+Los reinicios en caliente requieren Linux o macOS, y están probados en Linux. En Windows y cuando el servidor graba sus entradas (`record-inputs`), `restart` reinicia por transferencia en su lugar (ver abajo). A los jugadores conectados a través de un plugin que traduce su versión del protocolo se les pide volver a entrar, y los demás siguen conectados.
 
 ### Qué ocurre {#what-happens}
 
@@ -152,7 +152,7 @@ Estos ajustes no notifican nada a los clientes y se aplican desde el arranque de
 
 `level-seed`, `level-type`, `generator-settings`, `generate-structures`, `initial-enabled-packs` e `initial-disabled-packs` solo se usan al crear un mundo, así que no cambian nada en un mundo existente. `use-native-transport` y `enable-jmx-monitoring` no hacen nada en Calcite.
 
-Los jugadores solo son desconectados cuando el proceso nuevo no puede continuar sus conexiones en absoluto: los clientes hablan un protocolo que no soporta (una versión nueva del juego), no puede leer el formato del traspaso, se pidió `restart transfer`, hay un jugador conectado a través de un plugin que traduce su versión del protocolo, un mundo guardado por un plugin de almacenamiento todavía tiene una recuperación pendiente, el servidor corre en Windows o está grabando sus entradas (`record-inputs`). La consola indica cuál es el motivo en las líneas del reinicio, y los jugadores se reenvían por transferencia o se les pide reconectar si `accepts-transfers` está desactivado (ver abajo).
+Los jugadores solo son desconectados cuando el proceso nuevo no puede continuar sus conexiones en absoluto: los clientes hablan un protocolo que no soporta (una versión nueva del juego), no puede leer el formato del traspaso, se pidió `restart transfer`, un mundo guardado por un plugin de almacenamiento todavía tiene una recuperación pendiente, el servidor corre en Windows o está grabando sus entradas (`record-inputs`). La consola indica cuál es el motivo en las líneas del reinicio, y los jugadores se reenvían por transferencia o se les pide reconectar si `accepts-transfers` está desactivado (ver abajo).
 
 ### El retenedor {#the-holder}
 
@@ -186,10 +186,11 @@ El canal de control es un par de sockets, no un archivo ni un socket con nombre,
 - Lo que vanilla no guarda se reinicia igual que en una parada y arranque: un objeto en uso, como un arco tensándose o comida consumiéndose, y `/tick freeze`. Se informa a los clientes la frecuencia de ticks del proceso nuevo y que no está congelado.
 - Las entidades que no son jugadores reciben IDs nuevos al cargarse el mundo de nuevo, así que se reenvían a los clientes. Pueden reajustarse a su posición exacta.
 - A las conexiones que aún están iniciando sesión o configurándose se les pide volver a entrar.
+- También a los jugadores conectados a través de un plugin que traduce su versión del protocolo, porque lo que el plugin sabe de su conexión está en el proceso antiguo. Salen cuando el servidor se congela, guardados como en cualquier desconexión, y si después el reinicio falla, igualmente tienen que volver a entrar.
 
 ## Reiniciar por transferencia {#restarting-by-transfer}
 
-Cuando un reinicio no puede entregar las conexiones de los jugadores al proceso nuevo, Calcite devuelve a cada jugador al servidor con el paquete de transferencia de vanilla en lugar de desconectarlo. Eso ocurre cuando la compilación nueva de un reinicio en caliente no puede leer el estado de la anterior o hablar el protocolo de los clientes, con `restart transfer`, mientras haya un jugador conectado a través de un plugin que traduce su versión del protocolo, en Windows y mientras se graban entradas. Todo lo demás que haya cambiado se aplica a los jugadores trasladados (ver arriba). Un proceso nuevo que falla o no puede arrancar no provoca una transferencia: el servidor antiguo recupera a sus jugadores y sigue adelante. En un reinicio en caliente, el servidor antiguo solo transfiere a sus jugadores cuando el proceso nuevo lleva 3 segundos funcionando; si falla antes, el servidor antiguo los conserva. Los jugadores ven brevemente la pantalla "Conectando al servidor" y vuelven al lugar donde estaban. No ven mensajes de entrada ni de salida, y nadie más los ve tampoco.
+Cuando un reinicio no puede entregar las conexiones de los jugadores al proceso nuevo, Calcite devuelve a cada jugador al servidor con el paquete de transferencia de vanilla en lugar de desconectarlo. Eso ocurre cuando la compilación nueva de un reinicio en caliente no puede leer el estado de la anterior o hablar el protocolo de los clientes, con `restart transfer`, en Windows y mientras se graban entradas. Todo lo demás que haya cambiado se aplica a los jugadores trasladados (ver arriba). Un proceso nuevo que falla o no puede arrancar no provoca una transferencia: el servidor antiguo recupera a sus jugadores y sigue adelante. En un reinicio en caliente, el servidor antiguo solo transfiere a sus jugadores cuando el proceso nuevo lleva 3 segundos funcionando; si falla antes, el servidor antiguo los conserva. Los jugadores ven brevemente la pantalla "Conectando al servidor" y vuelven al lugar donde estaban. No ven mensajes de entrada ni de salida, y nadie más los ve tampoco.
 
 Qué ocurre:
 
@@ -206,6 +207,7 @@ Qué necesita:
 Quién recibe el mensaje en lugar de una transferencia:
 
 - los jugadores que aún están iniciando sesión, porque el protocolo de inicio de sesión no tiene paquete de transferencia;
+- los jugadores conectados a través de un plugin que traduce su versión del protocolo, cuando un proceso nuevo toma el relevo, porque ese plugin se detiene cuando el servidor se congela, antes de que se envíe ninguna transferencia;
 - todos, cuando `accepts-transfers` está desactivado;
 - todos, detrás de un proxy Velocity (`velocity-forwarding=true`), porque una transferencia los sacaría del proxy.
 

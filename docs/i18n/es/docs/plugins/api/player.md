@@ -1039,3 +1039,120 @@ int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, 
 | `ticks` | `i32` | Duración de la concesión, de 1 a 1200 ticks del servidor, o 0 para retirarla. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## player_set_time
+
+Muestra a un jugador su propia hora del día, en el reloj por defecto del mundo en el que esté, tras una llamada exitosa. Nada cambia para el servidor ni para los demás. Dura hasta que se vuelve a poner, el jugador se va, el servidor se reinicia o el plugin se detiene o se recarga. Si dos plugins la ponen, cuenta la última.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 265 | 1.11 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `mode` | `i32` | 0 para la hora del mundo, 1 para fijarla en `ticks` o 2 para ir `ticks` por delante de la del mundo. |
+| `ticks` | `i32` | Ticks de reloj, 24.000 por día, menores que cero solo en el modo 2. Se ignora en el modo 0. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_set_weather
+
+Muestra a un jugador su propio clima, en los mundos que tienen clima, tras una llamada exitosa. Nada cambia para el servidor ni para los demás, y los rayos siguen cayendo donde caen. Dura lo mismo que `player_set_time`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 266 | 1.11 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `weather` | `i32` | 0 despejado, 1 lluvia, 2 tormenta o -1 para el del mundo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_teleport_cost_points
+
+Como `player_teleport_cost`, pero el precio va en puntos de experiencia, que valen lo mismo en cualquier nivel. El jugador puede gastar los puntos hasta su nivel y los de su barra, no el total guardado. Los puntos se cobran solo si el teletransporte se realiza. Con cero usa `player_teleport`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 270 | 1.15 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_teleport_cost_points(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t points);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `to` | [`layout:Location`](types.md#location) | El destino. |
+| `points` | `i32` | Puntos que se cobrarán. Un coste negativo devuelve `bad_argument`. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_give_levels
+
+Tras una llamada exitosa, da niveles completos a un jugador vivo de esta región, como hace `/xp add <jugador> <niveles> levels`. La barra sigue igual de llena.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 271 | 1.15 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_give_levels(uint64_t ctx, uint64_t player, int32_t levels);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `levels` | `i32` | Niveles que se añaden. Una cantidad negativa quita niveles. Quitar más de los que tiene lo deja en el nivel 0 con la barra vacía. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_set_experience
+
+Tras una llamada exitosa, sustituye el nivel, la barra y el total guardado de un jugador vivo y los envía al cliente. Lo que `player_experience` leyó antes se restaura con exactitud. No suena ninguna subida de nivel.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 272 | 1.15 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_experience(uint64_t ctx, uint64_t player, const uint8_t* experience_ptr, size_t experience_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `experience` | [`layout:ExperienceStatus`](types.md#experiencestatus) | Nivel de 0 a 238609311, progreso desde 0 y menor que 1, y un total de al menos 0. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_show_experience
+
+Muestra a un jugador otro nivel y otra barra, por ejemplo una cuenta atrás, sin cambiar su experiencia. Permanece hasta el siguiente envío de su experiencia real, como cuando cambia o el jugador reaparece. Para restaurarla, muestra lo que lee `player_experience`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 273 | 1.15 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t level, float progress);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `level` | `i32` | El nivel que se muestra, como mínimo 0. Con 0 no aparece ningún número. |
+| `progress` | `f32` | Cuánto se muestra llena la barra, de 0 a 1. |
+
+Devuelve 0 si la operación se completa correctamente.

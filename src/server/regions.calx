@@ -43,6 +43,10 @@ import world.spawners.{SpawnerView}
 /// The global actor's ID: the global phase runs as it, and it owns what no region does.
 pub const GLOBAL: u32 = 0
 
+// The first ID `Owners.lend` gives. An actor's ID is never this high: they count up from 1 as
+// regions form.
+const LENT: u32 = 0x4000_0000
+
 /// The ID of the one region that holds every chunk of every dimension in `Regions.whole`.
 pub const WHOLE: u32 = 1
 
@@ -258,11 +262,29 @@ pub struct Owners {
     dim_claims: List<List<Claim>> = List<List<Claim>>()
     // The one region that owns every chunk of every dimension, if one does.
     all: u32? = none
+    // Chunks of the global actor's that `lend` gave a region of their own.
+    lent: List<(usize, i32, i32)> = List<(usize, i32, i32)>()
 }
 
 impl Owners {
     pub fn copy(self) -> Owners {
-        return Owners { dims: self.dims.copy(), cells: self.cells.copy(), dim_claims: self.dim_claims.copy(), all: self.all }
+        return Owners { dims: self.dims.copy(), cells: self.cells.copy(), dim_claims: self.dim_claims.copy(), all: self.all, lent: self.lent.copy() }
+    }
+
+    /// Gives the chunk `x`, `z` of the dimension `dim` a region of its own where no region owns it,
+    /// so a plugin's message or task for it, or for an entity in it, has one to run in (CAL-2712).
+    /// Only for the owners a plugin phase is lent: no actor has the region's ID, and every other
+    /// region keeps its chunks and its place in the order.
+    pub fn lend(mut self, dim: usize, x: i32, z: i32) {
+        if self.of(dim, x, z) == GLOBAL { self.lent.push((dim, x, z)) }
+    }
+
+    // The region `lend` gave the chunk, the global actor for none.
+    fn lent_of(self, dim: usize, x: i32, z: i32) -> u32 {
+        for i in 0..self.lent.len() {
+            if self.lent[i] == (dim, x, z) { return LENT + u32.wrap(i) }
+        }
+        return GLOBAL
     }
 
     /// Every chunk of every dimension owned by the region `id`.
@@ -398,7 +420,7 @@ impl Owners {
             return a
         }
         if dim >= self.dims.len() or self.dims[dim].is_empty() {
-            return GLOBAL
+            return self.lent_of(dim, x, z)
         }
         if self.dims[dim].len() == 1 {
             return self.dims[dim][0]
@@ -410,7 +432,7 @@ impl Owners {
                 }
             }
         }
-        return GLOBAL
+        return self.lent_of(dim, x, z)
     }
 
     /// The regions in the dimension `dim`, by ID, ascending.
@@ -1327,4 +1349,30 @@ fn cut_owners_give_a_hot_regions_chunks_to_its_cells() {
     // Nothing cut, the layout's own.
     let plain = Owners.of_cuts(layout, placed, HotCuts())
     assert(plain.regions_in(0) == [crowd, lone] and plain.of(0, 16, 16) == crowd and plain.of(0, 15, 15) == crowd)
+}
+
+@test
+fn lent_chunks_leave_every_other_owner_alone() {
+    let placed: List<Placed> = [Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 2 }, Placed { player: 2, dim: 0, x: 200, z: 0, simulation: 2 }]
+    var layout = Layout.new()
+    _ = layout.update(placed.copy())
+    let owners = Owners.of_cuts(layout, placed, HotCuts())
+    var lent = owners.copy()
+    // One that's owned stays its region's. The others, one in a dimension with no regions, each get
+    // their own, once.
+    for (dim, x, z) in [(0usize, 0, 0), (0usize, 90, 90), (0usize, 91, 90), (0usize, 90, 90), (2usize, 5, 5)] { lent.lend(dim, x, z) }
+    let a = lent.of(0, 90, 90)
+    let b = lent.of(0, 91, 90)
+    let c = lent.of(2, 5, 5)
+    assert(a > owners.of(0, 200, 0) and b > a and c > b and owners.of(0, 90, 90) == GLOBAL)
+    for x in -10..=210 {
+        for z in -4..=4 { assert(lent.of(0, x, z) == owners.of(0, x, z), "{x} {z}") }
+    }
+    assert(lent.of(0, 92, 90) == GLOBAL and lent.of(1, 90, 90) == GLOBAL)
+    assert(lent.regions_in(0) == owners.regions_in(0) and lent.regions_in(2).is_empty())
+    assert(lent.copy().of(0, 91, 90) == b)
+    // Nothing is left to lend where one region owns everything.
+    var whole = Owners.whole(WHOLE)
+    whole.lend(0, 90, 90)
+    assert(whole.of(0, 90, 90) == WHOLE)
 }

@@ -1,0 +1,415 @@
+/// Experience for plugins: teleports charged in points, levels given, a reading put back, a bar
+/// shown to the client alone, `player_experience_gain` for orbs and `instant_xp` after Mending, and
+/// `player_level_change` whatever changed the level. `calcite.experience` agrees with the server
+/// on balances. On native and wasm guests, replayed on 1 and 4 workers.
+module test.plugin_experience
+
+import plugin.loader.{Notice}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSetExperience, ClientboundSystemChat, PERFORM_RESPAWN, ServerboundClientCommand, ServerboundPlayerAction}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_server, run_child, run_child_on}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const TUTOR: str = #"
+import calcite.{AbiError, ExperienceStatus, LOG_LEVEL_INFO, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED, Vec3, World}
+import calcite.attrs.{Priority, command, on, plugin}
+import calcite.experience.{drop_points, from_points, needed, spend, spendable, to_reach}
+import calcite.kit.{Event, Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "tutor", api: "1.15")
+pub struct Tutor {
+    xp: Xp
+    boost: Boost
+    keep: Keep
+    levelled: Levelled
+}
+
+@command("xp")
+pub fn xp(ctx: RegionCtx, src: Source, op: String, n: i32) -> Text ! Text {
+    let p = src.player() else fail Text.plain("players only")
+    let had = ctx.player_experience(p)!
+    let balance = spendable(had)
+    var to = ctx.player_location(p)!
+    to.x = if to.x == 3.5 { 5.5 } else { 3.5 }
+    match op {
+        "read" => return Text.plain("level {had.level} bar {had.progress} total {had.total} spendable {balance}."),
+        // All they have but `n`, so -1 is a point more than they have.
+        "trip" => if let err(e) = ctx.player_teleport_cost_points(p, to, i32.wrap(balance) - n) { return Text.plain("refused {e.code}.") },
+        "fee" => if let err(e) = ctx.player_teleport_cost_points(p, to, n) { return Text.plain("refused {e.code}.") },
+        // Both can be paid as they're asked for, but not one after the other.
+        "both" => {
+            ctx.player_teleport_cost_points(p, to, i32.wrap(balance))!
+            to.x = 7.5
+            ctx.player_teleport_cost(p, to, 1)!
+        },
+        "levels" => ctx.player_give_levels(p, n)!,
+        "make" => ctx.player_set_experience(p, from_points(i64(n)))!,
+        "restore" => ctx.player_set_experience(p, ExperienceStatus { level: n, progress: 0.3f32, total: 77 })!,
+        "show" => ctx.player_show_experience(p, n, 1.0f32)!,
+        "cover" => {
+            ctx.player_set_experience(p, ExperienceStatus { level: 8, progress: 0.3f32, total: 78 })!
+            ctx.player_show_experience(p, n, 1.0f32)!
+        },
+        "spend" => return Text.plain("spent {spend(ctx, p, n)!}."),
+        "drop" => if let err(e) = drop_points(ctx, World { raw: to.world }, Vec3 { x: 20.5, y: -59.0, z: 0.5 }, n) { return Text.plain("refused {e.code}.") },
+        "bad" => {
+            let nan = f32.NAN
+            for (level, bar, total) in [(-1, 0.0f32, 0), (238609312, 0.0f32, 0), (0, -0.1f32, 0), (0, 1.0f32, 0), (0, nan, 0), (0, 0.0f32, -1)] {
+                let err(e) = ctx.player_set_experience(p, ExperienceStatus { level: level, progress: bar, total: total }) else fail Text.plain("took {level} {bar} {total}")
+                if e.code != STATUS_BAD_ARGUMENT { fail Text.plain("wrong set status") }
+            }
+            for (level, bar) in [(-1, 0.0f32), (0, -0.1f32), (0, 1.1f32), (0, nan)] {
+                let err(e) = ctx.player_show_experience(p, level, bar) else fail Text.plain("showed {level} {bar}")
+                if e.code != STATUS_BAD_ARGUMENT { fail Text.plain("wrong show status") }
+            }
+            // The module's own sums, a level at a time and back again.
+            var sum = 0i64
+            for level in 0..400 {
+                if to_reach(level) != sum { fail Text.plain("level {level} takes {sum}, not {to_reach(level)}") }
+                for part in [0, 1, needed(level) / 2, needed(level) - 1] {
+                    let made = from_points(sum + i64(part))
+                    if made.level != level or spendable(made) != sum + i64(part) or made.progress >= 1.0f32 { fail Text.plain("{sum} and {part} make {made.level} {made.progress}") }
+                }
+                sum += i64(needed(level))
+            }
+        },
+        _ => fail Text.plain("unknown"),
+    }
+    return Text.plain("done.")
+}
+
+@on("player_experience_gain", priority: Priority.Early)
+pub fn boost(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let Tag.Int(amount) = e.fields["amount"] else fail AbiError { code: -1 }
+    let err(fixed) = ctx.event_set_field("reason", to_bytes(Tag.String("orb"))) else fail AbiError { code: -1 }
+    assert(fixed.code == STATUS_DENIED)
+    if amount == 13 {
+        try Event.cancel(ctx, true)
+    } else {
+        try ctx.event_set_field("amount", to_bytes(Tag.Int(amount * 2)))
+    }
+    // What a plugin gives isn't offered again.
+    if amount == 50 { try ctx.player_give_experience(player, 1000) }
+    for bad in [Tag.Int(-1), Tag.Long(1), Tag.Float(1.0f32)] {
+        let err(problem) = ctx.event_set_field("amount", to_bytes(bad)) else fail AbiError { code: -1 }
+        assert(problem.code == STATUS_BAD_ARGUMENT)
+    }
+}
+
+@on("player_experience_gain", priority: Priority.Observe)
+pub fn keep(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let Tag.Int(amount) = e.fields["amount"] else fail AbiError { code: -1 }
+    let Tag.String(reason) = e.fields["reason"] else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "{try ctx.player_name(player)} {reason} {amount} {try ctx.event_cancelled()}")
+}
+
+@on("player_level_change")
+pub fn levelled(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let Tag.Int(old) = e.fields["old_level"] else fail AbiError { code: -1 }
+    let Tag.Int(now) = e.fields["new_level"] else fail AbiError { code: -1 }
+    assert((try ctx.player_experience(player)).level == now)
+    try ctx.log(LOG_LEVEL_INFO, "{try ctx.player_name(player)} level {old} to {now}")
+}
+"#
+
+// Takes every harvest at once.
+const COLLECTOR: str = #"
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "collector", api: "1.15")
+pub struct Collector {
+    collect: Collect
+}
+
+@on("player_mined")
+pub fn collect(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = e
+    try ctx.event_set_field("instant_xp", to_bytes(Tag.Byte(1)))
+}
+"#
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return lines(d.host.take_notices())
+}
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn expect(rig: mut Rig, trace: mut List<String>, row: str) {
+    let got = heard(mut rig)
+    assert(got.join(", ") == row, "expected {row}, got {got}")
+    trace.extend(got)
+}
+
+// Runs `/xp <op> <n>` as the player and checks what the plugin replied.
+fn ask(rig: mut Rig, at: usize, line: String, want: String) {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: "tutor:xp {line}" }, State.Play))
+    rig.tick()
+    var said = List<String>()
+    for _ in 0..400 {
+        if let packets = mut rig.clients[at].command_packets {
+            while let (name, body) = packets.pop() {
+                if name != "system_chat" { continue }
+                var r = Reader.new(body)
+                said.push(ClientboundSystemChat.read(mut r)!.content.to_json())
+            }
+        }
+        if not said.is_empty() { break }
+        rig.wait_step()
+    }
+    rig.tick()
+    rig.accept_pending(at)
+    assert(said.any(|text| text.contains(want.copy())), "{line}: expected {want}, got {said}, closed {rig.clients[at].closed}")
+}
+
+// What the client's told of its experience while `line` runs.
+fn shown(rig: mut Rig, at: usize, line: str) -> List<ClientboundSetExperience> {
+    rig.clients[at].play_bytes = some([])
+    ask(mut rig, at, line, "done.")
+    var out = List<ClientboundSetExperience>()
+    for (id, body) in rig.clients[at].play_bytes.take()! {
+        if id != ClientboundSetExperience.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        out.push(ClientboundSetExperience.read(mut r)!)
+    }
+    return out
+}
+
+fn orb(rig: mut Rig, value: i32) {
+    rig.console("summon minecraft:experience_orb 20.5 -60 0.5 \{Value:{value}s\}")
+    rig.tick_n(6)
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    rig.console("gamerule spawn_mobs false")
+    let steve = rig.join("Steve")
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 5.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.tick_n(2)
+    ask(mut rig, steve, "bad 0", "done.")
+    expect(mut rig, mut trace, "")
+
+    // A balance in each stretch of the curve, its last level's bar part full: a point short is
+    // refused and stays put, all of it pays and leaves nothing, and a second trip can't.
+    for (points, at_level) in [(6, 0), (174, 10), (550, 20), (1500, 30), (3000, 40), (30970, 100)] {
+        ask(mut rig, steve, "make {points}", "done.")
+        ask(mut rig, steve, "read 0", "level {at_level} ")
+        ask(mut rig, steve, "read 0", "spendable {points}.")
+        assert(answer(mut rig, "experience query Steve levels").contains(" {at_level} "))
+        let x = rig.clients[steve].at.0
+        ask(mut rig, steve, "trip -1", "refused -10.")
+        assert(rig.clients[steve].at.0 == x, "{points}: moved for too few points")
+        ask(mut rig, steve, "trip 1", "done.")
+        assert(rig.clients[steve].at.0 != x, "{points}: didn't move")
+        ask(mut rig, steve, "read 0", "spendable 1.")
+        ask(mut rig, steve, "trip 0", "done.")
+        assert(rig.clients[steve].at.0 == x, "{points}: didn't move back")
+        ask(mut rig, steve, "read 0", "level 0 ")
+        ask(mut rig, steve, "read 0", "spendable 0.")
+        trace.extend(heard(mut rig))
+    }
+    ask(mut rig, steve, "fee -1", "refused -1.")
+    ask(mut rig, steve, "fee 1", "refused -10.")
+    let start = rig.clients[steve].at.0
+    ask(mut rig, steve, "fee 0", "done.")
+    assert(rig.clients[steve].at.0 != start, "a free trip didn't move")
+    expect(mut rig, mut trace, "")
+
+    // The same price takes as many points off a high level as off a low one.
+    ask(mut rig, steve, "make 3000", "done.")
+    for left in [2900, 2800, 2700] {
+        ask(mut rig, steve, "fee 100", "done.")
+        ask(mut rig, steve, "read 0", "spendable {left}.")
+    }
+    ask(mut rig, steve, "both 0", "done.")
+    assert(rig.clients[steve].at.0 != 7.5, "a second trip was paid from nothing")
+    ask(mut rig, steve, "read 0", "spendable 0.")
+    trace.extend(heard(mut rig))
+
+    ask(mut rig, steve, "make 100", "done.")
+    ask(mut rig, steve, "spend 101", "spent false.")
+    ask(mut rig, steve, "spend 60", "spent true.")
+    ask(mut rig, steve, "read 0", "spendable 40.")
+    expect(mut rig, mut trace, "Steve level 0 to 7, Steve level 7 to 4")
+
+    // Levels keep the bar, and more than they have leaves nothing.
+    ask(mut rig, steve, "restore 5", "done.")
+    ask(mut rig, steve, "read 0", "level 5 bar 0.3 total 77 ")
+    ask(mut rig, steve, "levels 3", "done.")
+    ask(mut rig, steve, "read 0", "level 8 bar 0.3 total 77 ")
+    let shows = shown(mut rig, steve, "show 60")
+    assert(shows.len() == 1 and shows[0].level == 60 and shows[0].progress == 1.0f32, "{shows}")
+    ask(mut rig, steve, "read 0", "level 8 bar 0.3 total 77 ")
+    // One shown after a reading's set in the same call stays, and the reading isn't sent over it.
+    let covers = shown(mut rig, steve, "cover 60")
+    assert(covers.len() == 1 and covers[0].level == 60 and covers[0].progress == 1.0f32 and covers[0].total == 78, "{covers}")
+    ask(mut rig, steve, "read 0", "level 8 bar 0.3 total 78 ")
+    let sent = shown(mut rig, steve, "restore 8")
+    assert(sent.len() == 1 and sent[0].level == 8 and sent[0].progress == 0.3f32 and sent[0].total == 77, "{sent}")
+    ask(mut rig, steve, "levels -9", "done.")
+    ask(mut rig, steve, "read 0", "level 0 bar 0.0 total 0 ")
+    expect(mut rig, mut trace, "Steve level 4 to 5, Steve level 5 to 8, Steve level 8 to 0")
+
+    // Orbs doubled, refused, and what's left of one after Mending. Commands aren't offered.
+    rig.console("tp Steve 20.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.tick()
+    orb(mut rig, 3)
+    orb(mut rig, 13)
+    ask(mut rig, steve, "read 0", "spendable 6.")
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:iron_pickaxe[damage=4,enchantments=\{mending:1\}]")
+    orb(mut rig, 7)
+    ask(mut rig, steve, "read 0", "spendable 16.")
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:air")
+    rig.console("xp add Steve 50 points")
+    rig.tick()
+    ask(mut rig, steve, "read 0", "spendable 66.")
+    orb(mut rig, 50)
+    ask(mut rig, steve, "read 0", "spendable 1166.")
+    expect(mut rig, mut trace, "Steve orb 6 false, Steve orb 13 true, Steve orb 10 false, Steve level 0 to 2, Steve level 2 to 5, Steve orb 100 false, Steve level 5 to 27")
+    assert(answer(mut rig, "execute if entity @e[type=minecraft:experience_orb]").contains("failed"), "an orb was left")
+
+    // Dropped in vanilla's sizes, one offer each.
+    ask(mut rig, steve, "make 0", "done.")
+    ask(mut rig, steve, "drop 158", "done.")
+    rig.tick_n(20)
+    let dropped = heard(mut rig)
+    trace.extend(dropped)
+    // Which is taken first isn't said.
+    for row in ["Steve orb 298 false", "Steve orb 14 false", "Steve orb 2 false"] {
+        assert(dropped.any(|l| l == row), "no {row} in {dropped}")
+    }
+    assert(dropped.filter(|l| l.contains(" orb ")).len() == 4, "{dropped}")
+    ask(mut rig, steve, "read 0", "spendable 316.")
+
+    // A harvest's, collected at once. The hoe earns an advancement worth 100, heard only as levels.
+    ask(mut rig, steve, "make 0", "done.")
+    trace.extend(heard(mut rig))
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:netherite_hoe")
+    rig.console("setblock 21 -60 1 minecraft:sculk")
+    rig.tick()
+    rig.send(steve, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 21, y: -60, z: 1 }, direction: 2u8, sequence: 1 }, State.Play))
+    rig.tick_n(2)
+    expect(mut rig, mut trace, "Steve level 0 to 7, Steve mining 2 false")
+    ask(mut rig, steve, "read 0", "spendable 102.")
+
+    // A command's levels are heard, and dying loses them on respawn.
+    rig.console("xp set Steve 12 levels")
+    rig.tick()
+    expect(mut rig, mut trace, "Steve level 7 to 12")
+    rig.console("kill Steve")
+    rig.tick_n(2)
+    expect(mut rig, mut trace, "")
+    rig.send(steve, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.tick()
+    expect(mut rig, mut trace, "Steve level 12 to 0")
+
+    // Joining isn't a change.
+    _ = rig.join("Alex")
+    rig.tick_n(3)
+    expect(mut rig, mut trace, "")
+    return trace
+}
+
+// The scene sends more commands than a player may.
+fn quick_commands() -> Vanilla {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    return vanilla
+}
+
+fn wasm_built(dir: String) -> bool {
+    return exists("{dir}/plugins/tutor.wasm")
+}
+
+fn record(dir: String) {
+    let vanilla = quick_commands()
+    let registries = vanilla.registries.copy()
+    var rig = recorded_server(dir.copy(), ["tutor", "collector"], vanilla, join(dir.copy(), "world"), wasm_built(dir))
+    // As the server does as it starts, for the orb's type.
+    if let d = mut rig.server.driver.value { d.host.bind_registries(registries) }
+    let trace = scene(mut rig)
+    write_text(join(dir.copy(), "gains"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let vanilla = quick_commands()
+    var host = plugin_host(dir.copy(), ["tutor", "collector"], replays: true, wasm: wasm_built(dir))
+    host.bind_registries(vanilla.registries.copy())
+    var server = open_server_on(vanilla, Link.replay(read(join(dir.copy(), "inputs"))!)!, join(dir.copy(), "world-{workers}"), true, false)
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let got = lines(d.host.take_notices())
+    assert(got.join("\n") == read_text(join(dir, "gains"))!!, "experience on {workers} workers: {got}")
+    d.host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_EXPERIENCE_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EXPERIENCE_REPLAY") {
+        replay(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_EXPERIENCE_FIXTURES")
+    let publish = "CALCITE_BUILD_EXPERIENCE_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["tutor", "collector"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "tutor", String(TUTOR), "\"commands\", \"events\", \"registries\", \"world_write\"", runtime == "wasm", "1.15"), "building tutor needs calx")
+            assert(build_plugin(dir.copy(), "collector", String(COLLECTOR), "\"events\", \"mine_as_player\"", runtime == "wasm", "1.15"), "building collector needs calx")
+        }
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.collector]\ngrant = [\"mine_as_player\"]\n")!
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_experience", "CALCITE_EXPERIENCE_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_experience", "CALCITE_EXPERIENCE_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} player experience, 1 and 4 worker replay")
+    }
+    println("ok")
+}

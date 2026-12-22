@@ -5,7 +5,7 @@ module rig.lockstep
 //
 //     calx rig/lockstep.calx [--bots 4] [--seconds 20] [--workers 8] [--sessions 2]
 //                            [--world DIR] [--server EXE] [--swarm EXE]
-//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules | --redstone-power | --physics | --pathfinding | --fluid-rules | --spawning | --raids | --trades]
+//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules | --redstone-power | --physics | --pathfinding | --fluid-rules | --spawning | --raids | --trades | --regroup]
 //
 // The server is Calcite's release build, recording its inputs, in a new world of a fixed seed in
 // build/lockstep/<platform>/, with `chunk-workers` threads generating, reading and lighting chunks
@@ -58,6 +58,13 @@ module rig.lockstep
 // vanilla's damage by a draw and reads the mobs around the one hit, from the tick's frame, and the
 // block under it, live. As with --mob-ai, the layers' lines are only read from the recording; none
 // may be disabled, and each has to have logged that it was called.
+//
+// --regroup runs one session on a flat world with live region actors, recorded on `--pool` workers
+// and replayed on one and on `--pool`, comparing raw packets (CAL-1585). The bots stand in three
+// groups 1,024 blocks apart, each beside an observer clock driving a piston, a lamp and a dispenser of
+// arrows, and beside mobs that hunt each other. Every second and a half the console sends two of the
+// groups to within 160 blocks of the next one, or back, so three regions join and part again, each
+// time with ticks, block events, projectiles and mobs under way. The session is at least 40 seconds.
 
 import rig.runner.servers.{DATA_VERSION, Server, players_json}
 import rig.runner.session_configs.{base}
@@ -74,6 +81,18 @@ import std.time.{Instant}
 import tools.repo.{die, exe, find_calx, platform, root, under}
 
 const VIEW: i64 = 8
+// How far apart the groups of a regroup session stand, and how far when they're together.
+const REGROUP_APART: i64 = 1024
+const REGROUP_TOGETHER: i64 = 160
+// Where a regroup session has machines and mobs along x, and how many blocks and mobs each has.
+const REGROUP_SITES: [i64; 5] = [0, REGROUP_TOGETHER, 2 * REGROUP_TOGETHER, REGROUP_APART, 2 * REGROUP_APART]
+const REGROUP_SITE_PARTS: usize = 10
+// How long a regroup session stays together, or apart, in ns.
+const REGROUP_NS: u64 = 1500000000
+// The fewest seconds a regroup session runs, and how many times its regions have to join and part in
+// them. On a busy machine they do so less often than the console asks for.
+const REGROUP_SECONDS: i64 = 40
+const REGROUP_TIMES: i64 = 4
 const SEED: str = "20261103"
 const FLUID_ID: str = "lockstep_fluid"
 const FLUID_TICK: str = "fluid tick "
@@ -1138,6 +1157,41 @@ fn read_to_end(server: Child, lines: mut List<String>) -> bool {
     }
 }
 
+/// What a regroup session has at `x`: two observers that tick each other for good, one driving a
+/// sticky piston and one a lamp beside a dispenser of arrows, then mobs that hunt each other.
+fn regroup_site(x: i64) -> String {
+    return #"
+setblock @-1@ -60 6 minecraft:sticky_piston[facing=up]
+setblock @-1@ -59 6 minecraft:slime_block
+setblock @2@ -60 6 minecraft:redstone_lamp
+setblock @3@ -60 6 minecraft:dispenser[facing=east]{Items:[{Slot:0b,id:"minecraft:arrow",count:64},{Slot:1b,id:"minecraft:arrow",count:64}]}
+setblock @0@ -60 6 minecraft:observer[facing=east]
+setblock @1@ -60 6 minecraft:observer[facing=west]
+summon minecraft:sheep @4@ -60 -8 {PersistenceRequired:1b}
+summon minecraft:wolf @-4@ -60 -8 {PersistenceRequired:1b}
+summon minecraft:villager @6@ -60 -4 {PersistenceRequired:1b}
+summon minecraft:zombie @-6@ -60 -4 {PersistenceRequired:1b}
+"#.replace("@-1@", "{x - 1}").replace("@0@", "{x}").replace("@1@", "{x + 1}").replace("@2@", "{x + 2}").replace("@3@", "{x + 3}").replace("@4@", "{x + 4}").replace("@-4@", "{x - 4}").replace("@6@", "{x + 6}").replace("@-6@", "{x - 6}")
+}
+
+/// Types `text` on the console of a regroup session's server.
+fn type_in(p: Child, text: String) {
+    if let err(e) = p.write_text(text) {
+        p.kill()
+        die("lockstep: writing to the regroup session's console: {e}")
+    }
+}
+
+/// The commands that send each bot of a regroup session to its group's place.
+fn regroup_moves(bots: i64, together: bool) -> String {
+    var out = String()
+    for i in 0..bots {
+        let group = i % 3
+        out.push_str("tp bot{i} {group * (if together { REGROUP_TOGETHER } else { REGROUP_APART })}.5 -60 {i / 3 * 2}.5\n")
+    }
+    return out
+}
+
 /// Runs the server with the bots on it, seeing `view` chunks, and gives the input log it
 /// recorded, the bots' report and the last of the server's lines (CAL-1347). With `calx`, the
 /// server builds its source plugins with it.
@@ -1187,10 +1241,19 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     if args.raids {
         p.write_text("tick rate 100\ngamerule random_tick_speed 0\ngamerule spawn_mobs false\nforceload add -64 -64 64 64\ndifficulty easy\ndefaultgamemode creative\n")!
     }
+    if args.regroup {
+        var setup = String("difficulty normal\ngamerule random_tick_speed 40\ntime set 18000\n")
+        for group in 0i64..3 {
+            for spacing in [REGROUP_TOGETHER, REGROUP_APART] { setup.push_str("forceload add {group * spacing - 16} -16 {group * spacing + 16} 16\n") }
+        }
+        type_in(p, setup)
+    }
     // The bots run while the server's lines are read, so it never waits on a full pipe.
     let speed = if args.pathfinding or args.raids { 0 } else { 4 }
     var flock = Command.new(swarm).args(["{port}", "{bots}", "{bots}", "{seconds}", "{view}", "--walk-at-once", "--speed={speed}", "--wait-for-view={WAIT_FOR_VIEW}"]).dir(root()).stdout(Stdio.Pipe).stderr(Stdio.Pipe)
     if args.combat { flock = flock.arg("--melee={MELEE_TARGET.replace(" ", ",")}") }
+    // They walk back and forth where the console puts them, instead of out of their group.
+    if args.regroup { flock = flock.arg("--roam=12") }
     if ci_role {
         flock = flock.env(String("CALCITE_CI_ROLE"), String("swarm"))
     }
@@ -1212,6 +1275,10 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     var shield_probe = unsafe { Instant.now() }
     var path_setup = false
     var raid_setup = false
+    var joined = 0i64
+    var regrouped = 0
+    var regroup_built = 0usize
+    var regroup_at = unsafe { Instant.now() }
     loop {
         if let _ = b.try_wait() {
             break
@@ -1324,7 +1391,17 @@ summon minecraft:villager 3.5 -60 12.5
                 p.write_text("{setup}\n")!
                 path_setup = true
             }
-            if args.split and not spread and line.contains("bot1[/") and line.contains(JOINED) {
+            if args.regroup and line.contains(JOINED) {
+                joined += 1
+                if joined == bots {
+                    var setup = regroup_moves(bots, false)
+                    for x in REGROUP_SITES { setup.push_str("{regroup_site(x)}\n") }
+                    type_in(p, "{setup}forceload remove all\n")
+                    regroup_at = unsafe { Instant.now() }
+                }
+            }
+            if args.regroup and (line.contains("Changed the block at") or line.contains("Summoned new ")) { regroup_built += 1 }
+            if args.split and not args.regroup and not spread and line.contains("bot1[/") and line.contains(JOINED) {
                 if let err(e) = p.write_text("tp bot1 1024 100 0\n") {
                     p.kill()
                     die("lockstep: placing the east population: {e}")
@@ -1332,6 +1409,14 @@ summon minecraft:villager 3.5 -60 12.5
                 spread = true
             }
             keep(mut lines, line)
+        }
+        if args.regroup and joined == bots {
+            let now = unsafe { Instant.now() }
+            if now.nanos_since(regroup_at) >= REGROUP_NS {
+                type_in(p, regroup_moves(bots, regrouped % 2 == 0))
+                regrouped += 1
+                regroup_at = now
+            }
         }
         if combat_setup and not shield_hit {
             let now = unsafe { Instant.now() }
@@ -1378,8 +1463,11 @@ summon minecraft:villager 3.5 -60 12.5
     if not got.status.success() {
         die("lockstep: the bots failed with status {got.status.code ?? -1}:\n{got.text()}{got.error_text()}")
     }
-    if args.split and not spread {
+    if args.split and not args.regroup and not spread {
         die("lockstep: the east bot never joined")
+    }
+    if args.regroup and regroup_built != REGROUP_SITES.len() * REGROUP_SITE_PARTS {
+        die("lockstep: the regroup session's sites have {regroup_built} of their {REGROUP_SITES.len() * REGROUP_SITE_PARTS} blocks and mobs:\n{last(lines, 40)}")
     }
     if not ended.status.success() {
         die("lockstep: the server ended with status {ended.status.code ?? -1}:\n{last(lines, 20)}")
@@ -1596,6 +1684,9 @@ struct Args {
     fluid_rules: bool = false
     /// Runs a trade wrapper over a working villager's offer generation.
     trades: bool = false
+    /// Sends groups of bots together and apart, so busy regions join and part, on `--pool` workers,
+    /// and compares raw packets with replays on one and on `--pool`.
+    regroup: bool = false
     /// Records portal-riders with the Rig gate and compares replays at pools 1 and 4.
     portal_riders: bool = false
 }
@@ -1614,6 +1705,7 @@ fn mode_world_name(args: Args) -> String {
     if args.pathfinding { return String("world-pathfinding") }
     if args.fluid_rules { return String("world-fluid-rules") }
     if args.trades { return String("world-trades") }
+    if args.regroup { return String("world-regroup") }
     if args.portal_riders { return String("world-portal-riders") }
     return String("world")
 }
@@ -1665,11 +1757,11 @@ pub fn main() {
     }
     let world = if let wd = args.work_dir { given(wd.copy()) } else { path.join(build_dir(), mode_world_name(args)) }
     var modes = 0
-    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.redstone_power, args.physics, args.pathfinding, args.fluid_rules, args.spawning, args.raids, args.trades, args.portal_riders] {
+    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.redstone_power, args.physics, args.pathfinding, args.fluid_rules, args.spawning, args.raids, args.trades, args.regroup, args.portal_riders] {
         if on { modes += 1 }
     }
     if modes > 1 {
-        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --block-rules, --redstone-power, --physics, --pathfinding, --fluid-rules, --spawning, --raids, --trades and --portal-riders are separate checks; run them one at a time")
+        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --block-rules, --redstone-power, --physics, --pathfinding, --fluid-rules, --spawning, --raids, --trades, --regroup and --portal-riders are separate checks; run them one at a time")
     }
     if args.portal_riders {
         portal_riders(server, world, ci_role, args.workers)
@@ -1798,6 +1890,18 @@ pub fn main() {
         check(server, swarm, world, args, 1, args.workers, 5, ci_role, some(loaded))
         return
     }
+    if args.regroup {
+        if args.bots < 3 or args.pool < 2 { die("lockstep: --regroup needs --bots >= 3 and --pool >= 2") }
+        var regroup = args.copy()
+        regroup.seconds = args.seconds.max(REGROUP_SECONDS)
+        regroup.raw = true
+        regroup.split = true
+        regroup.actors = true
+        fresh(world.copy(), regroup)
+        check(server, swarm, world, regroup, 1, args.workers, 5, ci_role, none)
+        println("same: regions joining and parting while busy, recorded on {args.pool} workers and replayed on one and {args.pool}")
+        return
+    }
     if args.fluid_rules {
         fresh(world.copy(), args)
         let loaded = Loaded { calx: find_calx(), ids: [String(FLUID_ID)], terrain: false }
@@ -1879,7 +1983,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     }
     // A port of its own each session, which its replay listens on too (CAL-1235).
     let port = free_port()
-    settings(world.copy(), workers, view, port, loaded, args.trades or args.raids or args.pathfinding or args.combat or args.spawning)
+    settings(world.copy(), workers, view, port, loaded, args.trades or args.raids or args.pathfinding or args.combat or args.spawning or args.regroup)
     var began = unsafe { Instant.now() }
     let mob_layers = if args.mob_ai { layers.copy() } else { [] }
     let (log, bots, server_lines) = record(server.copy(), swarm, world.copy(), args, view, port, ci_role, calx.copy(), mob_layers.copy())
@@ -1959,6 +2063,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
             die("lockstep: session {session}: the fake entity plugin showed {showed} of {started} bots their fake entities:\n{last(server_lines, 40)}")
         }
     }
+    if args.regroup { check_regrouped(server_lines) }
     if args.spawning {
         for line in server_lines {
             if line.contains("PLUGIN DISABLED: spawning_") { die("lockstep: {line}") }
@@ -2127,6 +2232,22 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     if hooks and replay_disabled {
         die("lockstep: session {session}'s replay disabled the interceptions plugin")
     }
+}
+
+/// Fails unless a regroup session's regions joined and parted at least `REGROUP_TIMES`: each time the
+/// three groups part, two regions are new.
+fn check_regrouped(lines: List<String>) {
+    var pattern = Regex.new(#"^live regions: ticks=\d+, peak-actors=(\d+), created=(\d+), retired=(\d+), "#)!
+    for line in lines {
+        if let found = pattern.captures(line) {
+            println(line)
+            let peak = i64.parse(found.get(1)!)!
+            let created = i64.parse(found.get(2)!)!
+            if peak < 3 or created < peak + 2 * REGROUP_TIMES { die("lockstep: the regions didn't join and part {REGROUP_TIMES} times: {line}") }
+            return
+        }
+    }
+    die("lockstep: the server gave no count of its regions:\n{last(lines, 40)}")
 }
 
 fn check_topology(lines: List<String>, pool: i64, split: bool, actors: bool) {

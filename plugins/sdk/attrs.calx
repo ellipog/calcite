@@ -1050,6 +1050,10 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, opti
     if optional {
         fail "`optional` is for another plugin's event, such as `homes:teleport`; `{name}` is built in"
     }
+    // Fired in the global phase only, where calls that need a region or a connection fail.
+    if name == "tick_start" and scope != "GlobalCtx" and scope != "u64" {
+        fail "the server fires `tick_start` in the global phase only, so `{decl.name}` takes `GlobalCtx`, not `{scope}`"
+    }
     let part = camel(decl.name)
     let constant = "EVENT_{upper(name)}"
     var g = Gen.new(part)
@@ -1143,6 +1147,7 @@ fn on_plugin_event(decl: FnDecl, name: String, scope: String, prio: String, opti
     var g = Gen.new(part)
     g.use_kit("Event")
     g.use_kit("Part")
+    g.use_kit("PartTargets")
     g.use_kit("registered_target")
     for s in ["AbiError", "CALL_KIND_EVENT", "GlobalCtx", "STATUS_NOT_FOUND"] {
         g.use_sdk(String(s))
@@ -1186,10 +1191,15 @@ fn on_plugin_event(decl: FnDecl, name: String, scope: String, prio: String, opti
             }
 
             fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                var part_targets = PartTargets.of(token)
+                return Self.part_route(token, kind, target, data, mut part_targets)
+            }
+
+            fn part_route(token: u64, kind: u32, target: u64, data: List<u8>, part_targets: mut PartTargets) -> i32? {
                 if kind != CALL_KIND_EVENT {
                     return none
                 }
-                let subscribed = registered_target(token, String(#{key})) else return none
+                let subscribed = part_targets.find(String(#{key})) else return none
                 if target != subscribed and target != (subscribed | ((u64(#{prio}) + 1) << 32)) {
                     return none
                 }
@@ -1392,8 +1402,9 @@ pub fn io(decl: FnDecl) -> Generated ! String {
 
 /// Claims a game system as its provider: `provider` by name, such as `mob_ai` or `permissions`,
 /// for `target`, such as `minecraft:zombie` or `*`, wrapping the next provider or replacing it
-/// (`replace: true`), at `priority`, and for a `combat` or `block_rules` claim with `ops`, for only the ops it
-/// names, `1 << op` for each; left out, or -1, for every op. The function,
+/// (`replace: true`), at `priority`, and with `ops`, for only the ops it names, `1 << op` for each;
+/// left out, or -1, for the ops `provider_claim` gives. `ops` is for a `combat`, `block_rules`,
+/// `fluid_rules`, `spawning`, `trades` or `pathfinding` claim, and `stages` for a `worldgen` one. The function,
 /// `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, answers each operation, and can hand it on
 /// down the chain with its part's `call_next` and `call_vanilla`.
 @attribute
@@ -1403,12 +1414,18 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
         fail "`@override` goes on `fn {decl.name}(ctx: {scope}, op: u32, input: List<u8>) -> List<u8>`"
     }
     if ops != -1 {
+        // The last op of each kind the host's `CLAIM_OPS` has, but `worldgen`, which has `stages`.
         let last = match provider {
-            "combat" => 3,
+            "combat" | "spawning" => 5,
             "block_rules" => 2,
-            _ => fail "`ops` in `@override` limits a `combat` or `block_rules` claim, not a `{provider}` one",
+            "fluid_rules" | "pathfinding" => 1,
+            "trades" => 0,
+            _ => fail "`ops` in `@override` limits a `combat`, `block_rules`, `fluid_rules`, `spawning`, `trades` or `pathfinding` claim, not a `{provider}` one",
         }
         if ops < 1 or ops >= (1 << (last + 1)) {
+            if last == 0 {
+                fail "`ops` in `@override` is 1 for `{provider}`, which has only op 0, not {ops}"
+            }
             fail "`ops` in `@override` is `1 << op` for each of `{provider}`'s ops 0 to {last}, added together, not {ops}"
         }
     }
@@ -1422,7 +1439,7 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
     let constant = "PROVIDER_{upper(provider)}"
     let mode = if replace { "PROVIDER_MODE_REPLACE" } else { "PROVIDER_MODE_WRAP" }
     var g = Gen.new(part)
-    for k in ["Part", "matches_target", "output", "provider_layer", "u64_le"] {
+    for k in ["Part", "PartTargets", "matches_target", "output", "provider_layer", "u64_le"] {
         g.use_kit(String(k))
     }
     for s in ["AbiError", "CALL_KIND_PROVIDER", "GlobalCtx", mode] {
@@ -1475,7 +1492,12 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
             }
 
             fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-                if kind != CALL_KIND_PROVIDER or not matches_target(token, String(#{key}), target) or data.len() < 4 {
+                var part_targets = PartTargets.of(token)
+                return Self.part_route(token, kind, target, data, mut part_targets)
+            }
+
+            fn part_route(token: u64, kind: u32, target: u64, data: List<u8>, part_targets: mut PartTargets) -> i32? {
+                if kind != CALL_KIND_PROVIDER or not part_targets.matches(String(#{key}), target) or data.len() < 4 {
                     return none
                 }
                 let op = u32.wrap(u64_le(data[0..4]))
@@ -1514,7 +1536,7 @@ pub fn goal(decl: FnDecl, target: String, priority: i32, flags: u32 = 0, targets
     let part = camel(decl.name)
     let selector = if targets { "GOAL_SELECTOR_TARGETS" } else { "GOAL_SELECTOR_GOALS" }
     var g = Gen.new(part)
-    for k in ["Part", "matches_target", "output", "u64_le"] {
+    for k in ["Part", "PartTargets", "matches_target", "output", "u64_le"] {
         g.use_kit(String(k))
     }
     for s in ["AbiError", "CALL_KIND_PROVIDER", "ENTITY_SNAPSHOT_SIZE", "EntitySnapshot", "GOAL_PHASE_CAN_CONTINUE", "GlobalCtx", "PROVIDER_MOB_AI_OP_GOAL", "RegionCtx", selector] {
@@ -1545,7 +1567,12 @@ pub fn goal(decl: FnDecl, target: String, priority: i32, flags: u32 = 0, targets
             }
 
             fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-                if kind != CALL_KIND_PROVIDER or not matches_target(token, String(#{key}), target) or data.len() != 8 + ENTITY_SNAPSHOT_SIZE or u32.wrap(u64_le(data[0..4])) != PROVIDER_MOB_AI_OP_GOAL {
+                var part_targets = PartTargets.of(token)
+                return Self.part_route(token, kind, target, data, mut part_targets)
+            }
+
+            fn part_route(token: u64, kind: u32, target: u64, data: List<u8>, part_targets: mut PartTargets) -> i32? {
+                if kind != CALL_KIND_PROVIDER or not part_targets.matches(String(#{key}), target) or data.len() != 8 + ENTITY_SNAPSHOT_SIZE or u32.wrap(u64_le(data[0..4])) != PROVIDER_MOB_AI_OP_GOAL {
                     return none
                 }
                 let phase = u32.wrap(u64_le(data[4..8]))
@@ -1622,7 +1649,7 @@ fn typed_service(decl: StructDecl, name: String, version: String) -> Generated !
     let public_name = if name.starts_with("live:") { name[5..].copy() } else { name.copy() }
     let major = try major_of(version, "@export_service")
     var g = Gen.new(decl.name)
-    for k in ["Part", "log", "matches_target", "service_input"] {
+    for k in ["Part", "PartTargets", "log", "matches_target", "service_input"] {
         g.use_kit(String(k))
     }
     for s in ["AbiError", "CALL_KIND_SERVICE", "GlobalCtx", "LOG_LEVEL_ERROR", "STATUS_BAD_ARGUMENT", "STATUS_CONFLICT", "STATUS_NOT_FOUND"] {
@@ -1679,7 +1706,12 @@ fn typed_service(decl: StructDecl, name: String, version: String) -> Generated !
             }
 
             fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-                if kind != CALL_KIND_SERVICE or not matches_target(token, String(#{key}), target) {
+                var part_targets = PartTargets.of(token)
+                return Self.part_route(token, kind, target, data, mut part_targets)
+            }
+
+            fn part_route(token: u64, kind: u32, target: u64, data: List<u8>, part_targets: mut PartTargets) -> i32? {
+                if kind != CALL_KIND_SERVICE or not part_targets.matches(String(#{key}), target) {
                     return none
                 }
                 let given = service_input(data) else return some(STATUS_BAD_ARGUMENT)
@@ -1928,7 +1960,7 @@ fn raw_service(decl: FnDecl, name: String, version: String) -> Generated ! Strin
     }
     let part = camel(decl.name)
     var g = Gen.new(part)
-    for k in ["Part", "matches_target", "output", "service_input"] {
+    for k in ["Part", "PartTargets", "matches_target", "output", "service_input"] {
         g.use_kit(String(k))
     }
     for s in ["AbiError", "CALL_KIND_SERVICE", "GlobalCtx", "STATUS_NOT_FOUND"] {
@@ -1970,7 +2002,12 @@ fn raw_service(decl: FnDecl, name: String, version: String) -> Generated ! Strin
             }
 
             fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-                if kind != CALL_KIND_SERVICE or not matches_target(token, String(#{key}), target) {
+                var part_targets = PartTargets.of(token)
+                return Self.part_route(token, kind, target, data, mut part_targets)
+            }
+
+            fn part_route(token: u64, kind: u32, target: u64, data: List<u8>, part_targets: mut PartTargets) -> i32? {
+                if kind != CALL_KIND_SERVICE or not part_targets.matches(String(#{key}), target) {
                     return none
                 }
                 let given = service_input(data) else return none
@@ -2008,7 +2045,7 @@ pub fn rpc_method(decl: FnDecl, name: String, description: String = "") -> Gener
     }
     let part = camel(decl.name)
     var g = Gen.new(part)
-    for k in ["Part", "matches_target", "output"] {
+    for k in ["Part", "PartTargets", "matches_target", "output"] {
         g.use_kit(String(k))
     }
     for s in ["AbiError", "CALL_KIND_RPC", "GlobalCtx"] {
@@ -2061,7 +2098,12 @@ pub fn rpc_method(decl: FnDecl, name: String, description: String = "") -> Gener
             }
 
             fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-                if kind != CALL_KIND_RPC or not matches_target(token, String(#{key}), target) {
+                var part_targets = PartTargets.of(token)
+                return Self.part_route(token, kind, target, data, mut part_targets)
+            }
+
+            fn part_route(token: u64, kind: u32, target: u64, data: List<u8>, part_targets: mut PartTargets) -> i32? {
+                if kind != CALL_KIND_RPC or not part_targets.matches(String(#{key}), target) {
                     return none
                 }
                 let ctx = GlobalCtx { token: token }
@@ -3102,7 +3144,7 @@ fn content_key(registry: str, id: String) -> String {
 // for the target the part kept under `key`: the call's layout read, handed to its function, and
 // what that gives back answered as the host takes it.
 fn callback_call(g: mut Gen, key: String, handlers: List<(CallbackKind, String)>) -> String {
-    for k in ["matches_target", "output"] {
+    for k in ["PartTargets", "matches_target", "output"] {
         g.use_kit(String(k))
     }
     for s in ["CALL_KIND_CALLBACK", "RegionCtx"] {
@@ -3174,7 +3216,12 @@ fn callback_call(g: mut Gen, key: String, handlers: List<(CallbackKind, String)>
     }
     return #"
             fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-                if kind != CALL_KIND_CALLBACK or data.len() < 4 or not matches_target(token, String(#{quote(key)}), target) {
+                var part_targets = PartTargets.of(token)
+                return Self.part_route(token, kind, target, data, mut part_targets)
+            }
+
+            fn part_route(token: u64, kind: u32, target: u64, data: List<u8>, part_targets: mut PartTargets) -> i32? {
+                if kind != CALL_KIND_CALLBACK or data.len() < 4 or not part_targets.matches(String(#{quote(key)}), target) {
                     return none
                 }
                 let ctx = RegionCtx { token: token }
@@ -3385,7 +3432,7 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
             "#)
         loads.push('\n')
         calls.push_str(#"
-            if let s = #{f.ty.text}.part_call(token, kind, target, data) {
+            if let s = #{f.ty.text}.part_route(token, kind, target, data, mut part_targets) {
                 if kind != CALL_KIND_EVENT or s != 0 {
                     return s
                 }
@@ -3402,6 +3449,7 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
     let shown = if name.is_empty() { id.copy() } else { name.copy() }
     var g = Gen.new(decl.name)
     g.use_kit("Part")
+    g.use_kit("PartTargets")
     g.use_kit("input_of")
     g.use_kit("publish_targets")
     g.use_sdk("GlobalCtx")
@@ -3462,6 +3510,7 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
                     err(e) => return e.code,
                 }
             }
+            var part_targets = PartTargets.of(token)
             #{calls}
             return 0
         }

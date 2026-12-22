@@ -149,7 +149,7 @@ A qué pertenece un registro almacenado y con qué se desplaza (D36).
 | --- | --- | --- |
 | `global` | 0 | La instancia global del plugin. La clave es 0. |
 | `player` | 1 | Un jugador, identificado por su identificador y almacenado por UUID. |
-| `entity` | 2 | Una entidad, identificada por su identificador. Aún no se admite: toda clave devuelve `stale_handle`. |
+| `entity` | 2 | Una entidad, identificada por su identificador y almacenada por UUID. La entidad de un jugador es el jugador. Sus registros guardados se eliminan cuando muere, desaparece por despawn o se descarta, y se conservan cuando se descarga. |
 | `chunk` | 3 | Un chunk identificado por su identificador, que se desplaza con las divisiones y fusiones de regiones. |
 | `world` | 4 | Un mundo, identificado por su identificador. |
 
@@ -160,7 +160,7 @@ Cuánto dura un registro almacenado.
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `saved` | 0 | Se guarda junto al mundo al guardar automáticamente y al apagar el servidor, y también en el diario de rescate. |
-| `session` | 1 | Se conserva en memoria hasta que se va su jugador, desaparece su mundo o se detiene el servidor, y se mantiene durante los reinicios en caliente. Los de un chunk se conservan después de que se descargue. |
+| `session` | 1 | Se conserva en memoria hasta que se va su jugador, desaparece o se descarga su entidad, se descarga su chunk o su mundo, o se detiene el servidor, y se mantiene durante los reinicios en caliente. |
 
 ### TaskOwner
 
@@ -170,8 +170,8 @@ A qué sigue una tarea programada. Al dispararse, se ejecuta en la región en la
 | --- | --- | --- |
 | `global` | 0 | La instancia global. La clave es 0. |
 | `player` | 1 | Un jugador, que se descarta al cerrar sesión. |
-| `entity` | 2 | Una entidad. Aún no se admite: toda clave devuelve `stale_handle`. |
-| `chunk` | 3 | Un chunk. Una ejecución que toca mientras el chunk no está cargado del todo se omite. |
+| `entity` | 2 | Una entidad; la tarea se descarta cuando la entidad desaparece o se descarga. La entidad de un jugador es el jugador. |
+| `chunk` | 3 | Un chunk; la tarea se descarta cuando el chunk se descarga. Una ejecución que toca mientras el chunk no está cargado del todo se omite. |
 
 ### MessageTarget
 
@@ -181,8 +181,8 @@ El destino de un mensaje. Los mensajes se entregan en la barrera, en orden ascen
 | --- | --- | --- |
 | `global` | 0 | La instancia global del plugin. La clave es 0. |
 | `player` | 1 | La región en la que está un jugador. |
-| `entity` | 2 | La región en la que está una entidad. Aún no se admite: toda clave devuelve `stale_handle`. |
-| `chunk` | 3 | La región que contiene un chunk. Aún no se entrega: el mensaje se acepta y nunca llega. |
+| `entity` | 2 | La región en la que está una entidad. El mensaje se descarta si para entonces la entidad ha desaparecido o se ha descargado. |
+| `chunk` | 3 | La región que contiene un chunk. El mensaje se descarta si para entonces el chunk no está cargado, salvo que sus flags pidan cargarlo. |
 
 ### ProviderMode
 

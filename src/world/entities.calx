@@ -31,10 +31,13 @@ module world.entities
 import world.hopper_reach.{HopperWorld, ReachedBox, ReachedItem, Shearable, Wearer}
 import math.mth.{RAD_TO_DEG, floor, round_double, table_atan2, table_cos, table_sin, wrap_degrees}
 import nbt.tag.{MAX_DEPTH, Tag}
+import world.change_log.{CHANGE_ENTITY_GONE, CHANGE_ITEM_GONE, CHANGE_ITEM_JOINED, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote}
+import world.world_causes.{CAUSE_DESPAWN, CAUSE_HOPPER, CAUSE_MOB, CAUSE_OTHER, CAUSE_PORTAL}
 import resources.identifier.{Identifier}
 import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
+import world.analog_output.{slots_signal}
 import world.arrow.{Arrow, ArrowAttack, ArrowHit, BlockStruck, OwnerView, Target}
 import world.attributes.{Attributes, Snapshot, Wearing, attribute_id, slot_names}
 import world.entity_facts.{attribute_max}
@@ -58,7 +61,7 @@ import world.dragon.{BODY, HEAD, NECK, PARTS, part_size}
 import world.eye_of_ender.{EYE_GONE, EyeOfEnder}
 import world.fireball.{Fireball, FireballHit, Homing, SHULKER_BULLET, WIND_CHARGE, wind_kind, fireball_class}
 import world.falling_block.{FallingBlock}
-import world.boat.{Boat}
+import world.boat.{Boat, Oars}
 import world.minecart.{CartMove, CartNear, CartTicked, Minecart, cart_seat}
 import world.tnt.{PrimedTnt}
 import world.damage.{Aim, Damage, DamageTypes, NO_WOLF_RETALIATION, ShotAim}
@@ -1094,6 +1097,8 @@ pub enum EntityMail {
     Skull(i32, (i64, i64), Box<LootParams>)
     Shooter(i32, (i64, i64), Box<ShooterEffect>)
     Area(i32, (i64, i64), Box<AreaEffect>)
+    // A plugin's order on another owner's row, by its place among those the network keeps.
+    Order(usize)
 }
 
 // A redirect without a direction still transfers ownership.
@@ -2215,6 +2220,10 @@ pub struct Entities {
     /// destroyed since, with their IDs (CAL-164).
     pub scored: List<(i64, i64)> = List<(i64, i64)>()
     pub unscored: List<(i32, (i64, i64))> = List<(i32, (i64, i64))>()
+    /// Whether the server's plugins may keep something on an entity, and while they may, the UUID
+    /// of each taken out since the last barrier and whether it was destroyed (CAL-2714).
+    pub tell_removed: bool = false
+    pub removed: List<((i64, i64), bool)> = List<((i64, i64), bool)>()
     /// The scoreboard teams, by their serials, of the entities on one, by their UUIDs' high halves
     /// then their low ones; each team's collision rule and whether it allows friendly fire, by its
     /// serial; and the players in the level by their UUIDs with their teams; as the level read them
@@ -2374,6 +2383,13 @@ pub struct Entities {
     pub debug_skip_reach: bool = false
     /// Track entity moves and hopper transfers for the next rescue batch (CAL-1040).
     pub journaling: bool = false
+    /// Whether what happens to items is to be told, and what did since it was last taken.
+    pub noting: bool = false
+    /// The same of the entities players put up, `is_placed`.
+    pub noting_placed: bool = false
+    pub item_notes: List<ItemNote> = List<ItemNote>()
+    /// The item a player last took all of, which goes with its stack as it was and isn't lost.
+    pub taken_whole: i32 = -1
     journal_moved: Set<i64> = Set<i64>()
     /// The chunks whose sections are accessible, `Visibility.isAccessible`, by `ChunkPos.pack`, as
     /// the network follows them, or none where it doesn't, as a test's level, which finds all.
@@ -2871,6 +2887,10 @@ pub struct Entities {
     // The happy ghasts another owner's mob or boat told it holds by four points while that
     // owner's turn ran, told once the turns are done, `end_tick` (CAL-2628).
     holders_told: List<i32> = List<i32>()
+    // The loot a comparator's read in an owner's turn made of another owner's minecarts, and whether
+    // they were given it: as their own owner's next turn begins, or else once the turns are done,
+    // `end_tick`. The others read it as theirs until then (CAL-2629).
+    carts_waiting: List<(i32, List<Tag?>, bool)> = List<(i32, List<Tag?>, bool)>()
     pub nav_probe_for_test: BlockPos? = none
     pub nav_probe_states_for_test: List<u32> = List<u32>()
     // How many times plugins have changed the path types of block states, after which every path
@@ -3252,8 +3272,9 @@ impl Entities {
     /// from every other owner's acting rows that tick and the players homed there, each row
     /// widened by its motion and what its turn may reach past the gap, `row_reach`, those of each
     /// owner by how far all its rows' gear may push one thing (CAL-2591), and the gap by how far
-    /// the cut's explosives may push; and where no row of another owner and no player
-    /// names one of its rows by ID or UUID, nor a player homed there by a row of another owner.
+    /// the cut's explosives may push; and where no row of another owner, no player
+    /// and nothing a row looks up in another level, `away`, names one of its rows by ID or UUID, nor
+    /// a row of another owner a player homed there.
     /// None is sealed where `quiet` is false, as a plugin may act on any row mid-tick, nor where a
     /// row or player may go where nothing bounds this tick. A read that finds a skipped row anyway
     /// stops the server in `frozen_store_for` rather than give what the cut didn't hold.
@@ -3416,6 +3437,13 @@ impl Entities {
             }
             left = self.unseal_named(none, refs, player_uuids, left)
         }
+        // An owner in another level: a tame wolf or cat here looks up who hurt them and who they hurt
+        // last, which may be here (CAL-2761).
+        refs.clear()
+        for p in self.away {
+            p.refs_into(mut refs)
+        }
+        _ = self.unseal_named(none, refs, player_uuids, left)
     }
 
     /// Whether owner `k`'s lent mobs keep no cut copy this tick (CAL-2305).
@@ -3709,6 +3737,11 @@ impl Entities {
 
     pub fn sender(self) -> usize? {
         return self.running
+    }
+
+    // Whether owners' turns are still to come this tick, and read the others' rows from its cut.
+    pub fn cut_open(self) -> bool {
+        return self.cut_active
     }
 
     // The originating store survives a yield to the barrier. It selects the
@@ -4050,6 +4083,9 @@ impl Entities {
         self.keep_players_for(k)
         self.cursor = self.stores[k].cursor
         self.end = self.stores[k].turns.len()
+        if not self.carts_waiting.is_empty() {
+            self.fill_waiting_carts()
+        }
     }
 
     pub fn end_owner(mut self) {
@@ -5695,6 +5731,7 @@ impl Entities {
     /// minecart and chest boat alive, with where it comes among them, `order_of`.
     pub fn hopper_world(self) -> HopperWorld {
         var w = HopperWorld()
+        w.noting = self.noting
         for row in 0..self.home.len() {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             match e.value! {
@@ -5761,6 +5798,7 @@ impl Entities {
 
     fn hopper_world_near_per_position(self, positions: List<BlockPos>) -> HopperWorld {
         var w = HopperWorld()
+        w.noting = self.noting
         if positions.is_empty() or self.len() == 0 {
             return w
         }
@@ -5812,6 +5850,7 @@ impl Entities {
 
     fn hopper_world_near_swept(self, positions: List<BlockPos>) -> HopperWorld {
         var w = HopperWorld()
+        w.noting = self.noting
         if positions.is_empty() or self.len() == 0 {
             return w
         }
@@ -6226,6 +6265,14 @@ impl Entities {
                 continue
             }
             var it = self.lend(i.id) else continue
+            if not i.took.is_empty() {
+                var had = count_of(some(it.stack.copy()))
+                for ((hx, hy, hz), rest) in i.took {
+                    let has = count_of(rest.copy())
+                    self.note_taken(it, had - has, ChangeCause { kind: CAUSE_HOPPER, by: String("minecraft:hopper"), from: some((hx, hy, hz)) })
+                    had = has
+                }
+            }
             match i.stack.copy() {
                 some(stack) => {
                     // A partial pickup changes the stack without moving or removing the entity.
@@ -9101,6 +9148,7 @@ impl Entities {
         if self.at.reader != none and self.stores[self.home[i]].rows[self.offset[i]] == none {
             return
         }
+        if self.noting_placed and not self.unloading { self.note_placed(id, CHANGE_ENTITY_GONE) }
         var left: (f32, bool, (i64, i64))? = none
         var owned_by: (i64, i64)? = none
         var gone: GoneName? = none
@@ -9284,13 +9332,16 @@ impl Entities {
         }
         // Any entity but a player, which isn't here, whose removal destroys it, `shouldDestroy`:
         // not one unloaded, nor one a portal took (CAL-709).
-        if not self.scored.is_empty() and not self.unloading {
+        if self.tell_removed or (not self.scored.is_empty() and not self.unloading) {
             if let b = self.body_at(id) {
-                if not b.moved_away and self.scored.contains(b.uuid) {
+                let destroyed = not self.unloading and not b.moved_away
+                if destroyed and self.scored.contains(b.uuid) {
                     self.unscored.push((id, b.uuid))
                 }
+                if self.tell_removed { self.removed.push((b.uuid, destroyed)) }
             }
         }
+        if self.noting and not self.unloading { self.note_gone(i) }
         let last = match self.stores[self.source(i)].rows[self.offset[i]] {
             some(eb) => match eb.value! {
                 Entity.Item(e) => some((item_near(id, e), e.is_empty())),
@@ -9370,6 +9421,7 @@ impl Entities {
         if not self.scored.is_empty() and not self.unloading and self.scored.contains(uuid) {
             self.unscored.push((id, uuid))
         }
+        if self.tell_removed { self.removed.push((uuid, not self.unloading)) }
         if self.by_uuid.get(uuid) == some(id) {
             _ = self.by_uuid.remove(uuid)
         }
@@ -9390,6 +9442,49 @@ impl Entities {
         if let key = self.section_of.remove(id) {
             self.out_of_section(id, key)
         }
+    }
+
+    pub fn take_item_notes(mut self) -> List<ItemNote> {
+        let out = self.item_notes.copy()
+        self.item_notes.clear()
+        return out
+    }
+
+    // Tells of `count` of the item `e` taken by what `cause` says.
+    fn note_taken(mut self, e: ItemEntity, count: i32, cause: own ChangeCause) {
+        if count <= 0 { return }
+        self.item_notes.push(ItemNote { what: CHANGE_ITEM_TAKEN, at: (floor(e.body.x), floor(e.body.y), floor(e.body.z)), item: e.body.uuid, stack: counted(e.stack, count), cause: cause })
+    }
+
+    // Tells of the item at `i` gone with some of its stack left, none having taken it.
+    /// Whether it's something a player puts up or down: an item frame, a painting, an armor stand, a
+    /// boat, a minecart or an end crystal.
+    pub fn is_placed(self, id: i32) -> bool {
+        return self.is_hanging(id) or self.is_stand(id) or self.is_boat(id) or self.is_cart(id) or self.is_crystal(id)
+    }
+
+    /// Tells that the entity `id` was put up or is gone, `what`, where that's asked after.
+    pub fn note_placed(mut self, id: i32, what: u8) {
+        if not self.noting_placed or not self.is_placed(id) { return }
+        let b = self.body_at(id) else return
+        let name = self.type_named(id)
+        let Tag.Compound(saved) = self.saved_without_id(id) ?? Tag.End else return
+        var data = saved.copy()
+        data.insert(String("id"), Tag.Str(name))
+        self.item_notes.push(ItemNote { what: what, at: (floor(b.x), floor(b.y), floor(b.z)), item: b.uuid, stack: Tag.Compound(data), cause: ChangeCause { kind: if b.moved_away { CAUSE_PORTAL } else { CAUSE_OTHER } } })
+    }
+
+    fn note_gone(mut self, i: usize) {
+        var note: ItemNote? = none
+        if let held = self.stores[self.source(i)].rows[self.offset[i]] {
+            if let Entity.Item(e) = held.value {
+                if not e.is_empty() and e.body.id != self.taken_whole {
+                    let kind = if e.body.moved_away { CAUSE_PORTAL } else if e.age >= 6000 { CAUSE_DESPAWN } else { CAUSE_OTHER }
+                    note = some(ItemNote { what: CHANGE_ITEM_GONE, at: (floor(e.body.x), floor(e.body.y), floor(e.body.z)), item: e.body.uuid, stack: e.stack.copy(), cause: ChangeCause { kind: kind } })
+                }
+            }
+        }
+        if let n = note { self.item_notes.push(n) }
     }
 
     fn item_went(mut self, n: own Near, emptied: bool) {
@@ -10505,6 +10600,13 @@ impl Entities {
         let e = self.stores[self.source(idx)].rows[self.offset[idx]] else return none
         let (x, _, z) = place_of(e.value!)
         return some((entity_type_index(type_of(e.value!)), i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4))
+    }
+
+    /// The type of the entity `id`, such as `minecraft:creeper`; empty where it isn't here.
+    pub fn type_named(self, id: i32) -> String {
+        let idx = self.at.get(id) else return String()
+        let e = self.stores[self.source(idx)].rows[self.offset[idx]] else return String()
+        return String(type_of(e.value!))
     }
 
     pub fn entity_chunk(self, id: i32) -> (i32, i32)? {
@@ -11736,15 +11838,16 @@ impl Entities {
 
     /// The player `player`'s client's last movement, `setKnownMovement`, and whether they hold a
     /// carrot or a warped fungus on a stick, kept where they ride something here, for what they
-    /// steer (CAL-1116); forgotten where they ride nothing.
-    pub fn rider_moved(mut self, player: i32, moved: (f64, f64, f64), carrot: bool, fungus: bool) {
+    /// steer (CAL-1116); forgotten where they ride nothing, or where the server moves what they
+    /// steer, `server_steers`, which then moves as itself.
+    pub fn rider_moved(mut self, player: i32, moved: (f64, f64, f64), carrot: bool, fungus: bool, server_steers: bool) {
         var kept = List<(i32, (f64, f64, f64), bool, bool)>()
         for (p, m, c, w) in self.rider_moves {
             if p != player and self.riding_player(p) != none {
                 kept.push((p, m, c, w))
             }
         }
-        if self.riding_player(player) != none {
+        if self.riding_player(player) != none and not server_steers {
             kept.push((player, moved, carrot, fungus))
         }
         self.rider_moves = kept
@@ -11763,8 +11866,15 @@ impl Entities {
     // The player among `players` who controls the entity `id`, `getControllingPassenger` a player,
     // making `isClientAuthoritative()` true and `isLocalInstanceAuthoritative()` /
     // `canSimulateMovement()` false even while a mob is dying (`Entity.java:3723-3747`, CAL-1497):
-    // a mob's `player_controller`, or a boat's first passenger.
+    // a mob's `player_controller`, or a boat's first passenger. None where the server moves it for
+    // them, `Follower.server_steers`.
     fn client_steered(self, id: i32, players: List<Follower>) -> Follower? {
+        let p = self.first_steerer(id, players) else return none
+        return if p.server_steers { none } else { some(p) }
+    }
+
+    // The player among `players` who controls the entity `id`, whoever moves it.
+    fn first_steerer(self, id: i32, players: List<Follower>) -> Follower? {
         if id < 0 or not self.at.contains(id) {
             return none
         }
@@ -11965,7 +12075,7 @@ impl Entities {
         })
     }
 
-    fn body_at(self, id: i32) -> Body? {
+    pub fn body_at(self, id: i32) -> Body? {
         if not self.at.contains(id) {
             return none
         }
@@ -13199,8 +13309,9 @@ impl Entities {
 
     /// The horse `vehicle` jumped by its rider with the strength `data`, `ride_jump` (CAL-179),
     /// its sounds in `sounds`, what it showed, a camel's game event (CAL-950), in `shown` for its
-    /// level to do. Whether it jumped.
-    pub fn ride_jump(mut self, vehicle: i32, data: i32, sounds: mut List<EntitySound>, shown: mut List<Shown>) -> bool {
+    /// level to do; and where the server moves it for its rider, `moves`, the jump itself to be
+    /// made as it's next ticked, `rider_jumps`. Whether it jumped.
+    pub fn ride_jump(mut self, vehicle: i32, data: i32, moves: bool, sounds: mut List<EntitySound>, shown: mut List<Shown>) -> bool {
         if not self.at.contains(vehicle) {
             return false
         }
@@ -13213,6 +13324,9 @@ impl Entities {
                 let mob = unbox_mob(__mb162)
                 var it = mob
                 let had = it.living.shown.len()
+                if moves {
+                    it.rider_jumps(data)
+                }
                 jumped = it.ride_jump(data, mut sounds)
                 for k in had..it.living.shown.len() {
                     shown.push(it.living.shown[k].copy())
@@ -16418,7 +16532,9 @@ impl Entities {
     /// `#not_affected_by_geysers`, and going up slower than `below`, 0.2 more up,
     /// `addDeltaMovement`, which its tracker sends as it does its motion. Players, whose bodies
     /// the network keeps, `sulfur_launch` launches (CAL-1159).
-    pub fn geyser_launch(mut self, b: Aabb, below: f64, steerers: List<(i32, bool, bool)>, not_affected: List<String>?) {
+    /// `carried` are the players whose client moves nothing they steer, `server_steers`, so the
+    /// server does.
+    pub fn geyser_launch(mut self, b: Aabb, below: f64, steerers: List<(i32, bool, bool)>, carried: List<i32>, not_affected: List<String>?) {
         for id in self.in_box_order(b) {
             if self.players_in.contains(id) or not self.at.contains(id) {
                 continue
@@ -16448,7 +16564,7 @@ impl Entities {
                                     break
                                 }
                             }
-                            steered = m.player_steers(first, steers_pigs, steers_striders)
+                            steered = m.player_steers(first, steers_pigs, steers_striders) and not carried.contains(first)
                         }
                     }
                 },
@@ -16456,7 +16572,7 @@ impl Entities {
                     let a = __sb229.value else panic("empty stand")
                     alive = a.living.alive()
                 },
-                Entity.Boat(p) => steered = not p.body.passengers.is_empty() and self.players_in.contains(p.body.passengers[0]),
+                Entity.Boat(p) => steered = not p.body.passengers.is_empty() and self.players_in.contains(p.body.passengers[0]) and not carried.contains(p.body.passengers[0]),
                 _ => {},
             }
             if let list = not_affected {
@@ -16830,6 +16946,14 @@ impl Entities {
 
     fn detector_entry(self, c: Minecart, f: Facts) -> CartOutput? {
         var entry = c.detector_entry(f) else return none
+        if entry.loot != none {
+            for (id, slots, given) in self.carts_waiting {
+                if id == entry.id and (not given or self.remote_entity(id)) {
+                    entry.n = slots_signal(f, slots)
+                    entry.loot = none
+                }
+            }
+        }
         if c.body.vehicle != none {
             if let pending = entry.loot.take() {
                 var loot = pending
@@ -16845,7 +16969,7 @@ impl Entities {
     /// (CAL-789), for `detector_read`.
     pub fn cart_output(self, f: Facts, at: (i32, i32, i32)) -> List<CartOutput> {
         var out = List<CartOutput>()
-        for other in self.found(detector_box(at), -1, CARTS) {
+        for other in self.ordered_found(detector_box(at), -1, CARTS) {
             if let cx_eb = self.stores[self.source(self.at[other])].rows[self.offset[self.at[other]]] {
                 if let Entity.Cart(c) = cx_eb.value {
                     if let read = self.detector_entry(c, f) {
@@ -16943,9 +17067,15 @@ impl Entities {
     }
 
     /// The loot a comparator's read on a detector rail made of the minecart `id`, `slots`, as
-    /// `unpackChestVehicleLootTable(null)` fills it: its table and seed gone (CAL-789).
+    /// `unpackChestVehicleLootTable(null)` fills it: its table and seed gone (CAL-789). Another
+    /// owner's, in an owner's turn, waits for it, `carts_waiting` (CAL-2629).
     pub fn cart_unpacked(mut self, id: i32, slots: List<Tag?>) {
-        let lent = self.lend_cart(id) else return
+        let lent = self.lend_cart(id) else {
+            if self.remote_entity(id) {
+                self.carts_waiting.push((id, slots.copy(), false))
+            }
+            return
+        }
         var c = lent
         if c.loot_table != none {
             c.loot_table = none
@@ -16954,6 +17084,17 @@ impl Entities {
             c.items = slots.copy()
         }
         self.give_back_cart(c)
+    }
+
+    // Each of `carts_waiting` that may be lent now given its loot (CAL-2629).
+    fn fill_waiting_carts(mut self) {
+        for i in 0..self.carts_waiting.len() {
+            let (id, slots, given) = self.carts_waiting[i].copy()
+            if not given and not self.remote_entity(id) {
+                self.carts_waiting[i] = (id, slots.copy(), true)
+                self.cart_unpacked(id, slots)
+            }
+        }
     }
 
     /// The piglins here, not piglin brutes, whose boxes meet `b`, in the level's order, as
@@ -21097,6 +21238,14 @@ impl Entities {
         b.known = boat_known(b, players)
         b.body.steerer_known = b.known
         b.holding = if b.tether != none { self.holding_of(b.tether.copy(), players) } else { none }
+        b.oars = none
+        if steered {
+            for p in players {
+                if p.id == b.body.passengers[0] and p.server_steers {
+                    b.oars = some(Oars { left: p.input_left, right: p.input_right, forward: p.input_forward, back: p.input_backward })
+                }
+            }
+        }
         // Its leash saved tied to a knot that isn't there, the knot asked of its level by its
         // fence's place as `Entity.baseTick` comes to its leash, `getOrCreateKnot`, which
         // `restoreLeashFromSave` gets or makes as its leash ticks, for it to be tied to then, as a
@@ -22102,7 +22251,14 @@ impl Entities {
                 },
             }
         }
+        let cart = c.body.uuid
         self.give_back_cart(c)
+        if self.noting {
+            if let it = self.lend(item) {
+                self.note_taken(it, count_of(some(stack.copy())) - count, ChangeCause { kind: CAUSE_HOPPER, actor: some(cart), by: String("minecraft:hopper_minecart") })
+                self.give_back(it)
+            }
+        }
         if count <= 0 {
             // Emptied as it goes, `setItem(ItemStack.EMPTY)` (CAL-1369).
             if let lent = self.lend(item) {
@@ -24670,13 +24826,14 @@ impl Entities {
     /// `FishingHook.pullEntity` of the entity `id` of the level by x, y, z, `setDeltaMovement`,
     /// where it's moved here, `canSimulateMovement`, which a boat or living mount a player steers
     /// isn't (CAL-214, CAL-418, CAL-1488), and a shulker (`body.still`) keeps zero velocity. A
-    /// player, not among these, is pulled by their own, `hook_pulls` (CAL-1369).
-    pub fn pull_entity(mut self, id: i32, x: f64, y: f64, z: f64, steers_pigs: bool, steers_striders: bool) {
+    /// player, not among these, is pulled by their own, `hook_pulls` (CAL-1369). One the server
+    /// moves for the player steering it, `server_steers`, is pulled as any other.
+    pub fn pull_entity(mut self, id: i32, x: f64, y: f64, z: f64, steers_pigs: bool, steers_striders: bool, server_steers: bool) {
         if not self.at.contains(id) {
             return
         }
         let riders = self.passengers_of(id)
-        let steered = not riders.is_empty() and (self.players_in.contains(riders[0]) or self.riding_player(riders[0]) != none)
+        let steered = not server_steers and not riders.is_empty() and (self.players_in.contains(riders[0]) or self.riding_player(riders[0]) != none)
         let i = self.at[id]
         let e_bx = self.take_live_row(i) else return
         let e = unbox_entity(e_bx)
@@ -27154,9 +27311,7 @@ impl Entities {
                 }
             }
             if a.living.alive() {
-                if let p = a.player_controller(players) {
-                    a.living.body.steerer_known = some((p.known_dx, p.known_dy, p.known_dz))
-                }
+                a.living.body.steerer_known = mob_known(a, players)
             }
             if a.controlled {
                 if let cx_eb = self.stores[self.source(self.at[a.living.body.passengers[0]])].rows[self.offset[self.at[a.living.body.passengers[0]]]] {
@@ -27749,9 +27904,7 @@ impl Entities {
         if let v = a.living.body.vehicle {
             known = self.entity_known_speed(self.root_vehicle(v), players)
         } else if a.living.alive() {
-            if let p = a.player_controller(players) {
-                known = some((p.known_dx, p.known_dy, p.known_dz))
-            }
+            known = mob_known(a, players)
         }
         if let (kx, ky, kz) = known {
             asked.speed = (kx * 20.0, ky * 20.0, kz * 20.0)
@@ -28479,6 +28632,7 @@ impl Entities {
         mob.living.show(Shown.Picked((item, taken)), sounds.len())
         let mob_id = mob.living.body.id
         let bred = self.keep_shown(mob_id, mut mob)
+        if self.noting { self.note_taken(e, taken, ChangeCause { kind: CAUSE_MOB, actor: some(mob.living.body.uuid), by: String(type_name(mob.species)) }) }
         let as_was = e.stack.copy()
         e.stack = counted(e.stack, e.count() - taken)
         let empty = e.is_empty()
@@ -28744,6 +28898,7 @@ impl Entities {
                 // dolphin's and a raider's leader banner hold the stack itself, `setItemSlot`
                 // (CAL-1381).
                 let whole = carries or panda or dolphin or banner_whole or (piglin and held_name(some(e.stack.copy())) == "minecraft:gold_nugget")
+                if self.noting { self.note_taken(e, taken, ChangeCause { kind: CAUSE_MOB, actor: some(mob.living.body.uuid), by: String(type_name(mob.species)) }) }
                 let as_was = e.stack.copy()
                 e.stack = counted(e.stack, e.count() - taken)
                 let empty = e.is_empty()
@@ -29061,7 +29216,7 @@ impl Entities {
 
     // What the mob `o`, of ID `id`, is to another's goals, `Kin`; `me` the ID of the mob ticking,
     // taken out of the level, and whether it's alive, as a school's leader may be (CAL-178).
-    fn kin_of_mob(self, id: i32, o: Mob, me: i32, me_alive: bool) -> Kin {
+    pub fn kin_of_mob(self, id: i32, o: Mob, me: i32, me_alive: bool) -> Kin {
         var follower = false
         if let l = o.leader {
             follower = if l == me { me_alive } else { self.mob_alive(l) }
@@ -32206,9 +32361,7 @@ impl Entities {
                 it.hard = self.hard
                 it.living.body.steerer_known = none
                 if it.living.alive() {
-                    if let p = it.player_controller(players) {
-                        it.living.body.steerer_known = some((p.known_dx, p.known_dy, p.known_dz))
-                    }
+                    it.living.body.steerer_known = mob_known(it, players)
                 }
                 if it.species == SHULKER {
                     it.living.body.others = self.hard_boxes_about(it)
@@ -33265,6 +33418,10 @@ impl Entities {
                 self.notify_leash_holder(id)
             }
         }
+        if not self.carts_waiting.is_empty() {
+            self.fill_waiting_carts()
+            self.carts_waiting.clear()
+        }
         self.merge_boxes.clear()
         self.merge_place.clear()
         self.cursor = 0
@@ -33560,6 +33717,9 @@ impl Entities {
         }
         if source.age < target.age {
             target.age = source.age
+        }
+        if self.noting and moving > 0 {
+            self.item_notes.push(ItemNote { what: CHANGE_ITEM_JOINED, at: (floor(target.body.x), floor(target.body.y), floor(target.body.z)), item: source.body.uuid, into: target.body.uuid, stack: counted(target.stack, moving) })
         }
         let empty = source.is_empty()
         if empty {
@@ -36810,13 +36970,19 @@ fn player_holding(h: Held, p: Follower) -> Holding {
 fn mob_holding(h: Held, o: Mob, players: List<Follower>) -> Holding {
     var known = (o.living.body.vx, o.living.body.vy, o.living.body.vz)
     if o.living.alive() {
-        if let p = o.player_controller(players) {
-            known = (p.known_dx, p.known_dy, p.known_dz)
-        }
+        known = mob_known(o, players) ?? known
     }
     let moving = if o.no_ai() { (0.0, 0.0, 0.0) } else { known }
     let interacts = o.living.alive() and not o.living.body.removed
     return Holding { held: h, interacts: interacts, x: o.living.body.x, y: o.living.body.y, z: o.living.body.z, bounds: o.living.body.bounding_box(), width: o.living.body.width, height: o.living.body.height, y_rot: o.living.body.y_rot, moving: moving, quad: o.species == HAPPY_GHAST or o.species == GHAST }
+}
+
+// How the mob `o` is known to move where the client of the player among `players` who steers it
+// does the moving, `lastKnownClientMovement`; none where nobody steers it, or the server moves it
+// for them, `Follower.server_steers`.
+fn mob_known(o: Mob, players: List<Follower>) -> (f64, f64, f64)? {
+    let p = o.player_controller(players) else return none
+    return if p.server_steers { none } else { some((p.known_dx, p.known_dy, p.known_dz)) }
 }
 
 // The boat `o` holding a leash as `h` (CAL-315): as `mob_holding`, there while it isn't removed,
@@ -36828,14 +36994,15 @@ fn boat_holding(h: Held, o: Boat, players: List<Follower>) -> Holding {
 }
 
 // A boat `o`'s known movement where a player among `players` steers it, its first rider,
-// `getControllingPassenger`: what their client last said they moved (CAL-315).
+// `getControllingPassenger`: what their client last said they moved (CAL-315). None where the
+// server moves it for them, `Follower.server_steers`, its motion being its own.
 fn boat_known(o: Boat, players: List<Follower>) -> (f64, f64, f64)? {
     if o.body.passengers.is_empty() {
         return none
     }
     let first = o.body.passengers[0]
     for p in players {
-        if p.id == first and not p.mob {
+        if p.id == first and not p.mob and not p.server_steers {
             return some((p.known_dx, p.known_dy, p.known_dz))
         }
     }

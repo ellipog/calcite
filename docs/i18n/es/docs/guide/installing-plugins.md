@@ -39,7 +39,7 @@ Solo una reversión reinicia el servidor por sí misma. Para lo demás, usa `/re
 
 ## Antes de instalar {#before-you-install}
 
-- **Los otros plugins que necesita** se instalan con él y se nombran antes. Si la tienda no tiene una versión de alguno que sirva para tu servidor, no se instala nada.
+- **Los otros plugins que necesita** se instalan con él, en versiones compatibles entre sí, y se nombran antes. Si no hay versiones que sirvan para tu servidor y sean compatibles entre sí, no se instala nada.
 - **Lo que pide** se indica antes de colocar el archivo. En una actualización solo se nombra lo que tu versión no pedía.
 - **Con `require-trusted-plugins=true`**, el servidor avisa si el plugin no cargará hasta que lo añadas a `trusted-plugins`, o de qué capacidades tienes que concederle. Consulta [Plugins](configuration.md#plugins).
 

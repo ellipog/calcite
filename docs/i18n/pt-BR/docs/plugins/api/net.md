@@ -510,3 +510,60 @@ int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t
 ```
 
 Resultado: `str`. O ID completo do canal com o namespace.
+
+## connection_server_steers
+
+Define se o servidor move o que o jogador de `connection` conduz, para um cliente traduzido de antes de os clientes fazerem isso sozinhos. Enquanto ativo, o cavalo, camelo, porco, lavagante, náutilo, ghast feliz, barco ou jangada que ele conduz é movido pelas teclas do seu último `player_input`, pelo seu olhar e pelos seus saltos de montaria, como um cliente atual o teria movido. O movimento é enviado a ele como a todos que o veem, e o `move_vehicle` dele é ignorado nesse caso. Desativado até ser definido, e mantido até ser definido de novo ou a conexão fechar. Retorna `denied` em `PRIORITY_OBSERVE` ou se este plugin não reivindicou a conexão com `connection_translate`, `wrong_phase` fora de play e em chamadas `closed`, `accepted` e de provedor de autenticação, e `stale_handle` para outra conexão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 267 | 1.12 | net | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+
+```c
+int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão atual, reivindicada por este plugin. |
+| `on` | `bool` | Se o servidor move o que ele conduz. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## connection_clicks_by_item
+
+Define se uma pilha à qual um `container_click` em `connection` não dá componentes é comparada só pelo item e pela quantidade, para um cliente traduzido cujos componentes não podem ser descritos como os do servidor. O Calcite compara o que um clique diz que o cliente tem com o que o servidor tem, e envia o que difere. Enquanto ativo, `sem componentes` significa `não se sabe` em vez de `nenhum`, então uma pilha encantada ou com nome não é enviada de novo a cada clique. Uma pilha que recebe algum componente, definido ou removido, continua sendo comparada por completo. Nos dois casos os cliques movem as pilhas do próprio servidor, e um ID de estado antigo ainda faz com que tudo seja enviado. Desativado até ser definido, e mantido até ser definido de novo ou a conexão fechar. Retorna `denied` em `PRIORITY_OBSERVE` ou se este plugin não reivindicou a conexão com `connection_translate`, `wrong_phase` fora de play e em chamadas `closed`, `accepted` e de provedor de autenticação, e `stale_handle` para outra conexão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 268 | 1.13 | net | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+
+```c
+int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão atual, reivindicada por este plugin. |
+| `on` | `bool` | Se pilhas sem componentes são comparadas só pelo item e pela quantidade. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## connection_use_once
+
+Define se um clique de um cliente traduzido usa uma coisa só. Um clique são até quatro usos, nesta ordem: a mão principal no bloco ou na entidade, a mão principal sozinha, a outra mão neles e a outra mão sozinha. Um cliente da versão do servidor para no primeiro que é aceito ou que falha em um bloco. Um mais antigo, que vê outro bloco ou item no lugar de um que não conhece, se engana e continua. Enquanto ativo, os usos seguintes de um clique que terminou não fazem nada: a sequência deles é confirmada, e o inventário e os blocos clicados são enviados de novo. Se um uso não faz nada, é a vez do próximo. Eles contam como o mesmo clique no mesmo tick ou no seguinte, sem nada no meio além de movimentos do braço, respostas a keep-alives e pings, confirmações de lotes de chunks e, antes de um `use_item`, um `move_player_pos_rot` para onde o jogador está, ou para qualquer lugar enquanto ele está montado em algo, com o `client_tick_end` dele. Um uso cancelado por um plugin não conta como aceito. Desativado até ser definido, e mantido até ser definido de novo ou a conexão fechar. Retorna `denied` em `PRIORITY_OBSERVE` ou se este plugin não reivindicou a conexão com `connection_translate`, `wrong_phase` fora de play e em chamadas `closed`, `accepted` e de provedor de autenticação, e `stale_handle` para outra conexão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 269 | 1.14 | net | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+
+```c
+int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão atual, reivindicada por este plugin. |
+| `on` | `bool` | Se os usos depois de um que foi aceito são deixados de fora, até o clique terminar. |
+
+Retorna 0 se a operação for bem-sucedida.
