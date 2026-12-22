@@ -272,6 +272,55 @@ fn limits(dir: String) {
     for _ in 0..usize.wrap(TICK_BYTES / u64(MAX_FILE)) + 1 { _ = gives(mut f, Ask.Read("big"), STATUS_OK) }
 }
 
+// How many of `n` calls of `plugin` were answered before one was refused.
+fn answered(folders: mut DataFolders, plugin: String, n: i32) -> i32 {
+    for i in 0..n {
+        let got = folders.run(plugin, Ask.Stat(""))
+        if got.status == STATUS_BUDGET_EXCEEDED {
+            check(got.why.contains("the tick its time to wait"), got.why)
+            return i
+        }
+        check(got.status == STATUS_OK, got.why)
+    }
+    return n
+}
+
+// A tick waits so long for a slow disk and no longer, whichever plugins ask.
+fn waiting(dir: String) {
+    let plugins = join(dir, "waiting")
+    for name in ["SetHome", "Other"] { make_dir_all(join(plugins, String(name)))! }
+    var f = folders_in(plugins)
+    f.open("other", "Other")
+    f.slow_ns = 20000000
+    f.wait_limit_ns = 90000000
+    // Nobody waits for a tick before the first, or once the server stops.
+    f.begin_load("sethome")
+    check(answered(mut f, "sethome", 8) == 8, "a start's load")
+    f.begin_tick()
+    // Two share it: neither has all of it to itself.
+    let first = answered(mut f, "sethome", 2)
+    let second = answered(mut f, "other", 8)
+    check(first == 2 and second >= 1 and second <= 3, "two plugins on a slow disk: {first} and {second} calls")
+    check(answered(mut f, "sethome", 1) == 0 and f.wait_left_ns() == 0, "it's used up for both")
+    // A load or an unload in a live reload is in a tick, and has what's left of it.
+    f.begin_load("sethome")
+    check(answered(mut f, "sethome", 1) == 0, "a live reload's load")
+    f.begin_tick()
+    f.begin_load("sethome")
+    let load = answered(mut f, "sethome", 8)
+    check(load >= 3 and load <= 5, "a live reload's load in a tick of its own: {load} calls")
+    f.begin_load("sethome", true)
+    check(answered(mut f, "sethome", 8) == 8, "the last unload")
+    // What's waited since the hang guard last heard from the server counts in the next tick.
+    f.begin_tick()
+    check(answered(mut f, "other", 1) == 1, "a new tick")
+    f.heard()
+    check(answered(mut f, "other", 2) == 2, "between two ticks")
+    f.begin_tick()
+    let rest = answered(mut f, "other", 8)
+    check(rest >= 1 and rest <= 3, "the tick after: {rest} calls")
+}
+
 // --- holding ----------------------------------------------------------------------------------------
 
 // What's on the disk under `root`, each file with what it holds.
@@ -356,6 +405,40 @@ fn holding(dir: String) {
     remove_dir_all(join(root, "made"))!
     let lost = f.release()
     check(lost.len() == 1 and lost[0].0 == "sethome" and lost[0].1.contains("plugins/SetHome/made/in/c"), "a change that couldn't be written: {lost}")
+}
+
+// Moves whose writes fail once they're let go lose nothing: a file is there till it's somewhere else.
+// The folder a write goes in has a folder by the name the write takes first, so it can't be made.
+fn unwritable(dir: String) {
+    let plugins = join(dir, "unwritable")
+    let root = join(plugins, "SetHome")
+    make_dir_all(join(root, "stuck/.calcite-tmp"))!
+    make_dir_all(join(root, "old"))!
+    write_text(join(root, "homes.yml"), "home")!
+    write_text(join(root, "old/a"), "A")!
+    write_text(join(root, "gone"), "x")!
+    var f = folders_in(plugins)
+    f.hold()
+    _ = gives(mut f, Ask.Rename("homes.yml", "stuck/homes.yml"), STATUS_OK)
+    _ = gives(mut f, Ask.Remove("gone"), STATUS_OK)
+    // A file in a folder's place, which can't be there before the folder has gone.
+    _ = gives(mut f, Ask.Rename("old", "new"), STATUS_OK)
+    _ = gives(mut f, Ask.Write("old", text("a file")), STATUS_OK)
+    _ = gives(mut f, Ask.Write("fine", text("F")), STATUS_OK)
+    let lost = f.release()
+    check(exists(join(root, "homes.yml")), "the moved file is nowhere: {tree(root)}")
+    check(tree(root) == "fine=F gone=x homes.yml=home new/ new/a=A old/ old/a=A stuck/ stuck/.calcite-tmp/", "what a failed write left: {tree(root)}")
+    var said = String()
+    for (_, line) in lost { said.push_str("{line}\n") }
+    for path in ["stuck/homes.yml", "homes.yml: still there", "gone: still there", "old: not written", "old/a: still there"] { check(said.contains("SetHome/{path}"), "nothing said of {path}: {said}") }
+    // The next time nothing's in the way.
+    remove_dir_all(join(root, "stuck/.calcite-tmp"))!
+    f.hold()
+    _ = gives(mut f, Ask.Rename("homes.yml", "stuck/homes.yml"), STATUS_OK)
+    _ = gives(mut f, Ask.Remove("old/a"), STATUS_OK)
+    _ = gives(mut f, Ask.Remove("old"), STATUS_OK)
+    _ = gives(mut f, Ask.Write("old", text("a file")), STATUS_OK)
+    check(f.release().is_empty() and tree(root) == "fine=F gone=x new/ new/a=A old=a file stuck/ stuck/homes.yml=home", "moved after all: {tree(root)}")
 }
 
 // --- recording --------------------------------------------------------------------------------------
@@ -580,6 +663,16 @@ fn slow_disk(dir: String, builds: Builds, library: String, wasm: bool) {
         }
         check(host.plugins[host.find("converted")!].enabled, "a slow disk disabled the plugin")
     }
+    // A tick waits no longer than it may, for all of them, and none is stopped for asking.
+    host.limit_waits(350000000)
+    host.new_tick()
+    host.start_service_tick(1, 1, 1)
+    let some_of = asks(mut host, "converted", "read|a|\nread|a|\nread|a|\nread|a|")
+    check(some_of.starts_with("12\n12\n12\n-") and some_of.contains("the tick its time to wait"), "a call past the tick's time: {some_of}")
+    check(asks(mut host, "peer", "list||").contains("the tick its time to wait"), "another plugin's call past it")
+    for n in host.take_notices() {
+        if let Notice.Faulted(f) = n { panic("a tick with no time left faulted {f.plugin}: {f.message}") }
+    }
     host.shutdown()
     println("ok a slow disk on {runs_on(wasm)}")
 }
@@ -664,6 +757,14 @@ fn takes_over(dir: String, builds: Builds, library: String) {
     let taken = reload(mut host)
     check(taken.any(|n| if let Notice.Reloaded(_, _, _, _, _) = n { true } else { false }) and not taken.any(|n| if let Notice.Faulted(_) = n { true } else { false }), "the new version took over: {taken}")
     check(read_text(join(root, "loads"))! == some(String("2")), "the write of a version that took over: {tree(root)}")
+    // Players wait while it loads, so it has what's left of the tick's time and no more.
+    host.new_tick()
+    host.start_service_tick(1, 1, 1)
+    host.limit_waits(0)
+    let hurried = reload(mut host)
+    check(hurried.any(|n| if let Notice.Log(_, _, line) = n { line.starts_with("loaded -15 plugins/SetHome: ") and line.ends_with(" -15") } else { false }), "a load with no time left: {hurried}")
+    check(read_text(join(root, "loads"))! == some(String("2")), "a load with no time left wrote: {tree(root)}")
+    host.limit_waits(15000000000)
     // Another folder needs a restart, as only a start checks it against every plugin's.
     package(settings.dir, "converted", "Elsewhere", builds, true)
     check(reload(mut host).any(|n| if let Notice.NotReloaded(_, _, Problem.ReloadRestart) = n { true } else { false }), "a reload to another folder")
@@ -802,10 +903,12 @@ pub fn main() {
     calls(dir)
     escapes(dir)
     limits(dir)
+    waiting(dir)
     holding(dir)
+    unwritable(dir)
     taped(dir)
     remove_dir_all(dir)!
-    println("ok names, calls, escapes, limits, holding and recording")
+    println("ok names, calls, escapes, limits, waiting, holding and recording")
 
     let given = variable("CALX") ?? String()
     let compiler = if given.is_empty() { which("calx") } else { some(given) }

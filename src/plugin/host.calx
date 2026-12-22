@@ -70,7 +70,7 @@ import plugin.crafting.{RecipeReader}
 import plugin.registries.{Def, PluginRegistries, decode_fallback, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
 import protocol.ids.{PROTOCOL_VERSION, game_version}
-import protocol.wire.{Reader as WireReader}
+import protocol.wire.{MAX_STRING, Reader as WireReader}
 import plugin.abi_v1.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_ROTATION_CLOCKWISE_180, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_ROTATION_COUNTERCLOCKWISE_90}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DENSITY_FUNCTION, SCOPE_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
@@ -719,8 +719,10 @@ pub interface LentWorlds {
 /// Loads chunks for a call in the server scope, while it runs (CAL-2839).
 pub interface LentChunks {
     /// Loads the chunk `cx`, `cz` of world `dim`, making it where nothing has, and says whether it's
-    /// full now. It isn't where the server can't wait for it, as in the middle of an entity's tick.
-    fn load(self, dim: usize, cx: i32, cz: i32) -> bool
+    /// full now. It isn't where the server can't wait for it, as in the middle of an entity's tick, or
+    /// where the tick has waited all it may. A chunk that's made can have entities, which take IDs and
+    /// seeds of the ones the call was lent, `draws`: it goes on with those given back.
+    fn load(self, dim: usize, cx: i32, cz: i32, draws: mut EntityDraws?) -> bool
 }
 
 pub enum EntityNbtRead {
@@ -3259,6 +3261,8 @@ impl CoreHost {
         let ok(id) = Identifier.parse(sound) else return STATUS_BAD_ARGUMENT
         let name = id.to_string()
         let bytes = name.len()
+        // A client leaves on a longer one. An ID's characters are a byte each.
+        if bytes > usize.wrap(MAX_STRING) { return STATUS_BAD_ARGUMENT }
         return self.queue_fx(player, world, at, PacketFx.Sound(name, category, volume, pitch), bytes)
     }
 
@@ -4827,7 +4831,16 @@ impl HostV1 for CoreHost {
         let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
         let wall = unsafe { cx_clock_ns() }
         let cpu = unsafe { cx_clock_thread_cpu_ns() }
-        let full = chunks.load(dim, chunk_x, chunk_z)
+        var draws = frame.draws
+        let full = chunks.load(dim, chunk_x, chunk_z, mut draws)
+        var drawn = unsafe { state_at(self.state) }
+        if let current = mut drawn.value.bindings { current.draws = draws }
+        if drawn.value.effects != 0 {
+            var e = drawn.value.changes()
+            if e.value.draws != none { e.value.draws = draws }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = drawn.into_ptr() }
         // On a set clock no time passes in the host, so there's none to give back.
         if frame.folder_clock != 0 {
             var clocks: List<u64> = [frame.folder_clock]
@@ -4865,14 +4878,14 @@ impl HostV1 for CoreHost {
 
     fn world_uuid(mut self, ctx: CtxToken, world: AbiHandle, out: mut Uuid) -> i32 {
         if not world.is(HANDLE_WORLD) { return STATUS_BAD_HANDLE }
-        let facts = match self.server_facts() { ok(f) => f, err(e) => return e }
-        for (handle, id) in facts.value.worlds {
-            if handle == world.raw {
-                out = Uuid { most: u64.wrap(id.most), least: u64.wrap(id.least) }
-                return STATUS_OK
-            }
-        }
-        return STATUS_STALE_HANDLE
+        if let err(e) = self.server_facts() { return e }
+        let (at, _) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let found = h.value.own_world_uuid(world.raw)
+        unsafe { _ = h.into_ptr() }
+        let id = found else return STATUS_STALE_HANDLE
+        out = Uuid { most: u64.wrap(id.most), least: u64.wrap(id.least) }
+        return STATUS_OK
     }
 
     fn player_op_level(mut self, ctx: CtxToken, uuid: Uuid) -> i32 {

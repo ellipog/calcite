@@ -66,7 +66,7 @@ import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Problem as Plugi
 import plugin.bundle.{Artifact}
 import plugin.block_views.{BlockView}
 import plugin.capabilities.{Budgets}
-import plugin.service_host.{Departures, ServerFacts, Snapshot as PluginSnapshot}
+import plugin.service_host.{Departures, OwnWorld, ServerFacts, Snapshot as PluginSnapshot}
 import plugin.permissions.{Answer as PermissionAnswer}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
@@ -278,7 +278,7 @@ import storage.saved.{SavedFiles}
 import storage.store.{DimensionStores, ProviderCheckpoint, RecordKind, RecordStore, StoreId, StoreOwners, WorldId, store_error, store_line}
 import std.fs.{Kind as FsKind, kind as fs_kind}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_UNSUPPORTED}
-import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir_all, read as read_file, read_text, remove_dir_all, temp_dir, write as write_bytes}
+import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{world_gen_id}
@@ -3107,10 +3107,10 @@ struct ChunkLoads {
 }
 
 impl LentChunks for ChunkLoads {
-    fn load(self, dim: usize, cx: i32, cz: i32) -> bool {
+    fn load(self, dim: usize, cx: i32, cz: i32, draws: mut EntityDraws?) -> bool {
         let cell: [u64; 1] = [self.at]
         var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
-        let there = network.value.plugin_chunk_load(dim, ChunkPos { x: cx, z: cz })
+        let there = network.value.plugin_chunk_load(dim, ChunkPos { x: cx, z: cz }, mut draws)
         unsafe { _ = network.into_ptr() }
         return there
     }
@@ -8141,6 +8141,9 @@ struct Pass {
     ticking: List<bool>
     parked: List<bool>
     start: Instant
+    // How long it waits before it gives up, and whether it says so.
+    gives_up: u64 = PASS_GIVES_UP_NANOS
+    quiet: bool = false
     steps: u64
     chunk_wait: (usize, List<i64>, List<i64>)? = none
 }
@@ -10302,11 +10305,13 @@ pub struct Network {
     // the plugins to be told of once it's over: the world, the place, and whether they're new
     // (CAL-2839).
     loading_for_plugin: bool = false
+    // How long the pass such a call makes may wait.
+    plugin_waits: u64? = none
     late_loads: List<(usize, ChunkPos, bool)> = []
     // What plugins play, show and tell players they've just moved, for when they've arrived.
     late_shows: List<(usize, PlayerChange)> = []
-    // Each world's own UUID, by its ID, once a plugin could ask (CAL-2839).
-    world_uuids: Map<String, Uuid> = Map<String, Uuid>()
+    // What `publish_facts` last told of (CAL-2839).
+    facts_told: (u64, u64, bool, i32, (usize, usize))? = none
     deferred_effect_writes: DeferredEffectWrites = DeferredEffectWrites()
     // With `--rng-reseed`, the game time from which each level's random is seeded again and the
     // base it's seeded from, and the levels whose have been (D316); and the levels seeded again
@@ -13379,6 +13384,7 @@ impl Network {
 
     pub fn set_access(mut self, access: own Access) {
         self.access = access
+        self.facts_told = none
         self.ban_epoch = none
     }
 
@@ -30725,6 +30731,8 @@ impl Network {
         self.clock_handed(now)
         self.swept(now)
         self.record_starts()
+        // The last of a tick that can call a plugin, and the hang guard hears of the tick next.
+        if let d = mut self.driver.value { d.host.tick_heard() }
     }
 
     // Records what the levels read of chunks' saved structure starts as the server handled what
@@ -35615,13 +35623,33 @@ impl Network {
     // for it (CAL-2839), as a block a command names is loaded, `read_now`. The plugin host is in the
     // middle of that call, so nothing here may touch it: what the pass would tell plugins waits in
     // `late_loads`. Whether the chunk's full.
-    fn plugin_chunk_load(mut self, dim: usize, pos: ChunkPos) -> bool {
+    //
+    // It waits no longer than the tick has left for plugins' files and chunks. Past that the chunk's
+    // still asked for, and may be there in a later tick. Which it was is in the recording, as for any
+    // pass.
+    //
+    // The entities a new chunk comes with take IDs and seeds, and `draws` is the call's own copy of
+    // where those had got to. So what the call drew is given back before the pass, and after it the
+    // call and the host, which gives back what it has if the call then faults, are lent them anew.
+    fn plugin_chunk_load(mut self, dim: usize, pos: ChunkPos, draws: mut EntityDraws?) -> bool {
         if dim >= self.levels.len() or self.loading_for_plugin { return false }
         if self.levels[dim].full(pos) { return true }
         if not self.pass_allowed() { return false }
+        let began = unsafe { Instant.now() }
+        self.plugin_waits = some(if let d = self.driver.value { d.host.wait_left_ns() } else { 0 })
+        self.give_back_draws(draws)
         self.loading_for_plugin = true
         let there = self.read_now(dim, pos)
         self.loading_for_plugin = false
+        self.plugin_waits = none
+        let fresh = self.lend_draws()
+        if let d = mut self.driver.value {
+            if draws != none {
+                draws = some(fresh)
+                d.host.bindings.draws = some(fresh)
+            }
+            d.host.waited(unsafe { Instant.now() }.nanos_since(began))
+        }
         return there
     }
 
@@ -35645,36 +35673,30 @@ impl Network {
     fn publish_facts(mut self) {
         let asked = if let d = self.driver.value { not d.host.plugins.is_empty() } else { false }
         if not asked { return }
-        var worlds = List<(u64, Uuid)>()
+        // Plugins are told on every call, and nearly always of nothing new.
+        var gone: usize = 0
+        for d in self.world.dims { if d.inactive { gone += 1 } }
+        let now = (self.plugin_hosts, self.access.op_revision, self.settings.online_mode, self.world.settings.max_players, (self.world.dims.len(), gone))
+        if self.facts_told == some(now) { return }
+        self.facts_told = some(now)
+        var worlds = List<OwnWorld>()
         for d in 0..self.world.dims.len() {
-            if self.world.dims[d].inactive { continue }
-            worlds.push((self.plugin_world_handle(d), self.own_world_uuid(d)))
+            if not self.world.dims[d].inactive { worlds.push(self.own_world(d)) }
         }
         let facts = ServerFacts { online_mode: self.settings.online_mode, max_players: self.world.settings.max_players, level_name: self.level_name.copy(), ops: self.access.op_levels(), worlds: worlds }
         if let d = mut self.driver.value { d.host.know_facts(facts) }
     }
 
-    // The own UUID of the world `d`: the one Bukkit left in `uid.dat`, or one made from the world's
-    // seed and dimension, which is the same each time.
-    fn own_world_uuid(mut self, d: usize) -> Uuid {
+    // The world `d` as `world_uuid` needs it: the UUID made from the world's seed and dimension, which
+    // is the same each time, and where Bukkit would have left another.
+    fn own_world(self, d: usize) -> OwnWorld {
         let name = self.world.dims[d].id.to_string()
-        if let known = self.world_uuids.get(name) { return known }
-        var id = Uuid.name_based("calcite:world:{self.world.seed}:{name}".to_bytes())
+        var file = String()
         if let files = self.players {
-            if not self.link.replaying() {
-                let root = files.folder.replace("\\", "/").trim_suffix("/players/data").copy()
-                let folder = if name == "minecraft:overworld" { root } else { join_path(root, self.dim_folder(d)) }
-                if let ok(bytes) = read_file(join_path(folder, "uid.dat")) {
-                    if bytes.len() == 16 {
-                        var b: [u8; 16] = [0; 16]
-                        for i in 0usize..16 { b[i] = bytes[i] }
-                        id = Uuid.from_bytes(b)
-                    }
-                }
-            }
+            let root = files.folder.replace("\\", "/").trim_suffix("/players/data").copy()
+            file = join_path(if name == "minecraft:overworld" { root } else { join_path(root, self.dim_folder(d)) }, "uid.dat")
         }
-        self.world_uuids.insert(name, id)
-        return id
+        return OwnWorld { handle: self.plugin_world_handle(d), name: name.copy(), made: Uuid.name_based("calcite:world:{self.world.seed}:{name}".to_bytes()), file: file }
     }
 
     // What `bind_whole` lends a global call, none where no plugin's calls run in the server scope.
@@ -41559,15 +41581,17 @@ impl Network {
     fn waits_for_move(self, owner: usize, change: PlayerChange) -> bool {
         let driver = self.driver.value else return false
         if driver.handoffs.is_empty() and self.entity_player_handoffs.is_empty() { return false }
-        let (player, said) = match change {
-            PlayerChange.Fx(some(raw), _, _, _) => (raw, false),
-            PlayerChange.Send(raw, _, _) => (raw, true),
-            PlayerChange.Title(raw, _, _, _, _, _) => (raw, true),
-            PlayerChange.ClearTitle(raw, _) => (raw, true),
+        // A plugin that doesn't see the whole server plays its sound in the world the player's still in,
+        // where they hear it before they go.
+        let (player, place) = match change {
+            PlayerChange.Fx(some(raw), world, _, _) => (raw, world),
+            PlayerChange.Send(raw, _, _) => (raw, 0u64),
+            PlayerChange.Title(raw, _, _, _, _, _) => (raw, 0u64),
+            PlayerChange.ClearTitle(raw, _) => (raw, 0u64),
             _ => return false,
         }
-        if said and (owner >= driver.host.plugins.len() or not driver.host.plugins[owner].whole()) { return false }
-        return driver.handoffs.any(|h| h.1 == player) or self.entity_player_handoffs.any(|h| h.0 == player)
+        if place == 0 and (owner >= driver.host.plugins.len() or not driver.host.plugins[owner].whole()) { return false }
+        return driver.handoffs.any(|h| h.1 == player and (place == 0 or h.2.world == place)) or self.entity_player_handoffs.any(|h| h.0 == player and (place == 0 or h.2.world == place))
     }
 
     // What waited for the tick's moves, now that they're made. One who was to go to another world,
@@ -158339,6 +158363,10 @@ impl Network {
             p.ticking.push(self.levels[i].ticking_now())
             p.parked.push(self.levels[i].light_waits())
         }
+        if let left = self.plugin_waits {
+            p.gives_up = left
+            p.quiet = true
+        }
         self.pass_suspend(p)
         return some(p)
     }
@@ -158422,8 +158450,8 @@ impl Network {
                 return false
             }
             loop {
-                if unsafe { Instant.now() }.nanos_since(p.start) >= PASS_GIVES_UP_NANOS {
-                    self.logs.push(Entry.warn(String("Gave up waiting on the server thread for chunks to load")).calcite(Look.Quiet))
+                if unsafe { Instant.now() }.nanos_since(p.start) >= p.gives_up {
+                    if not p.quiet { self.logs.push(Entry.warn(String("Gave up waiting on the server thread for chunks to load")).calcite(Look.Quiet)) }
                     self.link.pass_end()
                     return false
                 }

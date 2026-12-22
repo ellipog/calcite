@@ -82,6 +82,7 @@ import world.brain.{BrainEdit, BrainTable}
 import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
+import plugin.data_folder.{TICK_WAIT_NS}
 import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, HELD_UP_NS, HOLD_START_NS, HOLD_TICK_MS, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate, unfollowed_at}
 import protocol.wire.{DecodeError, Reader, Writer}
@@ -176,6 +177,11 @@ pub struct Settings {
     /// How many milliseconds a plugin with `hold_tick` has in a tick, `isolation.hold_tick_ms` of
     /// `crash-hang-seconds` (CAL-2839).
     pub hold_ms: i32 = HOLD_TICK_MS
+    /// How long such plugins may have held a tick up before none of them starts another call in it,
+    /// and how long a tick may wait for plugins' files and chunks: `isolation.hold_start_ns` and
+    /// `tick_wait_ns` of the same.
+    pub hold_start_ns: u64 = HOLD_START_NS
+    pub tick_wait_ns: u64 = TICK_WAIT_NS
     /// `plugin-fault-limit` and `plugin-fault-window-seconds`.
     pub fault_limit: i32 = 5
     pub fault_window_seconds: i32 = 60
@@ -3859,6 +3865,8 @@ pub struct PluginHost {
     pub block_writes: List<BlockWrite> = List<BlockWrite>()
     // The time plugins with `hold_tick` have held this tick up, and how each has (CAL-2839).
     held_ns: u64 = 0
+    // What that was when the hang guard last heard from the server, till the next tick starts.
+    held_heard: u64? = none
     held_up: SortedMap<String, HeldUp> = SortedMap<String, HeldUp>()
     // The plugins granted `whole_world` that a reload put in place, by ID, with the version each
     // replaced, till their `on_reload` is called (CAL-2839).
@@ -3931,6 +3939,8 @@ pub struct PluginHost {
     // The wall time of the plugin calls nested in the one running, in a box of its own so the
     // address `bindings.nest` holds stays put (CAL-1733).
     nest: Box<[u64; 1]>? = none
+    // Whether a plugin's call is under way, which `call` made.
+    calling: bool = false
     // The service clock `Bindings.folder_clock` points at, laid out as `invoke_routed` has its own.
     folder_clock: Box<[u64; 5]>? = none
     // The clock calls are timed on, which each guard has a copy of, a set clock's time and thread
@@ -5580,10 +5590,27 @@ impl PluginHost {
     }
 
     /// Settles what the terrain providers' calls came to, live. Recording or replaying, they
-    /// settle only at logged boundaries, `settle_terrain` (CAL-1689).
+    /// settle only at logged boundaries, `settle_terrain` (CAL-1689). A chunk pass in the middle of a
+    /// plugin's call leaves them for after it, as settling a fault can disable that plugin
+    /// (CAL-2839).
     pub fn collect_terrain(mut self) {
-        if self.settings.terrain_inputs { return }
+        if self.settings.terrain_inputs or self.calling { return }
         self.drain_terrain(false)
+    }
+
+    /// How long this tick may still wait for plugins' files and for chunks their calls load, and how
+    /// long one of those took.
+    pub fn wait_left_ns(self) -> u64 {
+        return if let s = self.services { s.value.folders.wait_left_ns() } else { 0 }
+    }
+
+    pub fn waited(mut self, ns: u64) {
+        if let s = mut self.services { s.value.folders.waited(ns) }
+    }
+
+    /// Tests only: a tick waits `ns` for them at most, from now on.
+    pub fn limit_waits(mut self, ns: u64) {
+        if let s = mut self.services { s.value.folders.wait_limit_ns = ns }
     }
 
     fn drain_terrain(mut self, final_drain: bool) {
@@ -5626,7 +5653,7 @@ impl PluginHost {
     /// Whether terrain providers' calls settle where the input log keeps them: the
     /// server records or replays one, and a provider was selected for a dimension (CAL-1689).
     pub fn records_terrain(self) -> bool {
-        if not self.settings.terrain_inputs { return false }
+        if not self.settings.terrain_inputs or self.calling { return false }
         for p in self.plugins {
             if p.pool != none { return true }
         }
@@ -5850,7 +5877,9 @@ impl PluginHost {
     }
 
     pub fn call(mut self, i: usize, handler: String, fired_in: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, slot: usize = SLOT_BY_KIND, tick_limited: bool = true) -> Outcome {
-        if i >= self.plugins.len() or not self.calls_run(i) {
+        // While one plugin's call loads a chunk, what the chunk sets off calls none: what they'd do
+        // would be made under that call's hands, and it's vanilla's rules till it returns (CAL-2839).
+        if self.calling or i >= self.plugins.len() or not self.calls_run(i) {
             return Outcome { status: none, fault: none, micros: 0 }
         }
         // A plugin granted `whole_world` has these calls in the server scope, whichever region or
@@ -5928,7 +5957,9 @@ impl PluginHost {
         }
         let holds = self.plugins[i].guard.budgets.holds and budget != Budget.Load and budget != Budget.Worldgen
         let since = if holds { some(self.held_stamp()) } else { none }
+        self.calling = true
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
+        self.calling = false
         self.bindings.terrain_requests_open = false
         self.bindings.terrain_held = none
         self.bindings.menu_owner = none
@@ -6985,8 +7016,10 @@ impl PluginHost {
         self.waiting_clients.clear()
         self.tell_held()
         let window = u64.wrap(self.settings.fault_window_seconds) * 20
+        let waits = self.held_ns >= self.settings.hold_start_ns
         for p in mut self.plugins {
             p.guard.new_tick(cutoff_ns)
+            if waits and p.guard.budgets.holds { p.guard.waits = true }
             if let more = p.guard.due_untold(self.permission_tick, window) { self.notices.push(Notice.MoreFaults(p.manifest.id.copy(), more)) }
             if let line = p.guard.due_refusals(self.permission_tick) { self.notices.push(Notice.Log(p.manifest.id.copy(), LOG_LEVEL_WARN, line)) }
         }
@@ -7031,16 +7064,25 @@ impl PluginHost {
             h.handler = handler.copy()
         }
         self.held_up.insert(id, h)
-        if self.held_ns < HOLD_START_NS { return }
+        if self.held_ns < self.settings.hold_start_ns { return }
         for p in mut self.plugins {
             if p.guard.budgets.holds { p.guard.waits = true }
         }
     }
 
+    /// Says the hang guard has heard from the server, or is about to with no plugin called before. The
+    /// limits on how long plugins may hold it up count from here to the next time, so a command from
+    /// RCON between two ticks and the tick after it share them (CAL-2839). Where nobody says so, they
+    /// count from tick to tick.
+    pub fn tick_heard(mut self) {
+        self.held_heard = some(self.held_ns)
+        if let s = mut self.services { s.value.folders.heard() }
+    }
+
     // As a tick starts, says which plugins held the last one up, or more of them since each was last
     // said to.
     fn tell_held(mut self) {
-        self.held_ns = 0
+        self.held_ns = if let before = self.held_heard.take() { self.held_ns.saturating_sub(before) } else { 0 }
         if self.held_up.is_empty() { return }
         var due = List<Notice>()
         for h in mut self.held_up.values() {
@@ -7249,7 +7291,7 @@ impl PluginHost {
                 self.bindings.plugin = u32.wrap(i)
                 let id = self.plugins[i].manifest.id.copy()
                 let token = self.begin_service_call(id, SCOPE_GLOBAL, false, [])
-                if let s = mut self.services { s.value.folders.begin_load(id) }
+                if let s = mut self.services { s.value.folders.begin_load(id, final_stop) }
                 var bindings = self.bindings.copy()
                 bindings.unrouted = true
                 bindings.worlds = worlds.copy()
@@ -7376,6 +7418,7 @@ impl PluginHost {
         if let l = self.language { services.language = l.copy() }
         services.player_files = tape.player_file_tape()
         services.folders.tape = tape.data_folder_tape()
+        services.folders.wait_limit_ns = self.settings.tick_wait_ns
         var clock = List<u8>()
         // Keep ordinary starts byte-identical. A replay has no parent or control socket.
         if not replay {

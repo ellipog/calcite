@@ -31,6 +31,7 @@
 module plugin.isolation
 
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, FRAME_DIRECTION_CLIENTBOUND, FRAME_DIRECTION_CLOSED, STATUS_BUDGET_EXCEEDED, status_name}
+import plugin.data_folder.{TICK_WAIT_NS}
 import plugin.capabilities.{Budgets}
 import plugin.host.{Effects, LogLine, NativeDeadline, arm_native_deadline, collect_effects, disarm_native_deadline}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
@@ -133,12 +134,26 @@ pub const HOLD_START_NS: u64 = 1000000000
 /// How long one has to hold a tick up for the log to say so: a whole tick.
 pub const HELD_UP_NS: u64 = 50000000
 
+/// The seconds without a tick from which the limits above fit under the hang restart as they are. Of
+/// fewer, each gets its share: a fifth for a plugin that may hold the tick up, half as long again on a
+/// busy machine; a twenty-fifth for others like it to have started before; and three fifths for
+/// waiting. That's under the whole.
+const HANG_ROOM: i32 = 25
+
 /// What a plugin with `hold_tick` gets on a server restarted after `hang_seconds` without a tick, 0
-/// for never: a fifth of that at most, as its file calls may take 15 seconds more and a machine that's
-/// busy half as long again.
+/// for never.
 pub fn hold_tick_ms(hang_seconds: i32) -> i32 {
-    if hang_seconds <= 0 or hang_seconds >= HOLD_TICK_MS / 200 { return HOLD_TICK_MS }
-    return hang_seconds * 200
+    return if hang_seconds <= 0 or hang_seconds >= HANG_ROOM { HOLD_TICK_MS } else { hang_seconds * (HOLD_TICK_MS / HANG_ROOM) }
+}
+
+/// `HOLD_START_NS` on such a server.
+pub fn hold_start_ns(hang_seconds: i32) -> u64 {
+    return if hang_seconds <= 0 or hang_seconds >= HANG_ROOM { HOLD_START_NS } else { u64.wrap(hang_seconds) * (HOLD_START_NS / u64.wrap(HANG_ROOM)) }
+}
+
+/// `TICK_WAIT_NS` on such a server.
+pub fn tick_wait_ns(hang_seconds: i32) -> u64 {
+    return if hang_seconds <= 0 or hang_seconds >= HANG_ROOM { TICK_WAIT_NS } else { u64.wrap(hang_seconds) * (TICK_WAIT_NS / u64.wrap(HANG_ROOM)) }
 }
 
 /// Which budget a call runs on.
@@ -1791,10 +1806,15 @@ impl Guard {
         return self.tick.spent_ns < u64.wrap(self.budgets.tick_ms) * 10000 * percent
     }
 
-    // The wall time a call given `limit_ns` on `budget` may take: `backstop_of`, or for a plugin that
-    // may hold the tick up, half as long again, as the hang restart comes on the same clock (CAL-2839).
+    // The wall time a call given `limit_ns` on `budget` may take: `backstop_of`, or for the calls of a
+    // plugin that may hold the tick up, half as long again, as the hang restart comes on the same clock
+    // (CAL-2839). Its frames, loads and world generation have the time any plugin's have.
     fn wall_ns(self, budget: Budget, limit_ns: u64) -> u64 {
-        return if self.budgets.holds { (limit_ns / 2 * 3).max(BACKSTOP_MIN_NS) } else { backstop_of(budget, limit_ns) }
+        let held = match budget {
+            Budget.Tick | Budget.Outbound | Budget.Client | Budget.Packet | Budget.Service => self.budgets.holds,
+            _ => false,
+        }
+        return if held { (limit_ns / 2 * 3).max(BACKSTOP_MIN_NS) } else { backstop_of(budget, limit_ns) }
     }
 
     /// The milliseconds a call on `budget` may take now.
