@@ -47,6 +47,7 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`chunk-decompression-cap.md`](chunk-decompression-cap.md) | exploit | Region chunk decompression is capped at 32 MiB to stop zip-bomb `.mca` files from exhausting memory |
 | [`chunk-generation-pipeline.md`](chunk-generation-pipeline.md) | performance | Cell-based chunk generation saves fewer intermediate and unused spawn-search chunks on disk |
 | [`chunk-sending.md`](chunk-sending.md) | feature | Chunks load and are sent to players faster than vanilla's limits let them be |
+| [`container-viewers.md`](container-viewers.md) | bug | A chest whose viewer is teleported away counts them out once, so its lid isn't left the wrong way round |
 | [`crash-guard-recovery.md`](crash-guard-recovery.md) | feature | Crashes recover players via `crash-guard` and rescue journal, quarantine broken chunks/entities, and reset wedged light engines |
 | [`deterministic-level-order-and-flat-layers.md`](deterministic-level-order-and-flat-layers.md) | platform | Dimension creation order and flat-layer adjustment timing are deterministic rather than JVM hash or worker-race order |
 | [`flat-unchanged-chunks.md`](flat-unchanged-chunks.md) | performance | Unchanged flat-world chunks are not written to region files |
