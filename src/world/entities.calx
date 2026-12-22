@@ -3894,6 +3894,23 @@ impl Entities {
                 panic("CALCITE_CHECK_ENTITIES ({phase}): hot row {i} is {had}, its live row makes {now}")
             }
         }
+        for (key, slots) in self.non_thrown_slots {
+            var next = 0usize
+            for (pos, entry) in self.sections[key].enumerate() {
+                if next < slots.len() and slots[next] == pos {
+                    next += 1
+                    continue
+                }
+                // A player has no row, and one that's lent out has no kind to see.
+                let kind = self.entity_kind(entry.0)
+                if entry.0 != i32.MIN and (entry.1 == u32.MAX or (kind != 0u8 and kind != 6u8)) {
+                    panic("CALCITE_CHECK_ENTITIES ({phase}): section {key} leaves {entry.0} out of what isn't thrown")
+                }
+            }
+            if next != slots.len() {
+                panic("CALCITE_CHECK_ENTITIES ({phase}): section {key} has {slots}, not places in order")
+            }
+        }
     }
 
     pub fn set_check_entities(mut self, on: bool) {
@@ -11215,7 +11232,8 @@ impl Entities {
             return none
         }
         let dy = p.body.vy - p.body.gravity_now()
-        if p.body.vx.abs() > 2.0 or dy.abs() > 2.0 or p.body.vz.abs() > 2.0 { return none }
+        // `NaN` isn't within 2 either, so it takes the full check.
+        if not (p.body.vx.abs() <= 2.0 and dy.abs() <= 2.0 and p.body.vz.abs() <= 2.0) { return none }
         if p.body.own_box != none or p.body.y.abs() > 16000000.0 { return none }
         return some(expand_towards(p.body.bounding_box(), p.body.vx, dy, p.body.vz))
     }
@@ -11519,13 +11537,15 @@ impl Entities {
             if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                 if let Entity.Thrown(p) = mut slot.value {
                     if not p.item_dirty and not p.data.is_dirty() {
-                        tr.send_thrown_changes(mut p.body, false, mut out)
-                        // The tracker emits a marker even when there is no metadata to pack.
-                        out.retain(|s| match s {
-                            Sent.Dirty => false,
-                            _ => true,
-                        })
-                        tr.section_changed = false
+                        if tr.section_changed or p.body.needs_sync or ticking {
+                            tr.send_thrown_changes(mut p.body, false, mut out)
+                            // The tracker emits a marker even when there is no metadata to pack.
+                            out.retain(|s| match s {
+                                Sent.Dirty => false,
+                                _ => true,
+                            })
+                            tr.section_changed = false
+                        }
                         if has_hot { self.hot[idx].needs_sync = p.body.needs_sync }
                         return (false, true, kind, none, List<Snapshot>())
                     }
@@ -38693,4 +38713,61 @@ fn spans_with_nan_rows_are_never_apart() {
     assert(not nothing.has and nothing.apart(east, 512.0))
     pushed.widen(f64.NAN)
     assert(not east.apart(pushed, 0.0))
+}
+
+// A search that skips thrown items by `non_thrown_slots` finds what a search through whole sections
+// does, in the same order, as entities and players come, move between two sections and go.
+@test
+fn searches_that_skip_thrown_items_miss_nothing() {
+    var list = Entities.new()
+    list.set_check_entities(true)
+    var seed = 7u32
+    var here = List<i32>()
+    var skipped = 0
+    for step in 0..3000 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        let roll = i32.wrap(seed >> 8)
+        let (x, z) = (f64(roll & 15) + 0.5, f64(roll >> 4 & 15) + 0.5)
+        let y = if roll >> 8 & 3 == 0 { 81.0 } else { 70.0 }
+        let id = step + 1
+        // It fills, empties and fills again, so sections are compacted with and without thrown items.
+        let filling = step / 500 % 2 == 0
+        let what = roll >> 10 & 15
+        if here.is_empty() or (what < 12) == filling {
+            if what % 8 == 0 {
+                list.add_orb(ExperienceOrb.new(id, i64(id), x, y, z, 3))
+            } else if what % 8 == 1 {
+                list.place_player(id, x, y, z)
+            } else {
+                list.add_thrown(ThrownItem.snowball_thrown(id, i64(id), x, y, z, (1i64, 2i64), Tag.End))
+            }
+            here.push(id)
+        } else {
+            let at = usize.wrap(i64(roll >> 14 & 1023)) % here.len()
+            let one = here[at]
+            if what % 2 == 0 {
+                if list.players_in.contains(one) { list.remove_player(one) } else { list.remove(one) }
+                _ = here.swap_remove(at)
+            } else if list.players_in.contains(one) {
+                list.move_player(one, x, y, z)
+            } else if let ball = list.lend_thrown(one) {
+                var moved = ball
+                moved.body.y = y
+                list.give_back_thrown(moved)
+            }
+        }
+        list.check_hot("test")
+        let b = Aabb { min_x: x - 6.0, min_y: 60.0, min_z: z - 6.0, max_x: x + 6.0, max_y: 90.0, max_z: z + 6.0 }
+        for kinds in [2, 2 | PLAYERS, 700 & ~32, -1 ^ LENT ^ 32] {
+            let quick = list.found(b, -1, kinds)
+            let index = list.non_thrown_slots.copy()
+            for (key, slots) in index {
+                if slots.len() * 2 < list.sections[key].len() { skipped += 1 }
+            }
+            list.non_thrown_slots.clear()
+            assert(quick == list.found(b, -1, kinds), "step {step}, kinds {kinds}: {quick}")
+            list.non_thrown_slots = index
+        }
+    }
+    assert(skipped > 1000, "only {skipped} searches skipped anything")
 }

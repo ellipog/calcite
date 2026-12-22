@@ -9397,70 +9397,6 @@ pub struct FastSend {
     threshold: i32 = -1
     last_pid: i32 = -1
     raw_buf: List<u8> = List<u8>()
-    removal_start: usize? = none
-}
-
-impl FastSend {
-    fn clear_raw(mut self, flushed: bool) {
-        self.removal_start = none
-        if flushed and self.raw_buf.capacity() > 131072usize {
-            self.raw_buf = List<u8>()
-        } else {
-            self.raw_buf.clear()
-        }
-    }
-
-    // Grow only a trailing remove_entities frame. Both lengths stay one-byte VarInts,
-    // and crossing the compression threshold starts a new frame.
-    fn append_seen(mut self, pid: i32, frame: List<u8>) {
-        self.last_pid = pid
-        if pid == ClientboundRemoveEntities.id(State.Play) and frame.len() <= 128usize {
-            let prefix = if self.threshold < 0 { 0usize } else { 1usize }
-            let count = 1usize + prefix + varint_byte_len(pid)
-            if frame.len() > count + 1 and (prefix == 0 or frame[1] == 0u8) and frame[count] == 1u8 {
-                let extra = frame.len() - count - 1usize
-                if let at = self.removal_start {
-                    let end = at + 1usize + usize(self.raw_buf[at])
-                    let len = end - at - 1usize + extra
-                    if end == self.raw_buf.len() and len < 128usize and (self.threshold < 0 or len - prefix < usize.wrap(self.threshold)) {
-                        self.raw_buf[at] = u8.wrap(len)
-                        self.raw_buf[at + count] += 1u8
-                        append_fast_raw_slice(mut self.raw_buf, self.gated, frame, count + 1usize, extra)
-                        return
-                    }
-                }
-                append_fast_raw(mut self.raw_buf, self.gated, frame)
-                self.removal_start = some(self.raw_buf.len() - frame.len())
-                return
-            }
-        }
-        append_fast_raw(mut self.raw_buf, self.gated, frame)
-    }
-}
-
-@test
-fn removal_frames_stop_at_limits_and_other_packets() {
-    let pid = ClientboundRemoveEntities.id(State.Play)
-    for threshold in [-1, 5] {
-        let limit = if threshold < 0 { 125 } else { 2 }
-        var fast = FastSend { threshold: threshold, gated: true }
-        var ids = List<i32>()
-        for id in 1..=limit {
-            ids.push(id)
-            fast.append_seen(pid, preframe_plain(encode_play(ClientboundRemoveEntities { entity_ids: [id] }), threshold)!)
-        }
-        var expected = List<u8>()
-        append_fast_raw(mut expected, true, preframe_plain(encode_play(ClientboundRemoveEntities { entity_ids: ids }), threshold)!)
-        let one = preframe_plain(encode_play(ClientboundRemoveEntities { entity_ids: [126] }), threshold)!
-        let delimiter = preframe_plain(encode_play(ClientboundBundleDelimiter {}), threshold)!
-        fast.append_seen(pid, one)
-        fast.append_seen(ClientboundBundleDelimiter.id(State.Play), delimiter)
-        fast.append_seen(pid, one)
-        expected.extend(one)
-        expected.extend(delimiter)
-        expected.extend(one)
-        assert(fast.raw_buf == expected, "removal framing at threshold {threshold}")
-    }
 }
 
 pub struct PlayerHot {
@@ -25650,7 +25586,6 @@ impl Network {
             if tr.section_changed or p.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = p.data.is_dirty() or p.item_dirty
-                let first = tr.runs() == 0
                 tr.send_thrown_changes(mut p.body, dirty, mut out)
                 tr.section_changed = false
                 for s in out {
@@ -25661,12 +25596,6 @@ impl Network {
                                 let set = p.item_dirty
                                 let packed = rocket_values(self.thrown_dirty(base, p.item, set), if set { p.attached } else { none }, set and p.at_angle)
                                 p.item_dirty = false
-                                // Pairing already sent this stack. Keep the original stream for hooks and replays.
-                                if first and p.snowball and set and base == none and not self.world.settings.rig_gate and not self.net_hooks.active() and not self.link.recording() and not self.link.replaying() {
-                                    if let sent = tr.values {
-                                        if sent == packed { continue }
-                                    }
-                                }
                                 tr.values = if p.spit or p.bobber { p.data.pack_non_default() } else { some(rocket_values(self.thrown_values(p.data.pack_non_default(), p.item), p.attached, p.at_angle)) }
                                 self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
@@ -30916,7 +30845,7 @@ impl Network {
             self.fast_send[slot].no_fakes = false
             self.fast_send[slot].gated = false
             self.fast_send[slot].listed = false
-            self.fast_send[slot].clear_raw(false)
+            self.fast_send[slot].raw_buf.clear()
         }
         self.clear_player_hot(slot)
     }
@@ -31053,7 +30982,7 @@ impl Network {
             let start = if self.fast_send[slot].gated { 5usize } else { 0usize }
             con.last_sent = (State.Play, self.fast_send[slot].last_pid)
             _ = con.out.push_preframed_wire_slice(self.fast_send[slot].raw_buf, start, self.fast_send[slot].threshold)
-            self.fast_send[slot].clear_raw(false)
+            self.fast_send[slot].raw_buf.clear()
             if self.fast_send[slot].listed {
                 self.fast_send[slot].listed = false
                 if not con.listed {
@@ -31093,7 +31022,7 @@ impl Network {
                 }
             }
         }
-        self.fast_send[slot].clear_raw(false)
+        self.fast_send[slot].raw_buf.clear()
     }
 
     fn drain_fast_send_slot(mut self, slot: usize) {
@@ -31125,7 +31054,7 @@ impl Network {
                 }
             }
         }
-        self.fast_send[slot].clear_raw(false)
+        self.fast_send[slot].raw_buf.clear()
     }
 
     fn take_conn(mut self, slot: usize) -> Connection? {
@@ -56171,6 +56100,9 @@ impl Network {
     // Read only blocks already present. A missing block or a possible portal needs the
     // normal preview, which resolves destinations before the entity moves.
     fn clear_throw(self, d: usize, list: Entities, row: usize, id: i32, f: Facts, t: BodyFacts) -> bool {
+        // The full path first makes entities of the compact falling blocks, so a throw meets them in
+        // the order they came.
+        if list.has_compact_falling() { return false }
         let b = list.thrown_sweep(row, id) else return false
         for y in i32.saturate(b.min_y.floor())..=i32.saturate(b.max_y.floor()) {
             for z in i32.saturate(b.min_z.floor())..=i32.saturate(b.max_z.floor()) {
@@ -84746,7 +84678,8 @@ impl Network {
                 }
                 if let f = fan.framed {
                     if f.len() <= 2048usize {
-                        self.fast_send[slot].append_seen(fan.pid, f)
+                        self.fast_send[slot].last_pid = fan.pid
+                        append_fast_raw(mut self.fast_send[slot].raw_buf, self.fast_send[slot].gated, f)
                         if not self.fast_send[slot].listed {
                             self.fast_send[slot].listed = true
                             if let fc = self.fast_send[slot].conn {
@@ -85143,7 +85076,8 @@ impl Network {
                         let cached = tr.seen_slots[i]
                         if no_sb and cached < fast_len {
                             if self.fast_send[cached].entity_id == id and self.fast_send[cached].fast_play and self.fast_send[cached].threshold == threshold and (not can_fake or (not fake_add and self.fast_send[cached].no_fakes)) {
-                                self.fast_send[cached].append_seen(pid, f)
+                                self.fast_send[cached].last_pid = pid
+                                append_fast_raw(mut self.fast_send[cached].raw_buf, self.fast_send[cached].gated, f)
                                 if not self.fast_send[cached].listed {
                                     self.fast_send[cached].listed = true
                                     if let fc = self.fast_send[cached].conn {
@@ -85239,7 +85173,8 @@ impl Network {
                                     let slot = s1 - 1usize
                                     if no_sb and slot < fs_len {
                                         if self.fast_send[slot].entity_id == p and self.fast_send[slot].fast_play and self.fast_send[slot].threshold == threshold and (not can_fake or (not fake_add and self.fast_send[slot].no_fakes)) {
-                                            self.fast_send[slot].append_seen(pid, f)
+                                            self.fast_send[slot].last_pid = pid
+                                            append_fast_raw(mut self.fast_send[slot].raw_buf, self.fast_send[slot].gated, f)
                                             if not self.fast_send[slot].listed {
                                                 self.fast_send[slot].listed = true
                                                 if let fc = self.fast_send[slot].conn {
@@ -161005,7 +160940,11 @@ impl Network {
                     self.fast_send[slot].listed = false
                     if not self.fast_send[slot].raw_buf.is_empty() {
                         self.sending.write_fast_raw(c, mut self.fast_send[slot].raw_buf, self.fast_send[slot].gated, self.link)
-                        self.fast_send[slot].clear_raw(true)
+                        if self.fast_send[slot].raw_buf.capacity() > 131072usize {
+                            self.fast_send[slot].raw_buf = List<u8>()
+                        } else {
+                            self.fast_send[slot].raw_buf.clear()
+                        }
                     }
                     continue
                 }
@@ -161189,7 +161128,11 @@ impl Network {
                     if let fc = self.fast_send[s].conn {
                         if not self.fast_send[s].raw_buf.is_empty() {
                             self.sending.write_fast_raw(fc, mut self.fast_send[s].raw_buf, self.fast_send[s].gated, self.link)
-                            self.fast_send[s].clear_raw(true)
+                            if self.fast_send[s].raw_buf.capacity() > 131072usize {
+                                self.fast_send[s].raw_buf = List<u8>()
+                            } else {
+                                self.fast_send[s].raw_buf.clear()
+                            }
                         }
                     }
                 }
