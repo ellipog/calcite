@@ -220,7 +220,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_respawn"` | não | `player`, `world`*, `at`* |
 | `"player_death"` | não | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
 | `"player_chat"` | sim | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
-| `"command_preprocess"` | sim | `player`?, `command`* |
+| `"command_preprocess"` | sim | `player`?, `command`*, `rcon`? |
 | `"player_interact_block"` | sim | `player`, `pos`, `face`, `hand`, `item`? |
 | `"player_interact_entity"` | sim | `player`, `entity`, `hand` |
 | `"player_attack_entity"` | sim | `player`, `entity` |
