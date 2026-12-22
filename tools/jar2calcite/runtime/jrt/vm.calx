@@ -4,7 +4,7 @@ import jrt.base.{NULL, Ref, Thrown, taken}
 import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, CLASS, CLASS_CAST_EXCEPTION, CRAFT_SOUND, ENTITY_TYPE, ILLEGAL_STATE_EXCEPTION, MATERIAL, NEGATIVE_ARRAY_SIZE_EXCEPTION, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, OBJECT_ARRAY, OUT_OF_MEMORY_ERROR, STACK_OVERFLOW_ERROR, STRING}
 import jrt.data.{Data, Items, Str}
 import jrt.host.{Host}
-import jrt.memory.{end_of_last, end_of_text}
+import jrt.memory.{end_of_last, end_of_text, zeros}
 import jrt.waits.{Waits}
 
 // The machine: every object, the classes, the static fields and what the library calls back.
@@ -13,7 +13,7 @@ import jrt.waits.{Waits}
 /// the largest the allocator there gives out again whole. So more objects never means copying the
 /// ones there are, which would take their old place and the new one at once.
 pub struct Obj {
-    /// Its class's number, or -1 for a free place.
+    /// Its class's number, or -1 for a free place, which can have a large array's payload to use again.
     class: i32
     /// Where its fields are in `Vm.words`: its numbers from here on, and its references before here,
     /// the first one last. A number is an `int` as it is, or the bits of a `float` or a `double`.
@@ -25,6 +25,9 @@ pub struct Obj {
 const PAGE: usize = 1024
 const WORDS: usize = 4096
 const PAGE_BYTES: usize = 32768
+/// Where null and an object without fields have theirs: past every page, so using one is an error
+/// and never another object's field.
+const NO_FIELDS: u32 = 2147483648
 const OBJECT_BYTES: usize = 32
 
 pub struct ClassInfo {
@@ -331,7 +334,7 @@ pub struct Vm {
     collect_at: usize = LOOP_BYTES
     /// Counts the collections, and how things were after the last one.
     round: u32 = 0
-    after_last: Began = Began { count: 1, free_left: 0, round: 0 }
+    after_last: Began = Began { count: 1, free_left: 0, revived: 0, round: 0 }
     /// What a collection works with, kept from one to the next. They're large, and the allocator would
     /// leave holes where they were.
     finder: Finder? = some(Finder())
@@ -342,6 +345,11 @@ pub struct Vm {
     pub memory_limit: usize = 256 * 1048576 - SPARE_BYTES
     /// The end of the highest block it has, which is what WebAssembly's memory has grown to. 0 natively.
     top: usize = 0
+    /// The free places with a large array's payload, for the next array of that kind and about that
+    /// size. The allocator doesn't join the blocks it gets back, so with arrays of many sizes it would
+    /// want more and more memory (CLX-825). And the ones in use again since the last collection.
+    spares: List<u32> = []
+    revived: List<u32> = []
     /// The large blocks it gave back, which the next ones go in, as the allocator has them.
     gaps: List<usize> = []
     /// Whether it has as much memory as it may, and how many bytes it can take all the same.
@@ -395,6 +403,7 @@ fn no_bits(bits: mut List<u64>, count: usize) {
 pub struct Began {
     count: usize
     free_left: usize
+    revived: usize
     round: u32
 }
 
@@ -410,6 +419,7 @@ pub struct Saved {
     words: List<Box<[i64; 4096]>>
     words_end: usize
     free_words: List<u32>
+    spares: List<u32>
     static_refs: List<Ref>
     static_prims: List<i64>
     started: List<bool>
@@ -424,7 +434,7 @@ impl Vm {
     pub fn new(classes: str, static_refs: usize, static_prims: usize, hooks: own Hooks) -> Vm {
         var vm = Vm { classes: [], hooks: hooks, host: Host.new() }
         // The place for null.
-        _ = vm.add(Obj { class: 0, fields: 0, data: Data.Nothing })
+        _ = vm.add(Obj { class: 0, fields: NO_FIELDS, data: Data.Nothing })
         for line in classes.lines() {
             let parts = line.split_whitespace()
             if parts.len() < 4 {
@@ -474,6 +484,7 @@ impl Vm {
             words: self.words.copy(),
             words_end: self.words_end,
             free_words: self.free_words.copy(),
+            spares: self.spares.copy(),
             static_refs: self.static_refs.copy(),
             static_prims: self.static_prims.copy(),
             started: self.started.copy(),
@@ -504,6 +515,20 @@ impl Vm {
         for i in 0..was.free_left {
             self.put_object(Ref { id: was.free[i] }, nothing())
         }
+        // An array may have taken a spare one's place since, and then its payload is still there. Or
+        // the payload went, and the place is as good as any.
+        self.spares.clear()
+        var lost: List<u32> = []
+        for spare in was.spares {
+            let o = Ref { id: spare }
+            if self.objects[o.page()].value[o.slot()].data.is_array() {
+                self.objects[o.page()].value[o.slot()].class = -1
+                self.spares.push(spare)
+            } else {
+                self.put_object(o, nothing())
+                lost.push(spare)
+            }
+        }
         var payloads = was.payloads
         var next = payloads.pop()
         var id = u32.wrap(was.count)
@@ -527,7 +552,9 @@ impl Vm {
             }
         }
         self.free = was.free
-        self.free_left = was.free_left
+        self.free.truncate(was.free_left)
+        self.free.extend(lost)
+        self.free_left = self.free.len()
         self.collected()
         self.words = was.words
         self.words_end = was.words_end
@@ -601,8 +628,8 @@ impl Vm {
         self.collect_at = if self.left / 2 > LEAST_ROOM { self.left / 2 } else { LEAST_ROOM }
     }
 
-    // The memory it has. As WebAssembly, memory never shrinks, so it's how far that has grown.
-    fn used(self) -> usize {
+    /// The memory it has. As WebAssembly, memory never shrinks, so it's how far that has grown.
+    pub fn used(self) -> usize {
         return if self.top > 0 { self.top } else { self.settled_bytes + self.made_bytes }
     }
 
@@ -641,7 +668,18 @@ impl Vm {
     @cold
     fn need_room(mut self, bytes: u64) ! Thrown {
         if bytes > u64(PAGE_BYTES) {
-            if u64(self.used()) + bytes > u64(self.memory_limit) and not self.gaps.any(|g| u64(g) >= bytes) {
+            if self.has_gap(bytes) {
+                return
+            }
+            // What waited for another array makes way. Each place is found again by the next collection.
+            for id in self.spares.copy() {
+                let o = Ref { id: id }
+                let n = self.objects[o.page()].value[o.slot()].data.bytes()
+                self.gave_back(n)
+                self.put_object(o, nothing())
+            }
+            self.spares.clear()
+            if not self.has_gap(bytes) {
                 fail Thrown.OutOfMemory
             }
             return
@@ -716,6 +754,10 @@ impl Vm {
         }
         try self.need(n, 4)
         return try self.text(o)
+    }
+
+    fn has_gap(self, bytes: u64) -> bool {
+        return u64(self.used()) + bytes <= u64(self.memory_limit) or self.gaps.any(|g| u64(g) >= bytes)
     }
 
     /// `new_object` for a plugin's `new`, which can throw an `OutOfMemoryError`.
@@ -813,7 +855,7 @@ impl Vm {
         let prims = self.classes[usize.wrap(class)].prims
         let at = self.take_words(refs + prims)
         self.made_bytes += OBJECT_BYTES + (refs + prims) * 8
-        return self.add(Obj { class: class, fields: u32.wrap(at + refs), data: data })
+        return self.add(Obj { class: class, fields: if at == 0 { NO_FIELDS } else { u32.wrap(at + refs) }, data: data })
     }
 
     pub fn new_with(mut self, class: i32, data: own Data) -> Ref {
@@ -825,7 +867,7 @@ impl Vm {
     fn plain(mut self, class: i32, data: own Data) -> Ref {
         self.made_bytes += OBJECT_BYTES
         self.count_data(data)
-        return self.add(Obj { class: class, fields: 0, data: data })
+        return self.add(Obj { class: class, fields: NO_FIELDS, data: data })
     }
 
     /// A new `class` with the fields `o` has and no payload. Both classes have the same layout.
@@ -1143,51 +1185,63 @@ impl Vm {
     // Arrays.
 
     pub fn new_bytes(mut self, class: i32, n: i32) -> Ref ! Thrown {
-        let k = try size(n)
-        try self.need(k, 1)
-        return self.plain(class, Data.Bytes([0i8; k]))
+        return try self.array(class, try size(n), 1, Data.Bytes([]), |k| Data.Bytes(zeros(0i8, k, 1)))
     }
 
     pub fn new_shorts(mut self, class: i32, n: i32) -> Ref ! Thrown {
-        let k = try size(n)
-        try self.need(k, 2)
-        return self.plain(class, Data.Shorts([0i16; k]))
+        return try self.array(class, try size(n), 2, Data.Shorts([]), |k| Data.Shorts(zeros(0i16, k, 2)))
     }
 
     pub fn new_chars(mut self, class: i32, n: i32) -> Ref ! Thrown {
-        let k = try size(n)
-        try self.need(k, 2)
-        return self.plain(class, Data.Chars([0u16; k]))
+        return try self.array(class, try size(n), 2, Data.Chars([]), |k| Data.Chars(zeros(0u16, k, 2)))
     }
 
     pub fn new_ints(mut self, class: i32, n: i32) -> Ref ! Thrown {
-        let k = try size(n)
-        try self.need(k, 4)
-        return self.plain(class, Data.Ints([0i32; k]))
+        return try self.array(class, try size(n), 4, Data.Ints([]), |k| Data.Ints(zeros(0i32, k, 4)))
     }
 
     pub fn new_longs(mut self, class: i32, n: i32) -> Ref ! Thrown {
-        let k = try size(n)
-        try self.need(k, 8)
-        return self.plain(class, Data.Longs([0i64; k]))
+        return try self.array(class, try size(n), 8, Data.Longs([]), |k| Data.Longs(zeros(0i64, k, 8)))
     }
 
     pub fn new_floats(mut self, class: i32, n: i32) -> Ref ! Thrown {
-        let k = try size(n)
-        try self.need(k, 4)
-        return self.plain(class, Data.Floats([0.0f32; k]))
+        return try self.array(class, try size(n), 4, Data.Floats([]), |k| Data.Floats(zeros(0.0f32, k, 4)))
     }
 
     pub fn new_doubles(mut self, class: i32, n: i32) -> Ref ! Thrown {
-        let k = try size(n)
-        try self.need(k, 8)
-        return self.plain(class, Data.Doubles([0.0f64; k]))
+        return try self.array(class, try size(n), 8, Data.Doubles([]), |k| Data.Doubles(zeros(0.0f64, k, 8)))
     }
 
     pub fn new_refs(mut self, class: i32, n: i32) -> Ref ! Thrown {
-        let k = try size(n)
-        try self.need(k, 4)
-        return self.plain(class, Data.Refs([NULL; k]))
+        return try self.array(class, try size(n), 4, Data.Refs([]), |k| Data.Refs(zeros(NULL, k, 4)))
+    }
+
+    // An array of `n` elements of `each` bytes, of the same kind as `like`.
+    @inline
+    fn array<F: Fn(usize) -> Data>(mut self, class: i32, n: usize, each: usize, like: Data, made: F) -> Ref ! Thrown {
+        if n > PAGE_BYTES / each {
+            if let o = self.revive(class, n, like) {
+                return o
+            }
+        }
+        try self.need(n, each)
+        return self.plain(class, made(n))
+    }
+
+    // A free place that has such an array's payload, as an array of `n` again.
+    fn revive(mut self, class: i32, n: usize, like: Data) -> Ref? {
+        for i in 0..self.spares.len() {
+            let o = Ref { id: self.spares[i] }
+            if self.objects[o.page()].value[o.slot()].data.has_room(like, n) {
+                _ = self.spares.remove(i)
+                self.objects[o.page()].value[o.slot()].class = class
+                self.objects[o.page()].value[o.slot()].data.clear_to(n)
+                self.made_bytes += OBJECT_BYTES + self.objects[o.page()].value[o.slot()].data.bytes()
+                self.revived.push(o.id)
+                return some(o)
+            }
+        }
+        return none
     }
 
     /// An array the library made, such as a `String[]`.
@@ -1403,7 +1457,7 @@ impl Vm {
     }
 
     pub fn live_count(self) -> usize {
-        return self.count - 1 - self.free_left
+        return self.count - 1 - self.free_left - self.spares.len()
     }
 
     /// Collects if there are twice as many objects as after the last time, or as many bytes in
@@ -1425,12 +1479,14 @@ impl Vm {
         self.settled_bytes = f.bytes
         self.finder = some(f)
         self.owes = false
+        self.drop_spares()
         self.collected()
     }
 
     // Starts counting again after a collection.
     fn collected(mut self) {
         self.made_bytes = 0
+        self.revived.clear()
         self.round += 1
         self.after_last = self.began()
         let room = less(self.memory_limit, self.used())
@@ -1449,7 +1505,7 @@ impl Vm {
     /// How things are as a method begins, for `clean` in its loops.
     @inline
     pub fn began(self) -> Began {
-        return Began { count: self.count, free_left: self.free_left, round: self.round }
+        return Began { count: self.count, free_left: self.free_left, revived: self.revived.len(), round: self.round }
     }
 
     /// Whether a loop should call `clean`.
@@ -1472,6 +1528,10 @@ impl Vm {
             let id = self.free[i]
             f.newer[usize(id >> 6)] |= 1u64 << (id & 63)
         }
+        for i in since.revived..self.revived.len() {
+            let id = self.revived[i]
+            f.newer[usize(id >> 6)] |= 1u64 << (id & 63)
+        }
         for o in held {
             f.waiting.push(o)
         }
@@ -1480,23 +1540,29 @@ impl Vm {
         var at = self.free_left
         for i in self.free_left..since.free_left {
             let id = self.free[i]
-            if not has_bit(f.marks, usize(id)) {
-                self.drop_object(Ref { id: id })
+            if not has_bit(f.marks, usize(id)) and self.drop_object(Ref { id: id }) {
                 self.free[at] = id
                 at += 1
             }
         }
         self.free.truncate(at)
+        for i in since.revived..self.revived.len() {
+            let id = self.revived[i]
+            if not has_bit(f.marks, usize(id)) and self.drop_object(Ref { id: id }) {
+                self.free.push(id)
+            }
+        }
         while self.count > since.count and not has_bit(f.marks, self.count - 1) {
+            let last = Ref { id: u32.wrap(self.count - 1) }
+            if not self.drop_object(last) {
+                break
+            }
             self.count -= 1
-            let last = Ref { id: u32.wrap(self.count) }
-            self.drop_object(last)
         }
         var id = self.count
         while id > since.count {
             id -= 1
-            if not has_bit(f.marks, id) {
-                self.drop_object(Ref { id: u32.wrap(id) })
+            if not has_bit(f.marks, id) and self.drop_object(Ref { id: u32.wrap(id) }) {
                 self.free.push(u32.wrap(id))
             }
         }
@@ -1504,6 +1570,7 @@ impl Vm {
         self.settled_bytes = f.bytes
         self.finder = some(f)
         self.owes = true
+        self.drop_spares()
         self.collected()
     }
 
@@ -1537,7 +1604,7 @@ impl Vm {
         let class = usize.wrap(self.class_at(o))
         let refs = self.classes[class].refs
         let end = self.fields_of(o)
-        if refs > 0 and end >= refs {
+        if refs > 0 and end != usize(NO_FIELDS) {
             for i in end - refs..end {
                 let id = u32.wrap(self.word(i))
                 if id != 0 {
@@ -1593,16 +1660,17 @@ impl Vm {
     // Frees the objects without a mark. New ones then go in the lowest places first.
     fn sweep(mut self, marks: List<u64>) {
         while self.count > 1 and not has_bit(marks, self.count - 1) {
+            let last = Ref { id: u32.wrap(self.count - 1) }
+            if not self.drop_object(last) {
+                break
+            }
             self.count -= 1
-            let last = Ref { id: u32.wrap(self.count) }
-            self.drop_object(last)
         }
         self.free.clear()
         var id = u32.wrap(self.count)
         while id > 1 {
             id -= 1
-            if not has_bit(marks, usize(id)) {
-                self.drop_object(Ref { id: id })
+            if not has_bit(marks, usize(id)) and self.drop_object(Ref { id: id }) {
                 self.free.push(id)
             }
         }
@@ -1619,20 +1687,48 @@ impl Vm {
         }
     }
 
-    fn drop_object(mut self, o: Ref) {
+    // Frees an object, and says whether its place is free for any other. A large array's isn't: its
+    // payload waits there for the next one.
+    fn drop_object(mut self, o: Ref) -> bool {
         let class = self.class_at(o)
         if class < 0 {
-            return
+            return self.is_bare(o)
         }
         let refs = self.classes[usize.wrap(class)].refs
         let n = refs + self.classes[usize.wrap(class)].prims
         let at = self.fields_of(o)
-        if n > 0 and at > 0 {
+        if n > 0 and at != usize(NO_FIELDS) {
             self.free_run(at - refs, n)
         }
         let bytes = self.objects[o.page()].value[o.slot()].data.bytes()
+        if bytes > PAGE_BYTES and self.objects[o.page()].value[o.slot()].data.is_array() {
+            self.objects[o.page()].value[o.slot()].class = -1
+            self.spares.push(o.id)
+            return false
+        }
         self.gave_back(bytes)
         self.put_object(o, nothing())
+        return true
+    }
+
+    // Frees the oldest spare payloads, if they take over a quarter of what the machine may. Only
+    // right after a collection.
+    fn drop_spares(mut self) {
+        let most = self.memory_limit / 4
+        var bytes: usize = 0
+        for id in self.spares {
+            let o = Ref { id: id }
+            bytes += self.objects[o.page()].value[o.slot()].data.bytes()
+        }
+        while bytes > most and not self.spares.is_empty() {
+            let o = Ref { id: self.spares.remove(0) }
+            let n = self.objects[o.page()].value[o.slot()].data.bytes()
+            bytes -= n
+            self.gave_back(n)
+            self.put_object(o, nothing())
+            self.free.push(o.id)
+        }
+        self.free_left = self.free.len()
     }
 }
 
@@ -1659,7 +1755,7 @@ fn has_bit(bits: List<u64>, at: usize) -> bool {
 
 // A free place.
 fn nothing() -> Obj {
-    return Obj { class: -1, fields: 0, data: Data.Nothing }
+    return Obj { class: -1, fields: NO_FIELDS, data: Data.Nothing }
 }
 
 fn never_changes(class: i32) -> bool {
