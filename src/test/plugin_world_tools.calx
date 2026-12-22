@@ -8,31 +8,75 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ClientboundSystemChat, ServerboundAttack, ServerboundContainerButtonClick, ServerboundContainerClose, ServerboundInteract, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundPlayerAction, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.play.{ClientboundSystemChat, ServerboundAttack, ServerboundContainerButtonClick, ServerboundContainerClose, ServerboundInteract, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundMoveVehicle, ServerboundPlayerAction, ServerboundUseItem, ServerboundUseItemOn}
 import protocol.ids.{packet_names}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import server.i18n.{Locale}
 import server.link.{Link}
 import std.env.{variable}
-import std.fs.{copy_dir_all, read, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
 import std.net.{Net}
 import std.path.{join}
-import test.support.hostile.{Rig, answer, load_vanilla_data_for, named, open_server_on, packet, stopped}
+import test.support.hostile.{Rig, answer, chunks_received, load_vanilla_data_for, named, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
 import std.pool.{set_workers}
+import server.log.{Entry}
+import storage.players.{PlayerFiles}
+import storage.saved.{SavedFiles}
+import server.play.{WorldState}
+import world.clocks.{Clocks}
+import world.weather.{Weather}
+import world.guards.{GuardSet, guards_id, load_guards}
 import world.digging.{DROP_ALL_ITEMS, START_DESTROY_BLOCK}
 import world.pos.{BlockPos}
 
 const ID: str = "wards"
+const PAINTER: str = "painter"
 const CAPABILITIES: str = "\"commands\", \"events\", \"action_audit\", \"world_write\""
 
+// Another plugin, which wards' boxes hold off.
+const PAINTER_CODE: str = #"
+import calcite.{AbiError, BlockPos, Location, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+import calcite.world_tools.{Edit}
+
+@plugin(id: "painter")
+pub struct Painter {
+    dab: Dab
+    fling: Fling
+}
+
+fn dabbed(ctx: RegionCtx, x: i32) -> String ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let gold = try ctx.block_state_resolve(String("minecraft:gold_block"))
+    try ctx.block_set(world, BlockPos { x: x, y: -60, z: 90 }, gold, 3u32)
+    var edit = Edit.new()
+    edit.set(BlockPos { x: x, y: -60, z: 92 }, gold)
+    return "dabbed {(try edit.queue(ctx, world))[0]}"
+}
+
+@command("dab")
+pub fn dab(ctx: RegionCtx, x: i32) -> Text { return Text.plain(match dabbed(ctx, x) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+fn flung(ctx: RegionCtx, src: Source, x: i32) -> String ! AbiError {
+    let p = src.player() else fail AbiError { code: -1 }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    try ctx.player_teleport(p, Location { world: world.raw, x: f64(x) + 0.5, y: -60.0, z: 70.5 })
+    return "flung"
+}
+
+@command("fling")
+pub fn fling(ctx: RegionCtx, src: Source, x: i32) -> Text { return Text.plain(match flung(ctx, src, x) { ok(s) => s, err(e) => "failed {e.code}" }) }
+"#
+
 const WARDS: str = #"
-import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, RegionCtx, Uuid, World}
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, Location, RegionCtx, Uuid, World}
 import calcite.attrs.{command, on, plugin}
-import calcite.kit.{Event, Text, to_bytes}
+import calcite.kit.{Event, Source, Text, to_bytes}
 import calcite.world_tools.{
-    ACT_BREAK, ACT_MOB_SPAWN, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, CAUSE_DECAY, CAUSE_FLUID_FORM, CAUSE_PISTON, CAUSE_SPREAD, CHANGE_ITEM_JOINED, CHANGE_SLOT, EDIT_DONE, Edit, Guard, ItemIds, all_explosions, all_fire, all_fluids, copy_area,
+    ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_WARP, BoxesChanged, CAUSE_DECAY, CAUSE_FLUID_FORM, CAUSE_PISTON, CAUSE_SPREAD, CHANGE_ITEM_JOINED, CHANGE_SLOT, EDIT_DONE, Edit, Guard, ItemIds, all_commanded, all_explosions, all_fire, all_fluids, copy_area,
     end_edit, mask_of, paste, queue_rows, read_changes, read_edit, set_guards, unwatch_changes, watch_changes,
 }
 import std.nbt.{Tag}
@@ -54,6 +98,8 @@ pub struct Wards {
     copying: Copying
     pasting: Pasting
     big_fill: BigFill
+    crossed: Crossed
+    mine: Mine
 }
 
 fn overworld(ctx: RegionCtx) -> World ! AbiError {
@@ -61,7 +107,7 @@ fn overworld(ctx: RegionCtx) -> World ! AbiError {
 }
 
 fn watch(ctx: RegionCtx, turn: i32) -> String ! AbiError {
-    if turn != 0 { try watch_changes(ctx, try overworld(ctx), items: turn == 2) } else { try unwatch_changes(ctx, try overworld(ctx)) }
+    if turn != 0 { try watch_changes(ctx, try overworld(ctx), items: turn == 2, entities: turn == 3) } else { try unwatch_changes(ctx, try overworld(ctx)) }
     return "watching {turn}"
 }
 
@@ -156,12 +202,42 @@ fn claim(ctx: RegionCtx, turn: i32) -> String ! AbiError {
         box.deny = mask_of([ACT_BREAK])
         box.corners = [(-1, 0), (-40, 0), (-40, 40)]
     }
+    if turn == 12 {
+        members = [[try ctx.player_uuid(try ctx.player_by_name(String("Steve")))]]
+        box.members = some(0usize)
+    }
+    // Then one rule each: going in, going out, dropping and picking up, falls, mobs' hurt, monsters
+    // spawning, what others change by command or plugin or with bone meal, and pearls.
+    if turn > 3 {
+        let rules = [mask_of([ACT_ENTER]), mask_of([ACT_LEAVE]), mask_of([ACT_DROP, ACT_PICK_UP]), mask_of([ACT_FALL_HURT]), mask_of([ACT_MOB_HURT]), mask_of([ACT_MONSTER_SPAWN]), all_commanded() | mask_of([ACT_BUILD]), mask_of([ACT_WARP]), all_commanded(), mask_of([ACT_MOB_SPAWN])]
+        if turn == 13 { box.mobs = ["cow", "minecraft:bat"] }
+        box.deny = rules[usize.wrap(turn - 4)]
+        box.tag = 7
+    }
     try set_guards(ctx, try overworld(ctx), [box], members, exempt)
     return "claimed {turn}"
 }
 
 @command("claiming")
 pub fn claiming(ctx: RegionCtx, turn: i32) -> Text { return Text.plain(match claim(ctx, turn) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+@on("player_boxes_changed")
+pub fn crossed(ctx: RegionCtx, e: Event) ! AbiError {
+    let change = BoxesChanged.of(e) else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "boxes in {change.entered.len()} {change.entered.contains(7u32)} out {change.left.len()} {change.left.contains(7u32)}")
+}
+
+// Its own boxes keep it from nothing.
+fn owned(ctx: RegionCtx, src: Source, x: i32) -> String ! AbiError {
+    let p = src.player() else fail AbiError { code: -1 }
+    let world = try overworld(ctx)
+    try ctx.block_set(world, BlockPos { x: x, y: -60, z: 88 }, try ctx.block_state_resolve(String("minecraft:gold_block")), 3u32)
+    try ctx.player_teleport(p, Location { world: world.raw, x: f64(x) + 0.5, y: -60.0, z: 70.5 })
+    return "owned"
+}
+
+@command("own")
+pub fn mine(ctx: RegionCtx, src: Source, x: i32) -> Text { return Text.plain(match owned(ctx, src, x) { ok(s) => s, err(e) => "failed {e.code}" }) }
 
 fn copied(ctx: RegionCtx) -> String ! AbiError {
     let number = try copy_area(ctx, try overworld(ctx), BlockPos { x: 28, y: -61, z: 28 }, BlockPos { x: 51, y: -53, z: 51 }, biomes: true, entities: true, rate: 700)
@@ -720,6 +796,330 @@ fn claim_scenes(rig: mut Rig, steve: usize) {
     rig.console("item replace entity Steve weapon.mainhand with air")
 }
 
+fn west(rig: mut Rig) -> bool {
+    let at = answer(mut rig, String("data get entity Steve Pos[0]"))
+    assert(at.contains("entity data: "), at.copy())
+    return at.contains("data: -")
+}
+
+fn put(rig: mut Rig, steve: usize, x: f64) {
+    rig.console("tp Steve {x} -60 70.5 0 0")
+    rig.accept_pending(steve)
+    rig.tick_n(3)
+    rig.accept_pending(steve)
+    rig.send(steve, named(String("client_tick_end"), Writer.new()))
+    rig.tick()
+}
+
+fn claimed(rig: mut Rig, turn: i32) {
+    _ = expect(mut rig, "claiming {turn}", "claimed {turn}")
+    rig.tick_n(2)
+}
+
+// Players are kept in and out of a box however they go, but by a command or the box's own plugin,
+// which hears of it either way.
+fn edge_scenes(rig: mut Rig, steve: usize) {
+    rig.console("kill @e[type=!player]")
+    rig.console("fill -14 -61 66 14 -50 74 air")
+    rig.console("fill -14 -61 66 14 -61 74 stone")
+    rig.console("effect clear Steve")
+    for (turn, held) in [(0, false), (4, true)] {
+        _ = expect(mut rig, String("warding 0"), String("warded 0"))
+        put(mut rig, steve, 1.5)
+        if turn != 0 { claimed(mut rig, turn) }
+        step_to(mut rig, steve, (0.5, -60.0, 70.5), 1)
+        rig.tick()
+        step_to(mut rig, steve, (-0.5, -60.0, 70.5), 1)
+        rig.tick_n(2)
+        rig.accept_pending(steve)
+        assert(west(mut rig) != held, "walking in, claim {turn}")
+
+        // On a minecart that rolls in.
+        put(mut rig, steve, 4.5)
+        rig.console("fill -8 -60 70 6 -60 70 rail[shape=east_west]")
+        rig.console("summon minecart 4.5 -60 70.5 \{Tags:[cart],Motion:[-0.4d,0d,0d]\}")
+        rig.console("ride Steve mount @e[tag=cart,limit=1]")
+        rig.tick_n(40)
+        rig.accept_pending(steve)
+        rig.tick_n(3)
+        assert(west(mut rig) != held, "riding in, claim {turn}")
+        assert(try_test(mut rig, String("execute as Steve on vehicle if entity @s")) != held, "still riding, claim {turn}")
+        rig.console("kill @e[tag=cart]")
+        rig.console("fill -8 -60 70 6 -60 70 air")
+
+        // And in a boat they steer.
+        put(mut rig, steve, 2.5)
+        rig.console("summon oak_boat 2.5 -60 70.5 \{Tags:[boat]\}")
+        rig.console("ride Steve mount @e[tag=boat,limit=1]")
+        rig.tick_n(3)
+        rig.accept_pending(steve)
+        rig.tick()
+        for x in [1.5, 0.5, -0.5, -1.5] {
+            rig.send(steve, packet(ServerboundMoveVehicle { x: x, y: -60.0, z: 70.5, y_rot: 0.0f32, x_rot: 0.0f32, on_ground: true }, State.Play))
+            rig.send(steve, named(String("client_tick_end"), Writer.new()))
+            rig.tick_n(2)
+        }
+        assert(west(mut rig) != held, "steering in, claim {turn}")
+        rig.console("kill @e[tag=boat]")
+        rig.tick_n(3)
+    }
+
+    // An ender pearl takes them neither in nor, where pearls alone are refused, there or away.
+    for (turn, from, held) in [(0, 3.5, false), (4, 3.5, true), (11, 3.5, true), (11, -3.5, true), (5, -3.5, true), (0, -3.5, false)] {
+        _ = expect(mut rig, String("warding 0"), String("warded 0"))
+        put(mut rig, steve, from)
+        if turn != 0 { claimed(mut rig, turn) }
+        let way = if from > 0.0 { -1 } else { 1 }
+        rig.console("setblock {way * 7} -59 70 stone")
+        rig.console("summon ender_pearl {from} -58.5 70.5 \{Tags:[pearl],NoGravity:1b\}")
+        rig.console("data modify entity @e[tag=pearl,limit=1] Owner set from entity Steve UUID")
+        rig.console("data modify entity @e[tag=pearl,limit=1] Motion set value [{way}d,0d,0d]")
+        rig.tick_n(25)
+        rig.accept_pending(steve)
+        rig.tick_n(2)
+        assert((west(mut rig) == (from < 0.0)) == held, "a pearl from {from}, claim {turn}")
+        rig.console("kill @e[type=ender_pearl]")
+        rig.console("setblock {way * 7} -59 70 air")
+    }
+
+    // A command takes them in, and the plugin hears of each crossing once.
+    claimed(mut rig, 4)
+    put(mut rig, steve, 3.5)
+    _ = notices(mut rig)
+    put(mut rig, steve, -3.5)
+    assert(west(mut rig), "a command's teleport was refused")
+    rig.tick_n(10)
+    let entered = notices(mut rig).join("|")
+    assert(entered == "boxes in 1 true out 0 false", "going in: {entered}")
+
+    // Inside they move as they like, and out, but not back.
+    step_to(mut rig, steve, (-2.5, -60.0, 70.5), 1)
+    rig.tick_n(2)
+    for x in [-1.5, -0.5, 0.5] {
+        step_to(mut rig, steve, (x, -60.0, 70.5), 1)
+        rig.tick_n(2)
+    }
+    assert(not west(mut rig), "couldn't walk out")
+    let gone = notices(mut rig).join("|")
+    assert(gone == "boxes in 0 false out 1 true", "going out: {gone}")
+
+    // Nor out of one that keeps them.
+    put(mut rig, steve, -1.5)
+    claimed(mut rig, 5)
+    step_to(mut rig, steve, (-0.5, -60.0, 70.5), 1)
+    rig.tick()
+    step_to(mut rig, steve, (0.5, -60.0, 70.5), 1)
+    rig.tick_n(2)
+    rig.accept_pending(steve)
+    assert(west(mut rig), "walked out")
+
+    // Another plugin can't take them in, and this one can.
+    put(mut rig, steve, 3.5)
+    claimed(mut rig, 4)
+    _ = expect(mut rig, String("fling -5"), String("Keep out"))
+    rig.accept_pending(steve)
+    assert(not west(mut rig), "another plugin took them in")
+    _ = expect(mut rig, String("own -5"), String("owned"))
+    rig.accept_pending(steve)
+    rig.tick_n(3)
+    assert(west(mut rig), "the box's plugin couldn't take them in")
+
+    // One who changed the box around them hears too.
+    _ = expect(mut rig, String("warding 0"), String("warded 0"))
+    _ = notices(mut rig)
+    claimed(mut rig, 7)
+    let around = notices(mut rig).join("|")
+    assert(around == "boxes in 1 true out 0 false", "the box came to them: {around}")
+}
+
+// Dropping, picking up, being hurt and monsters coming are each refused by themselves.
+fn rule_scenes(rig: mut Rig, steve: usize) {
+    rig.console("gamemode survival Steve")
+    rig.console("difficulty hard")
+    for (turn, held) in [(6, true), (0, false)] {
+        if turn == 0 { _ = expect(mut rig, String("warding 0"), String("warded 0")) } else { claimed(mut rig, turn) }
+        rig.console("clear Steve")
+        rig.console("kill @e[type=item]")
+        put(mut rig, steve, -5.5)
+        rig.console("item replace entity Steve weapon.mainhand with emerald 2")
+        rig.tick_n(2)
+        rig.send(steve, packet(ServerboundPlayerAction { action: DROP_ALL_ITEMS, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+        rig.tick_n(3)
+        assert(try_test(mut rig, String("execute if entity @e[type=item]")) != held, "dropping, claim {turn}")
+        assert(try_test(mut rig, String("execute if items entity Steve container.* emerald")) == held, "what was dropped, claim {turn}")
+        rig.console("kill @e[type=item]")
+        rig.console("summon item -5.5 -60 70.5 \{PickupDelay:0s,Item:\{id:\"minecraft:diamond\",count:3\}\}")
+        rig.console("summon arrow -5.5 -59.9 70.5 \{inGround:1b,pickup:1b,Tags:[stuck]\}")
+        rig.tick_n(15)
+        assert(try_test(mut rig, String("execute if items entity Steve container.* diamond")) != held, "picking up, claim {turn}")
+        rig.console("kill @e[tag=stuck]")
+    }
+    rig.console("kill @e[type=item]")
+    rig.console("summon zombie 12.5 -60 70.5 \{NoAI:1b,PersistenceRequired:1b,Silent:1b,Tags:[biter],equipment:\{head:\{id:\"minecraft:stone_button\",count:1\}\}\}")
+    for (turn, by, hurt) in [(7, "fall", false), (7, "cactus", true), (8, "mob_attack by @e[tag=biter,limit=1]", false), (8, "fall", true), (0, "mob_attack by @e[tag=biter,limit=1]", true)] {
+        if turn == 0 { _ = expect(mut rig, String("warding 0"), String("warded 0")) } else { claimed(mut rig, turn) }
+        put(mut rig, steve, -5.5)
+        rig.console("effect give Steve instant_health 1 5")
+        rig.tick_n(20)
+        let before = answer(mut rig, String("data get entity Steve Health"))
+        rig.console("damage Steve 4 minecraft:{by}")
+        rig.tick_n(2)
+        let after = answer(mut rig, String("data get entity Steve Health"))
+        assert((before != after) == hurt, "claim {turn}, {by}: {before} {after}")
+    }
+    rig.console("kill @e[type=!player]")
+    rig.console("gamemode creative Steve")
+
+    // A box may name the mobs it's about, here cows, and else monsters stay away and animals don't.
+    claimed(mut rig, 13)
+    put(mut rig, steve, -5.5)
+    for (kind, x) in [("zombie", -12), ("cow", -7)] {
+        rig.console("setblock {x} -60 68 spawner\{Delay:1s,MinSpawnDelay:20s,MaxSpawnDelay:40s,RequiredPlayerRange:40s,SpawnData:\{entity:\{id:\"minecraft:{kind}\"\},custom_spawn_rules:\{block_light_limit:[0,15],sky_light_limit:[0,15]\}\}\}")
+    }
+    rig.console("gamerule spawn_mobs true")
+    rig.tick_n(150)
+    assert(not try_test(mut rig, String("execute if entity @e[type=cow]")), "a cow came")
+    assert(try_test(mut rig, String("execute if entity @e[type=zombie]")), "no zombie came by a cow's box")
+    rig.console("kill @e[type=!player]")
+    claimed(mut rig, 9)
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(200)
+    assert(not try_test(mut rig, String("execute if entity @e[type=zombie]")), "a zombie came")
+    assert(try_test(mut rig, String("execute if entity @e[type=cow]")), "no cow came")
+    _ = expect(mut rig, String("warding 0"), String("warded 0"))
+    rig.tick_n(150)
+    assert(try_test(mut rig, String("execute if entity @e[type=zombie]")), "no zombie came")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("fill -12 -60 68 -7 -60 68 air")
+    rig.console("difficulty peaceful")
+    rig.console("kill @e[type=!player]")
+}
+
+// Commands and other plugins change nothing in a box that refuses them, and all outside it.
+fn command_scenes(rig: mut Rig, steve: usize) {
+    put(mut rig, steve, 1.5)
+    _ = expect(mut rig, String("warding 0"), String("warded 0"))
+    rig.console("fill -14 -61 80 14 -50 96 air")
+    rig.console("fill -14 -61 80 14 -61 96 stone")
+    for x in [-9, 9] {
+        rig.console("setblock {x} -60 82 chest")
+        rig.console("setblock {x} -60 84 dirt")
+        rig.console("fillbiome {x - 2} -60 80 {x + 2} -57 84 plains")
+    }
+    claimed(mut rig, 10)
+    rig.console("fill -4 -60 86 4 -60 86 gold_block")
+    for x in [-9, 9] {
+        rig.console("setblock {x} -60 80 gold_block")
+        rig.console("item replace block {x} -60 82 container.0 with diamond")
+        rig.console("data merge block {x} -60 82 \{CustomName:\"Mine\"\}")
+        rig.console("clone {x} -60 84 {x} -60 84 {if x < 0 { 12 } else { 13 }} -58 84 replace move")
+        rig.console("fillbiome {x - 1} -60 80 {x + 1} -57 84 desert")
+    }
+    _ = expect(mut rig, String("own -9"), String("owned"))
+    for x in [-9, 9] {
+        let number = number_in(expect(mut rig, "dab {x}", String("dabbed ")), "dabbed ")
+        var ended = String()
+        for _ in 0..20 {
+            ended = asked(mut rig, "progress {number}")
+            rig.tick()
+        }
+        assert(not ended.contains("phase 2"), "one plugin read another's edit: {ended}")
+    }
+    holds(mut rig, -9, -60, 88, "gold_block")
+    for (x, want) in [(-9, false), (9, true)] {
+        for (what, test) in [
+            ("setblock", "block {x} -60 80 gold_block"), ("item", "items block {x} -60 82 container.0 diamond"), ("data", "data block {x} -60 82 CustomName"),
+            ("clone move", "block {x} -60 84 air"), ("fillbiome", "biome {x} -60 82 desert"), ("another plugin's block", "block {x} -60 90 gold_block"), ("another plugin's edit", "block {x} -60 92 gold_block"),
+        ] {
+            assert(try_test(mut rig, "execute if {test}") == want, "{what} at {x}")
+        }
+    }
+    holds(mut rig, 0, -60, 86, "gold_block")
+    holds(mut rig, 4, -60, 86, "gold_block")
+    holds(mut rig, -1, -60, 86, "air")
+
+    // A member's own command may, and they aren't one in the first.
+    for (turn, let_do) in [(10, false), (12, true)] {
+        claimed(mut rig, turn)
+        _ = asked(mut rig, String("setblock -9 -60 94 gold_block"))
+        assert(try_test(mut rig, String("execute if block -9 -60 94 gold_block")) == let_do, "their command, claim {turn}")
+    }
+
+    // A tree bone meal grows outside keeps its leaves outside, and a sponge its thirst.
+    for (turn, held) in [(10, true), (0, false)] {
+        _ = expect(mut rig, String("warding 0"), String("warded 0"))
+        rig.console("fill -8 -61 98 8 -48 112 air")
+        rig.console("fill -8 -61 98 8 -61 112 grass_block")
+        rig.console("setblock 1 -60 104 oak_sapling")
+        rig.console("fill -5 -60 109 5 -60 111 stone")
+        rig.console("fill -4 -60 110 4 -60 110 water")
+        rig.console("tp Steve 2.5 -60 102.5 0 0")
+        rig.accept_pending(steve)
+        rig.console("item replace entity Steve weapon.mainhand with bone_meal 64")
+        if turn != 0 { claimed(mut rig, turn) }
+        rig.tick_n(2)
+        for _ in 0..60 {
+            use_on(mut rig, steve, 1, -60, 104)
+            if try_test(mut rig, String("execute if block 1 -60 104 oak_log")) { break }
+        }
+        holds(mut rig, 1, -60, 104, "oak_log")
+        var leaves = 0
+        for x in -4..0 {
+            for y in -60..-49 {
+                for z in 100..109 { if try_test(mut rig, "execute if block {x} {y} {z} #leaves") { leaves += 1 } }
+            }
+        }
+        assert((leaves == 0) == held, "{leaves} leaves in the box, claim {turn}")
+        rig.console("tp Steve 3.5 -59 108.5 0 0")
+        rig.accept_pending(steve)
+        rig.console("item replace entity Steve weapon.mainhand with sponge")
+        rig.console("setblock 1 -60 110 stone")
+        rig.console("setblock 1 -60 110 air")
+        rig.tick_n(1)
+        use_on(mut rig, steve, 1, -61, 110)
+        assert(try_test(mut rig, String("execute if block 1 -60 110 wet_sponge")), "no wet sponge, claim {turn}")
+        holds(mut rig, -3, -60, 110, if held { "water" } else { "air" })
+        holds(mut rig, 3, -60, 110, "air")
+    }
+    rig.console("item replace entity Steve weapon.mainhand with air")
+}
+
+// Item frames, stands and boats are logged as they're put up and lost, with who did it.
+fn placed_scenes(rig: mut Rig, steve: usize) {
+    rig.console("kill @e[type=!player]")
+    _ = expect(mut rig, String("watching 3"), String("watching 3"))
+    rig.console("fill -3 -61 0 20 -56 20 air")
+    rig.console("fill -3 -61 0 20 -61 20 stone")
+    rig.console("tp Steve 2.5 -60 2.5 0 0")
+    rig.accept_pending(steve)
+    rig.send(steve, named(String("client_tick_end"), Writer.new()))
+    // Ten batches of chunks not answered for, and no more come.
+    for _ in 0..10 { rig.send(steve, chunks_received()) }
+    rig.tick_n(70)
+    let from = log_end(mut rig)
+    // What it has seen is kept to 256.
+    rig.clients[steve].seen.clear()
+    rig.console("item replace entity Steve weapon.mainhand with item_frame")
+    use_on(mut rig, steve, 2, -61, 4)
+    rig.console("item replace entity Steve weapon.mainhand with armor_stand")
+    use_on(mut rig, steve, 4, -61, 4)
+    rig.console("item replace entity Steve weapon.mainhand with air")
+    rig.console("summon oak_boat 8.5 -60 8.5")
+    rig.tick_n(5)
+    assert(rig.clients[steve].seen.len() == 3, "shown {rig.clients[steve].seen.len()}")
+    let frame = rig.clients[steve].seen[0]
+    rig.send(steve, packet(ServerboundAttack { entity_id: frame }, State.Play))
+    rig.tick_n(3)
+    rig.console("summon tnt 8.5 -60 7.5 \{fuse:1\}")
+    rig.tick_n(5)
+    let log = asked(mut rig, "changes {from} -60")
+    for want in ["2,4 k7 c1 actor", "4,4 k7 c1 actor", "8,8 k7 c3", "2,4 k8 c1 actor", "8,8 k8 c4 minecraft:tnt"] {
+        assert(log.contains(want), "no {want} in {log}")
+    }
+    rig.console("kill @e[type=!player]")
+    _ = expect(mut rig, String("watching 1"), String("watching 1"))
+}
+
 // The number the next change gets, everything before it read.
 fn log_end(rig: mut Rig) -> i32 {
     var from = 0
@@ -880,7 +1280,7 @@ fn hit_scenes(rig: mut Rig, steve: usize) {
 }
 
 fn host_in(dir: String, replays: bool) -> PluginHost {
-    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID)], wasm: some(WasmConfig { allow_download: true }), fault_limit: 1, replays: replays }
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID), String(PAINTER)], wasm: some(WasmConfig { allow_download: true }), fault_limit: 1, replays: replays }
     settings.budgets.tick_ms = 500
     var host = PluginHost.start(settings, [])
     for n in host.take_notices() {
@@ -900,9 +1300,10 @@ fn replay(dir: String) {
     assert(report.same(), report.to_string())
 }
 
-fn started(dir: String, link: own Link, net: Net) -> (Rig, usize) {
+fn started(dir: String, link: own Link, net: Net, guards: List<(String, GuardSet)> = []) -> (Rig, usize) {
     let (vanilla, ready) = load_vanilla_data_for(host_in(dir.copy(), false))
     var server = open_server_on(vanilla, link, join(dir, "world"), true)
+    if not guards.is_empty() { server.set_world_state(WorldState { weather: Weather(), clocks: Clocks.new([]), borders: [], seeds: [], guards: [guards.copy()] }) }
     server.install_plugins(ready)
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
@@ -1007,7 +1408,31 @@ fn split(dir: String) {
     }
     assert(disabled, "the crash disabled nothing")
     kept_through(mut rig)
+
+    // A restart finds them saved. They wait for their plugin where it isn't there, and hold with
+    // nothing setting them again once it is.
+    let world = join(dir.copy(), "world")
+    rig.server.open_saving(PlayerFiles { folder: join(dir.copy(), "players") }, world.copy())
+    rig.server.save_everything()
     stopped(mut rig)
+    var lines = List<Entry>()
+    let saved = SavedFiles.at("{world}/dimensions/minecraft/overworld/data").load(guards_id(), mut lines) else panic("the guards weren't saved")
+    let kept = load_guards(saved)
+    assert(lines.is_empty() and kept.len() == 1 and kept[0].0 == ID, "saved {kept.len()}")
+    let bare = join(dir.copy(), "bare")
+    make_dir_all(join(bare.copy(), "plugins"))!
+    let (again_made, _) = started(bare, Link.live(net), net, kept)
+    var later = again_made
+    later.console("setblock 6 -60 4 dirt")
+    later.console("summon tnt 7.5 -60 5.5 \{fuse:1\}")
+    later.tick_n(5)
+    holds(mut later, 6, -60, 4, "air")
+    let last = join(dir.copy(), "last")
+    copy_dir_all(join(dir, "plugins"), join(last.copy(), "plugins"))!
+    later.server.install_plugins(host_in(last, false))
+    later.tick_n(3)
+    kept_through(mut later)
+    stopped(mut later)
 }
 
 fn run(dir: String) {
@@ -1118,6 +1543,10 @@ fn run(dir: String) {
     hit_scenes(mut rig, steve)
     claim_scenes(mut rig, steve)
     item_scenes(mut rig, steve)
+    edge_scenes(mut rig, steve)
+    rule_scenes(mut rig, steve)
+    command_scenes(mut rig, steve)
+    placed_scenes(mut rig, steve)
     copy_scenes(mut rig, steve)
     rig.console("kill @e[type=!player]")
     rig.console("tp Steve 0.5 -60 0.5")
@@ -1169,7 +1598,7 @@ fn run(dir: String) {
 pub fn main() {
     // A native library stays loaded till its process exits, so each run is a child of its own.
     if let dir = variable("CALCITE_WORLD_TOOLS_DIR") {
-        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.wards]\ngrant = [\"action_audit\", \"world_write\"]\n")!
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.wards]\ngrant = [\"action_audit\", \"world_write\"]\n[plugins.painter]\ngrant = [\"world_write\"]\n")!
         run(dir)
         return
     }
@@ -1183,12 +1612,13 @@ pub fn main() {
     }
     let prebuilt = variable("CALCITE_WORLD_TOOLS_FIXTURES")
     let publish = "CALCITE_BUILD_WORLD_TOOLS_FIXTURES"
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID, PAINTER]) {
         let dir = temp_dir()!
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
             assert(build_plugin(dir.copy(), ID, String(WARDS), CAPABILITIES, runtime == "wasm", "1.8"), "building wards needs calx")
+            assert(build_plugin(dir.copy(), PAINTER, String(PAINTER_CODE), "\"commands\", \"world_write\"", runtime == "wasm", "1.8"), "building painter needs calx")
         }
         if not published(dir.copy(), publish, runtime) {
             run_child("plugin_world_tools", "CALCITE_WORLD_TOOLS_DIR", dir.copy(), true)

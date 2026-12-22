@@ -488,6 +488,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_ITEM_WEAR 71u
 #define CALCITE_V1_EVENT_PLAYER_EQUIPMENT_CHANGED 72u
 #define CALCITE_V1_EVENT_PLAYER_ATTACK_ENTITY 73u
+#define CALCITE_V1_EVENT_PLAYER_BOXES_CHANGED 74u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1633,8 +1634,9 @@ CALCITE_V1_IMPORT("block_get") int32_t calcite_v1_block_get(uint64_t ctx, uint64
  * for another world or a position outside the calling region, `bad_argument` for a position above
  * or below the world, a state that isn't one or an unknown flag, `not_found` where its chunk isn't
  * fully loaded, `budget_exceeded` past 32,768 blocks in one call, its services' included, and
- * `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. (ID
- * 59)
+ * `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call.
+ * Where another plugin's box refuses the change (`world_guards_set`), the block stays as it is.
+ * (ID 59)
  */
 CALCITE_V1_IMPORT("block_set") int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
 /* Every block state in a box, in one call, each block as `block_get` reads it. A box holds at most
@@ -2513,9 +2515,11 @@ CALCITE_V1_IMPORT("world_changes_read") int32_t calcite_v1_world_changes_read(ui
 /* Replaces the boxes of a world this plugin guards. The server refuses what a box denies by
  * itself, without calling the plugin, on every thread that ticks the world, and goes on doing so
  * if the plugin is disabled by a fault or its budget. The boxes hold from the next tick until
- * they're replaced or the plugin unloads; a reload keeps them. Among a plugin's boxes the highest
- * priority that says anything of a cause decides, and a refusal wins a tie; no plugin's box can
- * allow what another's refuses. The causes a box may name are 4 TNT, 5 creepers, 6 fireballs, 7
+ * they're replaced or the plugin unloads. A reload keeps them, and so does a restart: they're
+ * saved with the world and hold before its first tick. Those of a plugin that isn't there wait for
+ * it. Among a plugin's boxes the highest priority that says anything of a cause decides, and a
+ * refusal wins a tie; no plugin's box can allow what another's refuses. The causes a box may name
+ * are 2 what another plugin changes, 3 what a command changes, 4 TNT, 5 creepers, 6 fireballs, 7
  * the wither, 8 other explosions, 9 fire spreading, 10 fire burning blocks away, 11 lava lighting
  * fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17
  * falling blocks, 18 dispensers, 20 mobs, 21 growth, 22 grass, mushrooms and sculk spreading, 23
@@ -2527,21 +2531,25 @@ CALCITE_V1_IMPORT("world_changes_read") int32_t calcite_v1_world_changes_read(ui
  * a box refuses all but its members: 36 breaking blocks, hanging entities, stands and vehicles, 37
  * placing or altering them, 38 using doors, buttons, levers, beds and workstations, 39 opening
  * what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41 hurting
- * animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, and 44 pressure plates
- * and tripwires. An explosion a box refuses also leaves the item frames, paintings, stands,
- * vehicles and dropped items in it. Returns `bad_argument` for a malformed box or any other cause.
- * (ID 251)
+ * animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure plates and
+ * tripwires, 45 going into the box and 46 out of it, on foot, riding, through a portal or moved by
+ * another plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or chorus fruit
+ * from there or to there. A command's teleport, joining and respawning may always take a player
+ * in. Members are spared 2 and 3 as well, and no plugin's box stops that plugin. The last three
+ * are 50 a player hurt by a fall, 51 a player hurt by a mob, and 52 monsters spawning where other
+ * mobs may. An explosion a box refuses also leaves the item frames, paintings, stands, vehicles
+ * and dropped items in it. Returns `bad_argument` for a malformed box or any other cause. (ID 251)
  */
 CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
 /* Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with
  * the next tick, changes the blocks in the order given, at most `rate` in a tick, loads the chunks
  * it needs as it reaches them, and goes on if the plugin unloads. Blocks it replaces drop nothing,
- * whatever they hold. A block that isn't the expected one is left as it is and counted as a
- * conflict. Follow it, and get the rows that undo it, with `world_edit_read`. The server's changes
- * show the plugin and `actor` as their cause. An edit still running when the server stops isn't
- * finished later. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held
- * in the world, and `bad_argument` for malformed rows, an unknown block state or a height outside
- * the world. (ID 252)
+ * whatever they hold. A block that isn't the expected one, or that another plugin's box refuses,
+ * is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with
+ * `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit
+ * still running when the server stops isn't finished later. Returns `budget_exceeded` with 64 MiB
+ * of this plugin's edits and undo rows held in the world, and `bad_argument` for malformed rows,
+ * an unknown block state or a height outside the world. (ID 252)
  */
 CALCITE_V1_IMPORT("world_edit") int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
 /* How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the

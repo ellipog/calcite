@@ -23,7 +23,7 @@ pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
 pub const FN_COUNT: u32 = 256
 /// How many events the ABI defines.
-pub const EVENT_COUNT: u32 = 74
+pub const EVENT_COUNT: u32 = 75
 /// How many providers the ABI defines.
 pub const PROVIDER_COUNT: u32 = 15
 
@@ -1039,6 +1039,12 @@ pub const EVENT_PLAYER_EQUIPMENT_CHANGED: u32 = 72
 /// else that can be hit. A sweep and a stab ask once for each entity they meet. Cancelling leaves
 /// the entity as it is, with no damage, knockback or fire. Projectiles don't ask.
 pub const EVENT_PLAYER_ATTACK_ENTITY: u32 = 73
+/// The `player_boxes_changed` event. A player is in other tagged boxes of this plugin's own
+/// `world_guards_set` than a tick ago: they walked, rode, were teleported, changed worlds or
+/// joined, or the boxes themselves changed. Only the plugin whose boxes they are is told, once a
+/// tick at most, after the move. A player who leaves the server isn't told of as leaving boxes;
+/// `player_quit` is. To keep them in or out, refuse 45 or 46 in the box.
+pub const EVENT_PLAYER_BOXES_CHANGED: u32 = 74
 
 /// The `worldgen` provider. Chunk generation for a dimension, whole or by stage, on chunk worker
 /// threads. A replacement of one stage leaves the rest to vanilla.
@@ -5463,6 +5469,7 @@ pub fn event_info(id: u32) -> EventInfo? {
         71 => some(EventInfo { id: 71, name: "player_item_wear", scopes: 1, cancellable: false, feature: 0, since_minor: 6 }),
         72 => some(EventInfo { id: 72, name: "player_equipment_changed", scopes: 1, cancellable: false, feature: 0, since_minor: 7 }),
         73 => some(EventInfo { id: 73, name: "player_attack_entity", scopes: 1, cancellable: true, feature: 0, since_minor: 8 }),
+        74 => some(EventInfo { id: 74, name: "player_boxes_changed", scopes: 1, cancellable: false, feature: 0, since_minor: 8 }),
         _ => none,
     }
 }
@@ -5990,6 +5997,12 @@ pub fn event_field(id: u32, name: String) -> EventFieldInfo? {
             "entity" => some(EventFieldInfo { ty: "handle:entity", mutable: false, optional: false }),
             _ => none,
         },
+        74 => match name {
+            "player" => some(EventFieldInfo { ty: "handle:player", mutable: false, optional: false }),
+            "world" => some(EventFieldInfo { ty: "handle:world", mutable: false, optional: false }),
+            "change" => some(EventFieldInfo { ty: "nbt", mutable: false, optional: false }),
+            _ => none,
+        },
         _ => none,
     }
 }
@@ -6490,7 +6503,8 @@ pub interface HostV1 {
     /// for a position above or below the world, a state that isn't one or an unknown flag,
     /// `not_found` where its chunk isn't fully loaded, `budget_exceeded` past 32,768 blocks in one
     /// call, its services' included, and `wrong_phase` in a `mob_ai`, `combat` or `block_rules`
-    /// call or a permission provider's call.
+    /// call or a permission provider's call. Where another plugin's box refuses the change
+    /// (`world_guards_set`), the block stays as it is.
     fn block_set(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, state: u32, flags: u32) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -7804,9 +7818,11 @@ pub interface HostV1 {
     /// Replaces the boxes of a world this plugin guards. The server refuses what a box denies by
     /// itself, without calling the plugin, on every thread that ticks the world, and goes on doing
     /// so if the plugin is disabled by a fault or its budget. The boxes hold from the next tick
-    /// until they're replaced or the plugin unloads; a reload keeps them. Among a plugin's boxes
-    /// the highest priority that says anything of a cause decides, and a refusal wins a tie; no
-    /// plugin's box can allow what another's refuses. The causes a box may name are 4 TNT, 5
+    /// until they're replaced or the plugin unloads. A reload keeps them, and so does a restart:
+    /// they're saved with the world and hold before its first tick. Those of a plugin that isn't
+    /// there wait for it. Among a plugin's boxes the highest priority that says anything of a cause
+    /// decides, and a refusal wins a tie; no plugin's box can allow what another's refuses. The
+    /// causes a box may name are 2 what another plugin changes, 3 what a command changes, 4 TNT, 5
     /// creepers, 6 fireballs, 7 the wither, 8 other explosions, 9 fire spreading, 10 fire burning
     /// blocks away, 11 lava lighting fires, 12 lightning, 13 water, 14 lava, 15 lava or water
     /// turning to stone or ice, 16 pistons, 17 falling blocks, 18 dispensers, 20 mobs, 21 growth,
@@ -7819,9 +7835,15 @@ pub interface HostV1 {
     /// breaking blocks, hanging entities, stands and vehicles, 37 placing or altering them, 38
     /// using doors, buttons, levers, beds and workstations, 39 opening what holds items, though a
     /// lectern's book may be read, 40 using mobs and vehicles, 41 hurting animals, 42 hurting
-    /// monsters, 43 trampling farmland, turtle eggs and ice, and 44 pressure plates and tripwires.
-    /// An explosion a box refuses also leaves the item frames, paintings, stands, vehicles and
-    /// dropped items in it. Returns `bad_argument` for a malformed box or any other cause.
+    /// monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure plates and tripwires, 45
+    /// going into the box and 46 out of it, on foot, riding, through a portal or moved by another
+    /// plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or chorus fruit from
+    /// there or to there. A command's teleport, joining and respawning may always take a player in.
+    /// Members are spared 2 and 3 as well, and no plugin's box stops that plugin. The last three
+    /// are 50 a player hurt by a fall, 51 a player hurt by a mob, and 52 monsters spawning where
+    /// other mobs may. An explosion a box refuses also leaves the item frames, paintings, stands,
+    /// vehicles and dropped items in it. Returns `bad_argument` for a malformed box or any other
+    /// cause.
     fn world_guards_set(mut self, ctx: CtxToken, world: AbiHandle, boxes: List<u8>) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -7829,12 +7851,13 @@ pub interface HostV1 {
     /// Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts
     /// with the next tick, changes the blocks in the order given, at most `rate` in a tick, loads
     /// the chunks it needs as it reaches them, and goes on if the plugin unloads. Blocks it
-    /// replaces drop nothing, whatever they hold. A block that isn't the expected one is left as it
-    /// is and counted as a conflict. Follow it, and get the rows that undo it, with
-    /// `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit
-    /// still running when the server stops isn't finished later. Returns `budget_exceeded` with 64
-    /// MiB of this plugin's edits and undo rows held in the world, and `bad_argument` for malformed
-    /// rows, an unknown block state or a height outside the world.
+    /// replaces drop nothing, whatever they hold. A block that isn't the expected one, or that
+    /// another plugin's box refuses, is left as it is and counted as a conflict. Follow it, and get
+    /// the rows that undo it, with `world_edit_read`. The server's changes show the plugin and
+    /// `actor` as their cause. An edit still running when the server stops isn't finished later.
+    /// Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in the
+    /// world, and `bad_argument` for malformed rows, an unknown block state or a height outside the
+    /// world.
     fn world_edit(mut self, ctx: CtxToken, world: AbiHandle, flags: u32, rate: i32, actor_most: i64, actor_least: i64, rows: List<u8>, out: mut i64) -> i32 {
         return STATUS_UNSUPPORTED
     }

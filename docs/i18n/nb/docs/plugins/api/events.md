@@ -1114,3 +1114,17 @@ En spiller er i ferd med å slå en enhet innen rekkevidde med egen hånd: en mo
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Enheten, som også kan være en spiller. |
+
+## player_boxes_changed
+
+En spiller er i andre merkede bokser fra denne pluginens egen `world_guards_set` enn for en tick siden: de gikk, red, ble teleportert, byttet verden eller ble med, eller boksene selv ble endret. Bare pluginen som eier boksene, får vite det, høyst én gang per tick og etter flyttingen. At en spiller som forlater serveren går ut av bokser, fortelles ikke; det gjør `player_quit`. For å holde dem inne eller ute avviser du 45 eller 46 i boksen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 74 | 1.8 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen de er i nå, der boksene de gikk inn i er. |
+| `change` | `nbt` | nei | En compound med to heltallsmatriser av merker: `entered` og `left`. Boksene i `left` kan være i verdenen de var i før. |

@@ -3708,6 +3708,11 @@ pub struct PluginHost {
     pub guards: Map<u64, Shared<Guards>> = Map<u64, Shared<Guards>>()
     pub watches: Map<(String, u64), (u32, i64)> = Map<(String, u64), (u32, i64)>()
     pub protection: u64 = 0
+    /// The worlds whose guards changed since they were saved, and which plugin has set its own.
+    pub guards_changed: Set<u64> = Set<u64>()
+    guards_given: Set<(String, u64)> = Set<(String, u64)>()
+    /// The guards of plugins that aren't here, which guard nothing but are saved for their return.
+    guards_left: List<(u64, String, GuardSet)> = []
     pub changes_read: bool = false
     /// The edits queued since the last tick, and those to end.
     pub edits: List<(u64, EditJob)> = []
@@ -6434,7 +6439,11 @@ impl PluginHost {
                 }
             }
         }
-        for (world, boxes) in effects.guards { self.guard(id, world, boxes) }
+        for (world, boxes) in effects.guards {
+            self.guards_given.insert((id.copy(), world))
+            self.guards_changed.insert(world)
+            self.guard(id, world, boxes)
+        }
         for (world, job) in effects.edits { self.edits.push((world, job.copy())) }
         for (world, edit) in effects.edits_ended { self.edits_ended.push((world, id.copy(), edit)) }
     }
@@ -6444,6 +6453,24 @@ impl PluginHost {
         all.set(id.copy(), boxes.copy())
         if all.is_empty() { _ = self.guards.remove(world) } else { self.guards.insert(world, Shared(all)) }
         self.protection += 1
+    }
+
+    /// Puts back the guards `kept` was saved with in the world `world`, of each plugin here that
+    /// hasn't set them itself. Those of one that isn't here wait for it.
+    pub fn seed_guards(mut self, world: u64, kept: List<(String, GuardSet)>) {
+        for (id, boxes) in kept {
+            if self.guards_given.contains((id.copy(), world)) { continue }
+            if self.plugins.any(|p| p.manifest.id == id) { self.guard(id, world, boxes) } else { self.guards_left.push((world, id.copy(), boxes.copy())) }
+        }
+    }
+
+    /// What's to be saved of the guards of the world `world`.
+    pub fn saved_guards(self, world: u64) -> Tag {
+        var all = if let held = self.guards.find(world) { held.value.copy() } else { Guards() }
+        for (at, id, boxes) in self.guards_left {
+            if at == world { all.set(id.copy(), boxes.copy()) }
+        }
+        return all.pack()
     }
 
     // Stops keeping changes for the plugin `id`, disabled by a fault or its budget. It still
@@ -6459,6 +6486,8 @@ impl PluginHost {
     pub fn adopt_protection(mut self, old: PluginHost) {
         self.protection = old.protection + 1
         self.edit_serial = old.edit_serial
+        for world in old.guards_changed { self.guards_changed.insert(world) }
+        for key in old.guards_given { self.guards_given.insert(key.copy()) }
         for p in self.plugins {
             let id = p.manifest.id.copy()
             if not p.enabled { continue }
@@ -6475,6 +6504,12 @@ impl PluginHost {
             }
         }
         for (id, world, boxes) in kept { self.guard(id, world, boxes) }
+        for (world, id, boxes) in old.guards_left { self.seed_guards(world, [(id.copy(), boxes.copy())]) }
+        for (world, held) in old.guards {
+            for id in held.value.plugins() {
+                if not self.plugins.any(|p| p.manifest.id == id) { self.guards_left.push((world, id.copy(), held.value.set_of(id))) }
+            }
+        }
     }
 
     // Remove only the retiring instance. Failed reloads leave its queue untouched.

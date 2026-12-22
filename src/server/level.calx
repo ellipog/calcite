@@ -101,10 +101,10 @@ import world.level_queue.{LevelQueue, QueueEntry}
 import server.rays.{Reach as RayReach, Terrain as RayTerrain, TerrainView as RayTerrainView}
 import server.ray_work.{ColumnNow, ColumnWords}
 import world.anti_xray.{AntiXray, Band as XrayBand, COVERS, Config as XrayConfig, FAKEABLE, FAKE_REACH, FIELD_TRACED, GROUND, HIDES, IN_FIELD, NEAR as XRAY_NEAR, Scratch as XrayScratch, Setup as XraySetup, SkyLight, TRACED, TRACED_TAGS, UNCOVER_REACH, VEIN_SIDES, dark_kept as xray_dark_kept, kind_of as xray_kind, scatter_table}
-import world.change_log.{CHANGE_BLOCK, CHANGE_ITEM_GONE, Change, ChangeCause, ChangeLog, ItemNote, data_changes}
+import world.change_log.{CHANGE_BLOCK, CHANGE_ENTITY_PUT, CHANGE_ITEM_GONE, Change, ChangeCause, ChangeLog, ItemNote, data_changes}
 import world.edits.{Edits}
-import world.guards.{GuardBox, GuardSet, Guards}
-import world.world_causes.{CAUSE_DECAY, CAUSE_DISPENSER, CAUSE_FALLING, CAUSE_FLUID_FORM, CAUSE_FREEZE, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LAVA_FLOW, CAUSE_LIGHTNING, CAUSE_MELT, CAUSE_MOB, CAUSE_OTHER, CAUSE_PISTON, CAUSE_SOIL, CAUSE_SPREAD, CAUSE_WATER_FLOW, CAUSE_WEATHERING, cause_bit, refused_on_write}
+import world.guards.{Doer, GuardBox, GuardSet, Guards}
+import world.world_causes.{ACT_BUILD, CAUSE_COMMAND, CAUSE_DECAY, CAUSE_DISPENSER, CAUSE_FALLING, CAUSE_FLUID_FORM, CAUSE_FREEZE, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LAVA_FLOW, CAUSE_LIGHTNING, CAUSE_MELT, CAUSE_MOB, CAUSE_OTHER, CAUSE_PISTON, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_SOIL, CAUSE_SPREAD, CAUSE_WATER_FLOW, CAUSE_WEATHERING, cause_bit, refused_on_write}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, PathCalls, ReadStamp, TravelCalls, facing_steps, lid_grown}
 import world.living_view.{LivingView}
@@ -4478,6 +4478,9 @@ pub struct Level {
     pub edits: Edits = Edits()
     // Whether causes are kept track of, for either.
     pub causing: bool = false
+    // Whether each block a player or a dispenser changes now is theirs to answer for, as bone meal
+    // grows a tree into another's place.
+    asks_writes: bool = false
     // The block entities changing now, by their packed places, each as it was, in the order they
     // began to change.
     data_was: Map<i64, DataWas> = Map<i64, DataWas>()
@@ -6478,10 +6481,11 @@ impl Level {
     }
 
     /// Starts or stops keeping what changes.
-    pub fn watch_changes(mut self, on: bool, data: bool, items: bool) {
+    pub fn watch_changes(mut self, on: bool, data: bool, items: bool, placed: bool = false) {
         self.settle_changes()
         self.changes.watch(on)
         self.changes.items = on and items
+        self.changes.placed = on and placed
         self.changes.data = on and data
         self.causing = self.changes.on or self.guards != none
     }
@@ -6535,22 +6539,46 @@ impl Level {
     pub fn note_items(mut self, notes: List<ItemNote>) {
         for n in notes {
             var note = n.copy()
-            if note.what == CHANGE_ITEM_GONE and note.cause.kind == CAUSE_OTHER { note.cause = self.changes.cause.copy() }
+            if (note.what == CHANGE_ITEM_GONE or note.what >= CHANGE_ENTITY_PUT) and note.cause.kind == CAUSE_OTHER { note.cause = self.changes.cause.copy() }
             self.changes.record_item(note, self.game_time)
         }
     }
 
     /// Whether a guard refuses `cause` changing the block at `x`, `y`, `z`, coming from `from`.
-    pub fn guarded(self, cause: i32, x: i32, y: i32, z: i32, from: (i32, i32, i32)?) -> bool {
+    pub fn guarded(self, cause: i32, x: i32, y: i32, z: i32, from: (i32, i32, i32)?, mob: i32 = -1) -> bool {
         let guards = self.guards else return false
-        return guards.value.refuse(cause, x, y, z, from)
+        return guards.value.refuse(cause, x, y, z, from, mob)
     }
 
     /// The message for the player `who`, empty for none, where a guard refuses them the act `act`
     /// on the block at `x`, `y`, `z`.
-    pub fn refuse_player(self, act: i32, x: i32, y: i32, z: i32, who: (i64, i64)?) -> String? {
+    pub fn refuse_player(self, act: i32, x: i32, y: i32, z: i32, who: (i64, i64)?, from: (i32, i32, i32)? = none, plugin: String = "") -> String? {
         let guards = self.guards else return none
-        return guards.value.refuse_player(act, x, y, z, who)
+        return guards.value.refuse_player(act, x, y, z, who, from, plugin)
+    }
+
+    /// Whether a guard refuses the plugin or the command the level is changed by now the block at
+    /// `x`, `y`, `z`, with what it holds and its biome.
+    pub fn change_guarded(self, x: i32, y: i32, z: i32) -> bool {
+        let guards = self.guards else return false
+        let kind = self.changes.cause.kind
+        if (kind != CAUSE_PLUGIN and kind != CAUSE_COMMAND) or guards.value.idle(kind) { return false }
+        return guards.value.refuse_change(kind, x, y, z, Doer { plugin: self.changes.cause.plugin.copy(), who: self.changes.cause.actor })
+    }
+
+    // `change_guarded` of the biome cell from `x`, `y`, `z` up, by any of its corners.
+    pub fn cell_guarded(self, x: i32, y: i32, z: i32) -> bool {
+        for i in 0..8 {
+            if self.change_guarded(x + (i & 1) * 3, y + (i >> 1 & 1) * 3, z + (i >> 2) * 3) { return true }
+        }
+        return false
+    }
+
+    /// Whether anything a plugin or a command changes now may be refused.
+    pub fn change_asked(self) -> bool {
+        let guards = self.guards else return false
+        let kind = self.changes.cause.kind
+        return (kind == CAUSE_PLUGIN or kind == CAUSE_COMMAND) and not guards.value.idle(kind)
     }
 
     /// Whether no guard here refuses `cause` anywhere.
@@ -6564,6 +6592,11 @@ impl Level {
     fn write_refused(self, x: i32, y: i32, z: i32) -> bool {
         if self.guards == none { return false }
         let kind = self.changes.cause.kind
+        if kind == CAUSE_PLUGIN or kind == CAUSE_COMMAND { return self.change_guarded(x, y, z) }
+        if self.asks_writes {
+            if kind == CAUSE_PLAYER { return self.refuse_player(ACT_BUILD, x, y, z, self.changes.cause.actor) != none }
+            if kind == CAUSE_DISPENSER { return self.guarded(kind, x, y, z, self.changes.cause.from) }
+        }
         if not refused_on_write(kind) { return false }
         let from = self.changes.cause.from
         // A bolt or a mob over the block isn't the block's own tick.
@@ -13666,6 +13699,7 @@ impl Level {
         let some_env = self.env.copy()
         let shared = some_env else return false
         let Env { facts: f, .. } = shared.value
+        if self.causing and self.change_guarded(x, y, z) { return false }
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
         // Loaded from its input, its vibration's particle's sent again, as its codec reads it (CAL-275).
@@ -19048,6 +19082,7 @@ impl Level {
         let some_env = self.env.copy()
         let shared = some_env else return false
         let Env { facts: f, .. } = shared.value
+        if self.causing and self.change_guarded(x, y, z) { return false }
         let loot = self.world_loot() else return false
         match set_container_slot(f, mut self, x, y, z, slot, stack, loot.value) {
             ok(took) => return took,
@@ -26321,7 +26356,21 @@ impl Level {
         }
         let li = self.columns.live_idx[k]
         let count = if let table = self.table { table.biome_count() } else { 0u32 }
-        let n = self.columns.live_chunks[li].fill_biomes(pos.x, pos.z, min, max, biome, takes, registry_size: count)
+        var n = 0
+        if self.change_asked() {
+            // Each cell by itself, those refused left as they are.
+            for qy in (min.1 >> 2)..(max.1 >> 2) + 1 {
+                for qz in ((min.2 >> 2).max(pos.z * 4))..((max.2 >> 2) + 1).min(pos.z * 4 + 4) {
+                    for qx in ((min.0 >> 2).max(pos.x * 4))..((max.0 >> 2) + 1).min(pos.x * 4 + 4) {
+                        let (x, y, z) = (qx * 4, qy * 4, qz * 4)
+                        if self.cell_guarded(x, y, z) { continue }
+                        n += self.columns.live_chunks[li].fill_biomes(pos.x, pos.z, (x.max(min.0), y.max(min.1), z.max(min.2)), ((x + 3).min(max.0), (y + 3).min(max.1), (z + 3).min(max.2)), biome, takes.copy(), registry_size: count)
+                    }
+                }
+            }
+        } else {
+            n = self.columns.live_chunks[li].fill_biomes(pos.x, pos.z, min, max, biome, takes, registry_size: count)
+        }
         _ = self.packets.remove(k)
         if n > 0 {
             self.columns.non_flat_biomes = true
@@ -26523,10 +26572,17 @@ impl Level {
         return some(biomes)
     }
 
-    pub fn replace_plugin_biomes(mut self, pos: ChunkPos, y: i32, biomes: List<u32>) -> bool {
+    pub fn replace_plugin_biomes(mut self, pos: ChunkPos, y: i32, given: List<u32>) -> bool {
         let (low, high) = self.build_height()
         if y < low or y >= high { return false }
         let before = self.plugin_section_biomes(pos, y) else return false
+        var biomes = given.copy()
+        if self.change_asked() {
+            for i in 0..64 {
+                let k = usize.wrap(i)
+                if biomes[k] != before[k] and self.cell_guarded(pos.x * 16 + (i & 3) * 4, y + (i >> 4) * 4, pos.z * 16 + (i >> 2 & 3) * 4) { biomes[k] = before[k] }
+            }
+        }
         if before == biomes { return false }
         let k = pos.pack()
         if not self.made_live(k) { return false }
@@ -27532,6 +27588,7 @@ impl Level {
         }
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
         let k = pos.pack()
+        if self.causing and self.write_refused(x, y, z) { return false }
         if not (row.valid and row.k == k and self.table != none and self.read_cache_hit(k, READ_FULL, true)) {
             self.ask_chunk(pos)
             if not self.full(pos) or self.table == none {
@@ -35570,20 +35627,24 @@ impl BlockLevel for Level {
             }
         }
         let ticks = self.meal_ticks.take() else return false
+        let asked = self.ask_writes(true)
         let used = match grow_crop(e, ticks, mut self, x, y, z) {
             ok(Meal.Used) => true,
             ok(Meal.No) => match grow_water_plant(e, ticks, mut self, x, y, z, none) {
                 ok(g) => g,
                 err(thrown) => {
+                    self.asks_writes = asked
                     self.meal_ticks = some(ticks)
                     fail thrown
                 },
             },
             err(thrown) => {
+                self.asks_writes = asked
                 self.meal_ticks = some(ticks)
                 fail thrown
             },
         }
+        self.asks_writes = asked
         self.meal_ticks = some(ticks)
         return used
     }
@@ -35989,6 +36050,12 @@ impl BlockLevel for Level {
 
     fn change_refused(self, x: i32, y: i32, z: i32) -> bool {
         return self.causing and self.write_refused(x, y, z)
+    }
+
+    fn ask_writes(mut self, on: bool) -> bool {
+        let was = self.asks_writes
+        self.asks_writes = on
+        return was
     }
 
     fn recause(mut self, kind: i32) -> i32 {

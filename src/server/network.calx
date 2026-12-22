@@ -74,6 +74,7 @@ import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN}
 import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
+import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
 import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
@@ -425,10 +426,10 @@ import world.villager_brain.{ALL_ACQUIRABLE_JOBS}
 import world.portal.{Heights, PortalSite, Rect, exit_target, free_position, largest_rectangle, largest_rectangle_reading, portal_site, portal_site_reading, relative_position}
 import world.path_finder.{Node as PathNode}
 import world.pos.{BlockPos, ChunkPos}
-import world.change_log.{CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote}
+import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote}
 import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, ROW_ADD, ROW_BIOME, ROW_REMOVE, row_at}
-import world.guards.{Guards}
-import world.world_causes.{ACT_BREAK, ACT_BUILD, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_MOB_SPAWN, ACT_OPEN, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
+import world.guards.{Guards, guards_id, load_guards}
+import world.world_causes.{ACT_BREAK, ACT_BUILD, ACT_HURT_ANIMAL, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_WARP, ACT_USE, ACT_USE_ENTITY, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
 import plugin.abi_v1.{EVENT_EXPLOSION}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
@@ -4102,6 +4103,12 @@ struct Player {
     // next landing throws up a smash's dust, `spawnExtraParticlesOnFall`.
     impulse_grace: i32 = 0
     impulse_at: (f64, f64, f64)? = none
+    // Where a guard last let them be, as their tick ended, and whether they rode then; and the
+    // tagged boxes they were in, by the guards their level had, for `mind_boxes`.
+    let_at: (usize, f64, f64, f64)? = none
+    rode: bool = false
+    boxes_as: u64 = 0
+    in_boxes: List<(String, List<u32>)> = []
     extra_fall_particles: bool = false
     // Where their bad omen was taken in, `raidOmenPosition`, saved as `raid_omen_position`, the
     // raid omen's raid to start there (CAL-167).
@@ -9973,6 +9980,8 @@ pub struct Network {
     // to be full, which vanilla's are as the chunk's promoted, `postLoadProtoChunk`, before it can
     // be ready to send; so they pair with whoever's view has it as it isn't sent yet (D589).
     coming_full: (usize, i64)? = none
+    // Whether what comes into a level now was in it already, saved with its chunk.
+    arriving: bool = false
     // The level whose players what a chunk's generation made doesn't pair with as it's added, to
     // pair in its sections' order after, `pair_added` (CAL-1392).
     pairs_held: usize? = none
@@ -12762,11 +12771,12 @@ impl Network {
     /// as `applyInitialSettings` sets it up, each level's random is seeded, and each level that
     /// can have weather has its rain and thunder as `prepareWeather` sets them.
     pub fn set_world_state(mut self, state: own WorldState) {
-        let WorldState { weather: weather, clocks: clocks, borders: given_borders, dimension_settings: dimension_settings, advance_time: advance_time, advance_weather: weather_on, pause_when_empty: pause_when_empty, max_world_size: max_world_size, max_chained: max_chained, water_source_conversion: water_converts, lava_source_conversion: lava_converts, seeds: given_seeds, spawn_rules: spawn_rules, random_tick_speed: random_tick_speed, fire_spread_radius: fire_spread_radius, max_snow: max_snow, natural_regeneration: natural_regeneration, cramming: cramming, sleeping_percentage: sleeping_percentage, max_block_modifications: max_block_modifications, trader: trader, trader_seed: trader_seed, tickets: given_tickets, sequences: sequences, block_drops: block_drops, mob_griefing: mob_griefing, mob_drops: mob_drops, entity_drops: entity_drops, damage_rules: damage_rules, movement_check: movement_check, allow_flight: allow_flight, portal_delay: portal_delay, portal_creative_delay: portal_creative_delay, nether_portals: nether_portals, pearls_vanish: pearls_vanish, global_sounds: global_sounds, keep_inventory: keep_inventory, show_death_messages: show_death_messages, show_advancement_messages: show_advancement_messages, pvp: pvp, locator_bar: locator_bar, universal_anger: universal_anger, forgive_dead_players: forgive_dead_players, projectiles_can_break_blocks: projectiles_can_break_blocks, explosions: explosion_rules, scoreboard: scoreboard, scheduled: scheduled, boss_bars: boss_bars, fights: given_fights, game_rules: game_rules, stopwatches: stopwatches, raids: given_raids, raid_seeds: raid_seeds } = state
+        let WorldState { weather: weather, clocks: clocks, borders: given_borders, dimension_settings: dimension_settings, advance_time: advance_time, advance_weather: weather_on, pause_when_empty: pause_when_empty, max_world_size: max_world_size, max_chained: max_chained, water_source_conversion: water_converts, lava_source_conversion: lava_converts, seeds: given_seeds, spawn_rules: spawn_rules, random_tick_speed: random_tick_speed, fire_spread_radius: fire_spread_radius, max_snow: max_snow, natural_regeneration: natural_regeneration, cramming: cramming, sleeping_percentage: sleeping_percentage, max_block_modifications: max_block_modifications, trader: trader, trader_seed: trader_seed, tickets: given_tickets, sequences: sequences, block_drops: block_drops, mob_griefing: mob_griefing, mob_drops: mob_drops, entity_drops: entity_drops, damage_rules: damage_rules, movement_check: movement_check, allow_flight: allow_flight, portal_delay: portal_delay, portal_creative_delay: portal_creative_delay, nether_portals: nether_portals, pearls_vanish: pearls_vanish, global_sounds: global_sounds, keep_inventory: keep_inventory, show_death_messages: show_death_messages, show_advancement_messages: show_advancement_messages, pvp: pvp, locator_bar: locator_bar, universal_anger: universal_anger, forgive_dead_players: forgive_dead_players, projectiles_can_break_blocks: projectiles_can_break_blocks, explosions: explosion_rules, scoreboard: scoreboard, scheduled: scheduled, boss_bars: boss_bars, fights: given_fights, game_rules: game_rules, stopwatches: stopwatches, guards: given_guards, raids: given_raids, raid_seeds: raid_seeds } = state
         var borders = given_borders
         var seeds = given_seeds
         var fights = given_fights
         var raids = given_raids
+        var guards = given_guards
         self.world.weather = weather
         self.world.clocks = clocks
         self.world.game_rules = game_rules
@@ -12823,6 +12833,8 @@ impl Network {
             if self.world.dims[d].dragon_fight {
                 self.world.dims[d].fight = some(fight ?? DragonFight())
             }
+            // What plugins guard in it, as they left it, for `seed_guards`.
+            if not guards.is_empty() { self.world.dims[d].guards = guards.remove(0) }
             // Its raids, as it saved them or fresh (CAL-170).
             self.world.dims[d].raids = if raids.is_empty() { Raids.fresh() } else { raids.remove(0) }
             if not tickets.is_empty() {
@@ -15441,6 +15453,11 @@ impl Network {
 
     fn save_dimension_in(mut self, saving: mut Saving, d: usize) {
         if d < self.world.dims.len() {
+            if let packed = self.guards_to_save(d) {
+                let world = self.guards_world(d)
+                if let driver = mut self.driver.value { driver.host.guards_changed.remove(world) }
+                saving.save(Save.DimensionData(self.world.dims[d].id.copy(), guards_id(), packed))
+            }
             // Its raids, where they've changed or are new (CAL-170).
             if self.world.dims[d].raids.dirty {
                 self.world.dims[d].raids.dirty = false
@@ -16167,6 +16184,7 @@ impl Network {
         }
         for d in 0..self.world.dims.len() {
             let dim = self.world.dims[d].id.copy()
+            if let packed = self.guards_to_save(d) { out.push(Save.DimensionData(dim.copy(), guards_id(), packed)) }
             if self.world.dims[d].raids.dirty {
                 out.push(Save.DimensionData(dim.copy(), raids_id(), self.world.dims[d].raids.pack()))
             }
@@ -27425,7 +27443,11 @@ impl Network {
     fn siege_zombie(mut self, d: usize, players: own List<SpawnerPlayer>, random: mut TapedRandom) {
         let (x, y, z) = self.world.spawners.siege_place()
         let (fx, fy, fz) = self.siege_spot(d, players.copy(), x, y, z, mut random) else return
-        if self.levels[d].guarded(ACT_MOB_SPAWN, mth_floor(fx), mth_floor(fy), mth_floor(fz), none) { return }
+        if self.levels[d].guards != none {
+            let mob = self.entity_type("minecraft:zombie")
+            let (gx, gy, gz) = (mth_floor(fx), mth_floor(fy), mth_floor(fz))
+            if self.levels[d].guarded(ACT_MOB_SPAWN, gx, gy, gz, none, mob) or self.levels[d].guarded(ACT_MONSTER_SPAWN, gx, gy, gz, none, mob) { return }
+        }
         let local = self.difficulty_at(d, 0, 0, 0)
         let o = Occasion { monsters: self.enemies_in(d), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, event: true, game_time: self.levels[d].game_time }
         var maker = self.mob_making(d)
@@ -33850,6 +33872,7 @@ impl Network {
             let view = self.plugin_snapshot()
             self.publish_plugin_services(view)
         }
+        self.seed_guards()
     }
 
     fn refresh_commands(mut self, slot: usize, attempt: String? = none, suggesting: bool = false, polling: bool = false) {
@@ -34990,9 +35013,37 @@ impl Network {
         self.combat_calls = 0
     }
 
+    // The handle plugins' guards of the level `d` go by.
+    fn guards_world(self, d: usize) -> u64 {
+        return self.plugin_world_handle(d)
+    }
+
+    // What's to be saved of what plugins guard in the level `d`, where they changed it since.
+    fn guards_to_save(self, d: usize) -> Tag? {
+        let driver = self.driver.value else return none
+        let world = self.guards_world(d)
+        if not driver.host.guards_changed.contains(world) { return none }
+        return some(driver.host.saved_guards(world))
+    }
+
+    // Gives each plugin that's here, running or not, the guards it left in the worlds as they were
+    // saved, but where it has set them since. One that's gone lets go of its own.
+    fn seed_guards(mut self) {
+        for d in 0..self.world.dims.len() {
+            if self.world.dims[d].guards.is_empty() or d >= self.levels.len() { continue }
+            let world = self.guards_world(d)
+            let kept = self.world.dims[d].guards.copy()
+            if let driver = mut self.driver.value {
+                self.world.dims[d].guards.clear()
+                driver.host.seed_guards(world, kept)
+            }
+        }
+    }
+
     // The guards and watches plugins changed since the last frame, set in every level, and the
     // changes every watcher has read forgotten.
     fn frame_protection(mut self) {
+        self.seed_guards()
         var version = 0u64
         var caught_up = false
         if let driver = mut self.driver.value {
@@ -35016,12 +35067,27 @@ impl Network {
                 }
             }
             if stale {
+                let numbered = if let held = guards { some(self.numbered(held.copy())) } else { none }
+                guards = numbered
                 self.levels[d].protected_as = version
                 self.levels[d].set_guards(guards)
-                self.levels[d].watch_changes(kinds != 0, kinds & 2 != 0, kinds & 4 != 0)
+                self.levels[d].watch_changes(kinds != 0, kinds & 2 != 0, kinds & 4 != 0, kinds & 8 != 0)
             }
             if kinds != 0 and least > 0 { self.levels[d].changes.trim(least) }
         }
+    }
+
+    // `given` with the mobs its boxes name numbered as this server's registry has them.
+    fn numbered(mut self, given: Shared<Guards>) -> Shared<Guards> {
+        let named = given.value.mobs_named()
+        if named.is_empty() or not self.items_ready() { return given.copy() }
+        let codecs = self.items.take() else return given.copy()
+        var ids = Map<String, i32>()
+        for kind in named { if let id = codecs.builtin_id("entity_type", kind) { ids.insert(kind.copy(), id) } }
+        self.items = some(codecs)
+        var guards = given.value.copy()
+        guards.number(ids)
+        return Shared(guards)
     }
 
     // What a level's block updates ask plugins' `block_rules` claims, as a tick starts, before its
@@ -36294,12 +36360,12 @@ impl Network {
         return self.slot_event_with_inventory(slot, event, fields, sent, none, client, owner)
     }
 
-    fn client_player_event(mut self, con: mut Connection, event: u32, fields: own JavaHashMap<String, Tag>, drop_slots: u64 = 0) -> EventOutcome {
+    fn client_player_event(mut self, con: mut Connection, event: u32, fields: own JavaHashMap<String, Tag>, drop_slots: u64 = 0, owner: String? = none) -> EventOutcome {
         let lent = self.lend_player(con)
         if not lent { return missed_player_event(event) }
         var input = fields
         input.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
-        let outcome = self.slot_event_with_inventory(con.conn.slot(), event, input, true, none, drop_slots: drop_slots)
+        let outcome = self.slot_event_with_inventory(con.conn.slot(), event, input, true, none, owner: owner, drop_slots: drop_slots)
         self.take_lent(mut con, lent)
         return outcome
     }
@@ -38393,6 +38459,7 @@ impl Network {
         }
         self.logs.extend(lines)
         lines = []
+        if let data = self.dynamic_saved(files, guards_id(), mut lines) { dim.guards = load_guards(data) }
         if let data = self.dynamic_saved(files, raids_id(), mut lines) { dim.raids = Raids.load(data, mut lines, mut self.world.raid_seeds) }
         self.logs.extend(lines)
         return wanted
@@ -38937,7 +39004,8 @@ impl Network {
         for (owner, raw, to, epoch, levels) in pending {
             if not self.plugin_enabled(owner) { continue }
             if levels > 0 and not self.travel_authorized(owner, epoch) { continue }
-            self.plugin_handoff(raw, to, if levels > 0 { some((owner, epoch, levels)) } else { none })
+            let name = self.plugin_named(owner)
+            self.plugin_handoff(raw, to, if levels > 0 { some((owner, epoch, levels)) } else { none }, name)
         }
     }
 
@@ -38946,7 +39014,7 @@ impl Network {
         return driver.host.can_charge_travel(owner, epoch)
     }
 
-    fn plugin_handoff(mut self, raw: u64, to: PluginLocation, charge: (usize, u64, i32)? = none) {
+    fn plugin_handoff(mut self, raw: u64, to: PluginLocation, charge: (usize, u64, i32)? = none, plugin: String = "") {
         let d = self.plugin_world_slot(to.world) else return
         let slot = self.plugin_teleport_slot(raw) else return
         let bounds = if let cx_cb_29251 = self.connections[slot] {
@@ -38970,14 +39038,21 @@ impl Network {
         }
         if not self.read_area_now(d, x0, z0, x1, z1) or not self.area_full(d, x0, z0, x1, z1) { return }
         // The main-thread pass can process a disconnect, so resolve the slot again.
-        self.plugin_teleport(raw, to, charge)
+        self.plugin_teleport(raw, to, charge, plugin)
     }
 
-    fn plugin_teleport(mut self, raw: u64, to: PluginLocation, charge: (usize, u64, i32)? = none) {
+    fn plugin_teleport(mut self, raw: u64, to: PluginLocation, charge: (usize, u64, i32)? = none, plugin: String = "") {
         let slot = self.plugin_teleport_slot(raw) else return
         if self.connections[slot]!.value!.player.waiting_for_respawn { return }
         let d = self.plugin_world_slot(to.world) else return
-        if let err(_) = self.perform_teleport(slot, d, to.x, to.y, to.z, 0, to.yaw, to.pitch, none, false, true, cause: TELEPORT_CAUSE_PLUGIN, charge: charge) { return }
+        if let err(_) = self.perform_teleport(slot, d, to.x, to.y, to.z, 0, to.yaw, to.pitch, none, false, true, cause: TELEPORT_CAUSE_PLUGIN, charge: charge, plugin: plugin) { return }
+    }
+
+    fn plugin_named(self, owner: usize) -> String {
+        if let driver = self.driver.value {
+            if owner < driver.host.plugins.len() { return driver.host.plugins[owner].manifest.id.copy() }
+        }
+        return String()
     }
 
     fn plugin_teleport_slot(self, raw: u64) -> usize? {
@@ -39106,10 +39181,14 @@ impl Network {
                 self.refresh_prefix(mut c, rank, had)
                 self.put_conn(slot, c)
             },
-            PlayerChange.Teleport(raw, to) => self.plugin_teleport(raw, to),
+            PlayerChange.Teleport(raw, to) => {
+                let name = self.plugin_named(owner)
+                self.plugin_teleport(raw, to, plugin: name)
+            },
             PlayerChange.TeleportCost(raw, to, epoch, levels) => {
                 if not self.travel_authorized(owner, epoch) { return }
-                self.plugin_teleport(raw, to, some((owner, epoch, levels)))
+                let name = self.plugin_named(owner)
+                self.plugin_teleport(raw, to, some((owner, epoch, levels)), name)
             },
             PlayerChange.Handoff(raw, to) => {
                 if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, 0, 0)) }
@@ -45330,7 +45409,7 @@ impl Network {
             self.items = some(taken)
             accepted
         }
-        if self.plugins_listen(EVENT_ITEM_DROP) and not self.allow_menu_throws(mut con, mut fx) {
+        if self.drops_asked(con) and not self.allow_menu_throws(mut con, mut fx) {
             self.correct_drop(mut con, true)
             return true
         }
@@ -47405,7 +47484,7 @@ impl Network {
             con.player.container = some(open)
             return true
         }
-        let watched = (input == THROW or input == SWAP or slot == OUTSIDE) and self.plugins_listen(EVENT_ITEM_DROP)
+        let watched = (input == THROW or input == SWAP or slot == OUTSIDE) and self.drops_asked(con)
         let crafting = slot == 0 and open.opening.kind == CRAFTING_MENU and self.watches_crafts() and open.menu.used != none
         if watched or crafting { con.player.container = some(open.copy()) }
         open.menu.suppress()
@@ -47531,7 +47610,7 @@ impl Network {
             if thrown_chain == none {
                 break
             }
-            if self.plugins_listen(EVENT_ITEM_DROP) and not self.allow_menu_throws(mut con, mut next_fx) {
+            if self.drops_asked(con) and not self.allow_menu_throws(mut con, mut next_fx) {
                 self.correct_drop(mut con, true)
                 return true
             }
@@ -49488,7 +49567,7 @@ impl Network {
                 con.player.drop_spam.increment()
                 if let s = stack {
                     // This packet creates a stack. A refusal must not credit one to a slot.
-                    if self.plugins_listen(EVENT_ITEM_DROP) {
+                    if self.drops_asked(con) {
                         let offered = self.offered_drop(mut con, s, 0) else return true
                         self.drop_item(mut con, offered, true, false)
                     } else {
@@ -50402,6 +50481,7 @@ impl Network {
         if self.vehicle_tick(mut con) {
             return none
         }
+        self.mind_boxes(mut con)
         let alive = self.keep_alive(mut con, now)
         con.player.chat_spam.tick()
         con.player.command_spam.tick()
@@ -65722,7 +65802,7 @@ impl Network {
                 },
             }
         }
-        if place.guarded(bx, by, bz) { ruled = some(false) }
+        if place.guarded(bx, by, bz, n.types[usize.wrap(type_id)].category == MONSTER, type_id) { ruled = some(false) }
         let allowed = ruled else {
             self.levels[d].give_back_random(random)
             self.world.natural = some(n)
@@ -82882,6 +82962,7 @@ impl Network {
         if let all = mut held.value {
             if d < self.levels.len() {
                 all.list.noting = self.levels[d].changes.items
+                all.list.noting_placed = self.levels[d].changes.placed
                 if not all.list.item_notes.is_empty() { self.levels[d].note_items(all.list.take_item_notes()) }
             }
         }
@@ -83787,6 +83868,7 @@ impl Network {
         }
         if d < self.levels.len() {
             all.list.noting = self.levels[d].changes.items
+            all.list.noting_placed = self.levels[d].changes.placed
             if not all.list.item_notes.is_empty() { self.levels[d].note_items(all.list.take_item_notes()) }
         }
         self.crossbow_sounds = all.list.crossbow_sounds
@@ -86675,6 +86757,7 @@ impl Network {
             self.put_entities(d, now)
             return
         }
+        self.arriving = true
         match got {
             ReadEntity.Item(e) => self.add_item(d, e.copy(), none),
             ReadEntity.Orb(o) => self.add_orb(d, o.copy(), none),
@@ -86699,6 +86782,7 @@ impl Network {
             ReadEntity.Custom(c) => self.add_custom(d, c.copy()),
             ReadEntity.Kept(_) => {},
         }
+        self.arriving = false
     }
 
     // How many IDs vanilla's `loadEntityRecursive` draws for the entity `tag` saves, which
@@ -89386,6 +89470,7 @@ impl Network {
             es.trackers.insert(id, tr)
         }
         es.list.add_boat(boat)
+        if not self.arriving { es.list.note_placed(id, CHANGE_ENTITY_PUT) }
         self.put_entities(d, es)
     }
 
@@ -89421,6 +89506,7 @@ impl Network {
             es.trackers.insert(id, tr)
         }
         es.list.add_cart(boat)
+        if not self.arriving { es.list.note_placed(id, CHANGE_ENTITY_PUT) }
         self.put_entities(d, es)
     }
 
@@ -91330,6 +91416,7 @@ impl Network {
         es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_hanging(hanging)
+        if not self.arriving { es.list.note_placed(id, CHANGE_ENTITY_PUT) }
         self.put_entities(d, es)
     }
 
@@ -91359,6 +91446,7 @@ impl Network {
         es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_hanging(hanging)
+        if not self.arriving { es.list.note_placed(id, CHANGE_ENTITY_PUT) }
         self.put_entities(d, es)
     }
 
@@ -93237,6 +93325,7 @@ impl Network {
         es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_crystal(crystal)
+        if not self.arriving { es.list.note_placed(id, CHANGE_ENTITY_PUT) }
         self.put_entities(d, es)
     }
 
@@ -93263,6 +93352,7 @@ impl Network {
         es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_crystal(crystal)
+        if not self.arriving { es.list.note_placed(id, CHANGE_ENTITY_PUT) }
         self.put_entities(d, es)
     }
 
@@ -93286,6 +93376,7 @@ impl Network {
         es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_stand(stand)
+        if not self.arriving { es.list.note_placed(id, CHANGE_ENTITY_PUT) }
         self.put_entities(d, es)
     }
 
@@ -93974,7 +94065,13 @@ impl Network {
             return
         }
         var pickup_writes = false
+        let asked = not self.levels[d].guards_idle(ACT_PICK_UP)
         for id in found {
+            if asked and not orbs.contains(id) and not mobs.contains(id) {
+                if let (x, y, z) = self.entities[d]!.value!.list.place(id) {
+                    if self.kept_from(con, ACT_PICK_UP, mth_floor(x), mth_floor(y), mth_floor(z)) { continue }
+                }
+            }
             if arrows.contains(id) {
                 self.touch_arrow(mut con, id)
             } else if mobs.contains(id) {
@@ -96900,6 +96997,8 @@ impl Network {
             let edited = self.teleport_event(mut con, exit.to, exit.x, exit.y, exit.z, TELEPORT_CAUSE_PORTAL, client) else return
             edited
         } else { original }
+        let here = (con.player.x, con.player.y, con.player.z)
+        if self.kept_in_place(mut con, here, to, (x, y, z)) { return }
         let found = if (to, x, y, z) == original { exit.found } else { none }
         let from = con.player.dim
         let changed = self.change_dimension_core(mut con, to, x, y, z, exit.y_rot, 0.0f32, 504, client)
@@ -97075,6 +97174,8 @@ impl Network {
             let edited = self.teleport_event(mut con, d, original.1, original.2, original.3, TELEPORT_CAUSE_PORTAL, 0) else return
             edited
         } else { original }
+        let here = (con.player.x, con.player.y, con.player.z)
+        if self.kept_in_place(mut con, here, to, (x, y, z)) { return }
         let client = if to != d { plugin_player(con) } else { 0 }
         self.change_dimension_by(mut con, to, x, y, z, 0.0f32, 0.0f32, GATEWAY_RELATIVES, client)
         self.levels[to].load_portal(ChunkPos { x: mth_floor(x) >> 4, z: mth_floor(z) >> 4 })
@@ -97268,6 +97369,8 @@ impl Network {
                 let edited = self.teleport_event(mut con, end, ex, ey, ez, TELEPORT_CAUSE_PORTAL, client) else return
                 edited
             } else { original }
+            let here = (con.player.x, con.player.y, con.player.z)
+            if self.kept_in_place(mut con, here, to, (x, y, z)) { return }
             if (to, x, y, z) == original and con.player.mode != GameType.Spectator {
                 self.levels[to].end_platform(END_SPAWN_X, END_SPAWN_Y - 1, END_SPAWN_Z)
                 // What breaking there dropped and showed is the End's before they're in it, so they
@@ -97298,6 +97401,8 @@ impl Network {
             let edited = self.teleport_event(mut con, d, x, y, z, TELEPORT_CAUSE_PORTAL, client) else return
             edited
         } else { (d, x, y, z) }
+        let here = (con.player.x, con.player.y, con.player.z)
+        if self.kept_in_place(mut con, here, to, (tx, ty, tz)) { return }
         if missing {
             self.send(mut con, ClientboundGameEvent { event: NO_RESPAWN_BLOCK_AVAILABLE, param: 0.0 }, State.Play)
         }
@@ -104375,6 +104480,8 @@ impl Network {
             self.put_entities(d, es)
         }
         let (d, x, y, z, y_rot, x_rot) = found else return
+        let here = (con.player.x, con.player.y, con.player.z)
+        if self.kept_in_place(mut con, here, d, (x, y, z)) { return }
         if con.player.sleeping != none {
             self.stop_sleep_in_bed(mut con, true, true)
         }
@@ -105322,6 +105429,9 @@ impl Network {
     // overflow on close and /give animations have no such source. Never expose a
     // bundle's private selection mark or attach it to a replacement stack.
     fn offered_drop(mut self, con: mut Connection, marked: Tag, drop_slots: u64) -> Tag? {
+        let (bx, by, bz) = (mth_floor(con.player.x), mth_floor(con.player.y), mth_floor(con.player.z))
+        if self.barred(mut con, ACT_DROP, bx, by, bz) { return none }
+        if not self.plugins_listen(EVENT_ITEM_DROP) { return some(marked.copy()) }
         let (item, _) = bundle_unmarked(marked)
         let d = con.player.dim
         let teleport = con.player.teleport_id
@@ -105434,7 +105544,7 @@ impl Network {
         var offered: Tag? = none
         if let stack = dropped {
             let marked = if pick >= 0 and all_gone { bundle_marked(stack, pick) } else { stack }
-            if self.plugins_listen(EVENT_ITEM_DROP) {
+            if self.drops_asked(con) {
                 let source = 1u64 << u64.wrap(con.player.selected)
                 offered = self.offered_drop(mut con, marked, source)
                 if offered == none or not same_stack(con.player.inventory.menu_slot(slot), some(held.copy())) or con.player.inventory.bundle_pick(slot) != pick {
@@ -105940,6 +106050,10 @@ impl Network {
                 continue
             }
             if old == r.state and r.data.is_empty() { continue }
+            if self.levels[d].change_guarded(x, y, z) {
+                self.levels[d].edits.jobs[i].conflicts += 1
+                continue
+            }
             let held = if f.has_block_entity(old) { self.levels[d].block_entity_tag(x, y, z) } else { none }
             var changed = false
             if old != r.state {
@@ -106029,6 +106143,10 @@ impl Network {
                     continue
                 }
                 if old == r.state { continue }
+                if self.levels[d].cell_guarded(r.x & ~3, low + at * 4, r.z & ~3) {
+                    self.levels[d].edits.jobs[i].conflicts += 1
+                    continue
+                }
                 biomes[index] = r.state
                 self.levels[d].edits.jobs[i].changed += 1
                 changed = true
@@ -106057,6 +106175,12 @@ impl Network {
             if let bx = mut self.entities[d] {
                 if let all = mut bx.value {
                     if let id = all.list.id_with_uuid(who) {
+                        if let (px, py, pz) = all.list.place(id) {
+                            if self.levels[d].change_guarded(mth_floor(px), mth_floor(py), mth_floor(pz)) {
+                                self.levels[d].edits.jobs[i].conflicts += 1
+                                return
+                            }
+                        }
                         if let made = entity_row(mut all.list, id, true) { found = some((id, made)) }
                     }
                 }
@@ -106071,6 +106195,10 @@ impl Network {
             self.show_outside_tick(d)
             self.levels[d].edits.jobs[i].changed += 1
             self.levels[d].edits.jobs[i].replaced(back)
+            return
+        }
+        if self.levels[d].change_guarded(r.x, r.y, r.z) {
+            self.levels[d].edits.jobs[i].conflicts += 1
             return
         }
         var at: usize = 0
@@ -106331,6 +106459,10 @@ impl Network {
             let state = if self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { self.levels[d].state_here(x, y, z) } else { none }
             let now = state else {
                 conflicts.push(restore_conflict("block", i, "unloaded", none))
+                continue
+            }
+            if self.levels[d].change_guarded(x, y, z) {
+                conflicts.push(restore_conflict("block", i, "guarded", none))
                 continue
             }
             if now != b.expect {
@@ -115383,6 +115515,92 @@ impl Network {
         return self.levels[con.player.dim].refuse_player(act, x, y, z, some((who.most, who.least)))
     }
 
+    // Whether a guard keeps the player `con`, told why, from going from `from`, in the level they're
+    // in, to `to` in the level `d`: out of a box they may not leave, or into one they may not enter.
+    // The guards of `plugin`, which moves them, don't. With `warp`, by a pearl or a chorus fruit,
+    // which either end may refuse.
+    fn kept_in_place(mut self, con: mut Connection, from: (f64, f64, f64), d: usize, to: (f64, f64, f64), plugin: String = "", warp: bool = false) -> bool {
+        let here = con.player.dim
+        if self.levels[here].guards == none and self.levels[d].guards == none { return false }
+        let a = (mth_floor(from.0), mth_floor(from.1), mth_floor(from.2))
+        let b = (mth_floor(to.0), mth_floor(to.1), mth_floor(to.2))
+        let id = player_id(con)
+        let who: (i64, i64)? = some((id.most, id.least))
+        var said: String? = none
+        if warp {
+            said = self.levels[here].refuse_player(ACT_WARP, a.0, a.1, a.2, who)
+            if said == none { said = self.levels[d].refuse_player(ACT_WARP, b.0, b.1, b.2, who) }
+        }
+        if said == none and (here != d or a != b) {
+            said = self.levels[here].refuse_player(ACT_LEAVE, a.0, a.1, a.2, who, if here == d { some(b) } else { none }, plugin)
+            if said == none { said = self.levels[d].refuse_player(ACT_ENTER, b.0, b.1, b.2, who, if here == d { some(a) } else { none }, plugin) }
+        }
+        let why = said else return false
+        if not why.is_empty() {
+            self.send(mut con, ClientboundSystemChat { content: Component.literal(why), overlay: true }, State.Play)
+        }
+        return true
+    }
+
+    // As the player's tick ends: carried over a box's edge they may not cross, or got off there,
+    // they're put back where they were a tick before; and the tagged boxes they've gone into and
+    // out of since, however they went, told to the plugins whose they are.
+    fn mind_boxes(mut self, con: mut Connection) {
+        let d = con.player.dim
+        if self.levels[d].guards == none and con.player.in_boxes.is_empty() {
+            con.player.let_at = none
+            return
+        }
+        if not in_world(con) or con.closing or con.gone or con.player.removed or con.player.waiting_for_respawn { return }
+        let rides = con.player.vehicle != none
+        if rides or con.player.rode {
+            if let (was_in, x, y, z) = con.player.let_at {
+                let now = (con.player.x, con.player.y, con.player.z)
+                if was_in == d and player_alive(con) and self.kept_in_place(mut con, (x, y, z), d, now) {
+                    if rides { self.stop_riding_now(d, mut con) }
+                    self.teleport_by(mut con, x, y, z, 0.0f32, 0.0f32, 24)
+                    reset_position(mut con)
+                }
+            }
+        }
+        con.player.rode = con.player.vehicle != none
+        let at = (mth_floor(con.player.x), mth_floor(con.player.y), mth_floor(con.player.z))
+        var stayed = false
+        if let (was_in, x, y, z) = con.player.let_at { stayed = was_in == d and (mth_floor(x), mth_floor(y), mth_floor(z)) == at }
+        con.player.let_at = some((d, con.player.x, con.player.y, con.player.z))
+        let version = self.levels[d].protected_as
+        if stayed and con.player.boxes_as == version { return }
+        con.player.boxes_as = version
+        var now = List<(String, List<u32>)>()
+        if let guards = self.levels[d].guards {
+            if guards.value.has_tags() { now = guards.value.tags_at(at.0, at.1, at.2) }
+        }
+        if now.is_empty() and con.player.in_boxes.is_empty() { return }
+        let before = con.player.in_boxes.copy()
+        con.player.in_boxes = now.copy()
+        if not self.plugins_listen(EVENT_PLAYER_BOXES_CHANGED) { return }
+        var owners = List<String>()
+        for (id, _) in now { owners.push(id.copy()) }
+        for (id, _) in before { if not owners.contains(id.copy()) { owners.push(id.copy()) } }
+        for owner in owners {
+            let (old, new) = (boxes_of(before, owner), boxes_of(now, owner))
+            var change = JavaHashMap<String, Tag>()
+            change.insert(String("entered"), tags_beyond(new, old))
+            change.insert(String("left"), tags_beyond(old, new))
+            if change["entered"] == change["left"] { continue }
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+            fields.insert(String("change"), Tag.Compound(change))
+            _ = self.client_player_event(mut con, EVENT_PLAYER_BOXES_CHANGED, fields, owner: some(owner.copy()))
+            if con.gone or con.closing or not in_world(con) { return }
+        }
+    }
+
+    // Whether a player dropping something is asked about, by a guard or a plugin.
+    fn drops_asked(self, con: Connection) -> bool {
+        return self.plugins_listen(EVENT_ITEM_DROP) or not self.levels[con.player.dim].guards_idle(ACT_DROP)
+    }
+
     // Whether a guard refuses the player of the UUID `who` hurting the entity `id`, by whatever
     // they shot, threw or set off.
     fn hurt_barred(self, list: Entities, d: usize, id: i32, who: (i64, i64)?) -> bool {
@@ -118767,20 +118985,36 @@ impl Network {
             Output.Cart(_, _) => 5,
         }
         push_context_values("command {input}", [kind])
-        // A command may change any level, so each is told who gave it.
-        var was = List<(usize, ChangeCause)>()
-        for d in 0..self.levels.len() {
-            if not self.levels[d].causing { continue }
-            var cause = self.levels[d].changes.cause.copy()
-            if cause.kind != CAUSE_PLAYER { cause = ChangeCause {} }
-            cause.kind = CAUSE_COMMAND
-            if let outer = self.levels[d].begin_cause(cause) { was.push((d, outer)) }
-        }
+        let was = self.begin_commands(source)
         self.run_command_in(source, input, signed)
         for (d, outer) in was { self.levels[d].end_cause(some(outer.copy())) }
         // What the command queued, as it ends (CAL-2160, D2371).
         self.drain_between()
         pop_context()
+    }
+
+    // Lays what commands and functions change to them, in every level, as they may change any, and
+    // to the player who gave them, if one did.
+    fn begin_commands(mut self, source: Source) -> List<(usize, ChangeCause)> {
+        var was = List<(usize, ChangeCause)>()
+        var giver: (i64, i64)? = none
+        if let Output.Player(slot) = self.command_sender(source) {
+            if let bx = self.connections[slot] {
+                if let con = bx.value { giver = event_source_of(con).uuid }
+            }
+        }
+        for d in 0..self.levels.len() {
+            if not self.levels[d].causing or self.levels[d].changes.cause.kind == CAUSE_COMMAND { continue }
+            var cause = self.levels[d].changes.cause.copy()
+            if cause.kind != CAUSE_PLAYER { cause = ChangeCause {} }
+            if giver != none {
+                cause.actor = giver
+                cause.by = String("minecraft:player")
+            }
+            cause.kind = CAUSE_COMMAND
+            if let outer = self.levels[d].begin_cause(cause) { was.push((d, outer)) }
+        }
+        return was
     }
 
     // Project before parsing: even an execute modifier must not run for a hidden command.
@@ -121389,6 +121623,7 @@ impl Network {
             Accessor.Entity(d, id) => try self.entity_data_set(d, id, data),
             Accessor.Block(d, x, y, z) => {
                 let Tag.Compound(tag) = data else fail Failure.alone(Component.translatable("commands.data.block.invalid", []))
+                if self.levels[d].change_guarded(x, y, z) { fail Failure.alone(Component.translatable("commands.data.merge.failed", [])) }
                 let items = self.shared_items()
                 var problems = List<String>()
                 match self.levels[d].load_block_entity_input(x, y, z, tag, items, true, mut problems) {
@@ -121443,6 +121678,7 @@ impl Network {
             return
         }
         self.queue_running = true
+        let was = self.begin_commands(sender)
         let suspended_maps = self.suspend_map_loans()
         // Command selectors and their effects see the committed directory,
         // even when an entity callback started this queue.
@@ -121471,6 +121707,7 @@ impl Network {
                 }
             },
         }
+        for (d, outer) in was { self.levels[d].end_cause(some(outer.copy())) }
         self.close_trace()
         self.queue_overflow = false
         self.queue.clear()
@@ -126570,6 +126807,12 @@ impl Network {
         }
         let flags = if strict { 2 | 816 } else { 2 }
         if how == CLONE_MOVE {
+            // Moved whole or not at all, so a guard at one end loses or doubles nothing.
+            for (x, y, z) in clear {
+                if self.levels[fd].change_guarded(x, y, z) or self.levels[td].change_guarded(x + ox, y + oy, z + oz) {
+                    fail Failure.alone(Component.translatable("commands.clone.failed", []))
+                }
+            }
             // The random sequences in each level as its blocks are set, for what a cleared or
             // replaced block leaves without support to drop (CAL-2099).
             self.sequences_to(fd)
@@ -136886,7 +137129,7 @@ impl Network {
     // anchored; then, not gliding, their motion up and down none and on the ground. Not where
     // `settle` isn't, as `teleportTo` alone, for `spreadplayers`, leaves them. One who's
     // been removed isn't moved.
-    fn perform_teleport(mut self, slot: usize, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool, settle: bool, client: u64 = 0, cause: u32 = TELEPORT_CAUSE_COMMAND, charge: (usize, u64, i32)? = none) -> bool ! Failure {
+    fn perform_teleport(mut self, slot: usize, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool, settle: bool, client: u64 = 0, cause: u32 = TELEPORT_CAUSE_COMMAND, charge: (usize, u64, i32)? = none, plugin: String = "") -> bool ! Failure {
         let (bx, by, bz) = (mth_floor(x), mth_floor(y), mth_floor(z))
         if by < -20000000 or by >= 20000000 or bx < -30000000 or bz < -30000000 or bx >= 30000000 or bz >= 30000000 {
             fail Failure.alone(Component.translatable("commands.teleport.invalidPosition", []))
@@ -136911,6 +137154,13 @@ impl Network {
             }
             to!
         } else { (d, x, y, z) }
+        // A command goes anywhere, a plugin where another's guards let it.
+        let here = (con.player.x, con.player.y, con.player.z)
+        if cause == TELEPORT_CAUSE_PLUGIN and player_alive(con) and self.kept_in_place(mut con, here, dest, (tx, ty, tz), plugin) {
+            self.put_conn(slot, con)
+            return false
+        }
+        con.player.let_at = none
         // A previous move or a teleport listener may have spent the same levels.
         // Commit after cancellation and redirects, before arrival events or rewards.
         if let (owner, epoch, cost) = charge {
@@ -139647,6 +139897,11 @@ impl Network {
             self.reject_move(mut con, (sx, sy, sz), y_rot, x_rot, ground)
             return true
         }
+        let here = con.player.dim
+        if self.kept_in_place(mut con, (sx, sy, sz), here, (tx, ty, tz)) {
+            self.reject_move(mut con, (sx, sy, sz), y_rot, x_rot, ground)
+            return true
+        }
         // The listeners are asked only about a move the server takes. A cancel rejects it as the
         // server rejects one, and what the move caused before that stays, as for any rejected move.
         // A cancelled `player_move` also puts back the way they faced; `player_move_block`'s keeps
@@ -139990,6 +140245,18 @@ impl Network {
         if steering != none and con.player.last_vehicle == some(vehicle) {
             let to = (clamp_f64(v.x, -3.0e7, 3.0e7), clamp_f64(v.y, -2.0e7, 2.0e7), clamp_f64(v.z, -3.0e7, 3.0e7))
             let (first, last) = (con.player.vehicle_first_good, con.player.vehicle_last_good)
+            if self.levels[d].guards != none {
+                let es = self.take_entities(d)
+                let held = es.list.body_at(vehicle)
+                self.put_entities(d, es)
+                if let b = held {
+                    let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
+                    if self.kept_in_place(mut con, (px, py, pz), d, (px + to.0 - b.x, py + to.1 - b.y, pz + to.2 - b.z)) {
+                        self.send(mut con, ClientboundMoveVehicle { x: b.x, y: b.y, z: b.z, y_rot: b.y_rot, x_rot: b.x_rot }, State.Play)
+                        return true
+                    }
+                }
+            }
             let steered = self.steer(d, mut con, vehicle, to, wrap_degrees(v.y_rot), wrap_degrees(v.x_rot), v.on_ground, first, last)
             // Its name as text, `getPlainTextName`, its custom name or its type's (CAL-1398).
             let es = self.take_entities(d)
@@ -144113,6 +144380,8 @@ impl Network {
         let d = con.player.dim
         let (x, y, z) = (mth_floor(con.player.x), mth_floor(con.player.y), mth_floor(con.player.z))
         if not types.is(source.kind, BYPASSES_INVULNERABILITY) and self.levels[d].guarded(ACT_PLAYER_HURT, x, y, z, none) { return true }
+        if types.is(source.kind, IS_FALL) and self.levels[d].guarded(ACT_FALL_HURT, x, y, z, none) { return true }
+        if source.player == none and source.cause != -1 and self.levels[d].guarded(ACT_MOB_HURT, x, y, z, none) { return true }
         if source.player == none or source.cause == con.player.entity_id or self.levels[d].guards_idle(ACT_PVP) { return false }
         if self.levels[d].guarded(ACT_PVP, x, y, z, none) { return true }
         let slot = self.slot_of_entity(source.cause) else return false
@@ -144572,6 +144841,8 @@ impl Network {
                 let destination = self.teleport_event(mut con, d, x, y, z, TELEPORT_CAUSE_CHORUS_FRUIT, client) else return
                 destination
             } else { (d, x, y, z) }
+            let here = (con.player.x, con.player.y, con.player.z)
+            if self.kept_in_place(mut con, here, to, (tx, ty, tz), warp: true) { return }
             let (ox, oy, oz) = (i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor()))
             let old = (con.player.x, con.player.y, con.player.z)
             let flags = 8 | 16 | 32 | 64 | 128 | 256
@@ -145301,7 +145572,7 @@ impl Network {
         let pick = con.player.inventory.bundle_pick(slot)
         let at = if pick < 0 or usize.wrap(pick) >= items.len() { 0usize } else { usize.wrap(pick) }
         var offered: Tag? = none
-        if not unmade[at] and self.plugins_listen(EVENT_ITEM_DROP) {
+        if not unmade[at] and self.drops_asked(con) {
             let source = if hand == 0 { u64.wrap(con.player.selected) } else { 40u64 }
             offered = self.offered_drop(mut con, whole_stack(items[at].copy()), 1u64 << source)
             if offered == none or not using_item(con) or used_hand(con) != hand or not same_stack(held_in(con, hand), some(held.copy())) or con.player.inventory.bundle_pick(slot) != pick {
@@ -147272,6 +147543,7 @@ impl Network {
         let ticks = self.world.random_ticks.take() else return false
         let (x, y, z) = (c.clicked_x, c.clicked_y, c.clicked_z)
         let lent_maps = self.maps_acquire(d)
+        let asked = self.levels[d].ask_writes(true)
         let meal = match grow_crop(shared.value, ticks, mut self.levels[d], x, y, z) {
             ok(m) => m,
             err(thrown) => {
@@ -147279,6 +147551,7 @@ impl Network {
                 Meal.No
             },
         }
+        _ = self.levels[d].ask_writes(asked)
         self.maps_release(d, lent_maps)
         self.world.random_ticks = some(ticks)
         // What it dropped, a flower bed's or a tall flower's, is added as it's popped, before the
@@ -147297,6 +147570,7 @@ impl Network {
             }
             let water_ticks = self.world.random_ticks.take() else return false
             let lent_water_maps = self.maps_acquire(d)
+            _ = self.levels[d].ask_writes(true)
             let grew = match grow_water_plant(shared.value, water_ticks, mut self.levels[d], wx, wy, wz, some(c.face)) {
                 ok(g) => g,
                 err(thrown) => {
@@ -147304,6 +147578,7 @@ impl Network {
                     false
                 },
             }
+            _ = self.levels[d].ask_writes(asked)
             self.maps_release(d, lent_water_maps)
             self.world.random_ticks = some(water_ticks)
             self.make_drops_for(mut con)
@@ -148576,6 +148851,11 @@ impl Network {
                 }
                 destination
             } else { (d, x, y, z) }
+            let here = (con.player.x, con.player.y, con.player.z)
+            if self.kept_in_place(mut con, here, to, (ax, ay, az), warp: true) {
+                self.put_conn(at, con)
+                return
+            }
             let peaceful = self.difficulty_in(d) == Difficulty.Peaceful
             if h.mite < 0.05f32 and self.enemies_in(d) and not peaceful {
                 self.pearl_mite(d, mut con)
@@ -160137,6 +160417,18 @@ fn moved_entity(tag: JavaHashMap<String, Tag>, x: i32, y: i32, z: i32) -> (JavaH
 
 // What a player's hurt of the entity `id` is to a guard, and where: breaking what's put up or
 // left, or hurting a mob. None for anything else, a player among them.
+fn boxes_of(all: List<(String, List<u32>)>, owner: String) -> List<u32> {
+    for (id, tags) in all { if id == owner { return tags.copy() } }
+    return []
+}
+
+// Those of `tags` not among `others`.
+fn tags_beyond(tags: List<u32>, others: List<u32>) -> Tag {
+    var out = List<i32>()
+    for t in tags { if not others.contains(t) { out.push(i32.wrap(t)) } }
+    return Tag.IntArray(out)
+}
+
 fn hurt_act(list: Entities, id: i32) -> (i32, (i32, i32, i32))? {
     var at = id
     if let (owner, _) = list.part_of(id) { at = owner }

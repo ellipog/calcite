@@ -1114,3 +1114,17 @@ A player is about to hit an entity in reach with their own hand: a mob, another 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player among them. |
+
+## player_boxes_changed
+
+A player is in other tagged boxes of this plugin's own `world_guards_set` than a tick ago: they walked, rode, were teleported, changed worlds or joined, or the boxes themselves changed. Only the plugin whose boxes they are is told, once a tick at most, after the move. A player who leaves the server isn't told of as leaving boxes; `player_quit` is. To keep them in or out, refuse 45 or 46 in the box.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 74 | 1.8 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world they're in now, where the boxes they entered are. |
+| `change` | `nbt` | no | A compound of two int arrays of tags: `entered` and `left`. The boxes left may be of the world they were in before. |
