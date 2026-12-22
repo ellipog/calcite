@@ -90,7 +90,7 @@ Bara en autentiserad lokal brygga utan Java-chattsession kan skicka icke-tom lit
 
 En `"permissions"`-leverantör besvarar varje `permission_check`, från pluginer och från vanillas kommandon. Åtgärd 0, `check`, får spelarens handtag som en little-endian `u64` och sedan noden i UTF-8. Den returnerar en byte: 1 beviljad, 0 nekad, 2 ingen åsikt, så att nodens standardvärde gäller.
 
-Under en kontroll får leverantören bara läsa spelaren som kontrolleras: `player_location` och `player_game_mode` svarar för den spelaren, och andra spelares handtag är `stale_handle`. Ett kontrollresultat cachas i regionen resten av ticken.
+Under en kontroll får leverantören bara läsa spelaren som kontrolleras: `player_location` och `player_game_mode` svarar för den spelaren, och andra spelares handtag är `stale_handle`. Ett kontrollresultat cachas i regionen resten av ticken. Om leverantören har använt 90 % av sin tickbudget, eller om kontrollen misslyckas, nekas noden i stället för att följa standardvärdet.
 
 ## Mobb-AI {#mob-ai}
 
