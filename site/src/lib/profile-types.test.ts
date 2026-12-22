@@ -117,3 +117,33 @@ test('opens a profile with steps from a system without the CPU readings', () => 
 		for (const key of ['run_ns', 'wait_ns', 'throttled_us', 'stolen_us']) assert.equal(key in row, false);
 	}
 });
+
+test('keeps what the server ran with, drops what no server writes, and adds none to an older profile', () => {
+	const sample = makeSampleProfile();
+	const run = {
+		build: { mode: 'release', commit: '0123456789abcdef0123456789abcdef01234567', branch: 'main', changed: false, built_at: 1_766_000_000_000, calx_version: '0.1.0', calx_commit: 'fedcba9' },
+		cpu_model: 'AMD EPYC 7763 64-Core Processor',
+		container: true,
+		pools: [{ id: 'generators', threads: 7, per_dimension: true }],
+		settings: { 'sync-chunk-writes': true, 'chunk-send-multiplier': 1.1, 'region-file-compression': 'lz4' },
+		game_rules: { random_tick_speed: 3, spawn_mobs: false },
+		packs: ['vanilla'],
+		other_packs: 2,
+	};
+	const parsed = validateProfile({
+		...sample,
+		revision: 3,
+		server: {
+			...sample.server,
+			...run,
+			build: { ...run.build, path: '/srv/world' },
+			settings: { ...run.settings, motd: 'Come and play!', 'Bad key': 1, list: [1] },
+			game_rules: { ...run.game_rules, odd: null },
+			packs: ['vanilla', 'file/mine.zip', 4],
+		},
+	});
+	assert.deepEqual(parsed?.server, { ...sample.server, ...run });
+	const older = validateProfile(sample);
+	assert.ok(older);
+	for (const key of Object.keys(run)) assert.equal(key in older.server, false);
+});

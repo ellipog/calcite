@@ -39,6 +39,7 @@ Al detenerla:
 - Salvo que uses `--local` o `profile-upload=false` en `calcite.properties`, Calcite sube una copia comprimida con gzip en segundo plano (sin bloquear nunca un tick) a `profile-url` (`https://calcitemc.com` por defecto) y muestra un enlace en el que se puede hacer clic.
 - Por defecto, los perfiles subidos son **efímeros**: cualquiera que tenga la URL aleatoria puede leer el enlace mientras está abierto (hasta 2 horas), y la primera pestaña del navegador que lo abre es la dueña de la sesión y elimina el perfil 15 segundos después de cerrarse. Un enlace que nadie abre se elimina a los 15 minutos. Haz clic en **Share for 24h** en el visor (o ejecuta `/profile stop --share`) para crear un enlace que cualquiera puede leer y que dura 24 horas.
 - Los perfiles nunca incluyen nombres de jugadores, UUID ni direcciones IP. Sí incluyen las coordenadas de los chunks con más actividad, los ID de dimensiones y de funciones de datapacks, los datos de sistema operativo, CPU y RAM, y el commit del servidor.
+- También indican con qué se ejecutaba el servidor: su compilación, con el commit, la rama y si tenía cambios locales, el nombre del procesador, si detectó que estaba en un contenedor, cuántos hilos tiene cada grupo, y los ajustes y las reglas del juego que influyen en la velocidad. Nunca incluyen un ajuste que contenga texto libre, una ruta, una dirección o un puerto, ni el nombre del mundo. Los paquetes de datos de vanilla aparecen por su nombre, y los demás solo se cuentan.
 
 Otros subcomandos de `/profile`:
 

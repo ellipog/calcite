@@ -15,7 +15,7 @@ Reads a whole file. One over 16 MiB returns `io_error`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 283 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_folder_read(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -33,7 +33,7 @@ Replaces a whole file, or makes it. It's written beside the file and renamed ove
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 284 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_folder_write(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
@@ -52,7 +52,7 @@ Adds to the end of a file, or makes it. The folder it's in must be there.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 285 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_folder_append(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
@@ -71,7 +71,7 @@ Says whether a path is a file or a folder, its size and when it was last changed
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 286 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -89,7 +89,7 @@ Lists the names in a folder, sorted by their bytes.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 287 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -107,7 +107,7 @@ Makes a folder and each missing one on the way to it. Returns 1 if it made the f
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 287 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 288 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_folder_make(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
@@ -125,7 +125,7 @@ Removes a file or an empty folder. A folder with something in it returns `io_err
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 288 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 289 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_folder_remove(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
@@ -143,7 +143,7 @@ Moves a file or folder within the data folder. A file replaces a file at the new
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 289 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 290 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

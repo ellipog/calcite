@@ -15,7 +15,7 @@ Läser en hel fil. En över 16 MiB ger `io_error`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
+| 283 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_folder_read(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -33,7 +33,7 @@ Ersätter en hel fil, eller skapar den. Innehållet skrivs bredvid filen och byt
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
+| 284 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_folder_write(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
@@ -52,7 +52,7 @@ Lägger till i slutet av en fil, eller skapar den. Mappen den ligger i måste fi
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
+| 285 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_folder_append(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
@@ -71,7 +71,7 @@ Säger om en sökväg är en fil eller en mapp, hur stor den är och när den se
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
+| 286 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -89,7 +89,7 @@ Listar namnen i en mapp, sorterade efter sina byte.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
+| 287 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -107,7 +107,7 @@ Skapar en mapp och varje mapp som saknas på vägen dit. Ger 1 om den skapade ma
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 287 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
+| 288 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_folder_make(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
@@ -125,7 +125,7 @@ Tar bort en fil eller en tom mapp. En mapp med något i ger `io_error`, och sjä
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 288 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
+| 289 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_folder_remove(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
@@ -143,7 +143,7 @@ Flyttar en fil eller mapp inom datamappen. En fil ersätter en fil på den nya s
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 289 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
+| 290 | 1.20 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
