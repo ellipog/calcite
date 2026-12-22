@@ -349,7 +349,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 Handles stay valid while the entity is in its world. One that goes to another world is another entity with another handle there, which `live_entity_level` gives. Players keep theirs. Once an entity is gone, the functions give `not_found` for it. That's no error, just something to check each time.
 
-`entity_dismount` lets the plugin put a rider down: answer a `Vec3`, or nothing for the server's place. `entity_seen` comes only for entities whose `live_entity_spawn_data` asked for it with `when_seen`, and is answered with the payload for that player.
+`entity_dismount` lets the plugin put a rider down: answer a `Vec3`, or nothing for the server's place. `entity_seen` comes only for entities whose `live_entity_spawn_data` asked for it with `when_seen`, and is answered with the payload for that player. Clients are sent an entity of the plugin's types only after its `entity_load`, so what's set there reaches them in time, for one `/summon` added too.
 
 ## Players
 
