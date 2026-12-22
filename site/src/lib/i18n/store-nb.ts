@@ -126,6 +126,7 @@ export const STORE_NB: StoreDict = {
 		mine_from_origin: 'Fortsetter å mine for en spiller som har gått videre, opptil 16 blokker fra den første',
 		mining_observer: 'Leser hva spillere miner, og hva anti-xray viser dem i nærheten',
 		visibility_control: 'Gjør anti-xray strengere for en spiller en stund',
+		live: 'Leser og endrer verdenen, entitetene og spillerne med en gang, med eget minne',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

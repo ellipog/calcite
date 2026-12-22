@@ -126,6 +126,7 @@ export const STORE_ZH: StoreDict = {
 		mine_from_origin: '玩家走远后继续替其挖掘，范围为距第一个方块 16 格以内',
 		mining_observer: '读取玩家挖掘的内容，以及反矿透在附近向其显示的内容',
 		visibility_control: '在一段时间内对某个玩家启用更严格的反矿透',
+		live: '在自己的常驻内存中运行，即时读取和更改世界、实体和玩家',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',
