@@ -87,6 +87,10 @@ Spelarna får veta det vanilla berättar för dem: att de är bannlysta, varför
 
 Vanilla låter en adress försöka logga in hur ofta den vill. På en offentlig server avvisar `login-throttle=4000` i `calcite.properties` ett försök från en adress som försökte för mindre än 4 sekunder sedan, och ber spelaren vänta en stund.
 
+En adress kan också ha högst 32 öppna anslutningar där spelaren inte har gått med än, även förfrågningar från serverlistan. Fler än så stängs direkt, och loggen nämner det högst en gång i minuten för varje adress. En IPv6-adress räknas ihop med resten av sitt /48-nät. Spelare som har gått med räknas inte, så hur många som helst kan spela från samma adress. `pending-connections-per-address` sätter gränsen, och `0` betyder ingen gräns, som i vanilla.
+
+`127.0.0.1` och adresserna i privata nätverk, även Tailscales `100.64.0.0/10`, har ingen gräns, eftersom en proxy eller tunnel som du själv kör kan ge alla spelare en sådan adress. Med `velocity-forwarding` på har ingen adress någon gräns. Om en proxy eller tunnel någon annanstans ger alla spelare en och samma publika adress bör du höja gränsen.
+
 ## Anti-xray {#anti-xray}
 
 En x-ray-klient ritar världen utan sten, så den visar varje malm och nedgrävd kista som servern skickar. Calcites anti-xray slutar skicka det som ingen spelare kan se. Det är av som standard och finns i lager, som var och ett slås på i `calcite.properties`. De övriga kräver `hide-ores=true`.

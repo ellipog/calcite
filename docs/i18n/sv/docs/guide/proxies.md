@@ -31,7 +31,7 @@ Spelarna kan inte ladda ner pluginernas resurspaket genom proxyn. Om någon av d
 - Efter en spelares hello ber Calcite proxyn om spelarens data på `velocity:player_info`, version 4, och kontrollerar signaturen med hemligheten.
 - Spelaren får den adress, det UUID, namn och den skin som proxyn skickar. Loggen visar den adressen.
 - Proxyn har kontrollerat kontot, så `online-mode` ignoreras och dess varning loggas inte.
-- `login-throttle` ignoreras, eftersom alla spelare kommer från proxyns adress.
+- `login-throttle` och `pending-connections-per-address` ignoreras, eftersom alla spelare kommer från proxyns adress.
 
 En klient som går direkt till servern, förbi proxyn, får beskedet `This server only lets players in through its Velocity proxy`. Data som är signerad med en annan hemlighet, eller som inte går att läsa, avvisas med en rad i loggen som säger vilket.
 

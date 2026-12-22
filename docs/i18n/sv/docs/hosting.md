@@ -130,7 +130,7 @@ De här berättar ingenting för klienterna och gäller från den nya processens
 | --- | --- |
 | `network-compression-threshold` | Var och en behåller den gräns den fick |
 | `enforce-secure-profile` | Var och en behåller det dess inloggning sa, och dess chatt kontrolleras efter det |
-| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `accepts-transfers` | Ingenting: de är förbi sin inloggning |
+| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | Ingenting: de är förbi sin inloggning |
 | `max-players` | Ingen ansluten skickas bort |
 | `white-list`, `enforce-whitelist` | Ingen ansluten skickas bort |
 | `gamemode`, `force-gamemode` | Ingenting: de gäller när spelare ansluter |

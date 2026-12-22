@@ -130,7 +130,7 @@ Estos ajustes no notifican nada a los clientes y se aplican desde el arranque de
 | --- | --- |
 | `network-compression-threshold` | Cada uno mantiene el umbral que recibió |
 | `enforce-secure-profile` | Cada uno mantiene lo acordado al iniciar sesión, y su chat se valida según eso |
-| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `accepts-transfers` | Nada: ya pasaron la fase de inicio de sesión |
+| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | Nada: ya pasaron la fase de inicio de sesión |
 | `max-players` | No se expulsa a nadie ya conectado |
 | `white-list`, `enforce-whitelist` | No se expulsa a nadie ya conectado |
 | `gamemode`, `force-gamemode` | Nada: se aplican cuando entran los jugadores |
