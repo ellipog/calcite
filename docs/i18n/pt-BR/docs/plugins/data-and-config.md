@@ -154,7 +154,7 @@ Elas funcionam em uma região, na instância global e em `NetCtx`. Um caminho é
 | `not_found` | O arquivo, ou uma pasta no caminho até ele, não existe. |
 | `denied` | O caminho sai da pasta ou passa por um link, o sistema recusa, o arquivo é somente leitura ou é `plugin.toml` diretamente na pasta. |
 | `io_error` | Qualquer outra coisa: disco cheio, uma pasta onde se espera um arquivo, uma pasta que não está vazia ou um arquivo com mais de 16 MiB. |
-| `budget_exceeded` | O plugin fez 4.096 chamadas ou moveu 64 MiB neste tick, ou suas chamadas seguraram o tick por 30 segundos. Em `on_load` e `on_unload`, são 65.536 chamadas e 1 GiB. |
+| `budget_exceeded` | O plugin fez 4.096 chamadas ou moveu 64 MiB neste tick, ou suas chamadas seguraram o tick por 15 segundos. Em `on_load` e `on_unload`, são 65.536 chamadas e 1 GiB. |
 
 O servidor espera pelo disco, como o Paper, então um disco lento deixa o tick lento. Esse tempo não é cobrado do plugin: não conta para os [orçamentos](capabilities-and-budgets.md#what-a-budget-measures) dele e não faz uma chamada falhar.
 
