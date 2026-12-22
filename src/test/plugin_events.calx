@@ -68,7 +68,7 @@ import world.tickets.{TicketStorage}
 import world.weather.{Weather}
 
 const MIXED: str = #"
-import calcite.{AbiError, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SAVED, LIFETIME_SESSION, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED, STATUS_NOT_FOUND, World}
+import calcite.{AbiError, DATA_OWNER_GLOBAL, EVENT_FLAG_CANCELLABLE, GlobalCtx, LIFETIME_SAVED, LIFETIME_SESSION, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED, STATUS_NOT_FOUND, World}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
@@ -95,6 +95,8 @@ pub struct Mixed {
     up_watch: UpWatch
     down_early: DownEarly
     down_watch: DownWatch
+    broke_early: BrokeEarly
+    broke_watch: BrokeWatch
 }
 
 // These hooks share the existing two event fixtures. Only the lifecycle
@@ -218,8 +220,25 @@ pub fn watch(ctx: RegionCtx, _e: Event) ! AbiError {
     }
 }
 
+// Asks before it acts: a break it can't cancel is left alone, with no call to `event_cancel`.
+@on("block_break", priority: Priority.Early)
+pub fn broke_early(ctx: RegionCtx, _e: Event) ! AbiError {
+    let flags = try ctx.event_flags()
+    if flags & EVENT_FLAG_CANCELLABLE == 0 {
+        try ctx.log(LOG_LEVEL_INFO, "break {flags} left")
+        return
+    }
+    try Event.cancel(ctx, true)
+    try ctx.log(LOG_LEVEL_INFO, "break {flags} cancelled {try ctx.event_flags()}")
+}
+
+@on("block_break", priority: Priority.Observe)
+pub fn broke_watch(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "seen {try ctx.event_flags()}")
+}
+
 fn notice(ctx: GlobalCtx, e: Event, name: str) ! AbiError {
-    assert(e.fields.is_empty() and not (try ctx.event_cancelled()))
+    assert(e.fields.is_empty() and not (try ctx.event_cancelled()) and (try ctx.event_flags()) == 0)
     let err(refused) = Event.cancel(ctx, true) else panic("cancelled a notification")
     assert(refused.code == STATUS_DENIED)
     let world = try ctx.world_by_name("minecraft:overworld")
@@ -353,7 +372,7 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
 // The net events' first handlers, native on the live server. The porter hooks nothing else, yet
 // its net calls read the directory.
 const PORTER: str = #"
-import calcite.{AbiError, Connection, GlobalCtx, LOG_LEVEL_INFO, NetCtx, Player, PROTOCOL_STATE_LOGIN, STATUS_DENIED}
+import calcite.{AbiError, Connection, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, GlobalCtx, LOG_LEVEL_INFO, NetCtx, Player, PROTOCOL_STATE_LOGIN, STATUS_DENIED}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
@@ -388,6 +407,7 @@ pub fn ping(ctx: NetCtx, e: Event) ! AbiError {
     let protocol: u32? = e.get("protocol")
     let online: i32? = e.get("online")
     let version = protocol ?? 0
+    assert((try ctx.event_flags()) == EVENT_FLAG_WRITABLE, "a ping can be changed, not cancelled")
     let players = match ctx.server_players() {
         ok(list) => "{list.len()}",
         err(f) => "error {f.code}",
@@ -416,6 +436,7 @@ pub fn watch(ctx: NetCtx, e: Event) ! AbiError {
         ok => false,
         err(f) => f.code == STATUS_DENIED,
     }
+    assert((try ctx.event_flags()) & ~EVENT_FLAG_CANCELLED == 0, "an observer changes nothing")
     try ctx.log(LOG_LEVEL_INFO, "observe {text(e, "name")} {text(e, "address")} {try ctx.event_cancelled()} {denied}")
 }
 
@@ -1319,6 +1340,32 @@ fn quit_fields(host: mut PluginHost, fault: bool) {
     assert(not outcome.changed("player") and outcome.field("player") == some(Tag.Long(player)), "player kept")
 }
 
+// `event_flags` says up front what a break's handlers can do about it (CAL-1725): one the server
+// can still take back, one it can't with its XP still to come, and one of which all has spawned.
+fn break_flags(host: mut PluginHost) {
+    let cases: List<(bool, List<String>, str)> = [
+        (true, [], "break 3 cancelled 7, seen 4"),
+        (false, [String("drops")], "break 2 left, seen 0"),
+        (false, [String("drops"), String("xp")], "break 0 left, seen 0"),
+    ]
+    for (cancellable, fixed, wanted) in cases {
+        host.new_tick()
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("drops"), Tag.List([]))
+        fields.insert(String("xp"), Tag.Int(3))
+        let outcome = host.dispatch_break(fields, cancellable, fixed.copy())
+        var lines = List<String>()
+        for n in host.take_notices() {
+            match n {
+                Notice.Log(_, _, text) => lines.push(text.copy()),
+                Notice.Faulted(f) => lines.push("{f.plugin} faulted"),
+                _ => {},
+            }
+        }
+        assert(lines.join(", ") == wanted and outcome.cancelled == cancellable, "break flags, cancellable {cancellable}, fixed {fixed}: {lines}, cancelled {outcome.cancelled}")
+    }
+}
+
 // Reuse the event fixture binaries in a private directory. The SDK observer
 // runs at both ends of each event, and a v1 observer in the middle.
 fn change_lines(host: mut PluginHost) -> List<String> {
@@ -1504,6 +1551,7 @@ fn exercise(dir: String) {
     assert(host.listens(EVENT_PLAYER_MOVE_BLOCK), "zeta still subscribes to moves")
     quit_fields(mut host, false)
     quit_fields(mut host, true)
+    break_flags(mut host)
     host.shutdown()
     assert(not host.dispatch_event(EVENT_PLAYER_MOVE_BLOCK, SCOPE_REGION, input), "unloaded")
     assert(not host.listens(EVENT_PLAYER_MOVE_BLOCK) and host.hooks.is_empty(), "unloaded hooks")

@@ -317,6 +317,16 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `notify_accepted` | 4 | `own_login` が必要です。重複接続の待機を含むすべての検査の後に `accepted` 通知を一度受け取ります。拒否時は通知されません。 |
 | `legacy_login` | 8 | 1.8 から 26.3 までの正式版クライアントを、Calcite が各プロトコルの鍵交換で認証します。`own_login` とは併用できません。 |
 
+### EventFlag
+
+現在のイベントについて `event_flags` が返す内容。 ビット集合です。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `cancellable` | 1 | ハンドラーがキャンセルできる。このビットがなければ `event_cancel` は `denied` を返す。ただし、`player_break_check` と `block_break_check` の拒否は取り消せない。 |
+| `writable` | 2 | ハンドラーがフィールドを少なくとも一つ変更できる。すでにドロップを生成した `block_break` の `drops` など、ほかのフィールドは `event_set_field` が拒否することもある。 |
+| `cancelled` | 4 | 今の時点でキャンセルされている。`event_cancelled` と同じ。 |
+
 ### BlockCallback
 
 カスタムブロックのコールバック。定義の `callbacks` に名前を指定し、各コールバックに 1 ビットを割り当てる。プラグインが処理するバニラのブロックメソッドを表す。

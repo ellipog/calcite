@@ -317,6 +317,16 @@ Flaggor som skickas till `connection_translate` vid anspråk på en anslutning f
 | `notify_accepted` | 4 | Kräver `own_login`. Begär en `accepted`-ram efter alla åtkomstkontroller och eventuell väntan på dubbel inloggning. Inget besked vid nekande. |
 | `legacy_login` | 8 | Låt Calcite autentisera översatta utgåvor från 1.8 till och med 26.3 med deras protokolls nyckelutbyte. Kan inte kombineras med `own_login`. |
 
+### EventFlag
+
+Vad `event_flags` säger om den aktuella händelsen. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `cancellable` | 1 | Hanteraren kan avbryta den. Utan den här biten returnerar `event_cancel` `denied`. Ett veto i `player_break_check` eller `block_break_check` kan ändå inte hävas. |
+| `writable` | 2 | Hanteraren kan ändra minst ett av dess fält. `event_set_field` kan ändå neka ett annat, som en `block_break`s `drops` när en del har spawnat. |
+| `cancelled` | 4 | Den är hittills avbruten, som `event_cancelled` säger. |
+
 ### BlockCallback
 
 Ett eget blocks återanrop, en bit vardera, som dess definitions `callbacks` anger dem: vilka av vanillas blockmetoder som dess plugin hanterar åt det.

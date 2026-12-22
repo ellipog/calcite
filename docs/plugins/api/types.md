@@ -317,6 +317,16 @@ Options passed to `connection_translate` when claiming a connection for raw-fram
 | `notify_accepted` | 4 | Requires `own_login`. Request one `accepted` frame after all admission checks and any duplicate login wait. No notice on refusal. |
 | `legacy_login` | 8 | Have Calcite authenticate translated release clients from 1.8 through 26.3 using their protocol's key exchange. Incompatible with `own_login`. |
 
+### EventFlag
+
+What `event_flags` says of the current event. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `cancellable` | 1 | The handler can cancel it. Without this bit, `event_cancel` returns `denied`. A veto in `player_break_check` or `block_break_check` still can't be taken back. |
+| `writable` | 2 | The handler can change at least one of its fields. `event_set_field` can still refuse another, such as a `block_break`'s `drops` once some have spawned. |
+| `cancelled` | 4 | It's cancelled so far, as `event_cancelled` says. |
+
 ### BlockCallback
 
 A custom block's callbacks, a bit each, as its definition's `callbacks` names them: which of vanilla's block methods its plugin handles for it.

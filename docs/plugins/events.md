@@ -54,6 +54,8 @@ The plugin requests the `events` capability in `plugin.toml`, which is granted o
 
 What a handler does, such as a teleport or an inventory change, is committed when it returns, even if a later handler cancels the event. A plugin that must act only on what really happened does it in an `Observe` handler, which sees the outcome.
 
+`ctx.event_flags()` tells a handler what it can do before it does anything: `EVENT_FLAG_CANCELLABLE` if it can cancel the event, `EVENT_FLAG_WRITABLE` if it can change a field, and `EVENT_FLAG_CANCELLED` if the event is cancelled so far. Read it before an effect that needs the event cancelled, since some events can't always be, such as a `"block_break"`.
+
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx}
 import calcite.attrs.{Priority, on, plugin}
@@ -156,6 +158,7 @@ The attributes make these calls; a plugin without the SDK makes them itself.
 | `event_subscribe` | Subscribes to an event at a priority, at load. `@on` calls it. | `missing_capability` for an event that [needs one](#events-that-need-another-capability) the plugin doesn't have, `conflict` for a second subscription at the same priority, `denied` for the plugin's own event, `not_found` for a plugin event nobody defined, `unsupported` for a built-in event this server doesn't have, `bad_argument` for a priority past `Observe`, `wrong_phase` after the load. |
 | `event_cancel` | Cancels or uncancels the current event. | `denied` in an `Observe` handler, for an event that can't be cancelled, or to take back a veto of a `"player_break_check"` or `"block_break_check"`, `wrong_phase` outside an event handler. |
 | `event_cancelled` | Whether the current event is cancelled so far. | `wrong_phase` outside an event handler. |
+| `event_flags` | What the handler can do about the current event, as `EVENT_FLAG_` bits: whether it can cancel it or change a field, and whether it's cancelled so far. | `wrong_phase` outside an event handler. |
 | `event_set_field` | Changes one of the current event's mutable fields, as NBT. Empty bytes leave an optional field out. | `not_found` for a field the event doesn't have, `denied` for one that isn't mutable or can't be changed any more, or in an `Observe` handler, `bad_argument` for a value of the wrong type or out of range, or for an item that isn't valid or can't be saved, such as an unknown one, `missing_capability` for the command of a console `"command_preprocess"` without `console`. |
 | `event_define` | Defines an event of the plugin's own, at load, from an `@event` struct, and gives its ID. | `bad_argument` for a bad name or schema, `conflict` for a name defined twice in a load, `budget_exceeded` past 256 events. |
 | `event_lookup` | Finds another plugin's event by the plugin's ID and the event's name, at load. `@on` calls it. | `not_found` where the plugin isn't loaded or has no such event. |
@@ -326,7 +329,7 @@ API 1.4 adds three events for plugins that need an action record: `"block_break_
 
 `"block_break_check"` follows an allowed `"player_break_check"` before simulation. It covers direct and plugin-requested mining. A veto or a failed check prevents removal. A veto cannot be cleared. A disabled guard continues blocking mining until you fix or remove it and restart. Check startup messages to make sure the guard loaded. An absent listener provides no protection.
 
-All three events have a `player` and an immutable NBT compound `record`. Handlers can read call metadata, the player's name and UUID, configuration and their own data, and can log. Checks can cancel. Only committed events can write plugin data, with `persistence`. Other calls return `STATUS_WRONG_PHASE`.
+All three events have a `player` and an immutable NBT compound `record`. Handlers can read call metadata, `event_flags`, the player's name and UUID, configuration and their own data, and can log. Checks can cancel. Only committed events can write plugin data, with `persistence`. Other calls return `STATUS_WRONG_PHASE`.
 
 - Each record contains `schema` (Int 1), session-local `op` (Long), `actor` (UUID string), `name`, `world` (dimension ID), `tick` and `time` (Unix milliseconds). Only committed records have `sequence`, a session-local counter shared by removals and pickups. A skipped or oversized notification can leave a gap. A sequence alone cannot prove complete history.
 - Break records share `op`, `origin` and `secondary` with the ordinary mining check. They include `pos` (three integers), `before` (block state) and, if present, `before_entity`. A check sees the block before loot is unpacked. `"block_break_committed"` describes the removal, including `after` and optional `after_entity`. Its `spills` list links a container `slot` to a spawned item's `uuid` and `stack`. `complete` covers only the traced container contents at spawn. It excludes the block's own drop, neighboring blocks and later merges.
@@ -390,7 +393,7 @@ Wait for `opened`. On `click`, the snapshot stays read-only. In a region callbac
 
 Use `inventory_close_virtual(player, view)` to close the menu. Forget the view on `closed`, `rejected` or reload. A disconnected player may have only a `uuid`. Never keep inventory handles across callbacks. Discard saved view IDs when the player disconnects or you receive `"hot_restart_adopt"`. View IDs belong to one server run.
 
-A `"block_break"` can't be cancelled once the advancement rewards it sets off run something the server can't take back, such as a plugin command or a change to another player: by then the block is gone and the reward has run, so `Event.cancel` returns `denied`. Nor can one whose break updates a block a plugin claims with `"block_rules"`, since the server can't ask that plugin ahead of the break. Its `drops` and `xp` can still be changed, except a kind of which some has already spawned, such as a chest's contents or a furnace's XP.
+A `"block_break"` can't be cancelled once the advancement rewards it sets off run something the server can't take back, such as a plugin command or a change to another player: by then the block is gone and the reward has run, so `Event.cancel` returns `denied`. Nor can one whose break updates a block a plugin claims with `"block_rules"`, since the server can't ask that plugin ahead of the break. Its `drops` and `xp` can still be changed, except a kind of which some has already spawned, such as a chest's contents or a furnace's XP. `ctx.event_flags()` tells the handler beforehand.
 
 `"block_place"` fires after interaction and placement checks, before the server writes the block or consumes the item. `pos` is the destination and `against` is the block the player clicked or targeted on water. Cancelling leaves the world and the held stack unchanged by the placement. A valid replacement `state` is placed instead of the item's state; invalid states and edits to multi-block placements such as beds and doors leave the original state in place.
 

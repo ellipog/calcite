@@ -317,6 +317,16 @@ Valg som sendes til `connection_translate` når en plugin tar over en tilkobling
 | `notify_accepted` | 4 | Krever `own_login`. Be om én `accepted`-melding etter alle adgangskontroller, også venting på en tidligere tilkobling. Ingen melding ved avslag. |
 | `legacy_login` | 8 | La Calcite autentisere oversatte klienter fra utgitte versjoner fra 1.8 til og med 26.3 med klientens egen nøkkelutveksling. Kan ikke kombineres med `own_login`. |
 
+### EventFlag
+
+Hva `event_flags` sier om den aktive hendelsen. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `cancellable` | 1 | Håndtereren kan avbryte den. Uten denne biten gir `event_cancel` `denied`. Et veto i `player_break_check` eller `block_break_check` kan likevel ikke trekkes tilbake. |
+| `writable` | 2 | Håndtereren kan endre minst ett av feltene. `event_set_field` kan likevel avvise et annet, for eksempel `drops` i `block_break` når noen items allerede har spawnet. |
+| `cancelled` | 4 | Den er avbrutt så langt, som `event_cancelled` sier. |
+
 ### BlockCallback
 
 Callbackene til en egendefinert blokk har én bit hver, som angitt i `callbacks` i definisjonen. De avgjør hvilke blokkmetoder fra vanilla pluginen håndterer for blokken.
