@@ -385,7 +385,7 @@ Returnerar 0 vid framgång.
 
 ## connection_info
 
-Returnerar metadata för `connection` som en namnlös binär NBT-compound med `handle` (Long, den levande anslutningens handtag), `protocol` (Int, klientens protokoll), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverns konfigurerade gräns, -1 om avstängd), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String), `port` (Int), `peer_ip` (String) och `peer_port` (Int).
+Returnerar metadata för `connection` som en namnlös binär NBT-compound med `handle` (Long, den levande anslutningens handtag), `protocol` (Int, klientens protokoll), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverns konfigurerade gräns, -1 om avstängd), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, dit klienten anslöt), `typed_host` (String, det spelaren skrev in, som är något annat än `host` när en SRV-post skickade dem vidare; bara klienter från och med 26.4 anger det, och annars är det `host`), `port` (Int), `peer_ip` (String) och `peer_port` (Int).
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

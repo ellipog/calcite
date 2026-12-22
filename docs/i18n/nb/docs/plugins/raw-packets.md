@@ -108,7 +108,7 @@ En erstatning for en pakke fra klienten må kunne leses av Calcite som nøyaktig
 
 Erstatninger under spill må også bestå pakkens vanlige kodekkontroller, inkludert kontrollene for klikk i beholdere og stabler i creative-inventaret. Senere kroker ser det siste godkjente innholdet.
 
-Ved håndtrykk deler Calcite deretter vertsnavnet ved NUL-byte, der Forge- og NeoForge-klienter legger inn markører som `FML3`. Moderne videresending fra Velocity skjer senere under pålogging og påvirkes ikke av disse kallene.
+Ved håndtrykk deler Calcite deretter vertsnavnet ved NUL-byte, der Forge- og NeoForge-klienter legger inn markører som `FML3`, og fjerner tilkoblingsegenskapene som klienter fra og med 26.4 setter etter et `?`. `connection_info` gir resten som `host`, og verten spilleren skrev inn som `typed_host`. `packet_read` gir vertsnavnet slik klienten sendte det. En klient kan sende hvilket som helst navn, så ikke bruk det til å avgjøre hvem som får bli med. Moderne videresending fra Velocity skjer senere under pålogging og påvirkes ikke av disse kallene.
 
 Kroker for klientpakker bruker pluginens klientbudsjett som alle andre nettverkskall for en klient. Tiden belastes klientens andel av ticken. En treg krok gjør dermed at senere pakker fra samme klient må vente til en senere tick, fortsatt i samme rekkefølge. Pakker fra andre klienter påvirkes ikke.
 

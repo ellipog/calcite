@@ -64,7 +64,7 @@ const STONE: u32 = 1
 
 const MIRAGE: str = #"
 import calcite.{AbiError, FEATURE_VIRTUAL, PROTOCOL_STATE_PLAY, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_DIALOG, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VirtualObject}
-import calcite.{REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT, VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_WORLD_BORDER, Vec3, World}
+import calcite.{REGISTRY_ITEM, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT, VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_WORLD_BORDER, Vec3, World}
 import calcite.{GlobalCtx, LOG_LEVEL_INFO}
 import calcite.attrs.{command, on, on_dialog, plugin}
 import calcite.kit.{Dialog, DialogAnswer, Event, Source, Text, log, to_bytes}
@@ -90,6 +90,7 @@ pub struct Mirage {
     hud: Hud
     clicked: Clicked
     prompt: Prompt
+    form: Form
     answered: Answered
 }
 
@@ -129,12 +130,48 @@ fn prompt_dialog(ctx: RegionCtx, src: Source) -> VirtualObject ! AbiError {
     return created
 }
 
+// A dialog with an item and every kind of input.
+@command("vform")
+pub fn form(ctx: RegionCtx, src: Source) -> Text {
+    return match form_dialog(ctx, src) {
+        ok(o) => Text.plain("made {o.raw}."),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+fn form_dialog(ctx: RegionCtx, src: Source) -> VirtualObject ! AbiError {
+    let p = src.player() else fail AbiError { code: -1 }
+    let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
+    var worn = LinkedMap<String, Tag>()
+    worn.insert("minecraft:damage", Tag.Int(5))
+    worn.insert("minecraft:custom_name", Tag.String("Edge"))
+    var d = Dialog { title: "Calcite form", message: "Win this", buttons: ["Send", "Cancel"] }
+    try d.item(try ctx.item_make(sword, 1, to_bytes(Tag.Compound(worn))), description: "A sword", decorations: false)
+    d.paragraph("Fill in every one.")
+    d.fields.insert("nick", "Nickname")
+    d.text("bio", "About you", max_length: 100, lines: 3, initial: "Hi")
+    d.checkbox("pvp", "Allow PvP", initial: true)
+    var colours = LinkedMap<String, String>()
+    colours.insert("red", "Red")
+    colours.insert("blue", "Blue")
+    d.choice("colour", "Colour", colours, initial: "blue")
+    d.number("count", "How many", 1.0, 10.0, step: 1.0)
+    let created = try ctx.virtual_create(VIRTUAL_KIND_DIALOG, d.spec())
+    try ctx.virtual_show(created, p)
+    return created
+}
+
 @on_dialog
 pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
-    let name = answer.fields.find("name") else fail AbiError { code: -1 }
     if answer.player.raw == 0 { fail AbiError { code: -1 } }
     try ctx.virtual_destroy(answer.object)
-    try ctx.log(LOG_LEVEL_INFO, "dialog-answer {answer.object.raw} {answer.button} {name}")
+    let at = "dialog-answer {answer.object.raw} {answer.button}"
+    if let name = answer.fields.find("name") {
+        try ctx.log(LOG_LEVEL_INFO, "{at} {name}")
+        return
+    }
+    if answer.fields.len() != 3 or answer.flags.len() != 1 or answer.numbers.len() != 1 { fail AbiError { code: -1 } }
+    try ctx.log(LOG_LEVEL_INFO, "{at} {answer.fields["nick"]} {answer.fields["bio"]} {answer.flags["pvp"]} {answer.fields["colour"]} {answer.numbers["count"]}")
 }
 
 fn hud_for(ctx: RegionCtx, src: Source, kind: String, label: String) -> String ! AbiError {
@@ -1094,6 +1131,22 @@ fn quit_virtual_view(rig: mut Rig, steve: usize, alex: usize) {
 }
 
 fn dialog_action(rig: Rig, player: usize, since: usize) -> Identifier {
+    let dialog = shown_dialog(rig, player, since, "Calcite prompt")
+    return button_action(dialog, 0)
+}
+
+fn button_action(dialog: JavaHashMap<String, WireTag>, at: usize) -> Identifier {
+    let WireTag.List(buttons) = dialog.find("actions") else panic("no buttons")
+    check(buttons.len() == 2, "wrong button count")
+    let WireTag.Compound(button) = buttons[at] else panic("bad button")
+    let WireTag.Compound(action) = button.find("action") else panic("no action")
+    let WireTag.Str(action_kind) = action.find("type") else panic("no action type")
+    check(action_kind == "minecraft:dynamic/custom", "not a form action")
+    let WireTag.Str(key) = action.find("id") else panic("no action ID")
+    return Identifier.parse(key.copy())!
+}
+
+fn shown_dialog(rig: Rig, player: usize, since: usize, expected: str) -> JavaHashMap<String, WireTag> {
     let packets = rig.clients[player].play_bytes.copy()!
     for i in since..packets.len() {
         let (id, body) = packets[i]
@@ -1103,14 +1156,7 @@ fn dialog_action(rig: Rig, player: usize, since: usize) -> Identifier {
         let WireTag.Compound(dialog) = shown.dialog.inline else panic("expected inline dialog")
         let WireTag.Str(kind) = dialog.find("type") else panic("no dialog type")
         let WireTag.Str(title) = dialog.find("title") else panic("no dialog title")
-        check(kind == "minecraft:multi_action" and title == "Calcite prompt", "wrong dialog type or title")
-        let WireTag.List(buttons) = dialog.find("actions") else panic("no buttons")
-        check(buttons.len() == 2, "wrong button count")
-        let WireTag.Compound(button) = buttons[0] else panic("bad button")
-        let WireTag.Compound(action) = button.find("action") else panic("no action")
-        let WireTag.Str(action_kind) = action.find("type") else panic("no action type")
-        check(action_kind == "minecraft:dynamic/custom", "not a form action")
-        let WireTag.Str(key) = action.find("id") else panic("no action ID")
+        check(kind == "minecraft:multi_action" and title == expected, "wrong dialog type or title")
         if let path = variable("CALCITE_VIRTUAL_DIALOG_CAPTURE") {
             var wire = Writer.new()
             wire.varint(id)
@@ -1122,13 +1168,17 @@ fn dialog_action(rig: Rig, player: usize, since: usize) -> Identifier {
             out.raw(bytes)
             write(path, out.into_bytes())!
         }
-        return Identifier.parse(key.copy())!
+        return dialog.copy()
     }
     panic("target did not receive a dialog")
 }
 
 fn click_dialog(rig: mut Rig, player: usize, action: Identifier) {
-    let payload = parse_snbt("\{name:\"Ada\"\}")!
+    answer_dialog(mut rig, player, action, "\{name:\"Ada\"\}")
+}
+
+fn answer_dialog(rig: mut Rig, player: usize, action: Identifier, given: String) {
+    let payload = parse_snbt(given)!
     rig.send(player, packet(ServerboundCustomClickAction { action: action.copy(), payload: ClickPayload { tag: some(payload) } }, State.Play))
     rig.tick_n(3)
     rig.settle()
@@ -1159,6 +1209,37 @@ fn dialog_views(rig: mut Rig, steve: usize, alex: usize) {
     println("virtual dialog open, reply and reload ok")
 }
 
+// A dialog with every input and an item goes out as vanilla writes it, an answer it can't have
+// given is dropped and leaves it open, and the first it can have given reaches the plugin whole.
+fn dialog_form(rig: mut Rig, steve: usize) {
+    let since = mark(rig, steve)
+    let handle = made(mut rig, steve, "mirage:vform")
+    let dialog = shown_dialog(rig, steve, since, "Calcite form")
+    let body = parse_snbt(#"[{type:"minecraft:plain_message",contents:"Win this"},{type:"minecraft:item",item:{id:"minecraft:diamond_sword",components:{"minecraft:damage":5,"minecraft:custom_name":"Edge"}},description:{contents:"A sword"},show_decorations:0b},{type:"minecraft:plain_message",contents:"Fill in every one."}]"#)!
+    let inputs = parse_snbt(#"[{key:"nick",type:"minecraft:text",label:"Nickname"},{key:"bio",type:"minecraft:text",label:"About you",max_length:100,multiline:{max_lines:3},initial:"Hi"},{key:"pvp",type:"minecraft:boolean",label:"Allow PvP",initial:1b},{key:"colour",type:"minecraft:single_option",label:"Colour",options:[{id:"red",display:"Red"},{id:"blue",display:"Blue",initial:1b}]},{key:"count",type:"minecraft:number_range",label:"How many",start:1f,end:10f,initial:1f,step:1f}]"#)!
+    check(dialog["body"].java_equals(body), "the body is {dialog["body"]}")
+    check(dialog["inputs"].java_equals(inputs), "the inputs are {dialog["inputs"]}")
+    let send = button_action(dialog, 1)
+    for bad in [
+        "\{\}",
+        #"{nick:"Ada",bio:"Hi",pvp:1b,colour:"blue"}"#,
+        #"{nick:"Ada",bio:"Hi",pvp:1b,colour:"green",count:3f}"#,
+        #"{nick:"Ada",bio:"Hi",pvp:1b,colour:"blue",count:2.5f}"#,
+        #"{nick:"Ada",bio:"Hi",pvp:1b,colour:"blue",count:11f}"#,
+        #"{nick:"Ada",bio:"a\nb\nc\nd",pvp:1b,colour:"blue",count:3f}"#,
+        #"{nick:"Ada",bio:"Hi",pvp:"true",colour:"blue",count:3f}"#,
+    ] {
+        answer_dialog(mut rig, steve, send, bad)
+        check(dialog_logs(mut rig).is_empty(), "{bad} reached the plugin")
+    }
+    let good = #"{nick:"Ada",bio:"Hello",pvp:0b,colour:"red",count:3f}"#
+    answer_dialog(mut rig, steve, send, good)
+    answer_dialog(mut rig, steve, send, good)
+    let logs = dialog_logs(mut rig)
+    check(logs == ["dialog-answer {handle} 1 Ada Hello false red 3.0"], "the form's answer is {logs}")
+    println("virtual dialog inputs and items ok")
+}
+
 fn dialogs(dir: String, runtime: String) {
     let workers = case_workers()
     set_workers(workers)
@@ -1167,6 +1248,7 @@ fn dialogs(dir: String, runtime: String) {
     let steve = joined(mut rig, "Steve")
     let alex = joined(mut rig, "Alex")
     dialog_views(mut rig, steve, alex)
+    dialog_form(mut rig, steve)
     stopped(mut rig)
 }
 

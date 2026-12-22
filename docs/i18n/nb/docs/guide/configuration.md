@@ -87,6 +87,10 @@ Spillerne får de samme beskjedene som i vanilla: at de er bannet, hvorfor og ti
 
 Vanilla lar en adresse prøve å logge inn så ofte den vil. På en offentlig server avviser `login-throttle=4000` i `calcite.properties` et forsøk fra en adresse som prøvde for mindre enn 4 sekunder siden, og ber spilleren vente litt.
 
+En adresse kan også ha høyst 32 åpne tilkoblinger der spilleren ikke har blitt med ennå, også forespørsler fra serverlisten. Flere enn det lukkes med en gang, og loggen sier fra høyst én gang i minuttet for hver adresse. En IPv6-adresse telles sammen med resten av sitt /48-nett. Spillere som har blitt med, telles ikke, så så mange som helst kan spille fra samme adresse. `pending-connections-per-address` setter grensen, og `0` betyr ingen grense, som i vanilla.
+
+`127.0.0.1` og adressene i private nettverk, også Tailscales `100.64.0.0/10`, har ingen grense, siden en proxy eller tunnel du selv kjører, kan gi alle spillere en slik adresse. Med `velocity-forwarding` på har ingen adresser noen grense. Hvis en proxy eller tunnel et annet sted gir alle spillere én offentlig adresse, bør du øke grensen.
+
 ## Anti-xray {#anti-xray}
 
 En klient med x-ray tegner verdenen uten stein. Da ser spilleren all malm og alle nedgravde kister som serveren sender. Med anti-xray lar Calcite være å sende det ingen kan se. Funksjonen er av som standard. Du slår på hvert lag for seg i `calcite.properties`. De andre lagene krever `hide-ores=true`.

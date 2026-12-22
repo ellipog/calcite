@@ -31,7 +31,7 @@ Players can't download plugins' resource packs through the proxy. If your plugin
 - After a player's hello, Calcite asks the proxy for the player's data on `velocity:player_info`, version 4, and checks its signature with the secret.
 - The player gets the address, UUID, name and skin the proxy sends. The log shows that address.
 - The proxy has checked the account, so `online-mode` is ignored, and its warning isn't logged.
-- `login-throttle` is ignored, since every player comes from the proxy's address.
+- `login-throttle` and `pending-connections-per-address` are ignored, since every player comes from the proxy's address.
 
 A client that comes straight to the server, past the proxy, is told `This server only lets players in through its Velocity proxy`. Data signed with another secret, or that can't be read, is turned away with a line in the log saying which.
 
