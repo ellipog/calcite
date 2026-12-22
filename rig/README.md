@@ -1331,12 +1331,13 @@ Without `--online`, the server is offline and the client is `RealClient`, with n
 ```sh
 calx rig/lockstep.calx                 # two sessions recorded with 4 bots on 8 chunk workers, each replayed
 calx rig/lockstep.calx --raw --split   # raw packet bytes too, with a bot far from spawn
+calx rig/lockstep.calx --regroup       # three busy regions that keep joining and parting
 calx rig/lockstep.calx --mob-ai        # with plugins that wrap mob AI loaded
 ```
 
 [`lockstep.calx`](lockstep.calx) records Calcite's release build as bots walk into new terrain, then plays the input log back on one thread with `--replay`. Any packet or line that differs fails, with where it first was (`G5.3`, [D283](../docs/decisions.md)). Each session after the first carries on in the world the last one left, with the bots seeing 2 chunks further, so it finishes the chunks the last left part-way. `--bots`, `--seconds`, `--workers` and `--sessions` change the run, and `--server` and `--swarm` use builds you already have.
 
-`--raw` also compares the full packet bytes, and replays on `--pool` workers (4) as well as on one. `--split` teleports a bot away from spawn, so the world has more than one region. `--actors` turns on `--live-region-actors`, which is off by default and unfinished.
+`--raw` also compares the full packet bytes, and replays on `--pool` workers (4) as well as on one. `--split` teleports a bot away from spawn, so the world has more than one region. `--actors` turns on `--live-region-actors`, which is off by default and unfinished. `--regroup` turns on all three, in a flat world with mobs and redstone at five sites, and teleports three groups of bots so their regions join or part every 1.5 seconds, for at least 40 seconds. It fails if they didn't join and part four times.
 
 One flag at a time runs it with a plugin loaded, or a scene set up, that a replay has to repeat: `--terrain`, `--mob-ai`, `--hooks`, `--virtual`, `--combat`, `--block-rules`, `--redstone-power`, `--physics`, `--pathfinding`, `--fluid-rules`, `--spawning`, `--raids`, `--trades` and `--portal-riders`. The script's header says what each loads.
 

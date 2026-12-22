@@ -1,0 +1,456 @@
+module test.cal_1585
+
+// CAL-1585: regions that join and part while all of them are busy give the same result on 1 worker
+// and on many (D21, D52). Three players stand 260 blocks apart over a strip of observer clocks that
+// drive pistons, lamps and arrow dispensers, with hoppers, water that comes and goes, and mobs that
+// hunt, among them ones that spawn on their own. A fourth is far off with a strip of their own.
+// Three times the three walk together, which joins their regions while the machines' block ticks,
+// block events, fluids, arrows and mobs are under way on both sides, and walk apart again, one time
+// with a player steering a boat that a pig rides and with TNT going off where they meet. Then forced
+// chunks join two regions whose players stay where they are and part them again, and a player leaves
+// for the Nether and comes back. It's done as it is, on 1 and 3 workers, and with the hot marks low
+// enough that the joined region is cut into cells and parts while it's cut, on 1 and 8. What every
+// client was sent, tick by tick, every entity in every tick, the owners, the blocks and the saved
+// world are the same on both.
+
+import protocol.ids.{packet_names}
+import protocol.play.{ON_GROUND, ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.state.{Bound, State}
+import server.hot_cuts.{FIRST_CELL_ID}
+import server.link.{Link}
+import server.log.{Entry}
+import std.fs.{Kind, read, walk}
+import std.hash.{sha256}
+import std.net.{Net}
+import std.path.{file_name, parent_dir}
+import std.pool.{set_workers, workers}
+import std.time.{Timestamp}
+import storage.level.{DataPacks, LevelData}
+import storage.players.{PlayerFiles}
+import storage.region.{RegionFile}
+import storage.world.{WorldFolder}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, hex, load_vanilla_data, open_server_with, packet, stopped, vehicle_move}
+import world.modes.{Difficulty, GameType}
+import world.pos.{ChunkPos}
+
+const PLAYERS: usize = 4
+// Where each stands along x: the first three each in a region of their own, over the strip, and the
+// last far from them.
+const HOME: [f64; 4] = [0.5, 260.5, 520.5, 2000.5]
+const LANE: [f64; 4] = [0.5, 2.5, -2.5, 0.5]
+// Where the second and third walk to. The first stays.
+const MEET: [f64; 4] = [0.5, 132.5, 260.5, 2000.5]
+const STRIDE: f64 = 8.0
+// The longest walk is 33 strides.
+const WALK_LIMIT: i32 = 60
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// An entity as a tick left it.
+struct Seen {
+    dim: usize
+    id: i32
+    kind: String
+    at: (f64, f64, f64)
+    turn: (f32, f32)
+    alive: bool
+    owner: u32?
+    age: i32
+    vehicle: i32?
+    holder: i32?
+}
+
+// What one tick of a run did.
+struct Tick {
+    // The live regions, each player's owner and the cells a hot region is cut into.
+    regions: usize
+    owners: List<u32?>
+    cells: List<u32>
+    entities: List<Seen>
+    // What each client was sent but its chunks, in order: the client, the packet's ID and its body.
+    sent: List<(usize, i32, List<u8>)>
+    // The hashes of the chunks each client was sent, sorted, as they come as the workers have them
+    // ready.
+    chunks: List<String>
+}
+
+struct Run {
+    ticks: List<Tick>
+    blocks: List<String>
+    saves: List<(String, String)>
+}
+
+struct Session {
+    rig: Rig
+    // Packets' IDs.
+    keep_alive: i32
+    chunk: i32
+    at: List<(f64, f64)>
+    riding: usize?
+    ticks: List<Tick>
+}
+
+impl Session {
+    fn told(mut self, command: String, want: str) {
+        let said = answer(mut self.rig, command.copy())
+        check(said.contains(want), "{command}: {said}")
+    }
+
+    fn move_to(mut self, c: usize, x: f64) {
+        let z = self.at[c].1
+        self.at[c] = (x, z)
+        if self.riding == some(c) {
+            // Over the mobs, which would stop a boat.
+            self.rig.send(c, vehicle_move(x, -57.0, z))
+        } else {
+            self.rig.send(c, packet(ServerboundMovePlayerPos { x: x, y: -60.0, z: z, flags: ON_GROUND }, State.Play))
+        }
+        self.rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+    }
+
+    fn settle_places(mut self) {
+        for c in 0..PLAYERS {
+            check(not self.rig.clients[c].closed, "P{c} was disconnected")
+            if self.rig.clients[c].pending {
+                self.rig.accept_pending(c)
+                let (x, _, z) = self.rig.clients[c].at
+                self.at[c] = (x, z)
+            }
+        }
+    }
+
+    fn tick(mut self) {
+        self.rig.tick()
+        self.settle_places()
+        var sent = List<(usize, i32, List<u8>)>()
+        var chunks = List<String>()
+        for c in 0..PLAYERS {
+            for (id, body) in self.rig.clients[c].play_bytes.replace(List<(i32, List<u8>)>()) ?? panic("P{c} keeps no packets") {
+                // Its value is the wall clock's.
+                if id == self.keep_alive { continue }
+                if id == self.chunk {
+                    chunks.push("P{c} {hex(sha256(body))}")
+                } else {
+                    sent.push((c, id, body.copy()))
+                }
+            }
+        }
+        chunks.sort()
+        var entities = List<Seen>()
+        for d in 0usize..2 {
+            for (p, owner, age, vehicle, holder) in self.rig.server.entity_turns(d) {
+                entities.push(Seen { dim: d, id: p.id, kind: p.kind.copy(), at: (p.x, p.y, p.z), turn: (p.x_rot, p.y_rot), alive: p.alive, owner: owner, age: age, vehicle: vehicle, holder: holder })
+            }
+        }
+        var owners = List<u32?>()
+        for c in 0..PLAYERS {
+            for d in 0usize..2 { owners.push(self.rig.server.entity_region(d, self.rig.clients[c].id)) }
+        }
+        let (_, work) = self.rig.server.work_owner_for_test(0, 0, 0)
+        self.ticks.push(Tick { regions: self.rig.server.live_actor_count(), owners: owners, cells: work.filter(|owner| owner >= FIRST_CELL_ID), entities: entities, sent: sent, chunks: chunks })
+    }
+
+    fn rest(mut self, ticks: i32) {
+        for _ in 0..ticks { self.tick() }
+    }
+
+    // The second and third walk until each is at their place in `to`.
+    fn walk(mut self, to: [f64; 4]) {
+        for _ in 0..WALK_LIMIT {
+            var walking = false
+            for c in 1usize..3 {
+                let x = self.at[c].0
+                let left = to[c] - x
+                if left == 0.0 { continue }
+                self.move_to(c, if left.abs() <= STRIDE { to[c] } else if left > 0.0 { x + STRIDE } else { x - STRIDE })
+                walking = true
+            }
+            if not walking { return }
+            self.tick()
+        }
+        // The server keeps sending someone back.
+        var told = String()
+        for c in 1usize..3 { told.push_str("\n{answer(mut self.rig, "data get entity P{c} Pos")}, last sent to {self.rig.clients[c].at}, and walks from {self.at[c]} to {to[c]}") }
+        for entry in self.rig.server.take_logs() {
+            if entry.message.contains("moved") or entry.message.contains("vehicle") { told.push_str("\n{entry.message}") }
+        }
+        panic("still walking after {WALK_LIMIT} ticks, riding {self.riding}:{told}")
+    }
+
+    fn regions(self) -> usize {
+        return self.ticks[self.ticks.len() - 1].regions
+    }
+}
+
+// The ID of a packet the server sends in play.
+fn id_of(name: str) -> i32 {
+    return i32.wrap(packet_names(State.Play, Bound.Clientbound).position(|n| n == name)!)
+}
+
+// Two observers facing each other tick for good. One drives a sticky piston that moves a block, the
+// other a lamp that fires a dispenser of arrows, eggs and snowballs along the strip. Beside them, a
+// hopper line.
+fn machine(s: mut Session, x: i32) {
+    s.told("setblock {x - 1} -60 -8 sticky_piston[facing=up]", "Changed the block")
+    s.told("setblock {x - 1} -59 -8 slime_block", "Changed the block")
+    s.told("setblock {x + 2} -60 -8 redstone_lamp", "Changed the block")
+    s.told("setblock {x + 3} -60 -8 dispenser[facing=east]\{Items:[\{Slot:0b,id:\"minecraft:arrow\",count:64\},\{Slot:3b,id:\"minecraft:egg\",count:16\},\{Slot:5b,id:\"minecraft:snowball\",count:16\}]\}", "Changed the block")
+    s.told("setblock {x} -60 -8 observer[facing=east]", "Changed the block")
+    s.told("setblock {x + 1} -60 -8 observer[facing=west]", "Changed the block")
+    s.told("setblock {x} -60 8 chest", "Changed the block")
+    s.told("setblock {x} -59 8 hopper[facing=down]", "Changed the block")
+    s.told("setblock {x} -58 8 chest\{Items:[\{Slot:0b,id:\"minecraft:cobblestone\",count:64\},\{Slot:1b,id:\"minecraft:dirt\",count:64\}]\}", "Changed the block")
+}
+
+fn mobs(s: mut Session, x: i32, n: usize) {
+    s.told("summon pig {x + 2} -60 6 \{UUID:[I;0,{n},0,1],Tags:[\"pig\"]\}", "Summoned")
+    s.told("summon wolf {x - 6} -60 10 \{anger_end_time:100000L,angry_at:[I;0,{n},0,1]\}", "Summoned")
+    s.told("summon villager {x + 5} -60 -4", "Summoned")
+    s.told("summon zombie {x - 5} -60 -5 \{PersistenceRequired:1b\}", "Summoned")
+    s.told("summon chicken {x + 8} -60 4", "Summoned")
+    s.told("summon cow {x - 3} -60 4", "Summoned")
+}
+
+fn water(s: mut Session, on: bool) {
+    for x in [8, 72, 136, 200, 264, 328, 392, 456, 520, 2008] {
+        s.rig.console("setblock {x} -60 18 {if on { "water" } else { "air" }}")
+    }
+}
+
+// The hash of every file in the saved world, and of every chunk in its region files. Where in a region
+// file a chunk is depends on which others were written with it, so on how long the ticks took.
+fn saved(folder: String) -> List<(String, String)> {
+    var saves = List<(String, String)>()
+    for entry in walk(folder.copy())! {
+        if entry.kind != Kind.File or entry.path.ends_with("session.lock") { continue }
+        let name = entry.path[folder.len() + 1..].copy()
+        if not name.ends_with(".mca") {
+            saves.push((name, hex(sha256(read(entry.path.copy())!))))
+            continue
+        }
+        let parts = file_name(name)!.split(".")
+        let (rx, rz) = (i32.parse(parts[1])!, i32.parse(parts[2])!)
+        var lines = List<Entry>()
+        var region = RegionFile.open(entry.path.copy(), parent_dir(entry.path)!, mut lines)!
+        for x in rx * 32..(rx + 1) * 32 {
+            for z in rz * 32..(rz + 1) * 32 {
+                if let chunk = region.read(ChunkPos { x: x, z: z }, mut lines)! { saves.push(("{name} {x} {z}", hex(sha256(chunk)))) }
+            }
+        }
+        region.close()!
+        check(lines.is_empty(), "{name} can't be read cleanly")
+    }
+    saves.sort_by(|a, b| a.0.cmp(b.0))
+    return saves
+}
+
+fn run(v: Vanilla, threads: usize, hot: bool) -> Run {
+    set_workers(threads)
+    let folder = "{WORLDS}/cal1585-{threads}-{hot}"
+    let net = Net.new()!
+    var server = open_server_with(v, Link.live(net), "{folder}/world", true, true, none, deterministic_saves: true)
+    server.enable_live_actors()
+    // Three players tick 75 chunks between them, and there's always an entity in those.
+    if hot { server.set_hot_limits_for_test(75, 60) }
+    server.set_clock(Timestamp { unix_ms: 1700000000000 })
+    server.seed_entities(1585)
+    server.reseed_levels(0, 1585)
+    var lines = List<Entry>()
+    let files = WorldFolder.open(folder.copy(), String("world"), mut lines)!
+    server.set_level(some(LevelData.new_world(String("Regroup"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: ["vanilla"], disabled: [] }, 0)), String("Regroup"), String("calcite"))
+    server.open_saving(PlayerFiles.open(files), "{folder}/world")
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    rig.console("defaultgamemode creative")
+    for p in 0..PLAYERS {
+        let c = rig.join("P{p}", some(i32.wrap(p + 1) * 100))
+        rig.console("tp P{p} {HOME[p]} -60 {LANE[p]} 0 0")
+        rig.accept_pending(c)
+    }
+    var s = Session { rig: rig, keep_alive: id_of("keep_alive"), chunk: id_of("level_chunk_with_light"), at: List<(f64, f64)>(), riding: none, ticks: List<Tick>() }
+    for p in 0..PLAYERS {
+        s.at.push((HOME[p], LANE[p]))
+        s.rig.clients[p].play_bytes = some(List<(i32, List<u8>)>())
+    }
+    s.rig.console("time set 18000")
+    s.rig.console("weather rain 100000")
+    s.rig.console("gamerule random_tick_speed 40")
+    s.rest(3)
+    // Forced for as long as it takes to build, then let go before anything counts.
+    s.rig.console("forceload add -16 -16 540 24")
+    s.rest(4)
+    for i in 0..9 { machine(mut s, i * 64 + 6) }
+    machine(mut s, 2006)
+    for (n, x) in [0, 130, 260, 390, 520, 2000].enumerate() { mobs(mut s, x, n + 1) }
+    s.rig.console("forceload remove all")
+    s.rest(3)
+    check(s.regions() == 4, "{s.regions()} regions before anyone walks, not 4")
+    s.rig.console("gamerule spawn_mobs true")
+
+    for round in 0..3 {
+        water(mut s, round % 2 == 0)
+        if round == 1 {
+            s.told("summon oak_boat {HOME[1]} -60 {LANE[1]} \{Tags:[\"boat\"],Passengers:[\{id:\"minecraft:pig\",Tags:[\"rower\"]\}]\}", "Summoned")
+            s.told("ride P1 mount @e[tag=boat,limit=1]", "started riding")
+            s.riding = some(1usize)
+            s.tick()
+        }
+        // One tick later each round, so what's pending as they meet isn't at the same step.
+        s.rest(5 + round)
+        // The first goes off as the others come, the second, where the second player walks to, once
+        // the three are together.
+        if round == 2 {
+            for x in [40, 124] { s.told("summon tnt {x} -60 -12 \{fuse:26\}", "Summoned") }
+        }
+        s.walk(MEET)
+        check(s.regions() == 2, "round {round}: {s.regions()} regions with the three together, not 2")
+        // Regions are weighed every 20 ticks, to be cut or not.
+        s.rest(21)
+        s.walk(HOME)
+        check(s.regions() == 4, "round {round}: {s.regions()} regions with the three apart, not 4")
+        if round == 1 {
+            s.told("ride P1 dismount", "stopped riding")
+            s.riding = none
+            // Out of the lane, as a player can't walk into a boat.
+            s.told("tp @e[tag=boat] {HOME[1]} -60 14", "Teleported")
+            s.rig.console("tp P1 {HOME[1]} -60 {LANE[1]} 0 0")
+            s.settle_places()
+        }
+    }
+
+    // A row of forced chunks between the first two, who stand still.
+    s.rig.console("forceload add 48 0 208 0")
+    s.rest(12)
+    check(s.regions() == 3, "{s.regions()} regions with two joined by forced chunks, not 3")
+    s.rig.console("forceload remove all")
+    s.rest(12)
+    check(s.regions() == 4, "{s.regions()} regions with the forced chunks gone, not 4")
+
+    // Through to the Nether and back, to where the first is.
+    s.rig.console("execute in minecraft:the_nether run tp P2 100.5 128 0.5 0 0")
+    s.settle_places()
+    s.rest(12)
+    s.told("data get entity P2 Dimension", "minecraft:the_nether")
+    check(s.regions() == 4, "{s.regions()} regions with P2 in the Nether, not 4")
+    s.rig.console("execute in minecraft:overworld run tp P2 40.5 -60 {LANE[2]} 0 0")
+    s.settle_places()
+    s.rest(12)
+    check(s.regions() == 3, "{s.regions()} regions with P2 back beside P0, not 3")
+
+    var blocks = List<String>()
+    for (from, to) in [(-24, 160), (160, 350), (350, 550), (1980, 2030)] {
+        blocks.push(s.rig.server.block_box_snapshot(0, from, -64, -20, to, -54, 24).0)
+    }
+    stopped(mut s.rig)
+    files.close(mut lines)
+    return Run { ticks: s.ticks, blocks: blocks, saves: saved("{folder}/world") }
+}
+
+// That the run did what the comparison is for: every kind of join and part, with something of each
+// kind under way.
+fn check_busy(r: Run, hot: bool) {
+    var joins = 0
+    var parts = 0
+    var cuts = 0
+    var cut_parts = 0
+    var crossed = 0
+    var before = Map<i32, u32?>()
+    var regions = r.ticks[0].regions
+    var cells = r.ticks[0].cells.copy()
+    for now in r.ticks {
+        if now.regions < regions { joins += 1 }
+        if now.regions > regions {
+            parts += 1
+            if not cells.is_empty() { cut_parts += 1 }
+        }
+        if now.cells != cells { cuts += 1 }
+        regions = now.regions
+        cells = now.cells.copy()
+        for e in now.entities {
+            if let last = before.find(e.id) {
+                if last != e.owner { crossed += 1 }
+            }
+            before.insert(e.id, e.owner)
+        }
+    }
+    println("hot={hot}: {r.ticks.len()} ticks, joined {joins} times, parted {parts}, {cut_parts} of them cut, cells changed {cuts} times, {crossed} changes of an entity's owner")
+    for name in ["block_event", "block_update", "add_entity", "explode", "set_passengers", "respawn"] {
+        let id = id_of(name)
+        check(r.ticks.any(|t| t.sent.any(|p| p.1 == id)), "no client was sent {name}")
+    }
+    check(r.ticks.any(|t| not t.chunks.is_empty()), "no client was sent a chunk")
+    check(joins >= 6 and parts >= 6, "regions joined {joins} times and parted {parts}")
+    check(crossed > 100, "only {crossed} changes of an entity's owner")
+    if hot { check(cut_parts >= 3 and cuts >= 6, "only {cut_parts} regions parted while they were cut, and the cells changed {cuts} times") }
+}
+
+fn first_difference(a: List<String>, b: List<String>) -> String {
+    for i in 0..a.len().min(b.len()) {
+        if a[i] != b[i] { return "{i}:\n{a[i]}\n{b[i]}" }
+    }
+    return "{a.len()} against {b.len()}"
+}
+
+// What differs between two runs of a tick, if anything does.
+fn tick_difference(a: Tick, b: Tick) -> String? {
+    if a.regions != b.regions or a.owners != b.owners or a.cells != b.cells {
+        return some("{a.regions} regions, cells {a.cells}, players in {a.owners}, against {b.regions}, {b.cells}, {b.owners}")
+    }
+    if a.entities != b.entities { return some("entity {first_difference(a.entities.map(|e| shown(e)), b.entities.map(|e| shown(e)))}") }
+    if a.sent != b.sent {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        return some("packet {first_difference(a.sent.map(|p| "P{p.0} {names[usize.wrap(p.1)]} {hex(p.2)}"), b.sent.map(|p| "P{p.0} {names[usize.wrap(p.1)]} {hex(p.2)}"))}")
+    }
+    if a.chunks != b.chunks { return some("chunk {first_difference(a.chunks, b.chunks)}") }
+    return none
+}
+
+fn shown(e: Seen) -> String {
+    return "{e.id} of kind {e.kind} in {e.dim} at {e.at}, turned {e.turn}, alive {e.alive}, owner {e.owner}, age {e.age}, on {e.vehicle}, held by {e.holder}"
+}
+
+// What differs between two runs: the first tick that does, then the blocks and the saved world.
+fn differences(one: Run, many: Run) -> List<String> {
+    var found = List<String>()
+    if one.ticks.len() != many.ticks.len() { found.push("{one.ticks.len()} ticks against {many.ticks.len()}") }
+    for i in 0..one.ticks.len().min(many.ticks.len()) {
+        if let what = tick_difference(one.ticks[i], many.ticks[i]) {
+            found.push("tick {i}: {what}")
+            break
+        }
+    }
+    for i in 0..one.blocks.len() {
+        if one.blocks[i] != many.blocks[i] { found.push("blocks {first_difference(one.blocks[i].split(";"), many.blocks[i].split(";"))}") }
+    }
+    var saved_by_many = Map<String, String>()
+    for (name, hash) in many.saves { saved_by_many.insert(name.copy(), hash.copy()) }
+    for (name, hash) in one.saves {
+        if saved_by_many.remove(name) != some(hash.copy()) { found.push("saved {name}") }
+    }
+    for (name, _) in saved_by_many { found.push("saved {name}, by the second alone") }
+    return found
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    var v = load_vanilla_data()
+    // A flat Nether. Generated terrain depends on the order its chunks are decorated in, which isn't
+    // the same in every run of a live server, on one worker or many (D1701).
+    check(v.world.dims[1].id.path == "the_nether", "the Nether isn't the second level")
+    v.world.dims[1].gen = none
+    var wrong = List<String>()
+    for (hot, threads) in [(false, 3usize), (true, 8)] {
+        let one = run(v, 1, hot)
+        check_busy(one, hot)
+        check(not one.saves.is_empty(), "nothing was saved")
+        for what in differences(one, run(v, threads, hot)) { wrong.push("hot={hot}, 1 worker against {threads}: {what}") }
+    }
+    set_workers(original)
+    check(wrong.is_empty(), "{wrong.len()} differences:\n{wrong[..wrong.len().min(20)].join("\n")}")
+    println("ok")
+}

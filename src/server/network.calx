@@ -220,7 +220,7 @@ import server.pack_serving.{Downloads, Found as PackFound, asks_http, found as p
 import server.proxy.{CLOSE, DATA, INFO, Offer, PHASE, PROFILE, Records, Resume, gate_hello, phase_byte}
 import server.rays.{Eyes as RayEyes, NEVER as RAY_NEVER, RayStats, Reach as RayReach, ReachStats, Reached as RayReached, Watch as RayWatch, section_of as ray_section_of}
 import server.ray_work.{RayDone, RayJob, RayOp, Rays as RayThreads}
-import server.sending.{INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, append_raw_bytes, written as write_encoded}
+import server.sending.{CODEC_IDLE_NANOS, INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, append_raw_bytes, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter, apply_mask, chat_mask_tag, plugin_chat_mask}
 import server.play.{environment_with, World, WorldState, block_states, component_of as text_of, damage_types_of, entity_tag_kinds, natural_source, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
@@ -347,7 +347,7 @@ import world.vibrations.{EntityListener, Hearing}
 import world.mob.{MobOrder, OMINOUS_LAYERS, raiders_tagged, ominous_patterns, board as mount_rider, FROSTBITE, MANNEQUIN, enemy_kind, squid_kind, ALLAY, WARDEN, CREAKING, COPPER_GOLEM, GOAT, FROG, TADPOLE, AXOLOTL, stack_of, charging_sounds, SNIFFER, SNIFF_IDLING, camel_kind, GIANT, ILLUSIONER, CAMEL, CAMEL_HUSK, BREEZE, STRIDER, HAPPY_GHAST, NAUTILUS, ZOMBIE_NAUTILUS, nautilus_kind, WANDERING_TRADER, TRADER_LLAMA, IRON_GOLEM, SULFUR_CUBE, WITHER_BOSS, SNOW_GOLEM, ARMADILLO, TROPICAL_FISH, PUFFERFISH, SQUID, GLOW_SQUID, DOLPHIN, WOLF, CAT, OCELOT, RABBIT, POLAR_BEAR, FOX, LLAMA, PANDA, PARROT, TURTLE, BAT, SALMON, parrot_mimics, whole_stack, own_component, bow_power, uncounted, charged_of, crossbow_charged, charge_duration, without_component, illager_kind, EVOKER, MAGMA_CUBE, BLAZE, GHAST, ZOMBIFIED_PIGLIN, SHULKER, HOGLIN, ZOGLIN, PIGLIN_BRUTE, PIGLIN, RED_WOOL, BEE, CHICKEN, COD, COW, Hatch, Interaction, dye_id, passenger_average, CREEPER, DONKEY, DROWNED, ENDERMAN, ENDERMITE, ENDER_DRAGON, HORSE, INTERACT_PASS, INTERACT_SUCCESS, INTERACT_SERVER, INTERACT_CONSUME, MOOSHROOM, Making, Mob, Occasion, PIG, SHEEP, SILVERFISH, SKELETON, SLIME, STRAY, HUSK, BOGGED, PARCHED, WITHER_SKELETON, CAVE_SPIDER, PHANTOM, GUARDIAN, ELDER_GUARDIAN, VINDICATOR, PILLAGER, RAVAGER, VEX, zombie_kind, finalize_reads_chickens, SPIDER, SpawnGroup, VILLAGER, WITCH, ZOMBIE, ZOMBIE_HORSE, SKELETON_HORSE, MULE, ZOMBIE_VILLAGER, bed_sleep_height, bed_yaw, held_name, species_named, type_name}
 import world.sulfur.{Archetype, matching as sulfur_matching}
 import world.variants.{MobFacts, SpawnAt}
-import world.loot.{Attacked, context_float_exact, context_int_exact, provider_storages, provider_attributes, contents_can_grow, Burst, Located, LocatedEntry, Loot, LootEntity, LootParams, PostAttack, condition_holds, disk_blocks, disk_holds, distance_holds, doubles_match, doubles_match_sqr, enchanted_amount, equipment_drop_chance, item_entity_value, mob_experience as enchanted_experience, float_sample, ints_hold, inventory_may_hold, item_holds, item_may_hold, item_test_holds, place_holds, location_entries, located_entries_of, location_holds, piercing_entries, post_attack_until, hit_block_until, EffectCursor, random_sequence, state_holds, tick_entries, tick_holds, trade_sequence, weapon_effects, looted_entity, texts_to_resolve, spawned_until}
+import world.loot.{Attacked, context_float_exact, context_int_exact, provider_storages, provider_attributes, contents_can_grow, ItemKey, Burst, Located, LocatedEntry, Loot, LootEntity, LootParams, PostAttack, condition_holds, disk_blocks, disk_holds, distance_holds, doubles_match, doubles_match_sqr, enchanted_amount, equipment_drop_chance, item_entity_value, mob_experience as enchanted_experience, float_sample, ints_hold, inventory_may_hold, item_holds, item_may_hold, item_test_holds, place_holds, location_entries, located_entries_of, location_holds, piercing_entries, post_attack_until, hit_block_until, EffectCursor, random_sequence, state_holds, tick_entries, tick_holds, trade_sequence, weapon_effects, looted_entity, texts_to_resolve, spawned_until}
 import world.item_tracker.{PathStep, TNT_TRACKING_RANGE, Tracker, Sent, cart_steps_bytes, delta_bytes, delta_rot_bytes, lp_vec3, lp_vec3_bytes, path_sync_bytes, section_of, steps_properties}
 import world.movement.{AXIS_Y, MovementStates, Mover, collide_along, lit_campfire, meets}
 import world.path_ahead.{PathAhead, PathAsk, find_ahead, parse_paths_ahead}
@@ -950,6 +950,10 @@ struct Connection {
     // is given the time the tick started, so it counts as sent by the next one's start instead:
     // else a tick over 30 seconds would close everyone at the one after it (CAL-2741).
     read_in_tick: bool = false
+    // Whether it was closed by the last sweep, everything queued handed to the network, and had been
+    // silent for 30 seconds. If its client still hasn't taken all of that by the next one, the rest
+    // is dropped, as vanilla's read timeout closes a kicked client's channel too (CAL-2739).
+    unread_close: bool = false
     // How many connections the server accepted before it, as its place in
     // `ServerConnectionListener`'s list (CAL-302).
     accepted: u64 = 0
@@ -1052,6 +1056,9 @@ struct Connection {
     filter_key: u64 = 0
     // What plugins' network hooks keep of it, untouched while none are registered (CAL-1565).
     hooks: ConnHooks = ConnHooks()
+    // With `connection_use_once`, the click of theirs that last ended here, while what their client
+    // sends may still be its rest.
+    use_taken: EndedClick? = none
     // The plugins' fake blocks it's shown, empty where no plugin shows it one (CAL-2074).
     fakes: FakeView = FakeView {}
     // The plugins' fake entities and holograms it's shown, empty where no plugin shows it one
@@ -8301,7 +8308,68 @@ enum ScheduledPacket {
     Other(Box<Inbound>)
 }
 
+// A click of a client with `connection_use_once` one of whose uses was taken, or failed: the
+// player's tick then, how far the click has come, `use_step`, and what of a client's from 1.17 to
+// 1.20.6 came since, which say where they are right before each use of an item by itself: 1 for a
+// move to where they were, 2 for its tick's end behind it, which a translator adds, else 0. `held`
+// is what the hand of `step` held before the use that ended it, which may have taken its last.
+struct EndedClick {
+    tick: i32
+    step: i32
+    held: Tag?
+    still: i32 = 0
+}
+
+impl EndedClick {
+    // It at the use `step`, none where that can't be its rest.
+    fn at(self, step: i32) -> EndedClick? {
+        return if step > self.step { some(self.with_still(0)) } else { none }
+    }
+
+    // It after a move, `moved` squared from where the player is: none but for one no further than
+    // a client's that's standing still, which before 1.18.2 says so from 0.03 blocks on.
+    fn placed(self, moved: f64) -> EndedClick? {
+        return if self.still == 0 and moved <= 0.0009 { some(self.with_still(1)) } else { none }
+    }
+
+    fn tick_ended(self) -> EndedClick? {
+        return if self.still == 1 { some(self.with_still(2)) } else { none }
+    }
+
+    fn with_still(self, still: i32) -> EndedClick {
+        return EndedClick { tick: self.tick, step: self.step, held: self.held.copy(), still: still }
+    }
+
+    // What the hand of the use `step` held before the click ended, where it was that hand's use
+    // that did.
+    fn held_at(self, step: i32) -> Tag? {
+        return if self.step / 2 == step / 2 { self.held.copy() } else { none }
+    }
+}
+
 impl ScheduledPacket {
+    // The click `c` of the player at `x`, `y`, `z` once this came behind it, none where it's over:
+    // it goes on through its later uses, a swing, and what a client sends whenever it's due.
+    fn behind_use(self, c: EndedClick, x: f64, y: f64, z: f64) -> EndedClick? {
+        return match self {
+            ScheduledPacket.MovePosRot(to_x, to_y, to_z, _, _, _) => c.placed((to_x - x) * (to_x - x) + (to_y - y) * (to_y - y) + (to_z - z) * (to_z - z)),
+            ScheduledPacket.TickEnd => c.tick_ended(),
+            ScheduledPacket.Other(bx) => match bx.value {
+                Inbound.Play(PlayIn.MovePlayerPosRot(m)) => c.placed((m.x - x) * (m.x - x) + (m.y - y) * (m.y - y) + (m.z - z) * (m.z - z)),
+                Inbound.Play(PlayIn.ClientTickEnd(_)) => c.tick_ended(),
+                Inbound.Play(PlayIn.UseItem(u)) => c.at(use_step(u.hand, true)),
+                Inbound.Play(PlayIn.UseItemOn(u)) => if c.still == 0 { c.at(use_step(u.hand, false)) } else { none },
+                Inbound.Play(PlayIn.Interact(i)) => if c.still == 0 { c.at(use_step(i.hand, false)) } else { none },
+                Inbound.Play(PlayIn.Punch(_)) => some(c.copy()),
+                Inbound.Play(PlayIn.KeepAlive(_)) => some(c.copy()),
+                Inbound.Play(PlayIn.Pong(_)) => some(c.copy()),
+                Inbound.Play(PlayIn.ChunkBatchReceived(_)) => some(c.copy()),
+                _ => none,
+            },
+            _ => none,
+        }
+    }
+
     fn audit_bucket(self) -> usize {
         return match self {
             ScheduledPacket.MovePos(_, _, _, _) => 0usize,
@@ -9013,6 +9081,25 @@ struct SimpleTriggerPlan {
     any_dim_general: List<(usize, Listener, Shared<CachedCondition>)> = List<(usize, Listener, Shared<CachedCondition>)>()
 }
 
+// A criterion of an `ItemUsedOnLocationTrigger`, `DefaultBlockInteractionTrigger` or
+// `AnyBlockInteractionTrigger`, read once: its conditions, its `location` among them, and what
+// that asks of the world. Whether it holds is worked out anew each time.
+struct LocationCriterion {
+    key: Listener
+    conditions: Tag
+    location: Tag
+    reads: WorldAsks
+}
+
+// What a table, condition, modifier or provider asks of the world and the entities a roll's of,
+// which only a reload changes.
+struct WorldAsks {
+    asks: Asks
+    stores: List<String>
+    attributes: List<String>
+    texts: List<(String, Tag)>
+}
+
 struct CondReqs {
     asks: Asks
     entities_needed: bool
@@ -9363,6 +9450,11 @@ pub struct Network {
     cond_reqs_epoch: i64 = -1
     cond_reqs_cache: Map<String, Shared<CachedCondition>> = Map<String, Shared<CachedCondition>>()
     simple_trigger_plans: Map<String, Shared<SimpleTriggerPlan>> = Map<String, Shared<SimpleTriggerPlan>>()
+    // The criteria of `inventory_changed` that `inventory_may_hold` keeps of an item, by its ID,
+    // and those of the location triggers, by the trigger, of the listeners every player starts
+    // with. Emptied with the two above, `clear_conditions`.
+    inventory_plans: Map<String, Shared<List<(Listener, Shared<List<u8>>)>>> = Map<String, Shared<List<(Listener, Shared<List<u8>>)>>>()
+    location_plans: Map<String, Shared<List<LocationCriterion>>> = Map<String, Shared<List<LocationCriterion>>>()
     advancement_rewards_cached: (bool, bool)? = none
     biomes_set_cache: List<List<u8>> = List<List<u8>>()
     entity_tag_gen: u64 = 1
@@ -10077,6 +10169,10 @@ pub struct Network {
     // for them too, as an eye of ender thrown does (D599).
     use_swung: bool = false
     use_swung_self: bool = false
+    // Whether the use being run ends its client's click, `connection_use_once`, by what its result
+    // doesn't say: an item by itself taken with neither a swing nor a use over ticks begun, one
+    // that fails on a block, `FAIL`, and any use an entity took.
+    use_ends: bool = false
     // The `locate structure` searches not yet answered (D600).
     locating: List<Locating> = List<Locating>()
     // The `locate structure` searches answered whose worker hands back the chunks vanilla's search
@@ -11263,15 +11359,6 @@ impl Network {
         if not self.deferred_worlds.is_empty() {
             return some(String("pending pinned-world recovery requires a cold restart"))
         }
-        for slot in 0..self.connections.len() {
-            if let cx_cb = self.connections[slot] {
-                if let con = cx_cb.value {
-                    if not con.gone and not con.closing and (con.hooks.translator != none or con.hooks.remap.has_any_fallback()) {
-                        return some(String("connections translated by a plugin require transfer restart"))
-                    }
-                }
-            }
-        }
         return none
     }
 
@@ -11619,7 +11706,8 @@ impl Network {
     /// closed as their client's close does, so what's on the cursor and in the crafting grid goes
     /// back into their inventory, `close_screens_for_restart` (CAL-910); each connection still
     /// logging in or configuring told the server is restarting and closed, as it can't be handed
-    /// over; then everything saved as `stop` saves it, but kept, since the server may yet run on:
+    /// over, and each player whose connection a plugin translates too, who then leaves as anyone does
+    /// (D2530); then everything saved as `stop` saves it, but kept, since the server may yet run on:
     /// the players, each level's chunks, the generator's too, with their entities and points of
     /// interest, then the world's data and `level.dat`, with vanilla's lines.
     pub fn freeze_for_restart(mut self, now: u64) {
@@ -11657,6 +11745,23 @@ impl Network {
                     self.tell(mut con, why)
                 }
                 self.close(mut con)
+            } else if left_behind(con) and not con.closing and not con.gone {
+                // While its translator still runs, as its client can't read the reason without it.
+                let why = self.rejoin_reason_for(self.player_locale(con))
+                self.tell(mut con, why)
+                self.close(mut con)
+            }
+            self.put_conn(slot, con)
+        }
+        // They're taken out once each is closed, so none is told of another's leaving through a
+        // translator that's done with them; and with them those whose connection closed before the
+        // freeze, whom no tick comes for before the plugins stop.
+        for slot in 0..self.connections.len() {
+            var con = self.take_conn(slot) else continue
+            if left_behind(con) and in_world(con) {
+                self.lost(mut con)
+                con.listed_out = true
+                con.handled = true
             }
             self.put_conn(slot, con)
         }
@@ -12015,13 +12120,14 @@ impl Network {
 
     /// Each player in the world's socket, as `handed` hands it, with their entity ID, in the order
     /// they joined: what a hot restart's new process started before the freeze is handed, and
-    /// whom it can take over once it's warm (CAL-909).
+    /// whom it can take over once it's warm (CAL-909). Without those a restart leaves behind,
+    /// `left_behind`.
     pub fn in_world_sockets(self, sockets: Net) -> List<(i64, i32)> {
         var fds = List<(i64, i32)>()
         for slot in self.by_joining() {
             if let cx_cb_8151 = self.connections[slot] {
                 let con = cx_cb_8151.value else panic("empty conn")
-                if in_world(con) and not con.closing and not con.gone {
+                if in_world(con) and not con.closing and not con.gone and not left_behind(con) {
                     if let fd = sockets.socket(con.conn) {
                         if fd >= 0 {
                             fds.push((fd, con.player.entity_id))
@@ -16810,8 +16916,7 @@ impl Network {
             if not any_chunks {
                 self.world.advancements = none
                 self.advancement_rewards_cached = none
-                self.cond_reqs_cache.clear()
-                self.simple_trigger_plans.clear()
+                self.clear_conditions()
                 self.biomes_set_cache.clear()
                 self.entity_tag_gen += 1
                 self.world.recipes = none
@@ -30178,9 +30283,10 @@ impl Network {
         self.link.sweep(now)
         for i in 0..self.connections.len() {
             var stale = false
+            var stuck: Conn? = none
             if let boxed = mut self.connections[i] {
                 if let c = mut boxed.value {
-                    if waits_on_server(c) {
+                    if waits_on_server(c) and not c.closing {
                         // Its 30 seconds start once the server has answered, in the next tick at
                         // the soonest.
                         c.last_read = now
@@ -30190,13 +30296,20 @@ impl Network {
                     } else if c.read_in_tick {
                         c.last_read = now
                         c.read_in_tick = false
-                    } else {
-                        stale = not c.closing and not c.gone and now > c.last_read and now - c.last_read >= READ_TIMEOUT_NS
+                    } else if not c.gone and now > c.last_read and now - c.last_read >= READ_TIMEOUT_NS {
+                        if not c.closing {
+                            stale = true
+                        } else {
+                            // The gate drops its own clients.
+                            if c.unread_close and not c.out.is_gated() { stuck = some(c.conn) }
+                            c.unread_close = c.out.handed_close()
+                        }
                     }
                 } else {
                     panic("empty conn")
                 }
             }
+            if let c = stuck { self.link.abort(c) }
             if stale {
                 var con = self.take_conn(i) else continue
                 con.reason = some(Box(Component.translatable("disconnect.timeout", [])))
@@ -30983,6 +31096,26 @@ impl Network {
         return es.list.mob(id).target_unchecked()
     }
 
+    /// For tests: what the hoglin `id` of the level `d` attacks, what it avoids and the grown
+    /// hoglins it sees, by its brain, none where it isn't a mob there (CAL-2631).
+    pub fn hoglin_brain(self, d: usize, id: i32) -> (i32?, i32?, List<i32>)? {
+        let cx_eb_2631 = self.entities[d] else return none
+        let es = cx_eb_2631.value else panic("empty es")
+        if not es.list.is_mob(id) { return none }
+        let hog = es.list.mob(id)
+        return some((hog.brain_target(), hog.brain_avoided(), hog.adult_hoglins_seen()))
+    }
+
+    /// For tests: the grown piglins the piglin `id` of the level `d` has near it and the player it
+    /// sees and may attack, by its brain, none where it isn't a mob there (CAL-2634).
+    pub fn piglin_brain(self, d: usize, id: i32) -> (List<i32>, i32?)? {
+        let cx_eb_2634 = self.entities[d] else return none
+        let es = cx_eb_2634.value else panic("empty es")
+        if not es.list.is_mob(id) { return none }
+        let piglin = es.list.mob(id)
+        return some((piglin.adult_piglins_near(), piglin.piglin_told_reads().1))
+    }
+
     /// For tests: the ID of the owner the mob `id` of the level `d` found as its last turn began,
     /// where it looked one up and isn't with them among the level's players, `Mob.owner_found`
     /// (CAL-1799).
@@ -31003,12 +31136,52 @@ impl Network {
         self.put_conn(slot, con)
     }
 
+    /// Sets `connection_clicks_by_item` for the player `entity_id`, as a plugin's call does.
+    pub fn set_clicks_by_item_for_test(mut self, entity_id: i32, on: bool) {
+        let slot = self.slot_of_entity(entity_id) ?? panic("no player {entity_id}")
+        var con = self.take_conn(slot) ?? panic("no connection {slot}")
+        con.hooks.clicks_by_item = on
+        self.put_conn(slot, con)
+    }
+
+    /// Sets `connection_use_once` for the player `entity_id`, as a plugin's call does.
+    pub fn set_use_once_for_test(mut self, entity_id: i32, on: bool) {
+        let slot = self.slot_of_entity(entity_id) ?? panic("no player {entity_id}")
+        var con = self.take_conn(slot) ?? panic("no connection {slot}")
+        con.hooks.use_once = on
+        self.put_conn(slot, con)
+    }
+
+    /// The state ID the player `entity_id` was last told of their own menu.
+    pub fn menu_state_for_test(self, entity_id: i32) -> i32? {
+        let slot = self.slot_of_entity(entity_id) else return none
+        let kept = self.connections[slot] else return none
+        let con = kept.value else return none
+        return some(con.player.menu_state)
+    }
+
     /// Whether `connection_server_steers` is on for the player `entity_id`.
     pub fn server_steers_for_test(self, entity_id: i32) -> bool? {
         let slot = self.slot_of_entity(entity_id) else return none
         let kept = self.connections[slot] else return none
         let con = kept.value else return none
         return some(con.hooks.server_steers)
+    }
+
+    /// Whether `connection_clicks_by_item` is on for the player `entity_id`.
+    pub fn clicks_by_item_for_test(self, entity_id: i32) -> bool? {
+        let slot = self.slot_of_entity(entity_id) else return none
+        let kept = self.connections[slot] else return none
+        let con = kept.value else return none
+        return some(con.hooks.clicks_by_item)
+    }
+
+    /// Whether `connection_use_once` is on for the player `entity_id`.
+    pub fn use_once_for_test(self, entity_id: i32) -> bool? {
+        let slot = self.slot_of_entity(entity_id) else return none
+        let kept = self.connections[slot] else return none
+        let con = kept.value else return none
+        return some(con.hooks.use_once)
     }
 
     pub fn see_cache_watch_lens_for_test(self, entity_id: i32) -> (usize, usize, usize)? {
@@ -42453,16 +42626,19 @@ impl Network {
                 continue
             }
             all_skipped = false
+            if con.player.menu.still_mine(n, con.player.inventory, n) {
+                continue
+            }
             let current = con.player.inventory.menu_slot(n)
-            if con.player.menu.listen(n, current.copy()) and n >= 5 {
+            if con.player.menu.listen(n, current) and n >= 5 {
                 if let h = held.take() {
                     self.items = some(h)
                 }
-                self.inventory_changed(mut con, current.copy())
+                self.inventory_changed(mut con, current)
                 held = self.items.take()
             }
             let taken = held.take() else return
-            let send = con.player.menu.sync_slot(n, current.copy(), taken)
+            let send = con.player.menu.sync_slot(n, current, taken)
             if send {
                 self.items = some(taken)
                 let sent = self.viewer_stack(con, current)
@@ -42509,7 +42685,7 @@ impl Network {
         }
         for n in 0..MENU_SLOTS {
             let current = con.player.inventory.menu_slot(n)
-            if con.player.menu.listen(n, current.copy()) and n >= 5 {
+            if con.player.menu.listen(n, current) and n >= 5 {
                 self.inventory_changed(mut con, current)
             }
         }
@@ -42522,14 +42698,20 @@ impl Network {
     // one alone being `changed`, more each in some slot, and whose player's condition holds,
     // awarded.
     fn inventory_changed(mut self, con: mut Connection, changed: Tag?) {
+        _ = self.inventory_awarded(mut con, changed)
+    }
+
+    // `inventory_changed`, and whether it awarded any: a reward can change what the player or
+    // the container they have open holds.
+    fn inventory_awarded(mut self, con: mut Connection, changed: Tag?) -> bool {
         // Only those whose one item may be the stack's, so most aren't copied (CAL-227).
         let d = con.player.dim
         // The first inventory sync can precede the level's first tick.
-        let shared = self.loot_of() else return
-        let item = shared.value.item_key(changed.copy())
-        let listening = con.player.advancements.listening_kept(String("minecraft:inventory_changed"), inventory_may_hold, item)
+        let shared = self.loot_of() else return false
+        let item = shared.value.item_key(changed)
+        let listening = self.inventory_listening(con, shared.value, item)
         if listening.is_empty() {
-            return
+            return false
         }
         var slots = List<Tag?>()
         for s in con.player.inventory.items {
@@ -42608,7 +42790,9 @@ impl Network {
         for m in missing {
             self.levels[d].unimplemented(m)
         }
+        matched = con.player.advancements.in_own_order("minecraft:inventory_changed", matched)
         self.award_all(mut con, matched)
+        return not matched.is_empty()
     }
 
     // `CriteriaTriggers.CONSUME_ITEM.trigger` for the player, who used up `stack` (CAL-164).
@@ -42723,12 +42907,20 @@ impl Network {
 
     fn location_listeners(mut self, con: Connection, trigger: str, x: i32, y: i32, z: i32, has_tool: bool, tool: Tag?) -> List<Listener> {
         var matched = List<Listener>()
-        let listening = con.player.advancements.listening(String(trigger))
-        if listening.is_empty() {
+        if not con.player.advancements.listens_for(trigger) {
             return matched
         }
         let d = con.player.dim
         let shared = self.levels[d].world_loot() else return matched
+        let listening = self.location_plan(con, shared.value, trigger)
+        let has_muted = con.player.advancements.has_muted()
+        var any = false
+        for c in listening.value {
+            any = any or not has_muted or not con.player.advancements.is_muted(c.key)
+        }
+        if not any {
+            return matched
+        }
         let env = self.levels[d].shared_env() else return matched
         let Env { facts: f, .. } = env.value
         let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
@@ -42744,27 +42936,29 @@ impl Network {
             }
         }
         var missing = List<String>()
-        for (key, conditions) in listening {
-            let location = field_of(conditions, "location")
-            if location != Tag.End {
+        for c in listening.value {
+            if has_muted and con.player.advancements.is_muted(c.key) {
+                continue
+            }
+            if c.location != Tag.End {
                 // What it reads of the world and of the player, `give_context_with` (CAL-674).
                 var given = params.copy()
-                self.give_context_with(con, d, shared.value, location.copy(), mut given)
+                self.give_asked_with(con, d, c.reads, mut given)
                 var random = self.levels[d].lend_level_random()
-                let holds = condition_holds(shared.value, f, self.levels[d], mut random, location, given, mut missing)
+                let holds = condition_holds(shared.value, f, self.levels[d], mut random, c.location, given, mut missing)
                 self.levels[d].give_back_level_random(random)
                 if not holds {
                     continue
                 }
             }
-            if self.player_holds(con, conditions) {
-                matched.push(key.copy())
+            if self.player_holds(con, c.conditions) {
+                matched.push(c.key.copy())
             }
         }
         for m in missing {
             self.levels[d].unimplemented(m)
         }
-        return matched
+        return con.player.advancements.in_own_order(trigger, matched)
     }
 
     // `CriteriaTriggers.CONSTRUCT_BEACON.trigger` for the player, by a beacon come on at `levels`
@@ -43522,6 +43716,8 @@ impl Network {
     // holds of the stack, whose `entity` holds of the entity where the player is, and whose
     // player's condition holds, awarded.
     fn item_and_entity(mut self, con: mut Connection, trigger: str, stack: Tag?, entity: LootEntity) {
+        // Every use an entity takes comes here, `Player.interactOn`, one that swings nothing too.
+        if trigger == "minecraft:player_interacted_with_entity" { self.use_ends = true }
         let listening = con.player.advancements.listening(String(trigger))
         if listening.is_empty() {
             return
@@ -43620,13 +43816,102 @@ impl Network {
         self.award_all(mut con, matched)
     }
 
-    // Return the decoded condition on a miss so the first evaluation can use it too.
-    fn player_condition(mut self, loot: Loot, key: Listener, source: Shared<List<u8>>) -> Shared<CachedCondition> {
+    // Forgets every criterion's conditions read, as the packs or their advancements change.
+    fn clear_conditions(mut self) {
+        self.cond_reqs_cache.clear()
+        self.simple_trigger_plans.clear()
+        self.inventory_plans.clear()
+        self.location_plans.clear()
+    }
+
+    // Forgets them where they were read against a reading of the packs other than `loot`'s.
+    fn fit_conditions(mut self, loot: Loot) {
         if self.cond_reqs_epoch != loot.epoch {
-            self.cond_reqs_cache.clear()
-            self.simple_trigger_plans.clear()
+            self.clear_conditions()
             self.cond_reqs_epoch = loot.epoch
         }
+    }
+
+    // The criteria listened for with `inventory_changed` that `inventory_may_hold` keeps of
+    // `item`, in their order, with their conditions. Which those are depends only on the item, so
+    // for the listeners every player starts with they're found once an item.
+    fn inventory_listening(mut self, con: Connection, loot: Loot, item: ItemKey) -> List<(Listener, Tag)> {
+        let trigger = "minecraft:inventory_changed"
+        let entries = con.player.advancements.default_trigger_entries(trigger) else {
+            return con.player.advancements.listening_kept(String(trigger), inventory_may_hold, item)
+        }
+        // Items there are, so that no more plans than those are kept.
+        if not item.known() {
+            return con.player.advancements.listening_kept(String(trigger), inventory_may_hold, item)
+        }
+        self.fit_conditions(loot)
+        let name = item.name()
+        if not self.inventory_plans.contains(name) {
+            self.inventory_plans.insert(name.copy(), Network.inventory_plan(entries.value, item))
+        }
+        let plan = self.inventory_plans[name].copy()
+        let has_muted = con.player.advancements.has_muted()
+        var out = List<(Listener, Tag)>()
+        for (key, source) in plan.value {
+            if has_muted and con.player.advancements.is_muted(key) {
+                continue
+            }
+            out.push((key.copy(), decode_conditions_nbt(source.value)))
+        }
+        return out
+    }
+
+    fn inventory_plan(entries: JavaHashMap<Listener, Shared<List<u8>>>, item: ItemKey) -> Shared<List<(Listener, Shared<List<u8>>)>> {
+        var kept = List<(Listener, Shared<List<u8>>)>()
+        for (key, source) in entries {
+            if inventory_may_hold(decode_conditions_nbt(source.value), item) {
+                kept.push((key.copy(), source.copy()))
+            }
+        }
+        return Shared(kept)
+    }
+
+    // The criteria listened for with the location trigger `trigger`, in their order, each read
+    // once for the listeners every player starts with. Those the player has are among them still,
+    // `is_muted`.
+    fn location_plan(mut self, con: Connection, loot: Loot, trigger: str) -> Shared<List<LocationCriterion>> {
+        if let entries = con.player.advancements.default_trigger_entries(trigger) {
+            self.fit_conditions(loot)
+            if let found = self.location_plans.find(trigger) {
+                return found.copy()
+            }
+            var plan = List<LocationCriterion>()
+            for (key, source) in entries.value {
+                plan.push(Network.location_criterion(loot, key, source.value))
+            }
+            let made = Shared(plan)
+            self.location_plans.insert(String(trigger), made.copy())
+            return made
+        }
+        var plan = List<LocationCriterion>()
+        for (key, source) in con.player.advancements.listening_encoded(String(trigger)) {
+            plan.push(Network.location_criterion(loot, key, source.value))
+        }
+        return Shared(plan)
+    }
+
+    fn location_criterion(loot: Loot, key: Listener, source: List<u8>) -> LocationCriterion {
+        let conditions = decode_conditions_nbt(source)
+        let location = field_of(conditions, "location")
+        return LocationCriterion { key: key.copy(), conditions: conditions, location: location.copy(), reads: Network.world_asks(loot, location) }
+    }
+
+    fn world_asks(loot: Loot, t: Tag) -> WorldAsks {
+        var stores = List<String>()
+        provider_storages(loot, t, mut stores)
+        var attributes = List<String>()
+        provider_attributes(loot, t, mut attributes)
+        return WorldAsks { asks: asks_of(loot, t.copy()), stores: stores, attributes: attributes, texts: texts_to_resolve(loot, t.copy()) }
+    }
+
+    // Return the decoded condition on a miss so the first evaluation can use it too.
+    fn player_condition(mut self, loot: Loot, key: Listener, source: Shared<List<u8>>) -> Shared<CachedCondition> {
+        self.fit_conditions(loot)
         let cache_key = "{key.at}\t{key.criterion}"
         if let found = self.cond_reqs_cache.find(cache_key) {
             if found.value.source.value == source.value {
@@ -43756,11 +44041,7 @@ impl Network {
     }
 
     fn simple_trigger_plan(mut self, loot: Loot, trigger: str, entries: JavaHashMap<Listener, Shared<List<u8>>>) -> Shared<SimpleTriggerPlan> {
-        if self.cond_reqs_epoch != loot.epoch {
-            self.cond_reqs_cache.clear()
-            self.simple_trigger_plans.clear()
-            self.cond_reqs_epoch = loot.epoch
-        }
+        self.fit_conditions(loot)
         if let found = self.simple_trigger_plans.find(trigger) {
             return found.copy()
         }
@@ -44016,6 +44297,7 @@ impl Network {
             for (_, k) in matched_ord {
                 matched.push(k.copy())
             }
+            matched = con.player.advancements.in_own_order(trigger, matched)
             self.award_all(mut con, matched)
             return
         }
@@ -46335,13 +46617,16 @@ impl Network {
     // menu's. A click vanilla throws on is logged as `onPacketError` logs it, and leaves remote
     // updates held, as vanilla leaves them, until the next click.
     fn container_click(mut self, con: mut Connection, c: ServerboundContainerClick) -> bool {
-        let click = match self.click_of(c) {
+        var click = match self.click_of(c) {
             ClickRead.Unready => return true,
             ClickRead.Fault(f) => {
                 self.fault(mut con, decode_exception(f))
                 return false
             },
             ClickRead.Read(k) => k,
+        }
+        if con.hooks.clicks_by_item {
+            click.by_item()
         }
         if con.player.container != none {
             return self.container_menu_click(mut con, c, click)
@@ -48111,16 +48396,20 @@ impl Network {
         self.listening(mut con, true)
     }
 
-    // A listener may change the next slot, so read it only when its turn arrives.
+    // A listener may change the next slot, so `seen`, the slots as last read, is let go of
+    // wherever one could have, and they're read again when the next one's turn arrives.
     // A virtual screen has just a fixed top and the player's live slots 9 to 44.
-    fn live_menu_slot(self, con: Connection, n: usize, gone: bool = false, parts_emptied: List<bool> = []) -> (Tag?, bool)? {
+    fn live_menu_slot(self, con: Connection, seen: mut Slots?, n: usize, gone: bool = false, parts_emptied: List<bool> = []) -> (Tag?, bool)? {
         let open = con.player.container else return none
         if let top = open.virtual_slots {
             let size = top.value.len()
             if n < size { return some((top.value[n].copy(), false)) }
             return some((con.player.inventory.menu_slot(n - size + 9), true))
         }
-        let slots = self.container_slots(con)
+        if seen == none {
+            seen = some(self.container_slots(con))
+        }
+        let slots = seen else return none
         var current = stack_in(slots, n)
         let mine = of_inventory(slots, n)
         if gone and not mine {
@@ -48141,17 +48430,23 @@ impl Network {
             some(open) => open.menu.slots(),
             none => return,
         }
+        let crafter = match con.player.container {
+            some(open) => open.opening.kind == CRAFTER_MENU,
+            none => false,
+        }
+        var seen: Slots? = none
         for n in 0..size {
-            let (current, mine) = self.live_menu_slot(con, n) else return
+            let (current, mine) = self.live_menu_slot(con, mut seen, n) else return
             var open = con.player.container.take() else return
-            let heard = open.menu.listen(n, current.copy())
+            let heard = open.menu.listen(n, current)
             con.player.container = some(open)
             // A crafter's menu, its own listener first, `slotChanged` (CAL-1201).
             if heard {
                 self.crafter_refreshed(con)
             }
-            if player and heard and mine {
-                self.inventory_changed(mut con, current)
+            let awarded = player and heard and mine and self.inventory_awarded(mut con, current)
+            if awarded or (heard and crafter) {
+                seen = none
             }
         }
     }
@@ -48293,24 +48588,30 @@ impl Network {
                 }
             }
         }
-        for n in 0..size {
-            let (current, mine) = self.live_menu_slot(con, n, gone, parts_emptied) else continue
+        let crafter = match con.player.container {
+            some(open) => open.opening.kind == CRAFTER_MENU,
+            none => false,
+        }
+        var seen: Slots? = none
+        for n in 0..(if gone or not self.container_still(con) { size } else { 0 }) {
+            let (current, mine) = self.live_menu_slot(con, mut seen, n, gone, parts_emptied) else continue
             var open = con.player.container.take() else return
-            let heard = open.menu.listen(n, current.copy())
+            let heard = open.menu.listen(n, current)
             con.player.container = some(open)
             // A crafter's menu, its own listener first, `slotChanged` (CAL-1201).
             if heard {
                 self.crafter_refreshed(con)
             }
-            if heard and mine {
-                self.inventory_changed(mut con, current.copy())
+            let awarded = heard and mine and self.inventory_awarded(mut con, current)
+            if awarded or (heard and crafter) {
+                seen = none
             }
             var o = con.player.container.take() else return
             let taken = self.items.take() else {
                 con.player.container = some(o)
                 return
             }
-            let send = o.menu.sync_slot(n, current.copy(), taken)
+            let send = o.menu.sync_slot(n, current, taken)
             self.items = some(taken)
             if send {
                 o.state = next_container_state(o.state, o.virtual_slots != none, mut con.virtual_state)
@@ -48320,6 +48621,7 @@ impl Network {
             if send {
                 let sent = self.viewer_stack(con, current)
                 self.send(mut con, ClientboundContainerSetSlot { container_id: id, state_id: state, slot: i16.wrap(n), stack: sent }, State.Play)
+                seen = none
             }
         }
         var open = con.player.container.take() else return
@@ -48346,6 +48648,55 @@ impl Network {
         if not gone and not suppressed {
             self.send_menu_data(mut con, false)
         }
+    }
+
+    // Whether no slot of the container's menu the player has open has anything to tell its
+    // listeners or the client, `Menu.still`, read in place, as an open menu left alone is asked
+    // it each tick. `false` too for the menus whose slots aren't simply held: a crafter's, whose
+    // result is made as it's read, a lectern's, a mount's and a chest vehicle's.
+    fn container_still(self, con: Connection) -> bool {
+        let open = con.player.container else return false
+        var first: usize = 0
+        if let top = open.virtual_slots {
+            for i in 0..top.value.len() {
+                if not open.menu.still(i, top.value[i]) {
+                    return false
+                }
+            }
+            first = top.value.len()
+        } else if open.opening.kind == CRAFTER_MENU or open.opening.kind == LECTERN_MENU or open.opening.mount != none or open.opening.vehicle != none {
+            return false
+        } else if holds_own(open.opening.kind) {
+            for i in 0..open.held.len() {
+                if not open.menu.still(i, open.held[i]) {
+                    return false
+                }
+            }
+            first = open.held.len()
+        } else if open.opening.ender {
+            for i in 0..con.player.ender.items.len() {
+                if not open.menu.still(i, con.player.ender.items[i]) {
+                    return false
+                }
+            }
+            first = con.player.ender.items.len()
+        } else {
+            for p in open.opening.parts {
+                if not self.levels[con.player.dim].container_still(open.menu, first, p.slots, p.x, p.y, p.z) {
+                    return false
+                }
+                first += p.slots
+            }
+        }
+        if open.menu.slots() != first + 36 {
+            return false
+        }
+        for i in 0usize..36 {
+            if not open.menu.still_mine(first + i, con.player.inventory, i + 9) {
+                return false
+            }
+        }
+        return true
     }
 
     // Whether a block entity the open menu's of isn't the one it opened, gone or replaced
@@ -58108,11 +58459,14 @@ impl Network {
         var all = es
         self.refresh_entity_place_from(d, mut all.list)
         self.send_level_events(d)
-        // What a comparator reads of it, by the minecarts on it now (CAL-386).
+        // What a comparator reads of it, by the minecarts on it now (CAL-386), in an owner's turn
+        // with the others' as the cut has them (CAL-2629).
         var output = List<CartOutput>()
+        let view = all.list.callback_view()
         if let shared = self.levels[d].shared_env() {
             output = all.list.cart_output(shared.value.facts, (x, y, z))
         }
+        all.list.restore_view(view)
         let lent_maps = self.maps_acquire(d)
         self.levels[d].rail_by(x, y, z, carts, output)
         self.maps_release(d, lent_maps)
@@ -60333,8 +60687,11 @@ impl Network {
                             all.list.give_back_mob(hog)
                         }
                     }
-                    if let at = self.entity_place(all, target) {
-                        all = if retreat { self.hoglins_retreat(all, d, others, target, at) } else { self.hoglins_told(all, others, target, at) }
+                    let view = all.list.callback_view()
+                    let place = self.entity_place(all, target)
+                    all.list.restore_view(view)
+                    if let at = place {
+                        all = self.hoglins_told(all, d, HoglinAlert { dim: d, target: target, at: at, hoglins: others, retreat: retreat })
                     }
                 }
             }
@@ -61062,77 +61419,129 @@ impl Network {
         return all
     }
 
-    // `HoglinAi.broadcastAttackTarget` of `target` to the hoglins `of`, each taking it up where it's
-    // nearer than the one it has, else that one again, `setAttackTargetIfCloserThanCurrent`, where
-    // it isn't pacified (CAL-200), `target` at `at`. Where the place of the one it has can't be found,
-    // it takes up `target`.
-    fn hoglins_told(self, es: own LevelEntities, of: List<i32>, target: i32, at: (f64, f64, f64)) -> LevelEntities {
+    // The hoglins of the alert `a`, lent out of `es` of the level `d` in turn, told of its target,
+    // `HoglinAi.broadcastAttackTarget`, or, where it says so, to retreat from it, `broadcastRetreat`
+    // (CAL-200): each attacks what `hoglin_takes` has it take, where it isn't pacified, or avoids
+    // it, its ticks drawn from the level's random. Another owner's hoglin, in an owner's turn, waits
+    // until every turn is done, as its own could read a target no other owner's had at the cut
+    // (CAL-2305), and then weighs what it avoided and attacked where they were when it should have
+    // been told, mobs as the cut has them (CAL-2631).
+    fn hoglins_told(mut self, es: own LevelEntities, d: usize, a: HoglinAlert) -> LevelEntities {
         var all = es
-        let (tx, ty, tz) = at
-        for h in of {
-            var hog = all.list.lend_mob(h) else continue
-            var chosen = target
-            if let cur = hog.brain_target() {
-                if let p = self.entity_place(all, cur) {
-                    let (cx, cy, cz) = p
-                    let (bx, by, bz) = (hog.living.body.x, hog.living.body.y, hog.living.body.z)
-                    let to_cur = (cx - bx) * (cx - bx) + (cy - by) * (cy - by) + (cz - bz) * (cz - bz)
-                    let to_new = (tx - bx) * (tx - bx) + (ty - by) * (ty - by) + (tz - bz) * (tz - bz)
-                    if to_cur < to_new {
-                        chosen = cur
+        for h in a.hoglins {
+            var hog = all.list.lend_mob(h) else {
+                if held_elsewhere(all.list, h) {
+                    var kept = a.copy()
+                    kept.hoglins = [h]
+                    kept.waits = true
+                    let view = all.list.callback_view()
+                    if all.list.is_mob(h) {
+                        let seen = all.list.mob(h)
+                        for held in [seen.brain_avoided(), seen.target_unchecked()] {
+                            let id = held else continue
+                            let at = self.entity_place(all, id) else continue
+                            kept.had.push((id, at))
+                        }
                     }
+                    all.list.restore_view(view)
+                    for earlier in self.hoglin_alerts {
+                        if earlier.waits and earlier.hoglins.contains(h) {
+                            kept.had.push((earlier.target, earlier.at))
+                        }
+                    }
+                    self.hoglin_alerts.push(kept)
                 }
+                continue
             }
-            hog.hoglin_alerted(chosen)
+            let view = all.list.callback_view()
+            let (to, at) = self.hoglin_takes(all, hog, a)
+            all.list.restore_view(view)
+            if a.retreat {
+                var random = self.levels[d].lend_level_random()
+                hog.hoglin_retreat(to, at, none, none, mut random)
+                self.levels[d].give_back_level_random(random)
+            } else {
+                hog.hoglin_alerted(to)
+            }
             all.list.give_back_mob(hog)
         }
         return all
     }
 
-    // `HoglinAi.broadcastRetreat` of the hoglins `of`, lent out of `es` in turn, from `from`, at
-    // `at` (CAL-200): each retreats from the nearest of it, what it avoids and its target, their
-    // places found among the level's entities and players, `retreatFromNearestTarget`, its ticks
-    // drawn from the level `d`'s random.
-    fn hoglins_retreat(mut self, es: own LevelEntities, d: usize, of: List<i32>, from: i32, at: (f64, f64, f64)) -> LevelEntities {
-        var all = es
-        for h in of {
-            var hog = all.list.lend_mob(h) else continue
-            let avoided = match hog.brain_avoided() {
-                some(id) => self.entity_place(all, id),
-                none => none,
+    // What the hoglin `hog` takes of the alert `a`, and where that is (CAL-200): its target, or the
+    // one it attacks where that's nearer, `setAttackTargetIfCloserThanCurrent`; to retreat, the
+    // nearest of its target, what it avoids and what it attacks, `retreatFromNearestTarget`. Each is
+    // where the alert says it had it, else where `es` or a player has it, if it's found.
+    fn hoglin_takes(self, es: LevelEntities, hog: Mob, a: HoglinAlert) -> (i32, (f64, f64, f64)) {
+        var (to, to_at) = (a.target, a.at)
+        for held in [if a.retreat { hog.brain_avoided() } else { none }, hog.brain_target()] {
+            let id = held else continue
+            var place: (f64, f64, f64)? = none
+            for (had, had_at) in a.had {
+                if had == id {
+                    place = some(had_at)
+                }
             }
-            let targeted = match hog.brain_target() {
-                some(id) => self.entity_place(all, id),
-                none => none,
+            let at = place ?? self.entity_place(es, id) else continue
+            if feet_sqr(hog, at) < feet_sqr(hog, to_at) {
+                to = id
+                to_at = at
             }
-            var random = self.levels[d].lend_level_random()
-            hog.hoglin_retreat(from, at, avoided, targeted, mut random)
-            self.levels[d].give_back_level_random(random)
-            all.list.give_back_mob(hog)
         }
-        return all
+        return (to, to_at)
     }
 
     // The piglins of the level `d` told of what hurt one of them or of a hoglin hunted while its
     // entities `all` were out, as `broadcastAngerTarget` and `broadcastRetreat` tell them then and
-    // there (CAL-200). Another owner's piglin, in an owner's turn, stays in its alert until its own
-    // owner has it, in its turn or at the barrier (CAL-2572).
+    // there (CAL-200). Another owner's piglin, in an owner's turn, stays in its alert (CAL-2572)
+    // until every turn is done, as its own could read a target no other owner's had at the cut
+    // (CAL-2305), and then weighs what it was angry at and the player it saw as they were when it
+    // should have been told, mobs and what it saw as the cut has them (CAL-2634).
     fn tell_piglins(mut self, all: mut LevelEntities, d: usize) {
         var left = List<PiglinAlert>()
         for a in self.piglin_alerts.copy() {
-            if a.dim != d {
+            if a.dim != d or (a.waits and all.list.cut_open()) {
                 left.push(a.copy())
                 continue
             }
-            var held = List<i32>()
             for p in a.piglins {
                 var told = all.list.lend_mob(p) else {
                     if held_elsewhere(all.list, p) {
-                        held.push(p)
+                        var kept = a.copy()
+                        kept.piglins = [p]
+                        kept.waits = true
+                        let held_view = all.list.callback_view()
+                        if not a.retreat and all.list.is_mob(p) {
+                            let (angry, seen) = self.told_reads(all, d, all.list.mob(p))
+                            if let n = angry {
+                                kept.had.push(n)
+                            }
+                            kept.saw = seen
+                        }
+                        all.list.restore_view(held_view)
+                        for earlier in left {
+                            if earlier.waits and earlier.piglins.contains(p) {
+                                if let n = if earlier.universal { earlier.saw } else { some(earlier.target) } {
+                                    kept.had.push(n)
+                                }
+                            }
+                        }
+                        left.push(kept)
                     }
                     continue
                 }
-                let (current, player) = self.told_reads(all, d, told)
+                let view = all.list.callback_view()
+                var (current, player) = self.told_reads(all, d, told)
+                all.list.restore_view(view)
+                if a.waits {
+                    let (angry, _) = told.piglin_told_reads()
+                    for n in a.had {
+                        if angry == some(n.uuid) {
+                            current = some(n)
+                        }
+                    }
+                    player = a.saw
+                }
                 var random = self.levels[d].lend_level_random()
                 if a.retreat {
                     told.piglin_retreat(a.target, mut random)
@@ -61141,11 +61550,6 @@ impl Network {
                 }
                 self.levels[d].give_back_level_random(random)
                 all.list.give_back_mob(told)
-            }
-            if not held.is_empty() {
-                var kept = a.copy()
-                kept.piglins = held
-                left.push(kept)
             }
         }
         self.piglin_alerts = left
@@ -84951,15 +85355,15 @@ impl Network {
         // The hoglins told of what hurt one of them while its level's entities were out, as
         // `broadcastAttackTarget` tells them then and there (CAL-200).
         if not self.hoglin_alerts.is_empty() {
-            var left = List<HoglinAlert>()
-            for a in self.hoglin_alerts.copy() {
-                if a.dim == d {
-                    all = self.hoglins_told(all, a.hoglins.copy(), a.target, a.at)
+            let alerts = self.hoglin_alerts.copy()
+            self.hoglin_alerts = List<HoglinAlert>()
+            for a in alerts {
+                if a.dim == d and not (a.waits and all.list.cut_open()) {
+                    all = self.hoglins_told(all, d, a)
                 } else {
-                    left.push(a.copy())
+                    self.hoglin_alerts.push(a.copy())
                 }
             }
-            self.hoglin_alerts = left
         }
         if not self.piglin_alerts.is_empty() {
             self.tell_piglins(mut all, d)
@@ -100227,8 +100631,12 @@ impl Network {
             self.quiet_use = false
             self.any_use_replaced = false
             self.any_use_stack = none
+            self.use_ends = false
             // A demo that's over uses nothing, `PASS`, `DemoMode.useItemOn` (CAL-507).
             let consumed = if self.demo_over(mut con) { false } else { self.use_on_block(mut con, hand, x, y, z, face, at_x, at_y, at_z, u.inside) }
+            if con.hooks.use_once and (consumed or self.use_ends) {
+                con.use_taken = some(EndedClick { tick: con.player.tick_count, step: use_step(hand, false), held: before_hand.copy() })
+            }
             // What it dropped, a full composter's bone meal, is made as it's dropped, before its
             // sound (CAL-160); what the use was heard to do is sent as it's done, before what
             // follows (CAL-142).
@@ -100276,6 +100684,44 @@ impl Network {
         return true
     }
 
+    // The use `step` of the hand `hand` left out with `connection_use_once`, as it's the rest of a
+    // click that's over, `use_is_over`: vanilla's client wouldn't have sent it,
+    // `Minecraft.startUseItem` returning at the first use that's taken, or that fails on a block.
+    // Its sequence, where it has one, is acked, and what the client showed of it already is put
+    // right: the block `on` it was used on and the one beside the face, where it's in reach, and
+    // what the hand held (D2531).
+    fn leave_out_use(mut self, con: mut Connection, hand: i32, step: i32, sequence: i32?, on: (BlockPos, i32)?) {
+        if let q = sequence {
+            if q > con.player.ack { con.player.ack = q }
+        }
+        var before: Tag? = none
+        if let c = con.use_taken.take() {
+            before = c.held_at(step)
+            con.use_taken = some(EndedClick { tick: c.tick, step: step, held: before.copy() })
+        }
+        if let (pos, direction) = on {
+            if in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, pos.x, pos.y, pos.z) {
+                let d = con.player.dim
+                self.resync_use_on(mut con, d, ((direction % 6) + 6) % 6, pos.x, pos.y, pos.z)
+            }
+        }
+        // The client may have begun to use what the block took the last of, as a pearl's cooldown.
+        let held = held_in(con, if hand == 1 { 1 } else { 0 })
+        let used = held.copy() ?? before else return
+        self.take_back_use(mut con, used)
+        // The other hand's slot isn't one of a menu the block opened, nor is any of the player's
+        // of a lectern's.
+        let unseen = match con.player.container {
+            some(open) => hand == 1 or open.opening.kind == LECTERN_MENU,
+            none => false,
+        }
+        if unseen {
+            let shown = self.viewer_stack(con, held)
+            let slot = if hand == 1 { 40 } else { con.player.selected }
+            self.send(mut con, ClientboundSetPlayerInventory { slot: slot, stack: shown }, State.Play)
+        }
+    }
+
     fn resync_use_on(mut self, con: mut Connection, d: usize, face: i32, x: i32, y: i32, z: i32) {
         // Both read from the level the use began in, `level`, though the use took the player to
         // another, as a spectator's nether portal does (CAL-1266).
@@ -100319,6 +100765,7 @@ impl Network {
     // `ServerPlayer.swingAndResetAttackStrength` (CAL-186): `swing_hand`, and where it started,
     // their attack strength from 0 again, `resetAttackStrengthTicker`.
     fn swing_and_reset(mut self, con: mut Connection, hand: i32, kind: i32, duration: i32, to_self: bool) {
+        self.use_ends = true
         if self.swing_hand(mut con, hand, kind, duration, to_self) {
             con.player.attack_ticker = 0
         }
@@ -100593,7 +101040,18 @@ impl Network {
             self.location_trigger(mut con, "minecraft:item_used_on_block", x, y, z, true, some(used))
             return true
         }
+        self.use_ends = con.hooks.use_once and fails_on_blocks(used, p.kind_of(item_id)) and self.may_go_on(con, d, f, used, x, y, z)
         return false
+    }
+
+    // Whether the player may use `stack` on the block at `x`, `y`, `z`: in adventure mode, only
+    // where it can go on that block, `can_place_on`.
+    fn may_go_on(mut self, con: Connection, d: usize, f: Facts, stack: Tag, x: i32, y: i32, z: i32) -> bool {
+        if con.player.abilities.may_build {
+            return true
+        }
+        let clicked = self.block_at(d, f, x, y, z) else return false
+        return self.may_place_on(d, f, stack, clicked, x, y, z)
     }
 
     // The `use` callback of the custom block `state` at `x`, `y`, `z`, which the player of `con`
@@ -104353,11 +104811,8 @@ impl Network {
         let shared = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = shared.value
         let item = stack_item(some(held.copy()))
-        if not con.player.abilities.may_build {
-            let clicked = self.block_at(d, f, c.clicked_x, c.clicked_y, c.clicked_z) else return false
-            if not self.may_place_on(d, f, held, clicked, c.clicked_x, c.clicked_y, c.clicked_z) {
-                return false
-            }
+        if not self.may_go_on(con, d, f, held, c.clicked_x, c.clicked_y, c.clicked_z) {
+            return false
         }
         if not self.levels[d].guards_idle(ACT_BUILD) {
             let (cx, cy, cz) = (c.clicked_x, c.clicked_y, c.clicked_z)
@@ -110561,6 +111016,10 @@ impl Network {
                     return true
                 }
                 self.mark_carried(mut con)
+                if use_is_over(con) and u.sequence >= 0 {
+                    self.leave_out_use(mut con, u.hand, use_step(u.hand, false), some(u.sequence), some((u.pos, u.direction)))
+                    return true
+                }
                 return self.use_item_on(mut con, u)
             },
             PlayIn.UseItem(u) => {
@@ -110568,13 +111027,29 @@ impl Network {
                     return true
                 }
                 self.mark_carried(mut con)
+                if use_is_over(con) and u.sequence >= 0 {
+                    self.leave_out_use(mut con, u.hand, use_step(u.hand, true), some(u.sequence), none)
+                    return true
+                }
                 return self.use_item(mut con, u)
             },
             PlayIn.Interact(i) => {
                 if not client_loaded(con) {
                     return true
                 }
-                return self.interact_with(mut con, i)
+                let hand = i.hand
+                let step = use_step(hand, false)
+                if use_is_over(con) {
+                    self.leave_out_use(mut con, hand, step, none, none)
+                    return true
+                }
+                self.use_ends = false
+                let before = if con.hooks.use_once { held_in(con, hand) } else { none }
+                let open = self.interact_with(mut con, i)
+                if con.hooks.use_once and self.use_ends {
+                    con.use_taken = some(EndedClick { tick: con.player.tick_count, step: step, held: before })
+                }
+                return open
             },
             PlayIn.Attack(a) => return self.attack_with(mut con, a),
         }
@@ -119112,12 +119587,23 @@ impl Network {
                 continue
             }
             var active = false
+            var ended = false
+            var still_ended: EndedClick? = none
             if let cx_cb_99591 = self.connections[slot] {
                 let existing = cx_cb_99591.value else panic("empty conn")
                 active = existing.conn.id() == id and not existing.closing and not existing.gone
+                if let c = existing.use_taken {
+                    ended = true
+                    still_ended = s.packet.behind_use(c, existing.player.x, existing.player.y, existing.player.z)
+                }
             }
             if not active {
                 continue
+            }
+            if ended {
+                if let kept = mut self.connections[slot] {
+                    if let con = mut kept.value { con.use_taken = still_ended }
+                }
             }
             let is_fast_play = match s.packet {
                 ScheduledPacket.Other(bx) => match bx.value {
@@ -122011,8 +122497,7 @@ impl Network {
         self.world.advancements = some(advancements.copy())
         self.advancement_rewards_cached = none
         self.advancement_reloads += 1u64
-        self.cond_reqs_cache.clear()
-        self.simple_trigger_plans.clear()
+        self.clear_conditions()
         self.biomes_set_cache.clear()
         self.entity_tag_gen += 1
         self.world.recipes = some(recipes.copy())
@@ -122340,19 +122825,50 @@ impl Network {
     }
 
     // The message arguments of `command` as it reads for the player in `con`, each with what was
-    // written for it, which their client signs, `SignableCommand.of` (CAL-165).
+    // written for it, which their client signs, `SignableCommand.of` (CAL-165). A panic as it's
+    // read is contained, as when it's run, and there are none (CAL-2735).
     fn signable_of(mut self, con: Connection, command: String, signed: bool = false) -> List<(String, String)> {
         self.ready_commands()
         var set = self.commands.take() else return List<(String, String)>()
         set.project(con, self.plugin_commands)
-        let out = signable_in(set.tree, command, con.player.level, set.types)
+        let level = con.player.level
+        let test = self.world.settings.contain_test.parse
+        var panicked: Panic? = none
+        var out = List<(String, String)>()
+        match isolate(|| signable_contained(set.tree, command, level, set.types, test)) {
+            ok(o) => { out = o },
+            err(p) => { panicked = some(p) },
+        }
         self.commands = some(set.restore())
+        if let p = panicked {
+            self.signable_panicked(command, p)
+            return out
+        }
         // A signed packet can outlive any number of permission changes or a restart.
         // Recover only names and source text. Execution parses again with live access.
         if signed and out.is_empty() {
-            return signed_spans(self.commands!.tree, command, OWNERS, self.commands!.types)
+            var broke: Panic? = none
+            var spans = List<(String, String)>()
+            if let live = self.commands {
+                match isolate(|| signed_spans(live.tree, command, OWNERS, live.types)) {
+                    ok(o) => { spans = o },
+                    err(p) => { broke = some(p) },
+                }
+            }
+            if let p = broke {
+                self.signable_panicked(command, p)
+            }
+            return spans
         }
         return out
+    }
+
+    // Says that `command`'s message arguments couldn't be looked for, as it panicked (CAL-2735).
+    fn signable_panicked(mut self, command: String, p: Panic) {
+        self.parse_panics.spend(p)
+        for line in contained_report(Site.CommandParse, p, [(String("Signed arguments of"), command.copy())], String("Server thread")) {
+            self.logs.push(line.copy())
+        }
     }
 
     // `createSignedArgumentMismatchException`, then `handleMessageDecodeFailure`: the arguments
@@ -124651,7 +125167,9 @@ impl Network {
                 }
             },
             Action.Steps(original, list, plan, step, modifiers) => {
+                // Nothing else reads its list, so it isn't kept till the queue's done.
                 let sources = self.source_lists[list].copy()
+                self.source_lists[list] = List<Source>()
                 try self.build(original, sources, plan, step, frame, modifiers)
             },
             Action.Run(s, plan, modifiers) => try self.execute_run(s, plan, modifiers),
@@ -124738,9 +125256,11 @@ impl Network {
     fn build(mut self, original: Source, given: own List<Source>, plan: usize, first: usize, frame: usize, given_modifiers: u8) ! Failure {
         var sources = given
         var modifiers = given_modifiers
-        let steps = self.plans[plan].steps.copy()
-        for i in first..steps.len() {
-            if let ExecuteStep.ReturnRun = steps[i] {
+        // Each step's copied as it's come to, not all of them each time: a function's line may have
+        // many thousands of `return run`s, each of which comes back here (CAL-2735).
+        for i in first..self.plans[plan].steps.len() {
+            let step = self.plans[plan].steps[i].copy()
+            if let ExecuteStep.ReturnRun = step {
                 // `ReturnFromCommandCustomModifier`.
                 if sources.is_empty() {
                     if modifiers & RETURNING != 0 {
@@ -124753,19 +125273,19 @@ impl Network {
                 self.queue_next(frame, Action.Steps(original, list, plan, i + 1, modifiers | RETURNING))
                 return
             }
-            if let ExecuteStep.Test(expected, Condition.Function(id, tag)) = steps[i] {
+            if let ExecuteStep.Test(expected, Condition.Function(id, tag)) = step {
                 // `ExecuteIfFunctionCustomModifier`, which forks and isn't counted.
                 self.function_condition(original, sources, expected, id.copy(), tag, plan, i + 1, frame, modifiers | FORKED)
                 return
             }
-            if forks(steps[i]) {
+            if forks(step) {
                 modifiers = modifiers | FORKED
             }
             self.quota -= 1
             let forked = modifiers & FORKED != 0
             var next = List<Source>()
             for s in sources {
-                match self.execute_step(s, steps[i]) {
+                match self.execute_step(s, step) {
                     ok(made) => {
                         if i64.wrap(next.len() + made.len()) >= i64(self.fork_limit) {
                             let limit = Failure.alone(Component.translatable_args(String("command.forkLimit"), [Argument.Number(Tag.Int(self.fork_limit))]))
@@ -125114,38 +125634,44 @@ impl Network {
     // the data stored, its failures ignored, as a player's is, or left as the path left it where
     // the path fails. A chain's first then its second; a function's result said to the source
     // that called it, `commands.function.result`, then told on; or added to a sum.
+    //
+    // Those still to tell are kept in a list, the next one last: a chain is as deep as its command
+    // has `store`s, which in a function's line can be more than the stack holds (CAL-2735).
     fn callback(mut self, at: usize, success: bool, result: i32) ! Failure {
-        if at == 0 {
-            return
-        }
-        let c = self.callbacks[at - 1].copy()
-        match c {
-            Callback.Chain(first, second) => {
-                try self.callback(first, success, result)
-                try self.callback(second, success, result)
-            },
-            Callback.Signal(s, id, back) => {
-                self.success(s, Component.translatable_args(String("commands.function.result"), [Argument.Text(Component.literal(id.to_string())), Argument.Number(Tag.Int(result))]), true)
-                try self.callback(back, success, result)
-            },
-            Callback.Count => {
-                if success {
-                    self.command_successes += 1
-                }
-            },
-            Callback.Add(sum) => {
-                let (_, total) = self.sums[sum]
-                self.sums[sum] = (true, i32.wrap(i64(total) + i64(result)))
-            },
-            Callback.Filter(list, s, expected) => {
-                if (result != 0) == expected {
-                    self.source_lists[list].push(s)
-                }
-            },
-            Callback.Store(stores_result, to) => {
-                let value = if stores_result { result } else if success { 1 } else { 0 }
-                try self.store_value(to, value)
-            },
+        var waiting: List<usize> = [at]
+        while let next = waiting.pop() {
+            if next == 0 {
+                continue
+            }
+            let c = self.callbacks[next - 1].copy()
+            match c {
+                Callback.Chain(first, second) => {
+                    waiting.push(second)
+                    waiting.push(first)
+                },
+                Callback.Signal(s, id, back) => {
+                    self.success(s, Component.translatable_args(String("commands.function.result"), [Argument.Text(Component.literal(id.to_string())), Argument.Number(Tag.Int(result))]), true)
+                    waiting.push(back)
+                },
+                Callback.Count => {
+                    if success {
+                        self.command_successes += 1
+                    }
+                },
+                Callback.Add(sum) => {
+                    let (_, total) = self.sums[sum]
+                    self.sums[sum] = (true, i32.wrap(i64(total) + i64(result)))
+                },
+                Callback.Filter(list, s, expected) => {
+                    if (result != 0) == expected {
+                        self.source_lists[list].push(s)
+                    }
+                },
+                Callback.Store(stores_result, to) => {
+                    let value = if stores_result { result } else if success { 1 } else { 0 }
+                    try self.store_value(to, value)
+                },
+            }
         }
     }
 
@@ -130502,24 +131028,28 @@ impl Network {
     // of `con` (CAL-674), and `con` temporarily lent back while `set_name`/`set_lore` texts are
     // resolved (CAL-29).
     fn give_context_with(mut self, con: Connection, d: usize, loot: Loot, t: Tag, params: mut LootParams) {
-        let asks = asks_of(loot, t.copy())
-        if entities_asked(asks) {
-            params.this = self.asked_again_with(con, d, params.this.copy(), asks)
-            params.attacker = self.asked_again_with(con, d, params.attacker.copy(), asks)
-            params.direct_attacker = self.asked_again_with(con, d, params.direct_attacker.copy(), asks)
-            params.attacking_player = self.asked_again_with(con, d, params.attacking_player.copy(), asks)
-            params.target = self.asked_again_with(con, d, params.target.copy(), asks)
-            params.interacting = self.asked_again_with(con, d, params.interacting.copy(), asks)
+        self.give_asked_with(con, d, Network.world_asks(loot, t), mut params)
+    }
+
+    // `give_context_with` of what `reads` asks.
+    fn give_asked_with(mut self, con: Connection, d: usize, reads: WorldAsks, params: mut LootParams) {
+        if entities_asked(reads.asks) {
+            params.this = self.asked_again_with(con, d, params.this.copy(), reads.asks)
+            params.attacker = self.asked_again_with(con, d, params.attacker.copy(), reads.asks)
+            params.direct_attacker = self.asked_again_with(con, d, params.direct_attacker.copy(), reads.asks)
+            params.attacking_player = self.asked_again_with(con, d, params.attacking_player.copy(), reads.asks)
+            params.target = self.asked_again_with(con, d, params.target.copy(), reads.asks)
+            params.interacting = self.asked_again_with(con, d, params.interacting.copy(), reads.asks)
         }
         let at = params.origin ?? (0.0, 0.0, 0.0)
-        if not texts_to_resolve(loot, t.copy()).is_empty() {
+        if not reads.texts.is_empty() {
             let lent = self.lend_player(con)
-            self.give_world(d, loot, t, at, mut params)
+            self.give_asked(d, reads, at, mut params)
             var back = con.copy()
             self.take_lent(mut back, lent)
             return
         }
-        self.give_world(d, loot, t, at, mut params)
+        self.give_asked(d, reads, at, mut params)
     }
 
     // `e` with what `asks` asks of it beyond what was read of it, by its ID (CAL-674): a player's
@@ -130578,8 +131108,13 @@ impl Network {
     // `getCommandStorage` holds them; the environment attributes there, `getValue`; and the
     // clocks' ticks.
     fn give_world(mut self, d: usize, loot: Loot, t: Tag, at: (f64, f64, f64), params: mut LootParams) {
+        self.give_asked(d, Network.world_asks(loot, t), at, mut params)
+    }
+
+    // `give_world` of what `reads` asks.
+    fn give_asked(mut self, d: usize, reads: WorldAsks, at: (f64, f64, f64), params: mut LootParams) {
         let (x, y, z) = at
-        if asks_of(loot, t).scores {
+        if reads.asks.scores {
             params.scores_given = true
             for (holder, held) in self.world.scoreboard.scores {
                 for (objective, s) in held {
@@ -130587,9 +131122,7 @@ impl Network {
                 }
             }
         }
-        var stores = List<String>()
-        provider_storages(loot, t, mut stores)
-        for written in stores {
+        for written in reads.stores {
             let id = match Identifier.parse(written.copy()) {
                 ok(i) => i,
                 err(_) => continue,
@@ -130598,9 +131131,7 @@ impl Network {
             params.storages.push((written.copy(), self.world.storage.get(id)))
         }
         // The environment attributes it reads, where the roll is (CAL-375).
-        var attributes = List<String>()
-        provider_attributes(loot, t, mut attributes)
-        for name in attributes {
+        for name in reads.attributes {
             if let v = self.attribute_where(d, name, x, y, z) {
                 params.attributes.push(v)
             }
@@ -130608,7 +131139,7 @@ impl Network {
         params.clocks = self.clock_totals(d)
         // The texts of its `set_name` and `set_lore` modifiers resolved for the entities they name,
         // `createResolver` (CAL-519, CAL-29).
-        for (target, text) in texts_to_resolve(loot, t.copy()) {
+        for (target, text) in reads.texts {
             let e = looted_entity(params, target.copy()) else continue
             let resolved = self.resolve_for_looted(d, e, text.copy())
             params.resolved_texts.push((target.copy(), text.copy(), resolved))
@@ -146677,10 +147208,17 @@ impl Network {
         let (kind, duration) = self.interact_animation(con, hand)
         self.use_swung = false
         self.use_swung_self = false
+        self.use_ends = false
+        let was_using = using_item(con)
         // A demo that's over uses nothing, `DemoMode.useItem` (CAL-507).
         if not self.demo_over(mut con) {
             self.refresh_entity_place(con.player.dim)
             self.use_held(mut con, hand)
+        }
+        // `Success`, which ends the click at the client: it swung, began a use over ticks, or was
+        // taken without either.
+        if con.hooks.use_once and (self.use_swung or self.use_swung_self or self.use_ends or (using_item(con) and not was_using)) {
+            con.use_taken = some(EndedClick { tick: con.player.tick_count, step: use_step(hand, true), held: none })
         }
         let d = con.player.dim
         self.give_carts_loot(d)
@@ -146768,6 +147306,13 @@ impl Network {
                 }
             }
         }
+        self.take_back_use(mut con, stack)
+        return false
+    }
+
+    // Puts right what the client of `con` showed by itself as it used `stack`, where the server
+    // didn't: its cooldown, that it's being used, and what it held.
+    fn take_back_use(mut self, con: mut Connection, stack: Tag) {
         // The client can start a cooldown before it hears back (for example
         // when throwing a pearl). Correct only its prediction for this group.
         if self.stack_component(stack.copy(), String("minecraft:use_cooldown")) != none {
@@ -146787,7 +147332,6 @@ impl Network {
         self.send(mut con, ClientboundSetEntityData { entity_id: me, items: update.into_bytes() }, State.Play)
         if con.player.container == none { self.send_inventory(mut con) }
         else { self.send_container(mut con, true) }
-        return false
     }
 
     // `ServerPlayerGameMode.useItem` and `Item.use` of what the player's hand `hand` holds
@@ -146937,7 +147481,7 @@ impl Network {
         }
         let consumable = self.stack_component(held.copy(), String("minecraft:consumable"))
         if let tag = consumable {
-            _ = self.start_consuming(mut con, hand, held, tag, true)
+            self.use_ends = self.start_consuming(mut con, hand, held, tag, true)
             return
         }
         if let e = self.stack_component(held.copy(), String("minecraft:equippable")) {
@@ -148205,6 +148749,7 @@ impl Network {
     fn use_crossbow(mut self, con: mut Connection, hand: i32, held: Tag) {
         if crossbow_charged(held.copy()) {
             self.crossbow_fires(mut con, hand, held)
+            self.use_ends = true
             if not using_item(con) {
                 self.send_inventory(mut con)
             }
@@ -160572,6 +161117,45 @@ fn in_world(c: Connection) -> bool {
     return not c.handled and not c.listed_out and (c.phase == Phase.Play or c.registry_configuring) and not c.carried.reconfiguring
 }
 
+// Whether a hot restart can't hand `c` over: what a plugin that translates it knows of it is in
+// this process, and the new one's plugin would start in the middle of its stream; and so with the
+// IDs a plugin gave it stand-ins for (D2530).
+fn left_behind(c: Connection) -> bool {
+    return c.hooks.translator != none or c.hooks.remap.has_any_fallback()
+}
+
+// Whether what `stack` does on a block, its item's class `kind` where it places one, gives `FAIL`
+// where it isn't done, at which vanilla's client ends the click, not `PASS`: every block item but
+// those for water, one that's eaten too, whose `useOn` then fails as they're full, and what places
+// an entity or a fire.
+fn fails_on_blocks(stack: Tag, kind: String) -> bool {
+    if not kind.is_empty() {
+        return kind != "PlaceOnFluidBlockItem"
+    }
+    let item = stack_item(some(stack.copy()))
+    for name in [
+        "minecraft:flint_and_steel", "minecraft:fire_charge", "minecraft:armor_stand", "minecraft:end_crystal",
+        "minecraft:item_frame", "minecraft:glow_item_frame", "minecraft:painting", "minecraft:debug_stick",
+    ] {
+        if item == name { return true }
+    }
+    return is_minecart_kind(item.copy()) or item.ends_with("_spawn_egg") or item.ends_with("_cushion")
+}
+
+// Where in a click a use comes, as `Minecraft.startUseItem` tries them: each hand on what's
+// clicked, then what it holds by itself, the main hand before the other.
+fn use_step(hand: i32, alone: bool) -> i32 {
+    return (if hand == 1 { 2 } else { 0 }) + (if alone { 1 } else { 0 })
+}
+
+// Whether a use `c`'s client sends now is the rest of a click that's over, with
+// `connection_use_once`: a later step right behind it, which `run_scheduled` sees to, and in the
+// same tick or the next, as a client that stands still may send nothing between two clicks.
+fn use_is_over(c: Connection) -> bool {
+    let ended = c.use_taken else return false
+    return c.hooks.use_once and c.player.tick_count - ended.tick <= 1
+}
+
 fn pending_quit(c: Connection) -> bool {
     return (c.closing or c.gone or c.listed_out) and not c.handled and (c.phase == Phase.Play or c.registry_configuring) and not c.carried.reconfiguring and not c.player.join_refused and c.profile != none
 }
@@ -161311,6 +161895,17 @@ struct Click {
     slots: List<i32> = List<i32>()
     stacks: List<HashedStack> = List<HashedStack>()
     carried: HashedStack = HashedStack()
+}
+
+impl Click {
+    // Each stack said to have no components taken to say nothing of them, for a client a plugin
+    // translates, `connection_clicks_by_item`. One with any is compared in full.
+    fn by_item(mut self) {
+        for i in 0..self.stacks.len() {
+            self.stacks[i].by_item = self.stacks[i].types.is_empty() and self.stacks[i].removed.is_empty()
+        }
+        self.carried.by_item = self.carried.types.is_empty() and self.carried.removed.is_empty()
+    }
 }
 
 // `SLOTS_STREAM_CODEC`, at most 128 slots, each a short and a `HashedStack`, read into a hash
@@ -163216,6 +163811,14 @@ fn parse_contained(t: Tree, input: String, level: i32, types: Registry, test: bo
     }
 }
 
+// `signable_in`, or a panic for the test's command, as `parse_contained`.
+fn signable_contained(t: Tree, input: String, level: i32, types: Registry, test: bool) -> List<(String, String)> {
+    if test and input.contains(PARSE_MARKER) {
+        panic("--contain-test: a command panics as its signed arguments are looked for")
+    }
+    return signable_in(t, input, level, types)
+}
+
 // What `parse_contained` gave, as `parse_in` gives it.
 fn parsed_or(got: own Parsed?, failed: own Failure?) -> Parsed ! Failure {
     if let f = failed {
@@ -163469,6 +164072,12 @@ struct HoglinAlert {
     target: i32
     at: (f64, f64, f64)
     hoglins: List<i32>
+    // Whether those told are to retreat from it, `broadcastRetreat`, rather than attack it.
+    retreat: bool = false
+    // Whether its one hoglin, another owner's, waits for every turn to be done to be told, and
+    // where what it avoids and attacks was when it should have been (CAL-2631).
+    waits: bool = false
+    had: List<(i32, (f64, f64, f64))> = List<(i32, (f64, f64, f64))>()
 }
 
 // The grown piglins a piglin had near it, `piglins`, to tell of what hurt it, `target`, in the
@@ -163482,6 +164091,11 @@ struct PiglinAlert {
     universal: bool
     // Whether those told are to retreat from it, `broadcastRetreat`, rather than be angry at it.
     retreat: bool = false
+    // Whether its one piglin, another owner's, waits for every turn to be done to be told, and what
+    // it may be angry at and the player it saw as they were when it should have been (CAL-2634).
+    waits: bool = false
+    had: List<Near> = List<Near>()
+    saw: Near? = none
 }
 
 // Whether `id` is another owner's row of `list` while an owner's turn runs, which only its own
@@ -163493,6 +164107,13 @@ fn held_elsewhere(list: Entities, id: i32) -> bool {
     }
     let home = list.owner_slot(id) else return false
     return home != k
+}
+
+// How far the place `p` is from the feet of the mob `m`, squared, `distanceToSqr`.
+fn feet_sqr(m: Mob, p: (f64, f64, f64)) -> f64 {
+    let (x, y, z) = p
+    let (dx, dy, dz) = (m.living.body.x - x, m.living.body.y - y, m.living.body.z - z)
+    return dx * dx + dy * dy + dz * dz
 }
 
 // What a player's attack did to a mob, `player_attack`, an armor stand, `attack_stand` (D441), or
@@ -168517,6 +169138,85 @@ fn a_hang_closes_only_who_sent_nothing() {
     }
 }
 
+// A client that stops reading can't keep its connection once the server's closed it: what's queued
+// is dropped 30 seconds after the client last sent something. One that reads gets all of it
+// (CAL-2739).
+@test
+fn a_closed_client_that_never_reads_is_dropped() {
+    // The one that reads first, as its bytes go to a codec thread. What such a thread holds is taken
+    // for a leak if the test ends before it's gone, so each is waited for, and the others give the
+    // last of it time.
+    var exits = Receiver<bool>()
+    for how in ["reads", "kicked", "silent"] {
+        for _ in 0..closed_client(how, exits.sender()) {
+            assert(unsafe { exits.wait_for(10000000000) } == some(true), "{how}: a codec thread didn't end")
+        }
+    }
+}
+
+// One client of `a_closed_client_that_never_reads_is_dropped`, `how` it goes. Gives how many codec
+// threads its server started, each of which tells `exited` as it ends.
+fn closed_client(how: str, exited: own Sender<bool>) -> usize {
+    let net = Net.new()!
+    let others = Net.new()!
+    var server = network_for_test(Link.live(net))
+    server.sending = Sending.with_idle_trim(2, CODEC_IDLE_NANOS, none, some(exited))
+    let port = server.listen("127.0.0.1", 0)!
+    let client = others.connect("127.0.0.1", port)!
+    var events = List<Event>()
+    var accepted: Conn? = none
+    for _ in 0..100 {
+        if accepted != none { break }
+        net.poll(20, mut events)
+        for e in events {
+            if let Event.Accepted(c) = e { accepted = some(c) }
+            _ = server.handle(e, 0)
+        }
+    }
+    let conn = accepted!
+    let size = 32000000usize
+    let queued: List<u8> = [7; size]
+    var con = server.take_conn(conn.slot())!
+    if how == "reads" {
+        con.out.raw(queued)
+    } else {
+        // Windows takes the first whole, however long it is, and makes the next wait.
+        for _ in 0..2 {
+            net.write(conn, queued)
+            net.flush()
+        }
+    }
+    if how != "silent" { server.close(mut con) }
+    server.put_conn(conn.slot(), con)
+
+    var got = List<u8>()
+    var ended = false
+    var last_open = 0
+    for second in 1..40 {
+        let now = u64.wrap(second) * A_SECOND
+        for _ in 0..if how == "reads" { 200 } else { 2 } {
+            if how == "reads" and not ended {
+                others.poll(5, mut events)
+                _ = others.read(client, mut got)
+                for e in events { ended = ended or e == Event.Closed(client) }
+            }
+            net.poll(5, mut events)
+            for e in events { _ = server.handle(e, now) }
+            if ended { break }
+        }
+        server.tick(now)
+        server.sweep(now)
+        if server.open() > 0 { last_open = second }
+    }
+    if how == "reads" {
+        assert(got.len() == size, "a client that reads got {got.len()} bytes")
+    } else {
+        assert(last_open >= 29 and last_open <= 33, "{how}: last open after {last_open} s")
+    }
+    assert(server.open() == 0, "{how}: still open")
+    return server.sending.threads()
+}
+
 // A client with nothing to say till the server, a plugin or others' clients are done isn't closed
 // for its silence, and has its 30 seconds once they are (CAL-2741).
 @test
@@ -171143,4 +171843,59 @@ fn ray_forget(con: mut Connection) {
     con.player.ray_away = false
     con.player.ray_ops.clear()
     con.player.ray_gen = 0
+}
+
+// A chain of `execute store`s as long as a function's line can make is told without a call for each,
+// which would overflow the stack, and a line of `return run`s copies its steps once, not once for
+// each (CAL-2735).
+@test
+fn long_lines_run() {
+    let (made, _, _) = connected_server(Net.new()!)
+    var server = made
+    var top = server.add_callback(Callback.Count)
+    for _ in 0..200000 {
+        let next = server.add_callback(Callback.Count)
+        top = server.chain(top, next)
+    }
+    match server.callback(top, true, 1) {
+        ok => {},
+        err(_) => panic("a callback failed"),
+    }
+    assert(server.command_successes == 200001, "{server.command_successes} callbacks were told")
+
+    // The longest line of a function, 2,000,000 characters, has 181,818 `return run`s.
+    var steps = List<ExecuteStep>()
+    for _ in 0..181818 {
+        steps.push(ExecuteStep.ReturnRun)
+    }
+    let source = server.console_source()
+    server.command_successes = 0
+    let back = server.add_callback(Callback.Count)
+    let plan = server.plan_of(Parsed.Execute(steps, ExecuteEnd.Run(Box(Parsed.Return(some(5))))), [], "")
+    let began = unsafe { Instant.now() }
+    server.in_context(source, Action.Command(source, plan), back, none)
+    let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+    assert(server.command_successes == 1, "{server.command_successes} returns were told")
+    assert(ms < 20000, "a line of `return run`s took {ms} ms")
+}
+
+// A panic as a command's signed arguments are looked for is contained, as one as it's run is: it's
+// logged, there are none, and the next command's are found (CAL-2735).
+@test
+fn signed_argument_panics_are_contained() {
+    let (made, c, _) = connected_server(Net.new()!)
+    var server = made
+    server.world.settings.contain_test.parse = true
+    let slot = c.slot()
+    var con = server.take_conn(slot)!
+    con.player.level = 4
+    for signed in [false, true] {
+        let logged = server.logs.len()
+        let none_found = server.signable_of(con, "say {PARSE_MARKER}", signed)
+        assert(none_found.is_empty(), "{none_found}")
+        assert(server.logs.len() > logged, "the panic wasn't logged")
+        let found = server.signable_of(con, "say hello there", signed)
+        assert("{found}" == "[(message, hello there)]", "{found}")
+    }
+    server.put_conn(slot, con)
 }
