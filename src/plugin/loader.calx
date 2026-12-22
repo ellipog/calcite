@@ -48,7 +48,7 @@ import plugin.services.{Delivery, Finder, Firing, Follows, MAX_RETAINED, MAX_RET
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_COMMAND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
 import plugin.text.{component_bytes}
-import plugin.storage.{Owner, SessionRecord}
+import plugin.storage.{DiskFiles, Owner, SessionRecord, Store}
 import plugin.storage_instance.{StorageFactory, StorageRunner}
 import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
@@ -3836,6 +3836,9 @@ pub struct PluginHost {
     // Data, config, permission nodes, commands, tasks and messages (D50), in a box of their own so
     // the address each call is handed stays put; none for a host with no plugins to load.
     services: Box<ServiceHost>? = none
+    // Until a plugin opens the services, which take it over: the entities plugins that aren't
+    // loaded have saved records of, so those go with an entity all the same (CAL-2746).
+    idle: Store? = none
     services_at: u64 = 0
     // The verdicts of routed service calls, in a box of its own so the address each call is
     // handed stays put; none while nothing records or replays them (CAL-1760).
@@ -4101,6 +4104,7 @@ impl PluginHost {
                         refused += 1
                     }
                 }
+                host.find_unloaded()
                 host.select_worldgen()
                 host.select_mob_ai()
                 host.select_combat()
@@ -4142,6 +4146,7 @@ impl PluginHost {
             refused += 1
         }
         host.drop_carried_unloaded()
+        host.find_unloaded()
         host.select_permissions()
         host.select_worldgen()
         host.select_mob_ai()
@@ -7043,6 +7048,7 @@ impl PluginHost {
         let live = tape.allows_live_services() and not self.settings.terrain_inputs
         var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {}, live_services: live)
         services.use_recovered_data(self.settings.recovered_data.copy())
+        if let kept = self.idle.take() { services.store = kept }
         if not replay and not self.settings.cache.is_empty() { services.io.packs.folder = join(self.settings.cache.copy(), PACKS_FOLDER) }
         // The server warns of one that can't be read as it starts.
         if not self.settings.pack_url.is_empty() {
@@ -7187,6 +7193,15 @@ impl PluginHost {
             s.value.scheduler.fold_reloaded(id, mut left)
         }
         self.carried_tasks = left
+    }
+
+    // Finds the entities plugins have saved records of when none that loaded opened the services,
+    // which find them themselves.
+    fn find_unloaded(mut self) {
+        if self.services != none or self.settings.replays { return }
+        var kept = Store.new()
+        kept.find_entities(DiskFiles { root: self.settings.universe.copy(), recovered: self.settings.recovered_data.copy() })
+        if kept.has_entities() { self.idle = some(kept) }
     }
 
     // What was carried for a plugin that didn't load in this process goes, as its unload drops it.
@@ -7676,7 +7691,8 @@ impl PluginHost {
     /// Whether any plugin keeps something on an entity or a chunk, so the barrier has to be told
     /// what went (CAL-2714).
     pub fn keeps_owners(self) -> bool {
-        return if let s = self.services { s.value.keeps_owners() } else { false }
+        if let s = self.services { return s.value.keeps_owners() }
+        return if let kept = self.idle { kept.has_entities() } else { false }
     }
 
     fn bind_session(mut self, raw: u64) -> bool {
@@ -8104,6 +8120,10 @@ impl PluginHost {
         if let s = mut self.services {
             s.value.commit_writes()
             s.value.settle_owners(finder, gone)
+        } else if let kept = mut self.idle {
+            for id in gone.destroyed {
+                if kept.knows_entity(id) and finder.place_of(Target.Entity(id)) == Place.Gone { kept.erase_entity(id) }
+            }
         }
     }
 
@@ -8133,11 +8153,17 @@ impl PluginHost {
     pub fn flush_services(mut self, saving: mut Saving) {
         if let s = mut self.services {
             s.value.flush(mut saving)
+        } else if let kept = mut self.idle {
+            for (key, bytes, receipt) in kept.flush() { saving.save(Save.Plugin(key.copy(), bytes.copy(), receipt.copy())) }
         }
     }
 
     pub fn journal_services(mut self, saves: mut List<Save>) {
-        if let s = mut self.services { s.value.journal(mut saves) }
+        if let s = mut self.services {
+            s.value.journal(mut saves)
+        } else if let kept = mut self.idle {
+            for (key, bytes, receipt) in kept.journal() { saves.push(Save.Plugin(key.copy(), bytes.copy(), receipt.copy())) }
+        }
     }
 
     /// Waits until previously queued crash reports have been written.
