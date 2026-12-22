@@ -87,6 +87,10 @@ heap-mb = 512
 
 在 `plugin-fault-window-seconds`（默认 60）之内发生 `plugin-fault-limit` 次故障（默认 5）后，插件会被禁用：它不再被调用，它的堆被释放，终端、日志和聊天中的管理员都会收到通知。由于 `/plugin reload` 只接受正在运行的插件，它会一直处于禁用状态，直到服务器重启。有世界生成正在进行的插件会在其完成后被禁用。
 
+将 `plugin-fault-limit` 设为 `0`，插件就不会因故障而被禁用，例如所有旧版本玩家都依赖的协议转换插件。若只针对一个插件，请在 `plugins/capabilities.toml` 的 `[plugins.<id>]` 下设置 `fault-limit`（0 到 1000）。对该插件而言，它会取代服务器的上限。
+
+上限为 0 时，出现故障的调用仍会被停止；转换插件在处理某个客户端的帧时发生故障，该客户端仍会断开连接。每个时间窗口内，只有前 5 次故障会各自写入一行日志并生成崩溃报告，其余故障的次数随后汇总为一行。WebAssembly 插件在 panic 后不再响应时，会一直发生故障，直到重新加载。
+
 ## 隔离 {#quarantine}
 
 沙箱无法拦住受信任的原生插件所做的一切：它的 `unsafe` 代码中的崩溃，例如段错误，会让服务器终止。每次调用都在上下文 `plugin:<id>:<handler>` 下运行，因此崩溃报告会写明插件，服务器会[隔离](../hosting.md#the-crash-report-and-the-quarantine)它。在管理员用 `quarantine release` 按 `quarantine list` 给出的编号移除它的条目之前，它在下次启动时不会加载。
