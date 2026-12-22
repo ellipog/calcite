@@ -108,7 +108,7 @@ Uma substituição de um pacote que um cliente envia precisa ser lida como exata
 
 As substituições de pacotes do jogo também passam pelas verificações normais do codec, incluindo cliques em contêineres e pilhas do inventário criativo. As interceptações seguintes veem o último corpo aceito.
 
-Para o handshake, o Calcite depois divide o nome do host nos bytes NUL, onde clientes Forge e NeoForge acrescentam marcadores como `FML3`. O encaminhamento moderno do Velocity vem depois, no login, e estas chamadas não mexem nele.
+Para o handshake, o Calcite depois divide o nome do host nos bytes NUL, onde clientes Forge e NeoForge acrescentam marcadores como `FML3`, e retira as propriedades de conexão que clientes a partir da 26.4 colocam depois de um `?`. `connection_info` dá o resto como `host`, e o host que o jogador digitou como `typed_host`. `packet_read` dá o nome do host como o cliente o enviou. Um cliente pode enviar qualquer nome, então não o use para decidir quem pode entrar. O encaminhamento moderno do Velocity vem depois, no login, e estas chamadas não mexem nele.
 
 As interceptações do que um cliente envia usam o orçamento para clientes do plugin, como toda chamada net para um cliente. O tempo delas conta para o que o cliente delas pode levar no tick, então uma interceptação lenta faz os pacotes seguintes desse cliente esperarem por um tick posterior, ainda na ordem em que ele os enviou, e não afeta os pacotes dos outros clientes.
 
