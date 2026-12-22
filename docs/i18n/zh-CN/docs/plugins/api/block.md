@@ -333,3 +333,23 @@ int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offs
 | `offset` | `i32` | 起始索引从零开始。负值或超过 `count` 的值返回 `bad_argument`。若有效索引大于或等于已确定的结果数，则返回空页。 |
 
 结果： `bytes`. 未命名的 NBT 复合标签，包含 `origin:Long`、`count:Int`、`offset:Int` 和 `results:List<Compound>`。每条结果包含 `pos:IntArray`、`op:Long` 和 `reason:String`。除 `player_break_result` 的原因外，还包括父方块挖掘失败时的 `blocked` 和保留最低耐久度时的 `tool_reserve`。
+
+## block_decay_leaves
+
+为距离为 7 的非持久树叶安排一次自然刻。检查、预算和顺序与 block_set 相同。成功仅表示请求入队。执行时跳过状态已变的位置、其他方块、有支撑或持久的树叶以及受保护的位置。遵循正常的刻和掉落规则。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 277 | 1.19 | region, server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域内的位置。 |
+| `state` | `u32` | 运行时方块状态 ID。 |
+
+成功时返回 0。

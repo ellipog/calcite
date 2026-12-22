@@ -608,7 +608,7 @@ Om en chunk i en inläst värld är inläst, så att dess block kan läsas. Läs
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.19 | region, global, server | ingen | `core` | versionstålig |
+| 279 | 1.20 | region, global, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -628,7 +628,7 @@ Laddar en chunk innan anropet returnerar, och skapar den om den inte finns, så 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 290 | 1.19 | server | `world_write` | `core` | versionstålig |
+| 291 | 1.20 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -648,7 +648,7 @@ En världs eget UUID, detsamma efter en omstart: det Bukkit lämnade i `uid.dat`
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.19 | region, global, server | ingen | `core` | versionstålig |
+| 295 | 1.20 | region, global, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -666,7 +666,7 @@ Spelar ett ljud för alla spelare som är nära nog att höra det, med samma sla
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 297 | 1.19 | region, server | ingen | `core` | versionstålig |
+| 298 | 1.20 | region, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);

@@ -88,7 +88,7 @@ Registries are named by `REGISTRY_*` constants. A handle from `id_resolve` stays
 A plugin's calls run in one region, or in the global scope with none, and reach the rest of the server through [messages](tasks-and-messages.md#messages). Code written for a server with one thread, such as a converted Bukkit plugin, needs any player, block or entity from any call. It asks for `whole_world` in `plugin.toml`:
 
 ```toml
-api_version = "1.19"
+api_version = "1.20"
 capabilities = ["commands", "events", "world_write", "whole_world"]
 ```
 
@@ -99,7 +99,7 @@ import calcite.{AbiError, Location, Player, ServerCtx}
 import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text}
 
-@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.19")
+@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.20")
 pub struct VisitPlugin {
     visit: Visit
 }

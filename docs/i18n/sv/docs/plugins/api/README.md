@@ -97,7 +97,7 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | `worldgen` | 3 | `WorldgenCtx` | En chunkarbetartråd: ett genereringssteg eller ett anrop till chunklagringen. Tillståndslös, och seedad per världsseed, plugin, chunk och steg, så anrop kan köras i vilken ordning som helst och parallellt. |
 | `net` | 4 | `NetCtx` | En anslutnings nätverkshantering: statusping, inloggning, konfiguration, råa paket och egna payloads, före eller utanför regionens tick. |
 | `storage` | 5 | `StorageCtx` | En låst leverantörsinstans lagringsarbetare. Dess lagringshandtag är inte giltigt i andra anrop. |
-| `server` | 6 | `ServerCtx` | Hela servern, på en tråd medan ingen region tickar: varje händelse, kommando, uppgift, meddelande och asynkront resultat för en plugin som har beviljats `whole_world`, i stället för region- eller global-omfånget. Alla spelare som är online, block och entiteter, i alla regioner och världar, räknas som i den här regionen. Ett anrops egna ändringar syns i dess senare läsningar och görs när det returnerar, om det lyckas. Inläsning, urladdning, leverantörer och tjänster behåller sina vanliga omfång. Kom i 1.19. |
+| `server` | 6 | `ServerCtx` | Hela servern, på en tråd medan ingen region tickar: varje händelse, kommando, uppgift, meddelande och asynkront resultat för en plugin som har beviljats `whole_world`, i stället för region- eller global-omfånget. Alla spelare som är online, block och entiteter, i alla regioner och världar, räknas som i den här regionen. Ett anrops egna ändringar syns i dess senare läsningar och görs när det returnerar, om det lyckas. Inläsning, urladdning, leverantörer och tjänster behåller sina vanliga omfång. Kom i 1.20. |
 
 ## Kontexttokens {#context-tokens}
 
@@ -144,7 +144,7 @@ Ett handtag är en `u64`: platsens index i bit 0 till 31, platsens generation i 
 | `plugin_events` | 10 | 1.0 | Händelser som en plugin definierar och utlöser, och som andra pluginer prenumererar på. Native pluginer och WebAssembly-pluginer har det; en plugin på en annan körmiljö har det inte. |
 | `management_rpc` | 11 | 1.0 | Metoder som en plugin lägger till i hanteringsserverns JSON-RPC-API. |
 | `resource_packs` | 12 | 1.8 | Resurspaket som en plugin publicerar medan servern kör, och som spelarna hämtar från serverns egen port eller från adressen som operatören har angett. |
-| `data_folder` | 13 | 1.19 | En mapp i `plugins/` som en plugin läser och skriver direkt, till exempel den den hade som Java-plugin. |
+| `data_folder` | 13 | 1.20 | En mapp i `plugins/` som en plugin läser och skriver direkt, till exempel den den hade som Java-plugin. |
 
 ## Behörigheter {#capabilities}
 
@@ -192,7 +192,7 @@ En `plugin.wasm` som importerar någon av de här `calcite_v1`-funktionerna mås
 | --- | --- |
 | `events` | `event_subscribe`, `event_lookup` |
 | `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `chunk_load` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |

@@ -196,7 +196,7 @@ int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 299 | 1.19 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+| 300 | 1.20 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

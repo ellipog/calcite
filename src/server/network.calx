@@ -224,6 +224,9 @@ import server.pack_serving.{Downloads, Found as PackFound, asks_http, found as p
 import server.proxy.{CLOSE, DATA, INFO, Offer, PHASE, PROFILE, Records, Resume, gate_hello, gate_turns_away, phase_byte}
 import server.rays.{Eyes as RayEyes, NEVER as RAY_NEVER, RayStats, Reach as RayReach, ReachStats, Reached as RayReached, Watch as RayWatch, section_of as ray_section_of}
 import server.ray_work.{RayDone, RayJob, RayOp, Rays as RayThreads}
+import server.cpu_probe.{cpu_model, in_container}
+import server.profile_facts.{BuildFacts, Fact, RunFacts, is_on, live_settings, pack_facts, pool_facts, rule_facts}
+import server.threads.{here as thread_plan}
 import server.sending.{INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, append_raw_bytes, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter, apply_mask, chat_mask_tag, plugin_chat_mask}
@@ -244,7 +247,7 @@ import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.player_save.{PlayerSaveSnap}
-import server.saving.{Save, Saving}
+import server.saving.{Save, Saving, WRITERS as SAVE_WRITERS}
 import storage.pin.{pin_read}
 import storage.world_templates.{is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, recover_world, stage_template}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals}
@@ -6639,6 +6642,9 @@ struct LevelEntities {
     // How many entity chunks asked of the thread, or of a replay's log, haven't come back yet
     // (CAL-760).
     reading: i32 = 0
+    // How many of those a tick has already waited for as long as it may (CAL-1902). They come back in
+    // the order they were asked for, so these are the first.
+    reading_late: i32 = 0
     // The UUIDs of the entities each chunk added of its own as it came to be full, which its
     // entity chunk read after can't add again, as vanilla's `knownUuids` refuses them (CAL-74).
     added_own: Map<i64, List<(i64, i64)>> = Map<i64, List<(i64, i64)>>()
@@ -6667,21 +6673,30 @@ struct LevelEntities {
     waypoints: Box<Waypoints> = Box(Waypoints())
 }
 
+fn chunk_at(k: i64) -> ChunkPos {
+    return ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+}
+
 fn entity_chunk_needs_read(es: LevelEntities, k: i64) -> ChunkPos? {
-    if es.loads.contains(k) {
-        return none
-    }
-    let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
-    for id in es.list.in_chunk(pos) {
+    return if not es.loads.contains(k) and entity_chunk_holds(es, k) { some(chunk_at(k)) } else { none }
+}
+
+// Whether the chunk at `k` has an entity its save would have.
+fn entity_chunk_holds(es: LevelEntities, k: i64) -> bool {
+    for id in es.list.in_chunk(chunk_at(k)) {
         if id < 0 {
-            if es.kept.contains(id) {
-                return some(pos)
-            }
+            if es.kept.contains(id) { return true }
         } else if es.list.saved_by_itself(id) and not es.list.one_player_rides(id) {
-            return some(pos)
+            return true
         }
     }
-    return none
+    return false
+}
+
+// Whether the chunk at `k` can't be saved as its own entities aren't read, but will be: not one that
+// couldn't be read, which waits ever after (CAL-1902).
+fn entity_chunk_unread(es: LevelEntities, k: i64) -> bool {
+    return es.loads.get(k) != some(true) and not es.unreadable.contains(k) and entity_chunk_holds(es, k)
 }
 
 impl LevelEntities {
@@ -8033,6 +8048,9 @@ const PASS_GIVES_UP_NANOS: u64 = 60000000000
 // How long the start of a tick waits for the entity chunks asked for before it, `entities_wait`,
 // before it lets the tick go on without them (CAL-760), in nanoseconds.
 const ENTITIES_WAIT_NANOS: u64 = 2000000000
+
+/// The most a server's tick waits for them as it starts, in nanoseconds (CAL-1902).
+pub const TICK_READS_WAIT_NANOS: u64 = 5000000
 
 // Who the broadcast's waits for light are recorded as, where a player's sender's are by their
 // entity ID, which is never below 0 (CAL-555); and the steps light took as the server stopped,
@@ -10149,6 +10167,9 @@ pub struct Network {
     perf: PerfRun? = none
     // Built-in profiler, flight recorder, live tick monitor, and background uploads (CAL-1546).
     profiler: Profiler = Profiler()
+    // What the server was built from and the settings it started with, for a profile (CAL-2869).
+    built: BuildFacts = BuildFacts()
+    start_facts: List<Fact> = List<Fact>()
     profile_source: (Source, i32?)? = none
     monitor_source: (Source, i32?)? = none
     profile_uploads: List<(Source, i32?, ProfileUpload, String)> = List<(Source, i32?, ProfileUpload, String)>()
@@ -11349,6 +11370,13 @@ impl Network {
         _ = self.profiler.sample_cpu()
     }
 
+    /// What the server was built from and the settings it started with, `start_settings`, which a
+    /// profile says (CAL-2869).
+    pub fn describe_to_profiles(mut self, built: own BuildFacts, settings: own List<Fact>) {
+        self.built = built
+        self.start_facts = settings
+    }
+
     /// Starts a CLI `--profile FILE` session (for live runs or deterministic replays, CAL-1546).
     pub fn start_cli_profile(mut self, path: own String) {
         self.cli_profile_path = some(path)
@@ -12081,6 +12109,57 @@ impl Network {
         self.flush()
     }
 
+    // Whether each entity's chunk is with its thread, as the new process has only the files. One the freeze
+    // couldn't save, as its own entities weren't read yet, is saved once they are (CAL-1902).
+    fn restart_entities_saved(mut self) -> bool {
+        var unread = List<usize>()
+        for d in self.all_levels() {
+            if self.unread_chunks_asked(d) { unread.push(d) }
+        }
+        if unread.is_empty() { return true }
+        self.entities_wait_for(0)
+        var stored = false
+        var left = false
+        for d in unread {
+            let came = self.take_in_entities(d)
+            if not came.is_empty() {
+                self.store_came(d, came)
+                stored = true
+            }
+            left = self.unread_chunks_asked(d) or left
+        }
+        if stored and self.journal_every > 0 { self.journal_now() }
+        return not left
+    }
+
+    // Whether an entity's in a chunk of the level `d` that can't be saved, as its own entities aren't read
+    // yet, which are asked for where nobody has, as `/tp` can put an entity in any chunk (CAL-1902).
+    fn unread_chunks_asked(mut self, d: usize) -> bool {
+        if d >= self.entities.len() { return false }
+        let es = self.take_entities(d)
+        var unread = List<ChunkPos>()
+        for pos in es.list.chunks() {
+            if entity_chunk_unread(es, pos.pack()) { unread.push(pos) }
+        }
+        let to_ask = unread.filter(|pos| not es.loads.contains(pos.pack()))
+        self.put_entities(d, es)
+        for pos in to_ask { self.ask_entities(d, pos) }
+        return not unread.is_empty()
+    }
+
+    // Whether an entity came into a chunk of the level `d` since the last batch whose own entities are asked
+    // for and not here yet. One nobody asked for doesn't count: a read of the journal's own could come before
+    // what a pregen makes there, and a replay, which has no journal, wouldn't ask for it (CAL-1902).
+    fn arrived_unread(self, d: usize) -> bool {
+        if d >= self.entities.len() { return false }
+        let held = self.entities[d] else return false
+        let es = held.value else panic("empty es")
+        for k in es.list.journal_arrived {
+            if es.loads.contains(k) and entity_chunk_unread(es, k) { return true }
+        }
+        return false
+    }
+
     /// Whether `restart_settled` observed a chunk, entity, or saver IO failure during hot-restart
     /// settle so the caller aborts the restart cleanly without sealing or cleaning the rescue
     /// journal (CAL-1761).
@@ -12114,6 +12193,9 @@ impl Network {
         self.flush()
         // What waits for light, or to be read, goes to its thread, as a tick would send it.
         self.dispatch_all()
+        if not self.restart_entities_saved() {
+            return RestartSettle.Waiting
+        }
         if let s = self.saving {
             if s.away() > 0 {
                 return RestartSettle.Waiting
@@ -13896,7 +13978,7 @@ impl Network {
             if let cx_bx = slot {
                 let es = cx_bx.value else panic("empty es")
                 if let jobs = es.jobs {
-                    n += jobs.reads_away()
+                    n += jobs.reads_to_come()
                 }
             }
         }
@@ -16442,8 +16524,13 @@ impl Network {
         let now = self.journal_server_tick
         let saver_busy = if let sv = self.saving { sv.busy() } else { false }
         let any_dirty = self.has_journal_dirty()
+        // An entity came into a chunk whose own entities aren't read yet. The batch couldn't have that chunk,
+        // and would have the one it came from without it, so a crash after it would lose the entity: it
+        // waits for the read, but not for ever (CAL-1902).
+        var unread = false
+        for d in self.all_levels() { unread = unread or self.arrived_unread(d) }
         if saver_busy {
-            if any_dirty or self.journal_staged_count > 0 {
+            if any_dirty or self.journal_staged_count > 0 or unread {
                 if self.journal_stage_started == none {
                     self.journal_stage_started = some(now)
                 }
@@ -16466,6 +16553,11 @@ impl Network {
                 self.journal_snapshot_with(List<Save>(), [], true, false)
                 return true
             }
+        }
+        if unread {
+            let started = self.journal_stage_started ?? now
+            self.journal_stage_started = some(started)
+            if now < started + u64.wrap(JOURNAL_STAGE_MAX_TICKS) { return false }
         }
         self.journal_snapshot_with(List<Save>(), [], false, false)
         return true
@@ -16746,8 +16838,11 @@ impl Network {
             es.journal_reloaded.clear()
             es.list.append_chunk_keys_in_slots(from_slot, to_slot, shares, journal_entity_share, mut seen, mut wanted)
             var emitted = OpenHashSet<i64>()
+            // Those that can't be saved yet go in the first batch after they're read (CAL-1902).
+            var unread = List<i64>()
             for k in wanted {
-                if not es.loads.contains(k) or not es.loads[k] {
+                if es.loads.get(k) != some(true) {
+                    if not es.unreadable.contains(k) and (es.loads.contains(k) or entity_chunk_holds(es, k)) { unread.push(k) }
                     continue
                 }
                 let has_np = es.list.has_non_players_in_chunk(k)
@@ -16780,6 +16875,7 @@ impl Network {
                     out.push(Save.Entities(folder.copy(), pos, none))
                 }
             }
+            es.list.journal_later(unread)
             var unloaded_keys = List<i64>()
             for (k, _) in es.journal_unloaded {
                 unloaded_keys.push(k)
@@ -18392,7 +18488,7 @@ impl Network {
         self.settle_between()
         self.answer_light()
         self.profiler.part(STEP_SETTLE)
-        self.entities_wait()
+        self.entities_wait_in_tick()
         self.profiler.part(STEP_ENTITIES_WAIT)
         // A player a hot restart carried on whose client's chunks are all here now reads again
         // what it sent, which this tick runs (CAL-1037).
@@ -27969,6 +28065,7 @@ impl Network {
             self.world.dims[d].block_random = block_random
             self.world.random_ticks = ticks
             self.world.precipitation = precipitation
+            if self.levels[d].queue.release() { self.flush_level_work(d) }
         }
         if self.profiler.active {
             self.profiler.add_chunk_sub_since(d, CHUNK_SUB_RANDOM, p_rt_0)
@@ -36495,6 +36592,16 @@ impl Network {
         if not self.levels[d].queue.waiting() { return }
         loop {
             let q = self.levels[d].queue.pop() else break
+            // Leaves asked to decay while the chunks tick wait for the random tick tables, which
+            // those have, and go as they're back.
+            let waits = match q.entry {
+                LevelEntry.Set(s) => s.decay_leaves and self.world.random_ticks == none,
+                _ => false,
+            }
+            if waits {
+                self.levels[d].queue.hold(q)
+                continue
+            }
             match q.entry {
                 LevelEntry.Callback(ask) => self.block_callback(d, ask, q.generation),
                 LevelEntry.BlockEntityTick(pos, state, id) => self.block_entity_callback(d, pos, state, id, q.generation),
@@ -40829,7 +40936,7 @@ impl Network {
         }
         for w in writes {
             let dim = self.plugin_world_slot(w.world) else continue
-            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags, loot: w.loot.copy(), nbt: w.nbt.copy(), biomes: w.biomes.copy(), plugin: w.plugin.copy() }))
+            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags, decay_leaves: w.decay_leaves, loot: w.loot.copy(), nbt: w.nbt.copy(), biomes: w.biomes.copy(), plugin: w.plugin.copy() }))
         }
         for order in entities {
             let dim = self.plugin_world_slot(order.world) else continue
@@ -41154,8 +41261,15 @@ impl Network {
         let lent_maps = self.maps_acquire(d)
         let previous = self.sequences_at
         self.sequences_to(d)
-        _ = self.write_block(d, s.x, s.y, s.z, s.state, s.flags)
-        self.levels[d].forget_replaced_hopper(s.x, s.y, s.z)
+        if s.decay_leaves {
+            if let ticks = self.world.random_ticks.take() {
+                self.levels[d].decay_leaves(ticks, s.x, s.y, s.z, s.state)
+                self.world.random_ticks = some(ticks)
+            }
+        } else {
+            _ = self.write_block(d, s.x, s.y, s.z, s.state, s.flags)
+            self.levels[d].forget_replaced_hopper(s.x, s.y, s.z)
+        }
         self.maps_release(d, lent_maps)
         self.restore_sequences(previous)
         self.levels[d].queue.generation = outer
@@ -87604,6 +87718,7 @@ impl Network {
         var es = self.take_entities(d)
         if es.reading > 0 {
             es.reading -= 1
+            es.reading_late = max(es.reading_late - 1, 0)
         }
         let asked = es.loads.contains(k) and not es.loads[k]
         self.put_entities(d, es)
@@ -90115,6 +90230,37 @@ impl Network {
     // block ticks, `isPositionTickingWithEntitiesLoaded`. Replaying, the log hands them. A thread
     // that doesn't hand one back in two seconds is let be, as the tick goes on.
     fn entities_wait(mut self) {
+        self.entities_wait_for(ENTITIES_WAIT_NANOS)
+    }
+
+    // The wait at a tick's start. Vanilla's tick waits for no read: what isn't back comes in at a later
+    // tick's end. So a server waits `TICK_READS_WAIT_NANOS` at most, longer than reads take on a disk that keeps up,
+    // and not at all while one a tick has waited for before is still out, as the thread is behind then
+    // and waiting again would only stop the next tick too (CAL-1902). With `rig-gate` it waits as long as
+    // it has to, to be compared with vanilla tick by tick.
+    fn entities_wait_in_tick(mut self) {
+        let most = self.world.settings.entities_wait_ns
+        self.entities_wait_for(most)
+        for d in 0..self.entities.len() {
+            if let cx_bx = mut self.entities[d] {
+                if let es = mut cx_bx.value { es.reading_late = es.reading }
+            }
+        }
+    }
+
+    // Whether a tick has already waited for one of the reads still out.
+    fn entity_reads_late(self) -> bool {
+        for es in self.entities {
+            if let cx_bx = es {
+                let e = cx_bx.value else panic("empty es")
+                if e.reading_late > 0 { return true }
+            }
+        }
+        return false
+    }
+
+    // Takes in what the entities' threads hand back till no read is out, or for `most` nanoseconds.
+    fn entities_wait_for(mut self, most: u64) {
         if not self.entity_reads_out() {
             return
         }
@@ -90139,10 +90285,10 @@ impl Network {
         loop {
             self.entities_read()
             self.entities_taken()
-            if not self.entity_reads_out() or self.halted {
+            if not self.entity_reads_out() or self.halted or (most < ENTITIES_WAIT_NANOS and self.entity_reads_late()) {
                 break
             }
-            if unsafe { Instant.now() }.nanos_since(start) >= ENTITIES_WAIT_NANOS {
+            if unsafe { Instant.now() }.nanos_since(start) >= most {
                 break
             }
             unsafe { thread.sleep(PASS_PARK_NANOS) }
@@ -90414,6 +90560,7 @@ impl Network {
                         world_tags.extend(rest_tags)
                     }
                     let has_gen = es.generated.contains(k)
+                    let arrived = es.list.journal_arrived.contains(k)
                     if has_existing or not world_tags.is_empty() or has_gen {
                         self.put_entities(d, es)
                         self.coming_full = some((d, k))
@@ -90442,6 +90589,7 @@ impl Network {
                         }
                         self.coming_full = none
                         es = self.take_entities(d)
+                        if not arrived { es.list.journal_arrived.remove(k) }
                     }
                 } else if full {
                     // Its confirmation tracks what's in it, `updatePlayers`, the chunk ready to send
@@ -91289,6 +91437,26 @@ impl Network {
         }
     }
 
+    // Saves the chunks of the level `d` whose entities came in, `came`, once the rest are saved.
+    fn store_came(mut self, d: usize, came: List<i64>) {
+        var to_ask = List<ChunkPos>()
+        self.begin_entity_write_group(d)
+        for k in came {
+            let now = self.take_entities(d)
+            let visible = now.visible.contains(k)
+            self.put_entities(d, now)
+            if visible {
+                _ = self.store_entity_chunk_collect(d, k, mut to_ask)
+            } else {
+                _ = self.unload_entity_chunk_collect(d, k, mut to_ask)
+            }
+        }
+        self.end_entity_write_group(d)
+        for pos in to_ask {
+            self.ask_entities(d, pos)
+        }
+    }
+
     // `saveAll` of the level `d`'s entities as the server stops (CAL-148): what's been read comes
     // in, and every chunk's saved, as `autoSave` saves them; those asked for are saved as they're
     // read. Once nothing's asked for, their thread writes what it holds and closes.
@@ -91305,22 +91473,7 @@ impl Network {
         if first {
             self.save_entity_chunks(d)
         } else {
-            var to_ask = List<ChunkPos>()
-            self.begin_entity_write_group(d)
-            for k in came {
-                let now = self.take_entities(d)
-                let visible = now.visible.contains(k)
-                self.put_entities(d, now)
-                if visible {
-                    _ = self.store_entity_chunk_collect(d, k, mut to_ask)
-                } else {
-                    _ = self.unload_entity_chunk_collect(d, k, mut to_ask)
-                }
-            }
-            self.end_entity_write_group(d)
-            for pos in to_ask {
-                self.ask_entities(d, pos)
-            }
+            self.store_came(d, came)
         }
         var after = self.take_entities(d)
         var away: usize = 0
@@ -122442,6 +122595,25 @@ impl Network {
         self.put_entities(d, es)
     }
 
+    /// For a test: reads of the entity chunk at `pos` of the level `d` stay out till it's called with none
+    /// (CAL-1902).
+    pub fn slow_entity_read_for_test(mut self, d: usize, pos: ChunkPos?) {
+        var es = self.take_entities(d)
+        if let held = es.jobs.take() {
+            var jobs = held
+            jobs.slow_read_for_test(pos)
+            es.jobs = some(jobs)
+        }
+        self.put_entities(d, es)
+    }
+
+    /// How many entity chunks asked for in the level `d` haven't come back, for tests (CAL-1902).
+    pub fn entity_reads_away_for_test(self, d: usize) -> i32 {
+        let held = self.entities[d] else return 0
+        let es = held.value else return 0
+        return es.reading
+    }
+
     /// Runs production `save_entity_chunks(d)` (for deterministic save-pass unit tests).
     pub fn run_save_entity_chunks_for_test(mut self, d: usize) {
         self.save_entity_chunks(d)
@@ -125766,11 +125938,40 @@ impl Network {
         }
     }
 
+    // What the server runs with as a profile ends (CAL-2869).
+    fn run_facts(self) -> RunFacts {
+        var settings = self.start_facts.copy()
+        settings.extend(live_settings(self.world.settings, self.pause_when_empty))
+        let (packs, others) = pack_facts(self.enabled_packs())
+        var bulk = false
+        for d in self.all_levels() {
+            bulk = bulk or self.levels[d].in_gen_bulk()
+        }
+        // They start with the first player who needs them.
+        let rays = self.has_rays() or (is_on(settings, "hide-ores") and is_on(settings, "hide-ores-raycast"))
+        return RunFacts {
+            build: self.built.copy(),
+            cpu_model: cpu_model(),
+            container: in_container(),
+            pools: pool_facts(thread_plan(self.world.settings.chunk_workers), bulk, self.sending.most_threads(), if rays { RAY_THREADS } else { 0usize }, SAVE_WRITERS),
+            settings: settings,
+            game_rules: rule_facts(self.world.game_rules),
+            packs: packs,
+            other_packs: others,
+        }
+    }
+
+    // The commit the server was built from in 7 characters, or `dev` where the build doesn't say.
+    fn built_commit(self) -> String {
+        let known = short_commit()
+        return if known == "dev" and self.built.commit.len() >= 7 { self.built.commit[..7].copy() } else { known }
+    }
+
     fn profile_snapshot(self) -> ServerSnapshot {
         let (dims, ent_counts, be_counts, chunk_e, chunk_be, be_names) = self.world_counts(true)
         return ServerSnapshot {
             mc_version: game_version(),
-            calcite_commit: short_commit(),
+            calcite_commit: self.built_commit(),
             calcite_tag: String(BUILD_TAG),
             tick_rate: f64(self.tick_rate.rate),
             view_distance: self.world.settings.view_distance,
@@ -125788,6 +125989,7 @@ impl Network {
             plugins: self.plugin_rows(),
             plugin_pending: self.plugins_pending(),
             xray: self.xray_report(Locale.En),
+            run: self.run_facts(),
         }
     }
 
