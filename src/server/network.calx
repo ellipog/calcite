@@ -10225,6 +10225,9 @@ pub struct Network {
     regions: Regions<Whole, i32>
     lockstep_topology: (usize, usize)? = none
     live_actors: LiveActors? = none
+    // Whether entity turns split by owner with no live actors to run them side by side, the
+    // one-thread reference tests hold live actors' results against (D21).
+    split_entities: bool = false
     weather_plans: List<WeatherPlan?> = []
     weather_loan_audit: bool = false
     // Letters border chunks sent into other owners' chunks, and those dropped as stale, so far.
@@ -18421,6 +18424,12 @@ impl Network {
         self.reconcile_read_owners()
     }
 
+    /// Splits entity turns by owner without live actors, each owner's on this thread, for tests of
+    /// the split turns and those that hold live actors' results against one thread's (D21).
+    pub fn split_entities_for_test(mut self) {
+        self.split_entities = true
+    }
+
     fn reconcile_tick_owners(mut self) {
         let revision = (self.regions.entity_owners_revision(), self.levels.len())
         if self.tick_owners_revision == some(revision) {
@@ -21543,6 +21552,7 @@ impl Network {
             self.levels[d].watch_brews = watch_brews
             self.levels[d].brew_policy_epoch = if let dr = self.driver.value { dr.host.brew_policy_epoch } else { 0 }
             self.levels[d].watch_brew_starts = watch_starts
+            self.levels[d].stop_owed = self.owes_stop(d)
             self.levels[d].begin_block_entities(runs)
             self.profiler.part_in(d, STEP_BE_START)
             loop {
@@ -21669,7 +21679,9 @@ impl Network {
                 // What its tick queued, called back before the next block entity ticks (CAL-2160),
                 // and before the hoppers are lent the level's entities again, so a hopper ticking
                 // next finds what the blocks plugins set there dropped (CAL-2200).
+                let called = self.levels[d].queue.waiting()
                 self.drain_queue(d)
+                self.levels[d].stop_owed = called or self.owes_stop(d)
                 if hopping and self.levels[d].has_remaining_hoppers() {
                     var reused = false
                     if let hw = stashed_hw.take() {
@@ -21756,6 +21768,19 @@ impl Network {
         self.levels[d].track_sent = true
         self.dispense_success = self.levels[d].dispense_said
         self.profiler.lap(STEP_LEVEL_EVENTS)
+    }
+
+    // Whether the next stop among the level `d`'s block entities has entities to tell what they
+    // heard in an owner's turn, `hear_entities`, or their places to find again,
+    // `refresh_entity_place`, whichever block entity it's for (CAL-2772).
+    fn owes_stop(self, d: usize) -> bool {
+        if d < self.entities.len() {
+            if let cx_eb_2772 = self.entities[d] {
+                let es = cx_eb_2772.value else panic("empty es")
+                if es.list.place_dirty { return true }
+            }
+        }
+        return self.split_hearings.any(|h| h.0 == d)
     }
 
     // `hear_entities` of each level, between ticks (CAL-978).
@@ -28996,6 +29021,15 @@ impl Network {
         self.levels[d].set_seed(seed)
     }
 
+    /// Every level's `Level.set_quick_tickers`.
+    pub fn set_quick_tickers_for_test(mut self, on: bool) {
+        for d in 0..self.levels.len() { self.levels[d].set_quick_tickers(on) }
+    }
+
+    pub fn resting_tickers_for_test(self, d: usize) -> usize {
+        return self.levels[d].resting_tickers()
+    }
+
     pub fn peek_level_random_for_test(mut self, d: usize) -> (i64, i64) {
         return (self.levels[d].next_long(), self.levels[d].next_long())
     }
@@ -32143,7 +32177,10 @@ impl Network {
         }
         for d in 0..self.levels.len() {
             let ids = self.regions.entity_owners.regions_in(d)
-            if ids.len() <= 1 {
+            // Splitting entity turns by owner pays off only where live actors run them side by
+            // side. WHOLE ticks a level's entities in one pass however far apart its players are,
+            // in vanilla's order and on the level's own random stream, as it does for one region.
+            if ids.len() <= 1 or (self.live_actors == none and not self.split_entities) {
                 if d < self.entities.len() {
                     if let cx_eb_23796 = mut self.entities[d] {
                         if let es = mut cx_eb_23796.value {
@@ -38284,7 +38321,16 @@ impl Network {
         fields.insert(String("player"), Tag.Long(i64.wrap(info.player)))
         fields.insert(String("record"), Tag.Compound(body))
         let ok(input) = frame_event(fields) else return EventOutcome { cancelled: true, check_failed: true }
-        let region = self.entity_region(d, con.player.entity_id) ?? 0
+        // The region the last barrier put the player in, where the level has several. Its entities'
+        // turns can't say, as they split by region only under live actors.
+        var region = GLOBAL
+        if self.regions.entity_owners.has_multiple_regions_in(d) {
+            if let i = self.regions.layout.region_of(con.player.entity_id) {
+                if self.regions.layout.regions[i].dim == d {
+                    region = self.regions.layout.regions[i].id
+                }
+            }
+        }
         let dr = mut self.driver.value else return EventOutcome { cancelled: true, check_failed: true }
         let online = dr.host.bindings.online.take()
         let prior = (dr.host.client, dr.host.bindings.region_player, dr.host.bindings.region_world, dr.host.bindings.region)
@@ -65707,7 +65753,10 @@ impl Network {
         }
         var updated = false
         let next = self.trial_step(d, f, x, y, z, now.copy(), mut data, config, omened, mut updated)
-        self.levels[d].lead_block_entity_values(x, y, z, data.saved())
+        let same = self.levels[d].lead_block_entity_values(x, y, z, data.saved())
+        if same and not updated and next == now {
+            self.trial_spawner_rests(d, x, y, z, now, data)
+        }
         if data.players_buckets > 16 or data.mobs_buckets > 16 {
             self.levels[d].trial_buckets.insert(place, (data.players_buckets, data.mobs_buckets))
         } else {
@@ -65730,6 +65779,14 @@ impl Network {
         }
         self.make_drops(d)
         self.send_level_events(d)
+    }
+
+    // The trial spawner at x, y, z of the level `d`, whose tick in the state `now` changed
+    // nothing, left till it has something to do, `TrialData.idle_until` (CAL-2772).
+    fn trial_spawner_rests(mut self, d: usize, x: i32, y: i32, z: i32, now: String, data: TrialData) {
+        if let until = data.idle_until(now, BlockPos { x: x, y: y, z: z }.pack(), self.levels[d].game_time) {
+            self.levels[d].rest_ticker(x, y, z, until)
+        }
     }
 
     fn trial_spawner_tick_routed(mut self, d: usize, x: i32, y: i32, z: i32, caller: mut SpawningCaller) {
@@ -65761,7 +65818,10 @@ impl Network {
         }
         var updated = false
         let next = self.trial_step_routed(d, f, x, y, z, now.copy(), mut data, config, omened, mut updated, mut caller)
-        self.levels[d].lead_block_entity_values(x, y, z, data.saved())
+        let same = self.levels[d].lead_block_entity_values(x, y, z, data.saved())
+        if same and not updated and next == now {
+            self.trial_spawner_rests(d, x, y, z, now, data)
+        }
         if data.players_buckets > 16 or data.mobs_buckets > 16 {
             self.levels[d].trial_buckets.insert(place, (data.players_buckets, data.mobs_buckets))
         } else {
@@ -66899,9 +66959,11 @@ impl Network {
         if time % 20 == 0 and now == VAULT_ACTIVE {
             self.vault_cycle_display(d, x, y, z, now.copy(), config, mut vs)
         }
+        var stays = true
         if time >= server.resumes_at {
             let next = self.vault_step(d, x, y, z, now.copy(), config, mut server, mut vs)
-            if next != now {
+            stays = next == now
+            if not stays {
                 let lent_maps = self.maps_acquire(d)
                 match f.with_name(state, String("vault_state"), next.copy()) {
                     ok(changed) => _ = self.write_block(d, x, y, z, changed, 3),
@@ -66928,11 +66990,18 @@ impl Network {
                 }
             }
         }
-        if server.dirty or vs.dirty {
+        let changed = server.dirty or vs.dirty
+        if changed {
             // `setChanged` of its block as it was: its chunk unsaved, the comparators by it told
             // (CAL-1073).
             self.levels[d].keep_block_entity_value(x, y, z, "server_data", server.saved())
             self.levels[d].keep_block_entity_value(x, y, z, "shared_data", vs.saved())
+        }
+        // Left till it has something to do, unless anything from here on writes it (CAL-2772).
+        if stays {
+            self.levels[d].rest_ticker(x, y, z, server.idle_until(now, time))
+        }
+        if changed {
             self.block_entity_set_changed(d, f, x, y, z, state)
             if vs.dirty {
                 self.levels[d].send_block_updated(x, y, z)
@@ -152433,7 +152502,7 @@ impl Network {
         // default's where it didn't read (CAL-747).
         values.push(("target_cooldown_length", if full.cooldown == 36000 { none } else { some(Tag.Int(full.cooldown)) }))
         values.push(("required_player_range", if full.range == 14 { none } else { some(Tag.Int(full.range)) }))
-        self.levels[d].lead_block_entity_values(x, y, z, values)
+        _ = self.levels[d].lead_block_entity_values(x, y, z, values)
         // `setState(INACTIVE)`'s `setChanged`, `setBlockAndUpdate`, then `setEntityId`'s own
         // `setChanged`, each telling the comparators by it (CAL-1073).
         self.block_entity_set_changed(d, f, x, y, z, state)
