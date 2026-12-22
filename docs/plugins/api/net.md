@@ -567,3 +567,23 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 | `on` | `bool` | Whether the uses behind one that was taken are left out, till the click is over. |
 
 Returns 0 on success.
+
+## pack_registry_send
+
+Sends a client in configuration a data pack registry of its mod's, which the client expects of any server: one a mod adds to `RegistryDataLoader.SYNCHRONIZED_REGISTRIES`. Its entries are the `.json` files in `data/<namespace>/<folder>/` of the enabled data packs, and in folders below it. A file's ID is `<namespace>:<path>` without `.json`. The last pack's file of each ID counts, and the client gets them sorted by ID, with their JSON as NBT. A field that's null is left out. A file that can't be sent is logged and left out: one that isn't JSON, has a null in a list, or is over 1 MiB. With no files, the client gets an empty registry. It's sent when the call has ended, in order with the call's custom payloads, and once per configuration, however often it's called. `bad_argument` for a name or folder that can't be one, `wrong_phase` outside configuration, and `denied` for a registry the server sends itself.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 393 | 1.16 | net | `modded_clients` | `modded_clients` | version-resilient |
+
+```c
+int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The connection. |
+| `registry` | `str` | The registry's name, such as `mymod:gem_type`. |
+| `folder` | `str` | The folder in each namespace, such as `mymod/gem_type`. |
+
+Returns 0 on success.

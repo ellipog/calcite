@@ -3184,4 +3184,12 @@ int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, in
     return t->live_block_placed(t->host, ctx, world, x, y, z, stack_ptr, stack_len);
 }
 
+int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 393u || (size_t)t->struct_size < offsetof(CalciteHostV1, pack_registry_send) + sizeof(t->pack_registry_send) || t->pack_registry_send == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->pack_registry_send(t->host, ctx, connection, registry_ptr, registry_len, folder_ptr, folder_len);
+}
+
 #endif

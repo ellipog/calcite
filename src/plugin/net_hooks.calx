@@ -25,7 +25,7 @@ import protocol.play.{ClientboundBundleDelimiter, ClientboundStartConfiguration,
 import protocol.state.{Bound, State}
 import protocol.status.{StatusIn}
 import protocol.wire.{Reader, Writer}
-import resources.identifier.{Identifier}
+import resources.identifier.{Identifier, valid_path}
 import std.panic.{isolate_owned}
 
 /// The largest custom payload a plugin can send, as vanilla's `ClientboundCustomPayloadPacket`
@@ -432,13 +432,16 @@ fn reads_play(r: own Reader) -> bool {
 
 /// A custom payload the network is to send, in the connection's state: a login query in login,
 /// with its transaction ID, and `custom_payload` after. Or, where `packet` is set, a packet
-/// `packet_send` built, `payload` its ID and then its body, with no channel (CAL-2069).
+/// `packet_send` built, `payload` its ID and then its body, with no channel (CAL-2069). Or, where
+/// `folder` is set, the registry `channel` with the packs' files in `folder`,
+/// `pack_registry_send`, which the network reads as it sends it (CAL-2676).
 pub struct Outgoing {
     pub state: u32
     pub channel: String
     pub payload: List<u8>
     pub transaction: i32 = 0
     pub packet: bool = false
+    pub folder: String? = none
 }
 
 /// How many clientbound packets configuration and play have in protocol 779: the IDs from 0 up to
@@ -468,6 +471,16 @@ pub fn sendable(state: u32, packet: u32, len: usize) -> i32 {
         return STATUS_DENIED
     }
     return STATUS_OK
+}
+
+/// Whether `folder` can be a folder of a pack's `data/<namespace>/`, for `pack_registry_send`:
+/// names of what a path in a pack is made of, with `/` between them (CAL-2676).
+pub fn valid_folder(folder: String) -> bool {
+    if not valid_path(folder) { return false }
+    for name in folder.split("/") {
+        if name.is_empty() or name == "." or name == ".." { return false }
+    }
+    return true
 }
 
 /// The packet `packet_send` sends: `packet`'s ID and then `data`, its body, as the network queues
@@ -641,6 +654,13 @@ impl NetActions {
         return STATUS_OK
     }
 
+    /// `pack_registry_send` to a connection in configuration: the registry `registry` with the
+    /// packs' files in `folder`, both of them valid (CAL-2676).
+    pub fn send_registry(mut self, registry: String, folder: String) -> i32 {
+        self.sends.push(Outgoing { state: PROTOCOL_STATE_CONFIGURATION, channel: registry.copy(), payload: List<u8>(), folder: some(folder.copy()) })
+        return STATUS_OK
+    }
+
     /// `config_task_finish`: the task is over for the connection, letting it go on or refusing it
     /// with `reason`. Gives `bad_handle` for a handle that isn't a registered task.
     pub fn finish(mut self, hooks: NetHooks, task: AbiHandle, accept: bool, reason: List<u8>) -> i32 {
@@ -755,6 +775,10 @@ pub struct ConnHooks {
     pub remapped: Set<u32> = Set<u32>()
     /// What the network is to send it, in order.
     pub outbox: List<Outgoing> = List<Outgoing>()
+    /// The registries `pack_registry_send` sent it since its configuration started: the client
+    /// takes the entries of a registry sent twice for more of them, and fails on their names
+    /// (CAL-2676).
+    pub pack_registries: Set<String> = Set<String>()
     /// When the running configuration task started, in milliseconds on the network's clock, or
     /// none.
     pub task_started_at: i64? = none
@@ -1761,6 +1785,7 @@ impl NetHooks {
     /// its tasks wait to run, in the order they were registered.
     pub fn begin_configuration(self, con: mut ConnHooks) {
         self.announce(mut con, PROTOCOL_STATE_CONFIGURATION)
+        con.pack_registries.clear()
         con.pending.clear()
         for i in 0..self.registered.tasks.len() {
             con.pending.push(i)
@@ -1935,7 +1960,7 @@ impl NetHooks {
                 continue
             }
             var out = o.copy()
-            if state == PROTOCOL_STATE_LOGIN and not o.packet {
+            if state == PROTOCOL_STATE_LOGIN and not o.packet and o.folder == none {
                 var found: usize? = none
                 for i in 0..self.registered.channels.len() {
                     if self.registered.channels[i].name == o.channel {

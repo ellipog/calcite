@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 16u
 #define CALCITE_V1_ABI_VERSION 0x10010u
-#define CALCITE_V1_FN_COUNT 393u
+#define CALCITE_V1_FN_COUNT 394u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2154,6 +2154,7 @@ typedef struct CalciteHostV1 {
     int32_t (*worldgen_blocks_write)(void* host, uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);
     int32_t (*live_data_fix)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* nbt_ptr, size_t nbt_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_block_placed)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
+    int32_t (*pack_registry_send)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3906,6 +3907,18 @@ CALCITE_V1_IMPORT("live_data_fix") int32_t calcite_v1_live_data_fix(uint64_t ctx
  * does nothing. (ID 392)
  */
 CALCITE_V1_IMPORT("live_block_placed") int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
+/* Sends a client in configuration a data pack registry of its mod's, which the client expects of
+ * any server: one a mod adds to `RegistryDataLoader.SYNCHRONIZED_REGISTRIES`. Its entries are the
+ * `.json` files in `data/<namespace>/<folder>/` of the enabled data packs, and in folders below
+ * it. A file's ID is `<namespace>:<path>` without `.json`. The last pack's file of each ID counts,
+ * and the client gets them sorted by ID, with their JSON as NBT. A field that's null is left out.
+ * A file that can't be sent is logged and left out: one that isn't JSON, has a null in a list, or
+ * is over 1 MiB. With no files, the client gets an empty registry. It's sent when the call has
+ * ended, in order with the call's custom payloads, and once per configuration, however often it's
+ * called. `bad_argument` for a name or folder that can't be one, `wrong_phase` outside
+ * configuration, and `denied` for a registry the server sends itself. (ID 393)
+ */
+CALCITE_V1_IMPORT("pack_registry_send") int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

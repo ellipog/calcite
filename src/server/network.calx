@@ -183,6 +183,7 @@ import registry.components.{BLOCK_ITEM_DEPTH, CONTAINER_STACK_DEPTH, ENTITY_ITEM
 import registry.craft_answers.{CRAFT_ANSWERS, CraftAnswer, CraftAnswers, CraftAsk}
 import registry.item_views.{shown_ids, shown_item_ids}
 import registry.load.{reload_registries}
+import server.pack_registries.{Unfit, registry_packets as pack_registry_packets}
 import registry.loot_tables.{LootCodecs}
 import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import registry.registry.{Registry}
@@ -248,6 +249,7 @@ import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{anti_xray_layers, log_craft_not_stack, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
+import server.i18n.{log_pack_registry_unfit, log_pack_registry_unread}
 import server.i18n.{log_boxes_unread, log_plugin_asset_conflict, log_plugin_resource_pack, plugin_invalid_provider_starts}
 import plugin.abi_v1.{CALL_KIND_LIVE, CtxToken, HostV1, Invocation, LIVE_CALL_ATTACK_BLOCK, LIVE_CALL_ATTACK_ENTITY, LIVE_CALL_BLOCK_FIT, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, LIVE_CALL_CHUNK_WATCH, LIVE_CALL_ITEM_USE, LIVE_CALL_ITEM_USE_ON, LIVE_CALL_LEVEL_TICK, LIVE_CALL_PROJECTILE_HIT, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_CALL_TICK_END, LIVE_CALL_USE_BLOCK, LIVE_CALL_USE_ENTITY, LIVE_SIGNAL_ANALOG, LIVE_SIGNAL_BEST, LIVE_SIGNAL_DIRECT_FROM, LIVE_SIGNAL_DIRECT_TO, LIVE_SIGNAL_FROM, LIVE_UPDATE_CLIENTS, LIVE_UPDATE_COMPARATORS, LIVE_UPDATE_INDIRECT, LIVE_UPDATE_NEIGHBORS, LIVE_UPDATE_NEIGHBORS_EXCEPT, LIVE_UPDATE_ONE, LIVE_UPDATE_SHAPES, LivePortalExit, REGISTRY_ITEM, SCOPE_LIVE, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_NOT_FOUND}
 import plugin.callbacks.{delay_of, handled as answered_handled}
@@ -9793,6 +9795,8 @@ pub struct Network {
     // The packs' files as the live call that's running reads them, and the plugins' registries,
     // which are out with the driver while one runs (CAL-2676).
     live_data: LiveData? = none
+    // What `pack_registry_send` sends, as the packs were last loaded (CAL-2676).
+    pack_registries: List<PackRegistry> = List<PackRegistry>()
     live_custom: Shared<PluginRegistries>? = none
     // The plugin whose live call runs, or last ran; and the handles of the entity types and the
     // items its calls have read, by their names, which stay as they are till the server stops.
@@ -41981,6 +41985,40 @@ impl Network {
         return true
     }
 
+    // The packets of the registry `registry` with the packs' files in `folder`, for
+    // `pack_registry_send` (CAL-2676): made for the first client, and again as the packs are
+    // loaded again; none where the packs can't be read.
+    fn pack_registry(mut self, registry: String, folder: String) -> List<List<u8>> {
+        for known in self.pack_registries {
+            if known.registry == registry and known.folder == folder { return known.packets.copy() }
+        }
+        let made = self.open_live_data()
+        if made {
+            if let data = self.live_data.take() { self.read_pack_registry(data.resources, registry, folder) }
+        }
+        for known in self.pack_registries {
+            if known.registry == registry and known.folder == folder { return known.packets.copy() }
+        }
+        if not made {
+            self.logs.push(Entry.error(log_pack_registry_unread(Locale.En, registry)).calcite(Look.Words(log_pack_registry_unread(self.locale, registry))))
+        }
+        return []
+    }
+
+    // Keeps the packets of the registry `registry` with the files in `folder` of `resources`, and
+    // logs which it can't be sent with.
+    fn read_pack_registry(mut self, resources: Resources, registry: String, folder: String) {
+        let id = Identifier.parse(registry)!
+        var unfit = List<Unfit>()
+        match pack_registry_packets(resources, id, folder, mut unfit) {
+            ok(packets) => self.pack_registries.push(PackRegistry { registry: registry.copy(), folder: folder.copy(), packets: packets }),
+            err(why) => unfit.push(Unfit { pack: String("?"), file: folder.copy(), reason: why }),
+        }
+        for u in unfit {
+            self.logs.push(Entry.error(log_pack_registry_unfit(Locale.En, registry, u.file, u.pack, u.reason)).calcite(Look.Words(log_pack_registry_unfit(self.locale, registry, u.file, u.pack, u.reason))))
+        }
+    }
+
     // Sends what plugins queued for `con` in its current protocol state, dropping entries for any
     // other state or made during a protocol switch (CAL-1565). No interception sees them, as
     // they're the plugins' own (CAL-2072). Loops while a translator's outbound frame call queues
@@ -41994,6 +42032,15 @@ impl Network {
                 if con.closing or con.gone { return }
                 let state = allowed else continue
                 if o.state != state {
+                    continue
+                }
+                if let folder = o.folder {
+                    if con.hooks.pack_registries.contains(o.channel) { continue }
+                    con.hooks.pack_registries.insert(o.channel.copy())
+                    let packets = self.pack_registry(o.channel, folder)
+                    self.plugin_bytes = true
+                    for bytes in packets { self.send_bytes(mut con, bytes.copy()) }
+                    self.plugin_bytes = false
                     continue
                 }
                 // A packet `packet_send` built, its ID and body, as the plugin wrote it (CAL-2069).
@@ -123750,6 +123797,11 @@ impl Network {
         }
         // The repository's on are the world's again, `setSelected` (CAL-1178).
         self.packs_selected = none
+        // What clients were sent of the packs for a mod's registries is read again, so those who
+        // join later cost nothing more (CAL-2676).
+        let sent = self.pack_registries.copy()
+        self.pack_registries.clear()
+        for known in sent { self.read_pack_registry(resources, known.registry, known.folder) }
         self.save_players()
         let was_advancements = self.world.advancements.copy()
         let was_recipes = self.world.recipes.copy()
@@ -175904,6 +175956,13 @@ impl Network {
     }
 }
 
+// A registry a plugin has sent to clients with the files in `folder` of the packs, as packets.
+struct PackRegistry {
+    registry: String
+    folder: String
+    packets: List<List<u8>>
+}
+
 // The files of the data packs as they are now, for one live call to read (CAL-2676): each folder's
 // that was asked for, by ID, in order.
 struct LiveData {
@@ -176193,17 +176252,22 @@ impl Network {
         return STATUS_OK
     }
 
+    // Opens the packs on for `live_data`; false where the server's packs can't be read.
+    fn open_live_data(mut self) -> bool {
+        if self.live_data != none { return true }
+        let repository = self.found_packs(false) else return false
+        var names = self.selected_ids()
+        if names.is_empty() { names = self.packs_to_load(repository, []) }
+        var lines = List<Entry>()
+        let selection = repository.reselect(names)
+        self.live_data = some(LiveData { resources: repository.open(selection, mut lines) })
+        return true
+    }
+
     // The files of the data packs in `folder`, each pack's last, sorted by ID; none where the
     // server's packs can't be read. The packs are opened the first time one live call asks.
     fn live_files(mut self, folder: String) -> List<Resource>? {
-        if self.live_data == none {
-            let repository = self.found_packs(false) else return none
-            var names = self.selected_ids()
-            if names.is_empty() { names = self.packs_to_load(repository, []) }
-            var lines = List<Entry>()
-            let selection = repository.reselect(names)
-            self.live_data = some(LiveData { resources: repository.open(selection, mut lines) })
-        }
+        if not self.open_live_data() { return none }
         let data = mut self.live_data else return none
         if let known = data.folders.find(folder) { return some(known.copy()) }
         var lines = List<Entry>()

@@ -1,0 +1,121 @@
+/// The data pack registries only a plugin and its mod's clients know (CAL-2676): the files of a
+/// folder of the enabled packs as `registry_data`, for a registry a mod adds to vanilla's
+/// `RegistryDataLoader.SYNCHRONIZED_REGISTRIES`, which the client expects to be sent while it's
+/// configured. Calcite has no codec for one, so an entry is its file's JSON as NBT, as
+/// `JsonOps.convertTo(NbtOps)` makes it, where vanilla sends what the mod's codec makes of it.
+module server.pack_registries
+
+import json.strict.{Unread}
+import nbt.tag.{Accounter, DEFAULT_QUOTA, Tag, read_any}
+import pack.resources.{Resource, Resources}
+import plugin.net_hooks.{MAX_PAYLOAD}
+import protocol.configuration.{ClientboundRegistryData}
+import protocol.state.{State}
+import protocol.wire.{MAX_STRING, Writer}
+import registry.load.{parse_resource_json}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+
+/// A file that's left out: its pack, its identifier and what's wrong with it.
+pub struct Unfit {
+    pub pack: String
+    pub file: String
+    pub reason: String
+}
+
+/// The `registry_data` packets of the registry `registry`, each its ID and body: every file whose
+/// path ends in `.json` in `folder` or a folder in it, the last pack's of each, sorted by ID. Most
+/// are one packet; the client puts the entries of several together, `ContentsCollector.append`, so
+/// one that would pass `MAX_PAYLOAD` goes on in the next. With no files it's one packet with no
+/// entries, as vanilla sends an empty registry. What couldn't be sent goes in `unfit`.
+pub fn registry_packets(resources: Resources, registry: Identifier, folder: String, unfit: mut List<Unfit>) -> List<List<u8>> ! String {
+    // What listing them logs, vanilla logged as it loaded the packs.
+    var lines = List<Entry>()
+    var files = List<(String, Resource)>()
+    for r in try resources.list(folder, ".json", mut lines) {
+        let path = r.id.path[folder.len() + 1..r.id.path.len() - 5].copy()
+        files.push(("{r.id.namespace}:{path}", r.copy()))
+    }
+    files.sort_by(|a, b| a.0.cmp(b.0))
+    var out = List<List<u8>>()
+    var body = List<u8>()
+    var count: usize = 0
+    for (name, r) in files {
+        match entry_of(resources, name, r) {
+            ok(bytes) => {
+                if count > 0 and body.len() + bytes.len() > MAX_PAYLOAD {
+                    out.push(try packet_of(registry, count, body))
+                    body.clear()
+                    count = 0
+                }
+                body.extend(bytes)
+                count += 1
+            },
+            err(reason) => unfit.push(Unfit { pack: resources.pack_id(r.pack), file: r.id.to_string(), reason: reason }),
+        }
+    }
+    if count > 0 or out.is_empty() { out.push(try packet_of(registry, count, body)) }
+    return out
+}
+
+// The packet with `count` entries, `body`.
+fn packet_of(registry: Identifier, count: usize, body: List<u8>) -> List<u8> ! String {
+    var w = Writer.new()
+    w.varint(ClientboundRegistryData.id(State.Configuration))
+    registry.write(mut w)
+    w.count(count)
+    if let problem = w.problem() { fail problem }
+    w.raw(body)
+    return w.into_bytes()
+}
+
+// The entry `name` with what's in its file `r`, or why the client couldn't read it.
+fn entry_of(resources: Resources, name: String, r: Resource) -> List<u8> ! String {
+    let bytes = try resources.read(r)
+    let json = match parse_resource_json(bytes) {
+        ok(j) => j,
+        err(Unread.Syntax(why)) => fail why,
+        err(Unread.Io) => fail "not UTF-8",
+    }
+    let tag = try without_null(Tag.from_json(json))
+    var contents = Writer.new()
+    contents.nbt(tag)
+    if let problem = contents.problem() { fail problem }
+    let written = contents.into_bytes()
+    // As the client reads it, `ByteBufCodecs.TAG`.
+    var at: usize = 0
+    var quota = Accounter.with_quota(DEFAULT_QUOTA)
+    if let err(e) = read_any(written, mut at, mut quota) { fail e.message }
+    if written.len() > MAX_PAYLOAD { fail "{written.len()} bytes as NBT, over {MAX_PAYLOAD}" }
+    var w = Writer.new()
+    w.string(name, MAX_STRING)
+    w.bool(true)
+    w.raw(written)
+    if let problem = w.problem() { fail problem }
+    return w.into_bytes()
+}
+
+// `tag` without the fields that are null, which NBT can't hold and a codec takes for ones that
+// aren't there. It fails for a null anywhere else.
+fn without_null(tag: Tag) -> Tag ! String {
+    match tag {
+        Tag.End => fail "null",
+        Tag.List(items) => {
+            var out = List<Tag>()
+            for item in items { out.push(try without_null(item)) }
+            return Tag.List(out)
+        },
+        Tag.Compound(fields) => {
+            var kept = fields.copy()
+            for (key, value) in fields {
+                if let Tag.End = value {
+                    _ = kept.remove(key)
+                } else {
+                    kept.insert(key.copy(), try without_null(value))
+                }
+            }
+            return Tag.Compound(kept)
+        },
+        _ => return tag.copy(),
+    }
+}
