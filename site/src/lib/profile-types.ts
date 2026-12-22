@@ -113,6 +113,40 @@ export interface ProfilePhase {
 	ticks: number;
 }
 
+/** A part of a phase that is timed while a profile runs. */
+export interface ProfileStep {
+	id: string;
+	phase: string;
+	total_ns: number;
+	max_ns: number;
+	ticks: number;
+}
+
+/** What the kernel gave the tick thread in one tick, on Linux. */
+export interface ProfileTickCpu {
+	run_ns?: number;
+	wait_ns?: number;
+	throttled_us?: number;
+	/** The most the host of a virtual server can have taken, read for a slow tick that mostly neither ran nor waited. */
+	stolen_us?: number;
+}
+
+/** The process's CPU time, its tick thread's, its CPU quota (0 when it has none) and what the machine's host took, on Linux. */
+export interface ProfileCpu {
+	process_ns: number;
+	ticks?: number;
+	tick_run_ns?: number;
+	tick_wait_ns?: number;
+	quota_cpus?: number;
+	quota_period_us?: number;
+	periods?: number;
+	throttled_periods?: number;
+	throttled_us?: number;
+	/** The processors the server could run on, or the machine's, which the throttled time is added up over. */
+	processors?: number;
+	stolen_us?: number;
+}
+
 export interface ProfileTreeNode {
 	name: string;
 	total_ns: number;
@@ -170,7 +204,7 @@ export interface ProfileWorldgen {
 	finish_ns: number;
 }
 
-export interface ProfileTick {
+export interface ProfileTick extends ProfileTickCpu {
 	t: number;
 	ns: number;
 	flags: number;
@@ -178,7 +212,7 @@ export interface ProfileTick {
 	plugin_ns?: number;
 }
 
-export interface ProfileSpike {
+export interface ProfileSpike extends ProfileTickCpu {
 	t: number;
 	at_ms: number;
 	ns: number;
@@ -193,6 +227,7 @@ export interface ProfileSpike {
 	xray_ns?: number;
 	xray_part?: string;
 	xray_part_ns?: number;
+	steps?: { id: string; ns: number }[];
 }
 
 /** Where an anti-xray part runs: only `tick` holds up a tick. */
@@ -256,6 +291,7 @@ export interface ProfilePlugin extends ProfilePluginStats {
 export interface CalciteProfile {
 	format: 'calcite-profile';
 	version: 1;
+	revision?: number;
 	created_at: number;
 	duration_ms: number;
 	tick_count: number;
@@ -265,6 +301,8 @@ export interface CalciteProfile {
 	server: ProfileServer;
 	summary: ProfileSummary;
 	phases: ProfilePhase[];
+	steps?: ProfileStep[];
+	cpu?: ProfileCpu;
 	tree: ProfileTreeNode;
 	entities: ProfileEntityRow[];
 	block_entities: ProfileEntityRow[];
@@ -335,6 +373,9 @@ function optionalNumbers<K extends string>(raw: Partial<Record<K, unknown>>, key
 	return out;
 }
 
+const TICK_CPU = ['run_ns', 'wait_ns', 'throttled_us', 'stolen_us'] as const;
+const CPU = ['ticks', 'tick_run_ns', 'tick_wait_ns', 'quota_cpus', 'quota_period_us', 'periods', 'throttled_periods', 'throttled_us', 'processors', 'stolen_us'] as const;
+
 function pluginStats(raw: Record<string, unknown>): ProfilePluginStats {
 	return {
 		calls: Math.max(0, Math.floor(num(raw.calls))),
@@ -364,6 +405,16 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			max_ns: Math.max(0, num(p.max_ns)),
 			ticks: Math.max(0, Math.floor(num(p.ticks))),
 		}));
+
+	const steps: ProfileStep[] | undefined = Array.isArray(raw.steps)
+		? raw.steps.slice(0, 128).filter(isObj).map((s) => ({
+			id: str(s.id, 'other', 48),
+			phase: str(s.phase, 'other', 48),
+			total_ns: Math.max(0, num(s.total_ns)),
+			max_ns: Math.max(0, num(s.max_ns)),
+			ticks: Math.max(0, Math.floor(num(s.ticks))),
+		}))
+		: undefined;
 
 	const mapEntities = (list: unknown): ProfileEntityRow[] =>
 		(Array.isArray(list) ? list.slice(0, 300) : []).filter(isObj).map((e) => ({
@@ -418,7 +469,7 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			ns: Math.max(0, num(t.ns)),
 			flags: Math.floor(num(t.flags)) & 0xff,
 			p: sanitizePhasesArr(t.p),
-			...optionalNumbers(t, ['plugin_ns']),
+			...optionalNumbers(t, ['plugin_ns', ...TICK_CPU]),
 		}));
 
 	const spikes: ProfileSpike[] = (Array.isArray(raw.spikes) ? raw.spikes.slice(0, 128) : [])
@@ -430,10 +481,13 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			flags: Math.floor(num(sp.flags)) & 0xff,
 			dominant: str(sp.dominant, 'other', 48),
 			p: sanitizePhasesArr(sp.p),
-			...optionalNumbers(sp, ['plugin_ns', 'plugin_top_ns', 'handler_ns', 'xray_ns', 'xray_part_ns']),
+			...optionalNumbers(sp, ['plugin_ns', 'plugin_top_ns', 'handler_ns', 'xray_ns', 'xray_part_ns', ...TICK_CPU]),
 			...(typeof sp.plugin === 'string' && { plugin: str(sp.plugin, '', 128) }),
 			...(typeof sp.handler === 'string' && { handler: str(sp.handler, '', 128) }),
 			...(typeof sp.xray_part === 'string' && { xray_part: str(sp.xray_part, '', 48) }),
+			...(Array.isArray(sp.steps) && {
+				steps: sp.steps.slice(0, 16).filter(isObj).map((s) => ({ id: str(s.id, 'other', 48), ns: Math.max(0, num(s.ns)) })),
+			}),
 		}));
 
 	const plugins: ProfilePlugin[] | undefined = Array.isArray(raw.plugins)
@@ -464,6 +518,7 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 	return {
 		format: 'calcite-profile',
 		version: 1,
+		...optionalNumbers(raw, ['revision']),
 		created_at: Math.floor(num(raw.created_at, Date.now())),
 		duration_ms: Math.max(0, num(raw.duration_ms)),
 		tick_count: Math.max(0, Math.floor(num(raw.tick_count))),
@@ -508,6 +563,8 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			...xraySummary,
 		},
 		phases,
+		...(steps && { steps }),
+		...(isObj(raw.cpu) && { cpu: { process_ns: Math.max(0, num(raw.cpu.process_ns)), ...optionalNumbers(raw.cpu, CPU) } }),
 		tree: sanitizeTree(raw.tree),
 		entities: mapEntities(raw.entities),
 		block_entities: mapEntities(raw.block_entities),
