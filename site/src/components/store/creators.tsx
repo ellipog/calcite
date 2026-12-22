@@ -16,6 +16,7 @@ import { Emblem } from './art';
 import { Avatar } from './avatar';
 import { Card } from './card';
 import { useStore } from './context';
+import { CreatorName } from './creator-name';
 import { DetailLink } from './detail-link';
 import { Icon } from './icons';
 import { useSaved } from './prefs';
@@ -44,7 +45,7 @@ export function CreatorList({ creators }: { creators: (Creator & { publisher: Pu
 					<li key={`${c.account.provider}/${c.account.account_id}`}>
 						<DetailLink href={href(creatorPath(c.account))}>
 							<Avatar account={c.account} />
-							<h2>{displayName(d, c.publisher)}</h2>
+							<h2><CreatorName name={displayName(d, c.publisher)} verified={c.publisher?.verified} /></h2>
 							<span className="works">
 								{c.projects.slice(0, 5).map((p) => (
 									<span key={p.id} title={p.name}><Emblem listing={p.listing} /></span>
@@ -114,17 +115,12 @@ export function CreatorPage({ publisher, projects }: { publisher: Publisher; pro
 			<header className="creator-header">
 				<Avatar account={account} />
 				<div>
-					<h1>{name}</h1>
+					<h1><CreatorName name={name} verified={verified} /></h1>
 					<div className="byline">
 						{login && login !== name && <span>@{login}</span>}
 						{profile.website && <Out href={profile.website}>{hostOf(profile.website) ?? d.creators.website}</Out>}
 						{profile.discord && <Out href={profile.discord}>{d.creators.discord}</Out>}
 						{profile.x && <Out href={`https://x.com/${profile.x}`}>{`${d.creators.x} @${profile.x}`}</Out>}
-						{verified && (
-							<span className="verified">
-								<Icon name="shield" size={16} /> {d.creators.verified}
-							</span>
-						)}
 						<span>{downloadCount(d, intl, downloads)}</span>
 						{adminToken && (
 							<button type="button" className="link" disabled={busy} onClick={toggle}>
