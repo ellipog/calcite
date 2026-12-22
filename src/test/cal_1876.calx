@@ -2560,6 +2560,130 @@ fn provider_checkpoint(dir: String, fail_sync: bool) {
     check(entities_store.close() == none and stores.drain_rest().is_empty(), "checkpoint stores did not close")
 }
 
+fn live_provider_batched_mutations(dir: String) {
+    let case = "{dir}/live-provider-batch"
+    var wal = new_world(case.copy())
+    wal.close()
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), String("test-store"), 1)!
+    let id = StoreId { world: pin.world.to_string(), dimension: String("minecraft:overworld") }
+    let source = LiveJournal.new("world", id.world.copy())
+    var setup = entity_log(case.copy())
+    setup.prefix = String("entities-provider-minecraft_overworld")
+    setup.provider_records = true
+    var lines = List<Entry>()
+    let journal = LiveProviderJournal.open(setup, folder.copy(), id.dimension.copy(), source.copy(), mut lines)!
+    let syncs_before = journal.syncs()
+    var owners = StoreOwners.new()
+    let factory = LiveMutationFactory { case: case.copy() }
+    var stores = owners.open_pinned(folder, pin.world.copy(), id.dimension.copy(), factory, journal.copy())!
+    var store = stores.take(RecordKind.Entities)!
+
+    // 1. Sixteen distinct entity saves sync the provider rescue journal once.
+    var writes = List<(ChunkPos, List<u8>?)>()
+    for i in 0..16i32 {
+        let pos = pos_at(i)
+        writes.push((pos, some(entities(pos, "batch"))))
+    }
+    let result = store.write(writes, 1, mut lines)
+    check(result.all_written(), "batched provider saves failed: {result.failed}, {lines}")
+    check(journal.syncs() == syncs_before + 1, "expected 1 sync for 16 entity writes, got {journal.syncs() - syncs_before}")
+    let paths = journal_files("{case}/rescue", "entities-provider-minecraft_overworld")
+    check(paths.len() == 1, "expected 1 provider journal file")
+    let parsed = read_provider_journal(read(paths[0].1.copy())!)
+    check(parsed.batches.len() == 1 and parsed.batches[0].records.len() == 16, "expected 1 journal batch with 16 records, got {parsed.batches.len()} batches")
+
+    // 2. Duplicate keys in a single write split across consecutive batches so revisions chain.
+    let dup = pos_at(0)
+    let other = pos_at(1)
+    let mixed: List<(ChunkPos, List<u8>?)> = [
+        (dup, some(entities(dup, "updated-0"))),
+        (dup, none),
+        (other, some(entities(other, "updated-1"))),
+    ]
+    let mixed_res = store.write(mixed, 2, mut lines)
+    check(mixed_res.all_written(), "duplicate-key mixed batch failed: {mixed_res.failed}, {lines}")
+    match store.read_revision(dup, mut lines) {
+        RevisionRead.Found(_, none) => {},
+        got => panic("duplicate save+delete did not leave a tombstone: {got}"),
+    }
+    let snap = source.snapshot(id.copy())!
+    check(snap.len() == 19, "expected 19 journaled provider mutations, got {snap.len()}")
+
+    // 3. A failed batch sync fails every record in the batch without mutating the provider.
+    journal.fail_next_sync()
+    let fail_batch: List<(ChunkPos, List<u8>?)> = [
+        (pos_at(30), some(entities(pos_at(30), "fail-30"))),
+        (pos_at(31), some(entities(pos_at(31), "fail-31"))),
+    ]
+    let fail_res = store.write(fail_batch, 3, mut lines)
+    check(fail_res.failed.len() == 2, "expected both records in failed sync batch to fail, got {fail_res.failed}")
+    check(store.read_revision(pos_at(30), mut lines) == RevisionRead.Absent, "failed batch mutated first record")
+    check(store.read_revision(pos_at(31), mut lines) == RevisionRead.Absent, "failed batch mutated second record")
+    check(store.close() == none and stores.drain_rest().is_empty(), "batched provider didn't close")
+}
+
+fn live_section_batched_mutations(dir: String) {
+    let case = "{dir}/live-section-batch"
+    begun_world(case)
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), "test-store", 1)!
+    let dimension = String("minecraft:overworld")
+    let id = StoreId { world: pin.world.to_string(), dimension: dimension.copy() }
+    let source = LiveJournal.new("world", id.world.copy())
+    var setup = entity_log(case)
+    setup.prefix = String("entities-provider-minecraft_overworld")
+    setup.provider_records = true
+    var lines = List<Entry>()
+    let journal = LiveProviderJournal.open(setup, folder, dimension.copy(), source.copy(), mut lines)!
+    var owners = StoreOwners.new()
+    var stores = owners.open_pinned(folder, pin.world, dimension.copy(), LiveMutationFactory { case: case.copy(), sections: true, conflict_delta: true }, journal.copy())!
+    check(stores.open_provider(mut lines) == none, "batched section provider open")
+    var chunk_store = stores.take(RecordKind.Chunk)!
+
+    // 1. Sixteen distinct section snapshots sync in one rescue-journal batch.
+    var writes = List<(ChunkPos, List<u8>?)>()
+    for i in 0..16i32 {
+        var state = SectionState()
+        state.sections.insert(0, [u8.wrap(i + 1); 64])
+        writes.push((pos_at(i), some(state.encode_snapshot()!)))
+    }
+    let res1 = chunk_store.write_owned(writes, 1, mut lines)
+    check(res1.all_written(), "batched section snapshots failed: {res1.failed}, {lines}")
+    let prefix = "entities-sections-{hex(dimension.to_bytes())}"
+    let paths = journal_files("{case}/rescue", prefix)
+    check(paths.len() == 1, "missing batched section journal")
+    let parsed1 = read_section_journal(read(paths[0].1.copy())!)
+    check(parsed1.batches.len() == 1 and parsed1.batches[0].records.len() == 16, "expected 1 section journal batch with 16 records, got {parsed1.batches.len()} batches")
+
+    // 2. Mixed follow-up batch: 1 unchanged no-op, 1 delta-conflict retry (first delta), and 2 normal deltas.
+    var updates = List<(ChunkPos, List<u8>?)>()
+    var unchanged = SectionState()
+    unchanged.sections.insert(0, [1u8; 64])
+    updates.push((pos_at(0), some(unchanged.encode_snapshot()!)))
+    for i in 1..4i32 {
+        var state = SectionState()
+        state.sections.insert(0, [u8.wrap(i + 100); 64])
+        updates.push((pos_at(i), some(state.encode_snapshot()!)))
+    }
+    let res2 = chunk_store.write_owned(updates, 2, mut lines)
+    check(res2.all_written(), "batched section delta updates failed: {res2.failed}, {lines}")
+    // pos_at(0) was unchanged (revision 1), pos_at(1..3) advanced to revision 2 (pos_at(1) via conflict snapshot retry).
+    match chunk_store.read_revision(pos_at(0), mut lines) {
+        RevisionRead.Sections(_, st) => check(st.revision == 1, "unchanged chunk advanced revision"),
+        got => panic("unexpected read for unchanged chunk: {got}"),
+    }
+    for i in 1..4i32 {
+        match chunk_store.read_revision(pos_at(i), mut lines) {
+            RevisionRead.Sections(_, st) => check(st.revision == 2 and st.sections[0][0] == u8.wrap(i + 100), "updated chunk {i} mismatch"),
+            got => panic("unexpected read for updated chunk {i}: {got}"),
+        }
+    }
+    let snap = source.snapshot(id)!
+    check(snap.len() == 19, "expected 16 initial + 3 updated section records (with conflict folded), got {snap.len()}")
+    check(chunk_store.close() == none and stores.drain_rest().is_empty(), "batched section provider didn't close")
+}
+
 pub fn main() {
     if let mode = variable("CAL_1876_CHILD") {
         child(mode)
@@ -2571,6 +2695,8 @@ pub fn main() {
     provider_recovery(dir.copy())
     live_provider_mutations(dir.copy(), false)
     live_provider_mutations(dir.copy(), true)
+    live_provider_batched_mutations(dir.copy())
+    live_section_batched_mutations(dir.copy())
     section_provider_recovery(dir.copy())
     section_save_gate(dir.copy())
     provider_checkpoint(dir.copy(), false)
