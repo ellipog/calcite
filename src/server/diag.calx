@@ -19,20 +19,18 @@ import server.config.{default_text}
 import server.diag_hider.{Hider}
 import server.diag_lines.{log_copy, report_copy}
 import server.properties.{settled}
+import server.stall.{SNAPSHOTS, SNAPSHOT_NAME}
+import server.written.{Written, write_new}
 import std.env.{variable}
-import std.fs.{FsError, create_new, is_dir, is_file, list, make_dir_all, metadata, read, read_part, remove_file}
-import std.panic.{isolate_owned}
+import std.fs.{is_dir, is_file, list, metadata, read, read_part}
 
 import std.text.utf8.{decode_lossy}
-import std.thread.{Task, set_name as thread_name}
+
 import std.time.{Timestamp}
 import std.zlib.{Format, decompress}
 
 /// How long it profiles the server, in seconds.
 pub const DIAG_SECONDS: u64 = 10
-
-/// How long a stop or a restart waits for the file, in nanoseconds, so a slow disk can't hold it up.
-pub const DIAG_STOP_NS: u64 = 10000000000
 
 // The most lines of the log it has, and how much of the log's end it reads for them, in bytes.
 const LOG_LINES: usize = 500
@@ -100,84 +98,9 @@ pub struct DiagJob {
     pub stem: String
 }
 
-/// Where the file is, from the server's folder, or why there's none.
-pub struct DiagDone {
-    pub path: String = String()
-    pub why: String? = none
-}
-
-struct DiagWriter {
-    job: DiagJob
-    out: Sender<DiagDone>
-}
-
-impl Task for DiagWriter {
-    fn run(own self) {
-        let me = self
-        thread_name("Diagnostics")
-        var out = me.out
-        out.send(match isolate_owned(me.job, write_diag) {
-            ok(done) => done,
-            err(p) => DiagDone { why: some(p.message.copy()) },
-        })
-    }
-}
-
-/// A file being written on a thread of its own.
-pub struct DiagRun {
-    rx: Receiver<DiagDone>
-    worker: Thread?
-}
-
-impl DiagRun {
-    pub fn start(job: own DiagJob) -> DiagRun {
-        let rx = Receiver<DiagDone>()
-        let worker = unsafe { Thread.spawn(DiagWriter { job: job, out: rx.sender() }) }
-        return DiagRun { rx: rx, worker: some(worker) }
-    }
-
-    /// Where it's written, once it is.
-    pub fn try_take(mut self) -> DiagDone? {
-        let done = self.rx.next() else return none
-        if let t = self.worker.take() { t.join() }
-        return some(done)
-    }
-
-    /// Waits until it's written, for at most `ns` nanoseconds. Where it isn't by then, its thread goes on
-    /// by itself.
-    pub fn wait(own self, ns: u64) -> DiagDone? {
-        var me = self
-        let done = unsafe { me.rx.wait_for(ns) } else return none
-        if let t = me.worker.take() { t.join() }
-        return some(done)
-    }
-}
-
 /// Writes the file for `job`.
-pub fn write_diag(job: own DiagJob) -> DiagDone {
-    let folder = "{job.folder}/debug/diag"
-    if let err(e) = make_dir_all(folder) { return DiagDone { why: some("{e}") } }
-    let text = diag_text(job).to_bytes()
-    var n = 1
-    loop {
-        let name = if n == 1 { "{job.stem}.txt" } else { "{job.stem}-{n}.txt" }
-        match create_new("{folder}/{name}", 0o600) {
-            ok(file) => {
-                var why: String? = none
-                if let err(e) = file.write_parts([(0u64, text)], false) { why = some("{e}") }
-                if let err(e) = file.close() {
-                    if why == none { why = some("{e}") }
-                }
-                // Half a file helps nobody, and a full disk least of all.
-                if why != none {
-                    match remove_file("{folder}/{name}") { ok => {}, err(_) => {} }
-                }
-                return DiagDone { path: "debug/diag/{name}", why: why }
-            },
-            err(FsError.Exists) => n += 1,
-            err(e) => return DiagDone { why: some("{e}") },
-        }
-    }
+pub fn write_diag(job: own DiagJob) -> Written {
+    return write_new(job.folder, "debug/diag", job.stem, || diag_text(job))
 }
 
 /// The file's text for `job`: what the server's thread said, then the crash reports, the log and the
@@ -203,6 +126,11 @@ pub fn diag_text(job: DiagJob) -> String {
         part(mut out, name)
         out.push_str(report_copy(text, job.shared, mut hide))
         if cut { out.push_str("The rest isn't here.\n") }
+    }
+    // These have nothing to leave out, but for a plugin's ID that's a player's name.
+    for (name, text, _) in last_of(job.folder, newest("{job.folder}/{SNAPSHOTS}", job.at, REPORT_DAYS, |n| n.starts_with(SNAPSHOT_NAME) and n.ends_with(".txt"))) {
+        part(mut out, name)
+        for line in text.lines() { out.push_str("{hide.clean(line)}\n") }
     }
     if let (name, text) = before { log_part(mut out, "The log before, {name}", text, mut hide) }
     log_part(mut out, String("The log"), latest, mut hide)
@@ -320,13 +248,18 @@ fn log_before(folder: String, at: Timestamp) -> (String, String)? {
     return some((name, whole_lines(decode_lossy(bytes, from, bytes.len()), from > 0)))
 }
 
-// The newest `REPORTS` crash reports in `folder`, the newest first, each its path from there, the start
-// of its text and whether there's more.
+// The newest `REPORTS` crash reports in `folder`.
 fn last_reports(folder: String, at: Timestamp) -> List<(String, String, bool)> {
     // Not the supervisor's list of the reports after several crashes, `crash-loop-DATE.txt`.
     var found = newest("{folder}/crash-reports", at, REPORT_DAYS, |n| n.ends_with(".txt") and not n.starts_with("crash-loop-"))
     found.extend(newest("{folder}/debug", at, REPORT_DAYS, |n| n.starts_with("chunk-") and n.ends_with(".txt")))
     found.sort_by(|a, b| b.2.cmp(a.2))
+    return last_of(folder, found)
+}
+
+// The first `REPORTS` of the files `found`, each its path from `folder`, the start of its text and
+// whether there's more.
+fn last_of(folder: String, found: List<(String, String, i64)>) -> List<(String, String, bool)> {
     var out = List<(String, String, bool)>()
     for (_, path, _) in found {
         if out.len() == REPORTS { break }

@@ -65,6 +65,7 @@ El archivo contiene:
 - la versión, la máquina, la memoria, los hilos, y los ajustes y reglas del juego que incluye un perfil
 - los tiempos de los ticks, los últimos picos de lag, las entidades y los chunks con más actividad con sus coordenadas, y el tiempo de cada plugin
 - los tres últimos informes de fallo de los últimos 30 días
+- las tres últimas instantáneas de un tick largo de los últimos 30 días
 - los últimos avisos y errores del registro, hasta 500 líneas, y los del registro anterior si el servidor arrancó hace menos de media hora
 - el perfil, que se abre en el visor si guardas esa parte en un archivo aparte
 
@@ -125,6 +126,8 @@ Al igual que en vanilla, Calcite avisa cuando el bucle de ticks acumula más de 
 Debido a esa ventana de 300 ticks, una sobrecarga sostenida muestra el retraso acumulado en toda la ventana y no una pausa puntual: con una media de 85 ms/tick, 300 ticks tardan unos 25,5 s reales mientras avanzan 15 s de juego, lo que produce un aviso de ~10.500 ms (~210 ticks) cada ~25 s. Con `console-style=calcite`, el aviso indica directamente la duración de la ventana y el tiempo medio por tick (por ejemplo, `10500 ms de retraso acumulado en los últimos 25 s (media 85 ms/tick), omitiendo 210 ticks`). Usa `/mspt` o `/profile spikes` para distinguir una sobrecarga continua de un pico aislado.
 
 El aviso también dice en qué se fue el tiempo: la parte del tick que más tardó mientras el servidor se retrasaba y su porcentaje, el tick más largo, los chunks cargados y la memoria que usa el servidor. La parte y el tick más largo son de los últimos 600 ticks como máximo. En `logs/latest.log` y con `console-style=vanilla` es una línea aparte justo después de la de vanilla, por ejemplo `Slowest part: entities, 62%. Worst tick: 412 ms. Loaded chunks: 2304. Memory: 3.10 GB`. Con `console-style=calcite` va al final de la misma línea. `The delay came between two ticks` significa que la mayor parte del retraso se produjo mientras no se ejecutaba ningún tick, por ejemplo porque la máquina estaba en pausa.
+
+Cuando un tick tarda 5 segundos o más y el servidor sale de él, Calcite también escribe `debug/snapshots/stall-<time>.txt` y lo dice en el registro. El archivo tiene el tiempo de cada parte de ese tick y de los 100 anteriores, tomado del registrador que siempre está activo, así que no hace falta provocarlo de nuevo con un perfil en marcha. Se escribe como máximo uno por minuto y se conservan los cinco más recientes. Un tick del que el servidor nunca sale queda en el informe de fallo del watchdog.
 
 ## Perfilado nativo de CPU con `perf` de Linux {#native-cpu-profiling-with-linux-perf}
 

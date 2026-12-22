@@ -65,6 +65,7 @@ The file has:
 - the version, the machine, the memory, the threads, and the settings and game rules a profile has
 - the ticks' times, the last lag spikes, the entities and the busiest chunks with their coordinates, and each plugin's time
 - the last three crash reports from the past 30 days
+- the last three snapshots of a long tick from the past 30 days
 - the log's last warnings and errors, up to 500 lines, and those of the log before it if the server started less than half an hour ago
 - the profile, which opens in the viewer if you save that part as a file of its own
 
@@ -125,6 +126,8 @@ Like vanilla, Calcite warns when the tick loop falls more than `1 s + 20 * step`
 Because of that 300-tick throttle window, a steady overload reports the accumulated backlog across the whole window rather than a single freeze: at an average of 85 ms/tick, 300 ticks take about 25.5 s of wall time while advancing 15 s of game time, producing a ~10,500 ms (~210 tick) warning roughly every 25 s. In `console-style=calcite`, the warning shows the window duration and average tick time directly (for example, `10500 ms behind over the last 25 s (avg 85 ms/tick), skipping 210 ticks`). Use `/mspt` or `/profile spikes` to tell steady overload apart from isolated stalls.
 
 The warning also says what took the time: the part of the tick that took most while the server fell behind and its share, the longest tick, the loaded chunks and the memory the server uses. The part and the longest tick are from the last 600 ticks at most. In `logs/latest.log` and `console-style=vanilla` that's a line of its own right after vanilla's, for example `Slowest part: entities, 62%. Worst tick: 412 ms. Loaded chunks: 2304. Memory: 3.10 GB`. In `console-style=calcite` it's the end of the same line. `The delay came between two ticks` means that most of the delay came while no tick was running, for example because the machine was paused.
+
+When one tick takes 5 seconds or more and the server gets through it, Calcite also writes `debug/snapshots/stall-<time>.txt` and says so in the log. The file has the time of each part of that tick and of the 100 ticks before it, from the recorder that's always on, so you don't have to make it happen again with a profile running. At most one is written a minute, and the newest five are kept. A tick the server never gets through is in the watchdog's crash report instead.
 
 ## Native CPU profiling with Linux `perf`
 
