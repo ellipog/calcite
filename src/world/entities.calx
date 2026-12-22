@@ -1097,7 +1097,7 @@ impl MobAttack {
 
 pub enum EntityMail {
     Brain(Told)
-    Mount(i32, i32, bool)
+    Mount(i32, i32, bool, (f64, f64, f64))
     Pearl(usize, i32, (i64, i64), (f64, f64, f64))
     PlayerPearl(i32, Box<PearlHit>)
     Impact(i32, (i64, i64), Box<Impact>)
@@ -2871,6 +2871,9 @@ pub struct Entities {
     // (D708).
     ticking: (i32, i32?)? = none
     riders: List<(i32, i32)> = List<(i32, i32)>()
+    // The end crystals gone in an owner's turn this split tick, each with the place in the tick list
+    // of what ticked then, for a dragon another owner holds (CAL-2653).
+    crystals_broken: List<(i32, usize)> = List<(i32, usize)>()
     // What got off something, to be put where it gets off where its level's blocks are at hand,
     // as the next entity's tick begins (D708).
     unseated: List<Unseat> = List<Unseat>()
@@ -9595,6 +9598,7 @@ impl Entities {
             if existed_at_cut {
                 self.at.departed.insert(id, (k, i))
                 self.at.departed_uuid.insert(u, (id, i))
+                self.crystal_broke(i, id)
             }
         }
         self.invalidate_hot(i)
@@ -9627,6 +9631,29 @@ impl Entities {
         self.gone.push(id)
         self.gone_after.push(self.heard)
         self.gone_shown.push(self.shown.len())
+    }
+
+    // The place in the tick list of what an owner's turn ticks now, its vehicle's for what rides it.
+    fn turn_place(self) -> usize? {
+        let k = self.running else return none
+        return if self.cursor == 0 { none } else { some(self.stores[k].turns[self.cursor - 1]) }
+    }
+
+    // Where `i` is an end crystal, `id`, going in an owner's turn, keeps it in `crystals_broken`.
+    fn crystal_broke(mut self, i: usize, id: i32) {
+        let place = self.turn_place() else return
+        let crystal = if let row = self.stores[self.home[i]].rows[self.offset[i]] {
+            if let Entity.Crystal(_) = row.value! { true } else { false }
+        } else { false }
+        if crystal {
+            self.crystals_broken.push((id, place))
+        }
+    }
+
+    // Whether the end crystal `id` broke this tick as something ticked that comes before `place` in
+    // the tick list, so what ticks there finds it gone, though the cut still has it (CAL-2653).
+    fn crystal_broke_before(self, id: i32, place: usize) -> bool {
+        return self.crystals_broken.any(|broken| broken.0 == id and broken.1 < place)
     }
 
     fn remove_fast_falling(mut self, i: usize, id: i32, uuid: (i64, i64)) {
@@ -12848,9 +12875,11 @@ impl Entities {
             return false
         }
         // A command can join two queues after the cut. Keep both independent
-        // for this tick and commit the pair on live rows at grouped handoff.
+        // for this tick and commit the pair on live rows at grouped handoff: onto
+        // what this found on top, though it got off `asked` since, and where that
+        // was (CAL-2632).
         if defer {
-            self.mail(EntityMail.Mount(rider, asked, force))
+            self.mail(EntityMail.Mount(rider, vehicle, force, (v.x, v.y, v.z)))
             return true
         }
         if r.vehicle != none {
@@ -28077,13 +28106,15 @@ impl Entities {
     // What an ender dragon's `checkCrystals` reads of its level, for the dragon `a` (D608): whether
     // the end crystal it had is gone, `isRemoved`, and the nearest end crystal whose box is within
     // 32 of its own, `getEntitiesOfClass`, by `distanceToSqr` from where it is, the first found of
-    // any as near.
+    // any as near. In an owner's turn another owner's crystals are among them, as the tick began but
+    // for those broken by what ticks before the dragon (CAL-2653).
     fn crystals_for(self, a: mut Mob) {
         var dr = a.dragon.take() else return
+        let place = self.turn_place() ?? 0usize
         dr.crystal_gone = false
         if let had = dr.nearest_crystal {
             dr.crystal_gone = true
-            if self.at.contains(had) {
+            if self.at.contains(had) and not self.crystal_broke_before(had, place) {
                 if let slot = self.stores[self.source(self.at[had])].rows[self.offset[self.at[had]]] {
                     if let Entity.Crystal(c) = slot.value {
                         dr.crystal_gone = c.body.removed
@@ -28095,7 +28126,10 @@ impl Entities {
         let area = a.living.body.bounding_box().inflate(32.0, 32.0, 32.0)
         var best = f64.MAX
         var found: i32? = none
-        for id in self.found(area, a.living.body.id, 128) {
+        for id in self.ordered_found(area, a.living.body.id, 128) {
+            if self.crystal_broke_before(id, place) {
+                continue
+            }
             let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
             let Entity.Crystal(c) = slot.value else continue
             let (dx, dy, dz) = (c.body.x - ax, c.body.y - ay, c.body.z - az)
@@ -33614,6 +33648,7 @@ impl Entities {
             self.far_homing.clear()
             self.at.departed_uuid.clear()
             self.at.departed.clear()
+            self.crystals_broken.clear()
             self.cut_chunks_saved.clear()
             self.cut_sections_saved.clear()
             self.left_section.clear()
