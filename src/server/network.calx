@@ -4663,7 +4663,7 @@ struct MobTurn {
     at: usize = 0
     list: Box<Entities> = Box(Entities())
     blocks: Box<Level>
-    players: List<Follower> = List<Follower>()
+    players: Shared<List<Follower>>? = none
     sample: (i32, i32, i32)? = none
     elapsed: u64 = 0
     audit: WaveTiming? = none
@@ -4673,19 +4673,30 @@ impl MobTurn {
     fn run(mut self, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, items: ItemCodecs, min_y: i32) {
         let start = if self.sample != none { some(unsafe { Instant.now() }) } else { none }
         let fast = self.blocks.value.fast_lava
-        self.list.value.run_turn(lf, f, m, t, mut self.blocks.value, items, min_y, fast, self.players)
+        self.list.value.run_turn(lf, f, m, t, mut self.blocks.value, items, min_y, fast, self.players!.value)
         if let at = start {
             self.elapsed += unsafe { Instant.now() }.nanos_since(at)
         }
     }
 }
 
+// How `owner_turns` ended.
+enum OwnerTurns {
+    AllDone
+    OneDone
+    Attacked
+}
+
 struct MobViews {
     owners: List<MobTurn?> = List<MobTurn?>()
     terrain: Shared<MobTerrain>? = none
     wave: List<MobTurn>? = none
+    // The players as they were when a turn last changed one, and the list each owner's turns are given
+    // made from them, kept till a turn changes one again (CAL-2766).
     all_players: List<Follower>? = none
-    owner_players: List<List<Follower>?> = List<List<Follower>?>()
+    owner_players: List<Shared<List<Follower>>?> = List<Shared<List<Follower>>?>()
+    // Whether the players in the level then are the ones its regions' turns began with.
+    same_players: bool = false
     renav_sent: u64 = u64.MAX
 }
 
@@ -4695,18 +4706,40 @@ impl MobViews {
         self.owner_players.clear()
     }
 
-    fn take_owner_players(mut self, k: usize) -> List<Follower>? {
-        if k < self.owner_players.len() {
-            return self.owner_players[k].take()
-        }
-        return none
+    fn players_of(self, k: usize) -> Shared<List<Follower>>? {
+        return if k < self.owner_players.len() { self.owner_players[k].copy() } else { none }
     }
 
-    fn set_owner_players(mut self, k: usize, players: own List<Follower>) {
+    fn set_owner_players(mut self, k: usize, players: Shared<List<Follower>>?) {
         while self.owner_players.len() <= k {
             self.owner_players.push(none)
         }
-        self.owner_players[k] = some(players)
+        self.owner_players[k] = players.copy()
+    }
+
+    // Skips the idle entities at the head of the owner `k`'s queue, with the list its turns are given,
+    // made here where it has none. While the level's draws are taped, or a mob of its is partway
+    // through its turn, it keeps none, and a turn on the tick thread reads the players afresh; and one
+    // with nothing to tick before `before` needs none, unless a player left or came.
+    fn skip_idle(mut self, k: usize, before: u64, es: mut LevelEntities, level: Level, taping: bool) {
+        if taping or es.list.yielded_id() != none or es.list.resuming_id() != none {
+            self.set_owner_players(k, none)
+            return
+        }
+        var list = self.players_of(k)
+        if list == none {
+            if self.same_players and not es.list.due_before(k, before) {
+                es.list.new_owner_players(k, false)
+                return
+            }
+            if let all = self.all_players {
+                list = some(Shared(es.owner_players(k, all)))
+            }
+            self.set_owner_players(k, list)
+        }
+        if let players = list {
+            es.list.skip_idle_before(before, level, players.value)
+        }
     }
 }
 
@@ -6488,7 +6521,7 @@ fn entity_chunk_needs_read(es: LevelEntities, k: i64) -> ChunkPos? {
 impl LevelEntities {
     // The players the owner `k`'s turns are given, `now` where its own are.
     fn owner_players(mut self, k: usize, now: List<Follower>) -> List<Follower> {
-        let regions = self.regions.take() else {
+        var regions = self.regions.take() else {
             self.list.invalidate_near_players()
             return now.copy()
         }
@@ -10069,6 +10102,8 @@ pub struct Network {
     tick_followers_illager: bool = false
     tick_followers_any_riding: bool = false
     tick_followers_active: bool = false
+    // Reads the players again before every round of a split tick's turns, for tests (CAL-2766).
+    fresh_player_lists: bool = false
     ticking_entities: bool = false
     deferred_effect_writes: DeferredEffectWrites = DeferredEffectWrites()
     // With `--rng-reseed`, the game time from which each level's random is seeded again and the
@@ -30838,6 +30873,21 @@ impl Network {
         let es = cx_eb_23374.value else panic("empty es")
         let regions = es.regions else return 0
         return regions.value.mob_views
+    }
+
+    /// How many lists of players the level `d`'s regions were given in its last tick, for tests
+    /// (CAL-2766).
+    pub fn player_lists_made(self, d: usize) -> usize {
+        let eb = self.entities[d] else return 0
+        let es = eb.value else panic("empty es")
+        let regions = es.regions else return 0
+        return regions.value.player_lists
+    }
+
+    /// Has a split tick read the players again before every round of turns, in place of only once a
+    /// turn has changed one, for tests (CAL-2766).
+    pub fn set_fresh_player_lists(mut self, on: bool) {
+        self.fresh_player_lists = on
     }
 
     /// Has each level check its mob waves' columns against its own as they're made (CAL-1748).
@@ -52355,7 +52405,7 @@ impl Network {
         }
         // The players here where they are now, which a happy ghast boarded looks for above it
         // (CAL-950).
-        es.list.players_now = self.players_as_targets(d)
+        es.list.set_players_now(self.players_as_targets(d))
         if not es.list.seat_player(pid, uuid, vehicle, force) {
             self.put_entities(d, es)
             return false
@@ -54168,6 +54218,7 @@ impl Network {
                 regions.value.players = cut
                 regions.value.mob_width = 0
                 regions.value.mob_views = 0
+                regions.value.player_lists = 0
             }
             let has_entities = es.list.len() > 0
             // Where each player riding something in the level means to go, `getLastClientMoveIntent`,
@@ -54589,9 +54640,7 @@ impl Network {
             }
         }
         loop {
-            if not taping and views.all_players == none {
-                views.all_players = some(self.level_followers(d, f))
-            }
+            self.read_players(d, before, f, taping, mut views)
             var ready = List<usize>()
             var coordinator: usize? = none
             var active_owners: usize = 0
@@ -54602,20 +54651,7 @@ impl Network {
                     es.list.crash_test = none
                     for k in 0..size {
                         es.list.begin_owner(k)
-                        if not taping and es.list.yielded_id() == none and es.list.resuming_id() == none {
-                            if views.all_players != none {
-                                if k >= views.owner_players.len() or views.owner_players[k] == none {
-                                    var built = List<Follower>()
-                                    if let all_p = views.all_players {
-                                        built = es.owner_players(k, all_p)
-                                    }
-                                    views.set_owner_players(k, built)
-                                }
-                                if let owner_p = views.owner_players[k] {
-                                    es.list.skip_idle_before(before, self.levels[d], owner_p)
-                                }
-                            }
-                        }
+                        views.skip_idle(k, before, mut es, self.levels[d], taping)
                         let (head_kind, _) = es.list.inspect_head(before, self.levels[d], self.items!, physics, paths)
                         if head_kind != 0u8 {
                             active_owners += 1
@@ -54633,40 +54669,31 @@ impl Network {
             if active_owners == 0 {
                 break
             } else if active_owners == 1 {
-                let cached = views.take_owner_players(only_k)
-                if self.run_owner(d, before, only_k, false, cached) {
+                if self.run_owner(d, before, only_k, false, views.players_of(only_k)) {
                     views.clear_players()
                 }
                 if coordinator == none {
                     break
                 }
             } else if let k = coordinator {
-                var cur_players = views.take_owner_players(k)
                 loop {
                     let edits_before = self.levels[d].block_edit_count()
                     let sent_before = self.levels[d].sent.total()
                     let listen_rev_before = self.levels[d].listening_rev
-                    let pass_players = cur_players.take()
-                    let dirty = self.run_owner(d, before, k, true, pass_players)
-                    if dirty {
+                    if self.run_owner(d, before, k, true, views.players_of(k)) {
                         views.clear_players()
                         break
                     }
                     if self.levels[d].block_edit_count() != edits_before or self.levels[d].sent.total() != sent_before or self.levels[d].listening_rev != listen_rev_before or not self.levels[d].queue.is_empty() or not self.levels[d].entity_hearings.is_empty() or self.levels[d].has_events() {
                         break
                     }
+                    self.read_players(d, before, f, taping, mut views)
                     var keep_draining = false
                     if let cx_eb_drain = mut self.entities[d] {
                         if let es = mut cx_eb_drain.value {
                             if es.list.sealed_owner(k) {
                                 es.list.begin_owner(k)
-                                if not taping and es.list.yielded_id() == none and es.list.resuming_id() == none {
-                                    if let all_p = views.all_players {
-                                        let built = es.owner_players(k, all_p)
-                                        es.list.skip_idle_before(before, self.levels[d], built)
-                                        cur_players = some(built)
-                                    }
-                                }
+                                views.skip_idle(k, before, mut es, self.levels[d], taping)
                                 let (next_kind, _) = es.list.inspect_head(before, self.levels[d], self.items!, physics, paths)
                                 keep_draining = next_kind == 2u8
                                 es.list.end_owner()
@@ -54674,9 +54701,6 @@ impl Network {
                         }
                     }
                     if not keep_draining {
-                        if let kept = cur_players.take() {
-                            views.set_owner_players(k, kept)
-                        }
                         break
                     }
                 }
@@ -54686,18 +54710,14 @@ impl Network {
                     return_spawn_terrain = views.terrain != none
                 }
                 self.run_mob_turns(d, before, ready, f, mut views)
-                var players_dirty = false
                 for k in ready {
-                    let cached: List<Follower>? = if players_dirty { none } else { views.take_owner_players(k) }
-                    if self.run_owner(d, before, k, true, cached) {
-                        players_dirty = true
+                    if self.run_owner(d, before, k, true, views.players_of(k)) {
                         views.clear_players()
                     }
                 }
             } else {
                 if not ready.is_empty() {
-                    let cached = views.take_owner_players(ready[0])
-                    _ = self.run_owner(d, before, ready[0], false, cached)
+                    _ = self.run_owner(d, before, ready[0], false, views.players_of(ready[0]))
                 }
                 break
             }
@@ -54711,7 +54731,50 @@ impl Network {
         }
     }
 
-    fn run_owner(mut self, d: usize, before: u64, k: usize, single: bool, cached_players: own List<Follower>?) -> bool {
+    // Reads the level `d`'s players for the turns to come of what came into it before `before`, as
+    // those turns begin and again after one that changed a player. Where there are no such turns, they
+    // are only read if a player left or came.
+    fn read_players(mut self, d: usize, before: u64, f: Facts, taping: bool, views: mut MobViews) {
+        if self.fresh_player_lists {
+            views.clear_players()
+        }
+        if taping or views.all_players != none {
+            return
+        }
+        views.same_players = not self.fresh_player_lists and self.same_players(d)
+        if not views.same_players or self.any_due(d, before) {
+            views.all_players = some(self.level_followers(d, f))
+        }
+    }
+
+    // Whether a region of the level `d` has an entity still to tick that came into it before `before`.
+    fn any_due(self, d: usize, before: u64) -> bool {
+        let eb = self.entities[d] else return false
+        let es = eb.value else panic("empty es")
+        let regions = es.regions else return false
+        for k in 0..regions.value.ids.len() {
+            if es.list.due_before(k, before) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Whether the level `d` has the players its regions' turns began with, and no others.
+    fn same_players(self, d: usize) -> bool {
+        var ids = List<i32>()
+        for (_, slot) in self.players_in_order(d, none) {
+            let cb = self.connections[slot] else return false
+            let c = cb.value else panic("empty conn")
+            ids.push(c.player.entity_id)
+        }
+        let eb = self.entities[d] else return false
+        let es = eb.value else panic("empty es")
+        let regions = es.regions else return false
+        return regions.value.same_players(ids)
+    }
+
+    fn run_owner(mut self, d: usize, before: u64, k: usize, single: bool, cached_players: Shared<List<Follower>>?) -> bool {
         var base = self.levels[d].lend_random()
         if let cx_eb_42009 = mut self.entities[d] {
             if let es = mut cx_eb_42009.value {
@@ -54768,10 +54831,10 @@ impl Network {
                     regions.value.mob_views += 1
                 }
                 var turn = cached ?? MobTurn { blocks: Box(Level.new(0, 0)) }
-                turn.players = if let cached_p = views.take_owner_players(k) {
-                    cached_p
+                turn.players = if let kept = views.players_of(k) {
+                    some(kept)
                 } else {
-                    regions.value.followers(k, now, mut es.list)
+                    some(Shared(regions.value.followers(k, now, mut es.list)))
                 }
                 self.levels[d].mob_view(mut turn.blocks, terrain)
                 es.list.begin_owner(k)
@@ -54781,7 +54844,7 @@ impl Network {
                 if self.profiler.active {
                     turn.sample = es.list.type_and_chunk(id)
                 }
-                turn.at = es.list.lend_turn(k, mut turn.list.value, lf, f, self.levels[d], self.items!, turn.players)
+                turn.at = es.list.lend_turn(k, mut turn.list.value, lf, f, self.levels[d], self.items!, turn.players!.value)
                 var stream = regions.value.lend_random(k, base)
                 if stream.taping() {
                     stream.site = "entities:{id}"
@@ -54856,7 +54919,7 @@ impl Network {
                 regions.value.return_random(k, used)
                 es.list.publish_turn(k, turn.at, mut turn.list.value, turn.sample, turn.elapsed)
                 views.set_owner_players(k, turn.players)
-                turn.players = List<Follower>()
+                turn.players = none
                 views.owners[k] = some(turn)
             }
             es.regions = some(regions)
@@ -54879,7 +54942,7 @@ impl Network {
         return now
     }
 
-    fn tick_owner(mut self, d: usize, before: u64, owner: usize, single: bool, cached_players: own List<Follower>?) -> bool {
+    fn tick_owner(mut self, d: usize, before: u64, owner: usize, single: bool, cached_players: Shared<List<Follower>>?) -> bool {
         var any_work = false
         if let cx_eb_42119 = self.entities[d] {
             let es_ref = cx_eb_42119.value else panic("empty es")
@@ -54908,24 +54971,94 @@ impl Network {
         var players = List<Follower>()
         // A regional owner can drain its queue (not single) and still need
         // its own cut. Only an unsplit level shares followers across slices.
+        var region_players: Shared<List<Follower>>? = none
         if self.entities[d]!.value!.regions != none {
-            players = if let cp = cached_players { cp } else { self.owner_followers(d, f, owner) }
+            let given = if let kept = cached_players { kept.copy() } else { Shared(self.owner_followers(d, f, owner)) }
             var es_bx = self.take_entities_box(d)
             if let es = mut es_bx.value {
                 if es.list.has_compact_falling() {
                     self.materialize_compact_falling(d, mut es)
                 }
-                es.list.players_now = players.copy()
+                es.list.share_players_now(given)
                 es.list.frozen = not self.tick_rate.runs
                 es.list.crash_test = self.crash_test_entity.copy()
             }
             self.put_entities_box(d, es_bx)
+            region_players = some(given)
         } else {
             players = self.take_tick_followers(d, f)
             self.tick_followers_active = true
         }
         var players_dirty = false
         var pushed = List<i32>()
+        loop {
+            let end = if let given = region_players {
+                self.owner_turns(d, before, f, given.value, single, mut players_dirty, mut pushed)
+            } else {
+                self.owner_turns(d, before, f, players, single, mut players_dirty, mut pushed)
+            }
+            if end == OwnerTurns.AllDone {
+                break
+            }
+            if end == OwnerTurns.OneDone {
+                return players_dirty
+            }
+            // The rest find the players as the attack left them.
+            let hurt = self.owner_followers(d, f, owner)
+            var again_bx = self.take_entities_box(d)
+            if let again = mut again_bx.value {
+                if again.list.has_compact_falling() {
+                    self.materialize_compact_falling(d, mut again)
+                }
+                if region_players != none {
+                    let given = Shared(hurt)
+                    again.list.share_players_now(given)
+                    region_players = some(given)
+                } else {
+                    again.list.set_players_now(hurt.copy())
+                    players = hurt
+                }
+                again.list.invalidate_near_players()
+            }
+            self.put_entities_box(d, again_bx)
+            if single and not self.more_of_turn(d, f) {
+                return players_dirty
+            }
+        }
+        // Pushes affect the next slice, not the remaining entities in this one.
+        if self.tick_followers_active and self.tick_followers_dim == some(d) {
+            self.tick_followers_active = false
+            if not pushed.is_empty() {
+                self.sync_pushed_tick_followers(d, mut players, pushed)
+            }
+            if self.tick_followers_dim == some(d) {
+                self.tick_followers = some(players)
+            }
+        } else {
+            self.tick_followers_active = false
+        }
+        // The blocks sent again, which the entities have read, let go (CAL-157).
+        self.levels[d].sent.clear()
+        return players_dirty
+    }
+
+    // Whether the turn that just ran of the level `d` goes on, with a rider's or a stage of its own.
+    fn more_of_turn(mut self, d: usize, f: Facts) -> bool {
+        if let eb = mut self.entities[d] {
+            if let current = mut eb.value {
+                if current.list.has_pending_rider() {
+                    _ = current.list.prepare_next_rider(f, self.movement!, self.levels[d])
+                    current.bump_see_mut()
+                }
+                return current.list.continuing()
+            }
+        }
+        return false
+    }
+
+    // `tick_owner`'s turns, given `players`, till there are none left, one is done where it's to be a
+    // `single` one, or one attacked a player, which changes the list for the rest.
+    fn owner_turns(mut self, d: usize, before: u64, f: Facts, players: List<Follower>, single: bool, players_dirty: mut bool, pushed: mut List<i32>) -> OwnerTurns {
         let min_y = self.world.dims[d].min_y
         let fast = self.levels[d].fast_lava
         loop {
@@ -55027,48 +55160,13 @@ impl Network {
                 players_dirty = true
             }
             if attacked {
-                players = self.owner_followers(d, f, owner)
-                var again_bx = self.take_entities_box(d)
-                if let again = mut again_bx.value {
-                    if again.list.has_compact_falling() {
-                        self.materialize_compact_falling(d, mut again)
-                    }
-                    again.list.players_now = players.copy()
-                    again.list.invalidate_near_players()
-                }
-                self.put_entities_box(d, again_bx)
+                return OwnerTurns.Attacked
             }
-            if single {
-                var more = false
-                if let cx_eb_42197 = mut self.entities[d] {
-                    if let current = mut cx_eb_42197.value {
-                        if current.list.has_pending_rider() {
-                            _ = current.list.prepare_next_rider(f, self.movement!, self.levels[d])
-                            current.bump_see_mut()
-                        }
-                        more = current.list.continuing()
-                    }
-                }
-                if not more {
-                    return players_dirty
-                }
+            if single and not self.more_of_turn(d, f) {
+                return OwnerTurns.OneDone
             }
         }
-        // Pushes affect the next slice, not the remaining entities in this one.
-        if self.tick_followers_active and self.tick_followers_dim == some(d) {
-            self.tick_followers_active = false
-            if not pushed.is_empty() {
-                self.sync_pushed_tick_followers(d, mut players, pushed)
-            }
-            if self.tick_followers_dim == some(d) {
-                self.tick_followers = some(players)
-            }
-        } else {
-            self.tick_followers_active = false
-        }
-        // The blocks sent again, which the entities have read, let go (CAL-157).
-        self.levels[d].sent.clear()
-        return players_dirty
+        return OwnerTurns.AllDone
     }
 
     // Whether a player of the level `d` but a spectator is in the way of the moving piston `p`,
@@ -78987,7 +79085,7 @@ impl Network {
         var es_bx = self.take_entities_box(d)
         if let es = mut es_bx.value {
             self.turn_dependencies(d, f, mut es.list, players)
-            es.list.players_now = players.copy()
+            es.list.set_players_now(players.copy())
             es.list.frozen = not self.tick_rate.runs
             es.list.crash_test = self.crash_test_entity.copy()
         }
@@ -79156,6 +79254,24 @@ impl Network {
     // The players of the level `d` an orb may follow, in `ServerLevel.players()`'s order, the
     // order they came into it (CAL-154), with the boxes of those a mob may push (CAL-156).
     fn followers(self, d: usize, lf: LivingFacts, f: Facts, owner: usize? = none) -> List<Follower> {
+        let order = self.players_in_order(d, owner)
+        var out = List<Follower>()
+        if order.is_empty() {
+            return out
+        }
+        out.reserve(order.len())
+        let player_illager = self.entity_is_illager_friend("minecraft:player", false)
+        for (_, slot) in order {
+            let cx_cb_64462 = self.connections[slot] else continue
+            let c = cx_cb_64462.value else panic("empty conn")
+            out.push(self.follower_of_with(c, lf, f, player_illager))
+        }
+        return out
+    }
+
+    // The players of the level `d`, or of its region `owner` alone, as when each came into it and the
+    // place of their connection, in that order.
+    fn players_in_order(self, d: usize, owner: usize?) -> List<(u64, usize)> {
         var order = List<(u64, usize)>()
         for slot in 0..self.connections.len() {
             if self.playing(slot) {
@@ -79176,18 +79292,7 @@ impl Network {
             }
         }
         order.sort()
-        var out = List<Follower>()
-        if order.is_empty() {
-            return out
-        }
-        out.reserve(order.len())
-        let player_illager = self.entity_is_illager_friend("minecraft:player", false)
-        for (_, slot) in order {
-            let cx_cb_64462 = self.connections[slot] else continue
-            let c = cx_cb_64462.value else panic("empty conn")
-            out.push(self.follower_of_with(c, lf, f, player_illager))
-        }
-        return out
+        return order
     }
 
     // The player of `c` as a mob reads them, `followers`' (CAL-200).
@@ -99729,7 +99834,7 @@ impl Network {
                 var es = self.take_entities(d)
                 // The players here where they are now, which a happy ghast boarded looks for above
                 // it (CAL-950).
-                es.list.players_now = self.players_as_targets(d)
+                es.list.set_players_now(self.players_as_targets(d))
                 _ = es.list.start_riding(r, vehicle, true)
                 let said = es.list.take_said()
                 let synced = es.list.take_synced()
@@ -135462,7 +135567,7 @@ impl Network {
         var es = self.take_entities(d)
         // The players here where they are now, which a happy ghast boarded looks for above
         // it (CAL-950).
-        es.list.players_now = self.players_as_targets(d)
+        es.list.set_players_now(self.players_as_targets(d))
         let before_pos = es.list.place(id)
         let on = es.list.start_riding(id, vid, force)
         if on and es.list.vehicle_of(id) == none {
