@@ -1,0 +1,157 @@
+/// The libraries a Java plugin uses without having them in its jar, as `tools/jar2calcite.calx` gives
+/// them (CAL-2839): Paper's own, those `libraries` in `plugin.yml` names, with what they need, and
+/// those a Paper loader asks for. The converter translates their bytecode as it does the plugin's.
+///
+/// It looks for a class where Java does: Paper's libraries come before a plugin's own copy, and two
+/// plugins with two versions of a library each get their own. A library that's in Calx in part comes
+/// from its jar as a whole once a plugin needs more. Their licences go along, a file with another
+/// checksum is refused, and what's downloaded once is used without a network.
+///
+/// The libraries are written here, in a folder that stands in for Maven Central, and so are Paper's.
+module test.plugin_java_libraries
+
+import std.bytes.{hex}
+import std.fs.{is_file, make_dir_all, read_text, remove_dir_all, rename, temp_dir, write, write_text}
+import std.hash.{sha1, sha256}
+import std.path.{join}
+import std.process.{Command, Output, output_all}
+import test.support.java_class.{jar_of}
+import test.support.java_probes.{build_converter}
+import test.support.plugin_compiler.{test_calx}
+
+/// A class with one method, `what`, that says what it's given.
+fn says(class: str, text: str) -> String {
+    return "class {class}\nmethod what ()Ljava/lang/String; static public\nldc text \"{text}\nareturn\nend\nendclass\n"
+}
+
+// Puts a library in the folder, and gives its SHA-256.
+fn library(dir: String, name: String, classes: String, needs: String = "", licence: str = "MIT", files: str = "") -> String {
+    let parts = name.split(":")
+    let at = join(dir.copy(), "repository/{parts[0].replace(".", "/")}/{parts[1]}/{parts[2]}")
+    make_dir_all(at)!
+    var more = String()
+    if not needs.is_empty() {
+        let n = needs.split(":")
+        more = "<dependencies><dependency><groupId>{n[0]}</groupId><artifactId>{n[1]}</artifactId><version>{n[2]}</version></dependency></dependencies>"
+    }
+    let pom = "<project><groupId>{parts[0]}</groupId><artifactId>{parts[1]}</artifactId><version>{parts[2]}</version><url>https://example.org/{parts[1]}</url><developers><developer><name>Ann Author</name></developer></developers><licenses><license><name>{licence}</name></license></licenses>{more}</project>"
+    let jar = jar_of("{files}{classes}")
+    for (end, bytes) in [("pom", pom.to_bytes()), ("jar", jar.copy())] {
+        let file = join(at.copy(), "{parts[1]}-{parts[2]}.{end}")
+        write(file, bytes)!
+        write_text("{file}.sha1", hex(sha1(bytes)))!
+    }
+    return hex(sha256(jar))
+}
+
+// A plugin that logs what each of `shows`, a static method that takes nothing, gives.
+fn plugin(name: str, more: str, classes: String, shows: List<str>, helper: str = "") -> List<u8> {
+    var t = "file plugin.yml\nname: {name}\nversion: 1\nmain: {name.to_lower_root()}.Main\napi-version: '1.21'\n{more}\nendfile\n{classes}{helper}"
+    let class = "{name.to_lower_root()}/Main"
+    t.push_str("class {class} extends org/bukkit/plugin/java/JavaPlugin\nmethod <init> ()V public\naload_0\ninvokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V\nreturn\nend\nmethod onEnable ()V public\n")
+    for s in shows {
+        t.push_str("aload_0\ninvokevirtual {class}.getLogger ()Ljava/util/logging/Logger;\ninvokestatic {s} ()Ljava/lang/String;\ninvokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V\n")
+    }
+    t.push_str("return\nend\nendclass\n")
+    return jar_of(t)
+}
+
+const DRIVER: str = #"
+import code.{plugin_makers, start}
+import jrt.plugins
+
+fn main() {
+    var vm = start()
+    _ = plugins.make_all(mut vm, plugin_makers(), ["A", "B"])
+    plugins.load_all(mut vm)
+    plugins.enable_all(mut vm)
+    for line in vm.host.done {
+        if not line.contains("server plugin") and not line.contains("Enabling") {
+            println(line.trim_prefix("log INFO "))
+        }
+    }
+}
+"#
+
+fn said(out: Output) -> String {
+    return "{out.text()}{out.error_text()}"
+}
+
+struct World {
+    dir: String
+    converter: String
+}
+
+impl World {
+    fn run(self, args: List<String>, repository: str = "repository") -> Command {
+        return Command.new(self.converter.copy()).args(args).env("JAR2CALCITE_CACHE", join(self.dir.copy(), "cache")).env("JAR2CALCITE_REPOSITORY", join(self.dir.copy(), repository)).env("JAR2CALCITE_LIBRARIES", join(self.dir.copy(), "libraries.txt"))
+    }
+
+    fn at(self, name: String) -> String {
+        return join(self.dir.copy(), name)
+    }
+
+    fn jar(self, name: str, bytes: List<u8>) -> String {
+        let file = self.at("{name}.jar")
+        write(file, bytes)!
+        return file
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let w = World { dir: dir.copy(), converter: build_converter(calx, dir) }
+
+    // Paper's.
+    let things = library(dir, "org.paper:things:1", "{says("things/Tool", "Paper's")}{says("things/deep/Tool", "never")}", licence: "Apache-2.0", files: "file META-INF/NOTICE.txt\nThings by Ann\nendfile\n")
+    let deep = library(dir, "org.paper:deep:1", says("things/deep/Tool", "Paper's deep"))
+    let json = library(dir, "org.paper:json:1", "{says("com/google/gson/JsonParser", "the jar's own parser")}{says("com/google/gson/Extra", "more than Calx has")}")
+    _ = library(dir, "org.paper:changed:1", says("changed/Tool", "somebody else's"))
+    write_text(w.at("libraries.txt"), "library org.paper:things:1 central Apache-2.0 {things} things/\nlibrary org.paper:deep:1 central MIT {deep} things/deep/\nlibrary org.paper:json:1 central MIT {json} com/google/gson/\nlibrary org.paper:changed:1 central MIT {things} changed/\nwhole org.paper:json\nwithout secret/ nobody may pass it on\n")!
+    // The plugins' own.
+    _ = library(dir, "org.free:tool:1", "class tool/Tool\nmethod what ()Ljava/lang/String; static public\nldc text \"version 1 with%20\ninvokestatic base/Base.what ()Ljava/lang/String;\ninvokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;\nareturn\nend\nendclass\n", needs: "org.free:base:5")
+    _ = library(dir, "org.free:base:5", says("base/Base", "base 5"), licence: "Mozilla Public License 2.0")
+    _ = library(dir, "org.free:tool:2", says("tool/Tool", "version 2"))
+    _ = library(dir, "org.free:asked:3", says("asked/Tool", "what the loader asked for"))
+
+    let loader = "class a/Loader\nmethod classloader (La/B;)V public\nnew org/eclipse/aether/artifact/DefaultArtifact\ndup\nldc text \"org.free:asked:3\ninvokespecial org/eclipse/aether/artifact/DefaultArtifact.<init> (Ljava/lang/String;)V\npop\nreturn\nend\nendclass\n"
+    let a = w.jar("a", plugin("A", "libraries: ['org.free:tool:1']\npaper-plugin-loader: a.Loader", says("things/Tool", "the plugin's"), ["things/Tool.what", "things/deep/Tool.what", "tool/Tool.what", "asked/Tool.what", "com/google/gson/JsonParser.what", "com/google/gson/Extra.what"], helper: loader))
+    let b = w.jar("b", plugin("B", "libraries: ['org.free:tool:2']", "", ["tool/Tool.what", "things/Tool.what"]))
+    let out = w.at("out")
+    let done = w.run(["--calx", a.copy(), b.copy(), out.copy()]).output()!
+    assert(done.status.success() and said(done).contains("0 missing calls"), "{said(done)}")
+    write_text(join(out.copy(), "drive.calx"), DRIVER)!
+    let ran = Command.new(calx.copy()).arg("drive.calx").dir(out).output()!
+    assert(ran.status.success(), "it doesn't run: {said(ran)}")
+    let want = "[A] Paper's\n[A] Paper's deep\n[A] version 1 with base 5\n[A] what the loader asked for\n[A] the jar's own parser\n[A] more than Calx has\n[B] version 2\n[B] Paper's\n"
+    assert(ran.text() == want, "it printed\n{ran.text()}and should print\n{want}")
+
+    // With what's there to download gone, what was downloaded is used, and the licences go along.
+    rename(w.at("repository"), w.at("gone"))!
+    let sdk = w.at("sdk")
+    let changed = w.jar("changed", plugin("C", "", "", ["changed/Tool.what"]))
+    let refused = w.jar("refused", plugin("D", "", "", ["secret/Tool.what"]))
+    let outs = output_all([
+        w.run(["--sdk", a.copy(), b.copy(), sdk.copy()]),
+        w.run(["--inspect", changed.copy()], repository: "gone"),
+        w.run(["--inspect", changed]),
+        w.run(["--inspect", refused]),
+        w.run(["--inspect", a, b]),
+    ], 4)!
+    assert(outs[0].status.success(), "without a network: {said(outs[0])}")
+    for (file, text) in [("things-1/NOTICE.txt", "Things by Ann"), ("things-1/LICENSE.txt", "Apache License"), ("tool-1/LICENSE.txt", "Copyright of tool-1's authors: by Ann Author, https://example.org/tool"), ("tool-2/ABOUT.txt", "tool-2, under MIT"), ("base-5/ABOUT.txt", "https://repo1.maven.org/maven2/org/free/base/5/base-5-sources.jar"), ("json-1/ABOUT.txt", "translated for this plugin")] {
+        let at = join(sdk.copy(), "licenses/{file}")
+        assert(is_file(at), "the licences have no {file}")
+        assert((read_text(at)!)!.contains(text), "{file} doesn't say `{text}`: {read_text(at)!}")
+    }
+    assert(outs[1].status.code == some(1) and said(outs[1]).contains("has another file than the one Paper has"), "another file than Paper's: {said(outs[1])}")
+    assert(outs[2].status.code == some(1) and said(outs[2]).contains("org.paper:changed:1") and said(outs[2]).contains("it isn't there"), "one that can't be got: {said(outs[2])}")
+    assert(outs[3].status.success() and said(outs[3]).contains("nobody may pass it on") and said(outs[3]).contains("secret/Tool.what()Ljava/lang/String;"), "one nobody may pass on: {said(outs[3])}")
+    assert(said(outs[4]).contains("it has code of") and said(outs[4]).contains("things-1"), "{said(outs[4])}")
+    remove_dir_all(dir)!
+    println("ok")
+}
