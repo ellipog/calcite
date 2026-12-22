@@ -516,7 +516,7 @@ Returnerar 0 vid framgång.
 
 ## player_particles
 
-Skickar partiklar bara till den här spelaren i den anropande regionen, utan kontroll av avstånd på serversidan. Partikeltyper som kräver alternativ returnerar `unsupported`.
+Skickar partiklar bara till den här spelaren i den anropande regionen, utan kontroll av avstånd på serversidan. Partikeltyper med alternativ returnerar `unsupported`: visa dem med `particle_show`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1163,7 +1163,7 @@ Om en spelare har varit på den här servern förut, online eller inte: spelaren
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.16 | server | ingen | `core` | versionstålig |
+| 281 | 1.19 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ En spelares operatörsnivå, online eller inte.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.16 | region, global, server | ingen | `core` | versionstålig |
+| 295 | 1.19 | region, global, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1199,7 +1199,7 @@ Spelar ett ljud för en spelare, med samma namn som i `/playsound`, så ett ljud
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.16 | region, server | ingen | `core` | versionstålig |
+| 296 | 1.19 | region, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);

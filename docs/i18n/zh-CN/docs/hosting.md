@@ -130,7 +130,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 | --- | --- |
 | `network-compression-threshold` | 沿用各自登录时协商的压缩阈值 |
 | `enforce-secure-profile` | 沿用各自登录时的设置并按此校验聊天 |
-| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `accepts-transfers` | 无影响，已完成登录 |
+| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | 无影响，已完成登录 |
 | `max-players` | 不会踢出已在线玩家 |
 | `white-list`, `enforce-whitelist` | 不会踢出已在线玩家 |
 | `gamemode`, `force-gamemode` | 无影响，仅在玩家加入时生效 |
@@ -318,7 +318,7 @@ Calcite 维护了一份救援日志（rescue journal），使崩溃时仅损失�
 - 游玩期间发生变动的每个区块：放置或破坏的方块、发生改动的箱子及其他方块实体；
 - 玩家周边的实体、跨区块移动的实体，以及每 10 秒记录一次的全部已加载实体。
 
-每次写入都是带校验和的单个原子批次并同步落盘（fsync）。由于玩家与其交互的箱子或掉落物位于同一批次中，崩溃恢复时它们始终保持一致。正常的玩家存档与世界数据存盘在落入正式文件前都会先记入救援日志，各维度的实体保存也会先写入各自的日志，保证救援日志永远不会落后于世界存档。世界目录本身仍完全按原版格式写入。正常停机或热重启完成存盘后，救援日志会被自动清理。
+每次写入都是带校验和的单个原子批次并同步落盘（fsync）。由于玩家与其交互的箱子或掉落物位于同一批次中，崩溃恢复时它们始终保持一致。正常的玩家存档与世界数据存盘在落入正式文件前都会先记入救援日志，各维度的实体保存也会先写入各自的日志，保证救援日志永远不会落后于世界存档。世界目录本身仍完全按原版格式写入。正常停机或热重启完成存盘后，救援日志会被自动清理。如果有内容未能保存，停机时会保留救援日志并在日志中说明，下次启动时会从中恢复。
 
 下次启动读取世界之前，服务端会先检验救援日志中的每一个批次：校验和、所有文件与区块的解析完整性、玩家文件归属、区块坐标匹配、当前服务端数据版本，以及世界的 `level.dat` 确实为日志记录过的版本（防止覆盖用户从备份恢复的世界）。若最后一个批次因崩溃被截断，则仅跳过该批次。若之前没有启动开始应用该日志（见下文），一旦任何校验失败，整份日志会被移至 `rescue/<level-name>/refused-<time>/`，记录错误日志，服务端按世界最后一次正式存档启动。应用日志前，被替换的正式文件与区域文件会先备份至 `rescue/<level-name>/applied-<time>/replaced/`，默认保留最近 3 次应用的日志。恢复后的区块不含光照数据，会在加载时重新计算。控制台会输出恢复摘要：
 

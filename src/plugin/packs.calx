@@ -9,6 +9,9 @@
 ///   lock it holds, so another server that shares the cache keeps its hands off. A pack's copy goes
 ///   when it's withdrawn, replaced or its plugin unloads, the folder goes as the server stops, and
 ///   one a crash left goes at the next start. A hot restart's new process takes the folder over.
+/// - **The plugins' assets.** The pack Calcite makes of plugins' `assets/` is served the same way
+///   (`put_assets`), unless `plugin-resource-pack-bind`'s listener has it. Each process makes its
+///   own, so a hot restart hands none over.
 /// - **The address.** `<base>/<sha1>.zip`, where the base is `plugin-resource-pack-url`, or else the
 ///   host and port the player's own client connected to, which the game port answers.
 module plugin.packs
@@ -62,8 +65,10 @@ pub struct PackTable {
     packs: SortedMap<(String, String), Pack> = SortedMap<(String, String), Pack>()
     // The same packs by SHA-1, as a request asks for them.
     by_hash: Map<String, (String, String)> = Map<String, (String, String)>()
-    /// Goes up each time a pack comes or goes.
+    /// Goes up each time a pack plugins publish comes or goes.
     pub changes: u64 = 0
+    // The one made of the plugins' assets, where the game's port serves it.
+    assets: Pack? = none
     /// `plugin-resource-pack-url`, where it's set.
     pub base: Base? = none
     /// The folder the runs' folders are in, empty where there's none to publish to.
@@ -92,7 +97,7 @@ impl Held {
 
 impl PackTable {
     pub fn is_empty(self) -> bool {
-        return self.packs.is_empty()
+        return self.packs.is_empty() and self.assets == none
     }
 
     /// The pack `plugin` published as `name`.
@@ -101,13 +106,16 @@ impl PackTable {
         return some(pack.copy())
     }
 
-    /// The pack whose SHA-1 is `sha1`, whoever published it.
+    /// The pack whose SHA-1 is `hash`, whoever published it, or the one of the plugins' assets.
     pub fn with_hash(self, hash: String) -> Pack? {
-        let (plugin, name) = self.by_hash.find(hash) else return none
-        return self.find(plugin, name)
+        if let (plugin, name) = self.by_hash.find(hash) { return self.find(plugin, name) }
+        if let p = self.assets {
+            if p.sha1 == hash { return some(p.copy()) }
+        }
+        return none
     }
 
-    /// Every pack, with its plugin and name, in their order.
+    /// Every pack plugins have published, with its plugin and name, in their order.
     pub fn all(self) -> List<(String, String, Pack)> {
         var out = List<(String, String, Pack)>()
         for ((plugin, name), pack) in self.packs { out.push((plugin.copy(), name.copy(), pack.copy())) }
@@ -162,8 +170,31 @@ impl PackTable {
         return files
     }
 
-    /// What a hot restart hands over: this run's folder, and every pack with its copy's name there.
+    /// Puts up the pack made of the plugins' assets, `bytes` with the SHA-1 `hash`, in place of the
+    /// one before. Players are offered it right after, so where its copy is to be `written`, that's
+    /// here and now. A replay's isn't.
+    pub fn put_assets(mut self, hash: String, bytes: List<u8>, written: bool) ! String {
+        var file = String()
+        if written {
+            file = self.copy_path(Uuid.random().simple())
+            if file.is_empty() { fail "there's no plugin cache to publish from" }
+            try write_copy(file.copy(), bytes.copy())
+        }
+        self.drop_assets()
+        self.assets = some(Pack { sha1: hash.copy(), size: u64(bytes.len()), file_name: "plugin-assets.zip", file: file })
+    }
+
+    /// Takes back the pack made of the plugins' assets, and removes its copy.
+    pub fn drop_assets(mut self) {
+        let old = self.assets.take() else return
+        if old.file.is_empty() { return }
+        if let err(_) = remove_file(old.file) {}
+    }
+
+    /// What a hot restart hands over: this run's folder, and every pack plugins have published, with
+    /// its copy's name there. Without one there's no folder to take over.
     pub fn carry(self) -> (String, List<(String, String, Pack)>) {
+        if self.packs.is_empty() { return (String(), []) }
         var packs = self.all()
         for i in 0..packs.len() { packs[i].2.file = path.file_name(packs[i].2.file.copy()) ?? String() }
         return (self.run.copy(), packs)
@@ -191,10 +222,15 @@ impl PackTable {
     /// Where the copy of the pack operation `op` publishes goes. The run gets its folder's name and
     /// its lock the first time; the worker makes the folder.
     pub fn file_for(mut self, op: u64) -> String {
+        return self.copy_path("{op}")
+    }
+
+    // Where the copy called `name`, in lowercase letters and digits, goes.
+    fn copy_path(mut self, name: String) -> String {
         if self.folder.is_empty() { return String() }
         if self.run.is_empty() { self.run = Uuid.random().simple() }
         self.hold()
-        return path.join(path.join(self.folder.copy(), self.run.copy()), "{op}.zip")
+        return path.join(path.join(self.folder.copy(), self.run.copy()), "{name}.zip")
     }
 
     /// Takes the lock on this run's folder, where it has one and the lock isn't held.
@@ -217,8 +253,14 @@ impl PackTable {
     }
 
     /// Lets go of this run's folder and its copies, which the process a hot restart started has
-    /// taken over, so what this one still does as it ends removes none of them.
+    /// taken over, so what this one still does as it ends removes none of them. The plugins' assets
+    /// aren't among those, and with nothing else in it the folder goes too.
     pub fn hand_over(mut self) {
+        self.drop_assets()
+        if self.packs.is_empty() {
+            self.clear()
+            return
+        }
         self.packs.clear()
         self.changed()
         self.run = String()
@@ -227,6 +269,7 @@ impl PackTable {
 
     /// Removes this run's folder and all its copies, as the server stops for good.
     pub fn clear(mut self) {
+        self.assets = none
         self.packs.clear()
         self.changed()
         if self.folder.is_empty() or self.run.is_empty() { return }
@@ -521,8 +564,12 @@ fn with_slash(text: String) -> String {
 /// plain host name or address. Whatever a client sends ends up in a link other people may see, so
 /// only letters, digits, `-`, `_` and `.` pass, or an IPv6 address, which gets its brackets.
 pub fn plain_host(typed: String) -> String? {
-    // A mod's or a proxy's marks come after a NUL.
-    var host = if let end = typed.find("\u{0}") { typed[..end].copy() } else { typed.copy() }
+    // A mod's or a proxy's marks come after a NUL, and what the game's own client adds since 26.4
+    // after a `?`, such as the address whose SRV record named this one.
+    var host = typed.copy()
+    for mark in ["\u{0}", "?"] {
+        if let end = host.find(mark) { host = host[..end].copy() }
+    }
     let bracketed = host.starts_with("[") and host.ends_with("]")
     if bracketed { host = host[1..host.len() - 1].copy() }
     if bracketed or host.contains(":") {
@@ -558,13 +605,15 @@ fn a_typed_host_is_made_plain_or_refused() {
         ("play.example.com", "play.example.com"), ("Play.Example.COM.", "play.example.com"), ("localhost", "localhost"),
         ("192.0.2.1", "192.0.2.1"), ("my_server.example", "my_server.example"), ("play.example.com\u{0}FML3\u{0}", "play.example.com"),
         ("play.example.com.\u{0}FORGE", "play.example.com"), ("2001:DB8::1", "[2001:db8::1]"), ("[2001:db8::1]", "[2001:db8::1]"),
-        ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+        ("xn--bcher-kva.example", "xn--bcher-kva.example"), ("node1.example.com.?_o=play.example.com%3A25565", "node1.example.com"),
+        ("play.example.com?_id=a\u{0}FML3\u{0}", "play.example.com"), ("play.example.com\u{0}FML3\u{0}?_id=a", "play.example.com"),
+        ("[2001:db8::1]?_id=a", "[2001:db8::1]"),
     ] {
         assert(plain_host(String(typed)) == some(String(plain)), "{typed}: {plain_host(String(typed)) ?? String("refused")}")
     }
     for typed in [
-        "", ".", "a..b", "-a.example", "a-.example", "a b", "a/b", "a?b", "a#b", "a@b", "a\\b", "a\r\nb", "a%0d", "é.example", "fe80::1%eth0", "a:b", "[a]",
-        "\u{0}FML", "<script>", "a\"b", "a'b", "a;b",
+        "", ".", "a..b", "-a.example", "a-.example", "a b", "a/b", "a#b", "a@b", "a\\b", "a\r\nb", "a%0d", "é.example", "fe80::1%eth0", "a:b", "[a]",
+        "\u{0}FML", "?_o=a", "<script>", "a\"b", "a'b", "a;b",
     ] {
         assert(plain_host(String(typed)) == none, "{typed}: {plain_host(String(typed)) ?? String()}")
     }

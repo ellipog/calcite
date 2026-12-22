@@ -28,13 +28,84 @@ import std.bytes.{i32_be, put_u32_le, u16_be}
 import std.nbt.{Tag, decode_any, decode_named, encode_any}
 import std.toml.{Toml, parse as toml_parse, write as toml_write}
 
-/// Builds an inline virtual dialog with literal text and optional text inputs.
+/// Builds a vanilla particle with its options, for `particle_show`.
+pub struct Particle {
+    /// The particle's `type` and options, named as in `/particle`.
+    pub options: LinkedMap<String, Tag>
+}
+
+impl Particle {
+    /// The particle type `name`, such as `minecraft:flame`. `set` gives it options.
+    pub fn of(name: String) -> Particle {
+        var m = LinkedMap<String, Tag>()
+        m.insert("type", Tag.String(name.copy()))
+        return Particle { options: m }
+    }
+
+    /// Dust of the color `0xRRGGBB`, at a `scale` from 0.01 to 4.
+    pub fn dust(color: u32, scale: f32 = 1.0) -> Particle {
+        var p = Particle.of("minecraft:dust")
+        p.set("color", Tag.Int(i32.wrap(color)))
+        p.set("scale", Tag.Float(scale))
+        return p
+    }
+
+    /// Dust that fades from one color to another.
+    pub fn dust_transition(from: u32, to: u32, scale: f32 = 1.0) -> Particle {
+        var p = Particle.of("minecraft:dust_color_transition")
+        p.set("from_color", Tag.Int(i32.wrap(from)))
+        p.set("to_color", Tag.Int(i32.wrap(to)))
+        p.set("scale", Tag.Float(scale))
+        return p
+    }
+
+    /// Bits of a block, `state` as `block_state_name` gives it, such as `minecraft:oak_log[axis=x]`.
+    /// `name` is `minecraft:block`, `block_marker`, `falling_dust`, `dust_pillar` or
+    /// `block_crumble`.
+    pub fn block(state: String, name: String = "minecraft:block") -> Particle {
+        let (id, rest) = state.split_once("[") ?? (state.copy(), String())
+        var held = LinkedMap<String, Tag>()
+        held.insert("id", Tag.String(id.copy()))
+        var properties = LinkedMap<String, Tag>()
+        for part in rest.trim_suffix("]").split(",") {
+            if let (key, value) = part.split_once("=") { properties.insert(key.copy(), Tag.String(value.copy())) }
+        }
+        if not properties.is_empty() { held.insert("properties", Tag.Compound(properties)) }
+        var p = Particle.of(name)
+        p.set("block_state", Tag.Compound(held))
+        return p
+    }
+
+    /// Bits of an item, a `stack` as `item_make` gives it. Returns `bad_layout` if it isn't one.
+    pub fn item(stack: List<u8>) -> Particle ! AbiError {
+        var p = Particle.of("minecraft:item")
+        p.set("item", try stack_tag(stack))
+        return p
+    }
+
+    /// Sets the option `name`, as `/particle` names it.
+    pub fn set(mut self, name: String, value: own Tag) {
+        self.options.insert(name.copy(), value)
+    }
+
+    /// The particle as `particle_show` takes it.
+    pub fn bytes(self) -> List<u8> {
+        return to_bytes(Tag.Compound(self.options.copy()))
+    }
+}
+
+/// Builds an inline virtual dialog with literal text, inputs and items.
 pub struct Dialog {
     pub title: String
     pub message: String = ""
     pub buttons: List<String>
+    /// Text boxes by name, each its label, which come before the inputs the methods add.
     pub fields: LinkedMap<String, String> = LinkedMap<String, String>()
     pub kind: String = "multi_action"
+    /// What `paragraph` and `item` added, shown under the message.
+    pub body: List<Tag> = List<Tag>()
+    /// What `text`, `checkbox`, `choice` and `number` added.
+    pub inputs: List<Tag> = List<Tag>()
 }
 
 impl Dialog {
@@ -48,30 +119,121 @@ impl Dialog {
         return Dialog { title: title.copy(), message: message.copy(), buttons: [yes.copy(), no.copy()], kind: "confirmation" }
     }
 
+    /// Adds a text box holding up to `max_length` characters on `lines` lines. In a box of several,
+    /// wrapped text counts as lines too, about 32 characters each, and an `initial` text that needs
+    /// more than the box has leaves it empty. The answer has its text in `fields`.
+    pub fn text(mut self, name: String, label: String, max_length: i32 = 32, lines: i32 = 1, initial: String = "") {
+        var m = dialog_input("text", name, label)
+        m.insert("max_length", Tag.Int(max_length))
+        m.insert("lines", Tag.Int(lines))
+        m.insert("initial", Tag.String(initial.copy()))
+        self.inputs.push(Tag.Compound(m))
+    }
+
+    /// Adds a checkbox. The answer has whether it was ticked in `flags`.
+    pub fn checkbox(mut self, name: String, label: String, initial: bool = false) {
+        var m = dialog_input("checkbox", name, label)
+        m.insert("initial", flag_tag(initial))
+        self.inputs.push(Tag.Compound(m))
+    }
+
+    /// Adds a choice between `options`, each an ID and its label, starting on `initial` or the
+    /// first. The answer has the chosen ID in `fields`.
+    pub fn choice(mut self, name: String, label: String, options: LinkedMap<String, String>, initial: String = "") {
+        var m = dialog_input("choice", name, label)
+        var list = List<Tag>()
+        for (id, text) in options {
+            var option = LinkedMap<String, Tag>()
+            option.insert("id", Tag.String(id.copy()))
+            option.insert("label", Tag.String(text.copy()))
+            list.push(Tag.Compound(option))
+        }
+        m.insert("options", Tag.List(list))
+        if not initial.is_empty() { m.insert("initial", Tag.String(initial.copy())) }
+        self.inputs.push(Tag.Compound(m))
+    }
+
+    /// Adds a slider from `start` to `end`, starting on `initial` or `start`. With a `step` it
+    /// stops at every step from where it starts, so on `end` only if that's a whole number of steps
+    /// away. The answer has its number in `numbers`.
+    pub fn number(mut self, name: String, label: String, start: f32, end: f32, step: f32 = 0.0, initial: f32? = none) {
+        var m = dialog_input("number", name, label)
+        m.insert("start", Tag.Float(start))
+        m.insert("end", Tag.Float(end))
+        if step != 0.0f32 { m.insert("step", Tag.Float(step)) }
+        if let first = initial { m.insert("initial", Tag.Float(first)) }
+        self.inputs.push(Tag.Compound(m))
+    }
+
+    /// Adds a paragraph under the message.
+    pub fn paragraph(mut self, text: String) {
+        var m = LinkedMap<String, Tag>()
+        m.insert("text", Tag.String(text.copy()))
+        self.body.push(Tag.Compound(m))
+    }
+
+    /// Adds an item under the message, a `stack` as `item_make` gives it, with `description` beside
+    /// it. `tooltip` shows its tooltip on hover, `decorations` its count and damage bar. Returns
+    /// `bad_layout` if `stack` is no stack, as an empty slot's is.
+    pub fn item(mut self, stack: List<u8>, description: String = "", tooltip: bool = true, decorations: bool = true) ! AbiError {
+        var m = LinkedMap<String, Tag>()
+        m.insert("item", try stack_tag(stack))
+        if not description.is_empty() { m.insert("description", Tag.String(description.copy())) }
+        m.insert("tooltip", flag_tag(tooltip))
+        m.insert("decorations", flag_tag(decorations))
+        self.body.push(Tag.Compound(m))
+    }
+
     /// The spec for virtual_create or virtual_update with VIRTUAL_KIND_DIALOG.
     pub fn spec(self) -> List<u8> {
         var m = LinkedMap<String, Tag>()
         if self.kind != "multi_action" { m.insert("kind", Tag.String(self.kind.copy())) }
         m.insert("title", Tag.String(self.title.copy()))
         if not self.message.is_empty() { m.insert("message", Tag.String(self.message.copy())) }
+        if not self.body.is_empty() { m.insert("body", Tag.List(self.body.copy())) }
         var buttons = List<Tag>()
         for text in self.buttons { buttons.push(Tag.String(text.copy())) }
         m.insert("buttons", Tag.List(buttons))
         var fields = LinkedMap<String, Tag>()
         for (key, text) in self.fields { fields.insert(key.copy(), Tag.String(text.copy())) }
         m.insert("fields", Tag.Compound(fields))
+        if not self.inputs.is_empty() { m.insert("inputs", Tag.List(self.inputs.copy())) }
         var bytes = List<u8>()
         encode_any(Tag.Compound(m), mut bytes)
         return bytes
     }
 }
 
-/// One answer to a virtual dialog. Field values come from the client.
+fn dialog_input(kind: str, name: String, label: String) -> LinkedMap<String, Tag> {
+    var m = LinkedMap<String, Tag>()
+    m.insert("kind", Tag.String(String(kind)))
+    m.insert("name", Tag.String(name.copy()))
+    m.insert("label", Tag.String(label.copy()))
+    return m
+}
+
+// The stack in `stack`, or `bad_layout` where it's no stack.
+fn stack_tag(stack: List<u8>) -> Tag ! AbiError {
+    let tag = try one_tag(stack)
+    let Tag.Compound(_) = tag else fail AbiError { code: STATUS_BAD_LAYOUT }
+    return tag
+}
+
+fn flag_tag(on: bool) -> Tag {
+    return Tag.Byte(if on { 1i8 } else { 0i8 })
+}
+
+/// One answer to a virtual dialog. The values come from the client, which can only give one the
+/// dialog has: `fields` has the text of each text box and the ID each choice is on, `flags`
+/// whether each checkbox is ticked and `numbers` where each slider is, all by the input's name.
+/// Don't trust what a text says: it can have characters nobody can type in the box, such as `§`.
 pub struct DialogAnswer {
     pub object: VirtualObject
     pub player: Player
     pub button: i32
     pub fields: LinkedMap<String, String>
+    pub flags: LinkedMap<String, bool> = LinkedMap<String, bool>()
+    pub numbers: LinkedMap<String, f32> = LinkedMap<String, f32>()
 }
 
 pub fn dialog_answer(target: u64, data: List<u8>) -> DialogAnswer ! AbiError {
@@ -85,12 +247,16 @@ pub fn dialog_answer(target: u64, data: List<u8>) -> DialogAnswer ! AbiError {
     let Tag.Long(player) = m.find("player") else fail bad
     let Tag.Int(button) = m.find("button") else fail bad
     let Tag.Compound(tags) = m.find("fields") else fail bad
-    var fields = LinkedMap<String, String>()
+    var answer = DialogAnswer { object: VirtualObject { raw: target }, player: Player { raw: u64.wrap(player) }, button: button, fields: LinkedMap<String, String>() }
     for (key, tag) in tags {
-        let Tag.String(value) = tag else fail bad
-        fields.insert(key.copy(), value.copy())
+        match tag {
+            Tag.String(value) => answer.fields.insert(key.copy(), value.copy()),
+            Tag.Byte(value) => answer.flags.insert(key.copy(), value != 0i8),
+            Tag.Float(value) => answer.numbers.insert(key.copy(), value),
+            _ => fail bad,
+        }
     }
-    return DialogAnswer { object: VirtualObject { raw: target }, player: Player { raw: u64.wrap(player) }, button: button, fields: fields }
+    return answer
 }
 
 /// The key a stored record keeps its version under.

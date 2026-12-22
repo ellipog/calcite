@@ -516,7 +516,7 @@ Returns 0 on success.
 
 ## player_particles
 
-Sends particles only to this player in the calling region, without a server-side distance check. Particle types that need options return `unsupported`.
+Sends particles only to this player in the calling region, without a server-side distance check. Particle types with options return `unsupported`: show those with `particle_show`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1163,7 +1163,7 @@ Whether a player has been on this server before, online or not: they have saved 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.16 | server | none | `core` | version-resilient |
+| 281 | 1.19 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ A player's operator level, online or not.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.16 | region, global, server | none | `core` | version-resilient |
+| 295 | 1.19 | region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1199,7 +1199,7 @@ Plays a sound to one player, named as `/playsound` names it, so one that only a 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.16 | region, server | none | `core` | version-resilient |
+| 296 | 1.19 | region, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);

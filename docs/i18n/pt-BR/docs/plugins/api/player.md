@@ -516,7 +516,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## player_particles
 
-Envia partículas somente a este jogador na região que faz a chamada, sem verificar a distância no servidor. Tipos de partícula que exigem opções retornam `unsupported`.
+Envia partículas somente a este jogador na região que faz a chamada, sem verificar a distância no servidor. Tipos de partícula com opções retornam `unsupported`: mostre-os com `particle_show`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1163,7 +1163,7 @@ Informa se um jogador já esteve neste servidor, online ou não: ele tem dados s
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.16 | server | nenhuma | `core` | independente da versão do protocolo |
+| 281 | 1.19 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ O nível de operador de um jogador, online ou não.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.16 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
+| 295 | 1.19 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1199,7 +1199,7 @@ Toca um som para um jogador, com o nome usado em `/playsound`, então um som que
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.16 | region, server | nenhuma | `core` | independente da versão do protocolo |
+| 296 | 1.19 | region, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);

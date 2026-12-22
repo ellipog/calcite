@@ -367,8 +367,88 @@ fn entity_probe_does_not_cover_a_held_replacement() {
     }
 }
 
+// The rescue journal's question about a full save, where a write of it was replaced by one held for a
+// later batch: answered once that one's on the disk, so the prune is late rather than skipped, and with
+// a no where its batch failed, so nothing waits for good (CAL-2862).
+fn entity_prune_probe_waits_for_a_held_replacement() {
+    let base = "{WORLDS}/cal-2862-held-replacement"
+    fresh(base.copy())
+    let net = Net.new()!
+    var jobs = EntityJobs.new(base.copy(), Compression.Deflate, net.waker()!, false)
+    var gate = jobs.gate()
+    let same = ChunkPos { x: 0, z: 0 }
+    let first = write_entities(same, some([nbt_compound([("id", Tag.Str(String("minecraft:item")))])]))
+    let latest = write_entities(same, some([nbt_compound([("id", Tag.Str(String("minecraft:armor_stand")))])]))
+    let newest = write_entities(same, some([nbt_compound([("id", Tag.Str(String("minecraft:pig")))])]))
+    jobs.write_gated(same, first, 10u64, 1u64)
+    var asked_before = jobs.prune_probe_at(1u64) ?? panic("expected the first probe")
+    jobs.write_gated(same, latest.copy(), 20u64, 2u64)
+    gate.durable(1u64)
+    var asked_after = jobs.prune_probe_at(1u64) ?? panic("expected a probe at the durable sequence")
+    // The thread answers in turn, so once this one's answered it has been through both.
+    var turn = jobs.flush_probe_at(1u64) ?? panic("expected a probe that doesn't wait")
+    assert(unsafe { turn.wait_for(2_000_000_000u64) } == some(false), "a probe that doesn't wait covered a held replacement")
+    assert(asked_before.next() == none and asked_after.next() == none, "a prune's probe was answered while the replacement was held")
+    assert(saved_snbt(base.copy(), same) == "none", "the held replacement reached disk")
+    gate.durable(2u64)
+    assert(unsafe { asked_before.wait_for(2_000_000_000u64) } == some(true), "a prune's probe asked before the batch wasn't answered once the replacement was durable")
+    assert(unsafe { asked_after.wait_for(2_000_000_000u64) } == some(true), "a prune's probe asked after the batch wasn't answered once the replacement was durable")
+    assert(saved_snbt(base.copy(), same).contains("minecraft:armor_stand"), "a prune's probe was answered before the replacement was written")
+
+    // Replaced again, by a write whose batch fails: no later batch lets it out, so the answer's no.
+    jobs.write_gated(same, latest, 30u64, 3u64)
+    jobs.write_gated(same, newest, 40u64, 4u64)
+    gate.durable(3u64)
+    var lost = jobs.prune_probe_at(3u64) ?? panic("expected a probe before the failure")
+    var again = jobs.flush_probe_at(3u64) ?? panic("expected a second probe that doesn't wait")
+    assert(unsafe { again.wait_for(2_000_000_000u64) } == some(false) and lost.next() == none, "a prune's probe was answered before its replacement's batch was")
+    gate.failed(4u64)
+    assert(unsafe { lost.wait_for(2_000_000_000u64) } == some(false), "a prune's probe waits for a batch that failed")
+    var late = jobs.prune_probe_at(3u64) ?? panic("expected a probe after the failure")
+    assert(unsafe { late.wait_for(2_000_000_000u64) } == some(false), "a prune's probe asked after the failure waits for good")
+    jobs.close()
+    var events = List<Event>()
+    while jobs.closing() > 0 {
+        _ = jobs.take_done()
+        if jobs.closing() > 0 { net.poll(5, mut events) }
+    }
+}
+
+// What a prune's question that's still kept is told as a hot restart hands the files over and as the
+// server stops: the thread answers it then, so nothing waits for an answer that can't come (CAL-2862).
+@test
+fn entity_kept_prune_probe_is_answered_at_a_seal_and_a_close() {
+    let base = "{WORLDS}/cal-2862-kept-probe"
+    fresh(base.copy())
+    let net = Net.new()!
+    var jobs = EntityJobs.new(base.copy(), Compression.Deflate, net.waker()!, false)
+    var gate = jobs.gate()
+    let same = ChunkPos { x: 0, z: 0 }
+    let first = write_entities(same, some([nbt_compound([("id", Tag.Str(String("minecraft:item")))])]))
+    let latest = write_entities(same, some([nbt_compound([("id", Tag.Str(String("minecraft:armor_stand")))])]))
+    jobs.write_gated(same, first, 10u64, 1u64)
+    jobs.write_gated(same, latest, 20u64, 2u64)
+    gate.durable(1u64)
+    var sealed = jobs.prune_probe_at(1u64) ?? panic("expected a probe before the seal")
+    _ = jobs.seal()
+    assert(sealed.next() == some(false), "a seal left a kept question unanswered, or said yes to it with the replacement held")
+    assert(saved_snbt(base.copy(), same) == "none", "a seal wrote the held replacement")
+    jobs.unseal()
+    var closed = jobs.prune_probe_at(1u64) ?? panic("expected a probe before the close")
+    jobs.close()
+    assert(unsafe { closed.wait_for(2_000_000_000u64) } == some(true), "a close left a kept question unanswered, or said no to it")
+    assert(saved_snbt(base.copy(), same).contains("minecraft:armor_stand"), "a close answered before the replacement was written")
+    var events = List<Event>()
+    while jobs.closing() > 0 {
+        _ = jobs.take_done()
+        if jobs.closing() > 0 { net.poll(5, mut events) }
+    }
+}
+
 pub fn main() {
     entity_probe_does_not_cover_a_held_replacement()
+    entity_prune_probe_waits_for_a_held_replacement()
+    entity_kept_prune_probe_is_answered_at_a_seal_and_a_close()
     unstarted_entity_gate_coalesces_notifications()
     entity_close_flushes_held_gated_writes()
     entity_io_journal_pending_atomic_single_frame()

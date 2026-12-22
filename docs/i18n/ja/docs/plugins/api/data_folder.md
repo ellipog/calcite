@@ -15,7 +15,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 282 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_folder_read(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -33,7 +33,7 @@ int32_t calcite_v1_data_folder_read(uint64_t ctx, const uint8_t* path_ptr, size_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 283 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_folder_write(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
@@ -52,7 +52,7 @@ int32_t calcite_v1_data_folder_write(uint64_t ctx, const uint8_t* path_ptr, size
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 284 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_folder_append(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
@@ -71,7 +71,7 @@ int32_t calcite_v1_data_folder_append(uint64_t ctx, const uint8_t* path_ptr, siz
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 285 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -89,7 +89,7 @@ int32_t calcite_v1_data_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 286 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -107,7 +107,7 @@ int32_t calcite_v1_data_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 287 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_folder_make(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
@@ -125,7 +125,7 @@ int32_t calcite_v1_data_folder_make(uint64_t ctx, const uint8_t* path_ptr, size_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 288 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_folder_remove(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
@@ -143,7 +143,7 @@ int32_t calcite_v1_data_folder_remove(uint64_t ctx, const uint8_t* path_ptr, siz
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 289 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

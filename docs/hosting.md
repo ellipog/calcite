@@ -130,7 +130,7 @@ These tell clients nothing and apply from the new process's start: `allow-flight
 | --- | --- |
 | `network-compression-threshold` | Each keeps the threshold it was given |
 | `enforce-secure-profile` | Each keeps what its login said, and its chat is checked by that |
-| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `accepts-transfers` | Nothing: they're past their login |
+| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | Nothing: they're past their login |
 | `max-players` | Nobody connected is sent away |
 | `white-list`, `enforce-whitelist` | Nobody connected is sent away |
 | `gamemode`, `force-gamemode` | Nothing: they apply as players join |
@@ -318,7 +318,7 @@ Every quarter second, at the end of a tick, the server writes what changed to `r
 - every chunk changed in play: blocks placed or broken, chests and other block entities changed;
 - the entities around each player, those that moved from one chunk to another, and every loaded entity every 10 seconds.
 
-Each write is one batch with a checksum, synced to the disk. Because a player and the chest or the dropped items they handed items to are in the same batch, a crash brings them back together. Every normal save of a player or the world's data goes into the journal before it reaches its file, and each dimension's entity saves are logged to a journal of their own first, so the journal is never older than the world. The world folder itself is written exactly as vanilla writes it. A clean stop removes the journal, and so does a hot restart once its save is on the disk.
+Each write is one batch with a checksum, synced to the disk. Because a player and the chest or the dropped items they handed items to are in the same batch, a crash brings them back together. Every normal save of a player or the world's data goes into the journal before it reaches its file, and each dimension's entity saves are logged to a journal of their own first, so the journal is never older than the world. The world folder itself is written exactly as vanilla writes it. A clean stop removes the journal, and so does a hot restart once its save is on the disk. If anything couldn't be saved, the stop keeps the journal and says so in the log, and the next start recovers from it.
 
 The next start, before the world is read, puts the journal back into the world if every batch in it reads back cleanly: the checksums, every file and chunk parsing, each player's file being theirs, each chunk being where it says, this server's data version, and the world's `level.dat` being one the journal saw, so a world restored from a backup isn't written over. A last batch that the crash cut off is left out. If anything fails, and no earlier start had begun applying the journal (below), the whole journal is moved to `rescue/<level-name>/refused-<time>/`, an error is logged, and the server starts from the world as it was last saved. Files and region files the journal replaces are copied to `rescue/<level-name>/applied-<time>/replaced/` first, and the last 3 applied journals are kept. Chunks come back without their light, which is worked out again as they load. The log says what came back:
 

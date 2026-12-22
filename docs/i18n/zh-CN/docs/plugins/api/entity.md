@@ -342,7 +342,7 @@ int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 276 | 1.16 | region, server | 无 | `core` | 不绑定协议版本 |
+| 279 | 1.19 | region, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
@@ -360,7 +360,7 @@ int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.16 | server | 无 | `core` | 不绑定协议版本 |
+| 280 | 1.19 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);

@@ -5,7 +5,10 @@ module test.plugin_directory_catalog
 // listings the site reads.
 
 import directory.key_lists.{signed_list}
+import directory.logins.{Logins}
 import directory.online_key.{OnlineKey}
+import directory.sessions.{ServiceDb}
+import directory.settings.{Account}
 import plugin.directory_canonical.{canonical, parse_strict}
 import plugin.directory_handover.{Owner}
 import plugin.directory_index.{Directory, Seen, verify_text}
@@ -14,6 +17,7 @@ import plugin.directory_sign.{DocType, INDEX_LIFETIME_MAX}
 import plugin.directory_store.{ACTIVITY_DAYS, CiSource, DAY_COUNT_MAX, DirectoryStore, INDEX_ISSUED_AHEAD_MAX, ReleasePin, Source, Staged, StoreError, trend_score, unix_day}
 import server.i18n.{Locale}
 import std.fs.{is_file, make_dir_all, remove_dir_all, temp_dir}
+import std.json
 import std.json.{Json}
 import std.sqlite.{Database, Value}
 import test.support.directory_uploads.{DIRECTORY, NOW, ROOT_ID, account, admin, ci_run, described_upload, inspected, key, key_list, loaded, native_upload, online, port_upload, refusal, root, stage_from, staged, unlisted, upload}
@@ -242,6 +246,117 @@ fn signing() {
     remove_dir_all(dir)!
 }
 
+// The creator `entry` names, as JSON, or "" when it names none.
+fn creator_in(entry: Json) -> String {
+    return if let c = entry.get(String("creator")) { "{c}" } else { String() }
+}
+
+// The creators of the releases of `id`, newest first.
+fn creators_of(store: DirectoryStore, id: str) -> List<String> {
+    var out = List<String>()
+    for l in store.listing(id)! { out.push(creator_in(l.entry)) }
+    return out
+}
+
+// `who`'s creator with `names` beside their account, as the entry has it.
+fn named(who: Owner, names: str) -> String {
+    return #"{"account_id":"#{who.account}"#{names},"provider":"github"}"#
+}
+
+// An entry names its creator as the directory knows them when it signs it: by their account, the
+// login they last signed in with, and the name on their profile (CAL-2694). It keeps that when
+// they rename themselves, when the ID gets another owner and when another key signs it.
+fn creators() {
+    let dir = temp_dir()!
+    make_dir_all("{dir}/keys")!
+    let signer = loaded("{dir}/keys", 7, "online-1", key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)]), NOW)
+    let people = ServiceDb.open("{dir}/service.sqlite")!
+    var store = DirectoryStore.open("{dir}/store")!
+    let ada = Account { provider: alice().provider, account: alice().account }
+    var published: i64 = 0
+    // Without the logins an entry has no creator, and without one for the publisher only their
+    // account, whatever their profile says.
+    store.set_creator_profile(alice(), json.parse(String(#"{"name":"Ada","bio":""}"#))!, NOW)!
+    for (version, step) in [("1.0.0", "no logins"), ("1.1.0", "no login"), ("1.2.0", "a login and a name"), ("1.3.0", "both renamed"), ("1.4.0", "no name")] {
+        match version {
+            "1.1.0" => { store.logins = some(Logins.open("{dir}/service.sqlite")!) },
+            "1.2.0" => { people.set_login(ada, String("ada-l"))! },
+            "1.3.0" => {
+                people.set_login(ada, String("countess"))!
+                store.set_creator_profile(alice(), json.parse(String(#"{"name":"Ada (Lovelace)","bio":""}"#))!, NOW)!
+            },
+            "1.4.0" => { store.set_creator_profile(alice(), json.parse(String(#"{"name":"","bio":""}"#))!, NOW)! },
+            _ => {},
+        }
+        let r = staged(store, upload("sample", version, step), alice())
+        published += 1
+        check(approve(store, r) and store.publish(r.sha256, signer, NOW + published)!, "publish with {step}")
+    }
+    var want = [
+        named(alice(), #","login":"countess""#), named(alice(), #","login":"countess","name":"Ada (Lovelace)""#),
+        named(alice(), #","login":"ada-l","name":"Ada""#), named(alice(), ""), String(),
+    ].to_list()
+    check(creators_of(store, "sample") == want, "each as it was then: {creators_of(store, "sample")}")
+
+    // Another creator can take the same name, and the login the first one gave up. The account
+    // tells them apart.
+    people.set_login(Account { provider: bob().provider, account: bob().account }, String("ada-l"))!
+    store.set_creator_profile(bob(), json.parse(String(#"{"name":"Ada","bio":""}"#))!, NOW)!
+    let other = staged(store, upload("another", "1.0.0", "bob's"), bob())
+    check(approve(store, other) and store.publish(other.sha256, signer, NOW + 10)!, "publish another's")
+    let theirs = [named(bob(), #","login":"ada-l","name":"Ada""#)].to_list()
+    check(creators_of(store, "another") == theirs, "its creator: {creators_of(store, "another")}")
+
+    // Nothing is signed while the logins can't be read, or with a login no client takes, and
+    // publishing again is all it needs then. Runs of spaces in the name are one space.
+    let held = staged(store, upload("sample", "1.5.0", "a retry"), alice())
+    check(approve(store, held), "approve the one to retry")
+    let raw = Database.open("{dir}/service.sqlite")!
+    _ = raw.execute("ALTER TABLE logins RENAME TO away", [])!
+    check(match store.publish(held.sha256, signer, NOW + 11) { ok(_) => false, err(_) => true }, "a publish without the logins")
+    _ = raw.execute("ALTER TABLE away RENAME TO logins", [])!
+    raw.close()!
+    people.set_login(ada, String("ada--l"))!
+    check(match store.publish(held.sha256, signer, NOW + 11) { ok(_) => false, err(_) => true }, "a publish with a login GitHub doesn't give")
+    check(creators_of(store, "sample") == want, "neither is listed")
+    people.set_login(ada, String("countess"))!
+    store.set_creator_profile(alice(), json.parse(String(#"{"name":"Ada   (ada-l) 　  ⠀⠀.","bio":""}"#))!, NOW)!
+    check(store.publish(held.sha256, signer, NOW + 11)!, "the publish again")
+    want.insert(0, named(alice(), #","login":"countess","name":"Ada (ada-l) .""#))
+    check(creators_of(store, "sample") == want, "signed with the login there now: {creators_of(store, "sample")}")
+
+    // An upload from a repository of someone else's that the owner listed is the owner's.
+    check(store.set_ci_repositories("sample", alice(), [77])!, "the owner lists bob's repository")
+    let from_ci = match stage_from(store, upload("sample", "1.6.0", "bob's CI"), bob(), ci_run(77, bob(), "creator")) {
+        Staged.Accepted(r) => r,
+        Staged.Refused(why) => panic("refused: {why}"),
+    }
+    check(approve(store, from_ci) and store.publish(from_ci.sha256, signer, NOW + 12)!, "publish bob's CI upload")
+    want.insert(0, want[0].copy())
+    check(creators_of(store, "sample") == want, "the owner's: {creators_of(store, "sample")}")
+
+    // After a hand-over the next release has the new owner, also when its bytes were approved for
+    // the old one.
+    let waiting = upload("sample", "1.7.0", "approved for alice")
+    check(approve(store, staged(store, waiting, alice())), "approve one before the hand-over")
+    check(store.offer_handover("sample", alice(), bob(), NOW + 13)! and store.accept_handover("sample", bob(), signer, NOW + 14)!, "the hand-over")
+    check(store.publish(staged(store, waiting, bob()).sha256, signer, NOW + 15)!, "publish it for bob")
+    want.insert(0, theirs[0].copy())
+    check(creators_of(store, "sample") == want, "only the last is bob's: {creators_of(store, "sample")}")
+
+    // Another key signs what was signed before.
+    check(store.resign(unlisted(8, "online-2"), NOW + 20)! == 9 and creators_of(store, "sample") == want, "the same after another key signs them")
+    store.close()!
+
+    // It's signed once, so publishing again changes nothing either.
+    let again = DirectoryStore.open("{dir}/store")!
+    check(again.publish(other.sha256, signer, NOW + 30)! and creators_of(again, "another") == theirs, "the same after a second publish")
+    again.close()!
+    people.close()!
+    check(match Logins.open("{dir}/none.sqlite") { ok(_) => false, err(_) => true }, "no logins to open")
+    remove_dir_all(dir)!
+}
+
 fn legacy_grants(doc: Json) -> Json {
     let Json.Object(fields) = doc else panic("expected entry object")
     var old = fields.copy()
@@ -384,6 +499,41 @@ fn issue_times() {
     remove_dir_all(dir)!
 }
 
+// After a rollback fails, the catalog saves and signs nothing until it's mended. Whatever it said
+// it saved would go with the transaction that's still open, and so would the sequence of an index,
+// which the next one would then have too (CAL-2816).
+fn failed_rollback() {
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)])
+    let signer = loaded(keys, 7, "online-1", list.copy(), NOW)
+    var store = DirectoryStore.open("{dir}/store")!
+    let r = staged(store, upload("sample", "1.0.0", "kept"), alice())
+    check(approve(store, r) and store.publish(r.sha256, signer, NOW)!, "published")
+    let before = match verify_text(trusting(1), list.copy(), store.sign_index(signer, NOW, 3600)!, NOW, Seen()) {
+        ok(i) => i,
+        err(e) => panic("the index before: {e.describe()}"),
+    }
+    store.jam()!
+    check(match store.sign_index(signer, NOW, 3600) { err(StoreError.Catalog(_)) => true, _ => false }, "no index is signed")
+    check(match store.revoke(r.sha256, admin(), none, NOW) { err(StoreError.Catalog(_)) => true, _ => false }, "a revoke isn't saved, and says so")
+    check(match store.take_down(r.sha256, admin(), String("Malware"), NOW) { err(StoreError.Catalog(_)) => true, _ => false }, "nor is a takedown")
+
+    store.mend()
+    let after = match verify_text(trusting(1), list, store.sign_index(signer, NOW, 3600)!, NOW, before.seen.copy()) {
+        ok(i) => i,
+        err(e) => panic("the index after: {e.describe()}"),
+    }
+    check(after.sequence == before.sequence + 1 and after.release_count() == 1, "the next index lists the release, which the failed transaction had hidden")
+    check(store.revoke(r.sha256, admin(), none, NOW + 1)!, "a revoke")
+    store.close()!
+    let again = DirectoryStore.open("{dir}/store")!
+    check((again.details(r.sha256)! ?? panic("no release")).revoked_at == some(NOW + 1), "is saved")
+    again.close()!
+    remove_dir_all(dir)!
+}
+
 // The store signs an entry only when no build's badge in it is stronger than the one inspection
 // gives the staged bytes, whatever the catalog's draft says (CAL-1837).
 fn stronger_badges() {
@@ -481,10 +631,12 @@ pub fn main() {
     ci_uploads()
     queue()
     signing()
+    creators()
     saved_owner_grants()
     signing_times()
     entry_members_checked()
     issue_times()
+    failed_rollback()
     stronger_badges()
     pages_and_downloads()
     visits()

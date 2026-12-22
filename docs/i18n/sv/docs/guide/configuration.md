@@ -87,6 +87,10 @@ Spelarna får veta det vanilla berättar för dem: att de är bannlysta, varför
 
 Vanilla låter en adress försöka logga in hur ofta den vill. På en offentlig server avvisar `login-throttle=4000` i `calcite.properties` ett försök från en adress som försökte för mindre än 4 sekunder sedan, och ber spelaren vänta en stund.
 
+En adress kan också ha högst 32 öppna anslutningar där spelaren inte har gått med än, även förfrågningar från serverlistan. Fler än så stängs direkt, och loggen nämner det högst en gång i minuten för varje adress. En IPv6-adress räknas ihop med resten av sitt /48-nät. Spelare som har gått med räknas inte, så hur många som helst kan spela från samma adress. `pending-connections-per-address` sätter gränsen, och `0` betyder ingen gräns, som i vanilla.
+
+`127.0.0.1` och adresserna i privata nätverk, även Tailscales `100.64.0.0/10`, har ingen gräns, eftersom en proxy eller tunnel som du själv kör kan ge alla spelare en sådan adress. Med `velocity-forwarding` på har ingen adress någon gräns. Om en proxy eller tunnel någon annanstans ger alla spelare en och samma publika adress bör du höja gränsen.
+
 ## Anti-xray {#anti-xray}
 
 En x-ray-klient ritar världen utan sten, så den visar varje malm och nedgrävd kista som servern skickar. Calcites anti-xray slutar skicka det som ingen spelare kan se. Det är av som standard och finns i lager, som var och ett slås på i `calcite.properties`. De övriga kräver `hide-ores=true`.
@@ -201,7 +205,7 @@ Wasmtime är ett delat bibliotek, skilt från pluginmanifestet. När den första
 
 Paket måste ha unika namn på posterna och rymmas inom 512 MiB både på disk och uppackade. Varje uppackad post får vara högst 128 MiB, eller 1 MiB för `plugin.toml`. En native plugin kan logga upp till 128 rader och 64 KiB per anrop, inklusive radbrytningar inuti meddelanden.
 
-De läses parallellt när servern startar och läses in i den ordning deras beroenden kräver, och konsolen säger hur lång tid var och en tog. Ett pluginanrop som får panik eller går över `plugin-tick-budget-ms` stoppas utan att servern stoppas, och lämnar en rapport i `crash-reports/plugin-<time>-<id>.txt`. Efter `plugin-fault-limit` sådana fel inom `plugin-fault-window-seconds` inaktiveras pluginen, och operatörerna får veta det i chatten. Med `plugin-fault-limit=0` inaktiveras ingen, och `fault-limit` i `plugins/capabilities.toml` sätter gränsen för en enda plugin ([Krascher](../plugins/capabilities-and-budgets.md#faults)).
+De läses parallellt när servern startar och läses in i den ordning deras beroenden kräver, och konsolen säger hur lång tid var och en tog. Ett pluginanrop som får panik eller går över `plugin-tick-budget-ms` stoppas utan att servern stoppas, och lämnar en rapport i `crash-reports/plugin-<time>-<id>.txt`. Efter `plugin-fault-limit` sådana fel inom `plugin-fault-window-seconds` inaktiveras pluginen, och operatörerna får veta det i chatten. Med `plugin-fault-limit=0` inaktiveras ingen, och `fault-limit` i `plugins/capabilities.toml` sätter gränsen för en enda plugin ([Krascher](../plugins/capabilities-and-budgets.md#faults)). Är det pluginen som styr behörigheterna som inaktiveras har bara operatörer på nivå 4 pluginernas behörigheter tills servern startas om. Sätt `plugin-permission-fallback=true` för att i stället följa varje behörighets standardvärde, vilket kan ge spelare några som de nekades.
 
 Budgetar räknar den CPU-tid som en plugins anrop tar på sin tråd, så tid som datorn lägger på annat arbete, som när den är överbelastad eller swappar, räknas inte mot pluginen. Vid fyra gånger budgeten i verklig tid, och aldrig mindre än 50 ms, har en plugin gått över den oavsett CPU-tid, vilket fångar en som sover eller väntar på ett lås eller I/O. Ett anrop som servern stoppar för att hålla sin egen tidsgräns för ticken, innan pluginens budget är slut, får sina effekter kastade men räknas inte som ett fel. `plugin-worldgen-budget-ms` (500 som standard) är budgeten för varje steg av en chunk som en plugin genererar.
 
@@ -229,24 +233,26 @@ Varken `--dev` eller `compile-source-plugins` ger förtroende. Calcite kontrolle
 
 ### Resurspaket för pluginer {#plugin-resource-packs}
 
-Pluginer kan ge spelarna resurspaket på två sätt.
+Pluginer kan ge spelarna resurspaket på två sätt. Spelarna laddar ner båda från spelets egen port, så du behöver inte ställa in något.
 
-**Paket som en plugin publicerar** medan servern körs laddas ner från spelets egen port, så du behöver inte ställa in något. Calcite har en kopia av varje paket i `cache/plugins/packs/` och tar bort den när pluginen drar tillbaka paketet eller slutar köras. Tar du bort en plugin blir inga kopior kvar. Skriver du pluginer, se [Resurspaket](../plugins/resource-packs.md). Två inställningar i `calcite.properties` gäller för de här paketen:
+**Paketet som görs av pluginernas `assets/`-mappar** erbjuds varje spelare som ansluter, separat från serverns `resource-pack`. Spelaren kan tacka nej. Calcite slår ihop `assets/` från aktiverade pluginers paket eller källmappar. Om två pluginer har samma sökväg vinner den som lästes in sist, och Calcite loggar konflikten. När en plugin läses in på nytt ersätts paketet om innehållet har ändrats. Vanillas `/reload` bygger inte om det. Vill du inte ha paketet sätter du `plugin-resource-pack-assets` till `false`.
+
+**Paket som en plugin publicerar** medan servern körs går till de spelare som pluginen ger adressen till. Skriver du pluginer, se [Resurspaket](../plugins/resource-packs.md).
+
+Calcite har en kopia av varje paket som delas från spelets port, i `cache/plugins/packs/`, och tar bort den när paketet ersätts eller dras tillbaka, pluginen slutar köras eller servern stoppas. Tar du bort en plugin blir inga kopior kvar. De här inställningarna i `calcite.properties` gäller för paketen:
 
 | Inställning | Standard | Vad den styr |
 | --- | --- | --- |
-| `plugin-resource-pack-url` | tom | Början på adressen till alla publicerade paket. Använd den när spelarna inte kan ladda ner från adressen de ansluter med. Spelets port svarar på förfrågningar under den, och det gör även adressen i `plugin-resource-pack-bind` om den är satt |
-| `plugin-resource-pack-downloads-per-address` | `16` | Hur många publicerade paket en IP-adress kan ladda ner samtidigt från spelets port. `0` betyder ingen gräns |
+| `plugin-resource-pack-assets` | `true` | Om spelarna erbjuds paketet som görs av pluginernas `assets/`-mappar |
+| `plugin-resource-pack-url` | tom | Början på adressen till alla paket. Använd den när spelarna inte kan ladda ner från adressen de ansluter med. Spelets port svarar på förfrågningar under den, eller adressen i `plugin-resource-pack-bind` om den är satt |
+| `plugin-resource-pack-bind` | tom | En egen adress och port för paketen, till exempel `127.0.0.1:8660`, för en webbserver eller omvänd proxy som skickar förfrågningarna vidare dit. Sätt också `plugin-resource-pack-url` till adressen som spelarna når. Proxyn måste skicka URL:ens sökväg vidare oförändrad |
+| `plugin-resource-pack-downloads-per-address` | `16` | Hur många paket en IP-adress kan ladda ner samtidigt från spelets port. `0` betyder ingen gräns |
 
-- **Velocity:** Klienterna ansluter till proxyn, som inte kan dela ut paket. Pluginer får därför ingen adress förrän du sätter `plugin-resource-pack-url`. Ange en adress som går direkt till den här servern, till exempel `http://203.0.113.5:25566/`, eller en webbserver som skickar förfrågningarna vidare till den.
-- **Tunnlar och andra TCP-proxyer:** Du behöver inte ställa in något om de skickar anslutningarna vidare oförändrade. Om alla spelare ser ut att komma från samma IP-adress höjer du `plugin-resource-pack-downloads-per-address` eller sätter den till `0`.
+- **Velocity:** Klienterna ansluter till proxyn, som inte kan dela ut paket. Innan du sätter `plugin-resource-pack-url` erbjuds spelarna inte paketet som görs av `assets/`-mapparna, och pluginer får ingen adress till sina. Ange en adress som går direkt till den här servern, till exempel `http://203.0.113.5:25566/`, eller en webbserver som skickar förfrågningarna vidare till den.
+- **Tunnlar och andra TCP-proxyer:** Du behöver inte ställa in något om de skickar anslutningarna vidare oförändrade. Om alla spelare ser ut att komma från samma IP-adress höjer du `plugin-resource-pack-downloads-per-address` eller sätter den till `0`. Om de bara släpper igenom Minecraft-trafik misslyckas nedladdningarna, och då behöver du `plugin-resource-pack-url`.
 - **Bandbredd:** Nedladdningarna delar serverns anslutning med spelet. Tillsammans får de högst 80 MiB per sekund, och högst 256 kan pågå samtidigt. Det är den gränsen som skyddar servern. Gränsen per adress hindrar bara en enskild klient från att ta alla platser.
 - **Omstarter:** När `crash-keep-players` är på fortsätter en nedladdning genom en hot restart. Annars bryts den, och spelaren måste börja om.
 - **Åtkomst:** Spelets port skickar paketen över HTTP utan kryptering, och alla som har adressen till ett paket kan ladda ner det.
-
-**Paket som görs av pluginernas `assets/`-mappar** behöver en egen adress att lyssna på. Sätt både `plugin-resource-pack-bind` (till exempel `127.0.0.1:8660`) och `plugin-resource-pack-url` (till exempel `https://packs.example.org/`) i `calcite.properties` för att servera pluginernas resurser. Båda är tomma som standard. Bindadressen är lokal för servern; URL:en måste gå att nå för spelarna. Om du använder en omvänd proxy, vidarebefordra URL:ens sökväg oförändrad till lyssnaren.
-
-Calcite slår ihop `assets/` från aktiverade pluginers paket eller källmappar. Om två pluginer har samma sökväg vinner den som lästes in sist, och Calcite loggar konflikten. Spelarna får det genererade paketet när de ansluter, separat från serverns `resource-pack`. En lyckad omladdning av en plugin ersätter bara det genererade paketet om innehållet ändras. Ändringar i `data/` kräver fortfarande en omstart för omladdning av pluginer; vanillas `/reload` bygger inte om det genererade paketet.
 
 ### Pluginkatalogen {#the-plugin-directory}
 

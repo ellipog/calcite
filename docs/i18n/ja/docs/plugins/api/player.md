@@ -516,7 +516,7 @@ int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sou
 
 ## player_particles
 
-呼び出し元のリージョンにいるこのプレイヤーだけにパーティクルを送信します。サーバー側では距離を確認しません。オプションが必要なパーティクルの種類では `unsupported` を返します。
+呼び出し元のリージョンにいるこのプレイヤーだけにパーティクルを送信します。サーバー側では距離を確認しません。オプションのあるパーティクルの種類では `unsupported` を返します。その場合は `particle_show` を使います。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1163,7 +1163,7 @@ int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.16 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 281 | 1.19 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.16 | region, global, server | なし | `core` | プロトコルバージョンに非依存 |
+| 295 | 1.19 | region, global, server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1199,7 +1199,7 @@ int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.16 | region, server | なし | `core` | プロトコルバージョンに非依存 |
+| 296 | 1.19 | region, server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);

@@ -12,19 +12,36 @@ module test.cal_2722
 // Then what names a West mob from the East: an angry wolf, an arrow it owns and a lead it holds each
 // unseal West. West's mobs came before the East player, so all of that runs after their turns.
 //
+// Then a command between two ticks moves a cow beside one whose turn comes before its own, which
+// pushes it by a hot row no turn has written since (CAL-2812).
+//
+// Last, what the West player does to mobs that keep no copy (CAL-2812). An allay they give an emerald
+// and a cow they put a lead on leave West sealed. A sheep they hit and a horse they ride don't, as
+// every region's mobs may ask what a player hurt last or rides. The sheep is gone before the ride, so
+// each does so on its own.
+//
 // The same raw play bytes and entity state come from 1 and 4 workers, from a run that keeps every
-// copy and from the eager deep copy. With the census off, a read from the East of a mob whose turn
-// on the tick thread kept no copy stops the server.
+// copy, from the eager deep copy and from one where no read goes by a hot row (CAL-2812). With the
+// census off, a read from the East of a mob whose turn on the tick thread kept no copy stops the
+// server.
 //
 // With a wolf's owner in the Nether and the pig that hurt them in West, West isn't sealed, as
 // `cal_2761` has it for lent mobs. An arrow of the East player's hitting a West pig, lent or not,
 // tells them only once every turn is done, so their wolf reads nothing of West in that tick.
+//
+// Without a second player nothing splits the level, and a villager in a chunk that's loaded and
+// doesn't tick has no turns of their own. A command moves them near the chunks that do, and some
+// ticks later a zombie there finds them by their hot row from then, and hurts them (CAL-2812). In a
+// split level they're no region's, and no region's mobs find them (CAL-2857).
 
+import protocol.play.{ServerboundAttack, ServerboundInteract}
+import protocol.state.{State}
 import std.crypto.{RsaKey}
 import std.env.{variable}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe}
-import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import test.cal_1580.{tagged}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, packet, stopped}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -65,6 +82,42 @@ fn phase(rig: mut Rig, west: i32, name: str, commands: List<String>, ticks: i32)
     return Phase { name: String(name), skips: skips_after - skips, copies: copies_after - copies, sealed: sealed }
 }
 
+// What the West player does to mobs that keep no copy, a phase for each.
+fn acts(rig: mut Rig, west_at: usize, west: i32) -> List<Phase> {
+    var steps: List<Phase> = [phase(mut rig, west, "none yet", [
+        "summon sheep 2.5 -60 0.5 \{NoAI:1b,Tags:[\"p\",\"hit\"]\}",
+        "summon allay 2.5 -59 2.5 \{Tags:[\"p\",\"gift\"]\}",
+        "summon cow -1.5 -60 1.5 \{NoAI:1b,Tags:[\"p\",\"led\"]\}",
+        "summon horse 0.5 -60 3 \{Tame:1b,NoAI:1b,Tags:[\"p\",\"ridden\"]\}",
+    ], ACT_TICKS)]
+    for (tag, item) in [("gift", "emerald"), ("led", "lead"), ("hit", "air"), ("ridden", "air")] {
+        if tag == "ridden" {
+            let health = answer(mut rig, String("data get entity @e[tag=hit,limit=1] Health"))
+            check(health.contains("data: 7.0f"), "the player didn't hurt the sheep: {health}")
+            rig.console(String("kill @e[tag=hit]"))
+            rig.tick_n(25)
+            steps.push(phase(mut rig, west, "none hurt", [], ACT_TICKS))
+        }
+        rig.console("item replace entity West weapon.mainhand with minecraft:{item}")
+        let id = tagged(rig, String(tag)).id
+        if tag == "hit" {
+            rig.send(west_at, packet(ServerboundAttack { entity_id: id }, State.Play))
+        } else {
+            rig.send(west_at, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        }
+        steps.push(phase(mut rig, west, tag, if tag == "gift" { ["summon item 6.5 -60 -2.5 \{Item:\{id:\"minecraft:emerald\",count:3\},PickupDelay:0s\}"] } else { List<String>() }, ACT_TICKS))
+    }
+    let lead = answer(mut rig, String("data get entity @e[tag=led,limit=1] leash"))
+    check(lead.contains("UUID"), "the player didn't put a lead on the cow: {lead}")
+    let ridden = answer(mut rig, String("data get entity West RootVehicle.Entity.id"))
+    check(ridden.contains("horse"), "the player didn't get on the horse: {ridden}")
+    let held = answer(mut rig, String("data get entity @e[tag=gift,limit=1] equipment.mainhand.id"))
+    check(held.contains("emerald"), "the allay wasn't given the emerald: {held}")
+    return steps
+}
+
+const ACT_TICKS: i32 = 12
+
 fn clear(rig: mut Rig) {
     rig.console(String("kill @e[tag=p]"))
     rig.console(String("kill @e[type=item]"))
@@ -78,6 +131,11 @@ const WITHIN: usize = 2
 const TARGET: usize = 3
 const OWNER: usize = 4
 const LEAD: usize = 5
+const MOVED: usize = 6
+const ACTS: usize = 7
+
+// How long the zombie looks for the parked villager.
+const HUNT_TICKS: i32 = 80
 
 const QUIET_TICKS: i32 = 10
 const KEPT_TICKS: i32 = 6
@@ -87,6 +145,7 @@ fn run(v: Vanilla, rsa: RsaKey, threads: usize, mode: str, upto: usize) -> Run {
     set_workers(threads)
     let (made, west_at) = one_player(v, rsa, "cal2722-{mode}-{threads}", String("West"), true, some(100))
     var rig = made
+    rig.server.split_entities_for_test()
     rig.console(String("gamemode creative West"))
     rig.console(String("time set 18000"))
     rig.console(String("tp West 0.5 -60 0.5"))
@@ -105,6 +164,7 @@ fn run(v: Vanilla, rsa: RsaKey, threads: usize, mode: str, upto: usize) -> Run {
     let west = rig.clients[west_at].id
     rig.server.set_eager_cut(mode == "eager")
     rig.server.set_mob_skips(mode == "freeze_all", mode == "census_off", false)
+    rig.server.set_hot_reads(mode != "rows")
     rig.server.check_entities(true)
     let players = [west_at, east_at]
     for c in players {
@@ -153,6 +213,21 @@ fn run(v: Vanilla, rsa: RsaKey, threads: usize, mode: str, upto: usize) -> Run {
         phases.push(phase(mut rig, west, "lead", ["summon pig 730 -60 14 \{leash:\{UUID:[I;0,1,0,2]\},Tags:[\"p\"]\}"], 1))
         clear(mut rig)
     }
+    if upto > LEAD {
+        // Within 32 blocks of West, or they're sent nothing of them.
+        rig.console(String("summon cow 20.5 -60 -8.5 \{Tags:[\"p\"]\}"))
+        rig.console(String("summon cow 26.5 -60 -8.5 \{Tags:[\"p\",\"moved\"]\}"))
+        rig.tick_n(3)
+        phases.push(phase(mut rig, west, "moved", ["tp @e[tag=moved] 21.0 -60 -8.5"], 1))
+        let place = answer(mut rig, String("data get entity @e[tag=moved,limit=1] Pos"))
+        // The run that reads no hot row says whether they were pushed. The others are held against it.
+        check(mode != "rows" or place.contains("[21.03"), "the first cow didn't push the one moved beside it in its turn: {place}")
+        rig.tick_n(5)
+        clear(mut rig)
+        for p in acts(mut rig, west_at, west) {
+            phases.push(p.copy())
+        }
+    }
 
     check(rig.server.mob_turn_width(0) < 2, "{mode}: {rig.server.mob_turn_width(0)} mobs were lent at once, so not every turn was the tick thread's")
     let state = answer(mut rig, String("execute as @e[tag=q] run data get entity @s Pos"))
@@ -162,6 +237,41 @@ fn run(v: Vanilla, rsa: RsaKey, threads: usize, mode: str, upto: usize) -> Run {
     }
     stopped(mut rig)
     return Run { bytes: bytes, state: state, phases: phases }
+}
+
+// A zombie that finds a villager no turn has written since a command moved them five ticks before, in
+// a level that isn't split. West is too far away to be sent much of it, so what's held against the
+// other run is the villager's health and where the zombie is.
+fn parked(v: Vanilla, rsa: RsaKey, mode: str) -> Run {
+    set_workers(1)
+    let (made, west_at) = one_player(v, rsa, "cal2722-parked-{mode}", String("West"), true, some(100))
+    var rig = made
+    rig.console(String("gamemode creative West"))
+    rig.console(String("time set 18000"))
+    rig.console(String("tp West 0.5 -60 0.5"))
+    rig.tick_n(3)
+    rig.server.set_hot_reads(mode != "rows")
+    rig.server.check_entities(true)
+    rig.clients[west_at].play_bytes = some(List<(i32, List<u8>)>())
+    // Out of the zombie's reach, which is 12. The last chunk to tick ends at 48.
+    rig.console(String("summon villager 72.5 -60 8.5 \{Tags:[\"q\"]\}"))
+    rig.tick_n(3)
+    rig.console(String("tp @e[tag=q] 48.8 -60 8.5"))
+    rig.tick_n(5)
+    // Asking for the villager before this would make their hot row again.
+    rig.console(String("summon zombie 44.5 -60 8.5 \{IsBaby:0b,Tags:[\"hunter\"],attributes:[\{id:\"minecraft:follow_range\",base:12.0d\}]\}"))
+    rig.tick_n(HUNT_TICKS)
+    let health = answer(mut rig, String("data get entity @e[tag=q,limit=1] Health"))
+    check(health.contains("entity data: "), "{mode}: the parked villager is gone: {health}")
+    // The run that reads no hot row says whether they were hurt. The other is held against it.
+    check(mode != "rows" or not health.contains("20.0f"), "the zombie didn't hurt the parked villager: {health}")
+    let place = answer(mut rig, String("data get entity @e[tag=q,limit=1] Pos"))
+    check(place.contains("[48.8d, -60.0d, 8.5d]"), "{mode}: the parked villager had turns of their own: {place}")
+    let hunter = answer(mut rig, String("data get entity @e[tag=hunter,limit=1] Pos"))
+    var bytes = List<List<(i32, List<u8>)>>()
+    bytes.push(rig.clients[west_at].play_bytes.take() ?? List<(i32, List<u8>)>())
+    stopped(mut rig)
+    return Run { bytes: bytes, state: "{health}\n{hunter}", phases: [] }
 }
 
 fn same(a: Run, b: Run, what: str) {
@@ -196,6 +306,7 @@ fn elsewhere(v: Vanilla, rsa: RsaKey) {
     set_workers(2)
     let (made, west_at) = one_player(v, rsa, "cal2722-elsewhere", String("West"), true, some(100))
     var rig = made
+    rig.server.split_entities_for_test()
     rig.console(String("gamemode creative West"))
     rig.console(String("time set 18000"))
     rig.console(String("tp West 0.5 -60 0.5"))
@@ -239,6 +350,7 @@ fn far_shot(v: Vanilla, rsa: RsaKey, lent: bool) {
     set_workers(2)
     let (made, west_at) = one_player(v, rsa, "cal2722-shot-{lent}", String("West"), true, some(100))
     var rig = made
+    rig.server.split_entities_for_test()
     rig.console(String("gamemode creative West"))
     rig.console(String("time set 18000"))
     rig.console(String("tp West 0.5 -60 0.5"))
@@ -285,10 +397,11 @@ pub fn main() {
     }
     let original = unsafe { workers() }
     elsewhere(v, rsa)
-    let one = run(v, rsa, 1, "skip", LEAD)
-    let four = run(v, rsa, 4, "skip", LEAD)
-    let kept = run(v, rsa, 1, "freeze_all", LEAD)
-    let eager = run(v, rsa, 1, "eager", LEAD)
+    let one = run(v, rsa, 1, "skip", ACTS)
+    let four = run(v, rsa, 4, "skip", ACTS)
+    let kept = run(v, rsa, 1, "freeze_all", ACTS)
+    let eager = run(v, rsa, 1, "eager", ACTS)
+    let rows = run(v, rsa, 1, "rows", ACTS)
     set_workers(original)
 
     let mobs = 10u64
@@ -300,6 +413,13 @@ pub fn main() {
     check(some_kept.sealed == KEPT_TICKS, "West was sealed in {some_kept.sealed} of {KEPT_TICKS} ticks with a rider and a golem")
     check(some_kept.skips == mobs * ticks and some_kept.copies == 4 * ticks, "with a ridden pig, its rider, a golem and an enchanted helmet {some_kept.skips} turns kept no copy and {some_kept.copies} rows had one, want {mobs * ticks} and {4 * ticks}")
     check(one.phases[WITHIN].skips > 0, String("nothing kept no copy while West's mobs fought"))
+    let moved = one.phases[MOVED].copy()
+    check(moved.sealed == 1 and moved.skips > 0, "West wasn't sealed in the tick after a cow was moved, or no turn kept no copy: {moved.sealed}, {moved.skips}")
+    for at in ACTS..one.phases.len() {
+        let p = one.phases[at].copy()
+        let want = if p.name == "hit" or p.name == "ridden" { 0 } else { ACT_TICKS }
+        check(p.sealed == want and (p.skips > 0) == (want > 0), "West was sealed in {p.sealed} of {ACT_TICKS} ticks with a mob its player acted on, {p.name}, want {want}, and {p.skips} turns kept no copy")
+    }
     for at in [TARGET, OWNER, LEAD] {
         let p = one.phases[at].copy()
         // The East mob itself may keep none, as nothing names it.
@@ -313,6 +433,8 @@ pub fn main() {
     same(one, four, "1 and 4 workers")
     same(one, kept, "no copies and every copy")
     same(one, eager, "no copies and the eager deep copy")
+    same(one, rows, "hot rows and the rows themselves")
+    same(parked(v, rsa, "hot"), parked(v, rsa, "rows"), "hot rows and the rows themselves with a parked villager")
     stops()
     far_shot(v, rsa, false)
     far_shot(v, rsa, true)

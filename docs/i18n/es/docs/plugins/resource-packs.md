@@ -79,6 +79,12 @@ Si el dueño del servidor ha configurado `plugin-resource-pack-url`, todas las d
 
 La dirección contiene el SHA-1 del paquete, así que un paquete modificado recibe una dirección nueva y un cliente nunca toma una copia antigua por la nueva. La dirección no es secreta. Cualquiera que la tenga puede descargar el paquete, así que no incluyas nada que los jugadores no deban ver.
 
-Calcite no ofrece a nadie un paquete publicado. El plugin decide quién recibe la dirección y cómo. El paquete creado con las carpetas `assets/` de los plugins es otra cosa: consulta [Paquetes de recursos de plugins](../guide/configuration.md#plugin-resource-packs), donde también se explica qué puede configurar el dueño del servidor.
+Calcite no ofrece a nadie un paquete publicado. El plugin decide quién recibe la dirección y cómo.
+
+## Un paquete para todos los jugadores {#a-pack-for-every-player}
+
+Si todos los jugadores deben tener el paquete, el plugin no necesita código para ello. Pon los archivos en la carpeta `assets/` del plugin, dentro de una carpeta para su espacio de nombres como en cualquier paquete de recursos, por ejemplo `assets/lobby/textures/item/wand.png`. No incluyas `pack.mcmeta`. Calcite combina las carpetas `assets/` de todos los plugins en un solo paquete y lo ofrece a cada jugador que entra, que puede rechazarlo. No forman parte de él los archivos que están directamente en `assets/` ni los que `description_file` y `translations_file` indican para el [directorio](packaging.md).
+
+El dueño del servidor puede desactivar este paquete o servir los paquetes desde otra dirección: consulta [Paquetes de recursos de plugins](../guide/configuration.md#plugin-resource-packs).
 
 Referencia: [paquetes de recursos](api/resource_pack.md).

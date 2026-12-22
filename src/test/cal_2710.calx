@@ -1,0 +1,152 @@
+module test.cal_2710
+
+// CAL-2710: a player far off on the locator bar is told as a way there, and a way isn't looked at
+// again till players have moved enough to turn it. The quick moves of a player nobody has by a way
+// aren't counted, so once somebody does, the count starts from where that player is then and not
+// from where they were last counted. A player is counted at one place, moves on by a quick move
+// (a step by a block, one inside a block, or a jump alone in the level), is seen by another from far
+// off, and moves back. The other, walking across the way, is told of each turn on the same step as
+// with each pair looked at.
+
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import protocol.ids.{packet_names}
+import protocol.play.{ON_GROUND, ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.state.{Bound, State}
+import test.support.hostile.{Rig, Vanilla, chunks_received, hex, load_vanilla_data, one_player, packet, stopped}
+
+const WALKER: usize = 0
+const MOVER: usize = 1
+const NAMES: [str; 2] = ["Walker", "Mover"]
+// The walker's steps across the way, 0.05 blocks each from z 0.5: short of the chunk's edge at 16,
+// where each way is looked at again anyway.
+const STEPS: usize = 160
+
+struct Case {
+    label: String
+    // Where the mover's counted, and where they go uncounted.
+    counted: (f64, f64)
+    after: (f64, f64)
+    // Where the walker is meanwhile, none in the End, and how far off they walk after.
+    near: (f64, f64)?
+    far: f64
+    // The walker's step after which the mover goes back. The way to them has to have been looked at
+    // not long before, so it's not due another look for a while.
+    back: usize
+}
+
+struct Run {
+    rig: Rig
+    names: List<String>
+    at: List<(f64, f64)>
+    sent: List<String>
+}
+
+impl Run {
+    fn put(mut self, c: usize, to: (f64, f64)) {
+        self.rig.console("execute in minecraft:overworld run tp {NAMES[c]} {to.0} -60 {to.1} 0 0")
+        self.tick()
+        // The client's answer, which the server counts them by too.
+        self.tick()
+    }
+
+    fn step(mut self, c: usize, to: (f64, f64)) {
+        self.at[c] = to
+        self.rig.send(c, packet(ServerboundMovePlayerPos { x: to.0, y: -60.0, z: to.1, flags: ON_GROUND }, State.Play))
+        self.rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+        self.tick()
+    }
+
+    // A tick, with any teleport accepted, and the waypoints told in it put down by where the walker
+    // is.
+    fn tick(mut self) {
+        self.rig.tick()
+        for c in 0..NAMES.len() {
+            assert(not self.rig.clients[c].closed, "{NAMES[c]} was disconnected")
+            if self.rig.clients[c].pending {
+                self.rig.accept_pending(c)
+                let (x, _, z) = self.rig.clients[c].at
+                self.at[c] = (x, z)
+            }
+            for (id, body) in self.rig.clients[c].play_bytes.replace(List<(i32, List<u8>)>()) ?? List<(i32, List<u8>)>() {
+                if self.names[usize.wrap(id)] == "waypoint" {
+                    self.sent.push("{NAMES[c]}, the walker at {self.at[WALKER].1:.2}: {hex(body)}")
+                }
+            }
+        }
+    }
+
+    fn looks(self) -> u64 {
+        return self.rig.server.waypoint_fast_looks + self.rig.server.waypoint_full_looks
+    }
+}
+
+// What each client was told as the walker walked, in each of `cases`.
+fn ran(v: Vanilla, rsa: RsaKey, cases: List<Case>, quick: bool) -> List<List<String>> {
+    var made = one_player(v, rsa, "cal2710-{quick}", String(NAMES[WALKER]), true, some(100)).0
+    made.server.waypoint_fast_enabled = quick
+    _ = made.join(String(NAMES[MOVER]), some(160))
+    var r = Run { rig: made, names: packet_names(State.Play, Bound.Clientbound), at: [(0.5, 0.5), (0.5, 0.5)], sent: List<String>() }
+    r.rig.console("difficulty peaceful")
+    r.rig.console("gamemode survival @a")
+    r.rig.console("execute in minecraft:the_end run forceload add 96 0")
+    r.rig.console("execute in minecraft:the_end run fill 90 63 -4 115 63 4 minecraft:obsidian")
+    var out = List<List<String>>()
+    for case in cases {
+        let jumps = (case.after.0 - case.counted.0).abs() > 1.0
+        // Counted while the walker has them by a way.
+        r.put(WALKER, (case.far, 0.5))
+        r.put(MOVER, (case.counted.0 + 0.2, case.counted.1))
+        r.step(MOVER, case.counted)
+        if let near = case.near {
+            r.put(WALKER, near)
+        } else {
+            r.rig.console("execute in minecraft:the_end run tp Walker 100.5 64 0.5")
+            r.tick()
+            r.rig.send(WALKER, chunks_received())
+            r.tick()
+        }
+        let before = r.looks()
+        if jumps { r.put(MOVER, case.after) } else { r.step(MOVER, case.after) }
+        // Alone in the level there's no link to look at, whichever way is taken.
+        assert(not quick or case.near == none or r.looks() == before, "{case.label}: the move wasn't a quick one")
+        r.put(WALKER, (case.far, 0.5))
+        r.rig.send(WALKER, chunks_received())
+        r.tick()
+        r.sent = List<String>()
+        for i in 1..STEPS + 1 {
+            r.step(WALKER, (case.far, 0.5 + f64.nearest(i) * 0.05))
+            if i == case.back {
+                if jumps { r.put(MOVER, case.counted) } else { r.step(MOVER, case.counted) }
+            }
+        }
+        out.push(r.sent.copy())
+    }
+    stopped(mut r.rig)
+    return out
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    set_workers(1)
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    var cases = List<Case>()
+    for back in [1usize, 15, 30] {
+        cases.push(Case { label: "a step by a block, back after {back}", counted: (0.5, 0.5), after: (0.5, 1.5), near: some((10.5, 8.5)), far: 344.5, back: back })
+        cases.push(Case { label: "inside a block, back after {back}", counted: (0.5, 0.01), after: (0.5, 0.99), near: some((10.5, 8.5)), far: 344.5, back: back })
+        cases.push(Case { label: "alone in the level, back after {back}", counted: (0.5, 0.5), after: (-15.5, 7.5), near: none, far: 1024.5, back: back })
+    }
+    let quick = ran(v, rsa, cases, true)
+    let full = ran(v, rsa, cases, false)
+    var late = List<String>()
+    for i in 0..cases.len() {
+        assert(full[i].len() >= 2, "{cases[i].label}: {full[i].len()} turns told")
+        if quick[i] != full[i] {
+            late.push("{cases[i].label}, the quick ways:\n{quick[i].join("\n")}\neach pair:\n{full[i].join("\n")}")
+        }
+    }
+    assert(late.is_empty(), late.join("\n"))
+    set_workers(original)
+    println("ok")
+}

@@ -1,0 +1,118 @@
+/// Checks `pending-connections-per-address` (CAL-2738, D2546) through the gate that
+/// `crash-keep-players` puts in front of the server, over real TCP on 127.0.0.1: a client past the
+/// limit is closed at once and never offered again, and the others go on. The gate's offers are told
+/// they come from a public address, as this machine's own have no limit.
+module test.cal_2738
+
+import auth.services.{Services}
+import chat.component.{Component}
+import chat.language.{Language}
+import registry.registries.{Registries}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.play.{World}
+import server.proxy.{Offer, Proxy, offer_of}
+import server.status.{ServerStatus}
+import std.net.{Conn, Event, Net}
+
+struct Rig {
+    gate_net: Net
+    gate: Proxy
+    net: Net
+    server: Network
+    other: Net
+    // The address the server is told each client has, or its own.
+    peer: String?
+    offers: usize = 0
+    closed: List<Conn> = List<Conn>()
+}
+
+impl Rig {
+    fn new(peer: own String?) -> Rig {
+        let gate_net = Net.new()!
+        var gate = Proxy.open(gate_net, String("127.0.0.1"), 0)!
+        gate.up = true
+        let net = Net.new()!
+        let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("CAL-2738"), 20, none), motd: "CAL-2738" }
+        let login = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, pending_per_address: 2 }
+        let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+        var server = Network.new(Link.live(net), status, login, Language.empty(), Services.offline(), configuration, World.defaults())
+        server.set_gate(gate.local.copy())
+        return Rig { gate_net: gate_net, gate: gate, net: net, server: server, other: Net.new()!, peer: peer }
+    }
+
+    fn step(mut self) {
+        var events = List<Event>()
+        self.gate_net.poll(1, mut events)
+        for e in events { _ = self.gate.handle(e) }
+        self.gate.tick()
+        self.gate_net.flush()
+        for line in self.gate.lines {
+            let offer = offer_of(line.copy()) else continue
+            self.offers += 1
+            match offer {
+                Offer.Client { id, token, peer } => self.server.gate_offer(Offer.Client { id: id, token: token, peer: self.peer.copy() ?? peer }, 0),
+                Offer.Resume { .. } => panic("a client was offered as held"),
+            }
+        }
+        self.gate.lines.clear()
+        self.net.poll(1, mut events)
+        for e in events { _ = self.server.handle(e, 0) }
+        self.other.poll(1, mut events)
+        for e in events {
+            if let Event.Closed(c) = e { self.closed.push(c) }
+        }
+    }
+
+    // Connects a client, and steps until the server has been offered it, then long enough that a
+    // close would have come, and another offer.
+    fn connect(mut self) -> Conn {
+        let c = self.other.connect("127.0.0.1", self.gate.port)!
+        let before = self.offers
+        for _ in 0..2000 {
+            if self.offers > before { break }
+            self.step()
+        }
+        assert(self.offers == before + 1, "the gate made {self.offers - before} offers")
+        for _ in 0..200 { self.step() }
+        assert(self.offers == before + 1, "a client was offered {self.offers - before} times")
+        return c
+    }
+
+    fn end(self) {
+        self.other.free()
+        self.net.free()
+        self.gate_net.free()
+    }
+}
+
+fn the_gate_closes_a_client_past_the_limit() {
+    var rig = Rig.new(some(String("203.0.113.7 4000")))
+    let first = rig.connect()
+    _ = rig.connect()
+    assert(rig.closed.is_empty(), "a client within the limit was closed")
+    let third = rig.connect()
+    assert(rig.closed == [third], "closed: {rig.closed.len()}")
+    assert(rig.gate.counts() == (2, 0) and rig.server.open() == 2, "{rig.gate.counts()}, {rig.server.open()} open")
+    // One that leaves makes room for the next.
+    rig.other.close(first)
+    for _ in 0..200 { rig.step() }
+    assert(rig.server.unjoined_for_test() == 1, "{rig.server.unjoined_for_test()} still count")
+    _ = rig.connect()
+    assert(rig.closed.count(|c| c != first) == 1, "the next was closed")
+    rig.end()
+}
+
+fn this_machines_own_have_no_limit() {
+    var rig = Rig.new(none)
+    for _ in 0..4 { _ = rig.connect() }
+    assert(rig.closed.is_empty() and rig.server.open() == 4)
+    rig.end()
+}
+
+pub fn main() {
+    the_gate_closes_a_client_past_the_limit()
+    this_machines_own_have_no_limit()
+    println("ok")
+}

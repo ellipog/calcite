@@ -1,0 +1,668 @@
+/// `projectile_hit` as each kind of projectile meets an entity or a block, natively and on Wasmtime
+/// (CAL-2763): asked once before anything comes of the hit, which lands as it would where it isn't
+/// cancelled; cancelled, an entity isn't hit and the projectile flies on past it for good, and a
+/// block does nothing of it, a thrown item, a fireball and a bullet gone without their effect and
+/// an arrow stuck all the same. A session of it all, recorded with 1 worker and with 4, replays the
+/// same, and with split region owners it's asked on the server's thread in the same order on 1
+/// worker and on 4, of a hit on another owner's entity too, and what's kept from a portal stays.
+module test.plugin_projectile_hit
+
+import java.uuid.{Uuid}
+import plugin.async_io.{IoTape}
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.service_host.{LiveInputs}
+import plugin.wasm.{WasmConfig}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_file, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.hash.{sha256}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server, open_server_on, stopped, use_item}
+import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes, published, run_child_on}
+
+const ID: str = "butts"
+
+// It has hits come to nothing north of z = 0, and every hit on a sheep. Of a hit in lane 26 it
+// sends the projectile up, in lane 22 the faster the further east what it hit is, in lane 28 or -28
+// it takes it out, and in lane 29 or -29 it changes the block. In lane 24 it keeps a projectile from
+// a portal and sends it up.
+const BUTTS: str = #"
+import calcite.{AbiError, BlockPos, Entity, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, Vec3}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "butts", api: "1.10")
+pub struct Butts {
+    hit: Hit
+    seen: Seen
+    trip: Trip
+}
+
+fn kind_of(ctx: RegionCtx, raw: u64) -> String ! AbiError {
+    let s = try ctx.entity_snapshot(Entity { raw: raw })
+    return (try ctx.id_name(RegistryEntry { raw: s.kind })).replace("minecraft:", "")
+}
+
+@on("projectile_hit")
+pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("projectile") else fail AbiError { code: -1 }
+    let at = try ctx.entity_snapshot(Entity { raw: raw })
+    var sheep = false
+    if let met = e.get<u64>("entity") { sheep = (try kind_of(ctx, met)) == "sheep" }
+    if at.z < 0.0 or sheep { try Event.cancel(ctx, true) }
+    let lane = at.z.floor().abs()
+    if lane == 26.0 { try ctx.entity_set_velocity(Entity { raw: raw }, Vec3 { x: 0.0, y: 0.5, z: 0.0 }) }
+    if lane == 22.0 {
+        let met = e.get<u64>("entity") else fail AbiError { code: -1 }
+        let east = (try ctx.entity_snapshot(Entity { raw: met })).x % 1024.0
+        try ctx.entity_set_velocity(Entity { raw: raw }, Vec3 { x: 0.0, y: east.floor() / 10.0, z: 0.0 })
+    }
+    if lane == 28.0 { try ctx.entity_remove(Entity { raw: raw }) }
+    if lane == 29.0 {
+        let pos = e.get<BlockPos>("pos") else fail AbiError { code: -1 }
+        try ctx.block_set(try ctx.world_by_name(String("minecraft:overworld")), pos, try ctx.block_state_resolve(String("minecraft:gold_block")), 3u32)
+    }
+}
+
+@on("projectile_hit", priority: Priority.Observe)
+pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
+    let what = try kind_of(ctx, e.get<u64>("projectile")!)
+    var met = String("")
+    if let entity = e.get<u64>("entity") { met.push_str(try kind_of(ctx, entity)) }
+    if let pos = e.get<BlockPos>("pos") { met.push_str("{pos.x} {pos.y} {pos.z}") }
+    try ctx.log(LOG_LEVEL_INFO, "{what} {met} {try ctx.event_cancelled()}")
+}
+
+@on("portal_use")
+pub fn trip(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity") else fail AbiError { code: -1 }
+    if (try ctx.entity_snapshot(Entity { raw: raw })).z.floor() == 24.0 {
+        try Event.cancel(ctx, true)
+        try ctx.entity_set_velocity(Entity { raw: raw }, Vec3 { x: 0.0, y: 0.5, z: 0.0 })
+    }
+    try ctx.log(LOG_LEVEL_INFO, "{try kind_of(ctx, raw)} trip")
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay {
+        panic("failed: {reason}")
+    }
+}
+
+// The plugin's host in `dir`, what it reads of the disk recorded on `tape` or read from it.
+fn butts_host<T: IoTape>(dir: String, universe: String, tape: mut T, replays: bool = false) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: universe.copy(), trusted: [String(ID)], fault_limit: 5, replays: replays }
+    settings.budgets.tick_ms = 5000
+    if not is_file(join(dir.copy(), "plugins/{ID}.{native_ext()}")) {
+        settings.wasm = some(WasmConfig { allow_download: true })
+    }
+    var host = PluginHost.before_packs_with_inputs(settings, mut tape)
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}, after {out}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+// What the plugin logged since it was last asked.
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return lines(d.host.take_notices())
+}
+
+fn expect(rig: mut Rig, trace: mut List<String>, row: String) {
+    let got = heard(mut rig)
+    check(got.join(", ") == row, "expected {row}, got {got}")
+    trace.extend(got)
+}
+
+fn passes(rig: mut Rig, test: String) {
+    let got = answer(mut rig, "execute {test}")
+    check(got.contains("Test passed"), "{test}: {got}")
+}
+
+// The middle of the block `n`.
+fn mid(n: i32) -> f64 {
+    return f64(n) + 0.5
+}
+
+// `kind`, which stays where it is, at `x` in lane `z`, 10 above the ground.
+fn stands(rig: mut Rig, kind: str, x: f64, z: i32) {
+    rig.console("summon {kind} {x} -50 {mid(z)} \{NoAI:1b,NoGravity:1b,Silent:1b\}")
+}
+
+// `kind` with the values `nbt` too, shot along lane `z` from x = 2.5 at `speed`, and `ticks` run.
+fn fire(rig: mut Rig, kind: str, z: i32, nbt: String, speed: str = "1.5", ticks: i32 = 12) {
+    rig.console("summon {kind} 2.5 -49.5 {mid(z)} \{NoGravity:1b,Motion:[{speed}d,0d,0d]{nbt}\}")
+    rig.tick_n(ticks)
+}
+
+fn health(rig: mut Rig, kind: str, z: i32, want: str) {
+    let got = answer(mut rig, "data get entity @e[type={kind},x=0,y=-55,z={z},dx=12,dy=10,dz=0,limit=1] Health")
+    check(got.ends_with(": {want}f"), "the {kind}'s health in lane {z}, not {want}: {got}")
+}
+
+// All but the players gone, dying mobs too.
+fn clear(rig: mut Rig, trace: mut List<String>) {
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(25)
+    trace.extend(heard(mut rig))
+}
+
+fn steve_to(rig: mut Rig, steve: usize, at: String) {
+    rig.console("tp Steve {at}")
+    rig.accept_pending(steve)
+    rig.tick_n(3)
+}
+
+fn owned() -> String {
+    let u = Uuid.name_based("OfflinePlayer:Steve".to_bytes()).ints()
+    return "[I;{u[0]},{u[1]},{u[2]},{u[3]}]"
+}
+
+fn arrows(rig: mut Rig, trace: mut List<String>) {
+    for z in [3, -3] { stands(mut rig, "pig", 6.5, z) }
+    fire(mut rig, "arrow", 3, String(""))
+    expect(mut rig, mut trace, "arrow pig false")
+    health(mut rig, "pig", 3, "7.0")
+    passes(mut rig, "unless entity @e[type=arrow]")
+    // Past the pig in the same tick, and on to the wall, which it sticks in.
+    fire(mut rig, "arrow", -3, String(""))
+    expect(mut rig, mut trace, "arrow pig true, arrow 12 -50 -3 true")
+    health(mut rig, "pig", -3, "10.0")
+    passes(mut rig, "if entity @e[type=arrow,nbt=\{inGround:1b\}]")
+    clear(mut rig, mut trace)
+
+    // What the block does of it.
+    for z in [5, -5] {
+        rig.console("setblock 12 -50 {z} minecraft:target")
+        fire(mut rig, "arrow", z, String(""), ticks: 8)
+    }
+    expect(mut rig, mut trace, "arrow 12 -50 5 false, arrow 12 -50 -5 true")
+    passes(mut rig, "unless block 12 -50 5 minecraft:target[power=0]")
+    passes(mut rig, "if block 12 -50 -5 minecraft:target[power=0]")
+    // Stuck, it's asked about no more.
+    rig.tick_n(20)
+    expect(mut rig, mut trace, "")
+    clear(mut rig, mut trace)
+
+    stands(mut rig, "pig", 6.5, -7)
+    fire(mut rig, "trident", -7, String(""))
+    expect(mut rig, mut trace, "trident pig true, trident 12 -50 -7 true")
+    health(mut rig, "pig", -7, "10.0")
+    passes(mut rig, "if entity @e[type=trident,nbt=\{inGround:1b\}]")
+    clear(mut rig, mut trace)
+
+    // Through three in one tick, all but the one it's to fly past hurt.
+    stands(mut rig, "pig", 5.5, 25)
+    stands(mut rig, "sheep", 6.9, 25)
+    stands(mut rig, "cow", 8.3, 25)
+    fire(mut rig, "arrow", 25, String(",PierceLevel:2b,damage:0.5d"), "6.0", 1)
+    expect(mut rig, mut trace, "arrow pig false, arrow sheep true, arrow cow false")
+    health(mut rig, "pig", 25, "7.0")
+    health(mut rig, "sheep", 25, "8.0")
+    health(mut rig, "cow", 25, "7.0")
+    clear(mut rig, mut trace)
+    // Sent up as it hits each of two, the last of it slowed by the air of the step it's in.
+    stands(mut rig, "pig", 4.5, 22)
+    stands(mut rig, "pig", 6.5, 22)
+    fire(mut rig, "arrow", 22, String(",PierceLevel:1b,damage:0.5d"), "6.0", 1)
+    expect(mut rig, mut trace, "arrow pig false, arrow pig false")
+    let sent = answer(mut rig, "data get entity @e[type=arrow,limit=1] Motion[1] 100")
+    check(sent.ends_with(" is 59"), "the arrow sent up by each of its hits: {sent}")
+    clear(mut rig, mut trace)
+    // One that doesn't pierce flies past the first and hits the next, still in one tick.
+    stands(mut rig, "sheep", 5.5, 27)
+    stands(mut rig, "pig", 6.9, 27)
+    fire(mut rig, "arrow", 27, String(",damage:0.5d"), "6.0", 1)
+    expect(mut rig, mut trace, "arrow sheep true, arrow pig false")
+    health(mut rig, "sheep", 27, "8.0")
+    health(mut rig, "pig", 27, "7.0")
+    clear(mut rig, mut trace)
+}
+
+fn thrown(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    for z in [9, -9] {
+        stands(mut rig, "blaze", 6.5, z)
+        fire(mut rig, "snowball", z, String(""))
+    }
+    expect(mut rig, mut trace, "snowball blaze false, snowball blaze true, snowball 12 -50 -9 true")
+    health(mut rig, "blaze", 9, "17.0")
+    health(mut rig, "blaze", -9, "20.0")
+    passes(mut rig, "unless entity @e[type=snowball]")
+    clear(mut rig, mut trace)
+
+    let poison = #",Item:{id:"minecraft:lingering_potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:poison"}}}"#
+    fire(mut rig, "lingering_potion", -11, String(poison))
+    expect(mut rig, mut trace, "lingering_potion 12 -50 -11 true")
+    passes(mut rig, "unless entity @e[type=lingering_potion]")
+    passes(mut rig, "unless entity @e[type=area_effect_cloud]")
+    fire(mut rig, "lingering_potion", 11, String(poison))
+    expect(mut rig, mut trace, "lingering_potion 12 -50 11 false")
+    passes(mut rig, "if entity @e[type=area_effect_cloud]")
+    clear(mut rig, mut trace)
+
+    stands(mut rig, "pig", 6.5, -19)
+    fire(mut rig, "llama_spit", -19, String(""))
+    expect(mut rig, mut trace, "llama_spit pig true, llama_spit 12 -50 -19 true")
+    passes(mut rig, "unless entity @e[type=llama_spit]")
+    clear(mut rig, mut trace)
+
+    // A rocket neither bursts at the pig nor at the wall it then presses on.
+    let rocket = #",LifeTime:60,ShotAtAngle:1b,FireworksItem:{id:"minecraft:firework_rocket",count:1,components:{"minecraft:fireworks":{explosions:[{shape:"small_ball"}]}}}"#
+    stands(mut rig, "pig", 6.5, -21)
+    fire(mut rig, "firework_rocket", -21, String(rocket))
+    let pressed = heard(mut rig)
+    check(pressed.join(", ").starts_with("firework_rocket pig true, firework_rocket 12 -50 -21 true") and pressed.filter(|l| l.contains("pig")).len() == 1, "the rocket's hits: {pressed}")
+    trace.extend(pressed)
+    health(mut rig, "pig", -21, "10.0")
+    passes(mut rig, "if entity @e[type=firework_rocket]")
+    clear(mut rig, mut trace)
+    stands(mut rig, "pig", 6.5, 21)
+    fire(mut rig, "firework_rocket", 21, String(rocket))
+    expect(mut rig, mut trace, "firework_rocket pig false")
+    passes(mut rig, "unless entity @e[type=firework_rocket]")
+    passes(mut rig, "unless entity @e[type=pig,nbt=\{Health:10.0f\}]")
+    clear(mut rig, mut trace)
+
+    fire(mut rig, "ender_pearl", -23, ",Owner:{owned()}")
+    expect(mut rig, mut trace, "ender_pearl 12 -50 -23 true")
+    passes(mut rig, "unless entity @e[type=ender_pearl]")
+    passes(mut rig, "if entity @a[name=Steve,x=0,y=-60,z=0,distance=..2]")
+    fire(mut rig, "ender_pearl", 23, ",Owner:{owned()}", ticks: 7)
+    expect(mut rig, mut trace, "ender_pearl 12 -50 23 false")
+    passes(mut rig, "if entity @a[name=Steve,x=9,y=-61,z=22,dx=3,dy=14,dz=3]")
+    rig.accept_pending(steve)
+    steve_to(mut rig, steve, "0.5 -60 0.5")
+
+    // Reeled in at a cow, and past one to the wall, its bobber resting there.
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:fishing_rod")
+    for z in [31, -31] {
+        rig.console("setblock 2 -51 {z} minecraft:stone")
+        steve_to(mut rig, steve, "2.5 -50 {mid(z)}")
+        stands(mut rig, "cow", 5.5, z)
+        rig.tick()
+        rig.send(steve, use_item(if z > 0 { 1 } else { 2 }, -90.0f32, 15.0f32))
+        rig.tick_n(20)
+        let got = heard(mut rig)
+        let cows = got.filter(|l| l.contains("cow"))
+        check(cows.join(", ") == "fishing_bobber cow {z < 0}" and got[0] == cows[0], "the hook's hits in lane {z}: {got}")
+        passes(mut rig, "as @e[type=fishing_bobber] at @s {if z < 0 { "unless" } else { "if" }} entity @e[type=cow,distance=..2]")
+        trace.extend(got)
+        clear(mut rig, mut trace)
+    }
+    steve_to(mut rig, steve, "0.5 -60 0.5")
+}
+
+fn fireballs(rig: mut Rig, trace: mut List<String>) {
+    for z in [13, -13] {
+        rig.console("fill 12 -50 {z} 12 -49 {z} minecraft:glass")
+        fire(mut rig, "fireball", z, String(",ExplosionPower:1b"))
+    }
+    expect(mut rig, mut trace, "fireball 12 -50 13 false, fireball 12 -50 -13 true")
+    passes(mut rig, "if block 12 -50 13 minecraft:air")
+    passes(mut rig, "if block 12 -50 -13 minecraft:glass")
+    passes(mut rig, "unless entity @e[type=fireball]")
+    clear(mut rig, mut trace)
+
+    for (kind, z) in [("small_fireball", 15), ("shulker_bullet", 17)] {
+        for lane in [z, -z] {
+            stands(mut rig, "pig", 6.5, lane)
+            fire(mut rig, kind, lane, String(""))
+        }
+        expect(mut rig, mut trace, "{kind} pig false, {kind} pig true, {kind} 12 -50 {-z} true")
+        health(mut rig, "pig", -z, "10.0")
+        passes(mut rig, "unless entity @e[type=pig,x=0,y=-55,z={z},dx=12,dy=10,dz=0,nbt=\{Health:10.0f\}]")
+        passes(mut rig, "if block 11 -50 {-z} minecraft:air")
+        passes(mut rig, "unless entity @e[type={kind}]")
+        clear(mut rig, mut trace)
+    }
+}
+
+// What a handler asks for is done once the hit is over.
+fn orders(rig: mut Rig, trace: mut List<String>) {
+    for z in [29, -29] {
+        fire(mut rig, "snowball", z, String(""))
+        passes(mut rig, "if block 12 -50 {z} minecraft:gold_block")
+        passes(mut rig, "unless entity @e[type=snowball]")
+    }
+    expect(mut rig, mut trace, "snowball 12 -50 29 false, snowball 12 -50 -29 true")
+    for z in [28, -28] {
+        stands(mut rig, "pig", 6.5, z)
+        fire(mut rig, "arrow", z, String(""))
+        passes(mut rig, "unless entity @e[type=arrow]")
+    }
+    expect(mut rig, mut trace, "arrow pig false, arrow pig true")
+    health(mut rig, "pig", 28, "7.0")
+    health(mut rig, "pig", -28, "10.0")
+    clear(mut rig, mut trace)
+    // After it's landed, on a block that does something of it first as well.
+    rig.console("setblock 12 -50 26 minecraft:target")
+    rig.console("summon arrow 2.5 -49.5 26.5 \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+    var met = List<String>()
+    for _ in 0..12 {
+        rig.tick()
+        met = heard(mut rig)
+        if not met.is_empty() { break }
+    }
+    check(met.join(", ") == "arrow 12 -50 26 false", "the arrow sent up as it hit: {met}")
+    trace.extend(met)
+    passes(mut rig, "if entity @e[type=arrow,nbt=\{inGround:1b,Motion:[0.0d,0.5d,0.0d]\}]")
+    clear(mut rig, mut trace)
+    // So too what's asked for of a trip it's kept from in the step that ends in one.
+    rig.console("setblock 9 -50 24 minecraft:end_portal")
+    rig.console("setblock 12 -50 24 minecraft:target")
+    rig.console("summon arrow 4.5 -49.5 24.5 \{NoGravity:1b,Motion:[9d,0d,0d]\}")
+    rig.tick_n(2)
+    expect(mut rig, mut trace, "arrow trip, arrow 12 -50 24 false")
+    passes(mut rig, "if entity @e[type=arrow,nbt=\{inGround:1b,Motion:[0.0d,0.5d,0.0d]\}]")
+    rig.console("setblock 9 -50 24 minecraft:air")
+    clear(mut rig, mut trace)
+}
+
+fn walled(rig: mut Rig, x: i32) {
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule mob_drops false", "gamerule random_tick_speed 0"] {
+        rig.console(String(c))
+    }
+    rig.console("fill {x + 12} -50 -32 {x + 12} -48 32 minecraft:stone")
+}
+
+fn session(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    let steve = rig.join("Steve")
+    steve_to(mut rig, steve, "0.5 -60 0.5")
+    rig.tick_n(20)
+    walled(mut rig, 0)
+    rig.tick()
+    arrows(mut rig, mut trace)
+    thrown(mut rig, mut trace, steve)
+    fireballs(mut rig, mut trace)
+    orders(mut rig, mut trace)
+
+    // A dragon is one entity, whichever of its parts the arrow's way goes through. A summoned
+    // entity's `Motion` past 10 is taken as none.
+    rig.console("summon ender_dragon -12.5 -52 -16.5 \{DragonPhase:10,Rotation:[0f,0f]\}")
+    rig.tick()
+    rig.console("summon arrow -20.5 -50.5 -16.5 \{NoGravity:1b,Motion:[9d,0d,0d]\}")
+    rig.tick_n(2)
+    expect(mut rig, mut trace, "arrow ender_dragon true")
+
+    // In a chunk far from everyone, and with nobody on.
+    rig.console("forceload add 4000 0 4016 0")
+    rig.tick_n(60)
+    closed(mut rig, steve)
+    rig.tick_n(5)
+    trace.extend(heard(mut rig))
+    rig.console("summon snowball 4002.5 -58 3.5 \{Motion:[0d,-1d,0d]\}")
+    rig.tick_n(5)
+    expect(mut rig, mut trace, "snowball 4002 -61 3 false")
+    // Across the edge of a chunk.
+    rig.console("summon pig 4016.2 -58 3.5 \{NoAI:1b,NoGravity:1b,Silent:1b\}")
+    rig.console("summon snowball 4014.5 -57.5 3.5 \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+    rig.tick_n(3)
+    expect(mut rig, mut trace, "snowball pig false")
+    return trace
+}
+
+// --- Replays --------------------------------------------------------------------------------
+
+fn recorded(dir: String) {
+    let threads = case_workers()
+    set_workers(threads)
+    let home = join(dir.copy(), "recorded-{threads}")
+    make_dir_all(home.copy())!
+    copy_dir_all(join(dir.copy(), "plugins"), join(home.copy(), "plugins"))!
+    let net = Net.new()!
+    var link = Link.record(net)
+    let (vanilla, host) = load_vanilla_data_for(butts_host(home, home, mut link))
+    var server = open_server_on(vanilla, link, join(home.copy(), "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.server.reseed_levels(0, 2763)
+    let trace = session(mut rig)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write_text(join(dir.copy(), "hits-{threads}.txt"), trace.join("\n"))!
+    write(join(dir.copy(), "hits-{threads}.log"), rig.server.take_log())!
+}
+
+fn replayed(dir: String, made: usize) {
+    let threads = case_workers()
+    set_workers(threads)
+    let home = join(dir.copy(), "recorded-{made}")
+    var link = Link.replay(read(join(dir.copy(), "hits-{made}.log"))!)!
+    let (vanilla, host) = load_vanilla_data_for(butts_host(home, join(home.copy(), "replay-universe-{threads}"), mut link, true))
+    var replay = open_server_on(vanilla, link, join(home.copy(), "replay-{threads}"), true, false)
+    replay.install_plugins(host)
+    replay.reseed_levels(0, 2763)
+    let report = replay.replay_all()
+    check(report.same(), "recorded with {made} workers, replayed with {threads}: {report.to_string()}")
+    let d = mut replay.driver.value else panic("no plugins")
+    let got = lines(d.host.take_notices())
+    check(got.join("\n") == read_text(join(dir, "hits-{made}.txt"))!!, "the hits recorded with {made} workers, replayed with {threads}: {got}")
+}
+
+// --- Split owners --------------------------------------------------------------------------
+
+const APART: i32 = 1024
+
+// The lanes in which each owner's arrow meets the other's: a pig, one it's to fly past, one before
+// a portal, a portal alone, two pigs, and two before the wall.
+const ACROSS: [i32; 6] = [7, -7, 14, 16, 22, 28]
+
+// A tick, but for its barrier.
+fn before_barrier(rig: mut Rig) {
+    rig.now += 50000000
+    check(rig.server.packet_phase(rig.now), String("tick paused"))
+    rig.server.global_phase(rig.now)
+    rig.server.world_phase(rig.now)
+}
+
+// The level's walks find the same by the hot rows the tick left (CAL-2768) as by its entities.
+fn walks_agree(rig: mut Rig, what: String) {
+    let (mobs, boxes, ids, placed) = rig.server.spawn_walks(0)
+    _ = rig.server.hot_rows(0, some(false))
+    let (by_mobs, by_boxes, by_ids, by_placed) = rig.server.spawn_walks(0)
+    check(mobs == by_mobs and boxes == by_boxes and ids == by_ids and placed == by_placed, "{what}: by the hot rows {boxes}, {placed}, by the entities {by_boxes}, {by_placed}")
+}
+
+// What's kept from a portal in each owner's turns, asked about once each, and sent up: a mob, an
+// item, a falling block, and an arrow that goes on to the wall in the same step.
+fn kept_back(rig: mut Rig, trace: mut List<String>, threads: usize) {
+    for x in [APART, 0] {
+        rig.console("setblock {x - 4} -50 24 minecraft:end_portal")
+        rig.console("setblock {x + 9} -50 24 minecraft:end_portal")
+        rig.console("summon pig {mid(x - 4)} -50 24.5 \{NoAI:1b,NoGravity:1b,Silent:1b,Tags:[\"kept\"]\}")
+        rig.console("summon item {mid(x - 4)} -49.5 24.5 \{NoGravity:1b,PickupDelay:32767s,Item:\{id:\"minecraft:stone\",count:1\},Tags:[\"kept\"]\}")
+        rig.console("summon falling_block {mid(x - 4)} -49.2 24.5 \{BlockState:\{Name:\"minecraft:sand\"\},Time:1,Tags:[\"kept\"]\}")
+        rig.console("summon arrow {mid(x + 4)} -49.5 24.5 \{NoGravity:1b,Motion:[9d,0d,0d],Tags:[\"kept\"]\}")
+    }
+    var asked = List<String>()
+    for tick in 0..5 {
+        rig.tick()
+        walks_agree(mut rig, "{threads} workers, kept back, tick {tick}")
+        let got = heard(mut rig)
+        trace.push("kept {tick}: {got.join(", ")}")
+        asked.extend(got)
+    }
+    for kind in ["pig", "item", "falling_block", "arrow"] {
+        check(asked.filter(|l| l == "{kind} trip").len() == 2, "{threads} workers: each {kind}'s trip asked about once: {asked}")
+    }
+    check(asked.len() == 10, "{threads} workers: four trips and an arrow's hit each: {asked}")
+    for x in [0, APART] {
+        for kind in ["pig", "item", "falling_block"] {
+            passes(mut rig, "in minecraft:overworld positioned {mid(x - 4)} -48 24.5 if entity @e[type={kind},tag=kept,distance=..6]")
+        }
+        passes(mut rig, "in minecraft:overworld positioned {mid(x + 11)} -49.5 24.5 if entity @e[type=arrow,tag=kept,nbt=\{inGround:1b\},distance=..2]")
+    }
+}
+
+// Two players far apart, each with projectiles and what they hit, and what each is sent as they're
+// hit.
+fn split(dir: String) {
+    let threads = case_workers()
+    set_workers(threads)
+    var tape = LiveInputs {}
+    let (vanilla, host) = load_vanilla_data_for(butts_host(dir, join(dir.copy(), "split-{threads}"), mut tape))
+    let net = Net.new()!
+    var server = open_server(vanilla, net, RsaKey.generate(1024), join(dir.copy(), "split-world-{threads}"), true)
+    server.install_plugins(host)
+    server.enable_live_actors()
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let west = rig.join("West")
+    let east = rig.join("East")
+    rig.console("tp West 0.5 -60 0.5")
+    rig.console("tp East {APART}.5 -60 0.5")
+    for at in [west, east] { rig.accept_pending(at) }
+    rig.tick_n(20)
+    for x in [0, APART] { walled(mut rig, x) }
+    let from = rig.game_time()
+    rig.server.reseed_levels(i64(from) + 2, 2763)
+    rig.tick_n(3)
+    let (regions, actors) = rig.server.lockstep_region_counts()
+    check(regions == 2 and actors >= 2, "{regions} regions and {actors} actors")
+    for at in [west, east] { rig.clients[at].play_bytes = some([]) }
+    _ = heard(mut rig)
+
+    // The east's come into the level first, but the west's region goes first in each round.
+    for x in [APART, 0] {
+        for z in [3, -3] {
+            rig.console("summon pig {mid(x + 6)} -50 {mid(z)} \{NoAI:1b,NoGravity:1b,Tags:[\"p{x}_{z}\"]\}")
+            rig.console("summon arrow {mid(x + 2)} -49.5 {mid(z)} \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+            rig.console("summon snowball {mid(x + 2)} -49.5 {mid(z * 2)} \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+        }
+        // Whatever hits here in a moment is of the other owner, as it's moved between two ticks.
+        for z in ACROSS {
+            rig.console("summon arrow {mid(x + 8)} -40 {mid(z)} \{NoGravity:1b,PierceLevel:{if z == 22 or z == 28 { 1 } else { 0 }}b,damage:0.5d,Tags:[\"over{x}_{z}\"]\}")
+            if z != 16 { rig.console("summon pig {mid(APART - x + 6)} -50 {mid(z)} \{NoAI:1b,NoGravity:1b,Tags:[\"far{x}_{z}\"]\}") }
+        }
+        for z in [22, 28] { rig.console("summon pig {mid(APART - x + 8)} -50 {mid(z)} \{NoAI:1b,NoGravity:1b,Tags:[\"next{x}_{z}\"]\}") }
+        for z in [14, 16] { rig.console("setblock {x + 9} -50 {z} minecraft:end_portal") }
+    }
+    var trace = List<String>()
+    for tick in 0..10 {
+        rig.tick()
+        walks_agree(mut rig, "{threads} workers, tick {tick}")
+        trace.push("tick {tick}: {heard(mut rig).join(", ")}")
+    }
+    let met = trace.join("\n")
+    for x in [0, APART] {
+        for (z, want) in [(3, "7.0"), (-3, "10.0")] {
+            let got = answer(mut rig, "data get entity @e[tag=p{x}_{z},limit=1] Health")
+            check(got.ends_with(": {want}f"), "{threads} workers: the pig at {x}, lane {z}, not {want}: {got}\n{met}")
+        }
+    }
+    for x in [0, APART] {
+        for z in ACROSS {
+            rig.console("tp @e[tag=over{x}_{z}] {mid(APART - x + 4)} -49.5 {mid(z)}")
+            let speed = if z.abs() == 7 { 4 } else if z == 22 { 6 } else if z == 28 { 9 } else { 7 }
+            rig.console("data merge entity @e[tag=over{x}_{z},limit=1] \{Motion:[{speed}d,0d,0d]\}")
+        }
+    }
+    before_barrier(mut rig)
+    let asked = heard(mut rig)
+    trace.push("across: {asked.join(", ")}")
+    check(asked.filter(|l| l == "arrow pig false").len() == 8 and asked.filter(|l| l == "arrow pig true").len() == 2, "{threads} workers: the hits on the other owner's pigs, asked in their turns: {asked}")
+    // One goes through a portal behind where a pig was, and none through the one behind a pig.
+    check(asked.filter(|l| l == "arrow trip").len() == 2 and asked.len() == 12, "{threads} workers: the arrows' trips: {asked}")
+    for x in [0, APART] {
+        let early = answer(mut rig, "data get entity @e[tag=far{x}_7,limit=1] Health")
+        check(early.ends_with(": 10.0f"), "{threads} workers: a hit on another owner's pig was dealt before the barrier: {early}")
+    }
+    rig.server.barrier()
+    rig.settle()
+    walks_agree(mut rig, "{threads} workers, across")
+    // An arrow a handler took out has hit all in its way before it goes, but not the wall behind.
+    let late = heard(mut rig)
+    trace.push("barrier: {late.join(", ")}")
+    check(late.join(", ") == "arrow pig false, arrow pig false, arrow pig false, arrow pig false", "{threads} workers: the next pigs' hits, asked at the barrier: {late}")
+    for x in [0, APART] {
+        for (tag, hurt) in [("far{x}_7", true), ("far{x}_-7", false), ("far{x}_14", true), ("far{x}_22", true), ("far{x}_28", true), ("next{x}_22", true), ("next{x}_28", true)] {
+            let got = answer(mut rig, "data get entity @e[tag={tag},limit=1] Health")
+            check(got.ends_with(": 10.0f") != hurt, "{threads} workers: the other owner's pig {tag}: {got}")
+        }
+        // What was asked for of its first hit comes before what was of the next, as in its own turn.
+        let sent = answer(mut rig, "data get entity @e[tag=over{x}_22,limit=1] Motion[1] 100")
+        check(sent.ends_with(" is 79"), "{threads} workers: the arrow sent up by each of its hits: {sent}")
+        for z in [14, 16, 28] { passes(mut rig, "in minecraft:overworld positioned 0 0 0 unless entity @e[tag=over{x}_{z},distance=..3000]") }
+    }
+    for tick in 0..5 {
+        rig.tick()
+        trace.push("after {tick}: {heard(mut rig).join(", ")}")
+    }
+    kept_back(mut rig, mut trace, threads)
+    let names = packet_names(State.Play, Bound.Clientbound)
+    for at in [west, east] {
+        if let sent = rig.clients[at].play_bytes {
+            for (id, body) in sent { trace.push("{rig.clients[at].name} {names[usize.wrap(id)]} {sha256(body)}") }
+        }
+    }
+    let (a, b) = rig.server.peek_level_random_for_test(0)
+    trace.push("level random {a} {b}")
+    write_text(join(dir.copy(), "split-{threads}.txt"), trace.join("\n"))!
+    stopped(mut rig)
+}
+
+fn text_of(dir: String, name: str) -> String {
+    return read_text(join(dir.copy(), String(name)))! ?? panic("{name} isn't text")
+}
+
+pub fn main() {
+    for (key, made) in [("CALCITE_HITS_RECORD", 0usize), ("CALCITE_HITS_REPLAY_1", 1usize), ("CALCITE_HITS_REPLAY_4", 4usize)] {
+        if let dir = variable(key) {
+            if made == 0 { recorded(dir) } else { replayed(dir, made) }
+            return
+        }
+    }
+    if let dir = variable("CALCITE_HITS_SPLIT") {
+        split(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_HITS_FIXTURES")
+    let publish = "CALCITE_BUILD_HITS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            check(build_plugin(dir.copy(), ID, String(BUTTS), "\"events\", \"world_write\"", runtime == "wasm", "1.10"), String("building butts needs calx"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        for threads in [1usize, 4] { run_child_on("plugin_projectile_hit", "CALCITE_HITS_RECORD", dir.copy(), threads, true) }
+        let hits = text_of(dir, "hits-1.txt")
+        check(hits == text_of(dir, "hits-4.txt"), "{runtime}: the hits on 1 worker and on 4")
+        for threads in [1usize, 4] {
+            for key in ["CALCITE_HITS_REPLAY_1", "CALCITE_HITS_REPLAY_4"] { run_child_on("plugin_projectile_hit", key, dir.copy(), threads, true) }
+            run_child_on("plugin_projectile_hit", "CALCITE_HITS_SPLIT", dir.copy(), threads, true)
+        }
+        let one = text_of(dir, "split-1.txt").split("\n")
+        let four = text_of(dir, "split-4.txt").split("\n")
+        for i in 0..one.len().min(four.len()) { check(one[i] == four[i], "{runtime}: split, line {i + 1}: {one[i]} / {four[i]}") }
+        check(one.len() == four.len(), "{runtime}: split, {one.len()} lines and {four.len()}")
+        println("{runtime}: {hits.split("\n").len()} hits, recorded and replayed on 1 and 4 workers, and split")
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

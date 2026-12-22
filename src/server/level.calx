@@ -497,9 +497,9 @@ fn holds_no_terrain(c: ChunkTerrain) -> bool {
     return c.slot == none and c.live == none and c.rest_be == none and c.block_entities == none and c.pending == none and c.orders == none and c.listeners_fresh == none and c.light == none and c.cf_flat == 0u8
 }
 
-// Whether `a` and `b` are the same tag to the bit (CAL-2560): of one type, floats by their bits,
-// lists element by element, and compounds key by key in the order they're written.
-fn same_tag(a: Tag, b: Tag) -> bool {
+/// Whether `a` and `b` are the same tag to the bit (CAL-2560): of one type, floats by their bits,
+/// lists element by element, and compounds key by key in the order they're written.
+pub fn same_tag(a: Tag, b: Tag) -> bool {
     return match a {
         Tag.Float(x) => match b {
             Tag.Float(y) => x.to_bits() == y.to_bits(),
@@ -2812,6 +2812,14 @@ struct TickerBinding {
     ticker: i32
 }
 
+// The ticker `id` of a trial spawner or a vault with nothing to do from the game time `from`, its
+// last tick, to before `until` (CAL-2772).
+struct RestingTicker {
+    id: u64
+    from: i64
+    until: i64
+}
+
 // A group of independent transfers in lockstep has one live clock. The
 // tags hold the starting counts; roles give each stack's signed change
 // per transfer. Never batch across a slot change or a comparator callback.
@@ -4332,6 +4340,14 @@ pub struct Level {
     // mutated (`own_block_entity`, `put_block_entity_tag`, `add_ticker`, `remove_block_entity`,
     // `drop_tickers`, or `set_block_limited`).
     idle_tickers: OpenHashSet<i64> = OpenHashSet<i64>()
+    // Trial spawners and vaults, by packed position, whose last tick changed nothing and whose
+    // next ones can't before a game time, `rest_ticker` (CAL-2772). Woken as `idle_tickers` are.
+    resting: OpenHashMap<i64, RestingTicker> = OpenHashMap<i64, RestingTicker>()
+    // Whether that's done, and hives tick in place, `tick_bees_inside`. Off only to compare with.
+    quick_tickers: bool = true
+    /// Whether the server has something of its own to do where the block entities' tick next
+    /// stops for it, whichever block entity that is, so none rests till then (CAL-2772).
+    pub stop_owed: bool = false
     hopper_sleep: OpenHashSet<i64> = OpenHashSet<i64>()
     hopper_sleep_idx: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     hopper_deps: OpenHashMap<i64, List<i64>> = OpenHashMap<i64, List<i64>>()
@@ -4853,6 +4869,21 @@ impl Level {
         let k = pos.pack()
         if ready and not self.columns.slots.contains(k) { self.put_column_body(k, Body.Flat) }
         self.set_full_chunk(k, ready)
+    }
+
+    /// For tests: the chunk at `pos` held as `saved`, decorated and no further, and asked for again.
+    pub fn hold_decorated_for_test(mut self, pos: ChunkPos, saved: own SavedChunk) {
+        let k = pos.pack()
+        self.put_column_body(k, Body.Saved(saved))
+        self.init_bodies.insert(k)
+        self.asked.insert(k, 1)
+    }
+
+    /// For tests: what `hold_decorated_for_test` holds at `pos` let go, though it's still asked for.
+    pub fn let_go_for_test(mut self, pos: ChunkPos) {
+        let k = pos.pack()
+        self.init_bodies.remove(k)
+        _ = self.take_column_body(k)
     }
 
     /// For tests: drops the chunk at `pos`'s light and stops watching it, as a pregenerated flat
@@ -5701,6 +5732,11 @@ impl Level {
         var in_fresh = Box(Level.new(0, 0))
         self.mob_view(mut in_fresh, fresh)
         return (was_stale, was_kept, in_kept.value.has_catalyst_near(x, y, z), in_fresh.value.has_catalyst_near(x, y, z))
+    }
+
+    /// How many block entities wait to be promoted in the chunk at `pos`, for tests (CAL-2916).
+    pub fn waiting_for_test(self, pos: ChunkPos) -> usize {
+        return self.waiting_places(pos.pack()).len()
     }
 
     /// For tests: makes a mob terrain before reading the block entity at `(bx, by, bz)` (which
@@ -16501,6 +16537,9 @@ impl Level {
     }
 
     fn wake_idle_ticker(mut self, p: i64) {
+        if not self.resting.is_empty() {
+            _ = self.resting.remove(p)
+        }
         if self.idle_tickers.is_empty() or not self.idle_tickers.contains(p) {
             return
         }
@@ -17457,6 +17496,67 @@ impl Level {
         return not self.shrieks.is_empty() or not self.entity_hearings.is_empty() or not self.queue.is_empty()
     }
 
+    /// The trial spawner or vault at x, y, z, which its server just ticked, not stopped for again
+    /// before the game time `until`, as its ticks till then would change, draw and send nothing
+    /// (CAL-2772). It's ticked before that where its block or its block entity is written, however
+    /// that's done, `note_pos_mutated`, or where its ticker is another, as once its chunk loads
+    /// again.
+    pub fn rest_ticker(mut self, x: i32, y: i32, z: i32, until: i64) {
+        let p = BlockPos { x: x, y: y, z: z }.pack()
+        let binding = self.bindings.get(p) else return
+        if self.quick_tickers and until > self.game_time + 1 {
+            self.resting.insert(p, RestingTicker { id: binding.id, from: self.game_time, until: until })
+        } else {
+            _ = self.resting.remove(p)
+        }
+    }
+
+    // Whether the hive at `pos` of the chunk at `k` keeps all its bees this tick, each saved with its
+    // ticks in it: none's been in for longer than it's to stay, or they stay in whatever that is.
+    fn each_bee_stays(self, k: i64, pos: BlockPos) -> bool {
+        let chunk = self.columns.block_entities.find(k) else return false
+        let Tag.Compound(tags) = chunk.find(pos) else return false
+        let Tag.List(bees) = tags.find("bees") else return false
+        var kept_in = false
+        for bee in bees {
+            let Tag.Compound(occupant) = bee else return false
+            let Tag.Int(ticks) = occupant.find("ticks_in_hive") else return false
+            var least = 0
+            if let Tag.Int(n) = occupant.find("min_ticks_in_hive") { least = n }
+            if ticks > least and not kept_in {
+                kept_in = BlockLevel.bees_stay_in_hive(self, pos.x, pos.y, pos.z)
+                if not kept_in { return false }
+            }
+        }
+        return true
+    }
+
+    /// Whether trial spawners and vaults rest, `rest_ticker`, and hives tick in place,
+    /// `tick_bees_inside`, or each is ticked in full each tick, only to compare with (CAL-2772).
+    pub fn set_quick_tickers(mut self, on: bool) {
+        self.quick_tickers = on
+        if not on { self.resting.clear() }
+    }
+
+    /// How many trial spawners and vaults rest.
+    pub fn resting_tickers(self) -> usize {
+        return self.resting.len()
+    }
+
+    // Whether the ticker `id` of the place `p`, packed, rests this tick.
+    fn is_resting(self, p: i64, id: u64) -> bool {
+        let r = self.resting.get(p) else return false
+        return r.id == id and self.game_time > r.from and self.game_time < r.until
+    }
+
+    // Whether stopping for the server now would have it do nothing but tick what it's stopped for
+    // (CAL-2772). It makes what's been dropped, sends what's been heard, tells listeners, calls
+    // plugins back and puts back what hoppers and searches did at each stop, which has to come
+    // before the next block entity ticks, so none is passed by while any of that waits.
+    fn stop_is_empty(self) -> bool {
+        return not self.stop_owed and self.dropped.is_empty() and self.events.is_empty() and not self.hearing_waits() and self.structure_reads.is_empty() and self.data_order.is_empty() and not self.hopper_world_dirty()
+    }
+
     // Whether a conduit or potent sulfur pulsed among what's been heard since `had` was,
     // `beacon_pulse` (CAL-1246).
     fn pulsed_since(self, had: usize) -> bool {
@@ -17953,6 +18053,8 @@ impl Level {
         var last_be_k: i64 = i64.MIN
         var last_tick_k: i64 = i64.MIN
         var last_tick_ok = false
+        // Whether a stop is known to be empty, `stop_is_empty`, as nothing's ticked since.
+        var stop_empty = false
         while i < self.tickers.len() {
             if use_active_skip and self.active_tickers_valid {
                 while active_pos < self.active_tickers.len() and self.active_tickers[active_pos] < i {
@@ -17966,6 +18068,7 @@ impl Level {
             }
             let at_batch = if let batch = self.columns.hopper_batch { i == batch.start } else { false }
             if at_batch {
+                stop_empty = false
                 var pass = self.columns.hopper_batch.take()!
                 if not runs or self.replay_hoppers(mut pass) {
                     if runs {
@@ -18024,6 +18127,15 @@ impl Level {
                 self.tickers[cur_idx].logged_invalid = false
                 continue
             }
+            if not self.resting.is_empty() and self.is_resting(p, t.id) {
+                stop_empty = stop_empty or self.stop_is_empty()
+                if stop_empty {
+                    self.tickers[cur_idx].first = false
+                    self.tickers[cur_idx].logged_invalid = false
+                    continue
+                }
+            }
+            stop_empty = false
             if chunk_k != last_be_k {
                 last_be_k = chunk_k
                 self.cache_chunk_for_reads(chunk_k)
@@ -18729,6 +18841,7 @@ impl Level {
     fn remove_binding(mut self, p: i64) {
         self.flush_hoppers()
         let old = self.bindings.remove(p) else return
+        _ = self.resting.remove(p)
         if old.ticker == HOPPER_TICKER {
             self.hopper_pos_set.remove(p)
             self.hopper_pos_cache_dirty = true
@@ -22468,9 +22581,9 @@ impl Level {
         return snapshots
     }
 
-    pub fn poi_flush_probe_at(mut self, seq: u64) -> Receiver<bool>? {
+    pub fn poi_prune_probe_at(mut self, seq: u64) -> Receiver<bool>? {
         let jobs = mut self.poi_jobs else return none
-        return jobs.flush_probe_at(seq)
+        return jobs.prune_probe_at(seq)
     }
 
     pub fn journal_pois(mut self) -> List<(ChunkPos, Tag)> {
@@ -22845,7 +22958,7 @@ impl Level {
             if not self.unsaved.contains(k) {
                 continue
             }
-            let whole = self.snapshot(k) else continue
+            let whole = self.promoted_snapshot(k) else continue
             self.unsaved.remove(k)
             self.touched_tick = -1
             self.eager.remove(k)
@@ -22903,7 +23016,7 @@ impl Level {
                 keys.push(k)
             }
             for k in keys {
-                let whole = self.snapshot(k) else continue
+                let whole = self.promoted_snapshot(k) else continue
                 self.unsaved.remove(k)
                 self.touched_tick = -1
                 self.eager.remove(k)
@@ -22954,10 +23067,7 @@ impl Level {
                     continue
                 }
                 self.flush_pois(k)
-                self.promote_for_save(k, true)
-                let snapped = self.snapshot(k)
-                _ = self.columns.save_orders.remove(k)
-                let whole = snapped else continue
+                let whole = self.promoted_snapshot(k) else continue
                 self.unsaved.remove(k)
                 self.touched_tick = -1
                 self.eager.remove(k)
@@ -23451,6 +23561,14 @@ impl Level {
         let release = jobs.stall_for_test()
         self.jobs = some(jobs)
         return release
+    }
+
+    /// For a test: what the chunks' threads have done waits for the next `take_done`, not taken in.
+    /// How many chunks they're still asked for (CAL-2838).
+    pub fn hold_reads_for_test(mut self) -> usize {
+        let said = self.take_io_lines()
+        self.lines.extend(said)
+        return if let j = self.jobs { j.away() } else { 0 }
     }
 
     /// Asks the IO threads to write every chunk and point of interest they've been handed, without
@@ -25255,16 +25373,30 @@ impl Level {
         self.init_replayed.insert(pos.pack())
     }
 
+    /// Whether the chunk at `pos` is held decorated and no further (CAL-901).
+    pub fn holds_decorated(self, pos: ChunkPos) -> bool {
+        return self.init_bodies.contains(pos.pack())
+    }
+
+    /// The entities of the chunk at `pos` as it's held decorated and no further, none where it
+    /// isn't held so.
+    pub fn decorated_entities(self, pos: ChunkPos) -> List<Tag> {
+        if not self.holds_decorated(pos) { return [] }
+        let rest = self.columns.rests.copied(pos.pack()) else return []
+        return rest.entities()
+    }
+
     /// The chunk at `pos` held decorated and no further, made again here as it is now, as the
-    /// recording's generator handed it back as a decoration beside it changed it, for a replay
-    /// (CAL-901). What making it logs waits for the next chunk made, as the recording's did.
-    pub fn redecorated_here(mut self, pos: ChunkPos) {
+    /// recording's generator handed it back as a decoration beside it changed it, for a replay to
+    /// give to `redecorated` (CAL-901). What making it logs waits for the next chunk made, as the
+    /// recording's did.
+    pub fn redecorated_here(mut self, pos: ChunkPos) -> SavedChunk? {
         var lines = List<Entry>()
         self.make_generator(mut lines)
         for e in lines {
             self.lines.push(e.copy())
         }
-        var g = self.generator.take() else return
+        var g = self.generator.take() else return none
         var saved: SavedChunk? = none
         if let f = self.columns.flat {
             if let context = self.context {
@@ -25276,9 +25408,7 @@ impl Level {
         }
         self.generator = some(g)
         self.late_from_generator()
-        if let s = saved {
-            self.redecorated(pos, s)
-        }
+        return saved
     }
 
     /// Takes in the chunk at `pos` the generator holds decorated and no further, as a decoration
@@ -25612,6 +25742,11 @@ impl Level {
                 self.reading.failed.insert(k)
                 return true
             }
+        } else if n == 1 and self.finish_asked.contains(k) and self.init_bodies.contains(k) and not self.reading.chunks.contains(k) {
+            // Held decorated and asked for finished: what's withdrawn is that ask, as the generator
+            // was told to drop the chunk before it was held again (CAL-2838).
+            self.read_again(k)
+            return true
         }
         if self.reading.chunks.contains(k) {
             if self.held(k) {
@@ -25702,7 +25837,10 @@ impl Level {
             if was_full or not self.to_tick.is_empty() {
                 self.drop_to_tick(k)
             }
-            if was_full or not self.send_ready.is_empty() {
+            // Noted only where it was ready: a player walking takes hundreds past here that never
+            // were, more than the ring holds, and every player's next move would look at every
+            // entity again (CAL-2881).
+            if self.send_ready.contains(k) {
                 self.send_ready.remove(k)
                 self.bump_track_vis(k)
             }
@@ -26734,17 +26872,17 @@ impl Level {
     /// The block entity at x, y, z made again with `first` leading, each key with its value or
     /// left out where it has none, then the rest of what it held in its order (CAL-458): as
     /// `saveWithFullMetadata` writes a fresh tag each time, a key that came and went doesn't leave
-    /// it ordered otherwise than vanilla's.
-    pub fn lead_block_entity_values(mut self, x: i32, y: i32, z: i32, first: List<(str, Tag?)>) {
+    /// it ordered otherwise than vanilla's. Whether it's the same to the bit, in the same order.
+    pub fn lead_block_entity_values(mut self, x: i32, y: i32, z: i32, first: List<(str, Tag?)>) -> bool {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
         self.own_block_entity(k, pos)
         if not self.columns.block_entities[k].contains(pos) {
-            return
+            return false
         }
         let old = match self.columns.block_entities[k][pos] {
             Tag.Compound(m) => m.copy(),
-            _ => return,
+            _ => return false,
         }
         var out = JavaHashMap<String, Tag>()
         var named = List<String>()
@@ -26769,6 +26907,7 @@ impl Level {
         }
         self.columns.block_entities[k].insert(pos, compound)
         if not same { self.mark_terrain_dirty(k) }
+        return same
     }
 
     pub fn block_entity_changed(mut self, x: i32, _y: i32, z: i32) {
@@ -27186,10 +27325,7 @@ impl Level {
                 continue
             }
             // What waits in it promoted, as its save reads each place (CAL-913).
-            self.promote_for_save(k, true)
-            let snapped = self.snapshot(k)
-            _ = self.columns.save_orders.remove(k)
-            let whole = snapped else continue
+            let whole = self.promoted_snapshot(k) else continue
             self.unsaved.remove(k)
             self.touched_tick = -1
             _ = self.settled.remove(k)
@@ -27323,10 +27459,12 @@ impl Level {
     /// Clears chunks from the rescue journal's dirty queue that were pre-flushed to disk and not
     /// modified since, returning their positions so the journal can mark them left to their saves
     /// without re-encoding them during hot-restart freeze. Chunks saved outside pre-flush (whose
-    /// region writes may still be in flight) are kept in the journal queue (CAL-1553).
+    /// region writes may still be in flight) are kept in the journal queue (CAL-1553), and so is
+    /// every chunk a storage provider keeps: nothing but the journal's next batch takes it there
+    /// (CAL-2901).
     pub fn journal_clear_saved(mut self) -> List<ChunkPos> {
         var cleared = List<ChunkPos>()
-        if not self.journaling or self.journal_order.is_empty() or self.preflushed.is_empty() {
+        if self.chunks_checkpointed or not self.journaling or self.journal_order.is_empty() or self.preflushed.is_empty() {
             self.preflushed.clear()
             self.preflush_unloaded.clear()
             return cleared
@@ -27414,6 +27552,16 @@ impl Level {
     /// with them (CAL-1975).
     pub fn stall_light_for_test(mut self, stalled: bool) {
         self.light_stalled = stalled
+    }
+
+    // `snapshot` of the chunk at `k`, which stays loaded, for a save: what waits in it promoted
+    // first, as its save reads each place (CAL-913). A snapshot has none of what still waits, so a
+    // chest there would be saved as gone (CAL-2916).
+    fn promoted_snapshot(mut self, k: i64) -> Whole? {
+        self.promote_for_save(k, true)
+        let whole = self.snapshot(k)
+        _ = self.columns.save_orders.remove(k)
+        return whole
     }
 
     // The chunk at `k` as it's saved now it's held whole, with its rest as it is: its block
@@ -28303,11 +28451,19 @@ impl Level {
                 var saved = s
                 // Decorated and no further, for a level-34 holder, it's held so; asked for
                 // finished already, as its holder came to be full while it was read, it's read
-                // again (CAL-901).
+                // again (CAL-901). Let go and held again while it was on its way, `unloaded` forgot
+                // it was asked for so, and nothing's asked for it since: it's asked for finished
+                // now where its holder's full, or once it is, `changed` (CAL-2838).
                 if saved.init_only {
                     self.init_bodies.insert(k)
                     if self.finish_asked.contains(k) {
                         self.read_again(k)
+                    } else if not self.init_asked.contains(k) {
+                        self.init_asked.insert(k)
+                        if self.opened and self.dm.chunk_level(k, false) <= FULL {
+                            self.tell_full(k, false)
+                            self.ask_finished(k)
+                        }
                     }
                 } else if self.init_asked.contains(k) {
                     self.init_bodies.remove(k)
@@ -30680,56 +30836,56 @@ fn mob_terrain_keeps_block_entity_led_as_it_was() {
     let pos = BlockPos { x: 1, y: 2, z: 3 }
 
     // Its order moves: "a" goes before "q" in their bin, though nothing else does.
-    level.lead_block_entity_values(1, 2, 3, [("a", some(Tag.Int(1)))])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("a", some(Tag.Int(1)))]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
 
     // Led again as it now is: kept, nothing marked.
     let revision = level.terrain_revision
-    level.lead_block_entity_values(1, 2, 3, [("a", some(Tag.Int(1))), ("total_mobs_spawned", some(Tag.Int(0))), ("range", some(Tag.Float(0.0f32)))])
+    assert(level.lead_block_entity_values(1, 2, 3, [("a", some(Tag.Int(1))), ("total_mobs_spawned", some(Tag.Int(0))), ("range", some(Tag.Float(0.0f32)))]))
     assert(level.terrain_revision == revision and level.columns.terrain_dirty.is_empty())
     terrain = level.mob_terrain(some(terrain))
 
     // Its value moves.
-    level.lead_block_entity_values(1, 2, 3, [("total_mobs_spawned", some(Tag.Int(1)))])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("total_mobs_spawned", some(Tag.Int(1)))]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
     assert(led_value(terrain, k, pos, "total_mobs_spawned") == some(Tag.Int(1)))
 
     // A float equal to the one there, though not to the bit.
-    level.lead_block_entity_values(1, 2, 3, [("range", some(Tag.Float(-0.0f32)))])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("range", some(Tag.Float(-0.0f32)))]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
 
     // Keys of one hash in another order: "Aa" goes before "BB".
-    level.lead_block_entity_values(1, 2, 3, [("Aa", some(Tag.Int(1)))])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("Aa", some(Tag.Int(1)))]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
 
     // A compound, a double and a list in it, led as they are, made again key by key: kept.
-    level.lead_block_entity_values(1, 2, 3, [("data", some(led_data("q", "a", 0.0f32))), ("x", some(Tag.Double(0.0))), ("pos", some(Tag.List([Tag.Double(0.0)])))])
+    assert(level.lead_block_entity_values(1, 2, 3, [("data", some(led_data("q", "a", 0.0f32))), ("x", some(Tag.Double(0.0))), ("pos", some(Tag.List([Tag.Double(0.0)])))]))
     assert(level.columns.terrain_dirty.is_empty())
     terrain = level.mob_terrain(some(terrain))
 
     // The compound's keys in another order: "a" goes before "q" in their bin.
-    level.lead_block_entity_values(1, 2, 3, [("data", some(led_data("a", "q", 0.0f32)))])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("data", some(led_data("a", "q", 0.0f32)))]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
 
     // A float in the compound, a double and a double in the list, each equal to the one there
     // though not to the bit.
-    level.lead_block_entity_values(1, 2, 3, [("data", some(led_data("a", "q", -0.0f32)))])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("data", some(led_data("a", "q", -0.0f32)))]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
-    level.lead_block_entity_values(1, 2, 3, [("x", some(Tag.Double(-0.0)))])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("x", some(Tag.Double(-0.0)))]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
-    level.lead_block_entity_values(1, 2, 3, [("pos", some(Tag.List([Tag.Double(-0.0)])))])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("pos", some(Tag.List([Tag.Double(-0.0)])))]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
 
     // A key it led with as gone goes.
-    level.lead_block_entity_values(1, 2, 3, [("q", none)])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("q", none)]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
     assert(led_value(terrain, k, pos, "q") == none)
@@ -31008,6 +31164,13 @@ impl Level {
                 }
             }
         }
+    }
+
+    /// The terrain this view reads, where `terrain` is to replace it, for the caller to let go of
+    /// where that's best: the last to do so frees every chunk only it held (CAL-2768).
+    pub fn take_stale_terrain(mut self, terrain: Shared<MobTerrain>) -> Shared<MobTerrain>? {
+        let stale = if let old = self.terrain { old.value.revision != terrain.value.revision } else { false }
+        return if stale { self.terrain.take() } else { none }
     }
 
     pub fn spawn_view(self, view: mut Box<Level>, terrain: Shared<MobTerrain>, inputs: Shared<SpawnInputs>, actor: u32) {
@@ -35693,6 +35856,22 @@ impl BlockLevel for Level {
         }
     }
 
+    fn tick_bees_inside(mut self, x: i32, y: i32, z: i32) -> bool {
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let pos = BlockPos { x: x, y: y, z: z }
+        if not self.quick_tickers or not self.each_bee_stays(k, pos) { return false }
+        self.mark_terrain_dirty(k)
+        self.own_block_entity(k, pos)
+        let Tag.Compound(tags) = mut self.columns.block_entities[k][pos] else panic("no hive")
+        let Tag.List(bees) = mut tags["bees"] else panic("no bees")
+        for bee in mut bees {
+            let Tag.Compound(occupant) = mut bee else panic("no bee")
+            let Tag.Int(ticks) = mut occupant["ticks_in_hive"] else panic("no ticks")
+            ticks += 1
+        }
+        return true
+    }
+
     fn get_block_entity(mut self, x: i32, y: i32, z: i32) {
         let some_env = self.env.copy()
         let shared = some_env else return
@@ -37015,7 +37194,7 @@ fn mask_set(bits: mut List<u8>, i: i32) {
 
 impl Level {
     fn set_plain_falling_block_fast(mut self, f: Facts, x: i32, y: i32, z: i32, li: usize, k: i64, state: u32, self_delay: i32) -> bool {
-        if not self.idle_tickers.is_empty() or not self.furnace_cooking_valid.is_empty() or not self.hopper_cool_until.is_empty() {
+        if not self.idle_tickers.is_empty() or not self.resting.is_empty() or not self.furnace_cooking_valid.is_empty() or not self.hopper_cool_until.is_empty() {
             self.note_pos_mutated(BlockPos { x: x, y: y, z: z }.pack())
         }
         let t = self.table.take() else return false
@@ -38315,6 +38494,19 @@ impl CollisionBlocks for Level {
 
     fn close_region(self) {
         self.set_read_cache_aside(false)
+    }
+
+    // Whether `collision_state` may ask the chunk cache for the chunk at x, z, as `read_block_chunk_k`
+    // does.
+    fn asks_anew(self, x: i32, z: i32) -> bool {
+        if self.sections == 0 or self.region != none or self.peeking {
+            return false
+        }
+        return not self.read_cache_hit(pack_chunk(x >> 4, z >> 4), READ_FULL, true)
+    }
+
+    fn asks_aside(self, aside: bool) -> bool {
+        return self.reads_aside(aside)
     }
 
     // With CALCITE_CHECK_TERRAIN, each search taken as found ahead is found again and checked

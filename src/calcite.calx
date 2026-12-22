@@ -77,7 +77,7 @@ import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
 import plugin.clocks.{CPU_MARK}
-import plugin.isolation.{hold_tick_ms}
+import plugin.isolation.{hold_start_ns, hold_tick_ms, tick_wait_ns}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings, WarmPlugins}
 import plugin.storage_instance.{PinnedRecovery, StorageFactory}
 import plugin.wasm.{PinnedSidecar, WasmConfig}
@@ -110,6 +110,7 @@ import server.functions.{FunctionFiles}
 import server.flat_settings.{FlatSettings}
 import server.play.{World, WorldState, level_random_seed, noise_settings_of, parse_seed, random_seed}
 import server.pregen.{Task as PregenTask, saved_id as pregen_id, saved_tasks}
+import server.profiler.{STEP_LOOP_END, STEP_SWEEP}
 import server.properties.{ServerProperties, load, new_secret, settled}
 import server.eula.{EULA_LINK, read_eula}
 import server.options.{HELP, Options, parse, split}
@@ -3078,6 +3079,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         velocity_secret: if config.velocity_forwarding { some(config.velocity_secret.copy()) } else { none },
         rate_limit: props.rate_limit,
         login_throttle: config.login_throttle,
+        pending_per_address: config.pending_connections,
         plugin_auth_timeout_ticks: config.plugin_auth_timeout_ticks,
         local_identity_provider: local_identity.copy(),
         local_identity_chat_tag: config.local_identity_chat_tag,
@@ -3552,8 +3554,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     var query: Query? = none
     var rcon: Rcon? = none
     match plugin_resource_pack_settings(config.plugin_resource_pack_bind, config.plugin_resource_pack_url) {
-        ok(some(pack_settings)) => network.start_plugin_resource_pack(pack_settings),
-        ok(none) => {},
+        ok(listener) => {
+            if let pack_settings = listener { network.serve_packs_with(pack_settings) }
+            if config.plugin_resource_pack_assets { network.offer_plugin_assets() }
+        },
         err(e) => {
             let loc = out.locale()
             say(mut out, Level.Warn, log_plugin_resource_pack(loc, e), Look.Plain)
@@ -4088,6 +4092,9 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             }
         }
         let now = unsafe { Instant.now() }.nanos_since(start)
+        if now >= next or deep_idle {
+            network.open_tick(now)
+        }
         network.set_clock(unsafe { Timestamp.now() })
         var need_flush = false
         for e in events {
@@ -4516,9 +4523,11 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 }
                 network.tick(now, some((start, next)))
                 network.sweep(now)
+                network.lap(STEP_SWEEP)
                 plugin_notices(mut network, mut out)
                 // The crash keeper told how the server is, every 5 seconds (CAL-1044).
                 network.tell_keeper()
+                network.lap(STEP_LOOP_END)
                 let done = unsafe { Instant.now() }.nanos_since(start)
                 network.tick_took(done - now)
                 if step == 0 {
@@ -4770,7 +4779,12 @@ fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, 
     s.wasm = some(WasmConfig { pinned: wasmtime.copy() })
     s.locale = locale
     s.compile_source = config.compile_source_plugins or dev
-    s.resource_assets = not config.plugin_resource_pack_bind.is_empty() and not config.plugin_resource_pack_url.is_empty()
+    // An address or URL that's refused as the server starts leaves it without the pack.
+    let addressed = match plugin_resource_pack_settings(config.plugin_resource_pack_bind, config.plugin_resource_pack_url) {
+        ok(_) => true,
+        err(_) => false,
+    }
+    s.resource_assets = config.plugin_resource_pack_assets and addressed
     s.pack_url = config.plugin_resource_pack_url.copy()
     s.trusted_source = parse_trusted(config.trusted_source_plugins.copy())
     s.trusted = parse_trusted(config.trusted_plugins.copy())
@@ -4786,7 +4800,10 @@ fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, 
     s.terrain_ticket_limit = usize.wrap(config.plugin_terrain_tickets)
     s.terrain_ready_ticks = u64.wrap(config.plugin_terrain_ready_ticks)
     s.hold_ms = hold_tick_ms(config.crash_hang_seconds)
+    s.hold_start_ns = hold_start_ns(config.crash_hang_seconds)
+    s.tick_wait_ns = tick_wait_ns(config.crash_hang_seconds)
     s.fault_limit = config.plugin_fault_limit
+    s.permission_fallback = config.plugin_permission_fallback
     s.fault_window_seconds = config.plugin_fault_window_seconds
     if let calx = variable("CALX") {
         if not calx.is_empty() {

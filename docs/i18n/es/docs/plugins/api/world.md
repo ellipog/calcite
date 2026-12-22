@@ -128,7 +128,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_particles
 
-Muestra partículas en el alcance habitual de 32 bloques de vanilla. La posición debe estar en la región que hace la llamada. Los tipos de partículas que requieren opciones devuelven `unsupported`.
+Muestra partículas en el alcance habitual de 32 bloques de vanilla. La posición debe estar en la región que hace la llamada. Los tipos de partículas con opciones devuelven `unsupported`: muéstralos con `particle_show`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -577,13 +577,38 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 
 Resultado: `i64`. El número de la copia, como el de una edición.
 
+## particle_show
+
+Muestra partículas de cualquier tipo de vanilla, con las opciones que acepta `/particle`, como el color de `minecraft:dust` o el bloque de `minecraft:block`. La posición debe estar en la región que hace la llamada, salvo que se indique `player`. Devuelve `bad_argument` si vanilla no puede leer el tipo o las opciones o si un objeto no se puede enviar, y `unsupported` para un tipo de partícula registrado por un plugin.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 276 | 1.18 | region, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `particle` | `bytes` | Un compuesto NBT binario sin nombre: `type` y las opciones del tipo, como en `/particle`. |
+| `at` | [`layout:Vec3`](types.md#vec3) | El centro. |
+| `spread` | [`layout:Vec3`](types.md#vec3) | La dispersión a lo largo de cada eje. |
+| `count` | `i32` | La cantidad de partículas. Con 0, una sola partícula que se mueve en la dirección de `spread` a la velocidad `speed`. |
+| `speed` | `f32` | La velocidad de las partículas. |
+| `flags` | [`enum:ParticleFlag`](types.md#particleflag) | Bits de `ParticleFlag`, o 0. Otros bits devuelven `bad_argument`. |
+| `player` | [`handle:player`](README.md#handles) | El único jugador que las recibe. Debe estar en esta región y en `world`. Nulo para todos los jugadores a menos de 32 bloques, o de 512 con `force`. Puede ser un identificador nulo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
 ## chunk_loaded
 
 Indica si un chunk de cualquier mundo cargado está cargado, de modo que se puedan leer sus bloques. No carga nada: pide un chunk con `terrain_request`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 275 | 1.16 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 278 | 1.19 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -599,11 +624,11 @@ Devuelve 1 si se cumple la condición y 0 si no.
 
 ## chunk_load
 
-Carga un chunk antes de volver, y lo genera si no existe, para poder leer sus bloques. El servidor lo espera, como hace Paper, y ese tiempo no cuenta para los presupuestos del plugin. Devuelve 0 cuando el servidor no puede esperar, como en un evento en medio del tick de una entidad. El chunk no se retiene: puede descargarse unos ticks después. Solo los plugins WebAssembly pueden esperarlo: uno nativo recibe `unsupported` para un chunk que no está cargado, y lo pide con `terrain_request`.
+Carga un chunk antes de volver, y lo genera si no existe, para poder leer sus bloques. El servidor lo espera, como hace Paper, y ese tiempo no cuenta para los presupuestos del plugin. Devuelve 0 cuando el servidor no puede esperar, como en un evento en medio del tick de una entidad, o cuando un tick ya ha esperado 15 segundos por los archivos y chunks de los plugins, menos si `crash-hang-seconds` está por debajo de 25: el chunk puede estar en un tick posterior. El chunk no se retiene: puede descargarse unos ticks después. Solo los plugins WebAssembly pueden esperarlo: uno nativo recibe `unsupported` para un chunk que no está cargado, y lo pide con `terrain_request`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 287 | 1.16 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 290 | 1.19 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -623,7 +648,7 @@ El UUID propio de un mundo, el mismo tras un reinicio: el que Bukkit dejó en `u
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 291 | 1.16 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 294 | 1.19 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -641,7 +666,7 @@ Reproduce un sonido para todos los jugadores que estén lo bastante cerca para o
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.16 | region, server | ninguna | `core` | independiente de la versión del protocolo |
+| 297 | 1.19 | region, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
