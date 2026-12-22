@@ -387,6 +387,13 @@ fn limits() -> String {
     return "{DISK_BLOBS}[limits]\nupload_bytes = 4096\nuploads_per_hour = 3\n"
 }
 
+// A draft or profile refused for its field `at`.
+fn refused_field(resp: http.Response, at: str, why: str) {
+    refused(resp, 400, "bad_request", at)
+    let doc = json_of(resp)
+    check(doc.get(String("field")) == some(Json.Str(String(at))) and doc.get(String("reason")) == some(Json.Str(String(why))), "{at}, {why}: {doc}")
+}
+
 // The draft listings and profile of the creator pages (CAL-2248): `user`'s alone, unseen by
 // `other`, as the MCP tools keep drafts.
 fn studio_pages(port: u16, user: String, user_form: String, other: String, other_form: String) {
@@ -409,16 +416,21 @@ fn studio_pages(port: u16, user: String, user_form: String, other: String, other
     check(updated > 0, "when the draft changed")
     refused(send("PUT", port, draft.copy(), as_me.copy(), new_draft.to_bytes()), 409, "project_exists", "a second draft with the ID")
     refused(send("PUT", port, draft.copy(), as_me.copy(), String(#"{"revision":2,"summary":"Later"}"#).to_bytes()), 409, "revision_conflict", "a draft saved over a revision it isn't at")
-    refused(send("PUT", port, draft.copy(), as_me.copy(), String(#"{"revision":1,"kind":"port"}"#).to_bytes()), 400, "bad_request", "a draft whose kind changes")
-    refused(send("PUT", port, draft.copy(), as_me.copy(), String(#"{"revision":0,"summary":"Later"}"#).to_bytes()), 400, "bad_request", "a revision that isn't one")
+    let changed = send("PUT", port, draft.copy(), as_me.copy(), String(#"{"revision":1,"kind":"port"}"#).to_bytes())
+    refused_field(changed, "kind", "it's set when the draft is made")
+    for bad in ["0", "2147483648", "\"1\"", "1.5"] {
+        let sent = #"{"revision":#{bad},"summary":"Later"}"#
+        refused_field(send("PUT", port, draft.copy(), as_me.copy(), sent.to_bytes()), "revision", "it isn't a whole number from 1 to 2147483647")
+    }
     refused(send("PUT", port, draft.copy(), as_me.copy(), String("not JSON").to_bytes()), 400, "bad_request", "a draft that isn't JSON")
     for reserved in ["minecraft", "calcite", "admin", "creators", "opengraph-image", "plugins", "ports", "studio"] {
-        refused(send("PUT", port, "/api/v1/projects/{reserved}", as_me.copy(), new_draft.to_bytes()), 400, "bad_request", "a reserved store route ID")
+        refused_field(send("PUT", port, "/api/v1/projects/{reserved}", as_me.copy(), new_draft.to_bytes()), "id", "no plugin can have it")
     }
-    let long_tag = String(#"{"kind":"plugin","name":"Bad","summary":"A draft","tags":["this-tag-is-far-too-long-to-keep"]}"#).to_bytes()
-    refused(send("PUT", port, String("/api/v1/projects/bad-draft"), as_me.copy(), long_tag), 400, "bad_request", "a tag over 24 bytes")
-    let no_link = String(#"{"kind":"plugin","name":"Bad","summary":"A draft","issues":"http://example.invalid"}"#).to_bytes()
-    refused(send("PUT", port, String("/api/v1/projects/bad-draft"), as_me.copy(), no_link), 400, "bad_request", "a link that isn't https")
+    var norwegian = as_me.copy()
+    norwegian.push(h("Accept-Language", String("nb")))
+    let said = send("PUT", port, String("/api/v1/projects/bad-draft"), norwegian, String(#"{"kind":"plugin","name":" ","summary":"A draft"}"#).to_bytes())
+    refused_field(said, "name", "it's blank")
+    check(json_of(said).get(String("message")) == some(Json.Str(String("name er ugyldig"))), "the refusal in the reader's language: {json_of(said)}")
     let port_draft = String(#"{"kind":"port","name":"Ported","summary":"A port","upstream":"https://example.invalid/mod","original":"Some Mod","authors":"Someone","permission":"Asked on 2026-12-01"}"#).to_bytes()
     let ported = send("PUT", port, String("/api/v1/projects/ported"), as_me.copy(), port_draft)
     check(ported.status == 200, "a port's draft with a permission and no license: HTTP {ported.status}")
@@ -435,15 +447,42 @@ fn studio_pages(port: u16, user: String, user_form: String, other: String, other
         many.push("\"/c{i}\"")
     }
     let too_many = "[{many.join(",")}]"
-    for (body, why) in [
-        (String(#"{"kind":"plugin","name":"Bad","summary":"A draft","commands":["home"]}"#), "a command without /"),
-        (String(#"{"kind":"plugin","name":"Bad","summary":"A draft","commands":["/home","/home"]}"#), "a command twice"),
-        (#"{"kind":"plugin","name":"Bad","summary":"A draft","commands":#{too_many}}"#, "17 commands"),
-        (String(#"{"kind":"plugin","name":"Bad","summary":"A draft","trailer":"http://example.invalid/trailer"}"#), "a trailer that isn't https"),
-        (String(#"{"kind":"plugin","name":"Bad","summary":"A draft","trailer":"https://example.invalid/trailer.zip"}"#), "a trailer that's a download"),
+    let named = #""kind":"plugin","name":"Bad","summary":"A draft""#
+    let a_port = #""kind":"port","name":"Bad","summary":"A port""#
+    for (body, at, why) in [
+        (String(#""kind":"mod","name":"Bad","summary":"A draft""#), "kind", "it isn't plugin or port"),
+        (String(#""name":"Bad","summary":"A draft""#), "kind", "it's missing"),
+        (String(#""kind":"plugin","summary":"A draft""#), "name", "it's missing"),
+        (String(#""kind":"plugin","name":"Bad","summary":null"#), "summary", "it's missing"),
+        (String(#""kind":"plugin","name":null,"summary":"A draft""#), "name", "it isn't text"),
+        (#"#{named},"license":"#{"x".repeat(257)}""#, "license", "it's over 256 characters"),
+        (#"#{named},"description":"#{"x".repeat(20001)}""#, "description", "it's over 20000 characters"),
+        (#"#{named},"tags":"tea""#, "tags", "it isn't a list"),
+        (#"#{named},"tags":["a","b","c","d","e","f"]"#, "tags", "it has more than 5"),
+        (#"#{named},"tags":["tea","this-tag-is-far-too-long-to-keep"]"#, "tags", "number 2: it's over 24 bytes"),
+        (#"#{named},"tags":[7]"#, "tags", "number 1: it isn't text"),
+        (#"#{named},"tags":[" "]"#, "tags", "number 1: it's blank"),
+        (#"#{named},"issues":"http://example.invalid""#, "issues", "it doesn't start with https://"),
+        (#"#{named},"homepage":"https://example.invalid/mine#readme""#, "homepage", "it has a query or a fragment"),
+        (#"#{named},"commands":["home"]"#, "commands", "number 1: it doesn't start with / and the command's name"),
+        (#"#{named},"commands":["/home","/home"]"#, "commands", "number 2: it's there twice"),
+        (#"#{named},"commands":#{too_many}"#, "commands", "it has more than 16"),
+        (#"#{named},"trailer":"http://example.invalid/trailer""#, "trailer", "it doesn't start with https://"),
+        (#"#{named},"trailer":"https://example.invalid/trailer.zip""#, "trailer", "it's a download, and a project page isn't"),
+        (#"#{named},"translations":7"#, "translations", "translations must be an object"),
+        (#"#{named},"translations":{"xx":{}}"#, "translations", "translations use en, zh, ja, es, pt, nb or sv"),
+        (#"#{named},"translations":{"nb":{"tags":"x"}}"#, "translations.nb", "translations accept only name, summary and description"),
+        (#"#{named},"translations":{"nb":{"name":"a\tb"}}"#, "translations.nb.name", "it has a control, invisible or direction-changing character"),
+        (#"#{named},"translations":{"nb":7}"#, "translations.nb", "a locale's translations must be an object"),
+        (#"#{named},"colour":"red""#, "colour", "there's no such field"),
+        (#"#{named},"a\tb":1"#, #"a\u{9}b"#, "there's no such field"),
+        (#"#{a_port},"upstream":"https://example.invalid/mod","license":"MIT""#, "authors", "it's missing, and a port has one"),
+        (#"#{a_port},"authors":"Someone","license":"MIT""#, "upstream", "it's missing, and a port has one"),
+        (#"#{a_port},"authors":"Someone","upstream":"https://example.invalid/mod""#, "permission", "it's missing, and a port has it or a license"),
     ] {
-        refused(send("PUT", port, String("/api/v1/projects/bad-draft"), as_me.copy(), body.to_bytes()), 400, "bad_request", why)
+        refused_field(send("PUT", port, String("/api/v1/projects/bad-draft"), as_me.copy(), #"{#{body}}"#.to_bytes()), at, why)
     }
+    refused_field(send("PUT", port, String("/api/v1/projects/admin"), as_me.copy(), #"{#{named}}"#.to_bytes()), "id", "no plugin can have it")
     refused(send("PUT", port, String("/api/v1/projects/nowhere"), as_me.copy(), String(#"{"revision":1,"summary":"Later"}"#).to_bytes()), 404, "not_found", "updating a draft that isn't there")
     let edited = send("PUT", port, draft.copy(), as_me.copy(), String(#"{"revision":1,"summary":"Edited","homepage":null}"#).to_bytes())
     check(edited.status == 200, "an edit: HTTP {edited.status}")
@@ -476,15 +515,25 @@ fn studio_pages(port: u16, user: String, user_form: String, other: String, other
     check(set.status == 200 and json_of(set) == want, "a profile set: HTTP {set.status}, {String.from_utf8(set.body.copy()) ?? String()}")
     check(json_of(send("GET", port, String("/api/v1/profile"), mine.copy(), [])) == want, "the profile, read again")
     check(json_of(send("GET", port, String("/api/v1/profile"), theirs.copy(), [])) == parsed(empty), "another publisher's profile")
-    for (body, what) in [
-        (#"{"x":"@mine"}"#, "an X handle with its @"),
-        (#"{"website":"http://example.invalid"}"#, "a website that isn't https"),
-        (#"{"name":"   "}"#, "a blank name"),
-        (#"{"name":7}"#, "a name that isn't text"),
-        (#"{"colour":"red"}"#, "a member a profile doesn't have"),
-        (#"[]"#, "a profile that isn't an object"),
+    for (body, at, why) in [
+        (String(#"{"x":"@mine"}"#), "x", "it isn't an X handle without its @"),
+        (String(#"{"website":"http://example.invalid"}"#), "website", "it doesn't start with https://"),
+        (String(#"{"discord":"https://example.invalid/a?b"}"#), "discord", "it has a query or a fragment"),
+        (String(#"{"name":"   "}"#), "name", "it's blank"),
+        (String(#"{"name":7}"#), "name", "it isn't text"),
+        (#"{"name":"#{"x".repeat(101)}"}"#, "name", "it's over 100 characters"),
+        (#"{"bio":"#{"x".repeat(301)}"}"#, "bio", "it's over 300 characters"),
+        (String(#"{"colour":"red"}"#), "colour", "there's no such field"),
     ] {
-        refused(send("PUT", port, String("/api/v1/profile"), as_me.copy(), String(body).to_bytes()), 400, "bad_request", what)
+        refused_field(send("PUT", port, String("/api/v1/profile"), as_me.copy(), body.to_bytes()), at, why)
+    }
+    for (path, most) in [("/api/v1/profile", 16384), ("/api/v1/projects/bad-draft", 524288)] {
+        for body in ["[]", "7", "no"] {
+            let whole = send("PUT", port, String(path), as_me.copy(), String(body).to_bytes())
+            refused(whole, 400, "bad_request", "a body that isn't an object")
+            let doc = json_of(whole)
+            check(doc.get(String("field")) == none and doc.get(String("reason")) == some(Json.Str("it isn't a JSON object of at most {most} bytes")), "no field is at fault for {body} at {path}: {doc}")
+        }
     }
     check(json_of(send("GET", port, String("/api/v1/profile"), mine.copy(), [])) == want, "a refused profile changes nothing")
 }

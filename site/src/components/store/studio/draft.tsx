@@ -24,6 +24,7 @@ import {
 	linesOf,
 	listOf,
 	NAME_MAX,
+	refusedField,
 	revertEdits,
 	undoEdit,
 	withEdit,
@@ -35,7 +36,7 @@ import {
 import { Problems, Requirement } from '../admin/shell';
 import { useStore } from '../context';
 import { WorkHead } from '../workspace';
-import { useStudio } from './shell';
+import { because, useStudio } from './shell';
 
 /** `language` names the one a wrong translation is in. */
 export function problemLine(d: StoreDict, p: DraftProblem, language?: string): string {
@@ -174,6 +175,17 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 	};
 	const languages = new Intl.DisplayNames([INTL_LOCALE[locale]], { type: 'language' });
 
+	/** Marks the fields that are wrong, showing the first translation among them: only one
+	 *  language's are on screen, and none while the section is closed. */
+	function mark(fields: { field: DraftField; locale?: Locale }[]) {
+		setWrong(new Set(fields.map((p) => wrongKey(p.field, p.locale))));
+		const translated = fields.find((p) => p.locale)?.locale;
+		if (translated) {
+			setLanguage(translated);
+			if (translations.current) translations.current.open = true;
+		}
+	}
+
 	async function submit(e: FormEvent) {
 		e.preventDefault();
 		const next = { ...draft, tags: listOf(tags.toLowerCase()), authors: listOf(authors), commands: linesOf(commands) };
@@ -181,16 +193,15 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 		if (!fixedId && !next.port) Object.assign(next, { upstream: '', projectPage: '', authors: [], permission: '' });
 		const taken = fixedId ? [] : projects.map((p) => p.id);
 		const problems = draftProblems(next, CATEGORIES.map((c) => c.id), taken);
-		setWrong(new Set(problems.map((p) => wrongKey(p.field, p.locale))));
-		// only one language's translations are on screen, and none while the section is closed
-		const translated = problems.find((p) => p.locale)?.locale;
-		if (translated) {
-			setLanguage(translated);
-			if (translations.current) translations.current.open = true;
-		}
+		mark(problems);
 		await run(async () => {
 			if (problems.length) throw new Problems(problems.map((p) => problemLine(d, p, p.locale && languages.of(p.locale))));
-			const saved = await saveDraft(next);
+			const saved = await saveDraft(next).catch((refused: unknown) => {
+				const at = refusedField(refused);
+				if (!at) throw refused;
+				mark([at]);
+				throw new Problems([because(problemLine(d, { ...at, kind: 'format' }, at.locale && languages.of(at.locale)), refused)]);
+			});
 			setEdits(editsOf(editOf(saved)));
 			if (!fixedId) router.push(href(studioPath(next.id, 'listing')));
 			return s.draftSaved;
