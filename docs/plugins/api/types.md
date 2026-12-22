@@ -772,7 +772,7 @@ A number of an entity's that `live_entity_set` sets.
 | `exhaustion` | 15 | What's added to a player's food exhaustion. |
 | `no_physics` | 16 | Whether it goes through blocks. |
 | `sneaking` | 17 | Whether it sneaks. |
-| `fire_immune` | 18 | Whether fire doesn't hurt an item entity. |
+| `fire_immune` | 18 | Whether fire doesn't hurt an item entity or a player. A player's isn't saved. |
 | `gliding` | 64 | Whether a living entity glides, `setSharedFlag(7)`. A player glides on as long as they may. |
 | `float_ticks` | 65 | For how many ticks a player has been in the air without a reason of the game's: at 80 they're kicked for flying. What they ride counts too. |
 | `no_action_ticks` | 66 | `setNoActionTime`: for how many ticks a mob has done nothing. |
