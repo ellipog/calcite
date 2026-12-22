@@ -548,3 +548,22 @@ int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, 
 | `on` | `bool` | Whether stacks without components are compared by item and count alone. |
 
 Returns 0 on success.
+
+## connection_use_once
+
+Sets whether one click of a translated client uses one thing. A click is up to four uses, in this order: the main hand on the block or entity, the main hand by itself, the other hand on it, the other hand by itself. A client of the server's version stops at the first that's taken, or that fails on a block. An older one that's shown another block or item in the place of one it doesn't know works that out wrongly and goes on. While on, the later uses of a click that's over do nothing: their sequence is acknowledged, and the inventory and the clicked blocks are sent again. Where a use passes, the next has its turn. They count as the same click in the same tick or the next, with nothing between but swings, answers to keep-alives and pings, chunk batch receipts and, before a `use_item`, one `move_player_pos_rot` to where the player is, with its `client_tick_end`. A use a plugin cancelled doesn't count as taken. Off until set, and kept until set again or the connection closes. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 269 | 1.14 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The current connection, claimed by this plugin. |
+| `on` | `bool` | Whether the uses behind one that was taken are left out, till the click is over. |
+
+Returns 0 on success.
