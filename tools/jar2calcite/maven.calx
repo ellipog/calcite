@@ -1,0 +1,547 @@
+module tools.jar2calcite.maven
+
+import std.bytes.{hex}
+import std.env.{os, variable}
+import std.fs.{is_file, make_dir_all, read, read_text, rename, write, write_text}
+import std.hash.{sha1, sha256}
+import std.http.{get}
+import std.path
+import std.xml.{Element, parse as parse_xml}
+
+// Libraries as Java's world shares them: a library has a group, a name and a version, a repository
+// has its jar and a POM that says what else it needs, and Maven's rules say which versions of all
+// that a program gets. Paper resolves the `libraries` of `plugin.yml` by them, and so does this.
+//
+// What's downloaded is kept in a folder outside the repository, checked each time it's used, and
+// never downloaded again. Nothing in it is run.
+
+/// Maven Central, the one place a plugin's own libraries come from.
+pub const CENTRAL: str = "https://repo1.maven.org/maven2"
+/// The most a library's jar may be. The most in Paper: 24 MB, fastutil.
+const MOST_JAR: usize = 134217728
+const MOST_POM: usize = 4194304
+/// The most libraries a plugin's own may come to, with all they need.
+const MOST_LIBRARIES: usize = 300
+/// How many POMs a POM can build on, and how many values a value can.
+const MOST_ABOVE: i32 = 20
+/// The Java that Paper 26.4.1 runs on, for a POM that depends on it.
+const JAVA: i64 = 25
+
+/// One version of a library.
+pub struct Artifact {
+    pub group: String
+    pub name: String
+    pub version: String
+    /// What sets it apart from the library's main jar, such as `linux-x86_64`, or nothing.
+    pub classifier: String
+}
+
+/// A licence as a POM gives it.
+pub struct Named {
+    pub name: String
+    pub url: String
+}
+
+/// A library a plugin gets, with the licences its POM names.
+pub struct Resolved {
+    pub artifact: Artifact
+    pub licences: List<Named>
+    /// Who made it and where it's from, as its POM says.
+    pub about: String
+}
+
+/// The library `text` names, as `libraries` in `plugin.yml` and Maven's own tools write it:
+/// `GROUP:NAME[:EXTENSION[:CLASSIFIER]]:VERSION`.
+pub fn artifact(text: String) -> Artifact ! String {
+    let parts = text.split(":")
+    if parts.len() < 3 or parts.len() > 5 or not parts.all(|p| is_name(p)) {
+        fail "`{text}` isn't a library: it's written GROUP:NAME:VERSION"
+    }
+    if parts.len() > 3 and parts[2] != "jar" {
+        fail "`{text}` is a .{parts[2]}, and only a .jar has classes"
+    }
+    return Artifact { group: parts[0].copy(), name: parts[1].copy(), version: parts[parts.len() - 1].copy(), classifier: if parts.len() == 5 { parts[3].copy() } else { String() } }
+}
+
+// Whether `text` can be a part of a library's name. It goes in a path and a URL.
+fn is_name(text: String) -> bool {
+    return not text.is_empty() and text.len() <= 200 and not text.contains("..") and not text.starts_with(".") and text.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'.' or b == b'_' or b == b'-' or b == b'+')
+}
+
+impl Artifact {
+    /// Where Maven Central has its source.
+    pub fn source(self) -> String {
+        return "{CENTRAL}/{self.folder()}/{self.name}-{self.version}-sources.jar"
+    }
+
+    pub fn shown(self) -> String {
+        return "{self.group}:{self.name}:{self.version}{if self.classifier.is_empty() { "" } else { ":" }}{self.classifier}"
+    }
+
+    // What two versions of it have in common.
+    fn key(self) -> String {
+        return "{self.group}:{self.name}:{self.classifier}"
+    }
+
+    fn folder(self) -> String {
+        return "{self.group.replace(".", "/")}/{self.name}/{self.version}"
+    }
+
+    pub fn jar_name(self) -> String {
+        return "{self.name}-{self.version}{if self.classifier.is_empty() { "" } else { "-" }}{self.classifier}.jar"
+    }
+
+    fn pom_name(self) -> String {
+        return "{self.name}-{self.version}.pom"
+    }
+}
+
+/// The downloaded libraries, and where more come from.
+pub struct Store {
+    pub folder: String
+    /// What stands in for every repository, for tests: a folder laid out as one. Or nothing.
+    instead: String
+    /// The POMs read so far.
+    poms: Map<String, Element> = Map()
+}
+
+/// `JAR2CALCITE_CACHE` if that's set, or the folder this system keeps what can be downloaded again in.
+fn cache_folder() -> String ! Error {
+    if let given = variable("JAR2CALCITE_CACHE") {
+        if not given.is_empty() {
+            return given
+        }
+    }
+    let (name, below) = match os() {
+        "windows" => ("LOCALAPPDATA", "jar2calcite"),
+        "macos" => ("HOME", "Library/Caches/jar2calcite"),
+        _ => ("XDG_CACHE_HOME", "jar2calcite"),
+    }
+    if let home = variable(name) {
+        if not home.is_empty() {
+            return path.join(home, below)
+        }
+    }
+    if let home = variable("HOME") {
+        if not home.is_empty() {
+            return path.join(home, ".cache/jar2calcite")
+        }
+    }
+    fail "there's no folder to keep downloaded libraries in: set JAR2CALCITE_CACHE to one"
+}
+
+/// The store of whoever runs this.
+pub fn open_store() -> Store ! Error {
+    return Store { folder: try cache_folder(), instead: variable("JAR2CALCITE_REPOSITORY") ?? "" }
+}
+
+impl Store {
+    /// The jar of `a` from `host`. Its SHA-256 must be `sum`, or, where that's nothing, its SHA-1 the
+    /// one the repository gives.
+    pub fn jar(self, a: Artifact, host: String, sum: String) -> List<u8> ! Error {
+        return try self.file(a, a.jar_name(), host, sum, MOST_JAR)
+    }
+
+    // Where a file is kept.
+    fn place(self, a: Artifact, name: String) -> String {
+        return path.join(path.join(self.folder, a.folder()), name)
+    }
+
+    fn file(self, a: Artifact, name: String, host: String, sum: String, most: usize) -> List<u8> ! Error {
+        let at = self.place(a, name)
+        let note = "{at}.sha256"
+        if is_file(at) {
+            let had = try read(at)
+            let wanted = if not sum.is_empty() { sum.copy() } else if is_file(note) { ((try read_text(note)) ?? "").trim().copy() } else { String() }
+            if hex(sha256(had)) == wanted {
+                return had
+            }
+            // Somebody changed it, or a stop left half of it.
+        }
+        let bytes = try self.fetched("{host}/{a.folder().replace("+", "%2B")}/{name.replace("+", "%2B")}", "{a.folder()}/{name}", most).context("{a.shown()}")
+        let got = hex(sha256(bytes))
+        if not sum.is_empty() {
+            if got != sum {
+                fail "{a.shown()}: {host} has another file than the one Paper has: its SHA-256 is {got}, not {sum}. It isn't used"
+            }
+        } else {
+            let theirs = try self.fetched("{host}/{a.folder().replace("+", "%2B")}/{name.replace("+", "%2B")}.sha1", "{a.folder()}/{name}.sha1", 1024).context("{a.shown()}, its checksum")
+            let words = (String.from_utf8(theirs) ?? "").split_whitespace()
+            if words.is_empty() or words[0].to_lower_root() != hex(sha1(bytes)) {
+                fail "{a.shown()}: what came isn't what {host} says it is by its checksum. Try again"
+            }
+        }
+        try make_dir_all(path.parent_dir(at) ?? self.folder.copy())
+        try write(part_of(at), bytes)
+        try rename(part_of(at), at)
+        try write_text(note, "{got}\n")
+        return bytes
+    }
+
+    // What's at `url`, or at `below` in the folder that stands in for it.
+    fn fetched(self, url: String, below: String, most: usize) -> List<u8> ! Error {
+        if not self.instead.is_empty() {
+            let at = path.join(self.instead, below)
+            if not is_file(at) {
+                fail "{NOT_THERE} ({at})"
+            }
+            return try read(at)
+        }
+        var request = get(url, [], 300000, most, connect_timeout_ms: 15000, read_timeout_ms: 30000)
+        match request.wait() {
+            ok(resp) => {
+                if resp.status == 404 {
+                    fail "{NOT_THERE} ({url})"
+                }
+                if resp.status != 200 {
+                    fail "{url} answered {resp.status} {resp.reason}"
+                }
+                return resp.body.copy()
+            },
+            err(e) => fail "it isn't in {self.folder} yet and can't be downloaded: {e} ({url})",
+        }
+    }
+
+    // POMs.
+
+    fn pom(mut self, a: Artifact) -> Element ! Error {
+        let key = a.shown()
+        if let had = self.poms.find(key) {
+            return had.copy()
+        }
+        let bytes = try self.file(a, a.pom_name(), CENTRAL, "", MOST_POM)
+        let text = String.from_utf8(bytes) else fail "{a.shown()}: its POM isn't UTF-8"
+        let doc = match parse_xml(text) {
+            ok(d) => d,
+            err(e) => fail "{a.shown()}: its POM isn't XML: {e}",
+        }
+        self.poms.insert(key, doc.copy())
+        return doc
+    }
+
+    // What the POM of `a` says, with what it has from the POMs it builds on.
+    fn model(mut self, a: Artifact, depth: i32) -> Model ! Error {
+        if depth > MOST_ABOVE {
+            fail "{a.shown()}: its POM builds on more than {MOST_ABOVE} others"
+        }
+        var chain: List<Element> = [try self.pom(a)]
+        while let up = chain[chain.len() - 1].find("parent") {
+            if chain.len() > usize.wrap(MOST_ABOVE) {
+                fail "{a.shown()}: its POM builds on more than {MOST_ABOVE} others"
+            }
+            let above = Artifact { group: text_of(up, "groupId"), name: text_of(up, "artifactId"), version: text_of(up, "version"), classifier: "" }
+            try check(above, a)
+            chain.push(try self.pom(above))
+        }
+        var m = Model { artifact: a.copy() }
+        // The nearest POM's word counts, and a parent's value can use one its child has.
+        for doc in chain {
+            for (name, value) in own_values(doc) {
+                if not m.values.contains(name) {
+                    m.values.insert(name.copy(), value.copy())
+                }
+            }
+        }
+        let first = chain[0].copy()
+        let up = first.find("parent") ?? Element.new("parent")
+        for (name, value) in [("groupId", a.group.copy()), ("artifactId", a.name.copy()), ("version", a.version.copy()), ("parent.groupId", text_of(up, "groupId")), ("parent.artifactId", text_of(up, "artifactId")), ("parent.version", text_of(up, "version"))] {
+            for start in ["project.", "pom.", ""] {
+                m.values.insert("{start}{name}", value.copy())
+            }
+        }
+        for doc in chain {
+            if m.licences.is_empty() {
+                for l in doc.find_all("licenses/license") {
+                    m.licences.push(Named { name: m.filled(text_of(l, "name")), url: m.filled(text_of(l, "url")) })
+                }
+            }
+            if m.url.is_empty() {
+                m.url = m.filled(text_of(doc, "url"))
+            }
+            if m.makers.is_empty() {
+                let of = text_of(doc, "organization/name")
+                if not of.is_empty() {
+                    m.makers.push(m.filled(of))
+                }
+                for d in doc.find_all("developers/developer") {
+                    let name = m.filled(text_of(d, "name"))
+                    if not name.is_empty() and not m.makers.contains(name) {
+                        m.makers.push(name)
+                    }
+                }
+            }
+        }
+        if let moved = first.find("distributionManagement/relocation") {
+            let to = Artifact { group: filled_or(m.filled(text_of(moved, "groupId")), a.group), name: filled_or(m.filled(text_of(moved, "artifactId")), a.name), version: filled_or(m.filled(text_of(moved, "version")), a.version), classifier: a.classifier.copy() }
+            try check(to, a)
+            m.moved = some(to)
+            return m
+        }
+        m.packaging = text_of(first, "packaging")
+        var imports: List<Artifact> = []
+        for doc in chain {
+            for part in parts_of(doc) {
+                for d in part.find_all("dependencyManagement/dependencies/dependency") {
+                    let dep = m.dependency(d)
+                    if dep.scope == "import" {
+                        imports.push(dep.artifact.copy())
+                    } else {
+                        m.managed.push(dep)
+                    }
+                }
+            }
+        }
+        for i in imports {
+            try check(i, a)
+            m.managed.extend((try self.model(i, depth + 1)).managed)
+        }
+        for doc in chain {
+            for part in parts_of(doc) {
+                for d in part.find_all("dependencies/dependency") {
+                    let dep = m.managed_by(m.dependency(d))
+                    if not m.dependencies.any(|had| had.artifact.key() == dep.artifact.key() and had.kind == dep.kind) {
+                        m.dependencies.push(dep)
+                    }
+                }
+            }
+        }
+        return m
+    }
+
+    /// `wanted` and every library they need as they run, each in one version: the one nearest to what
+    /// was asked for, and of two as near the first, which is Maven's rule. One that isn't on Maven
+    /// Central is left out, and in `lost`.
+    pub fn resolve(mut self, wanted: List<Artifact>, lost: mut List<String>) -> List<Resolved> ! Error {
+        var out: List<Resolved> = []
+        var seen = Set<String>()
+        // Each library, and the ones it may not bring along, as `GROUP:NAME`.
+        var queue: List<(Artifact, List<String>)> = []
+        for a in wanted {
+            if not seen.contains(a.key()) {
+                seen.insert(a.key())
+                queue.push((a.copy(), []))
+            }
+        }
+        var at: usize = 0
+        while at < queue.len() {
+            let (asked, without) = queue[at].copy()
+            at += 1
+            if queue.len() > MOST_LIBRARIES {
+                fail "its libraries come to over {MOST_LIBRARIES} with all they need, which is the most"
+            }
+            var a = asked
+            var m = Model { artifact: a.copy() }
+            match self.model(a, 0) {
+                ok(found) => m = found,
+                err(e) => {
+                    if not is_not_there("{e}") {
+                        fail e
+                    }
+                    lost.push("{a.shown()} isn't on Maven Central")
+                    continue
+                },
+            }
+            var moves = 0
+            while let to = m.moved.copy() {
+                moves += 1
+                if moves > MOST_ABOVE {
+                    fail "{a.shown()} has moved more than {MOST_ABOVE} times"
+                }
+                a = to.copy()
+                seen.insert(a.key())
+                m = try self.model(a, 0)
+            }
+            // One that's only a POM brings others, and has no jar.
+            if m.packaging != "pom" {
+                out.push(Resolved { artifact: a.copy(), licences: m.licences.copy(), about: m.about() })
+            }
+            for d in m.dependencies {
+                if d.scope == "test" or d.scope == "provided" or d.scope == "system" or d.is_optional or (d.kind != "jar" and d.kind != "bundle" and not d.kind.is_empty()) {
+                    continue
+                }
+                if seen.contains(d.artifact.key()) or without.any(|w| is_excluded(d.artifact, w)) {
+                    continue
+                }
+                if d.artifact.version.starts_with("[") or d.artifact.version.starts_with("(") {
+                    fail "{a.shown()} needs {d.artifact.group}:{d.artifact.name} in one of the versions {d.artifact.version}, and this only knows single versions"
+                }
+                try check(d.artifact, a)
+                seen.insert(d.artifact.key())
+                var also = without.copy()
+                also.extend(d.without)
+                queue.push((d.artifact.copy(), also))
+            }
+        }
+        return out
+    }
+}
+
+/// How the message starts where a repository hasn't got a file.
+const NOT_THERE: str = "it isn't there"
+
+/// Whether `why` says a repository hasn't got a file, rather than that it couldn't be asked.
+pub fn is_not_there(why: String) -> bool {
+    return why.contains(NOT_THERE)
+}
+
+fn part_of(file: String) -> String {
+    return "{file}.part"
+}
+
+fn is_excluded(a: Artifact, by: String) -> bool {
+    let (group, name) = by.split_once(":") ?? (by.copy(), String("*"))
+    return (group == "*" or group == a.group) and (name == "*" or name == a.name)
+}
+
+fn check(a: Artifact, by: Artifact) ! Error {
+    if not is_name(a.group) or not is_name(a.name) or not is_name(a.version) or not (a.classifier.is_empty() or is_name(a.classifier)) {
+        fail "{by.shown()}: its POM names {a.shown()}, which isn't a library's name"
+    }
+}
+
+fn filled_or(text: String, other: String) -> String {
+    return if text.is_empty() { other.copy() } else { text.copy() }
+}
+
+fn text_of(e: Element, at: str) -> String {
+    return (e.find_text(at) ?? "").trim().copy()
+}
+
+/// A POM, with every value filled in.
+struct Model {
+    artifact: Artifact
+    values: Map<String, String> = Map()
+    licences: List<Named> = []
+    makers: List<String> = []
+    url: String = ""
+    packaging: String = ""
+    managed: List<Dependency> = []
+    dependencies: List<Dependency> = []
+    /// What it's called now, if it only says that.
+    moved: Artifact? = none
+}
+
+struct Dependency {
+    artifact: Artifact
+    kind: String
+    scope: String
+    is_optional: bool
+    without: List<String>
+}
+
+impl Model {
+    fn about(self) -> String {
+        let by = if self.makers.is_empty() { String() } else { "by {self.makers.join(", ")}" }
+        return "{by}{if by.is_empty() or self.url.is_empty() { "" } else { ", " }}{self.url}"
+    }
+
+    // `text` with the value of each `${name}` in it.
+    fn filled(self, text: String) -> String {
+        var out = text.copy()
+        for _ in 0..MOST_ABOVE {
+            let from = out.find("$\{") else break
+            let to = out[from..].find("\}") else break
+            let name = out[from + 2..from + to].copy()
+            let value = self.values.find(name) else break
+            if out.len() + value.len() > 4096 {
+                break
+            }
+            out = "{out[..from]}{value}{out[from + to + 1..]}"
+        }
+        return out
+    }
+
+    fn dependency(self, e: Element) -> Dependency {
+        let a = Artifact { group: self.filled(text_of(e, "groupId")), name: self.filled(text_of(e, "artifactId")), version: self.filled(text_of(e, "version")), classifier: self.filled(text_of(e, "classifier")) }
+        return Dependency {
+            artifact: a,
+            kind: self.filled(text_of(e, "type")),
+            scope: self.filled(text_of(e, "scope")),
+            is_optional: self.filled(text_of(e, "optional")) == "true",
+            without: e.find_all("exclusions/exclusion").map(|x| "{self.filled(text_of(x, "groupId"))}:{self.filled(text_of(x, "artifactId"))}"),
+        }
+    }
+
+    // What the POM says about it apart goes for what it leaves out.
+    fn managed_by(self, d: Dependency) -> Dependency {
+        let had = self.managed.find(|m| m.artifact.key() == d.artifact.key() and (m.kind == d.kind or (is_jar(m.kind) and is_jar(d.kind)))) else return d.copy()
+        var out = d.copy()
+        out.artifact.version = filled_or(d.artifact.version, had.artifact.version)
+        out.scope = filled_or(d.scope, had.scope)
+        out.is_optional = d.is_optional or had.is_optional
+        if out.without.is_empty() {
+            out.without = had.without.copy()
+        }
+        return out
+    }
+}
+
+fn is_jar(kind: String) -> bool {
+    return kind.is_empty() or kind == "jar"
+}
+
+// The POM itself, and its profiles that hold where Paper runs. One that asks for a property or a file
+// never does.
+fn parts_of(doc: Element) -> List<Element> {
+    var out: List<Element> = [doc.copy()]
+    var usual: List<Element> = []
+    for p in doc.find_all("profiles/profile") {
+        if let java = p.find_text("activation/jdk") {
+            if holds_for_java(java.trim().copy()) {
+                out.push(p.copy())
+            }
+        } else if text_of(p, "activation/activeByDefault") == "true" {
+            usual.push(p.copy())
+        }
+    }
+    if out.len() == 1 {
+        out.extend(usual)
+    }
+    return out
+}
+
+// Whether Java 25 is among the versions `text` gives: `17`, `!1.8` or `[11,)`.
+fn holds_for_java(text: String) -> bool {
+    if text.starts_with("!") {
+        return not holds_for_java(text[1..].copy())
+    }
+    if not text.starts_with("[") and not text.starts_with("(") {
+        return java_number(text) == some(JAVA)
+    }
+    let (low, high) = text[1..text.len() - 1].split_once(",") ?? (text[1..text.len() - 1].copy(), text[1..text.len() - 1].copy())
+    if let from = java_number(low.trim().copy()) {
+        if JAVA < from or (JAVA == from and text.starts_with("(")) {
+            return false
+        }
+    }
+    if let to = java_number(high.trim().copy()) {
+        // `25)` ends before 25, and `25]` is 25.0.0 alone, which no update of it is.
+        if JAVA >= to {
+            return false
+        }
+    }
+    return true
+}
+
+fn java_number(text: String) -> i64? {
+    let parts = text.trim_prefix("1.").split(".")
+    return i64.parse(parts[0])
+}
+
+fn own_values(doc: Element) -> List<(String, String)> {
+    var out: List<(String, String)> = []
+    for part in parts_of(doc) {
+        if let all = part.find("properties") {
+            for e in all.children {
+                // A profile's word comes before the POM's own.
+                out.insert(0, (local(e.tag), e.text.trim().copy()))
+            }
+        }
+    }
+    return out
+}
+
+// A tag's name without the namespace a parser may put before it.
+fn local(tag: String) -> String {
+    return tag[if let end = tag.find_last("\}") { end + 1 } else { 0 }..].copy()
+}
