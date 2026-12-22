@@ -22,7 +22,7 @@ Formas de iniciar um:
 
 SIGTERM, SIGINT e SIGHUP continuam parando o servidor.
 
-Reinícios sem queda precisam de Linux ou macOS e são testados no Linux. No Windows, quando o servidor está gravando as entradas (`record-inputs`) e enquanto um jogador está conectado por um plugin que traduz a versão de protocolo dele, o `restart` faz o reinício por transferência (veja abaixo).
+Reinícios sem queda precisam de Linux ou macOS e são testados no Linux. No Windows e quando o servidor está gravando as entradas (`record-inputs`), o `restart` faz o reinício por transferência (veja abaixo). Quem está conectado por um plugin que traduz a versão de protocolo é avisado para entrar de novo, e os outros jogadores continuam conectados.
 
 ### O que acontece {#what-happens}
 
@@ -152,7 +152,7 @@ Estas não avisam nada aos clientes e valem a partir do início do novo processo
 
 `level-seed`, `level-type`, `generator-settings`, `generate-structures`, `initial-enabled-packs` e `initial-disabled-packs` só são usados quando um mundo é criado, então não mudam nada em um mundo que já existe. `use-native-transport` e `enable-jmx-monitoring` não fazem nada no Calcite.
 
-Os jogadores só são mandados embora quando o novo processo não consegue manter as conexões deles de jeito nenhum: os clientes usam um protocolo que ele não entende (uma versão nova do jogo), ele não consegue ler o formato da entrega, isso foi pedido com `restart transfer`, um jogador está conectado por um plugin que traduz a versão de protocolo dele, um mundo guardado por um plugin de armazenamento ainda tem uma recuperação pendente, o servidor roda no Windows ou está gravando as entradas (`record-inputs`). O console diz qual é o caso nas linhas do reinício, e os jogadores são enviados de volta por transferência, ou avisados para entrar de novo onde `accepts-transfers` está desligado (veja abaixo).
+Os jogadores só são mandados embora quando o novo processo não consegue manter as conexões deles de jeito nenhum: os clientes usam um protocolo que ele não entende (uma versão nova do jogo), ele não consegue ler o formato da entrega, isso foi pedido com `restart transfer`, um mundo guardado por um plugin de armazenamento ainda tem uma recuperação pendente, o servidor roda no Windows ou está gravando as entradas (`record-inputs`). O console diz qual é o caso nas linhas do reinício, e os jogadores são enviados de volta por transferência, ou avisados para entrar de novo onde `accepts-transfers` está desligado (veja abaixo).
 
 ### O retentor {#the-holder}
 
@@ -186,10 +186,11 @@ O canal de controle é um par de sockets, não um arquivo nem um socket nomeado,
 - O que o vanilla não salva é resetado como seria ao parar e iniciar o servidor: um item em uso, como um arco sendo puxado ou comida sendo comida, e o `/tick freeze`. Os clientes recebem a taxa de ticks do novo processo e a informação de que ele não está congelado.
 - As entidades que não são jogadores recebem IDs novos, já que o mundo é carregado do zero, então são enviadas de novo aos clientes. Elas podem dar um pulo de volta para a posição exata.
 - As conexões que ainda estão fazendo login ou sendo configuradas são avisadas para entrar de novo.
+- Os jogadores conectados por um plugin que traduz a versão de protocolo deles também são, porque o que o plugin sabe da conexão está no processo antigo. Eles saem quando o servidor congela, salvos como em qualquer desconexão, e se o reinício falhar depois disso, ainda precisam entrar de novo.
 
 ## Reiniciando por transferência {#restarting-by-transfer}
 
-Quando um reinício não consegue entregar as conexões dos jogadores ao novo processo, o Calcite manda cada jogador de volta ao servidor com o pacote de transferência do vanilla, em vez de desconectá-lo. Isso acontece quando a build nova de um reinício sem queda não consegue ler o estado da antiga nem usar o protocolo dos clientes, com `restart transfer`, enquanto um jogador está conectado por um plugin que traduz a versão de protocolo dele, no Windows e enquanto grava as entradas. Todo o resto que mudou é aplicado aos jogadores que seguem junto (acima). Um novo processo que falha ou não consegue iniciar não leva a uma transferência: o servidor antigo retoma os jogadores dele e continua rodando. Em um reinício sem queda, o servidor antigo só passa os jogadores para o novo processo depois que ele rodou por 3 segundos; se ele falhar antes, o servidor antigo ainda está com eles. Os jogadores veem a tela "Connecting to the server" por um instante e voltam para onde estavam. Eles não veem "joined the game" nem "left the game", e ninguém mais vê também.
+Quando um reinício não consegue entregar as conexões dos jogadores ao novo processo, o Calcite manda cada jogador de volta ao servidor com o pacote de transferência do vanilla, em vez de desconectá-lo. Isso acontece quando a build nova de um reinício sem queda não consegue ler o estado da antiga nem usar o protocolo dos clientes, com `restart transfer`, no Windows e enquanto grava as entradas. Todo o resto que mudou é aplicado aos jogadores que seguem junto (acima). Um novo processo que falha ou não consegue iniciar não leva a uma transferência: o servidor antigo retoma os jogadores dele e continua rodando. Em um reinício sem queda, o servidor antigo só passa os jogadores para o novo processo depois que ele rodou por 3 segundos; se ele falhar antes, o servidor antigo ainda está com eles. Os jogadores veem a tela "Connecting to the server" por um instante e voltam para onde estavam. Eles não veem "joined the game" nem "left the game", e ninguém mais vê também.
 
 O que acontece:
 

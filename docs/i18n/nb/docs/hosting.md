@@ -22,7 +22,7 @@ Slik starter du en:
 
 SIGTERM, SIGINT og SIGHUP stopper fortsatt serveren.
 
-Hot restart krever Linux eller macOS, og er testet på Linux. På Windows, når serveren tar opp inndataene sine (`record-inputs`), og mens en spiller er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, gjør `restart` i stedet en omstart med overføring (se under).
+Hot restart krever Linux eller macOS, og er testet på Linux. På Windows, og når serveren tar opp inndataene sine (`record-inputs`), gjør `restart` i stedet en omstart med overføring (se under). Spillere som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, får beskjed om å koble til igjen, og alle andre forblir tilkoblet.
 
 ### Hva som skjer {#what-happens}
 
@@ -152,7 +152,7 @@ Disse innstillingene sendes ikke til klientene og gjelder fra den nye prosessen 
 
 `level-seed`, `level-type`, `generator-settings`, `generate-structures`, `initial-enabled-packs` og `initial-disabled-packs` brukes bare når en verden lages, så de endrer ingenting for en verden som allerede finnes. `use-native-transport` og `enable-jmx-monitoring` gjør ingenting i Calcite.
 
-Spillere blir bare sendt bort når den nye prosessen ikke kan ta over tilkoblingene deres i det hele tatt: klientene bruker en protokoll den ikke kan (en ny spillversjon), den kan ikke lese formatet på overleveringen, `restart transfer` ba om det, en spiller er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, en verden som lagres av en plugin, har fortsatt en gjenoppretting som venter, serveren kjører på Windows, eller den tar opp inndataene sine (`record-inputs`). Konsollen sier hvilken av grunnene det er, i linjene om omstarten, og spillerne sendes tilbake med overføring, eller får beskjed om å koble til igjen der `accepts-transfers` er av (se under).
+Spillere blir bare sendt bort når den nye prosessen ikke kan ta over tilkoblingene deres i det hele tatt: klientene bruker en protokoll den ikke kan (en ny spillversjon), den kan ikke lese formatet på overleveringen, `restart transfer` ba om det, en verden som lagres av en plugin, har fortsatt en gjenoppretting som venter, serveren kjører på Windows, eller den tar opp inndataene sine (`record-inputs`). Konsollen sier hvilken av grunnene det er, i linjene om omstarten, og spillerne sendes tilbake med overføring, eller får beskjed om å koble til igjen der `accepts-transfers` er av (se under).
 
 ### Holderen {#the-holder}
 
@@ -186,10 +186,11 @@ Kontrollkanalen er et socketpar, ikke en fil eller en navngitt socket, så ingen
 - Ting vanilla ikke lagrer, tilbakestilles slik de ville blitt ved stopp og start: et item som er i bruk, for eksempel en bue som spennes eller mat som spises, og `/tick freeze`. Klientene får vite tick-raten til den nye prosessen, og at den ikke er frosset.
 - Andre entiteter enn spillerne får nye ID-er, siden verdenen lastes inn på nytt, så de sendes til klientene igjen. De kan hoppe tilbake til den nøyaktige posisjonen sin.
 - Tilkoblinger som fortsatt holder på å logge inn eller konfigureres, får beskjed om å koble til igjen.
+- Det samme gjelder spillere som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, siden det pluginen vet om tilkoblingen, ligger i den gamle prosessen. De går ut når serveren fryser, lagret som ved enhver frakobling, og mislykkes omstarten etter det, må de likevel koble til igjen.
 
 ## Omstart med overføring {#restarting-by-transfer}
 
-Når en omstart ikke kan gi spillernes tilkoblinger videre til den nye prosessen, sender Calcite hver spiller tilbake til serveren med overføringspakken fra vanilla i stedet for å koble dem fra. Det skjer når den nye versjonen ved en hot restart ikke kan lese tilstanden til den gamle eller snakke protokollen til klientene, med `restart transfer`, mens en spiller er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, på Windows og mens inndata tas opp. Alt annet som er endret, tas i bruk for spillerne som blir med videre (se over). En ny prosess som mislykkes eller ikke kan starte, fører ikke til overføring: den gamle serveren tar tilbake spillerne sine og kjører videre. Ved en hot restart sender den gamle serveren spillerne videre først når den nye prosessen har kjørt i 3 sekunder. Mislykkes den før det, har den gamle serveren dem fortsatt. Spillerne ser skjermen «Connecting to the server» et øyeblikk og kommer tilbake der de var. De ser ikke «joined the game» eller «left the game», og det gjør ingen andre heller.
+Når en omstart ikke kan gi spillernes tilkoblinger videre til den nye prosessen, sender Calcite hver spiller tilbake til serveren med overføringspakken fra vanilla i stedet for å koble dem fra. Det skjer når den nye versjonen ved en hot restart ikke kan lese tilstanden til den gamle eller snakke protokollen til klientene, med `restart transfer`, på Windows og mens inndata tas opp. Alt annet som er endret, tas i bruk for spillerne som blir med videre (se over). En ny prosess som mislykkes eller ikke kan starte, fører ikke til overføring: den gamle serveren tar tilbake spillerne sine og kjører videre. Ved en hot restart sender den gamle serveren spillerne videre først når den nye prosessen har kjørt i 3 sekunder. Mislykkes den før det, har den gamle serveren dem fortsatt. Spillerne ser skjermen «Connecting to the server» et øyeblikk og kommer tilbake der de var. De ser ikke «joined the game» eller «left the game», og det gjør ingen andre heller.
 
 Hva som skjer:
 

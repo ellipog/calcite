@@ -22,7 +22,7 @@ Ways to start one:
 
 SIGTERM, SIGINT and SIGHUP still stop the server.
 
-Hot restarts need Linux or macOS, and are tested on Linux. On Windows, when the server records its inputs (`record-inputs`), and while a player is connected through a plugin that translates their protocol version, `restart` restarts by transfer instead (below).
+Hot restarts need Linux or macOS, and are tested on Linux. On Windows, and when the server records its inputs (`record-inputs`), `restart` restarts by transfer instead (below). A player connected through a plugin that translates their protocol version is told to join again, and everyone else stays connected.
 
 ### What happens
 
@@ -152,7 +152,7 @@ These tell clients nothing and apply from the new process's start: `allow-flight
 
 `level-seed`, `level-type`, `generator-settings`, `generate-structures`, `initial-enabled-packs` and `initial-disabled-packs` are used only when a world is made, so they change nothing for a world that exists. `use-native-transport` and `enable-jmx-monitoring` do nothing in Calcite.
 
-Players are sent away only when the new process can't carry their connections at all: the clients speak a protocol it doesn't (a new game version), it can't read the handoff's format, `restart transfer` asked for it, a player is connected through a plugin that translates their protocol version, a world kept by a storage plugin still has a recovery waiting, the server runs on Windows, or it records its inputs (`record-inputs`). The console says which on the restart's lines, and the players are sent back by transfer, or told to join again where `accepts-transfers` is off (below).
+Players are sent away only when the new process can't carry their connections at all: the clients speak a protocol it doesn't (a new game version), it can't read the handoff's format, `restart transfer` asked for it, a world kept by a storage plugin still has a recovery waiting, the server runs on Windows, or it records its inputs (`record-inputs`). The console says which on the restart's lines, and the players are sent back by transfer, or told to join again where `accepts-transfers` is off (below).
 
 ### The holder
 
@@ -186,10 +186,11 @@ The control channel is a socket pair, not a file or a named socket, so no other 
 - Things vanilla doesn't save reset as they would on a stop and start: an item being used, such as a bow being drawn or food being eaten, `/tick freeze`. Clients are told the new process's tick rate and that it isn't frozen.
 - Entities other than the players get new IDs, since the world is loaded fresh, so clients are sent them again. They may jump back to their exact position.
 - Connections that are still logging in or configuring are told to join again.
+- So are players connected through a plugin that translates their protocol version, as what the plugin knows of their connection is in the old process. They leave as the server freezes, saved as on any disconnect, and if the restart then fails they still have to join again.
 
 ## Restarting by transfer
 
-When a restart can't hand the players' connections to the new process, Calcite sends each player back to the server with vanilla's transfer packet instead of disconnecting them. That happens when a hot restart's new build can't read the old one's state or speak the clients' protocol, with `restart transfer`, while a player is connected through a plugin that translates their protocol version, on Windows, and while recording inputs. Anything else that changed is applied to the players carried on (above). A new process that fails or can't start doesn't lead to a transfer: the old server takes its players back and runs on. In a hot restart, the old server sends its players on only once the new process has run for 3 seconds; if it fails first, the old server still has them. Players see the "Connecting to the server" screen for a moment and come back where they were. They don't see "joined the game" or "left the game", and nobody else does either.
+When a restart can't hand the players' connections to the new process, Calcite sends each player back to the server with vanilla's transfer packet instead of disconnecting them. That happens when a hot restart's new build can't read the old one's state or speak the clients' protocol, with `restart transfer`, on Windows, and while recording inputs. Anything else that changed is applied to the players carried on (above). A new process that fails or can't start doesn't lead to a transfer: the old server takes its players back and runs on. In a hot restart, the old server sends its players on only once the new process has run for 3 seconds; if it fails first, the old server still has them. Players see the "Connecting to the server" screen for a moment and come back where they were. They don't see "joined the game" or "left the game", and nobody else does either.
 
 What happens:
 
