@@ -66,7 +66,7 @@ Servern nekar en omladdning, och den gamla versionen fortsätter att köras, dä
 - krascher har satt pluginen i karantän, eller en native plugin har laddats om 32 gånger under den här körningen;
 - den nya versionen inte klarar kontrollerna som en start gör: dess API- eller protokollversion, dess förtroende eller dess bygge;
 - pluginen genererar terräng, ändrar nätverkskrokar, tar bort eller ersätter egna registerposter, eller lägger till poster medan standardpolicyn för register används;
-- den nya versionen får andra behörigheter eller betros annorlunda, eller levererar andra data- eller resurspaket;
+- den nya versionen får andra behörigheter eller betros annorlunda, eller så har dess paket ett annat datapaket;
 - en plugin som beror på den behöver en version som den nya inte är, och inte laddas om efter den med en ny version som godtar den, eller den nya behöver en plugin som inte körs i versionen den ber om;
 - den nya versionen bryter en plugin som anropar en av dess tjänster, och den pluginen inte laddas om efter den;
 - den nya versionen tar bort ett fält från en händelse som pluginen definierar, eller ändrar ett fälts typ eller om det är föränderligt;

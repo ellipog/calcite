@@ -79,6 +79,12 @@ Om serverägaren har satt `plugin-resource-pack-url` börjar alla adresser med d
 
 Adressen innehåller paketets SHA-1. Ett ändrat paket får därför en ny adress, och en klient tar aldrig en gammal kopia för den nya. Adressen är inte hemlig. Alla som har den kan ladda ner paketet, så ta inte med något som spelarna inte får se.
 
-Calcite erbjuder inte ett publicerat paket till någon. Pluginen bestämmer vem som får adressen och hur. Paketet som görs av pluginernas `assets/`-mappar är en annan sak. Se [Resurspaket för pluginer](../guide/configuration.md#plugin-resource-packs), som också visar vad serverägaren kan ställa in.
+Calcite erbjuder inte ett publicerat paket till någon. Pluginen bestämmer vem som får adressen och hur.
+
+## Ett paket till alla spelare {#a-pack-for-every-player}
+
+Ska alla spelare ha paketet behöver pluginen ingen kod för det. Lägg filerna i pluginens `assets/`-mapp, i en mapp för deras namnrymd som i andra resurspaket, till exempel `assets/lobby/textures/item/wand.png`. Utelämna `pack.mcmeta`. Calcite slår ihop `assets/` från alla pluginer till ett paket och erbjuder det till varje spelare som ansluter. Spelaren kan tacka nej. Filer som ligger direkt i `assets/`, och de som `description_file` och `translations_file` anger för [katalogen](packaging.md), ingår inte.
+
+Serverägaren kan stänga av det här paketet eller dela paketen från en annan adress. Se [Resurspaket för pluginer](../guide/configuration.md#plugin-resource-packs).
 
 Referens: [resurspaket](api/resource_pack.md).

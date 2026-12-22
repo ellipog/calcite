@@ -230,24 +230,26 @@ Verken `--dev` eller `compile-source-plugins` gjør en plugin klarert. Calcite s
 
 ### Resource packs for plugins {#plugin-resource-packs}
 
-Plugins kan gi spillerne resource packs på to måter.
+Plugins kan gi spillerne resource packs på to måter. Spillerne laster ned begge fra porten spillet bruker, så du trenger ikke å sette opp noe.
 
-**Pakker en plugin publiserer** mens serveren kjører, lastes ned fra porten spillet bruker, så du trenger ikke å sette opp noe. Calcite har en kopi av hver pakke i `cache/plugins/packs/` og sletter den når pluginen trekker pakken tilbake eller slutter å kjøre. Fjerner du en plugin, blir ingen kopier liggende. Lager du plugins, se [Resource packs](../plugins/resource-packs.md). To innstillinger i `calcite.properties` gjelder for disse pakkene:
+**Pakken laget av `assets/`-mappene til plugins** tilbys alle spillere som kobler til, separat fra serverens `resource-pack`. Spilleren kan takke nei. Calcite slår sammen `assets/` fra pakkene eller kildemappene til aktive plugins. Hvis to plugins har samme filsti, bruker Calcite filen fra den som lastes inn sist, og logger konflikten. Når en plugin lastes inn på nytt, erstattes pakken hvis innholdet har endret seg. Kommandoen `/reload` fra vanilla bygger den ikke på nytt. Vil du ikke ha pakken, setter du `plugin-resource-pack-assets` til `false`.
+
+**Pakker en plugin publiserer** mens serveren kjører, går til spillerne pluginen gir adressen til. Lager du plugins, se [Resource packs](../plugins/resource-packs.md).
+
+Calcite har en kopi av hver pakke som deles fra porten til spillet, i `cache/plugins/packs/`, og sletter den når pakken erstattes eller trekkes tilbake, pluginen slutter å kjøre eller serveren stopper. Fjerner du en plugin, blir ingen kopier liggende. Disse innstillingene i `calcite.properties` gjelder for pakkene:
 
 | Innstilling | Standard | Hva den styrer |
 | --- | --- | --- |
-| `plugin-resource-pack-url` | tom | Starten på adressen til alle publiserte pakker. Bruk den når spillerne ikke kan laste ned fra adressen de kobler til med. Porten til spillet svarer på forespørsler under den, og det gjør også adressen i `plugin-resource-pack-bind` hvis den er satt |
-| `plugin-resource-pack-downloads-per-address` | `16` | Hvor mange publiserte pakker én IP-adresse kan laste ned samtidig fra porten til spillet. `0` betyr ingen grense |
+| `plugin-resource-pack-assets` | `true` | Om spillerne tilbys pakken laget av `assets/`-mappene til plugins |
+| `plugin-resource-pack-url` | tom | Starten på adressen til alle pakker. Bruk den når spillerne ikke kan laste ned fra adressen de kobler til med. Porten til spillet svarer på forespørsler under den, eller adressen i `plugin-resource-pack-bind` hvis den er satt |
+| `plugin-resource-pack-bind` | tom | En egen adresse og port for pakkene, for eksempel `127.0.0.1:8660`, for en webserver eller omvendt proxy som sender forespørslene videre dit. Sett også `plugin-resource-pack-url` til adressen spillerne når. Proxyen må sende stien i URL-en videre uendret |
+| `plugin-resource-pack-downloads-per-address` | `16` | Hvor mange pakker én IP-adresse kan laste ned samtidig fra porten til spillet. `0` betyr ingen grense |
 
-- **Velocity:** Klientene kobler til proxyen, som ikke kan dele ut pakker. Plugins får derfor ingen adresse før du setter `plugin-resource-pack-url`. Bruk en adresse som går rett til denne serveren, for eksempel `http://203.0.113.5:25566/`, eller en webserver som sender forespørslene videre til den.
-- **Tunneler og andre TCP-proxyer:** Du trenger ikke å sette opp noe hvis de sender tilkoblingene videre uendret. Ser det ut som om alle spillerne kommer fra samme IP-adresse, øker du `plugin-resource-pack-downloads-per-address` eller setter den til `0`.
+- **Velocity:** Klientene kobler til proxyen, som ikke kan dele ut pakker. Før du setter `plugin-resource-pack-url`, tilbys ikke spillerne pakken laget av `assets/`-mappene, og plugins får ingen adresse til sine. Bruk en adresse som går rett til denne serveren, for eksempel `http://203.0.113.5:25566/`, eller en webserver som sender forespørslene videre til den.
+- **Tunneler og andre TCP-proxyer:** Du trenger ikke å sette opp noe hvis de sender tilkoblingene videre uendret. Ser det ut som om alle spillerne kommer fra samme IP-adresse, øker du `plugin-resource-pack-downloads-per-address` eller setter den til `0`. Slipper de bare gjennom Minecraft-trafikk, mislykkes nedlastingene, og du trenger `plugin-resource-pack-url`.
 - **Båndbredde:** Nedlastingene deler serverens tilkobling med spillet. Til sammen får de høyst 80 MiB i sekundet, og høyst 256 kan pågå samtidig. Det er denne grensen som beskytter serveren. Grensen per adresse hindrer bare at én klient tar alle plassene.
 - **Omstart:** Når `crash-keep-players` er på, fortsetter en nedlasting gjennom en hot restart. Ellers blir den brutt, og spilleren må starte den på nytt.
 - **Tilgang:** Porten til spillet sender pakkene over HTTP uten kryptering, og alle som har adressen til en pakke, kan laste den ned.
-
-**Pakker laget av `assets/`-mappene til plugins** trenger en egen adresse å lytte på. For å gjøre ressursene til pluginene tilgjengelige må du sette både `plugin-resource-pack-bind` (for eksempel `127.0.0.1:8660`) og `plugin-resource-pack-url` (for eksempel `https://packs.example.org/`) i `calcite.properties`. Begge er tomme som standard. Den første adressen er lokal på serveren. Spillerne må kunne nå URL-en. Bruker du en omvendt proxy, må den videresende stien i URL-en uendret til adressen serveren lytter på.
-
-Calcite slår sammen `assets/` fra pakkene eller kildemappene til aktive plugins. Hvis to plugins har samme filsti, bruker Calcite filen fra den som lastes inn sist, og logger konflikten. Spillerne får den genererte pakken når de kobler til, separat fra serverens `resource-pack`. Når en plugin er lastet inn på nytt og innholdet har endret seg, erstattes bare den genererte pakken. Endringer i `data/` krever fortsatt omstart. Kommandoen `/reload` fra vanilla bygger ikke den genererte pakken på nytt.
 
 ### Pluginkatalogen {#the-plugin-directory}
 

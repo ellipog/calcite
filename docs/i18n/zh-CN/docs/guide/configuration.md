@@ -230,24 +230,26 @@ heap-mb = 512
 
 ### 插件资源包 {#plugin-resource-packs}
 
-插件可以通过两种方式向玩家提供资源包。
+插件可以通过两种方式向玩家提供资源包。玩家都从游戏端口下载，因此无需任何设置。
 
-**插件发布的资源包**在服务端运行期间直接从游戏端口下载，无需任何设置。Calcite 在 `cache/plugins/packs/` 中为每个资源包保留一份副本，并在插件撤回资源包或停止运行时将其删除，因此移除插件后不会留下副本。插件作者请参阅[资源包](../plugins/resource-packs.md)。`calcite.properties` 中有两项设置与之相关：
+**由插件的 `assets/` 目录生成的资源包**会提供给每位加入的玩家，与服务端的 `resource-pack` 分开。玩家可以拒绝。Calcite 会合并已启用插件的包或源码目录中的 `assets/`。如果两个插件提供相同路径，最后加载的插件优先，冲突会记入日志。插件重载后，如果内容有变化，资源包会被替换。原版 `/reload` 不会重新生成它。如果不需要这个资源包，请将 `plugin-resource-pack-assets` 设为 `false`。
+
+**插件发布的资源包**在服务端运行期间提供给插件告知了地址的玩家。插件作者请参阅[资源包](../plugins/resource-packs.md)。
+
+Calcite 在 `cache/plugins/packs/` 中为每个由游戏端口提供的资源包保留一份副本，并在资源包被替换或撤回、插件停止运行或服务端停止时将其删除，因此移除插件后不会留下副本。`calcite.properties` 中有以下相关设置：
 
 | 设置 | 默认值 | 作用 |
 | --- | --- | --- |
-| `plugin-resource-pack-url` | 空 | 所有已发布资源包地址的开头部分，用于玩家无法从加入服务器时所用的地址下载的情况。游戏端口会响应该 URL 下的请求；如果设置了 `plugin-resource-pack-bind`，该监听地址也会响应 |
-| `plugin-resource-pack-downloads-per-address` | `16` | 同一 IP 地址可同时从游戏端口下载的已发布资源包数量。`0` 表示不限制 |
+| `plugin-resource-pack-assets` | `true` | 是否向玩家提供由插件的 `assets/` 目录生成的资源包 |
+| `plugin-resource-pack-url` | 空 | 所有资源包地址的开头部分，用于玩家无法从加入服务器时所用的地址下载的情况。由游戏端口响应该 URL 下的请求；如果设置了 `plugin-resource-pack-bind`，则由该监听地址响应 |
+| `plugin-resource-pack-bind` | 空 | 供资源包单独使用的监听地址和端口，例如 `127.0.0.1:8660`，适用于会将请求转发到此处的 Web 服务器或反向代理。请同时将 `plugin-resource-pack-url` 设为玩家能访问的地址。代理必须原样转发 URL 路径 |
+| `plugin-resource-pack-downloads-per-address` | `16` | 同一 IP 地址可同时从游戏端口下载的资源包数量。`0` 表示不限制 |
 
-- **Velocity：**客户端连接的是代理，而代理无法分发资源包，因此在设置 `plugin-resource-pack-url` 之前，插件得不到地址。请填写能直接访问此服务端的地址，例如 `http://203.0.113.5:25566/`，或填写会将请求转发到此服务端的 Web 服务器。
-- **隧道和其他 TCP 代理：**如果它们原样转发连接，则无需设置。如果它们使所有玩家看起来都来自同一 IP 地址，请调高 `plugin-resource-pack-downloads-per-address`，或将其设为 `0`。
+- **Velocity：**客户端连接的是代理，而代理无法分发资源包。在设置 `plugin-resource-pack-url` 之前，玩家不会收到由 `assets/` 目录生成的资源包，插件也得不到自己资源包的地址。请填写能直接访问此服务端的地址，例如 `http://203.0.113.5:25566/`，或填写会将请求转发到此服务端的 Web 服务器。
+- **隧道和其他 TCP 代理：**如果它们原样转发连接，则无需设置。如果它们使所有玩家看起来都来自同一 IP 地址，请调高 `plugin-resource-pack-downloads-per-address`，或将其设为 `0`。如果它们只允许 Minecraft 流量通过，下载会失败，此时需要设置 `plugin-resource-pack-url`。
 - **带宽：**下载与游戏共用服务端的网络连接。所有下载合计每秒最多 80 MiB，同时最多 256 个。真正保护服务端的是这一限制。按地址的限制只是防止单个客户端占满所有名额。
 - **重启：**启用 `crash-keep-players` 时，下载会在热重启期间继续。否则下载会中断，玩家需要重新开始。
 - **访问：**游戏端口通过未加密的 HTTP 发送资源包，任何拥有地址的人都能下载。
-
-**由插件的 `assets/` 目录生成的资源包**需要单独的监听地址。在 `calcite.properties` 中同时设置 `plugin-resource-pack-bind`（例如 `127.0.0.1:8660`）和 `plugin-resource-pack-url`（例如 `https://packs.example.org/`），即可提供插件资源。两项默认为空。监听地址是服务端本地地址，URL 必须可供玩家访问。使用反向代理时，请原样转发 URL 路径。
-
-Calcite 会合并已启用插件的包或源码目录中的 `assets/`。如果多个插件提供相同路径，最后加载的插件优先，冲突会记入日志。玩家加入时会收到生成的资源包，它与 `resource-pack` 分开。插件重载成功且内容变化时，只替换生成的资源包。`data/` 的改动仍需重启才能应用到插件；原版 `/reload` 不会重新生成此资源包。
 
 ### 插件目录 {#the-plugin-directory}
 
