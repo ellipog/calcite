@@ -27935,6 +27935,7 @@ impl Network {
             self.world.dims[d].block_random = block_random
             self.world.random_ticks = ticks
             self.world.precipitation = precipitation
+            if self.levels[d].queue.release() { self.flush_level_work(d) }
         }
         if self.profiler.active {
             self.profiler.add_chunk_sub_since(d, CHUNK_SUB_RANDOM, p_rt_0)
@@ -36312,6 +36313,16 @@ impl Network {
         if not self.levels[d].queue.waiting() { return }
         loop {
             let q = self.levels[d].queue.pop() else break
+            // Leaves asked to decay while the chunks tick wait for the random tick tables, which
+            // those have, and go as they're back.
+            let waits = match q.entry {
+                LevelEntry.Set(s) => s.decay_leaves and self.world.random_ticks == none,
+                _ => false,
+            }
+            if waits {
+                self.levels[d].queue.hold(q)
+                continue
+            }
             match q.entry {
                 LevelEntry.Callback(ask) => self.block_callback(d, ask, q.generation),
                 LevelEntry.BlockEntityTick(pos, state, id) => self.block_entity_callback(d, pos, state, id, q.generation),
@@ -40619,7 +40630,7 @@ impl Network {
         }
         for w in writes {
             let dim = self.plugin_world_slot(w.world) else continue
-            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags, loot: w.loot.copy(), nbt: w.nbt.copy(), biomes: w.biomes.copy(), plugin: w.plugin.copy() }))
+            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags, decay_leaves: w.decay_leaves, loot: w.loot.copy(), nbt: w.nbt.copy(), biomes: w.biomes.copy(), plugin: w.plugin.copy() }))
         }
         for order in entities {
             let dim = self.plugin_world_slot(order.world) else continue
@@ -40944,8 +40955,15 @@ impl Network {
         let lent_maps = self.maps_acquire(d)
         let previous = self.sequences_at
         self.sequences_to(d)
-        _ = self.write_block(d, s.x, s.y, s.z, s.state, s.flags)
-        self.levels[d].forget_replaced_hopper(s.x, s.y, s.z)
+        if s.decay_leaves {
+            if let ticks = self.world.random_ticks.take() {
+                self.levels[d].decay_leaves(ticks, s.x, s.y, s.z, s.state)
+                self.world.random_ticks = some(ticks)
+            }
+        } else {
+            _ = self.write_block(d, s.x, s.y, s.z, s.state, s.flags)
+            self.levels[d].forget_replaced_hopper(s.x, s.y, s.z)
+        }
         self.maps_release(d, lent_maps)
         self.restore_sequences(previous)
         self.levels[d].queue.generation = outer

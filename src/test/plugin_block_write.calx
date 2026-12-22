@@ -48,10 +48,12 @@ import calcite.kit.{Event, Phrase, Source, TaskOn, Text, schedule}
 import std.bytes.{put_u32_le, u32_le}
 import std.nbt.{Tag, decode_any, decode_named, encode_any, parse_snbt}
 
-@plugin(id: "builder", name: "Builder", version: "1.0.0", api: "1.6")
+@plugin(id: "builder", name: "Builder", version: "1.0.0", api: "1.19")
 pub struct Builder {
     put: Put
     look: Look
+    decay: Decay
+    put_decay: PutDecay
     put_look: PutLook
     top: Top
     terrain: Terrain
@@ -216,6 +218,24 @@ fn look_at(ctx: RegionCtx, x: i32, y: i32, z: i32) -> String ! AbiError {
 @command("bget")
 pub fn look(ctx: RegionCtx, x: i32, y: i32, z: i32) -> Text {
     return Text.plain(match look_at(ctx, x, y, z) { ok(s) => s, err(e) => "status {e.code}." })
+}
+
+@command("bdecay")
+pub fn decay(ctx: RegionCtx, state: i32) -> Text {
+    let ok(world) = overworld(ctx) else return Text.plain("no world")
+    let pos = BlockPos { x: 12, y: -60, z: 2 }
+    if let err(e) = ctx.block_decay_leaves(world, pos, u32.wrap(state)) { return Text.plain("status {e.code}.") }
+    return Text.plain("queued.")
+}
+
+// Sets a block, then asks the leaves that were there to decay in the same call.
+@command("bputdecay")
+pub fn put_decay(ctx: RegionCtx, state: i32, leaves: i32) -> Text {
+    let ok(world) = overworld(ctx) else return Text.plain("no world")
+    let pos = BlockPos { x: 12, y: -60, z: 2 }
+    if let err(e) = ctx.block_set(world, pos, u32.wrap(state), 3u32) { return Text.plain("status {e.code}.") }
+    if let err(e) = ctx.block_decay_leaves(world, pos, u32.wrap(leaves)) { return Text.plain("status {e.code}.") }
+    return Text.plain("queued.")
 }
 
 // Sets a block, then reads it in the same call.
@@ -663,6 +683,8 @@ fn statuses() {
     check(host.block_set(ctx, nether, floor, 1u32, 3u32) == STATUS_OUT_OF_REGION, String("the nether"))
     check(host.block_set(ctx, overworld, AbiBlockPos { x: 480, y: -61, z: 0 }, 1u32, 3u32) == STATUS_OUT_OF_REGION, String("region 2"))
     check(host.block_set(ctx, overworld, AbiBlockPos { x: 48, y: -61, z: 0 }, 1u32, 3u32) == STATUS_NOT_FOUND, String("a chunk that isn't full"))
+    check(host.block_decay_leaves(ctx, nether, floor, 1u32) == STATUS_OUT_OF_REGION, String("leaves in the nether"))
+    check(host.block_decay_leaves(ctx, overworld, AbiBlockPos { x: 480, y: -61, z: 0 }, 1u32) == STATUS_OUT_OF_REGION, String("leaves in region 2"))
     check(host.blocks_write(ctx, overworld, cube, states_of(4096, 1u32), 3u32) == STATUS_OK, String("a box of 4,096 blocks"))
     let deeper = BlockBox { min_x: 0, min_y: -64, min_z: 0, max_x: 15, max_y: -48, max_z: 15 }
     check(host.blocks_write(ctx, overworld, deeper, states_of(4352, 1u32), 3u32) == STATUS_BAD_ARGUMENT, String("16 by 17 by 16 blocks"))
@@ -731,6 +753,7 @@ fn statuses() {
         _ = h.attach(m)
         ctx = h.begin(SCOPE_REGION, false, [])
         check(host.block_set(ctx, overworld, floor, 1u32, 3u32) == STATUS_WRONG_PHASE, "a write in mob_ai, acting {acting}")
+        check(host.block_decay_leaves(ctx, overworld, floor, 1u32) == STATUS_WRONG_PHASE, "leaves in mob_ai, acting {acting}")
         check(host.blocks_write(ctx, overworld, cube, states_of(4096, 1u32), 3u32) == STATUS_WRONG_PHASE, "a box in mob_ai, acting {acting}")
         h.end()
     }
@@ -1242,6 +1265,32 @@ fn exercise(dir: String, runtime: String) {
     _ = expect(mut rig, steve, "bbudget", "budget 0 0 0 0 0 0 0 0 -15 -15.")
     _ = expect(mut rig, steve, "bget 14 -60 14", "is 0.")
 
+    // A request must not tick a replacement, supported or player-placed leaves, or another block.
+    rig.console(String("gamerule random_tick_speed 0"))
+    rig.console(String("setblock 12 -60 2 minecraft:oak_leaves[distance=7,persistent=false]"))
+    let unsupported = rig.server.block_state_for_test(0, 12, -60, 2)
+    _ = expect(mut rig, steve, "bdecay {s.stone}", "queued.")
+    _ = expect(mut rig, steve, "bget 12 -60 2", "is {unsupported}.")
+    // Other leaves put there since, which would decay as well, stay.
+    rig.console(String("setblock 12 -60 2 minecraft:birch_leaves[distance=7,persistent=false]"))
+    let birch = rig.server.block_state_for_test(0, 12, -60, 2)
+    rig.console(String("setblock 12 -60 2 minecraft:oak_leaves[distance=7,persistent=false]"))
+    _ = expect(mut rig, steve, "bputdecay {birch} {unsupported}", "queued.")
+    _ = expect(mut rig, steve, "bget 12 -60 2", "is {birch}.")
+    rig.console(String("setblock 12 -60 2 minecraft:oak_leaves[distance=7,persistent=false]"))
+    _ = expect(mut rig, steve, "bdecay {unsupported}", "queued.")
+    _ = expect(mut rig, steve, "bget 12 -60 2", "is 0.")
+    for block in ["oak_leaves[distance=7,persistent=true]", "oak_leaves[distance=1,persistent=false]", "stone"] {
+        if block == "oak_leaves[distance=1,persistent=false]" { rig.console(String("setblock 12 -61 2 minecraft:oak_log")) }
+        rig.console("setblock 12 -60 2 minecraft:{block}")
+        let current = rig.server.block_state_for_test(0, 12, -60, 2)
+        _ = expect(mut rig, steve, "bdecay {current}", "queued.")
+        _ = expect(mut rig, steve, "bget 12 -60 2", "is {current}.")
+    }
+    rig.console(String("setblock 12 -60 2 air"))
+    rig.console(String("setblock 12 -61 2 grass_block"))
+    rig.console(String("gamerule random_tick_speed 3"))
+
     // The call doesn't read its own write back; the next one does.
     _ = expect(mut rig, steve, "bputget 14 -60 2 {s.stone}", "was 0.")
     _ = expect(mut rig, steve, "bget 14 -60 2", "is {s.stone}.")
@@ -1459,7 +1508,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            check(build_plugin(dir.copy(), ID, String(BUILDER), CAPABILITIES, runtime == "wasm", "1.6"), String("building builder needs calx"))
+            check(build_plugin(dir.copy(), ID, String(BUILDER), CAPABILITIES, runtime == "wasm", "1.19"), String("building builder needs calx"))
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!
