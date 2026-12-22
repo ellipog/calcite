@@ -3310,6 +3310,33 @@ impl CombatCalls for CombatCaller {
         unsafe { _ = turn.into_ptr() }
         return left
     }
+
+    fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, reason: str) -> f32? {
+        var turn = unsafe { turn_at(self.at) }
+        var left: f32? = some(amount)
+        if let frame = turn.value.combat.copy() {
+            if let outcome = turn_event(mut turn.value, frame, self.d, here, mob, victim, EVENT_ENTITY_HEAL, heal_fields(mob_handle(victim.id), amount, reason)) { left = heal_left(outcome, amount) }
+        }
+        unsafe { _ = turn.into_ptr() }
+        return left
+    }
+}
+
+// The fields of an `entity_heal` of `amount` of the entity whose handle is `entity`, `reason` why.
+fn heal_fields(entity: u64, amount: f32, reason: str) -> JavaHashMap<String, Tag> {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("entity"), Tag.Long(i64.wrap(entity)))
+    fields.insert(String("amount"), Tag.Float(amount))
+    fields.insert(String("reason"), Tag.Str(String(reason)))
+    return fields
+}
+
+// What the handlers of an `entity_heal` left of the `amount` they were asked about: none where one
+// cancelled it.
+fn heal_left(outcome: EventOutcome, amount: f32) -> f32? {
+    if outcome.cancelled { return none }
+    if let Tag.Float(left) = outcome.field("amount") ?? Tag.End { return some(left) }
+    return some(amount)
 }
 
 // What the handlers of an `entity_damage` left of the `amount` and the push `push` they were asked
@@ -54264,16 +54291,18 @@ impl Network {
             }
             return
         }
+        for k in 0..self.entities.len() {
+            if self.entities[k] == none { continue }
+            let es = self.take_entities(k)
+            let mob = es.list.is_mob(id)
+            let back = if mob { self.heal_mob(es, k, id, 5.0f32, "wither") } else { es }
+            self.put_entities(k, back)
+            if mob { return }
+        }
         let lf = self.living_facts.take() else return
         for held in mut self.entities {
             let cx_bx = mut held else continue
             let es = mut cx_bx.value else continue
-            if let m = es.list.lend_mob(id) {
-                var mob = m
-                mob.living.heal(lf, 5.0f32)
-                es.list.give_back_mob(mob)
-                break
-            }
             if let a = es.list.lend_stand(id) {
                 var stand = a
                 stand.living.heal(lf, 5.0f32)
@@ -73668,34 +73697,21 @@ impl Network {
                         if o.remote {
                             all.list.mail(EntityMail.Shooter(o.id, o.player ?? o.living!, Box(ShooterEffect.Heal)))
                         } else if o.mob {
-                            if let lf = self.living_facts.take() {
-                                if all.list.is_mob(o.id) {
-                                    if let lent = all.list.lend_mob(o.id) {
-                                        var m = lent
-                                        m.living.heal(lf, 5.0f32)
-                                        all.list.give_back_mob(m)
+                            if all.list.is_mob(o.id) {
+                                all = self.heal_mob(all, d, o.id, 5.0f32, "wither")
+                            } else {
+                                for k in 0..self.entities.len() {
+                                    if k == d or self.entities[k] == none {
+                                        continue
                                     }
-                                } else {
-                                    for k in 0..self.entities.len() {
-                                        if k == d or self.entities[k] == none {
-                                            continue
-                                        }
-                                        var other = self.take_entities(k)
-                                        let has = other.list.is_mob(o.id)
-                                        if has {
-                                            if let lent = other.list.lend_mob(o.id) {
-                                                var m = lent
-                                                m.living.heal(lf, 5.0f32)
-                                                other.list.give_back_mob(m)
-                                            }
-                                        }
-                                        self.put_entities(k, other)
-                                        if has {
-                                            break
-                                        }
+                                    let other = self.take_entities(k)
+                                    let has = other.list.is_mob(o.id)
+                                    let healed = if has { self.heal_mob(other, k, o.id, 5.0f32, "wither") } else { other }
+                                    self.put_entities(k, healed)
+                                    if has {
+                                        break
                                     }
                                 }
-                                self.living_facts = some(lf)
                             }
                         } else if let slot = o.slot {
                             // A player owner too, as one given by its `Owner` (CAL-1016).
@@ -74362,17 +74378,49 @@ impl Network {
         if amount > 0.0f32 and self.dry == none and self.plugins_listen(EVENT_ENTITY_HEAL) and player_alive(con) and con.player.entity_data.float(HEALTH) < max_health {
             let entity = player_handle(mut con.player, mut self.plugin_entities)
             if self.lend_player(con) {
-                var fields = JavaHashMap<String, Tag>()
-                fields.insert(String("entity"), Tag.Long(i64.wrap(entity)))
-                fields.insert(String("amount"), Tag.Float(amount))
-                fields.insert(String("reason"), Tag.Str(String(reason)))
-                let outcome = self.slot_event(con.conn.slot(), EVENT_ENTITY_HEAL, fields)
+                let outcome = self.slot_event(con.conn.slot(), EVENT_ENTITY_HEAL, heal_fields(entity, amount, reason))
                 self.take_lent(mut con, true)
-                if outcome.cancelled { return }
-                if let Tag.Float(left) = outcome.field("amount") ?? Tag.End { gained = left }
+                let left = heal_left(outcome, amount) else return
+                gained = left
             }
         }
         heal(mut con.player.entity_data, gained, max_health)
+    }
+
+    // `heal` of the mob `id` of the level `d`, whose entities are `es`, by the game and not in its
+    // own turn, `reason` why, as `heal_player` offers a player's (CAL-2822).
+    fn heal_mob(mut self, es: own LevelEntities, d: usize, id: i32, amount: f32, reason: str) -> LevelEntities {
+        var all = es
+        var gained = amount
+        if amount > 0.0f32 and self.dry == none and self.plugins_listen(EVENT_ENTITY_HEAL) {
+            var target: EntitySnapshot? = none
+            if let lf = self.living_facts {
+                if let lent = all.list.lend_mob(id) {
+                    let hurt = lent.living.healable(lf)
+                    all.list.give_back_mob(lent)
+                    if hurt {
+                        if let sight = all.list.mob_sight(id) { target = some(mob_snapshot(sight, entry_handle(REGISTRY_ENTITY_TYPE, sight.kind).raw)) }
+                    }
+                }
+            }
+            if let snapshot = target {
+                self.put_entities(d, all)
+                let queued = self.levels[d].queue.len()
+                let outcome = self.entity_region_event(d, EVENT_ENTITY_HEAL, heal_fields(snapshot.entity, amount, reason), snapshot)
+                self.after_hit(d, queued)
+                all = self.take_entities(d)
+                let left = heal_left(outcome, amount) else return all
+                gained = left
+            }
+        }
+        let lf = self.living_facts.take() else return all
+        if let lent = all.list.lend_mob(id) {
+            var mob = lent
+            mob.living.heal(lf, gained)
+            all.list.give_back_mob(mob)
+        }
+        self.living_facts = some(lf)
+        return all
     }
 
     fn consumed_effect(mut self, con: mut Connection, contents: Tag, effect: ActiveEffect, instant: bool, cause: str) -> ActiveEffect? {
@@ -74442,15 +74490,14 @@ impl Network {
             self.living_facts = some(lf)
             return all
         }
-        var mob = lent
+        let mob = lent
         let harm = e.id == INSTANT_DAMAGE
         let amplifier = strength & 31
         if harm == mob.living.inverted(lf) {
             let amount = i32.saturate(scale * f64(4 << amplifier) + 0.5)
-            mob.living.heal(lf, f32.nearest(amount))
             all.list.give_back_mob(mob)
             self.living_facts = some(lf)
-            return all
+            return self.heal_mob(all, d, id, f32.nearest(amount), "magic")
         }
         let (tx, tz) = (mob.living.body.x, mob.living.body.z)
         all.list.give_back_mob(mob)
@@ -119226,6 +119273,15 @@ impl Network {
         let shown_before = mob.living.shown.len()
         var done = if let name = tag_name { mob.named_by(lf, name) } else if hatched != none { Interaction { result: INTERACT_SERVER, used: true } } else if hatch_missing != none { Interaction { result: INTERACT_PASS, used: false } } else if let l = leash_done.take() { l } else if sheared_off != none { Interaction { result: INTERACT_SUCCESS, used: false, wear: 1 } } else if let e = camel_equipped.take() { e } else if let c = copper_done.take() { c } else { mob.interact(lf, item.copy(), held.copy(), food, (who.most, who.least), (con.player.x, con.player.y, con.player.z), 0, hand == 0, secondary, dandelion) }
         self.living_facts = some(lf)
+        // What it ate heals it, once plugins have heard of it: cancelled, it's eaten all the same
+        // (CAL-2822).
+        if done.heals > 0.0f32 {
+            es.list.give_back_mob(mob)
+            let lent = self.lend_player(con)
+            es = self.heal_mob(es, d, p.entity_id, done.heals, "eating")
+            self.take_lent(mut con, lent)
+            mob = es.list.lend_mob(p.entity_id) ?? panic("the mob fed is gone")
+        }
         // Only the winning interaction rolls. Keep its drops staged until the usual spawn
         // point, but reject before sounds, wear, game events or a mooshroom conversion.
         var batch = List<Tag?>()
