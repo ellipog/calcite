@@ -8,6 +8,7 @@ import { useEffect, useState } from 'react';
 import { setVerified, utc, verifiedCreators, type VerifiedCreator } from '@/lib/store/admin';
 import { creatorPath } from '@/lib/store/creators';
 import { useStore } from '../context';
+import { CreatorName } from '../creator-name';
 import { useAdmin } from './shell';
 
 export function Verified() {
@@ -34,7 +35,7 @@ export function Verified() {
 						{creators.map((c) => (
 							<li key={`${c.account.provider}/${c.account.account_id}`}>
 								<Link className="link" href={href(creatorPath(c.account))}>
-									{c.login ? `@${c.login}` : c.account.account_id}
+									<CreatorName name={c.login ? `@${c.login}` : c.account.account_id} verified />
 								</Link>
 								<small>{utc(intl, c.verified_at)}</small>
 								<div className="row-actions">

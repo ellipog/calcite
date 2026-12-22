@@ -10,6 +10,7 @@ import { BIO_MAX, NAME_MAX, profileProblems, type Profile as ProfileValue, type 
 import { Problems, Requirement } from '../admin/shell';
 import { Avatar } from '../avatar';
 import { useStore } from '../context';
+import { CreatorName } from '../creator-name';
 import { WorkHead } from '../workspace';
 import { useStudio } from './shell';
 
@@ -17,7 +18,7 @@ export function Profile() {
 	const { d } = useStore();
 	const s = d.studio;
 	const f = s.profileFields;
-	const { account, run, profile: saved, saveProfile } = useStudio();
+	const { account, run, profile: saved, saveProfile, verified } = useStudio();
 	const [draft, setDraft] = useState<ProfileValue | null>(null);
 	const value = draft ?? saved;
 	const [wrong, setWrong] = useState<Set<ProfileField>>(new Set());
@@ -72,7 +73,7 @@ export function Profile() {
 				</form>
 				<section className="profile-card">
 					<Avatar account={account} />
-					<h2>{value.name.trim() || accountName}</h2>
+					<h2><CreatorName name={value.name.trim() || accountName} verified={verified} /></h2>
 					{value.name.trim() && <small>{accountName}</small>}
 					{value.bio.trim() && <p>{value.bio.trim()}</p>}
 					<ul>

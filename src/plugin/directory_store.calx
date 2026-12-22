@@ -14,7 +14,7 @@
 module plugin.directory_store
 
 import directory.blobs.{BlobError, DiskBlobs, MediaCopy, MediaType, file_is, media_key, read_checked, temp_suffix, write_whole}
-import directory.media.{Intake, MediaKind}
+import directory.media.{Intake, MediaKind, own_width}
 import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
 import plugin.bundle.{BUNDLE_MAX, read_bundle_bytes}
@@ -33,6 +33,7 @@ import std.bytes.{from_hex, hex}
 import std.fs
 import std.fs.{FileLock, FsError, Kind, create_new, kind, make_dir_all, read, remove_file, rename_synced, try_lock}
 import std.hash.{sha256}
+import std.image.{Image}
 import std.json.{Json}
 import std.math.{log, log1p}
 import std.sqlite.{Database, SqliteError, Value}
@@ -321,7 +322,19 @@ fn open_catalog(root: String) -> Database ! StoreError {
         if let err(_) = db.close() {}
         fail e
     }
+    if let err(e) = add_media_pixels(db) {
+        if let err(_) = db.close() {}
+        fail e
+    }
     return db
+}
+
+// media_pixels (CAL-2699): how wide each listing image is in pixels of its own when it's pixel art,
+// and 0 when it isn't, by SHA-256. A missing row is worked out from the image's file
+// (`look_at_media`), so it's no part of the format: a store from before it opens the catalog and
+// leaves it be.
+fn add_media_pixels(db: Database) ! StoreError {
+    try db.execute_script("CREATE TABLE IF NOT EXISTS media_pixels (image TEXT PRIMARY KEY NOT NULL, pixels INTEGER NOT NULL CHECK(pixels >= 0));")
 }
 
 // Makes a new catalog's tables, or refuses one in another format. A catalog from before
@@ -936,6 +949,8 @@ impl DirectoryStore {
             if let err(_) = store.close() {}
             fail e
         }
+        // Without it, art is only shown smoothed until the next open.
+        if let err(_) = store.look_at_media() {}
         return store
     }
 
@@ -2595,6 +2610,8 @@ pub struct MediaRow {
     pub reason: String?
     /// Where it's cropped as the banner, from 0 to `FOCUS_MAX`.
     pub focus: i64
+    /// How wide it is in pixels of its own when it's pixel art, or none.
+    pub pixels: i64?
 }
 
 /// What came of an image upload.
@@ -2611,7 +2628,10 @@ pub enum MediaStaged {
     Full(usize)
 }
 
-const MEDIA_COLUMNS: str = "id,sha256,kind,type,width,height,size,alt,position,state,token,provider,account,staged_at,reason,focus"
+const MEDIA_COLUMNS: str = "id,sha256,kind,type,width,height,size,alt,position,state,token,provider,account,staged_at,reason,focus,(SELECT pixels FROM media_pixels WHERE image=sha256)"
+
+// The most images `look_at_media` reads when a store opens, so it opens soon.
+const LOOK_MAX: i64 = 200
 
 fn media_temp(name: String) -> bool {
     let dot = name.find(".") else return false
@@ -2640,9 +2660,11 @@ fn media_row(row: List<Value>) -> MediaRow ! StoreError {
     let uploader = owner_at(row, 11) else fail StoreError.InvalidRecord
     let staged_at = row[13].as_int() else fail StoreError.InvalidRecord
     let focus = row[15].as_int() else fail StoreError.InvalidRecord
+    let pixels = row[16].as_int() ?? 0
     return MediaRow {
         id: id, sha256: digest, kind: what, ty: ty, width: width, height: height, size: size, alt: alt, position: position,
         state: state, token: token, uploader: uploader, staged_at: staged_at, reason: row[14].as_text(), focus: focus,
+        pixels: if pixels > 0 { some(pixels) } else { none },
     }
 }
 
@@ -2679,6 +2701,38 @@ impl DirectoryStore {
         }
     }
 
+    // Works out `media_pixels` for up to `LOOK_MAX` pending and approved images that a store from
+    // before it took. One whose file is missing or damaged is left for the next open.
+    fn look_at_media(self) ! StoreError {
+        let rows = try self.db.query("SELECT sha256,max(state='pending') FROM listing_media WHERE type='png' AND state IN ('pending','approved') AND sha256 NOT IN (SELECT image FROM media_pixels) GROUP BY sha256 LIMIT ?", [Value.Int(LOOK_MAX)])
+        for row in rows {
+            let digest = row[0].as_text() else fail StoreError.InvalidRecord
+            let bytes: List<u8>? = if row[1].as_int() == some(1) {
+                match read_checked(self.staged_media(digest.copy(), MediaType.Png), digest.copy(), BUNDLE_MAX) {
+                    ok(found) => found,
+                    err(_) => none,
+                }
+            } else {
+                match self.public.get_media(digest.copy(), MediaType.Png, BUNDLE_MAX) {
+                    ok(found) => found,
+                    // Its server may be away, and would hold up each of the rest.
+                    err(e) => if occupied(e) { none } else { return },
+                }
+            }
+            let file = bytes else continue
+            let pixels = match Image.decode(file) {
+                ok(image) => own_width(image) ?? 0,
+                err(_) => 0,
+            }
+            try self.keep_pixels(digest, pixels)
+        }
+    }
+
+    // The same file can come from art scaled up and as it is, where only the first tells its width.
+    fn keep_pixels(self, digest: String, pixels: usize) ! StoreError {
+        _ = try self.db.execute("INSERT INTO media_pixels(image,pixels) VALUES(?,?) ON CONFLICT(image) DO UPDATE SET pixels=max(pixels,excluded.pixels)", [Value.Text(digest.copy()), Value.Int(i64.wrap(u64(pixels)))])
+    }
+
     fn blocked(self, digest: String) -> bool ! StoreError {
         return try self.db.query_one("SELECT 1 FROM media_blocklist WHERE sha256=?", [Value.Text(digest.copy())]) != none
     }
@@ -2708,6 +2762,7 @@ impl DirectoryStore {
         if let row = try self.media_at(id.copy(), intake.sha256.copy()) {
             if row.state == "pending" or row.state == "approved" {
                 if row.kind != what { return MediaStaged.OtherKind }
+                try self.keep_pixels(intake.sha256.copy(), intake.pixels ?? 0)
                 if row.state == "pending" and row.uploader != uploader {
                     // The new owner takes over a pending image the old owner staged of the same bytes.
                     _ = try self.db.execute("UPDATE listing_media SET provider=?,account=?,token=?,alt=?,staged_at=? WHERE id=? AND sha256=? AND state='pending'", [
@@ -2717,7 +2772,8 @@ impl DirectoryStore {
                     let updated = try self.media_at(id.copy(), intake.sha256.copy()) else fail StoreError.InvalidRecord
                     return MediaStaged.Accepted(updated)
                 }
-                return MediaStaged.Accepted(row)
+                let known = try self.media_at(id.copy(), intake.sha256.copy()) else fail StoreError.InvalidRecord
+                return MediaStaged.Accepted(known)
             }
         }
         if what == MediaKind.Gallery {
@@ -2778,6 +2834,7 @@ impl DirectoryStore {
             Value.Int(i64.wrap(u64(intake.bytes.len()))), Value.Text(alt.copy()), Value.Int(position), Value.Text(token.copy()),
             Value.Text(uploader.provider.copy()), Value.Text(uploader.account.copy()), Value.Int(now),
         ])
+        try self.keep_pixels(intake.sha256.copy(), intake.pixels ?? 0)
         return replaced
     }
 

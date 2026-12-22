@@ -644,6 +644,7 @@ test('the publishing page lists the stdio agent, the tools and no placeholder to
 	const studio = {
 		token: 'tok',
 		account: { provider: 'github' as const, account_id: '1' },
+		verified: false,
 		uploads: [],
 		projects: [],
 		drafts: [],
@@ -669,6 +670,7 @@ test('a creator key shows when it was made, and an upload a short hash', () => {
 	const studio = {
 		token: 'tok',
 		account: { provider: 'github' as const, account_id: '1' },
+		verified: false,
 		uploads: [],
 		projects: [],
 		drafts: [],

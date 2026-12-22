@@ -11,7 +11,7 @@ module test.directory_media
 import directory.blob_cache.{CachedBlobs}
 import directory.blobs.{BlobError, DiskBlobs, MediaCopy, MediaType, media_key, media_path}
 import directory.limits.{Limits, Over, Usage}
-import directory.media.{Intake, JPEG_HUFFMAN_SEGMENTS_MAX, JPEG_SCANS_MAX, MediaKind, MediaLimits, MediaRefusal, alt_text, header_size, take_image, take_trailer}
+import directory.media.{Intake, JPEG_HUFFMAN_SEGMENTS_MAX, JPEG_SCANS_MAX, MediaKind, MediaLimits, MediaRefusal, alt_text, header_size, own_width, take_image, take_trailer}
 import directory.media_host.{ImageRequest, ImageRoute, image_headers, image_route, preview_headers, token_shaped}
 import directory.remote_blobs.{Credentials, RemoteBlobs}
 import directory.routes.{Route, focus_in, media_decision_in, media_page_of, order_in, reason_in, route}
@@ -23,7 +23,7 @@ import std.bytes.{hex}
 import std.fs.{exists, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
 import std.hash.{sha256}
 import std.http.{Header}
-import std.image.{Color, Filter, Image, Kind}
+import std.image.{Color, Filter, Image, Kind, Paint}
 import std.json
 import std.json.{Json}
 import std.sqlite.{Database, Value}
@@ -215,7 +215,96 @@ fn intake() {
     check(jpeg_art.width == 32, "a JPEG is never taken as pixel art")
     let tiny = taken(MediaKind.Icon, png(16, 16, 8))
     check(tiny.width == 512, "a small icon of few colors is taken as pixel art")
+    check(crisp.pixels == some(16) and wide_art.pixels == some(64) and odd.pixels == some(100), "each says how wide it is in its own pixels")
+    check(photo_small.pixels == none and wide.pixels == none and photo.pixels == none, "and other images say nothing: {photo_small.pixels} {wide.pixels} {photo.pixels}")
+    check(jpeg_art.pixels == some(32), "but a tiny icon of few colors is shown with hard edges whatever it was made from: {jpeg_art.pixels}")
     println("ok intake")
+}
+
+// `small` scaled up to `w` by `h` by a program that has pixel x of `w` show pixel x * width / w of
+// it, rather than the one under the middle of x.
+fn stretched(small: Image, w: usize, h: usize) -> Image {
+    var big = Image.new(w, h, small.kind(), Color.gray(0))
+    for y in 0..h {
+        for x in 0..w {
+            big.set(x, y, small.get(x * small.width() / w, y * small.height() / h))
+        }
+    }
+    return big
+}
+
+// A 640 by 360 picture of 4 pixel blocks and long bars, with a smooth disc over it, which has a
+// color of its own for every step of its edge. `slide` moves each bar off the blocks' grid by its
+// own number of pixels.
+fn mixed(slide: bool) -> Image {
+    var image = Image.new(640, 360, Kind.Rgb, Color.rgb(24, 56, 208))
+    for i in 0i64..60 {
+        let off = if slide { i * 7 % 4 } else { 0 }
+        let down = if slide { i * 5 % 4 } else { 0 }
+        image.fill_rect(i * 52 % 600 + off, i * 36 % 340 + down, 24 + usize.wrap(off), 8 + usize.wrap(down), Color.rgb(u8.wrap(i * 4), 240, 200))
+    }
+    var disc = Image.new(400, 400, Kind.Rgb, Color.rgb(24, 56, 208))
+    disc.circle(200, 200, 180, Paint.filled(Color.rgb(250, 250, 240)))
+    image.paste(disc.resize(80, 80, Filter.Lanczos), 280, 140)
+    return image
+}
+
+// What's taken as pixel art, and how wide it is in its own pixels (CAL-2699).
+fn own_pixels() {
+    // Scaled up by any number with nothing smoothed, by a program that rounds either way.
+    let sprite = art(24, 24, 1)
+    for side in [53usize, 100, 300, 333, 500, 731] {
+        check(own_width(sprite.resize(side, side, Filter.Nearest)) == some(24), "24 pixels across {side}")
+        check(own_width(stretched(sprite, side, side)) == some(24), "24 pixels across {side}, stretched")
+    }
+    let even = taken(MediaKind.Icon, sprite.encode_png())
+    let uneven = taken(MediaKind.Icon, sprite.resize(500, 500, Filter.Nearest).encode_png())
+    check(uneven.sha256 == even.sha256 and uneven.pixels == some(24), "art scaled up unevenly is taken as the art itself")
+    let scene = art(96, 54, 1)
+    let wide = taken(MediaKind.Gallery, scene.resize(1000, 563, Filter.Nearest).encode_png())
+    check(wide.sha256 == taken(MediaKind.Gallery, scene.encode_png()).sha256 and wide.pixels == some(96), "a wide one too")
+
+    // Art that repeats every 4 pixels, with a few lines off that grid, isn't art scaled up by 1.33.
+    var tiles = art(80, 45, 4).to(Kind.Rgb)
+    tiles.fill_rect(37, 21, 1, 130, Color.rgb(1, 2, 3))
+    tiles.fill_rect(90, 65, 200, 1, Color.rgb(1, 2, 3))
+    let tiled = taken(MediaKind.Gallery, tiles.encode_png())
+    check(Image.decode(tiled.bytes.copy())! == tiles, "repeating art is kept to the pixel")
+
+    // Nor are rings one and two pixels wide by turns art scaled up by 1.5.
+    var rings = Image.new(32, 32, Kind.Rgb, Color.rgb(250, 210, 90))
+    var at: i64 = 0
+    var step: i64 = 0
+    while at < 16 {
+        rings.fill_rect(at, at, 32 - usize.wrap(at) * 2, 32 - usize.wrap(at) * 2, if step % 2 == 0 { Color.rgb(24, 56, 208) } else { Color.rgb(250, 210, 90) })
+        at += 1 + step % 2
+        step += 1
+    }
+    let ringed = taken(MediaKind.Icon, rings.encode_png())
+    check(ringed.pixels == some(32) and scaled_from(Image.decode(ringed.bytes.copy())!, rings, 16), "rings are kept to the pixel: {ringed.pixels}")
+
+    // Art that fits its box only once has no blocks left, and is still known as art.
+    let once = taken(MediaKind.Icon, art(300, 300, 2).encode_png())
+    check(once.width == 300 and once.pixels == some(300), "art at one pixel a pixel: {once.width} {once.pixels}")
+    check(taken(MediaKind.Icon, art(300, 300, 1).encode_png()).pixels == none, "which nothing in the file itself tells")
+
+    // Pixel art with smooth parts keeps its size. Bars off any grid aren't pixel art.
+    check(own_width(mixed(false)) == some(640), "blocks beside a smooth disc")
+    check(own_width(mixed(true)) == none, "bars on no grid")
+
+    // What was smoothed, a photo, and noise in few colors stay what they are.
+    check(own_width(sprite.resize(500, 500, Filter.Bilinear)) == none, "smoothed art")
+    check(own_width(Image.decode(png(640, 360, 3))!) == none, "a color for each pixel")
+    var noise = Image.new(640, 360, Kind.Gray, Color.gray(0))
+    var seed: u32 = 1
+    for y in 0usize..360 {
+        for x in 0usize..640 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+            noise.set(x, y, Color.gray(u8.wrap(seed >> 24) & 0xf0))
+        }
+    }
+    check(own_width(noise) == none, "16 grays")
+    println("ok own pixels")
 }
 
 // Each refusal, the hostile ones from their headers alone.
@@ -797,6 +886,86 @@ fn catalog() {
     println("ok catalog")
 }
 
+// How wide each of `sample`'s images is in its own pixels, as `kind state pixels`, one after another.
+fn own_sizes(store: DirectoryStore) -> String {
+    var out: List<String> = []
+    for r in store.media_of(String("sample"), account("70000001"))! ?? panic("not the owner") {
+        out.push("{r.kind.name()} {r.state} {r.pixels}")
+    }
+    return out.join(", ")
+}
+
+// Images a store from before CAL-2699 took have no own size in the catalog. They're looked at when
+// it's opened, pending and approved ones alike, from their files as they are. One whose file is
+// missing or damaged waits, and the store opens and looks at the rest all the same.
+fn looked_at() {
+    let dir = temp_dir()!
+    let root = "{dir}/store"
+    let store = DirectoryStore.open(root.copy())!
+    let alice = account("70000001")
+    let first = staged(store, upload("sample", "1.0.0", "media"), alice.copy())
+    check(store.decide(first, Decision.ManuallyApproved, false, admin(), NOW)!, "sample owned")
+    let icon = taken(MediaKind.Icon, art(16, 16, 1).encode_png())
+    let scene = taken(MediaKind.Gallery, art(64, 36, 1).encode_png())
+    let photo = taken(MediaKind.Gallery, png(640, 360, 9))
+    let jpg = taken(MediaKind.Gallery, jpeg(640, 360, 9))
+    let row = accepted(stage(store, MediaKind.Icon, icon.copy(), "", alice.copy(), 8, fresh(icon)))
+    check(row.pixels == some(16), "staged with its own size: {row.pixels}")
+    for image in [scene.copy(), photo.copy(), jpg.copy()] {
+        _ = accepted(stage(store, MediaKind.Gallery, image.copy(), "A view", alice.copy(), 8, fresh(image)))
+    }
+    check(store.decide_media(String("sample"), icon.sha256.copy(), true, none, admin(), NOW)!, "icon approved")
+    let all = "icon approved some(16), gallery pending some(64), gallery pending none, gallery pending none"
+    check(own_sizes(store) == all, "sizes: {own_sizes(store)}")
+    store.close()!
+
+    // The table as an older store leaves it: not there.
+    let path = "{root}/catalog.sqlite"
+    let db = Database.open(path.copy())!
+    db.execute_script("DROP TABLE media_pixels;")!
+    db.close()!
+    let public = "{root}/media/{icon.sha256}.png"
+    remove_file(public.copy())!
+    let without = DirectoryStore.open(root.copy())!
+    check(own_sizes(without) == "icon approved none, gallery pending some(64), gallery pending none, gallery pending none", "all but the missing file's: {own_sizes(without)}")
+    without.close()!
+
+    // Damaged files, one public and one staged.
+    let fresh_db = Database.open(path.copy())!
+    fresh_db.execute_script("DROP TABLE media_pixels;")!
+    fresh_db.close()!
+    let waiting = "{root}/staging/media/{scene.sha256}.png"
+    write(public.copy(), String("not the icon").to_bytes())!
+    write(waiting.copy(), String("not the scene").to_bytes())!
+    let damaged = DirectoryStore.open(root.copy())!
+    check(own_sizes(damaged) == "icon approved none, gallery pending none, gallery pending none, gallery pending none", "opened with damaged files: {own_sizes(damaged)}")
+    damaged.close()!
+    let rest = Database.open(path.copy())!
+    check(rest.query_one("SELECT count(*) FROM media_pixels WHERE image=?", [Value.Text(photo.sha256.copy())])!![0].as_int() == some(1), "the image that isn't damaged is looked at")
+    rest.close()!
+
+    write(public, icon.bytes.copy())!
+    write(waiting, scene.bytes.copy())!
+    let again = DirectoryStore.open(root.copy())!
+    check(own_sizes(again) == all, "looked at once their files are back: {own_sizes(again)}")
+
+    // The same file, known as art only from the art scaled up. Uploading that again is enough.
+    let once = taken(MediaKind.Icon, art(300, 300, 2).encode_png())
+    let plain = taken(MediaKind.Icon, art(300, 300, 1).encode_png())
+    check(once.sha256 == plain.sha256 and once.pixels == some(300) and plain.pixels == none, "one file, two uploads")
+    for (image, says) in [(plain.copy(), "none"), (once.copy(), "some(300)"), (plain.copy(), "some(300)")] {
+        let uploaded = accepted(stage(again, MediaKind.Icon, image.copy(), "", alice.copy(), 8, fresh(once)))
+        check("{uploaded.pixels}" == says, "known as art: {uploaded.pixels}, not {says}")
+    }
+    again.close()!
+    let kept = Database.open(path)!
+    check(kept.query_one("PRAGMA user_version")!![0].as_int() == some(CATALOG_FORMAT), "in the same format")
+    check(kept.query_one("SELECT count(*) FROM media_pixels")!![0].as_int() == some(4), "each PNG once")
+    kept.close()!
+    remove_dir_all(dir)!
+    println("ok looked at")
+}
+
 // A trailer's way through the catalog (CAL-2108): one pending and one approved per ID, previewed
 // only to its owner or an admin, never by its token, public only once approved and the ID has a published release, replaced,
 // and taken down with the file it was made from blocked.
@@ -1223,12 +1392,14 @@ fn staged_orphans() {
 
 pub fn main() {
     intake()
+    own_pixels()
     refusals()
     hostile()
     alt()
     backends()
     retry_remote_removal()
     catalog()
+    looked_at()
     from_format_2()
     staged_orphans()
     trailers()
