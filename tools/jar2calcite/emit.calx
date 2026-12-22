@@ -3,12 +3,16 @@ module tools.jar2calcite.emit
 import tools.jar2calcite.classfile.{Member, Signature, signature}
 import tools.jar2calcite.ir.{Block, Body, CallKind, Kind, Stmt, Val, kind_of}
 import tools.jar2calcite.library.{LibFn, VmUse}
-import tools.jar2calcite.program.{Origin, Program, Target, is_nothing, plain}
+import tools.jar2calcite.program.{Origin, Program, Target, is_nothing, is_unseen, plain}
 
 // Writes a program as Calx. Each Java method becomes a function that takes the machine, `_vm`, and
 // fails with `Thrown` where Java throws. A method that jumps is a loop over its blocks, with the
 // next block's number in `_pc`. Every name starts with `_`, since Java code can leave a value
 // unused and Calx otherwise can't.
+//
+// Java lets a name have almost anything in it, a new line or a quote too, and a jar is somebody
+// else's. So a name or a text from one is only ever written through `escaped`, which `quoted` and
+// `comment` use, or as part of a Calx name through `plain`.
 
 /// The generated files, by their path beside the runtime.
 pub struct Written {
@@ -146,6 +150,12 @@ fn quoted(s: String) -> String {
     return "\"{escaped(s)}\""
 }
 
+/// A line that says what's below it.
+fn comment(s: String) -> String {
+    return "\n// {escaped(s)}\n"
+}
+
+/// `s` inside a Calx string literal or comment. It never ends either.
 fn escaped(s: String) -> String {
     var out = String()
     for r in s.runes() {
@@ -158,7 +168,7 @@ fn escaped(s: String) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             _ => {
-                if r < ' ' or r == '\u{7F}' or r == '\u{FEFF}' or (r >= '\u{80}' and r <= '\u{9F}') or (r >= '\u{2028}' and r <= '\u{202E}') {
+                if is_unseen(r) {
                     out.push_str("\\u\{{u32(r):x}\}")
                 } else {
                     out.push(r)
@@ -337,7 +347,7 @@ impl Writer {
         let file = f.class
         let desc = self.p.files[file].methods[f.method].desc.copy()
         let sig = try signature(desc)
-        let about = "\n// {self.p.files[file].name}.{self.p.files[file].methods[f.method].name}{desc}\n".replace("\r", "")
+        let about = comment("{self.p.files[file].name}.{self.p.files[file].methods[f.method].name}{desc}")
         self.out.push_str(about)
         var kinds: List<Kind> = []
         var names: List<String> = []
@@ -859,7 +869,7 @@ impl Writer {
             kinds.push(kind_of(p))
             names.push("_a{i}")
         }
-        self.out.push_str("\n// {call.owner}.{call.name}{call.desc}, on any class\n")
+        self.out.push_str(comment("{call.owner}.{call.name}{call.desc}, on any class"))
         self.header("call_{v}_{plain(call.name)}", kinds, names, sig.result)
         self.line("match try _vm.class_of(_o) \{")
         self.indent = "        "
@@ -953,7 +963,8 @@ impl Writer {
 
     fn set_up(mut self, class: i32) {
         let name = self.p.classes[usize.wrap(class)].name.copy()
-        self.out.push_str("\n// {name}'s static fields\nfn ready_{class}(_vm: mut Vm) ! Thrown \{\n    if not _vm.first_use({class}) \{\n        return\n    \}\n")
+        self.out.push_str(comment("{name}'s static fields"))
+        self.out.push_str("fn ready_{class}(_vm: mut Vm) ! Thrown \{\n    if not _vm.first_use({class}) \{\n        return\n    \}\n")
         var c = self.p.classes[usize.wrap(class)].parent
         while c >= 0 {
             if self.p.setup_of(c) != none {
@@ -986,7 +997,7 @@ impl Writer {
             kinds.push(kind_of(p))
             names.push("_a{i}")
         }
-        self.out.push_str("\n// {l.interface_name}.{l.method}, as {l.target.owner}.{l.target.name}\n")
+        self.out.push_str(comment("{l.interface_name}.{l.method}, as {l.target.owner}.{l.target.name}"))
         self.header("lambda_{k}", kinds, names, erased.result)
         // What the target takes, the object first unless it's static or makes one.
         var wants = target.params.copy()
@@ -1092,7 +1103,8 @@ impl Writer {
             written.push(h.event)
             let name = self.p.classes[usize.wrap(h.event)].name.copy()
             _ = self.from_vm("Ref")
-            self.out.push_str("\n// {name}.getHandlerList()\nfn list_{h.event}(_vm: mut Vm) -> Ref ! Thrown \{\n    _vm.touch()\n")
+            self.out.push_str(comment("{name}.getHandlerList()"))
+            self.out.push_str("fn list_{h.event}(_vm: mut Vm) -> Ref ! Thrown \{\n    _vm.touch()\n")
             if let Function(_) = h.list {
                 var c = h.event
                 while c >= 0 {
@@ -1141,15 +1153,22 @@ impl Writer {
         }
         let network = if self.p.uses_network or main_class.is_empty() { "" } else { "    vm.uses_network = false\n" }
         let main_id = if main_class.is_empty() { 0 } else { self.p.class_id(main_class) }
+        var rows = String()
         self.out.push_str("\nconst CLASSES: str = #\"\n")
-        for c in self.p.classes {
+        for (i, c) in self.p.classes.enumerate() {
             let mark = match c.origin {
                 Unknown => " unknown",
                 _ => if c.is_interface { " interface" } else { "" },
             }
-            self.out.push_str("    {c.name} {c.refs} {c.prims} {c.above.map(|a| "{a}").join(",")}{mark}\n")
+            // The table splits at spaces and is a raw string, so a name that isn't an ordinary one is
+            // set after it's read.
+            var name = c.name.copy()
+            if not is_ordinary(name) {
+                name = "?"
+                rows.push_str("    vm.classes[{i}].name = {quoted(c.name)}\n")
+            }
+            self.out.push_str("    {name} {c.refs} {c.prims} {c.above.map(|a| "{a}").join(",")}{mark}\n")
         }
-        var rows = String()
         for h in self.p.handlers.copy() {
             _ = self.from_vm("Handler")
             let run = self.p.functions[h.function].name.copy()
@@ -1213,6 +1232,11 @@ impl Writer {
         out.push_str(self.out)
         return out
     }
+}
+
+// Whether a class's name has only what javac and most compilers give one.
+fn is_ordinary(name: String) -> bool {
+    return not name.is_empty() and name.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'/' or b == b'$' or b == b'_' or b == b'-' or b == b'[' or b == b';')
 }
 
 fn is_library(o: Origin) -> bool {
