@@ -1,0 +1,724 @@
+module jrt.regex
+
+import java.regex.{Matcher, Pattern, PatternError, SearchError, UNICODE_CASE, UNICODE_CHARACTER_CLASS}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chars.{append_to, from_units, give, part, plain, push, sequence, str_at, units_of}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IMMUTABLE_MATCH_RESULT, INDEX_OUT_OF_BOUNDS_EXCEPTION, MATCHER, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, PATTERN, PATTERN_SYNTAX_EXCEPTION, STACK_OVERFLOW_ERROR, STRING_ARRAY}
+import jrt.data.{Data, Str}
+import jrt.vm.{MESSAGE, Vm}
+
+// `java.util.regex` on Calcite's own `java.regex`, which reads and matches patterns as JDK 25 does.
+
+/// How many calls deep a search may go. One takes about 300 bytes of the 512 KiB of stack a plugin
+/// has, and past that the plugin would end, where Java throws a `StackOverflowError`.
+const DEPTH: i32 = 1000
+
+const PATTERN_TEXT: usize = 0
+const FLAGS: usize = 0
+
+const MATCHER_PATTERN: usize = 0
+const INPUT: usize = 1
+const REGION_START: usize = 0
+const REGION_END: usize = 1
+const MATCHED: usize = 2
+const NEXT: usize = 3
+const APPENDED: usize = 4
+
+// After what `Throwable` has: three references and a number.
+const DESCRIPTION: usize = 3
+const WRONG_PATTERN: usize = 4
+const WRONG_INDEX: usize = 1
+
+// Compiling.
+
+fn no_names(_name: String) -> u32? {
+    return none
+}
+
+pub fn compile_text(vm: mut Vm, text: Str, flags: i32) -> Ref ! Thrown {
+    if flags & ~0x1FF != 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Unknown flag 0x{flags & ~0x1FF:x}")
+    }
+    if not text.exact.is_empty() {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "java.util.regex.Pattern with half a surrogate pair")
+    }
+    var kept = flags
+    if u32.wrap(flags) & UNICODE_CHARACTER_CLASS != 0 {
+        kept |= i32.wrap(UNICODE_CASE)
+    }
+    match Pattern.compile_with(text.text, u32.wrap(flags), no_names) {
+        ok(p) => {
+            let made = vm.new_with(PATTERN, Data.Regex(p))
+            let shown = give(mut vm, text.copy())
+            vm.put_r(made, PATTERN_TEXT, shown)
+            vm.put_i(made, FLAGS, kept)
+            return made
+        },
+        err(e) => fail wrong_syntax(mut vm, e),
+    }
+}
+
+fn wrong_syntax(vm: mut Vm, e: PatternError) -> Thrown {
+    // The table of names is half a megabyte, for an escape no plugin has been seen to use.
+    if e.description.starts_with("Unknown character name [") {
+        return vm.raise(NO_SUCH_METHOD_ERROR, "java.util.regex.Pattern with \\N\{...\}")
+    }
+    let made = vm.new_throwable(PATTERN_SYNTAX_EXCEPTION, e.message("\n"))
+    let description = vm.new_text(e.description.copy())
+    let pattern = vm.new_text(e.pattern.copy())
+    vm.put_r(made, DESCRIPTION, description)
+    vm.put_r(made, WRONG_PATTERN, pattern)
+    vm.put_i(made, WRONG_INDEX, e.index)
+    return Thrown.Ex(made)
+}
+
+//@ java/util/regex/Pattern.compile(Ljava/lang/String;)Ljava/util/regex/Pattern;
+pub fn compile(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    return try compile_flags(mut vm, text, 0)
+}
+
+//@ java/util/regex/Pattern.compile(Ljava/lang/String;I)Ljava/util/regex/Pattern;
+pub fn compile_flags(vm: mut Vm, text: Ref, flags: i32) -> Ref ! Thrown {
+    let s = try str_at(vm, text)
+    return try compile_text(mut vm, s, flags)
+}
+
+//@ java/util/regex/Pattern.matches(Ljava/lang/String;Ljava/lang/CharSequence;)Z
+pub fn pattern_matches(vm: mut Vm, text: Ref, input: Ref) -> bool ! Thrown {
+    let p = try compile(mut vm, text)
+    let m = try matcher(mut vm, p, input)
+    return try matches(mut vm, m)
+}
+
+//@ java/util/regex/Pattern.quote(Ljava/lang/String;)Ljava/lang/String;
+pub fn quote(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let s = try str_at(vm, text)
+    let ends = plain("\\E")
+    var out = plain("\\Q")
+    var from = 0
+    let units = units_of(s)
+    for i in 0..s.units - 1 {
+        if units[usize.wrap(i)] == 0x5C and units[usize.wrap(i + 1)] == 0x45 {
+            push(mut out, part(s, from, i))
+            push(mut out, plain("\\E\\\\E\\Q"))
+            from = i + 2
+        }
+    }
+    push(mut out, part(s, from, s.units))
+    push(mut out, ends)
+    return give(mut vm, out)
+}
+
+//@ java/util/regex/Pattern.pattern()Ljava/lang/String;
+//@ java/util/regex/Pattern.toString()Ljava/lang/String;
+pub fn pattern_text(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PATTERN_TEXT)
+}
+
+//@ java/util/regex/Pattern.flags()I
+pub fn pattern_flags(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, FLAGS)
+}
+
+// Splitting.
+
+/// `text` around each match, and the matches between if `delimiters`, by Java's rules: no empty
+/// piece before a match of nothing at the start, at most `limit` pieces if it's more than 0, and no
+/// empty ones at the end if it's 0.
+fn pieces(p: Pattern, text: Str, limit: i32, delimiters: bool) -> List<Str> ! SearchError {
+    var m = p.matcher(units_of(text), DEPTH)
+    var out: List<Str> = []
+    var count = 1
+    var from = 0
+    var at = 0
+    while (limit <= 0 or count < limit) and at <= text.units {
+        if not try p.find_from(mut m, at) {
+            break
+        }
+        let (start, end) = m.span(0)
+        at = if start == end { end + 1 } else { end }
+        if end == 0 {
+            continue
+        }
+        out.push(from_units(m.slice(from, start)))
+        if delimiters {
+            out.push(from_units(m.slice(start, end)))
+        }
+        count += 1
+        from = end
+    }
+    if count == 1 {
+        return [text.copy()]
+    }
+    out.push(from_units(m.slice(from, text.units)))
+    if limit == 0 {
+        drop_empty(mut out)
+    }
+    return out
+}
+
+/// Takes the empty pieces off the end.
+pub fn drop_empty(xs: mut List<Str>) {
+    while not xs.is_empty() and xs[xs.len() - 1].units == 0 {
+        _ = xs.pop()
+    }
+}
+
+pub fn give_all(vm: mut Vm, xs: own List<Str>) -> Ref {
+    var refs: List<Ref> = []
+    for x in xs {
+        refs.push(give(mut vm, x.copy()))
+    }
+    return vm.new_array_of(STRING_ARRAY, refs)
+}
+
+fn too_deep(vm: mut Vm) -> Thrown {
+    return Thrown.Ex(vm.new_object(STACK_OVERFLOW_ERROR))
+}
+
+pub fn split_text(vm: mut Vm, pattern: Ref, text: Str, limit: i32, delimiters: bool) -> Ref ! Thrown {
+    try vm.not_null(pattern)
+    var out: List<Str> = []
+    var deep = false
+    if let Regex(p) = vm.objects[usize(pattern.id)].data {
+        match pieces(p, text, limit, delimiters) {
+            ok(xs) => out = xs,
+            err(_) => deep = true,
+        }
+    }
+    if deep {
+        fail too_deep(mut vm)
+    }
+    return give_all(mut vm, out)
+}
+
+//@ java/util/regex/Pattern.split(Ljava/lang/CharSequence;)[Ljava/lang/String;
+pub fn pattern_split(vm: mut Vm, this: Ref, input: Ref) -> Ref ! Thrown {
+    return try pattern_split_limit(mut vm, this, input, 0)
+}
+
+//@ java/util/regex/Pattern.split(Ljava/lang/CharSequence;I)[Ljava/lang/String;
+pub fn pattern_split_limit(vm: mut Vm, this: Ref, input: Ref, limit: i32) -> Ref ! Thrown {
+    let s = try sequence(mut vm, input)
+    return try split_text(mut vm, this, s, limit, false)
+}
+
+//@ java/util/regex/Pattern.splitWithDelimiters(Ljava/lang/CharSequence;I)[Ljava/lang/String;
+pub fn pattern_split_delimiters(vm: mut Vm, this: Ref, input: Ref, limit: i32) -> Ref ! Thrown {
+    let s = try sequence(mut vm, input)
+    return try split_text(mut vm, this, s, limit, true)
+}
+
+// Matching.
+
+pub fn matcher_for(vm: mut Vm, pattern: Ref, text: Str) -> Ref ! Thrown {
+    try vm.not_null(pattern)
+    let made = vm.new_object(MATCHER)
+    let input = give(mut vm, text.copy())
+    vm.put_r(made, MATCHER_PATTERN, pattern)
+    vm.put_r(made, INPUT, input)
+    try set_region(mut vm, made, 0, text.units)
+    return made
+}
+
+//@ java/util/regex/Pattern.matcher(Ljava/lang/CharSequence;)Ljava/util/regex/Matcher;
+pub fn matcher(vm: mut Vm, this: Ref, input: Ref) -> Ref ! Thrown {
+    let s = try sequence(mut vm, input)
+    return try matcher_for(mut vm, this, s)
+}
+
+// Starts over on the units from `from` up to `to`, which Java's anchors and lookarounds don't see
+// past unless a plugin asks for that.
+fn set_region(vm: mut Vm, m: Ref, from: i32, to: i32) ! Thrown {
+    let pattern = try vm.get_r(m, MATCHER_PATTERN)
+    let input = try str_at(vm, vm.peek_r(m, INPUT))
+    let units = units_of(part(input, from, to))
+    var fresh: Matcher? = none
+    if let Regex(p) = vm.objects[usize(pattern.id)].data {
+        fresh = some(p.matcher(units, DEPTH))
+    }
+    vm.objects[usize(m.id)].data = Data.Search(fresh)
+    vm.put_i(m, REGION_START, from)
+    vm.put_i(m, REGION_END, to)
+    vm.put_i(m, MATCHED, 0)
+    vm.put_i(m, NEXT, -1)
+    vm.put_i(m, APPENDED, 0)
+}
+
+enum How {
+    /// From here on, in the region's units.
+    From(i32)
+    AtStart
+    Whole
+}
+
+fn search(vm: mut Vm, m: Ref, how: How) -> bool ! Thrown {
+    let pattern = try vm.get_r(m, MATCHER_PATTERN)
+    let at = usize(m.id)
+    var held: Matcher? = none
+    if let Search(s) = mut vm.objects[at].data {
+        held = s.take()
+    }
+    var s = held else fail Thrown.NullPointer
+    var found = false
+    var deep = false
+    if let Regex(p) = vm.objects[usize(pattern.id)].data {
+        let answer = match how {
+            From(from) => match p.find_from(mut s, from) {
+                ok(b) => some(b),
+                err(_) => none,
+            },
+            AtStart => match p.match_start(mut s, false) {
+                ok(b) => some(b),
+                err(_) => none,
+            },
+            Whole => match p.match_start(mut s, true) {
+                ok(b) => some(b),
+                err(_) => none,
+            },
+        }
+        deep = answer == none
+        found = answer ?? false
+    }
+    var next = s.last()
+    if found and s.span(0).0 == next {
+        next += 1
+    }
+    vm.objects[at].data = Data.Search(some(s))
+    vm.put_i(m, MATCHED, if found { 1 } else { 0 })
+    vm.put_i(m, NEXT, next)
+    if deep {
+        fail too_deep(mut vm)
+    }
+    return found
+}
+
+//@ java/util/regex/Matcher.matches()Z
+pub fn matches(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return try search(mut vm, this, How.Whole)
+}
+
+//@ java/util/regex/Matcher.lookingAt()Z
+pub fn looking_at(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return try search(mut vm, this, How.AtStart)
+}
+
+//@ java/util/regex/Matcher.find()Z
+pub fn find(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let next = (try vm.get_i(this, NEXT)).max(0)
+    if next > vm.peek_i(this, REGION_END) - vm.peek_i(this, REGION_START) {
+        vm.put_i(this, MATCHED, 0)
+        return false
+    }
+    return try search(mut vm, this, How.From(next))
+}
+
+//@ java/util/regex/Matcher.find(I)Z
+pub fn find_from(vm: mut Vm, this: Ref, from: i32) -> bool ! Thrown {
+    let input = try str_at(vm, try vm.get_r(this, INPUT))
+    if from < 0 or from > input.units {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Illegal start index")
+    }
+    try set_region(mut vm, this, 0, input.units)
+    return try search(mut vm, this, How.From(from))
+}
+
+//@ java/util/regex/Matcher.reset()Ljava/util/regex/Matcher;
+pub fn reset(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = (try str_at(vm, try vm.get_r(this, INPUT))).units
+    try set_region(mut vm, this, 0, n)
+    return this
+}
+
+//@ java/util/regex/Matcher.reset(Ljava/lang/CharSequence;)Ljava/util/regex/Matcher;
+pub fn reset_to(vm: mut Vm, this: Ref, input: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let s = try sequence(mut vm, input)
+    let n = s.units
+    let text = give(mut vm, s)
+    vm.put_r(this, INPUT, text)
+    try set_region(mut vm, this, 0, n)
+    return this
+}
+
+//@ java/util/regex/Matcher.region(II)Ljava/util/regex/Matcher;
+pub fn region(vm: mut Vm, this: Ref, from: i32, to: i32) -> Ref ! Thrown {
+    let n = (try str_at(vm, try vm.get_r(this, INPUT))).units
+    if from < 0 or from > n {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "start")
+    }
+    if to < 0 or to > n {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "end")
+    }
+    if from > to {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "start > end")
+    }
+    try set_region(mut vm, this, from, to)
+    return this
+}
+
+//@ java/util/regex/Matcher.regionStart()I
+pub fn region_start(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, REGION_START)
+}
+
+//@ java/util/regex/Matcher.regionEnd()I
+pub fn region_end(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, REGION_END)
+}
+
+//@ java/util/regex/Matcher.pattern()Ljava/util/regex/Pattern;
+pub fn matcher_pattern(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, MATCHER_PATTERN)
+}
+
+//@ java/util/regex/Matcher.toString()Ljava/lang/String;
+pub fn matcher_to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let pattern = try vm.text(try vm.get_r(try vm.get_r(this, MATCHER_PATTERN), PATTERN_TEXT))
+    var last = String()
+    if vm.peek_i(this, MATCHED) != 0 {
+        if let s = try group_text(mut vm, this, 0) {
+            last = s.text.copy()
+        }
+    }
+    let from = vm.peek_i(this, REGION_START)
+    let to = vm.peek_i(this, REGION_END)
+    return vm.new_text("java.util.regex.Matcher[pattern={pattern} region={from},{to} lastmatch={last}]")
+}
+
+//@ java/util/regex/Matcher.toMatchResult()Ljava/util/regex/MatchResult;
+pub fn to_match_result(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let from = usize(this.id)
+    let data = vm.objects[from].data.copy()
+    let made = vm.new_with(IMMUTABLE_MATCH_RESULT, data)
+    vm.objects[usize(made.id)].refs = vm.objects[from].refs.copy()
+    vm.objects[usize(made.id)].prims = vm.objects[from].prims.copy()
+    return made
+}
+
+// What the last match found. A `MatchResult` has the same layout as the `Matcher` it's from.
+
+fn need_match(vm: mut Vm, m: Ref) ! Thrown {
+    if (try vm.get_i(m, MATCHED)) == 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "No match found")
+    }
+}
+
+fn group_count_of(vm: Vm, m: Ref) -> i32 ! Thrown {
+    let pattern = try vm.get_r(m, MATCHER_PATTERN)
+    if let Regex(p) = vm.objects[usize(pattern.id)].data {
+        return p.group_count()
+    }
+    return 0
+}
+
+// Where a group is in the whole input, or -1 and -1.
+fn span(vm: mut Vm, m: Ref, group: i32) -> (i32, i32) ! Thrown {
+    try need_match(mut vm, m)
+    if group < 0 or group > try group_count_of(vm, m) {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "No group {group}")
+    }
+    let base = vm.peek_i(m, REGION_START)
+    if let Search(held) = vm.objects[usize(m.id)].data {
+        if let s = held {
+            let (from, to) = s.span(group)
+            return if from < 0 or to < 0 { (-1, -1) } else { (from + base, to + base) }
+        }
+    }
+    return (-1, -1)
+}
+
+// The input from `from` up to `to`, from the units the search has where it can.
+fn between(vm: Vm, m: Ref, from: i32, to: i32) -> Str ! Thrown {
+    let base = vm.peek_i(m, REGION_START)
+    if from >= base and to <= vm.peek_i(m, REGION_END) {
+        if let Search(held) = vm.objects[usize(m.id)].data {
+            if let s = held {
+                return from_units(s.slice(from - base, to - base))
+            }
+        }
+    }
+    return part(try str_at(vm, vm.peek_r(m, INPUT)), from, to)
+}
+
+fn group_text(vm: mut Vm, m: Ref, group: i32) -> Str? ! Thrown {
+    let (from, to) = try span(mut vm, m, group)
+    if from < 0 {
+        return none
+    }
+    return some(try between(vm, m, from, to))
+}
+
+fn number_of(vm: mut Vm, m: Ref, name: Ref) -> i32 ! Thrown {
+    let wanted = try vm.text(name)
+    try need_match(mut vm, m)
+    let n = (try named(vm, m, wanted)) else {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No group with name <{wanted}>")
+    }
+    return n
+}
+
+fn named(vm: Vm, m: Ref, name: String) -> i32? ! Thrown {
+    let pattern = try vm.get_r(m, MATCHER_PATTERN)
+    if let Regex(p) = vm.objects[usize(pattern.id)].data {
+        return p.group_named(name)
+    }
+    return none
+}
+
+//@ java/util/regex/MatchResult.groupCount()I
+pub fn group_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try group_count_of(vm, this)
+}
+
+//@ java/util/regex/MatchResult.hasMatch()Z
+pub fn has_match(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, MATCHED)) != 0
+}
+
+//@ java/util/regex/MatchResult.group()Ljava/lang/String;
+pub fn whole_group(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try group_at(mut vm, this, 0)
+}
+
+//@ java/util/regex/MatchResult.group(I)Ljava/lang/String;
+pub fn group_at(vm: mut Vm, this: Ref, group_number: i32) -> Ref ! Thrown {
+    let s = (try group_text(mut vm, this, group_number)) else return NULL
+    return give(mut vm, s)
+}
+
+//@ java/util/regex/MatchResult.group(Ljava/lang/String;)Ljava/lang/String;
+pub fn group_named(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let n = try number_of(mut vm, this, name)
+    return try group_at(mut vm, this, n)
+}
+
+//@ java/util/regex/MatchResult.start()I
+pub fn match_start(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try span(mut vm, this, 0)).0
+}
+
+//@ java/util/regex/MatchResult.start(I)I
+pub fn start_at(vm: mut Vm, this: Ref, group_number: i32) -> i32 ! Thrown {
+    return (try span(mut vm, this, group_number)).0
+}
+
+//@ java/util/regex/MatchResult.start(Ljava/lang/String;)I
+pub fn start_named(vm: mut Vm, this: Ref, name: Ref) -> i32 ! Thrown {
+    let n = try number_of(mut vm, this, name)
+    return (try span(mut vm, this, n)).0
+}
+
+//@ java/util/regex/MatchResult.end()I
+pub fn match_end(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try span(mut vm, this, 0)).1
+}
+
+//@ java/util/regex/MatchResult.end(I)I
+pub fn end_at(vm: mut Vm, this: Ref, group_number: i32) -> i32 ! Thrown {
+    return (try span(mut vm, this, group_number)).1
+}
+
+//@ java/util/regex/MatchResult.end(Ljava/lang/String;)I
+pub fn end_named(vm: mut Vm, this: Ref, name: Ref) -> i32 ! Thrown {
+    let n = try number_of(mut vm, this, name)
+    return (try span(mut vm, this, n)).1
+}
+
+// Replacing.
+
+//@ java/util/regex/Matcher.quoteReplacement(Ljava/lang/String;)Ljava/lang/String;
+pub fn quote_replacement(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let s = try str_at(vm, text)
+    var out: List<u16> = []
+    for c in units_of(s) {
+        if c == 0x5C or c == 0x24 {
+            out.push(0x5C)
+        }
+        out.push(c)
+    }
+    return give(mut vm, from_units(out))
+}
+
+fn is_digit(c: u16) -> bool {
+    return c >= 0x30 and c <= 0x39
+}
+
+fn is_latin(c: u16) -> bool {
+    return (c | 0x20) >= 0x61 and (c | 0x20) <= 0x7A
+}
+
+// A replacement with its `$1`, `${name}` and `\` read, for the last match.
+fn expand(vm: mut Vm, m: Ref, template: Str) -> Str ! Thrown {
+    let units = units_of(template)
+    var out = plain("")
+    var run: List<u16> = []
+    var i: usize = 0
+    while i < units.len() {
+        let c = units[i]
+        i += 1
+        if c == 0x5C {
+            if i == units.len() {
+                fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "character to be escaped is missing")
+            }
+            run.push(units[i])
+            i += 1
+            continue
+        }
+        if c != 0x24 {
+            run.push(c)
+            continue
+        }
+        if i == units.len() {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Illegal group reference: group index is missing")
+        }
+        var wanted = -1
+        if units[i] == 0x7B {
+            i += 1
+            var name = String()
+            while i < units.len() and (is_latin(units[i]) or is_digit(units[i])) {
+                name.push(rune.try_from(units[i]) ?? '?')
+                i += 1
+            }
+            if name.is_empty() {
+                fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "named capturing group is missing trailing '\}'")
+            }
+            if i == units.len() or units[i] != 0x7D {
+                fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "named capturing group is missing trailing '\}'")
+            }
+            if is_digit(u16(name.byte_at(0))) {
+                fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "capturing group name \{{name}\} starts with digit character")
+            }
+            i += 1
+            let n = (try named(vm, m, name)) else {
+                fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No group with name \{{name}\}")
+            }
+            wanted = n
+        } else {
+            if not is_digit(units[i]) {
+                fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Illegal group reference")
+            }
+            wanted = i32(units[i]) - 48
+            i += 1
+            // More digits are part of the number while there's a group with it.
+            let count = try group_count_of(vm, m)
+            while i < units.len() and is_digit(units[i]) and wanted * 10 + i32(units[i]) - 48 <= count {
+                wanted = wanted * 10 + i32(units[i]) - 48
+                i += 1
+            }
+        }
+        push(mut out, from_units(run.copy()))
+        run.clear()
+        if let s = try group_text(mut vm, m, wanted) {
+            push(mut out, s)
+        }
+    }
+    push(mut out, from_units(run))
+    return out
+}
+
+// The input since the last replacement, then this one. `appendReplacement` without a builder.
+fn replacement(vm: mut Vm, m: Ref, template: Str) -> Str ! Thrown {
+    let (from, to) = try span(mut vm, m, 0)
+    let with = try expand(mut vm, m, template)
+    var out = try between(vm, m, vm.peek_i(m, APPENDED), from)
+    push(mut out, with)
+    vm.put_i(m, APPENDED, to)
+    return out
+}
+
+fn tail(vm: Vm, m: Ref) -> Str ! Thrown {
+    let input = try str_at(vm, try vm.get_r(m, INPUT))
+    return part(input, vm.peek_i(m, APPENDED), input.units)
+}
+
+//@ java/util/regex/Matcher.appendReplacement(Ljava/lang/StringBuffer;Ljava/lang/String;)Ljava/util/regex/Matcher;
+//@ java/util/regex/Matcher.appendReplacement(Ljava/lang/StringBuilder;Ljava/lang/String;)Ljava/util/regex/Matcher;
+pub fn append_replacement(vm: mut Vm, this: Ref, builder: Ref, template: Ref) -> Ref ! Thrown {
+    try need_match(mut vm, this)
+    let t = try str_at(vm, template)
+    try vm.not_null(builder)
+    let more = try replacement(mut vm, this, t)
+    try append_to(mut vm, builder, more)
+    return this
+}
+
+//@ java/util/regex/Matcher.appendTail(Ljava/lang/StringBuffer;)Ljava/lang/StringBuffer;
+//@ java/util/regex/Matcher.appendTail(Ljava/lang/StringBuilder;)Ljava/lang/StringBuilder;
+pub fn append_tail(vm: mut Vm, this: Ref, builder: Ref) -> Ref ! Thrown {
+    let more = try tail(vm, this)
+    try append_to(mut vm, builder, more)
+    return builder
+}
+
+// Every match replaced, or the first. `with` is asked for each one's replacement if it isn't null.
+fn replace_with(vm: mut Vm, m: Ref, template: Ref, with: Ref, all: bool) -> Ref ! Thrown {
+    _ = try reset(mut vm, m)
+    var out = plain("")
+    var any = false
+    while (all or not any) and try find(mut vm, m) {
+        any = true
+        // A null replacement is only a mistake once there's something to replace.
+        let given = if with == NULL { template } else { try (vm.hooks.apply)(mut vm, with, m) }
+        let t = try str_at(vm, given)
+        push(mut out, try replacement(mut vm, m, t))
+    }
+    if not any {
+        return vm.peek_r(m, INPUT)
+    }
+    push(mut out, try tail(vm, m))
+    return give(mut vm, out)
+}
+
+//@ java/util/regex/Matcher.replaceAll(Ljava/lang/String;)Ljava/lang/String;
+pub fn replace_all(vm: mut Vm, this: Ref, template: Ref) -> Ref ! Thrown {
+    return try replace_with(mut vm, this, template, NULL, true)
+}
+
+//@ java/util/regex/Matcher.replaceFirst(Ljava/lang/String;)Ljava/lang/String;
+pub fn replace_first(vm: mut Vm, this: Ref, template: Ref) -> Ref ! Thrown {
+    if template == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "replacement")
+    }
+    return try replace_with(mut vm, this, template, NULL, false)
+}
+
+//@ java/util/regex/Matcher.replaceAll(Ljava/util/function/Function;)Ljava/lang/String;
+pub fn replace_all_by(vm: mut Vm, this: Ref, with: Ref) -> Ref ! Thrown {
+    try vm.not_null(with)
+    return try replace_with(mut vm, this, NULL, with, true)
+}
+
+//@ java/util/regex/Matcher.replaceFirst(Ljava/util/function/Function;)Ljava/lang/String;
+pub fn replace_first_by(vm: mut Vm, this: Ref, with: Ref) -> Ref ! Thrown {
+    try vm.not_null(with)
+    return try replace_with(mut vm, this, NULL, with, false)
+}
+
+// `PatternSyntaxException`.
+
+//@ java/util/regex/PatternSyntaxException.<init>(Ljava/lang/String;Ljava/lang/String;I)V
+pub fn syntax_init(vm: mut Vm, this: Ref, description: Ref, pattern: Ref, index: i32) ! Thrown {
+    let e = PatternError { description: try vm.text(description), index: index, pattern: if pattern == NULL { "null" } else { try vm.text(pattern) } }
+    let message = vm.new_text(e.message("\n"))
+    vm.put_r(this, MESSAGE, message)
+    vm.put_r(this, DESCRIPTION, description)
+    vm.put_r(this, WRONG_PATTERN, pattern)
+    vm.put_i(this, WRONG_INDEX, index)
+}
+
+//@ java/util/regex/PatternSyntaxException.getDescription()Ljava/lang/String;
+pub fn syntax_description(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, DESCRIPTION)
+}
+
+//@ java/util/regex/PatternSyntaxException.getPattern()Ljava/lang/String;
+pub fn syntax_pattern(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, WRONG_PATTERN)
+}
+
+//@ java/util/regex/PatternSyntaxException.getIndex()I
+pub fn syntax_index(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, WRONG_INDEX)
+}

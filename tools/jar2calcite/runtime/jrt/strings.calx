@@ -1,0 +1,1210 @@
+module jrt.strings
+
+import java.character.{is_whitespace}
+import java.regex.{lower, upper}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chars.{char_array, chars_at, check_count, check_index, check_range, from_units, give, is_high, is_low, looked, part, plain, point_at, point_before, points_of, push, sequence, set_text, shown, str_at, unit_at, units_of, units_of_point}
+import jrt.classes.{ARRAY_LIST, BYTE_ARRAY, CASE_INSENSITIVE_COMPARATOR, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, INTERNED_STRINGS, NO_SUCH_METHOD_ERROR, STRING}
+import jrt.data.{Data, Str}
+import jrt.format.{default_locale, language_of, to_lower, to_upper}
+import jrt.object.{text_of}
+import jrt.regex.{compile_text, drop_empty, give_all, matcher_for, matches as matcher_matches, replace_all as matcher_replace_all, replace_first as matcher_replace_first, split_text}
+import jrt.table.{Table}
+import jrt.vm.{Vm}
+import std.text.utf8.{decode_lossy}
+
+// `java.lang.String`. Every offset and length is in UTF-16 units, as Java's are.
+
+// Making one.
+
+//@ java/lang/String.<init>()V
+pub fn init(vm: mut Vm, this: Ref) {
+    set_text(mut vm, this, plain(""))
+}
+
+//@ java/lang/String.<init>(Ljava/lang/String;)V
+//@ java/lang/String.<init>(Ljava/lang/StringBuilder;)V
+//@ java/lang/String.<init>(Ljava/lang/StringBuffer;)V
+pub fn init_text(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    let s = try str_at(vm, from)
+    set_text(mut vm, this, s)
+}
+
+//@ java/lang/String.<init>([C)V
+pub fn init_chars(vm: mut Vm, this: Ref, chars: Ref) ! Thrown {
+    let s = from_units(try chars_at(vm, chars))
+    set_text(mut vm, this, s)
+}
+
+//@ java/lang/String.<init>([CII)V
+pub fn init_chars_part(vm: mut Vm, this: Ref, chars: Ref, from: i32, count: i32) ! Thrown {
+    let s = try chars_part(mut vm, chars, from, count)
+    set_text(mut vm, this, s)
+}
+
+//@ java/lang/String.<init>([III)V
+pub fn init_points(vm: mut Vm, this: Ref, points: Ref, from: i32, count: i32) ! Thrown {
+    let n = try vm.array_length(points)
+    try check_count(mut vm, from, count, n)
+    var units: List<u16> = []
+    for i in from..from + count {
+        let point = try vm.load_i(points, i)
+        if point < 0 or point > 0x10FFFF {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{point}")
+        }
+        units.extend(try units_of_point(mut vm, point))
+    }
+    set_text(mut vm, this, from_units(units))
+}
+
+/// A part of a `char[]` as text.
+pub fn chars_part(vm: mut Vm, chars: Ref, from: i32, count: i32) -> Str ! Thrown {
+    let units = try chars_at(vm, chars)
+    try check_count(mut vm, from, count, i32.wrap(units.len()))
+    return from_units(units[usize.wrap(from)..usize.wrap(from + count)])
+}
+
+// Bytes. A `Charset` is an object of the files' part, whose first reference is its name.
+
+fn charset_of(vm: Vm, charset: Ref) -> String ! Thrown {
+    try vm.not_null(charset)
+    if vm.objects[usize(charset.id)].refs.is_empty() {
+        return "UTF-8"
+    }
+    let name = vm.peek_r(charset, 0)
+    return if name == NULL { "UTF-8" } else { try vm.text(name) }
+}
+
+fn known_charset(name: String) -> String? {
+    let upper_name = name.to_upper_root()
+    return match upper_name {
+        "UTF-8" | "UTF8" => some("UTF-8"),
+        "US-ASCII" | "ASCII" | "ISO646-US" => some("US-ASCII"),
+        "ISO-8859-1" | "ISO8859_1" | "ISO8859-1" | "LATIN1" | "ISO_8859_1" => some("ISO-8859-1"),
+        "UTF-16" | "UTF_16" => some("UTF-16"),
+        "UTF-16BE" | "UTF_16BE" => some("UTF-16BE"),
+        "UTF-16LE" | "UTF_16LE" => some("UTF-16LE"),
+        _ => none,
+    }
+}
+
+// The charset a `Charset` stands for.
+fn need_charset(vm: mut Vm, charset: Ref) -> String ! Thrown {
+    let name = try charset_of(vm, charset)
+    let known = known_charset(name) else {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "the charset {name}")
+    }
+    return known
+}
+
+// The charset a plugin asks for by name.
+fn named_charset(vm: mut Vm, name: Ref) -> String ! Thrown {
+    let wanted = try vm.text(name)
+    let known = known_charset(wanted) else {
+        // The files' part has the exception. Without it, the class would have no room for a message.
+        let class = vm.class_named("java/io/UnsupportedEncodingException")
+        if vm.classes[usize.wrap(class)].refs == 0 {
+            fail vm.raise(NO_SUCH_METHOD_ERROR, "java.io.UnsupportedEncodingException: {wanted}")
+        }
+        fail vm.raise(class, wanted)
+    }
+    return known
+}
+
+fn decoded(bytes: List<i8>, charset: String) -> Str {
+    var raw: List<u8> = []
+    raw.reserve(bytes.len())
+    for b in bytes {
+        raw.push(u8.wrap(b))
+    }
+    if charset == "UTF-8" {
+        return Str.new(decode_lossy(raw, 0, raw.len()))
+    }
+    var units: List<u16> = []
+    if charset == "US-ASCII" or charset == "ISO-8859-1" {
+        for b in raw {
+            units.push(if b >= 0x80 and charset == "US-ASCII" { 0xFFFD } else { u16(b) })
+        }
+        return from_units(units)
+    }
+    var little = charset == "UTF-16LE"
+    var at: usize = 0
+    if charset == "UTF-16" and raw.len() >= 2 and ((raw[0] == 0xFE and raw[1] == 0xFF) or (raw[0] == 0xFF and raw[1] == 0xFE)) {
+        little = raw[0] == 0xFF
+        at = 2
+    }
+    while at + 1 < raw.len() {
+        let a = i32(raw[at])
+        let b = i32(raw[at + 1])
+        units.push(u16.wrap(if little { a | (b << 8) } else { (a << 8) | b }))
+        at += 2
+    }
+    if at < raw.len() {
+        units.push(0xFFFD)
+    }
+    return whole_units(units)
+}
+
+// With U+FFFD for each half of a pair on its own, as Java decodes and encodes UTF-16.
+fn whole_units(units: own List<u16>) -> Str {
+    var out = units
+    for i in 0..out.len() {
+        let paired = (is_high(out[i]) and i + 1 < out.len() and is_low(out[i + 1])) or (is_low(out[i]) and i > 0 and is_high(out[i - 1]))
+        if (is_high(out[i]) or is_low(out[i])) and not paired {
+            out[i] = 0xFFFD
+        }
+    }
+    return from_units(out)
+}
+
+fn encoded(s: Str, charset: String) -> List<i8> {
+    var out: List<i8> = []
+    if charset == "UTF-8" {
+        out.reserve(s.text.len())
+        for b in s.text.to_bytes() {
+            out.push(i8.wrap(b))
+        }
+        return out
+    }
+    if charset == "US-ASCII" or charset == "ISO-8859-1" {
+        let most: u32 = if charset == "US-ASCII" { 0x7F } else { 0xFF }
+        for r in s.text.runes() {
+            out.push(if u32(r) > most { 0x3F } else { i8.wrap(u32(r)) })
+        }
+        return out
+    }
+    if charset == "UTF-16" {
+        out.extend([-2i8, -1i8])
+    }
+    for c in units_of(whole_units(units_of(s))) {
+        let high = i8.wrap(i32(c) >> 8)
+        let low = i8.wrap(c)
+        if charset == "UTF-16LE" {
+            out.extend([low, high])
+        } else {
+            out.extend([high, low])
+        }
+    }
+    return out
+}
+
+fn bytes_part(vm: mut Vm, array: Ref, from: i32, count: i32) -> List<i8> ! Thrown {
+    let n = try vm.array_length(array)
+    try check_count(mut vm, from, count, n)
+    let Bytes(xs) = vm.objects[usize(array.id)].data else fail Thrown.BadCast(vm.objects[usize(array.id)].class, BYTE_ARRAY)
+    return xs[usize.wrap(from)..usize.wrap(from + count)]
+}
+
+//@ java/lang/String.<init>([B)V
+pub fn init_bytes(vm: mut Vm, this: Ref, array: Ref) ! Thrown {
+    let n = try vm.array_length(array)
+    try init_bytes_part(mut vm, this, array, 0, n)
+}
+
+//@ java/lang/String.<init>([BII)V
+pub fn init_bytes_part(vm: mut Vm, this: Ref, array: Ref, from: i32, count: i32) ! Thrown {
+    let s = decoded(try bytes_part(mut vm, array, from, count), "UTF-8")
+    set_text(mut vm, this, s)
+}
+
+//@ java/lang/String.<init>([BLjava/nio/charset/Charset;)V
+pub fn init_bytes_charset(vm: mut Vm, this: Ref, array: Ref, charset: Ref) ! Thrown {
+    let n = try vm.array_length(array)
+    try init_bytes_part_charset(mut vm, this, array, 0, n, charset)
+}
+
+//@ java/lang/String.<init>([BIILjava/nio/charset/Charset;)V
+pub fn init_bytes_part_charset(vm: mut Vm, this: Ref, array: Ref, from: i32, count: i32, charset: Ref) ! Thrown {
+    let name = try need_charset(mut vm, charset)
+    let s = decoded(try bytes_part(mut vm, array, from, count), name)
+    set_text(mut vm, this, s)
+}
+
+//@ java/lang/String.<init>([BLjava/lang/String;)V
+pub fn init_bytes_named(vm: mut Vm, this: Ref, array: Ref, charset: Ref) ! Thrown {
+    let n = try vm.array_length(array)
+    try init_bytes_part_named(mut vm, this, array, 0, n, charset)
+}
+
+//@ java/lang/String.<init>([BIILjava/lang/String;)V
+pub fn init_bytes_part_named(vm: mut Vm, this: Ref, array: Ref, from: i32, count: i32, charset: Ref) ! Thrown {
+    let name = try named_charset(mut vm, charset)
+    let s = decoded(try bytes_part(mut vm, array, from, count), name)
+    set_text(mut vm, this, s)
+}
+
+//@ java/lang/String.getBytes()[B
+pub fn get_bytes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let bytes = try looked(vm, this, |s| encoded(s, "UTF-8"))
+    return vm.new_with(BYTE_ARRAY, Data.Bytes(bytes))
+}
+
+//@ java/lang/String.getBytes(Ljava/nio/charset/Charset;)[B
+pub fn get_bytes_charset(vm: mut Vm, this: Ref, charset: Ref) -> Ref ! Thrown {
+    let name = try need_charset(mut vm, charset)
+    let bytes = try looked(vm, this, |s| encoded(s, name))
+    return vm.new_with(BYTE_ARRAY, Data.Bytes(bytes))
+}
+
+//@ java/lang/String.getBytes(Ljava/lang/String;)[B
+pub fn get_bytes_named(vm: mut Vm, this: Ref, charset: Ref) -> Ref ! Thrown {
+    let name = try named_charset(mut vm, charset)
+    let bytes = try looked(vm, this, |s| encoded(s, name))
+    return vm.new_with(BYTE_ARRAY, Data.Bytes(bytes))
+}
+
+// `valueOf`. Generated code joins strings with the first, so a `String` comes back as it is.
+
+//@ java/lang/String.valueOf(Ljava/lang/Object;)Ljava/lang/String;
+pub fn value_of(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    if vm.is_a(o, STRING) {
+        return o
+    }
+    let text = try text_of(mut vm, o)
+    return vm.new_text(text)
+}
+
+//@ java/lang/String.valueOf(Z)Ljava/lang/String;
+pub fn value_of_bool(vm: mut Vm, v: bool) -> Ref {
+    return vm.new_text("{v}")
+}
+
+//@ java/lang/String.valueOf(I)Ljava/lang/String;
+pub fn value_of_int(vm: mut Vm, v: i32) -> Ref {
+    return vm.new_text("{v}")
+}
+
+//@ java/lang/String.valueOf(J)Ljava/lang/String;
+pub fn value_of_long(vm: mut Vm, v: i64) -> Ref {
+    return vm.new_text("{v}")
+}
+
+//@ java/lang/String.valueOf(F)Ljava/lang/String;
+pub fn value_of_float(vm: mut Vm, v: f32) -> Ref {
+    return vm.new_text("{v}")
+}
+
+//@ java/lang/String.valueOf(D)Ljava/lang/String;
+pub fn value_of_double(vm: mut Vm, v: f64) -> Ref {
+    return vm.new_text("{v}")
+}
+
+//@ java/lang/String.valueOf([C)Ljava/lang/String;
+//@ java/lang/String.copyValueOf([C)Ljava/lang/String;
+pub fn value_of_chars(vm: mut Vm, chars: Ref) -> Ref ! Thrown {
+    let s = from_units(try chars_at(vm, chars))
+    return give(mut vm, s)
+}
+
+//@ java/lang/String.valueOf([CII)Ljava/lang/String;
+//@ java/lang/String.copyValueOf([CII)Ljava/lang/String;
+pub fn value_of_chars_part(vm: mut Vm, chars: Ref, from: i32, count: i32) -> Ref ! Thrown {
+    let s = try chars_part(mut vm, chars, from, count)
+    return give(mut vm, s)
+}
+
+//@ java/lang/String.toString()Ljava/lang/String;
+pub fn to_string(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return this
+}
+
+// Looking at one. The builders have these too.
+
+//@ java/lang/String.length()I
+//@ java/lang/AbstractStringBuilder.length()I
+pub fn length(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try looked(vm, this, |s| s.units)
+}
+
+//@ java/lang/String.isEmpty()Z
+//@ java/lang/AbstractStringBuilder.isEmpty()Z
+pub fn is_empty(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try length(vm, this)) == 0
+}
+
+//@ java/lang/String.charAt(I)C
+//@ java/lang/AbstractStringBuilder.charAt(I)C
+pub fn char_at(vm: mut Vm, this: Ref, i: i32) -> u16 ! Thrown {
+    let n = try length(vm, this)
+    try check_index(mut vm, i, n)
+    return try looked(vm, this, |s| unit_at(s, i))
+}
+
+//@ java/lang/String.codePointAt(I)I
+//@ java/lang/AbstractStringBuilder.codePointAt(I)I
+pub fn code_point_at(vm: mut Vm, this: Ref, i: i32) -> i32 ! Thrown {
+    let n = try length(vm, this)
+    try check_index(mut vm, i, n)
+    return i32.wrap(try looked(vm, this, |s| point_at(s, i)))
+}
+
+//@ java/lang/String.codePointBefore(I)I
+//@ java/lang/AbstractStringBuilder.codePointBefore(I)I
+pub fn code_point_before(vm: mut Vm, this: Ref, i: i32) -> i32 ! Thrown {
+    let n = try length(vm, this)
+    try check_index(mut vm, i - 1, n)
+    return i32.wrap(try looked(vm, this, |s| point_before(s, i)))
+}
+
+//@ java/lang/String.codePointCount(II)I
+//@ java/lang/AbstractStringBuilder.codePointCount(II)I
+pub fn code_point_count(vm: mut Vm, this: Ref, from: i32, to: i32) -> i32 ! Thrown {
+    let n = try length(vm, this)
+    if from < 0 or from > to or to > n {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Range [{from}, {to}) out of bounds for length {n}")
+    }
+    return i32.wrap(try looked(vm, this, |s| points_of(part(s, from, to)).len()))
+}
+
+//@ java/lang/String.offsetByCodePoints(II)I
+//@ java/lang/AbstractStringBuilder.offsetByCodePoints(II)I
+pub fn offset_by_code_points(vm: mut Vm, this: Ref, from: i32, count: i32) -> i32 ! Thrown {
+    let s = try str_at(vm, this)
+    var at = from
+    var left = count
+    let units = units_of(s)
+    while at >= 0 and at <= s.units and left != 0 {
+        let i = usize.wrap(at)
+        if left > 0 {
+            if at == s.units {
+                break
+            }
+            at += if is_high(units[i]) and at + 1 < s.units and is_low(units[i + 1]) { 2 } else { 1 }
+            left -= 1
+        } else {
+            if at == 0 {
+                break
+            }
+            at -= if is_low(units[i - 1]) and at >= 2 and is_high(units[i - 2]) { 2 } else { 1 }
+            left += 1
+        }
+    }
+    if from < 0 or from > s.units or left != 0 {
+        fail Thrown.Ex(vm.new_object(INDEX_OUT_OF_BOUNDS_EXCEPTION))
+    }
+    return at
+}
+
+//@ java/lang/String.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try looked(vm, this, |s| hash(s))
+}
+
+fn hash(s: Str) -> i32 {
+    var h = 0
+    for c in s.exact {
+        h = h * 31 + i32(c)
+    }
+    return if s.exact.is_empty() { s.text.java_hash() } else { h }
+}
+
+fn same(a: Str, b: Str) -> bool {
+    return a.text == b.text and a.exact == b.exact
+}
+
+//@ java/lang/String.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if this == other {
+        return true
+    }
+    if not vm.is_a(other, STRING) {
+        return false
+    }
+    return try text_equals(vm, this, other)
+}
+
+fn text_equals(vm: Vm, a: Ref, b: Ref) -> bool ! Thrown {
+    if let Text(x) = vm.objects[usize(a.id)].data {
+        return try looked(vm, b, |y| same(x, y))
+    }
+    return false
+}
+
+//@ java/lang/String.contentEquals(Ljava/lang/CharSequence;)Z
+pub fn content_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let b = try sequence(mut vm, other)
+    return try looked(vm, this, |a| same(a, b))
+}
+
+//@ java/lang/String.contentEquals(Ljava/lang/StringBuffer;)Z
+pub fn content_equals_buffer(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return try content_equals(mut vm, this, other)
+}
+
+// What two characters that are the same but for their case have in common.
+fn folded(c: u32) -> u32 {
+    return lower(upper(c))
+}
+
+//@ java/lang/String.equalsIgnoreCase(Ljava/lang/String;)Z
+pub fn equals_ignore_case(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let a = try str_at(vm, this)
+    if other == NULL {
+        return false
+    }
+    let b = try str_at(vm, other)
+    return a.units == b.units and compare_folded(a, b) == 0
+}
+
+fn compare_folded(a: Str, b: Str) -> i32 {
+    let xs = points_of(a)
+    let ys = points_of(b)
+    for i in 0..xs.len().min(ys.len()) {
+        if xs[i] != ys[i] {
+            let x = folded(xs[i])
+            let y = folded(ys[i])
+            if x != y {
+                return i32.wrap(x) - i32.wrap(y)
+            }
+        }
+    }
+    return a.units - b.units
+}
+
+/// Java's order: by the first unit that differs, then by length.
+pub fn compare(a: Str, b: Str) -> i32 {
+    let xs = units_of(a)
+    let ys = units_of(b)
+    for i in 0..xs.len().min(ys.len()) {
+        if xs[i] != ys[i] {
+            return i32(xs[i]) - i32(ys[i])
+        }
+    }
+    return a.units - b.units
+}
+
+//@ java/lang/String.compareTo(Ljava/lang/String;)I
+pub fn compare_to(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    return compare(try str_at(vm, this), try str_at(vm, other))
+}
+
+//@ java/lang/String.compareTo(Ljava/lang/Object;)I
+pub fn compare_to_any(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    return try compare_to(vm, this, try vm.cast(other, STRING))
+}
+
+//@ java/lang/String.compareToIgnoreCase(Ljava/lang/String;)I
+pub fn compare_to_ignore_case(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    return compare_folded(try str_at(vm, this), try str_at(vm, other))
+}
+
+//@ java/lang/CharSequence.compare(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)I
+pub fn compare_sequences(vm: mut Vm, a: Ref, b: Ref) -> i32 ! Thrown {
+    return compare(try sequence(mut vm, a), try sequence(mut vm, b))
+}
+
+//@ java/lang/String.CASE_INSENSITIVE_ORDER:Ljava/util/Comparator;
+pub fn case_insensitive_order(vm: mut Vm) -> Ref {
+    return vm.single(CASE_INSENSITIVE_COMPARATOR)
+}
+
+//@ java/lang/String$CaseInsensitiveComparator.compare(Ljava/lang/Object;Ljava/lang/Object;)I
+pub fn compare_ignoring_case(vm: Vm, _this: Ref, a: Ref, b: Ref) -> i32 ! Thrown {
+    return try compare_to_ignore_case(vm, try vm.cast(a, STRING), try vm.cast(b, STRING))
+}
+
+// Searching.
+
+fn units_match(xs: List<u16>, at: i32, what: List<u16>) -> bool {
+    for i in 0..what.len() {
+        if xs[usize.wrap(at) + i] != what[i] {
+            return false
+        }
+    }
+    return true
+}
+
+/// `s.indexOf(what, from)`.
+pub fn index_of(s: Str, what: Str, from: i32) -> i32 {
+    let start = from.max(0).min(s.units)
+    if what.units == 0 {
+        return start
+    }
+    if what.units > s.units - start {
+        return -1
+    }
+    if s.is_ascii() {
+        let at = s.text[usize.wrap(start)..].find(what.text) else return -1
+        // Half a pair is a `?` in the text, and never in one that's all ASCII.
+        return if what.is_ascii() { start + i32.wrap(at) } else { -1 }
+    }
+    let xs = units_of(s)
+    let ys = units_of(what)
+    for i in start..s.units - what.units + 1 {
+        if units_match(xs, i, ys) {
+            return i
+        }
+    }
+    return -1
+}
+
+/// `s.lastIndexOf(what, from)`.
+pub fn last_index_of(s: Str, what: Str, from: i32) -> i32 {
+    var i = from.min(s.units - what.units)
+    if what.units == 0 or i < 0 {
+        return i.max(-1)
+    }
+    let xs = units_of(s)
+    let ys = units_of(what)
+    while i >= 0 {
+        if units_match(xs, i, ys) {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+// A code point as text to look for, or `none` if it isn't one, which is never found.
+fn point_text(point: i32) -> Str? {
+    if point < 0 or point > 0x10FFFF {
+        return none
+    }
+    if point < 0x10000 {
+        return some(from_units([u16.wrap(point)]))
+    }
+    let v = point - 0x10000
+    return some(from_units([u16.wrap(0xD800 + (v >> 10)), u16.wrap(0xDC00 + (v & 0x3FF))]))
+}
+
+//@ java/lang/String.indexOf(I)I
+pub fn index_of_char(vm: Vm, this: Ref, c: i32) -> i32 ! Thrown {
+    return try index_of_char_from(vm, this, c, 0)
+}
+
+//@ java/lang/String.indexOf(II)I
+pub fn index_of_char_from(vm: Vm, this: Ref, c: i32, from: i32) -> i32 ! Thrown {
+    try vm.not_null(this)
+    let what = point_text(c) else return -1
+    return try looked(vm, this, |s| index_of(s, what, from))
+}
+
+//@ java/lang/String.indexOf(III)I
+pub fn index_of_char_in(vm: mut Vm, this: Ref, c: i32, from: i32, to: i32) -> i32 ! Thrown {
+    let n = try length(vm, this)
+    try check_range(mut vm, from, to, n)
+    let what = point_text(c) else return -1
+    return try looked(vm, this, |s| index_in(s, what, from, to))
+}
+
+fn index_in(s: Str, what: Str, from: i32, to: i32) -> i32 {
+    let at = index_of(part(s, from, to), what, 0)
+    return if at < 0 { -1 } else { at + from }
+}
+
+//@ java/lang/String.indexOf(Ljava/lang/String;)I
+//@ java/lang/AbstractStringBuilder.indexOf(Ljava/lang/String;)I
+pub fn index_of_text(vm: Vm, this: Ref, what: Ref) -> i32 ! Thrown {
+    return try index_of_text_from(vm, this, what, 0)
+}
+
+//@ java/lang/String.indexOf(Ljava/lang/String;I)I
+//@ java/lang/AbstractStringBuilder.indexOf(Ljava/lang/String;I)I
+pub fn index_of_text_from(vm: Vm, this: Ref, what: Ref, from: i32) -> i32 ! Thrown {
+    let w = try str_at(vm, what)
+    return try looked(vm, this, |s| index_of(s, w, from))
+}
+
+//@ java/lang/String.indexOf(Ljava/lang/String;II)I
+pub fn index_of_text_in(vm: mut Vm, this: Ref, what: Ref, from: i32, to: i32) -> i32 ! Thrown {
+    let w = try str_at(vm, what)
+    let n = try length(vm, this)
+    try check_range(mut vm, from, to, n)
+    return try looked(vm, this, |s| index_in(s, w, from, to))
+}
+
+//@ java/lang/String.lastIndexOf(I)I
+pub fn last_index_of_char(vm: Vm, this: Ref, c: i32) -> i32 ! Thrown {
+    return try last_index_of_char_from(vm, this, c, i32.MAX)
+}
+
+//@ java/lang/String.lastIndexOf(II)I
+pub fn last_index_of_char_from(vm: Vm, this: Ref, c: i32, from: i32) -> i32 ! Thrown {
+    try vm.not_null(this)
+    let what = point_text(c) else return -1
+    return try looked(vm, this, |s| last_index_of(s, what, from))
+}
+
+//@ java/lang/String.lastIndexOf(Ljava/lang/String;)I
+//@ java/lang/AbstractStringBuilder.lastIndexOf(Ljava/lang/String;)I
+pub fn last_index_of_text(vm: Vm, this: Ref, what: Ref) -> i32 ! Thrown {
+    return try last_index_of_text_from(vm, this, what, i32.MAX)
+}
+
+//@ java/lang/String.lastIndexOf(Ljava/lang/String;I)I
+//@ java/lang/AbstractStringBuilder.lastIndexOf(Ljava/lang/String;I)I
+pub fn last_index_of_text_from(vm: Vm, this: Ref, what: Ref, from: i32) -> i32 ! Thrown {
+    let w = try str_at(vm, what)
+    return try looked(vm, this, |s| last_index_of(s, w, from))
+}
+
+//@ java/lang/String.contains(Ljava/lang/CharSequence;)Z
+pub fn contains(vm: mut Vm, this: Ref, what: Ref) -> bool ! Thrown {
+    let w = try sequence(mut vm, what)
+    return try looked(vm, this, |s| index_of(s, w, 0) >= 0)
+}
+
+fn starts_at(s: Str, prefix: Str, from: i32) -> bool {
+    if from < 0 or from > s.units - prefix.units {
+        return false
+    }
+    return same(part(s, from, from + prefix.units), prefix)
+}
+
+//@ java/lang/String.startsWith(Ljava/lang/String;)Z
+pub fn starts_with(vm: Vm, this: Ref, prefix: Ref) -> bool ! Thrown {
+    return try starts_with_from(vm, this, prefix, 0)
+}
+
+//@ java/lang/String.startsWith(Ljava/lang/String;I)Z
+pub fn starts_with_from(vm: Vm, this: Ref, prefix: Ref, from: i32) -> bool ! Thrown {
+    let p = try str_at(vm, prefix)
+    return try looked(vm, this, |s| starts_at(s, p, from))
+}
+
+//@ java/lang/String.endsWith(Ljava/lang/String;)Z
+pub fn ends_with(vm: Vm, this: Ref, suffix: Ref) -> bool ! Thrown {
+    let p = try str_at(vm, suffix)
+    return try looked(vm, this, |s| starts_at(s, p, s.units - p.units))
+}
+
+//@ java/lang/String.regionMatches(ILjava/lang/String;II)Z
+pub fn region_matches(vm: Vm, this: Ref, from: i32, other: Ref, other_from: i32, count: i32) -> bool ! Thrown {
+    return try region_matches_case(vm, this, false, from, other, other_from, count)
+}
+
+//@ java/lang/String.regionMatches(ZILjava/lang/String;II)Z
+pub fn region_matches_case(vm: Vm, this: Ref, ignore_case: bool, from: i32, other: Ref, other_from: i32, count: i32) -> bool ! Thrown {
+    let a = try str_at(vm, this)
+    let b = try str_at(vm, other)
+    // As longs, since `from + count` can be past an int.
+    if from < 0 or other_from < 0 or i64(from) + i64(count) > i64(a.units) or i64(other_from) + i64(count) > i64(b.units) {
+        return false
+    }
+    if count <= 0 {
+        return true
+    }
+    let x = part(a, from, from + count)
+    let y = part(b, other_from, other_from + count)
+    return if ignore_case { compare_folded(x, y) == 0 } else { same(x, y) }
+}
+
+// Parts and changed copies. Java gives the string itself where nothing changes, so `==` holds.
+
+fn changed(vm: mut Vm, this: Ref, s: own Str) -> Ref ! Thrown {
+    if try looked(vm, this, |old| same(old, s)) {
+        return this
+    }
+    return give(mut vm, s)
+}
+
+//@ java/lang/String.substring(I)Ljava/lang/String;
+pub fn substring_from(vm: mut Vm, this: Ref, from: i32) -> Ref ! Thrown {
+    let n = try length(vm, this)
+    return try substring(mut vm, this, from, n)
+}
+
+//@ java/lang/String.substring(II)Ljava/lang/String;
+pub fn substring(vm: mut Vm, this: Ref, from: i32, to: i32) -> Ref ! Thrown {
+    let n = try length(vm, this)
+    try check_range(mut vm, from, to, n)
+    if from == 0 and to == n {
+        return this
+    }
+    let s = try looked(vm, this, |t| part(t, from, to))
+    return give(mut vm, s)
+}
+
+//@ java/lang/String.subSequence(II)Ljava/lang/CharSequence;
+pub fn sub_sequence(vm: mut Vm, this: Ref, from: i32, to: i32) -> Ref ! Thrown {
+    return try substring(mut vm, this, from, to)
+}
+
+//@ java/lang/String.concat(Ljava/lang/String;)Ljava/lang/String;
+pub fn concat(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    var s = try str_at(vm, this)
+    let more = try str_at(vm, other)
+    if more.units == 0 {
+        return this
+    }
+    push(mut s, more)
+    return give(mut vm, s)
+}
+
+//@ java/lang/String.repeat(I)Ljava/lang/String;
+pub fn repeat(vm: mut Vm, this: Ref, count: i32) -> Ref ! Thrown {
+    let s = try str_at(vm, this)
+    if count < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "count is negative: {count}")
+    }
+    if count == 1 {
+        return this
+    }
+    return give(mut vm, repeated(s, count))
+}
+
+pub fn repeated(s: Str, count: i32) -> Str {
+    if s.exact.is_empty() {
+        return Str { text: s.text.repeat(usize.wrap(count)), units: s.units * count }
+    }
+    var units: List<u16> = []
+    for _ in 0..count {
+        units.extend(s.exact)
+    }
+    return from_units(units)
+}
+
+//@ java/lang/String.replace(CC)Ljava/lang/String;
+pub fn replace_char(vm: mut Vm, this: Ref, from: u16, to: u16) -> Ref ! Thrown {
+    var units = try looked(vm, this, |s| units_of(s))
+    for i in 0..units.len() {
+        if units[i] == from {
+            units[i] = to
+        }
+    }
+    return try changed(mut vm, this, from_units(units))
+}
+
+//@ java/lang/String.replace(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/lang/String;
+pub fn replace(vm: mut Vm, this: Ref, target: Ref, replacement: Ref) -> Ref ! Thrown {
+    let s = try str_at(vm, this)
+    let from = try sequence(mut vm, target)
+    let to = try sequence(mut vm, replacement)
+    if from.units > 0 and s.exact.is_empty() and from.exact.is_empty() and to.exact.is_empty() {
+        return try changed(mut vm, this, Str.new(s.text.replace(from.text, to.text)))
+    }
+    let xs = units_of(s)
+    let ys = units_of(from)
+    let zs = units_of(to)
+    var out: List<u16> = []
+    var i = 0
+    while i < s.units {
+        if ys.is_empty() {
+            // Nothing is between every two units, and at both ends.
+            out.extend(zs)
+        } else if i <= s.units - from.units and units_match(xs, i, ys) {
+            out.extend(zs)
+            i += from.units
+            continue
+        }
+        out.push(xs[usize.wrap(i)])
+        i += 1
+    }
+    if ys.is_empty() {
+        out.extend(zs)
+    }
+    return try changed(mut vm, this, from_units(out))
+}
+
+// Whitespace.
+
+// The text between what `skipped` takes at each end.
+fn trimmed<F: Fn(char) -> bool>(s: Str, at_start: bool, at_end: bool, skipped: F) -> Str {
+    var first = 0
+    var last = 0
+    var n = 0
+    var inside = false
+    // A lone half is `?` here, which is never skipped.
+    for c in s.text.chars() {
+        n += 1
+        if skipped(c) {
+            if not inside {
+                first = n
+            }
+        } else {
+            inside = true
+            last = n
+        }
+    }
+    if not inside {
+        return plain("")
+    }
+    return part(s, if at_start { first } else { 0 }, if at_end { last } else { n })
+}
+
+//@ java/lang/String.trim()Ljava/lang/String;
+pub fn trim(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try looked(vm, this, |t| trimmed(t, true, true, |c| c <= ' '))
+    return try changed(mut vm, this, s)
+}
+
+//@ java/lang/String.strip()Ljava/lang/String;
+pub fn strip(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try looked(vm, this, |t| trimmed(t, true, true, |c| is_whitespace(c)))
+    return try changed(mut vm, this, s)
+}
+
+//@ java/lang/String.stripLeading()Ljava/lang/String;
+pub fn strip_leading(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try looked(vm, this, |t| trimmed(t, true, false, |c| is_whitespace(c)))
+    return try changed(mut vm, this, s)
+}
+
+//@ java/lang/String.stripTrailing()Ljava/lang/String;
+pub fn strip_trailing(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try looked(vm, this, |t| trimmed(t, false, true, |c| is_whitespace(c)))
+    return try changed(mut vm, this, s)
+}
+
+fn is_blank_text(s: Str) -> bool {
+    return trimmed(s, true, true, |c| is_whitespace(c)).units == 0
+}
+
+//@ java/lang/String.isBlank()Z
+pub fn is_blank(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try looked(vm, this, |s| is_blank_text(s))
+}
+
+/// The lines, as `String.lines` streams them: a break at the very end doesn't start another.
+pub fn lines_of(s: Str) -> List<Str> {
+    var out: List<Str> = []
+    var line: List<u16> = []
+    let units = units_of(s)
+    var open = false
+    var i: usize = 0
+    while i < units.len() {
+        let c = units[i]
+        i += 1
+        if c != 10 and c != 13 {
+            line.push(c)
+            open = true
+            continue
+        }
+        if c == 13 and i < units.len() and units[i] == 10 {
+            i += 1
+        }
+        out.push(from_units(line.copy()))
+        line.clear()
+        open = false
+    }
+    if open {
+        out.push(from_units(line))
+    }
+    return out
+}
+
+fn leading_space(s: Str) -> i32 {
+    return s.units - trimmed(s, true, false, |c| is_whitespace(c)).units
+}
+
+//@ java/lang/String.indent(I)Ljava/lang/String;
+pub fn indent(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
+    var out = plain("")
+    for line in lines_of(try str_at(vm, this)) {
+        if n > 0 {
+            push(mut out, Str.new(" ".repeat(usize.wrap(n))))
+            push(mut out, line)
+        } else {
+            // Compared as a negative, since the least int has no positive.
+            let cut = if n <= -leading_space(line) { leading_space(line) } else { -n }
+            push(mut out, part(line, cut, line.units))
+        }
+        push(mut out, plain("\n"))
+    }
+    return try changed(mut vm, this, out)
+}
+
+//@ java/lang/String.stripIndent()Ljava/lang/String;
+pub fn strip_indent(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try str_at(vm, this)
+    if s.units == 0 {
+        return this
+    }
+    var lines = lines_of(s)
+    let final_unit = unit_at(s, s.units - 1)
+    if final_unit == 10 or final_unit == 13 {
+        lines.push(plain(""))
+    }
+    var least = i32.MAX
+    for (i, line) in lines.enumerate() {
+        if i + 1 == lines.len() or not is_blank_text(line) {
+            // A blank last line is all leading space.
+            least = least.min(if is_blank_text(line) { line.units } else { leading_space(line) })
+        }
+    }
+    var out = plain("")
+    for (i, line) in lines.enumerate() {
+        if i > 0 {
+            push(mut out, plain("\n"))
+        }
+        if not is_blank_text(line) {
+            push(mut out, trimmed(part(line, least, line.units), false, true, |c| is_whitespace(c)))
+        }
+    }
+    return try changed(mut vm, this, out)
+}
+
+//@ java/lang/String.translateEscapes()Ljava/lang/String;
+pub fn translate_escapes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let units = units_of(try str_at(vm, this))
+    var out: List<u16> = []
+    var i: usize = 0
+    while i < units.len() {
+        let c = units[i]
+        i += 1
+        if c != 0x5C {
+            out.push(c)
+            continue
+        }
+        let e = if i < units.len() { units[i] } else { 0 }
+        i += 1
+        match e {
+            0x62 => out.push(8),
+            0x66 => out.push(12),
+            0x6E => out.push(10),
+            0x72 => out.push(13),
+            0x73 => out.push(32),
+            0x74 => out.push(9),
+            0x22 | 0x27 | 0x5C => out.push(e),
+            0x30..=0x37 => {
+                // Up to three digits, and no more than 377.
+                var v = i32(e) - 0x30
+                let most = i + (if e <= 0x33 { 2 } else { 1 })
+                while i < units.len() and i < most and units[i] >= 0x30 and units[i] <= 0x37 {
+                    v = v * 8 + i32(units[i]) - 0x30
+                    i += 1
+                }
+                out.push(u16.wrap(v))
+            },
+            10 => {},
+            13 => {
+                if i < units.len() and units[i] == 10 {
+                    i += 1
+                }
+            },
+            _ => {
+                let shown_unit = from_units([e]).text
+                fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid escape sequence: \\{shown_unit} \\\\u{e:04X}")
+            },
+        }
+    }
+    return try changed(mut vm, this, from_units(out))
+}
+
+// Case.
+
+//@ java/lang/String.toLowerCase()Ljava/lang/String;
+pub fn to_lower_case(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    return try to_lower_case_in(mut vm, this, locale)
+}
+
+//@ java/lang/String.toLowerCase(Ljava/util/Locale;)Ljava/lang/String;
+pub fn to_lower_case_in(vm: mut Vm, this: Ref, locale: Ref) -> Ref ! Thrown {
+    let language = try language_of(vm, locale)
+    let s = try looked(vm, this, |t| to_lower(t, language))
+    return try changed(mut vm, this, s)
+}
+
+//@ java/lang/String.toUpperCase()Ljava/lang/String;
+pub fn to_upper_case(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let locale = try default_locale(mut vm)
+    return try to_upper_case_in(mut vm, this, locale)
+}
+
+//@ java/lang/String.toUpperCase(Ljava/util/Locale;)Ljava/lang/String;
+pub fn to_upper_case_in(vm: mut Vm, this: Ref, locale: Ref) -> Ref ! Thrown {
+    let language = try language_of(vm, locale)
+    let s = try looked(vm, this, |t| to_upper(t, language))
+    return try changed(mut vm, this, s)
+}
+
+// Regular expressions.
+
+//@ java/lang/String.matches(Ljava/lang/String;)Z
+pub fn matches(vm: mut Vm, this: Ref, pattern: Ref) -> bool ! Thrown {
+    let m = try matcher_on(mut vm, this, pattern)
+    return try matcher_matches(mut vm, m)
+}
+
+fn matcher_on(vm: mut Vm, this: Ref, pattern: Ref) -> Ref ! Thrown {
+    let s = try str_at(vm, this)
+    let text = try str_at(vm, pattern)
+    let p = try compile_text(mut vm, text, 0)
+    return try matcher_for(mut vm, p, s)
+}
+
+//@ java/lang/String.replaceAll(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+pub fn replace_all(vm: mut Vm, this: Ref, pattern: Ref, replacement: Ref) -> Ref ! Thrown {
+    let m = try matcher_on(mut vm, this, pattern)
+    let out = try matcher_replace_all(mut vm, m, replacement)
+    return try itself_if_same(vm, this, out)
+}
+
+//@ java/lang/String.replaceFirst(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+pub fn replace_first(vm: mut Vm, this: Ref, pattern: Ref, replacement: Ref) -> Ref ! Thrown {
+    let m = try matcher_on(mut vm, this, pattern)
+    let out = try matcher_replace_first(mut vm, m, replacement)
+    return try itself_if_same(vm, this, out)
+}
+
+fn itself_if_same(vm: Vm, this: Ref, out: Ref) -> Ref ! Thrown {
+    return if try text_equals(vm, this, out) { this } else { out }
+}
+
+// The one character a pattern without anything special matches: the commonest, such as `,` or `\|`.
+fn only_char(pattern: Str) -> str {
+    if not pattern.is_ascii() {
+        return ""
+    }
+    for c in [",", ":", ";", " ", "-", "_", "/", "=", "#", "@", "&", "%", "\n"] {
+        if pattern.text == c {
+            return c
+        }
+    }
+    return match pattern.text {
+        "\\." => ".",
+        "\\|" => "|",
+        "\\+" => "+",
+        "\\$" => "$",
+        _ => "",
+    }
+}
+
+fn split_on(vm: mut Vm, this: Ref, pattern: Ref, limit: i32, delimiters: bool) -> Ref ! Thrown {
+    let s = try str_at(vm, this)
+    let p = try str_at(vm, pattern)
+    let c = only_char(p)
+    if c.is_empty() or delimiters or not s.exact.is_empty() {
+        let compiled = try compile_text(mut vm, p, 0)
+        return try split_text(mut vm, compiled, s, limit, delimiters)
+    }
+    var out: List<Str> = []
+    var from: usize = 0
+    while limit <= 0 or i32.wrap(out.len()) < limit - 1 {
+        let at = s.text[from..].find(c) else break
+        out.push(Str.new(s.text[from..from + at]))
+        from += at + 1
+    }
+    if out.is_empty() {
+        return give_all(mut vm, [s])
+    }
+    out.push(Str.new(s.text[from..]))
+    if limit == 0 {
+        drop_empty(mut out)
+    }
+    return give_all(mut vm, out)
+}
+
+//@ java/lang/String.split(Ljava/lang/String;)[Ljava/lang/String;
+pub fn split(vm: mut Vm, this: Ref, pattern: Ref) -> Ref ! Thrown {
+    return try split_on(mut vm, this, pattern, 0, false)
+}
+
+//@ java/lang/String.split(Ljava/lang/String;I)[Ljava/lang/String;
+pub fn split_limit(vm: mut Vm, this: Ref, pattern: Ref, limit: i32) -> Ref ! Thrown {
+    return try split_on(mut vm, this, pattern, limit, false)
+}
+
+//@ java/lang/String.splitWithDelimiters(Ljava/lang/String;I)[Ljava/lang/String;
+pub fn split_with_delimiters(vm: mut Vm, this: Ref, pattern: Ref, limit: i32) -> Ref ! Thrown {
+    return try split_on(mut vm, this, pattern, limit, true)
+}
+
+// Joining.
+
+fn joined(vm: mut Vm, delimiter: Ref, items: List<Ref>) -> Ref ! Thrown {
+    let between = try sequence(mut vm, delimiter)
+    var out = plain("")
+    for (i, o) in items.enumerate() {
+        if i > 0 {
+            push(mut out, between)
+        }
+        push(mut out, try shown(mut vm, o))
+    }
+    return give(mut vm, out)
+}
+
+//@ java/lang/String.join(Ljava/lang/CharSequence;[Ljava/lang/CharSequence;)Ljava/lang/String;
+pub fn join(vm: mut Vm, delimiter: Ref, items: Ref) -> Ref ! Thrown {
+    try vm.not_null(delimiter)
+    var refs: List<Ref> = []
+    for i in 0..try vm.array_length(items) {
+        refs.push(try vm.load_r(items, i))
+    }
+    return try joined(mut vm, delimiter, refs)
+}
+
+//@ java/lang/String.join(Ljava/lang/CharSequence;Ljava/lang/Iterable;)Ljava/lang/String;
+pub fn join_all(vm: mut Vm, delimiter: Ref, items: Ref) -> Ref ! Thrown {
+    try vm.not_null(delimiter)
+    try vm.not_null(items)
+    if (try vm.class_of(items)) == ARRAY_LIST {
+        let refs = try vm.items(items)
+        return try joined(mut vm, delimiter, refs)
+    }
+    var refs: List<Ref> = []
+    let each = try (vm.hooks.iterator)(mut vm, items)
+    while (try (vm.hooks.has_next)(mut vm, each)) != 0 {
+        refs.push(try (vm.hooks.next)(mut vm, each))
+    }
+    return try joined(mut vm, delimiter, refs)
+}
+
+// Arrays, and one object for each text.
+
+//@ java/lang/String.toCharArray()[C
+pub fn to_char_array(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let units = try looked(vm, this, |s| units_of(s))
+    return char_array(mut vm, units)
+}
+
+//@ java/lang/String.getChars(II[CI)V
+//@ java/lang/AbstractStringBuilder.getChars(II[CI)V
+pub fn get_chars(vm: mut Vm, this: Ref, from: i32, to: i32, into: Ref, at: i32) ! Thrown {
+    let n = try length(vm, this)
+    try check_range(mut vm, from, to, n)
+    let size = try vm.array_length(into)
+    if at < 0 or to - from > size - at {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Range [{at}, {at} + {to - from}) out of bounds for length {size}")
+    }
+    let units = units_of(try looked(vm, this, |s| part(s, from, to)))
+    for (i, c) in units.enumerate() {
+        try vm.store_c(into, at + i32.wrap(i), i32(c))
+    }
+}
+
+// The plugin's constants are in it from the start, since Java interns those.
+//@ java/lang/String.intern()Ljava/lang/String;
+pub fn intern(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let wanted = try str_at(vm, this)
+    let pool = vm.single(INTERNED_STRINGS)
+    if let Nothing = vm.objects[usize(pool.id)].data {
+        vm.objects[usize(pool.id)].data = Data.Table(Table.new(false, -1))
+        for t in vm.texts.copy() {
+            let text = try str_at(vm, t)
+            _ = add_interned(mut vm, pool, t, text)
+        }
+    }
+    return add_interned(mut vm, pool, this, wanted)
+}
+
+// The string there with this text, or `o` once it's added.
+fn add_interned(vm: mut Vm, pool: Ref, o: Ref, text: Str) -> Ref {
+    let h = hash(text)
+    let at = usize(pool.id)
+    if let Table(t) = vm.objects[at].data {
+        var node = t.first(h)
+        while node >= 0 {
+            let there = t.key(node)
+            if let Text(s) = vm.objects[usize(there.id)].data {
+                if same(s, text) {
+                    return there
+                }
+            }
+            node = t.next_same(node)
+        }
+    }
+    if let Table(t) = mut vm.objects[at].data {
+        _ = t.insert(h, o, NULL, false)
+    }
+    return o
+}
+
+//@ java/lang/String.transform(Ljava/util/function/Function;)Ljava/lang/Object;
+pub fn transform(vm: mut Vm, this: Ref, by: Ref) -> Ref ! Thrown {
+    try vm.not_null(by)
+    return try (vm.hooks.apply)(mut vm, by, this)
+}

@@ -1,0 +1,764 @@
+module jrt.chars
+
+import java.categories.{DECIMAL_DIGIT_NUMBER, LETTER_NUMBER, OTHER_NUMBER, SPACE_SEPARATOR, category, is_alphabetic, is_identifier_ignorable, is_ideographic, is_java_identifier_part, is_java_identifier_start, is_letter_or_digit, is_lower_case, is_mirrored, is_unicode_identifier_part, is_unicode_identifier_start, is_upper_case}
+import java.character.{is_whitespace}
+import java.regex.{lower, upper}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CHARACTER, CHAR_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, NO_SUCH_METHOD_ERROR, STRING, STRING_BUFFER, STRING_BUILDER, STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION}
+import jrt.data.{Data, Str}
+import jrt.object.{shared_box, text_of}
+import jrt.vm.{Vm}
+
+// `java.lang.Character`, and how the rest of the library works on text as Java's UTF-16 units.
+// Offsets into a `Str` are in units, and its callers check them.
+
+pub fn is_high(c: u16) -> bool {
+    return c >= 0xD800 and c <= 0xDBFF
+}
+
+pub fn is_low(c: u16) -> bool {
+    return c >= 0xDC00 and c <= 0xDFFF
+}
+
+fn pair(high: u16, low: u16) -> u32 {
+    return 0x10000 + ((u32(high) - 0xD800) << 10) + (u32(low) - 0xDC00)
+}
+
+pub fn units_of(s: Str) -> List<u16> {
+    if not s.exact.is_empty() {
+        return s.exact.copy()
+    }
+    var out: List<u16> = []
+    out.reserve(usize.wrap(s.units))
+    for c in s.text.chars() {
+        out.push(u16(c))
+    }
+    return out
+}
+
+pub fn from_units(units: own List<u16>) -> Str {
+    var text = String()
+    text.reserve(units.len())
+    var alone = false
+    var i: usize = 0
+    while i < units.len() {
+        let c = units[i]
+        i += 1
+        if is_high(c) and i < units.len() and is_low(units[i]) {
+            text.push(rune.try_from(pair(c, units[i])) ?? '?')
+            i += 1
+        } else if let r = rune.try_from(c) {
+            text.push(r)
+        } else {
+            text.push('?')
+            alone = true
+        }
+    }
+    let n = i32.wrap(units.len())
+    return Str { text: text, units: n, exact: if alone { units } else { [] } }
+}
+
+/// The byte where the character with this unit starts, and whether the unit is its second.
+pub fn byte_of(text: String, unit: i32) -> (usize, bool) {
+    var at: usize = 0
+    var n = 0
+    while n < unit {
+        let b = text.byte_at(at)
+        if b < 0xF0 {
+            at += if b < 0x80 { 1 } else if b < 0xE0 { 2 } else { 3 }
+            n += 1
+        } else if n + 1 == unit {
+            return (at, true)
+        } else {
+            at += 4
+            n += 2
+        }
+    }
+    return (at, false)
+}
+
+pub fn unit_at(s: Str, i: i32) -> u16 {
+    if not s.exact.is_empty() {
+        return s.exact[usize.wrap(i)]
+    }
+    if s.is_ascii() {
+        return u16(s.text.byte_at(usize.wrap(i)))
+    }
+    let (at, second) = byte_of(s.text, i)
+    for c in s.text[at..].chars() {
+        if not second or is_low(u16(c)) {
+            return u16(c)
+        }
+    }
+    return 0
+}
+
+/// The code point at `i`, a pair's if one starts there.
+pub fn point_at(s: Str, i: i32) -> u32 {
+    let c = unit_at(s, i)
+    if is_high(c) and i + 1 < s.units {
+        let d = unit_at(s, i + 1)
+        if is_low(d) {
+            return pair(c, d)
+        }
+    }
+    return u32(c)
+}
+
+/// The code points, with a lone half as itself.
+pub fn points_of(s: Str) -> List<u32> {
+    var out: List<u32> = []
+    if s.exact.is_empty() {
+        for r in s.text.runes() {
+            out.push(u32(r))
+        }
+        return out
+    }
+    let units = s.exact.copy()
+    var i: usize = 0
+    while i < units.len() {
+        let c = units[i]
+        i += 1
+        if is_high(c) and i < units.len() and is_low(units[i]) {
+            out.push(pair(c, units[i]))
+            i += 1
+        } else {
+            out.push(u32(c))
+        }
+    }
+    return out
+}
+
+/// The units from `from` up to `to`.
+pub fn part(s: Str, from: i32, to: i32) -> Str {
+    if s.is_ascii() {
+        return Str { text: s.text[usize.wrap(from)..usize.wrap(to)], units: to - from }
+    }
+    if s.exact.is_empty() {
+        let (a, a_inside) = byte_of(s.text, from)
+        let (length, b_inside) = byte_of(s.text[a..], if a_inside { to - from + 1 } else { to - from })
+        if not a_inside and not b_inside {
+            return Str { text: s.text[a..a + length], units: to - from }
+        }
+    }
+    return from_units(units_of(s)[usize.wrap(from)..usize.wrap(to)])
+}
+
+pub fn push(s: mut Str, more: Str) {
+    if s.exact.is_empty() and more.exact.is_empty() {
+        s.text.push_str(more.text)
+        s.units += more.units
+        return
+    }
+    var units = units_of(s)
+    units.extend(units_of(more))
+    s = from_units(units)
+}
+
+pub fn push_unit(s: mut Str, c: u16) {
+    if s.exact.is_empty() {
+        if let r = rune.try_from(c) {
+            s.text.push(r)
+            s.units += 1
+            return
+        }
+    }
+    var units = units_of(s)
+    units.push(c)
+    s = from_units(units)
+}
+
+/// Text from what's all characters, without a lone half.
+pub fn plain(text: str) -> Str {
+    return Str.new(String(text))
+}
+
+pub fn give(vm: mut Vm, s: own Str) -> Ref {
+    return vm.new_with(STRING, Data.Text(s))
+}
+
+/// The payload of a `String` or a builder.
+pub fn str_at(vm: Vm, o: Ref) -> Str ! Thrown {
+    try vm.not_null(o)
+    let Text(s) = vm.objects[usize(o.id)].data else fail Thrown.BadCast(vm.objects[usize(o.id)].class, STRING)
+    return s.copy()
+}
+
+/// What `look` says of the text of a `String` or a builder, without a copy of it.
+pub fn looked<R, F: Fn(Str) -> R>(vm: Vm, o: Ref, look: F) -> R ! Thrown {
+    try vm.not_null(o)
+    let Text(s) = vm.objects[usize(o.id)].data else fail Thrown.BadCast(vm.objects[usize(o.id)].class, STRING)
+    return look(s)
+}
+
+pub fn set_text(vm: mut Vm, o: Ref, s: own Str) {
+    vm.objects[usize(o.id)].data = Data.Text(s)
+}
+
+/// Adds to a builder.
+pub fn append_to(vm: mut Vm, o: Ref, more: Str) ! Thrown {
+    try vm.not_null(o)
+    if let Text(s) = mut vm.objects[usize(o.id)].data {
+        push(mut s, more)
+    }
+}
+
+/// `String.valueOf(o)`.
+pub fn shown(vm: mut Vm, o: Ref) -> Str ! Thrown {
+    if o != NULL {
+        let class = try vm.class_of(o)
+        if class == STRING or class == STRING_BUILDER or class == STRING_BUFFER {
+            return try str_at(vm, o)
+        }
+    }
+    return Str.new(try text_of(mut vm, o))
+}
+
+/// What a `CharSequence` that can't be null holds, whatever its class.
+pub fn sequence(vm: mut Vm, o: Ref) -> Str ! Thrown {
+    try vm.not_null(o)
+    return try shown(mut vm, o)
+}
+
+pub fn char_array(vm: mut Vm, units: own List<u16>) -> Ref {
+    return vm.new_with(CHAR_ARRAY, Data.Chars(units))
+}
+
+pub fn chars_at(vm: Vm, o: Ref) -> List<u16> ! Thrown {
+    try vm.not_null(o)
+    let Chars(xs) = vm.objects[usize(o.id)].data else fail Thrown.BadCast(vm.objects[usize(o.id)].class, CHAR_ARRAY)
+    return xs.copy()
+}
+
+/// Java's checks of an index and of a range, which every class with units has, with the messages it
+/// has had since Java 18.
+pub fn check_index(vm: mut Vm, i: i32, n: i32) ! Thrown {
+    if i < 0 or i >= n {
+        fail vm.raise(STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index {i} out of bounds for length {n}")
+    }
+}
+
+pub fn check_range(vm: mut Vm, from: i32, to: i32, n: i32) ! Thrown {
+    if from < 0 or from > to or to > n {
+        fail vm.raise(STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION, "Range [{from}, {to}) out of bounds for length {n}")
+    }
+}
+
+pub fn check_count(vm: mut Vm, from: i32, count: i32, n: i32) ! Thrown {
+    if (from | count | n) < 0 or count > n - from {
+        fail vm.raise(STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION, "Range [{from}, {from} + {count}) out of bounds for length {n}")
+    }
+}
+
+// Character's own object.
+
+//@ java/lang/Character.<init>(C)V
+pub fn init(vm: mut Vm, this: Ref, c: u16) {
+    vm.put_i(this, 0, i32(c))
+}
+
+// Java shares the boxes of the first 128, so `==` on two of them holds.
+//@ java/lang/Character.valueOf(C)Ljava/lang/Character;
+pub fn value_of(vm: mut Vm, c: u16) -> Ref {
+    if c < 128 {
+        return shared_box(mut vm, CHARACTER, usize(c), 128, i64(c))
+    }
+    let made = vm.new_object(CHARACTER)
+    vm.put_i(made, 0, i32(c))
+    return made
+}
+
+//@ java/lang/Character.charValue()C
+pub fn char_value(vm: Vm, this: Ref) -> u16 ! Thrown {
+    return u16.wrap(try vm.get_i(this, 0))
+}
+
+//@ java/lang/Character.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ java/lang/Character.hashCode(C)I
+pub fn hash_code_of(c: u16) -> i32 {
+    return i32(c)
+}
+
+//@ java/lang/Character.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, CHARACTER) and vm.peek_i(this, 0) == vm.peek_i(other, 0)
+}
+
+//@ java/lang/Character.toString()Ljava/lang/String;
+pub fn to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = u16.wrap(try vm.get_i(this, 0))
+    return give(mut vm, from_units([c]))
+}
+
+//@ java/lang/Character.toString(C)Ljava/lang/String;
+//@ java/lang/String.valueOf(C)Ljava/lang/String;
+pub fn string_of_char(vm: mut Vm, c: u16) -> Ref {
+    return give(mut vm, from_units([c]))
+}
+
+//@ java/lang/Character.compareTo(Ljava/lang/Character;)I
+pub fn compare_to(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    return (try vm.get_i(this, 0)) - (try vm.get_i(other, 0))
+}
+
+//@ java/lang/Character.compareTo(Ljava/lang/Object;)I
+pub fn compare_to_any(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    return try compare_to(vm, this, try vm.cast(other, CHARACTER))
+}
+
+//@ java/lang/Character.compare(CC)I
+pub fn compare(a: u16, b: u16) -> i32 {
+    return i32(a) - i32(b)
+}
+
+// Code points and units.
+
+/// A code point's units, or Java's exception for a number that isn't one.
+pub fn units_of_point(vm: mut Vm, point: i32) -> List<u16> ! Thrown {
+    if point < 0 or point > 0x10FFFF {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Not a valid Unicode code point: 0x{point:X}")
+    }
+    if point < 0x10000 {
+        return [u16.wrap(point)]
+    }
+    return [high_surrogate(point), low_surrogate(point)]
+}
+
+//@ java/lang/Character.toString(I)Ljava/lang/String;
+pub fn string_of_point(vm: mut Vm, point: i32) -> Ref ! Thrown {
+    let units = try units_of_point(mut vm, point)
+    return give(mut vm, from_units(units))
+}
+
+//@ java/lang/Character.toChars(I)[C
+pub fn to_chars(vm: mut Vm, point: i32) -> Ref ! Thrown {
+    let units = try units_of_point(mut vm, point)
+    return char_array(mut vm, units)
+}
+
+//@ java/lang/Character.charCount(I)I
+pub fn char_count(point: i32) -> i32 {
+    return if point >= 0x10000 { 2 } else { 1 }
+}
+
+//@ java/lang/Character.toCodePoint(CC)I
+pub fn to_code_point(high: u16, low: u16) -> i32 {
+    return ((i32(high) << 10) + i32(low)) + (0x10000 - (0xD800 << 10) - 0xDC00)
+}
+
+//@ java/lang/Character.highSurrogate(I)C
+pub fn high_surrogate(point: i32) -> u16 {
+    return u16.wrap((point >>> 10) + (0xD800 - (0x10000 >>> 10)))
+}
+
+//@ java/lang/Character.lowSurrogate(I)C
+pub fn low_surrogate(point: i32) -> u16 {
+    return u16.wrap((point & 0x3FF) + 0xDC00)
+}
+
+//@ java/lang/Character.isHighSurrogate(C)Z
+pub fn is_high_surrogate(c: u16) -> bool {
+    return is_high(c)
+}
+
+//@ java/lang/Character.isLowSurrogate(C)Z
+pub fn is_low_surrogate(c: u16) -> bool {
+    return is_low(c)
+}
+
+//@ java/lang/Character.isSurrogate(C)Z
+pub fn is_surrogate(c: u16) -> bool {
+    return is_high(c) or is_low(c)
+}
+
+//@ java/lang/Character.isSurrogatePair(CC)Z
+pub fn is_surrogate_pair(high: u16, low: u16) -> bool {
+    return is_high(high) and is_low(low)
+}
+
+//@ java/lang/Character.isValidCodePoint(I)Z
+pub fn is_valid_code_point(point: i32) -> bool {
+    return point >= 0 and point <= 0x10FFFF
+}
+
+//@ java/lang/Character.isBmpCodePoint(I)Z
+pub fn is_bmp_code_point(point: i32) -> bool {
+    return point >= 0 and point < 0x10000
+}
+
+//@ java/lang/Character.isSupplementaryCodePoint(I)Z
+pub fn is_supplementary_code_point(point: i32) -> bool {
+    return point >= 0x10000 and point <= 0x10FFFF
+}
+
+//@ java/lang/Character.reverseBytes(C)C
+pub fn reverse_bytes(c: u16) -> u16 {
+    return u16.wrap((i32(c) << 8) | (i32(c) >> 8))
+}
+
+//@ java/lang/Character.codePointAt(Ljava/lang/CharSequence;I)I
+pub fn code_point_at(vm: mut Vm, text: Ref, i: i32) -> i32 ! Thrown {
+    let s = try sequence(mut vm, text)
+    try check_index(mut vm, i, s.units)
+    return i32.wrap(point_at(s, i))
+}
+
+//@ java/lang/Character.codePointBefore(Ljava/lang/CharSequence;I)I
+pub fn code_point_before(vm: mut Vm, text: Ref, i: i32) -> i32 ! Thrown {
+    let s = try sequence(mut vm, text)
+    try check_index(mut vm, i - 1, s.units)
+    return i32.wrap(point_before(s, i))
+}
+
+pub fn point_before(s: Str, i: i32) -> u32 {
+    let c = unit_at(s, i - 1)
+    if is_low(c) and i >= 2 {
+        let d = unit_at(s, i - 2)
+        if is_high(d) {
+            return pair(d, c)
+        }
+    }
+    return u32(c)
+}
+
+//@ java/lang/Character.codePointAt([CI)I
+pub fn code_point_in(vm: Vm, array: Ref, i: i32) -> i32 ! Thrown {
+    let units = try chars_at(vm, array)
+    if i < 0 or i >= i32.wrap(units.len()) {
+        fail Thrown.Bounds(i, i32.wrap(units.len()))
+    }
+    return i32.wrap(point_at(from_units(units), i))
+}
+
+//@ java/lang/Character.codePointCount(Ljava/lang/CharSequence;II)I
+pub fn code_point_count(vm: mut Vm, text: Ref, from: i32, to: i32) -> i32 ! Thrown {
+    let s = try sequence(mut vm, text)
+    if from < 0 or from > to or to > s.units {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Range [{from}, {to}) out of bounds for length {s.units}")
+    }
+    return i32.wrap(points_of(part(s, from, to)).len())
+}
+
+// What a character is. Each has one function for a unit and one for a code point.
+
+fn is_letter(c: u32) -> bool {
+    return is_letter_or_digit(c) and not is_digit(c)
+}
+
+fn is_digit(c: u32) -> bool {
+    return category(c) == DECIMAL_DIGIT_NUMBER
+}
+
+fn is_space(c: u32) -> bool {
+    return c < 0x10000 and is_whitespace(char.try_from(c) ?? 'x')
+}
+
+fn is_space_char(c: u32) -> bool {
+    let kind = category(c)
+    return kind >= SPACE_SEPARATOR and kind <= SPACE_SEPARATOR + 2
+}
+
+fn is_control(c: u32) -> bool {
+    return c <= 0x1F or (c >= 0x7F and c <= 0x9F)
+}
+
+//@ java/lang/Character.isLetter(C)Z
+pub fn is_letter_c(c: u16) -> bool {
+    return is_letter(u32(c))
+}
+
+//@ java/lang/Character.isLetter(I)Z
+pub fn is_letter_i(c: i32) -> bool {
+    return is_letter(u32.wrap(c))
+}
+
+//@ java/lang/Character.isDigit(C)Z
+pub fn is_digit_c(c: u16) -> bool {
+    return is_digit(u32(c))
+}
+
+//@ java/lang/Character.isDigit(I)Z
+pub fn is_digit_i(c: i32) -> bool {
+    return is_digit(u32.wrap(c))
+}
+
+//@ java/lang/Character.isLetterOrDigit(C)Z
+pub fn is_letter_or_digit_c(c: u16) -> bool {
+    return is_letter_or_digit(u32(c))
+}
+
+//@ java/lang/Character.isLetterOrDigit(I)Z
+pub fn is_letter_or_digit_i(c: i32) -> bool {
+    return is_letter_or_digit(u32.wrap(c))
+}
+
+//@ java/lang/Character.isAlphabetic(I)Z
+pub fn is_alphabetic_i(c: i32) -> bool {
+    return is_alphabetic(u32.wrap(c))
+}
+
+//@ java/lang/Character.isIdeographic(I)Z
+pub fn is_ideographic_i(c: i32) -> bool {
+    return is_ideographic(u32.wrap(c))
+}
+
+//@ java/lang/Character.isUpperCase(C)Z
+pub fn is_upper_case_c(c: u16) -> bool {
+    return is_upper_case(u32(c))
+}
+
+//@ java/lang/Character.isUpperCase(I)Z
+pub fn is_upper_case_i(c: i32) -> bool {
+    return is_upper_case(u32.wrap(c))
+}
+
+//@ java/lang/Character.isLowerCase(C)Z
+pub fn is_lower_case_c(c: u16) -> bool {
+    return is_lower_case(u32(c))
+}
+
+//@ java/lang/Character.isLowerCase(I)Z
+pub fn is_lower_case_i(c: i32) -> bool {
+    return is_lower_case(u32.wrap(c))
+}
+
+//@ java/lang/Character.isTitleCase(C)Z
+pub fn is_title_case_c(c: u16) -> bool {
+    return category(u32(c)) == 3
+}
+
+//@ java/lang/Character.isTitleCase(I)Z
+pub fn is_title_case_i(c: i32) -> bool {
+    return category(u32.wrap(c)) == 3
+}
+
+//@ java/lang/Character.isWhitespace(C)Z
+pub fn is_whitespace_c(c: u16) -> bool {
+    return is_space(u32(c))
+}
+
+//@ java/lang/Character.isWhitespace(I)Z
+pub fn is_whitespace_i(c: i32) -> bool {
+    return is_space(u32.wrap(c))
+}
+
+//@ java/lang/Character.isSpaceChar(C)Z
+pub fn is_space_char_c(c: u16) -> bool {
+    return is_space_char(u32(c))
+}
+
+//@ java/lang/Character.isSpaceChar(I)Z
+pub fn is_space_char_i(c: i32) -> bool {
+    return is_space_char(u32.wrap(c))
+}
+
+//@ java/lang/Character.isISOControl(C)Z
+pub fn is_iso_control_c(c: u16) -> bool {
+    return is_control(u32(c))
+}
+
+//@ java/lang/Character.isISOControl(I)Z
+pub fn is_iso_control_i(c: i32) -> bool {
+    return is_control(u32.wrap(c))
+}
+
+//@ java/lang/Character.isDefined(C)Z
+pub fn is_defined_c(c: u16) -> bool {
+    return category(u32(c)) != 0
+}
+
+//@ java/lang/Character.isDefined(I)Z
+pub fn is_defined_i(c: i32) -> bool {
+    return is_valid_code_point(c) and category(u32.wrap(c)) != 0
+}
+
+//@ java/lang/Character.isMirrored(C)Z
+pub fn is_mirrored_c(c: u16) -> bool {
+    return is_mirrored(u32(c))
+}
+
+//@ java/lang/Character.isMirrored(I)Z
+pub fn is_mirrored_i(c: i32) -> bool {
+    return is_mirrored(u32.wrap(c))
+}
+
+//@ java/lang/Character.isJavaIdentifierStart(C)Z
+pub fn is_java_identifier_start_c(c: u16) -> bool {
+    return is_java_identifier_start(u32(c))
+}
+
+//@ java/lang/Character.isJavaIdentifierStart(I)Z
+pub fn is_java_identifier_start_i(c: i32) -> bool {
+    return is_java_identifier_start(u32.wrap(c))
+}
+
+//@ java/lang/Character.isJavaIdentifierPart(C)Z
+pub fn is_java_identifier_part_c(c: u16) -> bool {
+    return is_java_identifier_part(u32(c))
+}
+
+//@ java/lang/Character.isJavaIdentifierPart(I)Z
+pub fn is_java_identifier_part_i(c: i32) -> bool {
+    return is_java_identifier_part(u32.wrap(c))
+}
+
+//@ java/lang/Character.isUnicodeIdentifierStart(C)Z
+pub fn is_unicode_identifier_start_c(c: u16) -> bool {
+    return is_unicode_identifier_start(u32(c))
+}
+
+//@ java/lang/Character.isUnicodeIdentifierStart(I)Z
+pub fn is_unicode_identifier_start_i(c: i32) -> bool {
+    return is_unicode_identifier_start(u32.wrap(c))
+}
+
+//@ java/lang/Character.isUnicodeIdentifierPart(C)Z
+pub fn is_unicode_identifier_part_c(c: u16) -> bool {
+    return is_unicode_identifier_part(u32(c))
+}
+
+//@ java/lang/Character.isUnicodeIdentifierPart(I)Z
+pub fn is_unicode_identifier_part_i(c: i32) -> bool {
+    return is_unicode_identifier_part(u32.wrap(c))
+}
+
+//@ java/lang/Character.isIdentifierIgnorable(C)Z
+pub fn is_identifier_ignorable_c(c: u16) -> bool {
+    return is_identifier_ignorable(u32(c))
+}
+
+//@ java/lang/Character.isIdentifierIgnorable(I)Z
+pub fn is_identifier_ignorable_i(c: i32) -> bool {
+    return is_identifier_ignorable(u32.wrap(c))
+}
+
+//@ java/lang/Character.getType(C)I
+pub fn get_type_c(c: u16) -> i32 {
+    return i32.wrap(category(u32(c)))
+}
+
+//@ java/lang/Character.getType(I)I
+pub fn get_type_i(c: i32) -> i32 {
+    return if is_valid_code_point(c) { i32.wrap(category(u32.wrap(c))) } else { 0 }
+}
+
+// Case, one character for one.
+
+//@ java/lang/Character.toUpperCase(C)C
+pub fn to_upper_case_c(c: u16) -> u16 {
+    return u16.wrap(upper(u32(c)))
+}
+
+//@ java/lang/Character.toUpperCase(I)I
+pub fn to_upper_case_i(c: i32) -> i32 {
+    return i32.wrap(upper(u32.wrap(c)))
+}
+
+//@ java/lang/Character.toLowerCase(C)C
+pub fn to_lower_case_c(c: u16) -> u16 {
+    return u16.wrap(lower(u32(c)))
+}
+
+//@ java/lang/Character.toLowerCase(I)I
+pub fn to_lower_case_i(c: i32) -> i32 {
+    return i32.wrap(lower(u32.wrap(c)))
+}
+
+// Only the letters that are two in one, such as Ǆ, and Georgian ones have a title case that isn't
+// their upper case.
+fn title(c: u32) -> u32 {
+    if c >= 0x1C4 and c <= 0x1CC {
+        return (c - 0x1C4) / 3 * 3 + 0x1C5
+    }
+    if c >= 0x1F1 and c <= 0x1F3 {
+        return 0x1F2
+    }
+    if c >= 0x10D0 and c <= 0x10FF {
+        return c
+    }
+    return upper(c)
+}
+
+//@ java/lang/Character.toTitleCase(C)C
+pub fn to_title_case_c(c: u16) -> u16 {
+    return u16.wrap(title(u32(c)))
+}
+
+//@ java/lang/Character.toTitleCase(I)I
+pub fn to_title_case_i(c: i32) -> i32 {
+    return i32.wrap(title(u32.wrap(c)))
+}
+
+// Digits.
+
+// The value of a digit or of a letter from 10, in ASCII, full width or another script, or -1.
+fn digit_value(c: u32) -> i32 {
+    if c >= 0x30 and c <= 0x39 {
+        return i32.wrap(c - 0x30)
+    }
+    let narrow = if c >= 0xFF21 and c <= 0xFF5A { c - 0xFEE0 } else { c }
+    let letter = narrow | 0x20
+    if narrow < 0x80 and letter >= 0x61 and letter <= 0x7A {
+        return i32.wrap(letter - 0x61) + 10
+    }
+    if c < 0x80 or not is_digit(c) {
+        return -1
+    }
+    // Each script's digits are ten in a row, some right after another's.
+    var zero = c
+    while is_digit(zero - 1) {
+        zero -= 1
+    }
+    return i32.wrap((c - zero) % 10)
+}
+
+fn digit(c: u32, radix: i32) -> i32 {
+    let v = digit_value(c)
+    return if radix < 2 or radix > 36 or v >= radix { -1 } else { v }
+}
+
+//@ java/lang/Character.digit(CI)I
+pub fn digit_c(c: u16, radix: i32) -> i32 {
+    return digit(u32(c), radix)
+}
+
+//@ java/lang/Character.digit(II)I
+pub fn digit_i(c: i32, radix: i32) -> i32 {
+    return digit(u32.wrap(c), radix)
+}
+
+//@ java/lang/Character.forDigit(II)C
+pub fn for_digit(v: i32, radix: i32) -> u16 {
+    if radix < 2 or radix > 36 or v < 0 or v >= radix {
+        return 0
+    }
+    return u16.wrap(if v < 10 { 48 + v } else { 87 + v })
+}
+
+fn numeric_value(vm: mut Vm, c: u32) -> i32 ! Thrown {
+    let v = digit_value(c)
+    if v >= 0 {
+        return v
+    }
+    // Fractions, Roman numerals and circled numbers have values the tables don't hold.
+    let kind = category(c)
+    if kind == LETTER_NUMBER or kind == OTHER_NUMBER {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "Character.getNumericValue of U+{c:04X}")
+    }
+    return -1
+}
+
+//@ java/lang/Character.getNumericValue(C)I
+pub fn get_numeric_value_c(vm: mut Vm, c: u16) -> i32 ! Thrown {
+    return try numeric_value(mut vm, u32(c))
+}
+
+//@ java/lang/Character.getNumericValue(I)I
+pub fn get_numeric_value_i(vm: mut Vm, c: i32) -> i32 ! Thrown {
+    return try numeric_value(mut vm, u32.wrap(c))
+}
