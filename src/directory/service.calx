@@ -53,7 +53,7 @@ import directory.public_blobs.{PublicBlobs}
 import directory.admin_mcp
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, empty_profile, event_in, focus_in, forced_in, handover_page_of, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, view_source, wrapped}
+import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, bearer, blob, blob_head, body_json, body_problem, decision_in, details_json, document, empty_profile, event_in, field_refusal, focus_in, forced_in, handover_page_of, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, view_source, wrapped}
 import directory.sessions.{AdminKey, CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
@@ -62,6 +62,7 @@ import directory.webhooks.{ANSWER_MAX, CONNECT_TIMEOUT_MS, EventKind, LIST_MAX, 
 import plugin.directory_featured.{Event, Shelf, ShelfProblem, event_of, shelves_of}
 import plugin.directory_handover.{ForcedReason, Owner}
 import plugin.directory_inspect.{Inspection, inspect_upload}
+import plugin.directory_listing.{field_problem}
 import plugin.directory_mcp.{Result as McpResult, Tool, field, projects, valid_said}
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_store.{CiSource, DECIDED_MAX, DayCounts, DirectoryStore, Download, FEEDBACK_MAX, HandoverPage, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day}
@@ -155,8 +156,11 @@ enum StudioAsk {
 // A draft listing saved as the MCP tools save it, answered as `GET /api/v1/projects` lists it.
 fn save_project(store: DirectoryStore, owner: Owner, id: String, revision: i64, fields: Json) -> McpResult ! StoreError {
     let call = if revision == 0 { Tool.Create(id.copy(), fields.copy()) } else { Tool.Update(id.copy(), revision, fields.copy()) }
-    if let McpResult.Error(code) = try projects(store, owner.copy(), call) {
-        return McpResult.Error(code)
+    match try projects(store, owner.copy(), call) {
+        McpResult.Data(_) => {},
+        McpResult.Error(code) => return McpResult.Error(code),
+        // The ID is the address's here, and the MCP tools' `project`.
+        McpResult.Invalid(problem) => return McpResult.Invalid(if problem.at == "project" { field_problem(String("id"), problem.why) } else { problem.copy() }),
     }
     let rows = try store.studio_projects(owner, id)
     return if rows.is_empty() { McpResult.Error("project_not_found") } else { McpResult.Data(rows[0].copy()) }
@@ -184,7 +188,7 @@ fn studio_store(store: DirectoryStore, ask: own StudioAsk) -> McpResult ! StoreE
 fn studio_answer(key: str, value: own McpResult, loc: Locale) -> Response {
     return match value {
         McpResult.Data(v) => answer(200, wrapped(key, v)),
-        McpResult.Error("invalid_listing") => refusal(400, "bad_request", directory_bad_request(loc)),
+        McpResult.Invalid(problem) => field_refusal(problem, loc),
         McpResult.Error("project_exists_or_limit") => refusal(409, "project_exists", directory_project_exists(loc)),
         McpResult.Error("revision_conflict") => refusal(409, "revision_conflict", directory_revision_conflict(loc)),
         McpResult.Error(_) => refusal(404, "not_found", directory_not_found(loc)),
@@ -2093,7 +2097,7 @@ impl Loop {
             Route.Projects => self.studio(at, StudioAsk.Projects(owner_of(session.account))),
             Route.SaveProject(id) => {
                 let fields = long_body_json(at.req.body, PROJECT_BODY_MAX) else {
-                    self.bad_request(at)
+                    self.send(at, field_refusal(body_problem(PROJECT_BODY_MAX), loc))
                     return
                 }
                 let revision: i64 = match fields.get(String("revision")) ?? Json.Null {
@@ -2102,7 +2106,8 @@ impl Loop {
                     _ => -1,
                 }
                 if revision < 0 {
-                    self.bad_request(at)
+                    let problem = field_problem(String("revision"), String("it isn't a whole number from 1 to 2147483647"))
+                    self.send(at, field_refusal(problem, loc))
                     return
                 }
                 self.studio(at, StudioAsk.Save(owner_of(session.account), id.copy(), revision, fields))
@@ -2110,9 +2115,12 @@ impl Loop {
             Route.RemoveProject(id) => self.studio(at, StudioAsk.Remove(owner_of(session.account), id.copy())),
             Route.Profile => self.studio(at, StudioAsk.Profile(owner_of(session.account))),
             Route.SetProfile => {
-                let profile = profile_in(body_json(at.req.body) ?? Json.Null) else {
-                    self.bad_request(at)
-                    return
+                let profile = match profile_in(body_json(at.req.body) ?? Json.Null) {
+                    ok(p) => p,
+                    err(problem) => {
+                        self.send(at, field_refusal(problem, loc))
+                        return
+                    },
                 }
                 self.studio(at, StudioAsk.SetProfile(owner_of(session.account), profile, now))
             },
