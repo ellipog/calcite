@@ -321,7 +321,7 @@ import world.light.{LightStates}
 import world.lightning.{BoltDue, LightningBolt}
 import world.omen_spawner.{OmenDue, OminousItemSpawner}
 import world.display.{BLOCK_DISPLAY, DISPLAY_UPDATE_INTERVAL, INTERACTION, INTERACTION_UPDATE_INTERVAL, ITEM_DISPLAY, MARKER, PROP_TRACKING_RANGE, Prop as PropEntity, TEXT_DISPLAY, air_state, prop_kind, prop_type}
-import world.custom_entity.{CustomEntity, CustomFacts, CustomSpawn}
+import world.custom_entity.{CustomEntity, CustomFacts, CustomSpawn, body_key}
 import world.dispenser.{dispense_loose, finish_loose, finish_tool, shot_of}
 import world.leash.{Held, LeashStep, center as box_middle, lead_stack, leash_area}
 import world.arrow.{ALLOWED, Arrow, ArrowAttack, ArrowHit, BlockStruck, CREATIVE_ONLY, DISALLOWED, block_reacts_itself, trident_item}
@@ -171975,6 +171975,38 @@ impl Network {
         return "calcite:{self.live_name}"
     }
 
+    // The names of the synced data of the entity `id` in the level `d`, which are kept at the top level
+    // of its NBT beside what its plugin keeps; none where it isn't of a type of `plugin`'s.
+    fn live_own_slots(self, d: usize, id: i32, plugin: u32) -> List<String>? {
+        let held = self.entities[d] else return none
+        let es = held.value else return none
+        let (kind, _) = es.list.live_spawn(id) else return none
+        let entry = self.custom_entry(REGISTRY_ENTITY_TYPE, u32.wrap(kind)) else return none
+        if entry.plugin != plugin { return none }
+        let PluginDef.Entity(def) = entry.def else return none
+        var names = List<String>()
+        for s in def.data { names.push(s.name.copy()) }
+        return some(names)
+    }
+
+    // Keeps `value` on the entity `id` in the level `d` for the plugin `plugin`, whose data is under
+    // `key`: at the top level of an entity of its own, as `addAdditionalSaveData` writes, but for what
+    // every entity saves; and in the custom data of any other.
+    fn live_keep(mut self, d: usize, id: i32, plugin: u32, key: String, value: JavaHashMap<String, Tag>?) -> i32 {
+        let slots = self.live_own_slots(d, id, plugin) else return self.live_touched(d, id, LiveTouch.Kept(key.copy(), if let m = value { some(Tag.Compound(m.copy())) } else { none }))
+        var top = JavaHashMap<String, Tag>()
+        var rest = JavaHashMap<String, Tag>()
+        if let m = value {
+            for (k, v) in m {
+                if slots.contains(k) { continue }
+                if body_key(k) { rest.insert(k.copy(), v.copy()) } else { top.insert(k.copy(), v.copy()) }
+            }
+        }
+        let status = self.live_touched(d, id, LiveTouch.Top(slots, top))
+        if status != STATUS_OK { return status }
+        return self.live_touched(d, id, LiveTouch.Kept(key.copy(), if rest.is_empty() { none } else { some(Tag.Compound(rest)) }))
+    }
+
     fn on_live_entity_kept(self, entity: AbiHandle, out: mut List<u8>) -> i32 {
         let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
         let key = self.live_key()
@@ -171987,7 +172019,15 @@ impl Network {
                     }
                 }
             },
-            LiveFound.Mob(d, id) => kept = self.entities[d]!.value!.list.live_kept(id, key),
+            LiveFound.Mob(d, id) => {
+                kept = self.entities[d]!.value!.list.live_kept(id, key)
+                if let slots = self.live_own_slots(d, id, self.live_plugin) {
+                    var all = JavaHashMap<String, Tag>()
+                    if let Tag.Compound(m) = kept { all = m.copy() }
+                    for (k, v) in self.entities[d]!.value!.list.live_top(id, slots) { all.insert(k.copy(), v.copy()) }
+                    kept = if all.is_empty() { none } else { some(Tag.Compound(all)) }
+                }
+            },
         }
         let v = kept else return STATUS_OK
         return if let ok = v.write_any(mut out) { STATUS_OK } else { STATUS_INTERNAL }
@@ -171995,14 +172035,15 @@ impl Network {
 
     fn on_live_entity_keep(mut self, entity: AbiHandle, nbt: List<u8>) -> i32 {
         let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
-        var value: Tag? = none
+        var value: JavaHashMap<String, Tag>? = none
         if not nbt.is_empty() {
             let m = compound_of(nbt) else return STATUS_BAD_ARGUMENT
-            value = some(Tag.Compound(m))
+            value = some(m)
         }
         let key = self.live_key()
+        let me = self.live_plugin
         let slot = match found {
-            LiveFound.Mob(d, id) => return self.live_touched(d, id, LiveTouch.Kept(key, value)),
+            LiveFound.Mob(d, id) => return self.live_keep(d, id, me, key, value),
             LiveFound.Player(s) => s,
         }
         let held = mut self.connections[slot] else return STATUS_STALE_HANDLE
@@ -172010,7 +172051,7 @@ impl Network {
         var all = c.player.data.copy() ?? JavaHashMap<String, Tag>()
         var data = JavaHashMap<String, Tag>()
         if let Tag.Compound(was) = all.find("data") { data = was.copy() }
-        if let v = value { data.insert(key, v) } else { _ = data.remove(key) }
+        if let v = value { data.insert(key, Tag.Compound(v)) } else { _ = data.remove(key) }
         if data.is_empty() { _ = all.remove("data") } else { all.insert(String("data"), Tag.Compound(data)) }
         c.player.data = some(all)
         return STATUS_OK
@@ -173301,7 +173342,7 @@ impl Network {
             let kept = compound_of(answer) else continue
             var key = String()
             if let dr = self.driver.value { key = "calcite:{dr.host.plugins[usize(plugin)].manifest.id}" }
-            _ = self.live_touched(d, id, LiveTouch.Kept(key, some(Tag.Compound(kept))))
+            _ = self.live_keep(d, id, plugin, key, some(kept))
         }
     }
 

@@ -3283,9 +3283,17 @@ CALCITE_V1_IMPORT("live_entity_set") int32_t calcite_v1_live_entity_set(uint64_t
 CALCITE_V1_IMPORT("live_entity_read") int32_t calcite_v1_live_entity_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 /* Merges data into an entity's, as `/data merge entity` does. (ID 287) */
 CALCITE_V1_IMPORT("live_entity_write") int32_t calcite_v1_live_entity_write(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
-/* What the plugin keeps on an entity. (ID 288) */
+/* What the plugin keeps on an entity. For an entity of a type of its own that's what's at the top
+ * level of the entity's NBT, from `/summon`, structures and saved chunks too, but for what every
+ * entity saves and the values of its synced data. (ID 288)
+ */
 CALCITE_V1_IMPORT("live_entity_kept") int32_t calcite_v1_live_entity_kept(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
-/* Keeps data of the plugin's own on an entity. It's saved with the entity. (ID 289) */
+/* Keeps data of the plugin's own on an entity. It's saved with the entity: at the top level of its
+ * NBT where it's of a type of the plugin's own, and under `calcite:` and the plugin's ID in its
+ * custom data, `data`, otherwise. In an entity of its own, keys every entity saves go under `data`
+ * too, and those named like its synced data are left out, as `live_entity_slot` sets them. (ID
+ * 289)
+ */
 CALCITE_V1_IMPORT("live_entity_keep") int32_t calcite_v1_live_entity_keep(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
 /* What a client gets of an entity of the plugin's type as it starts to see it, after the entity's
  * own packets, from now on. It isn't saved. Players near a new entity see it as

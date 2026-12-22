@@ -831,7 +831,7 @@ Returns 0 on success.
 
 ## live_entity_kept
 
-What the plugin keeps on an entity.
+What the plugin keeps on an entity. For an entity of a type of its own that's what's at the top level of the entity's NBT, from `/summon`, structures and saved chunks too, but for what every entity saves and the values of its synced data.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -849,7 +849,7 @@ Result: `bytes`. The nameless binary NBT compound `live_entity_keep` set, or not
 
 ## live_entity_keep
 
-Keeps data of the plugin's own on an entity. It's saved with the entity.
+Keeps data of the plugin's own on an entity. It's saved with the entity: at the top level of its NBT where it's of a type of the plugin's own, and under `calcite:` and the plugin's ID in its custom data, `data`, otherwise. In an entity of its own, keys every entity saves go under `data` too, and those named like its synced data are left out, as `live_entity_slot` sets them.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
