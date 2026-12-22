@@ -4,7 +4,9 @@ module test.play_hostile_packs
 
 import protocol.wire.{Writer}
 import std.crypto.{RsaKey}
-import test.support.hostile.{Vanilla, answer_fast, barter_emptied, hooks_redirect, load_vanilla_data, named, one_player, sharpness_experience, stopped, ticked_answer, use_item, with_enchantment_effect}
+import test.support.hostile.{Vanilla, answer_fast, barter_emptied, entity_tagged, hooks_redirect, load_vanilla_data, named, one_player, sharpness_experience, stopped, ticked_answer, use_item, with_enchantment_effect}
+import world.entities.{Entities, materialize_deferred_entity_tags}
+import world.thrown.{ThrownItem, snowball_item}
 
 pub fn main() {
     let v = load_vanilla_data()
@@ -14,6 +16,10 @@ pub fn main() {
     credit_elsewhere(v, rsa)
     rose_warded(v, rsa)
     blast_hook_link(v, rsa)
+    snowball_snapshot()
+    snowball_flight(v, rsa)
+    snowball_hits(v, rsa, false)
+    snowball_hits(entity_tagged(v, "minecraft:redirectable_projectile", "minecraft:snowball"), rsa, true)
     println("ok")
 }
 
@@ -200,4 +206,100 @@ fn blast_hook_link(v: Vanilla, rsa: RsaKey) {
     assert(hooks.contains("failed"), "the bomber's rod didn't reel in the hook the blast made theirs: {hooks}")
     stopped(mut rig)
     println("ok blast hook link")
+}
+
+fn snowball_snapshot() {
+    var list = Entities.new()
+    list.add_thrown(ThrownItem.snowball_thrown(1, 42, 0.5, 64.0, 0.5, (1i64, 2i64), snowball_item()))
+    var expected = List<u8>()
+    list.saved(1).write_unnamed(mut expected)
+    let snap = list.journal_deferred_item(1)!
+    var ball = list.lend_thrown(1)!
+    ball.body.y += 1.0
+    ball.body.passengers.push(2)
+    list.give_back_thrown(ball)
+    var rider = ThrownItem.snowball_thrown(2, 43, 0.5, 65.0, 0.5, (1i64, 2i64), snowball_item())
+    rider.body.vehicle = some(1)
+    list.add_thrown(rider)
+    list.add_thrown(ThrownItem.hook_cast(3, 44, 0.5, 64.0, 0.5, 0.0f32, 0.0f32, (1i64, 2i64), 0, 0))
+    assert(list.journal_deferred_item(2) == none, "passenger saved twice")
+    assert(list.journal_deferred_item(3) == none, "fishing hook saved")
+    list.saved(1).write_unnamed(mut expected)
+    var actual = List<u8>()
+    let tags = materialize_deferred_entity_tags([snap, list.journal_deferred_item(1)!])
+    tags[0].write_unnamed(mut actual)
+    tags[1].write_unnamed(mut actual)
+    assert(actual == expected, "journal changed the snapshot or its passenger tree")
+}
+
+// The second snowball passes through the first unless the pack makes it a target.
+fn snowball_hits(v: Vanilla, rsa: RsaKey, tagged: bool) {
+    let (made, c) = one_player(v, rsa, "snowball-hits-{tagged}", String("Thrower"))
+    var rig = made
+    rig.console(String("tp Thrower 0.5 -60 0.5"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console_fast(String("summon snowball 4.5 -55 3.5 \{NoGravity:1b\}"))
+    rig.console_fast(String("summon snowball 2.5 -55 3.5 \{NoGravity:1b,Motion:[1.5d,0d,0d]\}"))
+    rig.tick_n(3)
+    let balls = answer_fast(mut rig, String("execute if entity @e[type=snowball]"))
+    let count = if tagged { 1 } else { 2 }
+    assert(balls.contains("Count: {count}"), "snowball collision with redirectable={tagged}: {balls}")
+    if not tagged {
+        // Cross the single-byte frame limit and move the cow to a new slot on compaction.
+        rig.clients[c].listening = true
+        for _ in 0..168 {
+            rig.console_fast("summon snowball 10 -55 10 \{Tags:[filler]\}")
+        }
+        rig.tick()
+        var metadata = 0
+        for name in rig.clients[c].heard {
+            if name == "set_entity_data" { metadata += 1 }
+        }
+        assert(metadata == 168, "expected one item metadata packet per snowball, got {metadata}")
+        rig.console_fast("summon cow 4.5 -56 6.5 \{NoAI:1b,NoGravity:1b\}")
+        rig.console_fast("kill @e[tag=filler,limit=140]")
+        rig.tick()
+        var removals = 0
+        for name in rig.clients[c].heard {
+            if name == "remove_entities" { removals += 1 }
+        }
+        assert(removals > 1 and removals < 140, "expected batched removal, got {removals} packets")
+        var removed = List<i32>()
+        for (id, event) in rig.clients[c].entity_events {
+            if event == none {
+                assert(not removed.contains(id), "duplicate removal of {id}")
+                removed.push(id)
+            }
+        }
+        assert(removed.len() == 140, "missing snowball removals: {removed}")
+        rig.console_fast("summon snowball 2.5 -55 6.5 \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+        let before = answer_fast(mut rig, String("execute if entity @e[type=snowball]"))
+        assert(before.contains("Count: 31"), "unexpected number of snowballs before impact: {before}")
+        rig.tick_n(3)
+        let after = answer_fast(mut rig, String("execute if entity @e[type=snowball]"))
+        assert(after.contains("Count: 30"), "snowball missed the cow after section compaction: {after}")
+    }
+    stopped(mut rig)
+}
+
+// A tracked snowball flies for more than one update interval before its box reaches a portal.
+fn snowball_flight(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("snowball-flight"), String("Watcher"), true)
+    var rig = made
+    rig.console("tp Watcher 3.5 -60 3.5")
+    rig.accept_pending(c)
+    rig.console("execute in minecraft:the_nether run forceload add -16 -16 16 16")
+    rig.tick()
+    rig.console("fill -1 -58 0 2 -54 0 minecraft:obsidian")
+    rig.console("fill 0 -57 0 1 -55 0 minecraft:nether_portal[axis=x]")
+    rig.clients[c].listening = true
+    rig.console("summon snowball 0.5 -56.5 8.5 \{NoGravity:1b,Motion:[0d,0d,-0.5d]\}")
+    rig.tick_n(13)
+    let heard = rig.clients[c].heard.copy()
+    assert(heard.contains(String("move_entity_pos")) or heard.contains(String("move_entity_pos_rot")), "no movement update for the snowball: {heard}")
+    rig.tick_n(8)
+    let arrived = answer_fast(mut rig, String("execute in minecraft:the_nether if entity @e[type=snowball,distance=..256]"))
+    assert(arrived.contains("Count: 1"), "the snowball missed the portal: {arrived}")
+    stopped(mut rig)
 }
