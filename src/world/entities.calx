@@ -2017,6 +2017,18 @@ impl Span {
     }
 }
 
+// All those the mob `a`'s goals may look among, and whether the level has mobs of the species `s`
+// or ones it hasn't sorted yet, as `Mob.look_about` asks for them (CAL-2684).
+fn find_prey_of(es: mut Entities, a: Mob, lf: LivingFacts, players: List<Follower>) -> List<Shared<Follower>> {
+    es.not_lent(a.living.body.id)
+    return es.prey_found(a, lf, players, false)
+}
+
+fn has_species_of(es: Entities, s: i32) -> bool {
+    es.not_lent(-1)
+    return es.species_here.any(|k| k == s or k == UNSORTED)
+}
+
 // The other entities `e` names by ID or UUID, as the census before the split tick's turns reads
 // them (CAL-2305).
 fn entity_refs_into(e: Entity, r: mut EntityRefs) {
@@ -2465,6 +2477,7 @@ pub struct Entities {
     cut_chunks_saved: Map<i64, List<i64>?> = Map<i64, List<i64>?>()
     /// Whether `CALCITE_CHECK_ENTITIES` verification against a deep-copy oracle is enabled.
     pub check_entities: bool = false
+    prey_early: bool = false
     check_entities_init: bool = false
     oracle: Box<EntityOracle>? = none
     /// Test-only switches for single-barrier negative controls, live-remote control, and eager-copy reference mode.
@@ -3866,6 +3879,12 @@ impl Entities {
         return k
     }
 
+    /// Test-only: whether all those a mob's goals may look among are found as its tick begins, not as one
+    /// looks, to hold the two against each other (CAL-2684).
+    pub fn find_prey_early(mut self, on: bool) {
+        self.prey_early = on
+    }
+
     // Whether a read of the row `i` finds it as the cut held it, not its live row.
     fn reads_cut(self, i: usize) -> bool {
         return not self.commanding and ((self.at.reader != none and self.running != some(self.home[i])) or self.shot_cause == some(i))
@@ -4521,7 +4540,7 @@ impl Entities {
         }
         if let Entity.Mob(__mb13) = mut row.value {
             let a = mut __mb13.value else panic("empty mob")
-            if self.prepare_mob(mut a, true, false, lf, f, blocks, items, players) != none {
+            if self.prepare_mob(mut a, true, false, lf, f, blocks, items, players, true) != none {
                 panic("unready mob turn")
             }
         } else {
@@ -14847,7 +14866,7 @@ impl Entities {
     /// (`client_landed`), farmland trample draws, `fall_hurt` (`causeFallDamage`'s hurt), and
     /// `clientVehicleIsFloating`. Returns whether it floats and its position after landing.
     pub fn take_wake_ctx<B>(mut self, leave_bed: WakeBedWriter<B, Entities>?) -> WakeCtx<B, Entities> {
-        return WakeCtx<B, Entities> { cache: self.path_types.take()!, destroy_on_leave: true, leave_bed }
+        return WakeCtx<B, Entities> { cache: self.path_types.take()!, destroy_on_leave: true, leave_bed, find_prey: some(find_prey_of), has_species: some(has_species_of) }
     }
 
     pub fn steered_land<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, id: i32, delta: (f64, f64, f64), ground: bool, dy_last: f64, rests: bool, allow_flight: bool, fast_lava: bool, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) -> (bool, (f64, f64, f64)) {
@@ -27094,7 +27113,11 @@ impl Entities {
                         MobStage.Used(bred) => self.tick_mob_used_in(mut a, bred, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
                         MobStage.AfterUnderwater((was_alive, bred)) => self.tick_mob_after_underwater_in(mut a, was_alive, bred, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
                         MobStage.AfterBase(bred) => self.tick_mob_after_base_in(mut a, bred, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
-                        MobStage.On(bred) => self.tick_mob_on_in(mut a, bred, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
+                        MobStage.On(bred) => {
+                            // Those its spear met may have hurt it back or died since (CAL-2684).
+                            self.start_prey(mut a, lf, players, false)
+                            self.tick_mob_on_in(mut a, bred, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed)
+                        },
                         MobStage.Thinking(bred) => self.tick_mob_thinking_in(mut a, bred, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
                         MobStage.FoxAfter((bred, villages, crossbows)) => self.tick_mob_fox_after_in(mut a, bred, villages, crossbows, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
                         MobStage.Rest((entered, bred)) => self.tick_mob_rest_in(mut a, entered, bred, false, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
@@ -27800,7 +27823,7 @@ impl Entities {
         return if has_best { some(best) } else { none }
     }
 
-    fn prepare_mob<B: EntityTicking + MobLight, W: Wearing>(mut self, a: mut Mob, ticks: bool, after_despawn: bool, lf: LivingFacts, f: Facts, blocks: B, items: W, players: List<Follower>) -> MobPause? {
+    fn prepare_mob<B: EntityTicking + MobLight, W: Wearing>(mut self, a: mut Mob, ticks: bool, after_despawn: bool, lf: LivingFacts, f: Facts, blocks: B, items: W, players: List<Follower>, on_worker: bool = false) -> MobPause? {
         let id = a.living.body.id
         if not after_despawn {
             var is_taping = false
@@ -27885,40 +27908,7 @@ impl Entities {
             a.living.body.steered_motion = none
             a.living.body.steerer_known = none
             a.owner_target = none
-            if a.wants_prey() and (not a.no_ai() or a.species == PUFFERFISH or a.species == TRADER_LLAMA or a.species == WITHER_BOSS) {
-                a.prey = self.prey_near(a, lf)
-                if let wanted = a.target {
-                    if not self.at.contains(wanted) and not players.any(|q| q.id == wanted) and not a.prey.any(|q| q.value.id == wanted) {
-                        for p in self.away {
-                            if p.id == wanted {
-                                a.prey.push(Shared(p.copy()))
-                            }
-                        }
-                    }
-                }
-                if let wanted = a.defended() {
-                    if not self.at.contains(wanted) and not players.any(|q| q.id == wanted) and not a.prey.any(|q| q.value.id == wanted) {
-                        for p in self.away {
-                            if p.id == wanted {
-                                a.prey.push(Shared(p.copy()))
-                            }
-                        }
-                    }
-                }
-                if squid_kind(a.species) {
-                    if let who = a.living.hurt_by_mob {
-                        if not players.any(|q| q.uuid == some(who)) and not a.prey.any(|q| q.value.uuid == some(who)) {
-                            for p in self.away {
-                                if p.uuid == some(who) {
-                                    a.prey.push(Shared(p.copy()))
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if not a.prey.is_empty() {
-                a.prey.clear()
-            }
+            self.start_prey(mut a, lf, players, on_worker)
             a.mob_griefing = self.mob_griefing
             a.ominous_layers = self.ominous_layers
             a.tnt_explodes = self.tnt_explodes
@@ -28110,52 +28100,7 @@ impl Entities {
                 }
             }
         }
-        if a.wants_prey() and (not a.no_ai() or a.species == PUFFERFISH or a.species == TRADER_LLAMA or a.species == WITHER_BOSS) {
-            a.prey = self.prey_near(a, lf)
-            if let o = a.owner_in(players) {
-                for foe in [o.hurt_by, o.hurt_mob] {
-                    let wanted = foe else continue
-                    if wanted == id or not self.at.contains(wanted) or a.prey.any(|p| p.value.id == wanted) {
-                        continue
-                    }
-                    let slot = self.stores[self.source(self.at[wanted])].rows[self.offset[self.at[wanted]]] else continue
-                    let Entity.Mob(__mb351) = slot.value else continue
-                    let m2 = __mb351.value else panic("empty mob")
-                    a.prey.push(Shared(self.mob_follower(m2)))
-                }
-            }
-            if let wanted = a.target {
-                if not self.at.contains(wanted) and not players.any(|q| q.id == wanted) and not a.prey.any(|q| q.value.id == wanted) {
-                    for p in self.away {
-                        if p.id == wanted {
-                            a.prey.push(Shared(p.copy()))
-                        }
-                    }
-                }
-            }
-            if let wanted = a.defended() {
-                if not self.at.contains(wanted) and not players.any(|q| q.id == wanted) and not a.prey.any(|q| q.value.id == wanted) {
-                    for p in self.away {
-                        if p.id == wanted {
-                            a.prey.push(Shared(p.copy()))
-                        }
-                    }
-                }
-            }
-            if squid_kind(a.species) {
-                if let who = a.living.hurt_by_mob {
-                    if not players.any(|q| q.uuid == some(who)) and not a.prey.any(|q| q.value.uuid == some(who)) {
-                        for p in self.away {
-                            if p.uuid == some(who) {
-                                a.prey.push(Shared(p.copy()))
-                            }
-                        }
-                    }
-                }
-            }
-        } else if not a.prey.is_empty() {
-            a.prey.clear()
-        }
+        self.start_prey(mut a, lf, players, on_worker)
         if a.species == WITHER_BOSS {
             let b = a.living.body.bounding_box()
             let grown = Aabb { min_x: b.min_x - 20.0, min_y: b.min_y - 8.0, min_z: b.min_z - 20.0, max_x: b.max_x + 20.0, max_y: b.max_y + 8.0, max_z: b.max_z + 20.0 }
@@ -28330,7 +28275,8 @@ impl Entities {
 
     // Stage 3: `base_tick_rest`, `tick_used`, and spear stabs in place on `a: mut Mob`.
     fn tick_mob_after_base_in<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, bred_before: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) -> MobPause {
-        if self.stores[0].worker and (a.last_hurt_mob != none or a.stab_due != none) {
+        // A spear's use meets others, whom a turn lent to a worker doesn't have (CAL-2684).
+        if self.stores[0].worker and (a.last_hurt_mob != none or a.stab_due != none or (a.living.using_item() and a.living.use_kinetic != none)) {
             return MobPause.NeedsBase(bred_before)
         }
         let id = a.living.body.id
@@ -28348,7 +28294,7 @@ impl Entities {
         if a.living.body.vehicle != none and a.living.using_item() and items.equipment_limit() != none {
             depth = self.passenger_depth(a.living.body.vehicle)
         }
-        var wake_ctx = WakeCtx<B, Entities> { cache: self.path_types.take()!, destroy_on_leave: true, leave_bed }
+        var wake_ctx = self.take_wake_ctx(leave_bed)
         a.tick_using_on(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut self, mut wake_ctx, depth)
         self.path_types = some(wake_ctx.cache)
         self.level_random = a.level_random.take()
@@ -28497,11 +28443,9 @@ impl Entities {
             a.fox_finish_dismount_teleport(pending.value.copy(), lf, f, m, blocks, items, min_y, players, mut sounds)
             self.fox_near(mut a, players)
         }
-        let entered = if let cache = mut self.path_types {
-            a.tick_thinking_after_fox(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds)
-        } else {
-            panic("path cache is lent")
-        }
+        var wake_ctx = self.take_wake_ctx(leave_bed)
+        let entered = a.tick_thinking_after_fox(lf, f, m, blocks, items, mut self, mut wake_ctx, players, min_y, mut sounds)
+        self.path_types = some(wake_ctx.cache)
         return self.tick_mob_thinking_tail_in(mut a, entered, bred_now, villages, crossbows, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed)
     }
 
@@ -28885,7 +28829,7 @@ impl Entities {
         if a.species == COPPER_GOLEM and items.equipment_limit() != none {
             a.transport_depth = self.passenger_depth(a.living.body.vehicle)
         }
-        var wake_ctx = WakeCtx<B, Entities> { cache: self.path_types.take()!, destroy_on_leave: true, leave_bed }
+        var wake_ctx = self.take_wake_ctx(leave_bed)
         let stopped = a.tick_rest(entered, lf, f, m, t, mut blocks, items, players, min_y, fast_lava, mut sounds, mut self, mut wake_ctx)
         self.path_types = some(wake_ctx.cache)
         self.sensor_range = a.sensor_range
@@ -28949,6 +28893,10 @@ impl Entities {
         // IronGolem.doPush can still select a nearby mob before updatePersistentAnger.
         if a.species != IRON_GOLEM {
             a.prey.clear()
+        }
+        a.prey_waits = false
+        if a.prey_first != none {
+            a.prey_first = none
         }
         let alert = a.alerted
         a.alerted = none
@@ -30080,11 +30028,88 @@ impl Entities {
         return some(self.kin_of_mob(l, o, a.living.body.id, a.living.alive()))
     }
 
+    // A mob's turn lent to a worker has only itself there, so nothing in it may look for others.
+    fn not_lent(self, id: i32) {
+        if self.stores[0].worker {
+            panic("the mob {id} looks for others in a turn lent to a worker")
+        }
+    }
+
+    // Those the mob `a`'s goals may look among as its tick begins: all of them, or only those it
+    // already has to do with where the rest can wait till one looks, `Mob.look_about` (CAL-2684).
+    // One `on_worker` can't look then, but needn't in a tick its goals only go on in.
+    fn start_prey(mut self, a: mut Mob, lf: LivingFacts, players: List<Follower>, on_worker: bool) {
+        a.prey_first = none
+        if not a.wants_prey() or (a.no_ai() and a.species != PUFFERFISH and a.species != TRADER_LLAMA and a.species != WITHER_BOSS) {
+            a.prey_waits = false
+            if not a.prey.is_empty() {
+                a.prey.clear()
+            }
+            return
+        }
+        a.prey_waits = not self.prey_early and a.prey_may_wait() and not (on_worker and a.goals_start_next())
+        a.prey = self.prey_found(a, lf, players, a.prey_waits)
+        if a.prey_waits and self.check_entities {
+            a.prey_first = some((a.living.body.bounding_box(), self.prey_found(a, lf, players, false).map(|p| p.value.id)))
+        }
+    }
+
+    // Those the mob `a` may take up as `prey_near` finds them, then those of its level and others
+    // it already has to do with that aren't among them; only those it has to do with where `held`.
+    fn prey_found(mut self, a: Mob, lf: LivingFacts, players: List<Follower>, held: bool) -> List<Shared<Follower>> {
+        let id = a.living.body.id
+        var prey = self.prey_near(a, lf, held)
+        // A tame one's owner's foes are looked for with the rest, seen as those are.
+        if not held {
+            if let o = a.owner_in(players) {
+                for foe in [o.hurt_by, o.hurt_mob] {
+                    let wanted = foe else continue
+                    if wanted == id or not self.at.contains(wanted) or prey.any(|p| p.value.id == wanted) {
+                        continue
+                    }
+                    let slot = self.stores[self.source(self.at[wanted])].rows[self.offset[self.at[wanted]]] else continue
+                    let Entity.Mob(__mb351) = slot.value else continue
+                    let m2 = __mb351.value else panic("empty mob")
+                    prey.push(Shared(self.mob_follower(m2)))
+                }
+            }
+        }
+        if let wanted = a.target {
+            self.push_away(wanted, players, mut prey)
+        }
+        if let wanted = a.defended() {
+            self.push_away(wanted, players, mut prey)
+        }
+        if squid_kind(a.species) {
+            if let who = a.living.hurt_by_mob {
+                if not players.any(|q| q.uuid == some(who)) and not prey.any(|q| q.value.uuid == some(who)) {
+                    for p in self.away {
+                        if p.uuid == some(who) {
+                            prey.push(Shared(p.copy()))
+                        }
+                    }
+                }
+            }
+        }
+        return prey
+    }
+
+    // Adds the entity `wanted` of another level to `prey`, where it's neither here nor there yet.
+    fn push_away(self, wanted: i32, players: List<Follower>, prey: mut List<Shared<Follower>>) {
+        if not self.at.contains(wanted) and not players.any(|q| q.id == wanted) and not prey.any(|q| q.value.id == wanted) {
+            for p in self.away {
+                if p.id == wanted {
+                    prey.push(Shared(p.copy()))
+                }
+            }
+        }
+    }
+
     // The IDs `prey_near` gives the mob `a`, in the order it gives them, `wide` its box grown by
     // its reach. `found` goes through the sections in the ascending order of their keys, and in
     // each in the order its entities came, so going through only those that hold a species `a` may
     // want or a mob it already has to do with, in that order, finds the same ones (CAL-2665).
-    fn prey_ids(self, a: Mob, wide: Aabb) -> List<i32> {
+    fn prey_ids(self, a: Mob, wide: Aabb, lf: LivingFacts, held: bool) -> List<i32> {
         let me = a.living.body.id
         let hurt_uuid = a.living.hurt_by_mob
         // Those kept whatever their species, where they're in reach.
@@ -30108,7 +30133,7 @@ impl Entities {
             kept.push(id)
         }
         var ids = List<i32>()
-        self.push_prey_in(a, wide, kept, mut ids)
+        self.push_prey_in(a, wide, kept, lf, held, mut ids)
         if let t = a.target {
             if t != me and self.at.contains(t) and not ids.contains(t) {
                 ids.push(t)
@@ -30171,9 +30196,12 @@ impl Entities {
         return if o.living.body.uuid == who { some(o.living.body.id) } else { none }
     }
 
-    // Adds to `ids` the mobs other than `a` whose boxes meet `wide`, of a species it may want or
-    // among `kept`, as `found` finds them and in its order.
-    fn push_prey_in(self, a: Mob, wide: Aabb, kept: List<i32>, ids: mut List<i32>) {
+    // Adds to `ids` the mobs other than `a` whose boxes meet `wide`, of a species it may want
+    // unless `held`, or among `kept`, as `found` finds them and in its order.
+    fn push_prey_in(self, a: Mob, wide: Aabb, kept: List<i32>, lf: LivingFacts, held: bool, ids: mut List<i32>) {
+        if held and kept.is_empty() {
+            return
+        }
         let reach = SectionSpan {
             x0: section(wide.min_x - 2.0),
             y0: section(wide.min_y - 4.0),
@@ -30185,7 +30213,7 @@ impl Entities {
         var wanted = List<usize>()
         var listed = 0i64
         for species in self.species_here {
-            if species == UNSORTED or a.prey_wants_species(species) {
+            if not held and (species == UNSORTED or a.prey_wants_species(species, lf)) {
                 let s = usize.wrap(species)
                 wanted.push(s)
                 listed += i64.wrap(self.species_sections[s].counts.len())
@@ -30243,7 +30271,7 @@ impl Entities {
                     continue
                 }
                 let named = kept.contains(id)
-                if not named and species != UNSORTED and not a.prey_wants_species(species) {
+                if not named and (held or (species != UNSORTED and not a.prey_wants_species(species, lf))) {
                     continue
                 }
                 if has_thrown and self.thrown_off.contains(id) {
@@ -30266,7 +30294,7 @@ impl Entities {
                 let slot = self.stores[self.source(row)].rows[self.offset[row]] else continue
                 let Entity.Mob(boxed) = slot.value else continue
                 let o = boxed.value else panic("empty mob")
-                if (in_box or mob_intersects(o.living.body, wide)) and (named or a.prey_wants_species(o.species)) {
+                if (in_box or mob_intersects(o.living.body, wide)) and (named or a.prey_wants_species(o.species, lf)) {
                     ids.push(id)
                 }
             }
@@ -30278,7 +30306,8 @@ impl Entities {
     // each way, as `found` finds them, the level's order, which `getEntitiesOfClass` has; then its
     // target and the mob that hurt it wherever they are in the level, as vanilla holds them, which
     // a target goal may keep or take up out of that reach.
-    pub fn prey_near(mut self, a: Mob, lf: LivingFacts) -> List<Shared<Follower>> {
+    // Only those it already has to do with where `held` (CAL-2684).
+    pub fn prey_near(mut self, a: Mob, lf: LivingFacts, held: bool = false) -> List<Shared<Follower>> {
         // An evoker's as far as 16 off, for the vexes it counts and the sheep it may turn red
         // (CAL-200); a wolf's as far as 24, for the llamas it flees, `WolfAvoidEntityGoal`
         // (CAL-201); a fox's as far as 32, for the one who hurt whom it trusts, as far as its
@@ -30290,12 +30319,13 @@ impl Entities {
         let b = a.living.body.bounding_box()
         let wide = Aabb { min_x: b.min_x - r, min_y: b.min_y - r, min_z: b.min_z - r, max_x: b.max_x + r, max_y: b.max_y + r, max_z: b.max_z + r }
         let me = a.living.body.id
-        var ids = self.prey_ids(a, wide)
+        var ids = self.prey_ids(a, wide, lf, held)
         // A pufferfish's armor stands too, which puff it up, `PufferfishPuffGoal` (CAL-201), and a
         // fox's, which alert it, `FoxAlertableEntitiesSelector` (CAL-311): one seen, not invisible,
         // and no marker, `canBeSeenByAnyone`, else as one dead; one a mob may see as an enemy where
         // it's seen and not invulnerable too, `canBeSeenAsEnemy`.
-        if a.species == PUFFERFISH or a.species == FOX {
+        if held {
+        } else if a.species == PUFFERFISH or a.species == FOX {
             for id in self.found(wide, me, 4) {
                 if not ids.contains(id) {
                     ids.push(id)
@@ -30318,7 +30348,9 @@ impl Entities {
                 }
             }
         }
-        if ids.is_empty() {
+        // One may have itself as its target, as a witch told to take up what another raider did.
+        let itself = a.target == some(me) or a.ranged_target() == some(me)
+        if ids.is_empty() and not itself {
             return List<Shared<Follower>>()
         }
         var out = List<Shared<Follower>>()
@@ -30328,7 +30360,7 @@ impl Entities {
                 out.push(p)
             }
         }
-        if a.target == some(me) or a.ranged_target() == some(me) {
+        if itself {
             var self_p = self.mob_follower(a)
             if let l = lf.loot.copy() {
                 if wears_any(a.living.equipment) {
@@ -31397,7 +31429,7 @@ impl Entities {
             }
             if not player {
                 if species == IRON_GOLEM {
-                    self.golem_push(id, other, players)
+                    self.golem_push(id, other, lf, players)
                 }
                 if let start = self.push_origin(id) {
                     if let oidx = self.at.get(other) {
@@ -31607,7 +31639,7 @@ impl Entities {
 
     // An iron golem's `doPush` of the mob `other` (CAL-201): an enemy but a creeper taken up as its
     // target 1 in 20, drawn, `setTarget`.
-    fn golem_push(mut self, id: i32, other: i32, players: List<Follower>) {
+    fn golem_push(mut self, id: i32, other: i32, lf: LivingFacts, players: List<Follower>) {
         let idx = self.at.get(id) else return
         let is_golem = match self.stores[self.source(idx)].rows[self.offset[idx]] {
             some(eb) => match eb.value! {
@@ -31636,9 +31668,16 @@ impl Entities {
         if not target_enemy {
             return
         }
+        // Its goals may not have looked for it this tick (CAL-2684).
+        let pushed = self.seen_as(other, lf)
         var gbx = self.lend_mob_box(id) else return
         if let Entity.Mob(__mb414) = mut gbx.value {
             let g = mut __mb414.value else panic("empty mob")
+            if let p = pushed {
+                if not g.prey.any(|q| q.value.id == other) {
+                    g.prey.push(p)
+                }
+            }
             g.golem_pushed(other, players)
         }
         self.give_back_mob_box(gbx)
@@ -38530,6 +38569,11 @@ pub fn run_iso_mob_lane<B: CollisionBlocks + MobLight + NavLevel + Rain + Wardin
                         a.owner_target = none
                         if not a.prey.is_empty() {
                             a.prey.clear()
+                        }
+                        // Nothing here finds a mob others, so none may be left to look for (CAL-2684).
+                        a.prey_waits = false
+                        if a.prey_first != none {
+                            a.prey_first = none
                         }
                         a.mob_griefing = cfg.mob_griefing
                         a.ominous_layers = cfg.ominous_layers
