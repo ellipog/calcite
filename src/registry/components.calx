@@ -428,6 +428,12 @@ impl ItemCodecs {
         self.codecs.patch_keys = Shared(read_patch_keys(self.registries.value))
     }
 
+    /// Whether `bind_defaults` read the item `item_id`'s own default components, by its whole ID,
+    /// so a tick may ask for them.
+    pub fn defaults_kept(self, item_id: String) -> bool {
+        return self.codecs.item_defaults.value.contains(item_id)
+    }
+
     // The default component `name` of the item `item_id`, both whole IDs, where `bind_defaults`
     // has read the shared ones and what each item's patch names, and the item's patch neither
     // names it nor takes it away: the shared one, or none where none is shared, as
@@ -1349,6 +1355,9 @@ impl ItemCodecs {
     /// wears. Unlike `has_enchantment_effect`, this returns `false` for unit or non-list
     /// components such as `minecraft:prevent_armor_change`.
     pub fn has_enchantment_effects(self, stack: Tag, component: str) -> bool {
+        if self.plainly_unenchanted(stack) {
+            return false
+        }
         let found = self.component(stack, String("minecraft:enchantments")) else return false
         let Tag.Compound(levels) = found else return false
         if levels.is_empty() {
@@ -1372,6 +1381,36 @@ impl ItemCodecs {
             }
         }
         return false
+    }
+
+    // Whether `stack` has no enchantments, told where neither it nor its item says anything of
+    // them, as most of what a mob holds, without copying any of it (CAL-2665); false where that
+    // doesn't tell.
+    fn plainly_unenchanted(self, stack: Tag) -> bool {
+        let Tag.Compound(m) = stack else return true
+        if let given = m.find("components") {
+            if let Tag.Compound(patch) = given {
+                if patch.contains("minecraft:enchantments") {
+                    return false
+                }
+            }
+        }
+        let named = m.find("id") else return true
+        let Tag.Str(name) = named else return true
+        if self.codecs.item_defaults.value.contains(name) {
+            return false
+        }
+        let read = self.codecs.shared_defaults else return false
+        let Tag.Compound(shared) = read.value else return false
+        let keys = self.codecs.patch_keys.value.find(name) else return false
+        for k in keys {
+            if k == "minecraft:enchantments" {
+                return false
+            }
+        }
+        let all = shared.find("minecraft:enchantments") else return true
+        let Tag.Compound(levels) = all else return true
+        return levels.is_empty()
     }
 
     /// The world's jukebox songs, `JukeboxSong` (CAL-143): each in the `jukebox_song` registry,
@@ -1482,33 +1521,24 @@ impl ItemCodecs {
     /// none where its patch takes it away, or else its item's.
     pub fn component(self, stack: Tag, name: String) -> Tag? {
         let Tag.Compound(m) = stack else return none
-        if m.contains(String("components")) {
-            match m[String("components")] {
-                Tag.Compound(patch) => {
-                    if patch.contains(name.copy()) {
-                        return some(patch[name.copy()].copy())
-                    }
-                    if patch.contains("!{name}") {
-                        return none
-                    }
-                },
-                _ => {},
+        if let held = m.find("components") {
+            if let Tag.Compound(patch) = held {
+                if let own_one = patch.find(name) {
+                    return some(own_one.copy())
+                }
+                if not patch.is_empty() and patch.contains("!{name}") {
+                    return none
+                }
             }
         }
         // A stack with no item, `ItemStack.EMPTY`, as a piglin throws, has none (CAL-752).
-        if not m.contains(String("id")) {
-            return none
-        }
-        let given = match m[String("id")] {
-            Tag.Str(s) => s.copy(),
-            _ => return none,
-        }
+        let named = m.find("id") else return none
+        let Tag.Str(given) = named else return none
         // Read where `bind_defaults` keeps them, not copied whole (CAL-570).
-        if self.codecs.item_defaults.value.contains(given.copy()) {
-            return match self.codecs.item_defaults.value[given] {
-                Tag.Compound(d) => if d.contains(name.copy()) { some(d[name].copy()) } else { none },
-                _ => none,
-            }
+        if let kept = self.codecs.item_defaults.value.find(given) {
+            let Tag.Compound(d) = kept else return none
+            let one = d.find(name) else return none
+            return some(one.copy())
         }
         let (known, shared) = self.shared_default(given, name)
         if known {
@@ -2051,8 +2081,9 @@ fn item_may_have_default(r: Registries, item_id: String, name: String) -> bool {
     return String(patches[usize.wrap(i)]).contains(quoted)
 }
 
-// Pre-caches only the small set of hot default-component items (e.g. mob heads with
-// `minecraft:mob_visibility`) in <1 ms instead of parsing all 1,400+ item patches on join;
+// Pre-caches only the small set of hot default-component items, mob heads with
+// `minecraft:mob_visibility` and spears with `minecraft:kinetic_weapon`, which a monster holding
+// one asks for each tick, `Mob.read_held` (CAL-2665), instead of parsing all 1,400+ item patches;
 // all other items use `item_may_have_default` fast negative filtering + `defaults_of`.
 fn read_item_defaults_best_effort(c: Codecs, r: Registries) -> Map<String, Tag> {
     var out = Map<String, Tag>()
@@ -2074,7 +2105,7 @@ fn read_item_defaults_best_effort(c: Codecs, r: Registries) -> Map<String, Tag> 
             next_block += 1
         }
         let p = String(patches[i])
-        if p.contains("mob_visibility") {
+        if p.contains("mob_visibility") or p.contains("kinetic_weapon") {
             if let ok(defaults) = defaults_at(c, at, r, names[i].copy(), patches[i], shared, block_named) {
                 out.insert(names[i].to_string(), defaults)
             }
