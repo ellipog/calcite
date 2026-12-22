@@ -25,6 +25,17 @@ pub struct Host {
     pub folders: SortedMap<String, bool> = SortedMap()
     pub clock: i64 = 1700000000000
     pub random_state: u64 = 1
+    pub players: List<FakePlayer> = []
+    pub worlds: List<FakeWorld> = []
+    /// Entities that aren't players, by their UUID as text.
+    pub entities: Map<String, EntityInfo> = Map()
+    pub checks_accounts: bool = true
+    pub version: String = "26.4.1"
+    pub most_players: i32 = 20
+    pub level: String = "world"
+    pub permissions: Map<String, Granted> = Map()
+    /// The commands the plugin told the server about.
+    pub commands: List<String> = []
 }
 
 impl Host {
@@ -125,6 +136,473 @@ impl Host {
     pub fn rename_file(mut self, from: String, to: String) -> bool {
         let bytes = self.files.remove(from) else return false
         self.files.insert(to.copy(), bytes)
+        return true
+    }
+}
+
+// The game. A world is its dimension's ID, `minecraft:overworld`, as Calcite's SDK has it, and
+// `jrt.worlds` turns that into Bukkit's name. A player or another entity is its UUID.
+
+/// A UUID as its two halves, as Java's holds it.
+pub struct Uuid {
+    pub most: i64
+    pub least: i64
+}
+
+/// Where something is and which way it faces.
+pub struct Place {
+    pub world: String
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+}
+
+pub struct WorldInfo {
+    pub id: String
+    pub min_y: i32
+    /// How many blocks high it is.
+    pub height: i32
+}
+
+/// A world's border. `size` is its diameter now, and `target` what it's on its way to.
+pub struct Border {
+    pub x: f64
+    pub z: f64
+    pub size: f64
+    pub target: f64
+    pub remaining_ticks: i64
+}
+
+/// A loaded entity as it is now, a player too.
+pub struct EntityInfo {
+    /// Its type, such as `minecraft:zombie`.
+    pub kind: String
+    pub place: Place
+    pub velocity: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    /// 0 for one that isn't living, or is dead.
+    pub health: f32 = 20.0
+    pub on_ground: bool = true
+    pub sneaking: bool = false
+    pub sprinting: bool = false
+}
+
+/// Flying and walking, with the speeds as vanilla keeps them: 0.05 and 0.1 unless changed.
+pub struct Abilities {
+    pub may_fly: bool = false
+    pub flying: bool = false
+    pub fly_speed: f32 = 0.05
+    pub walk_speed: f32 = 0.1
+}
+
+pub struct Experience {
+    pub level: i32 = 0
+    /// How full the bar is, from 0 up to 1.
+    pub progress: f32 = 0.0
+    pub total: i32 = 0
+}
+
+/// How long a title shows, in ticks.
+pub struct TitleTimes {
+    pub fade_in: i32
+    pub stay: i32
+    pub fade_out: i32
+}
+
+/// Who has a permission nobody was given or denied.
+pub enum Granted { Everyone, Op, NotOp, Nobody }
+
+/// A command for the server to know, with its other names, as `plugin.yml` has it.
+pub struct CommandSpec {
+    pub name: String
+    pub aliases: List<String>
+    pub description: String
+    /// The permission a player needs, or empty.
+    pub permission: String
+}
+
+/// What the stand-in knows about a player.
+pub struct FakePlayer {
+    pub id: Uuid
+    pub name: String
+    pub place: Place
+    pub online: bool = true
+    pub played: bool = true
+    pub op: bool = false
+    pub game_mode: i32 = 0
+    pub health: f32 = 20.0
+    pub sneaking: bool = false
+    pub abilities: Abilities = Abilities()
+    pub food: i32 = 20
+    pub saturation: f32 = 5.0
+    pub experience: Experience = Experience()
+    /// What a permission plugin says, over the permission's default.
+    pub given: Map<String, bool> = Map()
+}
+
+pub struct FakeWorld {
+    pub info: WorldInfo
+    pub border: Border
+    /// Every block that isn't air, by its position.
+    pub blocks: Map<(i32, i32, i32), String> = Map()
+    /// The chunks that aren't loaded. `can_load` says whether asking for one works.
+    pub unloaded: Set<(i32, i32)> = Set()
+    pub can_load: bool = true
+}
+
+impl Uuid {
+    /// As Java writes one.
+    pub fn text(self) -> String {
+        let hex = "{u64.wrap(self.most):016x}{u64.wrap(self.least):016x}"
+        return "{hex[..8]}-{hex[8..12]}-{hex[12..16]}-{hex[16..20]}-{hex[20..]}"
+    }
+}
+
+impl Place {
+    pub fn text(self) -> String {
+        return "{self.world} {self.x} {self.y} {self.z} {self.yaw} {self.pitch}"
+    }
+}
+
+impl Host {
+    // For tests to set the game up.
+
+    /// Adds a player who's online, in the Overworld. Nothing tells the plugin: that's the test's to do.
+    pub fn add_player(mut self, name: String, x: f64, y: f64, z: f64) -> Uuid {
+        let id = Uuid { most: i64(name.java_hash()) << 32 | 0x4000, least: i64.wrap(self.players.len()) + 1 | i64.MIN }
+        self.players.push(FakePlayer { id: id, name: name.copy(), place: Place { world: "minecraft:overworld", x: x, y: y, z: z } })
+        return id
+    }
+
+    pub fn add_world(mut self, id: String, min_y: i32, height: i32) {
+        let border = Border { x: 0.0, z: 0.0, size: 59999968.0, target: 59999968.0, remaining_ticks: 0 }
+        self.worlds.push(FakeWorld { info: WorldInfo { id: id.copy(), min_y: min_y, height: height }, border: border })
+    }
+
+    pub fn player_at(self, who: Uuid) -> usize? {
+        return self.players.position(|p| p.id.most == who.most and p.id.least == who.least)
+    }
+
+    pub fn world_at(self, id: String) -> usize? {
+        return self.worlds.position(|w| w.info.id == id)
+    }
+
+    fn named(self, who: Uuid) -> String {
+        return self.player_name(who) ?? who.text()
+    }
+
+    // The server.
+
+    /// Minecraft's version, such as `26.4.1`.
+    pub fn game_version(self) -> String {
+        return self.version.copy()
+    }
+
+    /// Whether the server checks players' accounts with Mojang.
+    pub fn online_mode(self) -> bool {
+        return self.checks_accounts
+    }
+
+    pub fn max_players(self) -> i32 {
+        return self.most_players
+    }
+
+    // Players.
+
+    /// Everyone online, in the order they joined.
+    pub fn online_players(self) -> List<Uuid> {
+        return self.players.filter(|p| p.online).map(|p| p.id)
+    }
+
+    pub fn is_online(self, who: Uuid) -> bool {
+        let at = self.player_at(who) else return false
+        return self.players[at].online
+    }
+
+    /// The name of a player who's online or was here before.
+    pub fn player_name(self, who: Uuid) -> String? {
+        let at = self.player_at(who) else return none
+        return some(self.players[at].name.copy())
+    }
+
+    /// A player who's online or was here before, by name in any case.
+    pub fn find_player(self, name: String) -> Uuid? {
+        let wanted = name.to_lower_root()
+        let at = self.players.position(|p| p.name.to_lower_root() == wanted) else return none
+        return some(self.players[at].id)
+    }
+
+    /// Whether the server has saved data for a player, or had when they joined.
+    pub fn has_played(self, who: Uuid) -> bool {
+        let at = self.player_at(who) else return false
+        return self.players[at].played
+    }
+
+    /// Where an online player is, with this call's own changes.
+    pub fn place_of(self, who: Uuid) -> Place? {
+        let at = self.player_at(who) else return none
+        return if self.players[at].online { some(self.players[at].place.copy()) } else { none }
+    }
+
+    /// Moves a player or another entity, and says whether it went. It works for a player who's dead or
+    /// leaving, or a world that isn't loaded, by giving false.
+    pub fn teleport(mut self, who: Uuid, to: Place) -> bool {
+        let at = self.player_at(who) else return false
+        if not self.players[at].online or self.world_at(to.world) == none {
+            return false
+        }
+        self.players[at].place = to.copy()
+        self.done.push("teleport {self.named(who)} {to.text()}")
+        return true
+    }
+
+    /// 0 survival, 1 creative, 2 adventure, 3 spectator.
+    pub fn game_mode(self, who: Uuid) -> i32 {
+        let at = self.player_at(who) else return 0
+        return self.players[at].game_mode
+    }
+
+    pub fn set_game_mode(mut self, who: Uuid, mode: i32) {
+        let at = self.player_at(who) else return
+        self.players[at].game_mode = mode
+        self.done.push("game mode {self.named(who)} {mode}")
+    }
+
+    /// In milliseconds.
+    pub fn ping(self, who: Uuid) -> i32 {
+        return if self.is_online(who) { 42 } else { 0 }
+    }
+
+    pub fn abilities(self, who: Uuid) -> Abilities {
+        let at = self.player_at(who) else return Abilities()
+        return self.players[at].abilities
+    }
+
+    pub fn set_abilities(mut self, who: Uuid, to: Abilities) {
+        let at = self.player_at(who) else return
+        self.players[at].abilities = to
+        self.done.push("abilities {self.named(who)} {to.may_fly} {to.flying} {to.fly_speed} {to.walk_speed}")
+    }
+
+    /// The food level, 0 to 20, and the saturation.
+    pub fn food(self, who: Uuid) -> (i32, f32) {
+        let at = self.player_at(who) else return (20, 5.0)
+        return (self.players[at].food, self.players[at].saturation)
+    }
+
+    pub fn set_food(mut self, who: Uuid, food: i32, saturation: f32) {
+        let at = self.player_at(who) else return
+        self.players[at].food = food
+        self.players[at].saturation = saturation
+        self.done.push("food {self.named(who)} {food} {saturation}")
+    }
+
+    pub fn experience(self, who: Uuid) -> Experience {
+        let at = self.player_at(who) else return Experience()
+        return self.players[at].experience
+    }
+
+    pub fn set_experience(mut self, who: Uuid, to: Experience) {
+        let at = self.player_at(who) else return
+        self.players[at].experience = to
+        self.done.push("experience {self.named(who)} {to.level} {to.progress} {to.total}")
+    }
+
+    // Permissions.
+
+    pub fn is_op(self, who: Uuid) -> bool {
+        let at = self.player_at(who) else return false
+        return self.players[at].op
+    }
+
+    /// Tells the server about a permission of the plugin's. Again changes who has it.
+    pub fn add_permission(mut self, node: String, to: Granted) {
+        self.permissions.insert(node.copy(), to)
+    }
+
+    /// Whether an online player has a permission: what a permission plugin says, then who
+    /// `add_permission` gave it to, and then whether they're an operator.
+    pub fn has_permission(self, who: Uuid, node: String) -> bool {
+        let at = self.player_at(who) else return false
+        if let given = self.players[at].given.get(node) {
+            return given
+        }
+        return match self.permissions.get(node) ?? Granted.Op {
+            Everyone => true,
+            Op => self.players[at].op,
+            NotOp => not self.players[at].op,
+            Nobody => false,
+        }
+    }
+
+    // What a player sees. Text is a component as Minecraft's JSON.
+
+    pub fn send(mut self, who: Uuid, json: String) {
+        self.done.push("send {self.named(who)} {json}")
+    }
+
+    /// Writes a component to the server's log as the console shows one sent to it.
+    pub fn send_console(mut self, json: String) {
+        self.done.push("console {json}")
+    }
+
+    pub fn action_bar(mut self, who: Uuid, json: String) {
+        self.done.push("action bar {self.named(who)} {json}")
+    }
+
+    /// Shows a title. A line or the times that are `none` stay as the player's client has them.
+    pub fn show_title(mut self, who: Uuid, title: String?, subtitle: String?, times: TitleTimes?) {
+        let shown = if let t = times { "{t.fade_in} {t.stay} {t.fade_out}" } else { String("same") }
+        self.done.push("title {self.named(who)} {title.copy() ?? "same"} {subtitle.copy() ?? "same"} {shown}")
+    }
+
+    /// Takes the title away, and with `reset` its times too.
+    pub fn clear_title(mut self, who: Uuid, reset: bool) {
+        self.done.push("clear title {self.named(who)} {reset}")
+    }
+
+    /// Plays a sound to one player at a place in the world they're in. `category` is one of
+    /// Minecraft's, such as `master`.
+    pub fn play_sound(mut self, who: Uuid, sound: String, category: String, at: (f64, f64, f64), volume: f32, pitch: f32) {
+        self.done.push("sound {self.named(who)} {sound} {category} {at.0} {at.1} {at.2} {volume} {pitch}")
+    }
+
+    // Other entities.
+
+    /// A loaded entity, or an online player.
+    pub fn entity(self, who: Uuid) -> EntityInfo? {
+        if let e = self.entities.find("{who.text()}") {
+            return some(e.copy())
+        }
+        let at = self.player_at(who) else return none
+        if not self.players[at].online {
+            return none
+        }
+        let p = self.players[at].copy()
+        return some(EntityInfo { kind: "minecraft:player", place: p.place, health: p.health, sneaking: p.sneaking })
+    }
+
+    // Worlds.
+
+    /// Every loaded world, the Overworld first.
+    pub fn loaded_worlds(self) -> List<WorldInfo> {
+        return self.worlds.map(|w| w.info.copy())
+    }
+
+    /// `level-name` in server.properties, which Bukkit's world names start with.
+    pub fn level_name(self) -> String {
+        return self.level.copy()
+    }
+
+    /// The world's own UUID, the same after a restart: Paper keeps it in the world's `uid.dat`.
+    pub fn world_uuid(self, id: String) -> Uuid {
+        return Uuid { most: i64("{self.level}/{id}".java_hash()) << 32 | 0x3000, least: i64.MIN }
+    }
+
+    pub fn border(self, id: String) -> Border? {
+        let at = self.world_at(id) else return none
+        return some(self.worlds[at].border)
+    }
+
+    pub fn set_border_center(mut self, id: String, x: f64, z: f64) {
+        let at = self.world_at(id) else return
+        self.worlds[at].border.x = x
+        self.worlds[at].border.z = z
+        self.done.push("border center {id} {x} {z}")
+    }
+
+    /// Resizes the border over `ticks`, or at once for 0.
+    pub fn set_border_size(mut self, id: String, size: f64, ticks: i64) {
+        let at = self.world_at(id) else return
+        self.worlds[at].border.target = size
+        self.worlds[at].border.remaining_ticks = ticks
+        if ticks == 0 {
+            self.worlds[at].border.size = size
+        }
+        self.done.push("border size {id} {size} {ticks}")
+    }
+
+    pub fn chunk_loaded(self, id: String, x: i32, z: i32) -> bool {
+        let at = self.world_at(id) else return false
+        return not self.worlds[at].unloaded.contains((x, z))
+    }
+
+    /// Loads a chunk before it returns, making it if it has to, and says whether it's loaded now.
+    pub fn load_chunk(mut self, id: String, x: i32, z: i32) -> bool {
+        let at = self.world_at(id) else return false
+        if self.chunk_loaded(id, x, z) {
+            return true
+        }
+        if self.worlds[at].can_load {
+            self.worlds[at].unloaded.remove((x, z))
+            self.done.push("load chunk {id} {x} {z}")
+        }
+        return self.worlds[at].can_load
+    }
+
+    /// The block state at a position, such as `minecraft:oak_log[axis=y]`: `minecraft:void_air` above
+    /// and below the world, and `none` where the chunk isn't loaded.
+    pub fn block(self, id: String, x: i32, y: i32, z: i32) -> String? {
+        let at = self.world_at(id) else return none
+        if not self.chunk_loaded(id, x >> 4, z >> 4) {
+            return none
+        }
+        let info = self.worlds[at].info.copy()
+        if y < info.min_y or y >= info.min_y + info.height {
+            return some("minecraft:void_air")
+        }
+        if let state = self.worlds[at].blocks.find((x, y, z)) {
+            return some(state.copy())
+        }
+        return some("minecraft:air")
+    }
+
+    /// Sets a block, in its default state where `state` leaves a property out. `physics` tells the
+    /// blocks around it. False where the chunk isn't loaded or the world doesn't reach.
+    pub fn set_block(mut self, id: String, x: i32, y: i32, z: i32, state: String, physics: bool) -> bool {
+        let at = self.world_at(id) else return false
+        if (self.block(id, x, y, z) ?? "minecraft:void_air") == "minecraft:void_air" {
+            return false
+        }
+        self.worlds[at].blocks.insert((x, y, z), state.copy())
+        self.done.push("block {id} {x} {y} {z} {state} {physics}")
+        return true
+    }
+
+    /// The Y above the highest block of a column that stops movement or holds a fluid, or `none` where
+    /// the chunk isn't loaded.
+    pub fn top_y(self, id: String, x: i32, z: i32) -> i32? {
+        let at = self.world_at(id) else return none
+        if not self.chunk_loaded(id, x >> 4, z >> 4) {
+            return none
+        }
+        var top = self.worlds[at].info.min_y
+        for (k, _) in self.worlds[at].blocks {
+            if k.0 == x and k.2 == z and k.1 >= top {
+                top = k.1 + 1
+            }
+        }
+        return some(top)
+    }
+
+    /// Plays a sound to everyone near a place.
+    pub fn world_sound(mut self, id: String, sound: String, category: String, at: (f64, f64, f64), volume: f32, pitch: f32) {
+        self.done.push("world sound {id} {sound} {category} {at.0} {at.1} {at.2} {volume} {pitch}")
+    }
+
+    // Commands.
+
+    /// Tells the server about a command of the plugin's, before `onEnable`.
+    pub fn add_command(mut self, spec: CommandSpec) {
+        self.commands.push(spec.name.copy())
+        self.done.push("command {spec.name} [{spec.aliases.join(", ")}] {spec.permission}")
+    }
+
+    /// Runs a command that isn't the plugin's as the console, without its `/`, once this call is over.
+    /// False if the server has no such command.
+    pub fn run_console(mut self, line: String) -> bool {
+        self.done.push("run {line}")
         return true
     }
 }
