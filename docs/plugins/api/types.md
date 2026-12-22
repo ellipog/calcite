@@ -324,6 +324,11 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `reload` | 20 | The data packs were read again: tags, recipes and the rest may differ. No input. |
 | `player_join` | 21 | A player joined and is in the world, or was there as the instance started. Input: their handle as a little-endian `u64`. |
 | `player_leave` | 22 | A player is about to leave, before they're saved: they can still be read and changed. Input: their handle as a little-endian `u64`. |
+| `payload` | 23 | A player's client sent a custom payload on a channel whose namespace is the plugin's ID, registered or not. Input: the player's handle as a little-endian `u64`, the channel with its length before it as a little-endian `u32`, then the payload's data. |
+| `block_entity_data` | 24 | The server put NBT into one of the plugin's block entities: `/data`, `/setblock`, `/fill` and `/clone`, a structure, or the item it was placed from. It comes after the block's `place`, as the step that did it ends. What `live_block_entity_write` puts there isn't told. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s and the block state as a little-endian `u32`, then what it holds now as `live_block_entity_read` gives it. |
+| `container_read` | 25 | A hopper, hopper minecart, dropper or crafter wants to put a stack into one of the plugin's blocks whose definition has `container`, or take one out. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s, the block state as a little-endian `u32` and the side it's reached from as a little-endian `u32`. Answer nothing where there's no container now, else 1 as a little-endian `u32`, then for each slot that side reaches, in order, its number and its stack's length as little-endian `u32`s and the stack. |
+| `container_may` | 26 | Whether a stack may go into a slot `container_read` gave, `canPlaceItem` and `canPlaceItemThroughFace`, or be taken from it, `canTakeItem` and `canTakeItemThroughFace`. Input as for `container_read`, then the slot and 1 to take or 0 to put as little-endian `u32`s, and the stack: one that's put, or all of the slot's. Answer 1 if it may, or 0. |
+| `container_set` | 27 | A slot `container_read` gave holds another stack now. Input as for `container_read`, then the slot as a little-endian `u32` and the stack. |
 
 ### LiveUpdate
 
@@ -336,6 +341,8 @@ What `live_block_update` tells.
 | `comparators` | 2 | `updateNeighbourForOutputSignal`: the comparators that read it. |
 | `one` | 3 | `neighborChanged` for the block itself. |
 | `clients` | 4 | `sendBlockUpdated`: the block and its block entity are sent again. |
+| `shapes` | 5 | `updateNeighbourShapes`: the blocks around it fit themselves to the state `source` there. |
+| `indirect` | 6 | `updateIndirectNeighbourShapes`: the blocks that the state `source` there reaches farther away, as redstone dust does. |
 
 ### LiveSignal
 
@@ -1257,9 +1264,22 @@ A world's time, weather and height. 64 bytes, aligned to 8.
 | `sea_level` | `i32` | 40 | Its sea level. |
 | `sky_darken` | `i32` | 44 | How much darker than at noon its sky is, `getSkyDarken`. |
 | `difficulty` | `u32` | 48 | Its difficulty: 0 peaceful, 1 easy, 2 normal, 3 hard. |
-| `flags` | `u32` | 52 | Bits: 1 raining, 2 thundering, 4 it has a sky, 8 it has a ceiling, 16 water evaporates in it, 32 its time runs. |
+| `flags` | `u32` | 52 | Bits: 1 raining, 2 thundering, 4 it has a sky, 8 it has a ceiling, 16 water evaporates in it, 32 its time runs, 64 the server's ticks are frozen, and the game rules 128 `block_drops`, 256 `water_source_conversion` and 512 `lava_source_conversion`. |
 | `tick_rate` | `f32` | 56 | Ticks a second, 20 for normal. |
 | `reserved` | `u32` | 60 | Zero. |
+
+### LivePortalExit
+
+Where a portal leads. 40 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `x` | `f64` | 8 | X. |
+| `y` | `f64` | 16 | Y. |
+| `z` | `f64` | 24 | Z. |
+| `yaw` | `f32` | 32 | How far it turns, in degrees. |
+| `reserved` | `u32` | 36 | Zero. |
 
 ### LiveHit
 

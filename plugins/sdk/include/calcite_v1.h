@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 8u
 #define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 323u
+#define CALCITE_V1_FN_COUNT 334u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -321,11 +321,18 @@ extern "C" {
 #define CALCITE_V1_LIVE_CALL_RELOAD 20u
 #define CALCITE_V1_LIVE_CALL_PLAYER_JOIN 21u
 #define CALCITE_V1_LIVE_CALL_PLAYER_LEAVE 22u
+#define CALCITE_V1_LIVE_CALL_PAYLOAD 23u
+#define CALCITE_V1_LIVE_CALL_BLOCK_ENTITY_DATA 24u
+#define CALCITE_V1_LIVE_CALL_CONTAINER_READ 25u
+#define CALCITE_V1_LIVE_CALL_CONTAINER_MAY 26u
+#define CALCITE_V1_LIVE_CALL_CONTAINER_SET 27u
 #define CALCITE_V1_LIVE_UPDATE_NEIGHBORS 0u
 #define CALCITE_V1_LIVE_UPDATE_NEIGHBORS_EXCEPT 1u
 #define CALCITE_V1_LIVE_UPDATE_COMPARATORS 2u
 #define CALCITE_V1_LIVE_UPDATE_ONE 3u
 #define CALCITE_V1_LIVE_UPDATE_CLIENTS 4u
+#define CALCITE_V1_LIVE_UPDATE_SHAPES 5u
+#define CALCITE_V1_LIVE_UPDATE_INDIRECT 6u
 #define CALCITE_V1_LIVE_SIGNAL_BEST 0u
 #define CALCITE_V1_LIVE_SIGNAL_FROM 1u
 #define CALCITE_V1_LIVE_SIGNAL_DIRECT_FROM 2u
@@ -1312,6 +1319,23 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveWorld, flags) == 52, "CalciteV1Li
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveWorld, tick_rate) == 56, "CalciteV1LiveWorld.tick_rate is at 56");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveWorld, reserved) == 60, "CalciteV1LiveWorld.reserved is at 60");
 
+/* Where a portal leads. */
+typedef struct CalciteV1LivePortalExit {
+    uint64_t world;
+    double x;
+    double y;
+    double z;
+    float yaw;
+    uint32_t reserved;
+} CalciteV1LivePortalExit;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LivePortalExit) == 40, "CalciteV1LivePortalExit is 40 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LivePortalExit, world) == 0, "CalciteV1LivePortalExit.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LivePortalExit, x) == 8, "CalciteV1LivePortalExit.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LivePortalExit, y) == 16, "CalciteV1LivePortalExit.y is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LivePortalExit, z) == 24, "CalciteV1LivePortalExit.z is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LivePortalExit, yaw) == 32, "CalciteV1LivePortalExit.yaw is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LivePortalExit, reserved) == 36, "CalciteV1LivePortalExit.reserved is at 36");
+
 /* Where a line met a block. */
 typedef struct CalciteV1LiveHit {
     double x;
@@ -1851,6 +1875,17 @@ typedef struct CalciteHostV1 {
     int32_t (*live_item)(void* host, uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_burn_time)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len);
     int32_t (*live_act)(void* host, uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_stack_encode)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_stack_decode)(void* host, uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_stack_json)(void* host, uint64_t ctx, const uint8_t* json_ptr, size_t json_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_may_build)(void* host, uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z);
+    int32_t (*live_craft)(void* host, uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_player_stacks)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_block_shape)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t side);
+    int32_t (*live_block_entity_client)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_portal_exit)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_entity_effect)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
+    int32_t (*live_fluid_tick)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3148,6 +3183,48 @@ CALCITE_V1_IMPORT("live_burn_time") int32_t calcite_v1_live_burn_time(uint64_t c
  * `living_drops` comes after the call. (ID 322)
  */
 CALCITE_V1_IMPORT("live_act") int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+/* A stack as the game's packets write it, `ItemStack.OPTIONAL_STREAM_CODEC`, for a payload that
+ * holds one. (ID 323)
+ */
+CALCITE_V1_IMPORT("live_stack_encode") int32_t calcite_v1_live_stack_encode(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads a stack as the game's packets write it. `bad_argument` where the bytes don't start with
+ * one. (ID 324)
+ */
+CALCITE_V1_IMPORT("live_stack_decode") int32_t calcite_v1_live_stack_decode(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads a stack from JSON as data packs write it, a recipe's result for one: `id`, `count` and
+ * `components`. `bad_argument` where it doesn't read. (ID 325)
+ */
+CALCITE_V1_IMPORT("live_stack_json") int32_t calcite_v1_live_stack_json(uint64_t ctx, const uint8_t* json_ptr, size_t json_len, uint8_t* out_ptr, size_t out_cap);
+/* Whether a player may change the block at a position of the world they're in, `mayInteract`: it's
+ * outside the spawn's protection, or they're an operator, and within the world border. (ID 326)
+ */
+CALCITE_V1_IMPORT("live_may_build") int32_t calcite_v1_live_may_build(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z);
+/* Finds what a crafting grid makes, the game's special recipes too: fireworks, dyes, repairs and
+ * the like. `not_found` where it makes nothing. (ID 327)
+ */
+CALCITE_V1_IMPORT("live_craft") int32_t calcite_v1_live_craft(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+/* Every stack of a player's inventory. (ID 328) */
+CALCITE_V1_IMPORT("live_player_stacks") int32_t calcite_v1_live_player_stacks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* What a block state would become at a position as the block on one of its sides changes shape,
+ * `updateShape`. Nothing is set, though the state may schedule a tick there as it would. (ID 329)
+ */
+CALCITE_V1_IMPORT("live_block_shape") int32_t calcite_v1_live_block_shape(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t side);
+/* What clients are sent of any block entity, `getUpdateTag`, with its `id`. `not_found` where
+ * there's none. (ID 330)
+ */
+CALCITE_V1_IMPORT("live_block_entity_client") int32_t calcite_v1_live_block_entity_client(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+/* Where a nether portal's block leads something that goes in at it. The server loads chunks for it
+ * and makes the portal on the other side where there's none, which it can't do during a call: the
+ * first call answers `conflict` and has it looked up as the tick ends, before `tick_end`, and the
+ * same call answers it for 100 ticks after that. `not_found` where it leads nowhere. (ID 331)
+ */
+CALCITE_V1_IMPORT("live_portal_exit") int32_t calcite_v1_live_portal_exit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
+/* Gives a living entity an effect at once, a player too, `addEffect`. (ID 332) */
+CALCITE_V1_IMPORT("live_entity_effect") int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
+/* Schedules a tick of the fluid that's at a position, or takes out the fluid ticks waiting there.
+ * Nothing happens where there's no fluid to tick. (ID 333)
+ */
+CALCITE_V1_IMPORT("live_fluid_tick") int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

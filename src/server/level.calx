@@ -92,6 +92,7 @@ import world.be_components.{no_lock}
 import world.portal.{PortalLevel}
 import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
 import world.blocks.{STATE_COUNT}
+import world.callbacks.{BLOCK_DATA, HolderAsk}
 import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BlockAsk, NO_ORIENTATION}
 import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.registries.{Def as PluginDef, PluginRegistries}
@@ -117,7 +118,7 @@ import world.flat.{FlatChunk, FlatWorld}
 import world.flowing.{FLUID_VANILLA, FluidRules, VanillaFluidRules, tick_fluid_with}
 import world.brewing.{BrewDecision, BrewOffer, BrewingState, brewing_tick, loaded_ingredient, offer_brew}
 import world.furnace.{campfire_tick, furnace_tick}
-import world.hopper.{reached_may, reached_side, reached_size, reached_slots, set_reached_slot}
+import world.hopper.{touch as hopper_changed, reached_may, reached_side, reached_size, reached_slots, set_reached_slot}
 import world.hopper.{Hoppers, cart_pulls, container_size, container_slot, crafter_puts, distribute_to_container, hopper_inside, hopper_tick_eject, hopper_tick_suck, output_of, replace_container_slot, set_container_slot}
 import world.infested.{Infested}
 import world.inside.{GatewayExit, Gateways, Rain}
@@ -138,7 +139,7 @@ import world.digging.{decrease_eggs, interact_ore, java_int, shrunk, wants_mark,
 import world.water_blocks.{brittle_step}
 import world.attributes.{broken, stack_modifiers}
 import resources.identifier.{Identifier}
-import world.dispenser.{dispense_from, worn_by}
+import world.dispenser.{dispense_from, drop_out, worn_by}
 import world.transformers.{Transformers, transform_at}
 import world.uuids.{uuid_of}
 import world.drops.{DropLevel, SimpleDropOutcome, award_experience, drop_block_resources, drop_block_resources_drawn, get_drops, get_drops_at, interaction_drops, loot_too_deep, pop_resource, spill_stack}
@@ -161,6 +162,7 @@ import world.random_sequences.{SequenceRandom}
 import world.containers.{Opening, Part, chest_connected_pos, chest_parts, items_at, shulker_event, slots_of, start_open, stop_open}
 import world.container_loot.{removed_loot, unpack_loot, vehicle_loot}
 import world.copper.{first as copper_first, previous as copper_previous, waxed, waxed_state, weathers}
+import world.block_updates.{crafter_front, crafter_throws}
 import world.block_updates.{after_removal, after_removal_with_notice, blank, command_block_automatic, dripleaf_entered, falling_free, fire_state, note_block_event, on_neighbour_changed, on_place, shape_order, tick_block, update_order}
 import world.pistons.{PistonPlan, moving_pieces, piston_whole, tick_moving, trigger_event}
 import world.placing.{PlaceFacts, Placement as BlockPlacement, can_be_replaced}
@@ -4265,6 +4267,9 @@ pub struct Level {
     /// first (`HopperBlockEntity.tryMoveItems`, CAL-1475), with its ticker's ID, for
     /// `forget_replaced_hopper` (CAL-2200).
     pub hopper_resume: (i32, i32, i32, u32, bool, u64)? = none
+    /// The hopper, and the plugin's block above it whose plugin answered it's no container now:
+    /// the hopper doesn't ask again in that turn (CAL-2676).
+    holder_passed: (BlockPos, BlockPos)? = none
     motions: Map<i64, MovingPiston> = Map<i64, MovingPiston>()
     // What each container's block entity holds of who has it open, by its place, packed, which
     // goes with it, and the next number one's given (CAL-144).
@@ -13425,6 +13430,9 @@ impl Level {
             self.columns.block_entities[k].insert(pos, Tag.Compound(after))
             self.touched(k)
             self.block_updated(x, y, z)
+            if let state = self.block_state(x, y, z) {
+                self.queue.push(QueueEntry.Callback(BlockAsk { bit: BLOCK_DATA, x: x, y: y, z: z, state: state }))
+            }
             return true
         }
         self.note_listener_data(pos, kind.copy(), tag)
@@ -18765,6 +18773,42 @@ impl Level {
                 return false
             },
         }
+    }
+
+    /// Has the hopper at `at` go on to pull what else is above it, as the plugin's block at x, y, z
+    /// answered it's no container now: the rest of its tick, before the next block entity's
+    /// (CAL-2676).
+    pub fn hopper_goes_on(mut self, at: BlockPos, x: i32, y: i32, z: i32) {
+        let state = self.block_state(at.x, at.y, at.z) else return
+        self.holder_passed = some((at, BlockPos { x: x, y: y, z: z }))
+        self.hopper_resume = some((at.x, at.y, at.z, state, false, self.ticker_id(at.pack())))
+    }
+
+    /// What `tryMoveItems` does as an item moved: the hopper at `at` waits 8 ticks, and its
+    /// `setChanged` (CAL-2676).
+    pub fn hopper_moved(mut self, at: BlockPos) {
+        let shared = self.env.copy() else return
+        self.keep_block_entity_value(at.x, at.y, at.z, "TransferCooldown", Tag.Int(8))
+        match hopper_changed(shared.value.facts, mut self, at.x, at.y, at.z) {
+            ok => {},
+            err(thrown) => self.report(thrown.message),
+        }
+    }
+
+    /// The dropper at `at` throws one of `stack` out, as no container is in front of it: what's
+    /// left of it (CAL-2676).
+    pub fn dropper_drops(mut self, at: BlockPos, stack: Tag) -> Tag? {
+        let shared = self.env.copy() else return some(stack.copy())
+        let state = self.block_state(at.x, at.y, at.z) else return some(stack.copy())
+        let front = shared.value.facts.state_facing(state)
+        return drop_out(mut self, at.x, at.y, at.z, front, stack)
+    }
+
+    /// The crafter at `at` throws out what's left, `stack`, of what it made (CAL-2676).
+    pub fn crafter_drops(mut self, at: BlockPos, stack: own Tag, recipe: usize, grid: List<Tag?>) {
+        let shared = self.env.copy() else return
+        let state = self.block_state(at.x, at.y, at.z) else return
+        crafter_throws(mut self, at.x, at.y, at.z, crafter_front(shared.value.facts, state), stack, recipe, grid)
     }
 
     /// `reached_size` of the container at x, y, z, for a plugin's live instance (CAL-2676).
@@ -32875,6 +32919,7 @@ impl Level {
             self.own_state(chunk_k, x, y + 1, z) ?? 0u32
         }
         let above_pos = BlockPos { x: x, y: y + 1, z: z }
+        if f.holds(above_state) { return false }
         var above_mode = 0
         var above_slots = 0
         if above_state != f.ids.air_state {
@@ -32911,6 +32956,7 @@ impl Level {
         } else {
             return false
         }
+        if f.holds(into_state) { return false }
         let into_block = f.block(into_state)
         let is_hopper = f.neighbour_kind(into_block) == NEIGH_HOPPER
         var into_is_container = true
@@ -34238,6 +34284,18 @@ impl BlockLevel for Level {
 
     fn put_crafted(mut self, f: Facts, x: i32, y: i32, z: i32, side: i32, cx: i32, cy: i32, cz: i32, stack: Tag) -> (bool, Tag?) ! Thrown {
         return try crafter_puts(f, mut self, x, y, z, side, cx, cy, cz, stack)
+    }
+
+    fn ask_holder(mut self, ask: own HolderAsk) -> bool {
+        // A view of the level can't call a plugin, and one that answered there's no container is
+        // passed over as the hopper goes on.
+        if self.terrain != none or self.region != none or self.post_center != none or self.peeking { return false }
+        if self.holder_passed == some((ask.from, BlockPos { x: ask.x, y: ask.y, z: ask.z })) {
+            self.holder_passed = none
+            return false
+        }
+        self.queue.push(QueueEntry.Holder(ask))
+        return true
     }
 
     fn add_shot(mut self, stack: own Tag, x: f64, y: f64, z: f64, dx: i32, dy: i32, dz: i32, power: f32, uncertainty: f32) {
@@ -36184,18 +36242,67 @@ impl Level {
         return true
     }
 
-    /// The custom block entities of the chunk at `pos`, each with where it is and its block's state
+    /// The custom block entities of the chunk at `pos`, each with where it is and its block's state,
+    /// those still waiting to be promoted too, and those of a chunk that's no longer full
     /// (CAL-2676).
     pub fn custom_block_entities_of(self, pos: ChunkPos) -> List<(BlockPos, u32)> {
         var out = List<(BlockPos, u32)>()
         if self.custom_block_entities == none { return out }
-        for (at, tag) in self.block_entities_of(pos.pack()) {
-            let kind = kind_of(tag) else continue
-            if self.custom_block_entity_id(kind) == none { continue }
-            let state = self.block_state(at.x, at.y, at.z) else continue
-            out.push((at, state))
+        let k = pos.pack()
+        for (at, tag) in self.block_entities_of(k) {
+            if let state = self.custom_block_entity_state(k, at, tag) { out.push((at, state)) }
+        }
+        if let waiting = self.columns.pending.find(k) {
+            for (at, tag) in waiting {
+                if self.held_block_entity(k, at) != none { continue }
+                if let state = self.custom_block_entity_state(k, at, tag) { out.push((at, state)) }
+            }
         }
         return out
+    }
+
+    /// What clients are sent of the block entity at x, y, z, `getUpdateTag`, with its `id`, none
+    /// where there's none (CAL-2676).
+    pub fn block_entity_shown(mut self, x: i32, y: i32, z: i32) -> Tag? {
+        let saved = self.found_block_entity(x, y, z) else return none
+        let kind = kind_of(saved) else return none
+        let Tag.Compound(tags) = saved else return none
+        var out = JavaHashMap<String, Tag>()
+        if self.custom_block_entity_id(kind.copy()) == none {
+            out = update_tag(kind.copy(), tags, false, self.shared_items)
+        } else if let Tag.Compound(shown) = custom_update_tag(tags) {
+            out = shown.copy()
+        }
+        out.insert(String("id"), Tag.Str(kind))
+        return some(Tag.Compound(out))
+    }
+
+    /// What the state `state` at x, y, z becomes as the block on its side `side` changes shape,
+    /// `updateShape` (CAL-2676).
+    pub fn shape_at(mut self, state: u32, x: i32, y: i32, z: i32, side: i32) -> u32 {
+        let shared = self.env.copy() else return state
+        let beside = self.read_block(x + step_x(side), y + step_y(side), z + step_z(side)) else return state
+        return match update_shape(shared.value, mut self, state, x, y, z, side, beside) {
+            ok(now) => now,
+            err(thrown) => {
+                self.report(thrown.message)
+                state
+            },
+        }
+    }
+
+    /// Takes out the fluid ticks waiting at x, y, z, `getFluidTicks().clearArea` (CAL-2676).
+    pub fn clear_fluid_ticks(mut self, x: i32, y: i32, z: i32) {
+        self.fluid_ticks.clear_area((x, y, z), (x, y, z))
+        self.mark_post_settled_dirty(ChunkPos { x: x >> 4, z: z >> 4 }.pack())
+    }
+
+    // The state of the block at `at` in the chunk at `k`, where its block entity, saved as `tag`,
+    // is a custom one.
+    fn custom_block_entity_state(self, k: i64, at: BlockPos, tag: Tag) -> u32? {
+        let kind = kind_of(tag) else return none
+        if self.custom_block_entity_id(kind) == none { return none }
+        return self.own_state(k, at.x, at.y, at.z)
     }
 
     /// The chunks told full to the entities, `take_full_changes`, in the order of their places

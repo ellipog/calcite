@@ -1521,3 +1521,227 @@ int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr
 | `stack` | `bytes` | The stack in the main hand, or nothing. |
 
 Result: `bytes`. What came of it: 1 as a little-endian `u32` where it did something, else 0, the stack in hand afterwards with its length before it, and so each stack that would have gone into the player's inventory.
+
+## live_stack_encode
+
+A stack as the game's packets write it, `ItemStack.OPTIONAL_STREAM_CODEC`, for a payload that holds one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 323 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_stack_encode(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | The stack. |
+
+Result: `bytes`. The stack's bytes in a packet.
+
+## live_stack_decode
+
+Reads a stack as the game's packets write it. `bad_argument` where the bytes don't start with one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 324 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_stack_decode(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `data` | `bytes` | The bytes, which may go on after the stack. |
+
+Result: `bytes`. How many bytes the stack took as a little-endian `u32`, then the stack.
+
+## live_stack_json
+
+Reads a stack from JSON as data packs write it, a recipe's result for one: `id`, `count` and `components`. `bad_argument` where it doesn't read.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 325 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_stack_json(uint64_t ctx, const uint8_t* json_ptr, size_t json_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `json` | `str` | The JSON. |
+
+Result: `bytes`. The stack.
+
+## live_may_build
+
+Whether a player may change the block at a position of the world they're in, `mayInteract`: it's outside the spawn's protection, or they're an operator, and within the world border.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 326 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_may_build(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Returns the count. 1 if they may, else 0.
+
+## live_craft
+
+Finds what a crafting grid makes, the game's special recipes too: fireworks, dyes, repairs and the like. `not_found` where it makes nothing.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 327 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_craft(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world, whose maps a map's recipe reads. |
+| `width` | `u32` | How wide the grid is, 1 to 16. |
+| `height` | `u32` | How high it is, 1 to 16. |
+| `grid` | `bytes` | Its stacks row by row, each with its length before it as a little-endian `u32`. |
+
+Result: `bytes`. The recipe's ID with its length before it as a little-endian `u32`, then in the same way what it makes, then what one craft leaves in each of the grid's slots in place of the item it took, nothing where that's just used up.
+
+## live_player_stacks
+
+Every stack of a player's inventory.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 328 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_stacks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+
+Result: `bytes`. The stacks of slots 0 to 40, as `live_player_stack` numbers them, each with its length before it as a little-endian `u32`.
+
+## live_block_shape
+
+What a block state would become at a position as the block on one of its sides changes shape, `updateShape`. Nothing is set, though the state may schedule a tick there as it would.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 329 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_block_shape(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t side);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `state` | `u32` | The block state. |
+| `side` | `u32` | The side of the block beside it: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
+
+Returns the count. The block state it becomes.
+
+## live_block_entity_client
+
+What clients are sent of any block entity, `getUpdateTag`, with its `id`. `not_found` where there's none.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 330 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_block_entity_client(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Result: `bytes`. An unnamed NBT compound.
+
+## live_portal_exit
+
+Where a nether portal's block leads something that goes in at it. The server loads chunks for it and makes the portal on the other side where there's none, which it can't do during a call: the first call answers `conflict` and has it looked up as the tick ends, before `tick_end`, and the same call answers it for 100 ticks after that. `not_found` where it leads nowhere.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 331 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_portal_exit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world the portal's in. |
+| `x` | `i32` | The portal block's X. |
+| `y` | `i32` | Its Y. |
+| `z` | `i32` | Its Z. |
+| `side` | `u32` | The way what goes in looks: 2 north, 3 south, 4 west, 5 east. |
+
+Result: [`layout:LivePortalExit`](types.md#liveportalexit). Where it comes out.
+
+## live_entity_effect
+
+Gives a living entity an effect at once, a player too, `addEffect`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 332 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `effect` | `str` | The effect's ID. |
+| `ticks` | `i32` | How long it lasts, or -1 for always. |
+| `amplifier` | `i32` | Its level less one, 0 to 255. |
+| `flags` | `u32` | Bits: 1 ambient, as a beacon's, 2 particles, 4 an icon. |
+
+Returns the count. 1 if it changed the entity's effects, else 0.
+
+## live_fluid_tick
+
+Schedules a tick of the fluid that's at a position, or takes out the fluid ticks waiting there. Nothing happens where there's no fluid to tick.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 333 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `delay` | `i32` | In how many ticks, or -1 to take out those waiting. |
+
+Returns 0 on success.
