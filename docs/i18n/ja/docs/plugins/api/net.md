@@ -529,3 +529,22 @@ int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, u
 | `on` | `bool` | 操縦するものをサーバーが動かすかどうか。 |
 
 成功時は 0 を返します。
+
+## connection_clicks_by_item
+
+`connection` の `container_click` がコンポーネントなしで伝えたスタックを、アイテムと個数だけで比較するかどうかを設定します。サーバーと同じ形でコンポーネントを伝えられない、変換されたクライアント向けです。Calcite は、クリックが伝えるクライアント側の内容をサーバーの内容と比較し、異なるものを送信します。有効な間、`コンポーネントなし` は `なし` ではなく `不明` を意味するため、エンチャントされたスタックや名前付きのスタックがクリックのたびに再送されることはありません。設定または削除されたコンポーネントが一つでもあるスタックは、これまでどおり完全に比較されます。どちらの場合もクリックが動かすのはサーバー自身のスタックで、古い状態 ID のときはすべてが送信されます。設定するまでは無効で、再設定するか接続が閉じるまで保たれます。`PRIORITY_OBSERVE` の場合、またはこのプラグインが `connection_translate` で接続を取得していない場合は `denied`、play 以外と `closed`、`accepted`、認証プロバイダーの呼び出しでは `wrong_phase`、別の接続では `stale_handle` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 259 | 1.11 | net | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
+
+```c
+int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | このプラグインが取得した現在の接続。 |
+| `on` | `bool` | コンポーネントのないスタックをアイテムと個数だけで比較するかどうか。 |
+
+成功時は 0 を返します。

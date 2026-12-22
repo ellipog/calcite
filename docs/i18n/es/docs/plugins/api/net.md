@@ -529,3 +529,22 @@ int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, u
 | `on` | `bool` | Si el servidor mueve lo que conduce. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## connection_clicks_by_item
+
+Establece si un stack al que un `container_click` en `connection` no da componentes se compara solo por su objeto y cantidad, para un cliente traducido cuyos componentes no se pueden describir como los del servidor. Calcite compara lo que un clic dice que tiene el cliente con lo que tiene el servidor, y envía lo que difiere. Mientras está activado, `sin componentes` significa `no se sabe` en lugar de `ninguno`, de modo que un stack encantado o con nombre no se envía de nuevo tras cada clic. Un stack al que se da algún componente, puesto o quitado, se sigue comparando por completo. En ambos casos los clics mueven los stacks propios del servidor, y un ID de estado antiguo sigue haciendo que se envíe todo. Está desactivado hasta que se establece, y se mantiene hasta que se vuelve a establecer o se cierra la conexión. Devuelve `denied` en `PRIORITY_OBSERVE` o si este plugin no reclamó la conexión con `connection_translate`, `wrong_phase` fuera de play y en llamadas `closed`, `accepted` o de proveedor de autenticación, y `stale_handle` para otra conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 259 | 1.11 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual, reclamada por este plugin. |
+| `on` | `bool` | Si los stacks sin componentes se comparan solo por objeto y cantidad. |
+
+Devuelve 0 si la operación se completa correctamente.

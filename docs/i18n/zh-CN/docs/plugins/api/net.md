@@ -529,3 +529,22 @@ int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, u
 | `on` | `bool` | 是否由服务器移动其驾驭的对象。 |
 
 成功时返回 0。
+
+## connection_clicks_by_item
+
+设置当 `connection` 上的 `container_click` 未给出某个物品堆的组件时，是否仅按物品和数量比较该物品堆，用于无法像服务器那样描述组件的转译客户端。Calcite 会将点击所述的客户端内容与服务器的内容比较，并发送不同之处。启用期间，`没有组件` 表示 `未知` 而非 `无`，因此附魔或已命名的物品堆不会在每次点击后重新发送。给出了任何组件（设置或移除）的物品堆仍会完整比较。无论哪种情况，点击移动的都是服务器自己的物品堆，过期的状态 ID 仍会导致发送全部内容。默认关闭，设置后一直保持，直到再次设置或连接关闭。在 `PRIORITY_OBSERVE` 中或本插件未用 `connection_translate` 接管该连接时返回 `denied`，在 play 之外以及 `closed`、`accepted` 和身份验证提供者调用中返回 `wrong_phase`，其他连接返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 259 | 1.11 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 由本插件接管的当前连接。 |
+| `on` | `bool` | 是否仅按物品和数量比较没有组件的物品堆。 |
+
+成功时返回 0。

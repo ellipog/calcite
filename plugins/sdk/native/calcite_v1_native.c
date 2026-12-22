@@ -2112,4 +2112,12 @@ int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, u
     return t->connection_server_steers(t->host, ctx, connection, on);
 }
 
+int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 259u || (size_t)t->struct_size < offsetof(CalciteHostV1, connection_clicks_by_item) + sizeof(t->connection_clicks_by_item) || t->connection_clicks_by_item == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->connection_clicks_by_item(t->host, ctx, connection, on);
+}
+
 #endif

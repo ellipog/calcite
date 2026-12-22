@@ -529,3 +529,22 @@ int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, u
 | `on` | `bool` | Whether the server moves what they steer. |
 
 Returns 0 on success.
+
+## connection_clicks_by_item
+
+Sets whether a stack that a `container_click` on `connection` gives no components is compared by its item and count alone, for a translated client whose components can't be told of as the server's are. Calcite compares what a click says the client has with what the server has, and sends what differs. While on, `no components` means `not known` instead of `none`, so an enchanted or named stack isn't sent again after every click. A stack given any component, set or removed, is still compared in full. Clicks move the server's own stacks either way, and a stale state ID still sends everything. Off until set, and kept until set again or the connection closes. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 259 | 1.11 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The current connection, claimed by this plugin. |
+| `on` | `bool` | Whether stacks without components are compared by item and count alone. |
+
+Returns 0 on success.
