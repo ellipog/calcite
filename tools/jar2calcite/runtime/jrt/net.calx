@@ -4,114 +4,22 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.charsets.{Coding, byte_array, compare_texts, decode, decode_as, encode, for_name, new_byte_array}
 import jrt.classes.{BODY_HANDLER_IMPL, BYTE_ARRAY_OUTPUT_STREAM, BYTE_ARRAY_PUBLISHER, CONNECT_EXCEPTION, FILE_NOT_FOUND_EXCEPTION, HASH_MAP, HTTPS_URLCONNECTION, HTTP_CLIENT, HTTP_CLIENT_BUILDER_IMPL, HTTP_HEADERS, HTTP_REQUEST, HTTP_REQUEST_BUILDER_IMPL, HTTP_RESPONSE_IMPL, HTTP_TIMEOUT_EXCEPTION, HTTP_URLCONNECTION, HTTP_VERSION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IOEXCEPTION, MALFORMED_URLEXCEPTION, NO_SUCH_METHOD_ERROR, PROTOCOL_EXCEPTION, REDIRECT, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SSLHANDSHAKE_EXCEPTION, UNKNOWN_HOST_EXCEPTION, UNRESOLVED_ADDRESS_EXCEPTION, URI, URISYNTAX_EXCEPTION, URL}
 import jrt.data.{Data}
-import jrt.files.{enum_constant}
+import jrt.lang.{library_enum}
+import jrt.files.{place_of}
 import jrt.streams_io.{bytes_out_init, new_input, written}
 import jrt.table.{Table}
-import jrt.vm.{CAUSE, Vm}
-import jrt.waits.{Exchange, HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult, Parked}
+import jrt.tasks.{exchange}
+import jrt.throwable.{init_cause}
+import jrt.vm.{Vm}
+import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader}
 import std.url.{Url, decode as percent_decode}
 
 // `java.net` and `java.net.http`. `jrt.waits` says how a request can wait for its answer.
-//
-// Whatever runs a plugin's asynchronous code, such as the scheduler's async tasks, an executor or a
-// thread, runs it with `run_task`, and again each tick until it says the task is over.
 
 /// The version Java names in its own `User-Agent`.
 const JAVA_VERSION: str = "25.0.1"
 
-// Tasks that wait.
-
-/// Runs a `Runnable` that may have to wait for the network. True once it's over, with what it threw
-/// if it did. False if it waits: call this again with the same object in a later tick.
-pub fn run_task(vm: mut Vm, task: Ref) -> bool ! Thrown {
-    let run = vm.hooks.run
-    return try run_waiting(mut vm, task, run)
-}
-
-/// `run_task` for something other than a `Runnable`.
-pub fn run_waiting(vm: mut Vm, task: Ref, run: fn(mut Vm, Ref) ! Thrown) -> bool ! Thrown {
-    try vm.not_null(task)
-    // A task another one runs is part of it, and waits with it.
-    if vm.waits.running or not vm.uses_network {
-        try run(mut vm, task)
-        return true
-    }
-    let had = vm.waits.parked.remove(task.id)
-    let waited = had != none
-    var parked = had ?? Parked()
-    if let last = parked.exchanges.pop() {
-        var asked = last
-        asked.result = vm.host.http_result(asked.id)
-        let is_waiting = asked.result == HttpResult.Waiting
-        parked.exchanges.push(asked)
-        if is_waiting {
-            vm.waits.parked.insert(task.id, parked)
-            return false
-        }
-    }
-    let was = vm.save()
-    vm.waits.running = true
-    vm.waits.at = 0
-    vm.waits.strays = parked.strays
-    vm.waits.changes = vm.host.changes()
-    vm.waits.exchanges = parked.exchanges
-    vm.host.journal.begin(parked.said)
-    var thrown: Thrown? = none
-    if let err(e) = run(mut vm, task) {
-        thrown = some(e)
-    }
-    let said = vm.host.journal.end()
-    let exchanges = vm.waits.exchanges.copy()
-    vm.waits.exchanges = []
-    vm.waits.running = false
-    if thrown == some(Thrown.Waiting) {
-        vm.restore(was)
-        if not waited {
-            vm.keep(task)
-        }
-        vm.waits.parked.insert(task.id, Parked { exchanges: exchanges, said: said, strays: vm.waits.strays })
-        return false
-    }
-    if waited {
-        vm.release(task)
-    }
-    if let e = thrown {
-        fail e
-    }
-    return true
-}
-
-/// The answer to a request, or why there's none. The task ends here if it isn't there yet.
-fn exchange(vm: mut Vm, ask: HttpAsk) -> HttpResult ! Thrown {
-    if not vm.waits.running {
-        fail vm.raise(IOEXCEPTION, "Calcite can't wait for {ask.url} here, since the server would stop. Only an asynchronous task can")
-    }
-    let at = vm.waits.at
-    if at < vm.waits.exchanges.len() {
-        if vm.waits.exchanges[at].ask == ask {
-            vm.waits.at += 1
-            return vm.waits.exchanges[at].result.copy()
-        }
-        // It asks for something else than before it waited, so what came back isn't for this.
-        vm.waits.exchanges.truncate(at)
-        vm.waits.strays += 1
-        if vm.waits.strays > 3 {
-            fail vm.raise(IOEXCEPTION, "Calcite can't wait for {ask.url}, since this task asks for something else each time it starts again")
-        }
-    }
-    if vm.host.changes() != vm.waits.changes {
-        fail vm.raise(IOEXCEPTION, "Calcite can't wait for {ask.url}, since this task has changed something outside already and would do it twice")
-    }
-    let id = vm.host.http_start(ask)
-    vm.waits.exchanges.push(Exchange { ask: ask.copy(), id: id, result: HttpResult.Waiting })
-    fail Thrown.Waiting
-}
-
 // Small things.
-
-fn bare(vm: mut Vm, class: i32) -> Ref {
-    return vm.new_object(class)
-}
 
 // A String field, or `none` if it's null.
 fn field(vm: Vm, o: Ref, at: usize) -> String? ! Thrown {
@@ -309,8 +217,7 @@ fn new_uri(vm: mut Vm, text: String) -> Ref ! Thrown {
             let message = told(b, text)
             let cause = vm.new_throwable(URISYNTAX_EXCEPTION, message)
             let e = vm.new_throwable(ILLEGAL_ARGUMENT_EXCEPTION, message)
-            vm.put_r(e, CAUSE, cause)
-            fail Thrown.Ex(e)
+            fail Thrown.Ex(try init_cause(mut vm, e, cause))
         },
     }
 }
@@ -1125,20 +1032,12 @@ const A_URI: usize = 3
 
 //@ java/net/http/HttpClient$Redirect.*:Ljava/net/http/HttpClient$Redirect;
 pub fn redirect(vm: mut Vm, name: String) -> Ref {
-    return enum_constant(mut vm, REDIRECT, "NEVER ALWAYS NORMAL", name)
+    return library_enum(mut vm, REDIRECT, place_of("NEVER ALWAYS NORMAL", name), name)
 }
 
 //@ java/net/http/HttpClient$Version.*:Ljava/net/http/HttpClient$Version;
 pub fn http_version(vm: mut Vm, name: String) -> Ref {
-    return enum_constant(mut vm, HTTP_VERSION, "HTTP_1_1 HTTP_2", name)
-}
-
-//@ java/net/http/HttpClient$Redirect.name()Ljava/lang/String;
-//@ java/net/http/HttpClient$Redirect.toString()Ljava/lang/String;
-//@ java/net/http/HttpClient$Version.name()Ljava/lang/String;
-//@ java/net/http/HttpClient$Version.toString()Ljava/lang/String;
-pub fn constant_name(vm: Vm, this: Ref) -> Ref ! Thrown {
-    return try vm.get_r(this, 0)
+    return library_enum(mut vm, HTTP_VERSION, place_of("HTTP_1_1 HTTP_2", name), name)
 }
 
 //@ java/net/http/HttpClient.newHttpClient()Ljava/net/http/HttpClient;
@@ -1532,22 +1431,24 @@ pub fn send(vm: mut Vm, this: Ref, request: Ref, handler: Ref) -> Ref ! Thrown {
             vm.put_r(r, A_BODY, made)
             return r
         },
-        Failed(why) => fail Thrown.Ex(client_failure(mut vm, why)),
+        Failed(why) => {
+            let e = try client_failure(mut vm, why)
+            fail Thrown.Ex(e)
+        },
         Waiting => fail Thrown.Waiting,
     }
 }
 
 // What `HttpClient.send` throws.
-fn client_failure(vm: mut Vm, why: HttpFailure) -> Ref {
+fn client_failure(vm: mut Vm, why: HttpFailure) -> Ref ! Thrown {
     match why {
         UnknownHost => {
             // Three deep, none of them with a message, as Java has it.
-            let root = bare(mut vm, UNRESOLVED_ADDRESS_EXCEPTION)
-            let inner = bare(mut vm, CONNECT_EXCEPTION)
-            vm.put_r(inner, CAUSE, root)
-            let e = bare(mut vm, CONNECT_EXCEPTION)
-            vm.put_r(e, CAUSE, inner)
-            return e
+            let root = vm.new_object(UNRESOLVED_ADDRESS_EXCEPTION)
+            let inner = vm.new_object(CONNECT_EXCEPTION)
+            _ = try init_cause(mut vm, inner, root)
+            let e = vm.new_object(CONNECT_EXCEPTION)
+            return try init_cause(mut vm, e, inner)
         },
         TimedOut => return vm.new_throwable(HTTP_TIMEOUT_EXCEPTION, "request timed out"),
         Closed => return vm.new_throwable(IOEXCEPTION, "HTTP/1.1 header parser received no bytes"),

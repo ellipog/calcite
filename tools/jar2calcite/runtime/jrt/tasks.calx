@@ -1,0 +1,107 @@
+module jrt.tasks
+
+import jrt.base.{Ref, Thrown}
+import jrt.classes.{IOEXCEPTION}
+import jrt.vm.{Vm}
+import jrt.waits.{Exchange, HttpAsk, HttpResult, Parked}
+
+// Runs what may have to wait for the network, as `jrt.waits` explains. The queue in `jrt.threads`
+// runs every job this way.
+
+/// Runs `run` on `task`, the first time or again. True once it's over, with what it threw if it
+/// did. False if it waits for an answer: call this again with the same `task` once `is_ready`.
+pub fn run_waiting(vm: mut Vm, task: Ref, run: fn(mut Vm, Ref) ! Thrown) -> bool ! Thrown {
+    // A task that another one runs is part of it, and waits with it.
+    if vm.waits.running or not vm.uses_network {
+        try run(mut vm, task)
+        return true
+    }
+    if not is_ready(mut vm, task) {
+        return false
+    }
+    let had = vm.waits.parked.remove(task.id)
+    let waited = had != none
+    let parked = had ?? Parked()
+    let was = vm.save()
+    vm.waits.running = true
+    vm.waits.at = 0
+    vm.waits.strays = parked.strays
+    vm.waits.changes = vm.host.changes()
+    vm.waits.exchanges = parked.exchanges
+    vm.host.journal.begin(parked.said)
+    var thrown: Thrown? = none
+    if let err(e) = run(mut vm, task) {
+        thrown = some(e)
+    }
+    let said = vm.host.journal.end()
+    let exchanges = vm.waits.exchanges.copy()
+    vm.waits.exchanges = []
+    vm.waits.running = false
+    // It waits too if something on the way caught `Waiting`, which nothing should.
+    if thrown == some(Thrown.Waiting) or exchanges.any(|x| x.result == HttpResult.Waiting) {
+        vm.restore(was)
+        if not waited {
+            vm.keep(task)
+        }
+        vm.waits.parked.insert(task.id, Parked { exchanges: exchanges, said: said, strays: vm.waits.strays })
+        return false
+    }
+    if waited {
+        vm.release(task)
+    }
+    if let e = thrown {
+        fail e
+    }
+    return true
+}
+
+/// Whether `task` has run and waits for an answer, whether or not it's there by now.
+pub fn is_parked(vm: Vm, task: Ref) -> bool {
+    return vm.waits.parked.contains(task.id)
+}
+
+/// Whether `task` can run: it doesn't wait, or its answer is there.
+pub fn is_ready(vm: mut Vm, task: Ref) -> bool {
+    var parked = vm.waits.parked.remove(task.id) else return true
+    var ready = true
+    if let last = parked.exchanges.pop() {
+        var asked = last
+        if asked.result == HttpResult.Waiting {
+            asked.result = vm.host.http_result(asked.id)
+        }
+        ready = asked.result != HttpResult.Waiting
+        parked.exchanges.push(asked)
+    }
+    vm.waits.parked.insert(task.id, parked)
+    return ready
+}
+
+/// The answer to a request, or why there's none. The task ends here if it isn't there yet.
+pub fn exchange(vm: mut Vm, ask: HttpAsk) -> HttpResult ! Thrown {
+    if not vm.waits.running {
+        fail vm.raise(IOEXCEPTION, "Calcite can't wait for {ask.url} here, since the whole server would stop. A scheduled task or another thread can")
+    }
+    let at = vm.waits.at
+    if at < vm.waits.exchanges.len() {
+        if vm.waits.exchanges[at].ask == ask {
+            vm.waits.at += 1
+            let result = vm.waits.exchanges[at].result.copy()
+            if result == HttpResult.Waiting {
+                fail Thrown.Waiting
+            }
+            return result
+        }
+        // It asks for something else than before it waited, so what came back isn't for this.
+        vm.waits.exchanges.truncate(at)
+        vm.waits.strays += 1
+        if vm.waits.strays > 3 {
+            fail vm.raise(IOEXCEPTION, "Calcite can't wait for {ask.url}, since this task asks for something else each time it starts again")
+        }
+    }
+    if vm.host.changes() != vm.waits.changes {
+        fail vm.raise(IOEXCEPTION, "Calcite can't wait for {ask.url}, since this task has changed something outside already and would do it twice")
+    }
+    let id = vm.host.http_start(ask)
+    vm.waits.exchanges.push(Exchange { ask: ask.copy(), id: id, result: HttpResult.Waiting })
+    fail Thrown.Waiting
+}

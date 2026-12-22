@@ -1,9 +1,11 @@
 // The network, and tasks that wait for it.
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{BUFFERED_READER, DATA_OUTPUT_STREAM, EXCEPTION, GSON_BUILDER, HASH_MAP, INPUT_STREAM_READER, INTEGER, JSON_ARRAY, JSON_OBJECT, MAP, OBJECT_ARRAY, STRING_ARRAY, URI, URL}
+import jrt.classes.{BUFFERED_READER, DATA_OUTPUT_STREAM, EXCEPTION, FUTURE_TASK, GSON_BUILDER, HASH_MAP, INPUT_STREAM_READER, INTEGER, JSON_ARRAY, JSON_OBJECT, MAP, OBJECT_ARRAY, PACKAGE, STRING_ARRAY, URI, URL}
 import jrt.gson
 import jrt.net
+import jrt.tasks
+import jrt.threads
 import jrt.object.{box_bool, box_double, box_int, table_entries}
 import jrt.streams_io
 import jrt.vm.{CAUSE, MESSAGE, Vm}
@@ -19,6 +21,9 @@ fn main() {
     two_requests()
     refused_waits()
     no_handler_sees_it()
+    queue_waits()
+    futures_wait()
+    repeats_and_cancels()
     statistics()
     statistics_fail()
     addresses()
@@ -92,31 +97,31 @@ fn update_check() {
     var vm = start()
     let task = new_task(mut vm)
     let before = vm.live_count()
-    assert(not net.run_waiting(mut vm, task, check_updates)!, "the task waits")
+    assert(not tasks.run_waiting(mut vm, task, check_updates)!, "the task waits")
     assert(vm.live_count() == before and vm.host.asked.len() == 1, "with nothing left behind but its request")
     is(vm.host.done.join("|"), "log INFO Checking for updates...", "what it said first is said at once")
-    assert(not net.run_waiting(mut vm, task, check_updates)! and vm.host.asked.len() == 1, "asking again changes nothing")
+    assert(not tasks.run_waiting(mut vm, task, check_updates)! and vm.host.asked.len() == 1, "asking again changes nothing")
     vm.collect()
     vm.host.web.insert(API, answer(200, "[\{\"version_number\": \"3.2\"\}]"))
-    assert(net.run_waiting(mut vm, task, check_updates)!, "it's over once the answer is there")
+    assert(tasks.run_waiting(mut vm, task, check_updates)!, "it's over once the answer is there")
     is(vm.host.done.join("|"), "log INFO Checking for updates...|log INFO A new version is available: 3.2", "and goes on from there")
     let ask = vm.host.asked[0].copy()
     assert(vm.host.asked.len() == 1 and ask.method == "GET" and not ask.follow and ask.headers.len() == 1, "with one request, as the plugin wrote it")
     is(ask.headers[0].value, "JustTPA/1", "and its own User-Agent")
     // The same object can run again, as a timer's does.
-    assert(not net.run_waiting(mut vm, task, check_updates)!, "a second run waits for an answer of its own")
-    assert(net.run_waiting(mut vm, task, check_updates)! and vm.host.asked.len() == 2, "and gets it")
+    assert(not tasks.run_waiting(mut vm, task, check_updates)!, "a second run waits for an answer of its own")
+    assert(tasks.run_waiting(mut vm, task, check_updates)! and vm.host.asked.len() == 2, "and gets it")
     let broken = new_task(mut vm)
     vm.host.web.insert(API, answer(500, "oops"))
-    assert(not net.run_waiting(mut vm, broken, check_updates)! and net.run_waiting(mut vm, broken, check_updates)!, "a bad status is an answer")
+    assert(not tasks.run_waiting(mut vm, broken, check_updates)! and tasks.run_waiting(mut vm, broken, check_updates)!, "a bad status is an answer")
     is(vm.host.done[vm.host.done.len() - 1], "log WARN Failed to check for updates", "which the plugin sees")
 }
 
 fn failing(vm: mut Vm, why: HttpFailure) -> Ref {
     let task = new_task(mut vm)
     vm.host.web.insert(API, HttpResult.Failed(why.copy()))
-    assert(not net.run_waiting(mut vm, task, check_updates)!, "the task waits")
-    if let err(e) = net.run_waiting(mut vm, task, check_updates) {
+    assert(not tasks.run_waiting(mut vm, task, check_updates)!, "the task waits")
+    if let err(e) = tasks.run_waiting(mut vm, task, check_updates) {
         return vm.caught(e)
     }
     panic("a request that failed threw nothing")
@@ -150,12 +155,12 @@ fn memory_goes_back() {
     let task = new_task(mut vm)
     let counter = box_int(mut vm, 5)
     vm.put_r(task, CAUSE, counter)
-    assert(not net.run_waiting(mut vm, task, count_and_ask)!, "the task waits")
+    assert(not tasks.run_waiting(mut vm, task, count_and_ask)!, "the task waits")
     assert(vm.peek_i(counter, 0) == 5 and vm.peek_r(task, MESSAGE) == NULL, "as if it hadn't started")
     // Others go on while it waits, and it sees what they did.
     vm.put_i(counter, 0, 10)
     vm.host.web.insert(API, answer(500, ""))
-    assert(net.run_waiting(mut vm, task, count_and_ask)! and vm.peek_i(counter, 0) == 11, "and it counts once")
+    assert(tasks.run_waiting(mut vm, task, count_and_ask)! and vm.peek_i(counter, 0) == 11, "and it counts once")
     assert(vm.is_a(counter, INTEGER), "in the same object")
 }
 
@@ -181,7 +186,7 @@ fn two_requests() {
     let task = new_task(mut vm)
     vm.host.web.insert("http://a.example/1", answer(200, "2"))
     vm.host.web.insert("http://a.example/2", answer(200, "end"))
-    assert(not net.run_waiting(mut vm, task, ask_twice)! and not net.run_waiting(mut vm, task, ask_twice)! and net.run_waiting(mut vm, task, ask_twice)!, "it waits for each")
+    assert(not tasks.run_waiting(mut vm, task, ask_twice)! and not tasks.run_waiting(mut vm, task, ask_twice)! and tasks.run_waiting(mut vm, task, ask_twice)!, "it waits for each")
     is(vm.host.done.join("|"), "log INFO one|log INFO got 2|log INFO got end", "and says everything once")
     assert(vm.host.asked.len() == 2, "with two requests")
 }
@@ -201,14 +206,14 @@ fn refused_waits() {
     var vm = start()
     let task = new_task(mut vm)
     // A change that can't be taken back would happen twice.
-    if let err(e) = net.run_waiting(mut vm, task, save_and_ask) {
+    if let err(e) = tasks.run_waiting(mut vm, task, save_and_ask) {
         is(told(mut vm, e), "java.io.IOException: Calcite can't wait for {API}, since this task has changed something outside already and would do it twice", "a task that changed something can't wait")
     } else {
         panic("a change would happen twice")
     }
     assert(vm.host.asked.is_empty(), "so it doesn't ask")
     if let err(e) = check_updates(mut vm, task) {
-        is(told(mut vm, e), "java.io.IOException: Calcite can't wait for {API} here, since the server would stop. Only an asynchronous task can", "nor can the server's own thread")
+        is(told(mut vm, e), "java.io.IOException: Calcite can't wait for {API} here, since the whole server would stop. A scheduled task or another thread can", "nor can the server's own thread")
     } else {
         panic("the server waited")
     }
@@ -219,7 +224,7 @@ fn refused_waits() {
         for ask in vm.host.asked {
             vm.host.web.insert(ask.url.copy(), answer(200, ""))
         }
-        match net.run_waiting(mut vm, task, ask_the_time) {
+        match tasks.run_waiting(mut vm, task, ask_the_time) {
             ok(over) => assert(not over, "it can't get an answer"),
             err(e) => {
                 assert(told(mut vm, e).contains("asks for something else each time"), "and says so")
@@ -238,6 +243,120 @@ fn no_handler_sees_it() {
     }
     let o = vm.landed(Thrown.NullPointer)!
     is(told(mut vm, Thrown.Ex(o)), "java.lang.NullPointerException", "and gets everything else")
+}
+
+/// The plugin's code on a queue: a `Package` whose name says what it does.
+fn run_named(vm: mut Vm, o: Ref) ! Thrown {
+    if vm.is_a(o, FUTURE_TASK) {
+        try threads.task_run(mut vm, o)
+        return
+    }
+    let (what, rest) = (try vm.text(vm.peek_r(o, 0))).split_once(" ") ?? (String(), String())
+    match what {
+        "fetch" => {
+            vm.host.log("INFO", "asks {rest}")
+            let got = try fetch(mut vm, "http://a.example/{rest}")
+            vm.host.log("INFO", "got {got}")
+        },
+        "future" => {
+            let pool = threads.pool_single(mut vm)
+            let inner = named(mut vm, "fetch {rest}")
+            let future = try threads.submit(mut vm, pool, inner)
+            _ = try threads.task_get(mut vm, future)
+            vm.host.log("INFO", "future over")
+        },
+        _ => vm.host.log("INFO", rest),
+    }
+}
+
+fn named(vm: mut Vm, name: String) -> Ref {
+    let o = vm.new_object(PACKAGE)
+    let text_ref = vm.new_text(name.copy())
+    vm.put_r(o, 0, text_ref)
+    return o
+}
+
+fn queue_vm() -> Vm {
+    var vm = start()
+    vm.hooks.run = run_named
+    return vm
+}
+
+/// A tick, and what was logged in it.
+fn tick(vm: mut Vm) -> String {
+    vm.host.clock += 50
+    let now = vm.host.clock
+    let from = vm.host.done.len()
+    threads.run_due(mut vm, now)
+    return vm.host.done[from..].map(|l| l.trim_prefix("log ").trim_prefix("INFO ").copy()).join("|")
+}
+
+fn queue_waits() {
+    var vm = queue_vm()
+    let pool = threads.pool_single(mut vm)
+    let other_pool = threads.pool_single(mut vm)
+    for (p, name) in [(pool, "fetch 1"), (pool, "say second"), (other_pool, "say other")] {
+        let work = named(mut vm, String(name))
+        threads.execute(mut vm, p, work)!
+    }
+    is(tick(mut vm), "asks 1|other", "a job that waits holds up its own thread only")
+    vm.collect()
+    is(tick(mut vm), "", "for as long as it has to")
+    vm.host.web.insert("http://a.example/1", answer(200, "one"))
+    is(tick(mut vm), "got one|second", "and then its thread goes on in order")
+    is(tick(mut vm), "", "with nothing left")
+    // A failure is the pool's to print, as Java does.
+    let lost = named(mut vm, "fetch lost")
+    threads.execute(mut vm, pool, lost)!
+    vm.host.web.insert("http://a.example/lost", HttpResult.Failed(HttpFailure.UnknownHost))
+    let first = tick(mut vm)
+    is(if first.contains("asks lost") { "asked" } else { first }, "asked", "a job that fails has asked")
+    _ = tick(mut vm)
+    assert(vm.host.done.any(|l| l == "log WARN Exception in thread \"pool-1-thread-1\" java.net.UnknownHostException: a.example"), "and its thread says why")
+}
+
+fn futures_wait() {
+    var vm = queue_vm()
+    // A job that waits for another one's answer waits with it, and everything happens once.
+    let work = named(mut vm, "future 2")
+    let thread = threads.new_thread(mut vm, "async")
+    _ = threads.after_nanos(mut vm, work, thread, NULL, 0, 0, false)
+    is(tick(mut vm), "asks 2", "a future asks")
+    is(tick(mut vm), "", "and what gets it waits")
+    vm.host.web.insert("http://a.example/2", answer(200, "two"))
+    is(tick(mut vm), "got two|future over", "until it's there")
+    assert(vm.host.asked.len() == 1, "after one request")
+    // The server's own thread can't: Java would stop the whole server here.
+    let pool = threads.pool_single(mut vm)
+    let slow = named(mut vm, "fetch 3")
+    let future = threads.submit(mut vm, pool, slow)!
+    if let err(e) = threads.task_get(mut vm, future) {
+        assert(told(mut vm, e).starts_with("java.lang.IllegalStateException: Future.get would wait for ever"), "a wait that can't end throws")
+    } else {
+        panic("the server waited for the network")
+    }
+    vm.host.web.insert("http://a.example/3", answer(200, "three"))
+    is(tick(mut vm), "got three", "and the job goes on by itself")
+    assert(threads.task_is_done(vm, future)!, "to its end")
+}
+
+fn repeats_and_cancels() {
+    var vm = queue_vm()
+    let thread = threads.new_thread(mut vm, "async")
+    let work = named(mut vm, "fetch 4")
+    let job = threads.after_ticks(mut vm, work, thread, 1, 1)
+    is(tick(mut vm), "asks 4", "a repeated job asks")
+    assert(threads.is_running(vm, job), "and counts as running while it waits")
+    vm.host.web.insert("http://a.example/4", answer(200, "four"))
+    is(tick(mut vm), "got four", "goes on")
+    is(tick(mut vm), "asks 4|got four", "and comes again with a request of its own")
+    _ = vm.host.web.remove("http://a.example/4")
+    is(tick(mut vm), "asks 4", "it waits once more")
+    assert(threads.cancel(mut vm, job), "and is cancelled")
+    vm.host.web.insert("http://a.example/4", answer(200, "last"))
+    is(tick(mut vm), "got last", "which lets it finish")
+    is(tick(mut vm), "", "and doesn't bring it back")
+    assert(vm.waits.parked.is_empty(), "with nothing left behind")
 }
 
 /// bStats' `sendData`.
@@ -288,7 +407,7 @@ fn statistics() {
     var vm = start()
     let task = new_task(mut vm)
     vm.host.web.insert(STATS, answer(200, "\{\"message\":\"Success\"\}\n"))
-    assert(not net.run_waiting(mut vm, task, send_data)! and net.run_waiting(mut vm, task, send_data)!, "bStats waits, then goes on")
+    assert(not tasks.run_waiting(mut vm, task, send_data)! and tasks.run_waiting(mut vm, task, send_data)!, "bStats waits, then goes on")
     is(vm.host.done.join("|"), "log INFO Sent data to bStats and received response: \{\"message\":\"Success\"\}", "with the answer")
     let ask = vm.host.asked[0].copy()
     assert(vm.host.asked.len() == 1 and ask.method == "POST" and ask.body == [1u8, 2, 3], "its body goes once")
@@ -302,8 +421,8 @@ fn asks_plainly(vm: mut Vm, _task: Ref) ! Thrown {
 fn failed_plainly(vm: mut Vm, result: HttpResult) -> String {
     let task = new_task(mut vm)
     vm.host.web.insert("http://a.example/x", result.copy())
-    assert(not net.run_waiting(mut vm, task, asks_plainly)!, "it waits")
-    if let err(e) = net.run_waiting(mut vm, task, asks_plainly) {
+    assert(not tasks.run_waiting(mut vm, task, asks_plainly)!, "it waits")
+    if let err(e) = tasks.run_waiting(mut vm, task, asks_plainly) {
         return told(mut vm, e)
     }
     return "nothing"

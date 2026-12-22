@@ -5,6 +5,7 @@ import jrt.classes.{ARRAY_LIST, CANCELLATION_EXCEPTION, COMPLETABLE_FUTURE, COMP
 import jrt.data.{Data, Items}
 import jrt.object.{describe, identity_hash, text_of}
 import jrt.table.{Table}
+import jrt.tasks.{is_parked, is_ready as has_answer, run_waiting}
 import jrt.throwable.{add_suppressed, caused_by, log_lines, stack_text}
 import jrt.times.{time_unit, unit_convert, unit_nanos}
 import jrt.vm.{CAUSE, Vm}
@@ -30,6 +31,10 @@ import jrt.vm.{CAUSE, Vm}
 // Code that waits, such as `Future.get`, runs other threads' due jobs until what it waits for is
 // done. If none of them does it, the wait could never end, and it throws `IllegalStateException`.
 // `Thread.sleep` and `Object.wait` aren't here for the same reason.
+//
+// A job that waits for the network is the exception: `jrt.tasks` ends it, and `run_due` runs it
+// again from its beginning once the answer is there. Until then it counts as running, and the jobs
+// of its thread wait behind it.
 
 // A job's references and numbers.
 const WORK: usize = 0
@@ -135,6 +140,11 @@ pub fn cancel(vm: mut Vm, job: Ref) -> bool {
     if state == OVER {
         return false
     }
+    if is_parked(vm, job) {
+        let repeats = vm.peek_l(job, EVERY) > 0
+        vm.put_l(job, EVERY, 0)
+        return repeats
+    }
     drop_job(mut vm, job)
     return state == WAITS or vm.peek_l(job, EVERY) > 0
 }
@@ -161,6 +171,20 @@ pub fn is_server_thread(vm: mut Vm) -> bool {
     return vm.peek_r(q, CURRENT) == NULL
 }
 
+// The jobs that have started and wait for the network.
+fn parked(vm: mut Vm) -> List<Ref> {
+    return jobs(mut vm).filter(|j| is_parked(vm, j))
+}
+
+// Whether a job can go on now or, if it hasn't started and it's `due`, start.
+fn can_run(vm: mut Vm, job: Ref, due: bool, waiting: List<Ref>) -> bool {
+    if is_parked(vm, job) {
+        return has_answer(mut vm, job)
+    }
+    let thread = vm.peek_r(job, ON)
+    return due and vm.peek_i(job, STATE) == WAITS and (thread == NULL or not waiting.any(|j| vm.peek_r(j, ON) == thread))
+}
+
 fn now_nanos(vm: Vm) -> i64 {
     return vm.host.now_millis() * 1000000
 }
@@ -175,10 +199,12 @@ pub fn run_due(vm: mut Vm, now: i64) {
     var left = MOST_RUNS
     loop {
         var due: List<(i64, i64, i64, Ref)> = []
+        let waiting = parked(mut vm)
         for job in jobs(mut vm) {
             let by_tick = vm.peek_i(job, IN_TICKS) == 1
             let is_new = not by_tick and vm.peek_l(job, TURN) >= first_new
-            if vm.peek_i(job, STATE) == WAITS and not is_new and vm.peek_l(job, DUE) <= (if by_tick { tick } else { now * 1000000 }) {
+            let is_due = not is_new and vm.peek_l(job, DUE) <= (if by_tick { tick } else { now * 1000000 })
+            if can_run(mut vm, job, is_due, waiting) {
                 due.push((if by_tick { 0 } else { 1 }, vm.peek_l(job, DUE), vm.peek_l(job, TURN), job))
             }
         }
@@ -190,26 +216,45 @@ pub fn run_due(vm: mut Vm, now: i64) {
             if left == 0 {
                 return
             }
-            // An earlier one can have cancelled it.
-            if vm.peek_i(d.3, STATE) == WAITS {
+            // An earlier one can have cancelled it, or have its thread and wait.
+            let waiting_now = parked(mut vm)
+            if can_run(mut vm, d.3, true, waiting_now) {
                 left -= 1
-                run_job(mut vm, d.3)
+                // Only a job inside another one can fail, and these aren't.
+                if let err(_) = run_job(mut vm, d.3) {}
             }
         }
     }
 }
 
-fn run_job(vm: mut Vm, job: Ref) {
+fn run_work(vm: mut Vm, job: Ref) ! Thrown {
+    let work = vm.peek_r(job, WORK)
+    try (vm.hooks.run)(mut vm, work)
+}
+
+// Runs a job, or runs it again now that its answer is there. It only fails, with `Waiting`, inside
+// another job, which then waits with it.
+fn run_job(vm: mut Vm, job: Ref) ! Thrown {
     let q = queue(mut vm)
     let before = vm.peek_r(q, CURRENT)
     let thread = vm.peek_r(job, ON)
     let work = vm.peek_r(job, WORK)
     vm.put_i(job, STATE, RUNS)
     vm.put_r(q, CURRENT, thread)
-    if let err(e) = (vm.hooks.run)(mut vm, work) {
-        uncaught(mut vm, thread, e)
+    var is_over = true
+    match run_waiting(mut vm, job, run_work) {
+        ok(over) => is_over = over,
+        err(e) => {
+            if e == Thrown.Waiting {
+                fail e
+            }
+            uncaught(mut vm, thread, e)
+        },
     }
     vm.put_r(q, CURRENT, before)
+    if not is_over {
+        return
+    }
     if thread != NULL and thread == work {
         vm.put_i(thread, IS_DONE, 1)
     }
@@ -233,14 +278,15 @@ fn run_job(vm: mut Vm, job: Ref) {
 
 // Runs the first due job of another thread while this one waits. False if there's none. The server's
 // jobs can only run while it isn't the one that waits, and then the ones for its next tick can too.
-fn run_other(vm: mut Vm) -> bool {
+fn run_other(vm: mut Vm) -> bool ! Thrown {
     let waits = is_server_thread(mut vm)
     let tick = current_tick(mut vm) + (if waits { 0i64 } else { 1 })
     let now = now_nanos(vm)
     var best = NULL
+    let waiting = parked(mut vm)
     for job in jobs(mut vm) {
         let is_due = vm.peek_l(job, DUE) <= (if vm.peek_i(job, IN_TICKS) == 1 { tick } else { now })
-        if vm.peek_i(job, STATE) != WAITS or not is_due or (waits and vm.peek_r(job, ON) == NULL) {
+        if (waits and vm.peek_r(job, ON) == NULL) or not can_run(mut vm, job, is_due, waiting) {
             continue
         }
         if best == NULL or (vm.peek_i(job, IN_TICKS) == vm.peek_i(best, IN_TICKS) and vm.peek_l(job, DUE) < vm.peek_l(best, DUE)) {
@@ -250,7 +296,7 @@ fn run_other(vm: mut Vm) -> bool {
     if best == NULL {
         return false
     }
-    run_job(mut vm, best)
+    try run_job(mut vm, best)
     return true
 }
 
@@ -386,7 +432,7 @@ pub fn thread_is_alive(vm: Vm, this: Ref) -> bool ! Thrown {
 //@ java/lang/Thread.join()V
 pub fn thread_join(vm: mut Vm, this: Ref) ! Thrown {
     while try thread_is_alive(vm, this) {
-        if not run_other(mut vm) {
+        if not try run_other(mut vm) {
             fail cannot_wait(mut vm, "Thread.join")
         }
     }
@@ -401,7 +447,7 @@ pub fn thread_join_for(vm: mut Vm, this: Ref, millis: i64) ! Thrown {
         try thread_join(mut vm, this)
     }
     while try thread_is_alive(vm, this) {
-        if not run_other(mut vm) {
+        if not try run_other(mut vm) {
             return
         }
     }
@@ -960,7 +1006,7 @@ pub fn is_terminated(vm: mut Vm, this: Ref) -> bool ! Thrown {
 pub fn await_termination(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> bool ! Thrown {
     let nanos = try unit_nanos(vm, unit, n)
     while not try is_terminated(mut vm, this) {
-        if nanos <= 0 or not run_other(mut vm) {
+        if nanos <= 0 or not try run_other(mut vm) {
             return false
         }
     }
@@ -971,7 +1017,7 @@ pub fn await_termination(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> bool ! Thr
 pub fn pool_close(vm: mut Vm, this: Ref) ! Thrown {
     try shutdown(mut vm, this)
     while not try is_terminated(mut vm, this) {
-        if not run_other(mut vm) {
+        if not try run_other(mut vm) {
             fail cannot_wait(mut vm, "ExecutorService.close")
         }
     }
@@ -988,7 +1034,7 @@ pub fn invoke_all(vm: mut Vm, this: Ref, tasks: Ref) -> Ref ! Thrown {
     }
     for f in futures {
         while vm.peek_i(f, TASK_STATE) == TASK_WAITS {
-            if not run_other(mut vm) {
+            if not try run_other(mut vm) {
                 fail cannot_wait(mut vm, "ExecutorService.invokeAll")
             }
         }
@@ -1048,10 +1094,10 @@ pub fn task_run(vm: mut Vm, this: Ref) ! Thrown {
     if vm.peek_i(this, TASK_CALLS) == 1 {
         match (vm.hooks.callable)(mut vm, work) {
             ok(v) => result = v,
-            err(e) => error = vm.caught(e),
+            err(e) => error = try vm.landed(e),
         }
     } else if let err(e) = (vm.hooks.run)(mut vm, work) {
-        error = vm.caught(e)
+        error = try vm.landed(e)
     }
     // It can have cancelled itself.
     if vm.peek_i(this, TASK_STATE) != TASK_WAITS {
@@ -1121,7 +1167,7 @@ fn task_result(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ java/util/concurrent/Future.get()Ljava/lang/Object;
 pub fn task_get(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     while not try task_is_done(vm, this) {
-        if not run_other(mut vm) {
+        if not try run_other(mut vm) {
             fail cannot_wait(mut vm, "Future.get")
         }
     }
@@ -1132,7 +1178,7 @@ pub fn task_get(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 pub fn task_get_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
     let nanos = try unit_nanos(vm, unit, n)
     while not try task_is_done(vm, this) {
-        if nanos <= 0 or not run_other(mut vm) {
+        if nanos <= 0 or not try run_other(mut vm) {
             fail Thrown.Ex(vm.new_object(TIMEOUT_EXCEPTION))
         }
     }
@@ -1376,7 +1422,7 @@ fn step(vm: mut Vm, c: Ref) ! Thrown {
         FALL_BACK => set_value(mut vm, target, f),
         WHEN => {
             if let err(e) = (vm.hooks.accept_two)(mut vm, f, value, error) {
-                let thrown = vm.caught(e)
+                let thrown = try vm.landed(e)
                 if error == NULL {
                     try set_wrapped(mut vm, target, thrown)
                     return
@@ -1402,7 +1448,7 @@ fn step(vm: mut Vm, c: Ref) ! Thrown {
                 }
             },
             err(e) => {
-                let thrown = vm.caught(e)
+                let thrown = try vm.landed(e)
                 try set_wrapped(mut vm, target, thrown)
             },
         },
@@ -1570,7 +1616,7 @@ pub fn future_get_now(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
 //@ java/util/concurrent/CompletableFuture.join()Ljava/lang/Object;
 pub fn future_join(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     while not try future_is_done(vm, this) {
-        if not run_other(mut vm) {
+        if not try run_other(mut vm) {
             fail cannot_wait(mut vm, "CompletableFuture.join")
         }
     }
@@ -1602,7 +1648,7 @@ fn future_result(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ java/util/concurrent/CompletableFuture.get()Ljava/lang/Object;
 pub fn future_get(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     while not try future_is_done(vm, this) {
-        if not run_other(mut vm) {
+        if not try run_other(mut vm) {
             fail cannot_wait(mut vm, "CompletableFuture.get")
         }
     }
@@ -1613,7 +1659,7 @@ pub fn future_get(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 pub fn future_get_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
     let nanos = try unit_nanos(vm, unit, n)
     while not try future_is_done(vm, this) {
-        if nanos <= 0 or not run_other(mut vm) {
+        if nanos <= 0 or not try run_other(mut vm) {
             fail Thrown.Ex(vm.new_object(TIMEOUT_EXCEPTION))
         }
     }
@@ -1939,7 +1985,7 @@ pub fn lock_try(vm: mut Vm, this: Ref) -> bool ! Thrown {
 //@ java/util/concurrent/locks/Lock.lockInterruptibly()V
 pub fn lock_take(vm: mut Vm, this: Ref) ! Thrown {
     while not try lock_try(mut vm, this) {
-        if not run_other(mut vm) {
+        if not try run_other(mut vm) {
             fail cannot_wait(mut vm, "Lock.lock")
         }
     }
@@ -1949,7 +1995,7 @@ pub fn lock_take(vm: mut Vm, this: Ref) ! Thrown {
 pub fn lock_try_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> bool ! Thrown {
     let nanos = try unit_nanos(vm, unit, n)
     while not try lock_try(mut vm, this) {
-        if nanos <= 0 or not run_other(mut vm) {
+        if nanos <= 0 or not try run_other(mut vm) {
             return false
         }
     }
@@ -2042,7 +2088,7 @@ pub fn latch_count(vm: Vm, this: Ref) -> i64 ! Thrown {
 //@ java/util/concurrent/CountDownLatch.await()V
 pub fn latch_await(vm: mut Vm, this: Ref) ! Thrown {
     while (try vm.get_i(this, 0)) > 0 {
-        if not run_other(mut vm) {
+        if not try run_other(mut vm) {
             fail cannot_wait(mut vm, "CountDownLatch.await")
         }
     }
@@ -2052,7 +2098,7 @@ pub fn latch_await(vm: mut Vm, this: Ref) ! Thrown {
 pub fn latch_await_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> bool ! Thrown {
     let nanos = try unit_nanos(vm, unit, n)
     while (try vm.get_i(this, 0)) > 0 {
-        if nanos <= 0 or not run_other(mut vm) {
+        if nanos <= 0 or not try run_other(mut vm) {
             return false
         }
     }
@@ -2082,7 +2128,7 @@ pub fn semaphore_try(vm: mut Vm, this: Ref) -> bool ! Thrown {
 //@ java/util/concurrent/Semaphore.acquire()V
 pub fn semaphore_acquire(vm: mut Vm, this: Ref) ! Thrown {
     while not try semaphore_try(mut vm, this) {
-        if not run_other(mut vm) {
+        if not try run_other(mut vm) {
             fail cannot_wait(mut vm, "Semaphore.acquire")
         }
     }
