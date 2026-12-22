@@ -48,6 +48,19 @@ Use `windows OUT FIXTURE BENCH_SERVER SWARM [LEGS] [MODE]` for a change that can
 
 Set `CALCITE_REALISTIC_HUB` to a spacing from 1 to 64 blocks to put every bot at the first site instead, on a square grid that far apart, so they make one crowded region. The bots don't fall, so the fixture gives each bot a stone floor at y 127 under all of its roam, with air above it, and each bot is teleported there as soon as it joins. The pads follow `CALCITE_REALISTIC_BOTS` and `CALCITE_REALISTIC_HUB`, so prepare and run a hub fixture with the same values. With 100 bots, a spacing of 48 needs a fixture prepared with a 512-block radius, and its region weighs enough to be cut into cells (D2512).
 
+Set `CALCITE_REALISTIC_SITES` to a number of sites from 8 to 64, with at least a bot for each. A fixture prepared with it set also has a fence around each platform, which keeps the mobs `loads` adds there. Prepare and run such a fixture with the same number.
+
+Use `loads OUT FIXTURE BENCH_SERVER SWARM LOADS [ROUNDS] [MODE]` to see what one overloaded region does to the others. It times one server in one mode, `split-8` by default, under each of the loads in `LOADS`, which has commas between them and the one to compare with first:
+
+- `even`: the fixture as it is.
+- `heavy`: more mobs and clocks, all at one site.
+- `spread`: as many more, shared out over all the sites.
+- `spikes`: TNT that goes off over one site, all in the same tick of every 100.
+
+`CALCITE_REALISTIC_EXTRA` has the number of mobs, clocks and TNT, `512,64,100` unless it's set. Each bot also uses an item every 470 ms and times how long the server takes to answer, which it does in its next tick. `answers.csv` has those times for the bots at the light sites and for those at the heavy one, and `late.csv` how many ticks took over 50 ms. The rest is as for `run`. `CALCITE_REALISTIC_LOAD` sets the load for `smoke`, `windows` and `parity`.
+
+With `CALCITE_WEATHER_LOAN_AUDIT=1` the servers also print what each region cost in every tick to their `console.txt`. [`region_order.calx`](region_order.calx) reads those files and gives what each kind of work cost the heaviest region and the others, how long the workers waited for each other, and the most that another order of the regions could save. The audit takes time of its own, so don't use such a run's times for anything else.
+
 Use `smoke OUT FIXTURE BENCH_SERVER SWARM MODE` for one leg without a timing CSV. For example, set `CALCITE_REALISTIC_BOTS=8` and use `split-16` to check that the harness launches the 16-worker mode before starting the full benchmark.
 
 The benchmark executable sets the Calx worker count and caps packet encoding at three threads in every mode. Timing runs do not record inputs or dump packets. Parity records WHOLE with the benchmark executable and replays it on the unwrapped server, then records split at pool 4 and replays at pool 1. Each comparison checks the replay result and raw packet bytes, and removes both packet streams once they match, keeping them when they differ. See D21 and D52 in [the decisions](../docs/decisions.md).
