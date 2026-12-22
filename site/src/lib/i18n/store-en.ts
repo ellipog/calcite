@@ -310,11 +310,10 @@ export interface StudioDict {
 	replace: string;
 	trailerProblems: Record<'type' | 'size' | 'length' | 'frame', string>;
 	fields: Record<DraftField | 'kind', string>;
-	problems: { required: string; format: string; long: string; taken: string; tags: string; commands: string };
+	problems: { required: string; format: string; long: string; taken: string; tags: string; commands: string; link: string; hidden: string };
 	chooseCategory: string;
 	translations: string;
 	tagsPlaceholder: string;
-	authors: string;
 	description: string;
 	createDraft: string;
 	saveDraft: string;
@@ -474,7 +473,7 @@ export const STORE_EN: StoreDict = {
 		events: 'Reacts to game events',
 		commands: 'Adds commands',
 		world_write: 'Changes blocks and entities',
-		player_admin: 'Manages players (permissions, kicks, gamemode)',
+		player_admin: 'Manages players (kicks, transfers to other servers, game mode, abilities)',
 		persistence: 'Saves data with players, chunks and worlds',
 		messaging: 'Sends messages between regions',
 		virtual: 'Shows players blocks, entities or menus that only they see',
@@ -485,12 +484,20 @@ export const STORE_EN: StoreDict = {
 		dynamic_worlds: 'Creates and unloads worlds while running',
 		console: 'Runs console commands',
 		net_http: 'Makes web requests to the internet',
-		sockets: 'Opens network ports and connections',
+		sockets: 'Opens network connections to other machines',
 		raw_packets: 'Reads, changes and drops the packets players send and are sent',
 		auth: 'Handles player logins',
 		modded_clients: 'Talks to modded clients',
 		session_op: 'Grants operator access for a session',
 		management_rpc: 'Handles server management requests',
+		moderation: 'Reads, adds and lifts player bans',
+		mine_as_player: 'Mines more blocks for a player when they mine one',
+		protect_mining: 'Can stop players from mining blocks',
+		action_audit: 'Reads who changes blocks and items, with the contents of containers and inventories, and can stop players from mining',
+		udp_listen: 'Receives UDP messages on a network port and answers them',
+		mine_from_origin: 'Keeps mining for a player who has moved away, up to 16 blocks from the first block',
+		mining_observer: 'Reads what players mine and what anti-xray shows them nearby',
+		visibility_control: 'Makes anti-xray stricter for a player for a while',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',
@@ -756,6 +763,7 @@ export const STORE_EN: StoreDict = {
 			permission: 'License or permission',
 			commands: 'Commands',
 			trailer: 'Video',
+			authors: 'Original authors',
 			description: 'Description',
 		},
 		problems: {
@@ -765,11 +773,12 @@ export const STORE_EN: StoreDict = {
 			taken: '{field} is already one of your projects',
 			tags: 'At most {n} tags',
 			commands: 'At most {n} commands',
+			link: '{field} must be an https:// link to a page, with no ? or #',
+			hidden: '{field} has a hidden character, such as the one in some emoji',
 		},
 		chooseCategory: 'Choose category',
 		translations: 'Translations',
 		tagsPlaceholder: 'Up to {n}, comma separated',
-		authors: 'Original authors',
 		description: 'Description',
 		createDraft: 'Create draft',
 		saveDraft: 'Save draft',

@@ -6,7 +6,7 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ClientboundSetExperience, ClientboundSystemChat, PERFORM_RESPAWN, ServerboundClientCommand}
+import protocol.play.{ClientboundBlockEvent, ClientboundContainerClose, ClientboundSetExperience, ClientboundSystemChat, PERFORM_RESPAWN, ServerboundClientCommand}
 import protocol.state.{State}
 import protocol.wire.{Reader}
 import server.i18n.{Locale}
@@ -17,8 +17,9 @@ import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
 import std.process.{Command, current_exe}
-import test.support.hostile.{Rig, leave_heard, load_vanilla_data, open_server, packet, stopped}
+import test.support.hostile.{Rig, leave_heard, load_vanilla_data, open_server, packet, stopped, use_on}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
+import world.pos.{BlockPos}
 
 const TRAVEL: str = #"
 import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, TELEPORT_CAUSE_PLUGIN, Vec3}
@@ -82,6 +83,7 @@ pub fn journey(ctx: RegionCtx, src: Source, route: String) -> Text ! Text {
         "twice" => 9.5,
         "unloaded" => 11.5,
         "drain" => 12.5,
+        "home" => 40.5,
         "invalid" => 30000000.0,
         _ => 3.5,
     }
@@ -90,7 +92,7 @@ pub fn journey(ctx: RegionCtx, src: Source, route: String) -> Text ! Text {
         dest.world = nether.raw
         dest.y = 129.0
     }
-    let cost = if route == "negative" { -1 } else if route == "free" { 0 } else { 2 }
+    let cost = if route == "negative" { -1 } else if route == "free" or route == "home" { 0 } else { 2 }
     if let err(e) = ctx.player_teleport_cost(p, dest, cost) {
         return Text.plain("request {e.code}.")
     }
@@ -340,6 +342,79 @@ fn journeys(rig: mut Rig, steve: usize, alex: usize) {
     }
 }
 
+// How many the client at `at` was told have the chest open, each time, and its menus closed.
+fn lid_told(rig: mut Rig, at: usize) -> (List<u8>, i32) {
+    var counts = List<u8>()
+    var closed = 0
+    for (id, body) in rig.clients[at].play_bytes.take()! {
+        if id == ClientboundContainerClose.id(State.Play) { closed += 1 }
+        if id != ClientboundBlockEvent.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        counts.push(ClientboundBlockEvent.read(mut r)!.b1)
+    }
+    rig.clients[at].play_bytes = some([])
+    return (counts, closed)
+}
+
+// Steve by the chest, opening it: its lid's told open, once.
+fn open_chest(rig: mut Rig, steve: usize, alex: usize, sequence: i32) {
+    rig.console("tp Steve 2.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.clients[steve].play_bytes = some([])
+    rig.clients[alex].play_bytes = some([])
+    rig.send(steve, use_on(BlockPos { x: 2, y: -60, z: 3 }, sequence))
+    rig.tick()
+    let (opened, _) = lid_told(mut rig, alex)
+    assert(opened == [1u8], "opening {sequence} told {opened}")
+}
+
+// A chest whose viewer's taken away is shut once, and opens the right way round the next time,
+// whichever of the 5 ticks between its rechecks they go in, by a plugin or a command.
+fn lids(rig: mut Rig, steve: usize, alex: usize) {
+    rig.console("setblock 2 -60 3 minecraft:chest")
+    rig.console("execute in minecraft:overworld run tp Alex 6.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(alex)
+    // Steve's just respawned, and can't use a block for the 60 ticks his client may take to load.
+    rig.tick_n(61)
+    // Moved about in reach of it, it stays open.
+    open_chest(mut rig, steve, alex, 1)
+    expect(mut rig, steve, "travel:journey free", "queued trip")
+    rig.accept_pending(steve)
+    rig.tick_n(6)
+    let (_, early) = lid_told(mut rig, steve)
+    assert(early == 0, "a menu still in reach was closed")
+    rig.console("tp Steve 40.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.tick_n(7)
+    var sequence = 1
+    for command in [false, true] {
+        for wait in 0..5 {
+            sequence += 1
+            open_chest(mut rig, steve, alex, sequence)
+            if wait > 0 { rig.tick_n(wait) }
+            _ = lid_told(mut rig, alex)
+            if command {
+                rig.console("tp Steve 40.5 -60 0.5")
+                rig.tick()
+            } else {
+                expect(mut rig, steve, "travel:journey home", "queued trip")
+            }
+            rig.accept_pending(steve)
+            rig.tick_n(7)
+            assert(rig.clients[steve].at.0 == 40.5, "Steve didn't leave: {rig.clients[steve].at}")
+            let (left, _) = lid_told(mut rig, alex)
+            assert(not left.is_empty() and left.all(|n| n == 0u8), "command {command}, {wait} ticks in, the chest was left as {left}")
+            let (_, closed) = lid_told(mut rig, steve)
+            assert(closed == 1, "command {command}, {wait} ticks in, the menu was closed {closed} times")
+        }
+    }
+    rig.clients[steve].play_bytes = none
+    rig.clients[alex].play_bytes = none
+}
+
 fn exercise(dir: String, runtime: String) {
     var rig = started(dir, runtime)
     let steve = rig.join("Steve")
@@ -357,6 +432,7 @@ fn exercise(dir: String, runtime: String) {
     let back = rig.join("Steve")
     expect(mut rig, back, "travel:previous {old}", "old session rejected")
     journeys(mut rig, back, alex)
+    lids(mut rig, back, alex)
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
 }

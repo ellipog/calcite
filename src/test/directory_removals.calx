@@ -4,14 +4,15 @@ module test.directory_removals
 // listing showing an image notes that its file is to go, and `remove_owed` tries again until the
 // file is confirmed gone: while a fake WebDAV store refuses, can't be reached or answers before it
 // has removed anything, after the store opens again, and in a catalog from before the notes. An
-// image another listing still shows, or one approved again since, keeps its file. The service's own
-// part, trying at start, is in directory_media_e2e.
+// image another listing still shows, or one approved again since, keeps its file. The bytes of a
+// release taken down go the same way (CAL-2758). The service's own part, trying at start, is in
+// directory_media_e2e.
 
 import directory.blob_cache.{CachedBlobs}
 import directory.media.{Intake, MediaKind, MediaLimits, take_image}
 import directory.public_blobs.{PublicBlobs}
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import plugin.directory_review.{Decision}
+import plugin.directory_review.{Decision, Review}
 import plugin.directory_store.{CATALOG_FORMAT, DirectoryStore, MediaStaged, StoreError}
 import server.i18n.{Locale}
 import std.bytes.{hex}
@@ -19,7 +20,7 @@ import std.fs.{exists, make_dir_all, read, remove_dir_all, remove_file, temp_dir
 import std.hash.{sha256}
 import std.image.{Color, Image, Kind}
 import std.sqlite.{Database, Value}
-import test.support.directory_uploads.{NOW, account, admin, staged, upload}
+import test.support.directory_uploads.{NOW, account, admin, key_list, loaded, online, staged, upload}
 import test.support.fake_dav.{Fake, finish, requests, start}
 
 const ALICE: str = "70000001"
@@ -367,6 +368,64 @@ fn one_outage() {
     println("ok one_outage")
 }
 
+// A release taken down while the remote store is away. It's off the catalog at once, and its bytes
+// go once the store is back, also after a restart and when they were removed before the catalog
+// noted removals. A takedown whose note fails isn't made.
+fn release() {
+    let dir = temp_dir()!
+    var fake = start("fail-delete", String())
+    let store = open_on(dir.copy(), fake.base.copy())
+    make_dir_all("{dir}/keys")!
+    let signer = loaded("{dir}/keys", 7, "online-1", key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + 2592000)]), NOW)
+    let r = staged(store, upload("sample", "1.0.0", "taken down"), account(ALICE))
+    check(store.decide(r.copy(), Decision.ManuallyApproved, false, admin(), NOW)! and store.publish(r.sha256, signer, NOW)!, "published")
+    let file = "{fake.root}/blobs/{r.sha256}.calcite"
+    let bytes = read(file.copy())!
+    check(store.download(r.sha256)! != none, "and downloaded, which caches it")
+
+    sql(dir.copy(), String("CREATE TRIGGER halt BEFORE INSERT ON media_removals BEGIN SELECT RAISE(ABORT,'halted'); END;"))
+    check(match store.take_down(r.sha256, admin(), String("Malware"), NOW) { err(StoreError.Catalog(_)) => true, _ => false }, "a takedown whose note fails")
+    check(store.published_blob(r.sha256)! != none and exists(file.copy()), "isn't made")
+    sql(dir.copy(), String("DROP TRIGGER halt;"))
+
+    let away = "{fake.root}/fail-delete"
+    write(away.copy(), [1u8].to_list())!
+    _ = requests(mut fake)
+    check(taken_off(store, r), "taken down while the remote store is away")
+    check(store.download(r.sha256)! == none and exists(file.copy()), "off the store, its bytes still there")
+    check(not exists("{dir}/store/cache/blobs/{r.sha256}.calcite"), "and not in the cache")
+    check(owed(dir.copy()) == "{r.sha256} 0 0", "their removal is owed: {owed(dir.copy())}")
+    check(tried(store, NOW) == AWAY and owed(dir.copy()) == "{r.sha256} {NOW + 60} 1", "tried again: {owed(dir.copy())}")
+    check(not taken_off(store, r) and exists(file.copy()), "a second takedown changes nothing")
+    store.close()!
+
+    remove_file(away)!
+    let back = open_on(dir.copy(), fake.base.copy())
+    let accepting = "{fake.root}/late-delete"
+    write(accepting.copy(), [1u8].to_list())!
+    check(tried(back, NOW) == "the file is still there after its removal", "a DELETE accepted and not done isn't taken for done")
+    check(not exists("{dir}/store/cache/blobs/{r.sha256}.calcite"), "and the look at it doesn't cache the bytes")
+    remove_file(accepting)!
+    check(tried(back, NOW + 7200) == "" and not exists(file.copy()) and owed(dir.copy()) == "", "gone after a restart: {owed(dir.copy())}")
+
+    // Bytes a store from before the notes left behind go when the takedown is sent again.
+    write(file.copy(), bytes)!
+    check(not taken_off(back, r) and not exists(file) and owed(dir.copy()) == "", "sent again, it removes what's left")
+
+    let waiting = staged(back, upload("sample", "1.1.0", "never published"), account(ALICE))
+    let copy = "{dir}/store/staging/{waiting.sha256}.calcite"
+    check(back.decide(waiting.copy(), Decision.ManuallyApproved, false, admin(), NOW)! and exists(copy.copy()), "approved and not published")
+    check(taken_off(back, waiting) and not exists(copy) and owed(dir.copy()) == "", "taken down, its staged bytes go")
+    back.close()!
+    _ = finish(fake)
+    remove_dir_all(dir)!
+    println("ok release")
+}
+
+fn taken_off(store: DirectoryStore, r: Review) -> bool {
+    return store.take_down(r.sha256, admin(), String("Malware"), NOW)!
+}
+
 // Many at once go a few at a time, and one whose file stays doesn't hold the others up.
 fn many() {
     let dir = temp_dir()!
@@ -403,6 +462,7 @@ pub fn main() {
     one_commit()
     older_catalog()
     one_outage()
+    release()
     many()
     println("ok")
 }
