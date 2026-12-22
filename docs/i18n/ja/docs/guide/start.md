@@ -79,6 +79,8 @@ calx build --release src/calcite.calx -o server/calcite
 
 Windows では出力先を `server/calcite.exe` にしてください。実行には必ずリリースビルドを使ってください。デバッグビルドは何倍も遅くなります。
 
+ビルドの内容を確認するには、clang とリンカーのコマンドを表示する `--verbose` や、各ステップの所要時間を表示する `--timings` を付けてください。
+
 ## 起動する {#start-it}
 
 Calcite はバニラと同様に、起動されたフォルダ内でファイルの読み書きを行います。

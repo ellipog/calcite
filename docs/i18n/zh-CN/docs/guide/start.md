@@ -79,6 +79,8 @@ calx build --release src/calcite.calx -o server/calcite
 
 在 Windows 上请将输出文件命名为 `server/calcite.exe`。日常运行请务必使用 release 构建，debug 构建的运行速度会慢上数倍。
 
+想了解构建过程，可以加上 `--verbose` 来输出 clang 和链接器命令，或加上 `--timings` 来输出每个步骤的耗时。
+
 ## 启动服务端 {#start-it}
 
 与原版相同，Calcite 会在启动时的当前工作目录中读写所有文件：

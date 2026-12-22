@@ -79,6 +79,8 @@ calx build --release src/calcite.calx -o server/calcite
 
 En Windows, nómbralo `server/calcite.exe`. La compilación release es la que debes ejecutar: una compilación de depuración es muchas veces más lenta.
 
+Para ver qué hace la compilación, añade `--verbose`, que muestra los comandos de clang y del enlazador, o `--timings`, que muestra cuánto tardó cada paso.
+
 ## Iniciarlo {#start-it}
 
 Calcite lee y escribe sus archivos en la carpeta desde la que se inicia, igual que vanilla:
