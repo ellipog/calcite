@@ -234,11 +234,11 @@ import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{anti_xray_layers, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
 import server.i18n.{log_plugin_asset_conflict, log_plugin_resource_pack, plugin_invalid_provider_starts}
-import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
+import plugin.abi_v1.{BlockBreakCall, BlockEntityCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.abi_v1.{CALL_KIND_LIVE, CtxToken, HostV1, Invocation, LIVE_CALL_ATTACK_BLOCK, LIVE_CALL_ATTACK_ENTITY, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, LIVE_CALL_ITEM_USE, LIVE_CALL_ITEM_USE_ON, LIVE_CALL_LEVEL_TICK, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_CALL_TICK_END, LIVE_CALL_USE_BLOCK, LIVE_CALL_USE_ENTITY, LIVE_SIGNAL_ANALOG, LIVE_SIGNAL_BEST, LIVE_SIGNAL_DIRECT_FROM, LIVE_SIGNAL_DIRECT_TO, LIVE_SIGNAL_FROM, LIVE_UPDATE_CLIENTS, LIVE_UPDATE_COMPARATORS, LIVE_UPDATE_NEIGHBORS, LIVE_UPDATE_NEIGHBORS_EXCEPT, LIVE_UPDATE_ONE, REGISTRY_ITEM, SCOPE_LIVE, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_NOT_FOUND}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
-import world.callbacks.{BLOCK_BREAK, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_USE, BlockAsk, ENTITY_COLLIDE, ENTITY_HURT, ENTITY_INTERACT, ENTITY_PHYSICS, ENTITY_TICK, EntityAsk}
+import world.callbacks.{BLOCK_BEFORE_BREAK, BLOCK_BREAK, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_FALL_ON, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_PROJECTILE, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BLOCK_RANDOM_TICK, BLOCK_USE, BODY_CALLBACKS, BlockAsk, BodyAsk, DropAsk, ENTITY_COLLIDE, ENTITY_HURT, ENTITY_INTERACT, ENTITY_PHYSICS, ENTITY_TICK, EntityAsk}
 import world.level_queue.{MAX_GENERATION, PluginBlock, QueueEntry as LevelEntry}
 import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
@@ -333,7 +333,7 @@ import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
 import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name, without_clicks}
 import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, Movement, PortalProcess, Touched, Travel as PortalWay}
-import world.drops.{award_experience, checked_roll, clone_with_block_entity, get_drops_at_or_throw, holds_items, loot_too_deep, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
+import world.drops.{award_experience, checked_roll, clone_with_block_entity, drop_block_resources, emit_drops, explosion_drops, get_drops_at_or_throw, holds_items, loot_too_deep, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components}
 import world.bundle_weight.{content_weight}
 import world.strict_stack.{strict_error}
@@ -34893,10 +34893,57 @@ impl Network {
     // `drain_between` after a packet `con` sent, with them lent back among the others so the
     // calls find them (CAL-2160).
     fn packet_callbacks(mut self, con: mut Connection) {
+        self.player_block_asks(mut con)
         if not self.any_queued() { return }
         let lent = self.lend_player(con)
         self.drain_between()
         self.take_lent(mut con, lent)
+    }
+
+    // What the player of `con` did to plugins' blocks as they moved, kept on their body, queued in
+    // their level (CAL-2676).
+    fn player_block_asks(mut self, con: mut Connection) {
+        var asks = List<BodyAsk>()
+        if let body = mut con.player.body {
+            if body.value.body.asks.is_empty() { return }
+            asks = body.value.body.asks.copy()
+            body.value.body.asks.clear()
+        }
+        let who = plugin_player(con)
+        for ask in asks { self.queue_body_ask(con.player.dim, who, ask) }
+    }
+
+    // What the entities of the level `d` did to plugins' blocks in the tick that ends, called back
+    // in the order the entities ticked (CAL-2676).
+    fn entity_block_callbacks(mut self, d: usize) {
+        let shared = self.levels[d].shared_env() else return
+        if not shared.value.facts.any_callbacks(BODY_CALLBACKS) { return }
+        var asks = List<(i32, BodyAsk)>()
+        if let cx_bx = mut self.entities[d] {
+            if let es = mut cx_bx.value { asks = es.list.take_block_asks() }
+        }
+        if asks.is_empty() { return }
+        for (id, ask) in asks { self.queue_body_ask(d, mob_handle(id), ask) }
+        self.drain_queue(d)
+    }
+
+    fn queue_body_ask(mut self, d: usize, entity: u64, ask: BodyAsk) {
+        self.levels[d].queue.push(LevelEntry.Callback(BlockAsk { bit: ask.bit, x: ask.x, y: ask.y, z: ask.z, state: ask.state, entity: entity, amount: ask.amount, at: ask.at }))
+    }
+
+    // The `fall_on` callback of the custom block `state` at `at`, onto which the player of `con`
+    // fell `fell`, before it hurts them, with them lent back among the others (CAL-2676): whether
+    // the plugin answered that it handled it.
+    fn block_fall_callback(mut self, con: mut Connection, d: usize, state: u32, at: (i32, i32, i32), fell: f64) -> bool {
+        let caller = self.callback_caller(REGISTRY_BLOCK, state) else return false
+        let (x, y, z) = at
+        let rest = self.ask_input(d, BlockAsk { bit: BLOCK_FALL_ON, x: x, y: y, z: z, state: state, entity: plugin_player(con), amount: fell, at: (con.player.x, con.player.y, con.player.z) }, false)
+        let lent = self.lend_player(con)
+        self.tick_callbacks = none
+        let answer = self.call_back(d, caller, BLOCK_FALL_ON, rest, x >> 4, z >> 4, 0)
+        self.tick_callbacks = none
+        self.take_lent(mut con, lent)
+        return if let a = answer { answered_handled(a) } else { false }
     }
 
     fn block_entity_callback(mut self, d: usize, pos: BlockPos, state: u32, id: u32, generation: u32) {
@@ -34914,17 +34961,88 @@ impl Network {
     fn block_callback(mut self, d: usize, ask: BlockAsk, generation: u32) {
         let caller = self.callback_caller(REGISTRY_BLOCK, ask.state) else return
         if caller.2 & ask.bit == 0 { return }
+        if ask.bit == BLOCK_DROPS {
+            self.block_drops_asked(d, caller, ask, generation)
+            return
+        }
         // A live instance keeps count of its blocks, so it's told of each that came and went,
         // whatever's there now (CAL-2676).
         let live = if let dr = self.driver.value { dr.host.live_epoch(caller.0) != none } else { false }
         if not live and ask.bit != BLOCK_REMOVE and self.levels[d].read_block(ask.x, ask.y, ask.z) != some(ask.state) { return }
-        let input = self.ask_input(d, ask)
+        let input = self.ask_input(d, ask, live)
         let answer = self.call_back(d, caller, ask.bit, input, ask.x >> 4, ask.z >> 4, generation) else return
         let delay = delay_of(answer) else return
         if self.levels[d].read_block(ask.x, ask.y, ask.z) != some(ask.state) { return }
         let shared = self.levels[d].shared_env() else return
         let block = shared.value.facts.block(ask.state)
         self.levels[d].schedule_block_tick(block, ask.x, ask.y, ask.z, i32.wrap(delay), 0)
+    }
+
+    // What the custom block of `ask`, broken in the step that ends by anything but a player's own
+    // digging, drops: what its plugin answers, or its loot table's where the call fails (CAL-2676).
+    fn block_drops_asked(mut self, d: usize, caller: (u32, u64, u32), ask: BlockAsk, generation: u32) {
+        let drop = ask.drop.copy() else return
+        var asked = ask.copy()
+        if let id = drop.breaker {
+            asked.entity = mob_handle(id)
+            if let slot = self.player_slot(d, id) {
+                if let held = self.connections[slot] {
+                    if let c = held.value { asked.entity = plugin_player(c) }
+                }
+            }
+        }
+        let stacks = self.block_drops_answer(d, caller, asked, generation)
+        let lent = self.live_change(d)
+        let outer = self.levels[d].queue.generation
+        self.levels[d].queue.generation = generation + 1
+        if let shared = self.levels[d].shared_env() {
+            let Env { facts: f, .. } = shared.value
+            if let given = stacks {
+                emit_drops(f, mut self.levels[d], ask.state, ask.x, ask.y, ask.z, drop.tool, given)
+            } else {
+                if let id = drop.breaker {
+                    let tables = self.drop_tables(d, ask.state, ask.x, ask.y, ask.z)
+                    self.lend_entity(d, id, tables)
+                }
+                if ask.amount > 0.0 {
+                    for s in explosion_drops(f, mut self.levels[d], ask.state, ask.x, ask.y, ask.z, drop.saved, drop.breaker, some(f32.nearest(ask.amount))) {
+                        pop_resource(mut self.levels[d], ask.x, ask.y, ask.z, s.copy())
+                    }
+                } else {
+                    drop_block_resources(f, mut self.levels[d], ask.state, ask.x, ask.y, ask.z, drop.saved, drop.breaker, drop.tool)
+                }
+                if drop.breaker != none { self.take_back_entity(d) }
+            }
+        }
+        self.levels[d].queue.generation = outer
+        self.live_changed(d, lent)
+    }
+
+    // The stacks the plugin `caller` names has the custom block of `ask` drop, or none where the
+    // call fails.
+    fn block_drops_answer(mut self, d: usize, caller: (u32, u64, u32), ask: BlockAsk, generation: u32) -> List<Tag?>? {
+        if not self.items_ready() { return none }
+        var rest = self.ask_input(d, ask, false)
+        if let items = self.items {
+            if let drop = ask.drop { put_stack(items, drop.tool, mut rest) }
+        }
+        let answer = self.call_back(d, caller, BLOCK_DROPS, rest, ask.x >> 4, ask.z >> 4, generation) else return none
+        let items = self.items else return none
+        return read_sized_stacks(items, answer)
+    }
+
+    // `block_drops_answer` for the custom block `state` the player of `con` breaks with `tool`,
+    // while it and its block entity are still there; none where its plugin isn't asked.
+    fn mined_drops(mut self, con: mut Connection, d: usize, state: u32, x: i32, y: i32, z: i32, tool: Tag?) -> List<Tag?>? {
+        let caller = self.callback_caller(REGISTRY_BLOCK, state) else return none
+        if caller.2 & BLOCK_DROPS == 0 or not self.levels[d].drops_on() { return none }
+        let ask = BlockAsk { bit: BLOCK_DROPS, x: x, y: y, z: z, state: state, entity: plugin_player(con), drop: some(DropAsk { breaker: none, tool: tool.copy(), saved: none }) }
+        let lent = self.lend_player(con)
+        self.tick_callbacks = none
+        let stacks = self.block_drops_answer(d, caller, ask, 0)
+        self.tick_callbacks = none
+        self.take_lent(mut con, lent)
+        return stacks
     }
 
     // The custom entities' `tick` callbacks the turn that just ended in the level `d` asked for,
@@ -52868,6 +52986,7 @@ impl Network {
                 }
             }
         }
+        self.entity_block_callbacks(d)
     }
 
     // Ticks the level `d`'s items that came into it before `before`, as `ServerLevel.tick` runs
@@ -69158,6 +69277,17 @@ impl Network {
         let Env { facts: f, .. } = env.value
         let block = f.block(s.state)
         let (x, y, z) = (s.x, s.y, s.z)
+        if f.calls_back(s.state, BLOCK_PROJECTILE) {
+            var by: u64 = 0
+            if let owner = s.owner {
+                if let slot = self.connected_slot_of_uuid_anywhere(owner) {
+                    if let held = self.connections[slot] {
+                        if let c = held.value { by = plugin_player(c) }
+                    }
+                }
+            }
+            self.levels[d].queue.push(LevelEntry.Callback(BlockAsk { bit: BLOCK_PROJECTILE, x: x, y: y, z: z, state: s.state, other: u32.wrap(s.face), entity: mob_handle(id), by: by, at: s.at }))
+        }
         if f.is_a(block, String("TargetBlock")) {
             var out = all
             self.refresh_entity_place_from(d, mut out.list)
@@ -95776,6 +95906,8 @@ impl Network {
         if con.player.mode != GameType.Spectator and not con.player.removed {
             self.player_inside(mut con, f, moves)
         }
+        let asked = if let held = con.player.body { not held.value.body.asks.is_empty() } else { false }
+        if asked { self.packet_callbacks(mut con) }
     }
 
     // `LivingEntity.aiStep`'s freezing of the player, after their travel and what blocks did to
@@ -95917,6 +96049,9 @@ impl Network {
             }
             // `onInsideBlock`: `ENTER_BLOCK` of the block, after what it did at once (CAL-164).
             self.entered_block(mut con, f, entered)
+        }
+        if not c.asks.is_empty() {
+            if let held = mut con.player.body { held.value.body.ask_inside(f, mut c) }
         }
         self.debug_intersections_with(d, told.done(), mut con)
         if player_alive(con) {
@@ -106938,6 +107073,16 @@ impl Network {
         let Env { facts: f, .. } = shared.value
         let block = f.block(state)
         let instabuild = con.player.abilities.instabuild
+        // A custom block's `before_break`, and what it drops, each while it's still there. The
+        // plugin may have the block stay.
+        var stays = false
+        var own_drops: List<Tag?>? = none
+        if not preview {
+            stays = self.block_break_callback(mut con, d, state, x, y, z, BLOCK_BEFORE_BREAK)
+            if correct and not instabuild and not stays and f.calls_back(state, BLOCK_DROPS) {
+                own_drops = self.mined_drops(mut con, d, state, x, y, z, held)
+            }
+        }
         let first = if edits != none or late { self.levels[d].dropped.len() } else { 0usize }
         // Container unpacking and removal have a map loan. Direct survival
         // drops after release have only a pre-existing outer loan, if any.
@@ -107087,7 +107232,7 @@ impl Network {
             self.levels[d].spill_origin = none
         }
         let navigation_finish = self.begin_block_navigation(d)
-        let changed = match finish_break_block(shared.value, mut self.levels[d], as_broken, adjusted, x, y, z, by) {
+        let changed = if stays { false } else { match finish_break_block(shared.value, mut self.levels[d], as_broken, adjusted, x, y, z, by) {
             ok(r) => r,
             err(thrown) => {
                 if trace {
@@ -107100,7 +107245,7 @@ impl Network {
                 self.levels[d].unimplemented(thrown.message)
                 return false
             },
-        }
+        } }
         var source: (usize, usize, List<i32>)? = none
         var expected = 0usize
         if trace {
@@ -107189,7 +107334,13 @@ impl Network {
                 self.lend_breaking_player(con, d, dropping)
                 let lent_drops = self.maps_acquire(d)
                 self.levels[d].refusing_drops = refusing
-                self.levels[d].drop_resources(f, adjusted, x, y, z, drop_be, some(con.player.entity_id), held.copy())
+                if not f.calls_back(adjusted, BLOCK_DROPS) {
+                    self.levels[d].drop_resources(f, adjusted, x, y, z, drop_be, some(con.player.entity_id), held.copy())
+                } else if let given = own_drops {
+                    emit_drops(f, mut self.levels[d], adjusted, x, y, z, held.copy(), given)
+                } else {
+                    drop_block_resources(f, mut self.levels[d], adjusted, x, y, z, drop_be, some(con.player.entity_id), held.copy())
+                }
                 self.levels[d].refusing_drops = false
                 self.take_back_entity(d)
                 self.maps_release(d, lent_drops)
@@ -107272,24 +107423,26 @@ impl Network {
                 self.bee_nest_trigger(mut con, f, adjusted, held.copy(), left)
             }
             // A custom block's `break`, after its template's `playerDestroy` (CAL-2160, D2371).
-            self.block_break_callback(mut con, d, adjusted, x, y, z)
+            _ = self.block_break_callback(mut con, d, adjusted, x, y, z, BLOCK_BREAK)
         }
         return true
     }
 
-    // The `break` callback of the custom block `state` the player of `con` broke at `x`, `y`,
-    // `z`, with them lent back among the others so the call finds them (CAL-2160, D2371).
-    fn block_break_callback(mut self, con: mut Connection, d: usize, state: u32, x: i32, y: i32, z: i32) {
-        if self.driver.value == none { return }
-        let caller = self.callback_caller(REGISTRY_BLOCK, state) else return
-        if caller.2 & BLOCK_BREAK == 0 { return }
+    // The callback `bit`, `break` or `before_break`, of the custom block `state` the player of
+    // `con` breaks at `x`, `y`, `z`, with them lent back among the others so the call finds them
+    // (CAL-2160, D2371): whether `before_break` answered that the block stays.
+    fn block_break_callback(mut self, con: mut Connection, d: usize, state: u32, x: i32, y: i32, z: i32, bit: u32) -> bool {
+        if self.driver.value == none { return false }
+        let caller = self.callback_caller(REGISTRY_BLOCK, state) else return false
+        if caller.2 & bit == 0 { return false }
         let world = AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw
         let rest = BlockBreakCall { world: world, x: x, y: y, z: z, state: state, player: plugin_player(con) }.encode()
         let lent = self.lend_player(con)
         self.tick_callbacks = none
-        _ = self.call_back(d, caller, BLOCK_BREAK, rest, x >> 4, z >> 4, 0)
+        let answer = self.call_back(d, caller, bit, rest, x >> 4, z >> 4, 0)
         self.tick_callbacks = none
         self.take_lent(mut con, lent)
+        return if let a = answer { answered_handled(a) } else { false }
     }
 
     fn emit_break_edits(mut self, d: usize, x: i32, y: i32, z: i32, edit: BreakEdits) {
@@ -140583,7 +140736,7 @@ impl Network {
             let safe = con.player.attributes.value(attribute_id(String("safe_fall_distance")) ?? 0)
             let floored = (con.player.fall + 1.0e-6 - safe).floor()
             let power = if floored > 0.0 { floored } else { 0.0 }
-            if power > 0.0 and not f.is_air(state) {
+            if power > 0.0 and f.throws_dust(state) {
                 var dust_x = x
                 var dust_z = z
                 if px != i32.saturate(x.floor()) or pz != i32.saturate(z.floor()) {
@@ -140628,6 +140781,7 @@ impl Network {
     // `player_trample` (CAL-172); and a turtle egg whether they break it, 1 in 3, `player_egg`.
     fn land_on(mut self, con: mut Connection, f: Facts, m: MovementStates, lf: LivingFacts, state: u32, at: (i32, i32, i32), fell: f64) {
         let d = con.player.dim
+        if f.calls_back(state, BLOCK_FALL_ON) and self.block_fall_callback(mut con, d, state, at, fell) { return }
         let block = f.block(state)
         if f.is_a(block, String("HayBlock")) {
             _ = self.player_fall(mut con, f, lf, fell, 0.2f32, "fall")
@@ -140663,7 +140817,7 @@ impl Network {
             if f.is_a(block, String("TurtleEggBlock")) {
                 self.player_egg(mut con, px, py, pz, 3)
             }
-            _ = self.player_fall(mut con, f, lf, fell * f64(1.0f32 - m.fall_reduction(block)), 1.0f32, "fall")
+            _ = self.player_fall(mut con, f, lf, fell * f64(m.fall_left(f, state)), 1.0f32, "fall")
         }
     }
 
@@ -168859,22 +169013,32 @@ impl Network {
             let (_, handle, _) = custom.caller(REGISTRY_BLOCK, ask.state) else continue
             put_u64_le(mut out, handle)
             put_u32_le(mut out, ask.bit)
-            out.extend(self.ask_input(d, ask))
+            out.extend(self.ask_input(d, ask, true))
             return
         }
     }
 
-    // The input of the block callback `ask` in the level `d`, after its bit.
-    fn ask_input(self, d: usize, ask: BlockAsk) -> List<u8> {
+    // The input of the block callback `ask` in the level `d`, after its bit, for a live instance
+    // where `live`, which is told where a change beside the block was too.
+    fn ask_input(self, d: usize, ask: BlockAsk, live: bool) -> List<u8> {
         let world = self.plugin_world_handle(d)
         let moved: u32 = if ask.moved { 1 } else { 0 }
-        if ask.bit == BLOCK_NEIGHBOR or ask.bit == BLOCK_SHAPE {
-            return BlockNeighborCall { world: world, x: ask.x, y: ask.y, z: ask.z, state: ask.state, source: entry_handle(REGISTRY_BLOCK, ask.other).raw, moved: moved, orientation: ask.orientation }.encode()
+        if ask.bit == BLOCK_NEIGHBOR or ask.bit == BLOCK_SHAPE or ask.bit == BLOCK_CONTAINER {
+            var out = BlockNeighborCall { world: world, x: ask.x, y: ask.y, z: ask.z, state: ask.state, source: entry_handle(REGISTRY_BLOCK, ask.other).raw, moved: moved, orientation: ask.orientation }.encode()
+            if live and ask.bit != BLOCK_SHAPE {
+                let (x, y, z) = ask.from
+                out.extend(PluginBlockPos { x: x, y: y, z: z }.encode())
+            }
+            return out
         }
         if ask.bit == BLOCK_PLACE or ask.bit == BLOCK_REMOVE {
             return BlockPlaceCall { world: world, x: ask.x, y: ask.y, z: ask.z, state: ask.state, old: ask.other, moved: moved }.encode()
         }
-        return BlockTickCall { world: world, x: ask.x, y: ask.y, z: ask.z, state: ask.state }.encode()
+        if ask.bit == BLOCK_TICK or ask.bit == BLOCK_RANDOM_TICK {
+            return BlockTickCall { world: world, x: ask.x, y: ask.y, z: ask.z, state: ask.state }.encode()
+        }
+        let (x, y, z) = ask.at
+        return BlockEntityCall { world: world, x: ask.x, y: ask.y, z: ask.z, state: ask.state, entity: ask.entity, by: ask.by, side: ask.other, amount: ask.amount, at_x: x, at_y: y, at_z: z }.encode()
     }
 
     fn live_blocks(self, world: u64, box: BlockBox, out: mut List<u8>) -> i32 {

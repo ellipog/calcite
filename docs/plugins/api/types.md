@@ -290,7 +290,7 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 | `config_task` | 8 | A configuration task step. The target is the task handle. At start, input is the client's NUL-separated channel list (possibly empty). On reply it is the channel as a protocol string followed by the payload. |
 | `reload` | 9 | The plugin was reloaded live, after its new version's `calcite_v1_on_load` succeeded and it took over. The target is 0 and the input the version it replaced, as UTF-8. |
 | `rpc` | 10 | A management server client called a method registered with `rpc_register`. The target is the method handle and the input the request's `params` as JSON text, empty when it has none. The result, set with `invocation_output`, is JSON text, and none answers `null`. A negative status answers error -32603, with the output text, at most 1 KiB, as its `data`, and isn't a fault, as a service's failure isn't; a panic or a budget stop answers it with no `data`. |
-| `callback` | 11 | A custom block's or entity type's callback, one its `callbacks` names, called on the plugin that registered the type. The target is the type's registry entry handle. The input is the callback's bit, a `BlockCallback` or `EntityCallback`, as a little-endian u32, then the layout that callback names. It runs on the tick thread, in the block's or entity's region, on the tick budget: `use`, `break` and `interact` as the player acts, an entity's `tick` and then its `physics` as its turn ends, its `hurt` after the combat chain, and a block's `neighbor`, `place`, `tick` and `random_tick` as the step that brought them about ends, in the order they were brought about. It can read and set the blocks of its region. The answer is empty, or for `use` and `interact` one byte, 1 when the plugin handled it and the template's own doesn't run, or for `hurt` one byte, 1 to accept the hit, or for `physics` a `Vec3`, or for `neighbor`, `tick`, `random_tick` and `place` a little-endian u32 delay of 1 to 72000 ticks, which schedules a tick at the block's position when the block there is still that state. Any other answer is a failure, and a call that fails does nothing more. |
+| `callback` | 11 | A custom block's or entity type's callback, one its `callbacks` names, called on the plugin that registered the type. The target is the type's registry entry handle. The input is the callback's bit, a `BlockCallback` or `EntityCallback`, as a little-endian u32, then the layout that callback names. It runs on the tick thread, in the block's or entity's region, on the tick budget: `use`, `before_break`, `break` and `interact` as the player acts, an entity's `tick` and then its `physics` as its turn ends, its `hurt` after the combat chain, and a block's `neighbor`, `place`, `tick` and `random_tick` as the step that brought them about ends, in the order they were brought about. It can read and set the blocks of its region. The answer is empty, or for `use`, `fall_on`, `before_break` and `interact` one byte, 1 when the plugin handled it and the template's own doesn't run, or for `drops` stacks, or for `hurt` one byte, 1 to accept the hit, or for `physics` a `Vec3`, or for `neighbor`, `tick`, `random_tick` and `place` a little-endian u32 delay of 1 to 72000 ticks, which schedules a tick at the block's position when the block there is still that state. Any other answer is a failure, and a call that fails does nothing more. |
 | `dialog` | 12 | The player's first valid answer to a virtual dialog, sent only to its owner on the client budget. The target is the virtual object handle. Input is an NBT compound with player (a Long player handle), button (an Int, zero-based) and fields (a compound of untrusted Strings). Its return value is a status, not a packet. |
 | `service_undo` | 13 | An opted-in service invocation was undone. Delivered after the outermost call ends, in the invocation's scope, with the original service handle and input. |
 | `frame` | 14 | A raw protocol frame on a connection this plugin claimed with `connection_translate`, or its close or login-accepted notice. `target` packs the protocol state (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 serverbound, 1 clientbound, 2 closed, 3 accepted) and wire packet ID (`target >> 16`, or 0 on `closed` and `accepted`). The input (`packet_read` or `invocation_input`) is the packet body without its length or packet ID, empty on `closed`, or the resolved profile NBT on `accepted`. Use `packet_cancel` to drop, `packet_replace` to keep the same packet ID with a new body, `frame_replace` to change both packet ID and body, and `frame_emit` to emit extra frames in either direction (`clientbound` only on `accepted`). On `closed`, the call is read-only. If a `frame` call fails or traps, Calcite fails closed and disconnects the client. |
@@ -366,7 +366,7 @@ A custom block's callbacks, a bit each, as its definition's `callbacks` names th
 
 | Value | Number | Means |
 | --- | --- | --- |
-| `neighbor` | 1 | `neighborChanged`: a block beside it changed. After the template's own, while the block is still that state. Input `BlockNeighborCall`. |
+| `neighbor` | 1 | `neighborChanged`: a block beside it changed. After the template's own, while the block is still that state. Input `BlockNeighborCall`, and for a live instance the `BlockPos` of the change after it. |
 | `tick` | 2 | `tick`: a tick scheduled at its position ran. After the template's own. Input `BlockTickCall`. |
 | `random_tick` | 4 | `randomTick`: it got a random tick. Its states tick randomly. After the template's own. Input `BlockTickCall`. |
 | `use` | 8 | `useWithoutItem` and `useItemOn`: a player used it. Before the template's own. Input `BlockUseCall`. |
@@ -374,6 +374,15 @@ A custom block's callbacks, a bit each, as its definition's `callbacks` names th
 | `place` | 32 | `onPlace`: it was placed. After the template's own. Input `BlockPlaceCall`. |
 | `remove` | 64 | It was replaced by a block that isn't it. Input `BlockPlaceCall`, whose `state` is the state it was and `old` the one there now. |
 | `shape` | 128 | `updateShape`: a block beside it changed shape. After the template's own. Input `BlockNeighborCall`, whose `source` is the block there and `orientation` the side it's on: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
+| `inside` | 256 | `entityInside`: an entity's box went into the block's space along its moves of a tick, whatever the block's shape. Once a block and tick, after the entities of its world have ticked, a player's after their own tick. Input `BlockEntityCall`. |
+| `land` | 512 | An entity moved and this is the block it's on, `getOnPosLegacy`, whether it fell or not: each move of its own while it stands there. After the same ticks as `inside`. Input `BlockEntityCall`. |
+| `step_on` | 1024 | `stepOn`: an entity is on the ground on it as blocks act on the entity, each tick. After the same ticks as `inside`. Input `BlockEntityCall`. |
+| `fall_on` | 2048 | `fallOn`: an entity landed on it from a fall. Input `BlockEntityCall`, whose `amount` is how far it fell. For a player it's asked before the fall hurts, and an answer of 1 stops that. For anything else it comes after the same ticks as `inside` and an answer changes nothing: the block's `fall_damage` says what's left of the fall. |
+| `projectile` | 4096 | `onProjectileHit`: a projectile hit it. Input `BlockEntityCall`, whose `side` and `at` are where, and `by` the player who shot it. The projectile may be gone by now. |
+| `minecart` | 8192 | A minecart went along it, where it's a rail: each tick, and on the first rail of a tick with `minecart_improvements`. After the same ticks as `inside`. Input `BlockEntityCall`. |
+| `neighbor_changed_entity` | 16384 | What a comparator reads of the block beside it, north, south, west or east, changed, as a container's stacks do. Input `BlockNeighborCall` whose `source` is the block there, then, for a live instance, its `BlockPos`. |
+| `before_break` | 32768 | `playerWillDestroy`: a player is breaking it, and it and its block entity are still there. Input `BlockBreakCall`. An answer of 1 has the block stay as the plugin left it, with nothing dropped, as where `removeBlock` changes nothing. |
+| `drops` | 65536 | `getDrops`: it's about to drop what it does, in place of its loot table, where `block_drops` is on. Input `BlockEntityCall`, whose `entity` is who broke it or 0 and whose `amount` is the radius of the explosion that did or 0, then the tool, a stack as live functions take them, or nothing. As a player breaks it, it and its block entity are still there. Otherwise it's asked as the step ends, before the block's own `remove`. Answer each stack to drop, with its length before it as a little-endian `u32`. A call that fails drops what the loot table says. For a break one of a live instance's own calls made, it comes through `live_event`, which takes no answer: the plugin drops the stacks itself. |
 
 ### EntityCallback
 
@@ -944,6 +953,26 @@ A custom block's `neighbor` callback, after the 4-byte callback bit. 40 bytes, a
 | `source` | `u64` | 24 | The `registry_entry` handle of the block whose change this is, as vanilla's `neighborChanged` gets it. |
 | `moved` | `u32` | 32 | 1 where a piston moved it, else 0. |
 | `orientation` | `u32` | 36 | The index of the vanilla `Orientation` the update came with, `getIndex`, from 0 to 47, where the world has `redstone_experiments`; else 4294967295, `u32` max. |
+
+### BlockEntityCall
+
+What an entity did to a custom block, after the 4-byte callback bit. 80 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `x` | `i32` | 8 | X. |
+| `y` | `i32` | 12 | Y. |
+| `z` | `i32` | 16 | Z. |
+| `state` | `u32` | 20 | The block's runtime block-state ID. |
+| `entity` | `u64` | 24 | The entity's handle. |
+| `by` | `u64` | 32 | The player behind it, or 0. |
+| `side` | `u32` | 40 | The side it met: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
+| `reserved` | `u32` | 44 | Zero. |
+| `amount` | `f64` | 48 | How much of it, as the callback says. |
+| `at_x` | `f64` | 56 | Where the entity was, or where it hit, X. |
+| `at_y` | `f64` | 64 | Where the entity was, or where it hit, Y. |
+| `at_z` | `f64` | 72 | Where the entity was, or where it hit, Z. |
 
 ### BlockUseCall
 

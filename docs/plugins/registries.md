@@ -91,7 +91,7 @@ These calls work only in the global instance while the plugin loads. `recipe_reg
 
 | Registry | Definition keys |
 | --- | --- |
-| `REGISTRY_BLOCK` | `template`, the vanilla block whose behavior it has (default `minecraft:stone`); `shown`, the vanilla state vanilla clients are shown in its place, such as `minecraft:oak_slab[type=top]`; `hardness`, `resistance`, `sound`; `light` and `opacity`, 0 to 15; `collision` and `outline`, lists of boxes `[x0, y0, z0, x1, y1, z1]` in sixteenths of a block; `weak`, `strong` and `conductor`, its redstone signal; `replaceable`, `random_ticks`; `block_entity`; `item`; and its states. |
+| `REGISTRY_BLOCK` | `template`, the vanilla block whose behavior it has (default `minecraft:stone`); `shown`, the vanilla state vanilla clients are shown in its place, such as `minecraft:oak_slab[type=top]`; `hardness`, `resistance`, `sound`; `light` and `opacity`, 0 to 15; `collision` and `outline`, lists of boxes `[x0, y0, z0, x1, y1, z1]` in sixteenths of a block; `weak`, `strong` and `conductor`, its redstone signal; `replaceable`, `random_ticks`; `fall_damage`, the share of a fall onto it that's left to hurt, 0 to 1; `landing_particles`, whether what lands on it throws up its dust (default true); `block_entity`; `item`; and its states. |
 | `REGISTRY_ITEM` | `max_stack`, 1 to 99 (default 64); `components`, the data components every stack has unless it says otherwise; `block`, the block it places; `base`, the vanilla item vanilla clients are shown in its place; `creative`, whether a creative player can make it (default true). |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`, `persistent`, `synced`. |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`, the blocks it can be at; `ticks`; `sync`, whether changes are sent to the chunk's players. |
@@ -118,6 +118,17 @@ The host calls the plugin that registered a custom block or entity type for each
 | Block `place` | After the template's, as it's placed. | A delay, or nothing. |
 | Block `use` | Before the template's, as a player uses it. | 1 when the plugin handled it, so the template's use doesn't run, or nothing. |
 | Block `break` | After the template's, as a player breaks it outside creative mode with something that harvests it, where vanilla's `playerDestroy` runs. | Nothing. |
+| Block `remove` | As another block takes its place. | Nothing. |
+| Block `shape` | After the template's, as a block next to it changes shape. | Nothing. |
+| Block `inside` | As an entity's box is in the block's space, once a tick. | Nothing. |
+| Block `land` | For each move an entity makes while it stands on it. | Nothing. |
+| Block `step_on` | Each tick an entity is on the ground on it. | Nothing. |
+| Block `fall_on` | As an entity lands on it from a fall. For a player, before the fall hurts. | For a player, 1 so it doesn't hurt, or nothing. For anything else the block's `fall_damage` says how much it hurts. |
+| Block `projectile` | As a projectile hits it. | Nothing. |
+| Block `minecart` | As a minecart goes along it, where it's a rail. | Nothing. |
+| Block `neighbor_changed_entity` | As what a comparator reads of the block beside it changes, such as a container's stacks. | Nothing. |
+| Block `before_break` | Before a player breaks it, in creative mode too. The block and its block entity are still there. | 1 to have the block stay, or nothing. |
+| Block `drops` | In place of its loot table, before it drops. As a player breaks it, the block and its block entity are still there. | The stacks to drop, each with its length before it as a little-endian `u32`. |
 | Entity `tick` | After its own tick, as its turn ends. | Nothing. |
 | Entity `physics` | After `tick`, with where the entity is and how it's moving. | A `Vec3`, the motion to move it by, each axis finite and at most 10 blocks. The server stops it at blocks. Returning nothing keeps it still. |
 | Entity `interact` | Before the default, as a player uses it. | 1 when the plugin handled it, so the default doesn't run, or nothing. |
@@ -126,7 +137,7 @@ The host calls the plugin that registered a custom block or entity type for each
 
 A delay is a little-endian `u32` of 1 to 72000 ticks after which the block ticks again, if it's still the same state then. Any other answer fails the call, and a call that fails changes nothing.
 
-The calls run on the tick thread, in the block's or entity's region, on the tick budget, and can read their region's blocks with `block_get`, `blocks_read` and `world_top_y`, set them with `block_set` and `blocks_write`, and use the [entity calls](entities.md#calls) on what's there. What they set is queued behind the calls already waiting. `use`, `break` and `interact` run as the player acts. A block's other callbacks are queued in its level and called as the step that brought them about ends, such as a scheduled tick or a player's packet, in the order they came, and the calls those bring about are queued behind them. A chain more than 512 calls long stops there, and the server logs what it skipped.
+The calls run on the tick thread, in the block's or entity's region, on the tick budget, and can read their region's blocks with `block_get`, `blocks_read` and `world_top_y`, set them with `block_set` and `blocks_write`, and use the [entity calls](entities.md#calls) on what's there. What they set is queued behind the calls already waiting. `use`, `before_break`, `break`, `interact`, and `fall_on` and `drops` where a player falls and digs run as the player acts. What an entity does to a block in its tick, `inside`, `land`, `step_on`, `fall_on` and `minecart`, is called after the entities of its world have ticked, in the order they ticked. A block's other callbacks are queued in its level and called as the step that brought them about ends, such as a scheduled tick or a player's packet, in the order they came, and the calls those bring about are queued behind them. A chain more than 512 calls long stops there, and the server logs what it skipped.
 
 With the SDK, `@block` and `@entity` take an `on_` argument for each callback, naming the function it calls, and add the callback to `callbacks`:
 
