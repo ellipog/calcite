@@ -1,0 +1,1039 @@
+module jrt.trees
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CLASS_CAST_EXCEPTION, COMPARABLE, ENTRY_SET, ENUM_ITR, ENUM_MAP, ENUM_SET, FIXED_ENTRY, ILLEGAL_ARGUMENT_EXCEPTION, PART_MAP, SORTED, TREE_ENTRY, TREE_ITR, TREE_KEYS, TREE_MAP, TREE_SET, VALUES}
+import jrt.data.{Data, Items}
+import jrt.functions.{compare, reverse_of}
+import jrt.iterators.{KEYS, VALUES_OF, array_items, bad_state, changes_of, elements, held, held_at, new_entry, no_element, unsupported, was_changed}
+import jrt.lists.{shallow}
+import jrt.maps.{pairs_of}
+import jrt.object.{ENTRY_KEY, ENTRY_VALUE}
+import jrt.vm.{Vm}
+
+// TreeMap, TreeSet, EnumMap and EnumSet. A map here is a list of its entries in the order of their
+// keys, found by halving it, where Java has a tree: the order and what's compared with what come
+// out the same for any comparator that's consistent. A part of a map, such as `headMap` gives, is
+// the map and its two ends, and every method works on such a part.
+
+const PART_HAS_LOW: usize = 0
+const PART_LOW_IN: usize = 1
+const PART_HAS_HIGH: usize = 2
+const PART_HIGH_IN: usize = 3
+const PART_DOWN: usize = 4
+
+const LOWER: i32 = 0
+const FLOOR: i32 = 1
+const CEILING: i32 = 2
+const HIGHER: i32 = 3
+
+/// The places from `low` up to `high` of the map `tree`, backwards if `down`.
+struct Range {
+    tree: Ref
+    low: i32
+    high: i32
+    down: bool
+}
+
+impl Range {
+    fn len(self) -> i32 {
+        return self.high - self.low
+    }
+
+    // The place of its first entry, or its last, or -1 if it's empty.
+    fn end(self, last: bool) -> i32 {
+        if self.high <= self.low {
+            return -1
+        }
+        return if last != self.down { self.high - 1 } else { self.low }
+    }
+}
+
+// The TreeMap behind a map.
+fn tree_of(vm: Vm, map: Ref) -> Ref {
+    return if vm.is_a(map, PART_MAP) { vm.peek_r(map, 0) } else { map }
+}
+
+fn order_of(vm: Vm, map: Ref) -> Ref {
+    return vm.peek_r(tree_of(vm, map), 0)
+}
+
+fn is_down(vm: Vm, map: Ref) -> bool {
+    return vm.is_a(map, PART_MAP) and vm.peek_i(map, PART_DOWN) != 0
+}
+
+// Where `key` is among the map's keys, or where it would go, and whether it's there.
+fn seek(vm: mut Vm, tree: Ref, key: Ref) -> (i32, bool) ! Thrown {
+    let order = vm.peek_r(tree, 0)
+    if order == NULL {
+        try vm.not_null(key)
+        _ = try vm.cast(key, COMPARABLE)
+    }
+    var low = 0
+    var high = held(vm, tree)
+    while low < high {
+        let middle = (low + high) / 2
+        let e = held_at(vm, tree, middle)
+        // The comparator can have changed the map.
+        if e == NULL {
+            break
+        }
+        let there = vm.peek_r(e, ENTRY_KEY)
+        let way = try compare(mut vm, order, key, there)
+        if way == 0 {
+            return (middle, true)
+        }
+        if way < 0 {
+            high = middle
+        } else {
+            low = middle + 1
+        }
+    }
+    return (low, false)
+}
+
+fn range_of(vm: mut Vm, map: Ref) -> Range ! Thrown {
+    try vm.not_null(map)
+    let tree = tree_of(vm, map)
+    var r = Range { tree: tree, low: 0, high: held(vm, tree), down: is_down(vm, map) }
+    if tree == map {
+        return r
+    }
+    if vm.peek_i(map, PART_HAS_LOW) != 0 {
+        let low = vm.peek_r(map, 1)
+        let (at, is_there) = try seek(mut vm, tree, low)
+        r.low = if is_there and vm.peek_i(map, PART_LOW_IN) == 0 { at + 1 } else { at }
+    }
+    if vm.peek_i(map, PART_HAS_HIGH) != 0 {
+        let high = vm.peek_r(map, 2)
+        let (at, is_there) = try seek(mut vm, tree, high)
+        r.high = if is_there and vm.peek_i(map, PART_HIGH_IN) != 0 { at + 1 } else { at }
+    }
+    if r.high < r.low {
+        r.high = r.low
+    }
+    return r
+}
+
+// Whether `key` is inside a map's ends. `closed` also takes the ends themselves, whether or not
+// they're in the map, as Java does for the end of a part of a part.
+fn is_inside(vm: mut Vm, map: Ref, key: Ref, closed: bool) -> bool ! Thrown {
+    if not vm.is_a(map, PART_MAP) {
+        return true
+    }
+    let order = order_of(vm, map)
+    if vm.peek_i(map, PART_HAS_LOW) != 0 {
+        let low = vm.peek_r(map, 1)
+        let way = try compare(mut vm, order, key, low)
+        if way < 0 or (way == 0 and not closed and vm.peek_i(map, PART_LOW_IN) == 0) {
+            return false
+        }
+    }
+    if vm.peek_i(map, PART_HAS_HIGH) != 0 {
+        let high = vm.peek_r(map, 2)
+        let way = try compare(mut vm, order, key, high)
+        if way > 0 or (way == 0 and not closed and vm.peek_i(map, PART_HIGH_IN) == 0) {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether an EnumMap can have this key. Java only says it doesn't when it can't.
+fn can_have(vm: Vm, map: Ref, key: Ref) -> bool {
+    if not vm.is_a(map, ENUM_MAP) {
+        return true
+    }
+    if key == NULL {
+        return false
+    }
+    let of = vm.peek_i(map, 0)
+    if of >= 0 {
+        return vm.is_a(key, of)
+    }
+    let first = held_at(vm, map, 0)
+    return first == NULL or vm.objects[usize(vm.peek_r(first, ENTRY_KEY).id)].class == vm.objects[usize(key.id)].class
+}
+
+// The entry for `key`, or null.
+fn entry_of(vm: mut Vm, map: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(map)
+    if not can_have(vm, map, key) or not (try is_inside(mut vm, map, key, false)) {
+        return NULL
+    }
+    let tree = tree_of(vm, map)
+    let (at, is_there) = try seek(mut vm, tree, key)
+    return if is_there { held_at(vm, tree, at) } else { NULL }
+}
+
+fn drop_at(vm: mut Vm, tree: Ref, at: i32) {
+    if let Items(xs) = mut vm.objects[usize(tree.id)].data {
+        if at >= 0 and usize.wrap(at) < xs.list.len() {
+            _ = xs.list.remove(usize.wrap(at))
+            xs.changes += 1
+        }
+    }
+}
+
+fn illegal(vm: mut Vm, message: str) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+}
+
+// Maps.
+
+fn empty_tree(vm: mut Vm, this: Ref) {
+    vm.objects[usize(this.id)].data = Data.Items(Items { list: [] })
+}
+
+//@ java/util/TreeMap.<init>()V
+pub fn init(vm: mut Vm, this: Ref) {
+    empty_tree(mut vm, this)
+}
+
+//@ java/util/TreeMap.<init>(Ljava/util/Comparator;)V
+pub fn init_order(vm: mut Vm, this: Ref, order: Ref) {
+    empty_tree(mut vm, this)
+    vm.put_r(this, 0, order)
+}
+
+//@ java/util/TreeMap.<init>(Ljava/util/Map;)V
+pub fn init_copy(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
+    // A map in the same order already doesn't need its keys to be `Comparable`.
+    empty_tree(mut vm, this)
+    for (key, value) in try pairs_of(mut vm, m) {
+        _ = try put(mut vm, this, key, value)
+    }
+}
+
+//@ java/util/TreeMap.<init>(Ljava/util/SortedMap;)V
+pub fn init_sorted(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
+    let pairs = try pairs_of(mut vm, m)
+    empty_tree(mut vm, this)
+    let order = if vm.is_a(m, SORTED) { try comparator(mut vm, m) } else { NULL }
+    vm.put_r(this, 0, order)
+    for (key, value) in pairs {
+        _ = try put(mut vm, this, key, value)
+    }
+}
+
+//@ java/util/EnumMap.<init>(Ljava/lang/Class;)V
+pub fn init_enum(vm: mut Vm, this: Ref, class: Ref) ! Thrown {
+    let of = try vm.get_i(class, 0)
+    empty_tree(mut vm, this)
+    vm.put_i(this, 0, of)
+}
+
+//@ java/util/EnumMap.<init>(Ljava/util/EnumMap;)V
+//@ java/util/EnumMap.<init>(Ljava/util/Map;)V
+pub fn init_enum_copy(vm: mut Vm, this: Ref, m: Ref) ! Thrown {
+    try vm.not_null(m)
+    empty_tree(mut vm, this)
+    let of = if vm.is_a(m, ENUM_MAP) { vm.peek_i(m, 0) } else { -1 }
+    vm.put_i(this, 0, of)
+    let pairs = try pairs_of(mut vm, m)
+    if pairs.is_empty() and not vm.is_a(m, ENUM_MAP) {
+        fail illegal(mut vm, "Specified map is empty")
+    }
+    for (key, value) in pairs {
+        _ = try put(mut vm, this, key, value)
+    }
+}
+
+//@ java/util/TreeMap.clone()Ljava/lang/Object;
+//@ java/util/EnumMap.clone()Ljava/lang/Object;
+//@ java/util/EnumMap.clone()Ljava/util/EnumMap;
+pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let made = shallow(mut vm, this)
+    var entries: List<Ref> = []
+    for (key, value) in try pairs_of(mut vm, this) {
+        entries.push(new_entry(mut vm, TREE_ENTRY, key, value))
+    }
+    vm.objects[usize(made.id)].data = Data.Items(Items { list: entries })
+    return made
+}
+
+//@ java/util/TreeMap$Sorted.size()I
+pub fn size(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try range_of(mut vm, this)).len()
+}
+
+//@ java/util/TreeMap$Sorted.get(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn get(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let e = try entry_of(mut vm, this, key)
+    return if e == NULL { NULL } else { vm.peek_r(e, ENTRY_VALUE) }
+}
+
+//@ java/util/TreeMap$Sorted.containsKey(Ljava/lang/Object;)Z
+pub fn contains_key(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    return (try entry_of(mut vm, this, key)) != NULL
+}
+
+// Puts a key in, and gives the entry it had and whether it's new.
+fn put_key(vm: mut Vm, map: Ref, key: Ref, value: Ref) -> (Ref, bool) ! Thrown {
+    try vm.not_null(map)
+    if not (try is_inside(mut vm, map, key, false)) {
+        fail illegal(mut vm, "key out of range")
+    }
+    if vm.is_a(map, ENUM_MAP) {
+        try vm.not_null(key)
+        if not can_have(vm, map, key) {
+            let have = vm.class_name(try vm.class_of(key))
+            fail vm.raise(CLASS_CAST_EXCEPTION, "class {have} isn't this map's kind of key")
+        }
+    }
+    let tree = tree_of(vm, map)
+    let order = vm.peek_r(tree, 0)
+    if held(vm, tree) == 0 {
+        // Java compares the first key with itself, to find out if it can be compared.
+        _ = try compare(mut vm, order, key, key)
+    }
+    let (at, is_there) = try seek(mut vm, tree, key)
+    if is_there {
+        return (held_at(vm, tree, at), false)
+    }
+    let e = new_entry(mut vm, TREE_ENTRY, key, value)
+    if let Items(xs) = mut vm.objects[usize(tree.id)].data {
+        let place = usize.wrap(at)
+        xs.list.insert(if place > xs.list.len() { xs.list.len() } else { place }, e)
+        xs.changes += 1
+    }
+    return (e, true)
+}
+
+//@ java/util/TreeMap$Sorted.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+//@ java/util/EnumMap.put(Ljava/lang/Enum;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn put(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
+    let (e, is_new) = try put_key(mut vm, this, key, value)
+    if is_new {
+        return NULL
+    }
+    let had = vm.peek_r(e, ENTRY_VALUE)
+    vm.put_r(e, ENTRY_VALUE, value)
+    return had
+}
+
+// Takes `key` out, and gives its entry or null.
+fn take_key(vm: mut Vm, map: Ref, key: Ref) -> Ref ! Thrown {
+    let e = try entry_of(mut vm, map, key)
+    if e != NULL {
+        let tree = tree_of(vm, map)
+        let (at, is_there) = try seek(mut vm, tree, key)
+        if is_there {
+            drop_at(mut vm, tree, at)
+        }
+    }
+    return e
+}
+
+//@ java/util/TreeMap$Sorted.remove(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn remove(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let e = try take_key(mut vm, this, key)
+    return if e == NULL { NULL } else { vm.peek_r(e, ENTRY_VALUE) }
+}
+
+//@ java/util/TreeMap$Sorted.clear()V
+pub fn clear(vm: mut Vm, this: Ref) ! Thrown {
+    let r = try range_of(mut vm, this)
+    if let Items(xs) = mut vm.objects[usize(r.tree.id)].data {
+        var left = xs.list[..usize.wrap(r.low)]
+        left.extend(xs.list[usize.wrap(r.high)..])
+        xs.list = left
+        xs.changes += 1
+    }
+}
+
+//@ java/util/TreeMap$Sorted.comparator()Ljava/util/Comparator;
+pub fn comparator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let order = order_of(vm, this)
+    return if is_down(vm, this) { reverse_of(mut vm, order) } else { order }
+}
+
+//@ java/util/TreeMap$Sorted.keySet()Ljava/util/Set;
+//@ java/util/TreeMap$Sorted.navigableKeySet()Ljava/util/NavigableSet;
+pub fn key_set(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return set_over(mut vm, TREE_KEYS, this)
+}
+
+//@ java/util/TreeMap$Sorted.descendingKeySet()Ljava/util/NavigableSet;
+pub fn descending_key_set(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let back = try descending_map(mut vm, this)
+    return set_over(mut vm, TREE_KEYS, back)
+}
+
+fn set_over(vm: mut Vm, class: i32, map: Ref) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_r(o, 0, map)
+    return o
+}
+
+//@ java/util/TreeMap$Sorted.entrySet()Ljava/util/Set;
+pub fn entry_set(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return set_over(mut vm, ENTRY_SET, this)
+}
+
+//@ java/util/TreeMap$Sorted.values()Ljava/util/Collection;
+pub fn values(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return set_over(mut vm, VALUES, this)
+}
+
+//@ java/util/TreeMap.forEach(Ljava/util/function/BiConsumer;)V
+pub fn for_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    let expected = changes_of(vm, this)
+    let is_enum = vm.is_a(this, ENUM_MAP)
+    for i in 0..held(vm, this) {
+        let e = held_at(vm, this, i)
+        if e == NULL {
+            break
+        }
+        let key = vm.peek_r(e, ENTRY_KEY)
+        let value = vm.peek_r(e, ENTRY_VALUE)
+        try (vm.hooks.accept_two)(mut vm, f, key, value)
+        if changes_of(vm, this) != expected and not is_enum {
+            fail was_changed(mut vm)
+        }
+    }
+}
+
+// The entries and keys at an end or beside a key.
+
+// What Java gives instead of the map's own entry: one that doesn't change with it.
+fn shown(vm: mut Vm, tree: Ref, at: i32) -> Ref {
+    let e = held_at(vm, tree, at)
+    if e == NULL {
+        return NULL
+    }
+    let key = vm.peek_r(e, ENTRY_KEY)
+    let value = vm.peek_r(e, ENTRY_VALUE)
+    return new_entry(mut vm, FIXED_ENTRY, key, value)
+}
+
+fn key_at(vm: Vm, tree: Ref, at: i32) -> Ref {
+    let e = held_at(vm, tree, at)
+    return if e == NULL { NULL } else { vm.peek_r(e, ENTRY_KEY) }
+}
+
+fn end_entry(vm: mut Vm, map: Ref, last: bool, take: bool) -> Ref ! Thrown {
+    let r = try range_of(mut vm, map)
+    let at = r.end(last)
+    let e = shown(mut vm, r.tree, at)
+    if take {
+        drop_at(mut vm, r.tree, at)
+    }
+    return e
+}
+
+fn end_key(vm: mut Vm, map: Ref, last: bool) -> Ref ! Thrown {
+    let r = try range_of(mut vm, map)
+    let at = r.end(last)
+    if at < 0 {
+        fail no_element(mut vm)
+    }
+    return key_at(vm, r.tree, at)
+}
+
+//@ java/util/TreeMap$Sorted.firstKey()Ljava/lang/Object;
+pub fn first_key(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_key(mut vm, this, false)
+}
+
+//@ java/util/TreeMap$Sorted.lastKey()Ljava/lang/Object;
+pub fn last_key(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_key(mut vm, this, true)
+}
+
+//@ java/util/TreeMap$Sorted.firstEntry()Ljava/util/Map$Entry;
+pub fn first_entry(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_entry(mut vm, this, false, false)
+}
+
+//@ java/util/TreeMap$Sorted.lastEntry()Ljava/util/Map$Entry;
+pub fn last_entry(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_entry(mut vm, this, true, false)
+}
+
+//@ java/util/TreeMap$Sorted.pollFirstEntry()Ljava/util/Map$Entry;
+pub fn poll_first_entry(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_entry(mut vm, this, false, true)
+}
+
+//@ java/util/TreeMap$Sorted.pollLastEntry()Ljava/util/Map$Entry;
+pub fn poll_last_entry(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_entry(mut vm, this, true, true)
+}
+
+// The place of the entry beside `key` on the side `which` says, and its TreeMap. -1 for none.
+fn beside(vm: mut Vm, map: Ref, key: Ref, which: i32) -> (Ref, i32) ! Thrown {
+    let r = try range_of(mut vm, map)
+    let (at, is_there) = try seek(mut vm, r.tree, key)
+    // Backwards, what's lower is what's higher.
+    let side = if r.down { HIGHER - which } else { which }
+    var place = at
+    if side == HIGHER and is_there {
+        place = at + 1
+    } else if side == LOWER or (side == FLOOR and not is_there) {
+        place = at - 1
+    }
+    if side >= CEILING {
+        place = if place < r.low { r.low } else { place }
+        return (r.tree, if place < r.high { place } else { -1 })
+    }
+    place = if place >= r.high { r.high - 1 } else { place }
+    return (r.tree, if place >= r.low { place } else { -1 })
+}
+
+fn beside_entry(vm: mut Vm, map: Ref, key: Ref, which: i32) -> Ref ! Thrown {
+    let (tree, at) = try beside(mut vm, map, key, which)
+    return shown(mut vm, tree, at)
+}
+
+fn beside_key(vm: mut Vm, map: Ref, key: Ref, which: i32) -> Ref ! Thrown {
+    let (tree, at) = try beside(mut vm, map, key, which)
+    return key_at(vm, tree, at)
+}
+
+//@ java/util/TreeMap$Sorted.lowerEntry(Ljava/lang/Object;)Ljava/util/Map$Entry;
+pub fn lower_entry(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try beside_entry(mut vm, this, key, LOWER)
+}
+
+//@ java/util/TreeMap$Sorted.floorEntry(Ljava/lang/Object;)Ljava/util/Map$Entry;
+pub fn floor_entry(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try beside_entry(mut vm, this, key, FLOOR)
+}
+
+//@ java/util/TreeMap$Sorted.ceilingEntry(Ljava/lang/Object;)Ljava/util/Map$Entry;
+pub fn ceiling_entry(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try beside_entry(mut vm, this, key, CEILING)
+}
+
+//@ java/util/TreeMap$Sorted.higherEntry(Ljava/lang/Object;)Ljava/util/Map$Entry;
+pub fn higher_entry(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try beside_entry(mut vm, this, key, HIGHER)
+}
+
+//@ java/util/TreeMap$Sorted.lowerKey(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn lower_key(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try beside_key(mut vm, this, key, LOWER)
+}
+
+//@ java/util/TreeMap$Sorted.floorKey(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn floor_key(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try beside_key(mut vm, this, key, FLOOR)
+}
+
+//@ java/util/TreeMap$Sorted.ceilingKey(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn ceiling_key(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try beside_key(mut vm, this, key, CEILING)
+}
+
+//@ java/util/TreeMap$Sorted.higherKey(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn higher_key(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try beside_key(mut vm, this, key, HIGHER)
+}
+
+// Parts.
+
+/// One end of a part, in the order of the map it's asked of.
+struct End {
+    key: Ref
+    is_in: bool
+    is_there: bool
+}
+
+const NO_END: End = End { key: NULL, is_in: true, is_there: false }
+
+fn part(vm: mut Vm, map: Ref, first: End, last: End, turned: bool) -> Ref ! Thrown {
+    try vm.not_null(map)
+    let tree = tree_of(vm, map)
+    let down = is_down(vm, map)
+    if first.is_there and last.is_there {
+        let order = vm.peek_r(tree, 0)
+        let way = try compare(mut vm, order, first.key, last.key)
+        if (way > 0 and not down) or (way < 0 and down) {
+            fail illegal(mut vm, "fromKey > toKey")
+        }
+    } else if first.is_there or last.is_there {
+        // Java finds out here if the key can be compared at all.
+        let key = if first.is_there { first.key } else { last.key }
+        let order = vm.peek_r(tree, 0)
+        _ = try compare(mut vm, order, key, key)
+    }
+    if first.is_there and not (try is_inside(mut vm, map, first.key, not first.is_in)) {
+        fail illegal(mut vm, "fromKey out of range")
+    }
+    if last.is_there and not (try is_inside(mut vm, map, last.key, not last.is_in)) {
+        fail illegal(mut vm, "toKey out of range")
+    }
+    let o = if vm.is_a(map, PART_MAP) { shallow(mut vm, map) } else { vm.new_object(PART_MAP) }
+    vm.put_r(o, 0, tree)
+    let low = if down { last } else { first }
+    let high = if down { first } else { last }
+    if low.is_there {
+        vm.put_r(o, 1, low.key)
+        vm.put_i(o, PART_HAS_LOW, 1)
+        vm.put_i(o, PART_LOW_IN, if low.is_in { 1 } else { 0 })
+    }
+    if high.is_there {
+        vm.put_r(o, 2, high.key)
+        vm.put_i(o, PART_HAS_HIGH, 1)
+        vm.put_i(o, PART_HIGH_IN, if high.is_in { 1 } else { 0 })
+    }
+    vm.put_i(o, PART_DOWN, if down != turned { 1 } else { 0 })
+    return o
+}
+
+//@ java/util/TreeMap$Sorted.headMap(Ljava/lang/Object;Z)Ljava/util/NavigableMap;
+pub fn head_map_to(vm: mut Vm, this: Ref, to: Ref, is_in: bool) -> Ref ! Thrown {
+    return try part(mut vm, this, NO_END, End { key: to, is_in: is_in, is_there: true }, false)
+}
+
+//@ java/util/TreeMap$Sorted.headMap(Ljava/lang/Object;)Ljava/util/SortedMap;
+pub fn head_map(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    return try head_map_to(mut vm, this, to, false)
+}
+
+//@ java/util/TreeMap$Sorted.tailMap(Ljava/lang/Object;Z)Ljava/util/NavigableMap;
+pub fn tail_map_from(vm: mut Vm, this: Ref, from: Ref, is_in: bool) -> Ref ! Thrown {
+    return try part(mut vm, this, End { key: from, is_in: is_in, is_there: true }, NO_END, false)
+}
+
+//@ java/util/TreeMap$Sorted.tailMap(Ljava/lang/Object;)Ljava/util/SortedMap;
+pub fn tail_map(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    return try tail_map_from(mut vm, this, from, true)
+}
+
+//@ java/util/TreeMap$Sorted.subMap(Ljava/lang/Object;ZLjava/lang/Object;Z)Ljava/util/NavigableMap;
+pub fn sub_map_from(vm: mut Vm, this: Ref, from: Ref, from_in: bool, to: Ref, to_in: bool) -> Ref ! Thrown {
+    return try part(mut vm, this, End { key: from, is_in: from_in, is_there: true }, End { key: to, is_in: to_in, is_there: true }, false)
+}
+
+//@ java/util/TreeMap$Sorted.subMap(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/SortedMap;
+pub fn sub_map(vm: mut Vm, this: Ref, from: Ref, to: Ref) -> Ref ! Thrown {
+    return try sub_map_from(mut vm, this, from, true, to, false)
+}
+
+//@ java/util/TreeMap$Sorted.descendingMap()Ljava/util/NavigableMap;
+//@ java/util/TreeMap$Sorted.reversed()Ljava/util/NavigableMap;
+pub fn descending_map(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try part(mut vm, this, NO_END, NO_END, true)
+}
+
+// Iterators.
+
+const ITR_WHAT: usize = 0
+const ITR_NEXT: usize = 1
+const ITR_STOP: usize = 2
+const ITR_STEP: usize = 3
+const ITR_CHANGES: usize = 4
+
+/// Goes over the keys, values or entries of a TreeMap, a part of one or an EnumMap.
+pub fn tree_iterator(vm: mut Vm, map: Ref, what: i32) -> Ref ! Thrown {
+    if vm.is_a(map, ENUM_MAP) {
+        let o = vm.new_object(ENUM_ITR)
+        vm.put_r(o, 0, map)
+        vm.put_i(o, 0, what)
+        return o
+    }
+    let r = try range_of(mut vm, map)
+    let o = vm.new_object(TREE_ITR)
+    vm.put_r(o, 0, r.tree)
+    vm.put_i(o, ITR_WHAT, what)
+    vm.put_i(o, ITR_NEXT, if r.down { r.high - 1 } else { r.low })
+    vm.put_i(o, ITR_STOP, if r.down { r.low - 1 } else { r.high })
+    vm.put_i(o, ITR_STEP, if r.down { -1 } else { 1 })
+    let now = changes_of(vm, r.tree)
+    vm.put_i(o, ITR_CHANGES, now)
+    return o
+}
+
+fn part_of_entry(vm: Vm, e: Ref, what: i32) -> Ref {
+    return match what {
+        KEYS => vm.peek_r(e, ENTRY_KEY),
+        VALUES_OF => vm.peek_r(e, ENTRY_VALUE),
+        _ => e,
+    }
+}
+
+//@ java/util/TreeMap$PrivateEntryIterator.hasNext()Z
+pub fn itr_has_next(vm: Vm, this: Ref) -> bool {
+    return vm.peek_i(this, ITR_NEXT) != vm.peek_i(this, ITR_STOP)
+}
+
+//@ java/util/TreeMap$PrivateEntryIterator.next()Ljava/lang/Object;
+pub fn itr_next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if not itr_has_next(vm, this) {
+        fail no_element(mut vm)
+    }
+    let tree = vm.peek_r(this, 0)
+    if changes_of(vm, tree) != vm.peek_i(this, ITR_CHANGES) {
+        fail was_changed(mut vm)
+    }
+    let at = vm.peek_i(this, ITR_NEXT)
+    let step = vm.peek_i(this, ITR_STEP)
+    let e = held_at(vm, tree, at)
+    vm.put_r(this, 1, e)
+    vm.put_i(this, ITR_NEXT, at + step)
+    return part_of_entry(vm, e, vm.peek_i(this, ITR_WHAT))
+}
+
+//@ java/util/TreeMap$PrivateEntryIterator.remove()V
+pub fn itr_remove(vm: mut Vm, this: Ref) ! Thrown {
+    if vm.peek_r(this, 1) == NULL {
+        fail bad_state(mut vm)
+    }
+    let tree = vm.peek_r(this, 0)
+    if changes_of(vm, tree) != vm.peek_i(this, ITR_CHANGES) {
+        fail was_changed(mut vm)
+    }
+    let step = vm.peek_i(this, ITR_STEP)
+    let next = vm.peek_i(this, ITR_NEXT)
+    let stop = vm.peek_i(this, ITR_STOP)
+    drop_at(mut vm, tree, next - step)
+    if step > 0 {
+        vm.put_i(this, ITR_NEXT, next - 1)
+        vm.put_i(this, ITR_STOP, stop - 1)
+    }
+    vm.put_r(this, 1, NULL)
+    let now = changes_of(vm, tree)
+    vm.put_i(this, ITR_CHANGES, now)
+}
+
+// An EnumMap's never throws for a change: it goes on to whatever comes after its last key.
+fn enum_next_at(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let map = vm.peek_r(this, 0)
+    let last = vm.peek_r(this, 1)
+    if last == NULL {
+        return 0
+    }
+    let (at, is_there) = try seek(mut vm, map, last)
+    return if is_there { at + 1 } else { at }
+}
+
+//@ java/util/EnumMap$EnumMapIterator.hasNext()Z
+pub fn enum_has_next(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let at = try enum_next_at(mut vm, this)
+    return at < held(vm, vm.peek_r(this, 0))
+}
+
+//@ java/util/EnumMap$EnumMapIterator.next()Ljava/lang/Object;
+pub fn enum_next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try enum_next_at(mut vm, this)
+    let e = held_at(vm, vm.peek_r(this, 0), at)
+    if e == NULL {
+        fail no_element(mut vm)
+    }
+    let key = vm.peek_r(e, ENTRY_KEY)
+    vm.put_r(this, 1, key)
+    vm.put_i(this, 1, 1)
+    return part_of_entry(vm, e, vm.peek_i(this, 0))
+}
+
+//@ java/util/EnumMap$EnumMapIterator.remove()V
+pub fn enum_remove(vm: mut Vm, this: Ref) ! Thrown {
+    if vm.peek_i(this, 1) == 0 {
+        fail bad_state(mut vm)
+    }
+    vm.put_i(this, 1, 0)
+    let map = vm.peek_r(this, 0)
+    let key = vm.peek_r(this, 1)
+    _ = try take_key(mut vm, map, key)
+}
+
+// Sets. Each is the keys of a map.
+
+fn new_tree(vm: mut Vm, class: i32, order: Ref) -> Ref {
+    let o = vm.new_with(class, Data.Items(Items { list: [] }))
+    vm.put_r(o, 0, order)
+    return o
+}
+
+fn map_of(vm: Vm, set: Ref) -> Ref ! Thrown {
+    return try vm.get_r(set, 0)
+}
+
+//@ java/util/TreeSet.<init>()V
+pub fn set_init(vm: mut Vm, this: Ref) {
+    let m = new_tree(mut vm, TREE_MAP, NULL)
+    vm.put_r(this, 0, m)
+}
+
+//@ java/util/TreeSet.<init>(Ljava/util/Comparator;)V
+pub fn set_init_order(vm: mut Vm, this: Ref, order: Ref) {
+    let m = new_tree(mut vm, TREE_MAP, order)
+    vm.put_r(this, 0, m)
+}
+
+fn add_keys(vm: mut Vm, map: Ref, c: Ref) ! Thrown {
+    for x in try elements(mut vm, c) {
+        _ = try put_key(mut vm, map, x, NULL)
+    }
+}
+
+//@ java/util/TreeSet.<init>(Ljava/util/Collection;)V
+pub fn set_init_copy(vm: mut Vm, this: Ref, c: Ref) ! Thrown {
+    set_init(mut vm, this)
+    let m = vm.peek_r(this, 0)
+    try add_keys(mut vm, m, c)
+}
+
+//@ java/util/TreeSet.<init>(Ljava/util/SortedSet;)V
+pub fn set_init_sorted(vm: mut Vm, this: Ref, c: Ref) ! Thrown {
+    try vm.not_null(c)
+    let order = if vm.is_a(c, TREE_SET) { try set_comparator(mut vm, c) } else { NULL }
+    set_init_order(mut vm, this, order)
+    let m = vm.peek_r(this, 0)
+    try add_keys(mut vm, m, c)
+}
+
+//@ java/util/TreeSet.clone()Ljava/lang/Object;
+//@ java/util/EnumSet.clone()Ljava/lang/Object;
+//@ java/util/EnumSet.clone()Ljava/util/EnumSet;
+pub fn set_clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = try map_of(vm, this)
+    let made = shallow(mut vm, this)
+    let is_enum = vm.is_a(of, ENUM_MAP)
+    let order = if is_enum { NULL } else { try comparator(mut vm, of) }
+    let m = new_tree(mut vm, if is_enum { ENUM_MAP } else { TREE_MAP }, order)
+    if is_enum {
+        let class = vm.peek_i(of, 0)
+        vm.put_i(m, 0, class)
+    }
+    vm.put_r(made, 0, m)
+    try add_keys(mut vm, m, this)
+    return made
+}
+
+//@ java/util/TreeSet.size()I
+pub fn set_size(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let of = try map_of(vm, this)
+    return try size(mut vm, of)
+}
+
+//@ java/util/TreeSet.add(Ljava/lang/Object;)Z
+pub fn set_add(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    let of = try map_of(vm, this)
+    let (_, is_new) = try put_key(mut vm, of, x, NULL)
+    return is_new
+}
+
+//@ java/util/TreeMap$KeySet.add(Ljava/lang/Object;)Z
+pub fn keys_cannot_add(vm: mut Vm, _this: Ref, _x: Ref) -> bool ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/util/TreeSet.contains(Ljava/lang/Object;)Z
+pub fn set_contains(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    let of = try map_of(vm, this)
+    return (try entry_of(mut vm, of, x)) != NULL
+}
+
+//@ java/util/TreeSet.remove(Ljava/lang/Object;)Z
+pub fn set_remove(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    let of = try map_of(vm, this)
+    return (try take_key(mut vm, of, x)) != NULL
+}
+
+//@ java/util/TreeSet.clear()V
+pub fn set_clear(vm: mut Vm, this: Ref) ! Thrown {
+    let of = try map_of(vm, this)
+    try clear(mut vm, of)
+}
+
+//@ java/util/TreeSet.iterator()Ljava/util/Iterator;
+pub fn set_iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = try map_of(vm, this)
+    return try tree_iterator(mut vm, of, KEYS)
+}
+
+//@ java/util/TreeSet.descendingIterator()Ljava/util/Iterator;
+pub fn set_descending_iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = try map_of(vm, this)
+    let back = try descending_map(mut vm, of)
+    return try tree_iterator(mut vm, back, KEYS)
+}
+
+//@ java/util/TreeSet.comparator()Ljava/util/Comparator;
+pub fn set_comparator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = try map_of(vm, this)
+    return try comparator(mut vm, of)
+}
+
+//@ java/util/TreeSet.first()Ljava/lang/Object;
+//@ java/util/SortedSet.getFirst()Ljava/lang/Object;
+pub fn set_first(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = try map_of(vm, this)
+    return try end_key(mut vm, of, false)
+}
+
+//@ java/util/TreeSet.last()Ljava/lang/Object;
+//@ java/util/SortedSet.getLast()Ljava/lang/Object;
+pub fn set_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = try map_of(vm, this)
+    return try end_key(mut vm, of, true)
+}
+
+fn set_poll(vm: mut Vm, this: Ref, last: bool) -> Ref ! Thrown {
+    let of = try map_of(vm, this)
+    let e = try end_entry(mut vm, of, last, true)
+    return if e == NULL { NULL } else { vm.peek_r(e, ENTRY_KEY) }
+}
+
+//@ java/util/TreeSet.pollFirst()Ljava/lang/Object;
+pub fn set_poll_first(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try set_poll(mut vm, this, false)
+}
+
+//@ java/util/TreeSet.pollLast()Ljava/lang/Object;
+pub fn set_poll_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try set_poll(mut vm, this, true)
+}
+
+//@ java/util/SortedSet.removeFirst()Ljava/lang/Object;
+pub fn set_remove_first(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try set_first(mut vm, this)
+    return try set_poll(mut vm, this, false)
+}
+
+//@ java/util/SortedSet.removeLast()Ljava/lang/Object;
+pub fn set_remove_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try set_last(mut vm, this)
+    return try set_poll(mut vm, this, true)
+}
+
+//@ java/util/TreeSet.lower(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn set_lower(vm: mut Vm, this: Ref, x: Ref) -> Ref ! Thrown {
+    let of = try map_of(vm, this)
+    return try beside_key(mut vm, of, x, LOWER)
+}
+
+//@ java/util/TreeSet.floor(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn set_floor(vm: mut Vm, this: Ref, x: Ref) -> Ref ! Thrown {
+    let of = try map_of(vm, this)
+    return try beside_key(mut vm, of, x, FLOOR)
+}
+
+//@ java/util/TreeSet.ceiling(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn set_ceiling(vm: mut Vm, this: Ref, x: Ref) -> Ref ! Thrown {
+    let of = try map_of(vm, this)
+    return try beside_key(mut vm, of, x, CEILING)
+}
+
+//@ java/util/TreeSet.higher(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn set_higher(vm: mut Vm, this: Ref, x: Ref) -> Ref ! Thrown {
+    let of = try map_of(vm, this)
+    return try beside_key(mut vm, of, x, HIGHER)
+}
+
+//@ java/util/TreeSet.headSet(Ljava/lang/Object;Z)Ljava/util/NavigableSet;
+pub fn head_set_to(vm: mut Vm, this: Ref, to: Ref, is_in: bool) -> Ref ! Thrown {
+    let of = try map_of(vm, this)
+    let m = try head_map_to(mut vm, of, to, is_in)
+    return set_over(mut vm, TREE_SET, m)
+}
+
+//@ java/util/TreeSet.headSet(Ljava/lang/Object;)Ljava/util/SortedSet;
+pub fn head_set(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    return try head_set_to(mut vm, this, to, false)
+}
+
+//@ java/util/TreeSet.tailSet(Ljava/lang/Object;Z)Ljava/util/NavigableSet;
+pub fn tail_set_from(vm: mut Vm, this: Ref, from: Ref, is_in: bool) -> Ref ! Thrown {
+    let of = try map_of(vm, this)
+    let m = try tail_map_from(mut vm, of, from, is_in)
+    return set_over(mut vm, TREE_SET, m)
+}
+
+//@ java/util/TreeSet.tailSet(Ljava/lang/Object;)Ljava/util/SortedSet;
+pub fn tail_set(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    return try tail_set_from(mut vm, this, from, true)
+}
+
+//@ java/util/TreeSet.subSet(Ljava/lang/Object;ZLjava/lang/Object;Z)Ljava/util/NavigableSet;
+pub fn sub_set_from(vm: mut Vm, this: Ref, from: Ref, from_in: bool, to: Ref, to_in: bool) -> Ref ! Thrown {
+    let of = try map_of(vm, this)
+    let m = try sub_map_from(mut vm, of, from, from_in, to, to_in)
+    return set_over(mut vm, TREE_SET, m)
+}
+
+//@ java/util/TreeSet.subSet(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/SortedSet;
+pub fn sub_set(vm: mut Vm, this: Ref, from: Ref, to: Ref) -> Ref ! Thrown {
+    return try sub_set_from(mut vm, this, from, true, to, false)
+}
+
+//@ java/util/TreeSet.descendingSet()Ljava/util/NavigableSet;
+//@ java/util/TreeSet.reversed()Ljava/util/NavigableSet;
+pub fn descending_set(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let of = try map_of(vm, this)
+    let m = try descending_map(mut vm, of)
+    return set_over(mut vm, TREE_SET, m)
+}
+
+// EnumSet is the keys of an EnumMap. `allOf`, `complementOf` and `range` need every constant of the
+// plugin's enum, which the machine can't list.
+
+fn new_enum_set(vm: mut Vm, class: i32, xs: List<Ref>) -> Ref ! Thrown {
+    let m = new_tree(mut vm, ENUM_MAP, NULL)
+    vm.put_i(m, 0, class)
+    let set = set_over(mut vm, ENUM_SET, m)
+    for x in xs {
+        _ = try put_key(mut vm, m, x, NULL)
+    }
+    return set
+}
+
+//@ java/util/EnumSet.noneOf(Ljava/lang/Class;)Ljava/util/EnumSet;
+pub fn enum_set_none(vm: mut Vm, class: Ref) -> Ref ! Thrown {
+    let of = try vm.get_i(class, 0)
+    return try new_enum_set(mut vm, of, [])
+}
+
+//@ java/util/EnumSet.of(Ljava/lang/Enum;)Ljava/util/EnumSet;
+pub fn enum_set_1(vm: mut Vm, a: Ref) -> Ref ! Thrown {
+    return try new_enum_set(mut vm, -1, [a])
+}
+
+//@ java/util/EnumSet.of(Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;
+pub fn enum_set_2(vm: mut Vm, a: Ref, b: Ref) -> Ref ! Thrown {
+    return try new_enum_set(mut vm, -1, [a, b])
+}
+
+//@ java/util/EnumSet.of(Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;
+pub fn enum_set_3(vm: mut Vm, a: Ref, b: Ref, c: Ref) -> Ref ! Thrown {
+    return try new_enum_set(mut vm, -1, [a, b, c])
+}
+
+//@ java/util/EnumSet.of(Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;
+pub fn enum_set_4(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref) -> Ref ! Thrown {
+    return try new_enum_set(mut vm, -1, [a, b, c, d])
+}
+
+//@ java/util/EnumSet.of(Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;
+pub fn enum_set_5(vm: mut Vm, a: Ref, b: Ref, c: Ref, d: Ref, e: Ref) -> Ref ! Thrown {
+    return try new_enum_set(mut vm, -1, [a, b, c, d, e])
+}
+
+//@ java/util/EnumSet.of(Ljava/lang/Enum;[Ljava/lang/Enum;)Ljava/util/EnumSet;
+pub fn enum_set_array(vm: mut Vm, a: Ref, rest: Ref) -> Ref ! Thrown {
+    var xs: List<Ref> = [a]
+    xs.extend(try array_items(vm, rest))
+    return try new_enum_set(mut vm, -1, xs)
+}
+
+//@ java/util/EnumSet.copyOf(Ljava/util/Collection;)Ljava/util/EnumSet;
+//@ java/util/EnumSet.copyOf(Ljava/util/EnumSet;)Ljava/util/EnumSet;
+pub fn enum_set_copy(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    try vm.not_null(c)
+    if vm.is_a(c, ENUM_SET) {
+        return try set_clone(mut vm, c)
+    }
+    let xs = try elements(mut vm, c)
+    if xs.is_empty() {
+        fail illegal(mut vm, "Collection is empty")
+    }
+    return try new_enum_set(mut vm, -1, xs)
+}

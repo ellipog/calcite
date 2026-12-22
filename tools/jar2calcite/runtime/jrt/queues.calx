@@ -1,0 +1,733 @@
+module jrt.queues
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{COMPARABLE, DEQUE_ITR, ILLEGAL_ARGUMENT_EXCEPTION, PRIORITY_QUEUE, QUEUE_ITR, TREE_SET}
+import jrt.data.{Data, Items}
+import jrt.functions.{compare, test}
+import jrt.iterators.{bad_state, changes_of, elements, held, held_at, no_element, was_changed}
+import jrt.lists.{shallow}
+import jrt.object.{same}
+import jrt.trees.{set_comparator}
+import jrt.vm.{Vm}
+
+// ArrayDeque and PriorityQueue. LinkedList's queue methods are in `jrt.lists`.
+
+// ArrayDeque keeps its elements in an array that goes round, as Java's does, since what its
+// iterator meets after a change depends on where in that array each one is.
+
+const HEAD: usize = 0
+/// One past the last element. The place here is always empty.
+const TAIL: usize = 1
+
+fn slots(vm: Vm, d: Ref) -> i32 {
+    if let Refs(xs) = vm.objects[usize(d.id)].data {
+        return i32.wrap(xs.len())
+    }
+    return 1
+}
+
+fn slot(vm: Vm, d: Ref, i: i32) -> Ref {
+    if let Refs(xs) = vm.objects[usize(d.id)].data {
+        return if i >= 0 and usize.wrap(i) < xs.len() { xs[usize.wrap(i)] } else { NULL }
+    }
+    return NULL
+}
+
+fn put_slot(vm: mut Vm, d: Ref, i: i32, x: Ref) {
+    if let Refs(xs) = mut vm.objects[usize(d.id)].data {
+        xs[usize.wrap(i)] = x
+    }
+}
+
+fn after(i: i32, n: i32) -> i32 {
+    return if i + 1 >= n { 0 } else { i + 1 }
+}
+
+fn before(i: i32, n: i32) -> i32 {
+    return if i == 0 { n - 1 } else { i - 1 }
+}
+
+fn deque_len(vm: Vm, d: Ref) -> i32 {
+    let n = vm.peek_i(d, TAIL) - vm.peek_i(d, HEAD)
+    return if n < 0 { n + slots(vm, d) } else { n }
+}
+
+fn make_slots(vm: mut Vm, d: Ref, n: i32) {
+    var xs: List<Ref> = []
+    for _ in 0..n {
+        xs.push(NULL)
+    }
+    vm.objects[usize(d.id)].data = Data.Refs(xs)
+    vm.put_i(d, HEAD, 0)
+    vm.put_i(d, TAIL, 0)
+}
+
+// Makes the array bigger once it's full. What was between its first place and the array's end
+// moves to the new end.
+fn grow(vm: mut Vm, d: Ref) {
+    let old = slots(vm, d)
+    let more = if old < 64 { old + 2 } else { old >> 1 }
+    let head = vm.peek_i(d, HEAD)
+    if let Refs(xs) = mut vm.objects[usize(d.id)].data {
+        var bigger = xs[..usize.wrap(head)]
+        for _ in 0..more {
+            bigger.push(NULL)
+        }
+        bigger.extend(xs[usize.wrap(head)..])
+        xs = bigger
+    }
+    vm.put_i(d, HEAD, head + more)
+}
+
+fn add_end(vm: mut Vm, d: Ref, x: Ref, last: bool) ! Thrown {
+    try vm.not_null(d)
+    try vm.not_null(x)
+    let n = slots(vm, d)
+    var head = vm.peek_i(d, HEAD)
+    var tail = vm.peek_i(d, TAIL)
+    if last {
+        put_slot(mut vm, d, tail, x)
+        tail = after(tail, n)
+        vm.put_i(d, TAIL, tail)
+    } else {
+        head = before(head, n)
+        put_slot(mut vm, d, head, x)
+        vm.put_i(d, HEAD, head)
+    }
+    if head == tail {
+        grow(mut vm, d)
+    }
+}
+
+// Its first or last element or null, taken out if `take`.
+fn end_or_null(vm: mut Vm, d: Ref, last: bool, take: bool) -> Ref ! Thrown {
+    try vm.not_null(d)
+    let n = slots(vm, d)
+    let at = if last { before(vm.peek_i(d, TAIL), n) } else { vm.peek_i(d, HEAD) }
+    let x = slot(vm, d, at)
+    if take and x != NULL {
+        put_slot(mut vm, d, at, NULL)
+        if last {
+            vm.put_i(d, TAIL, at)
+        } else {
+            vm.put_i(d, HEAD, after(at, n))
+        }
+    }
+    return x
+}
+
+fn end_or_throw(vm: mut Vm, d: Ref, last: bool, take: bool) -> Ref ! Thrown {
+    let x = try end_or_null(mut vm, d, last, take)
+    if x == NULL {
+        fail no_element(mut vm)
+    }
+    return x
+}
+
+// Takes out the element at a place by moving the fewer ones on one side of it. Gives whether those
+// after it moved.
+fn drop_slot(vm: mut Vm, d: Ref, at: i32) -> bool {
+    let n = slots(vm, d)
+    let head = vm.peek_i(d, HEAD)
+    let tail = vm.peek_i(d, TAIL)
+    let in_front = if at - head < 0 { at - head + n } else { at - head }
+    let behind = (if tail - at < 0 { tail - at + n } else { tail - at }) - 1
+    var i = at
+    if in_front < behind {
+        while i != head {
+            let from = before(i, n)
+            let x = slot(vm, d, from)
+            put_slot(mut vm, d, i, x)
+            i = from
+        }
+        put_slot(mut vm, d, head, NULL)
+        vm.put_i(d, HEAD, after(head, n))
+        return false
+    }
+    let last = before(tail, n)
+    while i != last {
+        let from = after(i, n)
+        let x = slot(vm, d, from)
+        put_slot(mut vm, d, i, x)
+        i = from
+    }
+    put_slot(mut vm, d, last, NULL)
+    vm.put_i(d, TAIL, last)
+    return true
+}
+
+//@ java/util/ArrayDeque.<init>()V
+pub fn init(vm: mut Vm, this: Ref) {
+    make_slots(mut vm, this, 17)
+}
+
+//@ java/util/ArrayDeque.<init>(I)V
+pub fn init_capacity(vm: mut Vm, this: Ref, n: i32) {
+    // A number this big would only be for speed, so it doesn't get the memory up front.
+    make_slots(mut vm, this, if n < 1 { 1 } else if n > 65536 { 65537 } else { n + 1 })
+}
+
+//@ java/util/ArrayDeque.<init>(Ljava/util/Collection;)V
+pub fn init_copy(vm: mut Vm, this: Ref, c: Ref) ! Thrown {
+    let xs = try elements(mut vm, c)
+    init_capacity(mut vm, this, i32.wrap(xs.len()))
+    for x in xs {
+        try add_end(mut vm, this, x, true)
+    }
+}
+
+//@ java/util/ArrayDeque.clone()Ljava/lang/Object;
+//@ java/util/ArrayDeque.clone()Ljava/util/ArrayDeque;
+pub fn clone(vm: mut Vm, this: Ref) -> Ref {
+    let made = shallow(mut vm, this)
+    var xs: List<Ref> = []
+    if let Refs(ys) = vm.objects[usize(this.id)].data {
+        xs = ys.copy()
+    }
+    vm.objects[usize(made.id)].data = Data.Refs(xs)
+    return made
+}
+
+//@ java/util/ArrayDeque.size()I
+pub fn size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return deque_len(vm, this)
+}
+
+//@ java/util/ArrayDeque.clear()V
+pub fn clear(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let n = slots(vm, this)
+    make_slots(mut vm, this, n)
+}
+
+//@ java/util/ArrayDeque.add(Ljava/lang/Object;)Z
+//@ java/util/ArrayDeque.offer(Ljava/lang/Object;)Z
+//@ java/util/ArrayDeque.offerLast(Ljava/lang/Object;)Z
+pub fn offer(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    try add_end(mut vm, this, x, true)
+    return true
+}
+
+//@ java/util/ArrayDeque.offerFirst(Ljava/lang/Object;)Z
+pub fn offer_first(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    try add_end(mut vm, this, x, false)
+    return true
+}
+
+//@ java/util/ArrayDeque.addLast(Ljava/lang/Object;)V
+pub fn add_last(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    try add_end(mut vm, this, x, true)
+}
+
+//@ java/util/ArrayDeque.addFirst(Ljava/lang/Object;)V
+//@ java/util/ArrayDeque.push(Ljava/lang/Object;)V
+pub fn push(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    try add_end(mut vm, this, x, false)
+}
+
+//@ java/util/ArrayDeque.peek()Ljava/lang/Object;
+//@ java/util/ArrayDeque.peekFirst()Ljava/lang/Object;
+pub fn peek(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_or_null(mut vm, this, false, false)
+}
+
+//@ java/util/ArrayDeque.peekLast()Ljava/lang/Object;
+pub fn peek_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_or_null(mut vm, this, true, false)
+}
+
+//@ java/util/ArrayDeque.poll()Ljava/lang/Object;
+//@ java/util/ArrayDeque.pollFirst()Ljava/lang/Object;
+pub fn poll(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_or_null(mut vm, this, false, true)
+}
+
+//@ java/util/ArrayDeque.pollLast()Ljava/lang/Object;
+pub fn poll_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_or_null(mut vm, this, true, true)
+}
+
+//@ java/util/ArrayDeque.element()Ljava/lang/Object;
+//@ java/util/ArrayDeque.getFirst()Ljava/lang/Object;
+pub fn get_first(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_or_throw(mut vm, this, false, false)
+}
+
+//@ java/util/ArrayDeque.getLast()Ljava/lang/Object;
+pub fn get_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_or_throw(mut vm, this, true, false)
+}
+
+//@ java/util/ArrayDeque.remove()Ljava/lang/Object;
+//@ java/util/ArrayDeque.removeFirst()Ljava/lang/Object;
+//@ java/util/ArrayDeque.pop()Ljava/lang/Object;
+pub fn pop(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_or_throw(mut vm, this, false, true)
+}
+
+//@ java/util/ArrayDeque.removeLast()Ljava/lang/Object;
+pub fn remove_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try end_or_throw(mut vm, this, true, true)
+}
+
+fn remove_one(vm: mut Vm, d: Ref, x: Ref, from_end: bool) -> bool ! Thrown {
+    try vm.not_null(d)
+    if x == NULL {
+        return false
+    }
+    let count = deque_len(vm, d)
+    let n = slots(vm, d)
+    var at = if from_end { before(vm.peek_i(d, TAIL), n) } else { vm.peek_i(d, HEAD) }
+    for _ in 0..count {
+        let there = slot(vm, d, at)
+        if there != NULL and try same(mut vm, x, there) {
+            _ = drop_slot(mut vm, d, at)
+            return true
+        }
+        at = if from_end { before(at, n) } else { after(at, n) }
+    }
+    return false
+}
+
+//@ java/util/ArrayDeque.remove(Ljava/lang/Object;)Z
+//@ java/util/ArrayDeque.removeFirstOccurrence(Ljava/lang/Object;)Z
+pub fn remove_first_one(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    return try remove_one(mut vm, this, x, false)
+}
+
+//@ java/util/ArrayDeque.removeLastOccurrence(Ljava/lang/Object;)Z
+pub fn remove_last_one(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    return try remove_one(mut vm, this, x, true)
+}
+
+const ITR_NEXT: usize = 0
+const ITR_LEFT: usize = 1
+const ITR_LAST: usize = 2
+const ITR_BACK: usize = 3
+
+fn deque_iterator(vm: mut Vm, d: Ref, back: bool) -> Ref ! Thrown {
+    try vm.not_null(d)
+    let n = slots(vm, d)
+    let start = if back { before(vm.peek_i(d, TAIL), n) } else { vm.peek_i(d, HEAD) }
+    let count = deque_len(vm, d)
+    let o = vm.new_object(DEQUE_ITR)
+    vm.put_r(o, 0, d)
+    vm.put_i(o, ITR_NEXT, start)
+    vm.put_i(o, ITR_LEFT, count)
+    vm.put_i(o, ITR_LAST, -1)
+    vm.put_i(o, ITR_BACK, if back { 1 } else { 0 })
+    return o
+}
+
+//@ java/util/ArrayDeque.iterator()Ljava/util/Iterator;
+pub fn iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try deque_iterator(mut vm, this, false)
+}
+
+//@ java/util/ArrayDeque.descendingIterator()Ljava/util/Iterator;
+pub fn descending_iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try deque_iterator(mut vm, this, true)
+}
+
+//@ java/util/ArrayDeque$DeqIterator.hasNext()Z
+pub fn itr_has_next(vm: Vm, this: Ref) -> bool {
+    return vm.peek_i(this, ITR_LEFT) > 0
+}
+
+//@ java/util/ArrayDeque$DeqIterator.next()Ljava/lang/Object;
+pub fn itr_next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let left = vm.peek_i(this, ITR_LEFT)
+    if left <= 0 {
+        fail no_element(mut vm)
+    }
+    let d = vm.peek_r(this, 0)
+    let at = vm.peek_i(this, ITR_NEXT)
+    let x = slot(vm, d, at)
+    // An empty place is all this one notices of a change.
+    if x == NULL {
+        fail was_changed(mut vm)
+    }
+    let n = slots(vm, d)
+    let next = if vm.peek_i(this, ITR_BACK) != 0 { before(at, n) } else { after(at, n) }
+    vm.put_i(this, ITR_NEXT, next)
+    vm.put_i(this, ITR_LAST, at)
+    vm.put_i(this, ITR_LEFT, left - 1)
+    return x
+}
+
+//@ java/util/ArrayDeque$DeqIterator.remove()V
+pub fn itr_remove(vm: mut Vm, this: Ref) ! Thrown {
+    let last = vm.peek_i(this, ITR_LAST)
+    if last < 0 {
+        fail bad_state(mut vm)
+    }
+    let d = vm.peek_r(this, 0)
+    let back = vm.peek_i(this, ITR_BACK) != 0
+    let from_behind = drop_slot(mut vm, d, last)
+    if from_behind != back {
+        let n = slots(vm, d)
+        let next = vm.peek_i(this, ITR_NEXT)
+        vm.put_i(this, ITR_NEXT, if back { after(next, n) } else { before(next, n) })
+    }
+    vm.put_i(this, ITR_LAST, -1)
+}
+
+// PriorityQueue is the usual heap in a list, and going over it gives the heap's order.
+
+fn queue_set(vm: mut Vm, q: Ref, i: i32, x: Ref) {
+    if let Items(xs) = mut vm.objects[usize(q.id)].data {
+        if usize.wrap(i) < xs.list.len() {
+            xs.list[usize.wrap(i)] = x
+        }
+    }
+}
+
+fn queue_changed(vm: mut Vm, q: Ref) {
+    if let Items(xs) = mut vm.objects[usize(q.id)].data {
+        xs.changes += 1
+    }
+}
+
+fn sift_up(vm: mut Vm, q: Ref, from: i32, x: Ref) ! Thrown {
+    let order = vm.peek_r(q, 0)
+    var i = from
+    while i > 0 {
+        let parent = (i - 1) >>> 1
+        let there = held_at(vm, q, parent)
+        if (try compare(mut vm, order, x, there)) >= 0 {
+            break
+        }
+        queue_set(mut vm, q, i, there)
+        i = parent
+    }
+    queue_set(mut vm, q, i, x)
+}
+
+fn sift_down(vm: mut Vm, q: Ref, from: i32, x: Ref) ! Thrown {
+    let order = vm.peek_r(q, 0)
+    let n = held(vm, q)
+    var i = from
+    while i < n >>> 1 {
+        var child = i * 2 + 1
+        var least = held_at(vm, q, child)
+        if child + 1 < n {
+            let right = held_at(vm, q, child + 1)
+            if (try compare(mut vm, order, least, right)) > 0 {
+                child += 1
+                least = right
+            }
+        }
+        if (try compare(mut vm, order, x, least)) <= 0 {
+            break
+        }
+        queue_set(mut vm, q, i, least)
+        i = child
+    }
+    queue_set(mut vm, q, i, x)
+}
+
+fn heapify(vm: mut Vm, q: Ref) ! Thrown {
+    var i = (held(vm, q) >>> 1) - 1
+    while i >= 0 {
+        let x = held_at(vm, q, i)
+        try sift_down(mut vm, q, i, x)
+        i -= 1
+    }
+}
+
+fn fill_queue(vm: mut Vm, q: Ref, order: Ref, xs: own List<Ref>) ! Thrown {
+    if xs.contains(NULL) {
+        fail Thrown.NullPointer
+    }
+    vm.objects[usize(q.id)].data = Data.Items(Items { list: xs })
+    vm.put_r(q, 0, order)
+}
+
+//@ java/util/PriorityQueue.<init>()V
+pub fn queue_init(vm: mut Vm, this: Ref) ! Thrown {
+    try fill_queue(mut vm, this, NULL, [])
+}
+
+//@ java/util/PriorityQueue.<init>(Ljava/util/Comparator;)V
+pub fn queue_init_order(vm: mut Vm, this: Ref, order: Ref) ! Thrown {
+    try fill_queue(mut vm, this, order, [])
+}
+
+//@ java/util/PriorityQueue.<init>(ILjava/util/Comparator;)V
+pub fn queue_init_sized(vm: mut Vm, this: Ref, n: i32, order: Ref) ! Thrown {
+    if n < 1 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    try fill_queue(mut vm, this, order, [])
+}
+
+//@ java/util/PriorityQueue.<init>(I)V
+pub fn queue_init_capacity(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    try queue_init_sized(mut vm, this, n, NULL)
+}
+
+//@ java/util/PriorityQueue.<init>(Ljava/util/Collection;)V
+//@ java/util/PriorityQueue.<init>(Ljava/util/PriorityQueue;)V
+//@ java/util/PriorityQueue.<init>(Ljava/util/SortedSet;)V
+pub fn queue_init_copy(vm: mut Vm, this: Ref, c: Ref) ! Thrown {
+    let xs = try elements(mut vm, c)
+    var order = NULL
+    let is_queue = vm.is_a(c, PRIORITY_QUEUE)
+    let is_sorted = vm.is_a(c, TREE_SET)
+    if is_queue {
+        order = vm.peek_r(c, 0)
+    } else if is_sorted {
+        order = try set_comparator(mut vm, c)
+    }
+    try fill_queue(mut vm, this, order, xs)
+    // These two are heaps already.
+    if not is_queue and not is_sorted {
+        try heapify(mut vm, this)
+    }
+}
+
+//@ java/util/PriorityQueue.comparator()Ljava/util/Comparator;
+pub fn queue_comparator(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/util/PriorityQueue.add(Ljava/lang/Object;)Z
+//@ java/util/PriorityQueue.offer(Ljava/lang/Object;)Z
+pub fn queue_offer(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(x)
+    if vm.peek_r(this, 0) == NULL {
+        _ = try vm.cast(x, COMPARABLE)
+    }
+    if let Items(xs) = mut vm.objects[usize(this.id)].data {
+        xs.list.push(x)
+        xs.changes += 1
+    }
+    let last = held(vm, this) - 1
+    try sift_up(mut vm, this, last, x)
+    return true
+}
+
+// Takes the last element off the list.
+fn queue_pop(vm: mut Vm, q: Ref) -> Ref {
+    if let Items(xs) = mut vm.objects[usize(q.id)].data {
+        return xs.list.pop() ?? NULL
+    }
+    return NULL
+}
+
+//@ java/util/PriorityQueue.peek()Ljava/lang/Object;
+pub fn queue_peek(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return held_at(vm, this, 0)
+}
+
+//@ java/util/PriorityQueue.poll()Ljava/lang/Object;
+pub fn queue_poll(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let first = held_at(vm, this, 0)
+    if first == NULL {
+        return NULL
+    }
+    queue_changed(mut vm, this)
+    let last = queue_pop(mut vm, this)
+    if held(vm, this) > 0 {
+        try sift_down(mut vm, this, 0, last)
+    }
+    return first
+}
+
+//@ java/util/PriorityQueue.element()Ljava/lang/Object;
+//@ java/util/AbstractQueue.element()Ljava/lang/Object;
+pub fn queue_element(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let x = try queue_peek(vm, this)
+    if x == NULL {
+        fail no_element(mut vm)
+    }
+    return x
+}
+
+//@ java/util/PriorityQueue.remove()Ljava/lang/Object;
+pub fn queue_remove_first(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let x = try queue_poll(mut vm, this)
+    if x == NULL {
+        fail no_element(mut vm)
+    }
+    return x
+}
+
+// Takes out place `i`. Gives the element that moved to a place before it, or null.
+fn queue_drop(vm: mut Vm, q: Ref, i: i32) -> Ref ! Thrown {
+    queue_changed(mut vm, q)
+    let moved = queue_pop(mut vm, q)
+    if held(vm, q) == i {
+        return NULL
+    }
+    try sift_down(mut vm, q, i, moved)
+    if held_at(vm, q, i) == moved {
+        try sift_up(mut vm, q, i, moved)
+        if held_at(vm, q, i) != moved {
+            return moved
+        }
+    }
+    return NULL
+}
+
+//@ java/util/PriorityQueue.remove(Ljava/lang/Object;)Z
+pub fn queue_remove(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    for i in 0..held(vm, this) {
+        let there = held_at(vm, this, i)
+        if there != NULL and try same(mut vm, x, there) {
+            _ = try queue_drop(mut vm, this, i)
+            return true
+        }
+    }
+    return false
+}
+
+//@ java/util/PriorityQueue.clear()V
+pub fn queue_clear(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if let Items(xs) = mut vm.objects[usize(this.id)].data {
+        xs.list.clear()
+        xs.changes += 1
+    }
+}
+
+// Keeps the elements a test says to, then puts the rest in a heap again, as Java does.
+fn queue_keep(vm: mut Vm, q: Ref, f: Ref, in_it: bool, wanted: bool) -> bool ! Thrown {
+    try vm.not_null(q)
+    try vm.not_null(f)
+    let xs = try vm.items(q)
+    let expected = changes_of(vm, q)
+    var kept: List<Ref> = []
+    for x in xs {
+        let yes = if in_it { (try (vm.hooks.contains)(mut vm, f, x)) != 0 } else { try test(mut vm, f, x) }
+        if yes == wanted {
+            kept.push(x)
+        }
+    }
+    if changes_of(vm, q) != expected {
+        fail was_changed(mut vm)
+    }
+    if kept.len() == xs.len() {
+        return false
+    }
+    if let Items(now) = mut vm.objects[usize(q.id)].data {
+        now.list = kept
+        now.changes += 1
+    }
+    try heapify(mut vm, q)
+    return true
+}
+
+//@ java/util/PriorityQueue.removeIf(Ljava/util/function/Predicate;)Z
+pub fn queue_remove_if(vm: mut Vm, this: Ref, f: Ref) -> bool ! Thrown {
+    return try queue_keep(mut vm, this, f, false, false)
+}
+
+//@ java/util/PriorityQueue.removeAll(Ljava/util/Collection;)Z
+pub fn queue_remove_all(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
+    return try queue_keep(mut vm, this, c, true, false)
+}
+
+//@ java/util/PriorityQueue.retainAll(Ljava/util/Collection;)Z
+pub fn queue_retain_all(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
+    return try queue_keep(mut vm, this, c, true, true)
+}
+
+const QUEUE_NEXT: usize = 0
+const QUEUE_LAST: usize = 1
+const QUEUE_CHANGES: usize = 2
+/// The references: the elements to go over at the end, and the last one given of those.
+const QUEUE_LATER: usize = 1
+const QUEUE_LAST_LATER: usize = 2
+
+//@ java/util/PriorityQueue.iterator()Ljava/util/Iterator;
+pub fn queue_iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let now = changes_of(vm, this)
+    let o = vm.new_object(QUEUE_ITR)
+    vm.put_r(o, 0, this)
+    vm.put_i(o, QUEUE_LAST, -1)
+    vm.put_i(o, QUEUE_CHANGES, now)
+    return o
+}
+
+fn waiting(vm: Vm, itr: Ref) -> i32 {
+    let later = vm.peek_r(itr, QUEUE_LATER)
+    return if later == NULL { 0 } else { held(vm, later) }
+}
+
+//@ java/util/PriorityQueue$Itr.hasNext()Z
+pub fn queue_has_next(vm: Vm, this: Ref) -> bool {
+    return vm.peek_i(this, QUEUE_NEXT) < held(vm, vm.peek_r(this, 0)) or waiting(vm, this) > 0
+}
+
+//@ java/util/PriorityQueue$Itr.next()Ljava/lang/Object;
+pub fn queue_next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let q = vm.peek_r(this, 0)
+    if changes_of(vm, q) != vm.peek_i(this, QUEUE_CHANGES) {
+        fail was_changed(mut vm)
+    }
+    let at = vm.peek_i(this, QUEUE_NEXT)
+    if at < held(vm, q) {
+        vm.put_i(this, QUEUE_NEXT, at + 1)
+        vm.put_i(this, QUEUE_LAST, at)
+        return held_at(vm, q, at)
+    }
+    if waiting(vm, this) > 0 {
+        let later = vm.peek_r(this, QUEUE_LATER)
+        var x = NULL
+        if let Items(xs) = mut vm.objects[usize(later.id)].data {
+            x = xs.list.remove(0)
+        }
+        vm.put_i(this, QUEUE_LAST, -1)
+        vm.put_r(this, QUEUE_LAST_LATER, x)
+        return x
+    }
+    fail no_element(mut vm)
+}
+
+//@ java/util/PriorityQueue$Itr.remove()V
+pub fn queue_itr_remove(vm: mut Vm, this: Ref) ! Thrown {
+    let q = vm.peek_r(this, 0)
+    if changes_of(vm, q) != vm.peek_i(this, QUEUE_CHANGES) {
+        fail was_changed(mut vm)
+    }
+    let last = vm.peek_i(this, QUEUE_LAST)
+    let last_later = vm.peek_r(this, QUEUE_LAST_LATER)
+    if last >= 0 {
+        // What a removal moves to a place already passed is given at the end instead.
+        let moved = try queue_drop(mut vm, q, last)
+        vm.put_i(this, QUEUE_LAST, -1)
+        if moved == NULL {
+            let next = vm.peek_i(this, QUEUE_NEXT)
+            vm.put_i(this, QUEUE_NEXT, next - 1)
+        } else {
+            if vm.peek_r(this, QUEUE_LATER) == NULL {
+                let later = vm.new_list([])
+                vm.put_r(this, QUEUE_LATER, later)
+            }
+            let later = vm.peek_r(this, QUEUE_LATER)
+            if let Items(xs) = mut vm.objects[usize(later.id)].data {
+                xs.list.push(moved)
+            }
+        }
+    } else if last_later != NULL {
+        vm.put_r(this, QUEUE_LAST_LATER, NULL)
+        // By what it is, not by `equals`.
+        for i in 0..held(vm, q) {
+            if held_at(vm, q, i) == last_later {
+                _ = try queue_drop(mut vm, q, i)
+                break
+            }
+        }
+    } else {
+        fail bad_state(mut vm)
+    }
+    let now = changes_of(vm, q)
+    vm.put_i(this, QUEUE_CHANGES, now)
+}

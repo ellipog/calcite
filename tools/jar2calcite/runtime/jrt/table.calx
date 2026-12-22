@@ -2,21 +2,32 @@ module jrt.table
 
 import jrt.base.{NULL, Ref}
 
-// Java's `HashMap` and `LinkedHashMap`, without comparing keys: only the plugin's own code may know
-// how. A caller goes over the nodes with a key's hash and compares them itself. Bins grow and split
-// as Java's do, so going over the keys gives Java's order. Java turns a long bin into a tree, which
-// this doesn't, so more than 8 keys in one bin can come in another order.
+// Java's `HashMap`, `LinkedHashMap` and `ConcurrentHashMap`, without comparing keys: only the
+// plugin's own code may know how. A caller goes over the nodes with a key's hash and compares them
+// itself. Bins grow and split as Java's do, so going over the keys gives Java's order. Once there
+// are 64 bins, Java turns one with more than 8 keys into a tree, which this doesn't, so only then
+// can its keys come in another order.
+//
+// A caller can hold a node's number while the plugin's code changes the table, so a number that's
+// no longer there is never a panic.
+
+const MOST_BINS: i32 = 1073741824
+/// A bin this long makes a table with fewer than `TREE_BINS` bins grow.
+const LONG_BIN: i32 = 8
+const TREE_BINS: usize = 64
 
 struct Node {
     /// The hash as Java spreads it.
     hash: i32
     key: Ref
     value: Ref
+    /// The `Map.Entry` the plugin has for it, if it ever asked for one.
+    entry: Ref = NULL
     /// The next one in its bin, or -1.
-    next: i32
+    next: i32 = -1
     /// Its neighbours in the order keys went in.
-    before: i32
-    after: i32
+    before: i32 = -1
+    after: i32 = -1
 }
 
 pub struct Table {
@@ -26,7 +37,12 @@ pub struct Table {
     count: i32 = 0
     /// How many keys fit before it grows, or the first size asked for while there are no bins.
     threshold: i32 = 0
+    load: f32 = 0.75
     linked: bool
+    /// Whether a `LinkedHashMap` moves a key to the end when it's used.
+    by_access: bool = false
+    /// Whether it grows as `ConcurrentHashMap` does.
+    concurrent: bool = false
     head: i32 = -1
     tail: i32 = -1
     /// Counts the keys added and removed, for Java's `ConcurrentModificationException`.
@@ -39,10 +55,15 @@ fn spread(hash: i32) -> i32 {
 
 fn power_of_two(n: i32) -> i32 {
     var size = 1
-    while size < n and size < 1073741824 {
+    while size < n and size < MOST_BINS {
         size *= 2
     }
     return size
+}
+
+/// The capacity Java asks for to hold `n` keys without growing, as `HashMap.newHashMap(n)` does.
+pub fn capacity_for(n: i32) -> i32 {
+    return i32.saturate((f64(n) / 0.75).ceil())
 }
 
 impl Table {
@@ -50,6 +71,24 @@ impl Table {
     /// what Java's constructor takes, or -1 for none.
     pub fn new(linked: bool, capacity: i32) -> Table {
         return Table { linked: linked, threshold: if capacity < 0 { 0 } else { power_of_two(capacity) } }
+    }
+
+    /// `new`, with how full it gets before it grows, and whether using a key moves it to the end.
+    pub fn with_load(linked: bool, capacity: i32, load: f32, by_access: bool) -> Table {
+        var t = Table.new(linked, capacity)
+        t.load = load
+        t.by_access = by_access
+        return t
+    }
+
+    /// A `ConcurrentHashMap`'s. `capacity` is how many keys it should hold, or -1 for none.
+    pub fn new_concurrent(capacity: i32, load: f32) -> Table {
+        var t = Table.new(false, -1)
+        t.concurrent = true
+        if capacity >= 0 {
+            t.threshold = power_of_two(i32.saturate(1.0f32 + f32.nearest(capacity) / load))
+        }
+        return t
     }
 
     pub fn len(self) -> i32 {
@@ -64,8 +103,20 @@ impl Table {
         return self.linked
     }
 
+    pub fn is_by_access(self) -> bool {
+        return self.by_access
+    }
+
+    pub fn is_concurrent(self) -> bool {
+        return self.concurrent
+    }
+
     fn bin(self, spread_hash: i32) -> usize {
         return usize.wrap(spread_hash & (i32.wrap(self.bins.len()) - 1))
+    }
+
+    fn has(self, node: i32) -> bool {
+        return node >= 0 and usize.wrap(node) < self.nodes.len()
     }
 
     fn matching(self, from: i32, hash: i32) -> i32 {
@@ -87,47 +138,72 @@ impl Table {
 
     /// The next node with the same hash as `node`, or -1.
     pub fn next_same(self, node: i32) -> i32 {
+        if not self.has(node) {
+            return -1
+        }
         let n = usize.wrap(node)
         return self.matching(self.nodes[n].next, self.nodes[n].hash)
     }
 
     pub fn key(self, node: i32) -> Ref {
-        return self.nodes[usize.wrap(node)].key
+        return if self.has(node) { self.nodes[usize.wrap(node)].key } else { NULL }
     }
 
     pub fn value(self, node: i32) -> Ref {
-        return self.nodes[usize.wrap(node)].value
+        return if self.has(node) { self.nodes[usize.wrap(node)].value } else { NULL }
     }
 
+    /// The entry object kept for `node`, or null.
+    pub fn entry(self, node: i32) -> Ref {
+        return if self.has(node) { self.nodes[usize.wrap(node)].entry } else { NULL }
+    }
+
+    pub fn set_entry(mut self, node: i32, entry: Ref) {
+        if self.has(node) {
+            self.nodes[usize.wrap(node)].entry = entry
+        }
+    }
+
+    /// Only the table's own value: `jrt.object.table_set` also tells the node's entry.
     pub fn set_value(mut self, node: i32, value: Ref) {
-        self.nodes[usize.wrap(node)].value = value
+        if self.has(node) {
+            self.nodes[usize.wrap(node)].value = value
+        }
     }
 
     /// Adds a key that isn't there. `at_front` puts it first in its bin, as `computeIfAbsent` does.
     pub fn insert(mut self, hash: i32, key: Ref, value: Ref, at_front: bool) -> i32 {
         let h = spread(hash)
-        if self.bins.is_empty() or (at_front and self.count > self.threshold) {
+        // `ConcurrentHashMap` adds at the end whichever method it is.
+        let front = at_front and not self.concurrent
+        if self.bins.is_empty() or (front and self.count > self.threshold) {
             self.grow()
         }
-        var made = Node { hash: h, key: key, value: value, next: -1, before: -1, after: -1 }
-        var node = i32.wrap(self.nodes.len())
+        var made = Node { hash: h, key: key, value: value }
         let bin = self.bin(h)
-        if at_front {
+        if front {
             made.next = self.bins[bin]
         }
         if self.linked {
             made.before = self.tail
         }
+        var node = i32.wrap(self.nodes.len())
         if let used = self.free.pop() {
             node = used
             self.nodes[usize.wrap(node)] = made
         } else {
             self.nodes.push(made)
         }
-        if at_front or self.bins[bin] < 0 {
+        var there = 0
+        if front {
+            var at = made.next
+            while at >= 0 {
+                there += 1
+                at = self.nodes[usize.wrap(at)].next
+            }
             self.bins[bin] = node
         } else {
-            self.append(bin, node)
+            there = self.append(bin, node)
         }
         if self.linked {
             if self.tail >= 0 {
@@ -137,23 +213,53 @@ impl Table {
             }
             self.tail = node
         }
+        if there >= (if front { LONG_BIN - 1 } else { LONG_BIN }) and self.bins.len() < TREE_BINS {
+            self.widen()
+        }
         self.count += 1
         self.changed += 1
-        if not at_front and self.count > self.threshold {
+        if self.concurrent {
+            while self.count >= self.threshold and self.bins.len() < usize.wrap(MOST_BINS) {
+                self.grow()
+            }
+        } else if not front and self.count > self.threshold {
             self.grow()
         }
         return node
     }
 
-    fn append(mut self, bin: usize, node: i32) {
+    // Puts `node` last in its bin, and gives how many were there before it.
+    fn append(mut self, bin: usize, node: i32) -> i32 {
         var at = self.bins[bin]
+        if at < 0 {
+            self.bins[bin] = node
+            return 0
+        }
+        var there = 1
         while self.nodes[usize.wrap(at)].next >= 0 {
             at = self.nodes[usize.wrap(at)].next
+            there += 1
         }
         self.nodes[usize.wrap(at)].next = node
+        return there
+    }
+
+    // What a long bin does to a small table. `ConcurrentHashMap` makes room for four times as many.
+    fn widen(mut self) {
+        if not self.concurrent {
+            self.grow()
+            return
+        }
+        let want = i32.wrap(self.bins.len()) * 4
+        while want > self.threshold {
+            self.grow()
+        }
     }
 
     pub fn remove(mut self, node: i32) {
+        if not self.has(node) {
+            return
+        }
         let n = usize.wrap(node)
         let bin = self.bin(self.nodes[n].hash)
         let next = self.nodes[n].next
@@ -161,29 +267,60 @@ impl Table {
             self.bins[bin] = next
         } else {
             var at = self.bins[bin]
-            while self.nodes[usize.wrap(at)].next != node {
+            while at >= 0 and self.nodes[usize.wrap(at)].next != node {
                 at = self.nodes[usize.wrap(at)].next
+            }
+            if at < 0 {
+                return
             }
             self.nodes[usize.wrap(at)].next = next
         }
-        if self.linked {
-            let before = self.nodes[n].before
-            let after = self.nodes[n].after
-            if before >= 0 {
-                self.nodes[usize.wrap(before)].after = after
-            } else {
-                self.head = after
-            }
-            if after >= 0 {
-                self.nodes[usize.wrap(after)].before = before
-            } else {
-                self.tail = before
-            }
-        }
+        self.unlink(node)
         self.nodes[n].key = NULL
         self.nodes[n].value = NULL
+        self.nodes[n].entry = NULL
         self.free.push(node)
         self.count -= 1
+        self.changed += 1
+    }
+
+    // Takes `node` out of the order keys went in.
+    fn unlink(mut self, node: i32) {
+        if not self.linked {
+            return
+        }
+        let before = self.nodes[usize.wrap(node)].before
+        let after = self.nodes[usize.wrap(node)].after
+        if before >= 0 {
+            self.nodes[usize.wrap(before)].after = after
+        } else {
+            self.head = after
+        }
+        if after >= 0 {
+            self.nodes[usize.wrap(after)].before = before
+        } else {
+            self.tail = before
+        }
+    }
+
+    /// Puts `node` last in the order keys went in, or first. Counts as a change if it moved.
+    pub fn move_to(mut self, node: i32, last: bool) {
+        if not self.linked or not self.has(node) or node == (if last { self.tail } else { self.head }) {
+            return
+        }
+        self.unlink(node)
+        let n = usize.wrap(node)
+        if last {
+            self.nodes[n].before = self.tail
+            self.nodes[n].after = -1
+            self.nodes[usize.wrap(self.tail)].after = node
+            self.tail = node
+        } else {
+            self.nodes[n].before = -1
+            self.nodes[n].after = self.head
+            self.nodes[usize.wrap(self.head)].before = node
+            self.head = node
+        }
         self.changed += 1
     }
 
@@ -205,43 +342,85 @@ impl Table {
         if n <= 0 {
             return
         }
+        if self.concurrent {
+            if self.bins.is_empty() {
+                return
+            }
+            let all = self.count + n
+            let want = power_of_two(all + (all >>> 1) + 1)
+            while want > self.threshold and self.bins.len() < usize.wrap(MOST_BINS) {
+                self.grow()
+            }
+            return
+        }
         if self.bins.is_empty() {
-            let want = i32.saturate(f32.nearest(n) / 0.75f32 + 1.0f32)
+            let want = i32.saturate((f64(n) / f64(self.load)).ceil())
             if want > self.threshold {
                 self.threshold = power_of_two(want)
             }
             return
         }
-        while n > self.threshold and self.bins.len() < 1073741824 {
+        while n > self.threshold and self.bins.len() < usize.wrap(MOST_BINS) {
             self.grow()
         }
     }
 
     fn grow(mut self) {
         let old = self.bins.copy()
+        if old.len() >= usize.wrap(MOST_BINS) {
+            self.threshold = i32.MAX
+            return
+        }
         var size = i32.wrap(old.len()) * 2
         if old.is_empty() {
             size = if self.threshold > 0 { self.threshold } else { 16 }
         }
         self.bins = []
+        self.bins.reserve(usize.wrap(size))
         for _ in 0..size {
             self.bins.push(-1)
         }
-        self.threshold = i32.saturate(f32.nearest(size) * 0.75f32)
+        if self.concurrent {
+            self.threshold = size - (size >>> 2)
+        } else if old.len() >= 16 {
+            self.threshold *= 2
+        } else {
+            self.threshold = i32.saturate(f32.nearest(size) * self.load)
+        }
         for start in old {
+            var chain: List<i32> = []
             var at = start
             while at >= 0 {
-                let n = usize.wrap(at)
-                let next = self.nodes[n].next
-                self.nodes[n].next = -1
-                let bin = self.bin(self.nodes[n].hash)
-                if self.bins[bin] < 0 {
-                    self.bins[bin] = at
-                } else {
-                    self.append(bin, at)
-                }
-                at = next
+                chain.push(at)
+                at = self.nodes[usize.wrap(at)].next
             }
+            self.split(chain)
+        }
+    }
+
+    // Puts one old bin's nodes in the two it becomes.
+    fn split(mut self, chain: List<i32>) {
+        // `ConcurrentHashMap` keeps the last nodes that all go the same way as they are, and puts
+        // the ones before them in front, one at a time.
+        var kept: usize = 0
+        if self.concurrent {
+            for i in 1..chain.len() {
+                if self.bin(self.nodes[usize.wrap(chain[i])].hash) != self.bin(self.nodes[usize.wrap(chain[i - 1])].hash) {
+                    kept = i
+                }
+            }
+        }
+        for i in kept..chain.len() {
+            let n = usize.wrap(chain[i])
+            self.nodes[n].next = -1
+            let bin = self.bin(self.nodes[n].hash)
+            _ = self.append(bin, chain[i])
+        }
+        for i in 0..kept {
+            let n = usize.wrap(chain[i])
+            let bin = self.bin(self.nodes[n].hash)
+            self.nodes[n].next = self.bins[bin]
+            self.bins[bin] = chain[i]
         }
     }
 
@@ -253,8 +432,16 @@ impl Table {
         return self.from_bin(0)
     }
 
+    /// The last key that went in, or -1. Only for a linked one.
+    pub fn last(self) -> i32 {
+        return self.tail
+    }
+
     /// The node after `node` in that order, or -1.
     pub fn following(self, node: i32) -> i32 {
+        if not self.has(node) {
+            return -1
+        }
         let n = usize.wrap(node)
         if self.linked {
             return self.nodes[n].after
@@ -276,11 +463,41 @@ impl Table {
         return -1
     }
 
+    pub fn bin_count(self) -> usize {
+        return self.bins.len()
+    }
+
+    /// The nodes in one bin.
+    pub fn in_bin(self, bin: usize) -> List<i32> {
+        var out: List<i32> = []
+        if bin < self.bins.len() {
+            var at = self.bins[bin]
+            while at >= 0 {
+                out.push(at)
+                at = self.nodes[usize.wrap(at)].next
+            }
+        }
+        return out
+    }
+
+    /// Every node in the order Java goes over them.
+    pub fn all(self) -> List<i32> {
+        var out: List<i32> = []
+        out.reserve(usize.wrap(self.count))
+        var node = self.start()
+        while node >= 0 {
+            out.push(node)
+            node = self.following(node)
+        }
+        return out
+    }
+
     /// Adds every key and value to `out`, for the garbage collector.
     pub fn refs(self, out: mut List<Ref>) {
         for n in self.nodes {
             out.push(n.key)
             out.push(n.value)
+            out.push(n.entry)
         }
     }
 }

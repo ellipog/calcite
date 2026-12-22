@@ -1,0 +1,638 @@
+// Streams, collectors and optionals: what comes out, and the order the plugin's functions run in.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ARRAY_LIST, BOOLEAN, HASH_MAP, INTEGER, LONG, STRING, STRING_ARRAY}
+import jrt.collectors
+import jrt.data.{Data}
+import jrt.functions
+import jrt.maps
+import jrt.object.{box_bool, box_int, text_of}
+import jrt.optionals
+import jrt.streams
+import jrt.vm.{Hooks, MESSAGE, Vm}
+import std.memory.{Global}
+
+fn main() {
+    var vm = start()
+    let own_hooks = vm.hooks
+    unsafe {
+        Global.put(own_hooks)
+    }
+    vm.hooks.hash_code = hash_code
+    vm.hooks.equals = equals
+    vm.hooks.to_string = to_string
+    vm.hooks.compare_to = compare_to
+    vm.hooks.apply = apply
+    vm.hooks.apply_two = apply_two
+    vm.hooks.apply_int = apply_int
+    vm.hooks.accept = accept
+    vm.hooks.accept_two = accept_two
+    vm.hooks.test_one = test_one
+    vm.hooks.test_int = test_int
+    vm.hooks.to_int = to_int
+    vm.hooks.int_to_int = int_to_int
+    vm.hooks.ints_to_int = ints_to_int
+    vm.hooks.supply = supply
+    vm.hooks.run = run
+    one_at_a_time(mut vm)
+    stopping_early(mut vm)
+    barriers(mut vm)
+    flattening(mut vm)
+    only_once(mut vm)
+    changes(mut vm)
+    numbers(mut vm)
+    gathering(mut vm)
+    grouping(mut vm)
+    mapping(mut vm)
+    as_iterators(mut vm)
+    optional_values(mut vm)
+    println("streams: all passed")
+}
+
+// What the text and `java.lang` parts have for strings and boxes, as in test_collections.calx.
+
+fn library() -> Hooks {
+    let h = unsafe { Global<Hooks>.take() } else panic("the hooks are gone")
+    unsafe {
+        Global.put(h)
+    }
+    return h
+}
+
+fn is_number(vm: Vm, o: Ref) -> bool {
+    return vm.is_a(o, INTEGER) or vm.is_a(o, BOOLEAN) or vm.is_a(o, LONG)
+}
+
+fn hash_code(vm: mut Vm, o: Ref) -> i32 ! Thrown {
+    if vm.is_a(o, STRING) {
+        return (try vm.text(o)).java_hash()
+    }
+    if vm.is_a(o, BOOLEAN) {
+        return if vm.peek_i(o, 0) != 0 { 1231 } else { 1237 }
+    }
+    return if vm.is_a(o, INTEGER) { vm.peek_i(o, 0) } else { try (library().hash_code)(mut vm, o) }
+}
+
+fn equals(vm: mut Vm, a: Ref, b: Ref) -> i32 ! Thrown {
+    if vm.is_a(a, STRING) {
+        return if vm.is_a(b, STRING) and (try vm.text(a)) == (try vm.text(b)) { 1 } else { 0 }
+    }
+    if is_number(vm, a) {
+        return if is_number(vm, b) and vm.peek_l(a, 0) == vm.peek_l(b, 0) { 1 } else { 0 }
+    }
+    return try (library().equals)(mut vm, a, b)
+}
+
+fn to_string(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    if vm.is_a(o, STRING) {
+        return o
+    }
+    if is_number(vm, o) {
+        let n = vm.peek_l(o, 0)
+        let text = if vm.is_a(o, BOOLEAN) { "{n != 0}" } else { "{n}" }
+        return vm.new_text(text)
+    }
+    return try (library().to_string)(mut vm, o)
+}
+
+fn compare_to(vm: mut Vm, a: Ref, b: Ref) -> i32 ! Thrown {
+    vm.touch()
+    try vm.not_null(b)
+    if vm.is_a(a, STRING) {
+        let x = try vm.text(a)
+        let y = try vm.text(b)
+        return if x < y { -1 } else if x > y { 1 } else { 0 }
+    }
+    return vm.peek_i(a, 0) - vm.peek_i(b, 0)
+}
+
+// The plugin's lambdas. Each says what it was given in `vm.host.done`, by its first letter.
+
+const DOUBLE_IT: i64 = 1
+const ADD_UP: i64 = 2
+const LOG: i64 = 3
+const IS_EVEN: i64 = 4
+const DROP_FROM: i64 = 5
+const FIRST_LETTER: i64 = 6
+const TWICE_OVER: i64 = 7
+const BELOW_FIVE: i64 = 8
+const NEW_TEXTS: i64 = 9
+const BOTH_WAYS: i64 = 10
+const LENGTH: i64 = 11
+const TO_NULL: i64 = 12
+const SQUARES: i64 = 13
+
+fn lambda(vm: mut Vm, which: i64, about: Ref) -> Ref {
+    let class = vm.class_named("test/Lambda")
+    return vm.new_with(class, Data.Longs([which, i64(about.id)]))
+}
+
+fn captured(vm: Vm, f: Ref) -> (i64, Ref) {
+    if let Longs(xs) = vm.objects[usize(f.id)].data {
+        return (xs[0], Ref { id: u32.wrap(xs[1]) })
+    }
+    return (-1, NULL)
+}
+
+fn note(vm: mut Vm, letter: str, o: Ref) ! Thrown {
+    let text = try text_of(mut vm, o)
+    vm.host.done.push("{letter}{text}")
+}
+
+fn apply(vm: mut Vm, f: Ref, x: Ref) -> Ref ! Thrown {
+    let (which, _) = captured(vm, f)
+    match which {
+        DOUBLE_IT => {
+            try note(mut vm, "m", x)
+            let n = vm.peek_i(x, 0)
+            return box_int(mut vm, n * 2)
+        },
+        FIRST_LETTER => {
+            let text = try vm.text(x)
+            return vm.new_text(text[..1])
+        },
+        LENGTH => {
+            let text = try vm.text(x)
+            return box_int(mut vm, i32.wrap(text.len()))
+        },
+        TWICE_OVER => {
+            try note(mut vm, "x", x)
+            return try streams.stream_of_list(mut vm, [x, x])
+        },
+        TO_NULL => return NULL,
+        _ => return try (library().apply)(mut vm, f, x),
+    }
+}
+
+fn apply_two(vm: mut Vm, f: Ref, x: Ref, y: Ref) -> Ref ! Thrown {
+    let (which, _) = captured(vm, f)
+    if which == ADD_UP {
+        let sum = vm.peek_i(x, 0) + vm.peek_i(y, 0)
+        return box_int(mut vm, sum)
+    }
+    return try (library().apply_two)(mut vm, f, x, y)
+}
+
+fn apply_int(vm: mut Vm, f: Ref, n: i32) -> Ref ! Thrown {
+    let (which, _) = captured(vm, f)
+    match which {
+        NEW_TEXTS => return try vm.new_refs(STRING_ARRAY, n),
+        SQUARES => return box_int(mut vm, n * n),
+        _ => return try (library().apply_int)(mut vm, f, n),
+    }
+}
+
+fn accept(vm: mut Vm, f: Ref, x: Ref) ! Thrown {
+    let (which, about) = captured(vm, f)
+    if which < 0 {
+        try (library().accept)(mut vm, f, x)
+        return
+    }
+    try note(mut vm, "p", x)
+    if which == DROP_FROM {
+        _ = try (vm.hooks.remove)(mut vm, about, x)
+    }
+}
+
+fn accept_two(vm: mut Vm, f: Ref, x: Ref, y: Ref) ! Thrown {
+    let (which, _) = captured(vm, f)
+    if which == BOTH_WAYS {
+        // `mapMulti`: an element and the consumer for what it becomes.
+        try (vm.hooks.accept)(mut vm, y, x)
+        let n = vm.peek_i(x, 0)
+        let minus = box_int(mut vm, -n)
+        try (vm.hooks.accept)(mut vm, y, minus)
+        return
+    }
+    try (library().accept_two)(mut vm, f, x, y)
+}
+
+fn test_one(vm: mut Vm, f: Ref, x: Ref) -> i32 ! Thrown {
+    let (which, _) = captured(vm, f)
+    match which {
+        IS_EVEN => {
+            try note(mut vm, "f", x)
+            return if vm.peek_i(x, 0) % 2 == 0 { 1 } else { 0 }
+        },
+        BELOW_FIVE => return if vm.peek_i(x, 0) < 5 { 1 } else { 0 },
+        _ => return try (library().test_one)(mut vm, f, x),
+    }
+}
+
+fn test_int(vm: mut Vm, f: Ref, n: i32) -> i32 ! Thrown {
+    let (which, _) = captured(vm, f)
+    return match which {
+        IS_EVEN => if n % 2 == 0 { 1 } else { 0 },
+        BELOW_FIVE => if n < 5 { 1 } else { 0 },
+        _ => try (library().test_int)(mut vm, f, n),
+    }
+}
+
+fn to_int(vm: mut Vm, f: Ref, x: Ref) -> i32 ! Thrown {
+    let (which, _) = captured(vm, f)
+    if which == LENGTH {
+        return i32.wrap((try vm.text(x)).len())
+    }
+    return if which == DOUBLE_IT { vm.peek_i(x, 0) * 2 } else { try (library().to_int)(mut vm, f, x) }
+}
+
+fn int_to_int(vm: mut Vm, f: Ref, n: i32) -> i32 ! Thrown {
+    let (which, _) = captured(vm, f)
+    return if which == DOUBLE_IT { n * 2 } else { try (library().int_to_int)(mut vm, f, n) }
+}
+
+fn ints_to_int(vm: mut Vm, f: Ref, a: i32, b: i32) -> i32 ! Thrown {
+    let (which, _) = captured(vm, f)
+    return if which == ADD_UP { a + b } else { try (library().ints_to_int)(mut vm, f, a, b) }
+}
+
+fn supply(vm: mut Vm, f: Ref) -> Ref ! Thrown {
+    let (which, about) = captured(vm, f)
+    return if which == LOG { about } else { try (library().supply)(mut vm, f) }
+}
+
+fn run(vm: mut Vm, _f: Ref) ! Thrown {
+    vm.host.done.push("closed")
+}
+
+// Short names for what the tests do most.
+
+fn ints(vm: mut Vm, ns: List<i32>) -> Ref {
+    var out: List<Ref> = []
+    for n in ns {
+        out.push(box_int(mut vm, n))
+    }
+    return vm.new_list(out)
+}
+
+fn words(vm: mut Vm, text: str) -> Ref {
+    var out: List<Ref> = []
+    for w in text.split_whitespace() {
+        out.push(vm.new_text(w.copy()))
+    }
+    return vm.new_list(out)
+}
+
+fn stream(vm: mut Vm, ns: List<i32>) -> Ref {
+    let xs = ints(mut vm, ns)
+    return streams.collection_stream(mut vm, xs)!
+}
+
+fn word_stream(vm: mut Vm, text: str) -> Ref {
+    let xs = words(mut vm, text)
+    return streams.collection_stream(mut vm, xs)!
+}
+
+fn is(vm: mut Vm, o: Ref, want: str, what: str) {
+    let got = text_of(mut vm, o)!
+    assert(got == want, "{what}: wanted {want}, got {got}")
+}
+
+fn logged(vm: mut Vm, want: str, what: str) {
+    let got = vm.host.done.join(" ")
+    vm.host.done.clear()
+    assert(got == want, "{what}: wanted {want}, got {got}")
+}
+
+fn threw(vm: mut Vm, e: Thrown, want: str, what: str) {
+    let o = vm.caught(e)
+    let class = vm.class_name(vm.class_of(o)!)
+    let simple = class[(class.find_last(".") ?? 0)..].trim_prefix(".")
+    let message = vm.peek_r(o, MESSAGE)
+    let got = if message == NULL { simple.copy() } else { "{simple}: {vm.text(message)!}" }
+    assert(got == want, "{what}: wanted {want}, got {got}")
+}
+
+fn even(vm: mut Vm) -> Ref {
+    return lambda(mut vm, IS_EVEN, NULL)
+}
+
+fn twice(vm: mut Vm) -> Ref {
+    return lambda(mut vm, DOUBLE_IT, NULL)
+}
+
+fn log(vm: mut Vm) -> Ref {
+    return lambda(mut vm, LOG, NULL)
+}
+
+fn one_at_a_time(vm: mut Vm) {
+    // Each element goes all the way down before the next one starts.
+    let from = stream(mut vm, [1, 2, 3, 4])
+    let f = even(mut vm)
+    let kept = streams.filter(mut vm, from, f)!
+    let g = twice(mut vm)
+    let mapped = streams.map_to_refs(mut vm, kept, g)!
+    logged(mut vm, "", "nothing runs before the end is asked for")
+    let p = log(mut vm)
+    streams.for_each(mut vm, mapped, p)!
+    logged(mut vm, "f1 f2 m2 p4 f3 f4 m4 p8", "filter, map, forEach")
+}
+
+fn stopping_early(vm: mut Vm) {
+    let from = stream(mut vm, [1, 2, 3, 4])
+    let f = even(mut vm)
+    let kept = streams.filter(mut vm, from, f)!
+    let first = streams.find_first(mut vm, kept)!
+    is(mut vm, first, "Optional[2]", "findFirst")
+    logged(mut vm, "f1 f2", "findFirst stops at the first match")
+    let again = stream(mut vm, [1, 3, 4, 6])
+    assert(streams.any_match(mut vm, again, f)!, "anyMatch")
+    logged(mut vm, "f1 f3 f4", "anyMatch stops at the first match")
+    let all = stream(mut vm, [2, 3, 4])
+    assert(not streams.all_match(mut vm, all, f)!, "allMatch")
+    logged(mut vm, "f2 f3", "allMatch stops at the first that isn't")
+    // An endless stream, cut short.
+    let g = twice(mut vm)
+    let one = box_int(mut vm, 1)
+    let endless = streams.iterate(mut vm, one, g)!
+    let five = streams.limit(mut vm, endless, 5)!
+    let list = streams.to_list(mut vm, five)!
+    is(mut vm, list, "[1, 2, 4, 8, 16]", "iterate with limit")
+    logged(mut vm, "m1 m2 m4 m8", "works out no more than it needs")
+    let below = lambda(mut vm, BELOW_FIVE, NULL)
+    let some_of = stream(mut vm, [1, 7, 2])
+    let taken = streams.take_while(mut vm, some_of, below)!
+    let taken_list = streams.to_list(mut vm, taken)!
+    is(mut vm, taken_list, "[1]", "takeWhile")
+    let rest = stream(mut vm, [1, 7, 2])
+    let dropped = streams.drop_while(mut vm, rest, below)!
+    let dropped_list = streams.to_list(mut vm, dropped)!
+    is(mut vm, dropped_list, "[7, 2]", "dropWhile")
+}
+
+fn barriers(vm: mut Vm) {
+    // `sorted` takes everything before it gives anything, and then only what's asked for.
+    let from = stream(mut vm, [3, 1, 2])
+    let p = log(mut vm)
+    let seen = streams.peek(mut vm, from, p)!
+    let sorted = streams.sort(mut vm, seen)!
+    let g = twice(mut vm)
+    let mapped = streams.map_to_refs(mut vm, sorted, g)!
+    let two = streams.limit(mut vm, mapped, 2)!
+    let list = streams.to_list(mut vm, two)!
+    is(mut vm, list, "[2, 4]", "sorted, map, limit")
+    logged(mut vm, "p3 p1 p2 m1 m2", "sorted waits for them all")
+    // `count` runs nothing when the size is known, and everything when it isn't.
+    let known = stream(mut vm, [3, 1, 2])
+    let peeked = streams.peek(mut vm, known, p)!
+    let skipped = streams.skip(mut vm, peeked, 1)!
+    assert(streams.count(mut vm, skipped)! == 2, "count of a known size")
+    logged(mut vm, "", "count without running")
+    let unknown = stream(mut vm, [3, 1, 2])
+    let f = even(mut vm)
+    let some_of = streams.filter(mut vm, unknown, f)!
+    assert(streams.count(mut vm, some_of)! == 1, "count after a filter")
+    logged(mut vm, "f3 f1 f2", "count that runs")
+    let same = stream(mut vm, [3, 1, 3, 2, 1])
+    let distinct = streams.distinct(mut vm, same)!
+    let distinct_list = streams.to_list(mut vm, distinct)!
+    is(mut vm, distinct_list, "[3, 1, 2]", "distinct keeps the first of each")
+}
+
+fn flattening(vm: mut Vm) {
+    let from = stream(mut vm, [1, 2, 3])
+    let over = lambda(mut vm, TWICE_OVER, NULL)
+    let flat = streams.flat_map(mut vm, from, over)!
+    let three = streams.limit(mut vm, flat, 3)!
+    let list = streams.to_list(mut vm, three)!
+    is(mut vm, list, "[1, 1, 2]", "flatMap with limit")
+    logged(mut vm, "x1 x2", "flatMap stops inside a stream")
+    let again = stream(mut vm, [1, 2])
+    let ways = lambda(mut vm, BOTH_WAYS, NULL)
+    let multi = streams.map_multi(mut vm, again, ways)!
+    let multi_list = streams.to_list(mut vm, multi)!
+    is(mut vm, multi_list, "[1, -1, 2, -2]", "mapMulti")
+    let a = stream(mut vm, [1, 2])
+    let b = stream(mut vm, [3, 4])
+    let both = streams.concat(mut vm, a, b)!
+    let f = even(mut vm)
+    let kept = streams.filter(mut vm, both, f)!
+    let kept_list = streams.to_list(mut vm, kept)!
+    is(mut vm, kept_list, "[2, 4]", "concat")
+    logged(mut vm, "f1 f2 f3 f4", "concat goes over the first one first")
+}
+
+fn only_once(vm: mut Vm) {
+    let from = stream(mut vm, [1])
+    let f = even(mut vm)
+    _ = streams.filter(mut vm, from, f)!
+    if let err(e) = streams.count(mut vm, from) {
+        threw(mut vm, e, "IllegalStateException: stream has already been operated upon or closed", "a stream used twice")
+    } else {
+        panic("a stream used twice didn't throw")
+    }
+    let closing = stream(mut vm, [1])
+    let watched = streams.on_close(mut vm, closing, f)!
+    let mapped = streams.filter(mut vm, watched, f)!
+    streams.close(mut vm, mapped)!
+    logged(mut vm, "closed", "onClose runs from any step")
+    if let err(e) = streams.limit(mut vm, closing, -1) {
+        threw(mut vm, e, "IllegalArgumentException: -1", "a limit below 0")
+    } else {
+        panic("a limit below 0 didn't throw")
+    }
+}
+
+fn changes(vm: mut Vm) {
+    // A list that changes under a stream: it goes on to the size it had, and throws at the end.
+    let xs = ints(mut vm, [1, 2, 3])
+    let from = streams.collection_stream(mut vm, xs)!
+    let four = box_int(mut vm, 4)
+    _ = (vm.hooks.add)(mut vm, xs, four)!
+    let list = streams.to_list(mut vm, from)!
+    is(mut vm, list, "[1, 2, 3, 4]", "a stream looks at its list only once it runs")
+    let again = streams.collection_stream(mut vm, xs)!
+    let dropping = lambda(mut vm, DROP_FROM, xs)
+    if let err(e) = streams.for_each(mut vm, again, dropping) {
+        threw(mut vm, e, "ConcurrentModificationException", "a list that changes under its stream")
+    } else {
+        panic("a list that changes under its stream didn't throw")
+    }
+    vm.host.done.clear()
+}
+
+fn numbers(vm: mut Vm) {
+    let r = streams.int_range(mut vm, 1, 5)
+    assert(streams.sum_ints(mut vm, r)! == 10, "range and sum")
+    let closed = streams.int_range_closed(mut vm, 2147483646, 2147483647)
+    assert(streams.count(mut vm, closed)! == 2, "a range up to the greatest int")
+    let last = streams.int_range_closed(mut vm, 2147483646, 2147483647)
+    let last_max = streams.max_number(mut vm, last)!
+    is(mut vm, last_max, "OptionalInt[2147483647]", "which it reaches")
+    let empty = streams.int_range(mut vm, 5, 1)
+    let no_average = streams.average(mut vm, empty)!
+    is(mut vm, no_average, "OptionalDouble.empty", "average of none")
+    let square = lambda(mut vm, SQUARES, NULL)
+    let class = vm.class_named("[I")
+    let array = vm.new_with(class, Data.Ints([3, 1, 2]))
+    let of_array = streams.of_ints(mut vm, array)!
+    let objects = streams.map_to_refs(mut vm, of_array, square)!
+    let squares = streams.to_list(mut vm, objects)!
+    is(mut vm, squares, "[9, 1, 4]", "mapToObj")
+    let g = twice(mut vm)
+    let below = lambda(mut vm, BELOW_FIVE, NULL)
+    let some_of = streams.of_ints(mut vm, array)!
+    let doubled = streams.map_to_ints(mut vm, some_of, g)!
+    let small = streams.filter(mut vm, doubled, below)!
+    let ordered = streams.sort(mut vm, small)!
+    let out = streams.to_int_array(mut vm, ordered)!
+    assert(vm.load_i(out, 0)! == 2 and vm.load_i(out, 1)! == 4 and vm.array_length(out)! == 2, "map, filter, sorted, toArray of ints")
+    let add = lambda(mut vm, ADD_UP, NULL)
+    let folded = streams.of_ints(mut vm, array)!
+    assert(streams.reduce_ints(mut vm, folded, 100, add)! == 106, "reduce of ints")
+    let lengths = word_stream(mut vm, "a bbb cc")
+    let length = lambda(mut vm, LENGTH, NULL)
+    let as_ints = streams.map_to_ints(mut vm, lengths, length)!
+    let about = streams.statistics(mut vm, as_ints)!
+    is(mut vm, about, "IntSummaryStatistics\{count=3, sum=6, min=1, average=2.000000, max=3\}", "summaryStatistics")
+    // Ten tenths are exactly 1, since Java adds back what rounding loses.
+    let doubles = vm.class_named("[D")
+    let tenths = vm.new_with(doubles, Data.Doubles([0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]))
+    let of_tenths = streams.of_doubles(mut vm, tenths)!
+    assert(streams.sum_doubles(mut vm, of_tenths)! == 1.0, "a sum of doubles")
+}
+
+fn gathering(vm: mut Vm) {
+    let from = word_stream(mut vm, "b a c")
+    let comma = vm.new_text(", ")
+    let joining = collectors.joining_with(mut vm, comma)!
+    let joined = streams.collect(mut vm, from, joining)!
+    is(mut vm, joined, "b, a, c", "joining")
+    let none_there = streams.empty(mut vm)
+    let open = vm.new_text("[")
+    let shut = vm.new_text("]")
+    let around = collectors.joining_all(mut vm, comma, open, shut)!
+    let nothing = streams.collect(mut vm, none_there, around)!
+    is(mut vm, nothing, "[]", "joining nothing")
+    let listed = word_stream(mut vm, "b a")
+    let to_list = collectors.to_list(mut vm)
+    let list = streams.collect(mut vm, listed, to_list)!
+    assert(vm.class_of(list)! == ARRAY_LIST, "Collectors.toList gives an ArrayList")
+    let fixed = word_stream(mut vm, "b a")
+    let fixed_list = streams.to_list(mut vm, fixed)!
+    if let err(e) = (vm.hooks.add)(mut vm, fixed_list, comma) {
+        threw(mut vm, e, "UnsupportedOperationException", "adding to Stream.toList")
+    } else {
+        panic("adding to Stream.toList didn't throw")
+    }
+    let make = lambda(mut vm, NEW_TEXTS, NULL)
+    let to_array = word_stream(mut vm, "b a")
+    let array = streams.to_made_array(mut vm, to_array, make)!
+    assert(vm.class_of(array)! == STRING_ARRAY and vm.array_length(array)! == 2, "toArray(String[]::new)")
+    let summed = stream(mut vm, [1, 2, 3])
+    let add = lambda(mut vm, ADD_UP, NULL)
+    let total = streams.reduce(mut vm, summed, add)!
+    is(mut vm, total, "Optional[6]", "reduce")
+    let natural = functions.natural_order(mut vm)
+    let most = word_stream(mut vm, "b c a")
+    let greatest = streams.max(mut vm, most, natural)!
+    is(mut vm, greatest, "Optional[c]", "max")
+}
+
+fn grouping(vm: mut Vm) {
+    let letter = lambda(mut vm, FIRST_LETTER, NULL)
+    let from = word_stream(mut vm, "bat apple bee ant cat")
+    let by_letter = collectors.grouping_by(mut vm, letter)
+    let groups = streams.collect(mut vm, from, by_letter)!
+    assert(vm.class_of(groups)! == HASH_MAP, "groupingBy gives a HashMap")
+    is(mut vm, groups, "\{a=[apple, ant], b=[bat, bee], c=[cat]\}", "groupingBy")
+    let counted = word_stream(mut vm, "bat apple bee ant cat")
+    let count = collectors.counting(mut vm)
+    let letters_counted = collectors.grouping_by_then(mut vm, letter, count)!
+    let counts = streams.collect(mut vm, counted, letters_counted)!
+    is(mut vm, counts, "\{a=2, b=2, c=1\}", "groupingBy with counting")
+    let lengths = word_stream(mut vm, "bat apple bee")
+    let length = lambda(mut vm, LENGTH, NULL)
+    let to_set = collectors.to_set(mut vm)
+    let mapped = collectors.mapping(mut vm, length, to_set)!
+    let letters_mapped = collectors.grouping_by_then(mut vm, letter, mapped)!
+    let sets = streams.collect(mut vm, lengths, letters_mapped)!
+    is(mut vm, sets, "\{a=[5], b=[3]\}", "groupingBy with mapping")
+    let f = even(mut vm)
+    let split = stream(mut vm, [1, 2, 4])
+    let in_two = collectors.partitioning_by(mut vm, f)
+    let parts = streams.collect(mut vm, split, in_two)!
+    is(mut vm, parts, "\{false=[1], true=[2, 4]\}", "partitioningBy")
+    let yes = box_bool(mut vm, true)
+    let evens = (vm.hooks.map_get)(mut vm, parts, yes)!
+    is(mut vm, evens, "[2, 4]", "and get from it")
+    vm.host.done.clear()
+    let to_null = lambda(mut vm, TO_NULL, NULL)
+    let nulls = collectors.grouping_by(mut vm, to_null)
+    let one = stream(mut vm, [1])
+    if let err(e) = streams.collect(mut vm, one, nulls) {
+        threw(mut vm, e, "NullPointerException: element cannot be mapped to a null key", "a null group")
+    } else {
+        panic("a null group didn't throw")
+    }
+}
+
+fn mapping(vm: mut Vm) {
+    let letter = lambda(mut vm, FIRST_LETTER, NULL)
+    let itself = functions.identity(mut vm)
+    let from = word_stream(mut vm, "bat ape")
+    let to_map = collectors.to_map(mut vm, letter, itself)!
+    let m = streams.collect(mut vm, from, to_map)!
+    is(mut vm, m, "\{a=ape, b=bat\}", "toMap")
+    let same = word_stream(mut vm, "bat bee")
+    if let err(e) = streams.collect(mut vm, same, to_map) {
+        threw(mut vm, e, "IllegalStateException: Duplicate key b (attempted merging values bat and bee)", "toMap with a key twice")
+    } else {
+        panic("toMap with a key twice didn't throw")
+    }
+    let entries = (vm.hooks.entry_set)(mut vm, m)!
+    let over = streams.collection_stream(mut vm, entries)!
+    let by_value = functions.comparing_by_value(mut vm)
+    let back = functions.reversed(mut vm, by_value)!
+    let ordered = streams.sort_with(mut vm, over, back)!
+    let first = streams.find_first(mut vm, ordered)!
+    is(mut vm, first, "Optional[b=bat]", "a map's entries by value, the greatest first")
+    let none_there = vm.new_object(HASH_MAP)
+    maps.init(mut vm, none_there)
+    let keys = (vm.hooks.key_set)(mut vm, none_there)!
+    let no_keys = streams.collection_stream(mut vm, keys)!
+    let no_first = streams.find_first(mut vm, no_keys)!
+    is(mut vm, no_first, "Optional.empty", "findFirst of nothing")
+}
+
+fn as_iterators(vm: mut Vm) {
+    let from = stream(mut vm, [1, 2, 3])
+    let g = twice(mut vm)
+    let mapped = streams.map_to_refs(mut vm, from, g)!
+    let it = streams.iterator(mut vm, mapped)!
+    assert((vm.hooks.has_next)(mut vm, it)! != 0, "there's one")
+    logged(mut vm, "m1", "an iterator reads only what it needs")
+    let first = (vm.hooks.next)(mut vm, it)!
+    is(mut vm, first, "2", "next")
+    _ = (vm.hooks.next)(mut vm, it)!
+    _ = (vm.hooks.next)(mut vm, it)!
+    if let err(e) = (vm.hooks.next)(mut vm, it) {
+        threw(mut vm, e, "NoSuchElementException", "next past the end")
+    } else {
+        panic("next past the end didn't throw")
+    }
+    vm.host.done.clear()
+}
+
+fn optional_values(vm: mut Vm) {
+    let one = box_int(mut vm, 1)
+    let o = optionals.of(mut vm, one)!
+    let nothing = optionals.empty(mut vm)
+    assert(nothing == optionals.of_nullable(mut vm, NULL), "there's one empty Optional")
+    let g = twice(mut vm)
+    let two = optionals.map(mut vm, o, g)!
+    is(mut vm, two, "Optional[2]", "map")
+    let same = optionals.map(mut vm, nothing, g)!
+    assert(same == nothing and optionals.or_else(vm, nothing, one)! == one, "map and orElse of an empty one")
+    let supplier = lambda(mut vm, LOG, one)
+    assert(optionals.or_else_get(mut vm, nothing, supplier)! == one, "orElseGet")
+    if let err(e) = optionals.get(mut vm, nothing) {
+        threw(mut vm, e, "NoSuchElementException: No value present", "get of an empty one")
+    } else {
+        panic("get of an empty one didn't throw")
+    }
+    let again = optionals.of(mut vm, one)!
+    assert(optionals.equals(mut vm, o, again)! and optionals.hash_code(mut vm, o)! == 1, "equal by value")
+    let three = optionals.of_double(mut vm, 1.5)
+    is(mut vm, three, "OptionalDouble[1.5]", "OptionalDouble")
+}

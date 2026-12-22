@@ -1,0 +1,666 @@
+module jrt.iterators
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ARRAY_LIST, CONCURRENT_MODIFICATION_EXCEPTION, EMPTY_LIST, FIRST_PLUGIN_CLASS, FIXED_COLLECTION, FIXED_LIST, ILLEGAL_STATE_EXCEPTION, ITERATOR_SPLITERATOR, KEY_VALUE_HOLDER, LINKED_LIST, LIST_ITR, LIST_N, MAP_N, NO_SUCH_ELEMENT_EXCEPTION, OBJECT_ARRAY, PART_ITR, REVERSED_LIST, SET_N, SHOWN_ENTRY, SINGLETON_MAP, SINGLETON_SET, SUB_LIST, TABLE_ENTRY, TABLE_ITR, UNSUPPORTED_OPERATION_EXCEPTION, WEAK_ENTRY, WEAK_ITR}
+import jrt.data.{Data, Items}
+import jrt.object.{ENTRY_KEY, ENTRY_VALUE, table_remove}
+import jrt.vm.{Vm}
+
+// `Iterator` over the library's lists and hash tables, and what goes over any collection, whoever's
+// class it is. Java's iterators find out that the collection changed only when they're asked for
+// the next element, and compare a count of changes to do it, so these do the same.
+
+/// What an iterator over a map gives.
+pub const KEYS: i32 = 0
+pub const VALUES_OF: i32 = 1
+pub const ENTRIES: i32 = 2
+/// Only for one over another iterator: what that gives, as it is.
+pub const AS_IS: i32 = 3
+/// The same, with entries whose value can't be changed.
+pub const SHOWN: i32 = 4
+
+// The exceptions Java throws here have no message.
+
+pub fn unsupported(vm: mut Vm) -> Thrown {
+    return Thrown.Ex(vm.new_object(UNSUPPORTED_OPERATION_EXCEPTION))
+}
+
+pub fn no_element(vm: mut Vm) -> Thrown {
+    return Thrown.Ex(vm.new_object(NO_SUCH_ELEMENT_EXCEPTION))
+}
+
+pub fn was_changed(vm: mut Vm) -> Thrown {
+    return Thrown.Ex(vm.new_object(CONCURRENT_MODIFICATION_EXCEPTION))
+}
+
+pub fn bad_state(vm: mut Vm) -> Thrown {
+    return Thrown.Ex(vm.new_object(ILLEGAL_STATE_EXCEPTION))
+}
+
+/// Whether the library made `o`, so none of its methods are the plugin's.
+pub fn is_ours(vm: Vm, o: Ref) -> bool {
+    return vm.objects[usize(o.id)].class < FIRST_PLUGIN_CLASS
+}
+
+/// How many elements are in the list `o` holds, or -1 if it isn't one that holds them itself.
+pub fn held(vm: Vm, o: Ref) -> i32 {
+    if let Items(xs) = vm.objects[usize(o.id)].data {
+        return i32.wrap(xs.list.len())
+    }
+    return -1
+}
+
+/// Element `i` of the list `o` holds, or null past its end.
+pub fn held_at(vm: Vm, o: Ref, i: i32) -> Ref {
+    if let Items(xs) = vm.objects[usize(o.id)].data {
+        if i >= 0 and usize.wrap(i) < xs.list.len() {
+            return xs.list[usize.wrap(i)]
+        }
+    }
+    return NULL
+}
+
+/// The elements of an array of objects.
+pub fn array_items(vm: Vm, a: Ref) -> List<Ref> ! Thrown {
+    try vm.not_null(a)
+    if let Refs(xs) = vm.objects[usize(a.id)].data {
+        return xs.copy()
+    }
+    fail Thrown.BadCast(vm.objects[usize(a.id)].class, OBJECT_ARRAY)
+}
+
+/// Everything in a collection of any class, as its `toArray` gives it.
+pub fn elements(vm: mut Vm, c: Ref) -> List<Ref> ! Thrown {
+    try vm.not_null(c)
+    if is_ours(vm, c) {
+        if let Items(xs) = vm.objects[usize(c.id)].data {
+            return xs.list.copy()
+        }
+    }
+    let a = try (vm.hooks.to_array)(mut vm, c)
+    return try array_items(vm, a)
+}
+
+/// Everything in a collection of any class, by going over it.
+pub fn gathered(vm: mut Vm, c: Ref) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    let it = try (vm.hooks.iterator)(mut vm, c)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        out.push(try (vm.hooks.next)(mut vm, it))
+    }
+    return out
+}
+
+/// The count of changes behind a list or a hash table, whatever shows it. 0 for a plugin's own.
+pub fn changes_of(vm: Vm, o: Ref) -> i32 {
+    match vm.objects[usize(o.id)].data {
+        Items(xs) => return xs.changes,
+        Table(t) => return t.changes(),
+        _ => {},
+    }
+    if vm.is_a(o, SUB_LIST) or vm.is_a(o, REVERSED_LIST) or vm.is_a(o, FIXED_COLLECTION) {
+        return changes_of(vm, vm.peek_r(o, 0))
+    }
+    return 0
+}
+
+//@ java/util/Iterator.remove()V
+pub fn cannot_remove(vm: mut Vm, _this: Ref) ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "remove")
+}
+
+//@ java/util/Iterator.forEachRemaining(Ljava/util/function/Consumer;)V
+pub fn for_each_remaining(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(f)
+    while (try (vm.hooks.has_next)(mut vm, this)) != 0 {
+        let x = try (vm.hooks.next)(mut vm, this)
+        try (vm.hooks.accept)(mut vm, f, x)
+    }
+}
+
+// Lists. One iterator goes over any list by its places.
+
+const LIST_NEXT: usize = 0
+const LIST_LAST: usize = 1
+const LIST_CHANGES: usize = 2
+const LIST_ANY: usize = 3
+
+/// A `ListIterator` over any list, from `at`.
+pub fn list_iterator(vm: mut Vm, list: Ref, at: i32) -> Ref {
+    let o = vm.new_object(LIST_ITR)
+    vm.put_r(o, 0, list)
+    vm.put_i(o, LIST_NEXT, at)
+    vm.put_i(o, LIST_LAST, -1)
+    let now = changes_of(vm, list)
+    vm.put_i(o, LIST_CHANGES, now)
+    // A LinkedList's iterator has more only while it's before the end, and every other list's until
+    // it's exactly there. It shows when the loop's body takes the last element out.
+    let flag = if vm.is_a(list, LINKED_LIST) { 0 } else { 1 }
+    vm.put_i(o, LIST_ANY, flag)
+    return o
+}
+
+// The list's size without the checks a part of a list makes when it's asked.
+fn list_size(vm: mut Vm, list: Ref) -> i32 ! Thrown {
+    if vm.is_a(list, SUB_LIST) {
+        return vm.peek_i(list, 1)
+    }
+    let n = held(vm, list)
+    return if n >= 0 and is_ours(vm, list) { n } else { try (vm.hooks.size)(mut vm, list) }
+}
+
+fn list_get(vm: mut Vm, list: Ref, i: i32) -> Ref ! Thrown {
+    if held(vm, list) >= 0 and is_ours(vm, list) {
+        return held_at(vm, list, i)
+    }
+    return try (vm.hooks.get_at)(mut vm, list, i)
+}
+
+fn check_list(vm: mut Vm, this: Ref) ! Thrown {
+    if changes_of(vm, vm.peek_r(this, 0)) != vm.peek_i(this, LIST_CHANGES) {
+        fail was_changed(mut vm)
+    }
+}
+
+//@ java/util/ArrayList$ListItr.hasNext()Z
+pub fn list_has_next(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let list = vm.peek_r(this, 0)
+    let at = vm.peek_i(this, LIST_NEXT)
+    let n = try list_size(mut vm, list)
+    return if vm.peek_i(this, LIST_ANY) != 0 { at != n } else { at < n }
+}
+
+//@ java/util/ArrayList$ListItr.next()Ljava/lang/Object;
+pub fn list_next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_list(mut vm, this)
+    let list = vm.peek_r(this, 0)
+    let at = vm.peek_i(this, LIST_NEXT)
+    if at >= try list_size(mut vm, list) {
+        fail no_element(mut vm)
+    }
+    let x = try list_get(mut vm, list, at)
+    vm.put_i(this, LIST_NEXT, at + 1)
+    vm.put_i(this, LIST_LAST, at)
+    return x
+}
+
+//@ java/util/ArrayList$ListItr.hasPrevious()Z
+pub fn list_has_previous(vm: Vm, this: Ref) -> bool {
+    return vm.peek_i(this, LIST_NEXT) != 0
+}
+
+//@ java/util/ArrayList$ListItr.previous()Ljava/lang/Object;
+pub fn list_previous(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_list(mut vm, this)
+    let at = vm.peek_i(this, LIST_NEXT) - 1
+    if at < 0 {
+        fail no_element(mut vm)
+    }
+    let list = vm.peek_r(this, 0)
+    let x = try list_get(mut vm, list, at)
+    vm.put_i(this, LIST_NEXT, at)
+    vm.put_i(this, LIST_LAST, at)
+    return x
+}
+
+//@ java/util/ArrayList$ListItr.nextIndex()I
+pub fn list_next_index(vm: Vm, this: Ref) -> i32 {
+    return vm.peek_i(this, LIST_NEXT)
+}
+
+//@ java/util/ArrayList$ListItr.previousIndex()I
+pub fn list_previous_index(vm: Vm, this: Ref) -> i32 {
+    return vm.peek_i(this, LIST_NEXT) - 1
+}
+
+// The list an iterator changes, or an exception if it can't be.
+fn list_to_change(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let list = vm.peek_r(this, 0)
+    if vm.is_a(list, LIST_N) or vm.is_a(list, FIXED_LIST) {
+        fail unsupported(mut vm)
+    }
+    return list
+}
+
+//@ java/util/ArrayList$ListItr.remove()V
+pub fn list_remove(vm: mut Vm, this: Ref) ! Thrown {
+    let list = try list_to_change(mut vm, this)
+    let last = vm.peek_i(this, LIST_LAST)
+    if last < 0 {
+        fail bad_state(mut vm)
+    }
+    try check_list(mut vm, this)
+    _ = try (vm.hooks.remove_at)(mut vm, list, last)
+    let next = vm.peek_i(this, LIST_NEXT)
+    vm.put_i(this, LIST_NEXT, if last < next { next - 1 } else { next })
+    vm.put_i(this, LIST_LAST, -1)
+    let now = changes_of(vm, list)
+    vm.put_i(this, LIST_CHANGES, now)
+}
+
+//@ java/util/ArrayList$ListItr.set(Ljava/lang/Object;)V
+pub fn list_set(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    let list = try list_to_change(mut vm, this)
+    let last = vm.peek_i(this, LIST_LAST)
+    if last < 0 {
+        fail bad_state(mut vm)
+    }
+    try check_list(mut vm, this)
+    _ = try (vm.hooks.set_at)(mut vm, list, last, x)
+}
+
+//@ java/util/ArrayList$ListItr.add(Ljava/lang/Object;)V
+pub fn list_add(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    let list = try list_to_change(mut vm, this)
+    try check_list(mut vm, this)
+    let at = vm.peek_i(this, LIST_NEXT)
+    try (vm.hooks.add_at)(mut vm, list, at, x)
+    vm.put_i(this, LIST_NEXT, at + 1)
+    vm.put_i(this, LIST_LAST, -1)
+    let now = changes_of(vm, list)
+    vm.put_i(this, LIST_CHANGES, now)
+}
+
+//@ java/util/ArrayList$ListItr.forEachRemaining(Ljava/util/function/Consumer;)V
+pub fn list_for_each_remaining(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(f)
+    let list = vm.peek_r(this, 0)
+    if not (vm.is_a(list, ARRAY_LIST) or vm.is_a(list, LINKED_LIST)) {
+        try for_each_remaining(mut vm, this, f)
+        return
+    }
+    // These two look for a change after each call, the last one too.
+    let expected = vm.peek_i(this, LIST_CHANGES)
+    var at = vm.peek_i(this, LIST_NEXT)
+    if at >= held(vm, list) {
+        return
+    }
+    while at < held(vm, list) and changes_of(vm, list) == expected {
+        let x = held_at(vm, list, at)
+        at += 1
+        vm.put_i(this, LIST_NEXT, at)
+        vm.put_i(this, LIST_LAST, at - 1)
+        try (vm.hooks.accept)(mut vm, f, x)
+    }
+    try check_list(mut vm, this)
+}
+
+//@ java/util/Collections.emptyIterator()Ljava/util/Iterator;
+//@ java/util/Collections.emptyListIterator()Ljava/util/ListIterator;
+pub fn empty_iterator(vm: mut Vm) -> Ref {
+    let none_there = vm.new_with(EMPTY_LIST, Data.Items(Items { list: [] }))
+    return list_iterator(mut vm, none_there, 0)
+}
+
+// Hash tables.
+
+const TABLE_WHAT: usize = 0
+const TABLE_NEXT: usize = 1
+const TABLE_LAST: usize = 2
+const TABLE_CHANGES: usize = 3
+
+/// Goes over the keys, values or entries of the hash table that `map` holds.
+pub fn table_iterator(vm: mut Vm, map: Ref, what: i32) -> Ref {
+    var start = -1
+    var weak = false
+    if let Table(t) = vm.objects[usize(map.id)].data {
+        start = t.start()
+        weak = t.is_concurrent()
+    }
+    if weak {
+        return weak_iterator(mut vm, map, what)
+    }
+    let o = vm.new_object(TABLE_ITR)
+    vm.put_r(o, 0, map)
+    vm.put_i(o, TABLE_WHAT, what)
+    vm.put_i(o, TABLE_NEXT, start)
+    vm.put_i(o, TABLE_LAST, -1)
+    let now = changes_of(vm, map)
+    vm.put_i(o, TABLE_CHANGES, now)
+    return o
+}
+
+// A map or set that nothing changes, whose entries don't either.
+fn is_fixed_table(vm: Vm, map: Ref) -> bool {
+    return vm.is_a(map, MAP_N) or vm.is_a(map, SET_N) or vm.is_a(map, SINGLETON_MAP) or vm.is_a(map, SINGLETON_SET)
+}
+
+/// The `Map.Entry` for a node: the same object each time, which changes with the map.
+pub fn table_entry(vm: mut Vm, map: Ref, node: i32) -> Ref {
+    var had = NULL
+    var key = NULL
+    var value = NULL
+    if let Table(t) = vm.objects[usize(map.id)].data {
+        had = t.entry(node)
+        key = t.key(node)
+        value = t.value(node)
+    }
+    if had != NULL {
+        return had
+    }
+    if is_fixed_table(vm, map) {
+        return new_entry(mut vm, KEY_VALUE_HOLDER, key, value)
+    }
+    let made = new_entry(mut vm, TABLE_ENTRY, key, value)
+    vm.put_r(made, 2, map)
+    vm.put_i(made, 0, node)
+    if let Table(t) = mut vm.objects[usize(map.id)].data {
+        t.set_entry(node, made)
+    }
+    return made
+}
+
+/// A new entry of one of the library's classes.
+pub fn new_entry(vm: mut Vm, class: i32, key: Ref, value: Ref) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_r(o, ENTRY_KEY, key)
+    vm.put_r(o, ENTRY_VALUE, value)
+    return o
+}
+
+/// What an iterator that gives `what` gives for a node.
+pub fn table_part(vm: mut Vm, map: Ref, node: i32, what: i32) -> Ref {
+    if what == ENTRIES {
+        return table_entry(mut vm, map, node)
+    }
+    if let Table(t) = vm.objects[usize(map.id)].data {
+        return if what == KEYS { t.key(node) } else { t.value(node) }
+    }
+    return NULL
+}
+
+//@ java/util/HashMap$HashIterator.hasNext()Z
+pub fn table_has_next(vm: Vm, this: Ref) -> bool {
+    return vm.peek_i(this, TABLE_NEXT) >= 0
+}
+
+//@ java/util/HashMap$HashIterator.next()Ljava/lang/Object;
+pub fn table_next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let map = vm.peek_r(this, 0)
+    if changes_of(vm, map) != vm.peek_i(this, TABLE_CHANGES) {
+        fail was_changed(mut vm)
+    }
+    let node = vm.peek_i(this, TABLE_NEXT)
+    if node < 0 {
+        fail no_element(mut vm)
+    }
+    var after = -1
+    if let Table(t) = vm.objects[usize(map.id)].data {
+        after = t.following(node)
+    }
+    vm.put_i(this, TABLE_NEXT, after)
+    vm.put_i(this, TABLE_LAST, node)
+    let what = vm.peek_i(this, TABLE_WHAT)
+    return table_part(mut vm, map, node, what)
+}
+
+//@ java/util/HashMap$HashIterator.remove()V
+pub fn table_iterator_remove(vm: mut Vm, this: Ref) ! Thrown {
+    let map = vm.peek_r(this, 0)
+    if is_fixed_table(vm, map) {
+        fail unsupported(mut vm)
+    }
+    let node = vm.peek_i(this, TABLE_LAST)
+    if node < 0 {
+        fail bad_state(mut vm)
+    }
+    if changes_of(vm, map) != vm.peek_i(this, TABLE_CHANGES) {
+        fail was_changed(mut vm)
+    }
+    if let Table(t) = mut vm.objects[usize(map.id)].data {
+        t.remove(node)
+    }
+    vm.put_i(this, TABLE_LAST, -1)
+    let now = changes_of(vm, map)
+    vm.put_i(this, TABLE_CHANGES, now)
+}
+
+// ConcurrentHashMap's never throw. Java's has its next node in hand already, so it gives that one
+// even if it's removed first, and it sees what's added to bins it hasn't come to. After the table
+// has grown, it goes over all the bins that one of the old ones became.
+
+const WEAK_NEXT_KEY: usize = 1
+const WEAK_NEXT_VALUE: usize = 2
+const WEAK_LAST_KEY: usize = 3
+const WEAK_WHAT: usize = 0
+const WEAK_NODE: usize = 1
+const WEAK_BIN: usize = 2
+const WEAK_BINS: usize = 3
+
+fn weak_iterator(vm: mut Vm, map: Ref, what: i32) -> Ref {
+    var bins = 0
+    if let Table(t) = vm.objects[usize(map.id)].data {
+        bins = i32.wrap(t.bin_count())
+    }
+    // Its payload is what's left of the bins it's in, last first: a node and its key's number.
+    let o = vm.new_with(WEAK_ITR, Data.Longs([]))
+    vm.put_r(o, 0, map)
+    vm.put_i(o, WEAK_WHAT, what)
+    vm.put_i(o, WEAK_BINS, bins)
+    weak_advance(mut vm, o)
+    return o
+}
+
+fn weak_advance(vm: mut Vm, this: Ref) {
+    let map = vm.peek_r(this, 0)
+    let at = usize(this.id)
+    let old_bins = vm.peek_i(this, WEAK_BINS)
+    vm.put_i(this, WEAK_NODE, -1)
+    loop {
+        var next: i64 = -1
+        if let Longs(waiting) = mut vm.objects[at].data {
+            next = waiting.pop() ?? -1
+        }
+        if next >= 0 {
+            let node = i32.wrap(next >> 32)
+            var key = NULL
+            var value = NULL
+            if let Table(t) = vm.objects[usize(map.id)].data {
+                key = t.key(node)
+                value = t.value(node)
+            }
+            if key.id == u32.wrap(next) {
+                vm.put_i(this, WEAK_NODE, node)
+                vm.put_r(this, WEAK_NEXT_KEY, key)
+                vm.put_r(this, WEAK_NEXT_VALUE, value)
+                return
+            }
+            continue
+        }
+        let bin = vm.peek_i(this, WEAK_BIN)
+        if bin >= old_bins {
+            return
+        }
+        vm.put_i(this, WEAK_BIN, bin + 1)
+        var found: List<i64> = []
+        if let Table(t) = vm.objects[usize(map.id)].data {
+            let times = i32.wrap(t.bin_count()) / old_bins
+            for turn in 0..times {
+                for node in t.in_bin(usize.wrap(bin + old_bins * turned(turn, times))) {
+                    found.push((i64(node) << 32) | i64(t.key(node).id))
+                }
+            }
+        }
+        found.reverse()
+        if let Longs(waiting) = mut vm.objects[at].data {
+            waiting.extend(found)
+        }
+    }
+}
+
+// `n` with its bits the other way round, out of as many as count to `times`: each time a table
+// doubles, a bin's other half goes straight after it.
+fn turned(n: i32, times: i32) -> i32 {
+    var out = 0
+    var left = n
+    var bit = times / 2
+    while bit > 0 {
+        if left & 1 != 0 {
+            out += bit
+        }
+        left = left >> 1
+        bit = bit / 2
+    }
+    return out
+}
+
+//@ java/util/concurrent/ConcurrentHashMap$BaseIterator.hasNext()Z
+//@ java/util/concurrent/ConcurrentHashMap$BaseIterator.hasMoreElements()Z
+pub fn weak_has_next(vm: Vm, this: Ref) -> bool {
+    return vm.peek_i(this, WEAK_NODE) >= 0
+}
+
+//@ java/util/concurrent/ConcurrentHashMap$BaseIterator.next()Ljava/lang/Object;
+//@ java/util/concurrent/ConcurrentHashMap$BaseIterator.nextElement()Ljava/lang/Object;
+pub fn weak_next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let node = vm.peek_i(this, WEAK_NODE)
+    if node < 0 {
+        fail no_element(mut vm)
+    }
+    let map = vm.peek_r(this, 0)
+    let key = vm.peek_r(this, WEAK_NEXT_KEY)
+    var value = vm.peek_r(this, WEAK_NEXT_VALUE)
+    if let Table(t) = vm.objects[usize(map.id)].data {
+        if t.key(node) == key {
+            value = t.value(node)
+        }
+    }
+    vm.put_r(this, WEAK_LAST_KEY, key)
+    weak_advance(mut vm, this)
+    match vm.peek_i(this, WEAK_WHAT) {
+        KEYS => return key,
+        VALUES_OF => return value,
+        _ => {
+            let e = new_entry(mut vm, WEAK_ENTRY, key, value)
+            vm.put_r(e, 2, map)
+            return e
+        },
+    }
+}
+
+//@ java/util/concurrent/ConcurrentHashMap$BaseIterator.remove()V
+pub fn weak_remove(vm: mut Vm, this: Ref) ! Thrown {
+    let key = vm.peek_r(this, WEAK_LAST_KEY)
+    if key == NULL {
+        fail bad_state(mut vm)
+    }
+    vm.put_r(this, WEAK_LAST_KEY, NULL)
+    let map = vm.peek_r(this, 0)
+    _ = try table_remove(mut vm, map, key)
+}
+
+// An iterator over another one: the keys or values of the entries it gives, or what a collection
+// that can't be changed shows.
+
+pub fn part_iterator(vm: mut Vm, inner: Ref, what: i32, can_remove: bool) -> Ref {
+    let o = vm.new_object(PART_ITR)
+    vm.put_r(o, 0, inner)
+    vm.put_i(o, 0, what)
+    vm.put_i(o, 1, if can_remove { 1 } else { 0 })
+    return o
+}
+
+//@ java/util/AbstractMap$EntryPart.hasNext()Z
+//@ java/util/AbstractMap$EntryPart.hasMoreElements()Z
+pub fn part_has_next(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let inner = vm.peek_r(this, 0)
+    return (try (vm.hooks.has_next)(mut vm, inner)) != 0
+}
+
+//@ java/util/AbstractMap$EntryPart.next()Ljava/lang/Object;
+//@ java/util/AbstractMap$EntryPart.nextElement()Ljava/lang/Object;
+pub fn part_next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let inner = vm.peek_r(this, 0)
+    let what = vm.peek_i(this, 0)
+    let x = try (vm.hooks.next)(mut vm, inner)
+    match what {
+        KEYS => return try (vm.hooks.get_key)(mut vm, x),
+        VALUES_OF => return try (vm.hooks.get_value)(mut vm, x),
+        SHOWN => return new_entry(mut vm, SHOWN_ENTRY, x, x),
+        _ => return x,
+    }
+}
+
+//@ java/util/AbstractMap$EntryPart.remove()V
+pub fn part_remove(vm: mut Vm, this: Ref) ! Thrown {
+    if vm.peek_i(this, 1) == 0 {
+        fail unsupported(mut vm)
+    }
+    let inner = vm.peek_r(this, 0)
+    try (vm.hooks.drop_last)(mut vm, inner)
+}
+
+//@ java/util/Collections.enumeration(Ljava/util/Collection;)Ljava/util/Enumeration;
+pub fn enumeration(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    let inner = try (vm.hooks.iterator)(mut vm, c)
+    return part_iterator(mut vm, inner, AS_IS, false)
+}
+
+//@ java/util/Collections.emptyEnumeration()Ljava/util/Enumeration;
+pub fn empty_enumeration(vm: mut Vm) -> Ref {
+    let inner = empty_iterator(mut vm)
+    return part_iterator(mut vm, inner, AS_IS, false)
+}
+
+//@ java/util/Enumeration.asIterator()Ljava/util/Iterator;
+pub fn enumeration_iterator(_vm: Vm, this: Ref) -> Ref {
+    // Both of the library's enumerations are iterators too.
+    return this
+}
+
+//@ java/util/Collections.list(Ljava/util/Enumeration;)Ljava/util/ArrayList;
+pub fn list_of_enumeration(vm: mut Vm, e: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    while (try (vm.hooks.has_more)(mut vm, e)) != 0 {
+        out.push(try (vm.hooks.next_element)(mut vm, e))
+    }
+    return vm.new_list(out)
+}
+
+// `Spliterator`, for what `StreamSupport.stream(xs.spliterator(), false)` needs.
+
+//@ java/lang/Iterable.spliterator()Ljava/util/Spliterator;
+pub fn spliterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let o = vm.new_object(ITERATOR_SPLITERATOR)
+    vm.put_r(o, 0, this)
+    return o
+}
+
+//@ java/util/Spliterators.spliteratorUnknownSize(Ljava/util/Iterator;I)Ljava/util/Spliterator;
+pub fn spliterator_of(vm: mut Vm, it: Ref, _characteristics: i32) -> Ref ! Thrown {
+    try vm.not_null(it)
+    let o = vm.new_object(ITERATOR_SPLITERATOR)
+    vm.put_r(o, 1, it)
+    return o
+}
+
+/// The iterator of a `Spliterator`, which starts it.
+pub fn spliterator_iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if vm.peek_r(this, 1) == NULL {
+        let over = vm.peek_r(this, 0)
+        let it = try (vm.hooks.iterator)(mut vm, over)
+        vm.put_r(this, 1, it)
+    }
+    return vm.peek_r(this, 1)
+}
+
+//@ java/util/Spliterators$IteratorSpliterator.tryAdvance(Ljava/util/function/Consumer;)Z
+pub fn spliterator_advance(vm: mut Vm, this: Ref, f: Ref) -> bool ! Thrown {
+    try vm.not_null(f)
+    let it = try spliterator_iterator(mut vm, this)
+    if (try (vm.hooks.has_next)(mut vm, it)) == 0 {
+        return false
+    }
+    let x = try (vm.hooks.next)(mut vm, it)
+    try (vm.hooks.accept)(mut vm, f, x)
+    return true
+}
+
+//@ java/util/Spliterators$IteratorSpliterator.forEachRemaining(Ljava/util/function/Consumer;)V
+pub fn spliterator_for_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(f)
+    let it = try spliterator_iterator(mut vm, this)
+    try for_each_remaining(mut vm, it, f)
+}
