@@ -52,6 +52,8 @@ pub enum Taken: u8 { Same = 0, Objects = 1, Above = 2, AboveObjects = 3 }
 const MOST_TEXTS: usize = 200
 const MOST_JOINED: usize = 64
 const MOST_BYTES: usize = 400
+/// The most classes of the library's that an object can be of for their names to be known.
+const MOST_BEHIND: usize = 8
 /// The most classes a name with something unknown in it can find.
 const MOST_BETWEEN: usize = 40
 
@@ -85,7 +87,7 @@ enum Piece {
     At(usize)
 }
 
-enum Does { ToClass, ToName, ObjectClass, Parent, Above, Interfaces, Outer, Inner, Item, Format, Replace, Join }
+enum Does { ToClass, ToName, ToPackage, ToSimple, ObjectClass, Parent, Above, Interfaces, Outer, Inner, Item, Format, Replace, Join }
 
 impl Taken {
     // What's taken `next` from what's taken like this.
@@ -103,7 +105,7 @@ impl Does {
     // What it gives and what it takes, as a node is needed for.
     fn gives(self) -> u8 {
         return match self {
-            ToName | Format | Replace | Join => FOR_TEXTS,
+            ToName | ToPackage | ToSimple | Format | Replace | Join => FOR_TEXTS,
             _ => FOR_CLASSES,
         }
     }
@@ -205,6 +207,8 @@ pub struct Names {
     names: Set<String> = Set()
     under: List<String> = []
     not_there: List<String> = []
+    /// Those that are known not to be there, of the ones where that has to be said.
+    gone: Set<String> = Set()
 }
 
 /// Reads `paper.txt`.
@@ -219,6 +223,10 @@ pub fn read_names(text: String) -> Names {
             out.under.push(words[1].copy())
         } else if words[0] == "not" {
             out.not_there.push(words[1].copy())
+        } else if words[0] == "gone" {
+            for w in words[2..] {
+                out.gone.insert("{words[1]}/{w}")
+            }
         } else {
             for w in words[1..] {
                 out.names.insert("{words[0]}/{w}")
@@ -1462,6 +1470,12 @@ impl Flow {
         match m.owner {
             "java/lang/Class" => return self.read_class_call(m, first, second, third, to, where_at),
             "java/lang/String" => return self.read_text_call(m, first, second, third, to),
+            "java/lang/Package" => {
+                if m.name == "getName" {
+                    self.step_from(Does.ToPackage, first, to)
+                    return true
+                }
+            },
             "java/util/Objects" => {
                 if m.name.starts_with("requireNonNull") {
                     self.passes(first, to)
@@ -1589,6 +1603,10 @@ impl Flow {
             "asSubclass" => self.passes(first, to),
             "cast" => self.passes(second, to),
             "getName" | "getTypeName" | "getCanonicalName" => self.step_from(Does.ToName, first, to),
+            "getPackageName" => self.step_from(Does.ToPackage, first, to),
+            "getSimpleName" => self.step_from(Does.ToSimple, first, to),
+            // A package is followed as the class it's of.
+            "getPackage" => self.passes(first, to),
             "getSuperclass" => self.step_from(Does.Parent, first, to),
             "getInterfaces" => self.step_from(Does.Interfaces, first, to),
             "getGenericSuperclass" | "getGenericInterfaces" => self.step_from(Does.Above, first, to),
@@ -1827,7 +1845,11 @@ impl Flow {
                 },
                 _ => match v {
                     Class(c) => self.take_class(p, does, c, to),
-                    Below(c) => self.take_near(does, c, to),
+                    Below(c) => {
+                        if does.gives() != FOR_TEXTS or not self.take_librarys(p, does, c, to) {
+                            self.take_near(does, c, to)
+                        }
+                    },
                     Near(c) => self.take_near(does, c, to),
                     _ => {},
                 },
@@ -1837,7 +1859,7 @@ impl Flow {
 
     fn take_shared(mut self, p: Program, does: Does, n: usize, how: Taken, to: usize) {
         match does {
-            ToClass | Format | ToName => self.add(to, Value.AnyText),
+            ToClass | Format | ToName | ToPackage | ToSimple => self.add(to, Value.AnyText),
             ObjectClass => {
                 if how == Taken.Same {
                     self.add(to, Value.From(n, Taken.Objects))
@@ -1861,9 +1883,36 @@ impl Flow {
     fn take_near(mut self, does: Does, c: i32, to: usize) {
         match does {
             Parent | Interfaces | Above => self.add(to, Value.Near(c)),
-            ToName => self.add(to, Value.AnyText),
+            ToName | ToPackage | ToSimple => self.add(to, Value.AnyText),
             _ => {},
         }
+    }
+
+    // The name of the class behind one of the server's interfaces, as `CraftServer` is behind `Server`.
+    // Says whether that's known: one of the plugin's own can be behind it too, or there can be many.
+    fn take_librarys(mut self, p: Program, does: Does, c: i32, to: usize) -> bool {
+        if let Plugin(_) = p.classes[usize.wrap(c)].origin {
+            return false
+        }
+        var all: List<i32> = []
+        for (i, x) in p.classes.enumerate() {
+            let id = i32.wrap(i)
+            if x.is_interface or not p.is_a(id, c) {
+                continue
+            }
+            if let Library(_) = x.origin {
+                all.push(id)
+            } else if x.made {
+                return false
+            }
+            if all.len() > MOST_BEHIND {
+                return false
+            }
+        }
+        for id in all {
+            self.take_class(p, does, id, to)
+        }
+        return not all.is_empty()
     }
 
     // What `does` gives for one class.
@@ -1871,6 +1920,14 @@ impl Flow {
         let class = usize.wrap(c)
         match does {
             ToName => self.add(to, Value.Text(p.classes[class].name.replace("/", "."))),
+            ToPackage => {
+                let name = p.classes[class].name.copy()
+                self.add(to, Value.Text(name[..name.find_last("/") ?? 0].replace("/", ".")))
+            },
+            ToSimple => {
+                let name = p.classes[class].name.copy()
+                self.add(to, Value.Text(name[name.find_last("/").map(|at| at + 1) ?? 0..].copy()))
+            },
             Parent => {
                 if p.classes[class].parent >= 0 and p.classes[class].parent != p.object_class() {
                     self.add(to, Value.Class(p.classes[class].parent))
@@ -1980,8 +2037,9 @@ impl Flow {
                             continue
                         }
                         let start = if let Between(first, _) = v { first.copy() } else { String() }
-                        let end = self.end_of(pieces, i)
-                        self.add_between(made.map(|m| "{m}{start}"), end, to)
+                        for end in self.ends_of(pieces, i) {
+                            self.add_between(made.map(|m| "{m}{start}"), end, to)
+                        }
                         return
                     }
                 },
@@ -2008,25 +2066,32 @@ impl Flow {
         }
     }
 
-    // How a joined text ends after the unknown piece `from`: what's fixed after the last piece that
-    // isn't one text.
-    fn end_of(self, pieces: List<Piece>, from: usize) -> String {
-        var out = String()
+    // How a joined text can end after the unknown piece `from`: what's known after the last piece that
+    // isn't. Nothing if one of them has nothing yet.
+    fn ends_of(self, pieces: List<Piece>, from: usize) -> List<String> {
+        var out: List<String> = [String()]
         var i = pieces.len()
         while i > from + 1 {
             i -= 1
             match pieces[i] {
-                Fixed(s) => out = "{s}{out}",
+                Fixed(s) => out = out.map(|o| "{s}{o}"),
                 At(n) => {
                     let all = self.at(n)
-                    if all.len() != 1 {
+                    if all.len() * out.len() > MOST_JOINED {
                         return out
                     }
-                    match all[0] {
-                        Text(s) => out = "{s}{out}",
-                        Between(_, end) => return "{end}{out}",
-                        _ => return out,
+                    var next: List<String> = []
+                    for v in all {
+                        match v {
+                            Text(s) => {
+                                for o in out {
+                                    next.push("{s}{o}")
+                                }
+                            },
+                            _ => return out,
+                        }
                     }
+                    out = next
                 },
             }
         }
@@ -2045,7 +2110,7 @@ impl Flow {
                 if let id = p.class_ids.get(name) {
                     if let Unknown = p.classes[usize.wrap(id)].origin {
                         if not server.has(name) {
-                            self.cannot_tell(name, where_at)
+                            self.cannot_tell(name, server, where_at)
                             return
                         }
                         p.reflected.elsewhere.insert(id, true)
@@ -2056,7 +2121,7 @@ impl Flow {
                     p.reflected.elsewhere.insert(id, true)
                     self.add(to, Value.Class(id))
                 } else {
-                    self.cannot_tell(name, where_at)
+                    self.cannot_tell(name, server, where_at)
                 }
             },
             Between(start, end) => {
@@ -2110,8 +2175,8 @@ impl Flow {
     }
 
     // The list only has Minecraft's own classes that plugins are known to look for.
-    fn cannot_tell(mut self, name: String, where_at: String) {
-        if name.starts_with("net/minecraft/") or name.starts_with("org/bukkit/craftbukkit/") {
+    fn cannot_tell(mut self, name: String, server: Names, where_at: String) {
+        if (name.starts_with("net/minecraft/") or name.starts_with("org/bukkit/craftbukkit/")) and not server.gone.contains(name) and not name.contains("//") and not name.ends_with("/") {
             self.undecided.insert(name.copy(), where_at.copy())
         }
     }
