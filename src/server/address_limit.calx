@@ -1,0 +1,77 @@
+/// The limit on the connections one address may have open before their players have joined,
+/// `pending-connections-per-address` (D2546): what a connection counts against, and when a line is
+/// logged of one that's turned away. Vanilla has no such limit.
+module server.address_limit
+
+import std.net.{Ip}
+
+/// How long, in nanoseconds, before another line names the same address.
+const QUIET: u64 = 60000000000
+
+/// The most addresses named within that time, so many at once can't fill the log.
+const MOST_NAMED: usize = 256
+
+/// Whether `ip` can be a client's on the internet, so that the limit holds for it. Not loopback, and
+/// not the private, link-local and shared (100.64.0.0/10, as Tailscale gives) addresses: one of those
+/// is the local network's, or a proxy's, a tunnel's or a container's, which every player may come
+/// from. An IPv4 address is the same where a socket that listens on both maps it into IPv6.
+pub fn is_public(ip: Ip) -> bool {
+    match ip {
+        Ip.V4(b) => return is_public_v4(b[0], b[1]),
+        Ip.V6(b, _) => {
+            var zeros: usize = 0
+            while zeros < 15 and b[zeros] == 0 { zeros += 1 }
+            if zeros == 10 and b[10] == 0xff and b[11] == 0xff { return is_public_v4(b[12], b[13]) }
+            // `::1`, fc00::/7 and fe80::/10.
+            return not ((zeros == 15 and b[15] == 1) or b[0] & 0xfe == 0xfc or (b[0] == 0xfe and b[1] & 0xc0 == 0x80))
+        },
+    }
+}
+
+fn is_public_v4(a: u8, b: u8) -> bool {
+    return not (a == 127 or a == 10 or (a == 172 and b & 0xf0 == 16) or (a == 192 and b == 168) or (a == 169 and b == 254) or (a == 100 and b & 0xc0 == 64))
+}
+
+/// The addresses a line has named lately, and when.
+pub struct LatelyNamed {
+    named: List<(i64, u64)> = List<(i64, u64)>()
+}
+
+impl LatelyNamed {
+    /// Whether to log a line that names `who`, an `origin_key`, at `now`, which counts as naming it.
+    pub fn name(mut self, who: i64, now: u64) -> bool {
+        self.named.retain(|n| now < n.1 or now - n.1 < QUIET)
+        if self.named.len() >= MOST_NAMED or self.named.any(|n| n.0 == who) { return false }
+        self.named.push((who, now))
+        return true
+    }
+}
+
+@test
+fn only_an_address_of_the_internets_is_public() {
+    for near in ["127.0.0.1", "127.9.9.9", "10.0.0.1", "10.255.255.255", "172.16.0.1", "172.31.255.255", "192.168.0.1", "169.254.1.1", "100.64.0.1", "100.127.255.255", "::1", "fc00::1", "fdff::1", "fe80::1", "febf::1"] {
+        assert(not is_public(parsed(near)), "{near} is public")
+        // The same address where the socket listens on both.
+        if near.contains(".") { assert(not is_public(parsed("::ffff:{near}")), "::ffff:{near} is public") }
+    }
+    for theirs in ["126.255.255.255", "128.0.0.1", "9.255.255.255", "11.0.0.1", "172.15.255.255", "172.32.0.1", "192.167.255.255", "192.169.0.1", "169.253.1.1", "169.255.1.1", "100.63.255.255", "100.128.0.1", "::2", "::ffff:203.0.113.7", "2001:db8::1", "fbff::1", "fe00::1", "fec0::1"] {
+        assert(is_public(parsed(theirs)), "{theirs} isn't public")
+    }
+}
+
+fn parsed(text: String) -> Ip {
+    return Ip.parse(text.copy()) ?? panic("not an address: {text}")
+}
+
+@test
+fn a_line_names_an_address_once_a_minute() {
+    var named = LatelyNamed()
+    let (one, other) = (1i64, 2i64)
+    assert(named.name(one, 5) and named.name(other, 6))
+    assert(not named.name(one, 5 + QUIET - 1))
+    assert(named.name(one, 5 + QUIET) and not named.name(other, 5 + QUIET))
+    // Many at once stop at the most, and come again once those are old.
+    var many = LatelyNamed()
+    for i in 0..1000 { assert(many.name(i64(i), 0) == (usize.wrap(i) < MOST_NAMED)) }
+    assert(many.named.len() == MOST_NAMED and many.name(999, QUIET) and many.named.len() == 1)
+}

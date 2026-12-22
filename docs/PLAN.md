@@ -46,7 +46,7 @@ Bugs and requests go to [GitHub issues](https://github.com/ellipog/calcite/issue
 
 - **Test first.** A feature starts as failing rig cases and is done when they pass. Progress is measured by the scoreboard, not by lines written.
 - **Docs as you go.** A Calx feature isn't done until its reference page is written and the examples on it pass as tests (D40, D41). From Phase 7 the same applies to every host API function. Docs are never a later task.
-- **You own the design, the model writes the code.** This plan, `decisions.md` and `CALX_SPEC.md` are the source of truth. Give Opus small tasks against them, and let the rig, the compiler tests and the doc tests judge the result.
+- **You own the design, the model writes the code.** This plan, the decision log and `CALX_SPEC.md` are the source of truth. Give Opus small tasks against them, and let the rig, the compiler tests and the doc tests judge the result.
 - **Bit-exact, not close.** Floats are compared as raw bits, so a near miss counts as a failure. The only exceptions are deliberate differences, such as fixed bugs and exploits, which the rig lists by name.
 - **Keep vanilla material local.** The jar, any decompiled source and the full goldens stay out of both repos (D30). Commit only case inputs and hashes.
 - **Grow Calx on demand.** Add a language feature when a Calcite phase needs it, with tests and docs, instead of building the whole language up front. The foundations Phase 0 settles are the exception.
@@ -376,7 +376,7 @@ New drops arrive roughly quarterly, so treat each one as a routine update rather
 
 ## Decisions
 
-Every decision is in [`decisions.md`](decisions.md), with the date and the phase it applies from. New questions go there too.
+Every decision is in [`decisions.md`](decisions.md), or from D2560 on in a file of its own in [`decisions/`](decisions/README.md), with the date and the phase it applies from. New ones go in `decisions/`.
 
 Notes on licensing and legal questions:
 
@@ -443,7 +443,8 @@ calcite/
 ├─ prototypes/           # design prototypes
 └─ docs/
    ├─ PLAN.md            # this file
-   ├─ decisions.md       # the decision log
+   ├─ decisions.md       # the decision log up to D2559
+   ├─ decisions/         # the later decisions, a file each
    ├─ global-systems.md  # Phase 0: world-wide systems and where each runs
    ├─ sketches/          # Phase 0: the tick loop, a region and a packet handler in imagined Calx
    ├─ guide/             # the server guide

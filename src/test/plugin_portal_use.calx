@@ -1,7 +1,8 @@
 /// `portal_use` as players go through portals (D577, D586, D593, CAL-734): asked once for a trip,
 /// before anything's built at the other end, by a nether portal, an end portal both ways, an end
 /// gateway and a spectator's click; a trip cancelled, or whose handler moves the player, doesn't
-/// happen. On native and wasm guests, replayed on 1 and 4 workers.
+/// happen. So too as mobs, items, vehicles and projectiles do, whatever rides them going along
+/// unasked (CAL-2763). On native and wasm guests, replayed on 1 and 4 workers.
 module test.plugin_portal_use
 
 import plugin.loader.{Notice}
@@ -11,14 +12,15 @@ import protocol.wire.{Writer}
 import server.link.{Link}
 import std.env.{variable}
 import std.fs.{copy_dir_all, exists, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
-import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server_on, packet, stopped, use_on}
-import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_server, run_child, run_child_on}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, named, open_server_on, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, run_child, run_child_on}
 import world.pos.{BlockPos}
 
 const ARCHWAY: str = #"
-import calcite.{AbiError, Entity, LOG_LEVEL_INFO, Location, Player, RegionCtx, STATUS_DENIED, World}
+import calcite.{AbiError, Entity, LOG_LEVEL_INFO, Location, Player, RegionCtx, RegistryEntry, STATUS_DENIED, World}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event}
 
@@ -38,6 +40,11 @@ pub fn enter(ctx: RegionCtx, e: Event) ! AbiError {
     let raw = e.get<u64>("entity") else fail AbiError { code: -1 }
     let from = e.get<u64>("from") else fail AbiError { code: -1 }
     let at = try ctx.entity_snapshot(Entity { raw: raw })
+    // Whatever isn't a player goes where it's further than 1 along x.
+    if at.flags & 128 == 0 {
+        if at.x < 1.0 { try Event.cancel(ctx, true) }
+        return
+    }
     let who = (try ctx.server_players()).find(|p| p.uuid_most == at.uuid_most and p.uuid_least == at.uuid_least) else fail AbiError { code: -1 }
     let player = Player { raw: who.player }
     assert((try ctx.player_location(player)).world == from)
@@ -57,7 +64,10 @@ pub fn enter(ctx: RegionCtx, e: Event) ! AbiError {
 pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
     let from = try name_of(ctx, e.get<u64>("from")!)
     let to = try name_of(ctx, e.get<u64>("to")!)
-    try ctx.log(LOG_LEVEL_INFO, "{from} to {to} {try ctx.event_cancelled()}")
+    let at = try ctx.entity_snapshot(Entity { raw: e.get<u64>("entity")! })
+    var who = String("")
+    if at.flags & 128 == 0 { who = "{(try ctx.id_name(RegistryEntry { raw: at.kind })).replace("minecraft:", "")} " }
+    try ctx.log(LOG_LEVEL_INFO, "{who}{from} to {to} {try ctx.event_cancelled()}")
 }
 
 @on("player_change_world")
@@ -83,13 +93,13 @@ fn heard(rig: mut Rig) -> List<String> {
     return lines(d.host.take_notices())
 }
 
-fn expect(rig: mut Rig, trace: mut List<String>, row: str) {
+fn expect(rig: mut Rig, trace: mut List<String>, row: String) {
     let got = heard(mut rig)
     assert(got.join(", ") == row, "expected {row}, got {got}")
     trace.extend(got)
 }
 
-fn passes(rig: mut Rig, test: str) {
+fn passes(rig: mut Rig, test: String) {
     let got = answer(mut rig, "execute {test}")
     assert(got.contains("Test passed"), "{test}: {got}")
 }
@@ -110,16 +120,179 @@ fn aside(rig: mut Rig, trace: mut List<String>, steve: usize) {
     trace.extend(heard(mut rig))
 }
 
+const STILL: str = "NoAI:1b,NoGravity:1b,Silent:1b"
+
+// All but the players gone, dying mobs too.
+fn cleared(rig: mut Rig) {
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(25)
+}
+
+// What's within 40 blocks of the portals, not in another world.
+const HERE: str = "x=0,y=64,z=0,distance=..40"
+
+// Trips refused, before any portal's been made at the other end: nothing's made there, and what's
+// refused isn't asked about again while it stays in the portal.
+fn held_back(rig: mut Rig, trace: mut List<String>) {
+    // Not offered while the game's frozen.
+    rig.console("summon pig 0.5 64 0.5 \{{STILL}\}")
+    rig.tick()
+    rig.console("tick freeze")
+    rig.tick_n(5)
+    expect(mut rig, mut trace, "")
+    rig.console("tick unfreeze")
+    rig.tick_n(3)
+    expect(mut rig, mut trace, "pig overworld to the_nether true")
+    rig.tick_n(20)
+    expect(mut rig, mut trace, "")
+    passes(mut rig, "in minecraft:overworld if entity @e[type=pig,x=0,y=64,z=0,distance=..2]")
+    cleared(mut rig)
+
+    rig.console("summon item 0.5 64 0.5 \{NoGravity:1b,Item:\{id:\"minecraft:stone\",count:1\}\}")
+    rig.tick_n(10)
+    expect(mut rig, mut trace, "item overworld to the_nether true")
+    cleared(mut rig)
+
+    // A boat waits 10 ticks out of portals, and is then asked about again.
+    rig.console("summon oak_boat 0.5 64 0.5 \{NoGravity:1b,Passengers:[\{id:\"minecraft:pig\",{STILL}\}]\}")
+    rig.tick_n(20)
+    expect(mut rig, mut trace, "oak_boat overworld to the_nether true")
+    rig.console("tp @e[type=oak_boat] 0.5 64 6.5")
+    rig.tick_n(12)
+    rig.console("tp @e[type=oak_boat] 0.5 64 0.5")
+    rig.tick_n(5)
+    expect(mut rig, mut trace, "oak_boat overworld to the_nether true")
+    cleared(mut rig)
+
+    // Projectiles go in the step that takes them in: refused, they fly on through.
+    for kind in ["snowball", "arrow", "small_fireball", "shulker_bullet"] {
+        rig.console("summon {kind} 0.5 65.5 4.5 \{NoGravity:1b,Motion:[0d,0d,-1.2d]\}")
+        rig.tick_n(6)
+        expect(mut rig, mut trace, "{kind} overworld to the_nether true")
+        passes(mut rig, "in minecraft:overworld if entity @e[type={kind},x=0,y=65,z=-10,dx=0,dy=1,dz=9]")
+        cleared(mut rig)
+    }
+    // One that hits something on its way there isn't asked about; an arrow that goes on through it
+    // is, then.
+    for (kind, row) in [("snowball", ""), ("arrow", "arrow overworld to the_nether true")] {
+        rig.console("summon pig 0.5 65 1.7 \{{STILL}\}")
+        rig.console("summon {kind} 0.5 65.5 4.5 \{NoGravity:1b,PierceLevel:1b,damage:0.1d,Motion:[0d,0d,-4d]\}")
+        rig.tick_n(2)
+        expect(mut rig, mut trace, String(row))
+        passes(mut rig, "in minecraft:overworld {if row == "" { "unless" } else { "if" }} entity @e[type={kind},{HERE}]")
+        cleared(mut rig)
+    }
+    // An end crystal goes in the tick it's in one.
+    rig.console("summon end_crystal 0.5 64 0.5")
+    rig.tick_n(5)
+    expect(mut rig, mut trace, "end_crystal overworld to the_nether true")
+    passes(mut rig, "in minecraft:overworld if entity @e[type=end_crystal,{HERE}]")
+    cleared(mut rig)
+    passes(mut rig, "in minecraft:the_nether if block 0 64 0 minecraft:air")
+
+    // One stuck in the ground goes through none that's put about it.
+    rig.console("summon arrow 5.5 64.6 3.5 \{Motion:[0d,-1d,0d]\}")
+    rig.tick_n(5)
+    passes(mut rig, "in minecraft:overworld if entity @e[type=arrow,nbt=\{inGround:1b\}]")
+    rig.console("setblock 5 64 3 minecraft:end_portal")
+    rig.tick_n(5)
+    expect(mut rig, mut trace, "")
+    rig.console("setblock 5 64 3 minecraft:air")
+    cleared(mut rig)
+
+    // An end portal's platform isn't made again, nor an exit for a gateway that has none.
+    rig.console("execute in minecraft:the_end run setblock 100 48 0 minecraft:gold_block")
+    rig.console("setblock 0 64 3 minecraft:end_portal")
+    // A falling block goes in the tick it falls into one.
+    rig.console("summon falling_block 0.5 67.5 3.5 \{BlockState:\{Name:\"minecraft:sand\"\},Time:1,DropItem:0b\}")
+    rig.tick_n(20)
+    expect(mut rig, mut trace, "falling_block overworld to the_end true")
+    passes(mut rig, "in minecraft:the_end unless entity @e[type=falling_block]")
+    rig.console("summon pig 0.5 64 3.5 \{{STILL}\}")
+    rig.tick_n(5)
+    expect(mut rig, mut trace, "pig overworld to the_end true")
+    passes(mut rig, "in minecraft:the_end if block 100 48 0 minecraft:gold_block")
+    rig.console("setblock 0 64 3 minecraft:air")
+    cleared(mut rig)
+    rig.console("execute in minecraft:the_end run setblock 0 200 0 minecraft:end_gateway\{Age:1000L\}")
+    rig.console("execute in minecraft:the_end run summon pig 0.5 200 0.5 \{{STILL}\}")
+    rig.tick_n(5)
+    expect(mut rig, mut trace, "pig the_end to the_end true")
+    rig.console("execute in minecraft:the_end run tp @e[type=pig] 0.5 220 0.5")
+    // The gateway takes nothing in for 40 ticks after the pig.
+    rig.tick_n(45)
+    rig.console("execute in minecraft:the_end run summon small_fireball 0.5 200.3 5.5 \{Motion:[0d,0d,-1.2d]\}")
+    rig.tick_n(7)
+    expect(mut rig, mut trace, "small_fireball the_end to the_end true")
+    let made = answer(mut rig, "execute in minecraft:the_end run data get block 0 200 0 exit_portal")
+    assert(made.contains("Found no elements"), "a cancelled trip made an exit: {made}")
+    rig.console("execute in minecraft:the_end run setblock 0 200 0 minecraft:air")
+    cleared(mut rig)
+}
+
+// Trips made, each asked about once, what rides one going along unasked.
+fn let_go(rig: mut Rig, trace: mut List<String>) {
+    // Not offered where the world's rules don't let them go, which still makes the portal at the
+    // other end, so it's asked here, where there's one.
+    rig.console("gamerule allow_entering_nether_using_portals false")
+    rig.console("summon pig 0.5 64 0.5 \{{STILL}\}")
+    rig.tick_n(5)
+    expect(mut rig, mut trace, "")
+    // One they kept back waits as if it had gone, so it isn't offered as soon as they let it.
+    rig.console("gamerule allow_entering_nether_using_portals true")
+    rig.tick_n(5)
+    expect(mut rig, mut trace, "")
+    cleared(mut rig)
+    rig.console("summon pig 1.5 64 0.5 \{{STILL},Passengers:[\{id:\"minecraft:chicken\",{STILL}\}]\}")
+    rig.tick_n(5)
+    expect(mut rig, mut trace, "pig overworld to the_nether false")
+    passes(mut rig, "in minecraft:the_nether if entity @e[type=pig,x=0,y=64,z=0,distance=..8]")
+    passes(mut rig, "in minecraft:the_nether if entity @e[type=chicken,x=0,y=64,z=0,distance=..8]")
+    cleared(mut rig)
+    rig.console("summon snowball 1.5 65.5 4.5 \{NoGravity:1b,Motion:[0d,0d,-1.2d]\}")
+    rig.tick_n(4)
+    expect(mut rig, mut trace, "snowball overworld to the_nether false")
+    passes(mut rig, "in minecraft:overworld unless entity @e[type=snowball,x=0,y=64,z=0,distance=..20]")
+    cleared(mut rig)
+    rig.console("summon pig 1.5 65 1.7 \{{STILL}\}")
+    rig.console("summon arrow 1.5 65.5 4.5 \{NoGravity:1b,PierceLevel:1b,damage:0.1d,Motion:[0d,0d,-4d]\}")
+    rig.tick_n(2)
+    expect(mut rig, mut trace, "arrow overworld to the_nether false")
+    passes(mut rig, "in minecraft:overworld unless entity @e[type=arrow,{HERE}]")
+    cleared(mut rig)
+    rig.console("summon falling_block 10.5 64.8 0.5 \{BlockState:\{Name:\"minecraft:sand\"\},Time:1\}")
+    rig.tick_n(4)
+    expect(mut rig, mut trace, "falling_block overworld to the_end false")
+    passes(mut rig, "in minecraft:overworld unless entity @e[type=falling_block,{HERE}]")
+    cleared(mut rig)
+    rig.console("summon item 10.5 64.5 0.5 \{NoGravity:1b,Item:\{id:\"minecraft:stone\",count:1\}\}")
+    rig.tick_n(3)
+    expect(mut rig, mut trace, "item overworld to the_end false")
+    passes(mut rig, "in minecraft:the_end if entity @e[type=item,x=100,y=49,z=0,distance=..4]")
+    cleared(mut rig)
+    rig.console("execute in minecraft:the_end run summon pig 92.5 60 0.5 \{{STILL}\}")
+    rig.tick_n(3)
+    expect(mut rig, mut trace, "pig the_end to overworld false")
+    cleared(mut rig)
+    rig.console("execute in minecraft:the_end run summon pig 90.5 60 0.5 \{{STILL}\}")
+    rig.tick_n(3)
+    expect(mut rig, mut trace, "pig the_end to the_end false")
+    passes(mut rig, "in minecraft:the_end positioned 96.5 60 0.5 if entity @e[type=pig,distance=..1]")
+    cleared(mut rig)
+}
+
 fn scene(rig: mut Rig) -> List<String> {
     var trace = List<String>()
     let steve = rig.join("Steve")
     rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule mob_drops false")
     rig.console("gamerule random_tick_speed 0")
     rig.console("gamerule fall_damage false")
     rig.console("gamerule players_nether_portal_default_delay 0")
     rig.console("gamemode survival Steve")
     rig.console("execute in minecraft:the_nether run forceload add -16 -16 16 16")
     rig.console("execute in minecraft:the_end run forceload add 80 -16 112 16")
+    rig.console("execute in minecraft:the_end run forceload add 0 0")
     rig.tick()
     rig.console("execute in minecraft:the_nether run fill -1 63 -1 2 63 1 minecraft:gold_block")
     rig.console("execute in minecraft:the_nether run fill -1 64 -1 2 68 1 minecraft:air")
@@ -129,6 +302,7 @@ fn scene(rig: mut Rig) -> List<String> {
     rig.console("setblock 10 64 0 minecraft:end_portal")
     rig.tick()
     aside(mut rig, mut trace, steve)
+    held_back(mut rig, mut trace)
 
     // Cancelled, and with a world refused first: they stay, and nothing's built.
     for x in ["0.5", "0.75"] {
@@ -202,6 +376,14 @@ fn scene(rig: mut Rig) -> List<String> {
     // The first way out of the End shows the credits, which isn't a trip. The next is one.
     rig.console("execute in minecraft:the_end run setblock 92 60 0 minecraft:end_portal")
     put(mut rig, steve, "the_end", "95.5 60 0.5", 12)
+    // Nor is what carries a player who hasn't seen them, which the End keeps.
+    rig.console("execute in minecraft:the_end run summon pig 92.5 60 0.5 \{{STILL}\}")
+    rig.console("ride Steve mount @e[type=pig,limit=1]")
+    rig.tick_n(5)
+    expect(mut rig, mut trace, "")
+    rig.console("ride Steve dismount")
+    put(mut rig, steve, "the_end", "95.5 60 0.5", 12)
+    cleared(mut rig)
     put(mut rig, steve, "the_end", "92.5 60 0.5", 3)
     rig.send(steve, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
     rig.tick()
@@ -215,6 +397,8 @@ fn scene(rig: mut Rig) -> List<String> {
     expect(mut rig, mut trace, "in the_end")
     put(mut rig, steve, "the_end", "92.5 60 0.5", 3)
     expect(mut rig, mut trace, "the_end to overworld false, in overworld")
+    aside(mut rig, mut trace, steve)
+    let_go(mut rig, mut trace)
     return trace
 }
 
@@ -223,7 +407,12 @@ fn wasm_built(dir: String) -> bool {
 }
 
 fn record(dir: String) {
-    var rig = recorded_server(dir.copy(), ["archway"], load_vanilla_data(), join(dir.copy(), "world"), wasm_built(dir))
+    let (vanilla, host) = load_vanilla_data_for(plugin_host(dir.copy(), ["archway"], wasm: wasm_built(dir)))
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.record(net), join(dir.copy(), "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let trace = scene(mut rig)
     write_text(join(dir.copy(), "trips"), trace.join("\n"))!
     stopped(mut rig)
@@ -235,8 +424,8 @@ fn record(dir: String) {
 fn replay(dir: String) {
     let workers = case_workers()
     set_workers(workers)
-    let host = plugin_host(dir.copy(), ["archway"], replays: true, wasm: wasm_built(dir))
-    var server = open_server_on(load_vanilla_data(), Link.replay(read(join(dir.copy(), "inputs"))!)!, join(dir.copy(), "world-{workers}"), true, false)
+    let (vanilla, host) = load_vanilla_data_for(plugin_host(dir.copy(), ["archway"], replays: true, wasm: wasm_built(dir)))
+    var server = open_server_on(vanilla, Link.replay(read(join(dir.copy(), "inputs"))!)!, join(dir.copy(), "world-{workers}"), true, false)
     server.install_plugins(host)
     let report = server.replay_all()
     assert(report.same(), report.to_string())

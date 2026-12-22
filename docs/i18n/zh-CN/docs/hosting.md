@@ -130,7 +130,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 | --- | --- |
 | `network-compression-threshold` | 沿用各自登录时协商的压缩阈值 |
 | `enforce-secure-profile` | 沿用各自登录时的设置并按此校验聊天 |
-| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `accepts-transfers` | 无影响，已完成登录 |
+| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | 无影响，已完成登录 |
 | `max-players` | 不会踢出已在线玩家 |
 | `white-list`, `enforce-whitelist` | 不会踢出已在线玩家 |
 | `gamemode`, `force-gamemode` | 无影响，仅在玩家加入时生效 |

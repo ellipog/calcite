@@ -2240,4 +2240,12 @@ int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection) {
     return t->connection_resend(t->host, ctx, connection);
 }
 
+int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 275u || (size_t)t->struct_size < offsetof(CalciteHostV1, event_flags) + sizeof(t->event_flags) || t->event_flags == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->event_flags(t->host, ctx, out);
+}
+
 #endif

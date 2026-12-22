@@ -54,6 +54,8 @@ fn announce(ctx: RegionCtx, e: Event, what: str) ! AbiError {
 
 ハンドラーが行ったこと（テレポートやインベントリの変更など）は、後続のハンドラーがイベントをキャンセルしても、そのハンドラーが戻った時点で確定します。実際に起きたことに対してだけ動くべきプラグインは、結果を参照できる `Observe` ハンドラーでそれを行います。
 
+`ctx.event_flags()` は、ハンドラーが何かを行う前に、できることを教えます。イベントをキャンセルできる場合は `EVENT_FLAG_CANCELLABLE`、フィールドを変更できる場合は `EVENT_FLAG_WRITABLE`、この時点でキャンセルされている場合は `EVENT_FLAG_CANCELLED` です。`"block_break"` のように、常にキャンセルできるとは限らないイベントがあるため、キャンセルを前提とする処理の前に読み取ってください。
+
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx}
 import calcite.attrs.{Priority, on, plugin}
@@ -156,6 +158,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `event_subscribe` | 読み込み時に、ある優先度でイベントを購読します。`@on` がこれを呼び出します。 | [別の権限も必要なイベント](#events-that-need-another-capability)で、プラグインにその権限がなければ `missing_capability`、同じ優先度での 2 回目の購読は `conflict`、プラグイン自身のイベントは `denied`、誰も定義していないプラグインのイベントは `not_found`、このサーバーにない組み込みイベントは `unsupported`、`Observe` を超える優先度は `bad_argument`、読み込み後は `wrong_phase`。 |
 | `event_cancel` | 現在のイベントをキャンセル、またはキャンセルを取り消します。 | `Observe` ハンドラー内、キャンセルできないイベントの場合、`"player_break_check"` や `"block_break_check"` の拒否を取り消そうとした場合は `denied`、イベントハンドラーの外では `wrong_phase`。 |
 | `event_cancelled` | 現在のイベントがこの時点でキャンセルされているかどうか。 | イベントハンドラーの外では `wrong_phase`。 |
+| `event_flags` | ハンドラーが現在のイベントに対してできることを `EVENT_FLAG_` のビットで返す。キャンセルできるか、フィールドを変更できるか、この時点でキャンセルされているか。 | イベントハンドラーの外では `wrong_phase`。 |
 | `event_set_field` | 現在のイベントの変更可能なフィールドを 1 つ、NBT で変更します。空のバイト列を渡すと、省略可能なフィールドを省きます。 | イベントにないフィールドは `not_found`、変更可能でないフィールドやもう変更できないフィールド、`Observe` ハンドラー内では `denied`、型の違う値や範囲外の値、未知のアイテムなど無効なアイテムや保存できないアイテムは `bad_argument`、`console` なしでコンソールの `"command_preprocess"` のコマンドを変更しようとした場合は `missing_capability`。 |
 | `event_define` | 読み込み時に、`@event` 構造体からプラグイン独自のイベントを定義し、その ID を返します。 | 不正な名前やスキーマは `bad_argument`、1 回の読み込みで同じ名前を 2 回定義すると `conflict`、256 個を超えると `budget_exceeded`。 |
 | `event_lookup` | 読み込み時に、プラグイン ID とイベント名で別のプラグインのイベントを探します。`@on` がこれを呼び出します。 | そのプラグインが読み込まれていないか、そのイベントがない場合は `not_found`。 |
@@ -326,7 +329,7 @@ API 1.4 では、操作の記録が必要なプラグイン向けに `"block_bre
 
 `"player_break_check"` を通過した後、シミュレーションの前に `"block_break_check"` が発火します。プレイヤーが直接行う採掘とプラグインからの要求が対象です。拒否や判定の失敗があれば取り除きません。拒否は取り消せません。保護プラグインが無効化されても、修正または削除して再起動するまで採掘は止まります。起動時に読み込みを確認してください。ハンドラーがなければ保護されません。
 
-3 つのイベントには `player` と変更できない NBT コンパウンド `record` があります。呼び出し情報、プレイヤー名と UUID、設定、自分のデータの参照とログ出力ができます。事前判定ではキャンセルできます。確定後のイベントだけが `persistence` でプラグインのデータを書き込めます。それ以外は `STATUS_WRONG_PHASE` になります。
+3 つのイベントには `player` と変更できない NBT コンパウンド `record` があります。呼び出し情報、`event_flags`、プレイヤー名と UUID、設定、自分のデータの参照とログ出力ができます。事前判定ではキャンセルできます。確定後のイベントだけが `persistence` でプラグインのデータを書き込めます。それ以外は `STATUS_WRONG_PHASE` になります。
 
 - 共通の項目は `schema`（Int 1）、セッション内の `op`（Long）、`actor`（UUID 文字列）、`name`、`world`（ディメンション ID）、`tick`、`time`（Unix ミリ秒）です。確定後に限り、破壊と拾得に共通のセッション内連番 `sequence` が付きます。省略やサイズ超過による欠番があり得ます。連番だけでは履歴の完全性は保証されません。
 - 破壊の `op`、`origin`、`secondary` は通常の判定と共通です。`pos`（整数 3 個）、`before`（ブロック状態）、存在すれば `before_entity` を含みます。事前判定は戦利品生成前です。`"block_break_committed"` には取り除いた時点の `after` と任意の `after_entity` が加わります。`spills` はコンテナの `slot` と生成したアイテムの `uuid`、`stack` を結び付けます。`complete` の対象は生成時に追跡した中身だけです。ブロック自体のドロップ、隣のブロック、その後の結合は含みません。
@@ -390,7 +393,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 `inventory_close_virtual(player, view)` でメニューを閉じます。`closed`、`rejected` または再読み込み時にビューを破棄します。切断後は `uuid` しかない場合があります。インベントリのハンドルを次のコールバックに持ち越さないでください。プレイヤーの切断時や `"hot_restart_adopt"` を受け取ったときは、保存したビュー ID を破棄してください。サーバーの再起動後は使えません。
 
-`"block_break"` は、それが引き起こした進捗の報酬が、プラグインのコマンドや別のプレイヤーへの変更など、サーバーが取り消せないことを実行した場合はキャンセルできません。その時点でブロックはすでになく、報酬も実行済みなので、`Event.cancel` は `denied` を返します。ブロックの破壊が、プラグインが `"block_rules"` で取得したブロックを更新する場合も、サーバーは破壊の前にそのプラグインに問い合わせられないため、キャンセルできません。`drops` と `xp` はまだ変更できますが、チェストの中身やかまどの経験値のように、その種類のものがすでに一部出現している場合は変更できません。
+`"block_break"` は、それが引き起こした進捗の報酬が、プラグインのコマンドや別のプレイヤーへの変更など、サーバーが取り消せないことを実行した場合はキャンセルできません。その時点でブロックはすでになく、報酬も実行済みなので、`Event.cancel` は `denied` を返します。ブロックの破壊が、プラグインが `"block_rules"` で取得したブロックを更新する場合も、サーバーは破壊の前にそのプラグインに問い合わせられないため、キャンセルできません。`drops` と `xp` はまだ変更できますが、チェストの中身やかまどの経験値のように、その種類のものがすでに一部出現している場合は変更できません。`ctx.event_flags()` で事前に確認できます。
 
 `"block_place"` は操作と設置の判定後、ブロックを書き込んだりアイテムを消費したりする前に発生します。`pos` は設置先、`against` はクリックしたブロック、または水上で狙ったブロックです。キャンセルすると、設置によるワールドや手持ちのアイテムの変更はありません。有効な `state` はアイテムの状態を置き換えます。無効な状態や、ベッドやドアのような複数ブロックの設置に対する変更は無視されます。
 
@@ -421,7 +424,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"entity_target"` | はい | `entity`, `target`*? |
 | `"portal_use"` | はい | `entity`, `from`, `to` |
 
-`"entity_spawn"`、`"entity_remove"`、`"entity_damage"`、`"projectile_hit"`、`"entity_target"` は、ハンドラーを読み込めますが、まだ発火しません。ダメージを変更するには、[`"combat"` プロバイダー](providers.md)を取得します。
+`"entity_spawn"`、`"entity_remove"`、`"entity_damage"`、`"entity_target"` は、ハンドラーを読み込めますが、まだ発火しません。ダメージを変更するには、[`"combat"` プロバイダー](providers.md)を取得します。
 
 `"entity_death"` はモブが死亡したときに発火します。`killer` は直近 100 ティックの間にそのモブを傷つけたプレイヤー、`weapon` はモブが死亡した時点でそのプレイヤーが持っていたものです。`source`、`attacker`、`direct` の意味は `"player_death"` と同じです。`drops` と `xp` を変更すると、落ちるものが変わります。プレイヤーの死亡では代わりに `"player_death"` が発火します。
 
@@ -444,7 +447,11 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 `"entity_heal"` は、負傷したプレイヤーが回復する直前に発火します。`reason` は、満腹度と隠し満腹度なら `eating`、難易度ピースフルなら `peaceful`、再生能力なら `regen`、即時回復なら `magic`、自分が撃ったウィザースカルが何かを倒したときは `wither` です。`amount` には 0 以上の有限の体力ポイントを設定します。体力はプレイヤーの最大値を超えません。キャンセルで止まるのは回復だけです。飲んだものは消費され、自然回復は隠し満腹度や満腹度を消費します。ハンドラーが求めた変更は、実行中の処理が終わってから適用されます。プラグイン自身の `entity_heal` 呼び出しと、体力が満タンのプレイヤーでは発火しません。モブやその他のエンティティでは、まだ発火しません。
 
-`"portal_use"` は、プレイヤーがネザーポータル、エンドポータル、エンドゲートウェイを通る直前、またはスペクテイターとしてクリックしたときに 1 回発火します。出口が作られる前なので、キャンセルすれば新しいポータル、エンドの足場、ゲートウェイの出口は残りません。歩いて入ってキャンセルされたプレイヤーがもう一度試すには、ポータルから出て 10 ティック待つ必要があります。別の場所へ送るには、キャンセルして `player_teleport` を呼びます。これで移動は終わります。正確な出口が必要なら、原因が `portal` の `"player_teleport"` を使ってください。エンドクレジット、ゲームルール `allow_entering_nether_using_portals` が止める移動、モブやその他のエンティティでは発火しません。
+`"projectile_hit"` は、矢、トライデント、投げたアイテム、火の玉、ウィンドチャージ、シュルカーの弾、ラマの唾、釣りの浮き、ロケット花火がエンティティかブロックに当たり、その結果が起こる前に発火します。`entity` は当たった相手で、プレイヤーのこともあります。エンダードラゴンでは、どの部位に当たってもドラゴン自身です。それ以外では `pos` が当たったブロックです。エンティティへの命中をキャンセルすると、飛翔体はそのまま飛び続け、同じエンティティには二度と当たりません。ブロックへの命中をキャンセルすると、ブロックは元のままです。投げたアイテム、火の玉、弾、唾は効果を出さずに消えます。矢、トライデント、浮きはキャンセルしてもそこで止まり、ロケット花火は飛び続けます。複数のエンティティに当たる矢は、相手ごとに発火します。ブロックの上にある浮きや、ブロックに押し付けられたロケット花火は毎ティック発火します。ワールドボーダーでは発火しません。ハンドラーがワールドに加えた変更は、命中の後に反映されます。
+
+`"portal_use"` は、プレイヤーやその他のエンティティがネザーポータル、エンドポータル、エンドゲートウェイを通る直前、またはプレイヤーがスペクテイターとしてクリックしたときに 1 回発火します。出口が作られる前なので、キャンセルすれば新しいポータル、エンドの足場、ゲートウェイの出口は残りません。歩いて入ってキャンセルされたプレイヤーがもう一度試すには、ポータルから出て 10 ティック待つ必要があります。その他のエンティティは 300 ティック、ボート、トロッコ、プレイヤーが乗っているモブは 10 ティック、飛翔体は 2 ティック、ポータルの外にいる必要があります。エンティティに乗っているものは、プレイヤーも含め、個別のイベントなしで一緒に移動します。プレイヤーを別の場所へ送るには、キャンセルして `player_teleport` を呼びます。これで移動は終わります。その他のエンティティでは、キャンセルして `entity_teleport` を呼びます。正確な出口が必要なら、原因が `portal` の `"player_teleport"` を使ってください。エンドクレジットと、ゲームルール `allow_entering_nether_using_portals` が止める移動では発火しません。
+
+命中とエンティティの移動のイベントは、サーバーのスレッドで 1 つずつ発火します。同じリージョンの中では、エンティティのティック順に発火します。リージョン間の順序には依存しないでください。
 
 `"effect_apply"` は消費アイテム、スプラッシュポーション、効果の雲（残留ポーションを含む）、プレイヤーやモブに命中した効果付きの矢について、対象ごとに効果 1 つにつき 1 回発火します。`cause` は `drink`、`consume`、`splash`、`cloud`、`arrow` のいずれかです。`minecraft:swiftness`、`minecraft:long_swiftness`、`minecraft:strong_swiftness` は `potion` で区別できます。カスタム効果だけの場合は元のポーションがないこともあります。`cloud` の場合、`cloud_uuid` は雲を示し、所有者が分かる場合は `source_uuid` が所有者を示します。同じ雲によるボーナスを 1 回に限るなら、雲、対象、効果を組にして記録してください。複数の雲が同じ所有者を持つことがあります。
 
@@ -539,4 +546,4 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 再読み込みが確定すると、`reason` が `reload` の`"plugin_disabled"`、続いて`"plugin_enabled"`が届きます。読み込みや置き換えが拒否された場合、有効化や再読み込みの通知は届きません。障害で無効になった場合、時間または燃料の上限超過は `budget`、パニックやエラーの戻り値は `faults` です。通知は失敗した呼び出しを抜けた後、次のティック、または再読み込みや停止の前に届きます。リスナーの障害による通知は現在の通知が終わるまで待ちます。最終停止は逆順で行い、まだ動作しているリスナーだけに `unload` を通知します。取り消し可能な引き継ぎではアンロードを通知しません。
 
-現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"entity_heal"`、`"explosion"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。サーバーはほかのイベントをまだ発火しません。
+現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"entity_death"`、`"entity_heal"`、`"explosion"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_drop"`、`"item_pickup"`、`"item_pickup_committed"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。サーバーはほかのイベントをまだ発火しません。

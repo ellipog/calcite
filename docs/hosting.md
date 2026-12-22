@@ -130,7 +130,7 @@ These tell clients nothing and apply from the new process's start: `allow-flight
 | --- | --- |
 | `network-compression-threshold` | Each keeps the threshold it was given |
 | `enforce-secure-profile` | Each keeps what its login said, and its chat is checked by that |
-| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `accepts-transfers` | Nothing: they're past their login |
+| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | Nothing: they're past their login |
 | `max-players` | Nobody connected is sent away |
 | `white-list`, `enforce-whitelist` | Nobody connected is sent away |
 | `gamemode`, `force-gamemode` | Nothing: they apply as players join |

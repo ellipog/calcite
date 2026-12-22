@@ -130,7 +130,7 @@ Estas não avisam nada aos clientes e valem a partir do início do novo processo
 | --- | --- |
 | `network-compression-threshold` | Cada um mantém o limite que recebeu |
 | `enforce-secure-profile` | Cada um mantém o que o login dele disse, e o chat dele é verificado por isso |
-| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `accepts-transfers` | Nada: eles já passaram do login |
+| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | Nada: eles já passaram do login |
 | `max-players` | Ninguém conectado é mandado embora |
 | `white-list`, `enforce-whitelist` | Ninguém conectado é mandado embora |
 | `gamemode`, `force-gamemode` | Nada: valem conforme os jogadores entram |

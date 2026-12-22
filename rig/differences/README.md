@@ -70,6 +70,7 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`own-commands.md`](own-commands.md) | identity | Game masters and owners get Calcite's own commands in their commands packet, after vanilla's |
 | [`own-version.md`](own-version.md) | identity | `/version` ends with a line for Calcite's build, after vanilla's lines |
 | [`pack-overlay-parent-dir.md`](pack-overlay-parent-dir.md) | exploit | Pack overlays reject `".."` as a directory name so folder packs cannot read outside their directory |
+| [`pending-connections-per-address.md`](pending-connections-per-address.md) | exploit | One address may have 32 connections open whose players haven't joined, and more are closed at once |
 | [`properties-on-windows.md`](properties-on-windows.md) | platform | server.properties ends its lines with `\n` on Windows, and its date names the zone by its offset there |
 | [`properties-range-percentage.md`](properties-range-percentage.md) | bug | A server.properties `entity-broadcast-range-percentage` that isn't a number is the default, instead of stopping the server |
 | [`properties-whitelist-default.md`](properties-whitelist-default.md) | feature | `white-list` in server.properties defaults to `false`, so fresh servers let players join without editing `whitelist.json` first |

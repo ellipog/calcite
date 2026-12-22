@@ -45,11 +45,28 @@ A call's changes take effect when it returns, and the players are sent them at t
 
 ## Dialogs
 
-Build a dialog with `calcite.kit.Dialog.notice`, `Dialog.confirmation`, or a `Dialog` with up to eight buttons and eight text fields. Pass `dialog.spec()` to `virtual_create(VIRTUAL_KIND_DIALOG, ...)` and call `virtual_show` for one player. Use `virtual_hide` before showing the same object to a different player. Updating a dialog replaces its whole spec.
+Build a dialog with `calcite.kit.Dialog.notice`, `Dialog.confirmation`, or a `Dialog` with up to eight buttons. Pass `dialog.spec()` to `virtual_create(VIRTUAL_KIND_DIALOG, ...)` and call `virtual_show` for one player. Use `virtual_hide` before showing the same object to a different player. Updating a dialog replaces its whole spec.
 
-The title and every label are 1 to 1024 bytes of plain text. `kind` is `notice` (one button), `confirmation` (two) or `multi_action`. `fields` maps each field's name (1 to 32 lowercase letters, digits and `_`) to its label, and an answer in one is at most 32 characters.
+The title and every label are 1 to 1024 bytes of plain text. `kind` is `notice` (one button), `confirmation` (two) or `multi_action`.
 
-Add a handler `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` and include its part in `@plugin`. The answer gives the object, the player, a zero-based button index, and untrusted field values. A newer dialog replaces the previous one; each showing accepts at most one answer. Reload invalidates the old showing, and dialogs do not survive hot restart.
+A dialog has up to 16 inputs, shown in the order they're added:
+
+| Method | Input | In the answer |
+| --- | --- | --- |
+| `text(name, label, max_length: 32, lines: 1, initial: "")` | A text box. | Its text, in `fields`. |
+| `checkbox(name, label, initial: false)` | A checkbox. | Whether it's ticked, in `flags`. |
+| `choice(name, label, options, initial: "")` | A button that switches between up to 64 options. `options` maps each option's ID to its label. It starts on `initial`, or on the first option. | The chosen ID, in `fields`. |
+| `number(name, label, start, end, step: 0.0, initial: none)` | A slider from `start` to `end`. It starts on `initial`, or on `start`, and with a `step` it only stops at whole steps from there. | Its number, in `numbers`. |
+
+Names and option IDs are 1 to 32 lowercase letters, digits and `_`, and two inputs can't have the same name. A text box has up to 64 lines, and the text boxes of one dialog hold up to 8192 characters together. In a box of several lines, wrapped text counts as lines too, about 32 characters each, and an `initial` text that needs more lines than the box has leaves it empty. `fields` is a shorter way to add up to eight text boxes of 32 characters: it maps each name to its label, and they come before the other inputs.
+
+A slider's `start` is below its `end`, `initial` is between them, and `step` is no larger than the distance between them. The slider stops on `end` only if that's a whole number of steps away.
+
+`paragraph(text)` and `item(stack, description: "", tooltip: true, decorations: true)` add up to 16 texts and items under the message. `stack` is what `item_make` returns, `description` is shown beside it, and `decorations` is its count and damage bar.
+
+A plugin that writes the spec's NBT itself gives `inputs`, a list of compounds with `kind` (`text`, `checkbox`, `choice` or `number`), `name`, `label` and the arguments above by the same names, where `options` is a list of `{id, label}`. `body` is a list of `{text}` and `{item, description, tooltip, decorations}`. `max_length` and `lines` are ints, a slider's values floats, and what's on or off bytes. A server from before `inputs` and `body` were added returns `bad_argument` for a spec with either of them, and its API version doesn't tell it apart.
+
+Add a handler `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` and include its part in `@plugin`. The answer gives the object, the player, a zero-based button index and the values by input name. The values come from the client, so don't trust the text in them: it can have characters nobody can type in the box, such as `§`. An answer the dialog can't have given, such as one with an option it doesn't have or a text that's too long, never reaches the plugin. A newer dialog replaces the previous one; each showing accepts at most one answer. Reload invalidates the old showing, and dialogs do not survive hot restart.
 
 `/nick` asks for a nickname and shows it before the player's name:
 
@@ -88,6 +105,20 @@ pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
     }
     try ctx.player_set_prefix(answer.player, if clean.is_empty() { String() } else { "[{clean}] " })
 }
+```
+
+This form asks for a colour and a number:
+
+```calx
+var form = Dialog { title: "Order wool", buttons: ["Order", "Cancel"] }
+let wool = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:white_wool")
+try form.item(try ctx.item_make(wool, 1, []), description: "Sheared today")
+var colours = LinkedMap<String, String>()
+colours.insert("white", "White")
+colours.insert("red", "Red")
+form.choice("colour", "Colour", colours)
+form.number("count", "How many", 1.0, 64.0, step: 1.0)
+form.checkbox("gift", "Wrap it")
 ```
 
 ## Camera and border
