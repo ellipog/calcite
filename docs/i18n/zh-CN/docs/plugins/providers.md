@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:, ops:, stages:)` 用于 `fn(ctx, op: u32, input: List<u8>) -> List<u8>`，该函数也可以以 `AbiError` 失败。`op` 是下表中的操作 ID，`input` 是其余的输入。`target` 是声明覆盖的范围，如 `minecraft:overworld`，默认为 `*`，即全部。`replace: true` 表示替换该系统。不带它的声明是包装，包装在该系统之前运行，并用 `provider_call_next` 把每项操作传下去。`"permissions"` 和 `"auth"` 不接受包装，`"worldgen"` 只对 `stages:` 中指定的区块阶段接受包装，见[世界生成](worldgen.md)。不允许的包装会失败，插件因此无法加载。`ops:` 把 `"combat"` 或 `"block_rules"` 声明限制在部分操作上，见[战斗](#combat)。
+`@override("name", target:, replace:, priority:, ops:, stages:)` 用于 `fn(ctx, op: u32, input: List<u8>) -> List<u8>`，该函数也可以以 `AbiError` 失败。`op` 是下表中的操作 ID，`input` 是其余的输入。`target` 是声明覆盖的范围，如 `minecraft:overworld`，默认为 `*`，即全部。`replace: true` 表示替换该系统。不带它的声明是包装，包装在该系统之前运行，并用 `provider_call_next` 把每项操作传下去。`"permissions"` 和 `"auth"` 不接受包装，`"worldgen"` 只对 `stages:` 中指定的区块阶段接受包装，见[世界生成](worldgen.md)。不允许的包装会失败，插件因此无法加载。`ops:` 把 `"combat"`、`"block_rules"`、`"fluid_rules"`、`"pathfinding"`、`"spawning"` 或 `"trades"` 声明限制在部分操作上，见[战斗](#combat)。
 
 声明提供者需要 `providers` 能力。设为 `require-trusted-plugins=true` 时，管理员必须信任该插件或授予该能力：
 
@@ -60,7 +60,7 @@ permissions = "ranks"
 | `worldgen_claim(target, mode, priority, stages)` | 声明。包装或替换掩码 `stages` 中的世界生成阶段。`@override` 上的 `stages:` 会替你完成。 | 见[世界生成](worldgen.md#when-it-runs)。 |
 | `provider_call_next(provider, input)` | 下一层以 `input` 运行当前操作的输出。`provider` 是本次调用所针对的声明。见[包装](#wraps)。 | 在该声明自己的调用之外调用，在 `"mob_ai"` 的 `goal` 调用中调用，或在同一个操作中第二次调用，返回 `wrong_phase`。在 `"mob_ai"` 和 `"block_rules"` 操作中，`provider_call_next` 和 `provider_call_vanilla` 各可运行一次。在其他提供者的操作中，两者只能运行其中一个，且只能运行一次。在调用中指定的不是它自己的声明，或下一层的插件已被禁用，返回 `stale_handle`。`"permissions"`、`"auth"` 或存储声明返回 `unsupported`。输入不是该操作的完整输入时返回 `bad_layout`。`"pathfinding"`、`"spawning"`、`"trades"` 和 `"worldgen"` 只接受该操作自己的输入，且不得修改。超过深度上限返回 `denied`。按[包装](#wraps)所述返回 `budget_exceeded` 或 `service_failed`，以及下一层自己的错误。 |
 | `provider_call_vanilla(provider, input)` | 原版对当前操作的输出，跳过链中其余的层。 | 与 `provider_call_next` 相同，但没有来自下一层的错误。 |
-| `provider_claim_ops(provider, ops)` | 无。按[战斗](#combat)所述，把 `"combat"`、`"block_rules"`、`"fluid_rules"`、`"pathfinding"`、`"spawning"`、`"trades"` 或 `"worldgen"` 声明限制在 `ops` 指定的操作上，每个操作为 `1 << op`。对于方块规则以及战斗的操作 0 到 3，`@override` 上的 `ops:` 会替你调用它。对于战斗的 `shield` 和 `sweep` 以及其他提供者，请自行调用。 | 其他提供者的声明返回 `unsupported`。不是声明的句柄返回 `bad_handle`。0 或该提供者没有的操作位返回 `bad_argument`。其他插件的声明返回 `stale_handle`。加载之后调用返回 `wrong_phase`。 |
+| `provider_claim_ops(provider, ops)` | 无。按[战斗](#combat)所述，把 `"combat"`、`"block_rules"`、`"fluid_rules"`、`"pathfinding"`、`"spawning"`、`"trades"` 或 `"worldgen"` 声明限制在 `ops` 指定的操作上，每个操作为 `1 << op`。`@override` 上的 `ops:` 会替你调用它，只有 `"worldgen"` 需要自行调用。 | 其他提供者的声明返回 `unsupported`。不是声明的句柄返回 `bad_handle`。0 或该提供者没有的操作位返回 `bad_argument`。其他插件的声明返回 `stale_handle`。加载之后调用返回 `wrong_phase`。 |
 | `permission_invalidate()` | 无。所有缓存的权限答复失效，在线玩家会收到新的命令树。在玩家的等级变化后调用。 | 除非本插件是正在使用的权限提供者，否则返回 `denied`；在权限检查期间调用也返回 `denied`。 |
 | `goal_remove(target, selector, goal, priority)` | 无。按[生物 goal](#mob-goals) 所述，从某种生物的 goal 中移除一个 goal。 | 没有 `providers` 时返回 `missing_capability`。没有任何原版 goal 使用的名字返回 `not_found`。不由 goal 驱动的生物类型（如村民）返回 `unsupported`。0 和 1 以外的选择器、`*` 或不是命名空间 ID 的目标、小于 -1 的优先级，返回 `bad_argument`。已被之前的修改覆盖的 goal 返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `goal_move(target, selector, goal, priority, to)` | 无。把该 goal 的优先级改为 `to`。 | 与 `goal_remove` 相同，另外小于 0 的 `to` 返回 `bad_argument`。 |
@@ -388,7 +388,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 `random_tick`（操作 1）接收 `BlockTickCall`，返回相同的 `BlockRuleAnswer`。只有原本就会收到随机刻的状态才会触发此操作。对于自定义方块，只有 `vanilla` 会执行模板逻辑，再执行 `random_tick` 回调。流体仍会根据随机刻命中时的状态单独执行自己的随机刻。
 
-`redstone_power`（操作 2）在世界读取被声明方块的弱信号或直接信号时运行。输入为 `BlockPowerCall`，其中 `face` 是从读取方指向方块的原版方向，`direct` 为 0 表示弱信号、1 表示直接信号。返回一个 0 到 15 的小端 `i32`。声明不会改变方块是否是信号源或导体，也不会在世界生成时运行。只声明此操作时，在加载时用掩码 4 调用 `provider_claim_ops`。
+`redstone_power`（操作 2）在世界读取被声明方块的弱信号或直接信号时运行。输入为 `BlockPowerCall`，其中 `face` 是从读取方指向方块的原版方向，`direct` 为 0 表示弱信号、1 表示直接信号。返回一个 0 到 15 的小端 `i32`。声明不会改变方块是否是信号源或导体，也不会在世界生成时运行。只声明此操作时，传入 `ops: 4`，或在加载时用掩码 4 调用 `provider_claim_ops`。
 
 [提供者参考](../../../../../docs/plugins/api/providers.md#block_rules)给出了每个操作的输入和输出字节。
 

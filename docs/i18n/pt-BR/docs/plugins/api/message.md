@@ -11,7 +11,7 @@ Mensagens entre instâncias do mesmo plugin e para outros plugins, entregues na 
 
 ## message_send
 
-Envia uma mensagem para uma das instâncias do próprio plugin, entregue na barreira. A partir de uma chamada de rede, ela sai quando a chamada retorna com sucesso, então um handler de payload pode passar trabalho para a região onde está o seu jogador.
+Envia uma mensagem para uma das instâncias do próprio plugin, entregue na barreira. O sucesso da chamada significa que a mensagem foi aceita, não que chegou: o alvo ainda pode sumir antes disso. A partir de uma chamada de rede, ela sai quando a chamada retorna com sucesso, então um handler de payload pode passar trabalho para a região onde está o seu jogador.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -27,7 +27,7 @@ int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uin
 | `key` | `u64` | O identificador do destino, ou 0 para a instância global. |
 | `channel` | `u32` | O canal que o `on_call` do destinatário recebe. |
 | `payload` | `bytes` | A carga útil codificada pelo plugin. |
-| `flags` | `u32` | Bits: 1 guarda a mensagem para um jogador offline até ele entrar; 2 carrega o chunk de destino se ele não estiver carregado. |
+| `flags` | `u32` | Bits: 1 guarda a mensagem para um jogador offline até ele entrar; 2 a guarda para um chunk que não está carregado e carrega o chunk. |
 
 Retorna 0 se a operação for bem-sucedida.
 

@@ -953,3 +953,128 @@ int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64
 | `rows` | `bytes` | 最大 8 個の minecraft 効果 ID を 0～255 の Int 増幅値に対応付ける NBT 複合タグ。空の複合タグで解除します。対応する効果（speed, haste, strength, jump_boost, resistance, fire_resistance, water_breathing, night_vision, slow_falling, dolphins_grace）。 |
 
 成功時は 0 を返します。
+
+## player_mining_views
+
+このリージョンで接続中のプレイヤー 1 人について、最近の採掘の観測記録を最大 32 件読み取ります。送信キューの記録から受信、視認、意図は確認できません。未対応の観測や欠落は不明として扱います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 253 | 1.9 | region | `mining_observer` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンで接続中のプレイヤー。 |
+| `after` | `i64` | この連番の次から読み取ります。最初は 0 を指定します。負の値は無効です。 |
+
+結果: `bytes`. セッション、ワールド、カーソル、欠落フラグ、順序付きの記録を含む無名の NBT コンパウンドです。各フィールドはイベントガイドに記載されています。
+
+## mining_visibility_settings
+
+ワールドのシードやおとりの鍵を公開せず、鉱石の表示設定を取得します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 254 | 1.9 | global, region | `mining_observer` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. 設定を含む無名の NBT コンパウンドです。
+
+## mining_visibility_stats
+
+プレイヤーの識別情報や座標を含まない鉱石表示の集計値を取得します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 255 | 1.9 | global, region | `mining_observer` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. 集計値を含む無名の NBT コンパウンドです。
+
+## player_visibility_profile
+
+この地域のプレイヤーの視界設定と適用可能な制限を読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 256 | 1.9 | region | `visibility_control` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 現在のプレイヤーセッション。 |
+
+結果: `bytes`. ワールド、リビジョン、設定、残りティック数、光線、おとり、厳格モードの可否を含む無名の NBT 複合タグ。
+
+## player_set_visibility_profile
+
+`player_visibility_profile` が返したリビジョンを使って、一時的なより厳しい設定をキューに入れます。更新や解除ができるのは、それを所有するプラグインだけです。管理者のワールド設定が下限のままです。次のフレームで読み直して確認してください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 257 | 1.9 | region | `visibility_control` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 現在のプレイヤーセッション。 |
+| `revision` | `i64` | 現在のワールドのリビジョン。不一致は conflict を返します。 |
+| `profile` | [`enum:VisibilityProfile`](types.md#visibilityprofile) | `ordinary` は自分のリースを解除します。このサーバーにない値は `bad_argument`、`hide-ores-raycast` なしの `strict_rays` は `unsupported` を返します。 |
+| `ticks` | `i32` | リースの長さ。1 から 1200 サーバーティック、解除時は 0。 |
+
+成功時は 0 を返します。
+
+## player_set_time
+
+呼び出しが成功すると、1人のプレイヤーに、今いるワールドの既定の時計でそのプレイヤーだけの時刻を見せます。サーバーやほかのプレイヤーには何も変わりません。もう一度設定するか、プレイヤーが退出するか、サーバーが再起動するか、プラグインが停止または再読み込みされるまで続きます。2つのプラグインが設定した場合は、後のものが有効です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 265 | 1.11 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `mode` | `i32` | 0 はワールドの時刻、1 は `ticks` で固定、2 はワールドの時刻より `ticks` 進めます。 |
+| `ticks` | `i32` | 時計のティック。1日は 24,000 です。0 未満はモード 2 でのみ使えます。モード 0 では無視されます。 |
+
+成功時は 0 を返します。
+
+## player_set_weather
+
+呼び出しが成功すると、天気のあるワールドで、1人のプレイヤーにそのプレイヤーだけの天気を見せます。サーバーやほかのプレイヤーには何も変わらず、雷は落ちるところに落ちます。`player_set_time` と同じだけ続きます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 266 | 1.11 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `weather` | `i32` | 0 は晴れ、1 は雨、2 は雷雨、-1 はワールドの天気です。 |
+
+成功時は 0 を返します。

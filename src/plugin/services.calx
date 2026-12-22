@@ -552,18 +552,31 @@ impl Scheduler {
 
     /// Drops the tasks that follow `follows`, as it goes away.
     pub fn drop_owner(mut self, follows: Follows) {
+        var one = Set<Follows>()
+        one.insert(follows.copy())
+        self.drop_owners(one)
+    }
+
+    /// `drop_owner` for each of `follows`, in one pass.
+    pub fn drop_owners(mut self, follows: Set<Follows>) {
         for q in mut self.regions.values() {
-            q.pending.retain(|item| item.1.follows != follows)
+            q.pending.retain(|item| not follows.contains(item.1.follows))
         }
         var gone = List<u64>()
         for (id, t) in self.tasks {
-            if t.follows == follows {
+            if follows.contains(t.follows) {
                 gone.push(id)
             }
         }
         for id in gone {
             _ = self.tasks.remove(id)
         }
+    }
+
+    /// What the task `id` follows, or none where there's no such task.
+    pub fn follows(self, id: u64) -> Follows? {
+        let t = self.tasks.find(id) else return none
+        return some(t.follows.copy())
     }
 
     /// After a hot restart, `plugin`'s load scheduled again a task it carried over, as `@every`
@@ -695,6 +708,13 @@ pub enum Place {
 pub interface Finder {
     /// Where `target` is now.
     fn place_of(self, target: Target) -> Place
+}
+
+/// The chunk `m` is for, where its sender asked for it to be loaded.
+pub fn loading_chunk(m: Message) -> (String, i32, i32)? {
+    let Target.Chunk(w, x, z) = m.target else return none
+    if m.flags & LOAD_CHUNK == 0 { return none }
+    return some((w.copy(), x, z))
 }
 
 /// A message handed over at the barrier: where it goes, the sender's ID, and the message.
@@ -844,9 +864,26 @@ impl Post {
         return mail
     }
 
-    // A player can disconnect between routing and the receiving region's next packet phase.
-    pub fn offline(mut self, d: own Delivery) {
-        self.retain(d.from, d.message, KEEP_OFFLINE)
+    /// Takes back a message whose player left, chunk unloaded or entity went between routing and
+    /// the receiving region's next packet phase, kept or dropped as the barrier would have.
+    pub fn missed(mut self, d: own Delivery) {
+        let flag = match d.message.target {
+            Target.Player(_) => KEEP_OFFLINE,
+            Target.Chunk(_, _, _) => LOAD_CHUNK,
+            _ => 0,
+        }
+        self.retain(d.from, d.message, flag)
+    }
+
+    /// Where the global phase's messages go that the next `deliver` routes, those kept first: the
+    /// world phase delivers them as soon as they're routed.
+    pub fn global_targets(self) -> List<Target> {
+        var out = List<Target>()
+        for (from, m) in self.kept {
+            if from == none { out.push(m.target.copy()) }
+        }
+        for m in self.global { out.push(m.target.copy()) }
+        return out
     }
 
     fn retain(mut self, from: u32?, m: own Message, flag: u32) {
@@ -871,14 +908,22 @@ impl Post {
     /// The chunks kept messages wait on, which the host loads for them (`region_at(load: true)`).
     pub fn chunks_to_load(self) -> List<(String, i32, i32)> {
         var out = List<(String, i32, i32)>()
+        var seen = Set<(String, i32, i32)>()
         for (_, m) in self.kept {
-            if let Target.Chunk(w, x, z) = m.target {
-                if m.flags & LOAD_CHUNK != 0 and not out.contains((w.copy(), x, z)) {
-                    out.push((w.copy(), x, z))
-                }
-            }
+            let at = loading_chunk(m) else continue
+            if seen.contains(at) { continue }
+            seen.insert(at.copy())
+            out.push(at)
         }
         return out
+    }
+
+    /// Whether there are any.
+    pub fn waits_for_chunks(self) -> bool {
+        for (_, m) in self.kept {
+            if loading_chunk(m) != none { return true }
+        }
+        return false
     }
 
     /// Drops the messages `plugin` sent since `saved`, a copy of this post from before, as a

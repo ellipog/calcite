@@ -226,7 +226,7 @@ Claims the selected stages for a whole generator. Vanilla is never made for them
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 268 | 1.13 | global, load phase only | `providers` | `worldgen` | version-resilient |
+| 270 | 1.15 | global, load phase only | `providers` | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
@@ -248,7 +248,7 @@ The generator settings the running claim works with. In a world that already has
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 269 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 271 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -262,7 +262,7 @@ A block of the chunk being generated, with this call's own section and block wri
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 270 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 272 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -280,7 +280,7 @@ Sets a block in the chunk being decorated or one of the eight chunks around it, 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 271 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 273 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -300,7 +300,7 @@ A whole section, as `worldgen_block_get` reads blocks. In `features`, the eight 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 272 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 274 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -320,7 +320,7 @@ Schedules a block or fluid tick, which runs once the chunk is loaded in the worl
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 273 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 275 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
@@ -340,7 +340,7 @@ Places a placed feature, or a feature if there's no placed feature with that ID,
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 274 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 276 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
@@ -360,7 +360,7 @@ Places a structure template, in `features` only, after the call returns and in o
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 275 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 277 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
@@ -384,7 +384,7 @@ Runs parts of vanilla's own work over the result of the call. `structures` and `
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 276 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 278 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
@@ -402,7 +402,7 @@ Asks for a structure to start in the chunk, in `structure_starts` only. Vanilla 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 279 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, uint32_t any_biome);
@@ -421,7 +421,7 @@ The biome vanilla's generator for the dimension has at a block, anywhere in the 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 280 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -439,7 +439,7 @@ The climate vanilla's generator for the dimension has at a block, anywhere in th
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 281 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -457,7 +457,7 @@ The height of vanilla's base terrain in a column, anywhere in the world, before 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 282 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -477,7 +477,7 @@ The blocks of vanilla's base terrain in a column, anywhere in the world, before 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 283 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -496,7 +496,7 @@ The sea level of vanilla's generator for the dimension.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 284 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
@@ -510,7 +510,7 @@ Keeps data of this plugin's with the chunk being generated. Later stages read it
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 285 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
@@ -529,7 +529,7 @@ Reads data an earlier stage or this call kept with a chunk. In `features`, the e
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 286 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -549,7 +549,7 @@ Bytes that any generation worker kept with `worldgen_cache_put` for this claim a
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 287 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -567,7 +567,7 @@ Shares bytes with every generation worker of this claim and world until they're 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.13 | worldgen | none | `worldgen` | version-resilient |
+| 288 | 1.15 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);

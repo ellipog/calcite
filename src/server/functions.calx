@@ -19,8 +19,9 @@ import nbt.snbt.{from_units, units_of}
 import pack.resources.{Resource, Resources}
 import registry.tags.{TagFiles, read_tag_files}
 import registry.registry.{Registry}
+import registry.validation.{LootGiven, check_given}
 import resources.identifier.{Identifier}
-import server.commands.{ExecuteEnd, Failure, ItemAction, ItemFrom, LootSource, Parsed, parse_in}
+import server.commands.{ExecuteEnd, Failure, ItemAction, ItemFrom, LootSource, Parsed, parse_line}
 import server.log.{Entry}
 import std.text.utf8.{decode_lossy}
 import world.digging.{kept_mixed, stamped_kept}
@@ -124,7 +125,10 @@ pub enum FunctionLine {
 /// can't be, the exception vanilla's `fromLines` throws as Java writes it, its class then its
 /// message; a failure's message is in `lang`. `reading` is which reading of the files this is,
 /// which the loot tables and item modifiers its commands give whole are decoded in (CAL-665).
-pub fn read_function(id: Identifier, text: String, t: Tree, types: Registry, level: i32, lang: Language, reading: i64) -> Function ! String {
+/// Each command's loot arguments are checked as the `CommandParser` made for its line is closed,
+/// which it is once the command's read or can't be, what's wrong with them logged in `logs`; one
+/// with an error ends the reading there (CAL-2686).
+pub fn read_function(id: Identifier, text: String, t: Tree, types: Registry, level: i32, lang: Language, reading: i64, logs: mut List<Entry>) -> Function ! String {
     let lines = file_lines(text)
     var out = Function { id: id.copy(), lines: List<Parsed>(), template: List<FunctionLine>(), parameters: List<String>() }
     var i: usize = 0
@@ -181,16 +185,22 @@ pub fn read_function(id: Identifier, text: String, t: Tree, types: Registry, lev
             out.template.push(FunctionLine.Macro(segments, places))
             continue
         }
-        match parse_in(t, line.copy(), level, types) {
-            ok(read) => {
-                let stamp = (i64(string_hash(id.to_string())) << 24) | i64.wrap(number)
-                let p = stamped(read, stamp, kept_mixed(reading, stamp))
-                out.template.push(FunctionLine.Plain(p.copy(), line.copy()))
-                out.lines.push(p)
-                out.texts.push(line.copy())
+        var given = List<LootGiven>()
+        let parsed = match parse_line(t, line.copy(), level, types, mut given) {
+            ok(read) => read,
+            err(f) => {
+                _ = given_wrong(id, given, t, mut logs)
+                fail "java.lang.IllegalArgumentException: Whilst parsing command on line {number}: {exception_message(f, lang)}"
             },
-            err(f) => fail "java.lang.IllegalArgumentException: Whilst parsing command on line {number}: {exception_message(f, lang)}",
         }
+        if let why = given_wrong(id, given, t, mut logs) {
+            fail "java.lang.IllegalStateException: {why}"
+        }
+        let stamp = (i64(string_hash(id.to_string())) << 24) | i64.wrap(number)
+        let p = stamped(parsed, stamp, kept_mixed(reading, stamp))
+        out.template.push(FunctionLine.Plain(p.copy(), line.copy()))
+        out.lines.push(p)
+        out.texts.push(line.copy())
     }
     // `FunctionBuilder.build`: a macro function keeps its template, a plain one its commands.
     if out.is_macro() {
@@ -200,6 +210,21 @@ pub fn read_function(id: Identifier, text: String, t: Tree, types: Registry, lev
         out.template.clear()
     }
     return out
+}
+
+// `CommandParser.close` (CAL-2686): the loot arguments it gave, `given`, checked, `validateAll`;
+// what's wrong logged, and with an error among it, what the `IllegalStateException` it throws says.
+fn given_wrong(id: Identifier, given: List<LootGiven>, t: Tree, logs: mut List<Entry>) -> String? {
+    if given.is_empty() {
+        return none
+    }
+    let codecs = t.loot else return none
+    let issues = check_given(given, codecs.value.registries, false) else return none
+    logs.push(Entry.warn("Found validation issues in '{id.to_string()}': {issues.tree}"))
+    if not issues.fatal {
+        return none
+    }
+    return some("Failed to validate function '{id.to_string()}': {issues.report}")
 }
 
 /// Whether `stamped` needs to rewrite any item or loot/modifier entry in `p`.
@@ -276,7 +301,9 @@ pub enum Unmade {
 /// read with the reading they were read in, so the items and loot they make share their
 /// predicates as its commands decoded once do; else the least lately used is let go,
 /// `removeFirst`, before the lines are read with `fresh`, and the instance is kept once they read.
-pub fn instantiate(f: mut Function, arguments: Tag, t: Tree, types: Registry, level: i32, lang: Language, fresh: i64) -> Function ! Unmade {
+/// The macro lines' loot arguments are checked as a file's are, `read_function`, an error thrown
+/// (CAL-2686).
+pub fn instantiate(f: mut Function, arguments: Tag, t: Tree, types: Registry, level: i32, lang: Language, fresh: i64, logs: mut List<Entry>) -> Function ! Unmade {
     let id = Component.literal(f.id.to_string())
     let Tag.Compound(given) = arguments else fail Unmade.Failed(Component.translatable("commands.function.error.missing_arguments", [id]))
     var values = List<String>()
@@ -303,6 +330,28 @@ pub fn instantiate(f: mut Function, arguments: Tag, t: Tree, types: Registry, le
     if not cached and f.instances.len() >= MACRO_CACHE {
         _ = f.instances.remove(0)
     }
+    var found = List<LootGiven>()
+    let out = match instance_of(f, values, value_units, t, types, level, lang, reading, mut found) {
+        ok(made) => made,
+        err(e) => {
+            _ = given_wrong(f.id, found, t, mut logs)
+            fail e
+        },
+    }
+    // One kept was checked as it was first made.
+    if not cached {
+        if let why = given_wrong(f.id, found, t, mut logs) {
+            fail Unmade.Threw(why)
+        }
+        f.instances.push((values, reading))
+    }
+    return out
+}
+
+// `substituteAndParse`, but for the loot arguments' check, `instantiate`'s: the macro function
+// `f` with each parameter's value, its macro lines read with `reading`.
+fn instance_of(f: Function, values: List<String>, value_units: List<usize>, t: Tree, types: Registry, level: i32, lang: Language, reading: i64, found: mut List<LootGiven>) -> Function ! Unmade {
+    let id = Component.literal(f.id.to_string())
     let made_id = Identifier { namespace: f.id.namespace.copy(), path: "{f.id.path}/{names_hash(f.parameters)}" }
     var out = Function { id: made_id, lines: List<Parsed>(), template: List<FunctionLine>(), parameters: List<String>() }
     for i in 0..f.template.len() {
@@ -325,7 +374,7 @@ pub fn instantiate(f: mut Function, arguments: Tag, t: Tree, types: Registry, le
                     length += units_of(segments[segments.len() - 1]).len()
                 }
                 try made_too_long(command, length)
-                match parse_in(t, command.copy(), level, types) {
+                match parse_line(t, command.copy(), level, types, mut found) {
                     ok(p) => {
                         // Stamped apart from a file's lines, whose stamps are under 2^55.
                         let at = kept_mixed(reading, i64.wrap(i))
@@ -336,9 +385,6 @@ pub fn instantiate(f: mut Function, arguments: Tag, t: Tree, types: Registry, le
                 }
             },
         }
-    }
-    if not cached {
-        f.instances.push((values, reading))
     }
     return out
 }

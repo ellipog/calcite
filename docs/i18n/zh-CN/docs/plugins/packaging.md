@@ -108,7 +108,7 @@ Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一�
 
 启动服务端。默认情况下，未列入信任列表的包如果带有 `plugin.wasm` 就运行它，否则运行原生库。启用 `require-trusted-plugins=true` 时，若要允许运行原生库，请将清单中的 ID 加入 `trusted-plugins`，或通过 `wasm-plugins` 选择 WASM 构建。`trusted-source-plugins` 只允许在本地以 `--safe-only` 从源码构建。见 [calcite.properties](../guide/configuration.md#plugins)。
 
-原生代码没有沙箱隔离，打开库文件时就可能开始执行。默认情况下，每个插件都会获得它申请的能力，无论是否列入信任列表。设为 `require-trusted-plugins=true` 时，`trusted-plugins` 会授予插件申请的除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mine_as_player` 和 `protect_mining` 外的全部能力。它信任的是 ID，而非特定文件。安装任何原生二进制文件之前都要先验证，替换文件时也一样。
+原生代码没有沙箱隔离，打开库文件时就可能开始执行。默认情况下，每个插件都会获得它申请的能力，无论是否列入信任列表。设为 `require-trusted-plugins=true` 时，`trusted-plugins` 会授予插件申请的除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 外的全部能力。它信任的是 ID，而非特定文件。安装任何原生二进制文件之前都要先验证，替换文件时也一样。
 
 ## 玩家头衔 {#player-ranks}
 

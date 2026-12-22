@@ -953,3 +953,128 @@ int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64
 | `rows` | `bytes` | NBT-compound med upp till åtta minecraft-effekt-id:n till Int-förstärkare (0 till 255). Tomt rensar. Stöder speed, haste, strength, jump_boost, resistance, fire_resistance, water_breathing, night_vision, slow_falling och dolphins_grace. |
 
 Returnerar 0 vid framgång.
+
+## player_mining_views
+
+Läser upp till 32 av de senaste observationerna för en ansluten spelare i den här regionen. Ett paket i kö bekräftar inte att det togs emot, att spelaren såg något eller vad spelaren avsåg. Uppgifter som saknas förblir okända.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 253 | 1.9 | region | `mining_observer` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Den anslutna spelaren i den här regionen. |
+| `after` | `i64` | Läs efter det här löpnumret. Börja på noll. Negativa värden är ogiltiga. |
+
+Resultat: `bytes`. Ett namnlöst NBT-compound med session, värld, markör, luckflagga och ordnade poster. Guiden för händelser beskriver fälten.
+
+## mining_visibility_settings
+
+Läser de aktiva inställningarna för malmsynlighet utan att röja världsfrön eller nycklar till lockbeten.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 254 | 1.9 | global, region | `mining_observer` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. Ett namnlöst NBT-compound med inställningarna.
+
+## mining_visibility_stats
+
+Läser samlade räknare för malmsynlighet, utan spelares identiteter eller positioner.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 255 | 1.9 | global, region | `mining_observer` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. Ett namnlöst NBT-compound med räknarna.
+
+## player_visibility_profile
+
+Läser den aktuella synlighetsprofilen och vilka begränsningar som stöds för en spelare i den här regionen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 256 | 1.9 | region | `visibility_control` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelarens aktuella session. |
+
+Resultat: `bytes`. Namnlös NBT med värld, revision, profil, återstående tickar, inställningar för strålar och lockbeten, och om strikta strålar är tillgängliga.
+
+## player_set_visibility_profile
+
+Ställer en tillfällig striktare profil i kö med revisionen från `player_visibility_profile`. Bara den plugin som äger profilen kan förnya eller ta bort den. Operatörens världsinställningar är fortfarande det lägsta skyddet. Läs tillbaka nästa bildruta för att bekräfta.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 257 | 1.9 | region | `visibility_control` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelarens aktuella session. |
+| `revision` | `i64` | Profilens revision i den aktuella världen. Stämmer den inte returneras `conflict`. |
+| `profile` | [`enum:VisibilityProfile`](types.md#visibilityprofile) | `ordinary` tar bort din egen profil. Ett värde som den här servern inte har ger `bad_argument`, och `strict_rays` utan `hide-ores-raycast` ger `unsupported`. |
+| `ticks` | `i32` | Hur länge profilen gäller, från 1 till 1200 servertickar, eller noll när den tas bort. |
+
+Returnerar 0 vid framgång.
+
+## player_set_time
+
+Visar en spelare en egen tid på dygnet, på standardklockan i den värld spelaren är i, efter ett lyckat anrop. Inget ändras för servern eller någon annan. Det varar tills tiden sätts igen, spelaren lämnar, servern startar om eller pluginen stoppas eller laddas om. Sätter två plugins den gäller den sista.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 265 | 1.11 | region | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `mode` | `i32` | 0 för världens tid, 1 för att hålla den vid `ticks` eller 2 för `ticks` före världens. |
+| `ticks` | `i32` | Klockticks, 24 000 på ett dygn, under noll bara i läge 2. Ignoreras i läge 0. |
+
+Returnerar 0 vid framgång.
+
+## player_set_weather
+
+Visar en spelare ett eget väder, i världar som har väder, efter ett lyckat anrop. Inget ändras för servern eller någon annan, och blixten slår fortfarande ned där den gör. Det varar lika länge som `player_set_time`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 266 | 1.11 | region | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `weather` | `i32` | 0 klart, 1 regn, 2 åska eller -1 för världens. |
+
+Returnerar 0 vid framgång.

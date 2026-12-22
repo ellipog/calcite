@@ -12,6 +12,8 @@ import { projectMetadata } from '@/components/store/routes';
 import { Shop } from '@/components/store/shop';
 import { IssuedKey } from '@/components/store/studio/publishing';
 import { StudioNav } from '@/components/store/studio/shell';
+import { LOCALES } from '@/lib/i18n/config';
+import { getStoreDict } from '@/lib/i18n/store';
 import { STORE_EN } from '@/lib/i18n/store-en';
 import { session } from '@/lib/store/admin';
 import { catalogue, currentEvent, directory, featured, findProject, readEvent, readListings, readPublisher, readReleases, readShelves, type Get } from '@/lib/store/api';
@@ -62,6 +64,23 @@ test('Store images size original off-host assets and only eagerly load priority 
 	assert.match(render(false), /src="https:\/\/media\.example\.invalid\/media\/still\.png"/);
 	assert.match(render(true), /<img [^>]*loading="eager"/);
 	assert.match(render(true), /<img [^>]*fetchPriority="high"/i);
+});
+
+test('Store images skip the image optimizer when they are pixel art, and start with hard edges when stored scaled up', () => {
+	const url = `https://calcite-media.aaen.studio/media/${'a'.repeat(64)}.png`;
+	const render = (pixels?: number, sizes = '33vw') =>
+		renderToStaticMarkup(createElement(StoreImage, { image: { url, alt: '', width: 512, height: 512, pixels }, alt: '', sizes, style: { objectPosition: '30% 30%' } }));
+	assert.match(render(), /src="\/_next\/image\?/);
+	assert.match(render(), /srcSet="/i);
+	assert.doesNotMatch(render(), /image-rendering/);
+	for (const pixels of [16, 512]) {
+		assert.ok(render(pixels).includes(`src="${url}"`), render(pixels));
+		assert.doesNotMatch(render(pixels), /_next\/image|srcSet/i);
+	}
+	assert.match(render(16), /object-position:30% 30%;[^"]*image-rendering:pixelated/);
+	assert.doesNotMatch(render(512), /image-rendering/, 'art at its own size waits until its box is measured');
+	assert.ok(render(256, '115px').includes(`src="${url}"`), 'a fixed box that a 3x screen shows it larger in');
+	assert.match(render(512, '115px'), /src="\/_next\/image\?/, 'and one too small for that on any screen');
 });
 
 test('the project save control labels both states and exposes its pressed state', () => {
@@ -357,6 +376,8 @@ test('what the directory sends is checked before a page shows it', () => {
 	assert.equal(imageOf({ url: '/media/x.png', alt: 7, width: 2, height: 2 })?.alt, '');
 	assert.equal(imageOf({ url: '/media/x.png', alt: '', width: 2, height: 2, focus: 30 })?.focus, 30);
 	for (const bad of [101, -1, 50.5, '50', null]) assert.equal(imageOf({ url: '/media/x.png', alt: '', width: 2, height: 2, focus: bad })?.focus, undefined, String(bad));
+	assert.equal(imageOf({ url: '/media/x.png', alt: '', width: 2, height: 2, pixels: 1 })?.pixels, 1);
+	for (const none of [undefined, null, 0, -1, 1.5, '1']) assert.equal(imageOf({ url: '/media/x.png', alt: '', width: 2, height: 2, pixels: none })?.pixels, undefined, String(none));
 	assert.equal(objectPosition(0), '0% 0%');
 	assert.equal(objectPosition(), '50% 50%');
 	assert.equal(imageSrc('/media/x.png'), '/media/x.png');
@@ -664,6 +685,23 @@ test('a creator page shows the profile as text, with tabs only when there are bo
 	assert.match(empty, /No published plugins yet/);
 	assert.doesNotMatch(empty, /class="portfolio"/);
 	assert.doesNotMatch(empty, /class="verified"/);
-	assert.match(render([], { ...RECORD, verified: true }), /class="verified".*Verified/);
-	assert.doesNotMatch(render([], { ...RECORD, verified: true }), /Remove verification|>Verify</, 'no admin button before the session says admin');
+	const verified = render([], { ...RECORD, verified: true });
+	assert.match(verified, /<h1>Thimble Tram <svg class="verified" role="img"[^>]*><title>Verified<\/title>.*<\/h1>/);
+	assert.equal(verified.match(/Verified/g)?.length, 1, 'said once');
+	assert.doesNotMatch(verified, /Remove verification|>Verify</, 'no admin button before the session says admin');
+});
+
+test('the creators list marks who is verified, in every language', () => {
+	const { plugins, ports } = catalogueOf(NEWEST);
+	const creators = creatorsOf([...plugins, ...ports]);
+	assert.ok(creators.length > 1);
+	for (const locale of LOCALES) {
+		const d = getStoreDict(locale);
+		const store = { d, asOf: ymd(AS_OF), categories: [], names: {} };
+		const listed = creators.map((c, i) => ({ ...c, publisher: publisherOf({ ...RECORD, publisher: c.account, verified: i === 1 }) }));
+		const html = renderToStaticMarkup(createElement(StoreProvider, store, createElement(CreatorList, { creators: listed })));
+		const names = html.split('<h2>').slice(1);
+		assert.equal(names.length, creators.length);
+		names.forEach((name, i) => assert.equal(name.includes(`<title>${d.creators.verified}</title>`), i === 1, `${locale} ${i}`));
+	}
 });

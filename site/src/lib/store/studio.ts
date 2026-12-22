@@ -82,6 +82,8 @@ export interface MediaItem {
 	type: string;
 	width: number;
 	height: number;
+	/** How wide it is in pixels of its own when it's pixel art. */
+	pixels?: number | null;
 	size: number;
 	alt: string;
 	position: number;

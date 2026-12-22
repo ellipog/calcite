@@ -7,7 +7,7 @@ description: 唯一の定義 plugins/api/v1/calcite_v1.toml から生成した c
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-バージョン 1.13。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
+バージョン 1.15。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
 
 Calcite とプラグインの間の安定したフラットな ABI です。ネイティブプラグインは `calcite_v1_bind` に渡されたホストテーブルを使い、WASM プラグインは `calcite_v1` モジュールから同じ関数をインポートします。引数は単純な C と WASM の値に限られます。整数、浮動小数点数、64 ビットハンドル、コンテキストトークン、プラグイン自身のメモリを指すポインターと長さの組です。
 
@@ -175,6 +175,8 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `action_audit` | 23 | いいえ | 操作記録からブロックエンティティとインベントリのデータを読み、シミュレーションの前に採掘を拒否できます。`require-trusted-plugins=true` の場合は、信頼済みのプラグインにも明示的な許可が必要です。 |
 | `udp_listen` | 24 | いいえ | UDP データグラムを受信し、最近の送信元に返信します。`require-trusted-plugins=true` の場合は、信頼済みプラグインにも明示的な許可が必要です。 |
 | `mine_from_origin` | 25 | いいえ | `try_break_as_player` で通常のリーチ外でも最初に採掘したブロックから 16 ブロック以内を対象にできます。`mine_as_player` も必要です。`require-trusted-plugins=true` の場合は、信頼済みのプラグインでも、両方に明示的な許可が必要です。 |
+| `mining_observer` | 26 | いいえ | 採掘と周囲に表示されたブロックの履歴を件数を制限して読み取ります。厳格モードでは、信頼済みのプラグインにも明示的な許可が必要です。 |
+| `visibility_control` | 27 | いいえ | リージョン内のプレイヤー 1 人の視界制限を一時的に強化します。厳格モードでは、信頼済みのプラグインにも明示的な許可が必要です。 |
 
 ### 権限別インポート {#imports-by-capability}
 
@@ -184,7 +186,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | --- | --- |
 | `events` | `event_subscribe`, `event_lookup` |
 | `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
@@ -197,14 +199,17 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
 | `management_rpc` | `rpc_register` |
 | `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon` |
 | `mine_as_player` | `try_break_as_player`, `break_blocks_as_player`, `break_batch_result` |
+| `action_audit` | `world_changes_watch`, `world_changes_read` |
 | `udp_listen` | `async_udp_listen` |
+| `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
+| `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
 
 ## エクスポート {#exports}
 

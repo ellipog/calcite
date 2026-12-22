@@ -167,7 +167,8 @@ pub interface World {
 
 /// The server's players as the services see them at the start of a tick: each player's handle,
 /// UUID and operator level, in the one region the server runs as, and each world's handle and
-/// name. Entities and chunks aren't named to plugins yet, so their handles are stale.
+/// name. It has no entities or chunks: a call names those from what the server lent it
+/// (`ServiceHost.name_entity`), and the loader finds them for the barrier.
 pub struct Snapshot {
     pub players: List<(u64, Uuid, i32)> = []
     // Adopted connections still outside play are not visible to plugin calls.
@@ -235,6 +236,42 @@ impl Finder for Snapshot {
             Target.Entity(_) => Place.Gone,
             Target.Chunk(_, _, _) => Place.Unloaded,
         }
+    }
+}
+
+/// The entities and chunks that left the server's levels since the last barrier (CAL-2714).
+pub struct Departures {
+    /// Entities that went for good: killed, despawned or discarded.
+    pub destroyed: List<Uuid> = []
+    /// Entities taken out with their chunk, with the player they carried, or to another dimension.
+    pub entities: List<Uuid> = []
+    /// Full chunks that unloaded.
+    pub chunks: List<(String, i32, i32)> = []
+}
+
+impl Departures {
+    pub fn is_empty(self) -> bool {
+        return self.destroyed.is_empty() and self.entities.is_empty() and self.chunks.is_empty()
+    }
+}
+
+// How many ticks a session record or task may wait for its chunk or entity to load, where it isn't
+// here: a hot restart carried it, or it was made as its chunk was unloading.
+const ATTACH_WAIT: i64 = 600
+
+fn target_of_owner(owner: Owner) -> Target? {
+    return match owner {
+        Owner.Entity(id) => some(Target.Entity(id)),
+        Owner.Chunk(w, x, z) => some(Target.Chunk(w.copy(), x, z)),
+        _ => none,
+    }
+}
+
+fn here(finder: dyn Finder, owner: Owner) -> bool {
+    let target = target_of_owner(owner) else return true
+    return match finder.place_of(target) {
+        Place.Region(_) => true,
+        _ => false,
     }
 }
 
@@ -455,8 +492,21 @@ pub fn field_fits(ty: String, tag: Tag, opaque: bool = false) -> bool {
         "BlockPos" => opaque and field_fits(String("block_pos"), tag),
         "Vec3" => opaque and field_fits(String("vec3"), tag),
         "Uuid" => opaque and (if let Tag.IntArray(v) = tag { v.len() == 4 } else { false }),
+        "Place" => opaque and place_fits(tag),
         _ => opaque,
     }
+}
+
+// Whether `tag` is a `Place` as the SDK reads one: its world's name, 3 coordinates and 2 angles,
+// which it fills in where they're missing (CAL-2131).
+fn place_fits(tag: Tag) -> bool {
+    let Tag.Compound(m) = tag else return false
+    let world = m.find("world") else return false
+    let pos = m.find("pos") else return false
+    if world.id() != 8 or not field_fits(String("vec3"), pos) { return false }
+    let turn = m.find("rotation") else return true
+    let Tag.List(angles) = turn else return false
+    return angles.len() == 2 and angles.all(|a| a.id() == 5)
 }
 
 // Whether `payload` is a compound in network form holding each of `fields` once and nothing else.
@@ -570,6 +620,16 @@ pub struct ServiceHost {
     pub player_files: PlayerFileTape = PlayerFileTape {}
     files: DiskFiles
     world: dyn World
+    // The entity the call under way names, by its handle and UUID, set around each such call.
+    named: (u64, Uuid)? = none
+    // The entities and chunks with session records, tasks or loaded files, so the barrier looks
+    // at nothing on a server where none has any (CAL-2714); those attached since the last barrier;
+    // and those not here then, each with the tick it's let go at if it hasn't come.
+    attached: Set<Owner> = Set<Owner>()
+    fresh: List<Owner> = []
+    unseen: List<(Owner, i64)> = []
+    // A world went, and its entities may have gone with it untold.
+    recheck: bool = false
     chunks: List<(String, i32, i32)> = []
     chunk_handles: Map<(String, i32, i32), AbiHandle> = Map<(String, i32, i32), AbiHandle>()
     event_chunk_epoch: u32? = none
@@ -851,6 +911,7 @@ impl ServiceHost {
         self.plugins.insert(id.copy(), Plugin { folder: folder.copy(), config: config, granted: granted })
         let data = file_input(self.files, Owner.Global.file(id), mut tape)
         let loaded = self.store.load(data, id, Owner.Global)
+        if not self.files.replay { self.store.find_entities(self.files, id) }
         return problem ?? loaded
     }
 
@@ -1125,8 +1186,9 @@ impl ServiceHost {
         return none
     }
 
-    /// Loads what every plugin keeps for `owner`, as a player joins or a chunk loads: why a file
-    /// that's there didn't read, for each that didn't.
+    /// Loads what every plugin keeps for `owner`, as a player joins or a world opens: why a file
+    /// that's there didn't read, for each that didn't. An entity's or a chunk's is loaded as a
+    /// call first reaches it, `reach_saved`.
     pub fn joined(mut self, owner: Owner) -> List<String> {
         var tape = LiveInputs {}
         return self.joined_with_inputs(owner, mut tape)
@@ -1169,25 +1231,112 @@ impl ServiceHost {
     /// unloading: its session records and tasks are dropped, and its saved records unloaded once
     /// they're flushed.
     pub fn left(mut self, owner: Owner) {
-        self.store.end_session(owner)
-        self.pending.end_session(owner)
-        let follows = match owner {
-            Owner.Player(id) => some(Follows.Player(id)),
-            Owner.Entity(id) => some(Follows.Entity(id)),
-            Owner.Chunk(w, x, z) => some(Follows.Chunk(w.copy(), x, z)),
-            _ => none,
+        var gone = Set<Owner>()
+        gone.insert(owner.copy())
+        if let Owner.World(name) = owner {
+            for o in self.attached {
+                if let Owner.Chunk(w, _, _) = o {
+                    if w == name { gone.insert(o.copy()) }
+                }
+            }
+            self.recheck = not self.attached.is_empty()
         }
-        if let f = follows {
-            self.scheduler.drop_owner(f)
-        }
+        self.left_all(gone)
         if let Owner.Player(who) = owner { self.virtuals.left(who) }
-        var ids = List<String>()
-        for (id, _) in self.plugins {
-            ids.push(id.copy())
+    }
+
+    // `left` for each of `owners`, in one pass over the records and tasks.
+    fn left_all(mut self, owners: Set<Owner>) {
+        self.store.end_sessions(owners)
+        self.pending.end_sessions(owners)
+        var follows = Set<Follows>()
+        for owner in owners {
+            match owner {
+                Owner.Player(id) => follows.insert(Follows.Player(id)),
+                Owner.Entity(id) => follows.insert(Follows.Entity(id)),
+                Owner.Chunk(w, x, z) => follows.insert(Follows.Chunk(w.copy(), x, z)),
+                _ => {},
+            }
         }
-        for id in ids {
-            self.store.unload(id, owner)
+        if not follows.is_empty() { self.scheduler.drop_owners(follows) }
+        for owner in owners {
+            for (id, _) in self.plugins {
+                self.store.unload(id, owner)
+            }
+            self.attached.remove(owner)
         }
+    }
+
+    /// Notes that `owner` has a session record, a task or a loaded file, where it's an entity or a
+    /// chunk, so the barrier lets go of it once it's gone.
+    pub fn attach(mut self, owner: Owner) {
+        if target_of_owner(owner) == none or self.attached.contains(owner) { return }
+        self.attached.insert(owner.copy())
+        self.fresh.push(owner.copy())
+    }
+
+    /// Whether anything is kept on an entity or a chunk.
+    pub fn keeps_owners(self) -> bool {
+        return not self.attached.is_empty() or self.store.has_entities()
+    }
+
+    /// Lets go of the entities and chunks that went since the last barrier, those `gone` has that
+    /// `finder` doesn't find (CAL-2714). An entity that went for good takes its saved records with
+    /// it. One that only unloaded keeps those, as a chunk does, and loses the rest, and one that
+    /// changed dimension keeps everything, as it's here again with the same UUID.
+    pub fn settle_owners(mut self, finder: dyn Finder, gone: Departures) {
+        if self.attached.is_empty() and (gone.destroyed.is_empty() or not self.store.has_entities()) { return }
+        var leaving = Set<Owner>()
+        for id in gone.destroyed {
+            let owner = Owner.Entity(id)
+            let saved = self.store.knows_entity(id)
+            if not saved and not self.attached.contains(owner) { continue }
+            // One put back with the UUID it had is the same entity.
+            if here(finder, owner) { continue }
+            if saved { self.store.erase_entity(id) }
+            leaving.insert(owner)
+        }
+        for id in gone.entities {
+            let owner = Owner.Entity(id)
+            if self.attached.contains(owner) and not here(finder, owner) { leaving.insert(owner) }
+        }
+        for (w, x, z) in gone.chunks {
+            let owner = Owner.Chunk(w.copy(), x, z)
+            if self.attached.contains(owner) and not here(finder, owner) { leaving.insert(owner) }
+        }
+        if self.recheck {
+            self.recheck = false
+            for owner in self.attached {
+                if not self.awaited(owner) and not here(finder, owner) { leaving.insert(owner.copy()) }
+            }
+        }
+        for owner in self.fresh {
+            if not here(finder, owner) { self.unseen.push((owner.copy(), self.elapsed + ATTACH_WAIT)) }
+        }
+        self.fresh.clear()
+        if not self.unseen.is_empty() {
+            var waiting = List<(Owner, i64)>()
+            for (owner, until) in self.unseen {
+                if leaving.contains(owner) or here(finder, owner) { continue }
+                if self.elapsed < until { waiting.push((owner.copy(), until)) } else { leaving.insert(owner.copy()) }
+            }
+            self.unseen = waiting
+        }
+        if not leaving.is_empty() { self.left_all(leaving) }
+    }
+
+    // Whether `owner` still has time to load.
+    fn awaited(self, owner: Owner) -> bool {
+        for (o, _) in self.unseen {
+            if o == owner { return true }
+        }
+        return self.fresh.contains(owner)
+    }
+
+    /// Has the call under way name the entity `id` by the handle `raw`, which the world it's in
+    /// resolved, or none once the call is over.
+    pub fn name_entity(mut self, named: (u64, Uuid)?) {
+        self.named = named
     }
 
     /// Hand settled files to the saver in key order. Physical I/O must not
@@ -1610,12 +1759,18 @@ impl ServiceHost {
         self.io.deliver(c)
     }
 
-    /// The barrier: each region's writes and I/O applied in ascending region order, reloaded
-    /// configs made current, and the plugins' messages handed over where `finder` finds their
-    /// targets.
+    /// `barrier_after` where nothing went.
     pub fn barrier(mut self, finder: dyn Finder) -> List<Delivery> {
+        return self.barrier_after(finder, Departures())
+    }
+
+    /// The barrier: each region's writes and I/O applied in ascending region order, what's attached
+    /// to the entities and chunks that went, `gone`, let go, reloaded configs made current, and the
+    /// plugins' messages handed over where `finder` finds their targets.
+    pub fn barrier_after(mut self, finder: dyn Finder, gone: Departures) -> List<Delivery> {
         self.settle_tasks()
         self.commit_writes()
+        self.settle_owners(finder, gone)
         var io_regions = List<u32>()
         for (r, _) in self.queues {
             io_regions.push(r)
@@ -1700,10 +1855,12 @@ impl ServiceHost {
         return none
     }
 
-    fn read_record(self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, player: u64?, out: mut List<u8>) -> i32 {
+    fn read_record(mut self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, player: u64?, out: mut List<u8>) -> i32 {
         let plugin = self.plugin_of(ctx)
         let ci = usize(ctx.slot())
         if not self.record_available(ctx, plugin, o, lifetime) { return STATUS_WRONG_PHASE }
+        // A file that doesn't read is logged once, and reads as empty.
+        if lifetime == LIFETIME_SAVED { _ = self.reach_saved(plugin, o) }
         if let writes = self.calls[ci]!.writes {
             if let bytes = writes.lookup(plugin, o, lifetime, name) {
                 out = bytes
@@ -1729,6 +1886,8 @@ impl ServiceHost {
     fn write_record(mut self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
         let plugin = self.plugin_of(ctx)
         if not self.record_available(ctx, plugin, o, lifetime) { return STATUS_WRONG_PHASE }
+        if lifetime == LIFETIME_SAVED and not self.reach_saved(plugin, o) { return STATUS_IO_ERROR }
+        self.attach(o)
         if lifetime == LIFETIME_SAVED and self.region_of(ctx) == none and self.store.load(self.files, plugin, o) != none { return STATUS_IO_ERROR }
         let ci = usize(ctx.slot())
         var writes: Pending? = none
@@ -1749,6 +1908,23 @@ impl ServiceHost {
     }
 
     fn prepare_player_record(mut self, plugin: String, owner: Owner) -> bool {
+        if not self.reach_file(plugin, owner) { return false }
+        self.pending.commit_player(mut self.store, self.files, plugin, owner)
+        return true
+    }
+
+    // Loads the file of the saved records an entity or a chunk has of `plugin`, the first time a
+    // call reaches it since it came: false where it's there and doesn't read. Every other owner's
+    // is loaded as it comes.
+    fn reach_saved(mut self, plugin: String, owner: Owner) -> bool {
+        if target_of_owner(owner) == none { return true }
+        self.attach(owner)
+        return self.reach_file(plugin, owner)
+    }
+
+    // Loads the file `owner`'s saved records of `plugin` are in, where this is the first call to
+    // reach it since its owner was let go. What's read is recorded, so a replay reads the same.
+    fn reach_file(mut self, plugin: String, owner: Owner) -> bool {
         let key = owner.file(plugin)
         if not self.store.knows_file(key) {
             var data = List<u8>()
@@ -1765,18 +1941,24 @@ impl ServiceHost {
             } else if self.files.replay {
                 return false
             } else {
-                data = encode_file_input(self.files, key)
+                // Its last writes may still be on their way to the disk.
+                if let bytes = self.store.file_bytes(key) {
+                    if bytes.is_empty() { data.push(0) } else { data.push(1); data.extend(bytes) }
+                } else {
+                    data = encode_file_input(self.files, key)
+                }
                 if self.player_files.recording {
                     self.player_files.kept.push(PlayerFileInput { key: key.copy(), data: data.copy() })
                 }
             }
             let input = decode_file_input(data)
-            if self.store.load(input, plugin, owner) != none { return false }
-        } else if self.store.load(self.files, plugin, owner) != none {
-            return false
+            if let why = self.store.load(input, plugin, owner) {
+                self.logs.push((plugin.copy(), 4, why))
+                return false
+            }
+            return true
         }
-        self.pending.commit_player(mut self.store, self.files, plugin, owner)
-        return true
+        return self.store.load(self.files, plugin, owner) == none
     }
 
     fn session(self, player: u64?) -> (u64, Uuid)? {
@@ -1869,6 +2051,9 @@ impl ServiceHost {
         if owner == DATA_OWNER_ENTITY {
             if not h.is(HANDLE_ENTITY) {
                 fail STATUS_BAD_HANDLE
+            }
+            if let (raw, named) = self.named {
+                if raw == key { return Owner.Entity(named) }
             }
             let id = self.world.entity_uuid(key) else fail STATUS_STALE_HANDLE
             return Owner.Entity(id)
@@ -2162,6 +2347,7 @@ impl HostV1 for ServiceHost {
         }
         let plugin = self.plugin_of(ctx)
         if not self.record_available(ctx, plugin, o, lifetime) { return STATUS_WRONG_PHASE }
+        if lifetime == LIFETIME_SAVED and not self.reach_saved(plugin, o) { return STATUS_IO_ERROR }
         if self.region_of(ctx) == none and (lifetime == LIFETIME_SAVED or lifetime == LIFETIME_SESSION) {
             if lifetime == LIFETIME_SAVED and self.store.load(self.files, plugin, o) != none { return STATUS_IO_ERROR }
             var before = List<u8>()
@@ -2232,6 +2418,11 @@ impl HostV1 for ServiceHost {
         }
         if status != STATUS_OK {
             return status
+        }
+        match follows {
+            Follows.Entity(who) => self.attach(Owner.Entity(who)),
+            Follows.Chunk(w, x, z) => self.attach(Owner.Chunk(w.copy(), x, z)),
+            _ => {},
         }
         out = handle_of(HANDLE_TASK, id)
         return STATUS_OK

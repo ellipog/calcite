@@ -149,7 +149,7 @@ Vad en sparad post tillhör och flyttar med (D36).
 | --- | --- | --- |
 | `global` | 0 | Pluginens globala instans. Nyckeln är 0. |
 | `player` | 1 | En spelare, efter spelarhandtag, sparad efter UUID. |
-| `entity` | 2 | En entitet, efter entitetshandtag. Fungerar inte ännu: varje nyckel returnerar `stale_handle`. |
+| `entity` | 2 | En entitet, efter entitetshandtag, sparad efter UUID. En spelares entitet är spelaren. Dess sparade poster tas bort när den dödas, despawnar eller kasseras, och finns kvar när den laddas ur. |
 | `chunk` | 3 | En chunk, efter chunkhandtag, som flyttar med genom delningar och sammanslagningar av regioner. |
 | `world` | 4 | En värld, efter världshandtag. |
 
@@ -160,7 +160,7 @@ Hur länge en sparad post finns kvar.
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
 | `saved` | 0 | Sparas bredvid världen vid autosparning, vid avstängning och i rescue-journalen. |
-| `session` | 1 | Behålls i minnet tills dess spelare lämnar, dess värld försvinner eller servern stoppas, och förs över genom hot restart. En chunks poster finns kvar efter att den laddats ur. |
+| `session` | 1 | Behålls i minnet tills dess spelare lämnar, dess entitet är borta eller laddas ur, dess chunk eller värld laddas ur eller servern stoppas, och förs över genom hot restart. |
 
 ### TaskOwner
 
@@ -170,8 +170,8 @@ Vad en schemalagd uppgift följer. Den körs i den region där dess ägare är n
 | --- | --- | --- |
 | `global` | 0 | Den globala instansen. Nyckeln är 0. |
 | `player` | 1 | En spelare, släpps när spelaren loggar ut. |
-| `entity` | 2 | En entitet. Fungerar inte ännu: varje nyckel returnerar `stale_handle`. |
-| `chunk` | 3 | En chunk. En körning som infaller medan chunken inte är helt inläst hoppas över. |
+| `entity` | 2 | En entitet, släpps när den är borta eller laddas ur. En spelares entitet är spelaren. |
+| `chunk` | 3 | En chunk, släpps när den laddas ur. En körning som infaller medan chunken inte är helt inläst hoppas över. |
 
 ### MessageTarget
 
@@ -181,8 +181,8 @@ Vart ett meddelande går. Meddelanden levereras vid barriären, i stigande avsä
 | --- | --- | --- |
 | `global` | 0 | Pluginens globala instans. Nyckeln är 0. |
 | `player` | 1 | Regionen som håller en spelare. |
-| `entity` | 2 | Regionen som håller en entitet. Fungerar inte ännu: varje nyckel returnerar `stale_handle`. |
-| `chunk` | 3 | Regionen som håller en chunk. Levereras inte ännu: meddelandet godtas men kommer aldrig fram. |
+| `entity` | 2 | Regionen som håller en entitet. Meddelandet kastas om entiteten är borta eller urladdad då. |
+| `chunk` | 3 | Regionen som håller en chunk. Meddelandet kastas om chunken inte är inläst då, om inte flaggorna ber om att läsa in den. |
 
 ### ProviderMode
 
@@ -574,6 +574,15 @@ Vad som hände med en virtuell meny som följs.
 | `click` | 1 | Den aktuella menyn fick ett klick som inte avbröts. |
 | `closed` | 2 | Vyn stängdes och är inte längre giltig. |
 | `rejected` | 3 | Den begärda menyn öppnades inte. |
+
+### VisibilityProfile
+
+Hur mycket `hide-ores-raycast` visar en spelare, för `player_set_visibility_profile`. En profil visar alltid mindre än operatörens inställningar, aldrig mer. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `ordinary` | 0 | Operatörens inställningar. |
+| `strict_rays` | 1 | Linjerna dras från där spelarens ögon är, inte från där de snart kommer att vara. |
 
 ## Layouter {#layouts}
 

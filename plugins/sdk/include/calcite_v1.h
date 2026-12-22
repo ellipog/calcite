@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 13u
-#define CALCITE_V1_ABI_VERSION 0x1000du
-#define CALCITE_V1_FN_COUNT 287u
+#define CALCITE_V1_ABI_MINOR 15u
+#define CALCITE_V1_ABI_VERSION 0x1000fu
+#define CALCITE_V1_FN_COUNT 289u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -147,6 +147,8 @@ extern "C" {
 #define CALCITE_V1_CAP_ACTION_AUDIT 23u
 #define CALCITE_V1_CAP_UDP_LISTEN 24u
 #define CALCITE_V1_CAP_MINE_FROM_ORIGIN 25u
+#define CALCITE_V1_CAP_MINING_OBSERVER 26u
+#define CALCITE_V1_CAP_VISIBILITY_CONTROL 27u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -422,6 +424,8 @@ extern "C" {
 #define CALCITE_V1_VIRTUAL_MENU_PHASE_CLICK 1u
 #define CALCITE_V1_VIRTUAL_MENU_PHASE_CLOSED 2u
 #define CALCITE_V1_VIRTUAL_MENU_PHASE_REJECTED 3u
+#define CALCITE_V1_VISIBILITY_PROFILE_ORDINARY 0u
+#define CALCITE_V1_VISIBILITY_PROFILE_STRICT_RAYS 1u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -496,6 +500,11 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_EFFECT_REMOVED 70u
 #define CALCITE_V1_EVENT_PLAYER_ITEM_WEAR 71u
 #define CALCITE_V1_EVENT_PLAYER_EQUIPMENT_CHANGED 72u
+#define CALCITE_V1_EVENT_PLAYER_ACTION 73u
+#define CALCITE_V1_EVENT_BLOCK_PLACED 74u
+#define CALCITE_V1_EVENT_PISTON_COMMITTED 75u
+#define CALCITE_V1_EVENT_PLAYER_ATTACK_ENTITY 76u
+#define CALCITE_V1_EVENT_PLAYER_BOXES_CHANGED 77u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1446,7 +1455,22 @@ typedef struct CalciteHostV1 {
     int32_t (*resource_pack_withdraw)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
     int32_t (*resource_pack_list)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*resource_pack_url)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
-    void (*reserved_253[15])(void);
+    int32_t (*player_mining_views)(void* host, uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*mining_visibility_settings)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*mining_visibility_stats)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_visibility_profile)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_visibility_profile)(void* host, uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
+    int32_t (*world_changes_watch)(void* host, uint64_t ctx, uint64_t world, uint32_t kinds);
+    int32_t (*world_changes_read)(void* host, uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_guards_set)(void* host, uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
+    int32_t (*world_edit)(void* host, uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
+    int32_t (*world_edit_read)(void* host, uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_edit_end)(void* host, uint64_t ctx, uint64_t world, int64_t edit);
+    int32_t (*world_copy)(void* host, uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
+    int32_t (*player_set_time)(void* host, uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
+    int32_t (*player_set_weather)(void* host, uint64_t ctx, uint64_t player, int32_t weather);
+    int32_t (*connection_server_steers)(void* host, uint64_t ctx, uint64_t connection, uint32_t on);
+    void (*reserved_268[2])(void);
     int32_t (*worldgen_generator)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
     int32_t (*worldgen_config)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*worldgen_block_get)(void* host, uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -1682,8 +1706,9 @@ CALCITE_V1_IMPORT("block_get") int32_t calcite_v1_block_get(uint64_t ctx, uint64
  * for another world or a position outside the calling region, `bad_argument` for a position above
  * or below the world, a state that isn't one or an unknown flag, `not_found` where its chunk isn't
  * fully loaded, `budget_exceeded` past 32,768 blocks in one call, its services' included, and
- * `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. (ID
- * 59)
+ * `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call.
+ * Where another plugin's box refuses the change (`world_guards_set`), the block stays as it is.
+ * (ID 59)
  */
 CALCITE_V1_IMPORT("block_set") int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
 /* Every block state in a box, in one call, each block as `block_get` reads it. A box holds at most
@@ -1795,8 +1820,7 @@ CALCITE_V1_IMPORT("permission_register") int32_t calcite_v1_permission_register(
  */
 CALCITE_V1_IMPORT("permission_check") int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);
 /* Reads a stored record. The host owns the bytes, so they move with their owner across regions and
- * survive reloads. An entity's records don't work yet: every entity key returns `stale_handle`.
- * (ID 85)
+ * survive reloads. (ID 85)
  */
 CALCITE_V1_IMPORT("data_read") int32_t calcite_v1_data_read(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
 /* Writes a stored record, saved with the world's autosave and journaled in the rescue journal. (ID
@@ -1817,9 +1841,10 @@ CALCITE_V1_IMPORT("config_write_default") int32_t calcite_v1_config_write_defaul
 CALCITE_V1_IMPORT("task_schedule") int32_t calcite_v1_task_schedule(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 /* Cancels a task. (ID 91) */
 CALCITE_V1_IMPORT("task_cancel") int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);
-/* Sends a message to one of the plugin's own instances, delivered at the barrier. From a net call,
- * it goes out once the call returns successfully, so a payload handler can hand work to the region
- * holding its player. (ID 92)
+/* Sends a message to one of the plugin's own instances, delivered at the barrier. Success means
+ * the message was accepted, not that it arrived: its target can still go before then. From a net
+ * call, it goes out once the call returns successfully, so a payload handler can hand work to the
+ * region holding its player. (ID 92)
  */
 CALCITE_V1_IMPORT("message_send") int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len, uint32_t flags);
 /* Sends a message to another plugin's global instance, delivered at the barrier. (ID 93) */
@@ -2602,98 +2627,218 @@ CALCITE_V1_IMPORT("resource_pack_list") int32_t calcite_v1_resource_pack_list(ui
  * a host that isn't a plain name or IP address. (ID 252)
  */
 CALCITE_V1_IMPORT("resource_pack_url") int32_t calcite_v1_resource_pack_url(uint64_t ctx, uint64_t connection, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Read up to 32 recent mining observations for one online player in this region. Packet evidence
+ * describes a queued presentation, without confirming receipt, vision or intent. Unsupported or
+ * missing observations remain unknown. (ID 253)
+ */
+CALCITE_V1_IMPORT("player_mining_views") int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
+/* Read the active ore visibility settings without revealing world seeds or decoy keys. (ID 254) */
+CALCITE_V1_IMPORT("mining_visibility_settings") int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Read aggregate ore visibility counters, without player identities or positions. (ID 255) */
+CALCITE_V1_IMPORT("mining_visibility_stats") int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Read the current visibility lease and supported restrictions for one player in this region. (ID
+ * 256)
+ */
+CALCITE_V1_IMPORT("player_visibility_profile") int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Queue a temporary stricter profile using the revision returned by player_visibility_profile.
+ * Only the owning plugin can renew or clear its lease. The operator's world settings remain the
+ * minimum. Read back the next frame to confirm. (ID 257)
+ */
+CALCITE_V1_IMPORT("player_set_visibility_profile") int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
+/* Sets what this plugin watches of a world's changes. While any plugin watches, the server keeps
+ * every change of a block, and where asked of what containers and other block entities hold and of
+ * what becomes of each dropped item, whatever made it, in the order it happened. It starts with
+ * the next tick, replaces what the plugin watched there before, goes on through a reload, and ends
+ * when the plugin unloads or is disabled. Read the changes with `world_changes_read`. (ID 258)
+ */
+CALCITE_V1_IMPORT("world_changes_watch") int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t kinds);
+/* Reads a page of the changes kept for a watched world, oldest first, without using them up for
+ * another plugin. Asking for changes from a number on says this plugin is done with those before
+ * it, which the server forgets once every plugin watching the world is. It keeps at most 262,144
+ * changes or 32 MiB of data and drops the oldest past that, which the page counts as missed.
+ * Returns `not_found` for a world this plugin doesn't watch yet and `wrong_phase` in a call that
+ * can't read the world. (ID 259)
+ */
+CALCITE_V1_IMPORT("world_changes_read") int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
+/* Replaces the boxes of a world this plugin guards. The server refuses what a box denies by
+ * itself, without calling the plugin, on every thread that ticks the world, and goes on doing so
+ * if the plugin is disabled by a fault or its budget. The boxes hold from the next tick until
+ * they're replaced or the plugin unloads. A reload keeps them, and so does a restart: they're
+ * saved with the world and hold before its first tick. Those of a plugin that isn't there wait for
+ * it. Among a plugin's boxes the highest priority that says anything of a cause decides, and a
+ * refusal wins a tie; no plugin's box can allow what another's refuses. The causes a box may name
+ * are 2 what another plugin changes, 3 what a command changes, 4 TNT, 5 creepers, 6 fireballs, 7
+ * the wither, 8 other explosions, 9 fire spreading, 10 fire burning blocks away, 11 lava lighting
+ * fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17
+ * falling blocks, 18 dispensers, 20 mobs, 21 growth, by bone meal too, 22 grass, mushrooms and
+ * sculk spreading, 23 leaves, coral, grass and nylium dying, 24 snow and ice forming, 25 snow and
+ * ice melting, 26 farmland drying and 27 copper weathering. Four more aren't changes of a block:
+ * 32 a player hurting another where either is in the box, 33 mobs spawning by themselves or from a
+ * spawner, 34 a player being hurt at all, and 35 item frames, paintings, armor stands, vehicles
+ * and end crystals being hurt by a projectile, a mob or an explosion. The rest are what players
+ * do, which a box refuses all but its members: 36 breaking blocks, hanging entities, stands and
+ * vehicles, 37 placing or altering them, 38 using doors, buttons, levers, beds and workstations,
+ * 39 opening what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41
+ * hurting animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure
+ * plates and tripwires, 45 going into the box and 46 out of it, on foot, riding, through a portal
+ * or moved by another plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or
+ * chorus fruit from there or to there. So is 53, arriving in the box by a command's teleport,
+ * joining or respawning. Someone who would join or respawn there goes to the world's spawn, even
+ * if a box refuses that too. Members are spared 2 and 3 as well, and no plugin's box stops that
+ * plugin. The last are 50 a player hurt by a fall, 51 a player hurt by a mob, 52 monsters spawning
+ * where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these for
+ * members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than
+ * players, and changing their data and items. An explosion a box refuses also leaves the item
+ * frames, paintings, stands, vehicles and dropped items in it. Returns `bad_argument` for a
+ * malformed box or any other cause. (ID 260)
+ */
+CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
+/* Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with
+ * the next tick, changes the blocks in the order given, at most `rate` in a tick, loads the chunks
+ * it needs as it reaches them, and goes on if the plugin unloads. Blocks it replaces drop nothing,
+ * whatever they hold. A block that isn't the expected one, or that another plugin's box refuses,
+ * is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with
+ * `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit
+ * still running when the server stops isn't finished later, and one whose undo rows find no more
+ * room stops there. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows
+ * held in the world, and `bad_argument` for malformed rows, an unknown block state or a height
+ * outside the world. (ID 261)
+ */
+CALCITE_V1_IMPORT("world_edit") int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
+/* How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the
+ * last block changed first, or for a `world_copy` what it copied. Give those rows to `world_edit`
+ * to undo it; each expects the block the edit left, so what changed since stays. An ended edit is
+ * kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's queued. (ID
+ * 262)
+ */
+CALCITE_V1_IMPORT("world_edit_read") int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
+/* Stops one of this plugin's edits where it is as the next tick starts, keeping the rows that undo
+ * what it did, or forgets one that has ended. (ID 263)
+ */
+CALCITE_V1_IMPORT("world_edit_end") int32_t calcite_v1_world_edit_end(uint64_t ctx, uint64_t world, int64_t edit);
+/* Queues a copy of a box anywhere in a world into rows `world_edit` takes. It starts with the next
+ * tick, reads at most `rate` blocks in a tick and loads the chunks it needs as it reaches them,
+ * one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the
+ * first copied first, and forget it with `world_edit_end`. What changes behind it while it runs
+ * isn't in it. Add the same offset to every row's place to paste them elsewhere. A copy that would
+ * hold more than 64 MiB with this plugin's edits stops there. Returns `budget_exceeded` for more
+ * than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round
+ * or outside the world. (ID 264)
+ */
+CALCITE_V1_IMPORT("world_copy") int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
+/* Shows one player their own time of day, on the default clock of whichever world they're in,
+ * after a successful call. Nothing changes for the server or anyone else. It lasts until it's set
+ * again, they leave, the server restarts or the plugin stops or reloads. Where two plugins set it,
+ * the last one counts. (ID 265)
+ */
+CALCITE_V1_IMPORT("player_set_time") int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
+/* Shows one player their own weather, in worlds that have weather, after a successful call.
+ * Nothing changes for the server or anyone else, and lightning still strikes where it does. It
+ * lasts as long as `player_set_time` does. (ID 266)
+ */
+CALCITE_V1_IMPORT("player_set_weather") int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
+/* Sets whether the server moves what the player on `connection` steers, for a translated client
+ * from before clients did that themselves. While on, a horse, camel, pig, strider, nautilus, happy
+ * ghast, boat or raft they steer is moved by the keys of their last `player_input`, their look and
+ * their riding jumps, as a current client would have moved it. It is sent to them as to everyone
+ * who sees it, and their `move_vehicle` for it is ignored. Off until set, and kept until set again
+ * or the connection closes. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim
+ * the connection with `connection_translate`, `wrong_phase` outside play and on `closed`,
+ * `accepted` and auth-provider calls, and `stale_handle` for another connection. (ID 267)
+ */
+CALCITE_V1_IMPORT("connection_server_steers") int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);
 /* Claims the selected stages for a whole generator. Vanilla is never made for them, so
  * `provider_call_vanilla` returns `unsupported` there. Wraps by other plugins run around the
  * generator's result. If the generator fails or is disabled, new chunks in the dimension wait, and
  * neither vanilla nor another plugin takes its place. The plugin's ID, `version` and `config`
- * identify the generator in every dimension it makes chunks in. (ID 268)
+ * identify the generator in every dimension it makes chunks in. (ID 270)
  */
 CALCITE_V1_IMPORT("worldgen_generator") int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
 /* The generator settings the running claim works with. In a world that already has a generator,
  * these are the ones saved with the world. Returns `unsupported` for a claim made without
- * `worldgen_generator`. (ID 269)
+ * `worldgen_generator`. (ID 271)
  */
 CALCITE_V1_IMPORT("worldgen_config") int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* A block of the chunk being generated, with this call's own section and block writes. In
  * `features`, the eight chunks around it can be read too, as they are when the call starts. Their
  * terrain and caves are always there, but their own features may not be. After
- * `provider_call_vanilla`, reads see vanilla's result. (ID 270)
+ * `provider_call_vanilla`, reads see vanilla's result. (ID 272)
  */
 CALCITE_V1_IMPORT("worldgen_block_get") int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
 /* Sets a block in the chunk being decorated or one of the eight chunks around it, in `features`
  * only. Writes happen after this call's sections, in the order they were made. Writing a whole
- * section drops the blocks set in it before. (ID 271)
+ * section drops the blocks set in it before. (ID 273)
  */
 CALCITE_V1_IMPORT("worldgen_block_set") int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
 /* A whole section, as `worldgen_block_get` reads blocks. In `features`, the eight chunks around
- * the chunk can be read too. (ID 272)
+ * the chunk can be read too. (ID 274)
  */
 CALCITE_V1_IMPORT("worldgen_section_read_at") int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
 /* Schedules a block or fluid tick, which runs once the chunk is loaded in the world. Works in
  * `terrain`, `surface_and_carvers`, `carvers` and `features`. Only `features` reaches the eight
- * chunks around the chunk. (ID 273)
+ * chunks around the chunk. (ID 275)
  */
 CALCITE_V1_IMPORT("worldgen_schedule_tick") int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
 /* Places a placed feature, or a feature if there's no placed feature with that ID, in `features`
  * only. It happens after the call returns, in order with the blocks set, so later reads in the
- * call don't see it. Returns `not_found` if the data packs have neither. (ID 274)
+ * call don't see it. Returns `not_found` if the data packs have neither. (ID 276)
  */
 CALCITE_V1_IMPORT("worldgen_place_feature") int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
 /* Places a structure template, in `features` only, after the call returns and in order with the
  * blocks set. Blocks outside the chunk and the eight around it are left out, so place a larger
- * template from every chunk it reaches. A template that doesn't exist logs a warning. (ID 275)
+ * template from every chunk it reaches. A template that doesn't exist logs a warning. (ID 277)
  */
 CALCITE_V1_IMPORT("worldgen_place_template") int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
 /* Runs parts of vanilla's own work over the result of the call. `structures` and `features` work
  * in `features`, in order with the blocks set. `carvers` works in `surface_and_carvers`, and does
  * nothing where a plugin claims the `carvers` stage. Other combinations return `wrong_phase`. A
  * part that was asked for before in the call, or that ran with `provider_call_vanilla`, returns
- * `conflict`. (ID 276)
+ * `conflict`. (ID 278)
  */
 CALCITE_V1_IMPORT("worldgen_place_vanilla") int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
 /* Asks for a structure to start in the chunk, in `structure_starts` only. Vanilla lays out its
  * pieces, at the heights `base_height` gives where a plugin claims them. A structure that already
- * starts there or can't fit is left out. (ID 277)
+ * starts there or can't fit is left out. (ID 279)
  */
 CALCITE_V1_IMPORT("worldgen_start_structure") int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, uint32_t any_biome);
 /* The biome vanilla's generator for the dimension has at a block, anywhere in the world. Custom
- * biomes aren't included. The dimension's own data-pack settings are used. (ID 278)
+ * biomes aren't included. The dimension's own data-pack settings are used. (ID 280)
  */
 CALCITE_V1_IMPORT("worldgen_biome_at") int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
 /* The climate vanilla's generator for the dimension has at a block, anywhere in the world. (ID
- * 279)
+ * 281)
  */
 CALCITE_V1_IMPORT("worldgen_climate") int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
 /* The height of vanilla's base terrain in a column, anywhere in the world, before surface rules,
- * caves and features. (ID 280)
+ * caves and features. (ID 282)
  */
 CALCITE_V1_IMPORT("worldgen_height_at") int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
 /* The blocks of vanilla's base terrain in a column, anywhere in the world, before surface rules,
- * caves and features. (ID 281)
+ * caves and features. (ID 283)
  */
 CALCITE_V1_IMPORT("worldgen_column_read") int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
-/* The sea level of vanilla's generator for the dimension. (ID 282) */
+/* The sea level of vanilla's generator for the dimension. (ID 284) */
 CALCITE_V1_IMPORT("worldgen_sea_level") int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
 /* Keeps data of this plugin's with the chunk being generated. Later stages read it with
  * `worldgen_data_read`. Once the chunk is in the world, before its `chunk_load` event, it's the
  * chunk's saved data, which `data_read` has under the same key. Not available in
- * `structure_starts` and `biomes`. (ID 283)
+ * `structure_starts` and `biomes`. (ID 285)
  */
 CALCITE_V1_IMPORT("worldgen_data_write") int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
 /* Reads data an earlier stage or this call kept with a chunk. In `features`, the eight chunks
- * around the chunk can be read too. Returns `not_found` if there's none. (ID 284)
+ * around the chunk can be read too. Returns `not_found` if there's none. (ID 286)
  */
 CALCITE_V1_IMPORT("worldgen_data_read") int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
 /* Bytes that any generation worker kept with `worldgen_cache_put` for this claim and world.
  * Returns `not_found` for a key that was never kept or was dropped to make room, so always be
  * ready to work it out again. The first call to miss a key is the one to work it out: others that
- * ask for it wait until it's kept or that call ends. (ID 285)
+ * ask for it wait until it's kept or that call ends. (ID 287)
  */
 CALCITE_V1_IMPORT("worldgen_cache_get") int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
 /* Shares bytes with every generation worker of this claim and world until they're dropped to make
  * room or the server stops. The bytes must depend only on the key, the seed and the settings, or
  * chunks will differ between runs. If the key is already kept, the first bytes stay. Returns
- * `unsupported` where nothing can be shared. (ID 286)
+ * `unsupported` where nothing can be shared. (ID 288)
  */
 CALCITE_V1_IMPORT("worldgen_cache_put") int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
 

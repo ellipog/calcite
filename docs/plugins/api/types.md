@@ -149,7 +149,7 @@ What a stored record belongs to and moves with (D36).
 | --- | --- | --- |
 | `global` | 0 | The plugin's global instance. The key is 0. |
 | `player` | 1 | A player, by player handle, stored by UUID. |
-| `entity` | 2 | An entity, by entity handle. Not served yet: every key returns `stale_handle`. |
+| `entity` | 2 | An entity, by entity handle, stored by UUID. A player's entity is the player. Its saved records go when it's killed, despawns or is discarded, and stay when it unloads. |
 | `chunk` | 3 | A chunk, by chunk handle, moving through region splits and merges. |
 | `world` | 4 | A world, by world handle. |
 
@@ -160,7 +160,7 @@ How long a stored record lasts.
 | Value | Number | Means |
 | --- | --- | --- |
 | `saved` | 0 | Saved beside the world with autosaves, at shutdown and in the rescue journal. |
-| `session` | 1 | Kept in memory until its player leaves, its world goes away or the server stops, and carried through hot restarts. A chunk's stay after it unloads. |
+| `session` | 1 | Kept in memory until its player leaves, its entity goes or unloads, its chunk or world unloads or the server stops, and carried through hot restarts. |
 
 ### TaskOwner
 
@@ -170,8 +170,8 @@ What a scheduled task follows. It runs in whichever region its owner is in when 
 | --- | --- | --- |
 | `global` | 0 | The global instance. The key is 0. |
 | `player` | 1 | A player, dropped when they log out. |
-| `entity` | 2 | An entity. Not served yet: every key returns `stale_handle`. |
-| `chunk` | 3 | A chunk. A run that comes while the chunk isn't fully loaded is skipped. |
+| `entity` | 2 | An entity, dropped when it goes or unloads. A player's entity is the player. |
+| `chunk` | 3 | A chunk, dropped when it unloads. A run that comes while the chunk isn't fully loaded is skipped. |
 
 ### MessageTarget
 
@@ -181,8 +181,8 @@ Where a message goes. Messages are delivered at the barrier, in ascending sender
 | --- | --- | --- |
 | `global` | 0 | The plugin's global instance. The key is 0. |
 | `player` | 1 | The region holding a player. |
-| `entity` | 2 | The region holding an entity. Not served yet: every key returns `stale_handle`. |
-| `chunk` | 3 | The region holding a chunk. Not delivered yet: the message is accepted and never arrives. |
+| `entity` | 2 | The region holding an entity. The message is dropped if the entity is gone or unloaded by then. |
+| `chunk` | 3 | The region holding a chunk. The message is dropped if the chunk isn't loaded by then, unless its flags ask to load it. |
 
 ### ProviderMode
 
@@ -574,6 +574,15 @@ What happened to a tracked virtual menu.
 | `click` | 1 | The current menu received a click that was not cancelled. |
 | `closed` | 2 | The view closed and is no longer valid. |
 | `rejected` | 3 | The requested menu did not open. |
+
+### VisibilityProfile
+
+How much `hide-ores-raycast` shows one player, for `player_set_visibility_profile`. A profile only ever shows them less than the operator's settings do. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `ordinary` | 0 | The operator's settings. |
+| `strict_rays` | 1 | Lines are drawn from where the player's eyes are, and not from where they'll soon be. |
 
 ## Layouts
 
