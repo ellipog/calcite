@@ -333,7 +333,6 @@ extern "C" {
 #define CALCITE_V1_LIVE_CALL_ENTITY_SAVE 42u
 #define CALCITE_V1_LIVE_CALL_ENTITY_TICK 43u
 #define CALCITE_V1_LIVE_CALL_ITEM_COME 44u
-#define CALCITE_V1_LIVE_CALL_PROJECTILE_HIT 45u
 #define CALCITE_V1_LIVE_WATCH_COME 1u
 #define CALCITE_V1_LIVE_WATCH_TICK 2u
 #define CALCITE_V1_LIVE_WATCH_ITEMS 4u
@@ -1660,37 +1659,6 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntityCall, entity) == 0, "Calcit
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntityCall, world) == 8, "CalciteV1LiveEntityCall.world is at 8");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntityCall, kind) == 16, "CalciteV1LiveEntityCall.kind is at 16");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntityCall, source) == 24, "CalciteV1LiveEntityCall.source is at 24");
-
-/* The start of the input of the live call `projectile_hit`. */
-typedef struct CalciteV1ProjectileHitCall {
-    uint64_t world;
-    uint64_t kind;
-    uint64_t owner;
-    int32_t x;
-    int32_t y;
-    int32_t z;
-    uint32_t state;
-    uint32_t face;
-    uint32_t flags;
-    double hit_x;
-    double hit_y;
-    double hit_z;
-    double speed;
-} CalciteV1ProjectileHitCall;
-CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1ProjectileHitCall) == 80, "CalciteV1ProjectileHitCall is 80 bytes");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, world) == 0, "CalciteV1ProjectileHitCall.world is at 0");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, kind) == 8, "CalciteV1ProjectileHitCall.kind is at 8");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, owner) == 16, "CalciteV1ProjectileHitCall.owner is at 16");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, x) == 24, "CalciteV1ProjectileHitCall.x is at 24");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, y) == 28, "CalciteV1ProjectileHitCall.y is at 28");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, z) == 32, "CalciteV1ProjectileHitCall.z is at 32");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, state) == 36, "CalciteV1ProjectileHitCall.state is at 36");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, face) == 40, "CalciteV1ProjectileHitCall.face is at 40");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, flags) == 44, "CalciteV1ProjectileHitCall.flags is at 44");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, hit_x) == 48, "CalciteV1ProjectileHitCall.hit_x is at 48");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, hit_y) == 56, "CalciteV1ProjectileHitCall.hit_y is at 56");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, hit_z) == 64, "CalciteV1ProjectileHitCall.hit_z is at 64");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, speed) == 72, "CalciteV1ProjectileHitCall.speed is at 72");
 
 /* A player's experience at the start of the callback. */
 typedef struct CalciteV1ExperienceStatus {
