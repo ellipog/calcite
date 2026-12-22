@@ -288,7 +288,7 @@ import world.brain.{BrainTable, MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET,
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
 import world.entities.{AreaEffect, AreaPlayer, AreaTargets, Blasted, Blow, BOATS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
-import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, bool_or, death_loot_table_problem, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of}
+import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, angles_set, bool_or, death_loot_table_problem, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, loaded_angles, loaded_motion, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of}
 import world.uuids.{uuid_of, uuid_tag}
 import world.conduit.{conduit_ambient}
 import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
@@ -41325,21 +41325,9 @@ impl Network {
         var random = LegacyRandom.new(self.entity_seed(id))
         _ = random.next_long()
         _ = random.next_long()
-        _ = random.next_float()
+        let made_yaw = random.next_float() * 360.0f32
         let chat_spam = Throttler.per_second(self.world.settings.chat_spam_threshold_seconds)
         let command_spam = Throttler.per_second(self.world.settings.command_spam_threshold_seconds)
-        // The player is put at the spawn task's place and angle, as `snapTo` puts them: a yaw
-        // or pitch that isn't finite is left at 0, and the pitch is kept from -90 to 90.
-        let y_rot = if finite(con.prepare.y_rot) { con.prepare.y_rot } else { 0.0f32 }
-        var x_rot = 0.0f32
-        if finite(con.prepare.x_rot) {
-            x_rot = con.prepare.x_rot % 360.0f32
-            if x_rot < -90.0f32 {
-                x_rot = -90.0f32
-            } else if x_rot > 90.0f32 {
-                x_rot = 90.0f32
-            }
-        }
         // Their data read again, as `Ready.spawn` reads it a second time, `loadPlayerData`, and
         // loads what that read: what reading it logs is logged again, and a `.dat` that can't be
         // read copied aside again (CAL-1398). Upgrading what the spawn task's read upgraded
@@ -41350,6 +41338,18 @@ impl Network {
             ok(again) => again,
             err(_) => first,
         }
+        // They face the way the constructor turned them till `Entity.load` turns them as they
+        // were saved, then `snapTo` puts them at the spawn task's place and angle. An angle that
+        // isn't finite is discarded and logged each time, so where one was saved they keep the
+        // constructor's (CAL-2619).
+        var load_lines = List<Entry>()
+        var turn = (made_yaw, 0.0f32)
+        if let d = saved_data {
+            let (yaw, pitch) = angles_set(turn, loaded_angles(d), mut load_lines)
+            turn = (yaw % 360.0f32, pitch)
+        }
+        var place_lines = List<Entry>()
+        let (y_rot, x_rot) = angles_set(turn, (con.prepare.y_rot, con.prepare.x_rot), mut place_lines)
         // Their game modes and abilities, as `loadGameTypes` reads them and
         // `calculateGameModeForNewPlayer` picks the mode: the default where `force-gamemode` is on
         // or they have none (D239).
@@ -41444,6 +41444,9 @@ impl Network {
             for e in lines {
                 self.logs.push(e.copy())
             }
+        }
+        for e in load_lines {
+            self.logs.push(e.copy())
         }
         // Their recipe book, as `readAdditionalSaveData` reads it from their data (CAL-164).
         self.ensure_recipes()
@@ -41668,6 +41671,9 @@ impl Network {
         }
         let information = con.information.copy()
         update_options(mut con.player.entity_data, information)
+        for e in place_lines {
+            self.logs.push(e.copy())
+        }
         if con.carried.adopting {
             // Carried over by a hot restart, not a login (CAL-909).
             self.logs.push(Entry.info("{profile.name}[{con.address}] carried over with entity id {id} at ({con.player.x}, {con.player.y}, {con.player.z})").calcite(Look.Quiet))
@@ -82458,13 +82464,13 @@ impl Network {
     // the mobs read with it and not yet added among them (`group_range`, CAL-742),
     // `getEffectiveRange` (CAL-705), scaled by `entity-broadcast-range-percentage`
     // (`getScaledTrackingDistance`), and their view, in a chunk that's accessible and that they
-    // track.
+    // track. Where `x` or `z` is NaN they never are, as `updatePlayer`'s `<=` is false (CAL-2617).
     fn in_sight(self, tr: Tracker, x: f64, z: f64, con: Connection) -> bool {
         let dx = con.player.x - x
         let dz = con.player.z - z
         let base_reach = if self.group_ranges.is_empty() { tr.reach() } else { tr.reach().max(self.group_range(tr.id)) }
         let range = f64(min(self.world.settings.entity_broadcast_range_percentage * (base_reach * 16) / 100, con.player.view * 16))
-        if dx * dx + dz * dz > range * range {
+        if not (dx * dx + dz * dz <= range * range) {
             return false
         }
         let chunk = ChunkPos.containing(x, z)
@@ -160422,21 +160428,13 @@ fn movement_statistics(con: mut Connection, dx: f64, dy: f64, dz: f64, climbing:
 }
 
 // What `Entity.load` reads of a player's saved data `d` (D418): their motion, `Motion`, each part
-// past 10 either way none, and their fall, `fall_distance`; none of either where it's missing.
+// past 10 either way none, and none at all where a part is NaN (CAL-2619), and their fall,
+// `fall_distance`; none of either where it's missing.
 fn saved_motion(d: JavaHashMap<String, Tag>?) -> (f64, f64, f64, f64) {
     let m = d else return (0.0, 0.0, 0.0, 0.0)
     let fall = if m.contains("fall_distance") { m["fall_distance"].number_double() ?? 0.0 } else { 0.0 }
-    if not m.contains("Motion") {
-        return (0.0, 0.0, 0.0, fall)
-    }
-    let Tag.List(v) = m["Motion"] else return (0.0, 0.0, 0.0, fall)
-    if v.len() != 3 {
-        return (0.0, 0.0, 0.0, fall)
-    }
-    let x = v[0].number_double() ?? 0.0
-    let y = v[1].number_double() ?? 0.0
-    let z = v[2].number_double() ?? 0.0
-    return (if x.abs() > 10.0 { 0.0 } else { x }, if y.abs() > 10.0 { 0.0 } else { y }, if z.abs() > 10.0 { 0.0 } else { z }, fall)
+    let (x, y, z) = loaded_motion(m, (0.0, 0.0, 0.0))
+    return (x, y, z, fall)
 }
 
 // The block the player's in, `blockPosition`.
