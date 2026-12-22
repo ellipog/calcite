@@ -87,6 +87,10 @@ Todos salvo un estado negativo escriben `crash-reports/plugin-<hora>-<id>.txt`, 
 
 Tras `plugin-fault-limit` fallos (5 por defecto) en `plugin-fault-window-seconds` (60 por defecto), el plugin se desactiva: ya no se le llama, se libera su heap y se avisa en la terminal, en el registro y a los operadores en el chat. Sigue desactivado hasta que el servidor se reinicia, ya que `/plugin reload` solo acepta un plugin en ejecución. Un plugin con generación del mundo en curso se desactiva cuando esta termina.
 
+Pon `plugin-fault-limit=0` para no desactivar nunca un plugin por sus fallos, por ejemplo un traductor del que dependen todos los jugadores con una versión anterior. Para un solo plugin, pon `fault-limit` (de 0 a 1000) en `[plugins.<id>]` de `plugins/capabilities.toml`. Para ese plugin sustituye al límite del servidor.
+
+Con un límite de 0, una llamada que falla se sigue deteniendo, y se sigue desconectando al cliente cuya trama hizo fallar al traductor. En cada ventana, solo los 5 primeros fallos dejan una línea en el registro y un informe. Después, una sola línea dice cuántos más hubo. Un plugin WebAssembly que dejó de responder tras un pánico sigue fallando hasta que se recarga.
+
 ## Cuarentena {#quarantine}
 
 El aislamiento no puede contener todo lo que hace un plugin nativo de confianza: un fallo en su código `unsafe`, como una violación de segmento, termina el servidor. Cada llamada se ejecuta bajo el contexto `plugin:<id>:<handler>`, así que el informe de fallo nombra al plugin, y el servidor lo pone en [cuarentena](../hosting.md#the-crash-report-and-the-quarantine). No se carga en el siguiente arranque hasta que un operador quita su entrada con `quarantine release`, por el número que le da `quarantine list`.

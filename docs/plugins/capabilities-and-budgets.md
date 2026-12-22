@@ -87,6 +87,10 @@ All but a negative status write `crash-reports/plugin-<time>-<id>.txt`, laid out
 
 After `plugin-fault-limit` faults (5 by default) within `plugin-fault-window-seconds` (60 by default), the plugin is disabled: it's called no more, its heap is freed, and the terminal, the log and the operators in chat are told. It stays disabled until the server restarts, since `/plugin reload` takes only a running plugin. A plugin with world generation in flight is disabled once that settles.
 
+Set `plugin-fault-limit=0` to never disable a plugin for its faults, for example a translator that every player on an older version depends on. For one plugin, set `fault-limit` (0 to 1000) under `[plugins.<id>]` in `plugins/capabilities.toml`. It takes the place of the server's limit for that plugin.
+
+With a limit of 0, a call that faults is still stopped, and a client whose frame a translator faulted on is still disconnected. In each window, only the first 5 faults get a line in the log and a crash report. One line then says how many more there were. A WebAssembly plugin that has stopped answering after a panic keeps faulting until it's reloaded.
+
 ## Quarantine
 
 Isolation can't contain everything a trusted native plugin does: a crash in its `unsafe` code, such as a segmentation fault, ends the server. Each call runs under the context `plugin:<id>:<handler>`, so the crash report names the plugin, and the server [quarantines](../hosting.md#the-crash-report-and-the-quarantine) it. It doesn't load at the next start until an operator takes its entry off with `quarantine release`, by the number `quarantine list` gives it.
