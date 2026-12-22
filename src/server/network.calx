@@ -1038,9 +1038,9 @@ struct Connection {
     filter_key: u64 = 0
     // What plugins' network hooks keep of it, untouched while none are registered (CAL-1565).
     hooks: ConnHooks = ConnHooks()
-    // With `connection_use_once`, the player's tick in which a use of theirs was last taken and how
-    // far that click has come, `use_step`, while what their client sends may still be its rest.
-    use_taken: (i32, i32)? = none
+    // With `connection_use_once`, the click of theirs that last ended here, while what their client
+    // sends may still be its rest.
+    use_taken: EndedClick? = none
     // The plugins' fake blocks it's shown, empty where no plugin shows it one (CAL-2074).
     fakes: FakeView = FakeView {}
     // The plugins' fake entities and holograms it's shown, empty where no plugin shows it one
@@ -8045,21 +8045,53 @@ enum ScheduledPacket {
     Other(Box<Inbound>)
 }
 
+// A click of a client with `connection_use_once` one of whose uses was taken, or failed: the
+// player's tick then, how far the click has come, `use_step`, and what of a client's from 1.17 to
+// 1.20.6 came since, which say where they are right before each use of an item by itself: 1 for a
+// move to where they were, 2 for its tick's end behind it, which a translator adds, else 0.
+struct EndedClick {
+    tick: i32
+    step: i32
+    still: i32 = 0
+}
+
+impl EndedClick {
+    // It at the use `step`, none where that can't be its rest.
+    fn at(self, step: i32) -> EndedClick? {
+        return if step > self.step { some(EndedClick { tick: self.tick, step: self.step }) } else { none }
+    }
+
+    // It after a move, `moved` squared from where the player is: none but for one no further than
+    // a client's that's standing still, which before 1.18.2 says so from 0.03 blocks on.
+    fn placed(self, moved: f64) -> EndedClick? {
+        return if self.still == 0 and moved <= 0.0009 { some(EndedClick { tick: self.tick, step: self.step, still: 1 }) } else { none }
+    }
+
+    fn tick_ended(self) -> EndedClick? {
+        return if self.still == 1 { some(EndedClick { tick: self.tick, step: self.step, still: 2 }) } else { none }
+    }
+}
+
 impl ScheduledPacket {
-    // Whether it can be the rest of a click that's come as far as `step`, `use_step`, or is what a
-    // client sends whenever it's due, so what comes behind it still can be, `connection_use_once`.
-    fn behind_use(self, step: i32) -> bool {
+    // The click `c` of the player at `x`, `y`, `z` once this came behind it, none where it's over:
+    // it goes on through its later uses, a swing, and what a client sends whenever it's due.
+    fn behind_use(self, c: EndedClick, x: f64, y: f64, z: f64) -> EndedClick? {
         return match self {
+            ScheduledPacket.MovePosRot(to_x, to_y, to_z, _, _, _) => c.placed((to_x - x) * (to_x - x) + (to_y - y) * (to_y - y) + (to_z - z) * (to_z - z)),
+            ScheduledPacket.TickEnd => c.tick_ended(),
             ScheduledPacket.Other(bx) => match bx.value {
-                Inbound.Play(PlayIn.UseItem(u)) => use_step(u.hand, true) > step,
-                Inbound.Play(PlayIn.UseItemOn(u)) => use_step(u.hand, false) > step,
-                Inbound.Play(PlayIn.Punch(_)) => true,
-                Inbound.Play(PlayIn.KeepAlive(_)) => true,
-                Inbound.Play(PlayIn.Pong(_)) => true,
-                Inbound.Play(PlayIn.ChunkBatchReceived(_)) => true,
-                _ => false,
+                Inbound.Play(PlayIn.MovePlayerPosRot(m)) => c.placed((m.x - x) * (m.x - x) + (m.y - y) * (m.y - y) + (m.z - z) * (m.z - z)),
+                Inbound.Play(PlayIn.ClientTickEnd(_)) => c.tick_ended(),
+                Inbound.Play(PlayIn.UseItem(u)) => c.at(use_step(u.hand, true)),
+                Inbound.Play(PlayIn.UseItemOn(u)) => if c.still == 0 { c.at(use_step(u.hand, false)) } else { none },
+                Inbound.Play(PlayIn.Interact(i)) => if c.still == 0 { c.at(use_step(i.hand, false)) } else { none },
+                Inbound.Play(PlayIn.Punch(_)) => some(c),
+                Inbound.Play(PlayIn.KeepAlive(_)) => some(c),
+                Inbound.Play(PlayIn.Pong(_)) => some(c),
+                Inbound.Play(PlayIn.ChunkBatchReceived(_)) => some(c),
+                _ => none,
             },
-            _ => false,
+            _ => none,
         }
     }
 
@@ -9836,9 +9868,10 @@ pub struct Network {
     // for them too, as an eye of ender thrown does (D599).
     use_swung: bool = false
     use_swung_self: bool = false
-    // Whether the use of an item by itself was taken, `CONSUME`, with neither a swing nor a use
-    // over ticks begun: a loaded crossbow shot, or what's eaten or drunk at once.
-    use_quiet: bool = false
+    // Whether the use being run ends its client's click, `connection_use_once`, by what its result
+    // doesn't say: an item by itself taken with neither a swing nor a use over ticks begun, one
+    // that fails on a block, `FAIL`, and any use an entity took.
+    use_ends: bool = false
     // The `locate structure` searches not yet answered (D600).
     locating: List<Locating> = List<Locating>()
     // The `locate structure` searches answered whose worker hands back the chunks vanilla's search
@@ -42781,6 +42814,8 @@ impl Network {
     // holds of the stack, whose `entity` holds of the entity where the player is, and whose
     // player's condition holds, awarded.
     fn item_and_entity(mut self, con: mut Connection, trigger: str, stack: Tag?, entity: LootEntity) {
+        // Every use an entity takes comes here, `Player.interactOn`, one that swings nothing too.
+        if trigger == "minecraft:player_interacted_with_entity" { self.use_ends = true }
         let listening = con.player.advancements.listening(String(trigger))
         if listening.is_empty() {
             return
@@ -99158,9 +99193,12 @@ impl Network {
             self.quiet_use = false
             self.any_use_replaced = false
             self.any_use_stack = none
+            self.use_ends = false
             // A demo that's over uses nothing, `PASS`, `DemoMode.useItemOn` (CAL-507).
             let consumed = if self.demo_over(mut con) { false } else { self.use_on_block(mut con, hand, x, y, z, face, at_x, at_y, at_z, u.inside) }
-            if consumed and con.hooks.use_once { con.use_taken = some((con.player.tick_count, use_step(hand, false))) }
+            if con.hooks.use_once and (consumed or self.use_ends) {
+                con.use_taken = some(EndedClick { tick: con.player.tick_count, step: use_step(hand, false) })
+            }
             // What it dropped, a full composter's bone meal, is made as it's dropped, before its
             // sound (CAL-160); what the use was heard to do is sent as it's done, before what
             // follows (CAL-142).
@@ -99208,16 +99246,17 @@ impl Network {
         return true
     }
 
-    // A use left out with `connection_use_once`, as it's the rest of a click that's been taken,
-    // `use_is_over`: vanilla's client wouldn't have sent it, `Minecraft.startUseItem` returning at
-    // the first use that is. Its sequence is acked, and what the client showed of it already is
-    // put right: the block `on` it was used on and the one beside the face, where it's in reach,
-    // and what the hand held (D2531).
-    fn leave_out_use(mut self, con: mut Connection, hand: i32, sequence: i32, on: (BlockPos, i32)?) {
-        if sequence > con.player.ack {
-            con.player.ack = sequence
+    // The use `step` of the hand `hand` left out with `connection_use_once`, as it's the rest of a
+    // click that's over, `use_is_over`: vanilla's client wouldn't have sent it,
+    // `Minecraft.startUseItem` returning at the first use that's taken, or that fails on a block.
+    // Its sequence, where it has one, is acked, and what the client showed of it already is put
+    // right: the block `on` it was used on and the one beside the face, where it's in reach, and
+    // what the hand held (D2531).
+    fn leave_out_use(mut self, con: mut Connection, hand: i32, step: i32, sequence: i32?, on: (BlockPos, i32)?) {
+        if let q = sequence {
+            if q > con.player.ack { con.player.ack = q }
         }
-        if let (at, _) = con.use_taken { con.use_taken = some((at, use_step(hand, on == none))) }
+        if let c = con.use_taken { con.use_taken = some(EndedClick { tick: c.tick, step: step }) }
         if let (pos, direction) = on {
             if in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, pos.x, pos.y, pos.z) {
                 let d = con.player.dim
@@ -99277,6 +99316,7 @@ impl Network {
     // `ServerPlayer.swingAndResetAttackStrength` (CAL-186): `swing_hand`, and where it started,
     // their attack strength from 0 again, `resetAttackStrengthTicker`.
     fn swing_and_reset(mut self, con: mut Connection, hand: i32, kind: i32, duration: i32, to_self: bool) {
+        self.use_ends = true
         if self.swing_hand(mut con, hand, kind, duration, to_self) {
             con.player.attack_ticker = 0
         }
@@ -99538,7 +99578,26 @@ impl Network {
             self.location_trigger(mut con, "minecraft:item_used_on_block", x, y, z, true, some(used))
             return true
         }
+        self.use_ends = con.hooks.use_once and con.player.abilities.may_build and self.fails_on_blocks(used, p.kind_of(item_id))
         return false
+    }
+
+    // Whether what `stack` does on a block, its item's class `kind` where it places one, gives
+    // `FAIL` where it isn't done, at which vanilla's client ends the click, not `PASS`: every block
+    // item but those for water and those eaten, whose `useOn` then uses them, and what places an
+    // entity or a fire.
+    fn fails_on_blocks(self, stack: Tag, kind: String) -> bool {
+        if not kind.is_empty() {
+            return kind != "PlaceOnFluidBlockItem" and self.stack_component(stack, String("minecraft:consumable")) == none
+        }
+        let item = stack_item(some(stack.copy()))
+        for name in [
+            "minecraft:flint_and_steel", "minecraft:fire_charge", "minecraft:armor_stand", "minecraft:end_crystal",
+            "minecraft:item_frame", "minecraft:glow_item_frame", "minecraft:painting", "minecraft:debug_stick",
+        ] {
+            if item == name { return true }
+        }
+        return is_minecart_kind(item.copy()) or item.ends_with("_spawn_egg") or item.ends_with("_cushion")
     }
 
     // The `use` callback of the custom block `state` at `x`, `y`, `z`, which the player of `con`
@@ -108906,7 +108965,7 @@ impl Network {
                 }
                 self.mark_carried(mut con)
                 if use_is_over(con) and u.sequence >= 0 {
-                    self.leave_out_use(mut con, u.hand, u.sequence, some((u.pos, u.direction)))
+                    self.leave_out_use(mut con, u.hand, use_step(u.hand, false), some(u.sequence), some((u.pos, u.direction)))
                     return true
                 }
                 return self.use_item_on(mut con, u)
@@ -108917,7 +108976,7 @@ impl Network {
                 }
                 self.mark_carried(mut con)
                 if use_is_over(con) and u.sequence >= 0 {
-                    self.leave_out_use(mut con, u.hand, u.sequence, none)
+                    self.leave_out_use(mut con, u.hand, use_step(u.hand, true), some(u.sequence), none)
                     return true
                 }
                 return self.use_item(mut con, u)
@@ -108926,7 +108985,18 @@ impl Network {
                 if not client_loaded(con) {
                     return true
                 }
-                return self.interact_with(mut con, i)
+                let hand = i.hand
+                let step = use_step(hand, false)
+                if use_is_over(con) {
+                    self.leave_out_use(mut con, hand, step, none, none)
+                    return true
+                }
+                self.use_ends = false
+                let open = self.interact_with(mut con, i)
+                if con.hooks.use_once and self.use_ends {
+                    con.use_taken = some(EndedClick { tick: con.player.tick_count, step: step })
+                }
+                return open
             },
             PlayIn.Attack(a) => return self.attack_with(mut con, a),
         }
@@ -117208,18 +117278,22 @@ impl Network {
                 continue
             }
             var active = false
-            var use_over = false
+            var ended = false
+            var still_ended: EndedClick? = none
             if let cx_cb_99591 = self.connections[slot] {
                 let existing = cx_cb_99591.value else panic("empty conn")
                 active = existing.conn.id() == id and not existing.closing and not existing.gone
-                if let (_, step) = existing.use_taken { use_over = not s.packet.behind_use(step) }
+                if let c = existing.use_taken {
+                    ended = true
+                    still_ended = s.packet.behind_use(c, existing.player.x, existing.player.y, existing.player.z)
+                }
             }
             if not active {
                 continue
             }
-            if use_over {
+            if ended {
                 if let kept = mut self.connections[slot] {
-                    if let con = mut kept.value { con.use_taken = none }
+                    if let con = mut kept.value { con.use_taken = still_ended }
                 }
             }
             let is_fast_play = match s.packet {
@@ -144512,7 +144586,7 @@ impl Network {
         let (kind, duration) = self.interact_animation(con, hand)
         self.use_swung = false
         self.use_swung_self = false
-        self.use_quiet = false
+        self.use_ends = false
         let was_using = using_item(con)
         // A demo that's over uses nothing, `DemoMode.useItem` (CAL-507).
         if not self.demo_over(mut con) {
@@ -144521,8 +144595,8 @@ impl Network {
         }
         // `Success`, which ends the click at the client: it swung, began a use over ticks, or was
         // taken without either.
-        if con.hooks.use_once and (self.use_swung or self.use_swung_self or self.use_quiet or (using_item(con) and not was_using)) {
-            con.use_taken = some((con.player.tick_count, use_step(hand, true)))
+        if con.hooks.use_once and (self.use_swung or self.use_swung_self or self.use_ends or (using_item(con) and not was_using)) {
+            con.use_taken = some(EndedClick { tick: con.player.tick_count, step: use_step(hand, true) })
         }
         let d = con.player.dim
         self.give_carts_loot(d)
@@ -144785,7 +144859,7 @@ impl Network {
         }
         let consumable = self.stack_component(held.copy(), String("minecraft:consumable"))
         if let tag = consumable {
-            self.use_quiet = self.start_consuming(mut con, hand, held, tag, true)
+            self.use_ends = self.start_consuming(mut con, hand, held, tag, true)
             return
         }
         if let e = self.stack_component(held.copy(), String("minecraft:equippable")) {
@@ -146050,7 +146124,7 @@ impl Network {
     fn use_crossbow(mut self, con: mut Connection, hand: i32, held: Tag) {
         if crossbow_charged(held.copy()) {
             self.crossbow_fires(mut con, hand, held)
-            self.use_quiet = true
+            self.use_ends = true
             if not using_item(con) {
                 self.send_inventory(mut con)
             }
@@ -158344,12 +158418,12 @@ fn use_step(hand: i32, alone: bool) -> i32 {
     return (if hand == 1 { 2 } else { 0 }) + (if alone { 1 } else { 0 })
 }
 
-// Whether a use `c`'s client sends now is the rest of a click that's been taken, with
+// Whether a use `c`'s client sends now is the rest of a click that's over, with
 // `connection_use_once`: a later step right behind it, which `run_scheduled` sees to, and in the
 // same tick or the next, as a client that stands still may send nothing between two clicks.
 fn use_is_over(c: Connection) -> bool {
-    let (at, _) = c.use_taken else return false
-    return c.hooks.use_once and c.player.tick_count - at <= 1
+    let ended = c.use_taken else return false
+    return c.hooks.use_once and c.player.tick_count - ended.tick <= 1
 }
 
 fn pending_quit(c: Connection) -> bool {

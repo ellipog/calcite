@@ -551,7 +551,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## connection_use_once
 
-Establece si un clic de un cliente traducido usa una sola cosa. Un cliente de la versión del servidor se detiene en la primera mano cuyo uso acepta un bloque. Uno más antiguo, al que se le muestra otro bloque en su lugar, no lo sabe y continúa, así que también se usa el objeto de la mano y luego la otra mano. Mientras está activado, un `use_item`, o un `use_item_on` de la mano secundaria, que llega justo detrás de un `use_item_on` que un bloque aceptó no hace nada: se confirma su secuencia y se vuelven a enviar el inventario y los bloques en los que se hizo clic. Justo detrás significa en el mismo tick o en el siguiente, sin nada en medio salvo movimientos del brazo, respuestas a keep-alives y pings, y confirmaciones de lotes de chunks. Un uso cancelado por un plugin no cuenta como aceptado. Está desactivado hasta que se establece, y se mantiene hasta que se vuelve a establecer o se cierra la conexión. Devuelve `denied` en `PRIORITY_OBSERVE` o si este plugin no reclamó la conexión con `connection_translate`, `wrong_phase` fuera de play y en llamadas `closed`, `accepted` o de proveedor de autenticación, y `stale_handle` para otra conexión.
+Establece si un clic de un cliente traducido usa una sola cosa. Un clic son hasta cuatro usos, en este orden: la mano principal sobre el bloque o la entidad, la mano principal por sí sola, la otra mano sobre ellos y la otra mano por sí sola. Un cliente de la versión del servidor se detiene en el primero que se acepta o que falla sobre un bloque. Uno más antiguo, al que se le muestra otro bloque u objeto en lugar de uno que no conoce, se equivoca y continúa. Mientras está activado, los usos posteriores de un clic que ha terminado no hacen nada: se confirma su secuencia y se vuelven a enviar el inventario y los bloques en los que se hizo clic. Si un uso se deja pasar, le toca al siguiente. Cuentan como el mismo clic en el mismo tick o en el siguiente, sin nada en medio salvo movimientos del brazo, respuestas a keep-alives y pings, confirmaciones de lotes de chunks y, antes de un `use_item`, un `move_player_pos_rot` hacia donde está el jugador, con su `client_tick_end`. Un uso cancelado por un plugin no cuenta como aceptado. Está desactivado hasta que se establece, y se mantiene hasta que se vuelve a establecer o se cierra la conexión. Devuelve `denied` en `PRIORITY_OBSERVE` o si este plugin no reclamó la conexión con `connection_translate`, `wrong_phase` fuera de play y en llamadas `closed`, `accepted` o de proveedor de autenticación, y `stale_handle` para otra conexión.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -564,6 +564,6 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | La conexión actual, reclamada por este plugin. |
-| `on` | `bool` | Si se omite un uso que llega justo detrás de otro que un bloque aceptó. |
+| `on` | `bool` | Si se omiten los usos que siguen a uno aceptado, hasta que termine el clic. |
 
 Devuelve 0 si la operación se completa correctamente.

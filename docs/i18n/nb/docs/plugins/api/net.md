@@ -551,7 +551,7 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_use_once
 
-Setter om ett klikk fra en oversatt klient bare bruker én ting. En klient på serverens versjon stopper ved den første hånden der en blokk tar imot bruken. En eldre klient som får vist en annen blokk i stedet, vet ikke det og går videre, så gjenstanden i hånden også blir brukt, og deretter den andre hånden. Mens det er på, gjør en `use_item`, eller en `use_item_on` med den andre hånden, ingenting når den kommer rett etter en `use_item_on` som en blokk tok imot: sekvensen bekreftes, og inventaret og de klikkede blokkene sendes på nytt. Rett etter betyr i samme tick eller den neste, uten noe annet imellom enn armbevegelser, svar på keep-alive og ping, og kvitteringer for chunk-bunker. En bruk som en plugin avbrøt, regnes ikke som tatt imot. Av til det settes, og beholdes til det settes igjen eller tilkoblingen lukkes. Gir `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
+Setter om ett klikk fra en oversatt klient bare bruker én ting. Et klikk er opptil fire bruk, i denne rekkefølgen: hovedhånden på blokken eller enheten, hovedhånden alene, den andre hånden på den, den andre hånden alene. En klient på serverens versjon stopper ved den første som blir tatt imot, eller som mislykkes på en blokk. En eldre klient som får vist en annen blokk eller gjenstand i stedet for en den ikke kjenner, tar feil og går videre. Mens det er på, gjør de senere brukene i et klikk som er over, ingenting: sekvensen deres bekreftes, og inventaret og de klikkede blokkene sendes på nytt. Slippes en bruk forbi, er det den neste sin tur. De regnes som samme klikk i samme tick eller den neste, uten noe annet imellom enn armbevegelser, svar på keep-alive og ping, kvitteringer for chunk-bunker og, før en `use_item`, én `move_player_pos_rot` til der spilleren er, med sin `client_tick_end`. En bruk som en plugin avbrøt, regnes ikke som tatt imot. Av til det settes, og beholdes til det settes igjen eller tilkoblingen lukkes. Gir `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -564,6 +564,6 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | Gjeldende tilkobling, tatt av denne pluginen. |
-| `on` | `bool` | Om en bruk rett etter en som en blokk tok imot, utelates. |
+| `on` | `bool` | Om brukene bak en som ble tatt imot, utelates til klikket er over. |
 
 Returnerer 0 når kallet lykkes.

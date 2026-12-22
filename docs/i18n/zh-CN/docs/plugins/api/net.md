@@ -551,7 +551,7 @@ int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, 
 
 ## connection_use_once
 
-设置转译客户端的一次点击是否只使用一样东西。与服务器版本相同的客户端会在方块接受使用的第一只手处停止。较旧的客户端看到的是替代方块，并不知道这一点，会继续下去，因此手持物品也会被使用，然后是另一只手。启用期间，紧跟在被方块接受的 `use_item_on` 之后的 `use_item` 或副手的 `use_item_on` 不起任何作用：其序列号会得到确认，物品栏和被点击的方块会重新发送。紧跟是指在同一刻或下一刻，且中间除了挥手、对保活和 ping 的应答以及区块批次回执之外没有其他内容。被插件取消的使用不算被接受。默认关闭，设置后一直保持，直到再次设置或连接关闭。在 `PRIORITY_OBSERVE` 中或本插件未用 `connection_translate` 接管该连接时返回 `denied`，在 play 之外以及 `closed`、`accepted` 和身份验证提供者调用中返回 `wrong_phase`，其他连接返回 `stale_handle`。
+设置转译客户端的一次点击是否只使用一样东西。一次点击最多包含四次使用，顺序如下：主手对方块或实体、主手单独使用、副手对其使用、副手单独使用。与服务器版本相同的客户端会在第一次被接受或对方块失败的使用处停止。较旧的客户端看到的是替代方块或替代物品，会判断错误并继续下去。启用期间，已结束的点击中靠后的使用不起任何作用：其序列号会得到确认，物品栏和被点击的方块会重新发送。如果某次使用被跳过，则轮到下一次。只有在同一刻或下一刻，且中间除了挥手、对保活和 ping 的应答、区块批次回执，以及 `use_item` 之前一个指向玩家当前位置的 `move_player_pos_rot` 及其 `client_tick_end` 之外没有其他内容时，才算同一次点击。被插件取消的使用不算被接受。默认关闭，设置后一直保持，直到再次设置或连接关闭。在 `PRIORITY_OBSERVE` 中或本插件未用 `connection_translate` 接管该连接时返回 `denied`，在 play 之外以及 `closed`、`accepted` 和身份验证提供者调用中返回 `wrong_phase`，其他连接返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -564,6 +564,6 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | 由本插件接管的当前连接。 |
-| `on` | `bool` | 是否略去紧跟在被方块接受的使用之后的使用。 |
+| `on` | `bool` | 在点击结束之前，是否略去排在被接受的使用之后的使用。 |
 
 成功时返回 0。
