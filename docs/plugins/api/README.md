@@ -57,7 +57,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | [Protocol and connections](net.md) | Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned. |
 | [Management RPC](rpc.md) | Methods a plugin adds to the management server's JSON-RPC API, which its clients call. |
 | [Resource packs](resource_pack.md) | Packs a plugin publishes while the server runs, and the address a player downloads each from. |
-| [Live instance](live.md) | What a plugin's live instance calls. Each function acts at once and sees what the ones before it did. Positions are in any loaded chunk of any world. Where one of them takes or gives a stack, that's its item's runtime ID as a little-endian `u32`, its count as a little-endian `i32`, then, where it has any, its components patch as a nameless binary NBT compound, a removed one as `!` and its ID; no bytes are an empty stack. |
+| [Live instance](live.md) | What a plugin's live instance calls. Each function acts at once and sees what the ones before it did. Positions are in any loaded chunk of any world. Where one of them takes or gives a stack, that's its item's runtime ID as a little-endian `u32`, its count as a little-endian `i32`, then, where it has any, its components patch as a nameless binary NBT compound, a removed one as `!` and its ID; no bytes are an empty stack. A component that doesn't encode is left out of a stack that's given, and an item that isn't registered makes it an empty one. A position past 30,000,000 blocks along x or z, or 20,000,000 along y, and NBT more than 496 levels deep are `bad_argument`. What another plugin guards against plugins with `world_guards_set` gives `conflict`, or false where the function says whether anything changed; what this plugin's own entities and blocks do isn't refused, but putting new ones there is. |
 | [Events](events.md) | Every event, its scopes and its fields. |
 | [Providers](providers.md) | Every replaceable game system and its ops. |
 | [Types](types.md) | Enums and the layouts of bulk records. |
@@ -181,7 +181,7 @@ A plugin requests capabilities in `plugin.toml`. By default it gets all of them,
 | `mine_from_origin` | 25 | no | Allow `try_break_as_player` outside ordinary reach within 16 blocks of the original harvest. Also needs `mine_as_player`. With `require-trusted-plugins=true`, both need explicit grants, even for trusted plugins. |
 | `mining_observer` | 26 | no | Read bounded observations of mining and nearby block presentations. In strict mode, even trusted plugins need an explicit grant. |
 | `visibility_control` | 27 | no | Manage temporary stricter visibility for a local player. In strict mode, even trusted plugins need an explicit grant. |
-| `live` | 28 | no | Keep memory between calls, and change every world, entity and player at once, on the server thread, with no tick budget. |
+| `live` | 28 | no | Keep memory between calls, and change every world, entity and player at once, on the server thread, with no tick budget. A plugin that's granted it and isn't native, or is built with an SDK before 1.16, isn't loaded. |
 
 ### Imports by capability
 

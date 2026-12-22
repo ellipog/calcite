@@ -7,7 +7,7 @@ description: Keeping a native plugin's memory from start to unload, changing wor
 
 A plugin with the `live` capability has one live instance: a value of the plugin's own that stays in memory between calls. The server calls it on the server thread, and what it changes with the `live_*` functions is changed at once, so the next line reads the new block, entity or stack. It's meant for mods with machines, networks or vehicles of their own, where one change leads to another within the tick.
 
-Only native plugins can have one: `abi.live_call` needs the native part of the SDK.
+Only native plugins built with the SDK of 1.16 or later can have one: `abi.live_call` needs the native part of the SDK. The server doesn't load any other plugin that's granted `live`.
 
 ## When to use one
 
@@ -245,8 +245,8 @@ After 5 faults in 60 seconds the plugin is [disabled](capabilities-and-budgets.m
 
 The server queues the callbacks of the plugin's blocks and calls them in order as the step that brought them about ends: a player's packet, a command, a scheduled tick. A live call can't be made within another, so what the plugin's own changes set off waits as well. There are two ways to get it:
 
-- Take it with `live_event` during the call, right after the change. It gives the oldest one that waits: 8 bytes of target, then the input as the callback would have it, and nothing when none is left. With 0 as the target it's a rider who left one of the plugin's entities, `LIVE_CALL_ENTITY_DISMOUNT`, then its input.
-- Leave it. What wasn't taken comes as calls of its own once the call ends.
+- Take it with `live_event` during the call, right after the change. It gives the first one that waits: 8 bytes of target, then the input as the callback would have it, and nothing when none is left. The worlds come in their order, and within one the oldest first. With 0 as the target it's a rider who left one of the plugin's entities, `LIVE_CALL_ENTITY_DISMOUNT`, then its input.
+- Leave it. What wasn't taken comes as calls of its own once the call ends. `drops` and `fall_on` always come that way, as the server waits for their answers.
 
 Taking them keeps vanilla's order: after `setBlock` in vanilla, the neighbours have been told already.
 
@@ -265,7 +265,9 @@ fn set_block(c: LiveCtx, world: World, x: i32, y: i32, z: i32, state: u32) ! Abi
 }
 ```
 
-A chain of callbacks that set each other off stops after 512, with a warning in the log.
+Either way the block may be another by then, or gone, so look before acting on it. An entity a callback names may have gone in the same tick, and then can't be read.
+
+A chain of callbacks that set each other off stops after 512 in a world, with a warning in the log.
 
 Callbacks come only for what the block's definition lists in `callbacks`. A block without `neighbor` there is never told of its neighbours.
 
@@ -284,7 +286,7 @@ Positions are three `i32`s after the world's handle. Worlds come with most calls
 | `live_block_shape`, `live_survives` | What a state would become beside another, and whether it could stand at a place. |
 | `live_block_boxes` | Gives one block collision and outline boxes of its own, where its definition has `own_shape`. Where its state's `collision` is empty they're only its outline, and things still pass through it. |
 | `live_signal`, `live_signal_set` | Read a redstone signal, and set those one of the plugin's blocks gives. |
-| `live_tick_schedule`, `live_fluid_tick` | Schedule a tick of the block or fluid at a place. |
+| `live_tick_schedule`, `live_fluid_tick` | Schedule a tick of the block or fluid at a place, a block's at most 72,000 ticks ahead. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | A block entity's saved data, and what clients get of it. |
 | `live_chunk_state`, `live_chunk_watchers` | How far a chunk is loaded, and who sees it. |
 | `live_drops`, `live_tree` | What a block would drop, and what a sapling would grow into. |
@@ -320,7 +322,7 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_entity_by_uuid`, `live_entity_numbered` | Find one by UUID, or by the network ID a client's packet names. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Add one, drop a stack, take one away. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Put it somewhere, move it as far as blocks let it, set its velocity, take it to another world. |
-| `live_entity_set` | Sets one number of it, by a `LIVE_FIELD_*`: health, fire, fall distance and so on. |
+| `live_entity_set` | Sets one number of it, by a `LIVE_FIELD_*`: health in half hearts, fire in ticks, fall distance in blocks and so on. |
 | `live_entity_read`, `live_entity_write` | Its saved data, read and merged as `/data` does. Slower than the others. |
 | `live_entity_kept`, `live_entity_keep` | The plugin's own data on an entity, any entity, saved with it. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Hurt it, do what follows from an attack, give or take an effect, send its event to clients, swing its arm. |
@@ -357,7 +359,7 @@ Handles stay valid while the entity is in its world. One that goes to another wo
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Give an advancement's criterion, add to a statistic, read one. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Whether spawn protection, the world border and other plugins' guards let them, or someone who isn't online, change a block, and whether their game mode does. |
 
-A player has two handles: their own, which `live_player` takes, and that of their entity, `LivePlayer.entity`, which the entity functions take. Before the plugin changes a block for a player where vanilla wouldn't have asked already, call `live_may_build` and `live_may_use`. The server checks neither for `live_block_set`. What another plugin guards against plugins with `world_guards_set` stays as it is, though.
+A player has two handles: their own, which `live_player` takes, and that of their entity, `LivePlayer.entity`, which the entity functions take. Before the plugin changes a block for a player where vanilla wouldn't have asked already, call `live_may_build` and `live_may_use`. The server checks neither for `live_block_set`. What another plugin guards against plugins with `world_guards_set` stays as it is, though: changing a block, an entity or a container there gives `conflict`, or false from `live_block_set` and `live_block_break`. The plugin's own entities and block entities there can still be changed, but not added.
 
 The click calls come before the server has done anything with the click. Answering 1 means it's done: no block is used, no item is placed, and no other plugin's live instance is asked. Answer it only for clicks that are yours.
 
@@ -446,7 +448,7 @@ A plugin's `data/` folder is a [data pack](registries.md#in-a-data-pack) with it
 
 | Function | Gives |
 | --- | --- |
-| `live_resources` | The files in a folder of every pack, such as `create:recipe` or `create:recipe/crafting`. |
+| `live_resources` | The files in a folder of every pack, such as `recipe` or `recipe/crafting`: the ID of each, such as `create:recipe/crafting/shaft.json`. |
 | `live_resource` | One file, from the highest pack that has it. |
 | `live_tag` | What's in a tag, as runtime IDs. |
 | `live_data_fix` | Brings a structure, a text, a block state or a stack from an older version of the game up to this one's. |
@@ -503,6 +505,13 @@ impl Notes {
 | Memory | `plugin-heap-mb`, 256 MiB by default, or the plugin's own `heap-mb` in `plugins/capabilities.toml`, up to 1024. It holds everything the instance keeps, for as long as it runs. |
 | Log | 128 lines or 64 KiB in one call. |
 | `live_blocks_read` | 4,096 blocks. |
+| `live_clip` | 4,096 blocks along each axis. |
+| `live_collide`, `live_entity_move`, `live_entity_box` | 33,554,432 blocks that the box and its way go over, and a way of 1,000 along each axis. |
+| `live_tick_schedule` | 72,000 ticks. |
+| Positions | 30,000,000 blocks from the middle along x and z, and 20,000,000 along y. |
+| NBT | 496 levels deep. |
+
+What goes over one of the last six gives `bad_argument`.
 
 Build with `calx build --plugin --release`. The Create plugin runs about five times as fast that way as in a debug build.
 

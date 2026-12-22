@@ -3456,11 +3456,13 @@ CALCITE_V1_IMPORT("player_set_experience") int32_t calcite_v1_player_set_experie
  * `player_experience` reads to put it back. (ID 273)
  */
 CALCITE_V1_IMPORT("player_show_experience") int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t level, float progress);
-/* Takes the oldest callback the plugin's blocks are owed, which its own changes brought about: the
- * target as a little-endian `u64`, then the input. Gives 0 bytes when none waits. Those not taken
- * are called as the call ends. A rider that left one of the plugin's entities comes first, with 0
- * for the target, then the `LiveCall` `entity_dismount` as a little-endian `u32` and its input:
- * `live_entity_place` puts it elsewhere. (ID 274)
+/* Takes a callback the plugin's blocks are owed, which its own changes brought about: the target
+ * as a little-endian `u64`, then the input. The worlds come in their order, and within one the
+ * oldest first. The block may be another by then. Gives 0 bytes when none waits. Those not taken
+ * are called as the call ends, and so are `drops` and `fall_on`, which have an answer. A rider
+ * that left one of the plugin's entities comes first, with 0 for the target, then the `LiveCall`
+ * `entity_dismount` as a little-endian `u32` and its input: `live_entity_place` puts it elsewhere.
+ * (ID 274)
  */
 CALCITE_V1_IMPORT("live_event") int32_t calcite_v1_live_event(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* The block state at a position. Gives `not_found` where its chunk isn't fully loaded, and air's
@@ -3484,7 +3486,8 @@ CALCITE_V1_IMPORT("live_block_update") int32_t calcite_v1_live_block_update(uint
 /* A redstone signal at a position, 0 to 15. (ID 280) */
 CALCITE_V1_IMPORT("live_signal") int32_t calcite_v1_live_signal(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side);
 /* Sets the redstone signals a block of the plugin's gives from now on, in place of its state's,
- * until the block goes. Update the blocks around it afterwards. (ID 281)
+ * until the block goes. Gives `bad_argument` for any other block. Update the blocks around it
+ * afterwards. (ID 281)
  */
 CALCITE_V1_IMPORT("live_signal_set") int32_t calcite_v1_live_signal_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t weak, uint32_t strong, int32_t analog);
 /* Schedules a tick for the block at a position, as `scheduleTick` does. One already waiting there
@@ -3506,10 +3509,13 @@ CALCITE_V1_IMPORT("live_chunk_state") int32_t calcite_v1_live_chunk_state(uint64
 CALCITE_V1_IMPORT("live_worlds") int32_t calcite_v1_live_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* A world's time, weather and height. (ID 287) */
 CALCITE_V1_IMPORT("live_world") int32_t calcite_v1_live_world(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
-/* The first block or fluid a line meets, as `Level.clip` does. (ID 288) */
+/* The first block or fluid a line meets, as `Level.clip` does. The line goes at most 4,096 blocks
+ * along each axis. (ID 288)
+ */
 CALCITE_V1_IMPORT("live_clip") int32_t calcite_v1_live_clip(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
 /* How far a box can move, as `Entity.collideBoundingBox` says: against blocks, the world border
- * and solid entities, without stepping up. (ID 289)
+ * and solid entities, without stepping up. It moves at most 1,000 blocks along each axis, and the
+ * box and its way go over at most 33,554,432 blocks. (ID 289)
  */
 CALCITE_V1_IMPORT("live_collide") int32_t calcite_v1_live_collide(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* motion_ptr, size_t motion_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 /* Sends a level event, `levelEvent`, to the players near a position. (ID 290) */
@@ -3555,7 +3561,8 @@ CALCITE_V1_IMPORT("live_entity_remove") int32_t calcite_v1_live_entity_remove(ui
 /* Moves an entity to a position without looking at what's in between. (ID 307) */
 CALCITE_V1_IMPORT("live_entity_place") int32_t calcite_v1_live_entity_place(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, uint32_t how);
 /* Moves an entity by a distance, as `Entity.move` does: stopped by what it meets, with its block
- * and fall effects. (ID 308)
+ * and fall effects. It moves at most 1,000 blocks along each axis, and its box and its way go over
+ * at most 33,554,432 blocks. (ID 308)
  */
 CALCITE_V1_IMPORT("live_entity_move") int32_t calcite_v1_live_entity_move(uint64_t ctx, uint64_t entity, uint32_t mover, const uint8_t* motion_ptr, size_t motion_len, uint8_t* out_ptr, size_t out_cap);
 /* Sets an entity's velocity. (ID 309) */

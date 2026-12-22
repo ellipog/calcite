@@ -801,12 +801,12 @@ What moves an entity, `MoverType`.
 
 ### LiveField
 
-A number of an entity's that `live_entity_set` sets.
+A number of an entity's that `live_entity_set` sets. One that says whether something is so is 0 or 1. Distances are in blocks.
 
 | Value | Number | Means |
 | --- | --- | --- |
 | `on_ground` | 0 | Whether it's on the ground. |
-| `fall_distance` | 1 | How far it has fallen. |
+| `fall_distance` | 1 | How far it has fallen, in blocks. |
 | `fire_ticks` | 2 | For how many ticks it burns. |
 | `no_gravity` | 3 | Whether gravity doesn't pull it. |
 | `air` | 4 | Its air, in ticks. |
@@ -816,11 +816,11 @@ A number of an entity's that `live_entity_set` sets.
 | `invisible` | 8 | Whether it's invisible. |
 | `head_yaw` | 9 | Its head's yaw, in degrees. A plugin's own entity has one from when it's first set, sent as a living entity's is. It isn't saved. |
 | `body_yaw` | 10 | Its body's yaw, in degrees. It isn't sent, as clients work it out themselves, and does nothing for a plugin's own entity. |
-| `health` | 11 | Its health. |
+| `health` | 11 | Its health, in half hearts. |
 | `item_age` | 12 | An item entity's age, in ticks. |
 | `pickup_delay` | 13 | For how many ticks an item entity can't be picked up. |
 | `portal_cooldown` | 14 | For how many ticks it can't use a portal. |
-| `exhaustion` | 15 | What's added to a player's food exhaustion. |
+| `exhaustion` | 15 | What's added to a player's food exhaustion, of which 4 take a point of saturation or food. |
 | `no_physics` | 16 | Whether it goes through blocks. |
 | `sneaking` | 17 | Whether it sneaks. |
 | `fire_immune` | 18 | Whether fire doesn't hurt an item entity, a player or a plugin's own entity. A player's and a plugin's own entity's aren't saved. |
@@ -830,15 +830,15 @@ A number of an entity's that `live_entity_set` sets.
 | `sitting` | 67 | Whether a wolf, a cat, a parrot or a nautilus is in its sitting pose. |
 | `float_ticks` | 68 | For how many ticks a player has floated in the air, by themselves and on what they steer: the server kicks one who floats for longer than 80. Set 0 each tick for one who's held up. |
 | `furnace_fuel` | 69 | A furnace minecart's fuel, in ticks. |
-| `step_height` | 70 | The base value of a living entity's step height attribute. It's saved. |
-| `xxa` | 71 | How a mob walks to its left by itself, till it decides on its next move. |
-| `zza` | 72 | How a mob walks ahead by itself, till it decides on its next move. |
+| `step_height` | 70 | The base value of a living entity's step height attribute, in blocks. It's saved. |
+| `xxa` | 71 | How a mob walks to its left by itself, `xxa`, below 0 to its right, till it decides on its next move. |
+| `zza` | 72 | How a mob walks ahead by itself, `zza`, below 0 backwards, till it decides on its next move. |
 | `no_action_time` | 73 | How many ticks a living entity has done nothing for: a mob past 100 doesn't stroll, and nothing comes of it for the others. |
 | `breathes` | 74 | How a player breathes: 0 as in vanilla, 1 under water too, as with water breathing, 2 not at all, as with their eyes under water, wherever they are. It isn't saved. |
 | `unseen` | 75 | Whether mobs see a player from no more than 2 blocks away, `getVisibilityPercent` 0, and those that go after them or are angry at them let go of them on every 16th of their ticks. It isn't saved. |
-| `box_width` | 76 | The width of a player's box in place of their pose's, or 0 for that again. It isn't saved. |
-| `box_height` | 77 | The height of a player's box in place of their pose's, or 0 for that again. It isn't saved. |
-| `box_eyes` | 78 | How far a player's eyes are above their feet in place of their pose's, or 0 for that again. It isn't saved. |
+| `box_width` | 76 | The width of a player's box, in blocks, in place of their pose's, or 0 for that again. It isn't saved. |
+| `box_height` | 77 | The height of a player's box, in blocks, in place of their pose's, or 0 for that again. It isn't saved. |
+| `box_eyes` | 78 | How far a player's eyes are above their feet, in blocks, in place of their pose's, or 0 for that again. It isn't saved. |
 | `heavy` | 79 | Whether a player under water counts as not under it, `isUnderWater`, so that they walk there and don't start to swim. Their breath and how fast they dig don't go by it. It isn't saved. |
 | `damage_cooldown` | 80 | For how many more ticks a living entity takes only the damage past what last hurt it, `damageCooldownTime`: it counts while it's over 10. |
 | `needs_sync` | 81 | Whether its place and motion are sent at its next update, `needsSync`, though it may not be due one. |
