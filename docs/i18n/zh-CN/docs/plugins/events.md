@@ -220,7 +220,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_respawn"` | 否 | `player`、`world`*、`at`* |
 | `"player_death"` | 否 | `player`、`pos`、`drops`*、`xp`*、`source`?、`attacker`?、`direct`?、`killer`?、`weapon`? |
 | `"player_chat"` | 是 | `player`、`message`、`filter_mask`*?、`excluded_recipients`*? |
-| `"command_preprocess"` | 是 | `player`?、`command`* |
+| `"command_preprocess"` | 是 | `player`?、`command`*、`rcon`? |
 | `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`item`? |
 | `"player_interact_entity"` | 是 | `player`、`entity`、`hand` |
 | `"player_attack_entity"` | 是 | `player`、`entity` |

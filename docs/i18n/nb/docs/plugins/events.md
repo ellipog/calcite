@@ -220,7 +220,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"player_respawn"` | nei | `player`, `world`*, `at`* |
 | `"player_death"` | nei | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
 | `"player_chat"` | ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
-| `"command_preprocess"` | ja | `player`?, `command`* |
+| `"command_preprocess"` | ja | `player`?, `command`*, `rcon`? |
 | `"player_interact_block"` | ja | `player`, `pos`, `face`, `hand`, `item`? |
 | `"player_interact_entity"` | ja | `player`, `entity`, `hand` |
 | `"player_attack_entity"` | ja | `player`, `entity` |

@@ -63,3 +63,58 @@ int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, si
 | `line` | `str` | The command, without the `/`. |
 
 Returns 0 on success.
+
+## command_add
+
+Registers a command, as `command_register` does, once the plugin has loaded. Players have it in the commands they're sent next, by the next tick. If the call faults, it isn't registered. A plugin can have 4096 commands.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.21 | global, server | `commands` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `spec` | `bytes` | The command's spec, as `command_register` takes it. |
+
+Result: [`handle:command`](README.md#handles). The command.
+
+## command_remove
+
+Takes back a command the plugin registered. Returns `stale_handle` for one it hasn't got.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.21 | global, server | `commands` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `command` | [`handle:command`](README.md#handles) | The command. |
+
+Returns 0 on success.
+
+## player_run_command
+
+Runs a command as a player, with what they may do, at the barrier. It's as if they had typed it, but `command_preprocess` isn't fired. One that signs its message, such as `/msg`, isn't run on a server that enforces signatures.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 303 | 1.21 | region, global, server | `player_admin` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `line` | `str` | The command, without the `/`. |
+
+Returns 0 on success.

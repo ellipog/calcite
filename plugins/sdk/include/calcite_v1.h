@@ -1540,7 +1540,10 @@ typedef struct CalciteHostV1 {
     int32_t (*world_sound)(void* host, uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
     int32_t (*permission_check_default)(void* host, uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
     int32_t (*plugin_limits)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_301[49];
+    int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+    int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
+    int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
+    void* reserved_304[46];
     int32_t (*entity_body)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
     int32_t (*entity_attribute)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_entities)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -2967,6 +2970,20 @@ CALCITE_V1_IMPORT("permission_check_default") int32_t calcite_v1_permission_chec
  * loads and reports running out in its own way, before the server stops it. (ID 300)
  */
 CALCITE_V1_IMPORT("plugin_limits") int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
+ * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
+ * plugin can have 4096 commands. (ID 301)
+ */
+CALCITE_V1_IMPORT("command_add") int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+/* Takes back a command the plugin registered. Returns `stale_handle` for one it hasn't got. (ID
+ * 302)
+ */
+CALCITE_V1_IMPORT("command_remove") int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
+/* Runs a command as a player, with what they may do, at the barrier. It's as if they had typed it,
+ * but `command_preprocess` isn't fired. One that signs its message, such as `/msg`, isn't run on a
+ * server that enforces signatures. (ID 303)
+ */
+CALCITE_V1_IMPORT("player_run_command") int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
 /* What an entity is right now that its saved data doesn't say, a player too, as an NBT compound:
  * `number`, the ID its packets have; `box`, its bounding box as six doubles; `eyes`, how high its
  * eyes are; `pose`; `vehicle` and `passengers`, by UUID; `flags`, a list of what's so of `water`,

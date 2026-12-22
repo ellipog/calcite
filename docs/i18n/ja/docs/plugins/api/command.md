@@ -63,3 +63,58 @@ int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, si
 | `line` | `str` | 先頭の `/` を除いたコマンド。 |
 
 成功時は 0 を返します。
+
+## command_add
+
+プラグインの読み込み後に、`command_register` と同じようにコマンドを登録します。プレイヤーには、遅くとも次のティックまでに送られるコマンドの一覧から使えるようになります。呼び出しが失敗した場合は登録されません。1 つのプラグインが持てるコマンドは 4096 個までです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.21 | global, server | `commands` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `spec` | `bytes` | `command_register` が受け取るのと同じコマンドの仕様。 |
+
+結果: [`handle:command`](README.md#handles). コマンド。
+
+## command_remove
+
+プラグインが登録したコマンドを取り消します。持っていないコマンドなら `stale_handle` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.21 | global, server | `commands` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `command` | [`handle:command`](README.md#handles) | コマンド。 |
+
+成功時は 0 を返します。
+
+## player_run_command
+
+プレイヤーとして、そのプレイヤーの権限で、バリアでコマンドを実行します。本人が入力したのと同じですが、`command_preprocess` は発生しません。`/msg` のようにメッセージに署名するコマンドは、署名を必須とするサーバーでは実行されません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 303 | 1.21 | region, global, server | `player_admin` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `line` | `str` | コマンド。先頭の `/` は含みません。 |
+
+成功時は 0 を返します。

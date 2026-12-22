@@ -17,6 +17,11 @@ import tools.repo.{root}
 // static field of a class, given its name. A `//@` line in `struct Hooks` names a method of the
 // plugin's that the runtime calls.
 //
+// With `//@for MODULE` above that line, the hook is only for the module `jrt/MODULE.calx`, and is there
+// once the plugin reaches a function of its. So the library can use Java code that's in a library's jar,
+// as `jrt.brigadier` does, and only a plugin that needs it has it. A hook can also make an object, with
+// `OWNER.<init>(...)V`, or call a static method, with `static` before its name.
+//
 // One function can answer for many methods that only differ in a word. It takes that word as a `str`
 // before the object, and each line says its own after ` = `:
 //
@@ -44,6 +49,8 @@ import tools.repo.{root}
 //
 //     class org/bukkit/event/player/PlayerLocaleChangeEvent : org/bukkit/event/player/PlayerEvent list refs 1
 //       getLocale()Ljava/lang/String; get 2
+//
+// `Bukkit` has every method of `Server` as a static one, so only the server's needs a function.
 //
 // An enum with nothing but its constants is one line there, `class NAME : java/lang/Enum words ONE TWO`,
 // which gives it those, `values()` and `valueOf()`.
@@ -100,6 +107,10 @@ pub struct Hook {
     pub owner: String
     pub name: String
     pub desc: String
+    /// The module that needs it, or empty for one that's always there.
+    pub module_name: String = ""
+    /// Whether it's a constructor, which makes the object too, or a static method.
+    pub is_exact: bool = false
 }
 
 pub struct Lib {
@@ -110,6 +121,8 @@ pub struct Lib {
     pub bringers: List<Bringer> = []
     // The methods in `classes/` that `jrt.event_parts` does: where, the method, the function and its word.
     parts: List<(String, String, String, String)> = []
+    // The line of each function that a `//@` line names, by its module and name.
+    fn_lines: Map<String, String> = Map()
     /// The runtime's own files, by their path in it, with their text.
     pub files: List<(String, String)>
 }
@@ -129,6 +142,7 @@ pub fn read_library(dir: String) -> Lib ! Error {
         lib.files.push(("jrt/{name}", text))
     }
     try lib.add_parts()
+    lib.add_statics()
     // The list grows as each file adds what it imports.
     var at: usize = 0
     while at < lib.files.len() {
@@ -294,6 +308,55 @@ impl Lib {
         }
     }
 
+    // `Bukkit`'s methods that only `Server` has a function for: one each, which finds the server.
+    fn add_statics(mut self) {
+        var out = String()
+        var modules: List<String> = []
+        var made: List<(String, LibFn)> = []
+        var keys: List<String> = []
+        for (key, _) in self.functions {
+            if key.starts_with("org/bukkit/Server.") and not self.functions.contains("org/bukkit/Bukkit.{key[18..]}") {
+                keys.push(key.copy())
+            }
+        }
+        keys.sort()
+        for key in keys {
+            let f = self.functions[key].copy()
+            let line = self.fn_lines.find("{f.module_name}.{f.name}") else continue
+            let (class, text) = parts_of(f.word)
+            var given: List<String> = []
+            var types: List<String> = ["vm: mut Vm"]
+            var args: List<String> = []
+            if f.vm == VmUse.Changes { args.push("mut vm") }
+            if f.vm == VmUse.Reads { args.push("vm") }
+            if let name = class { args.push(self.classes[self.by_name[name]].constant.copy()) }
+            if let words = text { args.push("\"{words}\"") }
+            let ok(all) = parameters(line) else continue
+            for p in all {
+                let kind = p[(p.find(": ") ?? 0) + 2..]
+                if kind != "Vm" and kind != "mut Vm" { given.push(kind.copy()) }
+            }
+            // What the line gives it, and the server, come before what the caller does.
+            let first = (if class != none { 1usize } else { 0 }) + (if text != none { 1usize } else { 0 })
+            if given.len() <= first or given[first] != "Ref" { continue }
+            args.push("server")
+            for (i, kind) in given[first + 1..].enumerate() {
+                types.push("a{i}: {kind}")
+                args.push("a{i}")
+            }
+            let result = if let at = line.find(") -> ") { line[at + 5..].trim_suffix("\{").trim().trim_suffix(" ! Thrown").copy() } else { String() }
+            let name = "static_{made.len()}"
+            out.push_str("\n// {key[18..]}\npub fn {name}({types.join(", ")}){if result.is_empty() { String() } else { " -> {result}" }}{if f.fails { " ! Thrown" } else { "" }} \{\n    let server = vm.single(CRAFT_SERVER)\n    {if result.is_empty() { "" } else { "return " }}{if f.fails { "try " } else { "" }}{f.module_name}.{f.name}({args.join(", ")})\n\}\n")
+            if not modules.contains(f.module_name) { modules.push(f.module_name.copy()) }
+            made.push(("org/bukkit/Bukkit.{key[18..]}", LibFn { module_name: "statics", name: name, vm: VmUse.Changes, fails: f.fails, word: none }))
+        }
+        if made.is_empty() { return }
+        modules.sort()
+        let fails = made.any(|m| m.1.fails)
+        self.files.push(("jrt/statics.calx", "module jrt.statics\n\nimport jrt.base.\{Ref{if fails { ", Thrown" } else { "" }}\}\nimport jrt.classes.\{CRAFT_SERVER\}\n{modules.map(|m| "import jrt.{m}\n").join("")}import jrt.vm.\{Vm\}\n\n// `Bukkit`'s static methods, each the server's.\n{out}"))
+        for (key, f) in made { self.functions.insert(key.copy(), f.copy()) }
+    }
+
     // The constants, `values()` and `valueOf()` of the enums that have their `words` in their line, and
     // the module that has them.
     fn add_enums(mut self) {
@@ -340,8 +403,13 @@ impl Lib {
 
     fn read_module(mut self, module_name: String, text: String) ! Error {
         var waiting: List<String> = []
+        var for_module = String()
         for (i, raw) in text.lines().enumerate() {
             let line = raw.trim()
+            if line.starts_with("//@for ") {
+                for_module = line[7..].trim().copy()
+                continue
+            }
             if line.starts_with("//@on ") {
                 let words = line[6..].split_whitespace()
                 if words.len() < 2 {
@@ -376,6 +444,7 @@ impl Lib {
             }
             if line.starts_with("pub fn ") {
                 let f = try read_function(module_name, line).context("line {i + 1}")
+                self.fn_lines.insert("{module_name}.{f.name}", line.copy())
                 for given in waiting {
                     var key = given.copy()
                     var one = f.copy()
@@ -395,8 +464,14 @@ impl Lib {
                     self.functions.insert(key, one)
                 }
             } else if line.starts_with("pub ") and line.contains(": fn(") {
-                let (owner, name, desc) = try split_key(waiting[0]).context("line {i + 1}")
-                self.hooks.push(Hook { field: line[4..line.find(":") ?? 4].copy(), owner: owner, name: name, desc: desc })
+                let key = waiting[0].trim_prefix("static ").copy()
+                let (owner, name, desc) = try split_key(key).context("line {i + 1}")
+                let is_exact = key != waiting[0] or name == "<init>"
+                if is_exact and for_module.is_empty() {
+                    fail "line {i + 1}: only a hook for a module can make an object or call a static method"
+                }
+                self.hooks.push(Hook { field: line[4..line.find(":") ?? 4].copy(), owner: owner, name: name, desc: desc, module_name: for_module.copy(), is_exact: is_exact })
+                for_module = ""
             } else if not line.starts_with("//") and not line.starts_with("@") {
                 fail "line {i + 1}: a `//@` line must be right above a `pub fn` or a hook"
             } else {

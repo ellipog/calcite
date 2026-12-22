@@ -1,0 +1,435 @@
+module jrt.region_schedulers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BODY_SCHEDULER, CANCELLED_STATE, CRAFT_PLAYER, EXECUTION_STATE, GLOBAL_SCHEDULER, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_PLUGIN_ACCESS_EXCEPTION, PLACE_SCHEDULER, REGION_TASK, REGION_TASKS, TIME_SCHEDULER}
+import jrt.enums_bukkit.{constant_at}
+import jrt.events.{full_name}
+import jrt.game.{add_to, listed, log_thrown, need, set_listed}
+import jrt.object.{same}
+import jrt.outside.{Uuid}
+import jrt.threads
+import jrt.times.{unit_nanos}
+import jrt.vm.{Vm, int}
+
+// Paper's schedulers for a server whose regions tick on threads of their own, which Folia is. Paper
+// itself has one thread, and there they all run on it: a place's and an entity's tasks as the global
+// ones do. So they do here, on the same queue as Bukkit's scheduler.
+//
+// An entity's task runs only while the entity is there. If it's gone by then, the other thing the plugin
+// gave runs in its place.
+
+// A task's references and numbers.
+const OWNER: usize = 0
+const WORK: usize = 1
+const JOB: usize = 2
+const ENTITY: usize = 3
+const RETIRED: usize = 4
+const STATE: usize = 0
+const REPEATS: usize = 1
+const TAKES_TASK: usize = 2
+const KIND: usize = 3
+
+const IDLE: i32 = 0
+const RUNNING: i32 = 1
+const FINISHED: i32 = 2
+const CANCELLED: i32 = 3
+const CANCELLED_RUNNING: i32 = 4
+
+const GLOBAL: i32 = 0
+const ASYNC: i32 = 1
+
+struct Plan {
+    /// In ticks, or nanoseconds for an asynchronous one.
+    delay: i64
+    period: i64 = 0
+    is_async: bool = false
+    takes_task: bool = true
+    entity: Ref = NULL
+    retired: Ref = NULL
+}
+
+//@ org/bukkit/Server.getGlobalRegionScheduler()Lio/papermc/paper/threadedregions/scheduler/GlobalRegionScheduler;
+pub fn global_scheduler(vm: mut Vm, _server: Ref) -> Ref {
+    return vm.single(GLOBAL_SCHEDULER)
+}
+
+//@ org/bukkit/Server.getRegionScheduler()Lio/papermc/paper/threadedregions/scheduler/RegionScheduler;
+pub fn region_scheduler(vm: mut Vm, _server: Ref) -> Ref {
+    return vm.single(PLACE_SCHEDULER)
+}
+
+//@ org/bukkit/Server.getAsyncScheduler()Lio/papermc/paper/threadedregions/scheduler/AsyncScheduler;
+pub fn async_scheduler(vm: mut Vm, _server: Ref) -> Ref {
+    return vm.single(TIME_SCHEDULER)
+}
+
+//@ org/bukkit/entity/Entity.getScheduler()Lio/papermc/paper/threadedregions/scheduler/EntityScheduler;
+pub fn entity_scheduler(vm: mut Vm, entity: Ref) -> Ref ! Thrown {
+    try vm.not_null(entity)
+    let o = vm.new_object(BODY_SCHEDULER)
+    vm.put_r(o, 0, entity)
+    return o
+}
+
+// Every task that's still to run.
+fn tasks(vm: mut Vm) -> Ref {
+    let kept = vm.single(REGION_TASKS)
+    if vm.peek_r(kept, 0) == NULL {
+        let made = vm.new_list([])
+        vm.put_r(kept, 0, made)
+    }
+    return vm.peek_r(kept, 0)
+}
+
+fn thread(vm: mut Vm) -> Ref {
+    let kept = vm.single(REGION_TASKS)
+    if vm.peek_r(kept, 1) == NULL {
+        let made = threads.new_thread(mut vm, "Folia Async Scheduler Thread #0")
+        vm.put_r(kept, 1, made)
+    }
+    return vm.peek_r(kept, 1)
+}
+
+fn schedule(vm: mut Vm, plugin: Ref, work: Ref, plan: Plan) -> Ref ! Thrown {
+    try need(mut vm, plugin, "Plugin may not be null")
+    try need(mut vm, work, "Task may not be null")
+    if vm.peek_i(plugin, 0) == 0 {
+        fail vm.raise(ILLEGAL_PLUGIN_ACCESS_EXCEPTION, "Plugin attempted to register task while disabled")
+    }
+    let task = vm.new_object(REGION_TASK)
+    vm.put_r(task, OWNER, plugin)
+    vm.put_r(task, WORK, work)
+    vm.put_r(task, ENTITY, plan.entity)
+    vm.put_r(task, RETIRED, plan.retired)
+    vm.put_i(task, REPEATS, int(plan.period > 0))
+    vm.put_i(task, TAKES_TASK, int(plan.takes_task))
+    vm.put_i(task, KIND, if plan.is_async { ASYNC } else { GLOBAL })
+    let all = tasks(mut vm)
+    add_to(mut vm, all, task)
+    let job = if plan.is_async {
+        let on = thread(mut vm)
+        threads.after_nanos(mut vm, task, on, NULL, plan.delay, plan.period, false)
+    } else {
+        threads.after_ticks(mut vm, task, NULL, plan.delay, plan.period)
+    }
+    vm.put_r(task, JOB, job)
+    return task
+}
+
+fn take_out(vm: mut Vm, task: Ref) {
+    let all = tasks(mut vm)
+    let kept = listed(vm, all).filter(|t| t != task)
+    set_listed(mut vm, all, kept)
+}
+
+fn positive(vm: mut Vm, n: i64, what: str) ! Thrown {
+    if n <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{what} may not be <= 0")
+    }
+}
+
+/// Whether the server still has an entity: a player's object is for the time they're here.
+fn is_there(vm: Vm, entity: Ref) -> bool {
+    let who = Uuid { most: vm.peek_l(entity, 0), least: vm.peek_l(entity, 1) }
+    if vm.is_a(entity, CRAFT_PLAYER) {
+        return vm.peek_i(entity, 2) == 0 and vm.host.is_online(who)
+    }
+    return vm.host.entity(who) != none
+}
+
+/// A task's turn.
+//@ calcite/RegionTask.run()V
+pub fn take_turn(vm: mut Vm, task: Ref) ! Thrown {
+    let entity = vm.peek_r(task, ENTITY)
+    let is_gone = entity != NULL and not is_there(vm, entity)
+    vm.put_i(task, STATE, RUNNING)
+    let work = vm.peek_r(task, WORK)
+    let retired = vm.peek_r(task, RETIRED)
+    var thrown: Thrown? = none
+    if is_gone {
+        if retired != NULL {
+            if let err(e) = (vm.hooks.run)(mut vm, retired) { thrown = some(e) }
+        }
+    } else if vm.peek_i(task, TAKES_TASK) != 0 {
+        if let err(e) = (vm.hooks.accept)(mut vm, work, task) { thrown = some(e) }
+    } else if let err(e) = (vm.hooks.run)(mut vm, work) {
+        thrown = some(e)
+    }
+    if let e = thrown {
+        // It waits for the network, and runs again from its beginning.
+        if e == Thrown.Waiting {
+            vm.put_i(task, STATE, IDLE)
+            fail e
+        }
+        let plugin = vm.peek_r(task, OWNER)
+        let owner = full_name(vm, plugin)
+        let name = if let ok(n) = vm.text(vm.peek_r(plugin, 0)) { n } else { String() }
+        let kind = if vm.peek_i(task, KIND) == ASYNC { "Async" } else if entity != NULL { "Entity" } else { "Global" }
+        log_thrown(mut vm, "WARN", "[{name}] {kind} task for {owner} generated an exception", e)
+    }
+    if vm.peek_i(task, REPEATS) != 0 and not is_gone and vm.peek_i(task, STATE) == RUNNING {
+        vm.put_i(task, STATE, IDLE)
+        return
+    }
+    if vm.peek_i(task, STATE) == RUNNING {
+        vm.put_i(task, STATE, FINISHED)
+    } else {
+        vm.put_i(task, STATE, CANCELLED)
+    }
+    stop(mut vm, task)
+}
+
+fn stop(vm: mut Vm, task: Ref) {
+    take_out(mut vm, task)
+    let job = vm.peek_r(task, JOB)
+    if job != NULL {
+        _ = threads.cancel(mut vm, job)
+    }
+}
+
+// Tasks.
+
+//@ io/papermc/paper/threadedregions/scheduler/ScheduledTask.cancel()Lio/papermc/paper/threadedregions/scheduler/ScheduledTask$CancelledState;
+pub fn cancel(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let state = try vm.get_i(this, STATE)
+    let repeats = vm.peek_i(this, REPEATS) != 0
+    let answer = match state {
+        IDLE => 0,
+        CANCELLED => 1,
+        RUNNING => if repeats { 4 } else { 2 },
+        CANCELLED_RUNNING => 5,
+        _ => 3,
+    }
+    if state == IDLE {
+        vm.put_i(this, STATE, CANCELLED)
+        stop(mut vm, this)
+    } else if state == RUNNING and repeats {
+        vm.put_i(this, STATE, CANCELLED_RUNNING)
+    }
+    return constant_at(mut vm, CANCELLED_STATE, answer)
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/ScheduledTask.getExecutionState()Lio/papermc/paper/threadedregions/scheduler/ScheduledTask$ExecutionState;
+pub fn execution_state(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let state = try vm.get_i(this, STATE)
+    return constant_at(mut vm, EXECUTION_STATE, state)
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/ScheduledTask.isCancelled()Z
+pub fn is_cancelled(vm: Vm, this: Ref) -> bool ! Thrown {
+    let state = try vm.get_i(this, STATE)
+    return state == CANCELLED or state == CANCELLED_RUNNING
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/ScheduledTask.isRepeatingTask()Z
+pub fn is_repeating(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, REPEATS)) != 0
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/ScheduledTask.getOwningPlugin()Lorg/bukkit/plugin/Plugin;
+pub fn owning_plugin(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OWNER)
+}
+
+/// Cancels a plugin's tasks: every one as it's disabled, or those of one scheduler's kind.
+pub fn cancel_all(vm: mut Vm, plugin: Ref, kind: i32) ! Thrown {
+    let all = tasks(mut vm)
+    for t in listed(vm, all) {
+        let owner = vm.peek_r(t, OWNER)
+        if (kind < 0 or (vm.peek_i(t, KIND) == kind and vm.peek_r(t, ENTITY) == NULL)) and (try same(mut vm, owner, plugin)) {
+            _ = try cancel(mut vm, t)
+        }
+    }
+}
+
+// The global scheduler.
+
+//@ io/papermc/paper/threadedregions/scheduler/GlobalRegionScheduler.execute(Lorg/bukkit/plugin/Plugin;Ljava/lang/Runnable;)V
+pub fn execute(vm: mut Vm, _this: Ref, plugin: Ref, work: Ref) ! Thrown {
+    _ = try schedule(mut vm, plugin, work, Plan { delay: 1, takes_task: false })
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/GlobalRegionScheduler.run(Lorg/bukkit/plugin/Plugin;Ljava/util/function/Consumer;)Lio/papermc/paper/threadedregions/scheduler/ScheduledTask;
+pub fn run(vm: mut Vm, _this: Ref, plugin: Ref, work: Ref) -> Ref ! Thrown {
+    return try schedule(mut vm, plugin, work, Plan { delay: 1 })
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/GlobalRegionScheduler.runDelayed(Lorg/bukkit/plugin/Plugin;Ljava/util/function/Consumer;J)Lio/papermc/paper/threadedregions/scheduler/ScheduledTask;
+pub fn run_delayed(vm: mut Vm, _this: Ref, plugin: Ref, work: Ref, delay: i64) -> Ref ! Thrown {
+    try positive(mut vm, delay, "Delay ticks")
+    return try schedule(mut vm, plugin, work, Plan { delay: delay })
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/GlobalRegionScheduler.runAtFixedRate(Lorg/bukkit/plugin/Plugin;Ljava/util/function/Consumer;JJ)Lio/papermc/paper/threadedregions/scheduler/ScheduledTask;
+pub fn run_repeating(vm: mut Vm, _this: Ref, plugin: Ref, work: Ref, delay: i64, period: i64) -> Ref ! Thrown {
+    try positive(mut vm, delay, "Initial delay ticks")
+    try positive(mut vm, period, "Period ticks")
+    return try schedule(mut vm, plugin, work, Plan { delay: delay, period: period })
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/GlobalRegionScheduler.cancelTasks(Lorg/bukkit/plugin/Plugin;)V
+pub fn cancel_global(vm: mut Vm, _this: Ref, plugin: Ref) ! Thrown {
+    try need(mut vm, plugin, "Plugin may not be null")
+    try cancel_all(mut vm, plugin, GLOBAL)
+}
+
+// A place's. Which place it is makes no difference with one thread, but it can't be null.
+
+//@ io/papermc/paper/threadedregions/scheduler/RegionScheduler.execute(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/World;IILjava/lang/Runnable;)V
+pub fn execute_in(vm: mut Vm, this: Ref, plugin: Ref, world: Ref, _x: i32, _z: i32, work: Ref) ! Thrown {
+    try need(mut vm, world, "World may not be null")
+    try execute(mut vm, this, plugin, work)
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/RegionScheduler.execute(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/Location;Ljava/lang/Runnable;)V
+pub fn execute_at(vm: mut Vm, this: Ref, plugin: Ref, at: Ref, work: Ref) ! Thrown {
+    try vm.not_null(at)
+    try execute(mut vm, this, plugin, work)
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/RegionScheduler.run(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/World;IILjava/util/function/Consumer;)Lio/papermc/paper/threadedregions/scheduler/ScheduledTask;
+pub fn run_in(vm: mut Vm, this: Ref, plugin: Ref, world: Ref, _x: i32, _z: i32, work: Ref) -> Ref ! Thrown {
+    try need(mut vm, world, "World may not be null")
+    return try run(mut vm, this, plugin, work)
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/RegionScheduler.run(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/Location;Ljava/util/function/Consumer;)Lio/papermc/paper/threadedregions/scheduler/ScheduledTask;
+pub fn run_at(vm: mut Vm, this: Ref, plugin: Ref, at: Ref, work: Ref) -> Ref ! Thrown {
+    try vm.not_null(at)
+    return try run(mut vm, this, plugin, work)
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/RegionScheduler.runDelayed(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/World;IILjava/util/function/Consumer;J)Lio/papermc/paper/threadedregions/scheduler/ScheduledTask;
+pub fn run_delayed_in(vm: mut Vm, this: Ref, plugin: Ref, world: Ref, _x: i32, _z: i32, work: Ref, delay: i64) -> Ref ! Thrown {
+    try need(mut vm, world, "World may not be null")
+    return try run_delayed(mut vm, this, plugin, work, delay)
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/RegionScheduler.runDelayed(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/Location;Ljava/util/function/Consumer;J)Lio/papermc/paper/threadedregions/scheduler/ScheduledTask;
+pub fn run_delayed_at(vm: mut Vm, this: Ref, plugin: Ref, at: Ref, work: Ref, delay: i64) -> Ref ! Thrown {
+    try vm.not_null(at)
+    return try run_delayed(mut vm, this, plugin, work, delay)
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/RegionScheduler.runAtFixedRate(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/World;IILjava/util/function/Consumer;JJ)Lio/papermc/paper/threadedregions/scheduler/ScheduledTask;
+pub fn run_repeating_in(vm: mut Vm, this: Ref, plugin: Ref, world: Ref, _x: i32, _z: i32, work: Ref, delay: i64, period: i64) -> Ref ! Thrown {
+    try need(mut vm, world, "World may not be null")
+    return try run_repeating(mut vm, this, plugin, work, delay, period)
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/RegionScheduler.runAtFixedRate(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/Location;Ljava/util/function/Consumer;JJ)Lio/papermc/paper/threadedregions/scheduler/ScheduledTask;
+pub fn run_repeating_at(vm: mut Vm, this: Ref, plugin: Ref, at: Ref, work: Ref, delay: i64, period: i64) -> Ref ! Thrown {
+    try vm.not_null(at)
+    return try run_repeating(mut vm, this, plugin, work, delay, period)
+}
+
+// An entity's. Each gives null, or false, where the entity is gone already.
+
+//@ io/papermc/paper/threadedregions/scheduler/EntityScheduler.execute(Lorg/bukkit/plugin/Plugin;Ljava/lang/Runnable;Ljava/lang/Runnable;J)Z
+pub fn execute_for(vm: mut Vm, this: Ref, plugin: Ref, work: Ref, retired: Ref, delay: i64) -> bool ! Thrown {
+    let entity = try vm.get_r(this, 0)
+    if not is_there(vm, entity) {
+        return false
+    }
+    _ = try schedule(mut vm, plugin, work, Plan { delay: delay.max(1), takes_task: false, entity: entity, retired: retired })
+    return true
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/EntityScheduler.run(Lorg/bukkit/plugin/Plugin;Ljava/util/function/Consumer;Ljava/lang/Runnable;)Lio/papermc/paper/threadedregions/scheduler/ScheduledTask;
+pub fn run_for(vm: mut Vm, this: Ref, plugin: Ref, work: Ref, retired: Ref) -> Ref ! Thrown {
+    return try run_delayed_for(mut vm, this, plugin, work, retired, 1)
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/EntityScheduler.runDelayed(Lorg/bukkit/plugin/Plugin;Ljava/util/function/Consumer;Ljava/lang/Runnable;J)Lio/papermc/paper/threadedregions/scheduler/ScheduledTask;
+pub fn run_delayed_for(vm: mut Vm, this: Ref, plugin: Ref, work: Ref, retired: Ref, delay: i64) -> Ref ! Thrown {
+    try positive(mut vm, delay, "Delay ticks")
+    let entity = try vm.get_r(this, 0)
+    if not is_there(vm, entity) {
+        return NULL
+    }
+    return try schedule(mut vm, plugin, work, Plan { delay: delay, entity: entity, retired: retired })
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/EntityScheduler.runAtFixedRate(Lorg/bukkit/plugin/Plugin;Ljava/util/function/Consumer;Ljava/lang/Runnable;JJ)Lio/papermc/paper/threadedregions/scheduler/ScheduledTask;
+pub fn run_repeating_for(vm: mut Vm, this: Ref, plugin: Ref, work: Ref, retired: Ref, delay: i64, period: i64) -> Ref ! Thrown {
+    try positive(mut vm, delay, "Initial delay ticks")
+    try positive(mut vm, period, "Period ticks")
+    let entity = try vm.get_r(this, 0)
+    if not is_there(vm, entity) {
+        return NULL
+    }
+    return try schedule(mut vm, plugin, work, Plan { delay: delay, period: period, entity: entity, retired: retired })
+}
+
+// The asynchronous one, which counts time and not ticks.
+
+//@ io/papermc/paper/threadedregions/scheduler/AsyncScheduler.runNow(Lorg/bukkit/plugin/Plugin;Ljava/util/function/Consumer;)Lio/papermc/paper/threadedregions/scheduler/ScheduledTask;
+pub fn run_now(vm: mut Vm, _this: Ref, plugin: Ref, work: Ref) -> Ref ! Thrown {
+    return try schedule(mut vm, plugin, work, Plan { delay: 0, is_async: true })
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/AsyncScheduler.runDelayed(Lorg/bukkit/plugin/Plugin;Ljava/util/function/Consumer;JLjava/util/concurrent/TimeUnit;)Lio/papermc/paper/threadedregions/scheduler/ScheduledTask;
+pub fn run_delayed_async(vm: mut Vm, _this: Ref, plugin: Ref, work: Ref, delay: i64, unit: Ref) -> Ref ! Thrown {
+    try need(mut vm, unit, "Time unit may not be null")
+    if delay < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Delay may not be < 0")
+    }
+    let nanos = try unit_nanos(vm, unit, delay)
+    return try schedule(mut vm, plugin, work, Plan { delay: nanos, is_async: true })
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/AsyncScheduler.runAtFixedRate(Lorg/bukkit/plugin/Plugin;Ljava/util/function/Consumer;JJLjava/util/concurrent/TimeUnit;)Lio/papermc/paper/threadedregions/scheduler/ScheduledTask;
+pub fn run_repeating_async(vm: mut Vm, _this: Ref, plugin: Ref, work: Ref, delay: i64, period: i64, unit: Ref) -> Ref ! Thrown {
+    try need(mut vm, unit, "Time unit may not be null")
+    if delay < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Initial delay may not be < 0")
+    }
+    try positive(mut vm, period, "Period")
+    let first = try unit_nanos(vm, unit, delay)
+    let every = try unit_nanos(vm, unit, period)
+    return try schedule(mut vm, plugin, work, Plan { delay: first, period: every, is_async: true })
+}
+
+//@ io/papermc/paper/threadedregions/scheduler/AsyncScheduler.cancelTasks(Lorg/bukkit/plugin/Plugin;)V
+pub fn cancel_async(vm: mut Vm, _this: Ref, plugin: Ref) ! Thrown {
+    try need(mut vm, plugin, "Plugin may not be null")
+    try cancel_all(mut vm, plugin, ASYNC)
+}
+
+// Whether the thread that asks may touch something, which on Paper is the server's own.
+
+//@ org/bukkit/Server.isGlobalTickThread()Z
+pub fn is_global_thread(vm: mut Vm, _server: Ref) -> bool {
+    return threads.is_server_thread(mut vm)
+}
+
+//@ org/bukkit/Server.isOwnedByCurrentRegion(Lorg/bukkit/Location;)Z
+//@ org/bukkit/Server.isOwnedByCurrentRegion(Lorg/bukkit/entity/Entity;)Z
+pub fn owns(vm: mut Vm, _server: Ref, what: Ref) -> bool ! Thrown {
+    try vm.not_null(what)
+    return threads.is_server_thread(mut vm)
+}
+
+//@ org/bukkit/Server.isOwnedByCurrentRegion(Lorg/bukkit/Location;I)Z
+pub fn owns_around(vm: mut Vm, _server: Ref, at: Ref, _radius: i32) -> bool ! Thrown {
+    try vm.not_null(at)
+    return threads.is_server_thread(mut vm)
+}
+
+//@ org/bukkit/Server.isOwnedByCurrentRegion(Lorg/bukkit/World;II)Z
+pub fn owns_chunk(vm: mut Vm, _server: Ref, world: Ref, _x: i32, _z: i32) -> bool ! Thrown {
+    try vm.not_null(world)
+    return threads.is_server_thread(mut vm)
+}
+
+//@ org/bukkit/Server.isOwnedByCurrentRegion(Lorg/bukkit/World;III)Z
+pub fn owns_chunks(vm: mut Vm, _server: Ref, world: Ref, _x: i32, _z: i32, _radius: i32) -> bool ! Thrown {
+    try vm.not_null(world)
+    return threads.is_server_thread(mut vm)
+}
+
+//@ org/bukkit/Server.isOwnedByCurrentRegion(Lorg/bukkit/World;IIII)Z
+pub fn owns_box(vm: mut Vm, _server: Ref, world: Ref, _x1: i32, _z1: i32, _x2: i32, _z2: i32) -> bool ! Thrown {
+    try vm.not_null(world)
+    return threads.is_server_thread(mut vm)
+}
