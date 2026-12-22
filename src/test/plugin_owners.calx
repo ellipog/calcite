@@ -1,0 +1,901 @@
+/// Checks what a plugin keeps on, runs for and sends to a chunk or an entity on a live server,
+/// natively and on Wasmtime (CAL-2712, CAL-2713, CAL-2714). A message to a chunk or an entity
+/// arrives in the region that has it, or is dropped; one sent with the load flag has the server load
+/// its chunk, and lets it go once it's handed over. An entity goes by its UUID, so its records and
+/// tasks last through a change of dimension; they go with it when it's killed, and only the saved
+/// ones stay when it or a chunk unloads. With split region owners, a message to a chunk no region
+/// has gives the same packets on 1 worker and on 4, and leaves both players' regions as they are
+/// without it. A session of it all, recorded with 1 worker and with 4, replays the same.
+module test.plugin_owners
+
+import java.uuid.{Uuid}
+import plugin.async_io.{IoTape}
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.service_host.{LiveInputs}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.network.{Network}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, current_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.hash.{sha256}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.process.{Command, current_exe}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, run_child_on}
+import world.pos.{BlockPos}
+
+const ID: str = "keeper"
+const CAPABILITIES: str = "\"commands\", \"world_write\", \"persistence\""
+
+const KEEPER: str = #"
+import calcite.{AbiError, BlockBox, BlockPos, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, Chunk, Entity, LIFETIME_SAVED, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, RegionCtx, Vec3, World}
+import calcite.attrs.{command, message, plugin, task}
+import calcite.kit.{Delivery, Source, TaskOn, Text, To, from_bytes, schedule, to_bytes}
+import std.bytes.{i32_le, put_i32_le}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "keeper", name: "Keeper", version: "1.0.0", api: "1.6")
+pub struct Keeper {
+    hold: Hold
+    find: Find
+    me: Me
+    keep: Keep
+    look: Look
+    drop_saved: DropSaved
+    mail: Mail
+    letter: Letter
+    timer: Timer
+    ring: Ring
+    spawn: Spawn
+}
+
+// What a slot holds: a chunk's, an entity's or a player's handle, with the chunk's place.
+struct Held {
+    raw: u64
+    x: i32
+    z: i32
+}
+
+fn put_slot(ctx: RegionCtx, slot: i32, raw: u64, x: i32, z: i32) ! AbiError {
+    let record = to_bytes(parse_snbt("\{raw:{i64.wrap(raw)}L,x:{x},z:{z}\}")!)
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "slot {slot}", record)
+}
+
+fn slot_of(ctx: RegionCtx, slot: i32) -> Held ! AbiError {
+    let Tag.Compound(m) = try from_bytes(try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "slot {slot}")) else panic("an empty slot")
+    let Tag.Long(raw) = m["raw"] else panic("no handle")
+    let Tag.Int(x) = m["x"] else panic("no x")
+    let Tag.Int(z) = m["z"] else panic("no z")
+    return Held { raw: u64.wrap(raw), x: x, z: z }
+}
+
+fn owner_of(kind: i32) -> u32 {
+    return if kind == 0 { DATA_OWNER_CHUNK } else if kind == 1 { DATA_OWNER_ENTITY } else { DATA_OWNER_PLAYER }
+}
+
+// What a command answers: `word`, or the error's code.
+fn said(word: str, error: AbiError?) -> Text {
+    return Text.plain(if let e = error { "error {e.code}." } else { "{word}." })
+}
+
+fn hold_at(ctx: RegionCtx, slot: i32, x: i32, z: i32) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let chunk = try ctx.chunk_at(world, x, z)
+    try put_slot(ctx, slot, chunk.raw, x, z)
+}
+
+@command("khold")
+pub fn hold(ctx: RegionCtx, slot: i32, x: i32, z: i32) -> Text {
+    return said("held", match hold_at(ctx, slot, x, z) { ok => none, err(e) => some(e) })
+}
+
+// The first entity that's a player, or that isn't, within a block of `x`, `y`, `z`.
+fn entity_at(ctx: RegionCtx, world: World, x: i32, y: i32, z: i32, player: bool) -> Entity? ! AbiError {
+    let box = BlockBox { min_x: x - 1, min_y: y - 1, min_z: z - 1, max_x: x + 1, max_y: y + 1, max_z: z + 1 }
+    for s in try ctx.entities_in_box(world, box) {
+        if (s.flags & 128 != 0) == player { return some(Entity { raw: s.entity }) }
+    }
+    return none
+}
+
+fn find_at(ctx: RegionCtx, src: Source, slot: i32, x: i32, y: i32, z: i32) -> String ! AbiError {
+    let player = src.player() else return String("no player.")
+    let at = try ctx.player_location(player)
+    let found = (try entity_at(ctx, World { raw: at.world }, x, y, z, false)) else return String("no entity.")
+    try put_slot(ctx, slot, found.raw, 0, 0)
+    return String("found.")
+}
+
+@command("kfind")
+pub fn find(ctx: RegionCtx, src: Source, slot: i32, x: i32, y: i32, z: i32) -> Text {
+    return Text.plain(match find_at(ctx, src, slot, x, y, z) { ok(s) => s, err(e) => "error {e.code}." })
+}
+
+// The sender's own handle in `slot`, and their entity's in the next.
+fn me_at(ctx: RegionCtx, src: Source, slot: i32) -> String ! AbiError {
+    let player = src.player() else return String("no player.")
+    let at = try ctx.player_location(player)
+    let world = World { raw: at.world }
+    let mine = (try entity_at(ctx, world, i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()), true)) else return String("no entity.")
+    try put_slot(ctx, slot, player.raw, 0, 0)
+    try put_slot(ctx, slot + 1, mine.raw, 0, 0)
+    return String("found.")
+}
+
+@command("kme")
+pub fn me(ctx: RegionCtx, src: Source, slot: i32) -> Text {
+    return Text.plain(match me_at(ctx, src, slot) { ok(s) => s, err(e) => "error {e.code}." })
+}
+
+fn note(value: i32) -> List<u8> {
+    return to_bytes(parse_snbt("\{v:{value}\}")!)
+}
+
+fn keep_on(ctx: RegionCtx, kind: i32, raw: u64, value: i32) ! AbiError {
+    try ctx.data_write(owner_of(kind), raw, LIFETIME_SAVED, "note", note(value))
+    try ctx.data_write(owner_of(kind), raw, LIFETIME_SESSION, "note", note(value))
+}
+
+fn keep_slot(ctx: RegionCtx, slot: i32, kind: i32, value: i32) ! AbiError {
+    let held = try slot_of(ctx, slot)
+    try keep_on(ctx, kind, held.raw, value)
+}
+
+@command("kkeep")
+pub fn keep(ctx: RegionCtx, slot: i32, kind: i32, value: i32) -> Text {
+    return said("kept", match keep_slot(ctx, slot, kind, value) { ok => none, err(e) => some(e) })
+}
+
+fn kept(ctx: RegionCtx, kind: i32, raw: u64, lifetime: u32) -> String ! AbiError {
+    let bytes = try ctx.data_read(owner_of(kind), raw, lifetime, "note")
+    if bytes.is_empty() { return String("none") }
+    let Tag.Compound(m) = try from_bytes(bytes) else panic("not a note")
+    let Tag.Int(v) = m["v"] else panic("no value")
+    return "{v}"
+}
+
+fn look_at(ctx: RegionCtx, slot: i32, kind: i32) -> String ! AbiError {
+    let held = try slot_of(ctx, slot)
+    let saved = try kept(ctx, kind, held.raw, LIFETIME_SAVED)
+    let session = try kept(ctx, kind, held.raw, LIFETIME_SESSION)
+    return "saved {saved}, session {session}."
+}
+
+@command("klook")
+pub fn look(ctx: RegionCtx, slot: i32, kind: i32) -> Text {
+    return Text.plain(match look_at(ctx, slot, kind) { ok(s) => s, err(e) => "error {e.code}." })
+}
+
+fn drop_at(ctx: RegionCtx, slot: i32, kind: i32) ! AbiError {
+    let held = try slot_of(ctx, slot)
+    try ctx.data_remove(owner_of(kind), held.raw, LIFETIME_SAVED, "note")
+}
+
+@command("kdrop")
+pub fn drop_saved(ctx: RegionCtx, slot: i32, kind: i32) -> Text {
+    return said("dropped", match drop_at(ctx, slot, kind) { ok => none, err(e) => some(e) })
+}
+
+@message(region: "got")
+pub struct Letter {
+    kind: i32
+    n: i32
+    x: i32
+    z: i32
+    raw: i64
+}
+
+fn post(ctx: RegionCtx, held: Held, kind: i32, flags: i32, n: i32) ! AbiError {
+    let to = if kind == 0 { To.Chunk(Chunk { raw: held.raw }) } else if kind == 1 { To.Entity(Entity { raw: held.raw }) } else { To.Player(Player { raw: held.raw }) }
+    let letter = Letter { kind: kind, n: n, x: held.x, z: held.z, raw: i64.wrap(held.raw) }
+    try letter.send(ctx, to, Delivery { offline_keep: flags & 1 != 0, load: flags & 2 != 0 })
+}
+
+fn mail_slot(ctx: RegionCtx, slot: i32, kind: i32, flags: i32, n: i32) ! AbiError {
+    try post(ctx, try slot_of(ctx, slot), kind, flags, n)
+}
+
+@command("kmail")
+pub fn mail(ctx: RegionCtx, slot: i32, kind: i32, flags: i32, n: i32) -> Text {
+    return said("sent", match mail_slot(ctx, slot, kind, flags, n) { ok => none, err(e) => some(e) })
+}
+
+// A chunk's letter puts a block in it, which only a call in the chunk's region can. The handle is
+// good there again.
+pub fn got(ctx: RegionCtx, m: Letter) ! AbiError {
+    let drawn = try ctx.random_u64()
+    if m.kind == 0 {
+        let world = try ctx.world_by_name(String("minecraft:overworld"))
+        assert((try ctx.chunk_at(world, m.x, m.z)).raw == u64.wrap(m.raw), "the chunk's handle changed")
+        try ctx.block_set(world, BlockPos { x: m.x * 16 + 3, y: -50, z: m.z * 16 + 3 }, try ctx.block_state_resolve(String("minecraft:stone")), 3u32)
+        try ctx.log(LOG_LEVEL_INFO, "got {m.n} in chunk {m.x} {m.z}, drew {drawn}")
+    } else if m.kind == 1 {
+        let s = try ctx.entity_snapshot(Entity { raw: u64.wrap(m.raw) })
+        try ctx.log(LOG_LEVEL_INFO, "got {m.n} at entity {i32.saturate(s.x.floor())} {i32.saturate(s.z.floor())}")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "got {m.n} at player")
+    }
+}
+
+fn ring_later(ctx: RegionCtx, raw: u64, kind: i32, delay: i32, period: i32, n: i32) ! AbiError {
+    let on = if kind == 0 { TaskOn.Chunk(Chunk { raw: raw }) } else if kind == 1 { TaskOn.Entity(Entity { raw: raw }) } else { TaskOn.Player(Player { raw: raw }) }
+    var captures = List<u8>()
+    put_i32_le(mut captures, n)
+    _ = try schedule(ctx, on, u32.wrap(delay), u32.wrap(period), Ring.callback(), captures)
+}
+
+fn timer_slot(ctx: RegionCtx, slot: i32, kind: i32, delay: i32, period: i32, n: i32) ! AbiError {
+    try ring_later(ctx, (try slot_of(ctx, slot)).raw, kind, delay, period, n)
+}
+
+@command("ktimer")
+pub fn timer(ctx: RegionCtx, slot: i32, kind: i32, delay: i32, period: i32, n: i32) -> Text {
+    return said("set", match timer_slot(ctx, slot, kind, delay, period, n) { ok => none, err(e) => some(e) })
+}
+
+@task
+pub fn ring(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let drawn = try ctx.random_u64()
+    try ctx.log(LOG_LEVEL_INFO, "ring {i32_le(captures, 0)}, drew {drawn}")
+}
+
+// Spawns an entity and, before it's in the world, keeps `n` on it, sends it a letter and sets a
+// timer on it.
+fn spawn_at(ctx: RegionCtx, src: Source, kind: i32, x: i32, y: i32, z: i32, n: i32) -> String ! AbiError {
+    let player = src.player() else return String("no player.")
+    let world = World { raw: (try ctx.player_location(player)).world }
+    let names: List<str> = ["minecraft:pig", "minecraft:item", "minecraft:armor_stand", "minecraft:marker", "minecraft:text_display", "minecraft:tnt", "minecraft:ender_dragon", "minecraft:pig"]
+    let nbt: List<str> = ["\{NoAI:1b\}", "\{Item:\{id:\"minecraft:stone\",count:1\}\}", "\{\}", "\{\}", "\{\}", "\{fuse:200s\}", "\{NoAI:1b\}", "\{NoAI:1b,UUID:[I;1,2,3,4]\}"]
+    let i = usize.wrap(kind)
+    let entity = try ctx.entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String(names[i])), Vec3 { x: f64(x) + 0.5, y: f64(y), z: f64(z) + 0.5 }, to_bytes(parse_snbt(nbt[i])!))
+    try keep_on(ctx, 1, entity.raw, n)
+    try post(ctx, Held { raw: entity.raw, x: 0, z: 0 }, 1, 0, n)
+    try ring_later(ctx, entity.raw, 1, 3, 0, n)
+    return String("spawned.")
+}
+
+@command("kspawn")
+pub fn spawn(ctx: RegionCtx, src: Source, kind: i32, x: i32, y: i32, z: i32, n: i32) -> Text {
+    return Text.plain(match spawn_at(ctx, src, kind, x, y, z, n) { ok(s) => s, err(e) => "error {e.code}." })
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay {
+        panic("failed: {reason}")
+    }
+}
+
+fn wasmtime() -> bool {
+    var notes = List<String>()
+    return match locate(none, true, join(current_dir()!, "cache"), mut notes) {
+        ok(_) => true,
+        err(_) => {
+            if variable("CI") != none { panic("missing Wasmtime") }
+            false
+        },
+    }
+}
+
+fn is_wasm(dir: String) -> bool {
+    return not is_file(join(dir.copy(), "plugins/keeper.{native_ext()}"))
+}
+
+// The plugin's host in `dir`, what it reads of the disk recorded on `tape` or read from it.
+fn keeper_host<T: IoTape>(dir: String, universe: String, tape: mut T, replays: bool = false) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: universe.copy(), trusted: [String(ID)], fault_limit: 5, replays: replays }
+    settings.budgets.tick_ms = 5000
+    if is_wasm(dir) {
+        settings.wasm = some(WasmConfig { allow_download: true })
+    }
+    var host = PluginHost.before_packs_with_inputs(settings, mut tape)
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+// `name` in the game, an operator, at `x`, `z` on the flat world's ground.
+fn joined(rig: mut Rig, name: String, x: i32, z: i32) -> usize {
+    let at = rig.join(name.copy())
+    rig.console("op {name}")
+    go(mut rig, at, "{x}.5 -60 {z}.5")
+    return at
+}
+
+// The player `at` sent to `place`, in the dimension they're in or, where given, in `dim`.
+fn go(rig: mut Rig, at: usize, place: String, dim: String? = none) {
+    let name = rig.clients[at].name.copy()
+    let into = if let d = dim { "execute in {d} run " } else { String("") }
+    rig.console("{into}tp {name} {place}")
+    rig.accept_pending(at)
+    rig.tick_n(10)
+}
+
+// Ticks till the chunk is full, or till it's gone with its holder.
+fn wait_chunk(rig: mut Rig, x: i32, z: i32, loaded: bool) {
+    for _ in 0..2000 {
+        let (_, _, held) = rig.server.chunk_lifecycle_for_test(0, x, z)
+        if if loaded { rig.server.chunk_full_for_test(0, x, z) } else { not held } { return }
+        rig.tick()
+    }
+    let word = if loaded { "loaded" } else { "unloaded" }
+    panic("chunk {x} {z} never {word}")
+}
+
+fn read_reply(rig: mut Rig, at: usize, line: String) -> String {
+    for _ in 0..400 {
+        if let packets = mut rig.clients[at].command_packets {
+            while let (name, body) = packets.pop() {
+                if name == "system_chat" {
+                    var r = Reader.new(body)
+                    return ClientboundSystemChat.read(mut r)!.content.to_json()
+                }
+            }
+        }
+        rig.wait_step()
+    }
+    panic("no answer to {line}")
+}
+
+// Has player `at` run `line`, which is to answer `want`.
+fn runs(rig: mut Rig, at: usize, line: String, want: String) {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick()
+    let got = read_reply(mut rig, at, line)
+    rig.clients[at].command_packets = none
+    check(got.contains(want), "{line}: {got}, not {want}")
+}
+
+// As `runs`, then 20 ticks, as a command counts 20 towards the spam kick, which falls one a tick.
+fn expect(rig: mut Rig, at: usize, line: String, want: String) {
+    runs(mut rig, at, line, want)
+    rig.tick_n(20)
+}
+
+// What the plugin logged since it was last asked. None of its calls is to fault, as one does that's
+// about an entity that's gone.
+fn logged(rig: mut Rig) -> List<String> {
+    var lines = List<String>()
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+        if let Notice.Faulted(f) = n { panic("the plugin faulted, {f.kind.name()}, after {lines}") }
+    }
+    return lines
+}
+
+fn heard(lines: List<String>, start: String) -> usize {
+    var n = 0usize
+    for line in lines {
+        if line.starts_with(start) { n += 1 }
+    }
+    return n
+}
+
+// Ticks at most `most` times till the plugin logs a line that starts with `start`.
+fn wait_log(rig: mut Rig, start: String, most: i32) {
+    var all = List<String>()
+    for _ in 0..most {
+        all.extend(logged(mut rig))
+        if heard(all, start) != 0 { return }
+        rig.tick()
+    }
+    panic("no \"{start}\" in {all}")
+}
+
+fn tickets(rig: Rig) -> usize {
+    return rig.server.driver.value!.host.terrain_tickets.len()
+}
+
+// How many saved files the plugin has for `kind`'s records, a chunk's in its world's folder.
+fn files(dir: String, kind: str) -> usize {
+    let folder = join(dir.copy(), "plugins-data/keeper/{kind}")
+    let ok(names) = list(folder.copy()) else return 0
+    var n = 0usize
+    for name in names {
+        if name.ends_with(".dat") {
+            n += 1
+        } else if let ok(inner) = list(join(folder.copy(), name)) {
+            n += inner.filter(|file| file.ends_with(".dat")).len()
+        }
+    }
+    return n
+}
+
+// Opens the world's save in `world`, which writes the plugins' files too, and has players' data
+// read from it as they join.
+fn open_save(server: mut Network, world: String) {
+    let players = PlayerFiles { folder: join(world.copy(), "players/data") }
+    make_dir_all(players.folder.copy())!
+    server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(players.copy()))
+    server.open_saving(players, world.copy())
+}
+
+// Saves the world and waits till it's written.
+fn saved(rig: mut Rig) {
+    rig.console(String("save-all"))
+    for _ in 0..2000 {
+        if rig.server.saves_away() == 0 { return }
+        rig.wait_step()
+        rig.tick()
+    }
+    panic("the save never ended")
+}
+
+// The far chunk, which only a player there or a ticket loads.
+const FAR: i32 = 256
+
+fn chunk_mail(rig: mut Rig, steve: usize) {
+    _ = logged(mut rig)
+    // A chunk of the sender's own region.
+    expect(mut rig, steve, String("khold 0 1 1"), String("held."))
+    expect(mut rig, steve, String("kmail 0 0 0 1"), String("sent."))
+    let near = logged(mut rig)
+    check(heard(near, String("got 1 in chunk 1 1")) == 1, "a message to a loaded chunk: {near}")
+    check(rig.server.block_state_for_test(0, 19, -50, 19) == 1u32, String("the message's block in the loaded chunk"))
+
+    go(mut rig, steve, "{FAR * 16 + 8}.5 -60 8.5")
+    wait_chunk(mut rig, FAR, 0, true)
+    expect(mut rig, steve, "khold 1 {FAR} 0", String("held."))
+    go(mut rig, steve, String("0.5 -60 0.5"))
+    wait_chunk(mut rig, FAR, 0, false)
+
+    // Without the load flag, a message to a chunk that isn't loaded is dropped, and asks for nothing.
+    expect(mut rig, steve, String("kmail 1 0 0 2"), String("sent."))
+    check(tickets(rig) == 0 and not rig.server.chunk_full_for_test(0, FAR, 0), String("a message without the load flag loaded its chunk"))
+
+    // With it, the operator's limit holds, and the message waits.
+    if let d = mut rig.server.driver.value { d.host.settings.terrain_ticket_limit = 0 }
+    expect(mut rig, steve, String("kmail 1 0 2 3"), String("sent."))
+    check(tickets(rig) == 0 and not rig.server.chunk_full_for_test(0, FAR, 0), String("a message loaded its chunk past the limit"))
+    if let d = mut rig.server.driver.value { d.host.settings.terrain_ticket_limit = 16 }
+    rig.tick()
+    check(tickets(rig) == 1, "a waiting message has {tickets(rig)} tickets")
+    wait_log(mut rig, "got 3 in chunk {FAR} 0", 400)
+    check(rig.server.block_state_for_test(0, FAR * 16 + 3, -50, 3) == 1u32, String("the message's block in the chunk it loaded"))
+    // Handed over, it lets the chunk go, though it had asked for no time there.
+    rig.tick_n(2)
+    check(tickets(rig) == 0, String("a delivered message kept its ticket"))
+    wait_chunk(mut rig, FAR, 0, false)
+    let after = logged(mut rig)
+    check(heard(after, String("got")) == 0, "a message came twice, or a dropped one came: {after}")
+}
+
+fn chunk_records(rig: mut Rig, dir: String, steve: usize) {
+    go(mut rig, steve, "{FAR * 16 + 8}.5 -60 8.5")
+    wait_chunk(mut rig, FAR, 0, true)
+    expect(mut rig, steve, String("kkeep 1 0 5"), String("kept."))
+    expect(mut rig, steve, String("ktimer 1 0 1 5 6"), String("set."))
+    expect(mut rig, steve, String("klook 1 0"), String("saved 5, session 5."))
+    let here = logged(mut rig)
+    check(heard(here, String("ring 6")) >= 3, "the chunk's task: {here}")
+    saved(mut rig)
+    check(files(dir, "chunks") == 1, "the chunk's saved files: {files(dir, "chunks")}")
+    go(mut rig, steve, String("0.5 -60 0.5"))
+    wait_chunk(mut rig, FAR, 0, false)
+    _ = logged(mut rig)
+    go(mut rig, steve, "{FAR * 16 + 8}.5 -60 8.5")
+    wait_chunk(mut rig, FAR, 0, true)
+    expect(mut rig, steve, String("klook 1 0"), String("saved 5, session none."))
+    let back = logged(mut rig)
+    check(heard(back, String("ring 6")) == 0, "an unloaded chunk's task went on: {back}")
+    expect(mut rig, steve, String("kdrop 1 0"), String("dropped."))
+    expect(mut rig, steve, String("klook 1 0"), String("saved none, session none."))
+    go(mut rig, steve, String("0.5 -60 0.5"))
+    wait_chunk(mut rig, FAR, 0, false)
+}
+
+fn summon(rig: mut Rig, tag: str, place: String) {
+    rig.console("summon pig {place} \{NoAI:1b,PersistenceRequired:1b,Tags:[\"{tag}\"]\}")
+    rig.tick_n(2)
+}
+
+fn entity_records(rig: mut Rig, dir: String, steve: usize) {
+    _ = logged(mut rig)
+    summon(mut rig, "doomed", String("5.5 -60 5.5"))
+    expect(mut rig, steve, String("kfind 2 5 -60 5"), String("found."))
+    expect(mut rig, steve, String("kkeep 2 1 7"), String("kept."))
+    expect(mut rig, steve, String("klook 2 1"), String("saved 7, session 7."))
+    expect(mut rig, steve, String("kmail 2 1 0 8"), String("sent."))
+    expect(mut rig, steve, String("ktimer 2 1 1 5 9"), String("set."))
+    rig.tick_n(20)
+    let lines = logged(mut rig)
+    check(heard(lines, String("got 8 at entity 5 5")) == 1 and heard(lines, String("ring 9")) >= 3, "the pig's message and task: {lines}")
+    saved(mut rig)
+    check(files(dir, "entities") == 1, "the pig's saved files: {files(dir, "entities")}")
+
+    // Gone between a send and its delivery in the next tick, an entity gets nothing, though the
+    // send was accepted. An armour stand goes as it's killed, where a mob takes a second to die.
+    rig.console("summon armor_stand 5.5 -60 7.5 \{Tags:[\"brief\"]\}")
+    rig.tick_n(2)
+    expect(mut rig, steve, String("kfind 8 5 -60 7"), String("found."))
+    expect(mut rig, steve, String("kmail 8 1 3 10"), String("sent."))
+    let there = logged(mut rig)
+    check(heard(there, String("got 10")) == 1, "an armour stand's message: {there}")
+    runs(mut rig, steve, String("kmail 8 1 3 11"), String("sent."))
+    check(heard(logged(mut rig), String("got 11")) == 0, String("the message came in the tick it was sent in"))
+    rig.console(String("kill @e[tag=brief]"))
+    rig.tick_n(20)
+    let gone = logged(mut rig)
+    check(heard(gone, String("got 11")) == 0, "a message to an armour stand that's gone: {gone}")
+
+    // A killed pig's records and its task go with it, off the disk too.
+    rig.console(String("kill @e[tag=doomed]"))
+    rig.tick_n(40)
+    _ = logged(mut rig)
+    rig.tick_n(20)
+    let dead = logged(mut rig)
+    check(dead.is_empty(), "a dead pig's task: {dead}")
+    for line in ["kkeep 2 1 1", "klook 2 1", "kdrop 2 1", "kmail 2 1 0 1", "ktimer 2 1 1 0 1"] {
+        expect(mut rig, steve, String(line), String("error -3."))
+    }
+    saved(mut rig)
+    check(files(dir, "entities") == 0, "a dead pig's saved files: {files(dir, "entities")}")
+}
+
+fn dimension_change(rig: mut Rig, dir: String, steve: usize) {
+    summon(mut rig, "traveller", String("5.5 -60 9.5"))
+    expect(mut rig, steve, String("kfind 3 5 -60 9"), String("found."))
+    expect(mut rig, steve, String("kkeep 3 1 12"), String("kept."))
+    expect(mut rig, steve, String("ktimer 3 1 1 5 13"), String("set."))
+    rig.console(String("execute in minecraft:the_nether run forceload add 0 0"))
+    rig.tick_n(40)
+    rig.console(String("execute in minecraft:the_nether run setblock 5 100 5 minecraft:stone"))
+    rig.console(String("execute in minecraft:the_nether run fill 4 101 4 8 103 8 minecraft:air"))
+    rig.console(String("execute in minecraft:the_nether run tp @e[tag=traveller] 5.5 101 5.5"))
+    rig.tick_n(5)
+    _ = logged(mut rig)
+    rig.tick_n(20)
+    let lines = logged(mut rig)
+    check(heard(lines, String("ring 13")) >= 3, "the task of a pig in the nether: {lines}")
+    go(mut rig, steve, String("6.5 101 6.5"), some(String("minecraft:the_nether")))
+    rig.tick_n(20)
+    expect(mut rig, steve, String("kfind 3 5 101 5"), String("found."))
+    expect(mut rig, steve, String("klook 3 1"), String("saved 12, session 12."))
+    rig.console(String("kill @e[tag=traveller]"))
+    rig.tick_n(30)
+    saved(mut rig)
+    check(files(dir, "entities") == 0, "saved files after the traveller died: {files(dir, "entities")}")
+    rig.console(String("execute in minecraft:the_nether run forceload remove 0 0"))
+    go(mut rig, steve, String("0.5 -60 0.5"), some(String("minecraft:overworld")))
+    rig.tick_n(20)
+}
+
+fn entity_unload(rig: mut Rig, dir: String, steve: usize) {
+    let far = FAR * 16 + 5
+    go(mut rig, steve, "{FAR * 16 + 8}.5 -60 8.5")
+    wait_chunk(mut rig, FAR, 0, true)
+    summon(mut rig, "sleeper", "{far}.5 -60 5.5")
+    expect(mut rig, steve, "kfind 4 {far} -60 5", String("found."))
+    expect(mut rig, steve, String("kkeep 4 1 14"), String("kept."))
+    expect(mut rig, steve, String("ktimer 4 1 1 5 15"), String("set."))
+    go(mut rig, steve, String("0.5 -60 0.5"))
+    wait_chunk(mut rig, FAR, 0, false)
+    rig.tick_n(5)
+    _ = logged(mut rig)
+    // An entity that isn't loaded is as one that's gone, whatever the flags.
+    expect(mut rig, steve, String("kmail 4 1 2 16"), String("error -3."))
+    check(tickets(rig) == 0, String("a message to an entity took a ticket"))
+    go(mut rig, steve, "{FAR * 16 + 8}.5 -60 8.5")
+    wait_chunk(mut rig, FAR, 0, true)
+    rig.tick_n(20)
+    expect(mut rig, steve, "kfind 4 {far} -60 5", String("found."))
+    expect(mut rig, steve, String("klook 4 1"), String("saved 14, session none."))
+    let lines = logged(mut rig)
+    check(heard(lines, String("ring 15")) == 0, "an unloaded pig's task went on: {lines}")
+    // Discarded, not killed, it's gone for good all the same.
+    rig.console("tp @e[tag=sleeper] {far}.5 -200 5.5")
+    rig.tick_n(40)
+    saved(mut rig)
+    check(files(dir, "entities") == 0, "saved files after the sleeper fell out of the world: {files(dir, "entities")}")
+    go(mut rig, steve, String("0.5 -60 0.5"))
+    wait_chunk(mut rig, FAR, 0, false)
+}
+
+// What a call spawns has its UUID there and then, as each type's constructor draws it.
+fn same_call_spawns(rig: mut Rig, steve: usize) {
+    for kind in 0..8 {
+        _ = logged(mut rig)
+        runs(mut rig, steve, "kspawn {kind} 9 -60 {-20 + kind * 5} {20 + kind}", String("spawned."))
+        rig.tick_n(6)
+        let lines = logged(mut rig)
+        check(heard(lines, "got {20 + kind} at entity 9 {-20 + kind * 5}") == 1 and heard(lines, "ring {20 + kind}") == 1, "kind {kind}'s message and task: {lines}")
+        rig.tick_n(14)
+        expect(mut rig, steve, "kfind 5 9 -60 {-20 + kind * 5}", String("found."))
+        expect(mut rig, steve, String("klook 5 1"), "saved {20 + kind}, session {20 + kind}.")
+        rig.console(String("kill @e[type=!player]"))
+        rig.tick_n(30)
+    }
+}
+
+// A player's entity is the player to the services, by their own handle or their entity's.
+fn player_entity(rig: mut Rig, dir: String, steve: usize) {
+    expect(mut rig, steve, String("kme 6"), String("found."))
+    expect(mut rig, steve, String("kkeep 7 1 30"), String("kept."))
+    expect(mut rig, steve, String("klook 6 2"), String("saved 30, session 30."))
+    _ = logged(mut rig)
+    expect(mut rig, steve, String("kmail 7 1 0 31"), String("sent."))
+    expect(mut rig, steve, String("ktimer 7 1 1 0 32"), String("set."))
+    let lines = logged(mut rig)
+    check(heard(lines, String("got 31 at entity 0 0")) == 1 and heard(lines, String("ring 32")) == 1, "the player's message and task: {lines}")
+    saved(mut rig)
+    check(files(dir, "players") == 1 and files(dir, "entities") == 0, "the player's saved files: {files(dir, "players")}, entities' {files(dir, "entities")}")
+}
+
+// An ender pearl in the air leaves with the player it's of and comes back with them, so like
+// anything that unloads it keeps its saved records and loses the rest.
+fn pearl_leaves(rig: mut Rig, dir: String, steve: usize) {
+    let owner = Uuid.name_based("OfflinePlayer:Steve".to_bytes()).ints()
+    // Its chunk stays, as a pearl can't be found in one that's gone either.
+    rig.console(String("forceload add 0 0"))
+    rig.console("summon ender_pearl 4.5 -58 4.5 \{NoGravity:1b,Owner:[I;{owner[0]},{owner[1]},{owner[2]},{owner[3]}]\}")
+    rig.tick_n(2)
+    expect(mut rig, steve, String("kfind 8 4 -58 4"), String("found."))
+    expect(mut rig, steve, String("kkeep 8 1 34"), String("kept."))
+    expect(mut rig, steve, String("klook 8 1"), String("saved 34, session 34."))
+    rig.net.close(rig.clients[steve].conn)
+    rig.clients[steve].closed = true
+    rig.settle()
+    rig.tick_n(20)
+    check(rig.server.chunk_full_for_test(0, 0, 0), String("the pearl's chunk went"))
+    let left = answer(mut rig, String("execute if entity @e[type=ender_pearl]"))
+    check(left.contains("Test failed"), "the pearl stayed as its player left: {left}")
+    saved(mut rig)
+    check(files(dir, "entities") == 1, "the pearl's saved files once it left: {files(dir, "entities")}")
+    let back = joined(mut rig, String("Steve"), 0, 0)
+    expect(mut rig, back, String("kfind 8 4 -58 4"), String("found."))
+    expect(mut rig, back, String("klook 8 1"), String("saved 34, session none."))
+    rig.console(String("kill @e[type=ender_pearl]"))
+    rig.tick_n(5)
+    saved(mut rig)
+    check(files(dir, "entities") == 0, "the pearl's saved files once it's gone: {files(dir, "entities")}")
+}
+
+fn session(rig: mut Rig, dir: String) {
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false"] {
+        rig.console(String(c))
+    }
+    rig.tick_n(20)
+    let steve = joined(mut rig, String("Steve"), 0, 0)
+    chunk_mail(mut rig, steve)
+    chunk_records(mut rig, dir, steve)
+    entity_records(mut rig, dir, steve)
+    dimension_change(mut rig, dir, steve)
+    entity_unload(mut rig, dir, steve)
+    same_call_spawns(mut rig, steve)
+    player_entity(mut rig, dir, steve)
+    pearl_leaves(mut rig, dir, steve)
+    _ = logged(mut rig)
+}
+
+fn exercise(dir: String) {
+    var tape = LiveInputs {}
+    let (vanilla, host) = load_vanilla_data_for(keeper_host(dir, dir, mut tape))
+    let net = Net.new()!
+    let world = join(dir.copy(), "world")
+    var server = open_server(vanilla, net, RsaKey.generate(1024), world.copy(), true)
+    open_save(mut server, world)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    session(mut rig, dir)
+    stopped(mut rig)
+}
+
+// --- Split owners --------------------------------------------------------------------------
+
+// Two players far apart, each with pigs that wander, and what each is sent in the ticks after a
+// message to a chunk that no region has, `with` its load flag, or without it, so it's dropped.
+fn split(dir: String, with: bool) {
+    let threads = case_workers()
+    set_workers(threads)
+    let name = "{threads}-{if with { "with" } else { "without" }}"
+    var tape = LiveInputs {}
+    let (vanilla, host) = load_vanilla_data_for(keeper_host(dir, join(dir.copy(), "split-{name}"), mut tape))
+    let net = Net.new()!
+    var server = open_server(vanilla, net, RsaKey.generate(1024), join(dir.copy(), "split-world-{name}"), true)
+    server.install_plugins(host)
+    server.enable_live_actors()
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false"] {
+        rig.console(String(c))
+    }
+    rig.tick_n(20)
+    let steve = joined(mut rig, String("Steve"), 0, 0)
+    let alex = joined(mut rig, String("Alex"), 8192, 0)
+    go(mut rig, steve, "{FAR * 16 + 8}.5 -60 8.5")
+    wait_chunk(mut rig, FAR, 0, true)
+    expect(mut rig, steve, "khold 1 {FAR} 0", String("held."))
+    go(mut rig, steve, String("0.5 -60 0.5"))
+    wait_chunk(mut rig, FAR, 0, false)
+    for (at, slot, n) in [(steve, 10, 41), (alex, 12, 42)] {
+        expect(mut rig, at, "kme {slot}", String("found."))
+        expect(mut rig, at, "ktimer {slot} 2 1 4 {n}", String("set."))
+    }
+    for i in 0..6 {
+        rig.console("summon pig {4 + i * 2}.5 -60 6.5")
+        rig.console("summon pig {8196 + i * 2}.5 -60 6.5")
+    }
+    let from = rig.game_time()
+    rig.server.reseed_levels(i64(from) + 2, 2712)
+    rig.tick_n(10)
+    let (regions, actors) = rig.server.lockstep_region_counts()
+    check(regions == 2 and actors >= 2, "{regions} regions and {actors} actors")
+    check(rig.server.chunk_owner_for_test(0, FAR, 0) == 0u32, String("a region has the far chunk"))
+    _ = logged(mut rig)
+    runs(mut rig, steve, if with { String("kmail 1 0 2 50") } else { String("kmail 1 0 0 50") }, String("sent."))
+    for at in [steve, alex] { rig.clients[at].play_bytes = some([]) }
+    var trace = List<String>()
+    var lines = List<String>()
+    for tick in 0..80 {
+        rig.tick()
+        lines.extend(logged(mut rig))
+        var turns = List<String>()
+        for (p, region, ticks, _, _) in rig.server.entity_turns(0) {
+            turns.push("{p.id} {region ?? 0} {ticks} {p.x} {p.y} {p.z}")
+        }
+        trace.push("tick {tick}: {turns.join("; ")}")
+    }
+    let names = packet_names(State.Play, Bound.Clientbound)
+    for at in [steve, alex] {
+        if let sent = rig.clients[at].play_bytes {
+            for (id, body) in sent { trace.push("{rig.clients[at].name} {names[usize.wrap(id)]} {sha256(body)}") }
+        }
+    }
+    let (a, b) = rig.server.peek_level_random_for_test(0)
+    trace.push("level random {a} {b}")
+    let arrived = heard(lines, "got 50 in chunk {FAR} 0")
+    check(arrived == (if with { 1usize } else { 0usize }), "{name}: the message came {arrived} times: {lines}")
+    check(heard(lines, String("ring 41")) >= 15 and heard(lines, String("ring 42")) >= 15, "{name}: the players' tasks: {lines}")
+    if with {
+        check(tickets(rig) == 0, "{name}: the message kept its ticket")
+        write_text(join(dir.copy(), "split-{threads}-letter.txt"), lines.filter(|l| l.starts_with("got")).join("\n"))!
+    }
+    trace.extend(lines.filter(|l| not l.starts_with("got")))
+    write_text(join(dir.copy(), "split-{name}.txt"), trace.join("\n"))!
+    stopped(mut rig)
+}
+
+fn text_of(dir: String, name: String) -> String {
+    return read_text(join(dir.copy(), name.copy()))! ?? panic("{name} isn't text")
+}
+
+fn same_lines(a: String, b: String, what: String) {
+    let left = a.split("\n")
+    let right = b.split("\n")
+    for i in 0..left.len().min(right.len()) {
+        check(left[i] == right[i], "{what}, line {i + 1}: {left[i]} / {right[i]}")
+    }
+    check(left.len() == right.len(), "{what}: {left.len()} lines and {right.len()}")
+}
+
+// --- Replays --------------------------------------------------------------------------------
+
+fn recorded(dir: String) {
+    let threads = case_workers()
+    set_workers(threads)
+    let home = join(dir.copy(), "recorded-{threads}")
+    make_dir_all(home.copy())!
+    copy_dir_all(join(dir.copy(), "plugins"), join(home.copy(), "plugins"))!
+    let net = Net.new()!
+    var link = Link.record(net)
+    let (vanilla, host) = load_vanilla_data_for(keeper_host(home, home, mut link))
+    let world = join(home.copy(), "world")
+    var server = open_server_on(vanilla, link, world.copy(), true)
+    open_save(mut server, world)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.server.reseed_levels(0, 1685)
+    session(mut rig, home)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir.copy(), "keeper-{threads}.log"), rig.server.take_log())!
+}
+
+fn replayed(dir: String, made: usize) {
+    let threads = case_workers()
+    set_workers(threads)
+    let home = join(dir.copy(), "recorded-{made}")
+    var link = Link.replay(read(join(dir.copy(), "keeper-{made}.log"))!)!
+    let (vanilla, host) = load_vanilla_data_for(keeper_host(home, join(home.copy(), "replay-universe-{threads}"), mut link, true))
+    var replay = open_server_on(vanilla, link, join(home.copy(), "replay-{threads}"), true, false)
+    replay.install_plugins(host)
+    replay.reseed_levels(0, 1685)
+    let report = replay.replay_all()
+    check(report.same(), "recorded with {made} workers, replayed with {threads}: {report.to_string()}")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_OWNERS_DIR") {
+        exercise(dir)
+        return
+    }
+    if let dir = variable("CALCITE_OWNERS_WITH") {
+        split(dir, true)
+        return
+    }
+    if let dir = variable("CALCITE_OWNERS_WITHOUT") {
+        split(dir, false)
+        return
+    }
+    if let dir = variable("CALCITE_OWNERS_RECORD") {
+        recorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_OWNERS_REPLAY_1") {
+        replayed(dir, 1)
+        return
+    }
+    if let dir = variable("CALCITE_OWNERS_REPLAY_4") {
+        replayed(dir, 4)
+        return
+    }
+    let prebuilt = variable("CALCITE_OWNERS_FIXTURES")
+    let publish = "CALCITE_BUILD_OWNERS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), ID, String(KEEPER), CAPABILITIES, runtime == "wasm", "1.6"), String("building keeper needs calx"))
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+            continue
+        }
+        if runtime == "wasm" and not wasmtime() {
+            println("no Wasmtime, skipped keeper on it")
+            remove_dir_all(dir)!
+            continue
+        }
+        // Native libraries stay mapped till the process that loaded them exits, which on Windows
+        // keeps their files.
+        let child = Command.new(current_exe()).arg("plugin_owners").env("CALCITE_OWNERS_DIR", dir.copy()).output()!
+        check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        println("{runtime}: records, tasks and messages of chunks and entities")
+        for threads in [1usize, 4] {
+            for key in ["CALCITE_OWNERS_WITH", "CALCITE_OWNERS_WITHOUT"] {
+                run_child_on("plugin_owners", key, dir.copy(), threads, true)
+            }
+        }
+        let quiet = text_of(dir, "split-1-without.txt")
+        for name in ["1-with", "4-with", "4-without"] {
+            same_lines(quiet, text_of(dir, "split-{name}.txt"), "{runtime}: the players' regions on 1 worker with no message, and {name}")
+        }
+        same_lines(text_of(dir, "split-1-letter.txt"), text_of(dir, "split-4-letter.txt"), "{runtime}: the message on 1 worker and on 4")
+        println("{runtime}: a message to a chunk no region has changes nothing in the players' regions, on 1 worker and on 4")
+        for threads in [1usize, 4] {
+            run_child_on("plugin_owners", "CALCITE_OWNERS_RECORD", dir.copy(), threads, true)
+        }
+        for threads in [1usize, 4] {
+            for key in ["CALCITE_OWNERS_REPLAY_1", "CALCITE_OWNERS_REPLAY_4"] {
+                run_child_on("plugin_owners", key, dir.copy(), threads, true)
+            }
+        }
+        println("{runtime}: recorded with 1 and with 4 workers, replayed the same with each")
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

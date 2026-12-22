@@ -51,6 +51,7 @@ import plugin.pathfinding.{PATH_OPS, path_answer_valid, vanilla_path}
 import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_TERRAIN}
 import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, FN_HAS_FEATURE, PLUGIN_EVENT_BASE}
+import plugin.abi_v1.{DATA_OWNER_ENTITY, DATA_OWNER_PLAYER, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_PLAYER, TASK_OWNER_ENTITY, TASK_OWNER_PLAYER}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable}
@@ -77,6 +78,7 @@ import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.registries.{Registries, builtin_registries}
 import registry.streams.{Streams}
 import protocol.play.{Abilities as PlayerAbilities}
+import random.legacy.{LegacyRandom}
 import registry.builtin.{builtin_entries}
 import resources.identifier.{Identifier}
 import server.access.{Ban, active_entry}
@@ -98,6 +100,8 @@ import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
 import world.item.{ItemStack, SentStack}
 import world.strict_stack.{strict_error}
 import world.modes.{GameType}
+import world.uuids.{uuid_of}
+import world.body.{insecure_uuid}
 import world.brain.{BrainEdit}
 import world.mob.{ENDER_DRAGON, MANNEQUIN, MobOrder, brain_driven, goal_driven, queue_order, species_named}
 import worldgen.facts.{Facts}
@@ -413,6 +417,22 @@ impl NetCall {
     }
 }
 
+// The UUID in an entity's snapshot, none in one without it.
+fn snapshot_uuid(s: EntitySnapshot) -> ProfileId? {
+    if s.uuid_most == 0 and s.uuid_least == 0 { return none }
+    return some(ProfileId.new(i64.wrap(s.uuid_most), i64.wrap(s.uuid_least)))
+}
+
+// The UUID the entity `spawn` adds has: its NBT's, else the one its random draws first.
+fn spawn_uuid(spawn: SpawnOrder) -> ProfileId {
+    if let Tag.Compound(m) = spawn.nbt {
+        if let (most, least) = uuid_of(m, "UUID") { return ProfileId.new(most, least) }
+    }
+    var random = LegacyRandom.new(spawn.seed)
+    let (most, least) = insecure_uuid(mut random)
+    return ProfileId.new(most, least)
+}
+
 /// The generation of a mob's entity handle, apart from the sequence players' handles count in
 /// (CAL-1568).
 pub const MOB_HANDLE_GENERATION: u32 = 0x800000
@@ -620,6 +640,9 @@ pub struct TerrainTicket {
     pub request: TerrainRequest
     pub left: u64
     pub ready: bool = false
+    /// Whether only plugin messages asked for it, which let it go once none waits for its chunk
+    /// (CAL-2712).
+    pub mail: bool = false
 }
 
 /// The levels of the server's worlds, by world index, which a region call reads where they are
@@ -684,6 +707,17 @@ pub interface LentRegionEntities {
     fn entity(self, raw: u64, region_world: u64) -> EventEntity?
     fn entity_nbt(self, raw: u64, region_world: u64) -> EntityNbtRead
     fn in_box(self, dim: usize, region: u32, region_world: u64, box: BlockBox, out: mut List<EntitySnapshot>)
+    /// The UUID of the entity `raw` names in any world, none for one that isn't there. A part of an
+    /// ender dragon is the dragon.
+    fn uuid(self, raw: u64) -> ProfileId? {
+        _ = raw
+        return none
+    }
+    /// Where the entity with the UUID `id` is: its world's index and its chunk.
+    fn find(self, id: ProfileId) -> (usize, i32, i32)? {
+        _ = id
+        return none
+    }
 }
 
 /// What a `mob_ai` call reads of the blocks of its mob's world: the world's level itself, read
@@ -1509,6 +1543,9 @@ pub struct OnlinePlayer {
     pub experience: ExperienceStatus? = none
     pub advancements: (Shared<Advancements>, Shared<Set<usize>>)? = none
     pub snapshot: EntitySnapshot = EntitySnapshot {}
+    // The handle of the player's entity, 0 before a plugin was given one. The global phase's
+    // directory has it, and no snapshot.
+    pub entity: u64 = 0
     pub region: u32 = 0
     pub info: PlayerInfo
     pub name: String
@@ -3305,6 +3342,65 @@ impl CoreHost {
             }
         }
         fail STATUS_STALE_HANDLE
+    }
+
+    // What a services call's `owner` and `key` are to the services, of whose owners `entity` is an
+    // entity and `player` a player (CAL-2713): an entity goes by the UUID it has where the call can
+    // see it, in its event, its `mob_ai` frame or the levels, in any world, or among what the call
+    // has spawned; a player's entity goes as the player. It's `stale_handle` where it isn't there,
+    // and `unsupported` in a call that can see no entities.
+    fn named_owner(self, owner: u32, key: u64, entity: u32, player: u32) -> (u32, u64, (u64, ProfileId)?) ! i32 {
+        let h = AbiHandle { raw: key }
+        if owner != entity or not h.is(HANDLE_ENTITY) { return (owner, key, none) }
+        if h.generation() != MOB_HANDLE_GENERATION {
+            let online = self.directory() else fail STATUS_UNSUPPORTED
+            for p in online.value {
+                if p.entity == key or p.snapshot.entity == key { return (player, p.info.player, none) }
+            }
+            fail STATUS_STALE_HANDLE
+        }
+        var s = unsafe { state_at(self.state) }
+        var status = STATUS_UNSUPPORTED
+        var id: ProfileId? = none
+        var lent: dyn LentRegionEntities? = none
+        if let b = s.value.bindings {
+            if let e = b.event {
+                if let target = e.entity {
+                    status = STATUS_STALE_HANDLE
+                    if target.snapshot.entity == key { id = snapshot_uuid(target.snapshot) }
+                }
+            }
+            if id == none {
+                if let call = b.mob {
+                    status = STATUS_STALE_HANDLE
+                    if call.acting and call.entity == key {
+                        id = snapshot_uuid(call.live)
+                    } else if let v = call.view(key) {
+                        id = snapshot_uuid(v.snapshot)
+                    }
+                }
+            }
+            lent = b.region_entities.copy()
+        }
+        if let entities = lent {
+            status = STATUS_STALE_HANDLE
+            if id == none { id = entities.uuid(key) }
+            if id == none and s.value.effects != 0 {
+                let e = s.value.changes()
+                for order in e.value.entity_orders {
+                    if order.target != key { continue }
+                    if let EntityAction.Spawn(spawn) = order.action { id = some(spawn_uuid(spawn)) }
+                }
+                unsafe { _ = e.into_ptr() }
+                // The world refuses a spawn whose UUID is taken.
+                if let given = id {
+                    if entities.find(given) != none { id = none }
+                }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let found = id else fail status
+        return (owner, key, some((key, found)))
     }
 
     fn queue_entity(self, entity: AbiHandle, action: own EntityAction, valid: bool, extra: usize = 0) -> i32 {
@@ -7721,8 +7817,11 @@ impl HostV1 for CoreHost {
 
     fn data_read(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String, out: mut List<u8>) -> i32 {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let (kind, whose, named) = match self.named_owner(owner, key, DATA_OWNER_ENTITY, DATA_OWNER_PLAYER) { ok(v) => v, err(e) => return e }
         var h = unsafe { services_at(at) }
-        let status = h.value.data_read(token, owner, key, lifetime, name, mut out)
+        h.value.name_entity(named)
+        let status = h.value.data_read(token, kind, whose, lifetime, name, mut out)
+        h.value.name_entity(none)
         unsafe { _ = h.into_ptr() }
         return status
     }
@@ -7730,8 +7829,11 @@ impl HostV1 for CoreHost {
     fn data_write(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
         if self.sensing() { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let (kind, whose, named) = match self.named_owner(owner, key, DATA_OWNER_ENTITY, DATA_OWNER_PLAYER) { ok(v) => v, err(e) => return e }
         var h = unsafe { services_at(at) }
-        let status = h.value.data_write(token, owner, key, lifetime, name, nbt)
+        h.value.name_entity(named)
+        let status = h.value.data_write(token, kind, whose, lifetime, name, nbt)
+        h.value.name_entity(none)
         unsafe { _ = h.into_ptr() }
         return status
     }
@@ -7756,8 +7858,11 @@ impl HostV1 for CoreHost {
     fn data_remove(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String) -> i32 {
         if self.sensing() { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let (kind, whose, named) = match self.named_owner(owner, key, DATA_OWNER_ENTITY, DATA_OWNER_PLAYER) { ok(v) => v, err(e) => return e }
         var h = unsafe { services_at(at) }
-        let status = h.value.data_remove(token, owner, key, lifetime, name)
+        h.value.name_entity(named)
+        let status = h.value.data_remove(token, kind, whose, lifetime, name)
+        h.value.name_entity(none)
         unsafe { _ = h.into_ptr() }
         return status
     }
@@ -7782,8 +7887,11 @@ impl HostV1 for CoreHost {
     fn task_schedule(mut self, ctx: CtxToken, owner: u32, key: u64, delay: u32, period: u32, callback: u32, captures: List<u8>, out: mut AbiHandle) -> i32 {
         if self.sensing() { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let (kind, whose, named) = match self.named_owner(owner, key, TASK_OWNER_ENTITY, TASK_OWNER_PLAYER) { ok(v) => v, err(e) => return e }
         var h = unsafe { services_at(at) }
-        let status = h.value.task_schedule(token, owner, key, delay, period, callback, captures, mut out)
+        h.value.name_entity(named)
+        let status = h.value.task_schedule(token, kind, whose, delay, period, callback, captures, mut out)
+        h.value.name_entity(none)
         unsafe { _ = h.into_ptr() }
         return status
     }
@@ -7841,8 +7949,11 @@ impl HostV1 for CoreHost {
     fn message_send(mut self, ctx: CtxToken, target: u32, key: u64, channel: u32, payload: List<u8>, flags: u32) -> i32 {
         if self.sensing() { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let (kind, whose, named) = match self.named_owner(target, key, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_PLAYER) { ok(v) => v, err(e) => return e }
         var h = unsafe { services_at(at) }
-        let status = h.value.message_send(token, target, key, channel, payload, flags)
+        h.value.name_entity(named)
+        let status = h.value.message_send(token, kind, whose, channel, payload, flags)
+        h.value.name_entity(none)
         unsafe { _ = h.into_ptr() }
         return status
     }
