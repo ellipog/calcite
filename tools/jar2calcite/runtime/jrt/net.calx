@@ -1,0 +1,1502 @@
+module jrt.net
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{Coding, byte_array, compare_texts, decode, decode_as, encode, for_name, new_byte_array}
+import jrt.classes.{BODY_HANDLER_IMPL, BYTE_ARRAY_OUTPUT_STREAM, BYTE_ARRAY_PUBLISHER, CONNECT_EXCEPTION, FILE_NOT_FOUND_EXCEPTION, HASH_MAP, HTTPS_URLCONNECTION, HTTP_CLIENT, HTTP_CLIENT_BUILDER_IMPL, HTTP_HEADERS, HTTP_REQUEST, HTTP_REQUEST_BUILDER_IMPL, HTTP_RESPONSE_IMPL, HTTP_TIMEOUT_EXCEPTION, HTTP_URLCONNECTION, HTTP_VERSION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IOEXCEPTION, MALFORMED_URLEXCEPTION, NO_SUCH_METHOD_ERROR, PROTOCOL_EXCEPTION, REDIRECT, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SSLHANDSHAKE_EXCEPTION, UNKNOWN_HOST_EXCEPTION, UNRESOLVED_ADDRESS_EXCEPTION, URI, URISYNTAX_EXCEPTION, URL}
+import jrt.data.{Data}
+import jrt.lang.{library_enum}
+import jrt.files.{place_of}
+import jrt.streams_io.{bytes_out_init, new_input, written}
+import jrt.table.{Table}
+import jrt.tasks.{exchange}
+import jrt.throwable.{init_cause}
+import jrt.vm.{Vm}
+import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader}
+import std.url.{Url, decode as percent_decode}
+
+// `java.net` and `java.net.http`. `jrt.waits` says how a request can wait for its answer.
+
+/// The version Java names in its own `User-Agent`.
+const JAVA_VERSION: str = "25.0.1"
+
+// Small things.
+
+// A String field, or `none` if it's null.
+fn field(vm: Vm, o: Ref, at: usize) -> String? ! Thrown {
+    let t = try vm.get_r(o, at)
+    return if t == NULL { none } else { some(try vm.text(t)) }
+}
+
+fn put_text(vm: mut Vm, o: Ref, at: usize, text: String?) {
+    var t = NULL
+    if let given = text {
+        t = vm.new_text(given.copy())
+    }
+    vm.put_r(o, at, t)
+}
+
+// java.net.URI
+
+// The places of a URI's and a URL's parts.
+const TEXT: usize = 0
+const SCHEME: usize = 1
+const AUTHORITY: usize = 2
+const USER: usize = 3
+const HOST: usize = 4
+const PATH: usize = 5
+const QUERY: usize = 6
+const FRAGMENT: usize = 7
+const PORT: usize = 0
+
+struct Parts {
+    scheme: String? = none
+    authority: String? = none
+    user: String? = none
+    host: String? = none
+    port: i32 = -1
+    path: String? = none
+    query: String? = none
+    fragment: String? = none
+}
+
+struct Bad {
+    why: String
+    at: usize
+}
+
+fn is_letter(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z')
+}
+
+fn is_digit(b: u8) -> bool {
+    return b >= b'0' and b <= b'9'
+}
+
+fn is_hex(b: u8) -> bool {
+    return is_digit(b) or (b >= b'a' and b <= b'f') or (b >= b'A' and b <= b'F')
+}
+
+// Checks one part of a URI, which may have letters, digits, `also`, escapes and anything past ASCII.
+fn check_part(text: String, from: usize, to: usize, what: str, also: str) ! Bad {
+    var at = from
+    while at < to {
+        let b = text.byte_at(at)
+        if b == b'%' {
+            if at + 2 >= to or not is_hex(text.byte_at(at + 1)) or not is_hex(text.byte_at(at + 2)) {
+                fail Bad { why: "Malformed escape pair", at: at }
+            }
+        } else if b < 0x80 and not is_letter(b) and not is_digit(b) and not also.contains("{rune(b)}") {
+            fail Bad { why: "Illegal character in {what}", at: at }
+        }
+        at += 1
+    }
+}
+
+const MARKS: str = "-_.!~*'():@&=+$,;/"
+const ANY: str = "-_.!~*'():@&=+$,;/?[]"
+
+fn first_of(text: String, any: str, from: usize) -> usize {
+    var at = from
+    while at < text.len() and not (text.byte_at(at) < 0x80 and any.contains("{rune(text.byte_at(at))}")) {
+        at += 1
+    }
+    return at
+}
+
+fn parse_uri(text: String) -> Parts ! Bad {
+    var p = Parts()
+    var at: usize = 0
+    let stop = first_of(text, ":/?#", 0)
+    if stop < text.len() and text.byte_at(stop) == b':' {
+        if stop == 0 {
+            fail Bad { why: "Expected scheme name", at: 0 }
+        }
+        for i in 0..stop {
+            let b = text.byte_at(i)
+            if not is_letter(b) and (i == 0 or not (is_digit(b) or b == b'+' or b == b'-' or b == b'.')) {
+                fail Bad { why: "Illegal character in scheme name", at: i }
+            }
+        }
+        p.scheme = some(text[..stop].copy())
+        at = stop + 1
+        if at == text.len() {
+            fail Bad { why: "Expected scheme-specific part", at: at }
+        }
+    }
+    let end = first_of(text, "#", at)
+    if end < text.len() {
+        try check_part(text, end + 1, text.len(), "fragment", ANY)
+        p.fragment = some(text[end + 1..].copy())
+    }
+    if p.scheme != none and text.byte_at(at) != b'/' {
+        // Something like `mailto:a@b`, which has no parts.
+        try check_part(text, at, end, "opaque part", ANY)
+        return p
+    }
+    if text[at..end].starts_with("//") {
+        let from = at + 2
+        at = first_of(text, "/?#", from)
+        if at > from {
+            // Java says where the authority starts, not where the bad character is.
+            if let err(b) = check_part(text, from, at, "authority", "-_.!~*'():@&=+$,;[]") {
+                fail Bad { why: b.why.copy(), at: from }
+            }
+            let authority = text[from..at].copy()
+            split_authority(authority, mut p)
+            p.authority = some(authority)
+        } else if at >= text.len() {
+            fail Bad { why: "Expected authority", at: from }
+        }
+    }
+    let ask = first_of(text, "?#", at)
+    try check_part(text, at, ask, "path", MARKS)
+    p.path = some(text[at..ask].copy())
+    if ask < end {
+        try check_part(text, ask + 1, end, "query", ANY)
+        p.query = some(text[ask + 1..end].copy())
+    }
+    return p
+}
+
+// Takes `user@host:port` apart. One that isn't that is a name of some other kind, with no host.
+fn split_authority(authority: String, p: mut Parts) {
+    var rest = authority.copy()
+    var user: String? = none
+    if let at = rest.find("@") {
+        user = some(rest[..at].copy())
+        rest = rest[at + 1..].copy()
+    }
+    let after = if rest.starts_with("[") { (rest.find("]") ?? 0) + 1 } else { rest.find(":") ?? rest.len() }
+    let host = rest[..after].copy()
+    let port = rest[after..].trim_prefix(":").copy()
+    let is_name = not host.is_empty() and host.to_bytes().all(|b| is_letter(b) or is_digit(b) or b == b'-' or b == b'.')
+    let good = is_name or host.starts_with("[")
+    let number = if port.is_empty() { some(-1) } else { i32.parse(port) }
+    let n = number else return
+    if good {
+        p.user = user
+        p.host = some(host)
+        p.port = n
+    }
+}
+
+fn set_parts(vm: mut Vm, o: Ref, text: String, p: Parts) {
+    put_text(mut vm, o, TEXT, some(text.copy()))
+    put_text(mut vm, o, SCHEME, p.scheme)
+    put_text(mut vm, o, AUTHORITY, p.authority)
+    put_text(mut vm, o, USER, p.user)
+    put_text(mut vm, o, HOST, p.host)
+    put_text(mut vm, o, PATH, p.path)
+    put_text(mut vm, o, QUERY, p.query)
+    put_text(mut vm, o, FRAGMENT, p.fragment)
+    vm.put_i(o, PORT, p.port)
+}
+
+fn told(b: Bad, text: String) -> String {
+    return "{b.why} at index {text[..b.at].utf16_len()}: {text}"
+}
+
+//@ java/net/URI.<init>(Ljava/lang/String;)V
+pub fn uri_init(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    let given = try vm.text(text)
+    match parse_uri(given) {
+        ok(p) => set_parts(mut vm, this, given, p),
+        err(b) => fail vm.raise(URISYNTAX_EXCEPTION, told(b, given)),
+    }
+}
+
+/// A `URI` for text that is one.
+fn new_uri(vm: mut Vm, text: String) -> Ref ! Thrown {
+    match parse_uri(text) {
+        ok(p) => {
+            let o = vm.new_object(URI)
+            set_parts(mut vm, o, text, p)
+            return o
+        },
+        err(b) => {
+            let message = told(b, text)
+            let cause = vm.new_throwable(URISYNTAX_EXCEPTION, message)
+            let e = vm.new_throwable(ILLEGAL_ARGUMENT_EXCEPTION, message)
+            fail Thrown.Ex(try init_cause(mut vm, e, cause))
+        },
+    }
+}
+
+//@ java/net/URI.create(Ljava/lang/String;)Ljava/net/URI;
+pub fn uri_create(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let given = try vm.text(text)
+    return try new_uri(mut vm, given)
+}
+
+//@ java/net/URI.toString()Ljava/lang/String;
+//@ java/net/URI.toASCIIString()Ljava/lang/String;
+//@ java/net/URL.toString()Ljava/lang/String;
+//@ java/net/URL.toExternalForm()Ljava/lang/String;
+pub fn address_text(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, TEXT)
+}
+
+//@ java/net/URI.getScheme()Ljava/lang/String;
+//@ java/net/URL.getProtocol()Ljava/lang/String;
+pub fn get_scheme(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SCHEME)
+}
+
+//@ java/net/URI.getRawAuthority()Ljava/lang/String;
+//@ java/net/URI.getAuthority()Ljava/lang/String;
+//@ java/net/URL.getAuthority()Ljava/lang/String;
+pub fn get_authority(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, AUTHORITY)
+}
+
+//@ java/net/URI.getRawUserInfo()Ljava/lang/String;
+//@ java/net/URL.getUserInfo()Ljava/lang/String;
+pub fn get_user(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, USER)
+}
+
+//@ java/net/URI.getHost()Ljava/lang/String;
+//@ java/net/URL.getHost()Ljava/lang/String;
+pub fn get_host(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, HOST)
+}
+
+//@ java/net/URI.getPort()I
+//@ java/net/URL.getPort()I
+pub fn get_port(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, PORT)
+}
+
+//@ java/net/URI.getRawPath()Ljava/lang/String;
+//@ java/net/URL.getPath()Ljava/lang/String;
+pub fn get_raw_path(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PATH)
+}
+
+//@ java/net/URI.getRawQuery()Ljava/lang/String;
+//@ java/net/URL.getQuery()Ljava/lang/String;
+pub fn get_raw_query(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, QUERY)
+}
+
+//@ java/net/URI.getRawFragment()Ljava/lang/String;
+//@ java/net/URL.getRef()Ljava/lang/String;
+pub fn get_raw_fragment(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, FRAGMENT)
+}
+
+fn decoded(vm: mut Vm, this: Ref, at: usize) -> Ref ! Thrown {
+    let raw = (try field(vm, this, at)) else return NULL
+    return vm.new_text(percent_decode(raw))
+}
+
+//@ java/net/URI.getPath()Ljava/lang/String;
+pub fn get_path(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try decoded(mut vm, this, PATH)
+}
+
+//@ java/net/URI.getQuery()Ljava/lang/String;
+pub fn get_query(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try decoded(mut vm, this, QUERY)
+}
+
+//@ java/net/URI.getFragment()Ljava/lang/String;
+pub fn get_fragment(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try decoded(mut vm, this, FRAGMENT)
+}
+
+//@ java/net/URI.getUserInfo()Ljava/lang/String;
+pub fn get_user_info(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try decoded(mut vm, this, USER)
+}
+
+//@ java/net/URI.isAbsolute()Z
+pub fn is_absolute(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_r(this, SCHEME)) != NULL
+}
+
+//@ java/net/URI.resolve(Ljava/lang/String;)Ljava/net/URI;
+pub fn uri_resolve_text(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let to = try uri_create(mut vm, other)
+    return try uri_resolve(mut vm, this, to)
+}
+
+//@ java/net/URI.resolve(Ljava/net/URI;)Ljava/net/URI;
+pub fn uri_resolve(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let base = try vm.text(try vm.get_r(this, TEXT))
+    let to = try vm.text(try vm.get_r(other, TEXT))
+    let joined = joined_url(base, to) else return other
+    return try new_uri(mut vm, joined)
+}
+
+// `to` as it's read from `base`, or `none` if `base` isn't a whole URL.
+fn joined_url(base: String, to: String) -> String? {
+    if let ok(from) = Url.parse(base) {
+        if let ok(whole) = from.join(to) {
+            return some("{whole}")
+        }
+    }
+    return none
+}
+
+//@ java/net/URI.toURL()Ljava/net/URL;
+pub fn uri_to_url(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try vm.text(try vm.get_r(this, TEXT))
+    if vm.peek_r(this, SCHEME) == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "URI is not absolute")
+    }
+    let o = vm.new_object(URL)
+    try open_url(mut vm, o, text)
+    return o
+}
+
+//@ java/net/URI.hashCode()I
+//@ java/net/URL.hashCode()I
+pub fn address_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.text(try vm.get_r(this, TEXT))).java_hash()
+}
+
+//@ java/net/URI.equals(Ljava/lang/Object;)Z
+//@ java/net/URL.equals(Ljava/lang/Object;)Z
+pub fn address_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if other == NULL or (try vm.class_of(this)) != (try vm.class_of(other)) {
+        return false
+    }
+    // The scheme and the host are the same in any case.
+    for at in [SCHEME, HOST] {
+        let a = (try field(vm, this, at)) ?? ""
+        let b = (try field(vm, other, at)) ?? ""
+        if a.to_lower_root() != b.to_lower_root() {
+            return false
+        }
+    }
+    for at in [USER, PATH, QUERY, FRAGMENT] {
+        if (try field(vm, this, at)) != (try field(vm, other, at)) {
+            return false
+        }
+    }
+    return vm.peek_i(this, PORT) == vm.peek_i(other, PORT) and ((try field(vm, this, HOST)) != none or (try field(vm, this, TEXT)) == (try field(vm, other, TEXT)))
+}
+
+//@ java/net/URI.compareTo(Ljava/net/URI;)I
+//@ java/net/URI.compareTo(Ljava/lang/Object;)I
+pub fn uri_compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    return compare_texts(try vm.text(try vm.get_r(this, TEXT)), try vm.text(try vm.get_r(other, TEXT)))
+}
+
+// java.net.URL
+
+fn default_port(scheme: String) -> i32 {
+    return match scheme {
+        "http" => 80,
+        "https" => 443,
+        "ftp" => 21,
+        _ => -1,
+    }
+}
+
+// Fills a URL in from its text, which Java takes with little checking.
+fn open_url(vm: mut Vm, this: Ref, spec: String) ! Thrown {
+    var text = spec.copy()
+    while text.starts_with(" ") {
+        text = text[1..].copy()
+    }
+    while text.ends_with(" ") {
+        text = text[..text.len() - 1].copy()
+    }
+    let colon = first_of(text, ":/?#", 0)
+    let scheme = if colon < text.len() and text.byte_at(colon) == b':' and colon > 0 and is_letter(text.byte_at(0)) { text[..colon].to_lower_root() } else { String() }
+    if scheme.is_empty() {
+        fail vm.raise(MALFORMED_URLEXCEPTION, "no protocol: {spec}")
+    }
+    if not ["http", "https", "file", "jar", "ftp", "mailto"].any(|s| scheme == s) {
+        fail vm.raise(MALFORMED_URLEXCEPTION, "unknown protocol: {scheme}")
+    }
+    var p = Parts()
+    p.scheme = some(scheme.copy())
+    p.port = -1
+    var rest = text[colon + 1..].copy()
+    if let at = rest.find("#") {
+        p.fragment = some(rest[at + 1..].copy())
+        rest = rest[..at].copy()
+    }
+    var shown = "{scheme}:"
+    p.host = some("")
+    if rest.starts_with("//") {
+        let from = first_of(rest, "/?", 2)
+        let authority = rest[2..from].copy()
+        shown.push_str("//{authority}")
+        rest = rest[from..].copy()
+        let at = authority.find("@")
+        let place = if let i = at { authority[i + 1..].copy() } else { authority.copy() }
+        if let i = at {
+            p.user = some(authority[..i].copy())
+        }
+        let after = if place.starts_with("[") { (place.find("]") ?? 0) + 1 } else { place.find(":") ?? place.len() }
+        p.host = some(place[..after].copy())
+        let port = place[after..].trim_prefix(":").copy()
+        if not port.is_empty() {
+            let n = i32.parse(port) else fail vm.raise(MALFORMED_URLEXCEPTION, "For input string: \"{port}\"")
+            if n < -1 {
+                fail vm.raise(MALFORMED_URLEXCEPTION, "Invalid port number :{n}")
+            }
+            p.port = n
+        }
+        p.authority = some(authority)
+    }
+    shown.push_str(rest)
+    if let f = p.fragment {
+        shown.push_str("#{f}")
+    }
+    if let at = rest.find("?") {
+        p.query = some(rest[at + 1..].copy())
+        rest = rest[..at].copy()
+    }
+    p.path = some(rest)
+    set_parts(mut vm, this, shown, p)
+}
+
+//@ java/net/URL.<init>(Ljava/lang/String;)V
+pub fn url_init(vm: mut Vm, this: Ref, spec: Ref) ! Thrown {
+    if spec == NULL {
+        fail vm.raise(MALFORMED_URLEXCEPTION, "Cannot invoke \"String.length()\" because \"spec\" is null")
+    }
+    let text = try vm.text(spec)
+    try open_url(mut vm, this, text)
+}
+
+//@ java/net/URL.<init>(Ljava/net/URL;Ljava/lang/String;)V
+pub fn url_init_from(vm: mut Vm, this: Ref, base: Ref, spec: Ref) ! Thrown {
+    var text = try vm.text(spec)
+    if base != NULL {
+        text = joined_url(try vm.text(try vm.get_r(base, TEXT)), text) ?? text.copy()
+    }
+    try open_url(mut vm, this, text)
+}
+
+//@ java/net/URL.<init>(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;)V
+pub fn url_init_parts(vm: mut Vm, this: Ref, scheme: Ref, host: Ref, port: i32, file: Ref) ! Thrown {
+    let number = if port == -1 { String() } else { ":{port}" }
+    let text = "{try vm.text(scheme)}://{try vm.text(host)}{number}{try vm.text(file)}"
+    try open_url(mut vm, this, text)
+}
+
+//@ java/net/URL.<init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+pub fn url_init_file(vm: mut Vm, this: Ref, scheme: Ref, host: Ref, file: Ref) ! Thrown {
+    try url_init_parts(mut vm, this, scheme, host, -1, file)
+}
+
+//@ java/net/URL.getDefaultPort()I
+pub fn url_default_port(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return default_port((try field(vm, this, SCHEME)) ?? "")
+}
+
+//@ java/net/URL.getFile()Ljava/lang/String;
+pub fn url_file(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let path = (try field(vm, this, PATH)) ?? ""
+    let query = if let q = try field(vm, this, QUERY) { "?{q}" } else { String() }
+    return vm.new_text("{path}{query}")
+}
+
+//@ java/net/URL.toURI()Ljava/net/URI;
+pub fn url_to_uri(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try vm.get_r(this, TEXT)
+    let o = vm.new_object(URI)
+    try uri_init(mut vm, o, text)
+    return o
+}
+
+// java.net.URLConnection and what extends it. A connection is made when its answer is asked for.
+
+const C_URL: usize = 0
+const METHOD: usize = 1
+const SENT: usize = 2
+const GOT: usize = 3
+const OUT: usize = 4
+const IN: usize = 5
+const FAILED: usize = 6
+const DO_OUTPUT: usize = 0
+const DO_INPUT: usize = 1
+const FOLLOW: usize = 2
+const CONNECT_TIMEOUT: usize = 3
+const READ_TIMEOUT: usize = 4
+const CONNECTED: usize = 5
+const STATUS: usize = 6
+const USE_CACHES: usize = 7
+
+//@ java/net/URL.openConnection()Ljava/net/URLConnection;
+pub fn open_connection(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let scheme = (try field(vm, this, SCHEME)) ?? ""
+    if scheme != "http" and scheme != "https" {
+        fail vm.raise(IOEXCEPTION, "Calcite can't open a {scheme}: URL")
+    }
+    let c = vm.new_object(if scheme == "https" { HTTPS_URLCONNECTION } else { HTTP_URLCONNECTION })
+    vm.put_r(c, C_URL, this)
+    put_text(mut vm, c, METHOD, some("GET"))
+    let sent = vm.new_list([])
+    vm.put_r(c, SENT, sent)
+    let got = vm.new_list([])
+    vm.put_r(c, GOT, got)
+    for flag in [DO_INPUT, FOLLOW, USE_CACHES] {
+        vm.put_i(c, flag, 1)
+    }
+    return c
+}
+
+//@ java/net/URL.openStream()Ljava/io/InputStream;
+pub fn open_stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = try open_connection(mut vm, this)
+    return try get_input_stream(mut vm, c)
+}
+
+// A list of names and values in turn.
+fn pairs(vm: Vm, o: Ref) -> List<HttpHeader> ! Thrown {
+    let items = try vm.items(o)
+    var out: List<HttpHeader> = []
+    for i in (0..items.len()).step_by(2) {
+        out.push(HttpHeader { name: try vm.text(items[i]), value: try vm.text(items[i + 1]) })
+    }
+    return out
+}
+
+fn set_pairs(vm: mut Vm, o: Ref, all: List<HttpHeader>) {
+    var refs: List<Ref> = []
+    for h in all {
+        refs.push(vm.new_text(h.name.copy()))
+        refs.push(vm.new_text(h.value.copy()))
+    }
+    if let Items(xs) = mut vm.objects[usize(o.id)].data {
+        xs.list = refs
+    }
+}
+
+fn same_name(a: String, b: String) -> bool {
+    return a.to_lower_root() == b.to_lower_root()
+}
+
+// The headers Java writes itself. It takes one from a plugin and leaves it out without a word.
+fn is_javas(name: String) -> bool {
+    let n = name.to_lower_root()
+    return n.starts_with("sec-") or ["access-control-request-headers", "access-control-request-method", "connection", "content-length", "content-transfer-encoding", "host", "keep-alive", "origin", "trailer", "transfer-encoding", "upgrade", "via"].any(|h| n == h)
+}
+
+fn not_connected(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, CONNECTED)) != 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Already connected")
+    }
+}
+
+fn give_header(vm: mut Vm, this: Ref, name: Ref, value: Ref, replace: bool) ! Thrown {
+    try not_connected(mut vm, this)
+    let n = try vm.text(name)
+    if n.is_empty() or n.contains(":") or n.contains("\n") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Illegal character(s) in message header field: {n}")
+    }
+    let v = if value == NULL { String() } else { try vm.text(value) }
+    if v.contains("\n") or v.contains("\r") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Illegal character(s) in message header value: {v}")
+    }
+    if is_javas(n) {
+        return
+    }
+    let list = vm.peek_r(this, SENT)
+    var all = try pairs(vm, list)
+    if replace {
+        all = all.filter(|h| not same_name(h.name, n))
+    }
+    all.push(HttpHeader { name: n, value: v })
+    set_pairs(mut vm, list, all)
+}
+
+//@ java/net/URLConnection.setRequestProperty(Ljava/lang/String;Ljava/lang/String;)V
+pub fn set_request_property(vm: mut Vm, this: Ref, name: Ref, value: Ref) ! Thrown {
+    try give_header(mut vm, this, name, value, true)
+}
+
+//@ java/net/URLConnection.addRequestProperty(Ljava/lang/String;Ljava/lang/String;)V
+pub fn add_request_property(vm: mut Vm, this: Ref, name: Ref, value: Ref) ! Thrown {
+    try give_header(mut vm, this, name, value, false)
+}
+
+fn last_value(all: List<HttpHeader>, name: String) -> String? {
+    for h in all.rev() {
+        if same_name(h.name, name) {
+            return some(h.value.copy())
+        }
+    }
+    return none
+}
+
+//@ java/net/URLConnection.getRequestProperty(Ljava/lang/String;)Ljava/lang/String;
+pub fn get_request_property(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    if name == NULL {
+        return NULL
+    }
+    let v = last_value(try pairs(vm, try vm.get_r(this, SENT)), try vm.text(name)) else return NULL
+    return vm.new_text(v)
+}
+
+//@ java/net/HttpURLConnection.setRequestMethod(Ljava/lang/String;)V
+pub fn set_request_method(vm: mut Vm, this: Ref, method: Ref) ! Thrown {
+    let name = try vm.text(method)
+    if (try vm.get_i(this, CONNECTED)) != 0 {
+        fail vm.raise(PROTOCOL_EXCEPTION, "Can't reset method: already connected")
+    }
+    if not ["GET", "POST", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"].any(|m| name == m) {
+        fail vm.raise(PROTOCOL_EXCEPTION, "Invalid HTTP method: {name}")
+    }
+    vm.put_r(this, METHOD, method)
+}
+
+//@ java/net/HttpURLConnection.getRequestMethod()Ljava/lang/String;
+pub fn get_request_method(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, METHOD)
+}
+
+//@ java/net/URLConnection.getURL()Ljava/net/URL;
+pub fn connection_url(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, C_URL)
+}
+
+fn set_flag(vm: mut Vm, this: Ref, at: usize, v: bool) ! Thrown {
+    try not_connected(mut vm, this)
+    vm.put_i(this, at, if v { 1 } else { 0 })
+}
+
+//@ java/net/URLConnection.setDoOutput(Z)V
+pub fn set_do_output(vm: mut Vm, this: Ref, v: bool) ! Thrown {
+    try set_flag(mut vm, this, DO_OUTPUT, v)
+}
+
+//@ java/net/URLConnection.getDoOutput()Z
+pub fn get_do_output(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, DO_OUTPUT)) != 0
+}
+
+//@ java/net/URLConnection.setDoInput(Z)V
+pub fn set_do_input(vm: mut Vm, this: Ref, v: bool) ! Thrown {
+    try set_flag(mut vm, this, DO_INPUT, v)
+}
+
+//@ java/net/URLConnection.getDoInput()Z
+pub fn get_do_input(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, DO_INPUT)) != 0
+}
+
+//@ java/net/URLConnection.setUseCaches(Z)V
+pub fn set_use_caches(vm: mut Vm, this: Ref, v: bool) ! Thrown {
+    // Java has no cache of its own either, so it changes nothing.
+    try set_flag(mut vm, this, USE_CACHES, v)
+}
+
+//@ java/net/HttpURLConnection.setInstanceFollowRedirects(Z)V
+pub fn set_follow(vm: mut Vm, this: Ref, v: bool) ! Thrown {
+    try vm.set_i(this, FOLLOW, if v { 1 } else { 0 })
+}
+
+//@ java/net/HttpURLConnection.getInstanceFollowRedirects()Z
+pub fn get_follow(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, FOLLOW)) != 0
+}
+
+fn set_timeout(vm: mut Vm, this: Ref, at: usize, ms: i32) ! Thrown {
+    if ms < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "timeout can not be negative")
+    }
+    try vm.set_i(this, at, ms)
+}
+
+//@ java/net/URLConnection.setConnectTimeout(I)V
+pub fn set_connect_timeout(vm: mut Vm, this: Ref, ms: i32) ! Thrown {
+    try set_timeout(mut vm, this, CONNECT_TIMEOUT, ms)
+}
+
+//@ java/net/URLConnection.getConnectTimeout()I
+pub fn get_connect_timeout(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, CONNECT_TIMEOUT)
+}
+
+//@ java/net/URLConnection.setReadTimeout(I)V
+pub fn set_read_timeout(vm: mut Vm, this: Ref, ms: i32) ! Thrown {
+    try set_timeout(mut vm, this, READ_TIMEOUT, ms)
+}
+
+//@ java/net/URLConnection.getReadTimeout()I
+pub fn get_read_timeout(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, READ_TIMEOUT)
+}
+
+//@ java/net/HttpURLConnection.setFixedLengthStreamingMode(I)V
+//@ java/net/HttpURLConnection.setChunkedStreamingMode(I)V
+pub fn streaming_mode(vm: Vm, this: Ref, _size: i32) ! Thrown {
+    // It only says how the body is cut up on its way, and the host decides that.
+    try vm.not_null(this)
+}
+
+//@ java/net/HttpURLConnection.disconnect()V
+pub fn disconnect(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ java/net/URLConnection.getOutputStream()Ljava/io/OutputStream;
+pub fn get_output_stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, DO_OUTPUT)) == 0 {
+        fail vm.raise(PROTOCOL_EXCEPTION, "cannot write to a URLConnection if doOutput=false - call setDoOutput(true)")
+    }
+    let had = vm.peek_r(this, OUT)
+    if had != NULL {
+        return had
+    }
+    if vm.peek_i(this, CONNECTED) != 0 {
+        fail vm.raise(PROTOCOL_EXCEPTION, "Cannot write output after reading input.")
+    }
+    let method = try vm.text(vm.peek_r(this, METHOD))
+    if method == "GET" {
+        put_text(mut vm, this, METHOD, some("POST"))
+    } else if method == "TRACE" {
+        fail vm.raise(PROTOCOL_EXCEPTION, "HTTP method TRACE doesn't support output")
+    }
+    let out = vm.new_object(BYTE_ARRAY_OUTPUT_STREAM)
+    bytes_out_init(mut vm, out)
+    vm.put_r(this, OUT, out)
+    return out
+}
+
+fn header(name: str, value: String) -> HttpHeader {
+    return HttpHeader { name: String(name), value: value.copy() }
+}
+
+// Sends the request if it hasn't been, and keeps what came of it.
+fn answered(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, CONNECTED)) == 0 {
+        let url = vm.peek_r(this, C_URL)
+        let text = (try field(vm, url, TEXT)) ?? ""
+        let method = (try field(vm, this, METHOD)) ?? "GET"
+        var headers = try pairs(vm, vm.peek_r(this, SENT))
+        let out = vm.peek_r(this, OUT)
+        let body = if out == NULL { List<u8>() } else { try written(vm, out) }
+        if last_value(headers, "User-Agent") == none {
+            headers.push(header("User-Agent", "Java/{JAVA_VERSION}"))
+        }
+        if last_value(headers, "Accept") == none {
+            headers.push(header("Accept", "text/html, image/gif, image/jpeg, */*; q=0.2"))
+        }
+        if out != NULL and last_value(headers, "Content-Type") == none {
+            headers.push(header("Content-type", "application/x-www-form-urlencoded"))
+        }
+        // Java has a limit for connecting and one for each read, and the host one for it all.
+        let to_connect = vm.peek_l(this, CONNECT_TIMEOUT)
+        let to_read = vm.peek_l(this, READ_TIMEOUT)
+        let ask = HttpAsk { method: method, url: without_fragment(text), headers: headers, body: body, follow: vm.peek_i(this, FOLLOW) != 0, timeout: if to_connect == 0 or to_read == 0 { 0 } else { to_connect + to_read } }
+        match try exchange(mut vm, ask) {
+            Answered(a) => {
+                let got = vm.peek_r(this, GOT)
+                set_pairs(mut vm, got, a.headers)
+                let stream = new_input(mut vm, a.body)
+                vm.put_r(this, IN, stream)
+                vm.put_i(this, STATUS, a.status)
+            },
+            Failed(why) => {
+                let host = (try field(vm, url, HOST)) ?? ""
+                let e = connection_failure(mut vm, why, host)
+                vm.put_r(this, FAILED, e)
+            },
+            Waiting => fail Thrown.Waiting,
+        }
+        vm.put_i(this, CONNECTED, 1)
+    }
+    let failed = vm.peek_r(this, FAILED)
+    if failed != NULL {
+        fail Thrown.Ex(failed)
+    }
+}
+
+fn without_fragment(url: String) -> String {
+    return url[..url.find("#") ?? url.len()].copy()
+}
+
+// What `HttpURLConnection` throws.
+fn connection_failure(vm: mut Vm, why: HttpFailure, host: String) -> Ref {
+    return match why {
+        UnknownHost => vm.new_throwable(UNKNOWN_HOST_EXCEPTION, host),
+        Refused => vm.new_throwable(CONNECT_EXCEPTION, "Connection refused"),
+        TimedOut => vm.new_throwable(SOCKET_TIMEOUT_EXCEPTION, "Read timed out"),
+        Untrusted => vm.new_throwable(SSLHANDSHAKE_EXCEPTION, "the TLS handshake failed"),
+        Closed => vm.new_throwable(SOCKET_EXCEPTION, "Unexpected end of file from server"),
+        Failed(text) => vm.new_throwable(IOEXCEPTION, text),
+    }
+}
+
+//@ java/net/URLConnection.connect()V
+pub fn connect(vm: mut Vm, this: Ref) ! Thrown {
+    // With a body to come, the request can't go yet, so a failure shows when the answer is read.
+    if (try vm.get_i(this, DO_OUTPUT)) == 0 {
+        try answered(mut vm, this)
+    }
+}
+
+//@ java/net/URLConnection.getInputStream()Ljava/io/InputStream;
+pub fn get_input_stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, DO_INPUT)) == 0 {
+        fail vm.raise(PROTOCOL_EXCEPTION, "Cannot read from URLConnection if doInput=false (call setDoInput(true))")
+    }
+    try answered(mut vm, this)
+    let status = vm.peek_i(this, STATUS)
+    if status >= 400 {
+        let url = (try field(vm, vm.peek_r(this, C_URL), TEXT)) ?? ""
+        if status == 404 or status == 410 {
+            fail vm.raise(FILE_NOT_FOUND_EXCEPTION, url)
+        }
+        fail vm.raise(IOEXCEPTION, "Server returned HTTP response code: {status} for URL: {url}")
+    }
+    return vm.peek_r(this, IN)
+}
+
+//@ java/net/HttpURLConnection.getErrorStream()Ljava/io/InputStream;
+pub fn get_error_stream(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return if (try vm.get_i(this, STATUS)) >= 400 { vm.peek_r(this, IN) } else { NULL }
+}
+
+//@ java/net/HttpURLConnection.getResponseCode()I
+pub fn get_response_code(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try answered(mut vm, this)
+    return vm.peek_i(this, STATUS)
+}
+
+fn reason(status: i32) -> str? {
+    return some(match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => return none,
+    })
+}
+
+//@ java/net/HttpURLConnection.getResponseMessage()Ljava/lang/String;
+pub fn get_response_message(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let status = try get_response_code(mut vm, this)
+    let words = reason(status) else return NULL
+    return vm.new_text(String(words))
+}
+
+// The answer's headers. Asking for one makes the request, and one that fails has none.
+fn got_headers(vm: mut Vm, this: Ref) -> List<HttpHeader> ! Thrown {
+    if let err(e) = answered(mut vm, this) {
+        if e == Thrown.Waiting {
+            fail e
+        }
+        return []
+    }
+    return try pairs(vm, vm.peek_r(this, GOT))
+}
+
+fn got_header(vm: mut Vm, this: Ref, name: String) -> String? ! Thrown {
+    return last_value(try got_headers(mut vm, this), name)
+}
+
+fn text_or_null(vm: mut Vm, text: String?) -> Ref {
+    let given = text else return NULL
+    return vm.new_text(given.copy())
+}
+
+//@ java/net/URLConnection.getHeaderField(Ljava/lang/String;)Ljava/lang/String;
+pub fn get_header_field(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    if name == NULL {
+        return try header_at(mut vm, this, 0, true)
+    }
+    let wanted = try vm.text(name)
+    let value = try got_header(mut vm, this, wanted)
+    return text_or_null(mut vm, value)
+}
+
+// The status line comes first, and has no name.
+fn header_at(vm: mut Vm, this: Ref, index: i32, value: bool) -> Ref ! Thrown {
+    let all = try got_headers(mut vm, this)
+    let status = vm.peek_i(this, STATUS)
+    if index == 0 and status != 0 {
+        return if value { vm.new_text("HTTP/1.1 {status} {reason(status) ?? ""}".trim_end().copy()) } else { NULL }
+    }
+    if index < 1 or usize.wrap(index) > all.len() {
+        return NULL
+    }
+    let h = all[usize.wrap(index) - 1].copy()
+    return vm.new_text(if value { h.value } else { h.name })
+}
+
+//@ java/net/URLConnection.getHeaderField(I)Ljava/lang/String;
+pub fn get_header_at(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
+    return try header_at(mut vm, this, index, true)
+}
+
+//@ java/net/URLConnection.getHeaderFieldKey(I)Ljava/lang/String;
+pub fn get_header_name_at(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
+    return try header_at(mut vm, this, index, false)
+}
+
+//@ java/net/URLConnection.getHeaderFields()Ljava/util/Map;
+pub fn get_header_fields(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try got_headers(mut vm, this)
+    var names: List<String> = []
+    var table = Table.new(false, -1)
+    for h in all {
+        if names.contains(h.name) {
+            continue
+        }
+        names.push(h.name.copy())
+        var values: List<Ref> = []
+        for other in all {
+            if other.name == h.name {
+                values.push(vm.new_text(other.value.copy()))
+            }
+        }
+        let list = vm.new_list(values)
+        let key = vm.new_text(h.name.copy())
+        _ = table.insert(h.name.java_hash(), key, list, false)
+    }
+    let line = try header_at(mut vm, this, 0, true)
+    if line != NULL {
+        let list = vm.new_list([line])
+        _ = table.insert(0, NULL, list, false)
+    }
+    return vm.new_with(HASH_MAP, Data.Table(table))
+}
+
+//@ java/net/URLConnection.getContentType()Ljava/lang/String;
+pub fn get_content_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let value = try got_header(mut vm, this, "Content-Type")
+    return text_or_null(mut vm, value)
+}
+
+//@ java/net/URLConnection.getContentEncoding()Ljava/lang/String;
+pub fn get_content_encoding(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let value = try got_header(mut vm, this, "Content-Encoding")
+    return text_or_null(mut vm, value)
+}
+
+//@ java/net/URLConnection.getContentLengthLong()J
+pub fn get_content_length_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let value = (try got_header(mut vm, this, "Content-Length")) else return -1
+    return i64.parse(value.trim()) ?? -1
+}
+
+//@ java/net/URLConnection.getContentLength()I
+pub fn get_content_length(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.try_from(try get_content_length_long(mut vm, this)) ?? -1
+}
+
+//@ java/net/URLConnection.toString()Ljava/lang/String;
+pub fn connection_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let secure = (try vm.class_of(this)) == HTTPS_URLCONNECTION
+    let url = (try field(vm, vm.peek_r(this, C_URL), TEXT)) ?? ""
+    return vm.new_text("sun.net.www.protocol.{if secure { "https.HttpsURLConnectionImpl" } else { "http.HttpURLConnection" }}:{url}")
+}
+
+// java.net.http
+
+// The places in a HttpRequest and its builder.
+const R_URI: usize = 0
+const R_METHOD: usize = 1
+const R_HEADERS: usize = 2
+const R_BODY: usize = 3
+const R_TIMEOUT: usize = 0
+// The places in a client and its builder.
+const K_CONNECT: usize = 0
+const K_FOLLOW: usize = 1
+// The places in a response.
+const A_BODY: usize = 0
+const A_HEADERS: usize = 1
+const A_REQUEST: usize = 2
+const A_URI: usize = 3
+
+//@ java/net/http/HttpClient$Redirect.*:Ljava/net/http/HttpClient$Redirect;
+pub fn redirect(vm: mut Vm, name: String) -> Ref {
+    return library_enum(mut vm, REDIRECT, place_of("NEVER ALWAYS NORMAL", name), name)
+}
+
+//@ java/net/http/HttpClient$Version.*:Ljava/net/http/HttpClient$Version;
+pub fn http_version(vm: mut Vm, name: String) -> Ref {
+    return library_enum(mut vm, HTTP_VERSION, place_of("HTTP_1_1 HTTP_2", name), name)
+}
+
+//@ java/net/http/HttpClient.newHttpClient()Ljava/net/http/HttpClient;
+pub fn new_http_client(vm: mut Vm) -> Ref {
+    return vm.new_object(HTTP_CLIENT)
+}
+
+//@ java/net/http/HttpClient.newBuilder()Ljava/net/http/HttpClient$Builder;
+pub fn new_client_builder(vm: mut Vm) -> Ref {
+    return vm.new_object(HTTP_CLIENT_BUILDER_IMPL)
+}
+
+// A Duration in milliseconds, which must be above zero.
+fn milliseconds(vm: mut Vm, duration: Ref) -> i64 ! Thrown {
+    try vm.not_null(duration)
+    let seconds = vm.peek_l(duration, 0)
+    let nanos = vm.peek_l(duration, 1)
+    if seconds < 0 or (seconds == 0 and nanos == 0) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid duration: PT{seconds}S")
+    }
+    let most = 9000000000000i64
+    let ms = if seconds > most { most } else { seconds * 1000 + nanos / 1000000 }
+    return if ms == 0 { 1 } else { ms }
+}
+
+//@ java/net/http/HttpClient$Builder.connectTimeout(Ljava/time/Duration;)Ljava/net/http/HttpClient$Builder;
+pub fn client_connect_timeout(vm: mut Vm, this: Ref, duration: Ref) -> Ref ! Thrown {
+    let ms = try milliseconds(mut vm, duration)
+    try vm.set_l(this, K_CONNECT, ms)
+    return this
+}
+
+//@ java/net/http/HttpClient$Builder.followRedirects(Ljava/net/http/HttpClient$Redirect;)Ljava/net/http/HttpClient$Builder;
+pub fn client_follow(vm: mut Vm, this: Ref, policy: Ref) -> Ref ! Thrown {
+    let which = try vm.get_i(policy, 0)
+    try vm.set_i(this, K_FOLLOW, if which == 0 { 0 } else { 1 })
+    return this
+}
+
+//@ java/net/http/HttpClient$Builder.version(Ljava/net/http/HttpClient$Version;)Ljava/net/http/HttpClient$Builder;
+//@ java/net/http/HttpRequest$Builder.version(Ljava/net/http/HttpClient$Version;)Ljava/net/http/HttpRequest$Builder;
+pub fn any_version(vm: Vm, this: Ref, version: Ref) -> Ref ! Thrown {
+    // It's only what Java would rather have, and the server decides.
+    try vm.not_null(version)
+    return this
+}
+
+//@ java/net/http/HttpClient$Builder.build()Ljava/net/http/HttpClient;
+pub fn build_client(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let c = vm.new_object(HTTP_CLIENT)
+    for at in [K_CONNECT, K_FOLLOW] {
+        let v = vm.peek_l(this, at)
+        vm.put_l(c, at, v)
+    }
+    return c
+}
+
+//@ java/net/http/HttpClient.close()V
+//@ java/net/http/HttpClient.shutdown()V
+pub fn close_client(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ java/net/http/HttpRequest.newBuilder()Ljava/net/http/HttpRequest$Builder;
+pub fn new_request_builder(vm: mut Vm) -> Ref {
+    let b = vm.new_object(HTTP_REQUEST_BUILDER_IMPL)
+    put_text(mut vm, b, R_METHOD, some("GET"))
+    let headers = vm.new_list([])
+    vm.put_r(b, R_HEADERS, headers)
+    return b
+}
+
+//@ java/net/http/HttpRequest.newBuilder(Ljava/net/URI;)Ljava/net/http/HttpRequest$Builder;
+pub fn new_request_builder_for(vm: mut Vm, uri: Ref) -> Ref ! Thrown {
+    let b = new_request_builder(mut vm)
+    return try request_uri(mut vm, b, uri)
+}
+
+//@ java/net/http/HttpRequest$Builder.uri(Ljava/net/URI;)Ljava/net/http/HttpRequest$Builder;
+pub fn request_uri(vm: mut Vm, this: Ref, uri: Ref) -> Ref ! Thrown {
+    try vm.not_null(uri)
+    let scheme = (try field(vm, uri, SCHEME)) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "URI with undefined scheme")
+    let s = scheme.to_lower_root()
+    if s != "http" and s != "https" {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "invalid URI scheme {s}")
+    }
+    if vm.peek_r(uri, HOST) == NULL {
+        let text = (try field(vm, uri, TEXT)) ?? ""
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "unsupported URI {text}")
+    }
+    try vm.set_r(this, R_URI, uri)
+    return this
+}
+
+fn is_token(name: String) -> bool {
+    return not name.is_empty() and name.to_bytes().all(|b| is_letter(b) or is_digit(b) or (b < 0x80 and "!#$%&'*+-.^_`|~".contains("{rune(b)}")))
+}
+
+fn request_header(vm: mut Vm, this: Ref, name: Ref, value: Ref, replace: bool) ! Thrown {
+    let n = try vm.text(name)
+    let v = try vm.text(value)
+    if not is_token(n) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "invalid header name: \"{n}\"")
+    }
+    if ["connection", "content-length", "expect", "host", "upgrade"].any(|h| same_name(n, h)) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "restricted header name: \"{n}\"")
+    }
+    if v.to_bytes().any(|b| (b < 0x20 and b != 9) or b == 0x7F) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "invalid header value: \"{v}\"")
+    }
+    let list = try vm.get_r(this, R_HEADERS)
+    var all = try pairs(vm, list)
+    if replace {
+        all = all.filter(|h| not same_name(h.name, n))
+    }
+    all.push(HttpHeader { name: n, value: v })
+    set_pairs(mut vm, list, all)
+}
+
+//@ java/net/http/HttpRequest$Builder.header(Ljava/lang/String;Ljava/lang/String;)Ljava/net/http/HttpRequest$Builder;
+pub fn add_header(vm: mut Vm, this: Ref, name: Ref, value: Ref) -> Ref ! Thrown {
+    try request_header(mut vm, this, name, value, false)
+    return this
+}
+
+//@ java/net/http/HttpRequest$Builder.setHeader(Ljava/lang/String;Ljava/lang/String;)Ljava/net/http/HttpRequest$Builder;
+pub fn set_header(vm: mut Vm, this: Ref, name: Ref, value: Ref) -> Ref ! Thrown {
+    try request_header(mut vm, this, name, value, true)
+    return this
+}
+
+//@ java/net/http/HttpRequest$Builder.headers([Ljava/lang/String;)Ljava/net/http/HttpRequest$Builder;
+pub fn add_headers(vm: mut Vm, this: Ref, all: Ref) -> Ref ! Thrown {
+    let n = try vm.array_length(all)
+    if n == 0 or n % 2 != 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "wrong number, {n}, of parameters")
+    }
+    for i in (0..n).step_by(2) {
+        let name = try vm.load_r(all, i)
+        let value = try vm.load_r(all, i + 1)
+        try request_header(mut vm, this, name, value, false)
+    }
+    return this
+}
+
+//@ java/net/http/HttpRequest$Builder.timeout(Ljava/time/Duration;)Ljava/net/http/HttpRequest$Builder;
+pub fn request_timeout(vm: mut Vm, this: Ref, duration: Ref) -> Ref ! Thrown {
+    let ms = try milliseconds(mut vm, duration)
+    try vm.set_l(this, R_TIMEOUT, ms)
+    return this
+}
+
+fn set_method(vm: mut Vm, this: Ref, name: String, publisher: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var body = NULL
+    if publisher != NULL {
+        if not vm.is_a(publisher, BYTE_ARRAY_PUBLISHER) {
+            fail vm.raise(NO_SUCH_METHOD_ERROR, "a BodyPublisher of the plugin's own")
+        }
+        body = vm.peek_r(publisher, 0)
+    }
+    put_text(mut vm, this, R_METHOD, some(name.copy()))
+    vm.put_r(this, R_BODY, body)
+    return this
+}
+
+//@ java/net/http/HttpRequest$Builder.GET()Ljava/net/http/HttpRequest$Builder;
+pub fn method_get(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try set_method(mut vm, this, "GET", NULL)
+}
+
+//@ java/net/http/HttpRequest$Builder.HEAD()Ljava/net/http/HttpRequest$Builder;
+pub fn method_head(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try set_method(mut vm, this, "HEAD", NULL)
+}
+
+//@ java/net/http/HttpRequest$Builder.DELETE()Ljava/net/http/HttpRequest$Builder;
+pub fn method_delete(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try set_method(mut vm, this, "DELETE", NULL)
+}
+
+//@ java/net/http/HttpRequest$Builder.POST(Ljava/net/http/HttpRequest$BodyPublisher;)Ljava/net/http/HttpRequest$Builder;
+pub fn method_post(vm: mut Vm, this: Ref, body: Ref) -> Ref ! Thrown {
+    try vm.not_null(body)
+    return try set_method(mut vm, this, "POST", body)
+}
+
+//@ java/net/http/HttpRequest$Builder.PUT(Ljava/net/http/HttpRequest$BodyPublisher;)Ljava/net/http/HttpRequest$Builder;
+pub fn method_put(vm: mut Vm, this: Ref, body: Ref) -> Ref ! Thrown {
+    try vm.not_null(body)
+    return try set_method(mut vm, this, "PUT", body)
+}
+
+//@ java/net/http/HttpRequest$Builder.method(Ljava/lang/String;Ljava/net/http/HttpRequest$BodyPublisher;)Ljava/net/http/HttpRequest$Builder;
+pub fn method_any(vm: mut Vm, this: Ref, name: Ref, body: Ref) -> Ref ! Thrown {
+    let method = try vm.text(name)
+    try vm.not_null(body)
+    if method.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "illegal method <empty string>")
+    }
+    if method == "CONNECT" {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "method CONNECT is not supported")
+    }
+    if not is_token(method) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "illegal method \"{method}\"")
+    }
+    return try set_method(mut vm, this, method, body)
+}
+
+fn copy_request(vm: mut Vm, from: Ref, class: i32) -> Ref ! Thrown {
+    let to = vm.new_object(class)
+    for at in [R_URI, R_METHOD, R_BODY] {
+        let v = try vm.get_r(from, at)
+        vm.put_r(to, at, v)
+    }
+    let given = try vm.items(vm.peek_r(from, R_HEADERS))
+    let headers = vm.new_list(given)
+    vm.put_r(to, R_HEADERS, headers)
+    let timeout = vm.peek_l(from, R_TIMEOUT)
+    vm.put_l(to, R_TIMEOUT, timeout)
+    return to
+}
+
+//@ java/net/http/HttpRequest$Builder.build()Ljava/net/http/HttpRequest;
+pub fn build_request(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_r(this, R_URI)) == NULL {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "uri is null")
+    }
+    return try copy_request(mut vm, this, HTTP_REQUEST)
+}
+
+//@ java/net/http/HttpRequest$Builder.copy()Ljava/net/http/HttpRequest$Builder;
+pub fn copy_builder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try copy_request(mut vm, this, HTTP_REQUEST_BUILDER_IMPL)
+}
+
+//@ java/net/http/HttpRequest.uri()Ljava/net/URI;
+pub fn request_get_uri(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, R_URI)
+}
+
+//@ java/net/http/HttpRequest.method()Ljava/lang/String;
+pub fn request_method(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, R_METHOD)
+}
+
+fn new_headers(vm: mut Vm, list: Ref) -> Ref {
+    let h = vm.new_object(HTTP_HEADERS)
+    vm.put_r(h, 0, list)
+    return h
+}
+
+//@ java/net/http/HttpRequest.headers()Ljava/net/http/HttpHeaders;
+pub fn request_headers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let list = try vm.get_r(this, R_HEADERS)
+    return new_headers(mut vm, list)
+}
+
+//@ java/net/http/HttpRequest.toString()Ljava/lang/String;
+pub fn request_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let uri = (try field(vm, try vm.get_r(this, R_URI), TEXT)) ?? ""
+    let method = (try field(vm, this, R_METHOD)) ?? ""
+    return vm.new_text("{uri} {method}")
+}
+
+fn new_publisher(vm: mut Vm, bytes: List<u8>) -> Ref {
+    let p = vm.new_object(BYTE_ARRAY_PUBLISHER)
+    let array = new_byte_array(mut vm, bytes)
+    vm.put_r(p, 0, array)
+    return p
+}
+
+//@ java/net/http/HttpRequest$BodyPublishers.ofString(Ljava/lang/String;)Ljava/net/http/HttpRequest$BodyPublisher;
+pub fn publish_text(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let bytes = (try vm.text(text)).to_bytes()
+    return new_publisher(mut vm, bytes)
+}
+
+//@ java/net/http/HttpRequest$BodyPublishers.ofString(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/net/http/HttpRequest$BodyPublisher;
+pub fn publish_text_in(vm: mut Vm, text: Ref, charset: Ref) -> Ref ! Thrown {
+    let bytes = try encode(vm, try vm.text(text), charset)
+    return new_publisher(mut vm, bytes)
+}
+
+//@ java/net/http/HttpRequest$BodyPublishers.ofByteArray([B)Ljava/net/http/HttpRequest$BodyPublisher;
+pub fn publish_bytes(vm: mut Vm, bytes: Ref) -> Ref ! Thrown {
+    let all = try byte_array(vm, bytes)
+    return new_publisher(mut vm, all)
+}
+
+//@ java/net/http/HttpRequest$BodyPublishers.noBody()Ljava/net/http/HttpRequest$BodyPublisher;
+pub fn publish_nothing(vm: mut Vm) -> Ref {
+    return new_publisher(mut vm, [])
+}
+
+// What a body handler makes of the body.
+const AS_TEXT: i32 = 0
+const AS_BYTES: i32 = 1
+const AS_STREAM: i32 = 2
+const AS_NOTHING: i32 = 3
+
+fn new_handler(vm: mut Vm, kind: i32, charset: Ref) -> Ref {
+    let h = vm.new_object(BODY_HANDLER_IMPL)
+    vm.put_i(h, 0, kind)
+    vm.put_r(h, 0, charset)
+    return h
+}
+
+//@ java/net/http/HttpResponse$BodyHandlers.ofString()Ljava/net/http/HttpResponse$BodyHandler;
+pub fn handle_text(vm: mut Vm) -> Ref {
+    return new_handler(mut vm, AS_TEXT, NULL)
+}
+
+//@ java/net/http/HttpResponse$BodyHandlers.ofString(Ljava/nio/charset/Charset;)Ljava/net/http/HttpResponse$BodyHandler;
+pub fn handle_text_in(vm: mut Vm, charset: Ref) -> Ref ! Thrown {
+    try vm.not_null(charset)
+    return new_handler(mut vm, AS_TEXT, charset)
+}
+
+//@ java/net/http/HttpResponse$BodyHandlers.ofByteArray()Ljava/net/http/HttpResponse$BodyHandler;
+pub fn handle_bytes(vm: mut Vm) -> Ref {
+    return new_handler(mut vm, AS_BYTES, NULL)
+}
+
+//@ java/net/http/HttpResponse$BodyHandlers.ofInputStream()Ljava/net/http/HttpResponse$BodyHandler;
+pub fn handle_stream(vm: mut Vm) -> Ref {
+    return new_handler(mut vm, AS_STREAM, NULL)
+}
+
+//@ java/net/http/HttpResponse$BodyHandlers.discarding()Ljava/net/http/HttpResponse$BodyHandler;
+pub fn handle_nothing(vm: mut Vm) -> Ref {
+    return new_handler(mut vm, AS_NOTHING, NULL)
+}
+
+// The charset the answer's Content-Type names, or UTF-8.
+fn answer_text(vm: mut Vm, a: HttpAnswer, charset: Ref) -> String ! Thrown {
+    if charset != NULL {
+        return try decode(vm, a.body, charset)
+    }
+    let kind = last_value(a.headers, "Content-Type") ?? ""
+    for part in kind.split(";") {
+        let (name, value) = part.split_once("=") ?? (String(), String())
+        if name.trim().to_lower_root() == "charset" {
+            let wanted = vm.new_text(value.trim().trim_prefix("\"").trim_suffix("\"").copy())
+            if let ok(named) = for_name(mut vm, wanted) {
+                return try decode(vm, a.body, named)
+            }
+        }
+    }
+    return decode_as(a.body, Coding.Utf8)
+}
+
+//@ java/net/http/HttpClient.send(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;
+pub fn send(vm: mut Vm, this: Ref, request: Ref, handler: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let uri = try vm.get_r(request, R_URI)
+    try vm.not_null(handler)
+    if not vm.is_a(handler, BODY_HANDLER_IMPL) {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "a BodyHandler of the plugin's own")
+    }
+    let url = without_fragment((try field(vm, uri, TEXT)) ?? "")
+    let method = (try field(vm, request, R_METHOD)) ?? "GET"
+    var headers = try pairs(vm, vm.peek_r(request, R_HEADERS))
+    if last_value(headers, "User-Agent") == none {
+        headers.push(header("User-Agent", "Java-http-client/{JAVA_VERSION}"))
+    }
+    let given = vm.peek_r(request, R_BODY)
+    let body = if given == NULL { List<u8>() } else { try byte_array(vm, given) }
+    let ask = HttpAsk { method: method, url: url, headers: headers, body: body, follow: vm.peek_i(this, K_FOLLOW) != 0, timeout: vm.peek_l(request, R_TIMEOUT) }
+    match try exchange(mut vm, ask) {
+        Answered(a) => {
+            let r = vm.new_object(HTTP_RESPONSE_IMPL)
+            vm.put_i(r, 0, a.status)
+            vm.put_r(r, A_REQUEST, request)
+            vm.put_r(r, A_URI, uri)
+            let list = vm.new_list([])
+            set_pairs(mut vm, list, a.headers)
+            let shown = new_headers(mut vm, list)
+            vm.put_r(r, A_HEADERS, shown)
+            let charset = vm.peek_r(handler, 0)
+            let made = match vm.peek_i(handler, 0) {
+                AS_TEXT => {
+                    let text = try answer_text(mut vm, a, charset)
+                    vm.new_text(text)
+                },
+                AS_BYTES => new_byte_array(mut vm, a.body),
+                AS_STREAM => new_input(mut vm, a.body),
+                _ => NULL,
+            }
+            vm.put_r(r, A_BODY, made)
+            return r
+        },
+        Failed(why) => {
+            let e = try client_failure(mut vm, why)
+            fail Thrown.Ex(e)
+        },
+        Waiting => fail Thrown.Waiting,
+    }
+}
+
+// What `HttpClient.send` throws.
+fn client_failure(vm: mut Vm, why: HttpFailure) -> Ref ! Thrown {
+    match why {
+        UnknownHost => {
+            // Three deep, none of them with a message, as Java has it.
+            let root = vm.new_object(UNRESOLVED_ADDRESS_EXCEPTION)
+            let inner = vm.new_object(CONNECT_EXCEPTION)
+            _ = try init_cause(mut vm, inner, root)
+            let e = vm.new_object(CONNECT_EXCEPTION)
+            return try init_cause(mut vm, e, inner)
+        },
+        TimedOut => return vm.new_throwable(HTTP_TIMEOUT_EXCEPTION, "request timed out"),
+        Closed => return vm.new_throwable(IOEXCEPTION, "HTTP/1.1 header parser received no bytes"),
+        Refused | Untrusted | Failed(_) => return connection_failure(mut vm, why, ""),
+    }
+}
+
+//@ java/net/http/HttpResponse.statusCode()I
+pub fn response_status(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ java/net/http/HttpResponse.body()Ljava/lang/Object;
+pub fn response_body(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, A_BODY)
+}
+
+//@ java/net/http/HttpResponse.headers()Ljava/net/http/HttpHeaders;
+pub fn response_headers(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, A_HEADERS)
+}
+
+//@ java/net/http/HttpResponse.request()Ljava/net/http/HttpRequest;
+pub fn response_request(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, A_REQUEST)
+}
+
+//@ java/net/http/HttpResponse.uri()Ljava/net/URI;
+pub fn response_uri(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, A_URI)
+}
+
+//@ java/net/http/HttpResponse.toString()Ljava/lang/String;
+pub fn response_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let status = try vm.get_i(this, 0)
+    let method = (try field(vm, vm.peek_r(this, A_REQUEST), R_METHOD)) ?? ""
+    let uri = (try field(vm, vm.peek_r(this, A_URI), TEXT)) ?? ""
+    return vm.new_text("({method} {uri}) {status}")
+}
+
+//@ java/net/http/HttpHeaders.allValues(Ljava/lang/String;)Ljava/util/List;
+pub fn all_values(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let wanted = try vm.text(name)
+    var values: List<Ref> = []
+    for h in try pairs(vm, try vm.get_r(this, 0)) {
+        if same_name(h.name, wanted) {
+            values.push(vm.new_text(h.value.copy()))
+        }
+    }
+    return vm.new_list(values)
+}

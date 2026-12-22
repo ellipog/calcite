@@ -1,9 +1,10 @@
 module jrt.vm
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, CLASS, CLASS_CAST_EXCEPTION, NEGATIVE_ARRAY_SIZE_EXCEPTION, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, OBJECT_ARRAY, STRING}
+import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, CLASS, CLASS_CAST_EXCEPTION, ILLEGAL_STATE_EXCEPTION, NEGATIVE_ARRAY_SIZE_EXCEPTION, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, OBJECT_ARRAY, STRING}
 import jrt.data.{Data, Items, Str}
 import jrt.host.{Host}
+import jrt.waits.{Waits}
 
 // The machine: every object, the classes, the static fields and what the library calls back.
 
@@ -70,6 +71,30 @@ pub struct Hooks {
     pub test_one: fn(mut Vm, Ref, Ref) -> i32 ! Thrown
     //@ java/util/function/Supplier.get()Ljava/lang/Object;
     pub supply: fn(mut Vm, Ref) -> Ref ! Thrown
+    // A stream of the plugin's own can be behind one of the library's, or the other way round.
+    //@ java/io/InputStream.read()I
+    pub read_byte: fn(mut Vm, Ref) -> i32 ! Thrown
+    //@ java/io/InputStream.read([BII)I
+    pub read_bytes: fn(mut Vm, Ref, Ref, i32, i32) -> i32 ! Thrown
+    //@ java/io/OutputStream.write(I)V
+    pub write_byte: fn(mut Vm, Ref, i32) ! Thrown
+    //@ java/io/OutputStream.write([BII)V
+    pub write_bytes: fn(mut Vm, Ref, Ref, i32, i32) ! Thrown
+    //@ java/io/Reader.read([CII)I
+    pub read_chars: fn(mut Vm, Ref, Ref, i32, i32) -> i32 ! Thrown
+    //@ java/io/Writer.write([CII)V
+    pub write_chars: fn(mut Vm, Ref, Ref, i32, i32) ! Thrown
+    //@ java/io/Flushable.flush()V
+    pub flush: fn(mut Vm, Ref) ! Thrown
+    //@ java/io/Closeable.close()V
+    pub close: fn(mut Vm, Ref) ! Thrown
+    //@ java/io/FileFilter.accept(Ljava/io/File;)Z
+    pub accept_file: fn(mut Vm, Ref, Ref) -> i32 ! Thrown
+    //@ java/io/FilenameFilter.accept(Ljava/io/File;Ljava/lang/String;)Z
+    pub accept_name: fn(mut Vm, Ref, Ref, Ref) -> i32 ! Thrown
+    // `BufferedReader.lines` and `Files.list` give a list's stream.
+    //@ java/util/Collection.stream()Ljava/util/stream/Stream;
+    pub stream: fn(mut Vm, Ref) -> Ref ! Thrown
     //@ java/util/function/IntUnaryOperator.applyAsInt(I)I
     pub int_to_int: fn(mut Vm, Ref, i32) -> i32 ! Thrown
     //@ java/util/function/IntBinaryOperator.applyAsInt(II)I
@@ -153,6 +178,21 @@ pub struct Vm {
     pub hooks: Hooks
     pub handlers: List<Handler> = []
     pub host: Host
+    pub waits: Waits = Waits()
+    /// Whether the plugin uses the network at all, so its tasks may have to wait for it.
+    pub uses_network: bool = true
+}
+
+/// The plugin's memory as it was, for a task that has to start again.
+pub struct Saved {
+    objects: List<Obj>
+    free: List<u32>
+    static_refs: List<Ref>
+    static_prims: List<i64>
+    started: List<bool>
+    class_objects: Map<i32, Ref>
+    singles: Map<i32, Ref>
+    kept: Map<u32, i32>
 }
 
 impl Vm {
@@ -190,6 +230,36 @@ impl Vm {
     /// Does nothing. Generated code calls it so every method uses its machine.
     pub fn touch(mut self) {
         self.settled += 0
+    }
+
+    // Memory as it was.
+
+    pub fn save(self) -> Saved {
+        return Saved {
+            objects: self.objects.copy(),
+            free: self.free.copy(),
+            static_refs: self.static_refs.copy(),
+            static_prims: self.static_prims.copy(),
+            started: self.started.copy(),
+            class_objects: self.class_objects.copy(),
+            singles: self.singles.copy(),
+            kept: self.kept.copy(),
+        }
+    }
+
+    pub fn restore(mut self, was: own Saved) {
+        self.objects = was.objects
+        self.free = was.free
+        self.static_refs = was.static_refs
+        self.static_prims = was.static_prims
+        self.class_objects = was.class_objects
+        self.singles = was.singles
+        self.kept = was.kept
+        // A class `class_named` added since stays, and has nothing to set up.
+        let had = was.started.len()
+        for i in 0..self.started.len() {
+            self.started[i] = i >= had or was.started[i]
+        }
     }
 
     // Making objects.
@@ -338,7 +408,16 @@ impl Vm {
                 let message = "class {self.class_name(from)} cannot be cast to class {self.class_name(to)}"
                 self.new_throwable(CLASS_CAST_EXCEPTION, message)
             },
+            Waiting => self.new_throwable(ILLEGAL_STATE_EXCEPTION, "this can't wait for the network here"),
         }
+    }
+
+    /// The object a Java handler gets. A task that ends to wait goes past every one, `finally` too.
+    pub fn landed(mut self, e: Thrown) -> Ref ! Thrown {
+        if e == Thrown.Waiting {
+            fail e
+        }
+        return self.caught(e)
     }
 
     /// What `throw o` throws, which is a `NullPointerException` for null.
