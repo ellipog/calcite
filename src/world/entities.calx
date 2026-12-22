@@ -65,7 +65,7 @@ import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motio
 import world.entity_data.{AIR_SUPPLY, CROUCHING_FLAG, EntityData, FALL_FLYING_FLAG, GLOWING_FLAG, HOOKED_ENTITY, INVISIBLE_FLAG, NO_GRAVITY, POSE_ID, SHARED_FLAGS, SILENT, SPRINTING_FLAG, STANDING, TICKS_FROZEN, VEHICLE_DAMAGE, VEHICLE_HURT, VEHICLE_HURT_DIR, Value}
 import plugin.abi_v1.{LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_MOVER_PISTON, LIVE_MOVER_SHULKER_BOX, LiveEntity}
 import plugin.abi_v1.{LIVE_FIELD_CLOSED, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_FURNACE_FUEL, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_SHAKEN, LIVE_FIELD_SITTING, LIVE_FIELD_STEP_HEIGHT, LIVE_FIELD_XXA, LIVE_FIELD_ZZA}
-import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_ITEM_AGE, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PICKUP_DELAY, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING}
+import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_ITEM_AGE, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PICKUP_DELAY, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING}
 import world.refs.{EntityRefs}
 import world.scoreboard.{Allegiance, RULE_ALWAYS, same_team, team_pushes}
 import world.effects.{ActiveEffect, Details, HERO_OF_THE_VILLAGE, SPEED, effect_id}
@@ -8308,6 +8308,30 @@ impl Entities {
                 return none
             },
         }
+    }
+
+    /// `applyEffectsFromBlocks` of the plugin's entity `id` since its last tick, as `alive` or not,
+    /// `CustomEntity.blocks_act`: what's its level's to do kept as what it shows, and what would hurt
+    /// it given; none where it isn't one here (CAL-2676).
+    pub fn live_effects<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, types: DamageTypes, blocks: B, id: i32, alive: bool, sounds: mut List<EntitySound>) -> List<(i32, f32)>? {
+        let lent = self.lend_custom(id) else return none
+        var c = lent
+        let (dx, dy, dz) = (c.body.x - c.body.xo, c.body.y - c.body.yo, c.body.z - c.body.zo)
+        // What went farther was put there.
+        let from = if dx * dx + dy * dy + dz * dz > 1024.0 { (c.body.x, c.body.y, c.body.z) } else { (c.body.xo, c.body.yo, c.body.zo) }
+        let met = c.blocks_act(f, t, types, blocks, from, alive, mut sounds)
+        let boxed = c.body.bounding_box()
+        self.give_back_custom(c)
+        for k in 0..met.acted.len() {
+            if let Acted.Plate((at, by)) = met.acted[k] {
+                self.shown.push(Shown.Plate((at, self.plate_counts(at, id, some(boxed), alive), by)))
+                self.shown_by.push(id)
+                self.shown_after.push(met.after[k])
+            } else {
+                self.keep_acted(id, boxed, [met.acted[k].copy()], [met.after[k]])
+            }
+        }
+        return some(met.hurts.copy())
     }
 
     pub fn custom_takes_hurt(self, id: i32) -> bool {
@@ -16990,6 +17014,7 @@ impl Entities {
                 // item spawners do (CAL-1168).
                 Entity.Prop(_) => {},
                 Entity.Omen(_) => {},
+                Entity.Custom(c) => out.push((c.body.bounding_box(), c.alive)),
                 _ => out.push((box_of(e.value!), false)),
             }
         }
@@ -20623,7 +20648,7 @@ impl Entities {
             Entity.Bolt(p) => self.tick_bolt(i, p, f, t, blocks, min_y, fast_lava, mut sounds),
             Entity.Omen(p) => self.tick_omen(i, p, f, t, blocks, min_y, fast_lava, mut sounds),
             Entity.Prop(p) => self.tick_prop(i, p, ticks, sounds),
-            Entity.Custom(c) => self.tick_custom(i, c, ticks, sounds),
+            Entity.Custom(c) => self.tick_custom(i, c, blocks, ticks, sounds),
         }
     }
 
@@ -20677,10 +20702,15 @@ impl Entities {
 
     // A custom entity's tick, which only counts, as a marker's (CAL-1592), then its plugin's
     // `tick` where it handles that, which the network calls as the turn ends (CAL-2160).
-    fn tick_custom(mut self, i: usize, c: own CustomEntity, ticks: bool, sounds: List<EntitySound>) {
+    fn tick_custom<B: Gateways>(mut self, i: usize, c: own CustomEntity, blocks: B, ticks: bool, sounds: List<EntitySound>) {
         var it = c
         if ticks {
             it.tick()
+            if it.body.portal_process != none {
+                if let way = it.portal_way(blocks) { self.keep_acted(it.body.id, it.body.bounding_box(), [way], [sounds.len()]) }
+            } else if it.body.portal_cooldown > 0 {
+                it.body.portal_cooldown -= 1
+            }
             if it.facts.callbacks & (ENTITY_TICK | ENTITY_PHYSICS | ENTITY_COLLIDE) != 0 {
                 self.entity_asks.push(EntityAsk { id: it.body.id, kind: it.kind, x: it.body.x, y: it.body.y, z: it.body.z, ticks: u32.wrap(it.body.tick_count.max(0)) })
             }
@@ -36233,7 +36263,8 @@ impl Entities {
             },
             Entity.Custom(t) => {
                 seen.custom = t.kind
-                let rides = live_other(t.body, shared, t.facts.fire_immune, mut out)
+                let rides = live_other(t.body, shared, t.fire_immune(), mut out)
+                if let yaw = t.head { out.head_yaw = yaw }
                 out.flags = if t.ghost { out.flags | 524288 } else { out.flags & ~524288u32 }
                 rides
             },
@@ -36458,9 +36489,21 @@ fn live_change(e: mut Entity, lf: LivingFacts?, to: LiveTouch) -> bool {
         Entity.Custom(t) => {
             match to {
                 LiveTouch.Field(what, value) => {
-                    if what == LIVE_FIELD_NO_PHYSICS {
-                        t.ghost = value != 0.0
-                        return true
+                    match what {
+                        LIVE_FIELD_NO_PHYSICS => {
+                            t.ghost = value != 0.0
+                            return true
+                        },
+                        LIVE_FIELD_HEAD_YAW => {
+                            t.head = some(f32.nearest(value))
+                            return true
+                        },
+                        LIVE_FIELD_BODY_YAW => return true,
+                        LIVE_FIELD_FIRE_IMMUNE => {
+                            t.unburnt = some(value != 0.0)
+                            return true
+                        },
+                        _ => {},
                     }
                 },
                 LiveTouch.Box(b) => {
@@ -36625,6 +36668,7 @@ fn live_change_body(b: mut Body, data: mut EntityData, to: LiveTouch) -> bool {
                 LIVE_FIELD_PORTAL_COOLDOWN => b.portal_cooldown = i32.saturate(value),
                 LIVE_FIELD_NO_PHYSICS => b.no_physics = on,
                 LIVE_FIELD_CLOSED => b.closed = on,
+                LIVE_FIELD_NEEDS_SYNC => b.needs_sync = on,
                 _ => return false,
             }
         },

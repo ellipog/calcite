@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 8u
 #define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 352u
+#define CALCITE_V1_FN_COUNT 354u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -565,6 +565,7 @@ extern "C" {
 #define CALCITE_V1_LIVE_FIELD_BOX_HEIGHT 77u
 #define CALCITE_V1_LIVE_FIELD_BOX_EYES 78u
 #define CALCITE_V1_LIVE_FIELD_DAMAGE_COOLDOWN 80u
+#define CALCITE_V1_LIVE_FIELD_NEEDS_SYNC 81u
 #define CALCITE_V1_LIVE_SLOT_MAIN_HAND 0u
 #define CALCITE_V1_LIVE_SLOT_OFF_HAND 1u
 #define CALCITE_V1_LIVE_SLOT_FEET 2u
@@ -1442,7 +1443,7 @@ typedef struct CalciteV1LiveWorld {
     uint32_t difficulty;
     uint32_t flags;
     float tick_rate;
-    uint32_t reserved;
+    int32_t max_entity_cramming;
 } CalciteV1LiveWorld;
 CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveWorld) == 64, "CalciteV1LiveWorld is 64 bytes");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveWorld, game_time) == 0, "CalciteV1LiveWorld.game_time is at 0");
@@ -1457,7 +1458,7 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveWorld, sky_darken) == 44, "Calcit
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveWorld, difficulty) == 48, "CalciteV1LiveWorld.difficulty is at 48");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveWorld, flags) == 52, "CalciteV1LiveWorld.flags is at 52");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveWorld, tick_rate) == 56, "CalciteV1LiveWorld.tick_rate is at 56");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveWorld, reserved) == 60, "CalciteV1LiveWorld.reserved is at 60");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveWorld, max_entity_cramming) == 60, "CalciteV1LiveWorld.max_entity_cramming is at 60");
 
 /* Where a portal leads. */
 typedef struct CalciteV1LivePortalExit {
@@ -2064,6 +2065,8 @@ typedef struct CalciteHostV1 {
     int32_t (*live_entity_event)(void* host, uint64_t ctx, uint64_t entity, uint32_t event);
     int32_t (*live_tree)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_entity_through)(void* host, uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
+    int32_t (*live_dispense)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_entity_effects)(void* host, uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3500,6 +3503,18 @@ CALCITE_V1_IMPORT("live_tree") int32_t calcite_v1_live_tree(uint64_t ctx, uint64
  * and isn't saved. (ID 351)
  */
 CALCITE_V1_IMPORT("live_entity_through") int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
+/* Dispenses one of a stack as a dispenser there would, by the item's
+ * `minecraft:dispense_behavior`, without a dispenser: with its sound and smoke. `not_found` where
+ * the chunks around aren't loaded. A plugin's own items aren't asked about. (ID 352)
+ */
+CALCITE_V1_IMPORT("live_dispense") int32_t calcite_v1_live_dispense(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+/* Has blocks act on a plugin's own entity, `applyEffectsFromBlocks`, from where it was at the
+ * start of its last tick to where it is: portals, cobwebs, bubble columns, powder snow, honey,
+ * pressure plates, tripwires, fire and water, and the plugins' `inside` and `step_on`. For one the
+ * plugin moves, once a tick after the move. A portal takes it through at its next tick. One
+ * without physics isn't met by any. (ID 353)
+ */
+CALCITE_V1_IMPORT("live_entity_effects") int32_t calcite_v1_live_entity_effects(uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

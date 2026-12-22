@@ -2112,3 +2112,45 @@ int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x,
 | `on` | `bool` | False for no block, wherever the one before was. |
 
 Returns 0 on success.
+
+## live_dispense
+
+Dispenses one of a stack as a dispenser there would, by the item's `minecraft:dispense_behavior`, without a dispenser: with its sound and smoke. `not_found` where the chunks around aren't loaded. A plugin's own items aren't asked about.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 352 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_dispense(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | The dispenser's X. |
+| `y` | `i32` | Its Y. |
+| `z` | `i32` | Its Z. |
+| `state` | `u32` | Its block state's runtime ID, whose `facing` says which way. |
+| `stack` | `bytes` | The stack. |
+
+Result: `bytes`. The stack as it's left: one fewer, worn, what it's turned into, or as it was where nothing came of it. What it leaves besides, such as an empty bucket of several, is thrown out in front.
+
+## live_entity_effects
+
+Has blocks act on a plugin's own entity, `applyEffectsFromBlocks`, from where it was at the start of its last tick to where it is: portals, cobwebs, bubble columns, powder snow, honey, pressure plates, tripwires, fire and water, and the plugins' `inside` and `step_on`. For one the plugin moves, once a tick after the move. A portal takes it through at its next tick. One without physics isn't met by any.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 353 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_effects(uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `alive` | `bool` | Whether it counts as a living entity, which stone pressure plates, berry bushes, campfires and magma blocks act on. |
+
+Result: `bytes`. What would hurt it, in order: each a damage type's runtime ID, a little-endian `u32`, and how much, a little-endian `f32`. It isn't hurt by them, and its `fire_ticks` are set and put out but not counted down: both are the plugin's to do.

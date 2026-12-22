@@ -20,7 +20,7 @@ pub const ABI_VERSION: u32 = 0x10008
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 352
+pub const FN_COUNT: u32 = 354
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 73
 /// How many providers the ABI defines.
@@ -1228,9 +1228,11 @@ pub const LIVE_FIELD_SILENT: u32 = 6
 pub const LIVE_FIELD_GLOWING: u32 = 7
 /// `LiveField.invisible`: Whether it's invisible.
 pub const LIVE_FIELD_INVISIBLE: u32 = 8
-/// `LiveField.head_yaw`: Its head's yaw, in degrees.
+/// `LiveField.head_yaw`: Its head's yaw, in degrees. A plugin's own entity has one from when it's
+/// first set, sent as a living entity's is. It isn't saved.
 pub const LIVE_FIELD_HEAD_YAW: u32 = 9
-/// `LiveField.body_yaw`: Its body's yaw, in degrees.
+/// `LiveField.body_yaw`: Its body's yaw, in degrees. It isn't sent, as clients work it out
+/// themselves, and does nothing for a plugin's own entity.
 pub const LIVE_FIELD_BODY_YAW: u32 = 10
 /// `LiveField.health`: Its health.
 pub const LIVE_FIELD_HEALTH: u32 = 11
@@ -1246,8 +1248,8 @@ pub const LIVE_FIELD_EXHAUSTION: u32 = 15
 pub const LIVE_FIELD_NO_PHYSICS: u32 = 16
 /// `LiveField.sneaking`: Whether it sneaks.
 pub const LIVE_FIELD_SNEAKING: u32 = 17
-/// `LiveField.fire_immune`: Whether fire doesn't hurt an item entity or a player. A player's isn't
-/// saved.
+/// `LiveField.fire_immune`: Whether fire doesn't hurt an item entity, a player or a plugin's own
+/// entity. A player's and a plugin's own entity's aren't saved.
 pub const LIVE_FIELD_FIRE_IMMUNE: u32 = 18
 /// `LiveField.gliding`: Whether a living entity glides, with an elytra or not. The server stops a
 /// player who can't glide on their next tick.
@@ -1294,6 +1296,9 @@ pub const LIVE_FIELD_BOX_EYES: u32 = 78
 /// `LiveField.damage_cooldown`: For how many more ticks a living entity takes only the damage past
 /// what last hurt it, `damageCooldownTime`: it counts while it's over 10.
 pub const LIVE_FIELD_DAMAGE_COOLDOWN: u32 = 80
+/// `LiveField.needs_sync`: Whether its place and motion are sent at its next update, `needsSync`,
+/// though it may not be due one.
+pub const LIVE_FIELD_NEEDS_SYNC: u32 = 81
 /// `LiveSlot.main_hand`: Its main hand.
 pub const LIVE_SLOT_MAIN_HAND: u32 = 0
 /// `LiveSlot.off_hand`: Its offhand.
@@ -5006,12 +5011,13 @@ pub struct LiveWorld {
     pub difficulty: u32 = 0
     /// Bits: 1 raining, 2 thundering, 4 it has a sky, 8 it has a ceiling, 16 water evaporates in
     /// it, 32 its time runs, 64 the server's ticks are frozen, and the game rules 128
-    /// `block_drops`, 256 `water_source_conversion` and 512 `lava_source_conversion`.
+    /// `block_drops`, 256 `water_source_conversion`, 512 `lava_source_conversion`, 1024
+    /// `entity_drops` and 2048 `mob_griefing`.
     pub flags: u32 = 0
     /// Ticks a second, 20 for normal.
     pub tick_rate: f32 = 0.0f32
-    /// Zero.
-    pub reserved: u32 = 0
+    /// The game rule `max_entity_cramming`.
+    pub max_entity_cramming: i32 = 0
 }
 
 impl LiveWorld {
@@ -5036,12 +5042,12 @@ impl LiveWorld {
         bytes.put_u32_le(mut out, self.difficulty)
         bytes.put_u32_le(mut out, self.flags)
         bytes.put_f32_le(mut out, self.tick_rate)
-        bytes.put_u32_le(mut out, self.reserved)
+        bytes.put_i32_le(mut out, self.max_entity_cramming)
     }
 
     /// The record at byte `at` of `b`, which must hold all 64 of its bytes.
     pub fn read(b: List<u8>, at: usize) -> LiveWorld {
-        return LiveWorld { game_time: bytes.i64_le(b, at + 0), day_time: bytes.i64_le(b, at + 8), seed: bytes.i64_le(b, at + 16), rain: bytes.f32_le(b, at + 24), thunder: bytes.f32_le(b, at + 28), min_y: bytes.i32_le(b, at + 32), height: bytes.i32_le(b, at + 36), sea_level: bytes.i32_le(b, at + 40), sky_darken: bytes.i32_le(b, at + 44), difficulty: bytes.u32_le(b, at + 48), flags: bytes.u32_le(b, at + 52), tick_rate: bytes.f32_le(b, at + 56), reserved: bytes.u32_le(b, at + 60) }
+        return LiveWorld { game_time: bytes.i64_le(b, at + 0), day_time: bytes.i64_le(b, at + 8), seed: bytes.i64_le(b, at + 16), rain: bytes.f32_le(b, at + 24), thunder: bytes.f32_le(b, at + 28), min_y: bytes.i32_le(b, at + 32), height: bytes.i32_le(b, at + 36), sea_level: bytes.i32_le(b, at + 40), sky_darken: bytes.i32_le(b, at + 44), difficulty: bytes.u32_le(b, at + 48), flags: bytes.u32_le(b, at + 52), tick_rate: bytes.f32_le(b, at + 56), max_entity_cramming: bytes.i32_le(b, at + 60) }
     }
 
     /// The record `b` holds, or none if `b` isn't exactly one record long.
@@ -8817,6 +8823,24 @@ fn do_live_entity_through(token: u64, entity: Entity, x: i32, y: i32, z: i32, on
     if status < 0 {
         fail AbiError { code: status }
     }
+}
+
+fn do_live_dispense(token: u64, world: World, x: i32, y: i32, z: i32, state: u32, stack: List<u8>) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.live_dispense(token, world.raw, x, y, z, state, stack, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_live_entity_effects(token: u64, entity: Entity, alive: bool) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.live_entity_effects(token, entity.raw, alive, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
 }
 
 impl RegionCtx {
@@ -13568,5 +13592,21 @@ impl LiveCtx {
     /// time, and isn't saved.
     pub fn live_entity_through(self, entity: Entity, x: i32, y: i32, z: i32, on: bool) ! AbiError {
         try do_live_entity_through(self.token, entity, x, y, z, on)
+    }
+
+    /// Dispenses one of a stack as a dispenser there would, by the item's
+    /// `minecraft:dispense_behavior`, without a dispenser: with its sound and smoke. `not_found`
+    /// where the chunks around aren't loaded. A plugin's own items aren't asked about.
+    pub fn live_dispense(self, world: World, x: i32, y: i32, z: i32, state: u32, stack: List<u8>) -> List<u8> ! AbiError {
+        return try do_live_dispense(self.token, world, x, y, z, state, stack)
+    }
+
+    /// Has blocks act on a plugin's own entity, `applyEffectsFromBlocks`, from where it was at the
+    /// start of its last tick to where it is: portals, cobwebs, bubble columns, powder snow, honey,
+    /// pressure plates, tripwires, fire and water, and the plugins' `inside` and `step_on`. For one
+    /// the plugin moves, once a tick after the move. A portal takes it through at its next tick.
+    /// One without physics isn't met by any.
+    pub fn live_entity_effects(self, entity: Entity, alive: bool) -> List<u8> ! AbiError {
+        return try do_live_entity_effects(self.token, entity, alive)
     }
 }

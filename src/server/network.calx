@@ -127,7 +127,7 @@ import world.synced_slots.{synced_slots}
 import plugin.abi_v1.{LIVE_CALL_ENTITY_TICK, LIVE_CALL_ITEM_COME, LIVE_WATCH_COME, LIVE_WATCH_ITEMS, LIVE_WATCH_TICK}
 import plugin.abi_v1.{LIVE_EXPLOSION_TRIGGER, LIVE_MOVER_SHULKER}
 import plugin.abi_v1.{LIVE_ACT_KIND_EAT, LIVE_ACT_KIND_USE_BLOCK}
-import plugin.abi_v1.{LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_UNSEEN}
+import plugin.abi_v1.{LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_UNSEEN}
 
 import plugin.registries.{Def as PluginDef, Entry as CustomEntry, PluginRegistries, entry_handle, entry_of}
 import plugin.abi_v1.{LIVE_CLIP_FALL_DAMAGE, LIVE_CLIP_FLUID_WATER, LIVE_LIGHT_BLOCK, LIVE_LIGHT_BOTH, LIVE_LIGHT_SKY, LiveHit, LiveWorld, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
@@ -322,7 +322,7 @@ import world.lightning.{BoltDue, LightningBolt}
 import world.omen_spawner.{OmenDue, OminousItemSpawner}
 import world.display.{BLOCK_DISPLAY, DISPLAY_UPDATE_INTERVAL, INTERACTION, INTERACTION_UPDATE_INTERVAL, ITEM_DISPLAY, MARKER, PROP_TRACKING_RANGE, Prop as PropEntity, TEXT_DISPLAY, air_state, prop_kind, prop_type}
 import world.custom_entity.{CustomEntity, CustomFacts, CustomSpawn}
-import world.dispenser.{finish_tool, shot_of}
+import world.dispenser.{dispense_loose, finish_loose, finish_tool, shot_of}
 import world.leash.{Held, LeashStep, center as box_middle, lead_stack, leash_area}
 import world.arrow.{ALLOWED, Arrow, ArrowAttack, ArrowHit, BlockStruck, CREATIVE_ONLY, DISALLOWED, block_reacts_itself, trident_item}
 import math.joml.{Quatf, Vec3f}
@@ -9495,6 +9495,14 @@ pub struct Network {
     // Whether the player's use of a block goes to the block although they sneak with something in
     // hand, as a live instance answered (CAL-2676).
     live_sneak_uses: bool = false
+    // Whether what's in the hand came there as a plugin was asked of the click, so the block is
+    // used with it and it isn't used on the block, as `ServerPlayerGameMode.useItemOn` goes by the
+    // stack the click came with (CAL-2676).
+    live_new_hand: bool = false
+    // Whether a live instance dispenses from no dispenser in the level, and what's left of the
+    // tool a mob was sheared or brushed with then (CAL-2676).
+    live_dispensing: bool = false
+    live_dispensed: Tag? = none
     /// How many entries a level's queue still had as the tick ended, which a test checks never
     /// happens: each step drains its own (CAL-2160).
     pub queue_left: u64 = 0
@@ -49088,6 +49096,13 @@ impl Network {
             Dropped.DispensedTool(id, pending) => {
                 let env = self.levels[d].shared_env() else return none
                 let success = if pending.brush { self.dispensed_brush(d, id, pending.tool) } else { self.dispensed_shear(d, id, pending.tool) }
+                if self.live_dispensing {
+                    match finish_loose(env.value.facts, mut self.levels[d], pending, success) {
+                        ok(left) => self.live_dispensed = left,
+                        err(thrown) => self.levels[d].unimplemented(thrown.message),
+                    }
+                    return none
+                }
                 if let err(thrown) = finish_tool(env.value.facts, mut self.levels[d], pending, success) {
                     self.levels[d].unimplemented(thrown.message)
                 }
@@ -90349,6 +90364,7 @@ impl Network {
         let interval = if c.facts.interval < 1 { 1 } else { c.facts.interval }
         var t = Tracker.of_prop(c.body, self.custom_values(c), interval, c.facts.range)
         t.deltas = c.facts.deltas
+        t.turn_head(c.head)
         return some(t)
     }
 
@@ -90542,6 +90558,7 @@ impl Network {
             if tr.section_changed or c.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
                 var out = List<Sent>()
                 let dirty = c.data.is_dirty()
+                tr.head = c.head
                 tr.send_thrown_changes(mut c.body, dirty, mut out)
                 tr.section_changed = false
                 for sent in out {
@@ -99283,8 +99300,10 @@ impl Network {
                     consumed = true
                 } else {
                     self.live_sneak_uses = answer == 2
+                    self.live_new_hand = stack_item(before_hand) != stack_item(held_in(con, hand))
                     consumed = self.use_on_block(mut con, hand, x, y, z, face, at_x, at_y, at_z, u.inside)
                     self.live_sneak_uses = false
+                    self.live_new_hand = false
                 }
             }
             // What it dropped, a full composter's bone meal, is made as it's dropped, before its
@@ -99622,7 +99641,7 @@ impl Network {
             self.location_trigger(mut con, "minecraft:default_block_use", x, y, z, false, none)
             return true
         }
-        if self.live_block_only { return false }
+        if self.live_block_only or self.live_new_hand { return false }
         let stack = held else return false
         // Not where it's on cooldown, `isOnCooldown` (D579).
         if self.held_cooling(con, stack.copy()) {
@@ -168566,6 +168585,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_dispense(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, state: u32, stack: List<u8>, out: mut List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_dispense(world, x, y, z, state, stack, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_drops(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, state: u32, tool: List<u8>, entity: AbiHandle, out: mut List<u8>) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_drops(world, x, y, z, state, tool, entity, mut out)
@@ -168611,6 +168637,13 @@ impl HostV1 for LentServer {
     fn live_entity_effect(mut self, ctx: CtxToken, entity: AbiHandle, effect: String, ticks: i32, amplifier: i32, flags: u32) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_entity_effect(entity, effect, ticks, amplifier, flags)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_entity_effects(mut self, ctx: CtxToken, entity: AbiHandle, alive: bool, out: mut List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_effects(entity, alive, mut out)
         unsafe { _ = n.into_ptr() }
         return status
     }
@@ -170357,6 +170390,9 @@ impl Network {
         if self.world.block_drops { flags |= 128 }
         if self.levels[d].water_source_conversion { flags |= 256 }
         if self.levels[d].lava_source_conversion { flags |= 512 }
+        if self.world.entity_drops { flags |= 1024 }
+        if self.world.mob_griefing { flags |= 2048 }
+        out.max_entity_cramming = self.world.cramming
         out.flags = flags
         out.tick_rate = self.tick_rate.rate
         return STATUS_OK
@@ -171056,7 +171092,7 @@ impl Network {
 
     fn on_live_entity_set(mut self, entity: AbiHandle, what: u32, value: f64) -> i32 {
         let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
-        if (what > LIVE_FIELD_FIRE_IMMUNE and what < LIVE_FIELD_GLIDING) or (what > LIVE_FIELD_BOX_EYES and what != LIVE_FIELD_DAMAGE_COOLDOWN) or not value.is_finite() { return STATUS_BAD_ARGUMENT }
+        if (what > LIVE_FIELD_FIRE_IMMUNE and what < LIVE_FIELD_GLIDING) or (what > LIVE_FIELD_BOX_EYES and what != LIVE_FIELD_DAMAGE_COOLDOWN and what != LIVE_FIELD_NEEDS_SYNC) or not value.is_finite() { return STATUS_BAD_ARGUMENT }
         let slot = match found {
             LiveFound.Mob(d, id) => return self.live_touched(d, id, LiveTouch.Field(what, value)),
             LiveFound.Player(s) => s,
@@ -171110,6 +171146,7 @@ impl Network {
             LIVE_FIELD_NO_ACTION_TIME => {},
             LIVE_FIELD_DAMAGE_COOLDOWN => con.player.damage_cooldown = i32.saturate(value).max(0),
             LIVE_FIELD_FIRE_IMMUNE => con.player.unburnt = on,
+            LIVE_FIELD_NEEDS_SYNC => con.player.needs_sync = on,
             LIVE_FIELD_UNSEEN => con.player.unseen = on,
             LIVE_FIELD_BREATHES => {
                 if value == 0.0 or value == 1.0 or value == 2.0 { con.player.breathes = i32.saturate(value) } else { status = STATUS_BAD_ARGUMENT }
@@ -171749,6 +171786,67 @@ impl Network {
             put_u32_le(mut out, u32.wrap(by))
             put_u32_le(mut out, u32.wrap(bz))
             put_u32_le(mut out, now)
+        }
+        return STATUS_OK
+    }
+
+    fn on_live_dispense(mut self, world: AbiHandle, x: i32, y: i32, z: i32, state: u32, stack: List<u8>, out: mut List<u8>) -> i32 {
+        let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
+        if state >= self.levels[d].state_total() { return STATUS_BAD_ARGUMENT }
+        let given = match self.live_stack(stack) {
+            ok(s) => s,
+            err(status) => return status,
+        }
+        let held = given else return STATUS_BAD_ARGUMENT
+        for (cx, cz) in [(x - 1, z - 1), (x + 1, z - 1), (x - 1, z + 1), (x + 1, z + 1)] {
+            if not self.levels[d].full(ChunkPos { x: cx >> 4, z: cz >> 4 }) { return STATUS_NOT_FOUND }
+        }
+        let shared = self.levels[d].shared_env() else return STATUS_UNSUPPORTED
+        if shared.value.facts.get_name(state, "facing") == none { return STATUS_BAD_ARGUMENT }
+        let lent = self.live_change(d)
+        let (blockers, wearers, shearables) = self.dispenser_reach(d)
+        self.levels[d].place.blockers = blockers
+        self.levels[d].place.wearers = wearers
+        self.levels[d].place.shearables = shearables
+        self.live_dispensing = true
+        self.live_dispensed = none
+        var left: Tag? = none
+        var done = true
+        match dispense_loose(shared.value, mut self.levels[d], state, x, y, z, held) {
+            ok((all, kept)) => {
+                done = all
+                left = kept
+            },
+            err(thrown) => {
+                left = some(held)
+                self.levels[d].unimplemented(thrown.message)
+            },
+        }
+        self.live_changed(d, lent)
+        self.live_dispensing = false
+        self.dispense_success = self.levels[d].dispense_said
+        if not done { left = self.live_dispensed.take() }
+        return self.live_put_stack(left, mut out)
+    }
+
+    fn on_live_entity_effects(mut self, entity: AbiHandle, alive: bool, out: mut List<u8>) -> i32 {
+        let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
+        let LiveFound.Mob(d, id) = found else return STATUS_BAD_ARGUMENT
+        let shared = self.levels[d].shared_env() else return STATUS_UNSUPPORTED
+        let Env { facts: f, .. } = shared.value
+        if not self.items_ready() or not self.living_ready(d) { return STATUS_UNSUPPORTED }
+        let (lf, m, t) = self.lend_moving(f) else return STATUS_UNSUPPORTED
+        var sounds = List<EntitySound>()
+        var es = self.take_entities(d)
+        let hurts = es.list.live_effects(f, t, lf.damage, self.levels[d], id, alive, mut sounds)
+        self.living_facts = some(lf)
+        self.movement = some(m)
+        self.item_facts = some(t)
+        self.pushes_shown(d, es, sounds)
+        let those = hurts else return STATUS_BAD_ARGUMENT
+        for (kind, amount) in those {
+            put_u32_le(mut out, u32.wrap(kind))
+            put_u32_le(mut out, amount.to_bits())
         }
         return STATUS_OK
     }

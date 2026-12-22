@@ -780,8 +780,8 @@ A number of an entity's that `live_entity_set` sets.
 | `silent` | 6 | Whether it makes no sounds. |
 | `glowing` | 7 | Whether it glows. |
 | `invisible` | 8 | Whether it's invisible. |
-| `head_yaw` | 9 | Its head's yaw, in degrees. |
-| `body_yaw` | 10 | Its body's yaw, in degrees. |
+| `head_yaw` | 9 | Its head's yaw, in degrees. A plugin's own entity has one from when it's first set, sent as a living entity's is. It isn't saved. |
+| `body_yaw` | 10 | Its body's yaw, in degrees. It isn't sent, as clients work it out themselves, and does nothing for a plugin's own entity. |
 | `health` | 11 | Its health. |
 | `item_age` | 12 | An item entity's age, in ticks. |
 | `pickup_delay` | 13 | For how many ticks an item entity can't be picked up. |
@@ -789,7 +789,7 @@ A number of an entity's that `live_entity_set` sets.
 | `exhaustion` | 15 | What's added to a player's food exhaustion. |
 | `no_physics` | 16 | Whether it goes through blocks. |
 | `sneaking` | 17 | Whether it sneaks. |
-| `fire_immune` | 18 | Whether fire doesn't hurt an item entity or a player. A player's isn't saved. |
+| `fire_immune` | 18 | Whether fire doesn't hurt an item entity, a player or a plugin's own entity. A player's and a plugin's own entity's aren't saved. |
 | `gliding` | 64 | Whether a living entity glides, with an elytra or not. The server stops a player who can't glide on their next tick. |
 | `closed` | 65 | Whether nothing gets on it but by `live_entity_ride` with `force` or `/ride`. The plugin's own entities are always so. It isn't saved. |
 | `shaken` | 66 | A boat or a minecart shakes as one that's hit does, with this damage on it, which goes down by 1 a tick: it breaks as the next hit takes it past 40. |
@@ -806,6 +806,7 @@ A number of an entity's that `live_entity_set` sets.
 | `box_height` | 77 | The height of a player's box in place of their pose's, or 0 for that again. It isn't saved. |
 | `box_eyes` | 78 | How far a player's eyes are above their feet in place of their pose's, or 0 for that again. It isn't saved. |
 | `damage_cooldown` | 80 | For how many more ticks a living entity takes only the damage past what last hurt it, `damageCooldownTime`: it counts while it's over 10. |
+| `needs_sync` | 81 | Whether its place and motion are sent at its next update, `needsSync`, though it may not be due one. |
 
 ### LiveSlot
 
@@ -1387,9 +1388,9 @@ A world's time, weather and height. 64 bytes, aligned to 8.
 | `sea_level` | `i32` | 40 | Its sea level. |
 | `sky_darken` | `i32` | 44 | How much darker than at noon its sky is, `getSkyDarken`. |
 | `difficulty` | `u32` | 48 | Its difficulty: 0 peaceful, 1 easy, 2 normal, 3 hard. |
-| `flags` | `u32` | 52 | Bits: 1 raining, 2 thundering, 4 it has a sky, 8 it has a ceiling, 16 water evaporates in it, 32 its time runs, 64 the server's ticks are frozen, and the game rules 128 `block_drops`, 256 `water_source_conversion` and 512 `lava_source_conversion`. |
+| `flags` | `u32` | 52 | Bits: 1 raining, 2 thundering, 4 it has a sky, 8 it has a ceiling, 16 water evaporates in it, 32 its time runs, 64 the server's ticks are frozen, and the game rules 128 `block_drops`, 256 `water_source_conversion`, 512 `lava_source_conversion`, 1024 `entity_drops` and 2048 `mob_griefing`. |
 | `tick_rate` | `f32` | 56 | Ticks a second, 20 for normal. |
-| `reserved` | `u32` | 60 | Zero. |
+| `max_entity_cramming` | `i32` | 60 | The game rule `max_entity_cramming`. |
 
 ### LivePortalExit
 
