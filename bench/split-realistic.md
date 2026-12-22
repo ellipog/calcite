@@ -57,7 +57,7 @@ Use `loads OUT FIXTURE BENCH_SERVER SWARM LOADS [ROUNDS] [MODE]` to see what one
 - `spread`: as many more, shared out over all the sites.
 - `spikes`: TNT that goes off over one site, all in the same tick of every 100.
 
-`CALCITE_REALISTIC_EXTRA` has the number of mobs, clocks and TNT, `2000,225,500` unless it's set. Natural spawning is off under every load. A lone player soon has some 75 mobs around them, and with 64 players and the full view those alone take the tick to about 500 ms, which hides what a load adds. Set `CALCITE_REALISTIC_VIEW=3` for the same reason; the platform and its mobs still fit. Each bot also uses an item every 470 ms and times how long the server takes to answer, which it does in its next tick. `answers.csv` has those times for the bots at the light sites and for those at the heavy one, and `late.csv` how many ticks took over 50 ms. The rest is as for `run`. `CALCITE_REALISTIC_LOAD` sets the load for `ab`, `windows`, `smoke` and `parity`.
+`CALCITE_REALISTIC_EXTRA` has the number of mobs, clocks and TNT, `2000,225,500` unless it's set. Natural spawning is off under every load. A lone player soon has some 75 mobs around them, and with 64 players and the full view those alone take the tick to about 500 ms, which hides what a load adds. Set `CALCITE_REALISTIC_VIEW=3` for the same reason; the platform and its mobs still fit. Each bot also uses an item every 470 ms and times how long the server takes to answer, which it does in its next tick. `answers.csv` has those times for the bots at the light sites and for those at the heavy one, and `late.csv` how many ticks took over 50 ms. The rest is as for `run`. `CALCITE_REALISTIC_LOAD` sets the load for `run`, `ab`, `windows`, `smoke` and `parity`.
 
 With `CALCITE_WEATHER_LOAN_AUDIT=1` the servers also print what each region cost in every tick to their `console.txt`. [`region_order.calx`](region_order.calx) reads those files and gives what each kind of work cost the heaviest region and the others, how long the workers waited for each other, and the most that another order of the regions could save. The audit takes time of its own, so don't use such a run's times for anything else.
 
@@ -145,7 +145,7 @@ Each phase in every mode, in ms/tick, the median of the rounds:
 
 ### One overloaded region on 22 December 2026
 
-`loads` with 64 bots at 64 sites, so 64 regions, three rounds each for 8 and 4 threads. It ran on the same machine at loads of 40 to 67 from other work, with the settings [above](#on-a-busy-machine) and `CALCITE_REALISTIC_VIEW=3`. The server is revision `7c758815f` plus the audit, switched off, built with Calx `0.1.0-nightly.202612220620`. It ran split, which ticks mobs by region. A default server has ticked them in one pass since ([D2568](../docs/decisions/D2568.md)) and hasn't been timed under these loads.
+`loads` with 64 bots at 64 sites, so 64 regions, three rounds each for 8 and 4 threads. It ran on the same machine at loads of 40 to 67 from other work, with the settings [above](#on-a-busy-machine) and `CALCITE_REALISTIC_VIEW=3`. The server is revision `7c758815f` plus the audit, switched off, built with Calx `0.1.0-nightly.202612220620`. It ran split, which ticks mobs by region. A default server has ticked them in one pass since ([D2568](../docs/decisions/D2568.md)). That has been timed under the even load, [below](#64-regions-under-an-even-load-on-22-december-2026), but not with one region overloaded.
 
 Times are in ms, the median of the rounds (lowest to highest). An answer is what a bot waits after it uses an item, and these are the bots at the 63 light sites. The 8 and 4 thread runs came one after the other, so don't compare them with each other.
 
@@ -183,16 +183,27 @@ The workers wait for each other in two kinds of loops. "Least" is how long a loo
 | Random ticks and weather | 40 bots at 8 sites, full view | 2.6 | 1.4 | 53% |
 | Natural spawning | 40 bots at 8 sites, full view | 2.4 | 1.3 | 57% |
 
-Nearly all the waiting is in the mobs' turns, which only `--live-region-actors` splits. In random ticks and weather it's 0.4 to 0.8 ms, at most 0.7% of the tick. With natural spawning on, at 40 bots in 8 places, random ticks, weather and spawning have 2.3 ms of it together, 3% of the 72 ms tick. There were as many threads as regions there, so no order would save any of that, only cutting the largest region into parts.
+Under the heavy load, all of it together is at most 4.5 and 4.9% of the tick, and 2.1 and 8.6% of its p95. Nearly all the waiting is in the mobs' turns, which only `--live-region-actors` splits. In random ticks and weather it's 0.4 to 0.8 ms, at most 0.7% of the tick. With natural spawning on, at 40 bots in 8 places, random ticks, weather and spawning have 2.3 ms of it together, 3% of the 72 ms tick. There were as many threads as regions there, so no order would save any of that, only cutting the largest region into parts.
 
 What makes distant players wait for each other, most first:
 
-1. **The shared tick.** Nothing about an overloaded region stays in it. Clocks of their own for the regions would give the other 63 back at most what the load adds: 73% on 8 threads and 51% on 4. If a region may only fall a few ticks behind, that absorbs a spike, not a lasting load. Such clocks would also need mobs ticked by region again.
+1. **The shared tick.** Nothing about an overloaded region stays in it. Clocks of their own for the regions would give the other 63 back at most what the load adds: 73% on 8 threads and 51% on 4. If a region may only fall a few ticks behind, that absorbs a spike, not a lasting load. Such clocks would also need mobs ticked by region again, and with 64 regions split 8 takes twice as long as one pass.
 2. **The tick thread's own work**, which every region waits for: mobs in one pass, scheduled ticks, block entities, chunk tickets and packets.
 3. **Handing over what crossed between regions, and working out the regions again**, about 1 ms a tick under the even load and 1.5 to 2 under the heavy one.
 4. **Commands and functions that reach the whole world**, 0.005 ms a tick here, and 0.05 with TNT placed by command.
 
 Under the heavy load, split recorded on 4 threads and replayed on 1 gave the same 917 MB of packets, with the heavy region cut into cells in between (`parity` with `CALCITE_REALISTIC_LOAD=heavy`).
+
+### 64 regions under an even load on 22 December 2026
+
+Three rounds of `CALCITE_REALISTIC_MODES=whole,split-8` with `CALCITE_REALISTIC_LOAD=even` and the settings of the runs above, at loads of 33 to 67. The server is revision `29b8e7c09` with mobs in one pass merged in ([D2568](../docs/decisions/D2568.md)). A third server with an unfinished change took turns with these two and isn't shown. Times are in ms, the median of the rounds (lowest to highest).
+
+| Mode | Tick mean | Tick p50 | Tick p95 | Tick p99 | Answer p50 | Answer p95 | Ticks over 50 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WHOLE, mobs in one pass | 38.8 (36.1 to 51.8) | 32.9 (26.7 to 43.2) | 85.1 (74.1 to 107.1) | 197.4 (134.1 to 202.9) | 56.9 (56.2 to 73.9) | 233.9 (167.6 to 261.8) | 422 of 2,392 |
+| Split 8 | 71.8 (63.7 to 118.4) | 58.5 (55.1 to 98.4) | 136.1 (130.0 to 240.9) | 262.6 (244.6 to 333.8) | 117.1 (92.6 to 171.9) | 307.9 (285.5 to 456.6) | 914 of 1,258 |
+
+Split 8 took 102% longer than one pass (95% range +79 to +126, by round +72 to +131). Of the 46 ms that is, 39 are in the entities. Chunk ticking took as long in both.
 
 ### Earlier runs
 
