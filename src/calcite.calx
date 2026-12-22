@@ -77,7 +77,7 @@ import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
 import plugin.clocks.{CPU_MARK}
-import plugin.isolation.{hold_start_ns, hold_tick_ms, tick_wait_ns}
+import plugin.isolation.{hang_limit, hold_start_ns, hold_tick_ms, tick_wait_ns}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings, WarmPlugins}
 import plugin.storage_instance.{PinnedRecovery, StorageFactory}
 import plugin.wasm.{PinnedSidecar, WasmConfig}
@@ -2342,7 +2342,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     var warmed_plugins: WarmPlugins? = none
     if warming_plugins {
         let control = warm_control.take() else return
-        let settings = pinned_plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale, some(wasmtime.copy()))
+        let settings = pinned_plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale, some(wasmtime.copy()), props.max_tick_time)
         let (warm, packs) = PluginHost.prewarm(settings)
         warmed_plugins = some(warm)
         if let f = folder {
@@ -2640,7 +2640,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         }
         host
     } else {
-        var plugin_config = pinned_plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale, some(wasmtime.copy()))
+        var plugin_config = pinned_plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale, some(wasmtime.copy()), props.max_tick_time)
         // Plugins' data goes beside the world's folder, where the saver writes it (D36).
         plugin_config.universe = parent_dir(world_path.copy()) ?? String(".")
         plugin_config.replays = replaying != none
@@ -3705,7 +3705,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         heartbeat = some(Heartbeat.start_with_exe(update_exe.copy(), String(HEARTBEAT_URL), String(HEARTBEAT_ID_FILE), HEARTBEAT_INITIAL_DELAY_MS, HEARTBEAT_INTERVAL_MS))
     }
     let auto_update_mode = if config.rig_gate or not config.level_random_seed.is_empty() or heartbeat_suppressed_by_env() { String("off") } else { config.auto_update.copy() }
-    let upgrade_settings = plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale)
+    let upgrade_settings = plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale, props.max_tick_time)
     let updater_test_port = if flag(arguments, "--hot-test") != none {
         u16.parse(variable(String("CALCITE_UPDATER_TEST_PORT")) ?? String())
     } else { none }
@@ -4791,11 +4791,12 @@ fn keep_old_wasmtime() -> PinnedSidecar {
 
 /// The plugin host's settings from calcite.properties (CAL-1563): `--dev` builds source plugins,
 /// `CALX` names the calx that builds them, and the plugins `/quarantine` holds don't load.
-pub fn plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, locale: Locale) -> Settings {
-    return pinned_plugin_settings(config, dev, held, locale, none)
+/// `max_tick_ms` is `max-tick-time`, vanilla's own if nobody says.
+pub fn plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, locale: Locale, max_tick_ms: i64 = 60000) -> Settings {
+    return pinned_plugin_settings(config, dev, held, locale, none, max_tick_ms)
 }
 
-fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, locale: Locale, wasmtime: PinnedSidecar?) -> Settings {
+fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, locale: Locale, wasmtime: PinnedSidecar?, max_tick_ms: i64) -> Settings {
     var s = Settings {}
     s.wasm = some(WasmConfig { pinned: wasmtime.copy() })
     s.locale = locale
@@ -4820,9 +4821,10 @@ fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, 
     s.budgets = Budgets { tick_ms: config.plugin_tick_budget_ms, worldgen_ms: config.plugin_worldgen_budget_ms, heap_mb: config.plugin_heap_mb }
     s.terrain_ticket_limit = usize.wrap(config.plugin_terrain_tickets)
     s.terrain_ready_ticks = u64.wrap(config.plugin_terrain_ready_ticks)
-    s.hold_ms = hold_tick_ms(config.crash_hang_seconds)
-    s.hold_start_ns = hold_start_ns(config.crash_hang_seconds)
-    s.tick_wait_ns = tick_wait_ns(config.crash_hang_seconds)
+    let limit = hang_limit(config.crash_hang_seconds, max_tick_ms)
+    s.hold_ms = hold_tick_ms(limit)
+    s.hold_start_ns = hold_start_ns(limit)
+    s.tick_wait_ns = tick_wait_ns(limit)
     s.fault_limit = config.plugin_fault_limit
     s.permission_fallback = config.plugin_permission_fallback
     s.fault_window_seconds = config.plugin_fault_window_seconds

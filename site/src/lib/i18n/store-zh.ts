@@ -128,7 +128,7 @@ export const STORE_ZH: StoreDict = {
 		visibility_control: '在一段时间内对某个玩家启用更严格的反矿透',
 		whole_world: '从任何调用中访问所有玩家、方块和实体',
 		data_folder: '读写 plugins 中的一个文件夹，例如它原来的 Java 插件文件夹',
-		hold_tick: '可能像 Paper 插件一样让服务器等待',
+		hold_tick: '一次最多可让服务器等待 5 秒',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

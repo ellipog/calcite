@@ -500,7 +500,7 @@ export const STORE_EN: StoreDict = {
 		visibility_control: 'Makes anti-xray stricter for a player for a while',
 		whole_world: 'Reaches every player, block and entity from any call',
 		data_folder: 'Reads and writes one folder in plugins, such as its old Java folder',
-		hold_tick: 'Can hold the server up for as long as a Paper plugin does',
+		hold_tick: 'Can hold the server up for up to 5 seconds at a time',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',
