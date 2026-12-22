@@ -77,7 +77,7 @@ import worldgen.biome_manager.{upscale_single_chunk}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{LateStarts, Start, StartPatch, read_structures, starts_twice, with_late_pieces}
-import worldgen.generator.{BLOCK_SHIFT, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, named_entities, parked_data, setup_shared_data, started_data}
+import worldgen.generator.{BLOCK_SHIFT, DecorateJob, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, late_data, named_entities, parked_data, setup_shared_data, started_data}
 import worldgen.density.{DensitySource}
 import worldgen.custom_features.{FeatureHook}
 import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
@@ -850,6 +850,9 @@ pub struct SavedChunk {
     /// `minecraft:initialize_light`.
     pub init_only: bool = false
     pub part_way: Shared<ChunkData>? = none
+    /// Which of the generator's hand-overs of chunks decorated and no further it's from, counted
+    /// from 1, which what lets go of it tells the generator; 0 for one not handed over so (CAL-2884).
+    pub handed: u64 = 0
     /// Whether it was saved lit before it was full, so it's to be saved again once it's full, as
     /// vanilla's `LevelChunk` made from a `ProtoChunk` is marked unsaved; and whether it was saved
     /// before `minecraft:spawn`, so its mobs are still to spawn where what generates the world
@@ -922,6 +925,8 @@ pub struct Whole {
     pub part_way: Shared<ChunkData>? = none
     /// Whether this whole chunk is held at `minecraft:initialize_light` (lazy `part_way`).
     pub init_only: bool = false
+    /// Which of the generator's hand-overs it's from, `SavedChunk.handed` (CAL-2884).
+    pub handed: u64 = 0
     /// Optional shared base block-entity map and lightweight per-tick patches materialized on the
     /// saver/journal worker threads instead of blocking the main tick thread.
     pub be_base: Shared<OpenHashMap<BlockPos, Tag>>? = none
@@ -1121,6 +1126,9 @@ pub enum Done {
     /// thread close, as vanilla's holder saves its `ProtoChunk` once the generation tasks writing
     /// into it let it go (CAL-1066).
     Drained
+    /// The generator, told to rest for a hot restart, has no chunk out and has handed on what it
+    /// kept part-way to be saved, which `ChunkJobs.take_done` consumes (CAL-2884).
+    Rested(u64)
     /// The chunk whose references the generator read back from the save its holder made as it let
     /// it go, `GenIn.RefsSaved`, with how far the chunk's decoration and finishing were as it did,
     /// `Scheduler.refs_saved_staged`, which the server records for a replay's generator to read
@@ -2075,6 +2083,9 @@ pub enum Ask {
     ParkStarts(ChunkPos, u64, Shared<Tag>)
     // A chunk the generator lets go of with only its biomes and structures (CAL-901).
     ParkBiomes(ChunkPos, u64, Shared<List<i32>>, Shared<Tag>)
+    // A chunk decorated and saved so, as the generator has it since a decoration beside it changed
+    // it, to be put over the newest of its saves there is as this is done, `late_data` (CAL-2884).
+    ParkLate(ChunkPos, u64, Shared<Parked>)
     // The pieces decorations changed of a chunk's starts, to put in what's written of it, full or
     // part-way, and the game time they're of, plus one, which their write waits for the rescue
     // journal to have, as a save's does (CAL-2554).
@@ -2168,6 +2179,8 @@ pub enum Work {
     Park(ChunkPos, u64, u64, Shared<Parked>)
     ParkStarts(ChunkPos, u64, u64, Shared<Tag>)
     ParkBiomes(ChunkPos, u64, u64, Shared<List<i32>>, Shared<Tag>)
+    // A chunk decorated later, with its save, read, to be put over (CAL-2884).
+    ParkLate(ChunkPos, u64, u64, ChunkRead, Shared<Parked>)
     // A chunk's save, read, to put changed pieces of its starts in (CAL-2554).
     PatchStarts(ChunkPos, u64, ChunkRead, Shared<List<StartPatch>>)
     Proto(ChunkPos, List<Entry>, ChunkRead, bool)
@@ -2564,6 +2577,9 @@ pub struct IoState {
     // The changed pieces of starts waiting for a save of their chunk being encoded, in the order
     // they came, with the latest game time they're of (CAL-2554).
     late_waiting: Map<i64, (List<Shared<List<StartPatch>>>, u64)> = Map<i64, (List<Shared<List<StartPatch>>>, u64)>()
+    // The chunks decorated later that wait for a save of theirs being encoded, `Ask.ParkLate`,
+    // each with its generation (CAL-2884).
+    late_parks: Map<i64, (u64, Shared<Parked>)> = Map<i64, (u64, Shared<Parked>)>()
     // The encodes out that put such pieces in a save, by their place among saves, each with the
     // write it was read from, its `write_gens`, 0 where it was read from the disk: what they make
     // takes that write's place as it was, or is written as `PATCH_GEN`, and isn't a save, nor its
@@ -2610,6 +2626,7 @@ fn mutating_ask_key(ask: Ask) -> i64? {
         Ask.Park(pos, _, _) => some(chunk_key(pos.x, pos.z)),
         Ask.ParkStarts(pos, _, _) => some(chunk_key(pos.x, pos.z)),
         Ask.ParkBiomes(pos, _, _, _) => some(chunk_key(pos.x, pos.z)),
+        Ask.ParkLate(pos, _, _) => some(chunk_key(pos.x, pos.z)),
         Ask.Hold(pos) => some(chunk_key(pos.x, pos.z)),
         _ => none,
     }
@@ -2790,6 +2807,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             _ = s.recent.remove(key)
             _ = s.recent_proto.remove(key)
             s.recent_full_keys.remove(key)
+            s.drop_late(key)
             s.gen.send(GenIn.TouchRegion(chunk_key(pos.x >> 5, pos.z >> 5)))
             s.write_gen(pos, some(bytes), 0)
             if let (_, pgen) = s.latest_park.remove(key) {
@@ -2809,6 +2827,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             if not s.closed {
                 let deflate_level: u32? = if (s.bulk or s.save_pressured) and not s.deterministic_saves { some(3u32) } else { none }
                 let key = chunk_key(pos.x, pos.z)
+                s.drop_late(key)
                 _ = s.recent_proto.remove(key)
                 s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                 s.update_save_pressure()
@@ -2913,6 +2932,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         Ask.Park(pos, gen, parked) => {
             let key = chunk_key(pos.x, pos.z)
             if not s.closed {
+                s.drop_late(key)
                 _ = s.recent.remove(key)
                 _ = s.recent_proto.remove(key)
                 s.recent_full_keys.remove(key)
@@ -2956,6 +2976,17 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 s.saves.send(Work.ParkBiomes(pos, s.asked_saves, gen, biomes, structures))
             } else {
                 s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Closed)], []))
+            }
+        },
+        // Once what's being encoded of it is, so it goes over the newest there is (CAL-2884).
+        Ask.ParkLate(pos, gen, parked) => {
+            let key = chunk_key(pos.x, pos.z)
+            if s.closed {
+                s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Closed)], []))
+            } else if s.encoding.contains(key) {
+                s.late_parks.insert(key, (gen, parked))
+            } else {
+                s.park_late(pos, gen, parked)
             }
         },
         Ask.PatchStarts(pos, pieces, need) => {
@@ -3042,9 +3073,12 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 _ = s.written.remove(key)
                 _ = s.written_gen.remove(key)
                 s.update_save_pressure()
-                // The pieces that waited for it go in what's to be written of it now, which reads
-                // wait for (CAL-2554).
-                if let (waiting, need) = s.late_waiting.remove(key) {
+                // What a later decoration left of it goes over what's to be written of it now, or
+                // else the pieces that waited go in it, after that one's encoded too; reads wait
+                // for both (CAL-2554, CAL-2884).
+                if let (late_gen, parked) = s.late_parks.remove(key) {
+                    s.park_late(pos, late_gen, parked)
+                } else if let (waiting, need) = s.late_waiting.remove(key) {
                     var all = List<StartPatch>()
                     for w in waiting {
                         for p in w.value {
@@ -3746,6 +3780,7 @@ impl IoState {
         _ = self.recent_proto.remove(key)
         _ = self.recent.remove(key)
         _ = self.latest_park.remove(key)
+        _ = self.late_parks.remove(key)
         self.writes.remove(key, self.now_ns())
         self.gen.send(GenIn.Written([(key, HELD_GEN)], [], []))
     }
@@ -4214,6 +4249,46 @@ impl IoState {
         let n = self.next_save(key, need)
         self.patch_seqs.insert(n, from)
         self.saves.send(Work.PatchStarts(pos, n, read, pieces))
+    }
+
+    // Has a saver put `parked`, the chunk at `pos` as decorations beside it left it since the server
+    // let go of it, over its save, held to be written or on the disk, `late_data`, of generation
+    // `gen` (CAL-2884). Nothing of it is being encoded, so that's its newest, and reads of it wait
+    // for what comes of this one, as for one parked. What's written of it waits for the rescue
+    // journal to have what a write it takes the place of waited for, and no more, as the journal
+    // has none of it.
+    fn park_late(mut self, pos: ChunkPos, gen: u64, parked: own Shared<Parked>) {
+        let key = chunk_key(pos.x, pos.z)
+        if self.kept.contains(key) {
+            self.gen.send(GenIn.Written([(key, HELD_GEN)], [], []))
+            return
+        }
+        var read = ChunkRead.Absent
+        if let mem = self.pending_stored(pos) {
+            read = mem
+        } else {
+            var logged = List<Entry>()
+            read = self.storage.read_chunk(pos, mut logged)
+            self.tell_late(mut logged)
+        }
+        _ = self.recent.remove(key)
+        _ = self.recent_proto.remove(key)
+        self.recent_full_keys.remove(key)
+        self.parking.insert(key)
+        self.encoding.insert(key, (self.encoding.get(key) ?? 0) + 1)
+        self.update_save_pressure()
+        let n = self.next_save(key, 0)
+        self.latest_park.insert(key, (n, gen))
+        self.saves.send(Work.ParkLate(pos, n, gen, read, parked))
+    }
+
+    // One of the chunk at `key` that waits to go over its save goes no more, as what's to be saved
+    // of it now was made of a later hand-over, or takes its place whole (CAL-2884).
+    fn drop_late(mut self, key: i64) {
+        if self.late_parks.is_empty() { return }
+        if let (gen, _) = self.late_parks.remove(key) {
+            self.gen.send(GenIn.Superseded(key, gen, false))
+        }
     }
 
     // Holds what the encode out `n` made of the chunk at `pos`, its starts with the pieces
@@ -4849,6 +4924,19 @@ impl Task for ChunkWorker {
                     }
                     to_io.send(Ask.Saved(pos, n, 0, bytes))
                 },
+                Work.ParkLate(pos, n, gen, read, parked) => {
+                    let bytes = match isolate_owned(ParkLateJob { context: shared.copy(), pos: pos, read: read, parked: parked, cache: save_cache, section_saves: self.section_saves }, park_late_job) {
+                        ok((b, returned)) => {
+                            save_cache = returned
+                            b
+                        },
+                        err(p) => {
+                            save_cache = if let st = save_tables { SaveCache.with_tables(st.copy()) } else { SaveCache.new() }
+                            not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker)
+                        },
+                    }
+                    to_io.send(Ask.Saved(pos, n, gen, bytes))
+                },
                 Work.ParkBiomes(pos, n, gen, biomes, structures) => {
                     let bytes = match isolate_owned(ParkBiomesJob { context: shared.copy(), pos: pos, biomes: biomes, structures: structures, cache: save_cache, section_saves: self.section_saves }, park_biomes_job) {
                         ok((b, returned)) => {
@@ -5314,6 +5402,49 @@ fn parked_job(job: own ParkJob) -> (List<u8>?, SaveCache) {
     return (bytes, cache)
 }
 
+// A chunk decorated later than it was saved, to put over that save, `read`, for `isolate_owned`
+// (CAL-2884).
+struct ParkLateJob {
+    context: Shared<ChunkContext>
+    pos: ChunkPos
+    read: ChunkRead
+    parked: Shared<Parked>
+    cache: SaveCache
+    section_saves: bool = false
+}
+
+// The save `read` with the chunk as the generator has it since put over it, `late_data`, encoded
+// as it's written. Where nothing that can be used is saved, the chunk as the generator has it, as
+// it parks one; and one saved lit or full, as whatever made it so saved it, is as it was, as
+// nothing's decorated into those. None where a provider couldn't read it, so it's tried again.
+fn park_late_job(job: own ParkLateJob) -> (List<u8>?, SaveCache) {
+    let ParkLateJob { context: shared, pos: pos, read: read, parked: parked, cache: given, section_saves: sections } = job
+    var cache = given
+    encode_test(shared.value, pos)
+    var before: ChunkData? = none
+    match read {
+        ChunkRead.Stored(stored) => {
+            let (saved, _, _, _) = saved_of(shared.value, pos, stored)
+            match saved {
+                Saved.Full => {
+                    let root = saved_root(pos, stored) else return (none, cache)
+                    return (encoded_root(shared.value, root, sections), cache)
+                },
+                Saved.Decorated(d) => before = some(d),
+                Saved.Terrain(d) => before = some(d),
+                _ => {},
+            }
+        },
+        ChunkRead.Failed(e) if e.from_provider() => return (none, cache),
+        _ => {},
+    }
+    let format = shared.value.format.copy()
+    let table = shared.value.table.copy()
+    let data = if let b = before { late_data(format, table, parked.value, b) } else { parked_data(format, table, parked.value) }
+    let bytes = encode_save(shared.value, data, mut cache, sections)
+    return (bytes, cache)
+}
+
 struct ParkStartsJob {
     context: Shared<ChunkContext>
     pos: ChunkPos
@@ -5345,13 +5476,7 @@ struct PatchStartsJob {
 fn patch_starts_job(job: own PatchStartsJob) -> List<u8>? {
     let PatchStartsJob { context: shared, pos: pos, read: read, pieces: pieces, section_saves: sections } = job
     let ChunkRead.Stored(stored) = read else return none
-    var ignored = List<Entry>()
-    let found = match unpack_root(pos, stored, mut ignored) {
-        ok(t) => t,
-        err(_) => none,
-    }
-    let held = found else return none
-    let Tag.Compound(root) = held else return none
+    let root = saved_root(pos, stored) else return none
     if not root.contains("structures") {
         return none
     }
@@ -5361,22 +5486,40 @@ fn patch_starts_job(job: own PatchStartsJob) -> List<u8>? {
     }
     var out = root
     out.insert(String("structures"), patched)
+    return encoded_root(shared.value, out, sections)
+}
+
+// The root of `stored`, a chunk's save, none where it can't be read or isn't a compound.
+fn saved_root(pos: ChunkPos, stored: Stored) -> JavaHashMap<String, Tag>? {
+    var ignored = List<Entry>()
+    let found = match unpack_root(pos, stored, mut ignored) {
+        ok(t) => t,
+        err(_) => none,
+    }
+    let held = found else return none
+    let Tag.Compound(root) = held else return none
+    return some(root)
+}
+
+// `root`, a chunk's save, encoded as it's written, or where it saves by `sections`, as a snapshot
+// of them; none where a section of it has no slot.
+fn encoded_root(context: ChunkContext, root: own JavaHashMap<String, Tag>, sections: bool) -> List<u8>? {
     if not sections {
         var payload = List<u8>()
-        Tag.Compound(out).write_unnamed(mut payload)
+        Tag.Compound(root).write_unnamed(mut payload)
         var scratch = List<u8>()
-        return some(encode_cached_level(payload, shared.value.compression, shared.value.deflate_level, mut scratch))
+        return some(encode_cached_level(payload, context.compression, context.deflate_level, mut scratch))
     }
     var state = SectionState()
-    for (name, tag) in out {
+    for (name, tag) in root {
         if name == "sections" {
             if let Tag.List(list) = tag {
                 // Each in the slot its save had it in, as `write_sections_cached` numbers them: up
                 // from the lowest it could save, the one below the world where it has light.
-                var lowest = shared.value.min_section
+                var lowest = context.min_section
                 for t in list {
-                    if saved_section_y(t) == some(shared.value.min_section - 1) {
-                        lowest = shared.value.min_section - 1
+                    if saved_section_y(t) == some(context.min_section - 1) {
+                        lowest = context.min_section - 1
                     }
                 }
                 for t in list {
@@ -5879,8 +6022,18 @@ enum GenIn {
     Retag(Shared<Registries>, MobFacts?)
     // What the server wants of a chunk short of full (CAL-901): `INIT_WANT`, decorated and no
     // further, as its level-34 holder's read comes; `INIT_FINISH`, finished after all, as its
-    // holder comes to be full; `INIT_GONE`, nothing, as it let it go and saved it itself.
-    InitOnly(ChunkPos, u8, u64)
+    // holder comes to be full; `INIT_GONE`, nothing, as it let it go and saved it itself; or
+    // `INIT_LEFT`, nothing, as it let it go saved already. For the last two, which hand-over it was
+    // of, `SavedChunk.handed` (CAL-2884).
+    InitOnly(ChunkPos, u8, u64, u64)
+    // For the IO thread, once what was asked before has been taken in and each chunk decorated
+    // since the server saved it is with it to be written; with 0, whatever was asked before
+    // (CAL-2884).
+    Flush(Ask, u64)
+    // For a hot restart, sends no more jobs out, and once none is, saves what the scheduler keeps
+    // part-way and says so, `Done.Rested`, by the number. Then it goes on, or where the flag's set
+    // makes only what the server's thread waits for till it's told to go on, with 0 (CAL-2884).
+    Rest(u64, bool)
     // A chunk whose holder took it past `STRUCTURE_REFERENCES`, let go of before it was read for
     // its decoration (CAL-1326): vanilla saves its `ProtoChunk` with its references and, as it's
     // asked for again, reads them back, each structure's set made from the array its save keeps,
@@ -5893,6 +6046,7 @@ enum GenIn {
 pub const INIT_WANT: u8 = 0
 pub const INIT_FINISH: u8 = 1
 pub const INIT_GONE: u8 = 2
+pub const INIT_LEFT: u8 = 3
 
 // A chunk read for `STRUCTURE_STARTS` whose starts are to be made, with what the IO thread logged
 // and read, what the worker logged, and what it made of the read (CAL-526).
@@ -5914,11 +6068,12 @@ struct ProtoNowAsk {
 enum PendingSeq {
     Make(GenWork)
     TicketLevel(ChunkPos, i32)
-    InitOnly(ChunkPos, u8)
+    InitOnly(ChunkPos, u8, u64)
     RefsSaved(ChunkPos)
     Drop(ChunkPos)
     Claim(i32, i32, String)
     Pregen(bool)
+    Flush(Ask)
 }
 
 // A chunk to generate, with what the IO thread logged and read, and what the worker logged.
@@ -6374,6 +6529,7 @@ struct GenThread {
     cpus: usize = 0
     stage_file: String?
     record_looks: bool
+    late_left: bool
     // The server's one templates' service, which every level's generator asks, or none for one
     // of its own (CAL-1000).
     templates: Sender<TemplateAsk>?
@@ -6398,6 +6554,8 @@ enum ParkedSave {
     Starts(ChunkPos, Shared<Tag>)
     Biomes(ChunkPos, Shared<List<i32>>, Shared<Tag>)
     Chunk(ChunkPos, Shared<Parked>)
+    // One decorated since the server saved it (CAL-2884).
+    Late(ChunkPos, Shared<Parked>)
 }
 
 struct PendingPark {
@@ -6413,6 +6571,7 @@ fn send_parked(to_io: mut Sender<Ask>, gen: u64, save: ParkedSave) {
         ParkedSave.Starts(pos, structures) => to_io.send(Ask.ParkStarts(pos, gen, structures.copy())),
         ParkedSave.Biomes(pos, biomes, structures) => to_io.send(Ask.ParkBiomes(pos, gen, biomes.copy(), structures.copy())),
         ParkedSave.Chunk(pos, parked) => to_io.send(Ask.Park(pos, gen, parked.copy())),
+        ParkedSave.Late(pos, parked) => to_io.send(Ask.ParkLate(pos, gen, parked.copy())),
     }
 }
 
@@ -6426,6 +6585,21 @@ fn with_late_park(save: ParkedSave, pieces: List<StartPatch>) -> ParkedSave {
             c.structures = with_late_pieces(c.structures, pieces)
             return ParkedSave.Chunk(pos, Shared(c))
         },
+        ParkedSave.Late(pos, parked) => {
+            var c = parked.value.copy()
+            c.structures = with_late_pieces(c.structures, pieces)
+            return ParkedSave.Late(pos, Shared(c))
+        },
+    }
+}
+
+// Whether the save of the chunk at `key` that isn't written yet is of one decorated since the
+// server saved it (CAL-2884).
+fn late_pending(s: GenState, key: i64) -> bool {
+    let pending = s.parked_pending.find(key) else return false
+    return match pending.save {
+        ParkedSave.Late(_, _) => true,
+        _ => false,
     }
 }
 
@@ -6557,12 +6731,9 @@ fn next_park_retry_wait(s: GenState, now: u64) -> u64? {
         return none
     }
     let settle_ok = can_settle(s)
-    if not settle_ok and s.waiting_peeks.is_empty() {
-        return none
-    }
     var earliest: u64? = none
     for k in s.parked_failed {
-        if not settle_ok and not s.waiting_peeks.contains(k) {
+        if not settle_ok and not s.waiting_peeks.contains(k) and (s.closing or not late_pending(s, k)) {
             continue
         }
         if not s.parked_pending.contains(k) {
@@ -6762,6 +6933,22 @@ struct GenState {
     init_asks: Map<i64, bool> = Map<i64, bool>()
     init_held: Map<i64, bool> = Map<i64, bool>()
     init_saved: Map<i64, bool> = Map<i64, bool>()
+    // What the server has of those (CAL-2884): how many hand-overs of them there have been, and
+    // which each it holds had last; those of them it holds that a decoration changed since; and
+    // those it let go of, or which an earlier run's save has decorated, that have what their saves
+    // haven't, till it's written, `write_late`, each one whose terrain is here or out in a job.
+    hand_overs: u64 = 0
+    handed: Map<i64, u64> = Map<i64, u64>()
+    unhanded: Set<i64> = Set<i64>()
+    late: Set<i64> = Set<i64>()
+    // Resting for a hot restart, `GenIn.Rest`, and whether it rests on once it has, and has.
+    resting: u64 = 0
+    rests_on: bool = false
+    rested: bool = false
+    // What the server asked the IO thread through here, each with the chunks of `late` it waits for.
+    flushes: List<(Ask, List<i64>)> = List<(Ask, List<i64>)>()
+    // Stopping, those the server held as the scheduler let go of them, for what it tells of them after.
+    closing_held: Map<i64, Parked> = Map<i64, Parked>()
     context: Shared<ChunkContext>? = none
     light: Shared<LightStates>? = none
     own_terrain: Map<i64, bool> = Map<i64, bool>()
@@ -6772,6 +6959,9 @@ struct GenState {
     // Whether the server records its input, so each chunk's first look is handed back for it,
     // and the chunks looked at (CAL-114).
     record_looks: bool = false
+    // Whether what's decorated later than the server saved it is left out of its save,
+    // `ChunkJobs.leave_late`.
+    late_left: bool = false
     looked: Map<i64, bool> = Map<i64, bool>()
     terrain: PendingTerrain = PendingTerrain {}
     record_terrain: bool = false
@@ -6883,7 +7073,7 @@ fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
         GenIn.TicketLevel(_, _, _) => false,
         GenIn.FenceRegistry(_) | GenIn.CancelRegistry(_) | GenIn.RegistryProbed(_, _) => false,
-        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.Pregen(_, _) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.TouchRegion(_) => false,
+        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.Pregen(_, _) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _, _) | GenIn.Flush(_, _) | GenIn.Rest(_, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.TouchRegion(_) => false,
         _ => true,
     }
 }
@@ -6892,10 +7082,10 @@ impl Task for GenThread {
     fn run(own self) {
         thread_name("Worldgen main")
         pin_coordinator_pcore()
-        let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, cpus: cpus, stage_file: stage_file, record_looks: record_looks, templates: shared_templates, init_tx: init_tx, dispatch_tx: dispatch_tx, start_hold: start_hold } = self
+        let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, cpus: cpus, stage_file: stage_file, record_looks: record_looks, late_left: late_left, templates: shared_templates, init_tx: init_tx, dispatch_tx: dispatch_tx, start_hold: start_hold } = self
         var inbox = taken
         var out = GenOut { done: done, waker: waker }
-        var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), cpus: cpus, init_tx: some(init_tx), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, context: some(context) }
+        var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), cpus: cpus, init_tx: some(init_tx), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, late_left: late_left, context: some(context) }
         s.live_terrain = setup.value.terrain_hook != none
         if let hook = setup.value.terrain_hook { s.worker_cache = hook.value.worker_cache() }
         // One setup, shared with what's made from it, not a copy each (CAL-1798).
@@ -7134,7 +7324,7 @@ impl GenOut {
         }
         let work = match m {
             GenIn.FenceRegistry(_) | GenIn.CancelRegistry(_) | GenIn.RegistryProbed(_, _) => false,
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.AuxiliaryDone | GenIn.TouchRegion(_) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.SavePressure(_) | GenIn.SaverCount(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.AuxiliaryDone | GenIn.TouchRegion(_) | GenIn.Flush(_, _) => false,
             _ => true,
         }
         if work {
@@ -7143,7 +7333,7 @@ impl GenOut {
         // What its jobs and looks bring back isn't asked of it (CAL-1751).
         let asked = match m {
             GenIn.FenceRegistry(_) | GenIn.CancelRegistry(_) | GenIn.RegistryProbed(_, _) => false,
-            GenIn.AuxiliaryDone => false,
+            GenIn.AuxiliaryDone | GenIn.Flush(_, _) => false,
             GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.Made(_, _, _) | GenIn.MadeBatch(_, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.FinishedBatch(_, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.ProviderStage(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) | GenIn.TouchRegion(_) | GenIn.SaverCount(_) => false,
             _ => true,
         }
@@ -7189,16 +7379,42 @@ impl GenOut {
                     s.done_asks.insert(seq)
                 }
             },
-            GenIn.InitOnly(pos, what, seq) => {
+            GenIn.InitOnly(pos, what, handed, seq) => {
+                if s.closing and seq > s.next_ask_seq {
+                    s.done_asks.insert(seq)
+                    self.init_only(mut s, pos, what, handed)
+                } else if seq == 0 or seq <= s.next_ask_seq {
+                    if seq == s.next_ask_seq {
+                        s.next_ask_seq += 1
+                    }
+                    self.init_only(mut s, pos, what, handed)
+                    self.drain_pending_seq(mut s)
+                } else {
+                    s.pending_seq.insert(seq, PendingSeq.InitOnly(pos, what, handed))
+                }
+            },
+            GenIn.Flush(ask, seq) => {
                 if seq == 0 or seq <= s.next_ask_seq {
                     if seq == s.next_ask_seq {
                         s.next_ask_seq += 1
                     }
-                    self.init_only(mut s, pos, what)
+                    take_flush(mut s, ask)
                     self.drain_pending_seq(mut s)
+                } else if s.live_terrain {
+                    // Where a plugin may be asked for terrain, what was asked before may wait for
+                    // the server's thread, which waits for this.
+                    s.done_asks.insert(seq)
+                    self.let_go_now(mut s)
+                    take_flush(mut s, ask)
                 } else {
-                    s.pending_seq.insert(seq, PendingSeq.InitOnly(pos, what))
+                    s.pending_seq.insert(seq, PendingSeq.Flush(ask))
                 }
+            },
+            GenIn.Rest(n, stays) => {
+                s.resting = n
+                s.rests_on = stays
+                s.rested = false
+                if n != 0 and s.sched == none { self.say_rested(mut s) }
             },
             GenIn.RefsSaved(pos, seq) => {
                 if seq == 0 or seq <= s.next_ask_seq {
@@ -7391,6 +7607,7 @@ impl GenOut {
             },
             GenIn.Close => {
                 s.closing = true
+                self.let_go_now(mut s)
                 if s.sched == none and not s.close_parked {
                     self.begin_drain(mut s)
                 }
@@ -7871,6 +8088,15 @@ impl GenOut {
         while let (made, _) = items.pop() {
             sched.take(made)
         }
+        // What a decoration changed of a chunk the server holds decorated is to be handed over, and
+        // of one that's only saved so, written (CAL-2884).
+        while let k = sched.changed_chunks.pop() {
+            if s.init_held.contains(k) {
+                s.unhanded.insert(k)
+            } else if not s.late_left and (s.init_saved.contains(k) or sched.saved_decorated(i32.wrap(k), i32.wrap(k >> 32))) {
+                s.late.insert(k)
+            }
+        }
         self.refs_dropped(s.record_terrain, mut sched)
         while let (x, z) = sched.unavailable.pop() {
             let key = chunk_key(x, z)
@@ -7989,6 +8215,21 @@ impl GenOut {
                 progressed = true
             }
         }
+        // What the server's thread waits for is made though it rests, and what that leaves saved
+        // after, as it rests again. The starts a new holder asks for aren't waited for, `s.protos`.
+        let waited_for = not s.locates.is_empty() or not s.protos_now.is_empty()
+        if waited_for { s.rested = false }
+        let resting = s.resting != 0 and not waited_for
+        // Before more jobs take the terrain out (CAL-2884).
+        if not s.closing and retry_late(mut s, mut self) {
+            progressed = true
+        }
+        if write_late(mut s, sched, false) {
+            progressed = true
+        }
+        if pass_flushes(mut s, sched) {
+            progressed = true
+        }
         let bulk = s.bulk
         sched.cache_disk = false
         if let pregen = s.pregen {
@@ -8042,14 +8283,18 @@ impl GenOut {
         // part-way is all there to save; till then no more goes out (CAL-114). Stopping, what the
         // last decorations changed of the chunks the server holds decorated and no further goes
         // to it first, then what it keeps is parked, then the server's told it's drained, to save
-        // those and close the region files (CAL-1066).
-        let holding = s.renew_due or s.closing
+        // those and close the region files (CAL-1066). Resting for a hot restart, it's parked
+        // too, and no more goes out till then, or till the generator's told to go on (CAL-2884).
+        let holding = s.renew_due or s.closing or (resting and not s.rested)
         if holding and sched.chunk_jobs_out() == 0 and (not s.live_terrain or s.tasks_out == 0) {
             if s.closing {
                 if not s.close_parked {
-                    sched.flush_finishing()
+                    sched.flush_finishing(s.unhanded)
                     _ = self.hand_snapshots(mut s, mut sched)
-                    _ = park(mut s, mut self, mut sched)
+                    var held = park(mut s, mut self, mut sched)
+                    while let p = held.pop() {
+                        if p.decorated { s.closing_held.insert(chunk_key(p.x, p.z), p) }
+                    }
                     self.refs_dropped(s.record_terrain, mut sched)
                     self.begin_drain(mut s)
                     progressed = true
@@ -8062,6 +8307,7 @@ impl GenOut {
                     var reply = ack
                     reply.send(true)
                 }
+                if resting and not s.rested { self.say_rested(mut s) }
                 progressed = true
             }
         }
@@ -8111,7 +8357,7 @@ impl GenOut {
         if self.spawn_next(mut s, mut sched) {
             progressed = true
         }
-        if not s.closing and not s.renew_due and not s.paused {
+        if not s.closing and not s.renew_due and not s.paused and not resting {
             sched.advance_centers()
         }
         // The searches for the nearest structure go out once the rings are whole, their searches
@@ -8207,7 +8453,7 @@ impl GenOut {
             let batch = if (s.save_pressured and not bulk) or not s.urgent_wants.is_empty() { 1usize } else if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > gen_cap * 2 { if bulk and s.workers > 1 { 8usize } else { TERRAIN_BATCH } } else { 1usize }
             let task_cap = if bulk { gen_cap * 2 } else if s.save_pressured and s.join_urgent { 1usize.max(s.workers / 2) } else { s.workers * 2 }
             let save_throttled = s.save_pressured and not bulk and not urgent_gen
-            while s.tasks_out < task_cap and not s.renew_due and not s.closing and not s.paused and (not save_throttled or not s.urgent_wants.is_empty()) and s.withdrawals.is_empty() {
+            while s.tasks_out < task_cap and not s.renew_due and not s.closing and not s.paused and not resting and (not save_throttled or not s.urgent_wants.is_empty()) and s.withdrawals.is_empty() {
                 let job = sched.next(urgent_only: save_throttled) else break
                 let stage_q = job.stage_queue()
                 let first_kind = job.kind()
@@ -8444,8 +8690,11 @@ impl GenOut {
             return
         }
         // Full now, it's no longer held decorated, nor the server's save alone (CAL-901).
-        _ = s.init_held.remove(chunk_key(x, z))
-        _ = s.init_saved.remove(chunk_key(x, z))
+        _ = s.init_held.remove(fkey)
+        _ = s.init_saved.remove(fkey)
+        _ = s.handed.remove(fkey)
+        s.unhanded.remove(fkey)
+        s.late.remove(fkey)
         if epoch == s.epoch {
             if let g = s.sched.take() {
                 var sched = g
@@ -8560,7 +8809,7 @@ impl GenOut {
                             sched.ticket_level(pos.x, pos.z, level)
                         }
                     },
-                    PendingSeq.InitOnly(pos, what) => self.init_only(mut s, pos, what),
+                    PendingSeq.InitOnly(pos, what, handed) => self.init_only(mut s, pos, what, handed),
                     PendingSeq.RefsSaved(pos) => self.refs_saved(mut s, pos),
                     PendingSeq.Drop(pos) => self.drop_chunk(mut s, pos),
                     PendingSeq.Claim(x, z, id) => {
@@ -8569,6 +8818,7 @@ impl GenOut {
                         }
                     },
                     PendingSeq.Pregen(active) => s.pregen = some(active),
+                    PendingSeq.Flush(ask) => take_flush(mut s, ask),
                 }
                 continue
             }
@@ -8680,6 +8930,7 @@ impl GenOut {
                 s.dropped = Map<i64, bool>()
             }
             s.dropped.insert(key, true)
+            still_held(mut s, pos)
             return
         }
         var read: ChunkRead? = none
@@ -8700,6 +8951,7 @@ impl GenOut {
                 s.sched = some(sched)
             }
         }
+        still_held(mut s, pos)
         // Its finishing out, from an ask before or for the spawn's search, which tries it even
         // where its ask waits in the queue, it comes back with nothing asking for it and is saved,
         // with the light its read found saved (CAL-2643).
@@ -8752,8 +9004,10 @@ impl GenOut {
     // What the server wants of the chunk at `pos` short of full, as `GenIn.InitOnly` says
     // (CAL-901). Wanted finished after all, it's wanted so, if its read's still to be handed back,
     // and isn't handed back decorated again; let go, the server's save of it is what's saved, so
-    // it isn't parked, and a look at it waits for that save to be written.
-    fn init_only(mut self, s: mut GenState, pos: ChunkPos, what: u8) {
+    // it isn't parked, and a look at it waits for that save to be written. That save is of the
+    // hand-over `handed`: where a decoration has changed the chunk since, it's written again, one
+    // handed over that came too late for the server to take it in among them (CAL-2884).
+    fn init_only(mut self, s: mut GenState, pos: ChunkPos, what: u8, handed: u64) {
         let key = chunk_key(pos.x, pos.z)
         if what == INIT_WANT {
             s.init_asks.insert(key, true)
@@ -8798,8 +9052,27 @@ impl GenOut {
         }
         _ = s.init_held.remove(key)
         s.init_saved.insert(key, true)
-        s.parking.insert(key, true)
+        if let last = s.handed.remove(key) {
+            if not s.late_left and (last != handed or s.unhanded.contains(key)) {
+                s.late.insert(key)
+            }
+        } else if late_pending(s, key) {
+            // Not handed over since its later blocks were sent to be written, which may fail yet.
+            s.late.insert(key)
+        }
+        s.unhanded.remove(key)
         touch_region(mut s, pos.x, pos.z)
+        if what == INIT_GONE {
+            s.parking.insert(key, true)
+        } else {
+            // Saved before it was let go of, its save may be on its way, which nothing may come to
+            // say is written, so a look at it asks the IO thread, which waits for it.
+            let region = chunk_key(pos.x >> 5, pos.z >> 5)
+            if s.presence.contains(region) {
+                let i = (pos.x & 31) + (pos.z & 31) * 32
+                s.presence[region][usize.wrap(i >> 6)] |= 1u64 << u64.wrap(i & 63)
+            }
+        }
         _ = s.parked_pending.remove(key)
         s.parked_failed.remove(key)
         s.retried_on_close.remove(key)
@@ -8807,11 +9080,49 @@ impl GenOut {
         if let sched = mut s.sched {
             sched.unwant_decorated(pos.x, pos.z)
         }
+        // Stopping, the scheduler has let go of it already.
+        if s.close_parked {
+            if let p = s.closing_held.remove(key) {
+                if s.late.contains(key) { send_park_late(mut s, p) }
+            }
+        }
         self.maybe_finish_drain(mut s)
     }
 
-    fn deliver_snapshot(mut self, s: mut GenState, pos: ChunkPos, key: i64, saved: own SavedChunk) {
+    // Tells the server the generator rests, with nothing it kept part-way unsaved, and goes on
+    // where it isn't to rest on (CAL-2884).
+    fn say_rested(mut self, s: mut GenState) {
+        self.done.send(Done.Rested(s.resting))
+        self.waker.wake()
+        s.rested = true
+        if not s.rests_on { s.resting = 0 }
+    }
+
+    // What the server let go of before it said it's stopping is let go of now, though not all it
+    // asked before that has come, as what's changed of it since is written as the scheduler's let
+    // go of (CAL-2884).
+    fn let_go_now(mut self, s: mut GenState) {
+        var seqs = List<u64>()
+        for (seq, item) in s.pending_seq {
+            if let PendingSeq.InitOnly(_, what, _) = item {
+                if what == INIT_GONE or what == INIT_LEFT { seqs.push(seq) }
+            }
+        }
+        seqs.sort()
+        for seq in seqs {
+            let item = s.pending_seq.remove(seq) else continue
+            if let PendingSeq.InitOnly(pos, what, handed) = item {
+                s.done_asks.insert(seq)
+                self.init_only(mut s, pos, what, handed)
+            }
+        }
+    }
+
+    fn deliver_snapshot(mut self, s: mut GenState, pos: ChunkPos, key: i64, given: own SavedChunk) {
         let context = s.context.copy() else return
+        var saved = given
+        s.hand_overs += 1
+        saved.handed = s.hand_overs
         if s.asked.contains(key) {
             var waiting = List<GenWork>()
             var handed = false
@@ -8830,6 +9141,7 @@ impl GenOut {
             }
             if handed {
                 s.init_held.insert(key, true)
+                handed_over(mut s, key)
                 _ = s.parked_pending.remove(key)
                 s.parked_failed.remove(key)
                 s.retried_on_close.remove(key)
@@ -8839,6 +9151,7 @@ impl GenOut {
             }
         }
         if s.init_held.contains(key) {
+            handed_over(mut s, key)
             self.done.send(Done.Redecorated(pos, saved))
             self.waker.wake()
         }
@@ -9027,6 +9340,10 @@ impl GenOut {
 fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     s.waiting_peeks.clear()
     var parting = old
+    // What the server holds decorated is handed over as it is now, one that was to be finished too
+    // (CAL-2860).
+    parting.flush_finishing(s.unhanded)
+    _ = out.hand_snapshots(mut s, mut parting)
     let held = park(mut s, mut out, mut parting)
     out.refs_dropped(s.record_terrain, mut parting)
     for p in parting.problems {
@@ -9061,7 +9378,9 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     held_list.reverse()
     while let p = held_list.pop() {
         if p.decorated {
+            let (x, z) = (p.x, p.z)
             fresh.restore_held(p)
+            if s.unhanded.contains(chunk_key(x, z)) { fresh.hold_decorated(x, z, true) }
         } else if let context = s.context {
             let (x, z) = (p.x, p.z)
             var data = parked_data(context.value.format, context.value.table, p)
@@ -9071,6 +9390,7 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
         }
     }
     s.init_saved = Map<i64, bool>()
+    s.late = Set<i64>()
     s.dropped_reads = Map<i64, ChunkRead>()
     s.failed_full_saves = OpenHashSet<i64>()
     s.evict_active = false
@@ -9258,6 +9578,7 @@ fn init_gen_state(s: mut GenState, setup: own Shared<GenSetup>, shared_templates
                         sched.ticket_level(i32.wrap(k), i32.wrap(k >> 32), level)
                     }
                     sched.report_decorations = s.record_looks or s.live_terrain
+                    sched.report_changes = true
                     sched.absent_regions = s.absent_regions.copy()
                     sched.no_old_regions = s.no_old_regions.copy()
                     sched.cache_disk = false
@@ -9396,6 +9717,9 @@ fn can_release_gen(s: GenState) -> bool {
         return false
     }
     if not s.waiting_peeks.is_empty() or not s.pending_seq.is_empty() or not s.want_queue.is_empty() or s.tasks_out != 0 or s.auxiliary_out != 0 {
+        return false
+    }
+    if not s.late.is_empty() or not s.flushes.is_empty() {
         return false
     }
     if s.changes.value.reloads != 0 or s.changes.value.retags != 0 or not s.changes.value.saved.is_empty() {
@@ -9555,8 +9879,144 @@ fn send_park_starts(s: mut GenState, sched: mut Scheduler, x: i32, z: i32, struc
     s.to_io.send(Ask.ParkStarts(pos, gen, ss))
 }
 
+// The chunk at `key` was handed over as it is now, the last hand-over there's been, so the server
+// saves what's changed of it (CAL-2884).
+fn handed_over(s: mut GenState, key: i64) {
+    s.handed.insert(key, s.hand_overs)
+    s.unhanded.remove(key)
+    s.late.remove(key)
+}
+
+// Has the IO thread put `p`, a chunk decorated since it was saved, over its save, `Ask.ParkLate`
+// (CAL-2884).
+fn send_park_late(s: mut GenState, p: own Parked) {
+    let key = chunk_key(p.x, p.z)
+    let pos = ChunkPos { x: p.x, z: p.z }
+    s.late.remove(key)
+    s.next_park_gen += 1
+    let gen = s.next_park_gen
+    let sp = Shared(p)
+    s.parking.insert(key, true)
+    touch_region(mut s, pos.x, pos.z)
+    s.parked_pending.insert(key, PendingPark { gen: gen, save: ParkedSave.Late(pos, sp.copy()) })
+    s.parked_failed.remove(key)
+    s.to_io.send(Ask.ParkLate(pos, gen, sp))
+}
+
+// Has each chunk decorated since it was saved written as it is now, `late`, whether or not the
+// generator has more to do, as it may not rest for long, and a crash would lose it (CAL-2884):
+// but one asked for, which is handed over instead; one whose terrain a job has out, till it's
+// back; and one whose last such write isn't done, so a chunk has one at a time, which is given
+// what's changed since where it failed and waits to be tried again. Where `all`, each whose
+// terrain is here. Whether any was.
+fn write_late(s: mut GenState, sched: Scheduler, all: bool) -> bool {
+    if s.late.is_empty() { return false }
+    var keys = List<i64>()
+    for k in s.late {
+        keys.push(k)
+    }
+    keys.sort()
+    var any = false
+    for k in keys {
+        if not all and (s.asked.contains(k) or (s.parked_pending.contains(k) and not s.parked_failed.contains(k))) {
+            continue
+        }
+        let p = sched.snapshot_of(i32.wrap(k), i32.wrap(k >> 32)) else continue
+        if not all and s.parked_failed.contains(k) {
+            s.parked_pending[k].save = ParkedSave.Late(ChunkPos { x: p.x, z: p.z }, Shared(p))
+            s.late.remove(k)
+            continue
+        }
+        send_park_late(mut s, p)
+        any = true
+    }
+    return any
+}
+
+// The chunk at `pos`, where the server has it decorated and no further, on its way to it or held,
+// is still handed over as decorations beside it change it, though nothing wants it finished any
+// more, till the server says it let it go (CAL-2860).
+fn still_held(s: mut GenState, pos: ChunkPos) {
+    let key = chunk_key(pos.x, pos.z)
+    if not s.init_held.contains(key) { return }
+    let changed = s.unhanded.contains(key)
+    if let sched = mut s.sched {
+        sched.hold_decorated(pos.x, pos.z, changed)
+    }
+}
+
+// Keeps `ask`, for the IO thread, till each chunk that has what its save hasn't is with it to be
+// written, `pass_flushes` (CAL-2884). Stopped, the server has said of each chunk it held as the
+// scheduler let go of it that it's saved, so any other never came to it, and is written as it was.
+fn take_flush(s: mut GenState, ask: own Ask) {
+    if s.close_parked {
+        var keys = List<i64>()
+        for (k, _) in s.closing_held { keys.push(k) }
+        keys.sort()
+        for k in keys {
+            if let p = s.closing_held.remove(k) { send_park_late(mut s, p) }
+        }
+    }
+    if s.sched == none or s.close_parked {
+        s.to_io.send(ask)
+        return
+    }
+    var waits = List<i64>()
+    for k in s.late { waits.push(k) }
+    s.flushes.push((ask, waits))
+}
+
+// Hands the IO thread what the server asked it through here, once each chunk that had what its
+// save hadn't then is with it to be written, or handed over (CAL-2884). One whose terrain a job
+// has out is waited for, and so is the rest the generator's to rest on from, but not where a
+// plugin may be asked for terrain, as the server waits for the answer and the plugin may wait for
+// the server. Whether any was handed.
+fn pass_flushes(s: mut GenState, sched: Scheduler) -> bool {
+    if s.flushes.is_empty() { return false }
+    _ = write_late(mut s, sched, true)
+    if not s.live_terrain and s.resting != 0 and s.rests_on and not s.rested { return false }
+    var flushes = List<(Ask, List<i64>)>()
+    while let f = s.flushes.pop() { flushes.push(f) }
+    var waiting = List<(Ask, List<i64>)>()
+    var any = false
+    while let (ask, waits) = flushes.pop() {
+        var left = List<i64>()
+        if not s.live_terrain and sched.chunk_jobs_out() != 0 {
+            for k in waits {
+                if s.late.contains(k) { left.push(k) }
+            }
+        }
+        if left.is_empty() and waiting.is_empty() {
+            s.to_io.send(ask)
+            any = true
+        } else {
+            waiting.push((ask, left))
+        }
+    }
+    s.flushes = waiting
+    return any
+}
+
+// Tries again each write of a chunk decorated since it was saved that failed and is due, with the
+// generator at work too (CAL-2884).
+fn retry_late(s: mut GenState, out: mut GenOut) -> bool {
+    if s.parked_failed.is_empty() { return false }
+    let now = unsafe { Instant.now() }.nanos_since(s.began)
+    var keys = List<i64>()
+    for k in s.parked_failed {
+        if late_pending(s, k) and now >= s.parked_pending[k].retry_at { keys.push(k) }
+    }
+    keys.sort()
+    var any = false
+    for k in keys {
+        any = retry_one_park(mut s, mut out, k, false) or any
+    }
+    return any
+}
+
 fn send_park_chunk(s: mut GenState, sched: mut Scheduler, p: own Parked, sync_sched_own: bool) {
     let key = chunk_key(p.x, p.z)
+    s.late.remove(key)
     if p.decorated {
         _ = s.own_terrain.remove(key)
         if sync_sched_own {
@@ -9640,6 +10100,7 @@ fn park(s: mut GenState, out: mut GenOut, sched: mut Scheduler) -> List<Parked> 
             continue
         }
         if s.init_saved.contains(key) {
+            if s.late.contains(key) { send_park_late(mut s, p) }
             continue
         }
         send_park_chunk(mut s, mut sched, p, false)
@@ -10142,6 +10603,7 @@ pub struct ChunkJobs {
     stage_file: String? = none
     // Whether the generator hands back each chunk's first look, for the input log (CAL-114).
     record_looks: bool = false
+    late_left: bool = false
     // How many chunks are asked for and not back, how many regions, and whether the spawn is.
     chunks_away: usize
     regions_away: usize
@@ -10162,6 +10624,12 @@ pub struct ChunkJobs {
     // Whether the generator's to leave pregeneration's order once the asks before it are sent
     // (CAL-2564).
     pregen_off_due: bool = false
+    // How many times the generator's been asked to rest for a hot restart, whether it's asked to
+    // now, to rest on, and whether it has (CAL-2884).
+    gen_rest: u64 = 0
+    gen_rest_asked: bool = false
+    gen_rests_on: bool = false
+    gen_rested: bool = false
     // Whether the IO thread is closing the region files.
     closing_away: usize = 0
     close_requested: bool = false
@@ -10902,6 +11370,14 @@ impl ChunkJobs {
         self.record_looks = true
     }
 
+    /// Has what a decoration puts in a chunk after the server saved it and let it go left out of
+    /// its save, as before CAL-2884, where the rescue journal writes the world's chunks, each over
+    /// the save it knows, and the IO thread's write would come between (CAL-2890). It takes effect
+    /// when the generator starts.
+    pub fn leave_late(mut self) {
+        self.late_left = true
+    }
+
     /// Has the generator write how long its workers spend in each stage to `path`, as they go, for
     /// `--stage-times` (D287). It takes effect when the generator starts.
     pub fn set_stage_times(mut self, path: own String) {
@@ -10917,15 +11393,16 @@ impl ChunkJobs {
 
     /// Tells the generator what the server wants of the chunk at `pos` short of full, `what`, as
     /// `GenIn.InitOnly` says, if the world generates (CAL-901): sent before its read's asked for,
-    /// it reaches the generator before the read does.
-    pub fn init_only(mut self, pos: ChunkPos, what: u8) {
+    /// it reaches the generator before the read does. Let go of, `handed` is which hand-over of it
+    /// that was.
+    pub fn init_only(mut self, pos: ChunkPos, what: u8, handed: u64 = 0) {
         self.start()
         self.start_gen()
         if let held = self.to_gen.take() {
             self.next_ask_seq += 1
             let seq = self.next_ask_seq
             var g = held
-            g.send(GenIn.InitOnly(pos, what, seq))
+            g.send(GenIn.InitOnly(pos, what, handed, seq))
             self.to_gen = some(g)
         }
     }
@@ -10975,6 +11452,10 @@ impl ChunkJobs {
                     self.save_pressured_flag = p
                     continue
                 },
+                Done.Rested(n) => {
+                    if self.gen_rest_asked and n == self.gen_rest { self.gen_rested = true }
+                    continue
+                },
                 _ => {},
             }
             if let wave = mut self.wave {
@@ -10993,7 +11474,7 @@ impl ChunkJobs {
                 Done.Decorated(_, _, _, _, _) => {},
                 Done.Redecorated(_, _) => {},
                 Done.LateStarts(_, _) => {},
-                Done.Drained => {},
+                Done.Drained | Done.Rested(_) => {},
                 Done.RefsSaved(_, _) => {},
                 Done.RefsDropped(_) => {},
                 Done.Terrain(_, _) => {},
@@ -11122,7 +11603,25 @@ impl ChunkJobs {
     /// generator's drained as the server stops (CAL-1066).
     pub fn close_io(mut self) {
         self.expand_savers_for_stop(true)
-        self.to_asks.send(Ask.Close)
+        self.ask_after_late(Ask.Close, false)
+    }
+
+    // Asks the IO thread `ask`, once the generator's thread has handed it what it has to write of
+    // the chunks decorated since they were saved, after what it was asked before this where
+    // `in_turn` (CAL-2884).
+    fn ask_after_late(mut self, ask: own Ask, in_turn: bool) {
+        if self.gen == none {
+            if let gen = mut self.to_gen {
+                var seq = 0u64
+                if in_turn {
+                    self.next_ask_seq += 1
+                    seq = self.next_ask_seq
+                }
+                gen.send(GenIn.Flush(ask, seq))
+                return
+            }
+        }
+        self.to_asks.send(ask)
     }
 
     /// Has the IO thread, if it's started, write every chunk it's been handed, once each is
@@ -11210,6 +11709,53 @@ impl ChunkJobs {
         return some(reply)
     }
 
+    /// As `flush_probe`, those decorated since they were saved written too (CAL-2884).
+    pub fn flush_probe_late(mut self) -> Receiver<bool>? {
+        if self.storage != none {
+            return none
+        }
+        let reply = Receiver<bool>()
+        self.ask_after_late(Ask.Flush(reply.sender()), true)
+        return some(reply)
+    }
+
+    /// Has the generator's thread rest for a hot restart (CAL-2884): it sends no more jobs out,
+    /// and once none is, what it keeps part-way is saved, or handed over where the server holds
+    /// it, as a new process has only what's saved. It goes on then, or where it `stays` rests till
+    /// it's told to go on, but for what the server's thread waits for. Whether it has rested, and
+    /// all it handed over before has been taken, `take_done`; so too where there's no generator, or
+    /// its thread hasn't started.
+    pub fn rest_gen(mut self, stays: bool) -> bool {
+        if self.gen != none or self.close_requested { return true }
+        if not self.gen_rest_asked or (stays and not self.gen_rests_on) {
+            if let gen = mut self.to_gen {
+                self.gen_rest += 1
+                gen.send(GenIn.Rest(self.gen_rest, stays))
+                self.gen_rest_asked = true
+                self.gen_rests_on = stays
+                self.gen_rested = false
+            } else {
+                return true
+            }
+        }
+        return self.gen_rested
+    }
+
+    /// Has the next `rest_gen` ask it to rest once more, as it may have made something the server's
+    /// thread waited for since it had.
+    pub fn rest_gen_again(mut self) {
+        self.gen_rest_asked = false
+    }
+
+    /// Has the generator's thread go on, where it was asked to rest.
+    pub fn wake_gen(mut self) {
+        if not self.gen_rest_asked { return }
+        self.gen_rest_asked = false
+        self.gen_rests_on = false
+        self.gen_rested = false
+        if let gen = mut self.to_gen { gen.send(GenIn.Rest(0, false)) }
+    }
+
     /// Asks the IO thread to wait until `ChunkGate` durability reaches `tick`, write ready chunks
     /// without bypassing `ChunkGate`, and reply with write/sync status (CAL-1761).
     pub fn flush_probe_at(mut self, tick: u64) -> Receiver<bool>? {
@@ -11221,14 +11767,14 @@ impl ChunkJobs {
         return some(reply)
     }
 
-    /// Asks the IO thread to write and fsync every chunk it was handed, replying with whether all
-    /// writes and syncs succeeded.
+    /// Asks the IO thread to write and fsync every chunk it was handed, those decorated since they
+    /// were saved too, replying with whether all writes and syncs succeeded.
     pub fn sync_probe(mut self) -> Receiver<bool>? {
         if self.storage != none {
             return none
         }
         let reply = Receiver<bool>()
-        self.to_asks.send(Ask.Sync(reply.sender()))
+        self.ask_after_late(Ask.Sync(reply.sender()), true)
         return some(reply)
     }
 
@@ -11389,7 +11935,7 @@ impl ChunkJobs {
             var g = to_gen.share()
             g.send(GenIn.Time(pending))
         }
-        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: context, inbox: self.gen_inbox.share(), to_inbox: to_gen, to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, cpus: self.cpus, stage_file: self.stage_file.copy(), record_looks: self.record_looks, templates: self.templates.take(), init_tx: self.gen_init_rx.sender(), dispatch_tx: self.gen_dispatch_tx.take(), start_hold: self.gen_start_hold.take() }) }
+        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: context, inbox: self.gen_inbox.share(), to_inbox: to_gen, to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, cpus: self.cpus, stage_file: self.stage_file.copy(), record_looks: self.record_looks, late_left: self.late_left, templates: self.templates.take(), init_tx: self.gen_init_rx.sender(), dispatch_tx: self.gen_dispatch_tx.take(), start_hold: self.gen_start_hold.take() }) }
     }
 
     // The context the threads started from here share, made once, and again after a registry
@@ -12799,7 +13345,7 @@ pub fn check_drain_finishes_when_parked_pending_empties_outside_written(region_d
     gs_b.parked_pending.insert(key_b, PendingPark { gen: 1, save: ParkedSave.Starts(pos_b, Shared(start_structures_tag(pos_b, 1))) })
     out_b.take_in(mut gs_b, GenIn.Close)
     assert(done_b.next() == none, "Done.Drained fired before parked_pending emptied (B)")
-    out_b.take_in(mut gs_b, GenIn.InitOnly(pos_b, INIT_GONE, 0))
+    out_b.take_in(mut gs_b, GenIn.InitOnly(pos_b, INIT_GONE, 0, 0))
     let drained_b = done_b.next() else panic("InitOnly(INIT_GONE) emptying parked_pending did not emit Done.Drained")
     match drained_b {
         Done.Drained => {},
@@ -12927,7 +13473,7 @@ pub fn check_init_gone_gen0_ack_preserves_init_saved_during_park(sched_a: own Sc
         if mode == 0 {
             // Mode 0: INIT_GONE followed by a successful gen=0 level-save ack must keep init_saved
             // set so `park()` does NOT send `Ask.Park` for `pos`.
-            out.take_in(mut gs, GenIn.InitOnly(pos, INIT_GONE, 0))
+            out.take_in(mut gs, GenIn.InitOnly(pos, INIT_GONE, 0, 0))
             assert(gs.init_saved.contains(key), "INIT_GONE did not mark init_saved")
             out.take_in(mut gs, GenIn.Written([(key, 0u64)], [], []))
             assert(gs.init_saved.contains(key), "successful gen=0 ack wrongly cleared init_saved")
@@ -12957,6 +13503,499 @@ pub fn check_init_gone_gen0_ack_preserves_init_saved_during_park(sched_a: own Sc
             assert(saw_park, "control failed: scheduler without init_saved did not emit Ask.Park")
         }
     }
+}
+
+// `parked`, saved as the server saves a chunk held decorated and no further, with sky light in its
+// lowest section.
+fn lit_save(context: ChunkContext, parked: Parked) -> List<u8> {
+    var data = parked_data(context.format, context.table, parked)
+    data.status = context.format.init_light_status()
+    var sky = List<List<u8>?>()
+    var block = List<List<u8>?>()
+    let layer: List<u8> = [9; 2048]
+    for i in 0..context.sections + 2 {
+        sky.push(if i == 1 { some(layer.copy()) } else { none })
+        block.push(none)
+    }
+    data.add_light(sky, block)
+    var cache = SaveCache.new()
+    return encode_save(context, data, mut cache, false) ?? panic("the server's save wasn't encoded")
+}
+
+// What's to be written of the chunk at `pos`, or else what's on the disk: its lowest block, its
+// status, and whether it has the light `lit_save` gives it.
+fn late_found(io: mut IoState, context: ChunkContext, pos: ChunkPos) -> (u32, String, bool) {
+    var lines = List<Entry>()
+    let read = io.pending_stored(pos) ?? io.storage.read_chunk(pos, mut lines)
+    let ChunkRead.Stored(stored) = read else panic("the chunk has no save")
+    let Tag.Compound(root) = unpack_root(pos, stored, mut lines)! ?? panic("the save is empty") else panic("the save isn't a compound")
+    let data = ChunkData.parse(context.format, context.min_section, context.sections, root, mut lines)! ?? panic("the save has no status")
+    var found = 0u32
+    var lit = false
+    for s in data.sections {
+        if s.y != context.min_section { continue }
+        if let blocks = s.blocks { found = blocks.get(0, 0, 0) }
+        lit = s.sky_light != none
+    }
+    return (found, context.format.statuses.name(data.status), lit)
+}
+
+// Encodes the saves handed out, the oldest first, and hands them back; how many were of a chunk
+// decorated later.
+fn late_encoded(io: mut IoState, asks: mut Receiver<Ask>, saves: mut Receiver<Work>, to_io: mut Sender<Ask>, context: ChunkContext) -> i32 {
+    let shared = Shared(context.copy())
+    var late = 0
+    while step_io(mut io, mut asks, false) {}
+    while let w = saves.next() {
+        match w {
+            Work.ParkLate(pos, n, gen, read, parked) => {
+                let (bytes, _) = park_late_job(ParkLateJob { context: shared.copy(), pos: pos, read: read, parked: parked, cache: SaveCache.new() })
+                to_io.send(Ask.Saved(pos, n, gen, bytes))
+                late += 1
+            },
+            Work.Save(pos, n, whole, light, _) => {
+                let (bytes, _) = saved_job(SaveJob { context: shared.copy(), pos: pos, whole: whole, light: light, cache: SaveCache.new() })
+                to_io.send(Ask.Saved(pos, n, 0, bytes))
+            },
+            _ => panic("an encode of something else"),
+        }
+    }
+    while step_io(mut io, mut asks, false) {}
+    return late
+}
+
+/// For a test: the IO thread puts a chunk decorated later over its save (CAL-2884), never an older
+/// copy over a newer one. `made` are the chunk with the lowest block 1, 2 and 3. Over a save on the
+/// disk it has the later blocks, and the save's status and light, and a look at the chunk waits
+/// for it. One asked for as the server's save is encoded waits, and goes over that. A save of the
+/// server's asked for after it is what's kept, whether it's being encoded or waits, and the
+/// generator's told. A full save stays as it is. One that fails is told as failed, one asked for
+/// after the close too, and one put over a write held for the rescue journal is held for as long.
+pub fn check_late_parks(region_dir: String, context: ChunkContext, made: List<RegionChunk>, waker: Waker) {
+    let pos = ChunkPos { x: 9, z: 5 }
+    let key = chunk_key(pos.x, pos.z)
+    let biomes: List<i32> = [i32.wrap(context.format.plains); 1536]
+    var parked = List<Shared<Parked>>()
+    for m in made {
+        parked.push(Shared(Parked { x: pos.x, z: pos.z, made: m.copy(), biomes: biomes.copy(), structures: start_structures_tag(pos, 1), decorated: true }))
+    }
+    let storage = RecordStore.anvil(StoreId.of_folder(region_dir.copy()), RecordKind.Chunk, region_dir.copy(), false)
+    var asks = Receiver<Ask>()
+    var to_io = asks.sender()
+    var work_rx = Receiver<Work>()
+    var saves_rx = Receiver<Work>()
+    let done_rx = Receiver<Done>()
+    var gen_rx = Receiver<GenIn>()
+    var io = IoState { storage: storage, report: none, work: work_rx.sender(), saves: saves_rx.sender(), done: done_rx.sender(), gen: gen_rx.sender(), waker: waker, began: unsafe { Instant.now() } }
+    let init_light = String("minecraft:initialize_light")
+    io.write(pos, some(lit_save(context, parked[0].value)))
+    var flushed = Receiver<bool>()
+    to_io.send(Ask.Flush(flushed.sender()))
+    while step_io(mut io, mut asks, false) {}
+    assert(flushed.next() == some(true) and late_found(mut io, context, pos) == (1u32, init_light.copy(), true), "the server's save isn't on the disk")
+
+    // Over the one on the disk, with a look at it waiting.
+    to_io.send(Ask.ParkLate(pos, 1, parked[1].copy()))
+    to_io.send(Ask.Peek(pos))
+    while step_io(mut io, mut asks, false) {}
+    assert(io.held_peeks.len() == 1 and work_rx.next() == none, "a look didn't wait for the later save")
+    assert(late_encoded(mut io, mut asks, mut saves_rx, mut to_io, context) == 1, "the later save wasn't encoded")
+    assert(late_found(mut io, context, pos) == (2u32, init_light.copy(), true), "the later blocks aren't in the save, or its status or light went")
+    let looked = work_rx.next() else panic("the look wasn't answered")
+    if let Work.Peek(_, _, read_gen) = looked { assert(read_gen == 1, "the look didn't read the later save") } else { panic("the look wasn't answered from the later save") }
+
+    // The server's save is being encoded: it goes over that one.
+    let (chunk, rest) = decorated_chunk(context.table, parked[0].value.copy())
+    let whole = Whole { chunk: chunk.into_shared(), rest: PackedRest.of(rest), light_on: false, init_only: true }
+    to_io.send(Ask.Save(pos, whole.copy(), none))
+    to_io.send(Ask.ParkLate(pos, 2, parked[1].copy()))
+    while step_io(mut io, mut asks, false) {}
+    assert(io.late_parks.contains(key), "the later save didn't wait for the server's to be encoded")
+    assert(late_encoded(mut io, mut asks, mut saves_rx, mut to_io, context) == 0 and late_found(mut io, context, pos).0 == 1, "the server's save wasn't encoded first")
+    assert(late_encoded(mut io, mut asks, mut saves_rx, mut to_io, context) == 1 and late_found(mut io, context, pos).0 == 2, "the later save didn't go over the server's")
+    while let _ = gen_rx.next() {}
+
+    // The server's save comes as the later one is encoded, then as another waits.
+    let (chunk_new, rest_new) = decorated_chunk(context.table, parked[2].value.copy())
+    let newer = Whole { chunk: chunk_new.into_shared(), rest: PackedRest.of(rest_new), light_on: false, init_only: true }
+    for first in ["late", "server"] {
+        to_io.send(Ask.ParkLate(pos, 3, parked[1].copy()))
+        while step_io(mut io, mut asks, false) {}
+        to_io.send(Ask.Save(pos, newer.copy(), none))
+        while step_io(mut io, mut asks, false) {}
+        var works = List<Work>()
+        while let w = saves_rx.next() { works.push(w) }
+        assert(works.len() == 2, "expected the later save's encode and the server's")
+        if first == "server" { works.reverse() }
+        var again = Receiver<Work>()
+        var to_again = again.sender()
+        works.reverse()
+        while let w = works.pop() { to_again.send(w) }
+        _ = late_encoded(mut io, mut asks, mut again, mut to_io, context)
+        assert(late_found(mut io, context, pos).0 == 3, "the later save went over the server's newer one, the {first} one encoded first")
+        assert(late_told(mut gen_rx, key) == [3u64], "the generator wasn't told the server's save took the later one's place, the {first} one encoded first")
+    }
+    to_io.send(Ask.Save(pos, whole.copy(), none))
+    to_io.send(Ask.ParkLate(pos, 4, parked[1].copy()))
+    to_io.send(Ask.Save(pos, newer, none))
+    assert(late_encoded(mut io, mut asks, mut saves_rx, mut to_io, context) == 0 and io.late_parks.is_empty(), "a later save that waited outlived the server's newer one")
+    assert(late_found(mut io, context, pos).0 == 3 and late_told(mut gen_rx, key) == [4u64], "the server's newer save isn't what's kept, or the generator wasn't told")
+
+    // One that can't be encoded is told as failed, and leaves the save as it was.
+    to_io.send(Ask.ParkLate(pos, 5, parked[1].copy()))
+    while step_io(mut io, mut asks, false) {}
+    let Work.ParkLate(_, n, gen, _, _) = saves_rx.next() ?? panic("no encode was asked for") else panic("an encode of something else")
+    to_io.send(Ask.Saved(pos, n, gen, none))
+    while step_io(mut io, mut asks, false) {}
+    var failed = false
+    while let m = gen_rx.next() {
+        if let GenIn.Written(_, why, _) = m {
+            for (k, g, _) in why { failed = failed or (k == key and g == 5) }
+        }
+    }
+    assert(failed and late_found(mut io, context, pos).0 == 3, "a later save that failed wasn't told as failed, or changed the save")
+
+    // Over one held for the rescue journal, it's held as long.
+    io.writes.gate(0)
+    io.write(pos, some(lit_save(context, parked[0].value)))
+    io.writes.need_at_least(key, 10)
+    to_io.send(Ask.ParkLate(pos, 6, parked[1].copy()))
+    assert(late_encoded(mut io, mut asks, mut saves_rx, mut to_io, context) == 1 and late_found(mut io, context, pos).0 == 2, "the later save didn't go over the one held")
+    assert(not io.writes.may_go(key), "the later save may be written before the rescue journal has what's under it")
+
+    // Saved full since, it stays as it is.
+    let full = ChunkPos { x: 10, z: 5 }
+    var data = parked_data(context.format, context.table, parked[0].value)
+    data.pos = full
+    data.status = context.format.statuses.parse("minecraft:full")!
+    var cache = SaveCache.new()
+    io.write(full, encode_save(context, data, mut cache, false))
+    let before = late_found(mut io, context, full)
+    var other = parked[1].value.copy()
+    other.x = full.x
+    to_io.send(Ask.ParkLate(full, 7, Shared(other)))
+    assert(late_encoded(mut io, mut asks, mut saves_rx, mut to_io, context) == 1 and late_found(mut io, context, full) == before and before.0 == 1, "a full save was changed")
+
+    while let _ = gen_rx.next() {}
+    to_io.send(Ask.Close)
+    to_io.send(Ask.ParkLate(pos, 8, parked[2].copy()))
+    while step_io(mut io, mut asks, false) {}
+    var closed = false
+    while let m = gen_rx.next() {
+        if let GenIn.Written(_, why, _) = m {
+            for (k, g, _) in why { closed = closed or (k == key and g == 8) }
+        }
+    }
+    assert(io.closed and closed, "a later save asked for after the close wasn't told as failed")
+}
+
+// The generations of the later saves of the chunk at `key` the generator's told were superseded,
+// each once, as one may be told so as the newer save is written and again as its own encode is done.
+fn late_told(gen: mut Receiver<GenIn>, key: i64) -> List<u64> {
+    var out = List<u64>()
+    while let m = gen.next() {
+        if let GenIn.Superseded(k, g, _) = m {
+            if k == key and not out.contains(g) { out.push(g) }
+        }
+    }
+    return out
+}
+
+// Drives the scheduler to the job that decorates the chunk at `x`, `z`, each chunk's terrain `made`,
+// each decoration changing the chunk at 0, 0 where it's beside it.
+fn late_job(s: mut GenState, out: mut GenOut, made: RegionChunk, x: i32, z: i32) -> DecorateJob {
+    if let g = mut s.sched { g.want_decorated(x, z, false) }
+    loop {
+        var next: Job? = none
+        if let g = mut s.sched {
+            while let (lx, lz) = g.next_peek() { g.peeked(lx, lz, Saved.Nothing) }
+            next = g.next()
+        }
+        let job = next else panic("the scheduler stalled before it decorated {x}, {z}")
+        let back = match job {
+            Job.Starts(bx, bz, _, _, _) => {
+                var starts = List<List<Start>>()
+                for _ in 0..16 { starts.push(List<Start>()) }
+                Made.Starts(bx, bz, starts, List<Entry>(), List<(i64, List<Start>)>())
+            },
+            Job.Biomes(bx, bz, _) => {
+                var biomes = List<List<i32>>()
+                let plains: List<i32> = [0; 1536]
+                for _ in 0..16 { biomes.push(plains.copy()) }
+                Made.Biomes(bx, bz, biomes, List<Entry>())
+            },
+            Job.Terrain(t) => Made.Terrain(t.x, t.z, made.copy(), List<Entry>()),
+            Job.Decorate(d) => {
+                var done = d
+                let beside = done.x.abs() <= 1 and done.z.abs() <= 1
+                done.changed_mask = if beside { 16u16 | u16.wrap(1u32 << u32.wrap((1 - done.z) * 3 + 1 - done.x)) } else { 16u16 }
+                if done.x == x and done.z == z { return done }
+                Made.Decorated(done, [])
+            },
+            _ => panic("a job of another kind"),
+        }
+        late_made(mut s, mut out, back)
+    }
+}
+
+fn late_made(s: mut GenState, out: mut GenOut, made: own Made) {
+    let epoch = s.epoch
+    out.take_made_batch(mut s, epoch, [(made, 0)])
+}
+
+// The IO thread's answer to the last save it was asked for, of the chunk at `key`: it's written, or
+// couldn't be encoded.
+fn late_answered(s: mut GenState, out: mut GenOut, key: i64, worked: bool) {
+    let gen = if let p = s.parked_pending.find(key) { p.gen } else { s.next_park_gen }
+    out.take_in(mut s, if worked { GenIn.Written([(key, gen)], [], []) } else { GenIn.Written([], [(key, gen, ParkFailure.Encode)], []) })
+}
+
+fn late_snapshots(s: mut GenState, out: mut GenOut) {
+    var sched = s.sched.take()!
+    _ = out.hand_snapshots(mut s, mut sched)
+    s.sched = some(sched)
+}
+
+// Decorates the chunk at `x`, `z`, and hands over what's to be.
+fn late_decorated(s: mut GenState, out: mut GenOut, made: RegionChunk, x: i32, z: i32) {
+    let job = late_job(mut s, mut out, made, x, z)
+    late_made(mut s, mut out, Made.Decorated(job, []))
+    late_snapshots(mut s, mut out)
+}
+
+// The numbers of the hand-overs of the chunk at 0, 0 since this was last asked.
+fn late_handed(done: mut Receiver<Done>) -> List<u64> {
+    var out = List<u64>()
+    while let d = done.next() {
+        match d {
+            Done.Redecorated(p, saved) => {
+                if p.x == 0 and p.z == 0 { out.push(saved.handed) }
+            },
+            Done.Chunk(p, _, _, _, Loaded.Saved(saved)) => {
+                if p.x == 0 and p.z == 0 { out.push(saved.handed) }
+            },
+            _ => {},
+        }
+    }
+    return out
+}
+
+// How many saves of the chunk at 0, 0 decorated later the IO thread has been asked for since this
+// was last asked, once what's to be written is.
+fn late_asked(s: mut GenState, io: mut Receiver<Ask>, all: bool) -> i32 {
+    let sched = s.sched.take()!
+    _ = write_late(mut s, sched, all)
+    s.sched = some(sched)
+    var n = 0
+    while let ask = io.next() {
+        if let Ask.ParkLate(p, _, _) = ask {
+            if p.x == 0 and p.z == 0 { n += 1 }
+        }
+    }
+    return n
+}
+
+// What the IO thread has been asked for, in order, once the flushes that may go do.
+fn late_flushed(s: mut GenState, io: mut Receiver<Ask>) -> String {
+    let sched = s.sched.take()!
+    _ = pass_flushes(mut s, sched)
+    s.sched = some(sched)
+    var out = List<String>()
+    while let ask = io.next() {
+        match ask {
+            Ask.ParkLate(p, _, _) => {
+                if p.x == 0 and p.z == 0 { out.push(String("late")) }
+            },
+            Ask.Flush(_) => out.push(String("flush")),
+            _ => {},
+        }
+    }
+    return out.join(" ")
+}
+
+/// For a test: the generator's thread has each chunk written again that a decoration beside it
+/// changed since the server's save of it, and no other (CAL-2884), and hands over what it changed
+/// of each the server still holds (CAL-2860). `made` is any chunk's terrain.
+pub fn check_late_writes(sched: own Scheduler, context: ChunkContext, made: RegionChunk, waker: Waker) {
+    let pos = ChunkPos { x: 0, z: 0 }
+    let key = chunk_key(0, 0)
+    var io_rx = Receiver<Ask>()
+    var done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var s = GenState { sched: some(sched), to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() }, stage_nanos: [0, 0, 0, 0, 0, 0], context: some(Shared(context.copy())) }
+    if let g = mut s.sched {
+        g.report_changes = true
+        g.by_asking = true
+    }
+
+    // Decorated for the server, which holds it from then on.
+    s.asked.insert(key, [GenWork { pos: pos, io: List<Entry>(), read: ChunkRead.Absent, made: List<Entry>(), init: true, ask_seq: 1 }])
+    late_decorated(mut s, mut out, made, 0, 0)
+    assert(late_handed(mut done_rx) == [1u64], "the chunk decorated wasn't handed over once")
+    // A decoration beside it changes it, and it's handed over again; one that doesn't, isn't.
+    late_decorated(mut s, mut out, made, 1, 0)
+    assert(late_handed(mut done_rx) == [2u64], "what a decoration changed of a chunk held wasn't handed over")
+    late_decorated(mut s, mut out, made, 5, 0)
+    assert(late_handed(mut done_rx).is_empty(), "a chunk nothing changed was handed over")
+    assert(s.late.is_empty(), "a chunk the server holds is to be written")
+
+    // The server let go of the one handed over first, as the second was on its way: it's written.
+    out.take_in(mut s, GenIn.InitOnly(pos, INIT_GONE, 1, 0))
+    assert(late_asked(mut s, mut io_rx, false) == 1, "a chunk whose last hand-over came too late wasn't written")
+    late_answered(mut s, mut out, key, true)
+    assert(late_asked(mut s, mut io_rx, false) == 0, "a chunk nothing changed since was written again")
+    // Changed twice as its save is out: written once more, when that one is done.
+    late_decorated(mut s, mut out, made, -1, -1)
+    assert(late_asked(mut s, mut io_rx, false) == 1, "a chunk decorated later than its save wasn't written")
+    late_decorated(mut s, mut out, made, 1, 1)
+    assert(late_asked(mut s, mut io_rx, false) == 0, "a chunk was written again before its save was done")
+    late_answered(mut s, mut out, key, true)
+    assert(late_asked(mut s, mut io_rx, false) == 1, "what changed as a save was out wasn't written after")
+    // One that failed is kept with what's changed since, and tried again when it's due.
+    late_answered(mut s, mut out, key, false)
+    late_decorated(mut s, mut out, made, 1, -1)
+    assert(late_asked(mut s, mut io_rx, false) == 0 and s.late.is_empty() and late_pending(s, key), "a failed save wasn't given what changed since")
+    assert(not retry_late(mut s, mut out), "a failed save was tried again before it was due")
+    s.parked_pending[key].retry_at = 0
+    assert(retry_late(mut s, mut out) and late_asked(mut s, mut io_rx, false) == 1, "a failed save wasn't tried again")
+    late_answered(mut s, mut out, key, true)
+    assert(not s.parking.contains(key) and s.parked_pending.is_empty(), "a later save that's written is still waited for")
+
+    // Asked for again, it's handed over instead; but before the server's flush, it's written.
+    late_decorated(mut s, mut out, made, -1, 1)
+    s.asked.insert(key, [GenWork { pos: pos, io: List<Entry>(), read: ChunkRead.Absent, made: List<Entry>(), init: true, ask_seq: 9 }])
+    assert(late_asked(mut s, mut io_rx, false) == 0, "a chunk that's to be handed over was written")
+    // Let go of before it was, only the generator has what changed, so it's written after all.
+    out.take_in(mut s, GenIn.Drop(pos, 0))
+    late_snapshots(mut s, mut out)
+    assert(late_handed(mut done_rx).is_empty(), "a chunk let go of was handed over")
+    assert(late_asked(mut s, mut io_rx, false) == 1, "a chunk asked for again and let go of at once wasn't written")
+    late_answered(mut s, mut out, key, true)
+    // Told once more that it's let go of, as its write is out and then fails, it's written again.
+    late_decorated(mut s, mut out, made, -1, 0)
+    assert(late_asked(mut s, mut io_rx, false) == 1, "a chunk decorated after it was let go of again wasn't written")
+    out.take_in(mut s, GenIn.InitOnly(pos, INIT_GONE, 4, 0))
+    late_answered(mut s, mut out, key, false)
+    assert(late_asked(mut s, mut io_rx, false) == 1, "a write that failed was forgotten as the chunk was let go of")
+    late_answered(mut s, mut out, key, true)
+
+    // Asked for again as it changes, then before the server's flush.
+    late_decorated(mut s, mut out, made, 0, 1)
+    s.asked.insert(key, [GenWork { pos: pos, io: List<Entry>(), read: ChunkRead.Absent, made: List<Entry>(), init: true, ask_seq: 10 }])
+    let flushed = Receiver<bool>()
+    out.take_in(mut s, GenIn.Flush(Ask.Flush(flushed.sender()), 0))
+    assert(late_flushed(mut s, mut io_rx) == "late flush", "the flush went ahead of the chunk to be written")
+    _ = s.asked.remove(key)
+    late_answered(mut s, mut out, key, true)
+
+    // Its terrain is out in a job as the server flushes, which waits for it.
+    s.late.insert(key)
+    let job = late_job(mut s, mut out, made, 0, -1)
+    out.take_in(mut s, GenIn.Flush(Ask.Flush(flushed.sender()), 0))
+    assert(late_flushed(mut s, mut io_rx) == "", "a flush went ahead of a chunk whose terrain a job has")
+    late_made(mut s, mut out, Made.Decorated(job, []))
+    assert(late_flushed(mut s, mut io_rx) == "late flush", "a flush didn't go after the chunk once its job was back")
+}
+
+/// For a test: a chunk decorated since the server saved it isn't forgotten before that's written,
+/// however little the generator keeps: not as it makes room, nor as its scheduler starts again,
+/// whether its last write is out or failed (CAL-2884). `made` is any chunk's terrain.
+pub fn check_late_kept(sched: own Scheduler, context: ChunkContext, made: RegionChunk, waker: Waker) {
+    let pos = ChunkPos { x: 0, z: 0 }
+    let key = chunk_key(0, 0)
+    var io_rx = Receiver<Ask>()
+    var done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var s = GenState { sched: some(sched), to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() }, stage_nanos: [0, 0, 0, 0, 0, 0], context: some(Shared(context.copy())) }
+    if let g = mut s.sched {
+        g.report_changes = true
+        g.by_asking = true
+    }
+    s.asked.insert(key, [GenWork { pos: pos, io: List<Entry>(), read: ChunkRead.Absent, made: List<Entry>(), init: true, ask_seq: 1 }])
+    late_decorated(mut s, mut out, made, 0, 0)
+    assert(late_handed(mut done_rx) == [1u64], "the chunk decorated wasn't handed over once")
+    out.take_in(mut s, GenIn.InitOnly(pos, INIT_GONE, 1, 0))
+    late_decorated(mut s, mut out, made, 1, 0)
+    assert(late_asked(mut s, mut io_rx, false) == 1, "a chunk decorated later than its save wasn't written")
+    late_decorated(mut s, mut out, made, -1, 0)
+    assert(late_asked(mut s, mut io_rx, false) == 0 and s.late.contains(key), "a chunk was written again before its save was done")
+
+    // Making room takes the chunks beside it, and leaves it to be written.
+    late_let_go(mut s, 1, 0)
+    late_let_go(mut s, -1, 0)
+    assert(late_evicted(mut s, mut out) > 0, "nothing was let go of to make room")
+    late_answered(mut s, mut out, key, true)
+    assert(late_asked(mut s, mut io_rx, false) == 1, "a chunk was let go of to make room before it was written")
+    late_answered(mut s, mut out, key, false)
+    _ = late_evicted(mut s, mut out)
+    s.parked_pending[key].retry_at = 0
+    assert(retry_late(mut s, mut out) and late_asked(mut s, mut io_rx, false) == 1, "a failed save was let go of to make room")
+
+    // The scheduler starts again as that save is out and more has changed.
+    late_decorated(mut s, mut out, made, 0, 1)
+    assert(late_asked(mut s, mut io_rx, false) == 0 and s.late.contains(key), "a chunk was written again before its save was done, after one failed")
+    var old = s.sched.take()!
+    s.sched = some(renewed(mut s, old, mut out))
+    assert(late_asked(mut s, mut io_rx, false) == 1, "a chunk was forgotten as the scheduler started again")
+    late_answered(mut s, mut out, key, false)
+    old = s.sched.take()!
+    s.sched = some(renewed(mut s, old, mut out))
+    s.parked_pending[key].retry_at = 0
+    assert(retry_late(mut s, mut out) and late_asked(mut s, mut io_rx, false) == 1, "a failed save was forgotten as the scheduler started again")
+    late_answered(mut s, mut out, key, true)
+    assert(not s.parking.contains(key) and not s.parked_pending.contains(key), "a later save that's written is still waited for")
+}
+
+// Nothing wants the chunk at `x`, `z` decorated any more.
+fn late_let_go(s: mut GenState, x: i32, z: i32) {
+    if let g = mut s.sched { g.unwant_decorated(x, z) }
+}
+
+// How many chunks the generator let go of to make room, with none near what's asked for.
+fn late_evicted(s: mut GenState, out: mut GenOut) -> usize {
+    var sched = s.sched.take()!
+    var n: usize = 0
+    for _ in 0..200 {
+        n += evict_cold_step(mut s, mut out, mut sched, 64usize)
+    }
+    s.sched = some(sched)
+    return n
+}
+
+/// For a test: a chunk the server holds decorated is wanted finished and then dropped, as its
+/// holder went and came back. What a decoration beside it changes from then on, and what one
+/// changed meanwhile, is handed over (CAL-2860). `made` is any chunk's terrain.
+pub fn check_late_dropped(sched: own Scheduler, context: ChunkContext, made: RegionChunk, waker: Waker) {
+    let pos = ChunkPos { x: 0, z: 0 }
+    let io_rx = Receiver<Ask>()
+    var done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var s = GenState { sched: some(sched), to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() }, stage_nanos: [0, 0, 0, 0, 0, 0], context: some(Shared(context.copy())) }
+    if let g = mut s.sched {
+        g.report_changes = true
+        g.by_asking = true
+    }
+    s.asked.insert(chunk_key(0, 0), [GenWork { pos: pos, io: List<Entry>(), read: ChunkRead.Absent, made: List<Entry>(), init: true, ask_seq: 1 }])
+    late_decorated(mut s, mut out, made, 0, 0)
+    assert(late_handed(mut done_rx) == [1u64], "the chunk decorated wasn't handed over once")
+    out.take_in(mut s, GenIn.InitOnly(pos, INIT_FINISH, 0, 0))
+    late_decorated(mut s, mut out, made, -1, 0)
+    assert(late_handed(mut done_rx).is_empty(), "a chunk being finished was handed over")
+    out.take_in(mut s, GenIn.Drop(pos, 0))
+    late_snapshots(mut s, mut out)
+    assert(late_handed(mut done_rx) == [2u64], "what changed as the chunk was to be finished wasn't handed over once it wasn't")
+    // Finishing it had some of those beside it decorated: the next is one it hadn't.
+    var next: (i32, i32)? = none
+    if let g = s.sched {
+        for i in 0..9 {
+            let (x, z) = (i % 3 - 1, i / 3 - 1)
+            if not g.is_decorated(x, z) { next = some((x, z)) }
+        }
+    }
+    let (nx, nz) = next else panic("all beside the chunk were decorated before it was dropped")
+    late_decorated(mut s, mut out, made, nx, nz)
+    assert(late_handed(mut done_rx) == [3u64], "what a decoration changed after the chunk was dropped wasn't handed over")
+    assert(s.late.is_empty(), "a chunk the server holds is to be written")
 }
 
 /// Deterministic test for ML: a stale failure carrying an older generation (`gen < parked_pending.gen`)
@@ -13152,6 +14191,7 @@ fn late_park_structures(save: ParkedSave) -> Tag {
         ParkedSave.Starts(_, structures) => structures.value.copy(),
         ParkedSave.Biomes(_, _, structures) => structures.value.copy(),
         ParkedSave.Chunk(_, p) => p.value.structures.copy(),
+        ParkedSave.Late(_, p) => p.value.structures.copy(),
     }
 }
 

@@ -2750,23 +2750,41 @@ impl CoreHost {
         return leave(s, e, STATUS_OK)
     }
 
-    fn current_storage(self, ctx: CtxToken) -> StorageFiles ! i32 {
+    fn current_storage_handle(self, ctx: CtxToken) -> u64 ! i32 {
         if ctx.scope() != SCOPE_STORAGE { fail STATUS_WRONG_PHASE }
         let state = unsafe { state_at(self.state) }
-        let grant = state.value.storage.copy()
         let live = state.value.live == ctx.raw and ctx.raw != 0
+        var found: (u64, u64)? = none
+        if let (thread, files) = state.value.storage {
+            found = some((thread, files.handle))
+        }
         unsafe { _ = state.into_ptr() }
         if not live { fail STATUS_STALE_CONTEXT }
-        let (thread, files) = grant else fail STATUS_STALE_HANDLE
+        let (thread, handle) = found else fail STATUS_STALE_HANDLE
         if thread != unsafe { calcite_storage_thread() } { fail STATUS_WRONG_PHASE }
-        if files.handle == 0 { fail STATUS_STALE_HANDLE }
-        return files
+        if handle == 0 { fail STATUS_STALE_HANDLE }
+        return handle
     }
 
-    fn storage_files(self, ctx: CtxToken, handle: u64) -> StorageFiles ! i32 {
-        let files = try self.current_storage(ctx)
-        if files.handle != handle { fail STATUS_STALE_HANDLE }
-        return files
+    // The store's files for one call, which hands them back with `put_storage`. Only its own thread
+    // ever takes them.
+    fn take_storage(self, ctx: CtxToken, handle: u64) -> (u64, StorageFiles) ! i32 {
+        if try self.current_storage_handle(ctx) != handle { fail STATUS_STALE_HANDLE }
+        var state = unsafe { state_at(self.state) }
+        let taken = state.value.storage.take()
+        unsafe { _ = state.into_ptr() }
+        let grant = taken else fail STATUS_STALE_HANDLE
+        return grant
+    }
+
+    // Hands the files back after a call that ended with `status`, which it answers.
+    fn put_storage(self, thread: u64, files: own StorageFiles, status: i32) -> i32 {
+        var back = files
+        let failure = back.failure.take()
+        var state = unsafe { state_at(self.state) }
+        state.value.storage = some((thread, back))
+        unsafe { _ = state.into_ptr() }
+        return self.storage_file_status(status, failure)
     }
 
     fn storage_file_status(self, status: i32, failure: String?) -> i32 {
@@ -8788,97 +8806,97 @@ impl HostV1 for CoreHost {
     }
 
     fn storage_file_read(mut self, ctx: CtxToken, store: u64, name: String, out: mut List<u8>) -> i32 {
-        return match self.storage_files(ctx, store) {
-            ok(grant) => {
+        return match self.take_storage(ctx, store) {
+            ok((thread, grant)) => {
                 var files = grant
                 let status = files.read(name, mut out)
-                self.storage_file_status(status, files.failure)
+                self.put_storage(thread, files, status)
             },
             err(status) => status,
         }
     }
 
     fn storage_file_replace(mut self, ctx: CtxToken, store: u64, name: String, data: List<u8>) -> i32 {
-        return match self.storage_files(ctx, store) {
-            ok(grant) => {
+        return match self.take_storage(ctx, store) {
+            ok((thread, grant)) => {
                 var files = grant
                 let status = files.replace(name, data)
-                self.storage_file_status(status, files.failure)
+                self.put_storage(thread, files, status)
             },
             err(status) => status,
         }
     }
 
     fn storage_file_rename(mut self, ctx: CtxToken, store: u64, from: String, to: String) -> i32 {
-        return match self.storage_files(ctx, store) {
-            ok(grant) => {
+        return match self.take_storage(ctx, store) {
+            ok((thread, grant)) => {
                 var files = grant
                 let status = files.rename(from, to)
-                self.storage_file_status(status, files.failure)
+                self.put_storage(thread, files, status)
             },
             err(status) => status,
         }
     }
 
     fn storage_file_remove(mut self, ctx: CtxToken, store: u64, name: String) -> i32 {
-        return match self.storage_files(ctx, store) {
-            ok(grant) => {
+        return match self.take_storage(ctx, store) {
+            ok((thread, grant)) => {
                 var files = grant
                 let status = files.remove(name)
-                self.storage_file_status(status, files.failure)
+                self.put_storage(thread, files, status)
             },
             err(status) => status,
         }
     }
 
     fn storage_file_sync(mut self, ctx: CtxToken, store: u64, name: String) -> i32 {
-        return match self.storage_files(ctx, store) {
-            ok(grant) => {
+        return match self.take_storage(ctx, store) {
+            ok((thread, grant)) => {
                 var files = grant
                 let status = files.sync(name)
-                self.storage_file_status(status, files.failure)
+                self.put_storage(thread, files, status)
             },
             err(status) => status,
         }
     }
 
     fn storage_file_read_at(mut self, ctx: CtxToken, store: u64, name: String, offset: u64, len: u32, out: mut List<u8>) -> i32 {
-        return match self.storage_files(ctx, store) {
-            ok(grant) => {
+        return match self.take_storage(ctx, store) {
+            ok((thread, grant)) => {
                 var files = grant
                 let status = files.read_at(name, offset, usize(len), mut out)
-                self.storage_file_status(status, files.failure)
+                self.put_storage(thread, files, status)
             },
             err(status) => status,
         }
     }
 
     fn storage_file_write_at(mut self, ctx: CtxToken, store: u64, name: String, offset: u64, data: List<u8>) -> i32 {
-        return match self.storage_files(ctx, store) {
-            ok(grant) => {
+        return match self.take_storage(ctx, store) {
+            ok((thread, grant)) => {
                 var files = grant
                 let status = files.write_at(name, offset, data)
-                self.storage_file_status(status, files.failure)
+                self.put_storage(thread, files, status)
             },
             err(status) => status,
         }
     }
 
     fn storage_file_size(mut self, ctx: CtxToken, store: u64, name: String, out: mut u64) -> i32 {
-        return match self.storage_files(ctx, store) {
-            ok(grant) => {
+        return match self.take_storage(ctx, store) {
+            ok((thread, grant)) => {
                 var files = grant
                 let status = files.size(name, mut out)
-                self.storage_file_status(status, files.failure)
+                self.put_storage(thread, files, status)
             },
             err(status) => status,
         }
     }
 
     fn storage_current_handle(mut self, ctx: CtxToken, out: mut u64) -> i32 {
-        match self.current_storage(ctx) {
-            ok(files) => {
-                out = files.handle
+        match self.current_storage_handle(ctx) {
+            ok(handle) => {
+                out = handle
                 return STATUS_OK
             },
             err(status) => return status,
