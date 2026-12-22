@@ -529,3 +529,22 @@ int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, u
 | `on` | `bool` | Se o servidor move o que ele conduz. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## connection_clicks_by_item
+
+Define se uma pilha à qual um `container_click` em `connection` não dá componentes é comparada só pelo item e pela quantidade, para um cliente traduzido cujos componentes não podem ser descritos como os do servidor. O Calcite compara o que um clique diz que o cliente tem com o que o servidor tem, e envia o que difere. Enquanto ativo, `sem componentes` significa `não se sabe` em vez de `nenhum`, então uma pilha encantada ou com nome não é enviada de novo a cada clique. Uma pilha que recebe algum componente, definido ou removido, continua sendo comparada por completo. Nos dois casos os cliques movem as pilhas do próprio servidor, e um ID de estado antigo ainda faz com que tudo seja enviado. Desativado até ser definido, e mantido até ser definido de novo ou a conexão fechar. Retorna `denied` em `PRIORITY_OBSERVE` ou se este plugin não reivindicou a conexão com `connection_translate`, `wrong_phase` fora de play e em chamadas `closed`, `accepted` e de provedor de autenticação, e `stale_handle` para outra conexão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 268 | 1.13 | net | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+
+```c
+int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão atual, reivindicada por este plugin. |
+| `on` | `bool` | Se pilhas sem componentes são comparadas só pelo item e pela quantidade. |
+
+Retorna 0 se a operação for bem-sucedida.

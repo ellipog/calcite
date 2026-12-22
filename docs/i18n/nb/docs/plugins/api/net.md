@@ -529,3 +529,22 @@ int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, u
 | `on` | `bool` | Om serveren flytter det de styrer. |
 
 Returnerer 0 når kallet lykkes.
+
+## connection_clicks_by_item
+
+Setter om en stabel som en `container_click` på `connection` ikke gir noen komponenter, bare sammenlignes på gjenstand og antall, for en oversatt klient som ikke kan beskrive komponentene slik serveren gjør. Calcite sammenligner det et klikk sier at klienten har med det serveren har, og sender det som er forskjellig. Mens det er på, betyr `ingen komponenter` at de er `ukjent` i stedet for `ingen`, så en fortryllet eller navngitt stabel ikke sendes på nytt etter hvert klikk. En stabel som får en komponent, satt eller fjernet, sammenlignes fortsatt i sin helhet. Klikkene flytter uansett serverens egne stabler, og en gammel tilstands-ID gjør fortsatt at alt sendes. Av til det settes, og beholdes til det settes igjen eller tilkoblingen lukkes. Gir `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 268 | 1.13 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Gjeldende tilkobling, tatt av denne pluginen. |
+| `on` | `bool` | Om stabler uten komponenter bare sammenlignes på gjenstand og antall. |
+
+Returnerer 0 når kallet lykkes.

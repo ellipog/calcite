@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 12u
-#define CALCITE_V1_ABI_VERSION 0x1000cu
-#define CALCITE_V1_FN_COUNT 268u
+#define CALCITE_V1_ABI_MINOR 13u
+#define CALCITE_V1_ABI_VERSION 0x1000du
+#define CALCITE_V1_FN_COUNT 269u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1447,6 +1447,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_set_time)(void* host, uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
     int32_t (*player_set_weather)(void* host, uint64_t ctx, uint64_t player, int32_t weather);
     int32_t (*connection_server_steers)(void* host, uint64_t ctx, uint64_t connection, uint32_t on);
+    int32_t (*connection_clicks_by_item)(void* host, uint64_t ctx, uint64_t connection, uint32_t on);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2700,6 +2701,18 @@ CALCITE_V1_IMPORT("player_set_weather") int32_t calcite_v1_player_set_weather(ui
  * `accepted` and auth-provider calls, and `stale_handle` for another connection. (ID 267)
  */
 CALCITE_V1_IMPORT("connection_server_steers") int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);
+/* Sets whether a stack that a `container_click` on `connection` gives no components is compared by
+ * its item and count alone, for a translated client whose components can't be told of as the
+ * server's are. Calcite compares what a click says the client has with what the server has, and
+ * sends what differs. While on, `no components` means `not known` instead of `none`, so an
+ * enchanted or named stack isn't sent again after every click. A stack given any component, set or
+ * removed, is still compared in full. Clicks move the server's own stacks either way, and a stale
+ * state ID still sends everything. Off until set, and kept until set again or the connection
+ * closes. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection
+ * with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and
+ * auth-provider calls, and `stale_handle` for another connection. (ID 268)
+ */
+CALCITE_V1_IMPORT("connection_clicks_by_item") int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
