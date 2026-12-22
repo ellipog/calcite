@@ -1,0 +1,298 @@
+module jrt.forks
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CALLABLE, CANCELLATION_EXCEPTION, ERROR, FORKED_WORK, FORK_JOIN_TASK, FORK_JOIN_TASK_ADAPTER, RUNTIME_EXCEPTION}
+import jrt.data.{Data, Items}
+import jrt.iterators.{array_items, elements}
+import jrt.jobs.{NEVER, current, pause, until}
+import jrt.pools.{TASK_CALLS, TASK_CANCELLED, TASK_DONE, TASK_ERROR, TASK_FAILED, TASK_RESULT, TASK_RUNNER, TASK_STATE, TASK_WAITS, TASK_WORK, common_pool, execute, is_done, new_task, run_once, task_get, task_set, task_set_error}
+import jrt.throwable.{caused_by}
+import jrt.vm.{Vm, Want}
+import jrt.waits.{FORKED_FRAME}
+
+// `ForkJoinTask`, `RecursiveTask` and `RecursiveAction`: work that splits itself. Java gives each part to
+// whichever thread is free, and one that waits for a part runs it itself if nobody has begun. Here there's
+// one thread's worth of time, so it always does, and what nobody waits for runs on the common pool.
+//
+// A task is a `FutureTask` whose work is itself.
+
+//@ java/util/concurrent/ForkJoinTask.<init>()V
+//@ java/util/concurrent/RecursiveTask.<init>()V
+//@ java/util/concurrent/RecursiveAction.<init>()V
+pub fn init(vm: mut Vm, this: Ref) {
+    vm.put_r(this, TASK_WORK, this)
+    vm.put_i(this, TASK_CALLS, 1)
+}
+
+//@ java/util/concurrent/RecursiveTask.call()Ljava/lang/Object;
+//~ pausable
+pub fn call_task(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try (vm.pausable.compute_task)(mut vm, this)
+}
+
+//@ java/util/concurrent/RecursiveAction.call()Ljava/lang/Object;
+//~ pausable
+pub fn call_action(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try (vm.pausable.compute_action)(mut vm, this)
+    return NULL
+}
+
+//@ java/util/concurrent/ForkJoinTask.adapt(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/ForkJoinTask;
+pub fn adapt_call(vm: mut Vm, work: Ref) -> Ref ! Thrown {
+    try vm.not_null(work)
+    return new_task(mut vm, FORK_JOIN_TASK_ADAPTER, work, true, NULL)
+}
+
+//@ java/util/concurrent/ForkJoinTask.adapt(Ljava/lang/Runnable;)Ljava/util/concurrent/ForkJoinTask;
+pub fn adapt(vm: mut Vm, work: Ref) -> Ref ! Thrown {
+    return try adapt_with(mut vm, work, NULL)
+}
+
+//@ java/util/concurrent/ForkJoinTask.adapt(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/ForkJoinTask;
+pub fn adapt_with(vm: mut Vm, work: Ref, result: Ref) -> Ref ! Thrown {
+    try vm.not_null(work)
+    return new_task(mut vm, FORK_JOIN_TASK_ADAPTER, work, false, result)
+}
+
+// The ones that are to run once nobody else does.
+
+fn waiting_list(vm: mut Vm) -> Ref {
+    let holder = vm.single(FORK_JOIN_TASK)
+    match vm.objects[usize(holder.id)].data {
+        Items(_) => {},
+        _ => vm.objects[usize(holder.id)].data = Data.Items(Items { list: [] }),
+    }
+    return holder
+}
+
+//@ java/util/concurrent/ForkJoinTask.fork()Ljava/util/concurrent/ForkJoinTask;
+pub fn fork(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let holder = waiting_list(mut vm)
+    var is_first = false
+    if let Items(xs) = mut vm.objects[usize(holder.id)].data {
+        is_first = xs.list.is_empty()
+        xs.list.push(this)
+    }
+    if is_first {
+        let work = vm.new_object(FORKED_WORK)
+        let pool = common_pool(mut vm)
+        try execute(mut vm, pool, work)
+    }
+    return this
+}
+
+fn next_forked(vm: mut Vm) -> Ref {
+    let holder = waiting_list(mut vm)
+    if let Items(xs) = mut vm.objects[usize(holder.id)].data {
+        return if xs.list.is_empty() { NULL } else { xs.list.remove(0) }
+    }
+    return NULL
+}
+
+//@ calcite/ForkedWork.run()V
+//~ pausable
+pub fn run_forked(vm: mut Vm, _this: Ref) ! Thrown {
+    loop {
+        let task = if let frame = vm.back_to(FORKED_FRAME) { frame.refs[0] } else { next_forked(mut vm) }
+        if task == NULL {
+            return
+        }
+        if let err(e) = run_once(mut vm, task, false) {
+            fail vm.leave(e, FORKED_FRAME, [task], [])
+        }
+    }
+}
+
+// Runs a task here unless somebody has begun, and waits for it if so.
+//~ pausable
+fn finish(vm: mut Vm, task: Ref) ! Thrown {
+    try vm.not_null(task)
+    if vm.peek_i(task, TASK_STATE) == TASK_WAITS {
+        let runner = vm.peek_r(task, TASK_RUNNER)
+        let me = current(mut vm)
+        if runner == NULL or (vm.goes_on() and runner == me) {
+            let holder = waiting_list(mut vm)
+            if let Items(xs) = mut vm.objects[usize(holder.id)].data {
+                xs.list.retain(|t| t != task)
+            }
+            _ = try run_once(mut vm, task, false)
+        }
+    }
+    let ends = until(mut vm, NEVER)
+    if vm.peek_i(task, TASK_STATE) == TASK_WAITS {
+        _ = try pause(mut vm, Want { what: "ForkJoinTask.join", check: is_done, on: task, until: ends, breaks: false })
+    }
+}
+
+// What it gave, or what it threw as it threw it.
+fn report(vm: mut Vm, task: Ref) -> Ref ! Thrown {
+    let state = vm.peek_i(task, TASK_STATE)
+    if state == TASK_CANCELLED {
+        fail Thrown.Ex(vm.new_object(CANCELLATION_EXCEPTION))
+    }
+    if state == TASK_FAILED {
+        let error = vm.peek_r(task, TASK_ERROR)
+        if vm.is_a(error, RUNTIME_EXCEPTION) or vm.is_a(error, ERROR) {
+            fail Thrown.Ex(error)
+        }
+        fail Thrown.Ex(try caused_by(mut vm, RUNTIME_EXCEPTION, error))
+    }
+    return vm.peek_r(task, TASK_RESULT)
+}
+
+//@ java/util/concurrent/ForkJoinTask.join()Ljava/lang/Object;
+//@ java/util/concurrent/ForkJoinTask.invoke()Ljava/lang/Object;
+//~ pausable
+pub fn join(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try finish(mut vm, this)
+    return try report(mut vm, this)
+}
+
+//@ java/util/concurrent/ForkJoinTask.quietlyJoin()V
+//@ java/util/concurrent/ForkJoinTask.quietlyInvoke()V
+//~ pausable
+pub fn quietly_join(vm: mut Vm, this: Ref) ! Thrown {
+    try finish(mut vm, this)
+}
+
+//@ java/util/concurrent/ForkJoinTask.get()Ljava/lang/Object;
+//~ pausable
+pub fn get(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try finish(mut vm, this)
+    return try task_get(mut vm, this)
+}
+
+// Runs each to its end, and then throws what the first that failed threw.
+//~ pausable
+fn finish_all(vm: mut Vm, tasks: List<Ref>) ! Thrown {
+    for t in tasks {
+        try vm.not_null(t)
+        // One that's done already is passed by when this goes on after a wait.
+        if vm.peek_i(t, TASK_STATE) == TASK_WAITS {
+            try finish(mut vm, t)
+        }
+    }
+    for t in tasks {
+        _ = try report(mut vm, t)
+    }
+}
+
+//@ java/util/concurrent/ForkJoinTask.invokeAll(Ljava/util/concurrent/ForkJoinTask;Ljava/util/concurrent/ForkJoinTask;)V
+//~ pausable
+pub fn invoke_two(vm: mut Vm, a: Ref, b: Ref) ! Thrown {
+    try finish_all(mut vm, [a, b])
+}
+
+//@ java/util/concurrent/ForkJoinTask.invokeAll([Ljava/util/concurrent/ForkJoinTask;)V
+//~ pausable
+pub fn invoke_array(vm: mut Vm, tasks: Ref) ! Thrown {
+    let all = try array_items(vm, tasks)
+    try finish_all(mut vm, all)
+}
+
+//@ java/util/concurrent/ForkJoinTask.invokeAll(Ljava/util/Collection;)Ljava/util/Collection;
+//~ pausable
+pub fn invoke_collection(vm: mut Vm, tasks: Ref) -> Ref ! Thrown {
+    let all = try elements(mut vm, tasks)
+    try finish_all(mut vm, all)
+    return tasks
+}
+
+//@ java/util/concurrent/ForkJoinTask.getRawResult()Ljava/lang/Object;
+pub fn raw_result(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, TASK_RESULT)
+}
+
+//@ java/util/concurrent/ForkJoinTask.complete(Ljava/lang/Object;)V
+pub fn complete(vm: mut Vm, this: Ref, value: Ref) ! Thrown {
+    try task_set(mut vm, this, value)
+}
+
+//@ java/util/concurrent/ForkJoinTask.completeExceptionally(Ljava/lang/Throwable;)V
+pub fn complete_with_error(vm: mut Vm, this: Ref, error: Ref) ! Thrown {
+    try task_set_error(mut vm, this, error)
+}
+
+//@ java/util/concurrent/ForkJoinTask.isCompletedNormally()Z
+pub fn went_well(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, TASK_STATE)) == TASK_DONE
+}
+
+//@ java/util/concurrent/ForkJoinTask.isCompletedAbnormally()Z
+pub fn went_wrong(vm: Vm, this: Ref) -> bool ! Thrown {
+    let state = try vm.get_i(this, TASK_STATE)
+    return state == TASK_FAILED or state == TASK_CANCELLED
+}
+
+//@ java/util/concurrent/ForkJoinTask.getException()Ljava/lang/Throwable;
+pub fn exception(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let state = try vm.get_i(this, TASK_STATE)
+    if state == TASK_CANCELLED {
+        return vm.new_object(CANCELLATION_EXCEPTION)
+    }
+    return vm.peek_r(this, TASK_ERROR)
+}
+
+//@ java/util/concurrent/ForkJoinTask.tryUnfork()Z
+pub fn unfork(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let holder = waiting_list(mut vm)
+    var was_there = false
+    if let Items(xs) = mut vm.objects[usize(holder.id)].data {
+        was_there = xs.list.contains(this)
+        xs.list.retain(|t| t != this)
+    }
+    return was_there
+}
+
+//@ java/util/concurrent/ForkJoinTask.reinitialize()V
+pub fn reinitialize(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, TASK_STATE, TASK_WAITS)
+    vm.put_r(this, TASK_ERROR, NULL)
+    vm.put_r(this, TASK_RUNNER, NULL)
+}
+
+//@ java/util/concurrent/ForkJoinTask.getSurplusQueuedTaskCount()I
+//@ java/util/concurrent/ForkJoinTask.getQueuedTaskCount()I
+pub fn none_queued() -> i32 {
+    return 0
+}
+
+// What a `ForkJoinPool` does with them.
+
+//@ java/util/concurrent/ForkJoinPool.invoke(Ljava/util/concurrent/ForkJoinTask;)Ljava/lang/Object;
+//~ pausable
+pub fn pool_invoke(vm: mut Vm, _this: Ref, task: Ref) -> Ref ! Thrown {
+    return try join(mut vm, task)
+}
+
+//@ java/util/concurrent/ForkJoinPool.execute(Ljava/util/concurrent/ForkJoinTask;)V
+pub fn pool_execute(vm: mut Vm, this: Ref, task: Ref) ! Thrown {
+    try execute(mut vm, this, task)
+}
+
+//@ java/util/concurrent/ForkJoinPool.submit(Ljava/util/concurrent/ForkJoinTask;)Ljava/util/concurrent/ForkJoinTask;
+pub fn pool_submit(vm: mut Vm, this: Ref, task: Ref) -> Ref ! Thrown {
+    try execute(mut vm, this, task)
+    return task
+}
+
+//@ java/util/concurrent/ForkJoinPool.submit(Ljava/lang/Runnable;)Ljava/util/concurrent/ForkJoinTask;
+pub fn pool_submit_run(vm: mut Vm, this: Ref, work: Ref) -> Ref ! Thrown {
+    let task = if vm.is_a(work, FORK_JOIN_TASK) { work } else { try adapt(mut vm, work) }
+    return try pool_submit(mut vm, this, task)
+}
+
+//@ java/util/concurrent/ForkJoinPool.submit(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/ForkJoinTask;
+pub fn pool_submit_call(vm: mut Vm, this: Ref, work: Ref) -> Ref ! Thrown {
+    _ = try vm.cast(work, CALLABLE)
+    let task = try adapt_call(mut vm, work)
+    return try pool_submit(mut vm, this, task)
+}
+
+//@ java/util/concurrent/ForkJoinPool.submit(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/ForkJoinTask;
+pub fn pool_submit_with(vm: mut Vm, this: Ref, work: Ref, result: Ref) -> Ref ! Thrown {
+    let task = try adapt_with(mut vm, work, result)
+    return try pool_submit(mut vm, this, task)
+}

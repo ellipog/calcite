@@ -6,7 +6,7 @@ A converted plugin has one real thread. Its Java threads are jobs in a queue, an
 
 | Way | Why or why not |
 | --- | --- |
-| Run the job again from its beginning (`jrt.waits` until now) | Needs a copy of the plugin's memory before each job, and can't wait once the job has changed something outside. An endless worker loop never comes back to where it was. |
+| Run the job again from its beginning (what the converter did first) | Needs a copy of the plugin's memory before each job, and can't wait once the job has changed something outside. An endless worker loop never comes back to where it was. |
 | Wasmtime's stack switching | Wasmtime 48 says "not supported on this compiler configuration" on an ARM Mac. The server runs there and on Windows too. |
 | Wasmtime's async calls (a host fiber for each call) | A call that's waiting holds the whole store, so nothing else in the plugin could run, not even its tick. A store for each Java thread would need shared memory, which Calx doesn't build and the server turns off. |
 | Rewrite the finished WebAssembly so every function can unwind and come back (Binaryen's Asyncify) | Gets through library code without changing it. But the objects that suspended native code holds are in its locals and in `List`s only it knows of, so the garbage collector can't find them. The machine also moves between calls. It wouldn't work in the native tests. |
@@ -28,11 +28,14 @@ By reachability, once the program is known. A method can wait if something it ca
 
 The library says which of its functions can wait, and the converter checks it:
 
-- `pause` in `jrt.waits` is the one place that waits. What calls it can wait.
+- `pause` in `jrt.jobs` is the one place that waits. What calls it can wait.
 - `(vm.pausable.run)(...)` calls the plugin like `(vm.hooks.run)(...)`, for a caller that can go on after a wait. So the caller can wait if that method of the plugin's can.
-- Each such function has the line `//~ pausable` above it. It's a promise: called again after a wait, it gets to the same place, with nothing done twice. A function with nothing to remember just does the same again. One that has gets a frame with `vm.leave` and `vm.back`. If a function can wait and doesn't have the line, the library isn't put together.
+- Each such function has the line `//~ pausable` above it. It's a promise: called again after a wait, it gets to the same place, with nothing done twice. A function with nothing to remember just does the same again. One that has puts a frame aside with `vm.leave` and takes it back with `vm.back_to`. If a function can wait and doesn't have the line, the library isn't put together.
+- `//~ boundary` above a function says that no wait gets past it, because it pins what it calls or is the queue itself.
 
-A callback through `vm.hooks` can't stop, since the library function above it couldn't go on. Such a callback is *pinned*, and so is everything the server calls directly. This is safe by default: a new library function works, and only waits less well until somebody makes it pausable.
+`tools/jar2calcite/waiting.calx` finds all this from the library's text, and `pausing.calx` works out which of the plugin's methods it reaches.
+
+A callback through `vm.hooks` can't stop, since the library function above it couldn't go on. Such a callback is *pinned*, and so is everything the server calls directly. This is safe by default: a new library function works, and only waits less well until somebody makes it pausable. The other way round isn't: code that calls a plugin's method in any other way, as `Method.invoke` might, has to pin what it calls or be pausable itself.
 
 ## What a wait does
 
@@ -67,8 +70,15 @@ A pool's thread is a real worker now: a job that takes work from the pool's queu
 
 A task added while the queue runs starts in the next tick, so one that adds itself again can't hold the server up.
 
+A `ForkJoinTask` that waits for another runs it itself if nobody has begun, as Java's does. What nobody waits for runs on the common pool. A `Timer` is a thread with a loop, and runs one task at a time.
+
 ## What can't wait yet
 
-- A static initialiser. It's pinned.
-- `hashCode`, `equals`, `toString` and comparators, called by the library.
-- A blocking HTTP call that's pinned or in an event handler on the server's thread, as the server has no call that waits for an answer.
+What these call is pinned, so a wait in it lets the other threads run on top (3 above) and never lasts into a later tick:
+
+- A static initialiser.
+- `hashCode`, `equals`, `toString`, comparators, `Collector`s, `replaceAll` and `removeIf`, called by the library.
+- A plugin's own stream, reader or class loader, called by the library.
+- Event handlers, commands, `onLoad`, `onEnable` and `onDisable`, which the server needs an answer from right away.
+
+A blocking HTTP call in one of them is an `IOException` that says to use a scheduled task or a thread, as the server has no call that waits for an answer.

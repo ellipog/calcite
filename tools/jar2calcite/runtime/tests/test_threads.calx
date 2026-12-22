@@ -7,7 +7,9 @@ import code.{start}
 import jrt.atomics
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.blocking
-import jrt.classes.{ATOMIC_BOOLEAN, ATOMIC_INTEGER, ATOMIC_LONG, COMPLETION, COUNT_DOWN_LATCH, CYCLIC_BARRIER, DELAYED_SUBMIT, FUTURE_TASK, JOBS, LINKED_BLOCKING_QUEUE, OBJECT_ARRAY, PACKAGE, POOL, POOL_WORKER, REENTRANT_LOCK, REENTRANT_READ_WRITE_LOCK, RUNTIME_EXCEPTION, SCHEDULED_FUTURE_TASK, SCHEDULED_THREAD_POOL_EXECUTOR, SEMAPHORE, STAMPED_LOCK, SYNCHRONOUS_QUEUE, THREAD, THREAD_LOCAL, TIMER, TIMER_TASK, TIMER_THREAD}
+import jrt.classes.{ATOMIC_BOOLEAN, ATOMIC_INTEGER, ATOMIC_INTEGER_ARRAY, ATOMIC_LONG, ATOMIC_MARKABLE_REFERENCE, ATOMIC_STAMPED_REFERENCE, CLASS_CAST_EXCEPTION, COMPLETION, COUNT_DOWN_LATCH, CYCLIC_BARRIER, DELAYED_SUBMIT, FORKED_WORK, FORK_JOIN_TASK, FUTURE_TASK, ILLEGAL_STATE_EXCEPTION, JOBS, LINKED_BLOCKING_QUEUE, LONG_ADDER, OBJECT_ARRAY, PACKAGE, POOL, POOL_WORKER, RECURSIVE_TASK, REENTRANT_LOCK, REENTRANT_READ_WRITE_LOCK, RUNTIME_EXCEPTION, SCHEDULED_FUTURE_TASK, SCHEDULED_THREAD_POOL_EXECUTOR, SEMAPHORE, STAMPED_LOCK, SYNCHRONOUS_QUEUE, THREAD, THREAD_LOCAL, TIMER, TIMER_TASK, TIMER_THREAD}
+import jrt.data.{Data}
+import jrt.forks
 import jrt.futures
 import jrt.jobs
 import jrt.locks
@@ -16,12 +18,13 @@ import jrt.pools
 import jrt.threads
 import jrt.timers
 import jrt.times.{time_unit}
-import jrt.vm.{Vm}
+import jrt.vm.{Vm, VolatileField}
 
 fn main() {
     var vm = start()
     vm.hooks.run = run
-    vm.hooks.callable = callable
+    vm.hooks.callable = call
+    vm.hooks.compute_task = compute
     vm.hooks.supply = callable
     vm.hooks.apply = apply
     vm.hooks.apply_two = apply_two
@@ -53,6 +56,8 @@ fn main() {
     waiting_in_pools(mut vm)
     stamps(mut vm)
     timing(mut vm)
+    more_atomics(mut vm)
+    splitting(mut vm)
     garbage(mut vm)
     println("threads: all passed")
 }
@@ -71,6 +76,10 @@ fn note(vm: mut Vm, text: String) {
 }
 
 fn run(vm: mut Vm, o: Ref) ! Thrown {
+    if vm.is_a(o, FORKED_WORK) {
+        try forks.run_forked(mut vm, o)
+        return
+    }
     if vm.is_a(o, TIMER_THREAD) {
         try timers.run(mut vm, o)
         return
@@ -109,6 +118,10 @@ fn run(vm: mut Vm, o: Ref) ! Thrown {
 
 // One whose name starts with `wait` waits once, as the plugin's own code would: it notes when it
 // begins and when it goes on.
+fn call(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    return if vm.is_a(o, RECURSIVE_TASK) { try forks.call_task(mut vm, o) } else { try callable(mut vm, o) }
+}
+
 fn callable(vm: mut Vm, o: Ref) -> Ref ! Thrown {
     let name = try vm.text(vm.peek_r(o, 0))
     if name.starts_with("wait ") {
@@ -600,6 +613,106 @@ fn the_atomics(vm: mut Vm) {
 }
 
 // The queue keeps its jobs and what they hold.
+// The ones with several values, or a mark or a stamp beside one, and the ones that change a field.
+fn more_atomics(vm: mut Vm) {
+    let (a, b) = (work(mut vm, "a"), work(mut vm, "b"))
+    let ints = vm.new_object(ATOMIC_INTEGER_ARRAY)
+    atomics.array_init(mut vm, ints, 3)!
+    atomics.ints_set(mut vm, ints, 1, 5)!
+    assert(atomics.ints_then_add(mut vm, ints, 1, 2)! == 5 and atomics.ints_decrement(mut vm, ints, 0)! == -1, "numbers in an array")
+    is(text_of(mut vm, ints)!, "[-1, 7, 0]")
+    if let err(e) = atomics.ints_set(mut vm, ints, 3, 1) {
+        threw(mut vm, e, "java.lang.ArrayIndexOutOfBoundsException: Index 3 out of bounds for length 3")
+    }
+    let stamped = vm.new_object(ATOMIC_STAMPED_REFERENCE)
+    atomics.stamped_init(mut vm, stamped, a, 1)
+    assert(not atomics.stamped_change(mut vm, stamped, a, b, 2, 3)!, "the stamp is another one")
+    assert(atomics.stamped_change(mut vm, stamped, a, b, 1, 3)! and atomics.stamped_stamp(vm, stamped)! == 3, "both are right")
+    let marked = vm.new_object(ATOMIC_MARKABLE_REFERENCE)
+    atomics.marked_init(mut vm, marked, a, false)
+    assert(atomics.marked_mark(mut vm, marked, a, true)! and atomics.marked_is(vm, marked)! and not atomics.marked_mark(mut vm, marked, b, false)!, "a mark")
+    let sum = vm.new_object(LONG_ADDER)
+    atomics.adder_add(mut vm, sum, 7)!
+    atomics.adder_decrement(mut vm, sum)!
+    assert(atomics.adder_take(mut vm, sum)! == 6 and atomics.adder_take(mut vm, sum)! == 0, "sumThenReset")
+    // The converter lists a plugin's volatile fields for these.
+    let class = vm.class_named("test/Counter")
+    vm.classes[usize.wrap(class)].refs = 1
+    vm.classes[usize.wrap(class)].prims = 2
+    vm.volatile_fields = [VolatileField { class: class, name: "count", kind: 0, place: 1 }, VolatileField { class: class, name: "next", kind: 2, place: 0 }]
+    let of = vm.class_object(class)
+    let (count, next, nothing) = (vm.new_text("count"), vm.new_text("next"), vm.new_text("nothing"))
+    let counts = atomics.int_updater(mut vm, of, count)!
+    let nexts = atomics.ref_updater(mut vm, of, of, next)!
+    let o = vm.new_object(class)
+    assert(atomics.int_field_then_add(mut vm, counts, o, 4)! == 0 and atomics.int_field_change(mut vm, counts, o, 4, 9)! and vm.peek_i(o, 1) == 9 and vm.peek_i(o, 0) == 0, "a field that's a number")
+    assert(atomics.ref_field_change(mut vm, nexts, o, NULL, a)! and not atomics.ref_field_change(mut vm, nexts, o, NULL, b)! and vm.peek_r(o, 0) == a, "a field that's an object")
+    if let err(e) = atomics.int_updater(mut vm, of, next) {
+        threw(mut vm, e, "java.lang.IllegalArgumentException: Must be integer type")
+    }
+    if let err(e) = atomics.int_updater(mut vm, of, nothing) {
+        threw(mut vm, e, "java.lang.RuntimeException: java.lang.NoSuchFieldException: nothing")
+    }
+    if let err(e) = atomics.int_field_set(mut vm, counts, a, 1) {
+        let thrown = vm.caught(e)
+        assert(vm.is_a(thrown, CLASS_CAST_EXCEPTION), "an object of another class")
+    } else {
+        panic("a field of another class was set")
+    }
+}
+
+// Work that splits itself: a number of Fibonacci's, each half of it a task of its own.
+fn fib(vm: mut Vm, n: i64) -> Ref {
+    let o = vm.new_with(RECURSIVE_TASK, Data.Longs([n]))
+    forks.init(mut vm, o)
+    return o
+}
+
+fn compute(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var n: i64 = 0
+    if let Longs(xs) = vm.objects[usize(this.id)].data {
+        n = xs[0]
+    }
+    if n == 13 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "not 13")
+    }
+    if n < 2 {
+        return box_int(mut vm, i32.wrap(n))
+    }
+    let one = fib(mut vm, n - 1)
+    let two = fib(mut vm, n - 2)
+    _ = try forks.fork(mut vm, one)
+    let second = try forks.join(mut vm, two)
+    let first = try forks.join(mut vm, one)
+    let sum = vm.peek_i(first, 0) + vm.peek_i(second, 0)
+    return box_int(mut vm, sum)
+}
+
+fn splitting(vm: mut Vm) {
+    let pool = pools.common_pool(mut vm)
+    let task = fib(mut vm, 10)
+    let got = forks.pool_invoke(mut vm, pool, task)!
+    is(text_of(mut vm, got)!, "55")
+    let wrong = fib(mut vm, 13)
+    if let err(e) = forks.join(mut vm, wrong) {
+        threw(mut vm, e, "java.lang.IllegalStateException: not 13")
+    } else {
+        panic("one that throws gave something")
+    }
+    assert(forks.went_wrong(vm, wrong)! and forks.went_well(vm, task)!, "how each went")
+    // One that nobody waits for runs on the pool.
+    let alone = fib(mut vm, 5)
+    _ = forks.fork(mut vm, alone)!
+    assert(not pools.task_is_done(vm, alone)!, "not yet")
+    _ = tick(mut vm)
+    assert(pools.task_is_done(vm, alone)! and vm.peek_i(forks.raw_result(vm, alone)!, 0) == 5, "in the next tick")
+    let named = work(mut vm, "job")
+    let made = forks.pool_submit_run(mut vm, pool, named)!
+    let ran = tick(mut vm)
+    assert(ran.starts_with("ForkJoinPool.commonPool-worker-") and ran.ends_with(": job"), ran)
+    assert(vm.is_a(made, FORK_JOIN_TASK) and pools.task_is_done(vm, made)!, "what submit gives")
+}
+
 // A timer's thread runs its tasks one at a time, in the order they're due.
 fn timing(vm: mut Vm) {
     let timer = vm.new_object(TIMER)
