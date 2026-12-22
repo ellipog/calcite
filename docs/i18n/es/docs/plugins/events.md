@@ -7,6 +7,8 @@ description: Cómo gestionar los eventos del servidor con @on, modificarlos y ca
 
 Un manejador es una función con `@on` y el nombre del evento. Se ejecuta en el ámbito del evento, en la región donde ocurrió, en la instancia global o, para los eventos de una conexión, en el hilo de red, y recibe el evento como un `Event`: `e.get` y `e.player` leen sus campos, `ctx.event_set_field` cambia uno modificable, y `Event.cancel` cancela uno que sea cancelable. El host solo despacha los eventos que gestiona algún plugin activado: un evento sin usar cuesta la comprobación de un bit.
 
+El primer parámetro es el contexto del ámbito en el que se ejecuta el evento, `RegionCtx`, `GlobalCtx` o `NetCtx`, o bien `u64`, el token de contexto sin procesar. Con el contexto de un ámbito en el que el evento no se ejecuta, el plugin no se compila. Tres eventos se ejecutan en dos ámbitos. Un manejador de `"tick_end"` o `"resource_pack_status"` con un contexto recibe solo las llamadas de su propio ámbito, y uno con `u64` las recibe todas. Un manejador de `"command_preprocess"` tiene que recibir `u64`, para que a un plugin que bloquea comandos no se le escape ninguno. El SDK aplica estas reglas al compilar el plugin. En un plugin compilado con un SDK anterior, un manejador recibe todas las llamadas sea cual sea su contexto, así que uno de `"tick_end"` con `GlobalCtx` se ejecuta también una vez por región activa. Cuando se vuelve a compilar el plugin, se ejecuta una vez por tick.
+
 ## Ejemplo {#example}
 
 Los jugadores cuyo nombre empieza por `A` entran y salen sin mensaje. Los demás reciben el mensaje propio del plugin.
@@ -190,7 +192,7 @@ Se ejecutan en el ámbito net, con un `NetCtx`, salvo `"resource_pack_status"` e
 
 En `"status_ping"`, `protocol` empieza siendo la versión que el cliente dijo que usa. Cambiarlo cambia el número de la respuesta, que decide si el cliente muestra el servidor como compatible.
 
-`"resource_pack_status"` informa de lo que un cliente dice que hizo con un paquete de recursos: `pack` es el UUID del paquete y `action` el estado. Mientras el jugador está en configuración, tiene `connection` y se ejecuta en el ámbito net. En el juego tiene `player` y se ejecuta en la región del jugador. Un plugin que gestiona ambos recibe el token de contexto `u64` sin procesar y mira qué campo está presente. No cambia lo que hace el servidor con un paquete obligatorio.
+`"resource_pack_status"` informa de lo que un cliente dice que hizo con un paquete de recursos: `pack` es el UUID del paquete y `action` el estado. Mientras el jugador está en configuración, tiene `connection` y se ejecuta en el ámbito net. En el juego tiene `player` y se ejecuta en la región del jugador. Un manejador con `NetCtx` recibe solo el primer caso, y uno con `RegionCtx`, solo el segundo. Uno con `u64` recibe ambos y mira qué campo está presente. No cambia lo que hace el servidor con un paquete obligatorio.
 
 `"player_login"` se dispara cuando el servidor ya comprobó el baneo del jugador, la lista blanca y si queda sitio. Si el servidor rechaza el inicio de sesión, el evento empieza cancelado con el motivo del servidor, y quitar la cancelación deja pasar al jugador la comprobación que lo rechazó, aunque las demás comprobaciones del servidor siguen valiendo. Cancelar un inicio de sesión que el servidor aceptó lo rechaza con `reason`.
 
@@ -245,7 +247,7 @@ El campo opcional `filter_mask` es un compuesto con un `type` que puede ser `pas
 
 Para ocultar un mensaje a algunos jugadores, pon en `excluded_recipients` una lista de handles de jugadores, como todos los que ignoran al remitente. El remitente también puede estar en ella. Un manejador que fija la lista reemplaza la anterior, así que léela antes y añade a ella. Los handles caducados, repetidos o que no son de un jugador no hacen nada.
 
-`"command_preprocess"` se ejecuta antes del comando de un jugador, en su región. También se ejecuta en la instancia global para los comandos de consola, donde falta `player`. Cancelarlo omite el comando. Cambiar `command` para la consola requiere la capacidad `console`.
+`"command_preprocess"` se ejecuta antes del comando de un jugador, en su región. También se ejecuta en la instancia global para los comandos de consola, donde falta `player`. Su manejador recibe `u64` y ambos casos. Crea el contexto para sus llamadas a partir de ese token: `RegionCtx { token: token }` cuando `player` está presente y `GlobalCtx { token: token }` cuando falta. Cancelarlo omite el comando. Cambiar `command` para la consola requiere la capacidad `console`.
 
 Las interacciones con bloques, objetos y entidades usan el presupuesto del cliente. Al cancelar una interacción con un bloque o una entidad, se omite la acción habitual. En un manejador de `"player_interact_entity"`, `entity_snapshot` lee la entidad en la que se hizo clic.
 
@@ -521,7 +523,7 @@ El evento `"piston_move"` se ejecuta en la región del pistón antes de que se e
 | `"plugin_enabled"` | no | `plugin` |
 | `"plugin_disabled"` | no | `plugin`, `reason` |
 
-Se ejecutan en la instancia global. `"tick_end"` se ejecuta también en cada región. Un manejador de `"tick_start"` recibe `GlobalCtx` o `u64`; con otro contexto, el plugin no se compila.
+Se ejecutan en la instancia global. `"tick_end"` se ejecuta también en cada región: un manejador con `GlobalCtx` recibe una llamada por tick, uno con `RegionCtx`, una por región activa, y uno con `u64`, todas.
 
 Tras la fase de mundo y antes de la barrera, `"tick_end"` se ejecuta una vez por región activa, en orden de dimensión y luego por ID de región. Al final se ejecuta una vez en la instancia global. Los tickets de simulación pueden mantener activa una región sin jugadores. Si no hay regiones, solo se hace la llamada global. El tiempo de juego puede repetirse cuando la simulación está congelada. No se dispara este evento durante la preparación de los mundos ni cuando el servidor vacío está en pausa. Las llamadas comparten el presupuesto restante del tick. Un manejador no puede cambiar `tick`, cancelar este evento ni dispararlo de forma recursiva.
 

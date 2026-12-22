@@ -1,0 +1,229 @@
+// Tests which commit nightly.yml picks, how its workflow files are kept until its release, and when
+// rig-deep-retry.yml starts it (CAL-2790). The scripts run as they are in the workflows, against a
+// `gh` and a `curl` that answer from files.
+
+import std.env.{variable}
+import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+const CURRENT: str = "cccccccccccccccccccccccccccccccccccccccc"
+const OLDER: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const NEWER: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const CALX: str = "dddddddddddddddddddddddddddddddddddddddd"
+const REFUSED: str = "Resource not accessible by integration (HTTP 403)"
+
+const GH: str = ##"
+#!/usr/bin/env bash
+if [ "$1" != api ]; then echo 0; exit 0; fi
+shift
+method=GET
+program=.
+path=""
+fields=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --jq) program=$2; shift 2;;
+        -X) method=$2; shift 2;;
+        -H) shift 2;;
+        -f|-F) fields="$fields $2"; shift 2;;
+        --paginate) shift;;
+        *) path=${1#repos/example/calcite/}; shift;;
+    esac
+done
+echo "$method $path$fields" >> "$FAKE/calls"
+if [ "$method" = POST ] && [[ "$fields" == *"sha=$REFUSED"* ]]; then
+    echo "gh: $REFUSAL" >&2
+    exit 1
+fi
+if [ "$method" != GET ]; then exit 0; fi
+case "$path" in
+    # Each commit has Rig workflow files of its own.
+    contents/.github/workflows\?ref=*)
+        jq -n --arg ref "${path#*=}" '[{name: "rig.yml", sha: $ref}]' | jq -r "$program"
+        exit;;
+esac
+file="$FAKE/$(tr / _ <<< "${path%%\?*}")"
+if ! [ -f "$file" ]; then
+    echo "gh: Not Found (HTTP 404)" >&2
+    exit 1
+fi
+if [ "$program" = . ]; then cat "$file"; else jq -r "$program" "$file"; fi
+"##
+
+const CURL: str = ##"
+#!/usr/bin/env bash
+job=${@: -1}
+job=${job%/logs}
+cat "$FAKE/log_${job##*/}" 2>/dev/null || exit 22
+"##
+
+/// The script of the step called `name` in `workflow`.
+fn step(workflow: str, name: str) -> String {
+    let text = read_text(".github/workflows/{workflow}")!!
+    let after = text.split("      - name: {name}\n")[1].copy()
+    let script = after.split("        run: |\n")[1].copy()
+    var out = String()
+    for line in script.lines() {
+        if not line.is_empty() and not line.starts_with("          ") { break }
+        out.push_str(line)
+        out.push('\n')
+    }
+    return out
+}
+
+struct Ran {
+    code: i64
+    /// What it printed, and then its outputs.
+    said: String
+    /// Every call to GitHub.
+    calls: List<String>
+}
+
+impl Ran {
+    /// The calls that change something.
+    fn changes(self) -> List<String> {
+        return self.calls.filter(|c| not c.starts_with("GET "))
+    }
+}
+
+/// Runs `script` in a new folder of `files`. GitHub answers `refusal` to a branch at `refused`.
+fn run(script: String, files: List<(String, String)>, refused: String = "none", refusal: String = REFUSED) -> Ran {
+    let dir = temp_dir()!
+    let bin = "{dir}/bin"
+    make_dir_all(bin.copy())!
+    write_text("{bin}/gh", GH)!
+    write_text("{bin}/curl", CURL)!
+    _ = Command.new("chmod").args(["+x", "{bin}/gh", "{bin}/curl"]).output()!
+    for (name, text) in files {
+        write_text("{dir}/{name}", text.copy())!
+    }
+    write_text("{dir}/script.sh", script)!
+    write_text("{dir}/calls", "")!
+    write_text("{dir}/output", "")!
+    let path = variable("PATH") ?? String()
+    var command = Command.new("bash").arg("{dir}/script.sh").dir(dir.copy()).env("PATH", "{bin}:{path}").env("FAKE", dir.copy())
+    command = command.env("REFUSED", refused).env("REFUSAL", refusal).env("GITHUB_OUTPUT", "{dir}/output").env("GITHUB_STEP_SUMMARY", "{dir}/summary")
+    command = command.env("GITHUB_REPOSITORY", "example/calcite").env("GITHUB_SHA", NEWER).env("GH_TOKEN", "none").env("EVENT", "schedule").env("REF_NAME", "main").env("BRANCH", "main")
+    for name in ["FORCE", "AUTO", "DEEP_RUN_ID", "INPUT_BRANCH", "INPUT_TAG", "WORKFLOW_RUN_ID", "WORKFLOW_RUN_BRANCH"] {
+        command = command.env(name, "")
+    }
+    let out = command.output()!
+    let said = "{out.text()}{out.error_text()}{read_text("{dir}/output")!!}"
+    let calls = read_text("{dir}/calls")!!.lines()
+    remove_dir_all(dir)!
+    return Ran { code: i64(out.status.code ?? -1), said: said, calls: calls }
+}
+
+/// The nightly's pick, where main has two commits since the last nightly that passed everything.
+fn pick(published: String, refused: String = "none", refusal: String = REFUSED) -> Ran {
+    var files = [
+        (String("releases"), #"[{"tag_name":"nightly-2026-01-01","draft":false,"prerelease":true,"published_at":"PUBLISHED"}]"#.replace("PUBLISHED", published)),
+        (String("commits_nightly-2026-01-01"), "\{\"sha\":\"{CURRENT}\"\}"),
+        (String("repos_ellipog_calx_releases"), String("[]")),
+        (String("contents_src_protocol_ids.calx"), String("pub fn game_version() -> str \{\n    return \"26.4.1\"\n\}\n")),
+        (String("actions_workflows_rig.yml_runs"), "\{\"workflow_runs\":[\{\"id\":20,\"head_sha\":\"{NEWER}\",\"created_at\":\"2026-01-03T00:00:00Z\"\},\{\"id\":10,\"head_sha\":\"{OLDER}\",\"created_at\":\"2026-01-02T00:00:00Z\"\}]\}"),
+        (String("actions_workflows_rig-deep.yml_runs"), String(#"{"workflow_runs":[{"id":21,"event":"workflow_run"},{"id":11,"event":"workflow_run"}]}"#)),
+    ].to_list()
+    for (rig, sha) in [(10, OLDER), (20, NEWER)] {
+        let deep = rig + 1
+        files.push(("compare_{CURRENT}...{sha}", String(#"{"status":"ahead"}"#)))
+        files.push(("commits_{sha}", String(#"{"commit":{"committer":{"date":"2026-01-02T00:00:00Z"}}}"#)))
+        files.push(("actions_runs_{rig}_jobs", "\{\"jobs\":[\{\"id\":{rig}1,\"name\":\"Plan\",\"conclusion\":\"success\"\},\{\"id\":{rig}2,\"name\":\"Rig gate\",\"conclusion\":\"success\"\}]\}"))
+        files.push(("actions_runs_{deep}_jobs", "\{\"jobs\":[\{\"id\":{deep}1,\"name\":\"Plan deep checks\",\"conclusion\":\"success\"\},\{\"id\":{deep}2,\"name\":\"Debug (ubuntu-latest 1/2)\",\"conclusion\":\"success\"\},\{\"id\":{deep}3,\"name\":\"Stack depth (1/4)\",\"conclusion\":\"success\"\}]\}"))
+        files.push(("log_{rig}1", "mode=full\ncalx-commit={CALX}\n"))
+        files.push(("log_{deep}1", "mode=full\ncalx-commit={CALX}\ntarget-sha={sha}\ntarget-branch=main\ntrigger-rig-run={rig}\n"))
+    }
+    return run(step("nightly.yml", "Pick the commit"), files, refused, refusal)
+}
+
+@test
+fn commit_from_before_a_workflow_change_is_still_built() {
+    let ran = pick("2026-01-01T04:00:00Z")
+    assert(ran.code == 0 and ran.said.contains("build=true\n") and ran.said.contains("\nsha={NEWER}\n"), ran.said)
+    // Its own branch has its workflow files while it's built, whatever happens to main's.
+    assert(ran.changes() == ["POST git/refs ref=refs/heads/workflow-files/main/{NEWER} sha={NEWER}"], ran.changes().join("\n"))
+    // A build that failed leaves the branch to the next one.
+    let again = pick("2026-01-01T04:00:00Z", String(NEWER), String("Reference already exists (HTTP 422)"))
+    assert(again.code == 0 and again.said.contains("\nsha={NEWER}\n"), again.said)
+}
+
+@test
+fn commit_github_refuses_leaves_its_turn_to_the_next() {
+    let ran = pick("2026-01-01T04:00:00Z", String(NEWER))
+    assert(ran.code == 0 and ran.said.contains("build=true\n") and ran.said.contains("\nsha={OLDER}\n"), ran.said)
+    let last = ran.changes()[1].copy()
+    assert(last == "POST git/refs ref=refs/heads/workflow-files/main/{OLDER} sha={OLDER}", last)
+    // Any other error isn't about the commit, so an older one doesn't take its place.
+    let failed = pick("2026-01-01T04:00:00Z", String(NEWER), String("Server Error (HTTP 500)"))
+    assert(failed.code == 1 and failed.said.contains("HTTP 500") and not failed.said.contains("build="), failed.said)
+}
+
+@test
+fn day_with_a_nightly_gets_no_other_and_no_branch() {
+    let ran = pick(Command.new("date").args(["-u", "+%FT%TZ"]).read()!)
+    assert(ran.code == 0 and ran.said.contains("build=false\n") and ran.said.contains("was already made"), ran.said)
+    assert(ran.changes().is_empty(), ran.changes().join("\n"))
+}
+
+@test
+fn each_version_of_the_workflow_files_is_kept() {
+    let script = step("keep-workflow-files.yml", "Make a branch at the commit")
+    let ran = run(script.copy(), [])
+    assert(ran.code == 0 and ran.calls == ["POST git/refs ref=refs/heads/workflow-files/main/{NEWER} sha={NEWER}"], ran.said)
+    let late = run(script.copy(), [], String(NEWER))
+    assert(late.code == 0 and late.said.contains("::notice::"), late.said)
+    let failed = run(script, [], String(NEWER), String("Server Error (HTTP 500)"))
+    assert(failed.code == 1 and failed.said.contains("HTTP 500"), failed.said)
+}
+
+@test
+fn release_deletes_the_files_kept_for_older_commits_only() {
+    let history = ##"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+git init -q calcite
+kept=""
+commit() {
+    git -C calcite -c user.name=test -c user.email=test@example.com commit -q --allow-empty -m "$1"
+    kept="$kept$1 $(git -C calcite rev-parse HEAD)
+"
+}
+commit oldest
+commit older
+commit released
+SHA=$(git -C calcite rev-parse HEAD)
+commit newer
+kept="${kept}unfetched eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+jq -Rn '[inputs | split(" ") | {ref: "refs/heads/workflow-files/main/\(.[0])", object: {sha: .[1]}}]' <<< "$kept" > "$FAKE/git_matching-refs_heads_workflow-files_main_"
+"##
+    let ran = run("{history}\n{step("nightly.yml", "Delete the workflow files kept for older commits")}", [])
+    assert(ran.code == 0, ran.said)
+    assert(ran.changes() == ["DELETE git/refs/heads/workflow-files/main/oldest", "DELETE git/refs/heads/workflow-files/main/older"], ran.changes().join("\n"))
+}
+
+/// Whether the end of an unsuccessful deep run starts main's nightly, after these runs of it.
+fn starts(runs: String) -> bool {
+    let files = [(String("actions_workflows_nightly.yml_runs"), "\{\"workflow_runs\":[{runs}]\}")].to_list()
+    let ran = run(step("rig-deep-retry.yml", "Start main's nightly if none has run since 03:00 UTC"), files)
+    assert(ran.code == 0, ran.said)
+    let day = Command.new("date").args(["-u", "-d", "3 hours ago", "+%F"]).read()!
+    assert(ran.calls[0].contains(" created=>={day}T03:00:00Z "), ran.calls[0])
+    if ran.changes().is_empty() { return false }
+    assert(ran.changes() == ["POST actions/workflows/nightly.yml/dispatches ref=main inputs[branch]=main inputs[auto]=true"], ran.changes().join("\n"))
+    return true
+}
+
+@test
+fn unsuccessful_deep_run_starts_the_nightly_once_a_day() {
+    // The runs are told apart by the title the workflow gives them.
+    assert(read_text(".github/workflows/nightly.yml")!!.contains("\nrun-name: nightly $\{\{ inputs.branch || "))
+    let failed = #"{"display_title":"nightly main","status":"completed","conclusion":"failure"}"#
+    let cancelled = #"{"display_title":"nightly main","status":"completed","conclusion":"cancelled"}"#
+    assert(starts(""))
+    assert(not starts(#"{"display_title":"nightly main","status":"queued","conclusion":null}"#))
+    assert(not starts(#"{"display_title":"nightly main","status":"completed","conclusion":"success"}"#))
+    // A maintenance branch's nightly isn't main's.
+    assert(starts(#"{"display_title":"nightly 26.3","status":"completed","conclusion":"success"}"#))
+    // A failed one is tried again, but not all day. One that another replaced as it waited is no try.
+    assert(starts("{failed},{failed},{cancelled}"))
+    assert(not starts("{failed},{failed},{failed}"))
+}

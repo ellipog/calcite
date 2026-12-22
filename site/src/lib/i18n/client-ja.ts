@@ -117,6 +117,8 @@ export const CLIENT_JA: ClientDict = {
 		menu: 'メニュー',
 		close: '閉じる',
 		language: '言語',
+		chooseLanguage: '言語を選択',
+		suggestedLanguage: 'おすすめ',
 	},
 	code: {
 		copy: 'コピー',

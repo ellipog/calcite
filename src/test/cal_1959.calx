@@ -188,6 +188,27 @@ fn pump_net(net: Net, server: mut Network, now: u64, timeout_ms: i64) {
     }
 }
 
+// The network handled until the server's saves are written. The limit is only for a server that
+// hangs: a busy machine can take seconds, and a poll ends early each time something wakes it.
+fn wait_saved(net: Net, server: mut Network, now: u64, what: str) {
+    let start = unsafe { Instant.now() }
+    while server.saves_away() > 0 {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "{what} did not settle: {server.saves_away()} saves away")
+        pump_net(net, mut server, now, 10)
+    }
+}
+
+// As `wait_saved`, once the server's halted, until its connections are closed and its journal is
+// gone too.
+fn wait_closed(net: Net, server: mut Network, now: u64) {
+    let start = unsafe { Instant.now() }
+    while server.saves_away() > 0 or server.closing() > 0 {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the server did not close: {server.saves_away()} saves away, {server.closing()} closing")
+        pump_net(net, mut server, now, 10)
+        server.settle_journal()
+    }
+}
+
 fn tick_server(net: Net, server: mut Network, now: mut u64) {
     now += 50000000u64
     server.set_clock(unsafe { Timestamp.now() })
@@ -216,14 +237,12 @@ fn join_client(net: Net, server: mut Network, port: u16, name: String, now: mut 
     tick_server(net, mut server, mut now)
     pump_net(net, mut server, now, 10)
     net.write(client, encode_packet(ServerboundFinishConfiguration {}, State.Configuration))
-    for _ in 0..10 {
+    let start = unsafe { Instant.now() }
+    while not server.player_names().contains(name) {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "{name} did not join in time")
         pump_net(net, mut server, now, 5)
         tick_server(net, mut server, mut now)
-        if server.player_names().contains(name) {
-            break
-        }
     }
-    assert(server.player_names().contains(name), "{name} did not join in time")
     return client
 }
 
@@ -367,10 +386,9 @@ fn test_saving_gate_context_fifo_wait_player() {
     let Tag.Int(score3) = loaded3["Score"] else panic("missing Score after gate wait")
     assert(score3 == 88, "expected Score=88 after gate wait, got {score3}")
     cjobs.close()
-    for _ in 0..200 {
-        if cjobs.closing() == 0 {
-            break
-        }
+    let start = unsafe { Instant.now() }
+    while cjobs.closing() > 0 {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the chunk jobs did not close")
         net.poll(5, mut events)
         _ = cjobs.take_done()
     }
@@ -411,13 +429,7 @@ fn test_player_data_network_read_after_write() {
     assert(server.player_game_mode_id(String("Bob")) == some(0), "Bob must start in survival mode")
     server.command(String("save-all"))
     tick_server(net, mut server, mut now)
-    for _ in 0..200 {
-        if server.saves_away() == 0 {
-            break
-        }
-        pump_net(net, mut server, now, 10)
-    }
-    assert(server.saves_away() == 0, "initial survival save did not settle")
+    wait_saved(net, mut server, now, "initial survival save")
 
     // Now switch Bob to Creative (1) and move Bob to x=8.5, hold saves, and disconnect so Bob's
     // updated playerdata and leave_game stats saves stay in flight while stale Survival/x=0.5 remains on disk.
@@ -466,25 +478,13 @@ fn test_player_data_network_read_after_write() {
         pump_net(net, mut server, now, 2)
     }
     tick_server(net, mut server, mut now)
-    for _ in 0..200 {
-        if server.saves_away() == 0 {
-            break
-        }
-        pump_net(net, mut server, now, 10)
-    }
-    assert(server.saves_away() == 0, "second disconnect save did not settle")
+    wait_saved(net, mut server, now, "second disconnect save")
     let bob_stats2 = stats_reader.load(stats_reader.file(bob_id.to_string()), mut lines) ?? panic("Bob's stats missing after second disconnect")
     assert(json_leave_game(bob_stats2.copy()) == some(String("2")), "reconnected Bob did not load leave_game=1 into live stats (expected leave_game=2 after second disconnect): {bob_stats2}")
 
     net.close(carol_conn)
     server.halt()
-    for _ in 0..500 {
-        if server.saves_away() == 0 and server.closing() == 0 {
-            break
-        }
-        pump_net(net, mut server, now, 10)
-        server.settle_journal()
-    }
+    wait_closed(net, mut server, now)
     cleanup_dir(base)
 }
 
@@ -601,26 +601,14 @@ fn test_legacy_stats_migration_waits_for_other_uuid_save() {
         pump_net(net, mut server, now, 2)
     }
     tick_server(net, mut server, mut now)
-    for _ in 0..200 {
-        if server.saves_away() == 0 {
-            break
-        }
-        pump_net(net, mut server, now, 10)
-    }
-    assert(server.saves_away() == 0, "UUID B disconnect save did not settle")
+    wait_saved(net, mut server, now, "UUID B disconnect save")
     assert(not exists(legacy_path), "legacy alex.json must not exist after UUID B disconnect")
     let migrated = stats_files.load(stats_files.file(uuid_b.to_string()), mut lines) ?? panic("UUID B migrated stats missing")
     assert(json_leave_game(migrated.copy()) == some(String("10")), "UUID B migrated stale alex.json instead of awaiting UUID A's leave_game=9: {migrated}")
 
     net.close(carol_conn)
     server.halt()
-    for _ in 0..500 {
-        if server.saves_away() == 0 and server.closing() == 0 {
-            break
-        }
-        pump_net(net, mut server, now, 10)
-        server.settle_journal()
-    }
+    wait_closed(net, mut server, now)
     cleanup_dir(base)
 }
 
