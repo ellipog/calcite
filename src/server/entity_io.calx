@@ -76,7 +76,9 @@ pub enum Ask {
     /// Writes only what is already durable-ready under `Gate`, then sends whether writes succeeded.
     FlushReady(Sender<bool>)
     /// Waits until `durable >= seq` (or immediately if ungated), writes ready entries, then sends status.
-    FlushAt(u64, Sender<bool>)
+    /// With the flag, also waits for each write that replaced one of `seq` or before and is held for a
+    /// later batch, rather than saying no for it (CAL-2862).
+    FlushAt(u64, bool, Sender<bool>)
     /// As `Flush`, then each region file open forced to the disk before status is sent back (CAL-1130).
     Sync(Sender<bool>)
     /// What it holds to write written and the files closed, then `true` sent back, and nothing
@@ -441,7 +443,7 @@ pub struct EntityIoState {
     failed_writes: Set<i64> = Set<i64>()
     sync_failed: bool = false
     wal_failed: bool = false
-    waiting_flushes: List<(u64, Sender<bool>)> = List<(u64, Sender<bool>)>()
+    waiting_flushes: List<(u64, bool, Sender<bool>)> = List<(u64, bool, Sender<bool>)>()
     sealed: bool = false
     inbox: Deque<Ask> = Deque<Ask>()
     pub inbox_reads: usize = 0
@@ -812,6 +814,25 @@ impl EntityIoState {
         return true
     }
 
+    // Whether a write that replaced one of batch `seq` or before is held for a batch that failed, or for
+    // one after it, so no later batch lets it out.
+    fn held_by_failed(self, seq: u64) -> bool {
+        if self.gate_failed_from == 0 { return false }
+        for w in self.writes.list {
+            if w.earliest_need <= seq and w.need >= self.gate_failed_from { return true }
+        }
+        return false
+    }
+
+    // Whether a `FlushAt` of `seq` can't be answered yet. With `replaced`, one whose write was replaced
+    // by one held for a later batch waits for that batch: the rescue journal's prune is then late, where
+    // a no would have it skipped till the full save after (CAL-2862).
+    fn flush_waits(self, seq: u64, replaced: bool) -> bool {
+        if not self.gated { return false }
+        if seq > self.durable { return true }
+        return replaced and not self.probe_covers_writes(seq) and not self.held_by_failed(seq)
+    }
+
     fn seal_good(self) -> bool {
         return self.base_good() and (not self.gated or (self.gate_failed_from == 0 and self.writes.is_empty()))
     }
@@ -921,7 +942,7 @@ impl EntityIoState {
                 var reply = to
                 reply.send(base_good)
             },
-            Ask.FlushAt(seq, to) => {
+            Ask.FlushAt(seq, _, to) => {
                 var reply = to
                 let allowed = not self.gated or (seq <= self.durable and (self.gate_failed_from == 0 or seq < self.gate_failed_from))
                 reply.send(base_good and allowed and self.probe_covers_writes(seq))
@@ -1269,7 +1290,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
         Ask.Seal(to) => {
             _ = s.write_all()
             let base_good = s.base_good()
-            while let (need, wto) = s.waiting_flushes.pop() {
+            while let (need, _, wto) = s.waiting_flushes.pop() {
                 var wreply = wto
                 let allowed = not s.gated or (need <= s.durable and (s.gate_failed_from == 0 or need < s.gate_failed_from))
                 wreply.send(base_good and allowed and s.probe_covers_writes(need))
@@ -1326,17 +1347,17 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             var reply = to
             reply.send(wrote and s.base_good())
         },
-        Ask.FlushAt(seq, to) => {
+        Ask.FlushAt(seq, replaced, to) => {
             if s.gated and s.gate_failed_from > 0 and seq >= s.gate_failed_from {
                 var reply = to
                 reply.send(false)
-            } else if not s.gated or s.durable >= seq {
+            } else if not s.flush_waits(seq, replaced) {
                 let wrote = s.write_all()
                 s.sync_instance()
                 var reply = to
                 reply.send(wrote and s.base_good() and s.probe_covers_writes(seq))
             } else {
-                s.waiting_flushes.push((seq, to))
+                s.waiting_flushes.push((seq, replaced, to))
             }
         },
         Ask.Sync(to) => {
@@ -1503,8 +1524,8 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             s.durable = durable_after(s.durable, s.gate_failed_from, seq)
             if not s.waiting_flushes.is_empty() {
                 var any_ready = false
-                for (need, _) in s.waiting_flushes {
-                    if need <= s.durable {
+                for (need, replaced, _) in s.waiting_flushes {
+                    if not s.flush_waits(need, replaced) {
                         any_ready = true
                         break
                     }
@@ -1513,13 +1534,13 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                     let wrote = s.write_all()
                     s.sync_instance()
                     let good = wrote and s.base_good()
-                    var still = List<(u64, Sender<bool>)>()
-                    while let (need, wto) = s.waiting_flushes.pop() {
-                        if need <= s.durable {
+                    var still = List<(u64, bool, Sender<bool>)>()
+                    while let (need, replaced, wto) = s.waiting_flushes.pop() {
+                        if not s.flush_waits(need, replaced) {
                             var wreply = wto
                             wreply.send(good and s.probe_covers_writes(need))
                         } else {
-                            still.push((need, wto))
+                            still.push((need, replaced, wto))
                         }
                     }
                     still.reverse()
@@ -1534,13 +1555,13 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 s.gate_failed_from = seq
             }
             if not s.waiting_flushes.is_empty() and s.gate_failed_from > 0 {
-                var still = List<(u64, Sender<bool>)>()
-                while let (need, wto) = s.waiting_flushes.pop() {
-                    if need >= s.gate_failed_from {
+                var still = List<(u64, bool, Sender<bool>)>()
+                while let (need, replaced, wto) = s.waiting_flushes.pop() {
+                    if need >= s.gate_failed_from or s.held_by_failed(need) {
                         var wreply = wto
                         wreply.send(false)
                     } else {
-                        still.push((need, wto))
+                        still.push((need, replaced, wto))
                     }
                 }
                 still.reverse()
@@ -1587,7 +1608,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
         Ask.Close => {
             let wrote = s.write_all_on_close()
             let good = wrote and s.base_good()
-            while let (need, wto) = s.waiting_flushes.pop() {
+            while let (need, _, wto) = s.waiting_flushes.pop() {
                 var wreply = wto
                 let allowed = not s.gated or (need <= s.durable and (s.gate_failed_from == 0 or need < s.gate_failed_from))
                 wreply.send(good and allowed)
@@ -2107,7 +2128,20 @@ impl EntityJobs {
             return none
         }
         let reply = Receiver<bool>()
-        self.to_asks.send(Ask.FlushAt(seq, reply.sender()))
+        self.to_asks.send(Ask.FlushAt(seq, false, reply.sender()))
+        return some(reply)
+    }
+
+    /// `flush_probe_at` for the rescue journal's prune: where a write covered by this sequence was
+    /// replaced by one held for a later batch, the thread answers once that one's written too, or
+    /// that it can't be where the later batch failed (CAL-2862).
+    pub fn prune_probe_at(mut self, seq: u64) -> Receiver<bool>? {
+        self.flush_write_group()
+        if self.storage != none {
+            return none
+        }
+        let reply = Receiver<bool>()
+        self.to_asks.send(Ask.FlushAt(seq, true, reply.sender()))
         return some(reply)
     }
 
