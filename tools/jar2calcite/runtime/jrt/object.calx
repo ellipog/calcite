@@ -1,7 +1,7 @@
 module jrt.object
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{BOOLEAN, DOUBLE, FLOAT, INTEGER, LONG}
+import jrt.classes.{BOOLEAN, DOUBLE, FLOAT, INTEGER, LONG, STRING}
 import jrt.data.{Data}
 import jrt.table.{Table}
 import jrt.vm.{Vm}
@@ -37,12 +37,32 @@ pub fn get_class(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return vm.class_object(class)
 }
 
+/// About what it takes of the stack each time the library comes back to one of these three. A list
+/// that's in itself does without end, and Java throws a `StackOverflowError`.
+const AGAIN: u32 = 512
+
 /// `Objects.hashCode(o)`: 0 for null, or what its class says.
 pub fn hash_of(vm: mut Vm, o: Ref) -> i32 ! Thrown {
     if o == NULL {
         return 0
     }
-    return try (vm.hooks.hash_code)(mut vm, o)
+    // No plugin has a `String` of its own, so those take no hook. Most keys are one.
+    if vm.class_at(o) == STRING {
+        if let Text(s) = vm.objects[o.page()].value[o.slot()].data {
+            return s.hash()
+        }
+    }
+    let deep = (try vm.deeper(AGAIN)) - AGAIN
+    match (vm.hooks.hash_code)(mut vm, o) {
+        ok(h) => {
+            vm.back(deep)
+            return h
+        },
+        err(e) => {
+            vm.back(deep)
+            fail e
+        },
+    }
 }
 
 /// `Objects.equals(a, b)`.
@@ -53,7 +73,25 @@ pub fn same(vm: mut Vm, a: Ref, b: Ref) -> bool ! Thrown {
     if a == NULL or b == NULL {
         return false
     }
-    return (try (vm.hooks.equals)(mut vm, a, b)) != 0
+    if vm.class_at(a) == STRING {
+        if let Text(x) = vm.objects[a.page()].value[a.slot()].data {
+            if let Text(y) = vm.objects[b.page()].value[b.slot()].data {
+                return vm.class_at(b) == STRING and x.is_like(y)
+            }
+        }
+        return false
+    }
+    let deep = (try vm.deeper(AGAIN)) - AGAIN
+    match (vm.hooks.equals)(mut vm, a, b) {
+        ok(is_equal) => {
+            vm.back(deep)
+            return is_equal != 0
+        },
+        err(e) => {
+            vm.back(deep)
+            fail e
+        },
+    }
 }
 
 /// `String.valueOf(o)` as Calx text. A `toString` that gives null is `null`, as Java joins it.
@@ -61,8 +99,17 @@ pub fn text_of(vm: mut Vm, o: Ref) -> String ! Thrown {
     if o == NULL {
         return "null"
     }
-    let shown = try (vm.hooks.to_string)(mut vm, o)
-    return if shown == NULL { "null" } else { try vm.text(shown) }
+    let deep = (try vm.deeper(AGAIN)) - AGAIN
+    match (vm.hooks.to_string)(mut vm, o) {
+        ok(shown) => {
+            vm.back(deep)
+            return if shown == NULL { "null" } else { try vm.text(shown) }
+        },
+        err(e) => {
+            vm.back(deep)
+            fail e
+        },
+    }
 }
 
 /// Where a `Map.Entry` of the library's keeps its key and its value.
@@ -74,17 +121,17 @@ pub const ENTRY_VALUE: usize = 1
 
 /// The one box of `class` for `v`, the number `at` of the `count` it shares.
 pub fn shared_box(vm: mut Vm, class: i32, at: usize, count: usize, v: i64) -> Ref {
-    let holder = usize(vm.single(class).id)
-    if let Refs(boxes) = vm.objects[holder].data {
+    let holder = vm.single(class)
+    if let Refs(boxes) = vm.objects[holder.page()].value[holder.slot()].data {
         if boxes[at] != NULL {
             return boxes[at]
         }
     } else {
-        vm.objects[holder].data = Data.Refs([NULL; count])
+        vm.set_data(holder, Data.Refs([NULL; count]))
     }
     let o = vm.new_object(class)
     vm.put_l(o, 0, v)
-    if let Refs(boxes) = mut vm.objects[holder].data {
+    if let Refs(boxes) = mut vm.objects[holder.page()].value[holder.slot()].data {
         boxes[at] = o
     }
     return o
@@ -138,20 +185,20 @@ pub fn find_key(vm: mut Vm, o: Ref, key: Ref) -> i32 ! Thrown {
 
 /// `find_key`, for a key whose `hashCode` is known.
 pub fn find_hashed(vm: mut Vm, o: Ref, key: Ref, hash: i32) -> i32 ! Thrown {
-    let at = usize(o.id)
+    let at = o
     var node = -1
-    if let Table(t) = vm.objects[at].data {
+    if let Table(t) = vm.objects[at.page()].value[at.slot()].data {
         node = t.first(hash)
     }
     while node >= 0 {
         var there = NULL
-        if let Table(t) = vm.objects[at].data {
+        if let Table(t) = vm.objects[at.page()].value[at.slot()].data {
             there = t.key(node)
         }
         if try same(mut vm, key, there) {
             return node
         }
-        if let Table(t) = vm.objects[at].data {
+        if let Table(t) = vm.objects[at.page()].value[at.slot()].data {
             node = t.next_same(node)
         }
     }
@@ -161,7 +208,7 @@ pub fn find_hashed(vm: mut Vm, o: Ref, key: Ref, hash: i32) -> i32 ! Thrown {
 /// Gives a key that's there another value. The plugin's `Map.Entry` for it sees it too.
 pub fn table_set(vm: mut Vm, o: Ref, node: i32, value: Ref) {
     var entry = NULL
-    if let Table(t) = mut vm.objects[usize(o.id)].data {
+    if let Table(t) = mut vm.objects[o.page()].value[o.slot()].data {
         t.set_value(node, value)
         entry = t.entry(node)
     }
@@ -174,7 +221,7 @@ pub fn table_set(vm: mut Vm, o: Ref, node: i32, value: Ref) {
 pub fn table_get(vm: mut Vm, o: Ref, key: Ref) -> Ref ! Thrown {
     try vm.not_null(o)
     let node = try find_key(mut vm, o, key)
-    if let Table(t) = vm.objects[usize(o.id)].data {
+    if let Table(t) = vm.objects[o.page()].value[o.slot()].data {
         return t.value(node)
     }
     return NULL
@@ -187,13 +234,14 @@ pub fn table_put(vm: mut Vm, o: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
     let node = try find_hashed(mut vm, o, key, hash)
     if node >= 0 {
         var before = NULL
-        if let Table(t) = vm.objects[usize(o.id)].data {
+        if let Table(t) = vm.objects[o.page()].value[o.slot()].data {
             before = t.value(node)
         }
         table_set(mut vm, o, node, value)
         return before
     }
-    if let Table(t) = mut vm.objects[usize(o.id)].data {
+    try vm.table_room(o)
+    if let Table(t) = mut vm.objects[o.page()].value[o.slot()].data {
         _ = t.insert(hash, key, value, false)
     }
     return NULL
@@ -205,7 +253,7 @@ pub fn table_remove(vm: mut Vm, o: Ref, key: Ref) -> Ref ! Thrown {
     let node = try find_key(mut vm, o, key)
     var before = NULL
     if node >= 0 {
-        if let Table(t) = mut vm.objects[usize(o.id)].data {
+        if let Table(t) = mut vm.objects[o.page()].value[o.slot()].data {
             before = t.value(node)
             t.remove(node)
         }
@@ -217,7 +265,7 @@ pub fn table_remove(vm: mut Vm, o: Ref, key: Ref) -> Ref ! Thrown {
 pub fn table_entries(vm: Vm, o: Ref) -> List<(Ref, Ref)> ! Thrown {
     try vm.not_null(o)
     var out: List<(Ref, Ref)> = []
-    if let Table(t) = vm.objects[usize(o.id)].data {
+    if let Table(t) = vm.objects[o.page()].value[o.slot()].data {
         var node = t.start()
         while node >= 0 {
             out.push((t.key(node), t.value(node)))
