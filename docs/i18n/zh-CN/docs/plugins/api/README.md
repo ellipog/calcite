@@ -7,7 +7,7 @@ description: calcite_v1 插件 ABI，由唯一定义 plugins/api/v1/calcite_v1.t
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-版本 1.7，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
+版本 1.8，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
 
 Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v1_bind` 的宿主表调用，WASM 插件从 `calcite_v1` 模块导入相同的函数。参数仅为普通 C 和 WASM 值：整数、浮点数、64 位句柄、上下文令牌，以及指向插件自身内存的指针与长度对。
 
@@ -56,6 +56,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | [异步 I/O](async.md) | 在刻主流程之外执行的 I/O。完成结果作为已记录的输入进入刻，因此 `--replay` 无需外部环境就能重现（D21）。 |
 | [协议和连接](net.md) | 原始数据包、握手、自定义负载通道、配置任务、注册表重映射和登录判定。原始数据包函数与特定协议版本绑定。 |
 | [管理 RPC](rpc.md) | 插件为管理服务器的 JSON-RPC API 添加的方法，供管理客户端调用。 |
+| [资源包](resource_pack.md) | 插件在服务器运行时发布的资源包，以及玩家下载每个资源包的地址。 |
 | [事件](events.md) | 所有事件及其作用域和字段。 |
 | [提供器](providers.md) | 所有可替换的游戏系统及其操作。 |
 | [类型](types.md) | 枚举及批量记录的布局。 |
@@ -140,6 +141,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `services` | 9 | 1.0 | 由一个插件导出、供其他插件调用的服务，可跨原生和 WASM 插件使用。 |
 | `plugin_events` | 10 | 1.0 | 由一个插件定义和触发、供其他插件订阅的事件。支持原生和 WebAssembly 插件；其他运行时的插件不支持。 |
 | `management_rpc` | 11 | 1.0 | 插件添加到管理服务器 JSON-RPC API 的方法。 |
+| `resource_packs` | 12 | 1.8 | 插件在服务器运行时发布的资源包，玩家从服务器自己的端口或运营者设置的地址下载。 |
 
 ## 能力 {#capabilities}
 

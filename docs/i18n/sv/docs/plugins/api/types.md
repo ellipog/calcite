@@ -231,6 +231,17 @@ Vad en asynkron filåtgärd gör, i pluginens egen mapp.
 | `delete` | 3 | Tar bort filen. |
 | `list` | 4 | Listar en mapps namn, ett per rad. |
 
+### PackSource
+
+Vad `resource_pack_publish` gör paketet av.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `file` | 0 | En färdig zip under `plugins/<id>/files/`, som serveras precis som den är. |
+| `folder` | 1 | En mapp under `plugins/<id>/files/`, som Calcite zippar. Namn som börjar med en punkt utelämnas. |
+| `zip` | 2 | En färdig zips byte, som serveras precis som de är. |
+| `entries` | 3 | Filer som Calcite zippar: en namnlös NBT-compound från varje sökväg i paketet, till exempel `assets/minecraft/lang/en_us.json`, till dess innehåll som en bytearray. |
+
 ### SocketKind
 
 Typerna av asynkrona socketar.

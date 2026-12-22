@@ -1,7 +1,7 @@
 /// What a hot restart carries of the plugins' services to the new process (CAL-909, CAL-1570):
 /// the session records, the tasks as the last barrier settled them, the mail, kept for a
-/// target that's away, sent and not yet routed, or routed and not yet delivered, and the
-/// packet-only objects with who sees them. Saved records aren't among them, as the freeze saves
+/// target that's away, sent and not yet routed, or routed and not yet delivered, the
+/// packet-only objects with who sees them, and the published resource packs. Saved records aren't among them, as the freeze saves
 /// them beside the world.
 ///
 /// It goes in the handoff's blob as one byte array, which starts with its own `VERSION`, so what
@@ -11,6 +11,7 @@ module plugin.carry
 import java.uuid.{Uuid}
 import plugin.services.{Delivery, Firing, Follows, Message, Place, PostSnapshot, Scheduled, SchedulerSnapshot, Target}
 import plugin.abi_v1.{VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VIRTUAL_KIND_WORLD_BORDER}
+import plugin.packs.{Pack, carried_pack_problem}
 import plugin.storage.{Owner, SessionRecord}
 import plugin.virtual.{EidPool, FAKE_FIRST, FAKE_LAST, Live, MAX_ENTITY_BYTES, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_SPEC, MAX_TOTAL_BYTES, carried_bytes, read_carried_entity_spec, read_carried_spec, read_spec, write_entity_spec, write_spec}
 import plugin.virtual_hud.{hud_kind}
@@ -23,7 +24,8 @@ import std.nbt.{Tag, encode_any}
 /// before it. Version 3 adds the packet-only objects and version 4 the fake entities, with the
 /// pool their network IDs come from. Version 5 adds virtual HUD objects. Version 6 adds cameras
 /// to the entity section and appends the client-only borders. Version 7 adds chunk handles.
-pub const VERSION: u8 = 7
+/// Version 8 adds published resource packs.
+pub const VERSION: u8 = 8
 pub const MAX_CHUNK_HANDLES: usize = 1 << 20
 
 // The most of anything one list or byte array may hold, past what the bytes left already bound.
@@ -52,6 +54,10 @@ pub struct Carried {
     /// The fake entities' network IDs the table has given.
     pub virtual_eids: EidPool = EidPool {}
     pub chunks: List<(String, i32, i32)> = []
+    /// The folder this run's copies of published resource packs are in, which the new process
+    /// takes over, and the packs, each with its plugin, its name and its copy's name there.
+    pub pack_run: String = String()
+    pub packs: List<(String, String, Pack)> = []
     /// What decoding let go of the objects as over a limit, with the players who were shown it:
     /// never written, as their clients are sent the real blocks.
     pub trimmed: List<(u64, Live)> = []
@@ -70,6 +76,7 @@ impl Carried {
 
     // The version its bytes need: the oldest that holds all of it.
     fn version(self) -> u8 {
+        if not self.packs.is_empty() { return 8 }
         if not self.chunks.is_empty() { return 7 }
         var entities = self.virtual_eids != EidPool()
         var hud = false
@@ -242,6 +249,18 @@ impl Carried {
                 w.raw_string(world)
                 w.i32(x)
                 w.i32(z)
+            }
+        }
+        if version >= 8 {
+            w.raw_string(self.pack_run)
+            w.count(self.packs.len())
+            for (plugin, name, pack) in self.packs {
+                w.raw_string(plugin)
+                w.raw_string(name)
+                w.raw_string(pack.sha1)
+                w.i64(i64.wrap(pack.size))
+                w.raw_string(pack.file_name)
+                w.raw_string(pack.file)
             }
         }
         return w.into_bytes()
@@ -489,6 +508,20 @@ impl Carried {
                 if seen.contains(location) { fail DecodeError { message: "duplicate carried chunk" } }
                 seen.insert(location.copy())
                 carried.chunks.push(location)
+            }
+        }
+        if version >= 8 {
+            carried.pack_run = try r.raw_string(MOST_TEXT)
+            let count = try r.count(MOST)
+            for _ in 0..count {
+                let plugin = try r.raw_string(MOST_TEXT)
+                let name = try r.raw_string(MOST_TEXT)
+                let hash = try r.raw_string(MOST_TEXT)
+                let size = u64.wrap(try r.i64())
+                let file_name = try r.raw_string(MOST_TEXT)
+                let pack = Pack { sha1: hash, size: size, file_name: file_name, file: try r.raw_string(MOST_TEXT) }
+                if let problem = carried_pack_problem(carried.pack_run, name, pack) { fail DecodeError { message: problem } }
+                carried.packs.push((plugin, name, pack))
             }
         }
         if r.left() != 0 {

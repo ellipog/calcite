@@ -12,6 +12,7 @@
 // - Config (`@config`), text, senders and command input (`@command`), events (`@on`), the
 //   plugin's random stream and tick clock, tasks (`@every`, `@task`), messages (`@message`) and
 //   async I/O (HTTP, files, SQLite, sockets), whose results the host records for `--replay`.
+// - Resource packs a plugin publishes for players to download.
 module kit
 
 import abi
@@ -19,7 +20,7 @@ import calcite.{
     AbiError, AsyncOp, BlockPos, CALL_KIND_COMMAND, Chunk, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL,
     DATA_OWNER_PLAYER, DATA_OWNER_WORLD, Entity, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ,
     FILE_OP_WRITE, GlobalCtx, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER,
-    NetCtx, Player, RegionCtx, SOCKET_KIND_TCP, Service, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
+    NetCtx, PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, PACK_SOURCE_ZIP, Player, RegionCtx, SOCKET_KIND_TCP, Service, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
     STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, VirtualObject,
     TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task, Uuid, Vec3, World, WorldgenCtx,
 }
@@ -1752,6 +1753,10 @@ pub struct IoResult {
     pub data: List<u8> = List<u8>()
     /// A query's rows.
     pub rows: List<List<SqlValue>> = List<List<SqlValue>>()
+    /// The pack a `publish_pack` put up.
+    pub pack: PublishedPack? = none
+    /// The name a `publish_pack` gave its pack, whether it's up or failed.
+    pub pack_name: String = String()
     /// Why it failed.
     pub error: String = String()
 }
@@ -1768,6 +1773,10 @@ impl IoResult {
         r.ok = (try field(m, ["ok"])) ?? false
         r.status = (try field(m, ["status"])) ?? 0
         r.error = (try str_field(m, ["error"])) ?? String()
+        r.pack_name = (try str_field(m, ["name"])) ?? String()
+        if let sha1 = try str_field(m, ["sha1"]) {
+            r.pack = some(PublishedPack { sha1: sha1, size: (try field(m, ["size"])) ?? 0, path: (try str_field(m, ["path"])) ?? String() })
+        }
         if let b = m.find(String("body")) {
             r.data = try bytes_of(b)
         }
@@ -1850,6 +1859,85 @@ pub fn socket<C: TickCtx>(c: C, kind: Socket, address: String, callback: u32) ->
     var out: u64 = 0
     _ = try checked(abi.async_socket(c.tick_token(), code, address, callback, mut out))
     return AsyncOp { raw: out }
+}
+
+/// What a resource pack is made of. Paths are under `plugins/<id>/files/`.
+pub enum PackSource {
+    /// A finished zip there.
+    File(String)
+    /// A folder there, which the server zips. Names that start with a dot are left out.
+    Folder(String)
+    /// A finished zip's bytes, served exactly as they are.
+    Zip(List<u8>)
+    /// Files by their path in the pack, such as `pack.mcmeta`, which the server zips.
+    Files(List<(String, List<u8>)>)
+}
+
+/// A pack that has just been put up: its SHA-1, which a client is told with its address, its size,
+/// and the path its address ends in.
+pub struct PublishedPack {
+    pub sha1: String
+    pub size: i64
+    pub path: String
+}
+
+/// A pack the plugin has up, as `packs` lists it.
+pub struct PackInfo {
+    pub name: String
+    pub sha1: String
+    pub file_name: String
+    pub size: i64
+}
+
+/// Puts a resource pack up for players to download, as `name`, in place of the one the plugin had by
+/// that name. It's read, zipped and checked off the tick, and `callback` runs once it's up or has
+/// failed, with the pack and its name in its result. `file_name` is what a browser saves it as,
+/// `<name>.zip` where it's empty. No player is offered it: `resource_pack_url` gives a player's
+/// address for it.
+pub fn publish_pack<C: TickCtx>(c: C, name: String, source: PackSource, callback: u32, file_name: String = "") -> AsyncOp ! AbiError {
+    let (code, data) = match source {
+        PackSource.File(path) => (PACK_SOURCE_FILE, path.to_bytes()),
+        PackSource.Folder(path) => (PACK_SOURCE_FOLDER, path.to_bytes()),
+        PackSource.Zip(bytes) => (PACK_SOURCE_ZIP, bytes.copy()),
+        PackSource.Files(files) => (PACK_SOURCE_ENTRIES, pack_files(files)),
+    }
+    var out: u64 = 0
+    _ = try checked(abi.resource_pack_publish(c.tick_token(), name, code, data, file_name, callback, mut out))
+    return AsyncOp { raw: out }
+}
+
+fn pack_files(files: List<(String, List<u8>)>) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    for (path, bytes) in files {
+        var raw = List<i8>()
+        raw.reserve(bytes.len())
+        for b in bytes { raw.push(i8.wrap(b)) }
+        m.insert(path.copy(), Tag.ByteArray(raw))
+    }
+    return to_bytes(Tag.Compound(m))
+}
+
+/// The packs the plugin has up, by name.
+pub fn packs<C: TickCtx>(c: C) -> List<PackInfo> ! AbiError {
+    var out = List<u8>()
+    _ = try checked(abi.resource_pack_list(c.tick_token(), mut out))
+    return match read_packs(out) {
+        ok(list) => list,
+        err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
+    }
+}
+
+fn read_packs(bytes: List<u8>) -> List<PackInfo> ! String {
+    let rows = match from_bytes(bytes) {
+        ok(Tag.List(l)) => l,
+        _ => fail "the packs aren't a list",
+    }
+    var out = List<PackInfo>()
+    for row in rows {
+        let m = try compound(row)
+        out.push(PackInfo { name: try str_required(m, ["name"]), sha1: try str_required(m, ["sha1"]), file_name: try str_required(m, ["file_name"]), size: (try field(m, ["size"])) ?? 0 })
+    }
+    return out
 }
 
 /// One message from a live UDP listener. The peer is a short-lived route
