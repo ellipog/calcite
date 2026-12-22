@@ -458,7 +458,7 @@ import world.advancements.{Advancements, DisplayInfo, Listener, PlayerAdvancemen
 import world.recipes.{RecipeBook, Recipes, Stonecutting, registered_stations}
 import world.sources.{hook_placed, lectern_page, plate_signal, take_lectern_book, turn_lectern_page}
 import world.spawners.{SpawnerPlayer, SpawnerView, Spawners, patrol_offset, trader_id}
-import world.structure_mobs.{BRAIN_READ, CHANGED_AS_DEFINED, LIVE_GROUP, LIVE_MADE, LIVE_PASSENGERS, LIVE_RANDOM, LiveMobs, SEEDED_UUID, made_on, made_on_named, with_registry_structure_tags}
+import world.structure_mobs.{BRAIN_READ, CHANGED_AS_DEFINED, LIVE_GROUP, LIVE_MADE, LIVE_PASSENGERS, LIVE_RANDOM, LiveMobs, SEEDED_UUID, load_logged, made_on, made_on_named, skipped_entity, with_registry_structure_tags}
 import world.spawn.{BORDER_HALF, Candidate, DEFAULT_RESPAWN_RADIUS, SpawnSearch, candidate_count, fits, fixup_height, search_radius}
 import world.stats.{PlayerStats, stat_ids}
 
@@ -137105,6 +137105,8 @@ impl Network {
         let heard = self.levels[d].take_heard()
         var sent = 0usize
         var k = 0usize
+        // What their fields' reading reports goes to one collector, the placement's (CAL-2622).
+        let began = self.begin_reading()
         // A mob made whole with what its finalizing made with it, gathered till they're all
         // there, `add_live_group` (CAL-1301).
         var group = List<(JavaHashMap<String, Tag>, bool)>()
@@ -137118,6 +137120,7 @@ impl Network {
             }
             let Tag.Compound(data) = tag else continue
             if not data.contains("id") {
+                self.logs.push(skipped_entity(String("[invalid]")))
                 continue
             }
             if made_whole and data.contains(LIVE_MADE) {
@@ -137138,12 +137141,18 @@ impl Network {
             }
             self.add_live_group(d, group.copy())
             group.clear()
-            let Tag.Str(name) = data["id"].copy() else continue
-            var lines = List<Entry>()
+            let Tag.Str(name) = data["id"].copy() else {
+                self.logs.push(skipped_entity(String("[invalid]")))
+                continue
+            }
             let species = species_named(name.copy()) else {
                 var as_read = data.copy()
                 let turned_through = as_read.remove(TURNED_THROUGH) != none
+                var lines = List<Entry>()
                 let other = self.entity_from(d, as_read, mut lines)
+                for line in load_logged(lines) {
+                    self.logs.push(line.copy())
+                }
                 if let got = other {
                     if let ReadEntity.Hanging(h) = got {
                         // A frame's item read from it is put in by `setItem(item, false)`, which
@@ -137222,6 +137231,13 @@ impl Network {
             }
         }
         self.add_live_group(d, group)
+        if began {
+            if let problems = self.read_problems.take() {
+                if let line = problems.close(String("net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate")) {
+                    self.logs.push(line)
+                }
+            }
+        }
         var rest = List<Heard>()
         while sent < heard.len() {
             rest.push(heard[sent].copy())
@@ -137232,14 +137248,24 @@ impl Network {
 
     // The mob of `species` a placement into the level `d` added from `data`, made whole by it
     // where `made_whole`, a new entity where `created` (CAL-368), turned as it was placed; none
-    // where it isn't made there or can't be read.
+    // where it isn't made there or can't be read. What its load logs is logged, but for one made
+    // whole, which logged it as it was made (CAL-2622).
     fn placed_mob(mut self, d: usize, species: i32, data: JavaHashMap<String, Tag>, made_whole: bool, created: bool) -> Mob? {
         var lines = List<Entry>()
         if not made_on(self.world.settings.difficulty, type_name(species)) {
+            if let Tag.Str(name) = data["id"] {
+                self.logs.push(skipped_entity(name))
+            }
             return none
         }
         if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
             return none
+        }
+        if not made_whole {
+            let problems = if let codecs = self.items { entity_problems(codecs, entity_name(data), data) } else { List<String>() }
+            for problem in problems {
+                self.reading_problem(problem.copy(), mut lines)
+            }
         }
         // A mob the placement made whole is the one vanilla's piece adds, its brain the one
         // it was made with: loaded without its saved brain, which would make it again and put
@@ -137252,6 +137278,11 @@ impl Network {
         let changed = as_placed.remove(CHANGED_AS_DEFINED)
         let finalized = as_placed.remove(LIVE_RANDOM)
         let loaded = self.loaded_mob_turned(d, species, as_placed, mut lines)
+        if not made_whole {
+            for line in load_logged(lines) {
+                self.logs.push(line.copy())
+            }
+        }
         let (got, made_turn) = loaded else return none
         var mob = got
         // Its own random as the placement's finalizing left it, which made it with the ID and
