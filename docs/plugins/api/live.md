@@ -1865,3 +1865,25 @@ int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t wor
 | `at` | [`layout:Location`](types.md#location) | Where. Its `world` isn't read. |
 
 Result: [`handle:entity`](README.md#handles). The entity there. Don't use the handle it had any more: it's stale but where it's a player's.
+
+## live_entity_through
+
+Lets an entity through a block, which it then doesn't collide with. It's one block at a time, and isn't saved.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 340 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, a player's too. |
+| `x` | `i32` | The block's X. |
+| `y` | `i32` | Its Y. |
+| `z` | `i32` | Its Z. |
+| `on` | `bool` | False for no block, wherever the one before was. |
+
+Returns 0 on success.
