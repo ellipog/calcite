@@ -517,7 +517,7 @@ Establece si el servidor mueve lo que conduce el jugador de `connection`, para u
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 249 | 1.10 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+| 253 | 1.9 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
 
 ```c
 int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);

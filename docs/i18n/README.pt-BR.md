@@ -32,6 +32,22 @@ O Calcite é um servidor para Minecraft: Java Edition 26.4.1, escrito do zero em
 
 ## Rode um servidor
 
+Um comando baixa a nightly mais recente, confere o download e configura tudo com algumas perguntas em inglês, incluindo a do EULA do Minecraft.
+
+No Windows, no PowerShell:
+
+```powershell
+irm https://calcitemc.com/install.ps1 | iex
+```
+
+No Linux:
+
+```sh
+curl -fsSL https://calcitemc.com/install.sh | sh
+```
+
+[Jogar com amigos](pt-BR/docs/guide/friends.md) explica como os outros entram. Os passos abaixo fazem o mesmo à mão.
+
 Nestes comandos, `eula=true` significa que você concorda com o [EULA do Minecraft](https://aka.ms/MinecraftEULA).
 
 **Linux e macOS**
@@ -149,7 +165,7 @@ O Calcite deve fazer o mesmo que o vanilla em tudo o que um jogador, uma farm ou
 
 ## Documentação
 
-**Rode um servidor:** [Primeiros passos](pt-BR/docs/guide/start.md) · [Configuração](pt-BR/docs/guide/configuration.md) · [Docker e painéis de hospedagem](pt-BR/docs/guide/docker.md) · [Reinícios, crashes e hospedagem](pt-BR/docs/hosting.md) · [Pré-geração de chunks](pt-BR/docs/pregen.md) · [Atrás de um proxy](pt-BR/docs/guide/proxies.md) · [O console](pt-BR/docs/guide/console.md) · [Profiling](pt-BR/docs/guide/profiling.md) · [Gravação e replay](pt-BR/docs/guide/recording.md) · [Mundos e vanilla](pt-BR/docs/guide/vanilla.md)
+**Rode um servidor:** [Primeiros passos](pt-BR/docs/guide/start.md) · [Jogar com amigos](pt-BR/docs/guide/friends.md) · [Configuração](pt-BR/docs/guide/configuration.md) · [Docker e painéis de hospedagem](pt-BR/docs/guide/docker.md) · [Reinícios, crashes e hospedagem](pt-BR/docs/hosting.md) · [Pré-geração de chunks](pt-BR/docs/pregen.md) · [Atrás de um proxy](pt-BR/docs/guide/proxies.md) · [O console](pt-BR/docs/guide/console.md) · [Profiling](pt-BR/docs/guide/profiling.md) · [Gravação e replay](pt-BR/docs/guide/recording.md) · [Mundos e vanilla](pt-BR/docs/guide/vanilla.md)
 
 **Escreva plugins:** [Seu primeiro plugin](pt-BR/docs/plugins/first-plugin.md) · [API de plugins, com todos os guias](pt-BR/plugins/api/HOST_API.md) · [Referência da API](pt-BR/docs/plugins/api/README.md) · [Empacotamento](pt-BR/docs/plugins/packaging.md) · [WebAssembly](pt-BR/docs/plugins/wasm.md) · [Testes](pt-BR/docs/plugins/testing.md) · [Exemplos](pt-BR/plugins/samples/README.md)
 

@@ -517,7 +517,7 @@ Sets whether the server moves what the player on `connection` steers, for a tran
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 249 | 1.10 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+| 253 | 1.9 | net | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);

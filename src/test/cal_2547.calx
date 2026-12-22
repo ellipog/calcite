@@ -21,6 +21,7 @@ import std.env.{variable}
 import std.fs.{read_text}
 import std.json.{Json, parse}
 import std.pool.{set_workers, workers}
+import std.process.{memory}
 import std.time.{Instant}
 import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, one_player, stopped}
 import world.chunk.{BlockStates}
@@ -222,11 +223,15 @@ fn check_batches(v: Vanilla) {
 }
 
 // One timing leg: eight players `spacing` blocks apart along x with 64 cows and pigs each, then
-// 120 ticks profiled; `leg` "serial" copies one turn at a time, "pool" a batch at once.
-fn bench(v: Vanilla, fixture: String, leg: String, threads: usize, freeze_all: bool) {
+// `ticks` ticks profiled; `leg` "serial" copies one turn at a time, "pool" a batch at once, and
+// `drop` "serial" drops the copies on the tick thread at the end of each tick, "pool" on the pool
+// once there are enough (CAL-2642). It notes this process's resident memory as the profiled ticks
+// begin, every 20 of them and as they end.
+fn bench(v: Vanilla, fixture: String, leg: String, drop: String, threads: usize, freeze_all: bool, ticks: usize) {
+    check((drop == "serial" or drop == "pool") and ticks > 0, "bench drop {drop} over {ticks} ticks: drop is serial or pool, over at least one tick")
     set_workers(threads)
     let spacing = if fixture == "crowded" { 260 } else { 1024 }
-    let folder = "cal2547-bench-{fixture}-{leg}-{threads}-{freeze_all}"
+    let folder = "cal2547-bench-{fixture}-{leg}-{drop}-{threads}-{freeze_all}"
     let (made, _) = one_player(v, RsaKey.generate(1024), folder.copy(), "P0", true)
     var rig = made
     rig.server.enable_live_actors()
@@ -238,6 +243,7 @@ fn bench(v: Vanilla, fixture: String, leg: String, threads: usize, freeze_all: b
     rig.tick_n(20)
     rig.server.set_mob_skips(freeze_all, false, false)
     rig.server.set_serial_lends(leg == "serial")
+    rig.server.set_serial_drops(drop == "serial")
     rig.server.seed_entities(911)
     rig.server.reseed_levels(0, 84756)
     for p in 0..8 {
@@ -252,37 +258,50 @@ fn bench(v: Vanilla, fixture: String, leg: String, threads: usize, freeze_all: b
     let (logical, _) = rig.server.lockstep_region_counts()
     check(logical == 8, "bench fixture has {logical} owners")
     let (pool_before, lends_before, _, cut_before) = rig.server.lent_copies(0)
+    let (drops_before, _) = rig.server.cut_drops(0)
     let skips_before = rig.server.mob_skips(0).0
+    let rss_start = unsafe { memory() }
+    var rss_max = rss_start
     rig.server.start_cli_profile("{WORLDS}/{folder}/bench.json")
-    for _ in 0..120 {
+    for t in 0usize..ticks {
         rig.now += 50000000
         let began = unsafe { Instant.now() }
         rig.server.tick(rig.now)
         rig.server.tick_took(unsafe { Instant.now() }.nanos_since(began))
         rig.settle()
+        if t % 20 == 19 {
+            rss_max = rss_max.max(unsafe { memory() })
+        }
     }
+    let rss_end = unsafe { memory() }
+    rss_max = rss_max.max(rss_end)
     let report = parse(read_text(rig.server.finish_cli_profile()!)!!)!
     let summary = report.get("summary")!
     var entities = 0.0
     let Json.Array(phases) = report.get("phases")! else panic("missing phase timings")
     for entry in phases {
         if entry.get("id")!.as_str()! == "entities" {
-            entities = f64.nearest(entry.get("total_ns")!.as_i64()!) / 120.0 / 1000000.0
+            entities = f64.nearest(entry.get("total_ns")!.as_i64()!) / f64.nearest(ticks) / 1000000.0
         }
     }
     let (pool_after, lends_after, _, cut_after) = rig.server.lent_copies(0)
+    let (drops_after, widest_drop) = rig.server.cut_drops(0)
     let copies = cut_after - cut_before
     let skips = rig.server.mob_skips(0).0 - skips_before
     check(if leg == "pool" { lends_after == lends_before } else { pool_after == pool_before }, "bench leg {leg} made {pool_after - pool_before} copies on the pool and {lends_after - lends_before} at lends")
-    println("cal2547 bench fixture={fixture} leg={leg} pool={threads} freeze_all={freeze_all} copies={copies} pooled={pool_after - pool_before} skips={skips} mean {summary.get("mspt_mean")!.as_f64()!} p50 {summary.get("mspt_p50")!.as_f64()!} p95 {summary.get("mspt_p95")!.as_f64()!} entities {entities}")
+    check(drop == "pool" or drops_after == drops_before, "bench drop {drop} dropped {drops_after - drops_before} copies on the pool")
+    let mb = 1048576.0
+    println("cal2547 bench fixture={fixture} leg={leg} drop={drop} pool={threads} freeze_all={freeze_all} ticks={ticks} copies={copies} pooled={pool_after - pool_before} dropped={drops_after - drops_before} widest_drop={widest_drop} skips={skips} mean {summary.get("mspt_mean")!.as_f64()!} p50 {summary.get("mspt_p50")!.as_f64()!} p95 {summary.get("mspt_p95")!.as_f64()!} entities {entities} rss_start {f64.nearest(rss_start) / mb:.1} rss_end {f64.nearest(rss_end) / mb:.1} rss_max {f64.nearest(rss_max) / mb:.1}")
     stopped(mut rig)
 }
 
 pub fn main() {
     if let fixture = variable("CAL2547_BENCH") {
         let leg = variable("CAL2547_LEG") ?? String("pool")
+        let drop = variable("CAL2547_DROP") ?? String("pool")
         let threads = if let n = variable("CAL2547_POOL") { usize.parse(n)! } else { 4usize }
-        bench(load_vanilla_data(), fixture, leg, threads, variable("CAL2547_FREEZE_ALL") == some(String("1")))
+        let ticks = if let n = variable("CAL2547_TICKS") { usize.parse(n)! } else { 120usize }
+        bench(load_vanilla_data(), fixture, leg, drop, threads, variable("CAL2547_FREEZE_ALL") == some(String("1")), ticks)
         return
     }
     let v = load_vanilla_data()

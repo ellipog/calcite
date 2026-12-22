@@ -1,0 +1,210 @@
+/// Builds and runs the pack links sample: a zip and a folder in its `files/` are published as the
+/// server starts, `/pack` gives a player a link to each on the address they joined by, the game's
+/// port answers it, and a reload takes down what its config no longer names.
+module test.plugin_packlink
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read, temp_dir, write, write_text}
+import std.http.{get as http_get}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, which}
+import std.thread.{Task}
+import std.time.{Instant}
+import std.zip.{Writer as ZipWriter, Zip}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{fixture_runtimes, published, run_child}
+
+const SAMPLE: str = "plugins/samples/packlink"
+const META: str = "\{\"pack\":\{\"description\":\"\",\"min_format\":75,\"max_format\":75\}\}"
+
+fn build(dir: String, runtime: str) {
+    let calx = variable("CALX") ?? which("calx") else panic("the pack links sample needs calx")
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    write(join(plugins.copy(), "packlink.toml"), read("{SAMPLE}/packlink.toml")!)!
+    let wasm = runtime == "wasm"
+    let ext = if wasm { "wasm" } else { native_ext() }
+    var args: List<String> = if wasm { ["build", "--target", "wasm32"] } else { ["build", "--plugin"] }
+    args.extend(["packlink.calx", "-o", join(plugins, "packlink.{ext}")])
+    let built = Command.new(calx).args(args).dir(String(SAMPLE)).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
+    assert(built.status.success(), "{built.text()}{built.error_text()}")
+}
+
+fn a_zip(text: str) -> List<u8> {
+    var z = ZipWriter.new()
+    z.add(String("pack.mcmeta"), META.to_bytes())
+    z.add(String("assets/a/b.txt"), text.to_bytes())
+    return z.finish()
+}
+
+fn configure(dir: String, packs: str) {
+    write_text(join(dir, "plugins/packlink/config.toml"), "packs = [{packs}]\n")!
+}
+
+fn start(dir: String, wasm: bool) -> Rig {
+    let plugins = join(dir.copy(), "plugins")
+    let files = join(plugins.copy(), "packlink/files")
+    make_dir_all(join(files.copy(), "sounds/assets/a"))!
+    write(join(files.copy(), "blocks.zip"), a_zip("blocks"))!
+    write_text(join(files.copy(), "sounds/pack.mcmeta"), META)!
+    write_text(join(files.copy(), "sounds/assets/a/b.txt"), "sounds")!
+    write_text(join(files, "broken.zip"), "not a zip")!
+    configure(dir.copy(), "\"blocks.zip\", \"sounds\", \"broken.zip\", \"Not A Name\"")
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy() }
+    settings.budgets.tick_ms = 5000
+    if wasm {
+        settings.wasm = some(WasmConfig { allow_download: variable("CI") != none })
+    } else {
+        settings.trusted = ["packlink"]
+    }
+    var host = PluginHost.start(settings, [])
+    let startup = host.take_notices()
+    let runtime = if wasm { "wasm" } else { "native" }
+    assert(host.load_order == [String("packlink")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    server.server_started()
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// What the plugin logs, till `count` lines of it have come.
+fn logged(rig: mut Rig, count: usize) -> List<String> {
+    let began = unsafe { Instant.now() }
+    var lines = List<String>()
+    while lines.len() < count {
+        assert(unsafe { Instant.now() }.secs_since(began) < 30.0, "only {lines}")
+        rig.tick()
+        rig.wait_step()
+        if let d = mut rig.server.driver.value {
+            for n in d.host.take_notices() {
+                let line = "{n}"
+                if line.contains("ublish") { lines.push(line) }
+            }
+        }
+    }
+    return lines
+}
+
+// What `/pack` tells the client.
+fn pack_command(rig: mut Rig, c: usize) -> List<String> {
+    rig.clients[c].command_packets = some([])
+    rig.send(c, packet(ServerboundChatCommand { command: "pack" }, State.Play))
+    rig.tick_n(3)
+    var seen = List<String>()
+    for (kind, body) in rig.clients[c].command_packets.take()! {
+        if kind != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        seen.push(ClientboundSystemChat.read(mut r)!.content.to_json())
+    }
+    return seen
+}
+
+// The SHA-1s in the links `/pack` gives, which are on the address the client joined by.
+fn links(rig: mut Rig, c: usize) -> List<String> {
+    let seen = pack_command(mut rig, c)
+    let at = seen.position(|s| s.contains("open_url")) else panic("no links: {seen}")
+    let line = seen[at].copy()
+    var out = List<String>()
+    for part in line.split("\"http://localhost:25565/")[1..] {
+        assert(part.len() > 44 and part[40..44] == ".zip", line)
+        out.push(part[..40])
+    }
+    return out
+}
+
+struct Getter {
+    url: String
+    to: Sender<(i32, List<u8>)>
+}
+
+impl Task for Getter {
+    fn run(own self) {
+        var to = self.to
+        var asked = http_get(self.url, [], 20000, 1000000)
+        match asked.wait() {
+            ok(got) => to.send((i32.wrap(got.status), got.body.copy())),
+            err(e) => panic("the download failed: {e}"),
+        }
+    }
+}
+
+// The answer of the game's port to a download, with the server ticking meanwhile.
+fn download(rig: mut Rig, sha1: String) -> (i32, List<u8>) {
+    let inbox = Receiver<(i32, List<u8>)>()
+    let thread = unsafe { Thread.spawn(Getter { url: "http://127.0.0.1:{rig.port}/{sha1}.zip", to: inbox.sender() }) }
+    var from = inbox
+    let began = unsafe { Instant.now() }
+    loop {
+        rig.tick()
+        rig.wait_step()
+        // The server's own loop sends downloads on between ticks.
+        if let problem = rig.server.serve_packs(rig.now) { panic(problem) }
+        if let got = from.next() {
+            thread.join()
+            return got
+        }
+        assert(unsafe { Instant.now() }.secs_since(began) < 30.0, "no answer to the download")
+    }
+}
+
+fn exercise(dir: String, wasm: bool) {
+    var rig = start(dir.copy(), wasm)
+    let lines = logged(mut rig, 4)
+    for want in ["Published blocks.zip", "Published sounds", "Couldn't publish broken.zip", "Couldn't publish Not A Name"] {
+        assert(lines.any(|l| l.contains(want)), "missing {want}: {lines}")
+    }
+    let sam = rig.join("Sam")
+    let both = links(mut rig, sam)
+    assert(both.len() == 2, "{both}")
+    assert(download(mut rig, both[0]) == (200, a_zip("blocks")), "the zip isn't served as it is")
+    let (status, bytes) = download(mut rig, both[1])
+    assert(status == 200 and Zip.open(bytes)!.find("assets/a/b.txt") != none, "{status}")
+
+    configure(dir, "\"sounds\"")
+    let reply = answer(mut rig, "plugin reload packlink")
+    assert(reply.contains("ready to reload"), reply)
+    let again = logged(mut rig, 1)
+    assert(again[0].contains("Published sounds"), "{again}")
+    assert(links(mut rig, sam) == [both[1].copy()])
+    assert(download(mut rig, both[0]).0 == 404)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_PACKLINK_DIR") {
+        exercise(dir, false)
+        return
+    }
+    if let dir = variable("CALCITE_PACKLINK_WASM_DIR") {
+        exercise(dir, true)
+        return
+    }
+    let prebuilt = variable("CALCITE_PACKLINK_FIXTURES")
+    let publish = "CALCITE_BUILD_PACKLINK_FIXTURES"
+    let runtimes = fixture_runtimes(prebuilt, publish, ["packlink"])
+    assert(variable("CI") == none or runtimes.len() == 2, "CI needs both pack links runtimes")
+    for runtime in runtimes {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root.copy(), String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            build(dir, runtime)
+        }
+        if published(dir, publish, runtime) { continue }
+        run_child("plugin_packlink", if runtime == "wasm" { "CALCITE_PACKLINK_WASM_DIR" } else { "CALCITE_PACKLINK_DIR" }, dir)
+        println("packlink-{runtime} ok")
+    }
+    println("ok")
+}
