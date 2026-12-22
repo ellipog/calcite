@@ -1,6 +1,6 @@
 /// The bot benchmark's players (D154): `BOTS` clients that join a running server over TCP, `RATE`
-/// a second, in offline mode, as a vanilla client would, with compression if the server turns it
-/// on. Each accepts its teleport and its chunks, answers keep-alives and ends a tick every 50 ms.
+/// a second, as a vanilla client would, with compression if the server turns it on and encryption
+/// if it asks for a key, as one in online mode does. Each accepts its teleport and its chunks, answers keep-alives and ends a tick every 50 ms.
 /// Once it has every chunk of its view, it walks at a player's walking speed on a heading of its
 /// own, its index times the golden angle, so the players spread out and the server keeps sending
 /// chunks, and every 10 seconds it says something in chat, which everyone is sent. It runs for
@@ -22,6 +22,7 @@
 /// run early and prints the same JSON report as soon as `PATH` exists (CAL-1948).
 module rig.swarm
 
+import auth.session.{SessionKeys, iv_pair, x25519_public_der}
 import java.uuid.{Uuid}
 import pack.resources.{KnownPack}
 import protocol.chat.{LastSeenUpdate, ServerboundChat}
@@ -30,13 +31,14 @@ import protocol.common.{ChatVisibility, ClientInformation, ClientboundDisconnect
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
-import protocol.login.{ClientboundLoginFinished, FLAG_COMPRESSION, ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.login.{ClientboundApplyOptions, ClientboundKey, ClientboundLoginFinished, FLAG_COMPRESSION, FLAG_ENCRYPTION, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
 import protocol.play.{ClientboundAddEntity, ServerboundAcceptTeleportation, ServerboundAttack, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerLoaded, ON_GROUND}
 import protocol.play.{ServerboundUseItem}
 import protocol.state.{State, Bound}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import registry.builtin.{builtin_entries, builtin_names}
 import server.chunks.{in_view_count}
+import std.crypto.{X25519Key}
 import std.env.{args}
 import std.fs.{exists}
 import std.json.{Json}
@@ -142,6 +144,9 @@ struct Bot {
     chats: u64 = 0
     next_chat: u64 = 0
     compression: i32 = -1
+    // The keys and IVs worked out with the server, what arrives' then what's sent's, till the
+    // server turns encryption on.
+    keys: (List<u8>, List<u8>, List<u8>, List<u8>)? = none
 }
 
 impl Bot {
@@ -168,7 +173,23 @@ impl Bot {
             let name = packet_names(self.state, Bound.Clientbound)[id].copy()
             match self.state {
                 State.Login => {
-                    if name == "setup_compression" {
+                    if name == "key" {
+                        let asked = ClientboundKey.read(mut r)!
+                        let own_key = X25519Key.generate()
+                        let keys = SessionKeys.derive(PROTOCOL_VERSION, asked.salt, asked.should_authenticate, false, own_key, "bot{self.index}", asked.server_key, asked.server_id) ?? panic("swarm: the key exchange failed")
+                        let signed = keys.integrity_digest()
+                        let ivs = iv_pair(signed)
+                        self.keys = some((keys.stream_a_to_b.copy(), ivs.server_to_client.copy(), keys.stream_b_to_a.copy(), ivs.client_to_server.copy()))
+                        self.send(net, packet(ServerboundKey { client_key: x25519_public_der(own_key.public_key()), signature: KeySignature { bytes: signed } }, State.Login))
+                    } else if name == "apply_options" {
+                        let asked = ClientboundApplyOptions.read(mut r)!
+                        self.send(net, packet(ServerboundOptionsApplied {}, State.Login))
+                        if (asked.options & FLAG_ENCRYPTION) != 0 {
+                            if let (in_key, in_iv, out_key, out_iv) = self.keys.take() {
+                                self.codec.start_encryption(in_key, in_iv, out_key, out_iv)
+                            }
+                        }
+                    } else if name == "setup_compression" {
                         self.compression = r.varint()!
                     } else if name == "login_finished" {
                         let fin = ClientboundLoginFinished.read(mut r)!
