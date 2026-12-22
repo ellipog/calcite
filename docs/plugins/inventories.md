@@ -5,7 +5,7 @@ description: Reading and changing players' inventories, making custom items and 
 
 # Inventories
 
-A plugin gets a player's inventory with `player_inventory` and reads and writes it a slot at a time. Item stacks cross the ABI as NBT, the way vanilla saves them: a compound with `id`, `count` and optional `components`. An empty slot is empty bytes.
+A plugin gets a player's inventory with `player_inventory` and reads and writes it a slot at a time. Item stacks cross the ABI as NBT, the way vanilla saves them: a compound with `id`, `count` and optional `components`. An empty slot is empty bytes. A [live instance](live-instance.md#menus) can open menus whose slots it keeps itself, for clients with a mod too.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

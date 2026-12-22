@@ -11,6 +11,8 @@ Start with [Your first native Calx plugin](first-plugin.md). Use its temporary d
 
 Call `PluginHost.start` with the test plugin's settings. Take notices immediately after startup and after each call you test. Fail on `Notice.Refused` or `Notice.Faulted`. Assert that `Notice.Loaded` names the expected plugin and version, and that `Notice.Log` has the expected plugin ID and message. For `hello`, expect `0.1.0` and `Hello from Calx!`. Compare those fields, not the console's formatted line or a timestamp. Shut the host down at the end.
 
+A [live instance](live-instance.md#testing) needs a server with worlds, so test that through commands on a test server.
+
 ## Record and replay
 
 For a replay test, start the host with `PluginHost.before_packs_with_inputs` and a recording `Link`. Drive the same inputs on a fresh host with a replay `Link` built from that recording. Check the results and notices again, and assert that the replay consumed the recorded decisions. If the behavior depends on a timeout, inject a clock rather than waiting for the machine to be slow.

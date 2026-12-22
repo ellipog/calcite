@@ -111,7 +111,7 @@ A spec gives commands more than `@command` can, such as a path of several words 
 | `args` | A list of its arguments, up to 16. |
 | `optional_from` | The index of the first argument that may be left out, or the number of arguments for none. |
 | `permission` | The node it needs, or an empty string. |
-| `scope` | `"region"` for players only, in their region, or `"global"` for the global instance, the console and RCON too. |
+| `scope` | `"region"` for players only, in their region, `"global"` for the global instance, the console and RCON too, or `"live"` for the same in the plugin's [live instance](live-instance.md#the-calls-it-gets). |
 
 Each argument has a `name`, a `parser`, optional `props` and, with `suggest: "ask_server"`, completions from the plugin. The parsers are vanilla's: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` and `word`.
 

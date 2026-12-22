@@ -5,7 +5,7 @@ description: Finding and creating worlds, changing their borders and rules, read
 
 # Worlds and blocks
 
-A plugin names a world with a `World` handle, one per loaded dimension. Block calls take a world and a `BlockPos` in the calling region, and blocks are runtime block-state IDs, as in [World generation](worldgen.md).
+A plugin names a world with a `World` handle, one per loaded dimension. Block calls take a world and a `BlockPos` in the calling region, and blocks are runtime block-state IDs, as in [World generation](worldgen.md). For machines whose changes depend on each other within a tick, a native plugin can have a [live instance](live-instance.md), which changes blocks in any world at once.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
