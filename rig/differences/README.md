@@ -52,6 +52,7 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`deterministic-level-order-and-flat-layers.md`](deterministic-level-order-and-flat-layers.md) | platform | Dimension creation order and flat-layer adjustment timing are deterministic rather than JVM hash or worker-race order |
 | [`flat-unchanged-chunks.md`](flat-unchanged-chunks.md) | performance | Unchanged flat-world chunks are not written to region files |
 | [`game-listener-connection-cap.md`](game-listener-connection-cap.md) | exploit | Open game listener connections are capped at `max-players + 256` instead of growing without bound |
+| [`heartbeat.md`](heartbeat.md) | feature | The server tells calcitemc.com once an hour that it's running, with a random ID and nothing else |
 | [`item-component-depth.md`](item-component-depth.md) | exploit | An item a client sends with components or hidden effects nested past 64 deep ends its connection |
 | [`jvm-server-properties.md`](jvm-server-properties.md) | platform | JVM-only `use-native-transport` and `enable-jmx-monitoring` flags are parsed and ignored |
 | [`lists-kept.md`](lists-kept.md) | bug | A player list that can't be read is left as it is, where vanilla writes what it read over it |
@@ -64,6 +65,7 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`lone-surrogate.md`](lone-surrogate.md) | platform | Half a surrogate pair escaped in lenient JSON text reads as U+FFFD, where vanilla keeps the half |
 | [`management-client-cap.md`](management-client-cap.md) | exploit | Open management client connections are capped at 32 instead of growing without bound |
 | [`management-server-tls.md`](management-server-tls.md) | platform | Management server TLS is TLS 1.3-only (P-256, RSA 2048-4096, Ed25519) and rejects certificate-only keystores at startup |
+| [`management-waiting-request-cap.md`](management-waiting-request-cap.md) | exploit | A management client that sends more than 128 KiB while its request waits is closed |
 | [`no-flight-recorder.md`](no-flight-recorder.md) | platform | `jfr` and `--jfrProfile` fail as on a JVM without the Flight Recorder |
 | [`own-commands.md`](own-commands.md) | identity | Game masters and owners get Calcite's own commands in their commands packet, after vanilla's |
 | [`own-version.md`](own-version.md) | identity | `/version` ends with a line for Calcite's build, after vanilla's lines |
@@ -73,6 +75,7 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`properties-whitelist-default.md`](properties-whitelist-default.md) | feature | `white-list` in server.properties defaults to `false`, so fresh servers let players join without editing `whitelist.json` first |
 | [`query-challenge-expiry-and-cap.md`](query-challenge-expiry-and-cap.md) | exploit | GS4 query challenges expire after 30 s and are capped at 1024 active addresses, where vanilla's clock mismatch keeps them forever |
 | [`query-local-host.md`](query-local-host.md) | platform | Query `hostip` reads an IPv4-mapped name service answer as IPv4, doesn't look up a machine name outside ASCII, and on macOS skips interfaces that are up without a link, when `server-ip` is empty or `0.0.0.0` |
+| [`query-plugins.md`](query-plugins.md) | feature | With `enable-query` on, the full query lists the plugins enabled, where vanilla's list is always empty |
 | [`rcon-client-cap.md`](rcon-client-cap.md) | exploit | Open RCON client connections are capped at 32 instead of growing without bound |
 | [`save-pending-light.md`](save-pending-light.md) | bug | Chunk saves include pending light changes from earlier block edits |
 | [`snbt-depth.md`](snbt-depth.md) | bug | Deeply nested SNBT is rejected at depth 512, instead of overflowing the stack |

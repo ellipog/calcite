@@ -156,11 +156,10 @@ En Legacy-utgave for x86-64-v2 (se [Last ned en nightly](start.md#download-a-nig
 
 For å finne nye utgivelser leser Calcite `https://calcitemc.com/api/releases.json`, slik at servere på delte hosting-IP-er slipper unna grensen for kall til GitHubs API. Alle arkiver og sjekksummer lastes likevel ned direkte fra GitHub Releases.
 
-Tre innstillinger i `calcite.properties` styrer automatiske oppdateringer:
+Bare `upgrade` går over til en nyere Minecraft-versjon. `update` kan kjøre av seg selv, med to innstillinger i `calcite.properties`:
 
 - `auto-update` er `check` som standard. Da sier konsollen fra når det finnes en nyere versjon. `apply` installerer den, og `off` gjør ingen av delene. Serveren sjekker 15 sekunder etter oppstart og deretter hver 6. time. Er miljøvariabelen `CI` eller `GITHUB_ACTIONS` satt, er det slått av.
 - `auto-update-when` er `anytime` som standard. Med `empty` venter `apply` til ingen er pålogget.
-- `auto-upgrade` gjør ingenting ennå. Bruk `upgrade` for å gå over til en nyere Minecraft-versjon.
 
 Fra RCON krever både `update` og `upgrade` at `restart-into-from-rcon=true` er satt. Det gjør ikke `update check` og `upgrade check`.
 

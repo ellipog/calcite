@@ -156,11 +156,10 @@ Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)�
 
 版本发现通过 `https://calcitemc.com/api/releases.json` 读取，避免共享托管 IP 触发 GitHub API 速率限制；所有归档与校验文件仍直接从 GitHub Releases 下载。
 
-`calcite.properties` 中有三项设置控制自动运行：
+只有 `upgrade` 会升级到更新的 Minecraft 版本。`update` 可以自动运行，由 `calcite.properties` 中的两项设置控制：
 
 - `auto-update` 默认为 `check`，有更新的构建时在控制台提示。`apply` 会安装它，`off` 则既不提示也不安装。启动 15 秒后检查一次，此后每 6 小时检查一次。设置了环境变量 `CI` 或 `GITHUB_ACTIONS` 时，自动更新处于关闭状态。
 - `auto-update-when` 默认为 `anytime`。设为 `empty` 时，`apply` 会等到无人在线再进行。
-- `auto-upgrade` 目前还不起作用。要升级到更新的 Minecraft 版本，请使用 `upgrade`。
 
 通过 RCON 执行 `update` 和 `upgrade` 需要 `restart-into-from-rcon=true`；`update check` 和 `upgrade check` 则不需要。
 

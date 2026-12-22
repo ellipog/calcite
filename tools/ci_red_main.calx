@@ -10,7 +10,8 @@ module tools.ci_red_main
 // - On failure: opens one issue naming the first bad commit, PR, author, and failed jobs;
 //   if one or more open issues already exist for that family, updates the oldest in place,
 //   preserves the original first bad commit/PR, advances `latest_bad_sha`, and closes any
-//   duplicate open issues with a link to the canonical one.
+//   duplicate open issues with a link to the canonical one. A deep run's retry can finish after
+//   a newer deep run; it opens no issue when that one already passed on a later commit.
 // - On success: closes open issue(s) for that family only when the green commit is strictly
 //   ahead of both `first_bad_sha` and `latest_bad_sha` on main.
 //
@@ -426,6 +427,110 @@ fn parse_failed_jobs(jobs_json: String, family: String) -> List<FailedJob> ! Str
         _ => fail "run jobs JSON is not an object or paginated array",
     }
     return out
+}
+
+/// A deep run of `main` and the commit it tested.
+struct DeepRun {
+    id: i64
+    sha: String
+}
+
+/// The commit in a deep run's title, `rig-deep SHA (main) rig:ID`, or none if it tested another branch.
+fn deep_run_sha(title: String) -> String? {
+    let words = title.split(" ")
+    if words.len() != 4 or words[0] != "rig-deep" or words[2] != "(main)" or not words[3].starts_with("rig:") {
+        return none
+    }
+    let sha = words[1].copy()
+    return if is_valid_sha(sha.copy()) { some(sha) } else { none }
+}
+
+/// The deep runs of `main` started after `run_id` that ran their checks to the end.
+fn newer_deep_runs(runs_json: String, run_id: i64) -> List<DeepRun> ! String {
+    let parsed = match parse(runs_json) {
+        ok(v) => v,
+        err(e) => fail "parsing deep runs JSON: {e}",
+    }
+    var out: List<DeepRun> = []
+    let Json.Object(root) = parsed else fail "deep runs JSON is not an object"
+    let runs = root.find(String("workflow_runs")) else fail "deep runs JSON has no workflow_runs"
+    let Json.Array(items) = runs else fail "workflow_runs is not an array"
+    for item in items {
+        let Json.Object(obj) = item else continue
+        let id = json_int(obj.copy(), String("id")) else continue
+        let conclusion = json_str(obj.copy(), String("conclusion")) ?? String()
+        if id <= run_id or (conclusion != "success" and conclusion != "failure") {
+            continue
+        }
+        let sha = deep_run_sha(json_str(obj.copy(), String("display_title")) ?? String()) else continue
+        out.push(DeepRun { id: id, sha: sha })
+    }
+    return out
+}
+
+/// Whether a run's jobs of `family` ran and none of them failed.
+fn family_passed(jobs_json: String, family: String) -> bool {
+    let parsed = match parse(jobs_json) {
+        ok(v) => v,
+        err(_) => return false,
+    }
+    let Json.Object(root) = parsed else return false
+    let jobs = root.find(String("jobs")) else return false
+    let Json.Array(items) = jobs else return false
+    var passed = false
+    for item in items {
+        let Json.Object(obj) = item else continue
+        if not job_belongs_to_family(json_str(obj.copy(), String("name")) ?? String(), family.copy()) {
+            continue
+        }
+        let conclusion = json_str(obj.copy(), String("conclusion")) ?? String()
+        if conclusion == "success" {
+            passed = true
+        } else if conclusion != "skipped" {
+            return false
+        }
+    }
+    return passed
+}
+
+/// A newer deep run in which `family` passed on a commit after `sha`. A failed lookup finds none, so
+/// the failure is still reported.
+fn newer_green_run(repo: String, family: String, sha: String, run_id: String) -> i64? {
+    if family == "release" {
+        return none
+    }
+    let id = i64.parse(run_id) else return none
+    let runs_json = match gh_output([
+        String("api"),
+        "repos/{repo}/actions/workflows/rig-deep.yml/runs?event=workflow_run&status=completed&per_page=100",
+    ]) {
+        ok(s) => s,
+        err(e) => {
+            println("ci_red_main ({family}): listing newer deep runs: {e}")
+            return none
+        },
+    }
+    let runs = match newer_deep_runs(runs_json, id) {
+        ok(v) => v,
+        err(e) => {
+            println("ci_red_main ({family}): {e}")
+            return none
+        },
+    }
+    for run in runs {
+        if compare_commits(repo.copy(), sha.copy(), run.sha.copy()) != some(String("ahead")) {
+            continue
+        }
+        if let ok(jobs_json) = gh_output([
+            String("api"),
+            "repos/{repo}/actions/runs/{run.id}/jobs?per_page=100",
+        ]) {
+            if family_passed(jobs_json, family.copy()) {
+                return some(run.id)
+            }
+        }
+    }
+    return none
 }
 
 fn parse_pr_from_pulls_json(pulls_json: String) -> (i64, String)? {
@@ -946,6 +1051,10 @@ pub fn main() {
             println("ci_red_main ({args.family}): no action ({why})")
         },
         Action.Open => {
+            if let green = newer_green_run(args.repo.copy(), args.family.copy(), args.sha.copy(), args.run_id.copy()) {
+                println("ci_red_main ({args.family}): no action (deep run {green} already passed on a later commit)")
+                return
+            }
             let info = lookup_commit_info(args.repo.copy(), args.sha.copy())
             let jobs_raw = match gh_output([
                 String("api"),
@@ -1231,6 +1340,36 @@ fn decision_matrix_prevents_spam_and_premature_close() {
     pairs_div.insert(pair_key(first_sha.copy(), latest_sha.copy()), String("diverged"))
     let rec_div = reconcile_update([open, dup], mid_sha, pairs_div)
     assert(rec_div.closable_dups.is_empty(), "defers closing duplicate when history is diverged")
+}
+
+@test
+fn a_late_retry_sees_newer_green_runs() {
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let runs = #"
+{"workflow_runs":[
+{"id":50996631347,"conclusion":"success","display_title":"rig-deep aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (main) rig:9"},
+{"id":50996631346,"conclusion":"success","display_title":"rig-deep aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (26.4) rig:8"},
+{"id":50996631345,"conclusion":"skipped","display_title":"rig-deep aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (main) rig:7"},
+{"id":50996631344,"conclusion":null,"display_title":"rig-deep aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (main) rig:6"},
+{"id":50996631343,"conclusion":"failure","display_title":"rig-deep aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (main) rig:5"},
+{"id":50996631342,"conclusion":"success","display_title":"rig-deep aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (main) rig:4"}
+]}
+"#
+    let newer = newer_deep_runs(String(runs), 50996631342)!
+    assert(newer.len() == 2 and newer[0].id == 50996631347 and newer[1].id == 50996631343)
+    assert(newer[0].sha == sha)
+    match newer_deep_runs(String("[]"), 1) {
+        ok(_) => panic("a list is not the runs object"),
+        err(_) => {},
+    }
+
+    // A failed run counts for the family that passed in it, and one that skipped a family doesn't.
+    let jobs = #"{"jobs":[{"name":"Build debug (ubuntu-latest)","conclusion":"success"},{"name":"Debug (ubuntu-latest 1/2)","conclusion":"success"},{"name":"Debug (windows-latest 1/2)","conclusion":"skipped"},{"name":"Stack depth (1/4)","conclusion":"success"},{"name":"Stack depth (4/4)","conclusion":"failure"}]}"#
+    assert(family_passed(String(jobs), String("debug")))
+    assert(not family_passed(String(jobs), String("stack-depth")))
+    let idle = #"{"jobs":[{"name":"Debug (${{ matrix.label }})","conclusion":"skipped"}]}"#
+    assert(not family_passed(String(idle), String("debug")))
+    assert(not family_passed(String("oops"), String("debug")))
 }
 
 @test

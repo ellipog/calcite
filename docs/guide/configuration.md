@@ -156,11 +156,10 @@ A Legacy x86-64-v2 build (see [Download a nightly](start.md#download-a-nightly))
 
 Release discovery reads `https://calcitemc.com/api/releases.json` so servers on shared hosting IPs avoid GitHub's API rate limit, while all archives and checksums are downloaded directly from GitHub Releases.
 
-Three settings in `calcite.properties` run it by itself:
+Only `upgrade` moves to a newer Minecraft version. `update` can run by itself, with two settings in `calcite.properties`:
 
 - `auto-update` is `check` by default, which says in the console when a newer build is out. `apply` installs it, and `off` does neither. It looks 15 seconds after the start and every 6 hours after that. Where the environment variable `CI` or `GITHUB_ACTIONS` is set, it's off.
 - `auto-update-when` is `anytime` by default. With `empty`, `apply` waits until nobody is online.
-- `auto-upgrade` does nothing yet. Use `upgrade` to move to a newer Minecraft version.
 
 From RCON, `update` and `upgrade` need `restart-into-from-rcon=true`; `update check` and `upgrade check` don't.
 
