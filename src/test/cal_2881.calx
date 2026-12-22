@@ -1,0 +1,210 @@
+module test.cal_2881
+
+// A player's move looks at every entity again only where the level can't say which chunks changed
+// since their last one. A chunk that drops below ticking is noted only where it was ready to send,
+// so a player walking far away gives nobody else a whole look (CAL-2881).
+//
+// The packets are compared, byte for byte, with those of a run whose every move looks at every
+// entity. In one scene mobs stand in a chunk that's in the watcher's view and hasn't been sent: it
+// shows them while it isn't ready to send, and hides them while it is.
+
+import protocol.play.{ON_GROUND, ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, chunks_received, load_vanilla_data, named, one_player, packet, stopped}
+
+// The chunk the watcher stands in, and the one with the mobs, two further along: held by the first's
+// ticket alone it's full and doesn't tick.
+const HOME: i32 = 60
+const BORDER: i32 = 62
+
+type Sent = List<(i32, List<u8>)>
+
+fn with_view(v: Vanilla, view: i32) -> Vanilla {
+    var world = v.world.copy()
+    world.settings.view_distance = view
+    world.settings.simulation_distance = view
+    return Vanilla {
+        registries: v.registries.copy(),
+        lang: v.lang.copy(),
+        resources: v.resources.copy(),
+        chat_types: v.chat_types.copy(),
+        advancements: v.advancements.copy(),
+        recipes: v.recipes.copy(),
+        configuration: v.configuration.copy(),
+        world: world,
+    }
+}
+
+fn step(rig: mut Rig, c: usize, x: f64, z: f64) {
+    rig.send(c, packet(ServerboundMovePlayerPos { x: x, y: -60.0, z: z, flags: ON_GROUND }, State.Play))
+    rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+}
+
+// The client takes a chunk every hundred ticks, the least the server goes by.
+fn slow_chunks() -> List<u8> {
+    var w = Writer.new()
+    w.f32(0.01f32)
+    return named(String("chunk_batch_received"), w)
+}
+
+fn listen(rig: mut Rig, players: List<usize>) {
+    for c in players {
+        rig.clients[c].seen.clear()
+        rig.clients[c].entity_events.clear()
+        rig.clients[c].listening = true
+        rig.clients[c].play_bytes = some(Sent())
+    }
+}
+
+fn heard(rig: mut Rig, players: List<usize>) -> List<Sent> {
+    var out = List<Sent>()
+    for c in players {
+        out.push(rig.clients[c].play_bytes.take() ?? Sent())
+    }
+    return out
+}
+
+// How many entities the client's been shown and told to forget since `listen`.
+fn shown(rig: Rig, c: usize) -> (usize, usize) {
+    var gone: usize = 0
+    for (_, event) in rig.clients[c].entity_events {
+        if event == none {
+            gone += 1
+        }
+    }
+    return (rig.clients[c].seen.len(), gone)
+}
+
+fn border(v: Vanilla, rsa: RsaKey, cached: bool) -> List<Sent> {
+    let (made, watcher) = one_player(with_view(v, 2), rsa, "cal2881-border-{cached}", String("Watcher"), true, some(100))
+    var rig = made
+    rig.server.see_cache_enabled = cached
+    let walker = rig.join(String("Walker"), some(140))
+    rig.console(String("gamemode creative Walker"))
+    rig.console(String("tp Walker 4000.5 -60 0.5"))
+    rig.accept_pending(walker)
+    // Their own view holds no chunks, so the tickets here do.
+    rig.console(String("gamerule spectators_generate_chunks false"))
+    rig.console(String("gamemode spectator Watcher"))
+    rig.console("forceload add {HOME * 16} 0")
+    rig.console("forceload add {BORDER * 16} 0")
+    rig.tick_n(10)
+    rig.send(watcher, slow_chunks())
+    let x = f64(HOME * 16) + 8.5
+    rig.console("tp Watcher {x} -60 8.5")
+    rig.accept_pending(watcher)
+    rig.tick_n(3)
+    let players: List<usize> = [watcher, walker]
+    listen(mut rig, players)
+    for i in 0..3 {
+        rig.console("summon pig {BORDER * 16 + 2 + i * 3}.5 -60 8.5 \{NoAI:1b\}")
+    }
+    rig.console("summon armor_stand {BORDER * 16 + 4}.5 -60 4.5")
+    rig.tick_n(2)
+    var walked = 4000.5
+    for round in 0..3 {
+        let to = x + f64(round) * 0.5
+        step(mut rig, watcher, to + 0.1, 8.5)
+        rig.tick()
+        let (before, gone) = shown(rig, watcher)
+        assert(before == usize.wrap(round) * 4 and gone == before, "cached {cached}, round {round}: shown {before} and forgot {gone} while the chunk waited to be sent")
+
+        // It's no longer ready to send, and still full. The walker crosses into a new chunk as it goes.
+        rig.console("forceload remove {BORDER * 16} 0")
+        walked += 8.0
+        step(mut rig, walker, walked, 0.5)
+        walked += 8.0
+        step(mut rig, walker, walked, 0.5)
+        rig.tick()
+        let whole = rig.server.items_see_full_scans
+        step(mut rig, watcher, to + 0.2, 8.5)
+        rig.tick()
+        assert(not cached or rig.server.items_see_full_scans == whole, "round {round}: the watcher's move looked at every entity")
+        let (after, still) = shown(rig, watcher)
+        assert(after == before + 4 and still == gone, "cached {cached}, round {round}: shown {after} and forgot {still} once the chunk wasn't ready, want {before + 4} and {gone}")
+
+        rig.console("forceload add {BORDER * 16} 0")
+        rig.tick_n(3)
+        step(mut rig, watcher, to + 0.3, 8.5)
+        rig.tick()
+        let (still_all, back) = shown(rig, watcher)
+        assert(still_all == after and back == after, "cached {cached}, round {round}: shown {still_all} and forgot {back} once it was ready again, want {after} of both")
+    }
+    // Sent at last, it shows them for good.
+    rig.send(watcher, chunks_received())
+    rig.tick_n(4)
+    step(mut rig, watcher, x, 8.5)
+    rig.tick_n(2)
+    let (all, last) = shown(rig, watcher)
+    assert(all == 16 and last == 12, "cached {cached}: shown {all} and forgot {last} with the chunk sent, want 16 and 12")
+    let out = heard(mut rig, players)
+    stopped(mut rig)
+    return out
+}
+
+fn walking(v: Vanilla, rsa: RsaKey, cached: bool) -> List<Sent> {
+    let (made, near) = one_player(with_view(v, 5), rsa, "cal2881-walking-{cached}", String("Near"), true, some(100))
+    var rig = made
+    rig.server.see_cache_enabled = cached
+    let walker = rig.join(String("Walker"), some(140))
+    rig.console(String("gamemode creative Near"))
+    rig.console(String("gamemode creative Walker"))
+    rig.console(String("tp Near 8.5 -60 8.5"))
+    rig.console(String("tp Walker 4000.5 -60 8.5"))
+    rig.accept_pending(near)
+    rig.accept_pending(walker)
+    for i in 0..6 {
+        rig.console("summon pig {12 + i * 5}.5 -60 8.5 \{NoAI:1b\}")
+        rig.console("summon pig {4010 + i * 9}.5 -60 8.5 \{NoAI:1b\}")
+    }
+    for _ in 0..12 {
+        rig.send(near, chunks_received())
+        rig.send(walker, chunks_received())
+        rig.tick()
+    }
+    step(mut rig, near, 8.6, 8.5)
+    rig.tick()
+    let players: List<usize> = [near, walker]
+    listen(mut rig, players)
+    var whole = 0u64
+    for i in 1..33 {
+        // Twice in five steps the walker's in a new chunk.
+        step(mut rig, walker, 4000.5 + f64(i) * 6.0, 8.5)
+        rig.send(walker, chunks_received())
+        rig.tick()
+        let before = rig.server.items_see_full_scans
+        step(mut rig, near, 8.6 + f64(i % 4) * 0.1, 8.5)
+        rig.tick()
+        whole += rig.server.items_see_full_scans - before
+    }
+    if cached {
+        assert(whole == 0, "{whole} of 32 moves looked at every entity as somebody walked 4000 blocks away")
+    } else {
+        assert(whole == 32, "{whole} of 32 moves looked at every entity with nothing kept")
+    }
+    let (_, gone) = shown(rig, walker)
+    assert(gone > 0, "the walker left no pig behind")
+    let out = heard(mut rig, players)
+    stopped(mut rig)
+    return out
+}
+
+fn same(what: str, kept: List<Sent>, whole: List<Sent>) {
+    for c in 0..whole.len() {
+        assert(not whole[c].is_empty(), "{what}: player {c} was sent nothing")
+        for i in 0..kept[c].len().min(whole[c].len()) {
+            assert(kept[c][i] == whole[c][i], "{what}: packet {i} to player {c} is {kept[c][i].0} of {kept[c][i].1.len()} bytes, want {whole[c][i].0} of {whole[c][i].1.len()}")
+        }
+        assert(kept[c].len() == whole[c].len(), "{what}: player {c} was sent {kept[c].len()} packets, want {whole[c].len()}")
+    }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    same("a chunk in view that stops being ready", border(v, rsa, true), border(v, rsa, false))
+    same("a player walking far away", walking(v, rsa, true), walking(v, rsa, false))
+    println("ok")
+}
