@@ -89,6 +89,7 @@ The same bundle can also hold native builds under `native/`, as [Packaging a nat
 | --- | --- |
 | A loose `.wasm`, or a bundle whose only build is `plugin.wasm` | On WASM |
 | `plugin.wasm` and native builds for other systems only | On WASM |
+| `plugin.wasm` and `src/`, with no native build | On WASM. The source isn't compiled |
 | `plugin.wasm` and a native build for the server's OS and CPU | Native for an ID in `trusted-plugins`, otherwise WASM by default. With `require-trusted-plugins=true`, an unlisted bundle is refused unless `wasm-plugins` selects WASM |
 | `plugin.wasm`, with its ID in `wasm-plugins`, or `wasm-plugins=*` | On WASM, trusted or not |
 
@@ -96,7 +97,7 @@ The [configuration guide](../guide/configuration.md#plugins) explains `trusted-p
 
 ## Capabilities
 
-A WASM plugin requests capabilities in `plugin.toml` and is granted them by the same rules as a native one: those granted on request, plus what `plugins/capabilities.toml` grants (see [Features and capabilities](../../plugins/api/HOST_API.md#features-and-capabilities)). An ID in `trusted-plugins` gets every capability it requests except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player`, and `protect_mining`, on WASM as natively.
+A WASM plugin requests capabilities in `plugin.toml` and is granted them by the same rules as a native one (see [Features and capabilities](../../plugins/api/HOST_API.md#features-and-capabilities)). By default it gets every capability it requests, except those listed under `deny` in `plugins/capabilities.toml`. With `require-trusted-plugins=true` it gets those granted on request, plus what `plugins/capabilities.toml` grants. In that mode an ID in `trusted-plugins` gets every capability it requests except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player`, and `protect_mining`, on WASM as natively.
 
 ## Wasmtime
 
@@ -107,6 +108,6 @@ The server opens Wasmtime, a shared library, when the first WASM plugin loads. C
 - Reach the system directly. A `wasm32` build rejects `std.fs`, `std.net`, `std.process`, `std.thread`, `std.http`, `std.sqlite`, `std.c` and Calx's other system modules when it compiles (see Calx's [WebAssembly target](https://calxlang.com/reference/command/#webassembly-wasm32)). Use the host's functions instead, such as [data and config](data-and-config.md) and [async I/O](async-io.md), under their capabilities.
 - Run in parallel. `parallel for` runs its turns one after another.
 - Import anything but the host's functions. The server refuses a module that imports from a module other than `calcite_v1`, apart from the hooks a Calx build adds itself.
-- Load a data pack. A bundle's `data/` pack loads only for a trusted plugin running native.
+- Load a data pack. A bundle's `data/` pack loads only for a plugin running native, and with `require-trusted-plugins=true` only for a trusted one.
 
 It also runs differently from a native build: `usize` is 32 bits, `plugin-heap-mb` caps the memory of each of its instances, a call over its time budget is stopped where it is, and after a fault its later calls fault until it's reloaded. The [configuration guide](../guide/configuration.md#plugins) gives the details.

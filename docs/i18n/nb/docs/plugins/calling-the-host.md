@@ -62,9 +62,9 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Antall tick siden verdenen ble opprettet, altså spilltiden i vanilla. | `unsupported` på arbeidstråder for verdensgenerering. |
 | `server_now_millis` | Millisekunder siden Unix-epoken. Tiden leses og registreres én gang ved starten av hver tick, så alle kall i samme tick får samme tid. Ikke tilgjengelig under verdensgenerering. | |
 | `server_players` | Én `PlayerInfo` for hver spiller som var pålogget ved starten av ticken, i fast rekkefølge. Ikke tilgjengelig under verdensgenerering. | `wrong_phase` når hosten mangler spilleroversikt, for eksempel ved innlasting. |
-| `server_broadcast` | Sender en systemmelding til konsollen og alle påloggede spillere, eller bare til spillere med en bestemt tillatelse. Bare i regionale og globale virkeområder. | |
+| `server_broadcast` | Sender en systemmelding til konsollen og alle påloggede spillere, eller bare til spillere med en bestemt tillatelse. Bare i regionale og globale virkeområder. | `bad_argument` hvis bytene ikke utgjør en tekstkomponent, eller tillatelsen ikke er en gyldig node. |
 | `server_protocol` | Protokollversjonen serveren bruker. | |
-| `server_game_version` | Minecraft-versjonen, for eksempel `26.4`. | |
+| `server_game_version` | Minecraft-versjonen, for eksempel `26.4.1`. | |
 | `random_u64` | 64 bit fra pluginens egen strøm i denne regionen, i den globale instansen eller på dette trinnet av chunkgenereringen. Ikke tilgjengelig i nettverkskonteksten. | |
 | `random_bytes` | `len` byte fra samme strøm. Ikke tilgjengelig i nettverkskonteksten. | `bad_argument` ved mer enn 65 536 byte. |
 
@@ -80,7 +80,7 @@ Registrene har navn fra `REGISTRY_*`-konstantene. Et handle fra `id_resolve` er 
 | `block_state_resolve` | Kjøretids-ID-en til en blokktilstand skrevet som i kommandoer, for eksempel `minecraft:oak_stairs[facing=east]`. Utelatte egenskaper får standardverdien. | `not_found` for en blokk som ikke finnes. `bad_argument` for uleselig tekst. `wrong_phase` ved innlasting av en egendefinert blokk som ennå ikke har fått tilstander. |
 | `block_state_name` | En blokktilstand med alle egenskapene skrevet ut, for eksempel `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` for en ID etter siste tilstand. |
 | `text_parse` | En tekstkomponent i NBT-format fra formatering som `<green>Hi <bold>{name}`. `kit.Text.parse` pakker inn kallet. | `unsupported` på arbeidstråder for verdensgenerering. |
-| `text_plain` | Ren tekst fra en komponent. | `bad_argument` hvis bytene ikke utgjør en tekstkomponent. `unsupported` på arbeidstråder for verdensgenerering. |
+| `text_plain` | Ren tekst fra en komponent, med oversettelser på engelsk slik serveren logger dem. En nøkkel vanilla ikke har, gir reserveteksten fra komponenten eller selve nøkkelen. Mens plugins lastes inn ved oppstart, er tekstene til vanilla ikke lest ennå, så da gir en oversettelse alltid reserveteksten eller nøkkelen. | `bad_argument` hvis bytene ikke utgjør en tekstkomponent. `unsupported` på arbeidstråder for verdensgenerering. |
 
 Mangler fortsatt i hosten: `server_protocol`, `server_game_version` eller `id_in_tag`. De returnerer `unsupported`.
 

@@ -35,7 +35,7 @@ Use a root-owned operator checkout at `/srv/calcite/store-src`. Run `sudo sh /sr
 
 Keep `STORE_MODE=shared` and `STORE_PRIVATE=1` in the new state. Choose three free loopback ports in 8200–8299 (defaults: site 8200, directory 8201, media 8202). For the shared public gateway use `STORE_TLS=public`, port 443, and DNS-only A records for the three distinct hostnames. Use the shared checkout and state paths in the key, health, backup and restore commands. With internal TLS in a local test, copy the host Caddy CA to the state's `caddy-root.crt` for health checks.
 
-The operator's `render` command writes `caddy/calcite-store.caddy` and `caddy/allowed-domains` under the state directory. After configuring staging credentials, have the gateway operator add the domain tokens to its TLS ask handler's `@allowed` matcher and install the snippet in its Caddy source and at `/etc/caddy/sites/calcite-store.caddy`. Restrict the snippet to root and the Caddy service. Validate the full host configuration and reload host Caddy. Keep the gateway's server timeouts in its global configuration. Repeat validation and reload for routing, port or staging-auth changes. The Store never edits or reloads the host gateway.
+The operator's `render` command writes `caddy/calcite-store.caddy` and `caddy/allowed-domains` under the state directory. After configuring staging credentials, have the gateway operator add the domain tokens to its TLS ask handler's `@allowed` matcher and install the snippet in its Caddy source and at `/etc/caddy/sites/calcite-store.caddy`. Restrict the snippet to root and the Caddy service. Validate the full host configuration and reload host Caddy. Keep the gateway's server timeouts in its global configuration. Repeat validation and reload for routing, port or staging-auth changes. When a new revision changes the addresses the staging gate covers, check it out, run `render` with its own `store.calx`, and install and reload the snippet before running the bootstrap, so the new pages are never served without the gate. While `STORE_PRIVATE=1`, a deploy over a running Store stops before it starts the new revision, and `health` fails, unless `/plugins` asks for the staging password. The Store never edits or reloads the host gateway.
 
 ### Main site and Store on one hostname
 
@@ -47,9 +47,9 @@ Render into a separate checkout/state pair first: rendering also writes the dire
 
 ## Update and rollback
 
-Check out the reviewed revision in the operator checkout and run the bootstrap again with the same mode. It builds revision-tagged images, takes and ships an encrypted backup of the current directory, then starts the new revision. The directory creates or migrates SQLite on startup. There is no separate migration command. Never run two directory writers against the same data. Check health and a known signed download. Watch free space under Docker as well as the data directory.
+Check out the reviewed revision in the operator checkout and run the bootstrap again with the same mode. For a private Store on a shared host, install the revision's Caddy snippet first if it changed, as described in [Shared host with an existing Caddy](#shared-host-with-an-existing-caddy). The bootstrap builds revision-tagged images, takes and ships an encrypted backup of the current directory, then starts the new revision. The directory creates or migrates SQLite on startup. There is no separate migration command. Never run two directory writers against the same data. Check health and a known signed download. Watch free space under Docker as well as the data directory.
 
-For a site-only rollback, use the previous revision without changing directory data. Catalog migrations are one-way. For example, a binary that reads format 2 refuses a catalog after the listing media migration to format 3. There is no downgrade command; do not edit SQLite's `user_version` to bypass the check. To roll back across a catalog format change, restore the pre-upgrade backup to fresh state with the matching revision, not on top of the live directory. Clients that saw a higher signed index sequence will refuse a stale one: before reopening a recovered official directory, reconcile the high-water mark with the offline signing operator. Never erase client rollback state.
+For a site-only rollback, use the previous revision without changing directory data. Catalog migrations are one-way. The directory upgrades an older catalog to its own `CATALOG_FORMAT` one format at a time as it starts, and refuses a catalog in a newer format than its own. There is no downgrade command; do not edit SQLite's `user_version` to bypass the check. To roll back across a catalog format change, restore the pre-upgrade backup to fresh state with the matching revision, not on top of the live directory. Clients that saw a higher signed index sequence will refuse a stale one: before reopening a recovered official directory, reconcile the high-water mark with the offline signing operator. Never erase client rollback state.
 
 ### Automatic updates
 
@@ -65,7 +65,7 @@ It deploys nothing, and the service fails until someone runs the bootstrap again
 - `.env` has changed since the last deploy, other than `STORE_DEPLOY_BRANCH`;
 - the live commit isn't on the branch, or the checkout isn't at the live commit or has local changes.
 
-`health` fails straight after a failed update, and once updates have been held for 3 hours. The backup and health commands wait for an update that's deploying, for up to 2 hours and 10 minutes. Stop `calcite-store-update.timer` during maintenance, and leave `STORE_DEPLOY_BRANCH` empty to turn updates off for longer. Logs: `journalctl -u calcite-store-update`. After changing the update command, run `calx deploy/store/update_check.calx`, which goes through these cases with stand-ins for Docker and the network. It needs Linux with unprivileged user namespaces.
+`health` fails straight after a failed update, and once updates have been held for 3 hours. While an update is deploying, the backup command waits for it for up to 2 hours and the health command for up to 10 minutes. Stop `calcite-store-update.timer` during maintenance, and leave `STORE_DEPLOY_BRANCH` empty to turn updates off for longer. Logs: `journalctl -u calcite-store-update`. After changing the update command, run `calx deploy/store/update_check.calx`, which goes through these cases with stand-ins for Docker and the network. It needs Linux with unprivileged user namespaces.
 
 ## Backup and restore
 
@@ -89,7 +89,15 @@ Rotate the online key before its expiry. Sign a new key list using --previous wi
 
 An admin verifies a creator with Verify on the creator's page, or with the admin MCP's `verify_creator`. A verified creator's releases and media are approved and published as they upload; the Verified tab in Store admin lists them and ends a verification. Approving a release in Store admin or over MCP publishes it.
 
-Store admin's MCP tab issues admin keys for `POST /mcp` on the directory's hostname: at most three per admin, each shown once and valid for 30 days. A key works only while its account is in STORE_ADMINS, and the directory log records every admin MCP call. Revoke a key there, or end the account's sessions to revoke all of them.
+Store admin's MCP tab issues admin keys for `POST /mcp` on the site's hostname: at most three per admin, each shown once and valid for 30 days. A key works only while its account is in STORE_ADMINS, and the directory log records every admin MCP call. Revoke a key there, or end the account's sessions to revoke all of them.
+
+## CI uploads
+
+The directory takes uploads from the `publish-plugin.yml` workflow only once `.env` has all three of these, followed by a deploy:
+
+- `STORE_CI_AUDIENCE`: the audience the workflow's GitHub OIDC tokens must name.
+- `STORE_CI_WORKFLOW_REF`: the reviewed tag publishers call the workflow at, such as `refs/tags/publish-plugin-v1`.
+- `STORE_CI_WORKFLOW_SHA`: that tag's full commit SHA.
 
 ## Takedowns and launch
 

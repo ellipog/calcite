@@ -7,7 +7,7 @@ description: Funktionerna i calcite_v1 i gruppen id.
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Uppslag av id:n med namnrymd till handtag vid körning vid inläsningen, så att kompilerade pluginer aldrig bygger in vanillas numeriska id:n och överlever Minecraft-uppdateringar utan att byggas om.
+Uppslag av id:n med namnrymd till handtag vid körning vid laddningen, så att kompilerade pluginer aldrig bygger in vanillas numeriska id:n och överlever Minecraft-uppdateringar utan att byggas om.
 
 ## id_resolve
 
@@ -48,7 +48,7 @@ Resultat: `str`. Id:t.
 
 ## id_in_tag
 
-Om en registerpost finns i en tagg, som datapaketen definierar den nu.
+Om en registerpost finns i en tagg, som datapaketen definierar den nu. Saknas ännu i värden: den returnerar `unsupported`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

@@ -279,7 +279,7 @@ async function renderUILayer(spec: PostSpec, chart: ReturnType<typeof buildChart
 	const vRuleMid = renderVRule(MID_H);
 	const vRuleStat = renderVRule(STAT_H);
 
-	const kicker = spec.kicker ?? 'Minecraft: Java Edition 26.3';
+	const kicker = spec.kicker ?? 'Minecraft: Java Edition 26.4.1';
 	const urlText = spec.url ?? 'calcitemc.com';
 	const pts = spec.chart.points;
 	const firstPt = pts[0];

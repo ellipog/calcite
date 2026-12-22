@@ -15,45 +15,82 @@ An object is created hidden, shown to players one at a time, and destroyed for e
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `virtual_create(kind, spec)` | Creates an object of a `VIRTUAL_KIND_*` kind from an NBT compound, shown to no one yet. Region or global instance. | `unsupported` for a kind that isn't built, `bad_layout` if `spec` doesn't decode, `bad_argument` if it breaks the kind's rules, `denied` past the plugin's 4096 objects or the 128 MiB every plugin's objects share. |
-| `virtual_update(object, spec)` | Changes the fields `spec` gives and resends the object to the players who see it. Region or global instance. | `bad_layout`, `bad_argument`, `denied` past a player's limit or the 128 MiB every plugin's objects share. |
-| `virtual_show(object, player)` | Shows the object to a player in the calling region. Showing it again does nothing. | `stale_handle` if the player left, `denied` past their limit or the 128 MiB every plugin's objects share. |
-| `virtual_hide(object, player)` | Hides the object from a player in the calling region. Hiding it again does nothing. | `stale_handle` if the player left. |
+| `virtual_create(kind, spec)` | Creates an object of a `VIRTUAL_KIND_*` kind from an NBT compound, shown to no one yet. Region or global instance. | `unsupported` for a kind that isn't built, `bad_layout` if `spec` doesn't decode, `bad_argument` if it breaks the kind's rules, `denied` past the plugin's 4096 objects or the 128 MiB every plugin's objects share, `not_found` for a world the server doesn't have, `wrong_phase` in a `mob_ai` call. |
+| `virtual_update(object, spec)` | Changes the fields `spec` gives and resends the object to the players who see it. Region or global instance. | `bad_layout`, `bad_argument`, `not_found` for a world the server doesn't have, `denied` past a player's limit or the 128 MiB every plugin's objects share. |
+| `virtual_show(object, player)` | Shows the object to a player in the calling region. Showing it again does nothing. | `stale_handle` if the player left, `out_of_region` for a player elsewhere, `denied` past their limit or the 128 MiB every plugin's objects share, or for a dialog another player is looking at. |
+| `virtual_hide(object, player)` | Hides the object from a player in the calling region. Hiding it again does nothing. | `stale_handle` if the player left, `out_of_region` for a player elsewhere. |
 | `virtual_destroy(object)` | Removes the object from every player who sees it. Region or global instance. | |
 
 Every call also fails with `bad_handle` for a handle that isn't one of the plugin's objects, and `stale_handle` for one already destroyed.
 
 One invocation (a handler, task or command) may make at most 16384 changes to its objects, and they may touch at most 1048576 fake blocks in all: a spec's blocks count once, and again for each player who's sent them as an object is shown, hidden, changed or destroyed. A change past either fails with `denied`, except an invocation's first change, which goes through however many blocks it touches, so an object shown to many players can always be changed or destroyed.
 
-Every plugin's objects share one total of 128 MiB, so one plugin's objects can leave no room for another's. An object counts what a hot restart carries of it: 16 bytes for each fake block, a fake entity's or hologram's fields (the same bytes its 256 KiB limit counts), 16 bytes for each player it's shown to, and 32 bytes with its world's and plugin's names. A create, a show, or an update that makes an object take more fails with `denied` past the total, and the server logs a warning naming the plugin, at most once a minute for each plugin. A destroy, a hide, or an update that makes an object take less gives the room back.
-
-Opens chest menus (`minecraft:generic_9x1` through `minecraft:generic_9x6`), `minecraft:anvil`, and `minecraft:hopper`. Use the returned handle to fill slots during the opening callback. `inventory_click` provides a read-only snapshot. Clicks never move menu or player items; closing restores the cursor.
-
-In a virtual menu, `inventory_click` requires the current window and menu state. If a second click arrives with the state from before the first click, Calcite resends the contents and cursor without calling the handler again.
+Every plugin's objects share one total of 128 MiB, so one plugin's objects can leave no room for another's. An object counts what a hot restart carries of it: 16 bytes for each fake block, a fake entity's or hologram's fields (the same bytes its 256 KiB limit counts), the fields of a boss bar, scoreboard, tab entry or dialog, 64 bytes for a border, 16 bytes for each player it's shown to, and 32 bytes with its world's and plugin's names. A create, a show, or an update that makes an object take more fails with `denied` past the total, and the server logs a warning naming the plugin, at most once a minute for each plugin. A destroy, a hide, or an update that makes an object take less gives the room back.
 
 A call's changes take effect when it returns, and the players are sent them at the end of the tick. Later calls in the same invocation already see them, so an object can be created, shown and destroyed in one command. If the invocation faults, none of its changes stand.
 
 ## Kinds
 
-| Kind | Is | Built |
-| --- | --- | --- |
-| `VIRTUAL_KIND_FAKE_BLOCK` | Blocks shown in place of the real ones. | Yes |
-| `VIRTUAL_KIND_FAKE_ENTITY` | An entity, display entities included. | Yes |
-| `VIRTUAL_KIND_HOLOGRAM` | Lines of text floating at a position. | Yes |
-| `VIRTUAL_KIND_BOSS_BAR` | A boss bar. | Yes |
-| `VIRTUAL_KIND_SCOREBOARD` | A sidebar or team. | Yes |
-| `VIRTUAL_KIND_TAB_LIST` | One tab list entry. | Yes |
-| `VIRTUAL_KIND_DIALOG` | A dialog screen. | Yes |
-| `VIRTUAL_KIND_CAMERA` | A camera position the player sees from. | Yes |
-| `VIRTUAL_KIND_WORLD_BORDER` | A world border only that player sees. | Yes |
+| Kind | Is |
+| --- | --- |
+| `VIRTUAL_KIND_FAKE_BLOCK` | [Blocks](#fake-blocks) shown in place of the real ones. |
+| `VIRTUAL_KIND_FAKE_ENTITY` | An [entity](#fake-entities-and-holograms), display entities included. |
+| `VIRTUAL_KIND_HOLOGRAM` | [Lines of text](#fake-entities-and-holograms) floating at a position. |
+| `VIRTUAL_KIND_BOSS_BAR` | A [boss bar](#virtual-hud). |
+| `VIRTUAL_KIND_SCOREBOARD` | A [sidebar, a team, or scores](#virtual-hud) in the tab list or below names. |
+| `VIRTUAL_KIND_TAB_LIST` | A [tab list](#virtual-hud) entry, header and footer, or hidden players. |
+| `VIRTUAL_KIND_DIALOG` | A [dialog](#dialogs) screen. |
+| `VIRTUAL_KIND_CAMERA` | A [camera](#camera-and-border) position the player sees from. |
+| `VIRTUAL_KIND_WORLD_BORDER` | A [world border](#camera-and-border) only that player sees. |
 
-## Dialogs {#dialogs}
+## Dialogs
 
 Build a dialog with `calcite.kit.Dialog.notice`, `Dialog.confirmation`, or a `Dialog` with up to eight buttons and eight text fields. Pass `dialog.spec()` to `virtual_create(VIRTUAL_KIND_DIALOG, ...)` and call `virtual_show` for one player. Use `virtual_hide` before showing the same object to a different player. Updating a dialog replaces its whole spec.
 
+The title and every label are 1 to 1024 bytes of plain text. `kind` is `notice` (one button), `confirmation` (two) or `multi_action`. `fields` maps each field's name (1 to 32 lowercase letters, digits and `_`) to its label, and an answer in one is at most 32 characters.
+
 Add a handler `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` and include its part in `@plugin`. The answer gives the object, the player, a zero-based button index, and untrusted field values. A newer dialog replaces the previous one; each showing accepts at most one answer. Reload invalidates the old showing, and dialogs do not survive hot restart.
 
-## Camera and border {#camera-and-border}
+`/nick` asks for a nickname and shows it before the player's name:
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx, VIRTUAL_KIND_DIALOG}
+import calcite.attrs.{command, on_dialog, permission, plugin}
+import calcite.kit.{Dialog, DialogAnswer, Source, Text}
+
+@plugin(id: "nick", name: "Nicknames", version: "0.1.0")
+pub struct Nicknames {
+    use_nick: UseNick
+    nick: Nick
+    answered: Answered
+}
+
+@permission("nick.use")
+pub struct UseNick {}
+
+@command("nick", requires: "nick.use")
+pub fn nick(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var ask = Dialog { title: "Nickname", buttons: ["Save", "Cancel"] }
+    ask.fields.insert("nickname", "What should people call you?")
+    try ctx.virtual_show(try ctx.virtual_create(VIRTUAL_KIND_DIALOG, ask.spec()), player)
+}
+
+@on_dialog
+pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
+    try ctx.virtual_destroy(answer.object)
+    if answer.button != 0 { return }
+    let given = if let text = answer.fields.find("nickname") { text.copy() } else { String() }
+    // The text comes from the client, so nothing but letters gets into the markup.
+    var clean = String()
+    for b in given.to_bytes() {
+        if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) { clean.push_str(String.from_utf8([b]) ?? String()) }
+    }
+    try ctx.player_set_prefix(answer.player, if clean.is_empty() { String() } else { "[{clean}] " })
+}
+```
+
+## Camera and border
 
 The camera takes `world`, `pos` (three doubles) and optional `rotation` (yaw and pitch, two floats). It works in the viewer's world, in range and in a chunk already sent to the viewer. The border takes optional `center` (two doubles), `size` (double), `warning_blocks` and `warning_time` (nonnegative integers, time in seconds). Omitted fields use vanilla defaults. The highest handle wins; hiding it restores the next view or the game's own. The real border does not change.
 
@@ -63,8 +100,8 @@ Boss bars, sidebars, teams and tab entries are sent only to their viewers, in an
 
 Text fields take strings or text components. Updates can omit unchanged fields but cannot switch scoreboard modes.
 
-- `VIRTUAL_KIND_BOSS_BAR`: `title` is required. `progress` is a float from 0 to 1 (default 1). Integers `color`, `overlay` and `flags` default to 0 and accept 0–6, 0–4 and 0–7 respectively.
-- `VIRTUAL_KIND_SCOREBOARD`: The default `mode: sidebar` takes `title` and up to 15 text `lines`. `mode: team` takes `title`, optional `prefix` and `suffix`, integer `color` (-1 for none, or 0–15), and up to 64 distinct score holder names in `members` (40 bytes each). `mode: list` and `mode: below_name` take `title` and a `scores` compound of up to 64 score holder names (up to 40 bytes each) mapped to NBT ints. The highest handle wins independently per display slot. Removing it restores the next overlay or the current world objective.
+- `VIRTUAL_KIND_BOSS_BAR`: `title` is required. `progress` is a float from 0 to 1 (default 1). Integers `color`, `overlay` and `flags` default to 0 and accept 0 to 6, 0 to 4 and 0 to 7 respectively.
+- `VIRTUAL_KIND_SCOREBOARD`: The default `mode: sidebar` takes `title` and up to 15 text `lines`. `mode: team` takes `title`, optional `prefix` and `suffix`, integer `color` (-1 for none, or 0 to 15), and up to 64 distinct score holder names in `members` (40 bytes each). `mode: list` and `mode: below_name` take `title` and a `scores` compound of up to 64 score holder names (up to 40 bytes each) mapped to NBT ints. The highest handle wins independently per display slot. Removing it restores the next overlay or the current world objective.
 - `VIRTUAL_KIND_TAB_LIST`: `label` is required. Integers `latency` (milliseconds) and `order` are nonnegative and default to 0. `mode: header_footer` takes `header` and `footer`. The highest handle wins. Removing it restores the next overlay or clears both fields.
 
 `mode: sidebar` also accepts up to 15 `entries` instead of `lines`. Each compound has a text `label`, an NBT int `score` (negative values allowed), and an optional `number_format`: `{mode:"blank"}` hides the number, `{mode:"styled",style:{bold:1b}}` styles it, and `{mode:"fixed",text:"Points"}` replaces it with text. Without a format the number is shown as a plain integer. An update that sets `entries` replaces `lines`, and vice versa.
@@ -165,7 +202,7 @@ Subscribe to `virtual_interact` to receive attacks and uses on your own spawned 
 
 A reload removes the old version's objects from every player once the new version has loaded, and the old handles are stale from then. If the reload fails, the old version keeps its objects. Unloading a plugin, or disabling it after a fault, removes its objects.
 
-A hot restart carries every object, its handle and who sees it. A player kept in play goes on seeing what they saw, and one sent through configuration again is sent their chunks with the fake blocks in. Fake entities are removed and sent again as the player is taken over. If a plugin doesn't load in the new process, its objects are removed and the real blocks are sent again. If what's carried is past a limit, such as the 128 MiB total, the objects that don't fit, in the order they were made, are removed the same way.
+A hot restart carries every object except dialogs, with its handle and who sees it. A player kept in play goes on seeing what they saw, and one sent through configuration again is sent their chunks with the fake blocks in. Fake entities are removed and sent again as the player is taken over. If a plugin doesn't load in the new process, its objects are removed and the real blocks are sent again. If what's carried is past a limit, such as the 128 MiB total, the objects that don't fit, in the order they were made, are removed the same way.
 
 A player who leaves sees nothing on rejoining. Show them the objects again.
 

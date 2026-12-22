@@ -5,17 +5,22 @@ description: 从源码构建插件并查看加载时的日志，无需启动服�
 
 # 编写第一个原生 Calx 插件
 
-在 Linux 上，确保 `PATH` 中的 Calx 每夜构建版支持 `--plugin`。在 Calcite 仓库根目录执行以下命令，将同一版本的加载器源码和 SDK 复制到临时目录。请在临时目录中创建下列四个文件，不要使用正在运行的服务器的 `plugins` 目录。
+在 Linux 上，确保 `PATH` 中的 Calx 每夜构建版支持 `--plugin`。在 Calcite 仓库根目录执行以下命令，将同一版本的加载器源码、仓库的 `calx.toml`、它依赖的包和 SDK 复制到临时目录。请在临时目录中创建下列四个文件，不要使用正在运行的服务器的 `plugins` 目录。
 
 ```sh
 work=$(mktemp -d) &&
-  mkdir -p "$work/plugins/hello" &&
+  mkdir -p "$work/bench" "$work/plugins/hello" &&
+  cp calx.toml "$work/" &&
   cp -R src "$work/src" &&
+  cp -R bench/properties "$work/bench/properties" &&
   cp -R plugins/sdk "$work/plugins/sdk" &&
   cd "$work"
 ```
 
 ```text
+calx.toml
+bench/
+  properties/
 src/try_hello.calx
 plugins/
   sdk/
@@ -25,7 +30,7 @@ plugins/
     hello.calx
 ```
 
-## 编写插件
+## 编写插件 {#write-the-plugin}
 
 `plugins/hello/plugin.toml`
 
@@ -64,7 +69,7 @@ fn on_call(_ctx: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
 }
 ```
 
-## 运行加载器
+## 运行加载器 {#run-the-loader}
 
 下面的程序直接在代码中设置了相当于 `compile-source-plugins=true` 和 `trusted-source-plugins=hello` 的选项。这只允许在本地以 `--safe-only` 模式构建并加载插件，不允许加载预编译的库。请将 `trusted-plugins` 留空。原生代码在宿主进程中运行，没有沙箱隔离。只信任你审查过的源码。
 

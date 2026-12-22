@@ -32,7 +32,7 @@ Resultado: [`handle:provider`](README.md#handles). La reclamación.
 
 ## provider_call_next
 
-Ejecuta el siguiente proveedor de la cadena para la operación actual: un envoltorio de otro plugin, un reemplazo o vanilla. Una vez por operación, y en una operación `combat` solo si no se ejecutó `provider_call_vanilla`.
+Ejecuta el siguiente proveedor de la cadena para la operación actual: un envoltorio de otro plugin, un reemplazo o vanilla. Una vez por operación, y fuera de `mob_ai` y `block_rules` solo si no se ejecutó `provider_call_vanilla`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Resultado: `bytes`. La salida de la operación.
 
 ## provider_call_vanilla
 
-Ejecuta la implementación de vanilla de la operación actual y omite el resto de la cadena. Una vez por operación, y en una operación `combat` solo si no se ejecutó `provider_call_next`.
+Ejecuta la implementación de vanilla de la operación actual y omite el resto de la cadena. Una vez por operación, y fuera de `mob_ai` y `block_rules` solo si no se ejecutó `provider_call_next`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -423,3 +423,17 @@ int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, 
 | `order` | `i32` | La posición de destino desde cero en la actividad, o -1 para quitarlo. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## storage_current_handle
+
+Devuelve el identificador activo del almacén para esta llamada de almacenamiento, el mismo que recibió `open`. Un proveedor puede usarlo en vez de conservar el identificador entre llamadas.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 248 | 1.7 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out);
+```
+
+Resultado: `u64`. El identificador activo del almacén.

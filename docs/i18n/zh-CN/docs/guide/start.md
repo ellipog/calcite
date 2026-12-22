@@ -5,7 +5,7 @@ description: 下载每夜构建或从源码构建，启动服务端并使用 Min
 
 # 快速开始
 
-Calcite 尚未发布正式版本。你可以下载每夜构建，或从源码自行构建——安装好 Calx 后只需一条命令即可完成构建。
+Calcite 尚未发布正式版本。你可以下载每夜构建，或从源码自行构建：安装好 Calx 后只需一条命令即可完成构建。
 
 ## 下载每夜构建 {#download-a-nightly}
 
@@ -24,7 +24,7 @@ Calcite 尚未发布正式版本。你可以下载每夜构建，或从源码自
 
 在 Linux 上，处理器不支持 AVX2 时 `grep -c avx2 /proc/cpuinfo` 会输出 `0`。Legacy 服务端的 `update` 和 `upgrade` 只会安装 Legacy 构建。
 
-每夜构建仅保证通过了 Calcite 的自动化测试，因此使用它打开已有世界前请先做好备份。每个压缩包解压后会得到一个 `calcite` 目录，内含服务端可执行文件、`LICENSE`、`NOTICE` 及简短说明。可直接在该目录中启动，或将其复制到你希望存放服务端文件的目录，然后继续阅读[启动服务端](#start-it)。
+每夜构建仅保证通过了 Calcite 的自动化测试，因此使用它打开已有世界前请先做好备份。每个压缩包解压后会得到一个 `calcite` 目录，内含服务端可执行文件、WASM 插件运行所需的 Wasmtime 库（`libwasmtime.so`、`wasmtime.dll` 或 `libwasmtime.dylib`）、`LICENSE`、`NOTICE`、`THIRD_PARTY.txt` 及简短说明，Windows 上还有 `start.cmd`。请将 Wasmtime 库与服务端放在同一目录。26.3 的构建不能运行 WASM 插件，也不附带该库。可直接在该目录中启动，或将其复制到你希望存放服务端文件的目录，然后继续阅读[启动服务端](#start-it)。
 
 你也可以在下载页[预先配置服务端](/zh/download#setup)。选择预设（如好友生存服或超平坦创造世界），按需调整配置项并列出允许加入的玩家，生成的压缩包会自动包含 `server.properties`、`whitelist.json`、`ops.json`、`calcite.properties` 和 `server-icon.png`，解压后的目录名即为你设定的服务器名称。整个打包过程均在浏览器本地完成。
 
@@ -79,6 +79,8 @@ calx build --release src/calcite.calx -o server/calcite
 
 在 Windows 上请将输出文件命名为 `server/calcite.exe`。日常运行请务必使用 release 构建，debug 构建的运行速度会慢上数倍。
 
+想了解构建过程，可以加上 `--verbose` 来输出 clang 和链接器命令，或加上 `--timings` 来输出每个步骤的耗时。
+
 ## 启动服务端 {#start-it}
 
 与原版相同，Calcite 会在启动时的当前工作目录中读写所有文件：
@@ -90,7 +92,7 @@ cd server
 
 在 Windows 上，请运行压缩包中的 `.\start.cmd`，不要直接运行 `calcite.exe`。将两个文件放在同一目录，以便脚本在更新中断后恢复可执行文件。如果服务或面板要求指定可执行程序，请通过 `cmd.exe /c` 运行脚本。已有安装需从较新的 Windows 压缩包复制该脚本，服务端内置更新程序不会安装它。
 
-首次启动时，服务端会生成包含全部原版默认项的 `server.properties` 和 `eula.txt`，随后退出（与原版行为一致）。同意 [Minecraft EULA](https://aka.ms/MinecraftEULA) 后，在 `eula.txt` 中设置 `eula=true` 并再次启动。此时服务端会：
+首次启动时，服务端会生成 `server.properties` 和 `eula.txt`，随后退出（与原版行为一致）。`server.properties` 包含全部原版配置项，除 `white-list` 为关闭外均为原版默认值。同意 [Minecraft EULA](https://aka.ms/MinecraftEULA) 后，在 `eula.txt` 中设置 `eula=true` 并再次启动。此时服务端会：
 
 - 生成包含 Calcite 专用配置项的 `calcite.properties`（见[配置](configuration.md)）；
 - 从 Minecraft 客户端 jar 读取原版数据：若本机已通过 Mojang 官方启动器、Prism Launcher 或 Modrinth App 安装了对应版本，则直接读取；否则仅从 Mojang 服务器下载 jar 中存放数据的 5.6 MB 部分，按固定哈希校验后缓存在 `cache/` 目录中；
@@ -100,12 +102,12 @@ cd server
 就绪后，终端会显示如下状态卡片（此处为非首次启动的示例）：
 
 ```text
-   calcite   Minecraft 26.4.1 · ready in 4.8 ms
+   calcite   Minecraft 26.4.1 · 就绪耗时 4.8 ms
 
-  ›  Address    localhost:25565
-  ›  Accounts   checked with Mojang
-  ›  World      Default, 10 chunks in view, 10 simulated
-  ›  Players    up to 20
+  ›  监听地址   localhost:25565
+  ›  账号验证   通过 Mojang 正版验证
+  ›  世界       Default，视距 10 区块，模拟距离 10 区块
+  ›  玩家       最多 20 人
 ```
 
 若输出重定向至文件或管道（常见于面板托管环境），服务端会改为输出与原版完全一致的日志行（见[控制台](console.md)）。首次启动需要生成启动缓存 `cache/boot.bin`，耗时多出约 50 ms（如需下载数据则约为半秒）。此后的启动会直接读取该缓存，几毫秒内即可开始监听端口。

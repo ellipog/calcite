@@ -7,8 +7,6 @@ description: HTTP リクエスト、ファイル、SQLite、ソケットをテ�
 
 サーバーはゲームの各ティックの開始時に完了した処理をまとめ、`tick_start` の前にハンドル順で `@io` を呼び出します。`record-inputs` を有効にすると、リプレイで結果を再現できます。
 
-リージョンのコールバックは、要求元のプレイヤーのセッションに紐づきます。切断後も結果は届きますが、リージョン内のプレイヤーにはアクセスできません。
-
 ABI が要求する `files`（`CAP_FILES`）権限を `plugin.toml` の `capabilities = ["files"]` で申請します。`plugins/notes/files/note.txt` に `hello` と書き込みます。パスは `plugins/<id>/files/` からの相対パスです。読み込み時はデータを送信しないので `[]` を渡します。
 
 ```calx
@@ -46,13 +44,15 @@ pub fn loaded(ctx: GlobalCtx, r: IoResult) ! AbiError {
 
 読み込みはティックスレッドとは別のワーカーが行います。完了時は `r.data` を使う前に `r.ok` を確認します。ファイルが存在しない場合や 16 MiB を超える場合は `r.ok == false` となり、`r.error` に理由が入ります。空のファイルでも読み込みは成功します。
 
+リージョンのコールバックは、要求元のプレイヤーのセッションに紐づきます。切断後も結果は届きますが、リージョン内のプレイヤーにはアクセスできません。
+
 キャンセルするにはハンドルを保持し、同じプラグインから `try kit.cancel_io(ctx, op)` を呼び出します。キャンセルが有効になると、それ以降に届いた結果は破棄されます。実行済みの処理は元に戻りません。読み込みが完了したハンドルは次の回収時に失効します。
 
 ## 呼び出し {#the-calls}
 
 処理を開始する各呼び出しは `Loaded.callback()` などのコールバック番号を受け取り、すぐに `AsyncOp` を返します。結果は後のティックの開始時に、その `@io` ハンドラーの呼び出しとして NBT コンパウンドで届きます：`ok` と、続いて HTTP では `status`、`headers`、`body`、ファイルとソケットのメッセージでは `data`、SQL では `rows`、`ok` が false の場合は `error` です。`IoResult` がこれを読み取り、本体は `data` に入ります。表には、各呼び出しをラップする `kit` の関数を記載しています。
 
-`async_udp_listen` を開始できるのはグローバルインスタンスだけです。他の呼び出しはリージョンでも使えます。開始時に、必要な権限がなければ `missing_capability` で、プラグインの処理中の操作が 256 個ある間は `denied` で失敗します。`files` と `sqlite` は要求すれば付与されます。`net_http` と `sockets` は、サーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
+`async_udp_listen` を開始できるのはグローバルインスタンスだけです。他の呼び出しは、グローバルとリージョンのどちらのコールバックでも使えます。開始時に、必要な権限がなければ `missing_capability` で、プラグインの処理中の操作が 256 個ある間は `denied` で失敗します。`require-trusted-plugins=true` でも `files` と `sqlite` は要求すれば付与されますが、`net_http`、`sockets`、`udp_listen` は、サーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
@@ -60,8 +60,8 @@ pub fn loaded(ctx: GlobalCtx, r: IoResult) ! AbiError {
 | `async_file(op, path, data, callback)` | `plugins/<id>/files/` の下のパスに対して、読み込み、書き込み、追記、削除、一覧（`FileOp`）を行います。書き込みはファイル全体を置き換えます。書き込みと追記は必要なフォルダーを作ります。一覧は名前を並べ替えて 1 行に 1 つずつ返します。`kit.file` がこれをラップしています。`files` が必要です。 | 不明な操作、または 16 MiB を超えるデータは `bad_argument`。空のパス、絶対パス、512 バイトを超えるパス、または `.` や `..` の部分、`\`、`:` を含むパスは `denied`。シンボリックリンクを通るパスは結果の中で失敗します。 |
 | `async_sql(sql, params, callback)` | プラグイン専用のデータベース `plugins/<id>/plugin.sqlite` で、`?` パラメーター付きの文を 1 つ実行します。`params` はコンパウンドの NBT リストで、各コンパウンドは `int`、`real`、`text`、`blob` のいずれか 1 つを持つか、null なら何も持ちません。空のバイト列または NBT の終了タグは、パラメーターなしを意味します。`rows` は同じ形のコンパウンドを持ち、`last_insert_id` は最後に挿入された行の ID を持ちます。`kit.sql` は `SqlValue` を受け取ります。`sqlite` が必要です。 | 空の文、1 MiB を超える文、16 MiB を超える `params`、または 1,024 個を超えるパラメーターは `bad_argument`。`params` が空でも NBT リストでも終了タグでもなければ `bad_layout`。 |
 | `async_socket(kind, address, callback)` | `host:port`、または `ws://` や `wss://` の URL に対して、TCP、UDP、WebSocket の接続（`kit.Socket`）を開きます。受信したメッセージごとに操作が再び完了します：TCP のデータは最大 16 MiB の断片で、UDP は開いた先のアドレスからのデータグラムごとに、WebSocket はメッセージごとにまとめて届きます。16 MiB を超える WebSocket のメッセージは、ソケットを失敗で終了させます。TCP ソケットは接続時にも、データなしで 1 回完了します。閉じたか失敗したとき、最後の結果の `ok` は false です。`kit.socket` がこれをラップしています。`sockets` が必要です。 | 解析できないアドレス、または IP アドレスでも `localhost` でもない UDP のホストは `bad_argument`。 |
-| `async_udp_listen(address, callback)` | 明示的に `udp_listen` を許可し、稼働中のサーバーのグローバルコールバックから待ち受けます。最初の成功はバインドの確認です。その後は `kit.udp_messages` で一括取得し、`kit.udp_reply` で応答します。データグラムなしで約 1200 回収集すると経路が失効します。プレイヤーは別途認証します。リスナーごとに直近の通信相手を最大 1024 件保持します。データグラムは最大 4096 バイトです。収集 1 回につき最大 256 メッセージ、各 10 バイトの付加情報を含めて計 262144 バイトまで受け取ります。超過分は通知せずに破棄します。 | 記録・再生中は `denied`。ローカル IP または `localhost` と 1024～65535 のポートを指定しないと `bad_argument`。 |
-| `async_send(op, data)` | 開いているソケットでバイト列を送ります。`kit.send_bytes` がこれをラップしています。 | 開いているソケットでない操作は `bad_handle`。なくなった後は `stale_handle`。ほかのプラグインの操作は `not_found`。 |
+| `async_udp_listen(address, callback)` | 稼働中のサーバーのグローバルコールバックから、UDP データグラムを待ち受けます。`udp_listen` が必要です。最初の成功はバインドの確認です。その後は `kit.udp_messages` で一括取得し、`kit.udp_reply` で応答します。データグラムなしで約 1200 回収集すると経路が失効します。プレイヤーは別途認証します。リスナーごとに直近の通信相手を最大 1024 件保持します。データグラムは最大 4096 バイトです。収集 1 回につき最大 256 メッセージ、各 10 バイトの付加情報を含めて計 262144 バイトまで受け取ります。超過分は通知せずに破棄します。 | 記録・再生中と、1 つのプラグインのリスナーが 4 個を超える場合は `denied`。ローカル IP または `localhost` と 1024～65535 のポートを指定しないと `bad_argument`。 |
+| `async_send(op, data)` | 開いているソケットでバイト列を送ります。`kit.send_bytes` がこれをラップしています。 | 開いているソケットでない操作は `bad_handle`。なくなった後は `stale_handle`。ほかのプラグインの操作は `not_found`。UDP リスナーでは、`kit.udp_reply` が作る返信の形でないデータは `bad_argument`。 |
 | `async_result(op)` | 入力ログが記録した結果。`@io` が代わりに読み取ります。1 回限りの操作の結果は次の回収まで、ソケットの結果は次のメッセージまで保持されます。`kit.result` がこれをラップしています。 | 完了前は `pending`。なくなった後は `stale_handle`。ほかのプラグインの操作は `not_found`。 |
 | `async_cancel(op)` | 操作をキャンセルするか、ソケットを閉じます。その後に届いた結果は破棄されます。`kit.cancel_io` がこれをラップしています。 | なくなった後は `stale_handle`。ほかのプラグインの操作は `not_found`。 |
 

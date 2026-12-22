@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `name` | `str` | Den nye dimensjonens ID i pluginens navnerom. |
-| `settings` | `bytes` | En NBT-compound med strengene `dimension_type` og `generator` (ID for støyinnstillinger i vanilla), `seed` som long og eventuelt strengene `storage` (standard er `anvil`) og `source` (navn på en Anvil-mal, bare brukt hvis målet ikke finnes). |
+| `settings` | `bytes` | En NBT-compound med strengene `dimension_type` og `generator` (ID for støyinnstillinger i vanilla), `seed` som long og eventuelt strengene `storage` (standard er `anvil`, ellers navnet fra en plugins `storage_claim`) og `source` (navn på en Anvil-mal, bare brukt med `anvil` og hvis målet ikke finnes). |
 
 Resultat: [`handle:world`](README.md#handles). Verdenen som venter på å bli åpnet.
 
@@ -323,7 +323,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_snapshot
 
-Laster ut en tom, dynamisk Anvil-verden med varig lagring og erstatter det eneste øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Åpne verdenen på nytt etter navn når operasjonen er ferdig.
+Laster ut en tom, dynamisk Anvil-verden med varig lagring og erstatter det eneste øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Åpne verdenen på nytt etter navn når operasjonen er ferdig. Gir `unsupported` når `rescue-journal` er på, og det er standard.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_rollback
 
-Laster ut en tom, dynamisk Anvil-verden og gjenoppretter øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Åpne verdenen på nytt etter navn når operasjonen er ferdig.
+Laster ut en tom, dynamisk Anvil-verden og gjenoppretter øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Åpne verdenen på nytt etter navn når operasjonen er ferdig. Gir `unsupported` når `rescue-journal` er på, og det er standard.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_delete
 
-Laster ut og sletter en tom, dynamisk Anvil-verden og øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Malen forblir uendret.
+Laster ut og sletter en tom, dynamisk Anvil-verden og øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Malen forblir uendret. Gir `unsupported` når `rescue-journal` er på, og det er standard.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -418,7 +418,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_restore
 
-Setter i kø en betinget gjenoppretting av relaterte blokker, gjenstander på bakken og spillerplasser. Krever også `action_audit` og et abonnement på `world_restore_result`. Når neste tick starter, sammenligner serveren hver blokk, gjenstand og plass planen forventer med verdenen, og endrer så alt eller ingenting. Returnerer `conflict` for en plan som ville etterlate mer av en gjenstand enn den finner, `bad_argument` for en ugyldig plan eller flagg som ville latt en beholder miste innholdet, `out_of_region` for en blokk utenfor regionen til kallet, `budget_exceeded` over 4 096 oppføringer eller 1 MiB i ett kall eller med 256 gjenopprettinger som venter, og `wrong_phase` der `block_set` ville gjort det.
+Setter i kø en betinget gjenoppretting av relaterte blokker, items på bakken og spillerplasser. Krever også `action_audit` og et abonnement på `world_restore_result`. Når neste tick starter, sammenligner serveren hver blokk, hvert item og hver plass planen forventer med verdenen, og endrer så alt eller ingenting. Returnerer `conflict` for en plan som ville etterlate mer av et item enn den finner, `bad_argument` for en ugyldig plan eller flagg som ville latt en beholder miste innholdet, `out_of_region` for en blokk utenfor regionen til kallet, `budget_exceeded` over 4 096 oppføringer eller 1 MiB i ett kall eller med 256 gjenopprettinger som venter, og `wrong_phase` der `block_set` ville gjort det.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

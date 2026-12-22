@@ -32,7 +32,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 
 ## provider_call_next
 
-运行当前操作的下一个提供程序：另一个插件的包装或替换实现，或原版实现。每个操作只可调用一次；在 `combat` 操作中，仅当尚未调用 `provider_call_vanilla` 时可用。
+运行当前操作的下一个提供程序：另一个插件的包装或替换实现，或原版实现。每个操作只可调用一次；在 `mob_ai` 和 `block_rules` 之外，仅当尚未调用 `provider_call_vanilla` 时可用。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uin
 
 ## provider_call_vanilla
 
-运行当前操作的原版实现，跳过链中剩余的提供程序。每个操作只可调用一次；在 `combat` 操作中，仅当尚未调用 `provider_call_next` 时可用。
+运行当前操作的原版实现，跳过链中剩余的提供程序。每个操作只可调用一次；在 `mob_ai` 和 `block_rules` 之外，仅当尚未调用 `provider_call_next` 时可用。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -423,3 +423,17 @@ int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, 
 | `order` | `i32` | 活动中从 0 开始的目标位置，或用 -1 移除。 |
 
 成功时返回 0。
+
+## storage_current_handle
+
+返回本次存储调用的有效存储句柄，与 `open` 收到的相同。提供者可以使用它，而不必在调用之间保存句柄。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 248 | 1.7 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out);
+```
+
+结果： `u64`. 有效的存储句柄。

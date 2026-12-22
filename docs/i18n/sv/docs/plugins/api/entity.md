@@ -29,7 +29,7 @@ Resultat: [`layout:EntitySnapshot`](types.md#entitysnapshot). Ögonblicksbilden.
 
 ## entity_spawn
 
-Spawnar en entitet, som `/summon` gör, när anropet returnerar. Den tar sitt id och sitt UUID i anropet, i den ordning `/summon` skulle, och en enderdrakes delar tar de följande; ett riddjur eller en ryttare som `/summon` lägger till med den, som en spindeljockeys, tar sina egna efter anropets andra spawns. Vanliga regionhändelser, uppgifter och kommandon kan spawna när de kan reservera id:n; annars returnerar detta `wrong_phase`. Returnerar `out_of_region` för en annan värld eller en position utanför den anropande regionen, `wrong_scope` i ett globalt kommandos anrop, och `denied` för en typ som inte kan framkallas eller, på fridfull, en som `/summon` avvisar där. Ett anrop som felar spawnar ingenting. I en hanterare för `player_death` är spawning tillåten utanför entiteternas turer. Om en död inträffar under en entitets tick eller medan en entitetseffekt mellan regioner levereras körs hanteraren ändå, men `entity_spawn` returnerar `wrong_phase`.
+Spawnar en entitet, som `/summon` gör, när anropet returnerar. Den tar sitt id och sitt UUID i anropet, i den ordning `/summon` skulle, och en enderdrakes delar tar de följande; ett riddjur eller en ryttare som `/summon` lägger till med den, som en spindeljockeys, tar sina egna efter anropets andra spawns. Vanliga regionhändelser, uppgifter och kommandon kan spawna när de kan reservera id:n; annars returnerar detta `wrong_phase`. Returnerar `out_of_region` för en annan värld eller en position utanför den anropande regionen, `wrong_scope` i ett globalt kommandos anrop, och `denied` för en typ som inte kan framkallas eller, på fredlig, en som `/summon` avvisar där. Ett anrop som felar spawnar ingenting. I en hanterare för `player_death` är spawning tillåten utanför entiteternas turer. Om en död inträffar under en entitets tick eller medan en entitetseffekt mellan regioner levereras körs hanteraren ändå, men `entity_spawn` returnerar `wrong_phase`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -68,7 +68,7 @@ Returnerar 0 vid framgång.
 
 ## entity_teleport
 
-Ber om att teleportera en entitet, som lämnas över vid barriären när den lämnar regionen. Vanliga regionanrop ställer åtgärden i kö.
+Ber om att teleportera en entitet, som lämnas över vid barriären när den lämnar regionen. Vanliga regionanrop ställer åtgärden i kö. Returnerar `denied` i en hanterare för `player_teleport`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ Returnerar 0 vid framgång.
 
 ## entity_set_velocity
 
-Sätter en entitets hastighet. Serveras i `mob_ai`s `act`, och i ett måls `start`, `stop` och `tick`, för den agerande mobben, och tillämpas med dess andra order innan den rör sig. Returnerar `wrong_phase` i `sense`, `can_use` och `can_continue`, `denied` för en annan entitet. Vanliga regionanrop ställer åtgärden i kö.
+Sätter en entitets hastighet. Serveras i `mob_ai`s `act`, och i ett måls `start`, `stop` och `tick`, för den agerande mobben, och tillämpas med dess andra order innan den rör sig. Returnerar `wrong_phase` i `sense`, `can_use` och `can_continue`, och `denied` i ett `mob_ai`-anrop för alla entiteter utom dess mobb. Vanliga regionanrop tar vilken entitet som helst i regionen och ställer åtgärden i kö.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ Returnerar 0 vid framgång.
 
 ## entity_damage
 
-Skadar en entitet, och kör vanillas skaderegler och eventuell stridsleverantör. Serveras i `mob_ai`s `act` för den agerande mobben, och tillämpas när anropet returnerar, som `/damage` tilldelar den. Ingen spelare krediteras för skadan, så en anfallare som är en spelare, eller ett tämjt djur eller en häst med en ägare, returnerar `bad_argument`. En mobb som en spelare skadat under de senaste 100 tickarna räknas fortfarande som spelarens dödande, som med `/damage` i vanilla. Returnerar `wrong_phase` i `sense` och i `goal`, `denied` för en annan entitet. Vanliga regionanrop ställer åtgärden i kö.
+Skadar en entitet, och kör vanillas skaderegler och eventuell stridsleverantör. Serveras i `mob_ai`s `act` för den agerande mobben, och tillämpas när anropet returnerar, som `/damage` tilldelar den. Ingen spelare krediteras för skadan, så en anfallare som är en spelare, eller ett tämjt djur eller en häst med en ägare, returnerar `bad_argument`. En mobb som en spelare skadat under de senaste 100 tickarna räknas fortfarande som spelarens dödande, som med `/damage` i vanilla. Returnerar `wrong_phase` i `sense` och i `goal`, och `denied` i ett `mob_ai`-anrop för alla entiteter utom dess mobb. Vanliga regionanrop tar vilken entitet som helst i regionen och ställer åtgärden i kö.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -121,13 +121,13 @@ int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, ui
 | `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
 | `amount` | `f32` | Skadan, före rustning: ändlig och minst 0. |
 | `source` | [`handle:registry_entry`](README.md#handles) | Skadetypen. |
-| `attacker` | [`handle:entity`](README.md#handles) | Den anfallande mobben, i den här regionen, eller null: inte en spelare, och inte ett tämjt djur eller en häst med en ägare. Kan vara nullhandtaget. |
+| `attacker` | [`handle:entity`](README.md#handles) | Den anfallande mobben, i den här regionen, eller null: inte en spelare, och inte ett tämjt djur eller en häst med en ägare. Kan vara nollhandtaget. |
 
 Returnerar 0 vid framgång.
 
 ## entity_heal
 
-Läker en levande entitet, högst upp till dess maximala hälsa. Serveras i `mob_ai`s `act` för den agerande mobben, och tillämpas när anropet returnerar. Returnerar `wrong_phase` i `sense` och i `goal`, `denied` för en annan entitet. Vanliga regionanrop ställer åtgärden i kö.
+Läker en levande entitet, högst upp till dess maximala hälsa. Serveras i `mob_ai`s `act` för den agerande mobben, och tillämpas när anropet returnerar. Returnerar `wrong_phase` i `sense` och i `goal`, och `denied` i ett `mob_ai`-anrop för alla entiteter utom dess mobb. Vanliga regionanrop tar vilken entitet som helst i regionen och ställer åtgärden i kö.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -146,7 +146,7 @@ Returnerar 0 vid framgång.
 
 ## entity_add_effect
 
-Ger en levande entitet en effekt. Serveras i `mob_ai`s `act` för den agerande mobben, och tillämpas när anropet returnerar, som `/effect give` ger den. Returnerar `wrong_phase` i `sense` och i `goal`, `denied` för en annan entitet. Vanliga regionanrop ställer åtgärden i kö.
+Ger en levande entitet en effekt. Serveras i `mob_ai`s `act` för den agerande mobben, och tillämpas när anropet returnerar, som `/effect give` ger den. Returnerar `wrong_phase` i `sense` och i `goal`, och `denied` i ett `mob_ai`-anrop för alla entiteter utom dess mobb. Vanliga regionanrop tar vilken entitet som helst i regionen och ställer åtgärden i kö.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -294,7 +294,7 @@ int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | Den agerande mobben. |
-| `target` | [`handle:entity`](README.md#handles) | En mobb eller spelare i den här regionen som inte är den agerande mobben, eller null för inget. Kan vara nullhandtaget. |
+| `target` | [`handle:entity`](README.md#handles) | En mobb eller spelare i den här regionen som inte är den agerande mobben, eller null för inget. Kan vara nollhandtaget. |
 
 Returnerar 0 vid framgång.
 
@@ -319,7 +319,7 @@ Returnerar 0 vid framgång.
 
 ## entity_remove_effect
 
-Tar bort en effekt från en levande entitet. Serveras i `mob_ai`s `act` för den agerande mobben, och tillämpas när anropet returnerar. Returnerar `wrong_phase` i `sense` och i `goal`, `denied` för en annan entitet. Vanliga regionanrop ställer åtgärden i kö.
+Tar bort en effekt från en levande entitet. Serveras i `mob_ai`s `act` för den agerande mobben, och tillämpas när anropet returnerar. Returnerar `wrong_phase` i `sense` och i `goal`, och `denied` i ett `mob_ai`-anrop för alla entiteter utom dess mobb. Vanliga regionanrop tar vilken entitet som helst i regionen och ställer åtgärden i kö.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

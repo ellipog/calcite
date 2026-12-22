@@ -32,19 +32,19 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 }
 ```
 
-La reclamación funciona como en [Proveedores](providers.md): requiere la capacidad `providers`, `replace: true` y un objetivo que sea un ID de dimensión, como `minecraft:overworld`, o `*` para todas las dimensiones. La prioridad más alta gana una dimensión, y el operador puede fijar una en `plugins/overrides.toml`.
+La reclamación funciona como en [Proveedores](providers.md): requiere la capacidad `providers` y un objetivo que sea un ID de dimensión, como `minecraft:overworld`, o `*` para todas las dimensiones. También requiere `replace: true`, salvo que envuelva etapas. La prioridad más alta gana una dimensión, y el operador puede fijar una en `plugins/overrides.toml`. Sin `stages:`, la reclamación solo cubre la etapa `terrain`, que rellena los estados de bloque, y no puede envolver.
+
+`stages:` elige qué cubre la reclamación, como una máscara: `1 << stage` por cada [`WorldgenStage`](../../../../../docs/plugins/api/types.md#worldgenstage), 128 para el punto de aparición, 256 para la búsqueda de estructuras, 512 para la de biomas y 1024 para las alturas base. `stages: 36` cubre `terrain` y `features`. Omite `replace: true` para envolver las etapas de chunk. Con `stages:`, `@override` registra con `worldgen_claim` en lugar de `provider_claim`. `worldgen_claim` falla con `bad_argument` para una máscara vacía, un bit desconocido o un objetivo que no sea `*` ni un ID con espacio de nombres, con `conflict` cuando el plugin ya reclama una de las etapas para el objetivo, y con `wrong_phase` después de la carga.
 
 ## Cuándo se ejecuta {#when-it-runs}
 
-Los proveedores nativos deben compilarse desde el código fuente con la tabla de workers del SDK y figurar en `trusted-source-plugins`, no en `trusted-plugins`. Los proveedores WASM pueden ejecutarse si Wasmtime y la generación de terreno están activados. Las grabaciones guardan el terreno aplicado; la reproducción lee esos resultados sin llamar al proveedor.
+El servidor debe compilar los proveedores nativos desde el código fuente, con `compile-source-plugins=true` y el ID en `trusted-source-plugins`, no en `trusted-plugins`. Una biblioteca nativa precompilada no puede generar terreno. Un proveedor WASM no necesita ninguno de los dos ajustes. Las grabaciones guardan el terreno aplicado; la reproducción lee esos resultados sin llamar al proveedor.
 
 Sin la característica, `provider_claim` falla con `unsupported` y el plugin no carga. `@override` hace su reclamación mientras el plugin carga, esté o no la característica, así que un proveedor que deba ser opcional necesita su propio registro. Una forma es poner el proveedor en un plugin aparte. Otra mantiene un solo plugin: implementa `Part` a mano, haz que su `part_target` llame al `part_target` del proveedor generado solo cuando `has_feature(FEATURE_WORLDGEN)` sea verdadero y reenvía `part_call` a él.
 
-Una reclamación de dimensión antigua solo reemplaza la etapa `terrain` de vanilla, que rellena los estados de bloque.
-
 Una envoltura de `initial_mobs` puede mantener u omitir la aparición de mobs de vanilla y añadir entidades con `worldgen_add_entity`, pero no puede inspeccionar ni modificar los mobs de vanilla. Vanilla sigue generando sus mobs después de la iluminación. Las entidades del proveedor usan los identificadores y semillas habituales. La reproducción usa la decisión y las entidades grabadas.
 
-El registro explícito con `worldgen_claim` usa una máscara de etapas. Las reglas de superficie y el tallado forman una sola etapa, `surface_and_carvers`, salvo que un plugin reclame `carvers`. Entonces `surface_and_carvers` solo aplica las reglas de superficie y `carvers` se ejecuta después. Una envoltura que solo delega en vanilla debe producir exactamente el mismo chunk que vanilla.
+En la máscara de etapas, las reglas de superficie y el tallado forman una sola etapa, `surface_and_carvers`, salvo que un plugin reclame `carvers`. Entonces `surface_and_carvers` solo aplica las reglas de superficie y `carvers` se ejecuta después. Una envoltura que solo delega en vanilla debe producir exactamente el mismo chunk que vanilla.
 
 El punto de aparición, la búsqueda de estructuras y de biomas y las alturas base solo admiten reemplazos. Una máscara de envoltura que incluya cualquiera de estas operaciones devuelve `bad_argument`.
 
@@ -120,7 +120,7 @@ Cambia `version` siempre que la misma semilla y los mismos ajustes vayan a produ
 
 Los chunks se generan en cualquier orden y en varios hilos. Todo lo que sea mayor que un chunk, como los ríos o las montañas erosionadas, debe salir igual sea cual sea el chunk que lo pida primero. Calcúlalo para un área fija a partir de la semilla y de la posición del área, y compártelo con `worldgen_cache_put`. La caché solo sirve para ganar velocidad: un valor puede desaparecer en cualquier momento y dos hilos pueden calcular el mismo a la vez, así que claves iguales deben dar siempre bytes iguales.
 
-Una etapa dispone de 500 ms, y el chunk que llena la caché puede necesitar más. Aumenta `worldgen-budget-ms` para el plugin en [`plugins/capabilities.toml`](capabilities-and-budgets.md): cinco llamadas que agoten su tiempo en un minuto desactivan el plugin, y un mundo con el generador desactivado no crea chunks nuevos. Una compilación WASM dispone además de solo 2 millones de instrucciones por cada milisegundo de su presupuesto, que el código pesado puede agotar varias veces antes.
+Una etapa dispone de 500 ms, y el chunk que llena la caché puede necesitar más. Aumenta `worldgen-budget-ms` para el plugin en [`plugins/capabilities.toml`](capabilities-and-budgets.md): de forma predeterminada, cinco llamadas que agoten su tiempo en un minuto desactivan el plugin, y un mundo con el generador desactivado no crea chunks nuevos. Una compilación WASM dispone además de solo 2 millones de instrucciones por cada milisegundo de su presupuesto, que el código pesado puede agotar varias veces antes.
 
 `features` también puede leer y modificar los ocho chunks que rodean al suyo. Allí el terreno y las cuevas ya están siempre terminados, pero quizá no sus propios elementos. En las demás etapas, usa la caché o vuelve a calcular la parte del vecino.
 
@@ -134,15 +134,15 @@ El módulo [`calcite.noise`](https://github.com/ellipog/calcite/blob/main/plugin
 
 ## Caché del trabajador {#worker-cache}
 
-Activa `init` (3) con `provider_claim_ops(claim, 9)` durante la carga, o `init` y `shutdown` (4) con la máscara `25`. Solo se aplica a reclamaciones de chunks. `init` recibe la semilla bruta, la Y mínima, la altura y el ID del mundo. Devuelve hasta 64 KiB mediante `invocation_output`. Las etapas leen esos bytes después del ID de operación en `invocation_input`. El host mantiene el caché inmutable por reclamación y copia del trabajador.
+Activa `init` (3) con `provider_claim_ops(claim, 9)` durante la carga, o `init` y `shutdown` (4) con la máscara `25`. Solo se aplica a reclamaciones de chunks; las del punto de aparición y la búsqueda de estructuras no cambian. `init` recibe la semilla bruta, la Y mínima, la altura y el ID del mundo. Devuelve hasta 64 KiB mediante `invocation_output`. Las etapas leen esos bytes después del ID de operación en `invocation_input`. El host mantiene el caché inmutable por reclamación y copia del trabajador.
 
 Produce los mismos bytes para las mismas entradas. No guardes estado en variables globales nativas ni en la memoria WASM. Los hooks no disponen de chunk, RNG de etapa ni reloj del servidor. El caché puede reconstruirse tras un periodo de inactividad. `shutdown` recibe sus bytes al retirar la copia normalmente. La reproducción lee el terreno grabado sin ejecutar los hooks.
 
 ## Llamadas {#calls}
 
-Solo un `WorldgenCtx` las tiene. Llamadas a través de la ABI desde otro ámbito, fallan con `wrong_scope`. En una llamada de worldgen que no es una etapa de chunk, como la operación `spawn_position` o una operación de almacenamiento de chunks cuando el host empiece a hacer esas llamadas, las llamadas de etapa de chunk fallan con `wrong_phase`.
+Solo un `WorldgenCtx` las tiene. Llamadas a través de la ABI desde otro ámbito, fallan con `wrong_scope`. En una llamada de worldgen que no es una etapa de chunk, como la operación `spawn_position`, las llamadas de etapa de chunk fallan con `wrong_phase`.
 
-| Llamada | Devuelve | Falla con |
+| Llamada | Devuelve | Reglas y errores |
 | --- | --- | --- |
 | `worldgen_stage()` | Un `StageInfo`: el handle del mundo, el tipo de dimensión, `chunk_x`, `chunk_z`, los valores `min_y` y `height` del mundo, y la `stage`. | |
 | `worldgen_seed()` | Una semilla `u64` derivada de la semilla del mundo, el ID del plugin, el chunk y la etapa, igual cada vez que se genera el chunk. | |

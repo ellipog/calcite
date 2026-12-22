@@ -27,11 +27,11 @@ import {
 } from '@/lib/store/analytics';
 import { utc } from '@/lib/store/admin';
 import { number } from '@/lib/store/format';
-import { directoryText } from '@/lib/store/safe';
+import { labelOf } from '@/lib/store/studio';
 import { SOURCES, type Source } from '@/lib/store/visits';
 import { Select } from '../parts';
 import { useStore } from '../context';
-import { Icon } from '../icons';
+import { WorkHead } from '../workspace';
 import { releaseState } from './project';
 import { useStudio } from './shell';
 
@@ -92,7 +92,7 @@ export function Performance() {
 	};
 	const chosen = split(series.metrics[metric], period);
 	const labels = dates(period, now);
-	const peak = Math.max(1, ...chosen.current, ...(compare ? chosen.previous : []));
+	const top = ceiling(Math.max(1, ...chosen.current, ...(compare ? chosen.previous : [])));
 	const traffic = SOURCES.map((k): [Source, number] => [k, total(split(series.sources[k], period).current)]).sort((x, y) => y[1] - x[1]);
 	const viewed = total(traffic.map(([, n]) => n));
 	const events = list.filter((u) => u.published_at !== null && u.published_at > now - period * 86400).sort((x, y) => (y.published_at ?? 0) - (x.published_at ?? 0));
@@ -111,86 +111,128 @@ export function Performance() {
 		return `data:text/csv;charset=utf-8,${encodeURIComponent(csv(header, rowsOut))}`;
 	};
 
+	const day = (ymd: string) => new Intl.DateTimeFormat(intl, { day: 'numeric', month: 'short', timeZone: 'UTC' }).format(new Date(`${ymd}T00:00:00Z`));
+	const said = (n: number) => `${day(labels[n])}: ${a.thisPeriod} ${shown(metric, chosen.current[n])}${compare ? `, ${a.lastPeriod} ${shown(metric, chosen.previous[n])}` : ''}`;
+	// Every day has its bars; the days named under them are as many as fit.
+	const every = period === 7 ? 1 : period === 14 ? 2 : 4;
+
 	return (
-		<section className="insights">
-			<div className="insight-tools">
+		<>
+			<WorkHead title={s.performance}>
 				<Select
 					label={a.project}
 					value={project}
-					options={[['', a.allProjects], ...projects.filter((p) => p.releases.length).map((p): [string, string] => [p.id, directoryText(p.name)])]}
+					options={[['', a.allProjects], ...projects.filter((p) => p.releases.length).map((p): [string, string] => [p.id, labelOf(p.id, projects)])]}
 					onChange={setProject}
 				/>
 				<Select label={a.period} value={String(period)} options={PERIODS.map((n): [string, string] => [String(n), fill(a.days, { n })])} onChange={(v) => setPeriod(Number(v) as Period)} />
-				<label className="check">
-					<input type="checkbox" checked={compare} onChange={(e) => setCompare(e.target.checked)} />
-					{a.compare}
-				</label>
 				<a className="btn" download="calcite-studio.csv" href={exported()}>
-					{a.export} <Icon name="download" />
+					{a.export}
 				</a>
-			</div>
-			<div className="metrics" role="group" aria-label={a.metric}>
-				{METRICS.map((m) => {
-					const { value, delta } = summary(m);
-					const signed = delta === null ? '' : `${delta > 0 ? '+' : ''}${number(intl, delta)}`;
-					return (
-						<button key={m} type="button" aria-pressed={metric === m} onClick={() => setMetric(m)}>
-							<small>{a.metrics[m]}</small>
-							<b>{shown(m, value)}</b>
-							{compare && delta !== null && <small data-trend={delta < 0 ? 'down' : 'up'}>{fill(m === 'conversion' ? a.points : a.change, { n: signed })}</small>}
-						</button>
-					);
-				})}
-			</div>
-			<figure className="chart" aria-label={fill(a.chart, { metric: a.metrics[metric], n: period })}>
-				<div className="bars" style={{ gridTemplateColumns: `repeat(${period}, minmax(0, 1fr))` }}>
-					{chosen.current.map((v, n) => (
-						<span key={labels[n]} title={`${labels[n]}: ${shown(metric, v)}`}>
-							{compare && <i className="before" style={{ height: `${(chosen.previous[n] / peak) * 100}%` }} />}
-							<i style={{ height: `${(v / peak) * 100}%` }} />
-						</span>
-					))}
+			</WorkHead>
+			<div className="insights">
+				<div className="metrics" role="group" aria-label={a.metric}>
+					{METRICS.map((m) => {
+						const { value, delta } = summary(m);
+						const signed = delta === null ? '' : `${delta > 0 ? '+' : ''}${number(intl, delta)}`;
+						return (
+							<button key={m} type="button" aria-pressed={metric === m} onClick={() => setMetric(m)}>
+								<span>{a.metrics[m]}</span>
+								<b>{shown(m, value)}</b>
+								<small data-trend={delta === null ? undefined : delta < 0 ? 'down' : 'up'}>{compare && delta !== null && fill(m === 'conversion' ? a.points : a.change, { n: signed })}</small>
+							</button>
+						);
+					})}
 				</div>
-				<figcaption>
-					<small>{labels[0]}</small>
-					{compare && (
-						<small className="legend">
-							<i /> {a.thisPeriod} <i className="before" /> {a.lastPeriod}
-						</small>
+				<figure className="chart" aria-label={fill(a.chart, { metric: a.metrics[metric], n: period })}>
+					<div className="chart-head">
+						<h2>{a.metrics[metric]}</h2>
+						{compare && (
+							<span className="legend">
+								<i /> {a.thisPeriod} <i className="before" /> {a.lastPeriod}
+							</span>
+						)}
+						<label className="check">
+							<input type="checkbox" checked={compare} onChange={(e) => setCompare(e.target.checked)} />
+							{a.compare}
+						</label>
+					</div>
+					<div className="plot">
+						{[1, 0.5, 0].map((part) => (
+							<span key={part} className="grid-line" style={{ bottom: `${part * 100}%` }}>
+								{part === 0.5 && metric !== 'conversion' && top < 2 ? '' : shown(metric, top * part)}
+							</span>
+						))}
+						<div className="bars" style={{ gridTemplateColumns: `repeat(${period}, minmax(0, 1fr))` }}>
+							{chosen.current.map((v, n) => (
+								<div key={labels[n]} className="day" tabIndex={0} role="img" aria-label={said(n)} data-side={n > period / 2 ? 'left' : undefined}>
+									{compare && <i className="before" style={{ height: `${(chosen.previous[n] / top) * 100}%` }} />}
+									<i style={{ height: `${(v / top) * 100}%` }} />
+									<span className="tip">
+										<b>{day(labels[n])}</b>
+										<span>
+											{a.thisPeriod} <b>{shown(metric, v)}</b>
+										</span>
+										{compare && (
+											<span>
+												{a.lastPeriod} <b>{shown(metric, chosen.previous[n])}</b>
+											</span>
+										)}
+									</span>
+								</div>
+							))}
+						</div>
+					</div>
+					<div className="days" aria-hidden="true" style={{ gridTemplateColumns: `repeat(${period}, minmax(0, 1fr))` }}>
+						{labels.map((ymd, n) => (
+							<span key={ymd}>{n % every === 0 && day(ymd)}</span>
+						))}
+					</div>
+				</figure>
+			</div>
+			<div className="work-columns">
+				<section>
+					<h2>{a.traffic}</h2>
+					<ul className="sources">
+						{traffic.map(([k, n]) => (
+							<li key={k}>
+								<span>{a.sources[k]}</span>
+								<b>{number(intl, n)}</b>
+								<i style={{ width: `${viewed ? (n / viewed) * 100 : 0}%` }} />
+							</li>
+						))}
+					</ul>
+				</section>
+				<section>
+					<h2>{a.events}</h2>
+					{events.length ? (
+						<ul className="event-list">
+							{events.map((u) => {
+								const state = releaseState(u);
+								return (
+									<li key={u.sha256}>
+										<b>{labelOf(u.id, projects)}</b> <span>v{u.version}</span>
+										{state !== 'published' && (
+											<small className="state" data-state={state}>
+												{s.releaseStates[state]}
+											</small>
+										)}
+										<small className="when">{utc(intl, u.published_at ?? 0)}</small>
+									</li>
+								);
+							})}
+						</ul>
+					) : (
+						<p>{a.noEvents}</p>
 					)}
-					<small>{labels[labels.length - 1]}</small>
-				</figcaption>
-			</figure>
-			<h2>{a.traffic}</h2>
-			<ul className="sources">
-				{traffic.map(([k, n]) => (
-					<li key={k}>
-						<span>{a.sources[k]}</span>
-						<b>{number(intl, n)}</b>
-						<i style={{ width: `${viewed ? (n / viewed) * 100 : 0}%` }} />
-					</li>
-				))}
-			</ul>
-			<h2>{a.events}</h2>
-			{events.length ? (
-				<ul className="release-list">
-					{events.map((u) => (
-						<li key={u.sha256} className="release-row">
-							<div className="row-head">
-								<b>
-									<code>{u.id}</code> v{u.version}
-								</b>
-								<small className="state" data-state={releaseState(u)}>
-									{s.releaseStates[releaseState(u)]}
-								</small>
-								<small className="when">{utc(intl, u.published_at ?? 0)}</small>
-							</div>
-						</li>
-					))}
-				</ul>
-			) : (
-				<p>{a.noEvents}</p>
-			)}
-		</section>
+				</section>
+			</div>
+		</>
 	);
+}
+
+/** The first round number at or over `peak`, for the top of the chart. */
+function ceiling(peak: number): number {
+	const unit = 10 ** Math.floor(Math.log10(peak));
+	return [1, 2, 4, 5, 10].map((n) => n * unit).find((n) => n >= peak) ?? peak;
 }

@@ -42,7 +42,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 プラグインは `plugin.toml` で `events`、`player_admin`、`world_write` を要求します。これらの権限は要求すれば付与されます。
 
-変更はキューに入り、ハンドラーが戻ったときに順番に適用されます。同じ呼び出し内の後続の読み取りには変更がすでに反映されているため、`player_set_game_mode` の直後に `player_game_mode` を呼ぶと新しいモードが返ります。
+変更はキューに入り、ハンドラーが戻ったときに順番に適用されます。同じ呼び出し内の後続の読み取りにはほとんどの変更がすでに反映されているため、`player_set_game_mode` の直後に `player_game_mode` を呼ぶと新しいモードが返ります。経験値、プレフィックス、スキンなどの例外は、以下のそれぞれの箇所に書いてあります。
 
 ## リージョン {#regions}
 
@@ -80,22 +80,61 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | システムメッセージを送信します。`overlay` が true の場合はホットバーの上に 1 行表示します。`text` は NBT のテキストコンポーネントで、`Text.component` で作れます。`tell` がこれをラップしています。 | `text` が NBT でなければ `bad_layout`、テキストコンポーネントでないか 1 MiB を超える場合は `bad_argument`。退出中のプレイヤーは `stale_handle`。 |
-| `player_teleport(player, to)` | プレイヤーを `Location` に移動します。リージョン内ならすぐに移動します。それ以外の場合は、移動先のチャンクが読み込まれた後、移動先のリージョンにプレイヤーを引き渡します。`world_write` が必要です。 | 座標、yaw、pitch のいずれかが有限でない場合、X か Z が -30,000,000 以上 30,000,000 未満でない場合、または Y が -20,000,000 以上 20,000,000 未満でない場合は `bad_argument`。`to.world` がワールドでなければ `bad_handle`。読み込まれていないワールドは `stale_handle`。 |
+| `player_teleport(player, to)` | プレイヤーを `Location` に移動します。リージョン内ならすぐに移動します。それ以外の場合は、移動先のチャンクが読み込まれた後、移動先のリージョンにプレイヤーを引き渡します。`world_write` が必要です。 | 座標、yaw、pitch のいずれかが有限でない場合、X か Z が -30,000,000 以上 30,000,000 未満でない場合、または Y が -20,000,000 以上 20,000,000 未満でない場合は `bad_argument`。`to.world` がワールドでなければ `bad_handle`。読み込まれていないワールド、または死亡中、リスポーン中、退出中のプレイヤーは `stale_handle`。`"player_teleport"` ハンドラーの中では `denied` で、代わりにイベント自身の `to` を変更します。 |
 | `player_teleport_cost(player, to, levels)` | 経験値レベルを `levels` 消費するテレポートをキューに入れます。`world_write` が必要です。ゼロなら `player_teleport` と同じです。有料の場合はレベルを再確認し、到着時のみ消費します。指定したワールド内では座標を変更できます。中止、移動先ワールドの変更、移動先チャンクの未読み込み、移動時のレベル不足では消費しません。 | `player_teleport` のエラーに加え、消費量が負なら `bad_argument`、要求時にレベルが不足していれば `denied`、経験値のスナップショットがなければ `wrong_phase`。 |
 | `player_set_game_mode(player, mode)` | `/gamemode` と同じようにゲームモードを変更します。`player_admin` が必要です。 | 不明なモードは `bad_argument`。 |
 | `player_heal(player, amount)` | 呼び出しに成功すると、このリージョンの生存中のプレイヤーを現在の最大体力まで回復する。`world_write` が必要。変更は通常の体力パケットで通知される。`item_consumed` から呼び出せる。 | 負の値や有限でない値は `bad_argument`。死亡したプレイヤーは復活しない。 |
-| `player_give_experience(player, points)` | 呼び出しに成功すると、このリージョンの生存中のプレイヤーに経験値を与えます。`/xp add <プレイヤー> <ポイント> points` と同じく、レベル、経験値バー、合計が更新され、クライアントに再送されます。負の `points` は 0 を下限として減らします。`world_write` が必要です。 | ここにいないかエンティティを持たないプレイヤーには `stale_handle` または `not_found`。 |
+| `player_give_experience(player, points)` | 呼び出しに成功すると、このリージョンの生存中のプレイヤーに経験値を与えます。`/xp add <player> <points> points` と同じく、レベル、経験値バー、合計が更新され、クライアントに再送されます。負の `points` は 0 を下限として減らします。`world_write` が必要です。 | ここにいないかエンティティを持たないプレイヤーには `stale_handle` または `not_found`。 |
 | `player_merchant_reset(player)` | プレイヤーが取引メニューを開いている村人の取引を新しく引き直します。バニラが職業とレベルに応じて村人の最初の取引を決めるのと同じ方法で引き、価格付きでプレイヤーに表示します。呼び出しが戻ったときに、メニューがまだ開いていれば適用されます。`world_write` が必要です。どの村人をリセットしてよいかはプラグインが決めます。先に `player_merchant` を読んでください。 | 取引メニューが開いていなければ `not_found`。行商人のものなら `bad_argument`。 |
 | `player_set_abilities(player, abilities)` | 能力を変更し、クライアントに送信します。`player_admin` が必要です。 | 15 を超えるフラグ、飛行可能でない飛行、0 から 1 の範囲外の速度は `bad_argument`。 |
 | `player_kick(player, reason)` | 理由を付けてプレイヤーを切断します。 | `unsupported`。 |
 | `player_transfer(player, server, port)` | `/transfer` と同じようにプレイヤーを別のサーバーに送ります。送信はキューに入ります。呼び出したハンドラーやコールバックが戻ると `/transfer` と同じように `"player_transfer"` が発火し、キャンセルされると送信は取りやめになります。呼び出した側は結果を自分の `"player_transfer"` ハンドラーで確認します。`player_admin` が必要です。 | `server` が空か 32767 バイトを超える場合、またはポートが 1 から 65535 の範囲外の場合は `bad_argument`。`"player_transfer"` ハンドラーの中では `denied`。退出中のプレイヤーには `stale_handle`。 |
 | `player_connection(player)` | [カスタムペイロードと生のパケット](raw-packets.md)に使う、プレイヤーの接続。`player_login` と `configuration_start` のハンドラーでは、まだオンラインでない、イベントの対象のプレイヤーにも使えます。 | オンラインでない、または離れようとしているプレイヤーは `stale_handle`。 |
+| `connection_player(connection)` | ネットワークスレッドで使う、逆の呼び出し：カスタムペイロードを送ったプレイヤーなど、現在の呼び出しの対象になっている接続のプレイヤー。 | net の呼び出しの外、または接続がプレイ中になる前は `wrong_phase`。 |
+
+テレポートは `"player_teleport"` を発火し、`cause` にはその原因（コマンド、エンダーパール、コーラスフルーツ、ポータル、プラグイン）が入ります。
 
 まだホストにないもの：`player_kick`。これは `unsupported` を返します。
 
 ## プレイヤーの BAN {#player-bans}
 
-グローバルコマンドやスケジュール済みコールバックでは、`moderation` 権限で `player_ban_create` を使って UUID でプレイヤーを BAN できます。一時 BAN の期限が切れた後は、最初のログインから残りのアクセスチェックへ進みます。`player_ban_read` で有効な BAN を読み取り、そのエントリートークンを `player_ban_pardon` に渡すと、同じ BAN がまだ有効な場合に限り解除できます。
+これらには `moderation` が必要で、グローバルインスタンスのコマンドとスケジュール済みコールバックでだけ実行できます（それ以外では `wrong_phase`）。`/ban` や `/pardon` と同じ BAN を UUID で読み取り、変更するので、プレイヤーがオフラインでも使えます。
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `player_ban_create(uuid, name, expires, reason)` | 呼び出しが戻った時点でプレイヤーを BAN します。`expires` は Unix ミリ秒で、秒単位に切り上げられます。0 なら無期限です。`reason` が空なら、サーバー自身の理由を使います。 | プレイヤー名でない名前、4096 バイトを超える理由、すでに過ぎたか 9999 年より後の `expires` は `bad_argument`。プレイヤーがすでに BAN されているか、その BAN に対する別の変更が待機していれば `conflict`。 |
+| `player_ban_read(uuid)` | NBT コンパウンドとしての有効な BAN：`entry`、`name`、`source`、`created` と、あれば `expires` と `reason`。この呼び出し内で行った変更は含みません。 | BAN されていなければ `not_found`。 |
+| `player_ban_pardon(uuid, entry)` | `player_ban_read` が返した `entry` トークンの BAN を解除します。そのため、プラグインは読み取っていない BAN を解除できません。トークンはサーバーが再起動するまで有効です。 | BAN されていなければ `not_found`。別のエントリの場合、または別の変更が待機していれば `conflict`。 |
+
+一時 BAN が終わった後の最初のログインは、ホワイトリストなど、ほかのチェックに進みます。
+
+`/tempban` は、指定した分数だけプレイヤーを BAN します：
+
+```calx
+import calcite.{GlobalCtx, Player}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text, now_millis}
+
+@plugin(id: "tempban", name: "Temporary bans", version: "0.1.0")
+pub struct TempBan {
+    use_tempban: UseTempBan
+    tempban: Tempban
+}
+
+@permission("tempban.use", default: Access.Op, level: 3)
+pub struct UseTempBan {}
+
+@command("tempban", requires: "tempban.use")
+pub fn tempban(ctx: GlobalCtx, who: Player, minutes: i32) -> Text ! Text {
+    if minutes < 1 { fail Text.plain("Give at least one minute.") }
+    let name = try ctx.player_name(who)
+    let until = (try now_millis(ctx)) + i64(minutes) * 60000
+    try ctx.player_ban_create(try ctx.player_uuid(who), name.copy(), until, String("Take a break."))
+    return Text.plain("Banned {name} for {minutes} minutes.")
+}
+```
+
+オンラインのプレイヤーは、バニラの BAN メッセージとともに切断されます。
 
 ## チーム、プレフィックス、OP レベル {#teams-prefixes-and-operator-levels}
 
@@ -108,23 +147,69 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `team_format(team, color, prefix, suffix)` | チームの色（0 から 15、リセットは -1）と、メンバーの名前の前後に付けるマークアップを設定します。ほかのチームオプションは変わりません。存在しないチームは無視されます。`world_write` が必要です。 | 無効な名前、範囲外の色、または 256 バイトを超えるプレフィックスやサフィックスは `bad_argument`。 |
 | `player_set_team(player, team)` | プレイヤーをチームに移動します。`""` の場合はチームから外します。存在しないチームは無視されます。`world_write` が必要です。 | 無効な名前は `bad_argument`。オンラインでないプレイヤーは `stale_handle`。 |
 | `player_set_prefix(player, prefix)` | `""` で解除するまで、チャット、タブリスト、頭上のラベルでプレイヤーの名前の前にマークアップを表示します。チームも署名付きチャットも変更しません。`virtual` が必要です。 | 256 バイトを超えると `bad_argument`。`stale_handle`。 |
-
-`player_prefix(player)` は、プレイヤーのスナップショットからプラグインの有効な接頭辞を NBT テキストコンポーネントとして読み取ります。スコアボードのチームやキュー内の変更は含みません。`[AFK]` のような一時的な接頭辞には、`virtual` 権限で `player_set_prefix_layer(player, prefix)` を使います。新しいレイヤーほど先に表示され、基本の接頭辞が最後になります。レイヤーを更新しても順番は変わらず、`""` で自分のレイヤーだけを解除できます。切断時、プラグインのアンロード時、または再読み込み成功時にレイヤーは削除されます。
+| `player_set_prefix_layer(player, prefix)` | `[AFK]` のような一時的なプレフィックスについて同じことをします。基本のプレフィックスとは別に保持されます。新しいレイヤーほど先に表示され、基本のプレフィックスが最後になります。レイヤーを更新しても順番は変わらず、`""` ではこのプラグインのレイヤーだけを解除します。レイヤーは、プレイヤーの切断時、またはプラグインのアンロード時かリロード時に消えます。`virtual` が必要です。 | 256 バイトを超えると `bad_argument`。`stale_handle`。 |
+| `player_prefix(player)` | プラグインがプレイヤーに付けているプレフィックス（レイヤーを含む）を NBT テキストコンポーネントで返します。チームやキュー内の変更は含みません。 | `stale_handle`。 |
 | `player_set_op_level(player, level)` | 解除されるか、プレイヤーが切断するか、プラグインがアンロードされるまで、プレイヤーに 0 から 4 の OP レベルを与えます。`ops.json` は変更されません。`session_op` が必要です。 | 0 から 4 の範囲外は `bad_argument`。`stale_handle`。 |
 | `player_clear_op_level(player)` | プラグインが与えた OP レベルを取り除き、プレイヤーの保存されたレベルに戻します。`session_op` が必要です。 | `stale_handle`。 |
 
-`session_op` は、信頼されたプラグインであっても、要求しただけでは付与されません。サーバー管理者が `plugins/capabilities.toml` で付与します。
+`session_op` は、サーバー管理者が拒否しない限り、マニフェストで要求すれば付与されます。`require-trusted-plugins=true` の場合は、`trusted-plugins` にあるプラグインでも `plugins/capabilities.toml` の `grant` が必要です。[権限](capabilities-and-budgets.md#capabilities)を参照してください。
 
-## タイトル、満腹度、本
+## タイトル、満腹度、本 {#titles-food-and-books}
 
-ABI 1.1 の `player_send_title` は表示時間（ティック）、サブタイトル、タイトルの順に送信します。テキストには NBT コンポーネントを使い、空のバイト列を渡した行は変更しません。`player_clear_title` は両方を消し、表示時間を初期値に戻すこともできます。
+これらには API 1.1 のマニフェストが必要で、呼び出し元のリージョンにいるプレイヤーに対して使えます。
 
-`player_food` は満腹度（0～20）と隠し満腹度（0～満腹度）を返します。同じ呼び出し内での変更も反映します。`player_set_food` には `world_write` が必要です。クライアントと同期しますが、疲労度は変更しません。
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `player_send_title(player, title, subtitle, fade_in, stay, fade_out)` | 表示時間（ティック）、サブタイトル、タイトルの順に送信します。各行は NBT テキストコンポーネントです。空のバイト列を渡した行は変更しません。 | 負の表示時間、合計が 2,147,483,647 を超える表示時間、テキストコンポーネントでない行は `bad_argument`。 |
+| `player_clear_title(player, reset)` | 両方の行を消します。`reset` が true の場合は、表示時間もクライアント自身の値に戻します。 | `out_of_region`、`stale_handle`。 |
+| `player_food(player)` | `FoodStatus`：満腹度 `food`（0 から 20）と隠し満腹度 `saturation`（0 から `food`）。この呼び出しでそれまでに行った変更も反映します。 | `out_of_region`、`stale_handle`。 |
+| `player_set_food(player, food, saturation)` | 両方を設定し、クライアントに知らせます。疲労度は変わりません。`world_write` が必要です。 | これらの範囲の外は `bad_argument`。 |
+| `player_open_book(player, book)` | 署名済みの本を、プレイヤーに渡さずに画面に開きます。`book` は NBT のアイテムスタックです。ページをめくったことや本を閉じたことはクライアントから通知されないので、何かを確認するには[ダイアログ](virtual-objects.md)を使います。`virtual` が必要です。 | スタックが `written_book_content` を持つ `minecraft:written_book` でない場合、または 1 MiB を超える場合は `bad_argument`。 |
 
-`virtual` 権限があれば、`player_open_book` は NBT の署名済みの本をインベントリを変えずに開きます。ページ移動や閉じる操作はサーバーに通知されません。操作を確認するには[ダイアログ](virtual-objects.md)を使います。
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text}
 
-## 一時的なスキン
+@plugin(id: "titles", name: "Titles", version: "0.1.0")
+pub struct Titles {
+    arrive: Arrive
+}
 
-`player_skin` で直近のスナップショットにある表示中のテクスチャを取得します。一時的にスキンを変えるには `player_set_skin` を使います。本人の画面に反映されるのはリスポーンやディメンション移動の後になることがあります。`player_reset_skin` で解除されるのは自分のプラグインが設定したレイヤーだけです。
+// Half a second in, three seconds on screen, one second out.
+@on("player_join")
+pub fn arrive(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let title = try Text.parse("<gold>Welcome</gold>").component(ctx)
+    let below = try Text.plain("Type /help to get started").component(ctx)
+    try ctx.player_send_title(player, title, below, 10, 60, 20)
+}
+```
+
+## 1 人のプレイヤーだけへのサウンドとパーティクル {#sounds-and-particles-for-one-player}
+
+`player_play_sound(player, sound, at, volume, pitch)` と `player_particles(player, particle, at, spread, count, speed)` は、プレイヤーがいるワールドの 1 点に、どれだけ離れていても、そのプレイヤーだけに向けて送ります。[ワールドとブロック](worlds-and-blocks.md#sounds-and-particles)の `world_play_sound` と `world_particles` は、ある点の近くにいる全員に送ります。失敗するステータスもそこに載っています。
+
+## 装備ボーナス {#gear-bonuses}
+
+`player_equipment_effects(player, revision, rows)` は、プレイヤーが身に着けているものに応じて効果を与えます。`"player_equipment_changed"` ハンドラーの中でだけ使え、`world_write` が必要です。`rows` は効果の ID と 0 から 255 の増幅値の NBT コンパウンドで、プラグインが以前に与えたものを置き換えます。空のコンパウンドを渡すとボーナスがなくなります。
+
+- 効果は最大 8 個で、`speed`、`haste`、`strength`、`jump_boost`、`resistance`、`fire_resistance`、`water_breathing`、`night_vision`、`slow_falling`、`dolphins_grace` から選びます。それぞれ先頭に `minecraft:` を付けます。
+- 装備が変わったとき、死亡または切断したとき、プラグインがリロードしたときに終わります。保存されることはありません。
+- ほかのハンドラーでは `wrong_phase`、イベントのプレイヤーでないプレイヤーは `denied`、古い `revision` の場合やイベントに `unavailable` がある場合は `conflict`、ほかの効果や増幅値は `bad_argument`。
+
+SDK の[装備ヘルパー](inventories.md#equipment-sets-and-stats)は、セットボーナスから `rows` を組み立てます。
+
+## 一時的なスキン {#temporary-skins}
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `player_skin(player)` | ほかのプレイヤーに見えているスキン。文字列の `value` と、場合によっては `signature` を持つ NBT コンパウンドです。既定のスキンなら空のコンパウンドです。キュー内の変更は含みません。 | `stale_handle`。 |
+| `player_set_skin(player, skin)` | 同じ形式で渡した別のスキンを表示します。レイヤーはプラグインごとに 1 つで、最も新しいものが一番上になります。`virtual` が必要です。 | 8192 バイトを超える `value`、1024 バイトを超える `signature`、`SKIN` を持つ base64 の textures プロパティでないもの、`textures.minecraft.net` にないテクスチャは `bad_argument`。 |
+| `player_reset_skin(player)` | このプラグインのレイヤーだけを外します。`virtual` が必要です。 | `stale_handle`。 |
+
+アカウントは変わりません。レイヤーは、プレイヤーの切断時、またはプラグインのアンロード時かリロード時に消えます。サーバーはスキンを再送する頻度を制限しているため、ほかのプレイヤーには新しいスキンが少し遅れて見えます。本人に見えるのは、リスポーンするかディメンションを移動した後です。署名を検証できないテクスチャは、クライアントが拒否することがあります。
+
+`kit.player_head(ctx, player)` は、ほかのプレイヤーに見えているスキンのプレイヤーの頭を、アイテムスタックの NBT で返します。
 
 リファレンス（英語）：[プレイヤー](../../../../../docs/plugins/api/player.md)。

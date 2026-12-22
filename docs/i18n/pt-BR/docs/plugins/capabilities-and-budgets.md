@@ -44,7 +44,7 @@ Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console
 | Uma [camada](providers.md#wraps) de `"mob_ai"` para a qual a camada anterior passa uma chamada | O que resta do orçamento de tick do plugin, como nas outras chamadas dele no tick, e nunca mais do que resta a quem chama menos 1 ms. O tempo dela não é cobrado de quem chama. |
 | `on_load` e `on_unload` | 5 s |
 
-Quando as chamadas de um plugin em um tick já gastaram o orçamento de tick dele, as chamadas seguintes nesse tick são puladas, sem falha.
+Quando as chamadas de um plugin em um tick já gastaram o orçamento de tick dele, as chamadas seguintes nesse tick são puladas, sem falha. Mensagens e tarefas que rodam uma vez não se perdem: elas [esperam o tick seguinte](tasks-and-messages.md#messages).
 
 O prazo do tick do servidor é independente do orçamento do plugin. Se o prazo interromper uma chamada antes que o plugin esgote seu orçamento, o servidor descarta os efeitos pendentes da chamada. A interrupção não conta como falha nem desativa o plugin, e a reprodução interrompe a chamada no ponto registrado.
 
@@ -61,7 +61,7 @@ Em um tradutor de protocolos, `frame-budget-ms` limita cada quadro de entrada ou
 
 ### O que um orçamento mede {#what-a-budget-measures}
 
-Um orçamento conta o tempo de CPU que a thread do plugin gasta na chamada, incluindo as funções do host que ela chama. O tempo que a thread passa esperando para rodar, como quando a máquina está sobrecarregada ou usando swap, não conta. Uma chamada que leva mais que o quádruplo do orçamento em tempo real, e pelo menos 50 ms, estoura o orçamento seja qual for o tempo de CPU, então uma que dorme ou espera um lock ou E/S também não consegue segurar o tick.
+Um orçamento conta o tempo de CPU que a thread do plugin gasta na chamada, incluindo as funções do host que ela chama. O tempo que a thread passa esperando para rodar, como quando a máquina está sobrecarregada ou usando swap, não conta. Uma chamada que leva mais que o quádruplo do orçamento em tempo real, e pelo menos 50 ms, estoura o orçamento seja qual for o tempo de CPU, então uma que dorme ou espera um lock ou E/S também não consegue segurar o tick. Um quadro de um tradutor tem pelo menos 1 segundo de tempo real, porque cada um que estoura o orçamento desconecta um jogador.
 
 ### Como uma chamada é interrompida {#how-a-call-is-stopped}
 
@@ -85,7 +85,11 @@ Uma chamada falha quando:
 
 Todas, menos um status negativo, gravam `crash-reports/plugin-<hora>-<id>.txt`, no formato dos crash reports do vanilla. Depois de um pânico, um trap ou uma chamada interrompida por estourar o orçamento, a instância de um plugin WebAssembly recusa todas as chamadas seguintes, que falham, até o plugin ser recarregado, embora as etapas de geração do mundo dele recebam uma instância nova. A próxima chamada de um plugin nativo roda normalmente.
 
-Depois de `plugin-fault-limit` falhas (5 por padrão) em `plugin-fault-window-seconds` (60 por padrão), o plugin é desativado: ele não é mais chamado, o heap dele é liberado, e o terminal, o log e os operadores no chat são avisados. Ele continua desativado até o servidor reiniciar, já que `/calcite plugin reload` só aceita um plugin em execução. Um plugin com geração do mundo em andamento é desativado quando ela termina.
+Depois de `plugin-fault-limit` falhas (5 por padrão) em `plugin-fault-window-seconds` (60 por padrão), o plugin é desativado: ele não é mais chamado, o heap dele é liberado, e o terminal, o log e os operadores no chat são avisados. Ele continua desativado até o servidor reiniciar, já que `/plugin reload` só aceita um plugin em execução. Um plugin com geração do mundo em andamento é desativado quando ela termina.
+
+Use `plugin-fault-limit=0` para nunca desativar um plugin por causa das falhas dele, por exemplo um tradutor do qual dependem todos os jogadores em uma versão mais antiga. Para um único plugin, defina `fault-limit` (de 0 a 1000) em `[plugins.<id>]` no arquivo `plugins/capabilities.toml`. Para esse plugin, ele substitui o limite do servidor.
+
+Com um limite de 0, uma chamada que falha ainda é interrompida, e o cliente cujo quadro fez o tradutor falhar ainda é desconectado. Em cada janela, só as 5 primeiras falhas geram uma linha no log e um relatório de falha. Depois, uma única linha diz quantas outras houve. Um plugin WebAssembly que parou de responder após um pânico continua falhando até ser recarregado.
 
 ## Quarentena {#quarantine}
 

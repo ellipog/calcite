@@ -60,7 +60,7 @@ fn announced(data: List<u8>, channel: str) -> bool {
 }
 ```
 
-Pluginen ber om `modded_clients` i `plugin.toml`, og operatøren gir rettigheten i `plugins/capabilities.toml`. Klienter med moden mottar én byte med serverens versjon. Alle klienter går videre inn i spillet. SDK-et har ennå ikke noe attributt for nettverkskall, så delen implementerer `Part` manuelt.
+Pluginen ber om `modded_clients` i `plugin.toml`. Med `require-trusted-plugins=true` må operatøren også gi rettigheten i `plugins/capabilities.toml`. Klienter med moden mottar én byte med serverens versjon. Alle klienter går videre inn i spillet. SDK-et har ennå ikke noe attributt for nettverkskall, så delen implementerer `Part` manuelt.
 
 ## Nettverkets virkeområde {#the-net-scope}
 
@@ -70,16 +70,18 @@ I et nettverkskall viser handlet `Connection { raw: 0x0900000000000000 }` til ti
 
 Erstatninger, sendinger, fullførte oppgaver og ID-tilordninger samles opp under kallet og brukes på tilkoblingen når kallet returnerer. Hvis kallet returnerer en negativ status eller krasjer, forkastes alt. Ved en konfigurasjonsoppgave avvises også klienten.
 
-Et nettverkskall kjører for hver pakke klienten sender. Det bruker pluginens klientbudsjett og regnes bare som en kjørefeil hvis det alene overskrider tickbudsjettet. Tiden teller mot klientens andel av ticken. Når klienten har brukt opp sin andel, venter resten av pakkene i rekkefølge til en senere tick. Se [Mange hendelser på kort tid](events.md#floods). Kall for pakker serveren sender, har et eget [budsjett](#budget).
+Et nettverkskall kjører for hver pakke klienten sender. Det bruker pluginens klientbudsjett og regnes bare som en kjørefeil hvis det alene overskrider tick-budsjettet. Tiden teller mot klientens andel av ticken. Når klienten har brukt opp sin andel, venter resten av pakkene i rekkefølge til en senere tick. Se [Mange hendelser på kort tid](events.md#floods). Kall for pakker serveren sender, har et eget [budsjett](#budget).
 
 ## Rettigheter og funksjoner {#capabilities-and-features}
 
 | Kall | Rettighet | Funksjon |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
 
-Ingen av rettighetene gis automatisk på forespørsel. Et kall uten nødvendig rettighet feiler med `missing_capability`. Hosten tilbyr bare funksjonen `raw_packets` til plugins som lister opp protokollene de er bygget for i `plugin.toml`. Uten listen feiler råpakkekallene med `unsupported`.
+`connection_player` krever ingen rettighet. [Referansen](../../../../../docs/plugins/api/net.md) viser hvilken rettighet hvert av tilkoblings- og rammekallene til en protokolloversetter krever.
+
+Med `require-trusted-plugins=true` gis ingen av rettighetene automatisk på forespørsel. Et kall uten nødvendig rettighet feiler med `missing_capability`. Hosten tilbyr bare funksjonen `raw_packets` til plugins som lister opp protokollene de er bygget for i `plugin.toml`. Uten listen feiler råpakkekallene med `unsupported`.
 
 ## Pakke-ID-er og protokollversjoner {#packet-ids-and-protocol-versions}
 
@@ -104,13 +106,13 @@ Hver pakke klienten sender, går til alle registrerte kroker for pakketypen som 
 
 En erstatning for en pakke fra klienten må kunne leses av Calcite som nøyaktig én pakke av samme type. Ellers ignoreres erstatningen, pakken fortsetter uendret og serveren logger dette første gang hver krok gjør det. En spillpakke Calcite ennå ikke leser, kan ha vilkårlig innhold.
 
-Erstatninger under spill må også bestå pakkens vanlige kodekkontroller, inkludert kontrollene for klikk i beholdere og stabler i kreativt inventar. Senere kroker ser det siste godkjente innholdet.
+Erstatninger under spill må også bestå pakkens vanlige kodekkontroller, inkludert kontrollene for klikk i beholdere og stabler i creative-inventaret. Senere kroker ser det siste godkjente innholdet.
 
 Ved håndtrykk deler Calcite deretter vertsnavnet ved NUL-byte, der Forge- og NeoForge-klienter legger inn markører som `FML3`. Moderne videresending fra Velocity skjer senere under pålogging og påvirkes ikke av disse kallene.
 
 Kroker for klientpakker bruker pluginens klientbudsjett som alle andre nettverkskall for en klient. Tiden belastes klientens andel av ticken. En treg krok gjør dermed at senere pakker fra samme klient må vente til en senere tick, fortsatt i samme rekkefølge. Pakker fra andre klienter påvirkes ikke.
 
-Hvis en plugin fanger opp håndtrykk, kjører Calcite krokene for høyst 16 håndtrykk per spilltick til sammen for alle tilkoblinger. Når grensen er nådd, venter resten av håndtrykkene og de påfølgende pakkene. I senere tick behandles ventende håndtrykk i rekkefølgen tilkoblingene ble godtatt. Uten kroker for håndtrykk gjelder ikke grensen.
+Hvis en plugin fanger opp håndtrykk, kjører Calcite krokene for høyst 16 håndtrykk per spill-tick til sammen for alle tilkoblinger. Når grensen er nådd, venter resten av håndtrykkene og de påfølgende pakkene. I senere tick behandles ventende håndtrykk i rekkefølgen tilkoblingene ble godtatt. Uten kroker for håndtrykk gjelder ikke grensen.
 
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
@@ -131,7 +133,7 @@ Hver pakke går til alle aktiverte kroker for denne pakketypen på tilkoblingen 
 
 Først legges pluginenes falske blokker inn i pakken, så kjører krokene, og til slutt setter tilkoblingens [tilordning av register-ID-er](#registry-remapping) inn klientens ID-er. Krokene leser og skriver dermed serverens ID-er. Erstatninger på opptil 1 MiB sendes som angitt. Calcite leser dem ikke. Uleselig innhold kobler derfor fra klienten, som ved `packet_send`. Hvis tilordningen av register-ID-er på en tilkobling ikke kan lese en erstatning, sendes pakken slik den var før erstatningen. Serveren logger dette første gang hver krok gjør det.
 
-Tre unntak bruker allerede klientens ID-er når kroken kjører: partiklene og lyden i `explode`, blokktilstanden i `add_entity` for en fallende blokk, og ID-ene for fortryllelser og fyrlyseffekter i `container_set_data`. Bruk klientens ID-er når du erstatter disse feltene.
+Tre unntak bruker allerede klientens ID-er når kroken kjører: partiklene og lyden i `explode`, blokktilstanden i `add_entity` for en fallende blokk, og ID-ene for enchantments og fyrlyseffekter i `container_set_data`. Bruk klientens ID-er når du erstatter disse feltene.
 
 Alle kroker for serverpakker er i utgangspunktet på for alle tilkoblinger. `packet_intercept_for` slår en krok av eller på for alle eller én tilkobling, slik at pluginen bare trenger å fange opp pakker for aktuelle tilkoblinger. Fra et nettverkskall gjelder endringen pakker som sendes etter at kallet returnerer. Fra en region eller den globale instansen gjelder den fra starten av neste tick. Ved ny innlasting får hver krok innstillingen fra den nye versjonen for hver tilkobling.
 
@@ -160,7 +162,7 @@ Hvis en erstatning endrer et beskyttet felt, ignoreres den og pakken fortsetter 
 
 ### Budsjett {#budget}
 
-I hver tick deler pluginens kall for serverpakker et eget budsjett på størrelse med tickbudsjettet (`plugin-tick-budget-ms`). Det er atskilt fra andre kall, slik at krokene ikke kan bruke opp tiden til tickhåndtererne. Det teller CPU-tid med samme grense for faktisk tid som andre budsjetter. Se [Hva budsjettet måler](capabilities-and-budgets.md#what-a-budget-measures). Kallet som overskrider budsjettet, regnes som en kjørefeil. Resten av ticken hoppes pluginens kroker over og pakkene sendes uendret. Serveren logger dette første gang. Uansett hvor mange pakker som sendes i én tick, kan krokene til én plugin høyst forlenge ticken med tickbudsjettet eller grensen for faktisk tid, pluss ett kall. Nok feil (`plugin-fault-limit`, som standard 5 i løpet av 60 sekunder) deaktiverer pluginen og dermed krokene. Hvis et native kall bruker tiden i hostens kall, oppdages overskridelsen først når det returnerer. Se [Hvordan et kall stoppes](capabilities-and-budgets.md#how-a-call-is-stopped).
+I hver tick deler pluginens kall for serverpakker et eget budsjett på størrelse med tick-budsjettet (`plugin-tick-budget-ms`). Det er atskilt fra andre kall, slik at krokene ikke kan bruke opp tiden til tick-håndtererne. Det teller CPU-tid med samme grense for faktisk tid som andre budsjetter. Se [Hva budsjettet måler](capabilities-and-budgets.md#what-a-budget-measures). Kallet som overskrider budsjettet, regnes som en kjørefeil. Resten av ticken hoppes pluginens kroker over og pakkene sendes uendret. Serveren logger dette første gang. Uansett hvor mange pakker som sendes i én tick, kan krokene til én plugin høyst forlenge ticken med tick-budsjettet eller grensen for faktisk tid, pluss ett kall. Nok feil (`plugin-fault-limit`, som standard 5 i løpet av 60 sekunder) deaktiverer pluginen og dermed krokene. Hvis et native kall bruker tiden i hostens kall, oppdages overskridelsen først når det returnerer. Se [Hvordan et kall stoppes](capabilities-and-budgets.md#how-a-call-is-stopped).
 
 ## Sende pakker {#sending-packets}
 

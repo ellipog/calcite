@@ -149,7 +149,7 @@ Hva en lagret post tilhører og følger med (D36).
 | --- | --- | --- |
 | `global` | 0 | Pluginens globale instans. Nøkkelen er 0. |
 | `player` | 1 | En spiller, angitt med spillerhandle og lagret etter UUID. |
-| `entity` | 2 | En entitet, angitt med entitetshandle og lagret etter UUID. |
+| `entity` | 2 | En entitet, angitt med entitetshandle. Støttes ikke ennå. Alle nøkler gir `stale_handle`. |
 | `chunk` | 3 | En chunk, angitt med chunkhandle. Posten følger chunken når regioner deles eller slås sammen. |
 | `world` | 4 | En verden, angitt med verdenshandle. |
 
@@ -160,7 +160,7 @@ Hvor lenge en lagret post beholdes.
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
 | `saved` | 0 | Lagres ved siden av verdenen ved automatisk lagring og avslutning, og i rescue-journalen. |
-| `session` | 1 | Beholdes i minnet til eieren forsvinner eller serveren stopper. Følger med ved hot restart. |
+| `session` | 1 | Beholdes i minnet til spilleren forlater serveren, verdenen forsvinner eller serveren stopper. Følger med ved hot restart. Poster for en chunk blir værende etter at den er lastet ut. |
 
 ### TaskOwner
 
@@ -170,8 +170,8 @@ Hva en planlagt oppgave følger. Den kjører i regionen der eieren er når oppga
 | --- | --- | --- |
 | `global` | 0 | Den globale instansen. Nøkkelen er 0. |
 | `player` | 1 | En spiller. Oppgaven fjernes når spilleren logger ut. |
-| `entity` | 2 | En entitet. Oppgaven fjernes når entiteten fjernes. |
-| `chunk` | 3 | En chunk. Oppgaven fjernes når chunken lastes ut. |
+| `entity` | 2 | En entitet. Støttes ikke ennå. Alle nøkler gir `stale_handle`. |
+| `chunk` | 3 | En chunk. En kjøring som kommer mens chunken ikke er helt lastet inn, hoppes over. |
 
 ### MessageTarget
 
@@ -181,8 +181,8 @@ Hvor en melding sendes. Meldinger leveres ved barrieren etter stigende avsender-
 | --- | --- | --- |
 | `global` | 0 | Pluginens globale instans. Nøkkelen er 0. |
 | `player` | 1 | Regionen der spilleren er. |
-| `entity` | 2 | Regionen der entiteten er. |
-| `chunk` | 3 | Regionen der chunken er. |
+| `entity` | 2 | Regionen der entiteten er. Støttes ikke ennå. Alle nøkler gir `stale_handle`. |
+| `chunk` | 3 | Regionen der chunken er. Leveres ikke ennå. Meldingen godtas, men kommer aldri fram. |
 
 ### ProviderMode
 
@@ -290,7 +290,7 @@ Hvorfor hosten kaller pluginens `calcite_v1_on_call`. Les eventuelle inndata med
 | `config_task` | 8 | Et trinn i en konfigurasjonsoppgave. Målet er oppgavehandlet. Ved start er inndataene klientens NUL-separerte kanalliste, som kan være tom. Ved svar er det kanalen som en protokollstreng etterfulgt av nyttelasten. |
 | `reload` | 9 | Pluginen ble lastet på nytt under kjøring. Den nye versjonens `calcite_v1_on_load` lyktes, og den nye versjonen overtok. Målet er 0. Inndataene er versjonen som ble erstattet, i UTF-8. |
 | `rpc` | 10 | En klient på administrasjonsserveren kalte en metode registrert med `rpc_register`. Målet er metodehandlet. Inndataene er forespørselens `params` som JSON-tekst, eller tomt hvis feltet mangler. Resultatet settes med `invocation_output` som JSON-tekst. Uten resultat blir svaret `null`. Negativ status gir feil -32603 med utdatateksten på opptil 1 KiB som `data`. Som ved et avvist tjenestekall teller dette ikke som en kjørefeil. Ved panikk eller overskredet budsjett returneres feilen uten `data`. |
-| `callback` | 11 | En callback for en egendefinert blokk eller entitetstype fra listen `callbacks`. Den kalles på pluginen som registrerte typen. Målet er handlet til typens registeroppføring. Inndataene er callbackens bit, en `BlockCallback` eller `EntityCallback` som en u32 i little-endian-format, etterfulgt av posten som callbacken angir. Callbacken kjører på tick-tråden i blokkens eller entitetens region og bruker tick-budsjettet. `use`, `break` og `interact` kjører når spilleren utfører handlingen. En entitets `tick` kjører når turen avsluttes. En blokks `neighbor`, `place`, `tick` og `random_tick` kjører i utløsningsrekkefølge ved slutten av steget som utløste dem. Callbacken kan lese blokker i sin region med `block_get`, `blocks_read` og `world_top_y`. Svaret kan være tomt. For `use` og `interact` kan det også være én byte med verdien 1 når pluginen har håndtert handlingen og malens egen kode skal hoppes over. For `neighbor`, `tick`, `random_tick` og `place` kan det være en forsinkelse på 1–72 000 tick som en u32 i little-endian-format. Det planlegger en tick på blokkens posisjon hvis blokken fortsatt har samme tilstand. Andre svar regnes som feil. Et mislykket kall gjør ingenting mer. |
+| `callback` | 11 | En callback for en egendefinert blokk eller entitetstype fra listen `callbacks`. Den kalles på pluginen som registrerte typen. Målet er handlet til typens registeroppføring. Inndataene er callbackens bit, en `BlockCallback` eller `EntityCallback` som en u32 i little-endian-format, etterfulgt av posten som callbacken angir. Callbacken kjører på tick-tråden i blokkens eller entitetens region og bruker tick-budsjettet. `use`, `break` og `interact` kjører når spilleren utfører handlingen. En entitets `tick` og deretter `physics` kjører når turen avsluttes, og `hurt` kjører etter kampkjeden. En blokks `neighbor`, `place`, `tick` og `random_tick` kjører i utløsningsrekkefølge ved slutten av steget som utløste dem. Callbacken kan lese og endre blokker i sin region. Svaret kan være tomt. For `use` og `interact` kan det også være én byte med verdien 1 når pluginen har håndtert handlingen og malens egen kode skal hoppes over. For `hurt` kan det være én byte med verdien 1 for å godta treffet, og for `physics` en `Vec3`. For `neighbor`, `tick`, `random_tick` og `place` kan det være en forsinkelse på 1–72 000 tick som en u32 i little-endian-format. Det planlegger en tick på blokkens posisjon hvis blokken fortsatt har samme tilstand. Andre svar regnes som feil. Et mislykket kall gjør ingenting mer. |
 | `dialog` | 12 | Spillerens første gyldige svar på en virtuell dialog sendes bare til eieren og belastes klientbudsjettet. Målet er det virtuelle objektets handle. Inndataene er en NBT-compound med player (spillerhandle som Long), button (Int, fra 0) og fields (compound med Strings du ikke kan stole på). Returverdien er en statuskode og inneholder ingen pakke. |
 | `service_undo` | 13 | Et tjenestekall som hadde bedt om varsling, ble angret. Varselet leveres etter det ytterste kallet i tjenestekallets kontekst med opprinnelig tjenestehandle og inndata. |
 | `frame` | 14 | En rå protokollramme på en tilkobling denne pluginen har tatt over med `connection_translate`, eller et varsel om lukking eller godkjent innlogging. `target` pakker protokolltilstand (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 mot server, 1 mot klient, 2 lukket, 3 godkjent) og pakke-ID på linjen (`target >> 16`, eller 0 ved `closed` og `accepted`). Inndata (`packet_read` eller `invocation_input`) er pakkekroppen uten lengde og ID, tom ved `closed`, eller den endelige NBT-profilen ved `accepted`. Bruk `packet_cancel` for å droppe, `packet_replace` for å bytte kropp med samme ID, `frame_replace` for å bytte både ID og kropp, og `frame_emit` for å sende ekstra rammer i begge retninger (bare `clientbound` ved `accepted`). Ved `closed` er kallet skrivebeskyttet. Hvis et `frame`-kall feiler, feiler Calcite lukket og kobler fra klienten. |
@@ -354,7 +354,7 @@ Hva mobens målvelger spør et pluginmål om i operasjonen `goal` i `mob_ai`.
 
 ### MoveCause
 
-Hvorfor en spiller flyttet seg.
+Hvorfor en spiller flyttet seg. Foreløpig melder `player_move_block` bare `walk`.
 
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
@@ -1024,7 +1024,7 @@ Spillerens matnivå og metning. 8 byte, justert til 4 byte.
 
 ### ExperienceStatus
 
-Spillerens erfaring ved starten av tilbakekallet. 12 byte, justert til 4 byte.
+Spillerens erfaring ved starten av callbacken. 12 byte, justert til 4 byte.
 
 | Felt | Type | Forskyvning | Betydning |
 | --- | --- | --- | --- |

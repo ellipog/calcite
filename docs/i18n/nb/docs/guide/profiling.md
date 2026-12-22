@@ -14,7 +14,7 @@ Calcite har en innebygd profiler, en opptaker for lag spikes som alltid står p�
 | `/tps` | 2 (gamemaster) | Glidende TPS (5 s, 10 s, 1 min, 5 min og 15 min), median, p95 og maks for MSPT over 10 s, CPU- og minnebruk for prosessen og tidsbruk per tick for eventuelle plugins |
 | `/mspt` | 2 (gamemaster) | Tick-tid (snitt, p50, p95, p99 og maks) over 10 s, 1 min og 5 min, de tyngste fasene, hvor mye av ticken pluginene bruker, de tre tregeste pluginene og andelen som går til anti-xray hvis det er på |
 | `/health` | 2 (gamemaster) | Full status med TPS, MSPT, CPU, RAM, innlastede og aktive chunker, entiteter, blokkentiteter, arbeidskøer, nylige topper, innlastede og deaktiverte plugins, tid per tick, feil og heap. Når anti-xray er på, ser du også aktive lag, tidsbruk per tick på og utenfor tick-tråden og minnebruk |
-| `/profile ...` | 3 (admin) | Innebygd profiler for dypere analyse, og visning av lag spikes (finnes også som `/calcite profile ...`) |
+| `/profile ...` | 3 (admin) | Innebygd profiler for dypere analyse, og visning av lag spikes |
 
 ## Innebygd profiler {#built-in-profiler}
 
@@ -27,13 +27,15 @@ Start et opptak i chatten eller i konsollen:
 /profile stop --local
 ```
 
+Du kan gi `start` en lengde, for eksempel `30s` eller `2m`, og da stopper opptaket av seg selv når tiden er ute. `start` tar også `--share` eller `--local`, som `stop` kan overstyre. Uten lengde går opptaket til du kjører `/profile stop`. `/profile stop --private` laster opp uten å dele, uansett hva du valgte med `start`.
+
 Mens profileringen kjører, måler Calcite alle fasene i en tick per dimensjon (tiden mellom tick, planlagte oppgaver, datapack-funksjoner, tick for blokker og væsker, delfaser i chunkbehandlingen, blokkhendelser, entiteter, blokkentiteter, nettverk og lagring). Calcite måler også hver type entitet og blokkentitet som oppdateres, hvilke chunker som krever mest tid, datapack-funksjoner, tiden hver plugin bruker per behandler og tiden hver del av anti-xray bruker.
 
 Når du stopper den:
 
 - Hele rapporten blir lagret lokalt i `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
 - Med mindre du bruker `--local` eller har satt `profile-upload=false` i `calcite.properties`, laster Calcite opp en gzip-komprimert kopi i bakgrunnen (uten at det noen gang holder igjen en tick) til `profile-url` (standard er `https://calcitemc.com`), og skriver ut en lenke du kan klikke på.
-- Som standard er profileringer som lastes opp, **midlertidige**. Alle som har den tilfeldige URL-en, kan lese den mens lenken er åpen (opptil 2 timer). Den første nettleserfanen som åpner den, eier økten og sletter den 15 sekunder etter at fanen lukkes. Klikk **Share for 24h** i visningen (eller kjør `/profile stop --share`) for å lage en lenke som alle kan lese, og som varer i 24 timer.
+- Som standard er profileringer som lastes opp, **midlertidige**. Alle som har den tilfeldige URL-en, kan lese den mens lenken er åpen (opptil 2 timer). Den første nettleserfanen som åpner den, eier økten og sletter den 15 sekunder etter at fanen lukkes. En lenke som ingen åpner, slettes etter 15 minutter. Klikk **Del i 24 timer** i visningen (eller kjør `/profile stop --share`) for å lage en lenke som alle kan lese, og som varer i 24 timer.
 - Profileringene inneholder aldri spillernavn, UUID-er eller IP-adresser. De inneholder koordinatene til travle chunker, ID-er for dimensjoner og datapack-funksjoner, OS, antall CPU-kjerner og mengde RAM, og hvilken commit serveren er bygd fra.
 
 Andre underkommandoer til `/profile`:
@@ -93,7 +95,7 @@ Den deterministiske avspillingsmodusen i Calcite kan kjøre med den innebygde pr
 ./calcite --replay recordings/2026-12-10-1.inputs --profile before.calcite-profile.json
 ```
 
-Slipp `before.calcite-profile.json` på `calcitemc.com/profile`, og klikk **Compare file** med `after.calcite-profile.json` for å se nøyaktig hvor mye hver fase og hver entitet har endret seg med helt like inndata.
+Slipp `before.calcite-profile.json` på `calcitemc.com/profile`, klikk **Sammenlign med fil** og velg `after.calcite-profile.json` for å se nøyaktig hvor mye hver fase og hver entitet har endret seg med helt like inndata.
 
 ## Varsler om overbelastning {#overload-warnings}
 

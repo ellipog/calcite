@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `name` | `str` | 新维度的 ID，位于插件命名空间中。 |
-| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type` 和 `generator`（原版噪声设置 ID）、长整数 `seed`、可选字符串 `storage`（默认为 `anvil`）和可选字符串 `source`（目标不存在时使用的 Anvil 模板名称）。 |
+| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type` 和 `generator`（原版噪声设置 ID）、长整数 `seed`、可选字符串 `storage`（默认为 `anvil`，也可以是插件的 `storage_claim` 的名称）和可选字符串 `source`（Anvil 模板名称，仅在使用 `anvil` 且目标不存在时使用）。 |
 
 结果： [`handle:world`](README.md#handles). 等待中的世界。
 
@@ -323,7 +323,7 @@ int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weath
 
 ## world_snapshot
 
-持久保存并卸载空的动态 Anvil 世界，在 tick 线程之外替换其唯一的快照。收到 `pending` 后重复调用查询结果。完成后按名称重新打开世界。
+持久保存并卸载空的动态 Anvil 世界，在 tick 线程之外替换其唯一的快照。收到 `pending` 后重复调用查询结果。完成后按名称重新打开世界。`rescue-journal` 开启时（默认开启）返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
 
 ## world_rollback
 
-卸载空的动态 Anvil 世界，在 tick 线程之外恢复其快照。收到 `pending` 后重复调用查询结果。完成后按名称重新打开世界。
+卸载空的动态 Anvil 世界，在 tick 线程之外恢复其快照。收到 `pending` 后重复调用查询结果。完成后按名称重新打开世界。`rescue-journal` 开启时（默认开启）返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
 
 ## world_delete
 
-卸载空的动态 Anvil 世界，在 tick 线程之外删除世界及其快照。收到 `pending` 后重复调用查询结果。模板保持不变。
+卸载空的动态 Anvil 世界，在 tick 线程之外删除世界及其快照。收到 `pending` 后重复调用查询结果。模板保持不变。`rescue-journal` 开启时（默认开启）返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

@@ -18,7 +18,7 @@ Pregen minecraft:overworld done: 62500 chunks in 31 s, 1956 a second
 
 ## Choosing what to generate
 
-Each player, and the console, has a selection of their own. It starts as Chunky's default: a square 500 blocks around 0, 0, region by region. These change it, and the next `pregen start` uses it:
+Each player, and the console, has a selection of their own. It starts as Chunky's default: a square 500 blocks around 0, 0, region by region. A player's is forgotten when they leave. These change it, and the next `pregen start` uses it:
 
 | Command | What it does |
 | --- | --- |
@@ -28,7 +28,7 @@ Each player, and the console, has a selection of their own. It starts as Chunky'
 | `pregen radius <radius> [<radius_z>]` | The radius, in blocks. A rectangle or an ellipse can have another along `z`. |
 | `pregen shape <shape>` | `square`, `rectangle`, `circle`, `ellipse`, `diamond`, `triangle`, `pentagon`, `hexagon` or `star`. A triangle's, pentagon's, hexagon's or star's first point is to the north. |
 | `pregen pattern <pattern>` | The order chunks are generated in: `region`, a region file's 32 × 32 chunks at a time, which writes each file in one go and is the fastest; `concentric`, square rings out from the center; `spiral`, one spiral out from it; or `loop`, row by row. |
-| `pregen worldborder` | A square the world border's size, 29,999,984 blocks around 0, 0. |
+| `pregen worldborder` | A square the size of the widest world border, 29,999,984 blocks around 0, 0, whatever the world's own border is set to. |
 | `pregen selection` | Says what the selection is now, and how many chunks it holds. |
 
 A chunk is in the area when its middle is in the shape.
@@ -43,13 +43,13 @@ A chunk is in the area when its middle is in the shape.
 | `pregen cancel` | Cancels every task. |
 | `pregen progress` | Says how each task is going. |
 | `pregen quiet <seconds>` | How often the console is told how the tasks are going: every 5 seconds until it's set. |
-| `pregen silent` | Turns those progress lines off, or back on. Starting, finishing, pausing and cancelling are still said. |
+| `pregen silent` | Turns those progress lines off, or back on, and those in the chat of the player who started a task. Starting, finishing, pausing and cancelling are still said. |
 
 The player who started a task is told in chat each time another tenth of it is done, and when it's finished. Operators are told when a task starts, pauses, carries on or is cancelled, as vanilla tells them of other commands.
 
 ## How it works
 
-A task holds up to 1024 chunks at once. It loads each with a ticket of its own, and lets it go once the chunk is fully generated and lit. The chunk is then saved and unloaded, so memory stays flat however large the area is. A chunk that's already saved fully generated is read, not generated again.
+A task holds up to 1024 chunks at once, or with nobody online 64 for each generator thread, from 192 to 1536. It loads each with a ticket of its own, and lets it go once the chunk is fully generated and lit. The chunk is then saved and unloaded, so memory stays flat however large the area is. A chunk that's already saved fully generated is read, not generated again.
 
 Tasks survive restarts and crashes. How far each has come is saved in the world's `data/calcite/pregen.dat`: as it starts, pauses, carries on, is cancelled or finishes, every 30 seconds while it runs, and with each save of the world. When the server starts, each task carries on where it was, paused if it was paused. The chunks it was working on when it stopped are generated again or read.
 

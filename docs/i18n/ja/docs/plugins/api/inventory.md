@@ -48,7 +48,7 @@ int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_set
 
-スロットにアイテムスタックを入れます。
+スロットにアイテムスタックを入れます。`inventory_click` のものなど、読み取り専用のスナップショットには `denied`、同じ呼び出し内で `player_grant_items` を使った後のプレイヤーのインベントリには `conflict` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -68,7 +68,7 @@ int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_open_virtual
 
-ブロックに結び付かないチェスト、金床、ホッパーの画面を開くようキューに登録します。クリックはアイテムを移動せず、`inventory_click` を発行します。
+ブロックに結び付かないチェスト、金床、ホッパーの画面を開くようキューに登録します。クリックはアイテムを移動せず、`inventory_click` を発行します。ほかの種類のメニューには `unsupported`、`container_open` または `container_close` ハンドラー内では `denied` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

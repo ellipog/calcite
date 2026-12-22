@@ -1,6 +1,6 @@
 ---
 title: Inventar
-description: Les og endre spillernes inventar, lag stabler med items og åpne beholdere som ikke er knyttet til en blokk.
+description: Les og endre spillernes inventar, lag egne items og bestem hva de gjør, og åpne beholdere som ikke er knyttet til en blokk.
 ---
 
 # Inventar
@@ -48,11 +48,13 @@ Inventaret har 41 plasser. 0 til 8 er hotbaren, 9 til 35 er resten av hovedinven
 | `player_inventory(player)` | Spillerens inventar. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | Antall plasser, 41. | `stale_handle` for et handle fra et annet kall eller en spiller som har logget ut. `out_of_region`. |
 | `inventory_get(inventory, slot)` | Stabelen på plassen som NBT, eller en tom bytesekvens hvis plassen er tom. | `bad_argument` for en plass etter 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Legger en stabel på plassen eller tømmer den ved en tom bytesekvens. Krever `world_write`. | `bad_argument` for en plass etter 40, en stabel uten `id` som streng eller komponenter som ikke passer med kodekene. `bad_layout` hvis `item` ikke er NBT. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Legger en stabel på plassen eller tømmer den ved en tom bytesekvens. Krever `world_write`. | `bad_argument` for en plass etter 40, en stabel uten `id` som streng eller komponenter som ikke passer med kodekene. `bad_layout` hvis `item` ikke er NBT. `conflict` etter `player_grant_items` i samme kall. `stale_handle`, `out_of_region`. |
 
-## Egendefinerte gjenstander
+Disse kallene virker også på andre inventarer. Inventaret en håndterer for `"container_open"` får, kan endres. De fra `"inventory_click"`, `"virtual_menu"` og `"container_close"` er skrivebeskyttet, så `inventory_set` gir `denied`. En [virtuell beholder](#virtual-containers) kan brukes så lenge kallet som åpnet den, kjører. Alle disse har egne størrelser, så sjekk med `inventory_size`.
 
-Registrer typen ved innlasting med tillatelsen `registries`. Både native og Wasm bruker samme SDK. Serveren lagrer `smith:charm`. En vanlig klient ser en smaragd hvis den mangler modellen i ressurspakken. Bruk `creative: false` når bare serveren skal dele ut gjenstanden.
+## Egendefinerte items {#custom-items}
+
+Registrer typen ved innlasting, med rettigheten `registries`. Både native og Wasm bruker samme SDK. Serveren lagrer `smith:charm`. En vanilla-klient ser en smaragd med mindre en resource pack har den egne modellen. Bruk `creative: false` når bare serveren skal dele ut itemet.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
@@ -97,25 +99,96 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
 }
 ```
 
-`player_item_lore` erstatter linjene ett tillegg viser én spiller. Bruk `ViewerLore.put` med en lokal sti og `send` for å sende hele tabellen fra spillerens region. Send den på nytt ved endringer eller tom for å fjerne den. Registrert ID er standardnøkkelen. `viewer_key` setter den synlige nøkkelen `calcite:lore` i `custom_data` på en stabel. Bruk nøkkelen bare til visning. Kreativ modus viser lagret tekst. Tabellen slettes ved frakobling eller ny innlasting av tillegget.
-
 Send gjeldende plass fra `inventory_get` til `spend` i samme regionkall. Kall bare `inventory_set` ved `some`. `build` kontrollerer hele stabelen uten å endre beholdningen. Ikke skriv tilbake en kopi fra et tidligere kall.
 
 `change` leser endringen og `component` den gjeldende verdien. `unset` skjuler en standardverdi, `reset` gjenoppretter den, og `copy_component` kopierer én beregnet verdi. Bruk `set` for lagrede komponenter som kodeken godtar. Reglene i `Tool` avgjør fart og utbytte hver for seg i rekkefølge. `modifier` erstatter ett par av attributt og ID. `on_consume` legger til en effekt.
 
-`put_data` og `put_tag` lagrer `custom_data` med navnerom som klienten kan se. Ikke stol på disse verdiene for ladninger eller eierskap. Andre programtillegg på serveren kan lese private komponenter. Klienten får dem ikke.
+`put_data` og `put_tag` lagrer `custom_data` med navnerom som klienten kan se. Ikke stol på disse verdiene for ladninger eller eierskap. Andre plugins på serveren kan lese private komponenter. Klienten får dem ikke.
 
-## Items og beholdere {#items-and-containers}
+### Lore per spiller {#lore-per-viewer}
+
+`player_item_lore(player, rows)` viser én spiller en annen lore på items uten å endre selve itemene. I SDK-et fyller du en `ViewerLore` med `put(ctx, key, lines)` og sender den med `send` fra spillerens region. Hver sending erstatter alt pluginen har vist spilleren fra før, og en tom sending fjerner alt. Loren vises til spilleren kobler fra eller pluginen lastes inn på nytt.
+
+`key` er stien til et av pluginens egne items, for eksempel `charm`. Vil du gi en linje til en annen stabel, setter du en nøkkel på den med `viewer_key`. Andre klienter kan se nøkkelen, så bruk den bare til visning. En nøkkel uten linjer skjuler loren til itemet. Spillere i creative ser den lagrede loren.
+
+Kallet gir `denied` for en nøkkel i et annet navnerom, og `bad_argument` ved mer enn 32 nøkler, 16 linjer per nøkkel, 256 byte per linje eller 8 192 byte til sammen.
+
+### Evner på items {#item-abilities}
+
+`calcite.item_abilities` gjør et klikk med et item om til én handling. Bruk `@on` til å abonnere på hendelsene som skal utløse evnen: `"player_use_item"` (høyreklikk), `"player_interact_block"`, `"player_interact_entity"` eller `"player_swing"`. `ability_input(ctx, e)` leser hendelsen og gir `none` når hånden er tom, eller når en annen håndterer allerede har tatt klikket. `claim(ctx, rule)` sjekker itemet, hånden og om spilleren sniker, ser på plassen en gang til og merker klikket som håndtert. Kall den derfor før du gjør noe annet.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
+import calcite.kit.{Event}
+
+@plugin(id: "mender", name: "Mender", version: "0.1.0")
+pub struct Mender {
+    mend: Mend
+}
+
+// Sneak and right-click with an amethyst shard to heal two hearts, every five seconds.
+@on("player_use_item")
+pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 100 }
+    var click = (try ability_input(ctx, e)) else return
+    if try click.claim(ctx, rule) {
+        try ctx.player_heal(click.player, 4.0f32)
+    }
+}
+```
+
+- `cooldown_ticks` (0 til 72 000) viser ventetiden på itemet som i vanilla, og virker bare med `"player_use_item"`. En armsving kan ikke avbrytes, så angrepet går som vanlig selv om du bruker `claim` på den.
+- Et klikk på en blokk kan også sende en bruk av itemet. Med en `AbilityGate` for hver spiller kjører en evne høyst én gang per tick.
+- Kjenn igjen itemet på ID-en eller en privat komponent, aldri på navnet eller loren. De kan en spiller kopiere.
+
+Andre moduler tar seg av resten:
+
+| Modul | Brukes til |
+| --- | --- |
+| `calcite.item_cooldowns` | Ventetider og ladninger som pluginen holder styr på selv. Items eller utløsere kan dele dem med `group`. `Cooldowns.claim(tick, rule)` bruker en ladning og svarer om det var noen igjen, og `read` svarer hvor mange som er igjen. Én tabell per spiller med 64 grupper i hver. Den lagres ikke og vises ikke i klienten. |
+| `calcite.item_triggers` | `first_trigger(ctx, e, rules)` gir indeksen til den første regelen som passer med en hendelse, ut fra item, hånd, blokk, verden, tillatelse og så videre. Den kjører ingenting. |
+| `calcite.item_instances` | Unike items. Hvert item får et serienummer og et revisjonsnummer i private komponenter og en lagret post. En kopi av en gammel revisjon avvises. Skal bare kalles fra den globale instansen. Øverst i modulen står det hvordan du leverer et item trygt. |
+| `calcite.item_models` | For et byggeverktøy. Lager itemdefinisjonene, modellene, teksturene og utstyrsfilene til en resource pack (`ModelPack`). De legges i pluginens mappe før den pakkes. |
+
+### Settbonuser og stats {#equipment-sets-and-stats}
+
+`calcite.equipment` leser hva en spiller har på seg i en håndterer for `"player_equipment_changed"`. `set_count(e, pieces)` teller hvor mange deler av et sett spilleren har på seg. `Bonuses` samler opptil åtte effekter og sender dem med [`player_equipment_effects`](players.md#gear-bonuses). `calcite.item_stats` legger sammen et tall pluginen har funnet på selv, for eksempel sjansen for kritiske treff, for alt spilleren har på seg. Pluginen bestemmer hva tallet gjør.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.equipment.{Bonuses, Piece, Slot, set_count}
+import calcite.kit.{Event}
+
+@plugin(id: "goldset", name: "Gold set", version: "0.1.0")
+pub struct GoldSet {
+    dress: Dress
+}
+
+// Two pieces of gold armor give Haste I, all four give Haste II.
+@on("player_equipment_changed")
+pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
+    if e.get<bool>("unavailable") ?? false { return }
+    let worn = try set_count(e, [
+        Piece { slot: Slot.Head, item: "minecraft:golden_helmet" },
+        Piece { slot: Slot.Chest, item: "minecraft:golden_chestplate" },
+        Piece { slot: Slot.Legs, item: "minecraft:golden_leggings" },
+        Piece { slot: Slot.Feet, item: "minecraft:golden_boots" },
+    ])
+    var gains = Bonuses {}
+    if worn >= 2 { try gains.offer("minecraft:haste", if worn == 4 { 1 } else { 0 }) }
+    try gains.apply(ctx, e)
+}
+```
+
+## Lag stabler uten SDK-et {#building-stacks-without-the-sdk}
 
 | Kall | Hva det gjør | Mulige feil |
 | --- | --- | --- |
 | `item_make(item, count, components)` | Lager en stabel med `count` eksemplarer av `item`, som er registeroppføringen for et item. `components` er en compound med endringer i datakomponenter, slik de står i stabelens `components`. Sett `!` foran en ID for å fjerne komponenten, eller bruk en tom bytesekvens hvis ingenting skal endres. Returnerer stabelen som NBT i formatet `inventory_set` tar imot. Stabelen kontrolleres som når vanilla lager en stabel fra et item-argument i en kommando. Hver komponent sjekkes mot kodeken sin, og antallet må være fra 1 til maksimal stabelstørrelse for itemet. | `bad_handle` når oppføringen ikke er et item. `bad_argument` for luft, et antall utenfor grensene, en ukjent komponenttype, en verdi kodeken avviser, en pluginkomponent som sendes uten å lagres, `custom_data` som setter `"calcite:item"`, en stabel med mer enn 2 MiB NBT eller `components` som ikke er en compound. `bad_layout` hvis `components` ikke er NBT. `wrong_phase` før verdenen har fått registrene sine, som i `on_load`. |
 | `item_component(stack, component)` | Henter én datakomponent fra stabelen som NBT ut fra komponenttypens registeroppføring. Du får stabelens egen verdi hvis den finnes, ellers standardverdien til itemet. Hvis begge mangler eller stabelen er tom, får du en tom bytesekvens. | `bad_handle` for en oppføring som ikke er en komponenttype. `bad_argument` hvis stabelen ikke kan leses som en stabel. `bad_layout` hvis `stack` ikke er NBT. `wrong_phase` før verdenen har fått registrene sine. |
-| `inventory_open_virtual(player, menu, title)` | Åpner en beholdermeny uten en tilhørende blokk og returnerer inventaret. Krever både funksjonen og rettigheten `virtual`. | `unsupported`, `bad_handle`, `bad_layout`, `bad_argument`, `denied`. |
-
-Du kan åpne kistemenyer (`minecraft:generic_9x1` til `minecraft:generic_9x6`), `minecraft:anvil` og `minecraft:hopper`. Bruk handlet du får tilbake til å fylle plassene i tilbakekallet som åpner menyen. `inventory_click` gir et skrivebeskyttet øyeblikksbilde. Klikk flytter aldri items i menyen eller hos spilleren. Når menyen lukkes, får markøren tilbake det den holdt.
-
-I en virtuell meny krever `inventory_click` at både vinduet og menytilstanden er gjeldende. Hvis et nytt klikk kommer med tilstanden fra før det første klikket, sender Calcite innholdet og det markøren holder på nytt uten å kalle opp hendelsesbehandleren igjen.
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -126,12 +199,78 @@ let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 ```
 
-## Endre tittelen uten å åpne kisten på nytt
+## Virtuelle beholdere {#virtual-containers}
 
-For å bla i en virtuell kiste med sporing sender du redigeringen fra `inventory_edit_virtual` til `inventory_set_virtual_title` i samme tilbakekall. Oppdater plassene i samme redigering. Hvis en skriving feiler, forkastes hele redigeringen.
+En plugin kan åpne et beholdervindu uten en blokk bak, for eksempel en meny med knapper. Items i det vises bare fram. Et klikk flytter aldri noe i menyen eller i spillerens inventar, og når vinduet lukkes, får markøren tilbake det den holdt. Kallene krever `virtual` og en spiller i regionen som gjør kallet.
 
-## Gi spilleren et komplett utstyrssett
+| Kall | Hva det gjør | Mulige feil |
+| --- | --- | --- |
+| `inventory_open_virtual(player, menu, title)` | Åpner vinduet når kallet har lyktes, og returnerer inventaret. Fyll det med `inventory_set` i samme kall. `menu` er `minecraft:generic_9x1` til `minecraft:generic_9x6` (9 til 54 plasser), `minecraft:anvil` (3) eller `minecraft:hopper` (5). `title` er en tekstkomponent. | `unsupported` for en annen meny. `bad_handle` for noe som ikke er en meny. `denied` i en håndterer for `"container_open"` eller `"container_close"`. `bad_layout` eller `bad_argument` for tittelen. |
+| `inventory_track_virtual(inventory, key)` | Ber i samme kall om `"virtual_menu"`-hendelser for vinduet og returnerer visningsnummeret. `key` er et tall pluginen velger for å skille menyene sine fra hverandre. | `bad_argument` for en negativ nøkkel. `conflict` når vinduet allerede spores. `denied` for vinduet til en annen plugin. |
+| `inventory_edit_virtual(player, view)` | En kopi av plassene i det åpne vinduet, som du endrer med `inventory_set`. Alle endres samtidig når kallet har lyktes. | `stale_handle` når vinduet ikke er åpent lenger. `denied` for vinduet til en annen plugin. `conflict` når en redigering eller lukking allerede venter. |
+| `inventory_set_virtual_title(inventory, title)` | Endrer tittelen gjennom en slik redigering, uten å lukke vinduet. | `unsupported` for en ambolt eller en trakt. `denied` for et inventar som ikke er en redigering. |
+| `inventory_close_virtual(player, view)` | Lukker vinduet hvis det fortsatt er det som er åpent. | Som `inventory_edit_virtual`. |
 
-Når en kommando deler ut et utstyrssett i spillerens region, leser du `player_grant_sequence` og sender neste nummer til `player_grant_items`. Hvis det ikke er plass til hele settet, får spilleren ingenting. Sjekk sekvensen på nytt i en senere kommando før du registrerer settet som mottatt.
+Hvis én skriving til en redigering feiler, forkastes hele redigeringen. I en meny med flere sider endrer du plassene og tittelen i samme redigering.
+
+`"virtual_menu"` melder fra når vinduet er åpnet, når spilleren klikker, og når det er lukket. `/menu` åpner en rad med en smaragd i midten. Et klikk på den lukker menyen:
+
+```calx
+import calcite.{AbiError, REGISTRY_MENU, RegionCtx, VIRTUAL_MENU_PHASE_CLICK}
+import calcite.attrs.{Owner, command, on, permission, plugin, session}
+import calcite.items.{new_item}
+import calcite.kit.{Event, Source, Text, tell}
+
+@plugin(id: "menus", name: "Menus", version: "0.1.0")
+pub struct Menus {
+    use_menu: UseMenu
+    open_menu: OpenMenu
+    menu: Menu
+    clicked: Clicked
+}
+
+const MAIN: i64 = 1
+
+@permission("menus.use")
+pub struct UseMenu {}
+
+// The menu the player has open, for the clicks in it.
+@session(per: Owner.Player)
+pub struct OpenMenu {
+    pub number: i64 = 0
+}
+
+@command("menu", requires: "menus.use")
+pub fn menu(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let row = try ctx.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x1"))
+    let screen = try ctx.inventory_open_virtual(player, row, try Text.plain("Menu").component(ctx))
+    var button = try new_item("minecraft:emerald")
+    try button.named("Say hello")
+    try ctx.inventory_set(screen, 4, try button.build(ctx))
+    try (OpenMenu { number: try ctx.inventory_track_virtual(screen, MAIN) }).put(ctx, player)
+}
+
+@on("virtual_menu")
+pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    if e.get<i64>("key") != some(MAIN) or e.get<u32>("phase") != some(VIRTUAL_MENU_PHASE_CLICK) { return }
+    if e.get<i32>("slot") == some(4) {
+        try tell(ctx, player, Text.plain("Hello!"))
+        try ctx.inventory_close_virtual(player, (try OpenMenu.of(ctx, player)).number)
+    }
+}
+```
+
+Den ber om `commands`, `events`, `persistence`, `virtual` og `world_write`. På siden [Hendelser](events.md#blocks-items-and-inventories) kan du lese mer om fasene og om hvordan `"inventory_click"` kan stoppe et klikk først. Et nytt klikk som ble sendt før klienten så resultatet av det første, går ikke videre til pluginen. Serveren sender i stedet vinduet på nytt.
+
+## Gi et helt utstyrssett {#giving-a-whole-kit}
+
+`player_grant_items(player, sequence, items)` gir en spiller flere stabler, eller ingen hvis det ikke er plass til alle. Kallet virker bare i en kommando spilleren kjører i sin egen region (ellers `denied`), og krever `world_write`.
+
+- `items` er en NBT-liste med 1 til 36 stabler på til sammen høyst 262 144 byte. De havner i hotbaren og de 27 plassene over den, og ingenting faller på bakken. Er det ikke plass, gir kallet `denied`, også i creative.
+- `sequence` er én mer enn tallet `player_grant_sequence(player)` gir, og det starter på 0. Et annet tall gir `conflict`, så en kommando som prøves på nytt, kan ikke gi settet to ganger. Du får også `conflict` hvis kallet allerede har endret inventaret.
+- Spilleren får itemene etter at kommandoen har lyktes, og bare hvis inventaret, posisjonen og den valgte plassen er som før. Sjekk derfor i en senere kommando at tallet har økt, før du noterer at settet er hentet.
+- Pluginen har egne tall for hver spiller. De starter på nytt når spilleren kobler til igjen eller serveren starter på nytt.
 
 Se referansen for [inventar](../../../../../docs/plugins/api/inventory.md).

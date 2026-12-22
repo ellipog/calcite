@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | The new dimension's ID, in the plugin's namespace. |
-| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (defaults to `anvil`), and optional string `source` (an Anvil template name, used only when the destination does not exist). |
+| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (`anvil` by default, or the name of a plugin's `storage_claim`), and optional string `source` (an Anvil template name, used only with `anvil` and when the destination does not exist). |
 
 Result: [`handle:world`](README.md#handles). The pending world.
 
@@ -323,7 +323,7 @@ Returns 0 on success.
 
 ## world_snapshot
 
-Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion.
+Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion. Returns `unsupported` while `rescue-journal` is on, which is the default.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ Returns 0 on success.
 
 ## world_rollback
 
-Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion.
+Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion. Returns `unsupported` while `rescue-journal` is on, which is the default.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ Returns 0 on success.
 
 ## world_delete
 
-Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call after `pending`. The template is unchanged.
+Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call after `pending`. The template is unchanged. Returns `unsupported` while `rescue-journal` is on, which is the default.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

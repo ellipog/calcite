@@ -195,7 +195,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_kick
 
-Kobler fra en spiller med en begrunnelse.
+Kobler fra en spiller med en begrunnelse. Finnes ikke i hosten ennå, så kallet gir `unsupported`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -420,7 +420,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_entity
 
-Returnerer entiteten til en lokal spiller for `entity_snapshot`. Handlet blir ugyldig når spilleren respawner, bytter verden eller kobler fra. Andre entitetskall kan gi `unsupported`.
+Returnerer entiteten til en lokal spiller for `entity_snapshot`. Handlet blir ugyldig når spilleren respawner, bytter verden eller kobler fra. De andre entitetskallene godtar det også, unntatt `entity_remove` og `entity_nbt_merge`, som gir `denied` for en spiller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -766,7 +766,7 @@ Resultat: `u32`. Indeksen til den valgte plassen på hotbaren, fra 0 til 8.
 
 ## player_ban_create
 
-Banner en spiller etter en vellykket global kommando eller planlagt callback. En aktiv ban eller en annen ventende endring for samme spiller gir conflict.
+Banner en spiller etter en vellykket global kommando eller planlagt callback. En pålogget spiller blir også koblet fra. En aktiv ban eller en annen ventende endring for samme spiller gir conflict.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -842,7 +842,7 @@ Resultat: `bytes`. Et navnløst NBT-objekt med strengen value og eventuelt stren
 
 ## player_set_skin
 
-Legger et midlertidig teksturlag for dette programtillegget i kø. Nye lag kommer først. Oppdateringer beholder plassen. Andre klienter kan avvise teksturen eller signaturen. Kontoen endres ikke, og spilleren tvinges ikke til å gjenoppstå lokalt. Spillerens egen klient mottar endringen når spilleren gjenoppstår eller bytter dimensjon på vanlig måte utenfor tilskuermodus.
+Legger et midlertidig teksturlag for denne pluginen i kø. Nye lag kommer først. Oppdateringer beholder plassen. Andre klienter kan avvise teksturen eller signaturen. Kontoen endres ikke, og spilleren tvinges ikke til å respawne lokalt. Spillerens egen klient mottar endringen når spilleren respawner eller bytter dimensjon på vanlig måte utenfor spectator.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -861,7 +861,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_reset_skin
 
-Fjerner bare teksturlaget til dette programtillegget. Lag utløper også ved frakobling, avlasting og vellykket omlasting.
+Fjerner bare teksturlaget til denne pluginen. Lag utløper også ved frakobling, avlasting og vellykket omlasting.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -879,7 +879,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_experience
 
-Leser spillerens bekreftede erfaring ved starten av dette tilbakekallet. Ventende endringer er utelatt.
+Leser spillerens bekreftede erfaring ved starten av denne callbacken. Ventende endringer er utelatt.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -897,7 +897,7 @@ Resultat: [`layout:ExperienceStatus`](types.md#experiencestatus). Nivå, fremdri
 
 ## player_advancement_done
 
-Sjekker om spilleren har fullført et fremskritt. Returnerer `bad_argument` ved ugyldig ID og `not_found` ved ukjent fremskritt.
+Sjekker om spilleren har fullført en advancement. Returnerer `bad_argument` ved ugyldig ID og `not_found` ved ukjent advancement.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -910,7 +910,7 @@ int32_t calcite_v1_player_advancement_done(uint64_t ctx, uint64_t player, const 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
-| `id` | `str` | ID for fremskrittet. Standard navnerom er `minecraft`. |
+| `id` | `str` | ID for advancementen. Standard navnerom er `minecraft`. |
 
 Resultat: `bool`. Sann hvis det er fullført, usann hvis det finnes, men er ufullført.
 
@@ -936,7 +936,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_equipment_effects
 
-Erstatter de passive bonusene fra dette programtillegget for gjeldende player_equipment_changed. Vanlige effekter av samme type har forrang. Blant utstyrsbonusene vinner høyeste forsterker. Bonusene lagres aldri og opphører ved utstyrsbytte, død, frakobling, tap av tilgang eller ny innlasting. Utdaterte endringer i køen forkastes.
+Erstatter de passive bonusene fra denne pluginen for gjeldende player_equipment_changed. Vanlige effekter av samme type har forrang. Blant utstyrsbonusene vinner høyeste forsterker. Bonusene lagres aldri og opphører ved utstyrsbytte, død, frakobling, tap av tilgang eller ny innlasting. Utdaterte endringer i køen forkastes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

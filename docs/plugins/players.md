@@ -42,7 +42,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 The plugin requests `events`, `player_admin` and `world_write` in `plugin.toml`, which are granted on request.
 
-Changes are queued and applied in order when the handler returns. Later reads in the same call already see them, so `player_game_mode` returns the new mode right after `player_set_game_mode`.
+Changes are queued and applied in order when the handler returns. Later reads in the same call already see most of them, so `player_game_mode` returns the new mode right after `player_set_game_mode`. The exceptions, such as experience, prefixes and skins, are noted below.
 
 ## Regions
 
@@ -80,7 +80,7 @@ A handle for a player who is offline but has been seen before works only with `p
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | Sends a system message, or a line over the hotbar when `overlay` is true. `text` is an NBT text component, which `Text.component` makes. `tell` wraps it. | `bad_layout` if `text` isn't NBT, `bad_argument` if it isn't a text component or is over 1 MiB. `stale_handle` for a player who is leaving. |
-| `player_teleport(player, to)` | Moves the player to a `Location`. Within the region it happens at once. Otherwise the player is handed over to the destination's region after its chunks load. Needs `world_write`. | `bad_argument` if a coordinate, the yaw or the pitch isn't finite, if X or Z isn't from -30,000,000 up to but not including 30,000,000, or if Y isn't from -20,000,000 up to but not including 20,000,000. `bad_handle` if `to.world` isn't a world. `stale_handle` for a world that isn't loaded. |
+| `player_teleport(player, to)` | Moves the player to a `Location`. Within the region it happens at once. Otherwise the player is handed over to the destination's region after its chunks load. Needs `world_write`. | `bad_argument` if a coordinate, the yaw or the pitch isn't finite, if X or Z isn't from -30,000,000 up to but not including 30,000,000, or if Y isn't from -20,000,000 up to but not including 20,000,000. `bad_handle` if `to.world` isn't a world. `stale_handle` for a world that isn't loaded, or for a player who is dead, respawning or leaving. `denied` in a `"player_teleport"` handler, where the event's own `to` is changed instead. |
 | `player_teleport_cost(player, to, levels)` | Queues a move for `levels` experience levels. Requires `world_write`. Zero works like `player_teleport`. A paid move checks the balance again and charges only on arrival. Changing coordinates in the requested world is allowed. Cancellation, a world redirect, an unloaded destination chunk or insufficient levels at the move costs nothing. | The errors of `player_teleport`, plus `bad_argument` for a negative cost, `denied` for too few levels when requested and `wrong_phase` if the experience snapshot is unavailable. |
 | `player_set_game_mode(player, mode)` | Changes the game mode, as `/gamemode` does. Needs `player_admin`. | `bad_argument` for an unknown mode. |
 | `player_heal(player, amount)` | Heals a living player in this region after a successful call, up to their current maximum. Needs `world_write`. The normal health packet reports the change. It can be called from `item_consumed`. | `bad_argument` for a negative or non-finite amount. It does not revive a dead player. |
@@ -90,12 +90,51 @@ A handle for a player who is offline but has been seen before works only with `p
 | `player_kick(player, reason)` | Disconnects the player with a reason. | `unsupported`. |
 | `player_transfer(player, server, port)` | Sends the player to another server, as `/transfer` does. The send is queued: once the handler or callback that made the call returns, `"player_transfer"` fires as it does for `/transfer`, and a cancel drops the send. The caller sees the outcome in its own `"player_transfer"` handler. Needs `player_admin`. | `bad_argument` for an empty `server` or one over 32767 bytes, or a port outside 1 to 65535. `denied` in a `"player_transfer"` handler. `stale_handle` for a player who is leaving. |
 | `player_connection(player)` | The player's connection, for [custom payloads and raw packets](raw-packets.md). In `player_login` and `configuration_start` handlers, also the player the event is about, who isn't online yet. | `stale_handle` for a player who isn't online or is leaving. |
+| `connection_player(connection)` | The reverse, on the network thread: the player on the connection the current call is about, such as who sent a custom payload. | `wrong_phase` outside a net call, or before the connection is in play. |
+
+A teleport fires `"player_teleport"` with its `cause`: a command, an ender pearl, a chorus fruit, a portal or a plugin.
 
 Not in the host yet: `player_kick`. It returns `unsupported`.
 
 ## Player bans
 
-In global commands and scheduled callbacks, `moderation` lets plugins use `player_ban_create` to ban a player by UUID. A temporary ban lets the first login after expiry proceed to the remaining access checks. Use `player_ban_read` to read the active ban and `player_ban_pardon` with its entry token to remove it only if it is still the same ban.
+These need `moderation`, and run only in the global instance's commands and scheduled callbacks (`wrong_phase` elsewhere). They read and change the same bans as `/ban` and `/pardon`, by UUID, so the player can be offline.
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `player_ban_create(uuid, name, expires, reason)` | Bans a player once the call returns. `expires` is Unix milliseconds, rounded up to a whole second, or 0 for good. An empty `reason` uses the server's own. | `bad_argument` for a name that isn't a player name, a reason over 4096 bytes, or an `expires` that has passed or is after the year 9999. `conflict` when the player is already banned or another change to their ban is waiting. |
+| `player_ban_read(uuid)` | The active ban as an NBT compound: `entry`, `name`, `source`, `created`, and `expires` and `reason` where it has them. Changes made in this call aren't in it. | `not_found` when they aren't banned. |
+| `player_ban_pardon(uuid, entry)` | Lifts the ban whose `entry` token `player_ban_read` gave, so a plugin can't lift a ban it hasn't seen. A token is good until the server restarts. | `not_found` when they aren't banned. `conflict` for another entry, or when another change is waiting. |
+
+The first login after a temporary ban ends goes on to the other checks, such as the whitelist.
+
+`/tempban` bans someone for a number of minutes:
+
+```calx
+import calcite.{GlobalCtx, Player}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Text, now_millis}
+
+@plugin(id: "tempban", name: "Temporary bans", version: "0.1.0")
+pub struct TempBan {
+    use_tempban: UseTempBan
+    tempban: Tempban
+}
+
+@permission("tempban.use", default: Access.Op, level: 3)
+pub struct UseTempBan {}
+
+@command("tempban", requires: "tempban.use")
+pub fn tempban(ctx: GlobalCtx, who: Player, minutes: i32) -> Text ! Text {
+    if minutes < 1 { fail Text.plain("Give at least one minute.") }
+    let name = try ctx.player_name(who)
+    let until = (try now_millis(ctx)) + i64(minutes) * 60000
+    try ctx.player_ban_create(try ctx.player_uuid(who), name.copy(), until, String("Take a break."))
+    return Text.plain("Banned {name} for {minutes} minutes.")
+}
+```
+
+A player who is online is disconnected with vanilla's ban message.
 
 ## Teams, prefixes and operator levels
 
@@ -108,23 +147,69 @@ These work in a region or the global instance, on any online player.
 | `team_format(team, color, prefix, suffix)` | Sets a team's color (0 to 15, or -1 to reset) and the markup before and after members' names. Other team options stay. A missing team is ignored. Needs `world_write`. | `bad_argument` for an invalid name, a color out of range or a prefix or suffix over 256 bytes. |
 | `player_set_team(player, team)` | Moves the player to a team, or out of their team for `""`. A missing team is ignored. Needs `world_write`. | `bad_argument` for an invalid name. `stale_handle` for a player who isn't online. |
 | `player_set_prefix(player, prefix)` | Shows markup before the player's name in chat, in the tab list and in a label above their head, until cleared with `""`. It changes neither teams nor signed chat. Needs `virtual`. | `bad_argument` over 256 bytes. `stale_handle`. |
-
-Use `player_prefix(player)` to read the effective plugin prefix from the player snapshot as an NBT text component. It excludes scoreboard teams and changes still queued. For a temporary prefix such as `[AFK]`, use `player_set_prefix_layer(player, prefix)` with `virtual`. The newest layer goes before older layers and the base prefix. Updating a layer keeps its position; passing `""` clears only your layer. Layers are removed on disconnect, plugin unload or successful reload.
+| `player_set_prefix_layer(player, prefix)` | The same for a temporary prefix such as `[AFK]`, kept apart from the base prefix. The newest layer goes before older ones and the base prefix. Updating a layer keeps its place, and `""` clears only this plugin's. Layers go when the player disconnects or the plugin unloads or reloads. Needs `virtual`. | `bad_argument` over 256 bytes. `stale_handle`. |
+| `player_prefix(player)` | The prefix plugins give the player, layers included, as an NBT text component. Teams and changes still queued aren't in it. | `stale_handle`. |
 | `player_set_op_level(player, level)` | Gives the player an operator level from 0 to 4 until it's cleared, they disconnect or the plugin unloads. `ops.json` isn't changed. Needs `session_op`. | `bad_argument` outside 0 to 4. `stale_handle`. |
 | `player_clear_op_level(player)` | Removes the plugin's operator level, back to the player's saved one. Needs `session_op`. | `stale_handle`. |
 
-`session_op` is never granted on request, even to a trusted plugin. The operator grants it in `plugins/capabilities.toml`.
+`session_op` is granted when the manifest asks for it, unless the operator denies it. With `require-trusted-plugins=true` it needs a `grant` in `plugins/capabilities.toml`, even for a plugin in `trusted-plugins`. See [capabilities](capabilities-and-budgets.md#capabilities).
 
 ## Titles, food and books
 
-With ABI 1.1, `player_send_title` sends the timings in ticks, then the subtitle and title. Pass NBT text components, or empty bytes to leave a line unchanged. `player_clear_title` clears both lines and can reset the timings to their client defaults.
+These need an API 1.1 manifest and work on a player in the calling region.
 
-`player_food` returns the food level (0 to 20) and saturation (0 up to the food level), including changes staged by the current call. `player_set_food` requires `world_write`, synchronizes the client, and leaves exhaustion alone.
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `player_send_title(player, title, subtitle, fade_in, stay, fade_out)` | Sends the timings, in ticks, then the subtitle and the title. The lines are NBT text components. Empty bytes leave a line as it was. | `bad_argument` for a negative timing, timings that add up to more than 2,147,483,647 or a line that isn't a text component. |
+| `player_clear_title(player, reset)` | Clears both lines, and puts the timings back to the client's own when `reset` is true. | `out_of_region`, `stale_handle`. |
+| `player_food(player)` | A `FoodStatus`: `food` (0 to 20) and `saturation` (0 up to `food`), with changes made earlier in this call. | `out_of_region`, `stale_handle`. |
+| `player_set_food(player, food, saturation)` | Sets both and tells the client. Exhaustion stays. Needs `world_write`. | `bad_argument` outside those ranges. |
+| `player_open_book(player, book)` | Opens a written book on the player's screen without giving it to them. `book` is an NBT item stack. The client doesn't say when a page is turned or the book is closed, so use a [dialog](virtual-objects.md) to confirm something. Needs `virtual`. | `bad_argument` unless the stack is a `minecraft:written_book` with `written_book_content`, or over 1 MiB. |
 
-With `virtual`, `player_open_book` opens a written book passed as an NBT item stack without changing the player's inventory. The client does not report page turns or closing the book. Use a [dialog](virtual-objects.md) if you need to confirm an action.
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text}
+
+@plugin(id: "titles", name: "Titles", version: "0.1.0")
+pub struct Titles {
+    arrive: Arrive
+}
+
+// Half a second in, three seconds on screen, one second out.
+@on("player_join")
+pub fn arrive(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let title = try Text.parse("<gold>Welcome</gold>").component(ctx)
+    let below = try Text.plain("Type /help to get started").component(ctx)
+    try ctx.player_send_title(player, title, below, 10, 60, 20)
+}
+```
+
+## Sounds and particles for one player
+
+`player_play_sound(player, sound, at, volume, pitch)` and `player_particles(player, particle, at, spread, count, speed)` send to that player alone, at a point in their world, however far away it is. `world_play_sound` and `world_particles` in [Worlds and blocks](worlds-and-blocks.md#sounds-and-particles) send to everyone near a point, and list the errors.
+
+## Gear bonuses
+
+`player_equipment_effects(player, revision, rows)` gives a player effects for what they wear. It works only in a `"player_equipment_changed"` handler and needs `world_write`. `rows` is an NBT compound of effect IDs and amplifiers from 0 to 255, and it replaces what the plugin gave before. An empty one takes the bonuses away.
+
+- Eight effects at most, from `speed`, `haste`, `strength`, `jump_boost`, `resistance`, `fire_resistance`, `water_breathing`, `night_vision`, `slow_falling` and `dolphins_grace`, each with `minecraft:` in front.
+- They end when the gear changes, on death or disconnect, and when the plugin reloads. They're never saved.
+- `wrong_phase` in another handler, `denied` for a player other than the event's, `conflict` for an old `revision` or where the event has `unavailable`, `bad_argument` for another effect or amplifier.
+
+The SDK's [equipment helpers](inventories.md#equipment-sets-and-stats) build `rows` from set bonuses.
 
 ## Temporary skins
 
-Read the last visible texture with `player_skin`. To try a different appearance, call `player_set_skin`. The player may need to respawn or change dimensions to see it. `player_reset_skin` removes only your plugin’s layer.
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `player_skin(player)` | The skin others see, as an NBT compound with a string `value` and maybe a `signature`, or an empty one for the default skin. Changes still queued aren't in it. | `stale_handle`. |
+| `player_set_skin(player, skin)` | Shows another skin, given the same way. Each plugin has one layer, and the newest goes on top. Needs `virtual`. | `bad_argument` for a `value` over 8192 bytes or a `signature` over 1024, one that isn't a base64 textures property with a `SKIN`, or a texture that isn't on `textures.minecraft.net`. |
+| `player_reset_skin(player)` | Takes off only this plugin's layer. Needs `virtual`. | `stale_handle`. |
+
+The account doesn't change, and a layer goes when the player disconnects or the plugin unloads or reloads. Others see a new skin a moment later, since the server limits how often it resends one. The player sees it after they respawn or change dimension. A client can refuse a texture whose signature doesn't check out.
+
+`kit.player_head(ctx, player)` returns a player head with the skin others see, as an item stack's NBT.
 
 Reference: [player](api/player.md).

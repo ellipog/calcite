@@ -32,7 +32,7 @@ Resultat: [`handle:provider`](README.md#handles). Registreringen.
 
 ## provider_call_next
 
-Kjører neste leverandør i kjeden for den aktive operasjonen. Det kan være et lag fra en annen plugin, en erstatning eller vanillas egen implementasjon. Kan kalles én gang per operasjon. I en `combat`-operasjon kan du bare kalle den hvis `provider_call_vanilla` ikke har kjørt.
+Kjører neste leverandør i kjeden for den aktive operasjonen. Det kan være et lag fra en annen plugin, en erstatning eller vanillas egen implementasjon. Kan kalles én gang per operasjon. Utenom `mob_ai` og `block_rules` kan du bare kalle den hvis `provider_call_vanilla` ikke har kjørt.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Resultat: `bytes`. Operasjonens utdata.
 
 ## provider_call_vanilla
 
-Kjører vanillas implementasjon av den aktive operasjonen og hopper over resten av kjeden. Kan kalles én gang per operasjon. I en `combat`-operasjon kan du bare kalle den hvis `provider_call_next` ikke har kjørt.
+Kjører vanillas implementasjon av den aktive operasjonen og hopper over resten av kjeden. Kan kalles én gang per operasjon. Utenom `mob_ai` og `block_rules` kan du bare kalle den hvis `provider_call_next` ikke har kjørt.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -423,3 +423,17 @@ int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, 
 | `order` | `i32` | Posisjonen i aktiviteten, med telling fra null, eller -1 for å fjerne oppføringen. |
 
 Returnerer 0 når kallet lykkes.
+
+## storage_current_handle
+
+Returnerer det aktive lagerhandlet for dette lagringskallet, det samme som `open` fikk. En leverandør kan bruke det i stedet for å ta vare på handlet mellom kall.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 248 | 1.7 | storage | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out);
+```
+
+Resultat: `u64`. Det aktive lagerhandlet.

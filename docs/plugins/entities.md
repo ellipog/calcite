@@ -49,26 +49,64 @@ It fails with `stale_handle` for an entity it can't find, and `out_of_region` fo
 
 ## Calls
 
+Every call that takes an entity can also fail with `stale_handle` for one that's gone and `bad_handle` for a handle that isn't an entity's. The calls that change something need `world_write`, and an entity a call spawns can be changed later in that same call.
+
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Reads the entity, as above. | `stale_handle`, `out_of_region`. |
-| `entities_in_box(world, box)` | Players in join order, then non-players in entity ID order. | `out_of_region`, `bad_argument`. |
-| `entity_spawn(world, kind, at, nbt)` | Queues a summon in this region and returns its handle. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_remove(entity)` | Removes a non-player without killing it or dropping items. | `denied`, `stale_handle`, `out_of_region`. |
-| `entity_teleport(entity, to)` | Teleports a local entity. A player's teleport out of the region passes through the barrier. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_set_velocity(entity, velocity)` | Sets velocity. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_damage(entity, amount, source, attacker)` | Deals damage under the server's damage rules. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_heal(entity, amount)` | Heals up to maximum health. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_add_effect(entity, effect, duration, amplifier, flags)` | Adds a mob effect. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_remove_effect(entity, effect)` | Removes a mob effect. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_nbt_read(entity)` | The entity's NBT, as `/data get entity` shows it. | `stale_handle`, `out_of_region`. |
-| `entity_nbt_merge(entity, nbt)` | Merges NBT into the entity, as `/data merge entity` does. Needs `world_write`. | `stale_handle`, `out_of_region`, `denied`. |
+| `entities_in_box(world, box)` | Players in join order, then non-players in entity ID order. | `out_of_region` where any chunk of the box is outside the region. `bad_argument` for a box the wrong way round or over 1024 chunks. |
+| `entity_spawn(world, kind, at, nbt)` | Queues a summon in this region, as `/summon` does, and returns its handle. `nbt` is an NBT compound of extra data, or empty. | `denied` for a type that can't be summoned, or one that peaceful difficulty doesn't allow. `bad_argument` for a position outside the world or `nbt` with `Passengers`. `out_of_region`. `wrong_phase` in a `mob_ai` call, and in a `"player_death"` handler when the death happens during the entities' tick. |
+| `entity_remove(entity)` | Removes a non-player without killing it or dropping items. | `denied` for a player. `out_of_region`. |
+| `entity_teleport(entity, to)` | Teleports a local entity. A player's teleport out of the region passes through the barrier. | `bad_argument` for a position outside the world or an angle that isn't finite. `bad_handle` or `stale_handle` for the world. `denied` in a `"player_teleport"` handler. `out_of_region`. |
+| `entity_set_velocity(entity, velocity)` | Sets the velocity, in blocks per tick. | `bad_argument` for an axis that isn't finite or is over 10 either way. `out_of_region`. |
+| `entity_damage(entity, amount, source, attacker)` | Deals damage under the server's damage rules, as `/damage` does. `source` is a damage type and `attacker` a mob in this region, or the null handle for none. No player is credited, though a mob a player hurt in the last 100 ticks still counts as their kill. | `bad_argument` for an amount that's negative or not finite, a `source` that isn't a damage type, or an attacker that's a player or a tame animal with an owner. `out_of_region`. |
+| `entity_heal(entity, amount)` | Heals up to maximum health. | `bad_argument` for an amount that's negative or not finite. `out_of_region`. |
+| `entity_add_effect(entity, effect, duration, amplifier, flags)` | Adds a mob effect. `duration` is ticks, or -1 for no end. `flags`: 1 ambient, 2 show particles, 4 show the icon. | `bad_argument` for a duration of 0 or below -1, an amplifier outside 0 to 255 or another flag. `out_of_region`. |
+| `entity_remove_effect(entity, effect)` | Removes a mob effect. | `bad_argument` for something that isn't a mob effect. `out_of_region`. |
+| `entity_nbt_read(entity)` | The entity's NBT, as `/data get entity` shows it. | `out_of_region`. `budget_exceeded` over 1 MiB. |
+| `entity_nbt_merge(entity, nbt)` | Merges NBT into the entity, as `/data merge entity` does. | `denied` for a player. `bad_layout` for bytes that aren't one NBT tag, `bad_argument` for one that isn't a compound. `out_of_region`. `budget_exceeded` over 1 MiB. |
 
-Reads include player NBT and custom entities’ retained keys. Merges preserve the entity’s UUID and, like the command, cannot change players. Selectors accept registered types, for example `@e[type=my_plugin:wisp]`. A retained key with the same name as a custom data slot supplies that slot’s value if it matches the slot’s codec.
+The changes also return `wrong_phase` where a call can't change entities, such as a permission check. In a `"mob_ai"` call, those to an entity that's already there work only on the mob that acts ([Mob AI](providers.md#mob-ai)).
+
+Reads include player NBT and custom entities' retained keys. Merges preserve the entity's UUID and, like the command, cannot change players. Selectors accept registered types, for example `@e[type=my_plugin:wisp]`. A retained key with the same name as a custom data slot supplies that slot's value if it matches the slot's codec.
+
+This plugin puts a glow on every mob within 8 blocks of a bell a player clicks:
+
+```calx
+import calcite.{AbiError, BlockBox, BlockPos, Entity, REGISTRY_MOB_EFFECT, RegionCtx, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "bellglow", name: "Bell glow", version: "0.1.0")
+pub struct BellGlow {
+    ring: Ring
+}
+
+const LIVING: u32 = 64
+const PLAYER: u32 = 128
+
+@on("player_interact_block")
+pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let at = e.get<BlockPos>("pos") else return
+    let here = try ctx.player_location(player)
+    let world = World { raw: here.world }
+    let clicked = try ctx.block_state_name(try ctx.block_get(world, at))
+    if not clicked.starts_with("minecraft:bell") { return }
+    let glowing = try ctx.id_resolve(REGISTRY_MOB_EFFECT, String("minecraft:glowing"))
+    let box = BlockBox { min_x: at.x - 8, min_y: at.y - 8, min_z: at.z - 8, max_x: at.x + 8, max_y: at.y + 8, max_z: at.z + 8 }
+    for near in try ctx.entities_in_box(world, box) {
+        if near.flags & LIVING == 0 or near.flags & PLAYER != 0 { continue }
+        try ctx.entity_add_effect(Entity { raw: near.entity }, glowing, 200, 0, 0)
+    }
+}
+```
+
+It needs `events` and `world_write`. Near the edge of a region the box can reach past it, and `entities_in_box` then fails with `out_of_region`.
 
 ## Custom entity types
 
-An entity type a plugin [registers](registries.md) is spawned by `entity_spawn`, and by `/summon` where it's `summonable`. Its entity has a position, a rotation, tags and the rest every entity has, at the type's size, which can be 0 by 0. It doesn't move by itself yet. Saved, it keeps every key the server doesn't read, such as the plugin's own. A saved one whose plugin isn't loaded is dropped as its chunk loads, as vanilla drops an entity of a type it doesn't know.
+An entity type a plugin [registers](registries.md) is spawned by `entity_spawn`, and by `/summon` where it's `summonable`. Its entity has a position, a rotation, tags and the rest every entity has, at the type's size, which can be 0 by 0. It stays where it is unless the type has a [`physics` callback](registries.md#callbacks), which moves it each tick. Saved, it keeps every key the server doesn't read, such as the plugin's own. A saved one whose plugin isn't loaded is dropped as its chunk loads, as vanilla drops an entity of a type it doesn't know.
 
 A client that knows the custom type through its [remap](raw-packets.md#registry-remapping) receives that type. Other clients see the vanilla `template` in `add_entity`, or no entity if it is omitted. Without `modded_clients`, `width`, `height` and `eye_height` must equal the template's, or registration returns `bad_argument`. A custom `data` slot within the template's layout must use the same serializer at that index; slots beyond the template are not sent to vanilla clients. Saves keep the custom type ID.
 

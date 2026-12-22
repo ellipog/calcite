@@ -1,12 +1,14 @@
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { StoreProvider } from '@/components/store/context';
-import { StoreHeader } from '@/components/store/header';
+import { StoreBar } from '@/components/store/header';
 import { isLocale } from '@/lib/i18n/config';
 import { getStoreDict } from '@/lib/i18n/store';
 import { CATEGORIES } from '@/lib/store/listing';
 import { storeRobots } from '@/lib/store/seo';
 import './store.css';
+import './project.css';
+import './workspace.css';
 
 // Search engines may index the Store only when the deployment sets STORE_INDEXABLE=1 (lib/store/seo.ts).
 export const metadata: Metadata = { robots: storeRobots() };
@@ -17,7 +19,7 @@ export default async function StoreLayout({ children, params }: { children: Reac
 	return (
 		<div className="store">
 			<StoreProvider d={getStoreDict(locale)} categories={CATEGORIES}>
-				<StoreHeader />
+				<StoreBar />
 				{children}
 			</StoreProvider>
 		</div>

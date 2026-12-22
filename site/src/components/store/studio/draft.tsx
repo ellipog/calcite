@@ -34,7 +34,7 @@ import {
 } from '@/lib/store/studio';
 import { Problems, Requirement } from '../admin/shell';
 import { useStore } from '../context';
-import { Icon } from '../icons';
+import { WorkHead } from '../workspace';
 import { useStudio } from './shell';
 
 export function problemLine(d: StoreDict, p: DraftProblem): string {
@@ -72,14 +72,14 @@ export function TableOut({ draft }: { draft: Draft }) {
 			{draft.description.trim() && (
 				<div className="form-actions">
 					<a className="btn" download="description.md" href={`data:text/markdown;charset=utf-8,${encodeURIComponent(draft.description)}`}>
-						{fill(s.downloadFile, { file: DESCRIPTION_FILE })} <Icon name="download" />
+						{fill(s.downloadFile, { file: DESCRIPTION_FILE })}
 					</a>
 				</div>
 			)}
 			{Object.keys(translations).length > 0 && (
 				<div className="form-actions">
 					<a className="btn" download="translations.json" href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(translations))}`}>
-						{fill(s.downloadFile, { file: TRANSLATIONS_FILE })} <Icon name="download" />
+						{fill(s.downloadFile, { file: TRANSLATIONS_FILE })}
 					</a>
 				</div>
 			)}
@@ -102,12 +102,14 @@ function LossPrompt({ onKeep, onDiscard }: { onKeep: () => void; onDiscard: () =
 	return createPortal(
 		<dialog ref={ref} className="loss-prompt" aria-labelledby="loss-prompt" onClose={(e) => !e.currentTarget.open && onKeep()}>
 			<h3 id="loss-prompt">{s.discardPrompt}</h3>
-			<button type="button" className="btn" onClick={() => ref.current?.close()}>
-				{s.keepEditing}
-			</button>
-			<button type="button" className="action" onClick={onDiscard}>
-				{s.discard}
-			</button>
+			<div className="row-actions">
+				<button type="button" className="btn" onClick={() => ref.current?.close()}>
+					{s.keepEditing}
+				</button>
+				<button type="button" className="action" onClick={onDiscard}>
+					{s.discard}
+				</button>
+			</div>
 		</dialog>,
 		document.querySelector<HTMLElement>('.store') ?? document.body,
 	);
@@ -196,138 +198,141 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 	);
 
 	return (
-		<div className="admin-columns draft">
-			<form onSubmit={submit} noValidate>
-				<fieldset className="kind">
-					<legend>{f.kind}</legend>
-					{[false, true].map((port) => (
-						<label key={String(port)} className="check">
-							<input type="radio" name="kind" checked={draft.port === port} disabled={fixedId} onChange={() => set('port', port)} />
-							{port ? d.tabs.ports : d.tabs.plugins}
-						</label>
-					))}
-				</fieldset>
-				<div className="field-pair">
-					<label>
-						{f.id} <Requirement required />
-						<input
-							name="id"
-							value={draft.id}
-							readOnly={fixedId}
-							aria-invalid={invalid('id')}
-							placeholder="teacup-transit"
-							maxLength={64}
-							onChange={(e) => set('id', e.target.value.trim())}
-						/>
-					</label>
-					{text('name', true, { placeholder: 'Teacup Transit', maxLength: NAME_MAX })}
-				</div>
-				<label>
-					{f.category} <Requirement required />
-					<select className="field" name="category" value={draft.category} aria-invalid={invalid('category')} onChange={(e) => set('category', e.target.value)}>
-						<option value="">{s.chooseCategory}</option>
-						{CATEGORIES.map((c) => (
-							<option key={c.id} value={c.id}>
-								{c.name[locale]}
-							</option>
-						))}
-					</select>
-				</label>
-				<label>
-					{f.summary} <Requirement required />
-					<small className="count">
-						{[...draft.summary].length}/{SUMMARY_MAX}
-					</small>
-					<textarea name="summary" rows={2} maxLength={SUMMARY_MAX} value={draft.summary} aria-invalid={invalid('summary')} onChange={(e) => set('summary', e.target.value)} />
-				</label>
-				<label>
-					{f.tags} <Requirement required={false} />
-					<input name="tags" value={tags} aria-invalid={invalid('tags')} placeholder={fill(s.tagsPlaceholder, { n: TAGS_MAX })} onChange={(e) => setTags(e.target.value)} />
-				</label>
-				<div className="field-pair">
-					{text('source', false, { type: 'url', placeholder: 'https://github.com/owner/repository' })}
-					{text('homepage', false, { type: 'url', placeholder: 'https://' })}
-				</div>
-				<div className="field-pair">
-					{text('issues', false, { type: 'url', placeholder: 'https://' })}
-					{text('license', false, { placeholder: 'MIT' })}
-				</div>
-				{text('calcite', true, { placeholder: '0.1.0' })}
-				{draft.port && (
-					<>
-						<div className="field-pair">
-							{text('upstream', true, { placeholder: 'Teacup Transit' })}
-							{text('projectPage', true, { type: 'url', placeholder: 'https://modrinth.com/mod/...' })}
-						</div>
-						<div className="field-pair">
-							<label>
-								{s.authors} <Requirement required={false} />
-								<input name="authors" value={authors} onChange={(e) => setAuthors(e.target.value)} />
+		<>
+			{!fixedId && <WorkHead title={s.newProject} back={[STUDIO, s.projects]} />}
+			<div className="work-columns draft">
+				<form onSubmit={submit} noValidate>
+					<fieldset className="kind">
+						<legend>{f.kind}</legend>
+						{[false, true].map((port) => (
+							<label key={String(port)} className="check">
+								<input type="radio" name="kind" checked={draft.port === port} disabled={fixedId} onChange={() => set('port', port)} />
+								{port ? d.tabs.ports : d.tabs.plugins}
 							</label>
-							{text('permission', true, { placeholder: 'MIT' })}
-						</div>
-					</>
-				)}
-				<label>
-					{f.commands} <Requirement required={false} />
-					<textarea name="commands" rows={3} value={commands} aria-invalid={invalid('commands')} placeholder={'/home set <name>\n/home <name>'} onChange={(e) => setCommands(e.target.value)} />
-				</label>
-				{text('trailer', false, { type: 'url', placeholder: 'https://' })}
-				<label>
-					{s.description} <Requirement required={false} />
-					<textarea name="description" className="long" value={draft.description} onChange={(e) => set('description', e.target.value)} />
-				</label>
-				<details>
-					<summary>{s.translations}</summary>
-					<select className="field" aria-label={s.translations} value={language} onChange={(e) => setLanguage(e.target.value as Locale)}>
-						{LOCALES.map((code) => <option key={code} value={code}>{languages.of(code)}</option>)}
-					</select>
+						))}
+					</fieldset>
+					<div className="field-pair">
+						<label>
+							{f.id} <Requirement required />
+							<input
+								name="id"
+								value={draft.id}
+								readOnly={fixedId}
+								aria-invalid={invalid('id')}
+								placeholder="teacup-transit"
+								maxLength={64}
+								onChange={(e) => set('id', e.target.value.trim())}
+							/>
+						</label>
+						{text('name', true, { placeholder: 'Teacup Transit', maxLength: NAME_MAX })}
+					</div>
 					<label>
-						{f.name} <Requirement required={false} />
-						<input value={draft.translations[language]?.name ?? ''} maxLength={TRANSLATED_NAME_MAX} onChange={(e) => setTranslation('name', e.target.value)} />
+						{f.category} <Requirement required />
+						<select className="field" name="category" value={draft.category} aria-invalid={invalid('category')} onChange={(e) => set('category', e.target.value)}>
+							<option value="">{s.chooseCategory}</option>
+							{CATEGORIES.map((c) => (
+								<option key={c.id} value={c.id}>
+									{c.name[locale]}
+								</option>
+							))}
+						</select>
 					</label>
 					<label>
-						{f.summary} <Requirement required={false} />
-						<textarea rows={2} value={draft.translations[language]?.summary ?? ''} maxLength={SUMMARY_MAX} onChange={(e) => setTranslation('summary', e.target.value)} />
+						{f.summary} <Requirement required />
+						<small className="count">
+							{[...draft.summary].length}/{SUMMARY_MAX}
+						</small>
+						<textarea name="summary" rows={2} maxLength={SUMMARY_MAX} value={draft.summary} aria-invalid={invalid('summary')} onChange={(e) => set('summary', e.target.value)} />
 					</label>
+					<label>
+						{f.tags} <Requirement required={false} />
+						<input name="tags" value={tags} aria-invalid={invalid('tags')} placeholder={fill(s.tagsPlaceholder, { n: TAGS_MAX })} onChange={(e) => setTags(e.target.value)} />
+					</label>
+					<div className="field-pair">
+						{text('source', false, { type: 'url', placeholder: 'https://github.com/owner/repository' })}
+						{text('homepage', false, { type: 'url', placeholder: 'https://' })}
+					</div>
+					<div className="field-pair">
+						{text('issues', false, { type: 'url', placeholder: 'https://' })}
+						{text('license', false, { placeholder: 'MIT' })}
+					</div>
+					{text('calcite', true, { placeholder: '0.1.0' })}
+					{draft.port && (
+						<>
+							<div className="field-pair">
+								{text('upstream', true, { placeholder: 'Teacup Transit' })}
+								{text('projectPage', true, { type: 'url', placeholder: 'https://modrinth.com/mod/...' })}
+							</div>
+							<div className="field-pair">
+								<label>
+									{s.authors} <Requirement required={false} />
+									<input name="authors" value={authors} onChange={(e) => setAuthors(e.target.value)} />
+								</label>
+								{text('permission', true, { placeholder: 'MIT' })}
+							</div>
+						</>
+					)}
+					<label>
+						{f.commands} <Requirement required={false} />
+						<textarea name="commands" rows={3} value={commands} aria-invalid={invalid('commands')} placeholder={'/home set <name>\n/home <name>'} onChange={(e) => setCommands(e.target.value)} />
+					</label>
+					{text('trailer', false, { type: 'url', placeholder: 'https://' })}
 					<label>
 						{s.description} <Requirement required={false} />
-						<textarea className="long" value={draft.translations[language]?.description ?? ''} maxLength={DESCRIPTION_MAX} onChange={(e) => setTranslation('description', e.target.value)} />
+						<textarea name="description" className="long" value={draft.description} onChange={(e) => set('description', e.target.value)} />
 					</label>
-				</details>
-				<div className="form-actions">
-					<button className="action">
-						{fixedId ? s.saveDraft : s.createDraft} <Icon name="arrow" />
-					</button>
-					{fixedId && (
-						<button type="button" className="btn" disabled={!dirty} onClick={() => setEdits(revertEdits)}>
-							{s.revert}
+					<details>
+						<summary>{s.translations}</summary>
+						<select className="field" aria-label={s.translations} value={language} onChange={(e) => setLanguage(e.target.value as Locale)}>
+							{LOCALES.map((code) => <option key={code} value={code}>{languages.of(code)}</option>)}
+						</select>
+						<label>
+							{f.name} <Requirement required={false} />
+							<input value={draft.translations[language]?.name ?? ''} maxLength={TRANSLATED_NAME_MAX} onChange={(e) => setTranslation('name', e.target.value)} />
+						</label>
+						<label>
+							{f.summary} <Requirement required={false} />
+							<textarea rows={2} value={draft.translations[language]?.summary ?? ''} maxLength={SUMMARY_MAX} onChange={(e) => setTranslation('summary', e.target.value)} />
+						</label>
+						<label>
+							{s.description} <Requirement required={false} />
+							<textarea className="long" value={draft.translations[language]?.description ?? ''} maxLength={DESCRIPTION_MAX} onChange={(e) => setTranslation('description', e.target.value)} />
+						</label>
+					</details>
+					<div className="form-actions">
+						<button className="action">
+							{fixedId ? s.saveDraft : s.createDraft}
 						</button>
-					)}
-					{canUndo(edits) && (
-						<button type="button" className="link" onClick={() => setEdits(undoEdit)}>
-							{s.undo}
-						</button>
-					)}
-					{!fixedId && (
-						<Link className="link" href={href(STUDIO)}>
-							{d.admin.cancel}
-						</Link>
-					)}
-					<span role="status">{dirty ? s.unsaved : ''}</span>
-				</div>
-			</form>
-			<div>{draft.revision > 0 && <TableOut draft={draft} />}</div>
-			{leaving && (
-				<LossPrompt
-					onKeep={() => setLeaving(null)}
-					onDiscard={() => {
-						setLeaving(null);
-						setEdits((e) => editsOf(currentOf(e)));
-						router.push(leaving);
-					}}
-				/>
-			)}
-		</div>
+						{fixedId && (
+							<button type="button" className="btn" disabled={!dirty} onClick={() => setEdits(revertEdits)}>
+								{s.revert}
+							</button>
+						)}
+						{canUndo(edits) && (
+							<button type="button" className="link" onClick={() => setEdits(undoEdit)}>
+								{s.undo}
+							</button>
+						)}
+						{!fixedId && (
+							<Link className="link" href={href(STUDIO)}>
+								{d.admin.cancel}
+							</Link>
+						)}
+						<span role="status">{dirty ? s.unsaved : ''}</span>
+					</div>
+				</form>
+				<div>{draft.revision > 0 && <TableOut draft={draft} />}</div>
+				{leaving && (
+					<LossPrompt
+						onKeep={() => setLeaving(null)}
+						onDiscard={() => {
+							setLeaving(null);
+							setEdits((e) => editsOf(currentOf(e)));
+							router.push(leaving);
+						}}
+					/>
+				)}
+			</div>
+		</>
 	);
 }

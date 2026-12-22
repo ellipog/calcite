@@ -9,7 +9,7 @@ import { STORE_INDEXED, storePages } from '@/lib/store/seo';
 export const revalidate = 3600;
 
 const abs = (p: string) => SITE.url + (p === '/' ? '' : p);
-const priority = (p: string) => (p === '/' ? 1 : p.startsWith('/docs/') || p.startsWith('/store/') ? 0.6 : 0.8);
+const priority = (p: string) => (p === '/' ? 1 : p.startsWith('/docs/') || p.startsWith('/plugins/') ? 0.6 : 0.8);
 
 const store = async (): Promise<[string, string?][]> =>
 	STORE_INDEXED ? catalogue().then(({ projects }) => storePages(projects), () => storePages({ plugins: [], ports: [] })) : [];

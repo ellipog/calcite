@@ -9,7 +9,9 @@ import { decide, decideMedia, decisions, pendingMedia, publish, REASON_MAX, revo
 import { listedCapabilities } from '@/lib/store/directory';
 import { number, size } from '@/lib/store/format';
 import { directoryText, httpsUrl, imageSrc } from '@/lib/store/safe';
+import { Crystal } from '../art';
 import { useStore } from '../context';
+import { Icon } from '../icons';
 import { Requirement, useAdmin } from './shell';
 
 const named = (n: Named, fallback: string) => (n.login ? `@${n.login}` : fallback);
@@ -226,14 +228,22 @@ export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 	return (
 		<details className="submission">
 			<summary>
-				<b>
-					{directoryText(r.entry.name)} v{r.version}
-				</b>{' '}
-				<small>{a.states[r.state] ?? r.state}</small>
+				<Crystal icon seed={r.id} className="emblem" />
+				<span className="what">
+					<b>
+						{directoryText(r.entry.name)} v{r.version}
+					</b>
+					<small>
+						<span>{named(r.publisher, d.creators.unnamed)}</span> <span>{utc(intl, r.staged_at)}</span>
+					</small>
+				</span>
+				{r.state !== 'pending' && (
+					<small className="state" data-state={r.revoked_at !== null ? 'revoked' : r.published_at !== null ? 'published' : r.state}>
+						{r.revoked_at !== null ? (r.taken_down ? a.takenDown : a.revoked) : r.published_at !== null ? a.published : (a.states[r.state] ?? r.state)}
+					</small>
+				)}
+				<Icon name="down" size={14} />
 			</summary>
-			<small>
-				{named(r.publisher, d.creators.unnamed)} / {utc(intl, r.staged_at)}
-			</small>
 			{port && (
 				<Rows
 					rows={[
@@ -241,7 +251,7 @@ export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 							a.original,
 							page ? (
 								<a key="o" className="link" href={page} target="_blank" rel="noopener noreferrer nofollow">
-									{port.upstream} &#8599;
+									{port.upstream}
 								</a>
 							) : (
 								port.upstream
@@ -314,14 +324,17 @@ function MediaReview({ media, onDone }: { media: PendingMedia; onDone: () => Pro
 		});
 	};
 	return (
-		<article className="submission">
-			<h3>{media.id} · {kind}</h3>
+		<article className="media-review">
+			<h3>
+				{media.id} <small>{kind}</small>
+			</h3>
 			{src && (media.kind === 'trailer' ? (
 				<video className="review-media" src={src} controls preload="metadata" aria-label={kind} />
 			) : (
 				// eslint-disable-next-line @next/next/no-img-element
 				<img className="review-media" src={src} alt={media.alt || kind} />
 			))}
+			{media.alt && <p>{directoryText(media.alt)}</p>}
 			<form onSubmit={submit}>
 				<label>
 					{a.reason}
@@ -365,20 +378,29 @@ export function Reviews() {
 	const onMediaDone = async () => setMedia(await pendingMedia());
 
 	return (
-		<div className="admin-columns">
+		<>
 			<section>
 				<h2>{a.awaiting}</h2>
 				{pending &&
-					(pending.length ? pending.map((r) => <Release key={r.sha256} r={r} onDone={onDone} />) : <small>{a.noPending}</small>)}
-			</section>
-			<section>
-				<h2>{a.recent}</h2>
-				{decided && (decided.length ? decided.map((r) => <Release key={r.sha256} r={r} onDone={onDone} />) : <small>{a.noReleases}</small>)}
+					(pending.length ? pending.map((r) => <Release key={r.sha256} r={r} onDone={onDone} />) : <p>{a.noPending}</p>)}
 			</section>
 			<section>
 				<h2>{a.mediaReview}</h2>
-				{media && (media.length ? media.map((m) => <MediaReview key={`${m.id}/${m.sha256}`} media={m} onDone={onMediaDone} />) : <small>{a.noMedia}</small>)}
+				{media &&
+					(media.length ? (
+						<div className="media-queue">
+							{media.map((m) => (
+								<MediaReview key={`${m.id}/${m.sha256}`} media={m} onDone={onMediaDone} />
+							))}
+						</div>
+					) : (
+						<p>{a.noMedia}</p>
+					))}
 			</section>
-		</div>
+			<section>
+				<h2>{a.recent}</h2>
+				{decided && (decided.length ? decided.map((r) => <Release key={r.sha256} r={r} onDone={onDone} />) : <p>{a.noReleases}</p>)}
+			</section>
+		</>
 	);
 }

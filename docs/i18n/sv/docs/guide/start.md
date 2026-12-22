@@ -24,7 +24,7 @@ x86-64-versionerna ovan kräver en processor med AVX2 (x86-64-v3: Intel Haswell 
 
 På Linux skriver `grep -c avx2 /proc/cpuinfo` ut `0` på en processor utan AVX2. En Legacy-servers `update` och `upgrade` installerar bara Legacy-versioner.
 
-En nightly har klarat Calcites tester och inget mer, så säkerhetskopiera en värld innan du öppnar den med en. Varje arkiv packas upp till en mapp, `calcite`, med servern, dess `LICENSE`, `NOTICE` och en kort readme. Starta servern i den mappen, eller kopiera den till mappen där du vill ha serverns filer, och fortsätt vid [Starta den](#start-it).
+En nightly har klarat Calcites tester och inget mer, så säkerhetskopiera en värld innan du öppnar den med en. Varje arkiv packas upp till en mapp, `calcite`, med servern, Wasmtime-biblioteket som WASM-pluginer körs på (`libwasmtime.so`, `wasmtime.dll` eller `libwasmtime.dylib`), `LICENSE`, `NOTICE`, `THIRD_PARTY.txt` och en kort readme, och på Windows `start.cmd`. Låt Wasmtime-biblioteket ligga kvar bredvid servern. 26.3-versionerna kör inte WASM-pluginer och kommer utan det. Starta servern i den mappen, eller kopiera den till mappen där du vill ha serverns filer, och fortsätt vid [Starta den](#start-it).
 
 Nedladdningssidan kan också [ställa in servern först](https://calcitemc.com/sv/download#setup). Välj en förinställning, som överlevnad med vänner eller en platt kreativ värld, ändra det du vill, lista spelarna som får ansluta, så kommer arkivet med `server.properties`, `whitelist.json`, `ops.json`, `calcite.properties` och en `server-icon.png`, och packas upp till en mapp med serverns namn. Allt sätts ihop i din webbläsare.
 
@@ -79,6 +79,8 @@ calx build --release src/calcite.calx -o server/calcite
 
 På Windows heter den `server/calcite.exe`. Det är release-versionen du ska köra: en debug-version är många gånger långsammare.
 
+Vill du se vad bygget gör lägger du till `--verbose`, som skriver ut clang- och länkarkommandona, eller `--timings`, som skriver ut hur lång tid varje steg tog.
+
 ## Starta den {#start-it}
 
 Calcite läser och skriver sina filer i den mapp där den startas, som vanilla:
@@ -90,7 +92,7 @@ cd server
 
 På Windows kör du `.\start.cmd` från arkivet i stället för `calcite.exe`. Håll ihop båda filerna så att skriptet kan återställa den körbara filen efter en avbruten uppdatering. Om din tjänst eller panel behöver en körbar fil, kör skriptet genom `cmd.exe /c`. För en befintlig installation, kopiera skriptet från ett nyare Windows-arkiv; uppdateraren i servern installerar det inte.
 
-Första gången skriver den `server.properties` med alla inställningar som vanilla har, med standardvärden, och `eula.txt`, och stoppar, som vanilla. För att godkänna [Minecrafts EULA](https://aka.ms/MinecraftEULA), sätt `eula=true` i `eula.txt` och starta den igen. Sedan:
+Första gången skriver den `server.properties` med alla inställningar som vanilla har, med vanillas standardvärden utom för `white-list`, som är av, och `eula.txt`, och stoppar, som vanilla. För att godkänna [Minecrafts EULA](https://aka.ms/MinecraftEULA), sätt `eula=true` i `eula.txt` och starta den igen. Sedan:
 
 - skriver den `calcite.properties` med Calcites egna inställningar ([Inställningar](configuration.md))
 - läser den vanillas data från Minecrafts klient-jar: från spelet, om Mojangs launcher, Prism Launcher eller Modrinth-appen har installerat det, och annars genom att ladda ner bara de 5,6 MB av jar-filen som innehåller datan från Mojang, kontrollerade mot den fastlåsta hashen och sparade i `cache/`
@@ -100,7 +102,7 @@ Första gången skriver den `server.properties` med alla inställningar som vani
 När den är redo visar en terminal dess kort, här från en senare start:
 
 ```text
-   calcite   Minecraft 26.4.1 · redo på 4,8 ms
+   calcite   Minecraft 26.4.1 · redo på 4.8 ms
 
   ›  Adress     localhost:25565
   ›  Konton     kontrollerade mot Mojang

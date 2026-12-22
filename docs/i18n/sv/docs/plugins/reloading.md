@@ -1,11 +1,11 @@
 ---
 title: Omladdning
-description: Sätta en plugins nya version på plats på en server som körs med /calcite plugin reload, vad den behåller och när servern nekar.
+description: Sätta en plugins nya version på plats på en server som körs med /plugin reload, vad den behåller och när servern nekar.
 ---
 
 # Omladdning
 
-`/calcite plugin reload <id>` sätter den nya versionen av en plugin som körs, som dess fil i `plugins/` ser ut nu, i stället för versionen som körs, med spelare inloggade. `/calcite plugin reload <id> --cascade` laddar om pluginerna som beror på den efter den, som [tjänster](#services) beskriver. `/calcite plugin reload all` gör det för varje plugin som körs, i laddningsordning. Serverägare (behörighetsnivå 4) och konsolen kan köra det.
+`/plugin reload <id>` sätter den nya versionen av en plugin som körs, som dess fil i `plugins/` ser ut nu, i stället för versionen som körs, med spelare inloggade. `/plugin reload <id> --cascade` laddar om pluginerna som beror på den efter den, som [tjänster](#services) beskriver. `/plugin reload all` gör det för varje plugin som körs, i laddningsordning. Serverägare (behörighetsnivå 4) och konsolen kan köra det.
 
 ## Vad som händer {#what-happens}
 
@@ -14,7 +14,7 @@ description: Sätta en plugins nya version på plats på en server som körs med
 3. Om det lyckas tar den nya versionen den gamlas plats i laddningsordningen. Dess `@on_reload`-funktion körs med versionen den ersatte, och spelare får det nya kommandoträdet.
 4. Operatörer får veta att den laddades om, från vilken version till vilken, och hur lång tid bytet tog, eller varför det inte gjorde det.
 
-Om den nya versionen inte blir redo, eller dess `on_load` misslyckas eller kraschar, fortsätter den gamla versionen att köras som den var: dess kommandon, behörighetsnoder, uppgifter, händelser, mobanspråk och konfiguration sätts tillbaka, och det som den nya versionen lagrade, skickade eller drog kastas. Dess `on_unload` har körts då, och den laddas inte igen, som när en hot restart misslyckas.
+Om den nya versionen inte blir redo, eller dess `on_load` misslyckas eller kraschar, fortsätter den gamla versionen att köras som den var: dess kommandon, behörighetsnoder, uppgifter, händelser, mobbanspråk och konfiguration sätts tillbaka, och det som den nya versionen lagrade, skickade eller drog kastas. Dess `on_unload` har körts då, och den laddas inte igen, som när en hot restart misslyckas.
 
 ## Vad den nya versionen behåller {#what-the-new-version-keeps}
 
@@ -23,7 +23,7 @@ Om den nya versionen inte blir redo, eller dess `on_load` misslyckas eller krasc
 | Sparade poster och sessionsposter. En post som lagrats med en äldre `version` passerar genom `@migrate` när den läses. | Kommandon och behörighetsnoder. Den nya versionen registrerar sina egna i `on_load`. |
 | Meddelanden som väntar på den. | Schemalagda uppgifter. Den nya versionen schemalägger sina egna. |
 | Dess slumpströmmar. | Asynkron I/O som den gamla versionen startade, som avbryts som en urladdning avbryter den. |
-| Dess plats i laddningsordningen, och mobtyperna som den gör anspråk på igen i `on_load`. | Händelser som den prenumererade på. Den nya versionen prenumererar i `on_load`. |
+| Dess plats i laddningsordningen, och mobbtyperna som den gör anspråk på igen i `on_load`. | Händelser som den prenumererade på. Den nya versionen prenumererar i `on_load`. |
 | Målen som den lägger till igen i `on_load` som den gamla versionen lade till dem, med samma prioritet och kontroller och i samma ordning. De behåller sina platser i mobbar, körande eller inte, och den nya versionen besvarar deras anrop. | Ändringar av mål och vägar. Den nya versionen gör sina egna i `on_load`. Ett mål som den inte längre lägger till, eller lägger till på ett annat sätt, tas bort ur dess mobbar vid nästa tick utan ett `stop`-anrop, och ett straff eller en vägtyp som den inte längre sätter går tillbaka till vanillas vid nästa tick. |
 | Andra pluginers handtag till tjänsterna som den exporterar igen, med en version som de bad om. | Dess egna uppslag av andra pluginers tjänster. Den nya versionen slår upp dem igen. |
 | | Dess virtuella objekt. De tas bort från varje spelare när den nya versionen har laddats. |
@@ -49,7 +49,7 @@ En plugin som exporterar [tjänster](services.md) laddas om medan dess anropare 
 
 En ny version som inte exporterar en tjänst igen, eller exporterar den med en version som en anropares krav inte godtar, bryter den anroparen: dess handtag skulle bli inaktuellt, och dess anrop skulle få `stale_handle`. Omladdningen nekas, och nekandet namnger anroparen och tjänsten, om inte anroparen laddas om efter den i samma omladdning, så att dess nya version slår upp tjänsten igen i `on_load`. En anropare vars nya version kommer att nekas av ett eget skäl, som ändrade behörigheter, räknas inte.
 
-`--cascade` laddar om, efter pluginen, varje plugin som körs och som beror på den i `[dependencies]` eller slog upp en av dess tjänster, sedan pluginerna som beror på dem, alla i laddningsordning. Var och en sätts på plats i tur och ordning, som en egen omladdning. En beroende plugin som laddas om på det här sättet kontrolleras mot sin nya versions `[dependencies]`, så att en plugin och pluginerna som behöver den kan gå över till en ny huvudversion tillsammans. En beroende plugin vars nya version inte laddas fortsätter att köras som den var, och dess anrop till en tjänst som den nya versionen bröt får `stale_handle`. `/calcite plugin reload all` laddar om varje plugin ändå, så en anropare senare i laddningsordningen stoppar det inte.
+`--cascade` laddar om, efter pluginen, varje plugin som körs och som beror på den i `[dependencies]` eller slog upp en av dess tjänster, sedan pluginerna som beror på dem, alla i laddningsordning. Var och en sätts på plats i tur och ordning, som en egen omladdning. En beroende plugin som laddas om på det här sättet kontrolleras mot sin nya versions `[dependencies]`, så att en plugin och pluginerna som behöver den kan gå över till en ny huvudversion tillsammans. En beroende plugin vars nya version inte laddas fortsätter att köras som den var, och dess anrop till en tjänst som den nya versionen bröt får `stale_handle`. `/plugin reload all` laddar om varje plugin ändå, så en anropare senare i laddningsordningen stoppar det inte.
 
 Om en anropares omladdning misslyckas efter att den slagit upp en tjänst återställer värden anroparens gamla versionskrav. De kraven gäller fortfarande för senare omladdningar av leverantören.
 
@@ -61,11 +61,15 @@ Servern nekar en omladdning, och den gamla versionen fortsätter att köras, dä
 - servern stoppas eller startas om;
 - en annan omladdning görs redo;
 - pluginen inte körs, dess fil är borta eller två filer har dess id;
+- versionen som körs eller den nya sätter `reloadable = false` i `plugin.toml`;
+- pluginen är den lokala identitetsleverantören som används, eller översätter en aktiv anslutning;
+- krascher har satt pluginen i karantän, eller en native plugin har laddats om 32 gånger under den här körningen;
 - den nya versionen inte klarar kontrollerna som en start gör: dess API- eller protokollversion, dess förtroende eller dess bygge;
 - pluginen genererar terräng, ändrar nätverkskrokar, tar bort eller ersätter egna registerposter, eller lägger till poster medan standardpolicyn för register används;
 - den nya versionen får andra behörigheter eller betros annorlunda, eller levererar andra data- eller resurspaket;
 - en plugin som beror på den behöver en version som den nya inte är, och inte laddas om efter den med en ny version som godtar den, eller den nya behöver en plugin som inte körs i versionen den ber om;
 - den nya versionen bryter en plugin som anropar en av dess tjänster, och den pluginen inte laddas om efter den;
+- den nya versionen tar bort ett fält från en händelse som pluginen definierar, eller ändrar ett fälts typ eller om det är föränderligt;
 - dess konfigurationsfil inte kan läsas.
 
 Varje nekande som kräver en omstart säger att man ska använda `/restart`, och varje som `--cascade` skulle släppa igenom säger det.

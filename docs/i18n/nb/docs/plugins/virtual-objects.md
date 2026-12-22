@@ -7,7 +7,7 @@ description: Vis hologrammer, bosslinjer, falske blokker og andre objekter som b
 
 Et virtuelt objekt finnes bare i pakkene som sendes til utvalgte spillere. Det kan være blokker som vises i stedet for de virkelige blokkene, entiteter, svevende tekst, bosslinjer og lignende. Serveren lagrer ingen blokk eller entitet for objektet, og bare de utvalgte spillerne ser det.
 
-Falske blokker, falske entiteter, hologrammer, bosslinjer, sidepaneler, lag, oppføringer i spillerlisten, dialoger, kameraer og individuelle verdensgrenser støttes. Se [typetabellen](#kinds). Sjekk `has_feature(FEATURE_VIRTUAL)` før du bruker funksjonene.
+Falske blokker, falske entiteter, hologrammer, bosslinjer, sidepaneler, lag, oppføringer i spillerlisten, dialoger, kameraer og individuelle world borders støttes. Se [typetabellen](#kinds). Sjekk `has_feature(FEATURE_VIRTUAL)` før du bruker funksjonene.
 
 ## Kall {#calls}
 
@@ -15,43 +15,80 @@ Et objekt opprettes skjult, vises til én spiller om gangen og fjernes for alle 
 
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
-| `virtual_create(kind, spec)` | Oppretter et skjult objekt av typen `VIRTUAL_KIND_*` fra en sammensatt NBT-verdi. Region eller global instans. | `unsupported` hvis typen ikke er implementert, `bad_layout` hvis `spec` ikke kan dekodes, `bad_argument` ved brudd på reglene for typen og `denied` ved mer enn 4 096 objekter for pluginen eller mer enn 128 MiB til sammen for alle plugins. |
-| `virtual_update(object, spec)` | Endrer feltene angitt i `spec` og sender objektet på nytt til spillerne som ser det. Region eller global instans. | `bad_layout`, `bad_argument`, `denied` hvis grensen for en spiller eller fellesgrensen på 128 MiB overskrides. |
-| `virtual_show(object, player)` | Viser objektet til en spiller i regionen som gjør kallet. Gjentatte kall har ingen virkning. | `stale_handle` hvis spilleren har gått ut, `denied` hvis spillergrensen eller fellesgrensen på 128 MiB overskrides. |
-| `virtual_hide(object, player)` | Skjuler objektet for en spiller i regionen som gjør kallet. Gjentatte kall har ingen virkning. | `stale_handle` hvis spilleren har gått ut. |
+| `virtual_create(kind, spec)` | Oppretter et skjult objekt av typen `VIRTUAL_KIND_*` fra en sammensatt NBT-verdi. Region eller global instans. | `unsupported` hvis typen ikke er implementert, `bad_layout` hvis `spec` ikke kan dekodes, `bad_argument` ved brudd på reglene for typen, `denied` ved mer enn 4 096 objekter for pluginen eller mer enn 128 MiB til sammen for alle plugins, `not_found` for en verden serveren ikke har, og `wrong_phase` i et `mob_ai`-kall. |
+| `virtual_update(object, spec)` | Endrer feltene angitt i `spec` og sender objektet på nytt til spillerne som ser det. Region eller global instans. | `bad_layout`, `bad_argument`, `not_found` for en verden serveren ikke har, `denied` hvis grensen for en spiller eller fellesgrensen på 128 MiB overskrides. |
+| `virtual_show(object, player)` | Viser objektet til en spiller i regionen som gjør kallet. Gjentatte kall har ingen virkning. | `stale_handle` hvis spilleren har gått ut, `out_of_region` for en spiller utenfor regionen, `denied` hvis spillergrensen eller fellesgrensen på 128 MiB overskrides, eller for en dialog en annen spiller ser på. |
+| `virtual_hide(object, player)` | Skjuler objektet for en spiller i regionen som gjør kallet. Gjentatte kall har ingen virkning. | `stale_handle` hvis spilleren har gått ut, `out_of_region` for en spiller utenfor regionen. |
 | `virtual_destroy(object)` | Fjerner objektet for alle som ser det. Region eller global instans. | |
 
 Alle kallene kan også gi `bad_handle` hvis handlet ikke viser til et objekt som tilhører pluginen, og `stale_handle` hvis objektet allerede er fjernet.
 
 Én kjøring av en håndterer, oppgave eller kommando kan gjøre opptil 16 384 endringer i objektene. Endringene kan til sammen berøre høyst 1 048 576 falske blokker. Blokkene i en spesifikasjon telles én gang, og så én gang til for hver spiller som mottar dem når objektet vises, skjules, endres eller fjernes. Endringer utover en av grensene gir `denied`. Den første endringen i en kjøring tillates uansett hvor mange blokker den berører, slik at et objekt som vises til mange spillere, alltid kan endres eller fjernes.
 
-Objektene til alle plugins deler 128 MiB, så én plugin kan bruke opp plassen til de andre. Et objekt teller like mye som dataene som overføres ved hot restart. Det er 16 byte per falsk blokk, feltene til en falsk entitet eller et hologram (samme byte som teller mot grensen på 256 KiB), 16 byte for hver spiller som ser objektet, og 32 byte pluss navnene på verdenen og pluginen. Hvis en opprettelse, visning eller oppdatering øker størrelsen utover grensen, feiler kallet med `denied`. Serveren logger en advarsel med navnet på pluginen høyst én gang i minuttet per plugin. Plassen frigjøres når du fjerner eller skjuler objektet eller gjør det mindre.
-
-Du kan åpne kistemenyer (`minecraft:generic_9x1` til `minecraft:generic_9x6`), `minecraft:anvil` og `minecraft:hopper`. Bruk handlet du får tilbake til å fylle plassene under tilbakekallet ved åpning. `inventory_click` gir et skrivebeskyttet øyeblikksbilde. Klikk flytter aldri items i menyen eller spillerens inventar. Når menyen lukkes, gjenopprettes markøren.
-
-I en virtuell meny krever `inventory_click` at både vinduet og menytilstanden er gjeldende. Hvis et nytt klikk kommer med tilstanden fra før det første klikket, sender Calcite innholdet og det markøren holder på nytt uten å kalle opp hendelsesbehandleren igjen.
+Objektene til alle plugins deler 128 MiB, så én plugin kan bruke opp plassen til de andre. Et objekt teller like mye som dataene som overføres ved hot restart. Det er 16 byte per falsk blokk, feltene til en falsk entitet eller et hologram (samme byte som teller mot grensen på 256 KiB), feltene til en bosslinje, en poengtavle, en oppføring i spillerlisten eller en dialog, 64 byte for en grense, 16 byte for hver spiller som ser objektet, og 32 byte pluss navnene på verdenen og pluginen. Hvis en opprettelse, visning eller oppdatering øker størrelsen utover grensen, feiler kallet med `denied`. Serveren logger en advarsel med navnet på pluginen høyst én gang i minuttet per plugin. Plassen frigjøres når du fjerner eller skjuler objektet eller gjør det mindre.
 
 Endringene trer i kraft når kallet returnerer, og sendes til spillerne på slutten av ticken. Senere kall i samme kjøring kan allerede se dem. Du kan dermed opprette, vise og fjerne et objekt i én kommando. Hvis kjøringen feiler, forkastes alle endringene.
 
 ## Typer {#kinds}
 
-| Type | Beskrivelse | Implementert |
-| --- | --- | --- |
-| `VIRTUAL_KIND_FAKE_BLOCK` | Blokker som vises i stedet for de virkelige blokkene. | Ja |
-| `VIRTUAL_KIND_FAKE_ENTITY` | En entitet, også visningsentiteter. | Ja |
-| `VIRTUAL_KIND_HOLOGRAM` | Tekstlinjer som svever på en posisjon. | Ja |
-| `VIRTUAL_KIND_BOSS_BAR` | En bosslinje. | Ja |
-| `VIRTUAL_KIND_SCOREBOARD` | Et sidepanel eller lag. | Ja |
-| `VIRTUAL_KIND_TAB_LIST` | Én oppføring i spillerlisten. | Ja |
-| `VIRTUAL_KIND_DIALOG` | Et dialogvindu. | Ja |
-| `VIRTUAL_KIND_CAMERA` | En kameraposisjon spilleren ser fra. | Ja |
-| `VIRTUAL_KIND_WORLD_BORDER` | En verdensgrense bare denne spilleren ser. | Ja |
+| Type | Beskrivelse |
+| --- | --- |
+| `VIRTUAL_KIND_FAKE_BLOCK` | [Blokker](#fake-blocks) som vises i stedet for de virkelige blokkene. |
+| `VIRTUAL_KIND_FAKE_ENTITY` | En [entitet](#fake-entities-and-holograms), også visningsentiteter. |
+| `VIRTUAL_KIND_HOLOGRAM` | [Tekstlinjer](#fake-entities-and-holograms) som svever på en posisjon. |
+| `VIRTUAL_KIND_BOSS_BAR` | En [bosslinje](#virtual-hud). |
+| `VIRTUAL_KIND_SCOREBOARD` | Et [sidepanel, et lag eller poeng](#virtual-hud) i spillerlisten eller under navnene. |
+| `VIRTUAL_KIND_TAB_LIST` | En oppføring i [spillerlisten](#virtual-hud), topp- og bunnteksten i den, eller spillere som er skjult fra den. |
+| `VIRTUAL_KIND_DIALOG` | Et [dialogvindu](#dialogs). |
+| `VIRTUAL_KIND_CAMERA` | En [kameraposisjon](#camera-and-border) spilleren ser fra. |
+| `VIRTUAL_KIND_WORLD_BORDER` | En [world border](#camera-and-border) bare denne spilleren ser. |
 
 ## Dialoger {#dialogs}
 
 Lag en dialog med `calcite.kit.Dialog.notice`, `Dialog.confirmation` eller en `Dialog` med opptil åtte knapper og åtte tekstfelt. Send `dialog.spec()` til `virtual_create(VIRTUAL_KIND_DIALOG, ...)` og kall `virtual_show` for én spiller. Bruk `virtual_hide` før du viser samme objekt til en annen spiller. En oppdatering erstatter hele dialogspesifikasjonen.
 
+Tittelen og alle etikettene er ren tekst på 1 til 1 024 byte. `kind` er `notice` (én knapp), `confirmation` (to) eller `multi_action`. `fields` knytter navnet på hvert felt (1 til 32 små bokstaver, sifre og `_`) til etiketten feltet får. Et svar i et felt kan ha høyst 32 tegn.
+
 Legg til en håndterer med `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` og ta med delen i `@plugin`. Svaret inneholder objektet, spilleren, en knappindeks som starter på null, og feltverdier du ikke kan stole på. En ny dialog erstatter den forrige. Hver visning godtar høyst ett svar. Ny innlasting gjør den gamle visningen ugyldig, og dialoger forsvinner ved hot restart.
+
+`/nick` spør om et kallenavn og viser det foran spillernavnet:
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx, VIRTUAL_KIND_DIALOG}
+import calcite.attrs.{command, on_dialog, permission, plugin}
+import calcite.kit.{Dialog, DialogAnswer, Source, Text}
+
+@plugin(id: "nick", name: "Nicknames", version: "0.1.0")
+pub struct Nicknames {
+    use_nick: UseNick
+    nick: Nick
+    answered: Answered
+}
+
+@permission("nick.use")
+pub struct UseNick {}
+
+@command("nick", requires: "nick.use")
+pub fn nick(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var ask = Dialog { title: "Nickname", buttons: ["Save", "Cancel"] }
+    ask.fields.insert("nickname", "What should people call you?")
+    try ctx.virtual_show(try ctx.virtual_create(VIRTUAL_KIND_DIALOG, ask.spec()), player)
+}
+
+@on_dialog
+pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
+    try ctx.virtual_destroy(answer.object)
+    if answer.button != 0 { return }
+    let given = if let text = answer.fields.find("nickname") { text.copy() } else { String() }
+    // The text comes from the client, so nothing but letters gets into the markup.
+    var clean = String()
+    for b in given.to_bytes() {
+        if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) { clean.push_str(String.from_utf8([b]) ?? String()) }
+    }
+    try ctx.player_set_prefix(answer.player, if clean.is_empty() { String() } else { "[{clean}] " })
+}
+```
 
 ## Kamera og grense {#camera-and-border}
 
@@ -165,7 +202,7 @@ Abonner på `virtual_interact` for å motta angrep og bruk på falske entiteter 
 
 Når den nye versjonen er lastet inn, fjernes objektene til den gamle versjonen for alle spillere, og de gamle handlene blir ugyldige. Hvis innlastingen feiler, beholder den gamle versjonen objektene. Når en plugin lastes ut eller deaktiveres etter en feil, fjernes objektene.
 
-Ved hot restart overføres objektene med handlene og informasjon om hvem som ser dem. Spillere som blir i spillet, ser fortsatt det samme. Spillere som går gjennom konfigureringen på nytt, mottar chunkene med de falske blokkene. Falske entiteter fjernes og sendes på nytt når spilleren overføres. Hvis en plugin ikke lastes inn i den nye prosessen, fjernes objektene og de virkelige blokkene sendes på nytt. Hvis dataene overskrider en grense, for eksempel totalgrensen på 128 MiB, vurderes objektene i opprettelsesrekkefølge. De som ikke får plass, fjernes på samme måte.
+Ved hot restart overføres alle objekter unntatt dialoger, med handlene og informasjon om hvem som ser dem. Spillere som blir i spillet, ser fortsatt det samme. Spillere som går gjennom konfigureringen på nytt, mottar chunkene med de falske blokkene. Falske entiteter fjernes og sendes på nytt når spilleren overføres. Hvis en plugin ikke lastes inn i den nye prosessen, fjernes objektene og de virkelige blokkene sendes på nytt. Hvis dataene overskrider en grense, for eksempel totalgrensen på 128 MiB, vurderes objektene i opprettelsesrekkefølge. De som ikke får plass, fjernes på samme måte.
 
 Spillere som går ut og kommer tilbake, ser ingen objekter. Vis dem objektene på nytt.
 

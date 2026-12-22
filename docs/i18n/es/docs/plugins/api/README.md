@@ -98,7 +98,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 
 ## Tokens de contexto {#context-tokens}
 
-El token de contexto es un `u64` que el host emite por invocación: el slot en los bits 0 a 31, su número de serie en los bits 32 a 55, el ámbito (1 región, 2 global, 3 generación de mundos, 4 red) en los bits 56 a 59 y las marcas en los bits 60 a 63, con el bit 60 para la fase de carga. Toda función lo recibe primero. Un token que no coincide exactamente con el emitido para una invocación activa da `stale_context`.
+El token de contexto es un `u64` que el host emite por invocación: el slot en los bits 0 a 31, su número de serie en los bits 32 a 55, el ámbito (1 región, 2 global, 3 generación de mundos, 4 red, 5 almacenamiento) en los bits 56 a 59 y las marcas en los bits 60 a 63, con el bit 60 para la fase de carga. Toda función lo recibe primero. Un token que no coincide exactamente con el emitido para una invocación activa da `stale_context`.
 
 ## Identificadores {#handles}
 
@@ -143,7 +143,7 @@ Un identificador es un `u64`: el índice del slot en los bits 0 a 31, su generac
 
 ## Capacidades {#capabilities}
 
-El plugin solicita capacidades en `plugin.toml`. Las que se conceden al solicitarlas no requieren nada más; las demás debe concederlas el operador en `plugins/capabilities.toml` (D15).
+El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, salvo las que el operador incluya en `deny` en `plugins/capabilities.toml`. Con `require-trusted-plugins=true`, las que se conceden al solicitarlas no requieren nada más. Para las demás, el operador debe concederlas allí o, salvo en seis de ellas, confiar en el plugin con `trusted-plugins` (D15, D2514).
 
 | Capacidad | Bit | Concedida al solicitarla | Permite |
 | --- | --- | --- | --- |
@@ -165,14 +165,14 @@ El plugin solicita capacidades en `plugin.toml`. Las que se conceden al solicita
 | `raw_packets` | 15 | no | Lee, cambia y cancela los paquetes sin procesar que envían y reciben los clientes, envía esos paquetes y cambia los saludos de conexión. |
 | `auth` | 16 | no | Decide el acceso como proveedor de autenticación. |
 | `modded_clients` | 17 | no | Registra canales de cargas personalizadas y tareas de configuración, envía cargas personalizadas, reasigna IDs de registro por conexión, registra objetos sin `base` que solo muestra un cliente con mods, registra bloques que se muestran de forma distinta en un cliente vanilla que en el servidor y registra entidades cuyas dimensiones difieren de su `template` vanilla. |
-| `session_op` | 18 | no | Anula los niveles de operador de los jugadores conectados hasta la desconexión. Requiere un permiso explícito, incluso para plugins de confianza. |
+| `session_op` | 18 | no | Anula los niveles de operador de los jugadores conectados hasta la desconexión. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
 | `management_rpc` | 19 | no | Registra métodos en la API JSON-RPC del servidor de administración. Sus clientes los llaman con el secreto de administración. |
 | `moderation` | 20 | no | Lee, crea y elimina condicionalmente vetos de jugadores. |
-| `mine_as_player` | 21 | no | Solicita más acciones de minería en supervivencia después de que un jugador mine un bloque. |
-| `protect_mining` | 22 | no | Veta la extracción antes de retirar el bloque. Requiere permiso explícito del operador, incluso para los plugins de confianza. |
-| `action_audit` | 23 | no | Consultar datos de entidades de bloque e inventarios en los registros de acciones y vetar la minería antes de simularla. Incluso los plugins de confianza requieren una concesión explícita. |
-| `udp_listen` | 24 | no | Recibir datagramas UDP en vivo y responder a remitentes recientes. Incluso los plugins de confianza necesitan permiso explícito. |
-| `mine_from_origin` | 25 | no | Permite que `try_break_as_player` alcance bloques fuera del alcance normal a un máximo de 16 bloques de la extracción original. El operador debe conceder explícitamente `mine_as_player` y `mine_from_origin`, incluso a plugins de confianza. |
+| `mine_as_player` | 21 | no | Solicita más acciones de minería en supervivencia después de que un jugador mine un bloque. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
+| `protect_mining` | 22 | no | Veta la extracción antes de retirar el bloque. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
+| `action_audit` | 23 | no | Consultar datos de entidades de bloque e inventarios en los registros de acciones y vetar la minería antes de simularla. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
+| `udp_listen` | 24 | no | Recibir datagramas UDP en vivo y responder a remitentes recientes. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
+| `mine_from_origin` | 25 | no | Permite que `try_break_as_player` alcance bloques fuera del alcance normal a un máximo de 16 bloques de la extracción original. También requiere `mine_as_player`. Con `require-trusted-plugins=true`, ambas requieren una concesión explícita, incluso para los plugins de confianza. |
 
 ### Importaciones por capacidad {#imports-by-capability}
 
@@ -191,7 +191,7 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register`, `recipe_register` |
 | `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim`, `brain_sensor_edit`, `brain_behavior_edit`, `worldgen_generator` |
-| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size` |
+| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle` |
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |

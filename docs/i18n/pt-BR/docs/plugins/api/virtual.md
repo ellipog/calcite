@@ -11,7 +11,7 @@ Objetos representados apenas por pacotes e exibidos a jogadores selecionados.
 
 ## virtual_create
 
-Cria um objeto representado apenas por pacotes. Por enquanto, não é exibido a ninguém.
+Cria um objeto representado apenas por pacotes. Por enquanto, não é exibido a ninguém. Retorna `not_found` para um mundo que o servidor não tem, `wrong_phase` em uma chamada `mob_ai` e `denied` além dos 4096 objetos do plugin ou dos 128 MiB que os objetos de todos os plugins dividem.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ Resultado: [`handle:virtual_object`](README.md#handles). O objeto.
 
 ## virtual_update
 
-Altera um objeto representado apenas por pacotes e o reenvia aos jogadores que o veem.
+Altera um objeto representado apenas por pacotes e o reenvia aos jogadores que o veem. Os campos omitidos ficam como estavam, exceto em um diálogo, cuja especificação inteira é substituída.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -49,7 +49,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## virtual_show
 
-Mostra a um jogador um objeto representado apenas por pacotes.
+Mostra a um jogador um objeto representado apenas por pacotes. Mostrar de novo não faz nada. Retorna `denied` além do que um jogador pode ver, ou para um diálogo que outro jogador está vendo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

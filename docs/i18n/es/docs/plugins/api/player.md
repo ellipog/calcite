@@ -195,7 +195,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## player_kick
 
-Desconecta a un jugador indicando el motivo.
+Desconecta a un jugador indicando el motivo. Aún no está en el host: devuelve `unsupported`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -420,7 +420,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## player_entity
 
-Devuelve la entidad de un jugador local para usarla con `entity_snapshot`. Reaparecer, cambiar de mundo o desconectarse invalida el identificador. Otras llamadas de entidad pueden devolver `unsupported`.
+Devuelve la entidad de un jugador local para usarla con `entity_snapshot`. Reaparecer, cambiar de mundo o desconectarse invalida el identificador. Las demás llamadas de entidad también lo aceptan, salvo `entity_remove` y `entity_nbt_merge`, que devuelven `denied` para un jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -766,7 +766,7 @@ Resultado: `u32`. El índice de la ranura seleccionada de la barra rápida, de 0
 
 ## player_ban_create
 
-Crea un veto de jugador tras un comando global o una llamada programada que termine correctamente. Si ya hay un veto activo u otro cambio pendiente para este jugador, devuelve `conflict`.
+Crea un veto de jugador tras un comando global o una llamada programada que termine correctamente, y desconecta al jugador si está conectado. Si ya hay un veto activo u otro cambio pendiente para este jugador, devuelve `conflict`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

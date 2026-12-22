@@ -1,13 +1,13 @@
 ---
 title: Recarregar ao vivo
-description: Colocar a nova versão de um plugin em um servidor rodando com /calcite plugin reload, o que ela mantém e quando o servidor recusa.
+description: Colocar a nova versão de um plugin em um servidor rodando com /plugin reload, o que ela mantém e quando o servidor recusa.
 ---
 
 # Recarregar ao vivo
 
-`/calcite plugin reload <id>` coloca a nova versão de um plugin em execução, como o arquivo dele em `plugins/` está agora, no lugar da versão que está rodando, com os jogadores online. `/calcite plugin reload <id> --cascade` recarrega depois dele os plugins que dependem dele, como [serviços](#services) explica. `/calcite plugin reload all` faz isso com todo plugin em execução, na ordem de carregamento. Donos do servidor (nível de permissão 4) e o console podem executá-lo.
+`/plugin reload <id>` coloca a nova versão de um plugin em execução, como o arquivo dele em `plugins/` está agora, no lugar da versão que está rodando, com os jogadores online. `/plugin reload <id> --cascade` recarrega depois dele os plugins que dependem dele, como [serviços](#services) explica. `/plugin reload all` faz isso com todo plugin em execução, na ordem de carregamento. Donos do servidor (nível de permissão 4) e o console podem executá-lo.
 
-## O que acontece
+## O que acontece {#what-happens}
 
 1. O comando responde na hora. A nova versão é preparada fora do tick: o host encontra o arquivo do plugin pelo ID, verifica-o e decide as capacidades dele como uma inicialização faz, e extrai, compila ou copia a biblioteca nativa dele, ou compila o módulo WASM dele.
 2. No fim de um tick, roda o `on_unload` da versão antiga e depois o `on_load` da nova.
@@ -16,7 +16,7 @@ description: Colocar a nova versão de um plugin em um servidor rodando com /cal
 
 Se a nova versão não ficar pronta, ou se o `on_load` dela falhar ou der falha grave, a versão antiga continua como estava: os comandos, nós de permissão, tarefas, eventos, reivindicações de mobs e a configuração dela são devolvidos, e o que a nova versão guardou ou enviou, e os números aleatórios que ela sorteou, são descartados. A essa altura o `on_unload` dela já rodou, e ela não é carregada de novo, como quando um reinício a quente falha.
 
-## O que a nova versão mantém
+## O que a nova versão mantém {#what-the-new-version-keeps}
 
 | Mantido | Não mantido |
 | --- | --- |
@@ -49,11 +49,11 @@ Um plugin que exporta [serviços](services.md) é recarregado com os plugins que
 
 Uma nova versão que não exporta um serviço de novo, ou o exporta numa versão que o requisito de quem chama não aceita, quebra esse plugin: o handle dele ficaria obsoleto e as chamadas dele receberiam `stale_handle`. O recarregamento é recusado, e a recusa nomeia quem chama e o serviço, a menos que quem chama seja recarregado depois no mesmo recarregamento, para que a nova versão dele busque o serviço de novo no `on_load`. Não conta quem chama se a nova versão dele vai ser recusada por um motivo próprio, como capacidades mudadas.
 
-`--cascade` recarrega, depois do plugin, cada plugin em execução que depende dele em `[dependencies]` ou buscou um dos serviços dele, e então os plugins que dependem desses, todos na ordem de carregamento. Cada um é colocado no lugar por vez, como um recarregamento próprio. Um dependente recarregado assim é verificado pelas `[dependencies]` da nova versão dele, então um plugin e os plugins que precisam dele podem passar juntos para uma nova versão maior. Um dependente cuja nova versão não carrega continua rodando como estava, e as chamadas dele a um serviço que a nova versão quebrou recebem `stale_handle`. `/calcite plugin reload all` recarrega todos os plugins de qualquer forma, então um plugin que chama e vem depois na ordem de carregamento não o impede.
+`--cascade` recarrega, depois do plugin, cada plugin em execução que depende dele em `[dependencies]` ou buscou um dos serviços dele, e então os plugins que dependem desses, todos na ordem de carregamento. Cada um é colocado no lugar por vez, como um recarregamento próprio. Um dependente recarregado assim é verificado pelas `[dependencies]` da nova versão dele, então um plugin e os plugins que precisam dele podem passar juntos para uma nova versão maior. Um dependente cuja nova versão não carrega continua rodando como estava, e as chamadas dele a um serviço que a nova versão quebrou recebem `stale_handle`. `/plugin reload all` recarrega todos os plugins de qualquer forma, então um plugin que chama e vem depois na ordem de carregamento não o impede.
 
 Se o recarregamento de um plugin que chama o serviço falhar depois da busca, o host restaura os requisitos de versão anteriores desse plugin. Esses requisitos continuam valendo nos próximos recarregamentos do provedor.
 
-## Quando é recusado
+## Quando é recusado {#when-its-refused}
 
 O servidor recusa um recarregamento, e a versão antiga continua rodando, quando:
 
@@ -61,11 +61,15 @@ O servidor recusa um recarregamento, e a versão antiga continua rodando, quando
 - o servidor está parando ou reiniciando;
 - outro recarregamento já está sendo preparado;
 - o plugin não está rodando, o arquivo dele sumiu, ou dois arquivos têm o ID dele;
+- a versão em execução ou a nova define `reloadable = false` em `plugin.toml`;
+- o plugin é o provedor de identidade local em uso, ou está traduzindo uma conexão ativa;
+- crashes puseram o plugin em quarentena, ou um plugin nativo já foi recarregado 32 vezes nesta execução;
 - a nova versão não passa nas verificações de uma inicialização: a versão de API ou de protocolo, a confiança ou a compilação;
 - o plugin gera terreno, altera hooks de rede, remove ou substitui entradas de registros personalizados, ou acrescenta entradas com a política padrão;
 - a nova versão recebe outras capacidades ou não tem a mesma confiança, ou traz outros pacotes de dados ou de recursos;
 - um plugin que depende dele precisa de uma versão que a nova não é, e não é recarregado depois com uma nova versão que a aceite, ou a nova precisa de um plugin que não está rodando na versão que ela pede;
 - a nova versão quebra um plugin que chama um dos serviços dela, e esse plugin não é recarregado depois;
+- a nova versão remove um campo de um evento que o plugin define, ou muda o tipo de um campo ou se ele é mutável;
 - o arquivo de configuração dele não pode ser lido.
 
 Cada recusa que precisa de um reinício diz para usar `/restart`, e cada uma que `--cascade` deixaria passar diz isso.
@@ -74,7 +78,7 @@ A versão antiga executa `on_unload` antes de a nova executar `on_load`. Se os r
 
 O padrão `plugin-reload-registry-policy=refuse` exige `/restart` para alterar os registros sincronizados. Use `reconfigure` para acrescentar entradas sem desconectar os jogadores. Os IDs, os intervalos de estados de blocos e os identificadores de referência existentes não mudam. Remover ou substituir entradas ou alterar hooks de rede ainda exige `/restart`. O recarregamento não é permitido durante a gravação ou a reprodução.
 
-## Bibliotecas nativas
+## Bibliotecas nativas {#native-libraries}
 
 Uma biblioteca nativa não pode ser descarregada, então cada recarregamento nativo mapeia uma cópia própria, em `cache/plugins/reload/<run>/`. A cópia é gravada ao lado do nome dela e renomeada para o lugar, então uma falha não deixa uma biblioteca meio gravada para mapear. Cada cópia é mapeada no fim de um tick, ao ser posta no lugar, então os construtores da biblioteca rodam ali e nunca fora do tick. As versões antigas ficam na memória até o servidor parar, e por isso um plugin nativo pode ser recarregado no máximo 32 vezes em uma execução; uma versão recusada depois que a cópia dela foi mapeada também conta. Uma inicialização apaga as cópias de servidores que pararam, e mantém as de um servidor ainda em execução que compartilha a pasta de cache. O host não para as threads que um plugin nativo inicia por conta própria: encerre-as no `on_unload`, ou elas continuam rodando o código da versão antiga.
 

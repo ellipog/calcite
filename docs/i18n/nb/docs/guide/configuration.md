@@ -11,18 +11,31 @@ Mappen til en Calcite-server ser ut som mappen til en vanilla-server, og Calcite
 
 Vanillas fil, lest slik vanilla leser den: UTF-8, eller ISO-8859-1 hvis den ikke er det, med Javas regler for escape-tegn, fortsatte linjer og kommentarer. En innstilling som mangler eller ikke kan tolkes, får standardverdien.
 
-Når serveren starter, skriver den filen tilbake slik vanilla gjør. En ny server får dermed en fil med alle innstillingene vanilla har, på standardverdien, byte for byte det samme som vanillas jar skriver, bortsett fra linjeskiftene. Nøkler som vanilla ikke leser, blir stående som de er.
+Når serveren starter, skriver den filen tilbake slik vanilla gjør. En ny server får dermed en fil med alle innstillingene vanilla har, med vanillas standardverdier. Det eneste unntaket er `white-list`, som er `true` i vanilla og `false` i Calcite ([hvorfor](../../../../../rig/differences/properties-whitelist-default.md)). Nøkler som vanilla ikke leser, blir stående som de er.
 
-Innstillingene Calcite leser så langt:
+Dette gjør hver innstilling:
 
 | Innstilling | Hva den gjør |
 | --- | --- |
 | `server-ip`, `server-port` | Hvor serveren lytter. 25565 som standard |
 | `online-mode` | Sjekker spillernes kontoer hos Mojang. På som standard |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | Det serverlisten viser |
+| `enable-legacy-status`, `status-contact-details` | Om serveren svarer på ping fra serverlisten i klienter fra før 1.7 (på som standard), og kontaktinformasjon som sendes med statusen |
 | `white-list` | Slipper bare inn spillerne i `whitelist.json` og operatører. Av som standard |
+| `enforce-whitelist` | Kicker også spillere som allerede er på serveren uten å stå på hvitelisten, når hvitelisten slås på eller leses inn på nytt, eller når noen fjernes fra den. Av som standard |
 | `level-name`, `level-seed`, `level-type`, `generate-structures` | Mappen til verdenen, og hvordan en ny verden lages |
+| `generator-settings` | Lagene og biomet i en ny flat verden, som JSON, med `level-type=minecraft:flat` |
+| `initial-enabled-packs`, `initial-disabled-packs` | Datapackene en ny verden starter med og uten, som ID-er skilt med komma |
+| `max-world-size` | Hvor langt fra 0, 0 world border kan gå, i blokker. 29 999 984 som standard, som også er det høyeste du kan velge |
 | `gamemode`, `difficulty`, `hardcore` | Et navn, for eksempel `creative`, eller vanillas tall |
+| `force-gamemode` | Setter spillerne i modusen fra `gamemode` hver gang de kommer inn. Av som standard |
+| `spawn-protection` | Hvor langt fra spawn bare operatører kan bygge, i blokker, så lenge serveren har operatører. 16 som standard, 0 er av |
+| `allow-flight` | Lar være å kicke spillere som flyr i survival. Av som standard |
+| `player-idle-timeout` | Kicker spillere som ikke har gjort noe på så mange minutter. Med 0, som er standard, skjer det aldri |
+| `op-permission-level`, `function-permission-level` | Tillatelsesnivået til nye operatører, 4 som standard, og til funksjoner i datapacks, 2 som standard |
+| `broadcast-console-to-ops`, `broadcast-rcon-to-ops` | Forteller operatørene hva kommandoer fra konsollen og RCON gjorde. På som standard |
+| `pause-when-empty-seconds` | Setter verdenen på pause når ingen har vært pålogget på så mange sekunder. 60 som standard. Med 0 eller lavere skjer det aldri |
+| `max-chained-neighbor-updates` | Hvor mange blokkoppdateringer én endring kan utløse. 1 000 000 som standard. Under 0 er det ingen grense |
 | `view-distance`, `simulation-distance` | Hvor langt spillerne ser, og hvor langt unna verdenen kjører, i chunker |
 | `network-compression-threshold`, `rate-limit` | Pakker som er større enn dette, komprimeres. En spiller som sender flere pakker i sekundet enn `rate-limit`, blir kicket |
 | `enforce-secure-profile`, `prevent-proxy-connections`, `accepts-transfers` | Signert chat, proxy-sjekker og overføringer, som i vanilla |
@@ -33,9 +46,17 @@ Innstillingene Calcite leser så langt:
 | `bug-report-link` | Lenken som pausemenyen i spillet viser for å rapportere en feil |
 | `region-file-compression`, `sync-chunk-writes` | Hvordan regionfiler skrives |
 | `entity-broadcast-range-percentage` | Hvor langt unna spillere ser entiteter, i prosent av rekkevidden for hver type |
-| `max-tick-time` | En tick som blir så mange millisekunder forsinket, stopper serveren og skriver en krasjrapport til `crash-reports/`. `-1` slår det av |
+| `max-tick-time` | En tick som blir så mange millisekunder forsinket, stopper serveren og skriver en krasjrapport til `crash-reports/`. 60 000 som standard, `-1` slår det av |
+| `enable-rcon`, `rcon.port`, `rcon.password` | Fjernkonsoll. Av som standard, og av så lenge passordet er tomt. Port 25575 |
+| `enable-query`, `query.port` | Svarer på GameSpy 4-spørringer over UDP. Av som standard. Port 25565. `query-plugins` i `calcite.properties` bestemmer om svaret viser plugins |
+| `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | Administrasjonsserveren: adressen (`localhost` som standard), porten (0 velger en ledig), de 40 bokstavene og sifrene en klient logger inn med (lages første gang filen skrives), nettstedene (origins) som slipper inn, og antall sekunder mellom statusmeldingene den sender (0 sender ingen). Av som standard |
+| `management-server-tls-enabled`, `management-server-tls-keystore`, `management-server-tls-keystore-password` | TLS for administrasjonsserveren, på som standard, med en keystore i PKCS #12-format. Passordet kan i stedet ligge i miljøvariabelen `MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD`. Bare TLS 1.3 ([hvorfor](../../../../../rig/differences/management-server-tls.md)) |
+| `text-filtering-config`, `text-filtering-version` | En tjeneste som filtrerer tekst i chat, skilt og bøker. Versjon 0, som er standard, virker. Versjon 1, Player Safety Service, kan ikke logge inn ennå |
+| `allowed-connection-ids` | Slipper bare inn tilkoblinger der adressen har en av disse `_id`-verdiene, skilt med komma. Tom slipper inn alle |
+| `key-rotation-period-seconds` | Hvor mange sekunder det går mellom hver gang nøkkelen som krypterer innlogginger, byttes ut. 60 som standard. Med 0 byttes den ved hver innlogging |
+| `use-native-transport`, `enable-jmx-monitoring` | Ingenting i Calcite: De stiller inn JVM-en til vanilla |
 
-Resten skrives tilbake slik vanilla skriver dem, og tas i bruk etter hvert som det de styrer, kommer til Calcite.
+Som vern mot en flom av tilkoblinger har Calcite høyst `max-players` + 256 spilltilkoblinger, 32 RCON-tilkoblinger og 32 administrasjonsklienter samtidig, og lukker dem som kommer i tillegg.
 
 ## calcite.properties {#calciteproperties}
 
@@ -109,7 +130,7 @@ Som standard står `language=auto` i `calcite.properties`:
 - Hver spiller i spillet ser Calcite-meldingene på språket til Minecraft-klienten sin, og på engelsk hvis Calcite ikke har det språket ennå. En klient på nynorsk (`nn_no`) får norsk bokmål.
 - Interaktive terminaler finner språket til systemet (`LC_ALL`, `LC_MESSAGES`, `LANG`). Pipes, hostingpaneler og `logs/latest.log` forblir kompatible med vanilla.
 - Du kan velge språk for serveren ved å sette `language` til `zh`, `ja`, `es`, `pt`, `nb`, `sv` eller `en`. Du kan også bruke språkkoder som `zh-CN`, `pt-BR`, `nb-NO` og `sv-SE`.
-- Operatører og konsollen kan bytte språk mens serveren kjører, med `/calcite language [auto|en|zh|ja|es|pt|nb|sv]`.
+- Operatører og konsollen kan bytte språk mens serveren kjører, med `/language [auto|en|zh|ja|es|pt|nb|sv]`.
 - Egne meldinger om omstart eller krasj som du har skrevet i `calcite.properties`, vises ordrett og blir ikke oversatt.
 
 ## Heartbeat {#heartbeat}
@@ -129,11 +150,19 @@ Heartbeat-en kjører på en bakgrunnstråd med korte tidsavbrudd, gir ingen feil
 Calcite skiller mellom oppdateringer innenfor samme Minecraft-versjon og oppgraderinger til en ny Minecraft-versjon:
 
 - `update` henter nyeste utgave for Minecraft-versjonen din og sjekker SHA-256 direkte mot `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`. Programmet og Wasmtime-biblioteket lagres som `calcite.prev` og `libwasmtime.so.prev` (`wasmtime.dll.prev` eller `libwasmtime.dylib.prev`). Begge filene byttes ut samtidig. På Linux og macOS skjer det med hot restart uten at spillerne kobles fra. Windows gir den aktive `.exe`-filen nytt navn og starter serveren på nytt på vanlig måte. Utgaver uten Wasmtime, som 26.3, lar det gamle biblioteket ligge. Med `update check` kan du sjekke uten å installere. Bruk `update <tag>` for å velge en bestemt utgave og `update rollback` for å få tilbake forrige program og bibliotek. Ble en oppdatering avbrutt og angret, kjører du allerede forrige versjon. Da sier `update rollback` at det ikke er noe å angre og lar filene være. Hvis siste pluginoppdatering opprettet et gjenopprettingspunkt, gjenoppretter `update rollback` også `plugins/` og `plugins-data/` ved omstart (se [Plugins ved oppgradering og rollback](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` sjekker først [pluginkatalogen](#the-plugin-directory) valgt i `calcite.properties` og avbryter hvis sjekken mislykkes. Rotnøklene til den offisielle katalogen er ennå ikke innebygd. Bruker du den, oppdaterer serveren bare Calcite og gir beskjed om det.
-- `upgrade` eller `upgrade <version>` oppgraderer til en nyere Minecraft-versjon. Du kan ikke nedgradere. Før serveren tar sikkerhetskopi eller laster ned noe, sjekker den hovedversjonen av plugin-API-et i `api_version` og eventuelle låste verdier for `mc_version` og `protocol` for hver plugin i `plugins/`. Den lister opp hvilke plugins som ikke passer og hvorfor, og viser på egne linjer hvilke den ikke kan sjekke fordi API-versjonen eller protokollen er ukjent. Deretter stopper den. Utgaver fra før `releases.json` fikk protokollnummer, mangler dette nummeret. Da stopper en plugin med låst `protocol` alltid oppgraderingen. `upgrade <version> --force` fortsetter likevel. `--no-plugins` hopper ikke over sjekken. Som standard kopieres verdensmappen til `backups/pre-upgrade-<from>-<timestamp>/`. Har du plugins, kopieres `plugins/` og `plugins-data/` til `backups/pre-upgrade-<from>-<timestamp>-plugins/`. `--no-backup` hopper over begge kopiene. Spillerne kobles fra med beskjed om ny versjon, og det nye programmet starter. Plugins oppdateres foreløpig ikke ved oppgradering. `upgrade check` viser nyere Minecraft-versjoner.
+- `upgrade` eller `upgrade <version>` oppgraderer til en nyere Minecraft-versjon. Du kan ikke nedgradere. Før serveren tar sikkerhetskopi eller laster ned noe, sjekker den hovedversjonen av plugin-API-et i `api_version` og eventuelle låste verdier for `mc_version` og `protocol` for hver plugin i `plugins/`. Den lister opp hvilke plugins som ikke passer og hvorfor, og viser på egne linjer hvilke den ikke kan sjekke fordi API-versjonen eller protokollen er ukjent. Deretter stopper den. Utgaver fra før `releases.json` fikk protokollnummer, mangler dette nummeret. Da stopper en plugin med låst `protocol` alltid oppgraderingen. `upgrade <version> --force` fortsetter likevel. `--no-plugins` hopper ikke over sjekken. Kjører noen av pluginene som WASM, laster serveren deretter ned utgivelsen og sjekker at hver av dem fortsatt lar seg kompilere med Wasmtime-biblioteket i den. Hvis en av dem ikke gjør det, stopper oppgraderingen, og `--force` hopper ikke over dette. Som standard kopieres så verdensmappen til `backups/pre-upgrade-<from>-<timestamp>/`. Har du plugins, kopieres `plugins/` og `plugins-data/` til `backups/pre-upgrade-<from>-<timestamp>-plugins/`. `--no-backup` hopper over begge kopiene. Spillerne kobles fra med beskjed om ny versjon, og det nye programmet starter. Plugins oppdateres foreløpig ikke ved oppgradering. `upgrade check` viser nyere Minecraft-versjoner.
 
 En Legacy-utgave for x86-64-v2 (se [Last ned en nightly](start.md#download-a-nightly)) kan bare oppdateres eller oppgraderes til andre Legacy-utgaver. Hvis utgivelsen mangler et Legacy-arkiv, stopper både `update` og `upgrade` med en melding før de tar sikkerhetskopi eller laster ned noe. De installerer aldri standardutgaven for x86-64-v3, som krever AVX2.
 
-For å finne nye utgivelser leser Calcite `https://calcitemc.com/api/releases.json`, slik at servere på delte hosting-IP-er slipper unna grensen for kall til GitHubs API. Alle arkiver og sjekksummer lastes likevel ned direkte fra GitHub Releases. Sett `auto-update=off|check|apply` (`check` som standard), `auto-update-when=anytime|empty` og `auto-upgrade=false` i `calcite.properties`.
+For å finne nye utgivelser leser Calcite `https://calcitemc.com/api/releases.json`, slik at servere på delte hosting-IP-er slipper unna grensen for kall til GitHubs API. Alle arkiver og sjekksummer lastes likevel ned direkte fra GitHub Releases.
+
+Tre innstillinger i `calcite.properties` styrer automatiske oppdateringer:
+
+- `auto-update` er `check` som standard. Da sier konsollen fra når det finnes en nyere versjon. `apply` installerer den, og `off` gjør ingen av delene. Serveren sjekker 15 sekunder etter oppstart og deretter hver 6. time. Er miljøvariabelen `CI` eller `GITHUB_ACTIONS` satt, er det slått av.
+- `auto-update-when` er `anytime` som standard. Med `empty` venter `apply` til ingen er pålogget.
+- `auto-upgrade` gjør ingenting ennå. Bruk `upgrade` for å gå over til en nyere Minecraft-versjon.
+
+Fra RCON krever både `update` og `upgrade` at `restart-into-from-rcon=true` er satt. Det gjør ikke `update check` og `upgrade check`.
 
 ## Plugins {#plugins}
 
@@ -165,7 +194,7 @@ En plugin som tvinges til å bruke WASM, beholder rettighetene sine. Med `requir
 - `usize` og `isize` er 32 bit i stedet for 64.
 - `plugin-heap-mb` begrenser minnet til hver instans i stedet for minnet til ett kall. Minnet beholdes mellom kall og krymper aldri. Alle kall deler én instans. En terrengplugin har i tillegg opptil 16 instanser for trinnene i verdensgenereringen.
 - Et kall som går over tidsbudsjettet, avbrytes der det er, omtrent 1 ms etter grensen (16 ms på Windows). Et native-kall avbrytes bare hvis det går tomt for drivstoff og er bygd med drivstoffmåling. Returnerer det for sent, regnes det som en feil.
-- Etter en panikk, en felle eller et kall som stoppes fordi det overskrider budsjettet, feiler alle nye kall fram til pluginen lastes inn på nytt. Trinnene i verdensgenereringen får likevel en ny instans. Neste kall til en native-plugin kjører som vanlig.
+- Etter en panic, en felle eller et kall som stoppes fordi det overskrider budsjettet, feiler alle nye kall fram til pluginen lastes inn på nytt. Trinnene i verdensgenereringen får likevel en ny instans. Neste kall til en native-plugin kjører som vanlig.
 
 Ved avspilling brukes pluginene i `plugins/` og dagens `calcite.properties`, uansett hva som ble brukt under opptaket. Med en annen verdi for `wasm-plugins` får du bare samme resultat hvis begge utgavene oppfører seg likt.
 
@@ -173,9 +202,9 @@ Wasmtime er et delt bibliotek, atskilt fra pluginmanifestet. Når den første WA
 
 Pluginpakker må ha unike navn på oppføringene og holde seg innenfor 512 MiB både på disk og utpakket. Hver utpakket oppføring kan være på høyst 128 MiB, eller 1 MiB for `plugin.toml`. En native plugin kan logge opptil 128 linjer og 64 KiB per kall, medregnet linjeskift inne i meldingene.
 
-Pluginene leses parallelt når serveren starter, og lastes i den rekkefølgen avhengighetene krever. Konsollen viser hvor lang tid hver av dem brukte. En plugin som får en panic eller går over `plugin-tick-budget-ms`, blir stoppet uten at serveren stopper, og skriver `crash-reports/plugin-<time>-<id>.txt`. Etter `plugin-fault-limit` slike feil innenfor `plugin-fault-window-seconds` blir den slått av, og operatørene får beskjed i chatten.
+Pluginene leses parallelt når serveren starter, og lastes i den rekkefølgen avhengighetene krever. Konsollen viser hvor lang tid hver av dem brukte. Et kall til en plugin som får panic eller går over `plugin-tick-budget-ms`, stoppes uten at serveren stopper, og etterlater en rapport i `crash-reports/plugin-<time>-<id>.txt`. Etter `plugin-fault-limit` slike feil innenfor `plugin-fault-window-seconds` blir pluginen slått av, og operatørene får beskjed i chatten. Med `plugin-fault-limit=0` slås ingen av, og `fault-limit` i `plugins/capabilities.toml` setter grensen for én enkelt plugin ([Feil](../plugins/capabilities-and-budgets.md#faults)).
 
-Budsjettene måler CPU-tiden kallene bruker på tråden sin. Tid maskinen bruker på annet arbeid, for eksempel ved overbelastning eller veksling til disk, belastes ikke pluginen. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes budsjettet likevel som overskredet. Slik fanges også plugins som sover eller venter på en lås eller I/O.
+Budsjettene måler CPU-tiden kallene bruker på tråden sin. Tid maskinen bruker på annet arbeid, for eksempel ved overbelastning eller veksling til disk, belastes ikke pluginen. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes budsjettet likevel som overskredet. Slik fanges også plugins som sover eller venter på en lås eller I/O. Hvis serveren stopper et kall for å holde sin egen tick-frist før budsjettet til pluginen er brukt opp, forkastes virkningene av kallet, men det regnes ikke som en feil. `plugin-worldgen-budget-ms` (500 som standard) er budsjettet for hvert trinn når en plugin genererer en chunk.
 
 `plugin-terrain-tickets` begrenser det samlede antallet ventende og aktive [terrengforespørsler](../plugins/api/world.md#terrain_request) for alle plugins. Standardverdien er 16, og minsteverdien er 1. Hver tillatelse venter i opptil 100 tick på at chunken skal bli ferdig lastet. Når chunken er ferdig lastet, styrer `plugin-terrain-ready-ticks` (standard 100, minst 1) hvor lenge tillatelsen holdes aktiv: verdier på 100 eller lavere begrenser den gjenværende tiden uten å forlenge den, mens verdier over 100 holder den ferdig lastede chunken i så mange tick. Kort varighet passer for bakgrunnsgenerering, men serveren kan laste ut chunken før pluginen får lest den. Høyere verdier lar serveren generere eller holde flere chunker lastet samtidig, og kan øke minnebruken og størrelsen på verdenen.
 

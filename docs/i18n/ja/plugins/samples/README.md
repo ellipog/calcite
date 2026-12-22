@@ -1,37 +1,39 @@
 ---
 title: サンプルアドオン
-description: ホーム、チャットフィルター、テレポートリクエスト、ゾンビの心臓、救援物資は SDK（API 1.0）でビルドできます。
+description: ホーム、チャットフィルター、テレポートリクエスト、ゾンビの心臓、救援物資はプラグイン SDK でビルドできます。
 ---
 
 # サンプルアドオン
 
-これらの 5 つのプラグインは、構想段階の Calx 構文で最初に書かれました（`P0.1`）。5 つともネイティブライブラリまたは WebAssembly としてビルドでき、Calcite は両方をテストします。
+これらの 5 つのプラグインは、プラグイン SDK を使ってネイティブライブラリまたは WebAssembly としてビルドできます。Calcite は両方のビルドをテストサーバーでテストします。使われている属性と呼び出しは、[プラグインのホスト API](../api/HOST_API.md) とそのガイドで説明しています。
 
 | アドオン | 検証する要素 | ファイル |
 | --- | --- | --- |
-| ホーム | コマンド、プレイヤーごとの永続データ、テレポート | [`homes/homes.calx`](homes/homes.calx) |
-| チャットフィルタ | キャンセルや内容変更が可能なイベント、文字列処理 | [`chatfilter/chatfilter.calx`](chatfilter/chatfilter.calx) |
-| ゾンビの心臓 (カスタムモブドロップ) | エンティティとドロップのイベント、カスタムアイテムの作成 | [`zombieheart/zombieheart.calx`](zombieheart/zombieheart.calx) |
-| テレポートリクエスト (リージョン間テレポート) | リージョンインスタンス間のメッセージ送信、プレイヤーの別リージョンへの引き渡し | [`tpa/tpa.calx`](tpa/tpa.calx) |
-| 救援物資 (時間経過のワールドイベント) | スケジューラ、グローバルインスタンス、全リージョンへのブロードキャスト | [`supplydrop/supplydrop.calx`](supplydrop/supplydrop.calx) |
+| ホーム | コマンド、プレイヤーごとの永続データ、テレポート | [`homes/homes.calx`](../../../../../plugins/samples/homes/homes.calx) |
+| チャットフィルタ | キャンセルや内容変更が可能なイベント、文字列処理 | [`chatfilter/chatfilter.calx`](../../../../../plugins/samples/chatfilter/chatfilter.calx) |
+| ゾンビの心臓 (カスタムモブドロップ) | エンティティとドロップのイベント、カスタムアイテムの作成 | [`zombieheart/zombieheart.calx`](../../../../../plugins/samples/zombieheart/zombieheart.calx) |
+| テレポートリクエスト (リージョン間テレポート) | リージョンインスタンス間のメッセージ送信、プレイヤーの別リージョンへの引き渡し | [`tpa/tpa.calx`](../../../../../plugins/samples/tpa/tpa.calx) |
+| 救援物資 (時間経過のワールドイベント) | スケジューラ、グローバルインスタンス、全リージョンへのブロードキャスト | [`supplydrop/supplydrop.calx`](../../../../../plugins/samples/supplydrop/supplydrop.calx) |
 
-ホームは SDK に対してビルドでき、マニフェストは [`homes/homes.toml`](homes/homes.toml)、パッケージ設定は [`homes/calx.toml`](homes/calx.toml) にあります。
+デフォルトでは、プラグインはマニフェストで要求した権限を得ます。以下のサンプルで権限の付与が必要と書かれているのは、`require-trusted-plugins=true` の場合だけです。[権限と予算](../../docs/plugins/capabilities-and-budgets.md)を参照してください。
 
-チャットフィルターは [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) と [`chatfilter/calx.toml`](chatfilter/calx.toml) を使います。`chatfilter/` で `calx build --plugin chatfilter.calx` または `calx build --target wasm32 chatfilter.calx` を実行します。バイナリを `chatfilter.toml` と同じ場所に置き、`plugins/chatfilter/config.toml` で `words`、`action`（`mask`、`block`、`strike`）、`strikes_to_mute`、`mute_minutes` を設定します。単語リストは既定で空です。マスクは受信者の表示を変えますが、受信する署名付きテキストは変えません。オペレーターは `/chatfilter mute <player> [minutes]` と `/chatfilter unmute <player>` を使えます。
+ホームは SDK に対してビルドでき、マニフェストは [`homes/homes.toml`](../../../../../plugins/samples/homes/homes.toml)、パッケージ設定は [`homes/calx.toml`](../../../../../plugins/samples/homes/calx.toml) にあります。
+
+チャットフィルターは [`chatfilter/chatfilter.toml`](../../../../../plugins/samples/chatfilter/chatfilter.toml) と [`chatfilter/calx.toml`](../../../../../plugins/samples/chatfilter/calx.toml) を使います。`chatfilter/` で `calx build --plugin chatfilter.calx` または `calx build --target wasm32 chatfilter.calx` を実行します。バイナリを `chatfilter.toml` と同じ場所に置き、`plugins/chatfilter/config.toml` で `words`、`action`（`mask`、`block`、`strike`）、`strikes_to_mute`、`mute_minutes` を設定します。単語リストは既定で空です。マスクは受信者の表示を変えますが、受信する署名付きテキストは変えません。オペレーターは `/chatfilter mute <player> [minutes]` と `/chatfilter unmute <player>` を使えます。
 
 ## テレポートリクエスト {#teleport-requests}
 
 `/tpa <プレイヤー>` で別のプレイヤーへのテレポートを申請します。受信者は承認・拒否ボタン、または `/tpaccept [プレイヤー]` と `/tpdeny [プレイヤー]` を使えます。名前を省略すると最新の保留中のリクエストを処理します。3 つのコマンドには `tpa.use` が必要です。リクエストは `expire_ticks`（既定値は 1200 サーバーティック、約 60 秒）で期限切れになります。承認が届いたときの受信者の最新位置へ移動し、どちらかがログアウトしていれば移動しません。
 
-[マニフェスト](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
+[マニフェスト](../../../../../plugins/samples/tpa/tpa.toml) · [`calx.toml`](../../../../../plugins/samples/tpa/calx.toml)
 
-ゾンビの心臓は、プレイヤーが倒したゾンビのドロップに食べられるアイテムを追加します。ゾンビが死んだ時点でプレイヤーが持っていた武器のドロップ増加で確率が上がります。`zombieheart/` で `calx build --plugin zombieheart.calx` または `calx build --target wasm32 zombieheart.calx` を実行します。バイナリを `zombieheart.toml` と一緒にインストールし、`registries` と `world_write` を許可します。`plugins/zombieheart/config.toml` で `chance`、`looting_bonus`、`heal` を設定できます。
+ゾンビの心臓は、プレイヤーが倒したゾンビのドロップに食べられるアイテムを追加します。ゾンビが死んだ時点でプレイヤーが持っていた武器のドロップ増加で確率が上がります。`zombieheart/` で `calx build --plugin zombieheart.calx` または `calx build --target wasm32 zombieheart.calx` を実行します。バイナリを [`zombieheart.toml`](../../../../../plugins/samples/zombieheart/zombieheart.toml) と同じ場所に置きます。`registries` の付与が必要です。`plugins/zombieheart/config.toml` で `chance`、`looting_bonus`、`heal` を設定できます。
 
-救援物資はオンラインのプレイヤーの近くに戦利品入りのチェストを置き、開けられずに期限切れになったチェストを撤去します。`supplydrop/` で `calx build --plugin supplydrop.calx` または `calx build --target wasm32 supplydrop.calx` を実行します。`supplydrop.toml` を `plugin.toml` としてバイナリと一緒にパッケージ化します。`data/` は信頼済みのネイティブバンドルに含めるか、どちらの実行方式でも使える `plugins/supplydrop/data/` にコピーします。`persistence` と `world_write` を許可してください。
+救援物資はオンラインのプレイヤーの近くに戦利品入りのチェストを置き、開けられずに期限切れになったチェストを撤去します。`supplydrop/` で `calx build --plugin supplydrop.calx` または `calx build --target wasm32 supplydrop.calx` を実行します。[`supplydrop.toml`](../../../../../plugins/samples/supplydrop/supplydrop.toml) を `plugin.toml` として[ビルドをパッケージ化](../../docs/plugins/packaging.md)します。付属の `data/` ディレクトリはネイティブバンドルに含めるか、どちらの実行方式でも使える `plugins/supplydrop/data/` にコピーします。`require-trusted-plugins=true` では、バンドル自身の `data/` は、プラグインが `trusted-plugins` にある場合にだけ読み込まれます。`plugins/supplydrop/config.toml` で、`every` と `lifetime`（ティック単位）、`min_players`、`radius`（ブロック単位）、`loot` を設定します。選ばれた列が使えない場合は、プレイヤーのいる列を試します。期限切れのチェストは、それを編集できるリージョンにプレイヤーが入るまで待ってから撤去されます。
 
 ## MOD クライアントの実例 {#modded-client-showcase}
 
-`modded_showcase/` で `calx build --plugin modded_showcase.calx` または `calx build --target wasm32 modded_showcase.calx` を実行し、[`modded_showcase.calx`](modded_showcase/modded_showcase.calx) をビルドします。バイナリを [`modded_showcase.toml`](modded_showcase/modded_showcase.toml) と同じ場所に置き、`plugins/capabilities.toml` の `[plugins.modded_showcase]` に `registries` と `modded_clients` を付与します。
+`modded_showcase/` で `calx build --plugin modded_showcase.calx` または `calx build --target wasm32 modded_showcase.calx` を実行し、[`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) をビルドします。バイナリを [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml) と同じ場所に置きます。`plugins/capabilities.toml` の `[plugins.modded_showcase]` で、`registries` と `modded_clients` を付与する必要があります。
 
 テスト用サーバーで使ってください。Select Known Packs に応答する前に `minecraft:register` で `modded_showcase:version` を通知しないクライアントは参加できません。サーバーはダメージタイプ `modded_showcase:resonance` を同期し、`modded_showcase:version` で 1 バイトのバージョン照会（`1`）を送ります。クライアントはレジストリの項目を確認し、対応バージョンを 1 バイトで同じチャンネルに返信します。バージョン `1` の場合のみ設定が完了します。TCP テストはこのクライアントを模擬します。Fabric や NeoForge 用のクライアント MOD は同梱していません。
 
@@ -41,53 +43,9 @@ description: ホーム、チャットフィルター、テレポートリクエ�
 - [Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md)：侵食された山、洞窟、バイオーム、村のあるオーバーワールド全体を生成します。
 - [Mob AI・戦闘](../../../../../plugins/samples/mob_ai_showcase/README.md)：ゾンビがブタを狩るようにし、ゾンビが受けるダメージを半分にします。
 
-## プラグインの構造 {#how-a-plugin-is-laid-out}
-
-プラグインは `@plugin(...)` 宣言を持つ 1 つのモジュールです。コードは次の 3 種類の場所に配置されます。
-
-- **`region { ... }`**：リージョン内で実行されるハンドラ（イベント、プレイヤーコマンド、プレイヤーや座標宛てのメッセージ）を置きます。リージョンごとに 1 つのインスタンスがありますが（D16）、フィールドは持ちません。内部では `region` が現在のリージョンを表します。
-- **`global { ... }`**：グローバルインスタンス（タイマー、ワールド全体の状態、`global` 宛てのメッセージ）を置きます。サーバー全体でちょうど 1 つだけ存在し、内部では `global` がそのインスタンス自身を表します。
-- **トップレベル**：型、設定、権限、アイテム、およびどこからでも使える関数を置きます。コンソールからも実行できるコマンドもここに置きます。プレイヤーが実行したコマンドはそのリージョンで、コンソールから実行したコマンドはグローバルインスタンスで動くため、本体では両方で使える機能だけを参照できます。
-
-`config`（プラグインの設定。1 ティック中は全リージョンで同一）、`server`（プレイヤーディレクトリ、ブロードキャスト、時刻）、およびプラグイン自身の宣言の 3 つは常に参照できます。
-
-## ドラフトで使われている構文 {#syntax-used-in-the-drafts}
-
-| 構文 | 意味 |
-| --- | --- |
-| `let x = ...`, `var x = ...` | イミュータブルまたはミュータブルな束縛 |
-| `T?`, `none`, `if let x = opt { }` | オプショナル値。null は存在しません（D23） |
-| `let x = opt else <return, fail or similar>` | オプショナル値を取り出すか、値がない場合に関数を抜けます |
-| `a ?? b` | `a` に値があれば `a`、なければ `b` |
-| `fn f() -> T ! E`, `fail e` | `T` を返す代わりに `E` で失敗し得る関数 |
-| `t"<green>Hi {name}"` | テキストコンポーネント。タグはコンパイル時に検証され、補間された文字列はエスケープされるためプレイヤー名で書式を注入できません。補間された `Text` 値はコンポーネントとして挿入されます |
-| `\|p\| { ... }`, `p.after(ticks: n) \|p\| { ... }` | クロージャ、および最後の引数として渡すトレイリングクロージャ |
-| `@attribute(args)` | `@command` や `@save` など、ホスト API が意味を与える属性 |
-| `send target Msg { ... }` | プレイヤー、`global`、または `region_at(world, pos)` へメッセージを送信 |
-| `struct Name(String)`, `name.0` | 単一フィールドのラッパー型 |
-| `Item.red_dye`, `EntityKind.zombie` | バニラのデータから生成された定数（バニラ ID の命名）。`MoveCause.Walk` のような手書きの列挙型は大文字始まり |
-
-### ホスト API が定義する属性 {#attributes-the-host-api-defines}
-
-| 属性 | 対象 | 意味 |
-| --- | --- | --- |
-| `@plugin(id:, name:, version:, api:)` | モジュール | プラグインのメタデータ。`api` はホスト API のメジャーバージョン（D35） |
-| `@config` | 構造体 | `plugins/<id>/config.toml` から読み込み、不足キーはフィールドのデフォルト値で補完。リロードはティックバリアで反映 |
-| `@derived` | 設定フィールド | 設定を読み込むたびに他フィールドから計算し、読み取り専用で共有 |
-| `@permission(node, default:)` | `const` | 権限ノードを宣言。デフォルトは `everyone` または `op` |
-| `@save(per: Player \| Chunk \| Entity)` | 構造体 | 対象オブジェクトに紐づく永続データ。ワールド横の Calcite 専用ファイルに保存（D36） |
-| `@session(per: Player)` | 構造体 | オンライン中のプレイヤーに紐づくデータ。保存はされない |
-| `@save var` | グローバルフィールド | 永続的なグローバル状態 |
-| `@message` | 構造体 | インスタンス間で送信できる型 |
-| `@item(id)` | `const` | バニラアイテムとデータコンポーネントから作るカスタムアイテム |
-| `@command(path, permission:)` | 関数 | コマンド。パスとパラメータから Brigadier ツリーを構築 |
-| `@on(Event, priority:)` | 関数 | イベントハンドラ |
-| `@receive` | 関数 | メッセージ型に応じて呼び出されるメッセージハンドラ |
-| `@every(ticks:)` | グローバル関数 | グローバルフェーズで動作する定期タイマー |
-
 ## ドラフトから分かったこと {#what-the-drafts-found}
 
-以下は設計から得られた知見です。意思決定として確定したものは [`../../docs/decisions.md`](../../docs/decisions.md) に記録されています。
+5 つのサンプルは、コンパイラとホストがまだ存在しない段階で、構想上の Calx 構文を使って最初に書かれました（`P0.1`）。以下はそこから得られた設計上の知見です。出てくる名前と構文はドラフトのもので、SDK のものではありません。意思決定として確定したものは [`../../docs/decisions.md`](../../../../decisions.md) に記録されています。
 
 1. **リージョンはプラグインの状態を持たない（D42）。** リージョンは分割と結合を行うため（D22）、リージョンごとに状態を持つとプラグイン側で分割・結合処理を書く必要が生じます。5 つのサンプルはいずれもリージョン固有の状態を必要としませんでした。状態はプレイヤー・チャンク・エンティティ（これらと共に移動する）、グローバルインスタンス、または派生値が読み取り専用で共有される設定に置きます。
 2. **ビューとハンドル（D43）。** `Player`、`Region`、チャンクデータなどの生きたオブジェクトは*ビュー*（保存・クロージャによるキャプチャ・送信ができない参照）です。受け取ったハンドラ内でのみ有効であり、これによりリージョンスコープの制約をコンパイル時に検証できます。`PlayerRef` などのハンドル（D24）は保存・送信が可能で、解決してビューを得られるのは対象が存在するリージョン内だけです。プラグインコードにライフタイム注釈を書く必要はありません。
@@ -99,47 +57,5 @@ description: ホーム、チャットフィルター、テレポートリクエ�
 8. **テレポートはティックバリアで解決されるリクエストである。** `p.teleport(location)` と `p.teleport_to(player_ref)` は必要に応じて先にチャンクをロードした上で、プレイヤーを別のリージョンやディメンションへ引き渡します。`teleport_to` はバリア時点での相手の座標を使います。失敗時は元のプレイヤーのリージョンでコールバックが呼ばれます。
 9. **すべてのリージョンがプレイヤーディレクトリを参照できる。** 名前、ハンドル、ワールド、座標が各ティック開始時に一定順序でスナップショット化されます。コマンドはプレイヤー引数の解決に、グローバルインスタンスは対象プレイヤーの選択にこれを使います。
 10. **粒度の粗いイベントでハンドラを軽く保つ。** `PlayerMoveBlock` はプレイヤーが新しいブロックへ移動したときにのみ発火します。移動ハンドラは他のサーバー実装でプラグイン起因のラグを生む最大の要因です。
-11. **属性には Calx のコード生成機構が必要である。** ここにあるホスト API 機能のほぼすべてが属性（`@command`、`@save`、`@message` など）で表現されています。ホスト API をコンパイラにハードコードしないよう、Calx にはパケットのコード生成（`P4.1`）と同じく、ライブラリがコンパイル時にコードを生成できる属性機構が必要です。
+11. **属性には Calx のコード生成機構が必要である。** ここにあるホスト API 機能のほぼすべてが属性（`@command`、`@save`、`@message` など）で表現されています。ホスト API をコンパイラにハードコードしないよう、Calx には、コンパイル時にコードを生成する属性をライブラリが定義できる仕組みが必要でした。現在はその仕組みがあり、SDK の属性はそれを使って書かれています。
 12. **グローバルシステムの棚卸し（`P0.4`）に関わるバニラ互換課題。** エンティティセレクタ（`@a[distance=..10]`、`@p`）やプレイヤー名引数は全リージョンのプレイヤーを参照できる必要があり、ブロードキャストは同じティック内に全リージョンへ届く必要があります。
-
-## Calx に必要な機能（`CALX_SPEC.md` v0 向け） {#what-calx-needs-for-calxspecmd-v0}
-
-- モジュールとインポート、自由関数、名前付き引数、デフォルト引数
-- フィールドのデフォルト値を持つ構造体、単一フィールドのラッパー構造体、列挙型、列挙型とオプショナルに対するパターン付き `match`
-- プレーンな型に対する等価比較・ハッシュ・順序付けの自動導出（`HomeName` をマップのキーにできるようにするため）
-- 型がテキスト内でどう表現されるかを定義する仕組み（`{config.mute_for}` を補間できるようにするため）
-- 関連定数を持つインターフェース（`Argument` の `parser`）とジェネリクス（`List<T>`、`Map<K, V>`、`SortedMap`、`LinkedMap`）
-- `if let`、`let ... else`、`??`、`map`/`or` を備えたオプショナル、および `T?` と `T` の比較
-- エラー型（`! E`、`fail`）。コマンドがメッセージ付きで失敗できるようにするため
-- クロージャ、トレイリングクロージャ構文、遅延実行されるクロージャに対するキャプチャ検証
-- プラグインコードでライフタイムを不要にする第 2 級参照としてのビュー
-- 型ごとにコンパイラが判定する「送信可能（sendable）」性：プレーンなデータとハンドルは可、ビューとクロージャは不可
-- ライブラリ側が宛先を定義できる、リージョンアクターの一部としての `send`
-- ライブラリ定義の属性とコンパイル時コード生成、および `t"..."` のようにコンパイル時に検証されるライブラリ定義の文字列リテラル接頭辞
-- `let`/`var`、`+=`、`and`/`or`/`not`、`for ... in`、および `f64(x)` のような明示的な数値変換
-
-## ホスト API に必要な機能（`HOST_API.md` 向け） {#what-the-host-api-needs-for-hostapimd}
-
-- **プラグインと設定**：メタデータ、デフォルト値付き TOML 設定、ティックバリアでのリロード、派生設定値
-- **権限**：ノード、`everyone`/`op` デフォルト、`has`
-- **データ**：プレイヤー・チャンク・エンティティごとの保存データ、プレイヤーごとのセッションデータ、永続的なグローバル状態、既存データを壊さないフィールド追加
-- **コマンド**：リテラルパス、デフォルト値付きの型付き引数、`Argument` インターフェース（クライアントパーサ・パース・補完候補）、プレイヤーおよびコンソール送信者、失敗メッセージ、オンライン・オフライン両対応の `PlayerRef` 引数
-- **テキスト**：タグ付きリテラル、クリック・ホバーアクション、結合と連結
-- **プレイヤー**：`send`、`name`、`ref`、`location`、`block_position`、`eye_position`、`has`、`heal`、`teleport`、`teleport_to`、`after`、`data`
-- **タスク**：プレイヤーと共に移動しキャンセルも可能な遅延タスク、グローバルタイマー
-- **イベント**：`PlayerMoveBlock`（移動原因付き）、`PlayerChat`（キャンセル・マスク）、`EntityDeath`（種別・プレイヤー撃破・武器スナップショット・ドロップ）、`ItemConsumed`、`ContainerOpen`（いずれも優先度付き）
-- **アイテム**：バニラアイテムとデータコンポーネントから作るカスタムアイテム、`is`、`stack`
-- **ワールド**：ハイトマップによる `top_y`、`block`、`set_block`（ドロップ有無）、型付き `block_entity`、`chunk_at`、`play_sound`、`particles`
-- **ルート**：コンテナのルートテーブルとシード、プラグイン同梱のデータパック
-- **メッセージ**：プレイヤー宛て（オフライン時の破棄または保持）、`global` 宛て、座標宛て（ロードまたは待機）、`@receive` ハンドラ
-- **サーバー**：プレイヤーディレクトリ、`broadcast`（権限指定可）、`broadcast_sound`、`now`、`tick`
-- **乱数**：`region.random()`、`global.random()`
-- **レジストリ**：バニラデータから生成された、エンティティ種別・アイテム・ブロック・エンチャント・サウンド・パーティクル・ハイトマップの型付き定数（Phase 2）
-
-## 未解決の課題 {#open-questions}
-
-- **ティックをまたぐ待機。** テレポートリクエストの流れは 5 つのハンドラに分かれています。ティックをまたぐ `await` のような仕組みがあれば上から下へ一直線に書けます。Phase 7 でプラグインがどれほどこれを必要とするかを見て再検討します。
-- **リージョンキャッシュ。** 実際のプラグインでリージョンごとの状態が必要になった場合、分割や結合のたびにホストが破棄できるキャッシュを追加します。サンプルでは不要でした。
-- **配信できなかったメッセージ。** ログアウトしたプレイヤーへのメッセージは黙って破棄されます。プラグイン側でそれを知りたい場合があります。
-- **保持されたメッセージとプラグイン更新。** 未ロードのチャンクやオフラインプレイヤーのために保持されたメッセージは、送信したプラグインのバージョンをまたいで残る可能性があるため、保存データと同じフィールド追加ルールがメッセージ型にも必要です。
-- **保存フィールドの名前変更。** フィールドの追加は安全ですが、名前変更には旧フィールド名を指定する仕組みが必要です。

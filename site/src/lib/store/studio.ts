@@ -7,7 +7,7 @@
 import { api, type ReviewState, type Route } from './admin';
 import type { Entry } from './directory';
 import { COMMAND_MAX, COMMANDS_MAX, DESCRIPTION_MAX, FOCUS_MAX, SUMMARY_MAX, TAG, TAGS_MAX, translationsOf, type Translations } from './listing';
-import { httpsUrl, imageSrc } from './safe';
+import { directoryText, httpsUrl, imageSrc } from './safe';
 
 /** One of the signed-in publisher's uploads, as GET /api/v1/uploads sends it. */
 export interface Upload {
@@ -255,6 +255,12 @@ export function projectsOf(list: Upload[], drafts: Draft[]): StudioProject[] {
 	return out.sort((a, b) => b.touched - a.touched || a.id.localeCompare(b.id));
 }
 
+/** What to call project `id` among its owner's: its name, and its ID as well when another has the same name. */
+export function labelOf(id: string, projects: StudioProject[]): string {
+	const name = directoryText(projects.find((p) => p.id === id)?.name ?? id);
+	return projects.some((p) => p.id !== id && directoryText(p.name) === name) ? `${name} (${id})` : name;
+}
+
 // Draft listings.
 
 /** What plugin.toml's [directory] table and [directory.port] take, as the draft form edits them. */
@@ -313,6 +319,8 @@ export const emptyDraft = (): Draft => ({
 
 /** A plugin ID: 1 to 64 lowercase letters, digits, `_` and `-`, from a letter. */
 export const PLUGIN_ID = /^[a-z][a-z0-9_-]{0,63}$/;
+/** Plugin IDs reserved by the server or the store's routes under /plugins/<id>. */
+export const RESERVED_IDS = new Set(['minecraft', 'calcite', 'admin', 'creators', 'opengraph-image', 'plugins', 'ports', 'studio']);
 /** The longest text plugin.toml gives a listing, and the longest name and link. */
 export const TEXT_MAX = 256;
 export const NAME_MAX = 100;
@@ -374,7 +382,7 @@ const chars = (s: string) => [...s].length;
 export function draftProblems(d: Draft, categories: string[], taken: string[] = []): DraftProblem[] {
 	const out: DraftProblem[] = [];
 	if (!d.id) out.push({ field: 'id', kind: 'required' });
-	else if (!PLUGIN_ID.test(d.id)) out.push({ field: 'id', kind: 'format' });
+	else if (!PLUGIN_ID.test(d.id) || RESERVED_IDS.has(d.id)) out.push({ field: 'id', kind: 'format' });
 	else if (taken.includes(d.id)) out.push({ field: 'id', kind: 'taken' });
 	if (!d.name.trim()) out.push({ field: 'name', kind: 'required' });
 	else if (chars(d.name) > NAME_MAX) out.push({ field: 'name', kind: 'long', max: NAME_MAX });

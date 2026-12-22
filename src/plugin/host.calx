@@ -662,6 +662,18 @@ pub interface LentWorlds {
     }
 }
 
+pub enum EntityNbtRead {
+    Missing
+    Empty
+    Value(Tag)
+}
+
+pub interface LentRegionEntities {
+    fn entity(self, raw: u64, region_world: u64) -> EventEntity?
+    fn entity_nbt(self, raw: u64, region_world: u64) -> EntityNbtRead
+    fn in_box(self, dim: usize, region: u32, region_world: u64, box: BlockBox, out: mut List<EntitySnapshot>)
+}
+
 /// What a `mob_ai` call reads of the blocks of its mob's world: the world's level itself, read
 /// where it is while the call runs, which nothing changes until the call returns. So every `sense`
 /// of a tick reads the blocks as they are before any entity moves, and an `act` as they are as its
@@ -687,11 +699,6 @@ pub struct EventEntity {
     pub region: u32
     pub world: u64
     pub owned: bool = false
-}
-
-pub struct RegionEntity {
-    pub target: EventEntity
-    pub nbt: Shared<Tag>? = none
 }
 
 pub struct EventCall {
@@ -1724,7 +1731,7 @@ pub struct Bindings {
     /// Where it's a `sense` call running ahead on a worker, what it reads in place of the services
     /// (CAL-1801).
     pub ahead: AheadCall? = none
-    pub region_entities: Shared<List<RegionEntity>>? = none
+    pub region_entities: dyn LentRegionEntities? = none
     /// The blocks a `mob_ai` call reads, while it runs (CAL-1832).
     pub blocks: dyn MobBlocks? = none
     /// The entity IDs and seeds the call's world lent it, in a call that may spawn entities
@@ -2504,7 +2511,7 @@ pub struct CoreHost {
 }
 
 impl CoreHost {
-    fn storage_files(self, ctx: CtxToken, handle: u64) -> StorageFiles ! i32 {
+    fn current_storage(self, ctx: CtxToken) -> StorageFiles ! i32 {
         if ctx.scope() != SCOPE_STORAGE { fail STATUS_WRONG_PHASE }
         let state = unsafe { state_at(self.state) }
         let grant = state.value.storage.copy()
@@ -2513,7 +2520,13 @@ impl CoreHost {
         if not live { fail STATUS_STALE_CONTEXT }
         let (thread, files) = grant else fail STATUS_STALE_HANDLE
         if thread != unsafe { calcite_storage_thread() } { fail STATUS_WRONG_PHASE }
-        if files.handle == 0 or files.handle != handle { fail STATUS_STALE_HANDLE }
+        if files.handle == 0 { fail STATUS_STALE_HANDLE }
+        return files
+    }
+
+    fn storage_files(self, ctx: CtxToken, handle: u64) -> StorageFiles ! i32 {
+        let files = try self.current_storage(ctx)
+        if files.handle != handle { fail STATUS_STALE_HANDLE }
         return files
     }
 
@@ -3261,10 +3274,10 @@ impl CoreHost {
         return got
     }
 
-    fn region_entities(self) -> (Shared<List<RegionEntity>>, u32, u64) ! i32 {
+    fn region_entities(self) -> (dyn LentRegionEntities, u32, u64) ! i32 {
         let s = unsafe { state_at(self.state) }
         var status = STATUS_UNSUPPORTED
-        var found: (Shared<List<RegionEntity>>, u32, u64)? = none
+        var found: (dyn LentRegionEntities, u32, u64)? = none
         if let b = s.value.bindings {
             if b.subject != none or b.serving or b.mob != none {
                 status = STATUS_WRONG_PHASE
@@ -3282,8 +3295,7 @@ impl CoreHost {
         if region == 0 or world == 0 { fail STATUS_OUT_OF_REGION }
         if not entity.is(HANDLE_ENTITY) { fail STATUS_BAD_HANDLE }
         if entity.generation() == MOB_HANDLE_GENERATION {
-            if let found = entities.value.find(|v| v.target.snapshot.entity == entity.raw) {
-                let target = found.target
+            if let target = entities.entity(entity.raw, world) {
                 if target.region != region or target.world != world { fail STATUS_OUT_OF_REGION }
                 if attacker and target.owned { fail STATUS_BAD_ARGUMENT }
                 return (world, region, 0)
@@ -5592,8 +5604,7 @@ impl HostV1 for CoreHost {
                 return STATUS_OK
             }
             let (entities, region, world) = match self.region_entities() { ok(v) => v, err(e) => return e }
-            let found = entities.value.find(|v| v.target.snapshot.entity == entity.raw) else return STATUS_STALE_HANDLE
-            let target = found.target
+            let target = entities.entity(entity.raw, world) else return STATUS_STALE_HANDLE
             if region == 0 or target.region != region or target.world != world { return STATUS_OUT_OF_REGION }
             out = target.snapshot
             return STATUS_OK
@@ -5681,17 +5692,20 @@ impl HostV1 for CoreHost {
 
     fn entity_nbt_read(mut self, ctx: CtxToken, entity: AbiHandle, out: mut List<u8>) -> i32 {
         let (_, _, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
-        let data = if player != 0 {
+        if player != 0 {
             let online = self.directory() else return STATUS_STALE_HANDLE
             let p = online.value.find(|p| p.info.player == player) else return STATUS_STALE_HANDLE
-            p.nbt.copy()
+            let tag = p.nbt.copy() else return STATUS_UNSUPPORTED
+            if let err(_) = tag.value.write_any(mut out) { return STATUS_INTERNAL }
         } else {
-            let (entities, _, _) = match self.region_entities() { ok(v) => v, err(e) => return e }
-            let target = entities.value.find(|v| v.target.snapshot.entity == entity.raw) else return STATUS_STALE_HANDLE
-            target.nbt.copy()
+            let (entities, _, world) = match self.region_entities() { ok(v) => v, err(e) => return e }
+            let tag = match entities.entity_nbt(entity.raw, world) {
+                EntityNbtRead.Missing => return STATUS_STALE_HANDLE,
+                EntityNbtRead.Empty => return STATUS_UNSUPPORTED,
+                EntityNbtRead.Value(v) => v,
+            }
+            if let err(_) = tag.write_any(mut out) { return STATUS_INTERNAL }
         }
-        let tag = data else return STATUS_UNSUPPORTED
-        if let err(_) = tag.value.write_any(mut out) { return STATUS_INTERNAL }
         return if out.len() > MAX_PAYLOAD { STATUS_BUDGET_EXCEEDED } else { STATUS_OK }
     }
 
@@ -5703,7 +5717,7 @@ impl HostV1 for CoreHost {
 
     fn entities_in_box(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, out: mut List<EntitySnapshot>) -> i32 {
         let provider = self.mob_call()
-        var normal: Shared<List<RegionEntity>>? = none
+        var normal: dyn LentRegionEntities? = none
         let (region, region_world) = if let (_, r, w) = provider { (r, w) } else {
             let (entities, r, w) = match self.region_entities() { ok(v) => v, err(e) => return e }
             normal = some(entities)
@@ -5737,10 +5751,7 @@ impl HostV1 for CoreHost {
                 if v.region == region and in_box(box, v.snapshot.x, v.snapshot.y, v.snapshot.z) { out.push(v.snapshot) }
             }
         } else if let entities = normal {
-            for found in entities.value {
-                let v = found.target
-                if v.region == region and v.world == region_world and in_box(box, v.snapshot.x, v.snapshot.y, v.snapshot.z) { out.push(v.snapshot) }
-            }
+            entities.in_box(dim, region, region_world, box, mut out)
         }
         return STATUS_OK
     }
@@ -8311,6 +8322,16 @@ impl HostV1 for CoreHost {
                 self.storage_file_status(status, files.failure)
             },
             err(status) => status,
+        }
+    }
+
+    fn storage_current_handle(mut self, ctx: CtxToken, out: mut u64) -> i32 {
+        match self.current_storage(ctx) {
+            ok(files) => {
+                out = files.handle
+                return STATUS_OK
+            },
+            err(status) => return status,
         }
     }
 }

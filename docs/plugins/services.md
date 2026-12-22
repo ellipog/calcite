@@ -241,7 +241,7 @@ A recording keeps what the clock decided of each call, and a replay decides each
 
 ## Management RPC methods
 
-A plugin can also add methods to the management server's JSON-RPC API, which its clients call with the management secret. Each is named `plugin:<id>/<name>` after the plugin's ID, so it can't take another plugin's name or vanilla's. Registering one needs the `management_rpc` feature and capability. The capability is never granted on request: the operator grants it by trusting the plugin in `trusted-plugins`, or in `plugins/capabilities.toml`:
+A plugin can also add methods to the management server's JSON-RPC API, which its clients call with the management secret. Each is named `plugin:<id>/<name>` after the plugin's ID, so it can't take another plugin's name or vanilla's. Registering one needs the `management_rpc` feature and capability. With `require-trusted-plugins=true` the capability isn't granted on request: the operator grants it by trusting the plugin in `trusted-plugins`, or in `plugins/capabilities.toml`:
 
 ```toml
 [plugins.clock]

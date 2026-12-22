@@ -32,19 +32,19 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 }
 ```
 
-Anspråket fungerar som under [Leverantörer](providers.md): det kräver behörigheten `providers`, `replace: true` och ett mål som är ett dimensions-id som `minecraft:overworld`, eller `*` för varje dimension. Den högsta prioriteten vinner en dimension, och operatören kan låsa en i `plugins/overrides.toml`.
+Anspråket fungerar som under [Leverantörer](providers.md): det kräver behörigheten `providers` och ett mål som är ett dimensions-id som `minecraft:overworld`, eller `*` för varje dimension. Det kräver också `replace: true`, om det inte omsluter steg. Den högsta prioriteten vinner en dimension, och operatören kan låsa en i `plugins/overrides.toml`. Utan `stages:` täcker anspråket bara steget `terrain`, som fyller blocktillstånden, och kan inte omsluta.
+
+`stages:` väljer vad anspråket täcker, som en mask: `1 << stage` för varje [`WorldgenStage`](api/types.md#worldgenstage), 128 för spawnpositionen, 256 för strukturuppslag, 512 för biomuppslag och 1024 för grundhöjder. `stages: 36` täcker `terrain` och `features`. Utelämna `replace: true` för att omsluta chunkstegen. Med `stages:` registrerar `@override` med `worldgen_claim` i stället för `provider_claim`. `worldgen_claim` misslyckas med `bad_argument` för en tom mask, en okänd bit eller ett mål som inte är `*` eller ett id med namnrymd, med `conflict` när pluginen redan gör anspråk på ett av stegen för målet, och med `wrong_phase` efter laddningen.
 
 ## När den körs {#when-it-runs}
 
-Native leverantörer måste byggas från källkod med SDK:ns arbetartabell och stå i `trusted-source-plugins`, inte `trusted-plugins`. WASM-leverantörer kan köras när Wasmtime och live-terräng är aktiverade. Inspelningar behåller bekräftade terrängresultat; uppspelning läser de resultaten utan att anropa leverantören.
+Native leverantörer måste byggas från källkod av servern, med `compile-source-plugins=true` och id:t i `trusted-source-plugins`, inte `trusted-plugins`. Ett färdigbyggt native bibliotek kan inte generera terräng. En WASM-leverantör behöver ingen av inställningarna. Inspelningar behåller bekräftade terrängresultat; uppspelning läser de resultaten utan att anropa leverantören.
 
 Utan featuren misslyckas `provider_claim` med `unsupported` och pluginen laddas inte. `@override` gör sitt anspråk medan pluginen laddas, oavsett om featuren finns eller inte, så en leverantör som ska vara valfri behöver en egen registrering. Ett sätt är en egen plugin för leverantören. Ett annat behåller en plugin: implementera `Part` för hand, låt dess `part_target` anropa den genererade leverantörens `part_target` bara när `has_feature(FEATURE_WORLDGEN)` är sant, och skicka vidare `part_call` till den.
 
-Ett äldre dimensionsanspråk ersätter bara vanillas `terrain`-steg, som fyller blocktillstånden.
-
 En omslutning av `initial_mobs` kan behålla eller undertrycka vanillas spawning och lägga till entiteter med `worldgen_add_entity`, men kan inte granska eller skriva om vanillas mobbar. Vanillas spawning körs fortfarande efter ljussättningen; leverantörens entiteter använder de vanliga entitets-id:na och seeds. Uppspelning använder det inspelade spawnbeslutet och entiteterna.
 
-Den uttryckliga registreringen `worldgen_claim` använder en stegmask. Ytregler och utgrävning är ett steg, `surface_and_carvers`, så länge ingen plugin gör anspråk på `carvers`. Då tillämpar `surface_and_carvers` bara ytreglerna, och `carvers` körs efter det. En omslutning som bara skickar vidare till vanilla måste lämna chunken oförändrad jämfört med vanilla.
+I stegmasken utgör ytregler och utgrävning ett steg, `surface_and_carvers`, så länge ingen plugin gör anspråk på `carvers`. Annars tillämpar `surface_and_carvers` bara ytreglerna, och `carvers` körs efter det. En omslutning som bara skickar vidare till vanilla måste lämna chunken oförändrad jämfört med vanilla.
 
 Spawnposition, uppslag av strukturer och biom samt grundhöjder går bara att ersätta. En omslutningsmask som innehåller någon av dem returnerar `bad_argument`.
 
@@ -120,7 +120,7 @@ Servern startar inte om pluginen saknas eller om dess `version` eller steg skilj
 
 Chunkar genereras i valfri ordning på flera arbetstrådar. Allt som är större än en chunk, som floder eller eroderade berg, måste bli likadant oavsett vilken chunk som frågar först. Räkna ut det för ett fast område från seeden och områdets position, och dela det med `worldgen_cache_put`. Cachen finns bara för hastigheten. Ett värde kan försvinna när som helst, och två arbetstrådar kan räkna ut samma värde samtidigt, så lika nycklar måste alltid ge lika byte.
 
-Ett steg får 500 ms, och chunken som fyller cachen kan behöva mer. Höj `worldgen-budget-ms` för pluginen i [`plugins/capabilities.toml`](capabilities-and-budgets.md): fem anrop som får slut på tid inom en minut stänger av pluginen, och en värld vars generator är avstängd skapar inga nya chunkar. Ett WASM-bygge får dessutom bara 2 miljoner instruktioner per millisekund av budgeten, och tung kod kan göra slut på dem flera gånger snabbare.
+Ett steg får 500 ms, och chunken som fyller cachen kan behöva mer. Höj `worldgen-budget-ms` för pluginen i [`plugins/capabilities.toml`](capabilities-and-budgets.md): som standard stänger fem anrop som får slut på tid inom en minut av pluginen, och en värld vars generator är avstängd skapar inga nya chunkar. Ett WASM-bygge får dessutom bara 2 miljoner instruktioner per millisekund av budgeten, och tung kod kan göra slut på dem flera gånger snabbare.
 
 `features` kan också läsa och ändra de åtta chunkarna runt sin egen. Terrängen och grottorna där är alltid klara, men kanske inte deras egna features. I de andra stegen använder du cachen eller räknar ut grannens del igen.
 
@@ -130,7 +130,7 @@ Modulen [`calcite.noise`](https://github.com/ellipog/calcite/blob/main/plugins/s
 
 `keep_with_chunk(ctx, record)` sparar en `@save(per: Owner.Chunk)`-post medan chunken genereras, från och med `terrain`, och `kept_with_chunk<T>(ctx, chunk_x, chunk_z)` läser den i ett senare steg. När chunken är i världen är den chunkens sparade post, och `T.of(ctx, chunk)` läser den från och med händelsen `chunk_load`. Båda funktionerna finns i `calcite.kit`.
 
-[Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md) (på engelska) är en generator för hela Overworld som använder allt det här.
+[Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md) (på engelska) är en generator för hela Övervärlden som använder allt det här.
 
 ## Arbetarcache {#worker-cache}
 
@@ -140,9 +140,9 @@ Bygg samma bytes från samma indata. Behåll inte tillstånd i native globaler e
 
 ## Anrop {#calls}
 
-Bara en `WorldgenCtx` har dessa. Anropade genom ABI:t från ett annat omfång misslyckas de med `wrong_scope`. I ett världsgenereringsanrop som inte är ett chunksteg, som åtgärden `spawn_position` eller en chunklagringsåtgärd när värden gör de anropen, misslyckas chunkstegsanropen med `wrong_phase`.
+Bara en `WorldgenCtx` har dessa. Anropade genom ABI:t från ett annat omfång misslyckas de med `wrong_scope`. I ett världsgenereringsanrop som inte är ett chunksteg, som åtgärden `spawn_position`, misslyckas chunkstegsanropen med `wrong_phase`.
 
-| Anrop | Returnerar | Misslyckas med |
+| Anrop | Returnerar | Regler och fel |
 | --- | --- | --- |
 | `worldgen_stage()` | En `StageInfo`: världens handtag, dimensionstypen, `chunk_x`, `chunk_z`, världens `min_y` och `height`, och `stage`. | |
 | `worldgen_seed()` | En `u64`-seed gjord av världens seed, pluginens id, chunken och steget, densamma varje gång chunken genereras. | |

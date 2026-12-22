@@ -28,6 +28,9 @@ pub struct EntityRegions {
     pub streams: Map<u32, TapedRandom> = Map<u32, TapedRandom>()
     pub mob_width: usize = 0
     pub mob_views: usize = 0
+    initialized: bool = false
+    prev_live_len: usize = 0
+    removed_since_migrate: usize = 0
 }
 
 fn fork(seed: i64, id: u32) -> TapedRandom {
@@ -78,17 +81,22 @@ impl EntityRegions {
     }
 
     // Keep player order, but refresh only the players this owner can observe
-    // directly. A remote player killed during this phase is still in the cut.
-    pub fn followers(self, k: usize, now: List<Follower>) -> List<Follower> {
+    // directly. A remote player killed during this phase is still in the cut. Tells `list`, which
+    // keeps their places in it, whether one of this owner's has left or come since (CAL-2682).
+    pub fn followers(self, k: usize, now: List<Follower>, list: mut Entities) -> List<Follower> {
         var out = List<Follower>()
+        var moved = false
         for p in self.players {
             if self.homes.get(p.id) == some(k) {
+                var found = false
                 for live in now {
                     if live.id == p.id {
                         out.push(live.copy())
+                        found = true
                         break
                     }
                 }
+                moved = moved or not found
             } else {
                 out.push(p.copy())
             }
@@ -96,14 +104,86 @@ impl EntityRegions {
         for live in now {
             if (self.homes.get(live.id) ?? 0) == k and not self.players.any(|p| p.id == live.id) {
                 out.push(live.copy())
+                moved = true
             }
         }
+        list.new_owner_players(k, moved)
         return out
     }
 
     /// Rebuild from the new claims even if no region split or merged. A teleport can
     /// change the owner without changing a single ticket.
     pub fn barrier(mut self, d: usize, layout: Layout, owners: Owners, list: mut Entities) {
+        var new_ids: List<u32> = [GLOBAL]
+        for r in layout.regions {
+            if r.dim == d {
+                new_ids.push(r.id)
+            }
+        }
+        if self.initialized and new_ids == self.ids {
+            var new_homes = Map<i32, usize>()
+            var slot_k: usize = 1
+            for r in layout.regions {
+                if r.dim == d {
+                    for player in r.players {
+                        new_homes.insert(player, slot_k)
+                    }
+                    slot_k += 1
+                }
+            }
+            let live = list.ids()
+            var can_skip = true
+            var new_seen: usize = 0
+            var path = List<i32>()
+            for id in live {
+                if not self.homes.contains(id) {
+                    new_seen += 1
+                }
+                if not new_homes.contains(id) {
+                    path.clear()
+                    var at = id
+                    var hk: usize = 0
+                    loop {
+                        if let known = new_homes.get(at) {
+                            hk = known
+                            break
+                        }
+                        let ((x, z), link) = list.entity_chunk_and_link(at) else break
+                        hk = self.slot(owners.of(d, x, z))
+                        new_homes.insert(at, hk)
+                        path.push(at)
+                        if let next = link {
+                            at = next
+                        } else {
+                            break
+                        }
+                    }
+                    for member in path {
+                        new_homes.insert(member, hk)
+                    }
+                }
+                let hk = new_homes.get(id) ?? 0
+                if list.owner_slot(id) != some(hk) {
+                    can_skip = false
+                }
+            }
+            let removed_seen = if self.prev_live_len + new_seen > live.len() {
+                self.prev_live_len + new_seen - live.len()
+            } else {
+                0
+            }
+            self.removed_since_migrate += removed_seen
+            self.prev_live_len = live.len()
+            self.homes = new_homes
+            if can_skip and not (self.removed_since_migrate > 16 and self.removed_since_migrate > live.len()) {
+                self.start_counts(d)
+                return
+            }
+            list.migrate(self.homes, self.ids.len())
+            self.removed_since_migrate = 0
+            self.start_counts(d)
+            return
+        }
         self.ids = [GLOBAL]
         self.slots.clear()
         self.homes.clear()
@@ -133,6 +213,9 @@ impl EntityRegions {
         self.spawn_seeds = retained_seeds
         self.assign(d, owners, mut list, false)
         list.migrate(self.homes, self.ids.len())
+        self.initialized = true
+        self.prev_live_len = list.len()
+        self.removed_since_migrate = 0
         self.start_counts(d)
     }
 
@@ -144,19 +227,24 @@ impl EntityRegions {
     // barrier. Re-resolve their links, not the positions of resident roots:
     // a plain teleport still hands off only at the next barrier.
     pub fn reconcile(mut self, d: usize, owners: Owners, list: mut Entities) {
-        for id in list.ids() {
-            if list.vehicle_of(id) != none or list.leash_holder_of(id) != none {
-                _ = self.homes.remove(id)
-            }
+        let todo = list.reconcile_unhomed(mut self.homes)
+        if not todo.is_empty() {
+            self.assign_ids(d, owners, mut list, todo, true)
         }
-        self.admit(d, owners, mut list)
     }
 
     /// Follow mounts and leads to their root, including a player holder. Memoize
     /// whole paths. A cycle in saved data stays together at its first member.
     fn assign(mut self, d: usize, owners: Owners, list: mut Entities, incoming: bool) {
+        let todo = list.unhomed_ids(self.homes)
+        if not todo.is_empty() {
+            self.assign_ids(d, owners, mut list, todo, incoming)
+        }
+    }
+
+    fn assign_ids(mut self, d: usize, owners: Owners, list: mut Entities, todo: List<i32>, incoming: bool) {
         var path = List<i32>()
-        for id in list.ids() {
+        for id in todo {
             if self.homes.contains(id) {
                 continue
             }
@@ -168,15 +256,13 @@ impl EntityRegions {
                     k = known
                     break
                 }
-                let (x, z) = list.entity_chunk(at) else break
+                let ((x, z), link) = list.entity_chunk_and_link(at) else break
                 k = self.slot(owners.of(d, x, z))
                 // A provisional home also breaks cycles without a quadratic path scan.
                 self.homes.insert(at, k)
                 path.push(at)
-                if let vehicle = list.vehicle_of(at) {
-                    at = vehicle
-                } else if let holder = list.leash_holder_of(at) {
-                    at = holder
+                if let next = link {
+                    at = next
                 } else {
                     break
                 }

@@ -21,7 +21,9 @@
 ///   `crash-reports/plugin-<time>-<id>.txt` in vanilla's crash report's layout.
 /// - **Auto-disable.** `plugin-fault-limit` faults (5) within `plugin-fault-window-seconds` (60)
 ///   disable the plugin: its heap is freed and it's called no more. The caller tells the
-///   terminal, the log and the operators in chat, from the `Fault` it gets back.
+///   terminal, the log and the operators in chat, from the `Fault` it gets back. A limit of 0 never
+///   disables it. Past the first few faults in a window, such a plugin's are only counted, and a line
+///   a window says how many there were, so it can't fill the log or `crash-reports/`.
 /// - **Attribution.** Each call runs under the context frame `plugin:<id>:<handler>`, so a hard
 ///   crash in a trusted native plugin, which nothing can contain, names the plugin in its crash
 ///   report and `/quarantine` keeps it from loading again (`server.crash.culprit_of`).
@@ -54,6 +56,11 @@ pub const LOAD_BUDGET_MS: i32 = 5000
 pub const DEFAULT_FAULT_LIMIT: i32 = 5
 /// `plugin-fault-window-seconds`'s default.
 pub const DEFAULT_FAULT_WINDOW_SECONDS: i32 = 60
+/// How many faults within the window a plugin that's never disabled gets a line and a report for.
+/// Those past them are counted (`Fault.held`).
+pub const FAULTS_LOGGED: usize = 5
+/// The most faults the window of a plugin that's never disabled holds, the highest limit there is.
+pub const FAULTS_KEPT: usize = 1000
 /// The parts a plugin's budget for clients splits into in a tick: one client's calls get one
 /// part, a quarter, at most.
 pub const CLIENT_SHARES: u64 = 4
@@ -97,6 +104,18 @@ pub fn clock_past(ns: u64) -> bool {
 pub fn backstop_ns(limit_ns: u64) -> u64 {
     let budgets = if limit_ns > u64.MAX / BACKSTOP_BUDGETS { u64.MAX } else { limit_ns * BACKSTOP_BUDGETS }
     return if budgets < BACKSTOP_MIN_NS { BACKSTOP_MIN_NS } else { budgets }
+}
+
+/// The least wall time a translator frame may take before it's over whatever its CPU time. Each
+/// frame over its budget disconnects a player, so one that only waited for a busy machine to run
+/// it gets more room than a tick's calls. A translator that hangs is still stopped.
+pub const FRAME_BACKSTOP_NS: u64 = 1000000000
+
+/// `backstop_ns` for a call on `budget`.
+fn backstop_of(budget: Budget, limit_ns: u64) -> u64 {
+    let ns = backstop_ns(limit_ns)
+    let frame = budget == Budget.Frame or budget == Budget.InboundFrame
+    return if frame and ns < FRAME_BACKSTOP_NS { FRAME_BACKSTOP_NS } else { ns }
 }
 
 /// Which budget a call runs on.
@@ -176,10 +195,20 @@ pub struct Fault {
     pub report: String?
     /// The faults within the window, this one included.
     pub count: usize
+    /// How many of them disable the plugin, 0 for never.
+    pub limit: usize
     /// Whether this fault disabled the plugin.
     pub disabled: bool
     /// The owner will emit this notice when its open terrain batch closes.
     pub deferred: bool = false
+}
+
+impl Fault {
+    /// Whether it's only counted, with no line or report of its own: past the first few in the window
+    /// of a plugin that nothing disables.
+    pub fn held(self) -> bool {
+        return self.limit == 0 and self.count > FAULTS_LOGGED
+    }
 }
 
 pub struct WasmTiming {
@@ -230,9 +259,9 @@ pub struct FaultWindow {
 }
 
 impl FaultWindow {
-    /// `limit` faults within `seconds`.
+    /// `limit` faults within `seconds`, or 0 to count them and never disable the plugin.
     pub fn new(limit: i32, seconds: i32) -> FaultWindow {
-        let l = if limit < 1 { 1 } else { limit }
+        let l = if limit < 0 { 0 } else { limit }
         let s = if seconds < 1 { 1 } else { seconds }
         return FaultWindow { limit: usize.wrap(l), window_ns: u64.wrap(s) * 1000000000 }
     }
@@ -241,8 +270,14 @@ impl FaultWindow {
     /// the window, this one included.
     pub fn record(mut self, now: u64) -> usize {
         self.expire(now)
+        if self.times.len() >= self.most() { _ = self.times.pop_first() }
         self.times.push_last(now)
         return self.times.len()
+    }
+
+    // The most faults it holds: a disabled plugin has no more.
+    fn most(self) -> usize {
+        return if self.limit == 0 { FAULTS_KEPT } else { self.limit }
     }
 
     fn expire(mut self, now: u64) {
@@ -256,7 +291,7 @@ impl FaultWindow {
 
     /// Whether `count` faults disable the plugin.
     pub fn trips(self, count: usize) -> bool {
-        return count >= self.limit
+        return self.limit != 0 and count >= self.limit
     }
 }
 
@@ -324,6 +359,9 @@ struct StageState {
     disabled: bool = false
     invocation: u64 = 0
     window: FaultWindow
+    // The faults of workers that count only once their batch settles, recording or replaying, so
+    // that a plugin that's never disabled gets no more than a few reports a window for them.
+    unsettled: FaultWindow
     fault_time_ns: u64? = none
     tripped: bool = false
     totals: StageTotals = StageTotals {}
@@ -396,6 +434,16 @@ impl StageAccount {
         let defer_notice = trip and not worker and state.batches != 0
         self.put(state)
         return (count, trip, defer_notice)
+    }
+
+    // Whether a worker's fault that has no count until its batch settles gets a report
+    // (`Guard.unsettled`): the first few in the window do.
+    fn reports_unsettled(self) -> bool {
+        var state = self.take()
+        let now = state.fault_time_ns ?? unsafe { Instant.now() }.nanos_since(self.epoch)
+        let count = state.unsettled.record(now)
+        self.put(state)
+        return count <= FAULTS_LOGGED
     }
 
     fn latch_trip(self) {
@@ -658,6 +706,13 @@ pub struct Guard {
     pub reports: String = REPORTS_DIR
     pub reports_out: Shared<ReportQueue>? = none
     pub defer_report: bool = false
+    /// What says which of its faults get a report, for a chunk worker's guard whose faults have no
+    /// count until their batch settles, of a plugin that's never disabled.
+    pub unsettled: StageAccount? = none
+    // Of its faults, how many have a line of their own or were in a number `take_untold` gave.
+    told: u64 = 0
+    // The tick since which it has had faults the log hasn't told of, none where it has told of all.
+    untold_since: u64? = none
     pending_report: FaultReport? = none
     pub deadline_watch: Shared<DeadlineWatch>? = none
     pub native_timing: NativeTiming? = none
@@ -1167,7 +1222,7 @@ impl Guard {
     pub fn share_stages(mut self) -> StageAccount {
         if let stages = self.stages { return stages.copy() }
         let account = StageAccount { state: Shared(Receiver<StageState>()), epoch: self.epoch }
-        account.put(StageState { window: self.window.copy() })
+        account.put(StageState { window: self.window.copy(), unsettled: FaultWindow { limit: self.window.limit, window_ns: self.window.window_ns } })
         self.stages = some(account.copy())
         return account
     }
@@ -1258,8 +1313,9 @@ impl Guard {
             window.expire(self.input_ns ?? 0)
         }
         let before = window.times.len()
-        let allowed = if closed { 0usize } else { window.limit - before }
-        if u64(stage.records) != stage.faults.min(u64(allowed)) { return false }
+        let never = window.limit == 0
+        let allowed = if closed { 0u64 } else if never { stage.faults } else { u64(window.limit - before) }
+        if u64(stage.records) != stage.faults.min(allowed) { return false }
         var left = stage.faults.min(u64(MAX_STAGE_REPORTS))
         var counted = 0usize
         for report in stage.reports {
@@ -1268,8 +1324,8 @@ impl Guard {
                 left -= 1
                 let previous = counted
                 counted = if left == 0 { stage.records } else { (counted + 1).min(stage.records) }
-                let trips = counted > previous and before + counted == window.limit
-                if fault.count != before + counted or fault.disabled != trips { return false }
+                let trips = not never and counted > previous and before + counted == window.limit
+                if fault.count != (before + counted).min(window.most()) or fault.disabled != trips { return false }
             }
         }
         return left == 0
@@ -1289,7 +1345,8 @@ impl Guard {
         self.stages_ran.value.add(settled.calls, settled.nanos, settled.hits, settled.faults)
         if settled.records != 0 {
             let now = self.input_ns ?? 0
-            for _ in 0usize..settled.records {
+            // They're all at one time, so past what the window holds they change nothing.
+            for _ in 0usize..settled.records.min(self.window.most()) {
                 _ = self.window.record(now)
             }
         }
@@ -1586,7 +1643,7 @@ impl Guard {
     /// have left of theirs (CAL-1967), and on `Budget.Outbound` what its tick's calls have left
     /// (CAL-2072).
     pub fn backstop_left_ns(self, budget: Budget) -> u64 {
-        if budget != Budget.Tick and budget != Budget.Outbound { return backstop_ns(self.left_ns(budget)) }
+        if budget != Budget.Tick and budget != Budget.Outbound { return backstop_of(budget, self.left_ns(budget)) }
         let all = backstop_ns(u64.wrap(self.budgets.tick_ms) * 1000000)
         let wall = if budget == Budget.Tick { self.tick_wall_ns } else { self.outbound_wall_ns }
         return if wall >= all { 0 } else { all - wall }
@@ -2012,7 +2069,7 @@ impl Guard {
         let limit = if shared { i64(self.budgets.tick_ms) } else { ms }
         let limit_ns = u64.wrap(limit) * 1000000
         let wall = if budget == Budget.Tick { self.tick_wall_ns } else if budget == Budget.Outbound { self.outbound_wall_ns } else { ns }
-        let backstop = backstop_ns(limit_ns)
+        let backstop = backstop_of(budget, limit_ns)
         let held = wall > backstop
         let over = spent > limit_ns or held
         let natural = if cutoff { CLOCK_CUTOFF } else if epoch { CLOCK_EPOCH } else if stopped_at != -1 or late_fuel { CLOCK_OVER } else { match stop {
@@ -2041,7 +2098,12 @@ impl Guard {
         var out = if verdict == CLOCK_CUTOFF {
             Outcome { status: none, fault: none, micros: micros }
         } else if verdict == CLOCK_OVER {
-            let message = if stopped_at != -1 or (if let Stop.OutOfFuel(_) = stop.copy() { true } else { false }) { "ran past its {limit} ms budget" } else if held and spent <= limit_ns { "{f64.nearest(wall) / 1000000.0:.6} ms on the wall clock / {backstop / 1000000} ms" } else { "{f64.nearest(spent) / 1000000.0:.6} ms / {limit} ms" }
+            // A call held up past the backstop says so where the watchdog stopped it too, not that
+            // it spent a budget it had most of left.
+            let stopped = stopped_at != -1 or (if let Stop.OutOfFuel(_) = stop.copy() { true } else { false })
+            let used = f64.nearest(spent) / 1000000.0
+            let passed = f64.nearest(wall) / 1000000.0
+            let message = if held and spent <= limit_ns { "{passed:.6} ms on the wall clock / {backstop / 1000000} ms, {used:.6} ms on the CPU" } else if stopped { "ran past its {limit} ms budget: {used:.6} ms on the CPU, {passed:.6} ms on the wall clock" } else { "{used:.6} ms / {limit} ms" }
             let fault = self.fault(handler, FaultKind.OverBudget, message, micros, none)
             Outcome { status: some(status), fault: some(fault), micros: micros }
         } else if verdict == CLOCK_EPOCH {
@@ -2101,8 +2163,34 @@ impl Guard {
         return self.pending_report.take()
     }
 
+    /// Counts `f`, a fault of its own or of a worker's settled on it, as told where it gets a line.
+    pub fn count_told(mut self, f: Fault) {
+        if not f.held() { self.told += 1 }
+    }
+
+    /// How many faults the log hasn't told of, of a plugin that's never disabled, or none. They
+    /// count as told from here on.
+    pub fn take_untold(mut self) -> u64? {
+        self.untold_since = none
+        if self.window.limit != 0 or self.faults <= self.told { return none }
+        let untold = self.faults - self.told
+        self.told = self.faults
+        return some(untold)
+    }
+
+    /// `take_untold` once `window` ticks have gone by since there were any. Called each `tick`.
+    pub fn due_untold(mut self, tick: u64, window: u64) -> u64? {
+        if self.window.limit != 0 or self.faults <= self.told { return none }
+        let since = self.untold_since else {
+            self.untold_since = some(tick)
+            return none
+        }
+        return if tick.wrapping_sub(since) < window { none } else { self.take_untold() }
+    }
+
     pub fn publish_report(self, fault: mut Fault, pending: own FaultReport?) {
         if let data = pending {
+            if fault.held() { return }
             var report = data
             report.count = fault.count
             report.disabled = fault.disabled or fault.deferred
@@ -2147,7 +2235,9 @@ impl Guard {
             if let stages = self.stages { stages.close() }
         }
         var report: String? = none
-        if kind != FaultKind.Failed {
+        var fault = Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message.copy(), micros: micros, report: none, count: count, limit: self.window.limit, disabled: disabled, deferred: deferred }
+        self.count_told(fault)
+        if kind != FaultKind.Failed and not fault.held() and (self.unsettled == none or self.unsettled!.reports_unsettled()) {
             let data = FaultReport { id: self.id.copy(), handler: handler.copy(), kind: kind, message: message.copy(), micros: micros, count: count, disabled: trip, panic: p.copy(), now: unsafe { Timestamp.now() } }
             if self.defer_report {
                 self.pending_report = some(data)
@@ -2157,7 +2247,7 @@ impl Guard {
                 report = write_report_in(self.reports, data)
             }
         }
-        let fault = Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message, micros: micros, report: report, count: count, disabled: disabled, deferred: deferred }
+        fault.report = report
         if deferred { self.deferred_notice = some(fault.copy()) }
         return fault
     }
@@ -2209,6 +2299,74 @@ fn make_test_frame_call(conn: u64, cell: u64, seen: u64, kind: u32, dir: u32, sw
         invoke: test_frame_invoke,
         swap: some(swap ?? test_swap_cell),
     }
+}
+
+@test
+fn a_limit_of_zero_counts_and_never_disables() {
+    let second: u64 = 1000000000
+    var w = FaultWindow.new(0, 60)
+    for i in 0u64..5000 { assert(not w.trips(w.record(i * 1000))) }
+    assert(w.times.len() == FAULTS_KEPT)
+    assert(w.record(100 * second) == 1)
+    var g = Guard.new(String("translator"), Budgets {}, 0, 60)!
+    g.defer_report = true
+    for i in 1usize..12 {
+        let out = g.run(String("event:test"), Budget.Tick, true, || -1i32)
+        let failed = out.fault!
+        assert(failed.count == i and failed.limit == 0 and failed.held() == (i > FAULTS_LOGGED) and not failed.disabled)
+    }
+    assert(not g.disabled and g.faults == 11)
+    // Only one with a line of its own gets a report.
+    assert(g.fault(String("event:test"), FaultKind.Panicked, String("boom"), 1, none).held() and g.take_report() == none)
+    var limited = Guard.new(String("translator"), Budgets {}, 1000, 60)!
+    for _ in 0..999 { assert(not limited.bad_answer(String("event:test"), String("odd")).held()) }
+    assert(not limited.disabled and limited.bad_answer(String("event:test"), String("odd")).disabled and limited.disabled)
+}
+
+fn odd(g: mut Guard) -> Fault {
+    return g.bad_answer(String("event:test"), String("odd"))
+}
+
+@test
+fn untold_faults_are_counted_once() {
+    let second: u64 = 1000000000
+    var g = Guard.new(String("translator"), Budgets {}, 0, 60)!
+    g.defer_report = true
+    g.input_time(0)
+    for _ in 0..8 { _ = odd(mut g) }
+    assert(g.due_untold(1, 1200) == none and g.due_untold(1200, 1200) == none)
+    // The window is over, so this one has a line of its own and isn't one of the others.
+    g.input_time(100 * second)
+    assert(not odd(mut g).held())
+    assert(g.due_untold(1201, 1200) == some(3u64))
+    assert(g.due_untold(5000, 1200) == none and g.take_untold() == none)
+    // One that goes before the window is over has them told of too.
+    for _ in 0..6 { _ = odd(mut g) }
+    assert(g.due_untold(5001, 1200) == none and g.take_untold() == some(2u64) and g.take_untold() == none)
+}
+
+// Whether a chunk's call that faults gets a report, on a guard of its own that gives the fault no
+// count yet.
+fn unsettled_report(account: StageAccount) -> bool {
+    var worker = Guard.new(String("terrain"), Budgets {}, 0, 60, native: false)!
+    worker.as_worker()
+    worker.unsettled = some(account.copy())
+    worker.input_time(0)
+    worker.defer_report = true
+    assert(worker.fault(String("worldgen.stage"), FaultKind.Panicked, String("boom"), 1, none).count == 0)
+    return worker.take_report() != none
+}
+
+@test
+fn unsettled_worker_faults_get_a_few_reports() {
+    var owner = Guard.new(String("terrain"), Budgets {}, 0, 60, native: false)!
+    let account = owner.share_stages()
+    account.set_fault_time_for_test(0)
+    var reports = 0usize
+    for _ in 0..12 { if unsettled_report(account) { reports += 1 } }
+    assert(reports == FAULTS_LOGGED, "{reports} reports")
+    account.set_fault_time_for_test(60000000000)
+    assert(unsettled_report(account), "the next window has reports of its own")
 }
 
 @test
@@ -2410,7 +2568,6 @@ fn translator_default_is_separate_from_tick_work() {
     assert(g.call_ms(Budget.Tick) == 10 and g.call_ms(Budget.Packet) == 10)
     assert(g.call_ms(Budget.Outbound) == 10 and g.call_ms(Budget.Client) == 10)
     assert(g.call_ms(Budget.Frame) == 20 and g.call_ms(Budget.InboundFrame) == 20)
-    assert(g.backstop_left_ns(Budget.Frame) == 80000000)
     let frame_ms = g.call_ms(Budget.Frame)
     let frame = g.settle(String("net"), Budget.Frame, true, frame_ms, some(0), none, 15000000)
     assert(frame.fault == none and g.call_ms(Budget.Tick) == 10)
@@ -2420,6 +2577,45 @@ fn translator_default_is_separate_from_tick_work() {
     let late_ms = g.call_ms(Budget.InboundFrame)
     let late = g.settle(String("net"), Budget.InboundFrame, true, late_ms, some(0), none, 21000000)
     assert(late.fault != none)
+}
+
+@test
+fn a_stopped_call_names_the_limit_it_hit() {
+    var g = Guard.new(String("stopped"), Budgets {}, 5, 60, native: false)!
+    g.defer_report = true
+    // Held up for 62 ms while it used next to no CPU time.
+    let start = g.begin_call(Budget.Packet)
+    let held = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.Stopped), 62000000, some(start), 7)
+    let waited = held.fault!.message.copy()
+    assert(waited.starts_with("62.000000 ms on the wall clock / 50 ms, ") and waited.ends_with(" ms on the CPU"), "held up: {waited}")
+    // With no start, all of its time counts as CPU time.
+    let slow = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.Stopped), 11500000, none, 7)
+    let worked = slow.fault!.message.copy()
+    assert(worked == "ran past its 10 ms budget: 11.500000 ms on the CPU, 11.500000 ms on the wall clock", "over its budget: {worked}")
+}
+
+@test
+fn a_translator_frame_that_only_waited_is_no_fault() {
+    var g = Guard.new(String("waiting"), Budgets {}, 5, 60, native: false)!
+    g.defer_report = true
+    for budget in [Budget.Frame, Budget.InboundFrame] {
+        assert(g.backstop_left_ns(budget) == FRAME_BACKSTOP_NS)
+        // Each is settled a moment after it began, so it used next to no CPU time.
+        var start = g.begin_call(budget)
+        let waited = g.settle(String("net"), budget, true, 20, some(0), none, 250000000, some(start))
+        assert(waited.fault == none, "a frame that waited 250 ms to run")
+        start = g.begin_call(budget)
+        let hung = g.settle(String("net"), budget, true, 20, some(0), none, FRAME_BACKSTOP_NS + 1000000, some(start))
+        assert(hung.fault != none, "a frame that hung for over a second")
+        let slow = g.settle(String("net"), budget, true, 20, some(0), none, 21000000)
+        assert(slow.fault != none, "a frame that worked for 21 ms")
+    }
+    // Other calls keep theirs, and a longer frame budget still gives four times itself.
+    let began = g.begin_call(Budget.Packet)
+    let packet = g.settle(String("net"), Budget.Packet, true, 10, some(0), none, 60000000, some(began))
+    assert(packet.fault != none and g.backstop_left_ns(Budget.Packet) == BACKSTOP_MIN_NS)
+    let long = Guard.new(String("long"), Budgets { frame_ms: some(300) }, 5, 60, native: false)!
+    assert(long.backstop_left_ns(Budget.Frame) == 1200000000)
 }
 
 @test

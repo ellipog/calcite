@@ -26,10 +26,13 @@
 /// their budgets, faults, reports and auto-disable go through the same `Guard`.
 module plugin.loader
 
+import chat.component.{Component}
+import chat.language.{Language}
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
+import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
 import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_PLAYER_CHAT, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
@@ -40,9 +43,10 @@ import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
 import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE}
 import plugin.service_host.{Broadcast, LiveInputs, ServiceHost, ServiceUndo, Snapshot}
-import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
+import plugin.services.{Delivery, Firing, Follows, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, Scheduler, Target}
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_COMMAND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
+import plugin.text.{component_bytes}
 import plugin.storage.{Owner, SessionRecord}
 import plugin.storage_instance.{StorageFactory, StorageRunner}
 import server.saving.{Save, Saving}
@@ -119,7 +123,7 @@ import server.i18n.{Locale}
 import server.link.{Link}
 import server.world_opens.{OpenRequest}
 import std.env.{os}
-import std.fs.{FileLock, kind as file_kind, list, read_text}
+import std.fs.{FileLock, kind as file_kind, list, make_dir_all, read_text, remove_dir_all, temp_dir, write}
 import std.panic.{Panic, isolate, pop_context}
 import std.path.{join}
 import std.plugin.{Stop, memory}
@@ -388,6 +392,9 @@ pub enum Notice {
     Log(String, u32, String)
     /// A fault in a plugin's call.
     Faulted(Fault)
+    /// How many more faults a plugin that's never disabled had in the window, past those with lines of
+    /// their own.
+    MoreFaults(String, u64)
     /// A protection handler was disabled. Its checks now refuse every break.
     MiningBlocked(String)
     /// Deferred work ran after the server started listening: its name and microseconds.
@@ -696,6 +703,7 @@ fn ahead_bindings(b: own Bindings, clock: AheadCall) -> Bindings {
     out.router = none
     out.voter = none
     out.event = none
+    out.region_entities = none
     out.service_clock = 0
     out.nest = 0
     out.clocks = 0
@@ -1506,6 +1514,7 @@ fn read_settled(r: mut Reader, plugins: List<Plugin>) -> List<SettledTerrain> ! 
             fail settled_damaged("no terrain provider of plugin {id} was selected at {plugin}")
         }
         let limit = plugins[plugin].guard.fault_limit()
+        let most = if limit == 0 { usize.wrap(i32.MAX) } else { limit }
         var stage = StageSettled {}
         stage.calls = try read_unsigned(mut r)
         stage.faults = try read_unsigned(mut r)
@@ -1520,7 +1529,7 @@ fn read_settled(r: mut Reader, plugins: List<Plugin>) -> List<SettledTerrain> ! 
         if stage.nanos < minimum or (stage.calls <= u64.MAX / 999 and stage.nanos - minimum > stage.calls * 999) {
             fail settled_damaged("plugin {id}'s timings don't add up")
         }
-        stage.records = try read_number(mut r, limit)
+        stage.records = try read_number(mut r, most)
         if (stage.calls == 0 and (not (stage.heap_unavailable or stage.owner_trip) or stage.nanos != 0)) or u64(stage.records) > stage.faults or stage.hits > stage.faults or stage.faults > stage.calls {
             fail settled_damaged("plugin {id}'s counts don't add up")
         }
@@ -1576,12 +1585,12 @@ fn read_settled(r: mut Reader, plugins: List<Plugin>) -> List<SettledTerrain> ! 
                     if kind == FaultKind.Failed { fail settled_damaged("a failed status has a crash report") }
                     report = some(try r.raw_string(MAX_SETTLED_TEXT))
                 }
-                let count = try read_number(mut r, limit)
+                let count = try read_number(mut r, most)
                 let disabled = try read_flag(mut r)
-                if disabled and (count != limit or stage.records == 0) {
+                if disabled and (limit == 0 or count != limit or stage.records == 0) {
                     fail settled_damaged("plugin {id} disabled without reaching its fault limit")
                 }
-                fault = some(Fault { plugin: owner, handler: handler, kind: kind, message: message, micros: micros, report: report, count: count, disabled: disabled })
+                fault = some(Fault { plugin: owner, handler: handler, kind: kind, message: message, micros: micros, report: report, count: count, limit: limit, disabled: disabled })
             } else if logs.is_empty() {
                 fail settled_damaged("empty report for {id}")
             }
@@ -1655,7 +1664,7 @@ impl Plugin {
         return some(TerrainSlot {
             account: self.guard.share_stages(), claim: claim, id: self.manifest.id.copy(), runner: runner, terrain_inputs: settings.terrain_inputs,
             features: features, granted: self.granted, budgets: self.guard.budgets,
-            limit: settings.fault_limit, seconds: settings.fault_window_seconds, reports: self.guard.reports.copy(),
+            limit: i32.wrap(self.guard.fault_limit()), seconds: settings.fault_window_seconds, reports: self.guard.reports.copy(),
             reports_out: self.guard.reports_out.copy(),
             deadline_watch: self.guard.deadline_watch.copy(),
             vanilla: b.vanilla, items: b.items, states: b.states, custom: b.custom, worlds: b.worlds, plugin: b.plugin, info: info, seed: seed, targets: targets,
@@ -1841,6 +1850,7 @@ impl TerrainSlot {
         guard.reports = self.reports.copy()
         guard.reports_out = self.reports_out.copy()
         guard.deadline_watch = self.deadline_watch.copy()
+        if self.terrain_inputs and self.limit == 0 { guard.unsettled = some(self.account.copy()) }
         match self.runner {
             StageRunner.Native(scope, _) => guard.use_worker(scope.copy()),
             StageRunner.Wasm(_) => guard.as_worker(),
@@ -3378,6 +3388,165 @@ fn chunk_event_handles_after_restart() {
     s.value.end_chunk_event()
 }
 
+// A runtime whose plugins do nothing but say what they're called for: a message's channel, or
+// 100 and a task's callback.
+struct MailRuntime {
+    got: Sender<u64>
+}
+
+impl Runtime for MailRuntime {
+    fn name(self) -> String { return String("mail") }
+    fn accepts(self, a: Artifact) -> bool { return a.kind == Kind.Wasm }
+    fn load(mut self, a: Artifact, m: Manifest, granted: u64, budgets: Budgets) -> u64 ! String { return 1 }
+    fn call(mut self, handle: u64, entry: Entry, scope: u32, kind: u32, subject: u64, input: List<u8>, budget_ms: i64) -> i32 ! Stop {
+        if entry != Entry.Call { return 0 }
+        if kind == CALL_KIND_MESSAGE { self.got.send(subject) }
+        if kind == CALL_KIND_TASK { self.got.send(100 + subject) }
+        return 0
+    }
+    fn unload(mut self, handle: u64) {}
+}
+
+fn mail_host(name: str, got: own Sender<u64>) -> PluginHost {
+    let dir = join(temp_dir()!, "calcite-{name}-{unsafe { Timestamp.now() }.unix_ms}")
+    make_dir_all(dir.copy())!
+    write(join(dir.copy(), "mail.wasm"), [0u8, 97, 115, 109])!
+    var host = PluginHost.start(Settings { dir: dir.copy() }, [MailRuntime { got: got }])
+    var tape = LiveInputs {}
+    host.open_services(mut tape)
+    remove_dir_all(dir)!
+    assert(host.plugins.len() == 1 and host.plugins[0].enabled, "the plugin loads")
+    return host
+}
+
+fn letter(channel: u32, size: usize = 0) -> Delivery {
+    var payload = List<u8>()
+    for _ in 0..size { payload.push(0) }
+    let m = Message { plugin: String("mail"), from_plugin: String("mail"), target: Target.Global, channel: channel, payload: payload, flags: 0 }
+    return Delivery { to: Place.Global, from: none, message: m }
+}
+
+fn all_got(rx: mut Receiver<u64>) -> List<u64> {
+    var got = List<u64>()
+    while let c = rx.next() { got.push(c) }
+    return got
+}
+
+@test
+fn a_message_skipped_for_time_comes_the_next_tick() {
+    var rx = Receiver<u64>()
+    var host = mail_host("late-mail", rx.sender())
+    for channel in 1u32..4u32 { host.mail.push_last(letter(channel)) }
+    // The tick's time is up before any is delivered.
+    host.new_tick(1)
+    host.global_services(1, 1, 0, Snapshot {})
+    assert(all_got(mut rx).is_empty(), "none is handed over with no time left")
+    let carried = host.carry_services()!
+    assert(carried.routed.len() == 3, "a hot restart carries {carried.routed.len()} of 3")
+    // One sent since comes after them.
+    host.mail.push_last(letter(4))
+    host.new_tick(1)
+    host.global_services(2, 2, 0, Snapshot {})
+    assert(all_got(mut rx).is_empty(), "nor in a second tick without time")
+    host.new_tick()
+    host.global_services(3, 3, 0, Snapshot {})
+    let got = all_got(mut rx)
+    assert(got == [1u64, 2, 3, 4], "messages delivered once there's time: {got}")
+    host.new_tick()
+    host.global_services(4, 4, 0, Snapshot {})
+    assert(all_got(mut rx).is_empty(), "each comes once")
+}
+
+@test
+fn messages_waiting_for_time_are_bounded() {
+    var rx = Receiver<u64>()
+    var host = mail_host("much-mail", rx.sender())
+    for channel in 0..MAX_RETAINED + 2 { host.mail.push_last(letter(u32.wrap(channel))) }
+    let said = host.notices.len()
+    host.new_tick(1)
+    host.global_services(1, 1, 0, Snapshot {})
+    assert(host.late.len() == MAX_RETAINED and host.services!.value.post.dropped == 2, "the oldest stay")
+    assert(host.notices.len() == said + 1, "the log says so once")
+    host.new_tick()
+    host.global_services(2, 2, 0, Snapshot {})
+    let got = all_got(mut rx)
+    assert(got.len() == MAX_RETAINED and got[0] == 0 and got[MAX_RETAINED - 1] == u64(MAX_RETAINED) - 1, "{got.len()} delivered")
+    for channel in 1u32..4u32 { host.mail.push_last(letter(channel, MAX_RETAINED_BYTES / 2)) }
+    host.new_tick(1)
+    host.global_services(3, 3, 0, Snapshot {})
+    assert(host.late.len() == 2 and host.late_bytes == MAX_RETAINED_BYTES, "{host.late_bytes} bytes wait")
+    host.drop_services(String("mail"))
+    assert(host.late.is_empty() and host.late_bytes == 0, "an unload drops them")
+}
+
+@test
+fn a_task_skipped_for_time_runs_the_next_tick() {
+    var rx = Receiver<u64>()
+    var host = mail_host("late-task", rx.sender())
+    host.new_tick()
+    host.global_services(1, 1, 0, Snapshot {})
+    if let s = mut host.services {
+        let now = s.value.task_tick()
+        // The first and last run once, and the second every 3 ticks.
+        for (callback, period) in [(1u32, 0u32), (2, 3), (3, 0)] {
+            let (status, _) = s.value.scheduler.schedule(String("mail"), Follows.Global, now, 1, period, callback, [])
+            assert(status == STATUS_OK)
+        }
+    }
+    host.new_tick(1)
+    host.global_services(2, 2, 0, Snapshot {})
+    assert(all_got(mut rx).is_empty(), "none runs with no time left")
+    host.new_tick()
+    host.global_services(3, 3, 0, Snapshot {})
+    let late = all_got(mut rx)
+    assert(late == [101u64, 103], "tasks run in the next tick: {late}")
+    for tick in 4i64..6i64 {
+        host.new_tick()
+        host.global_services(tick, tick, 0, Snapshot {})
+    }
+    let after = all_got(mut rx)
+    assert(after == [102u64], "a repeating one waits for its next turn: {after}")
+
+    // A carried repeating task skipped in `world_services` isn't re-queued, while a one-time one is.
+    host.carried_due.push(Firing { plugin: String("mail"), id: 10, follows: Follows.Global, callback: 4, captures: [], order: 10, due: 6, period: 0 })
+    host.carried_due.push(Firing { plugin: String("mail"), id: 11, follows: Follows.Global, callback: 5, captures: [], order: 11, due: 6, period: 3 })
+    host.new_tick(1)
+    host.world_services(Snapshot {})
+    assert(host.carried_due.len() == 1 and host.carried_due[0].callback == 4, "only the one-time carried task stays: {host.carried_due.len()}")
+    host.new_tick()
+    host.world_services(Snapshot {})
+    assert(all_got(mut rx) == [104u64], "carried one-time task runs once there's time")
+
+    // Only pre-entry skips count as out of time: a call that ran, a disabled guard, or a missing backend don't.
+    assert(not host.out_of_time(0, Outcome { status: none, fault: none, micros: 0, ran: true }), "a call that ran isn't a skip")
+    host.plugins[0].guard.disabled = true
+    assert(not host.out_of_time(0, Outcome { status: none, fault: none, micros: 0 }), "a disabled guard isn't out of time")
+    host.plugins[0].guard.disabled = false
+    host.plugins[0].backend = Backend.None
+    assert(not host.out_of_time(0, Outcome { status: none, fault: none, micros: 0 }), "a missing backend isn't out of time")
+}
+
+@test
+fn plugin_text_has_the_servers_language() {
+    var texts = Map<String, String>()
+    texts.insert(String("item.minecraft.stick"), String("Stick"))
+    let language = Language.from_map(texts)
+    let stick = component_bytes(Component.translatable("item.minecraft.stick", []))
+    // Services open before the language is read, as at boot, and after it, as for a first plugin
+    // loaded later.
+    for opened_first in [true, false] {
+        var tape = LiveInputs {}
+        var host = PluginHost.empty()
+        if opened_first { host.open_services(mut tape) }
+        host.bind_language(language.copy())
+        if not opened_first { host.open_services(mut tape) }
+        let s = mut host.services else panic("missing services")
+        var shown = String()
+        assert(s.value.text_plain(CtxToken { raw: 0 }, stick, mut shown) == STATUS_OK)
+        assert(shown == "Stick", "opened first {opened_first}: {shown}")
+    }
+}
+
 @test
 fn no_chunk_epoch_without_plugins() {
     let net = Net.new()!
@@ -3714,6 +3883,8 @@ pub struct PluginHost {
     /// The built-in events an enabled plugin subscribes to (D2315).
     pub hooks: ActiveHooks = ActiveHooks()
     pub bindings: Bindings
+    // The server's language, for the services' `text_plain`, once it's read.
+    language: Language? = none
     pub auth_revision: u64 = 0
     auth_answers: Map<u64, AuthCompletion> = Map<u64, AuthCompletion>()
     /// The client whose packet the events and net calls under way are for, which run on
@@ -3781,6 +3952,10 @@ pub struct PluginHost {
     cpu_mark: Box<[u64; 2]>? = none
     // D50: packet -> global and global -> world can run this tick, region -> region waits.
     mail: Deque<Delivery> = Deque<Delivery>()
+    // Messages this tick had no time left to hand over. The next tick starts with them.
+    late: List<Delivery> = []
+    late_bytes: usize = 0
+    late_full: bool = false
     // The players whose plugin data is loaded, as of the last tick.
     present: Map<Uuid, u64> = Map<Uuid, u64>()
     dimensions: List<(u64, String)> = []
@@ -3834,10 +4009,14 @@ fn paid_travel(change: PlayerChange) -> bool {
 fn seal_safe_event(event: u32) -> bool {
     return match event {
         EVENT_STATUS_PING | EVENT_PRE_AUTH | EVENT_CONFIGURATION_START | EVENT_PLAYER_LOGIN | EVENT_RESOURCE_PACK_STATUS => true,
-        EVENT_PLAYER_JOIN | EVENT_PLAYER_QUIT | EVENT_HOT_RESTART_ADOPT => true,
-        EVENT_PLAYER_CHAT | EVENT_COMMAND_PREPROCESS | EVENT_TAB_COMPLETE => true,
+        EVENT_PLAYER_JOIN | EVENT_PLAYER_QUIT | EVENT_HOT_RESTART_ADOPT | EVENT_PLAYER_RESPAWN => true,
+        EVENT_PLAYER_MOVE | EVENT_PLAYER_MOVE_BLOCK | EVENT_PLAYER_CHAT | EVENT_COMMAND_PREPROCESS | EVENT_TAB_COMPLETE => true,
         EVENT_PLAYER_INTERACT_BLOCK | EVENT_PLAYER_INTERACT_ENTITY | EVENT_VIRTUAL_INTERACT | EVENT_PLAYER_SWING | EVENT_PLAYER_SLOT_CHANGE => true,
+        EVENT_PLAYER_USE_ITEM | EVENT_PLAYER_CRAFTED | EVENT_PLAYER_BREAK_RESULT | EVENT_PLAYER_EFFECT_REMOVED => true,
+        EVENT_BLOCK_PLACE | EVENT_PISTON_MOVE | EVENT_BREW | EVENT_BREW_START => true,
+        EVENT_ITEM_DROP | EVENT_ITEM_PICKUP | EVENT_ITEM_PICKUP_COMMITTED | EVENT_ITEM_CONSUMED => true,
         EVENT_INVENTORY_CLICK | EVENT_CRAFT_ITEM => true,
+        EVENT_CHUNK_LOAD | EVENT_CHUNK_UNLOAD => true,
         EVENT_TICK_START | EVENT_TICK_END => true,
         EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_WORLD_RESTORE_RESULT => true,
         _ => false,
@@ -3930,6 +4109,13 @@ impl PluginHost {
 
     pub fn after_prewarm<T: IoTape>(settings: own Settings, tape: mut T, warm: own WarmPlugins) -> PluginHost {
         return PluginHost.load(settings, [], none, mut tape, true, warm)
+    }
+
+    /// Gives plugins' `text_plain` the server's language, once it's read, as the registries are
+    /// after the plugins load. Services opened later get it too.
+    pub fn bind_language(mut self, language: own Language) {
+        if let s = mut self.services { s.value.language = language.copy() }
+        self.language = some(language)
     }
 
     pub fn bind_registries(mut self, registries: Shared<Registries>) {
@@ -4239,7 +4425,7 @@ impl PluginHost {
             c.micros += unsafe { Instant.now() }.nanos_since(start) / 1000
         }
         let budgets = policy.budgets(id.copy())
-        var guard = Guard.new(id.copy(), budgets, self.settings.fault_limit, self.settings.fault_window_seconds, native != none) else {
+        var guard = Guard.new(id.copy(), budgets, policy.fault_limit(id.copy(), self.settings.fault_limit), self.settings.fault_window_seconds, native != none) else {
             self.notices.push(Notice.Refused(id.copy(), Problem.HeapUnavailable))
             return false
         }
@@ -4995,7 +5181,7 @@ impl PluginHost {
     }
 
     fn storage_factory_for(mut self, index: usize, claim: StorageClaim, root: String) -> StorageFactory ! String {
-        let limit = self.settings.fault_limit
+        let limit = i32.wrap(self.plugins[index].guard.fault_limit())
         let seconds = self.settings.fault_window_seconds
         let (runner, features) = match self.plugins[index].backend {
             Backend.Native(lib) => {
@@ -5518,6 +5704,7 @@ impl PluginHost {
                 self.notices.push(Notice.Log(self.plugins[i].manifest.id.copy(), line.level, line.text.copy()))
             }
             if let fault = report.fault {
+                self.plugins[i].guard.count_told(fault)
                 self.notices.push(Notice.Faulted(fault.copy()))
             }
         }
@@ -6237,8 +6424,9 @@ impl PluginHost {
     /// mob AI, combat, physics, pathfinding, block rules, trades, spawning or fluid rules; and no
     /// plugin hears a built-in event `seal_safe_event` doesn't list, enabled or guarding mining
     /// as `rebuild_hooks` keeps it. A plugin's own events fire in the call that fires them. A
-    /// plugin can't be enabled or claim anything until the tick's barrier.
-    pub fn blocks_entity_seal(self) -> bool {
+    /// plugin can't be enabled or claim anything until the tick's barrier. When `teleport_guarded`
+    /// is true, `EVENT_PLAYER_TELEPORT` does not block the seal.
+    pub fn blocks_entity_seal(self, teleport_guarded: bool = false) -> bool {
         if not self.entity_orders.is_empty() or not self.block_writes.is_empty() { return true }
         // A disabled plugin's edits are dropped from these as it's disabled.
         if not self.bindings.goal_edits.value.is_empty() or not self.bindings.brain_edits.value.is_empty() or not self.bindings.path_edits.value.is_empty() { return true }
@@ -6253,10 +6441,23 @@ impl PluginHost {
         }
         for e in 0..self.events.len() {
             let event = u32.wrap(e)
-            if seal_safe_event(event) { continue }
+            if seal_safe_event(event) or (teleport_guarded and event == EVENT_PLAYER_TELEPORT) { continue }
             for (plugin, mask) in self.events[e] {
                 if self.plugins[plugin].enabled or (mining_check(event) and mining_guard(mask)) { return true }
             }
+        }
+        return false
+    }
+
+    /// Whether plugins can observe or intercept block or weather changes during regional weather
+    /// ticks.
+    pub fn blocks_regional_weather(self) -> bool {
+        if not self.entity_orders.is_empty() or not self.block_writes.is_empty() { return true }
+        if self.has_block_rules() { return true }
+        if self.listens(EVENT_BLOCK_PHYSICS) or self.listens(EVENT_REDSTONE_CHANGE) { return true }
+        if self.bindings.custom.value.has_weather_block_callbacks() { return true }
+        for p in self.plugins {
+            if let Backend.Foreign(_, _) = p.backend { return true }
         }
         return false
     }
@@ -6634,9 +6835,15 @@ impl PluginHost {
             for _ in 0..count { self.ready_restores.push(self.restores.remove(0)) }
         }
         self.waiting_clients.clear()
+        let window = u64.wrap(self.settings.fault_window_seconds) * 20
         for p in mut self.plugins {
             p.guard.new_tick(cutoff_ns)
+            if let more = p.guard.due_untold(self.permission_tick, window) { self.notices.push(Notice.MoreFaults(p.manifest.id.copy(), more)) }
         }
+        if self.late.is_empty() { self.late_full = false }
+        // They go ahead of what was sent since, so each sender's messages stay in order.
+        while let d = self.late.pop() { self.mail.push_first(d) }
+        self.late_bytes = 0
         if not self.unload_prepared { self.publish_changes(false) }
     }
 
@@ -6877,6 +7084,7 @@ impl PluginHost {
             let i = self.find(self.load_order[at].copy()) else continue
             self.plugins[i].stop_terrain()
             if let pool = self.plugins[i].pool.take() { pool.release(false) }
+            self.tell_untold(i)
             if self.plugins[i].enabled {
                 var p = self.plugins.remove(i)
                 self.drop_services(p.manifest.id)
@@ -6947,6 +7155,7 @@ impl PluginHost {
         let live = tape.allows_live_services() and not self.settings.terrain_inputs
         var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {}, live_services: live)
         services.use_recovered_data(self.settings.recovered_data.copy())
+        if let l = self.language { services.language = l.copy() }
         services.player_files = tape.player_file_tape()
         var clock = List<u8>()
         // Keep ordinary starts byte-identical. A replay has no parent or control socket.
@@ -6987,6 +7196,7 @@ impl PluginHost {
     pub fn carry_services(mut self) -> Carried? {
         if not self.has_services() { return none }
         var routed = List<Delivery>()
+        for d in self.late { routed.push(d.copy()) }
         for d in self.mail { routed.push(d.copy()) }
         var carried: Carried? = none
         if let s = mut self.services {
@@ -7298,6 +7508,9 @@ impl PluginHost {
     // tasks and mail. Its saved data stays.
     fn drop_services(mut self, id: String) {
         self.carried_due.retain(|f| f.plugin != id)
+        self.late.retain(|d| d.message.plugin != id and d.message.from_plugin != id)
+        self.late_bytes = 0
+        for d in self.late { self.late_bytes += d.message.payload.len() }
         if let s = mut self.services {
             s.value.remove_plugin(id)
         }
@@ -7673,8 +7886,31 @@ impl PluginHost {
             },
             _ => return,
         }
-        _ = self.call(i, "message", scope, Budget.Tick, CALL_KIND_MESSAGE, u64(d.message.channel), d.message.payload)
+        let out = self.call(i, "message", scope, Budget.Tick, CALL_KIND_MESSAGE, u64(d.message.channel), d.message.payload)
         self.clear_region()
+        if self.out_of_time(i, out) { self.hold(d) }
+    }
+
+    // Whether the call was skipped before entry because this tick had no time left for it.
+    fn out_of_time(self, i: usize, out: Outcome) -> bool {
+        if out.ran or out.status != none or out.fault != none { return false }
+        if not self.calls_run(i) or self.plugins[i].guard.disabled { return false }
+        if let Backend.None = self.plugins[i].backend { return false }
+        return true
+    }
+
+    // Keeps a message for the next tick, within the limits of those kept for players away.
+    fn hold(mut self, d: own Delivery) {
+        let size = d.message.payload.len()
+        if self.late.len() < MAX_RETAINED and size <= MAX_RETAINED_BYTES - self.late_bytes {
+            self.late_bytes += size
+            self.late.push(d)
+            return
+        }
+        if let s = mut self.services { s.value.post.dropped += 1 }
+        if self.late_full { return }
+        self.late_full = true
+        self.notices.push(Notice.Log(d.message.plugin.copy(), LOG_LEVEL_WARN, String("Messages are being dropped: too many wait for a tick with time left to deliver them")))
     }
 
     // Tasks stay scheduled until taken here, so a cancellation accepted since the global phase
@@ -7682,25 +7918,28 @@ impl PluginHost {
     fn fire(mut self, task: u64) {
         let firing = if let s = mut self.services { s.value.take_for_play(task, self.awaiting_play) } else { none }
         let f = firing else return
-        self.fire_taken(f)
+        if self.fire_taken(f) { return }
+        if let s = mut self.services { s.value.scheduler.put_back(f) }
     }
 
-    fn fire_taken(mut self, f: Firing) {
-        let i = self.find(f.plugin) else return
+    // False where this tick had no time left for the task.
+    fn fire_taken(mut self, f: Firing) -> bool {
+        let i = self.find(f.plugin) else return true
         let scope = match f.follows {
             Follows.Global => SCOPE_GLOBAL,
             Follows.Player(id) => {
-                if not self.bind_target(id) { return }
+                if not self.bind_target(id) { return true }
                 SCOPE_REGION
             },
             Follows.Chunk(w, x, z) => {
-                if not self.bind_chunk(w, x, z) { return }
+                if not self.bind_chunk(w, x, z) { return true }
                 SCOPE_REGION
             },
-            _ => return,
+            _ => return true,
         }
-        _ = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures)
+        let out = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures)
         self.clear_region()
+        return not self.out_of_time(i, out)
     }
 
     fn route_mail(mut self, world: Snapshot) {
@@ -7753,7 +7992,9 @@ impl PluginHost {
         }
         held.reverse()
         self.carried_due = held
-        while let f = taken.pop() { self.fire_taken(f) }
+        while let f = taken.pop() {
+            if not self.fire_taken(f) and f.period == 0 { self.carried_due.push(f) }
+        }
         let tasks = self.due.copy()
         self.due.clear()
         for id in tasks { self.fire(id) }
@@ -7826,12 +8067,23 @@ impl PluginHost {
         return not self.notices.is_empty()
     }
 
-    /// The notices since this was last asked, oldest first.
+    /// The notices since this was last asked, oldest first, without the faults that are only counted.
     pub fn take_notices(mut self) -> List<Notice> {
         self.collect_terrain()
-        let out = self.notices.copy()
+        var out = List<Notice>()
+        for n in self.notices {
+            if let Notice.Faulted(f) = n {
+                if f.held() { continue }
+            }
+            out.push(n.copy())
+        }
         self.notices.clear()
         return out
+    }
+
+    // Says how many faults plugin `i` had that the log hasn't told of, before its guard goes.
+    fn tell_untold(mut self, i: usize) {
+        if let more = self.plugins[i].guard.take_untold() { self.notices.push(Notice.MoreFaults(self.plugins[i].manifest.id.copy(), more)) }
     }
 
     // Each line `p` logged, as a notice.
@@ -8276,7 +8528,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             let cpu_before = clock_ns(cpu_clock)
             // On the wall, the epoch charges it its wall time: no CPU reading is past `u64.MAX`.
             wasm.limits.cpu_floor = if p.guard.call_on_wall() { u64.MAX } else { start.cpu }
-            wasm.limits.backstop_ns = if serving { bindings.service_backstop_ns } else { 0u64 }
+            wasm.limits.backstop_ns = if serving { bindings.service_backstop_ns } else if budget == Budget.Frame or budget == Budget.InboundFrame { p.guard.backstop_left_ns(budget) } else { 0u64 }
             wasm.limits.tick_ms = u32.wrap(ms)
             wasm.limits.clock = clock
             wasm.limits.fault_cpu_clock = cpu_clock
@@ -8472,6 +8724,8 @@ struct Readied {
     trusted: bool = false
     granted: u64 = 0
     budgets: Budgets = Budgets {}
+    // How many faults disable it, 0 for never.
+    faults: i32 = 0
     // The copy of its native library to map, or none for one a runtime loads.
     input: NativeInput? = none
     // A loose library without a manifest, which says its version itself once it's mapped, at the
@@ -8641,6 +8895,7 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
     r.granted = d.granted
     r.trusted = c.trusted
     r.budgets = policy.budgets(id.copy())
+    r.faults = policy.fault_limit(id.copy(), s.fault_limit)
     r.foreign = c.foreign
     r.cache_entry = c.cache_entry.copy()
     r.problem = c.problem.copy()
@@ -8652,7 +8907,7 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
 
 impl PluginHost {
     /// Starts making the new versions of plugins `ids` ready off the tick, each one loaded and
-    /// running where none (`/calcite plugin reload`, CAL-1734). With `cascade`, the plugins that
+    /// running where none (`/plugin reload`, CAL-1734). With `cascade`, the plugins that
     /// depend on them or looked up their services are made ready too, after them (CAL-2045).
     /// `finish_reloads` puts them in place at a barrier, in this order.
     pub fn ask_reload(mut self, ids: List<String>?, cascade: bool) -> ReloadAsked {
@@ -8893,7 +9148,7 @@ impl PluginHost {
         } else {
             return self.not_reloaded(id, from, Problem.NoRuntime(String(a.kind.name())))
         }
-        var guard = Guard.new(id.copy(), r.budgets, self.settings.fault_limit, self.settings.fault_window_seconds, native) else {
+        var guard = Guard.new(id.copy(), r.budgets, r.faults, self.settings.fault_window_seconds, native) else {
             self.retire(backend)
             return self.not_reloaded(id, from, Problem.HeapUnavailable)
         }
@@ -9273,6 +9528,7 @@ impl PluginHost {
         if let f = out.fault {
             if not f.deferred { self.notices.push(Notice.Faulted(f.copy())) }
         }
+        self.tell_untold(i)
         var p = self.plugins.remove(i)
         self.drain_logs(mut p)
         self.plugins.insert(i, p)

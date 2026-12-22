@@ -28,9 +28,9 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-Sett `@override("name", target:, replace:, priority:)` på `fn(ctx, op: u32, input: List<u8>) -> List<u8>`. Funksjonen kan også returnere en feil av typen `AbiError`. `op` er ID-en til operasjonen fra tabellen nedenfor, og `input` er resten av inndataene. `target` angir hva registreringen gjelder, for eksempel `minecraft:overworld`. Standardverdien `*` betyr alt. Med `replace: true` erstatter du systemet. Uten dette blir pluginen et lag som kjører før systemet og sender hver operasjon videre med `provider_call_next`. Bare `"mob_ai"`, `"combat"`, `"block_rules"` og `"fluid_rules"` støtter slike lag. Se [Lag](#wraps), [Kamp](#combat) og [Blokkregler](#block-rules). Forsøker du å legge et lag rundt en annen leverandør, blir registreringen avvist og pluginen lastes ikke inn.
+Sett `@override("name", target:, replace:, priority:, ops:, stages:)` på `fn(ctx, op: u32, input: List<u8>) -> List<u8>`. Funksjonen kan også returnere en feil av typen `AbiError`. `op` er ID-en til operasjonen fra tabellen nedenfor, og `input` er resten av inndataene. `target` angir hva registreringen gjelder, for eksempel `minecraft:overworld`. Standardverdien `*` betyr alt. Med `replace: true` erstatter du systemet. Uten dette blir pluginen et lag som kjører før systemet og sender hver operasjon videre med `provider_call_next`. `"permissions"` og `"auth"` støtter ikke slike lag, og `"worldgen"` støtter dem bare for chunktrinnene du oppgir i `stages:`. Se [Verdensgenerering](worldgen.md). Forsøker du å legge et lag som ikke er tillatt, blir registreringen avvist og pluginen lastes ikke inn. `ops:` begrenser en `"combat"`- eller `"block_rules"`-registrering til enkelte operasjoner. Se [Kamp](#combat).
 
-For å registrere en leverandør trenger du rettigheten `providers`. Bare operatøren kan gi den.
+For å registrere en leverandør trenger du rettigheten `providers`. Med `require-trusted-plugins=true` må operatøren legge pluginen i `trusted-plugins` eller gi den rettigheten.
 
 ```toml
 # plugins/capabilities.toml
@@ -40,7 +40,7 @@ grant = ["providers"]
 
 ## Hvem vinner? {#who-wins}
 
-Når flere plugins registrerer seg for samme system og mål, vinner den med høyest `priority`. Ved lik prioritet vinner pluginen som ble lastet inn først. Operatøren kan velge vinneren i `plugins/overrides.toml`.
+Når flere plugins registrerer seg for samme system og mål, vinner den med høyest `priority`. Ved lik prioritet vinner pluginen som ble lastet inn først. For `"permissions"`, `"worldgen"`, `"mob_ai"`, `"combat"` og `"block_rules"` kan operatøren velge vinneren i `plugins/overrides.toml`.
 
 ```toml
 permissions = "ranks"
@@ -56,10 +56,11 @@ Et eksplisitt valg for en dimensjon går foran valget for `*`. Hvis du velger en
 
 | Kall | Returnerer | Mulige feil |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | Registreringen. `@override` oppretter den for deg når pluginen lastes inn. | `missing_capability` uten `providers`. `unsupported` for en leverandør hosten ikke ruter, `"worldgen"` uten funksjonen `worldgen`, en `"mob_ai"`-registrering for `*` eller en type uten målvelger eller hjerne, en `"combat"`-registrering for noe annet enn `*`, `minecraft:player` eller en mobtype, eller en `"block_rules"`-registrering for `*`. `bad_argument` for et lag rundt `"permissions"` eller `"worldgen"`, et `"permissions"`-mål som ikke dekker alt, et `"worldgen"`- eller `"combat"`-mål som verken er `*` eller en ID med navnerom, eller et `"mob_ai"`- eller `"block_rules"`-mål uten ID med navnerom. `conflict` ved ny registrering for samme mål. `wrong_phase` etter innlasting. |
-| `provider_call_next(provider, input)` | Resultatet fra neste lag for gjeldende operasjon, kjørt med `input`. `provider` er registreringen som mottok kallet. Se [Lag](#wraps). | `wrong_phase` utenfor registreringens egne kall, dens `sense` og `act` eller en `"combat"`- eller `"block_rules"`-operasjon, eller ved andre kall i samme operasjon. I en `"combat"`-operasjon teller også en påfølgende `provider_call_vanilla`. `stale_handle` i et kall for en annen registrering enn lagets egen, eller hvis pluginen til neste lag ble deaktivert. `unsupported` utenfor et `"mob_ai"`-, `"combat"`- eller `"block_rules"`-kall for registreringen til en annen leverandør. `bad_layout` i en `"combat"`- eller `"block_rules"`-operasjon hvis inndataene for operasjonen er ufullstendige. `denied` når dybdegrensen er overskredet. `budget_exceeded` eller `service_failed` som beskrevet i [Lag](#wraps), og eventuelle feil fra neste lag. |
+| `provider_claim(provider, target, mode, priority)` | Registreringen. `@override` oppretter den for deg når pluginen lastes inn. | `missing_capability` uten `providers`. `unsupported` for en leverandør hosten ikke ruter, `"worldgen"` uten funksjonen `worldgen`, en `"mob_ai"`-registrering for `*` eller en type uten målvelger eller hjerne, en `"pathfinding"`- eller `"physics"`-registrering for `*` eller en type som ikke er en mob, en `"combat"`-registrering for noe annet enn `*`, `minecraft:player` eller en mobtype, en `"block_rules"`-registrering for `*`, eller en `"spawning"`-, `"fluid_rules"`- eller `"trades"`-registrering for et mål som ikke er nevnt i avsnittet om leverandøren. `denied` for `"auth"` uten rettigheten `auth`, eller for `local:identity` fra en plugin operatøren ikke har satt opp for det. `bad_argument` for et lag rundt `"permissions"`, `"auth"` eller `"worldgen"`, et `"permissions"`-mål som ikke dekker alt, et `"auth"`-mål som verken dekker alt eller er `local:identity`, et `"worldgen"`- eller `"combat"`-mål som verken er `*` eller en ID med navnerom, eller et `"mob_ai"`-, `"pathfinding"`-, `"physics"`- eller `"block_rules"`-mål uten ID med navnerom. `conflict` ved ny registrering for samme mål, eller for `"auth"` når en plugin allerede har den. `wrong_phase` etter innlasting. |
+| `worldgen_claim(target, mode, priority, stages)` | Registreringen. Legger et lag rundt eller erstatter trinnene i verdensgenereringen som er angitt i masken `stages`. `stages:` på `@override` oppretter den for deg. | Se [Verdensgenerering](worldgen.md#when-it-runs). |
+| `provider_call_next(provider, input)` | Resultatet fra neste lag for gjeldende operasjon, kjørt med `input`. `provider` er registreringen som mottok kallet. Se [Lag](#wraps). | `wrong_phase` utenfor registreringens egne kall, i et `goal`-kall for `"mob_ai"` eller ved et nytt kall i samme operasjon. I operasjonene for `"mob_ai"` og `"block_rules"` kan `provider_call_next` og `provider_call_vanilla` kjøre én gang hver. I operasjonene for de andre leverandørene kan bare én av de to kjøre, og bare én gang. `stale_handle` i et kall for en annen registrering enn lagets egen, eller hvis pluginen til neste lag ble deaktivert. `unsupported` for en `"permissions"`-, `"auth"`- eller lagringsregistrering. `bad_layout` hvis inndataene ikke er komplette for operasjonen. `"pathfinding"`, `"spawning"`, `"trades"` og `"worldgen"` godtar bare operasjonens egne inndata, uendret. `denied` når dybdegrensen er overskredet. `budget_exceeded` eller `service_failed` som beskrevet i [Lag](#wraps), og eventuelle feil fra neste lag. |
 | `provider_call_vanilla(provider, input)` | Resultatet fra vanilla for gjeldende operasjon. Hopper over resten av kjeden. | Som `provider_call_next`, uten feil fra neste lag. |
-| `provider_claim_ops(provider, ops)` | Ingenting. Begrenser en `"combat"`-, `"block_rules"`- eller `"fluid_rules"`-registrering til operasjonene angitt i `ops`, med `1 << op` for hver av dem. Se [Kamp](#combat). For kamp og blokkregler gjør `ops:` på `@override` kallet for deg. | `unsupported` for registreringen til en annen leverandør. `bad_handle` for et handle som ikke viser til en registrering. `bad_argument` for 0 eller en bit som viser til en operasjon leverandøren ikke har. `stale_handle` for registreringen til en annen plugin. `wrong_phase` etter innlasting. |
+| `provider_claim_ops(provider, ops)` | Ingenting. Begrenser en `"combat"`-, `"block_rules"`-, `"fluid_rules"`-, `"pathfinding"`-, `"spawning"`-, `"trades"`- eller `"worldgen"`-registrering til operasjonene angitt i `ops`, med `1 << op` for hver av dem. Se [Kamp](#combat). For blokkregler og for operasjon 0 til 3 i kamp gjør `ops:` på `@override` kallet for deg. For `shield` og `sweep` i kamp og for de andre leverandørene må du gjøre kallet selv. | `unsupported` for registreringen til en annen leverandør. `bad_handle` for et handle som ikke viser til en registrering. `bad_argument` for 0 eller en bit som viser til en operasjon leverandøren ikke har. `stale_handle` for registreringen til en annen plugin. `wrong_phase` etter innlasting. |
 | `permission_invalidate()` | Ingenting. Alle mellomlagrede svar på tilgangssjekker utløper. Påloggede spillere får nye kommandotrær. Kall funksjonen når en spiller bytter rang. | `denied` hvis denne pluginen ikke er den aktive tilgangsleverandøren, eller hvis du kaller funksjonen under en tilgangssjekk. |
 | `goal_remove(target, selector, goal, priority)` | Ingenting. Fjerner et mål fra målene til en mobtype. Se [Mål for mobs](#mob-goals). | `missing_capability` uten `providers`. `not_found` for et navn som ingen mål i vanilla har. `unsupported` for en type som ikke er en målstyrt mob, for eksempel en villager. `bad_argument` når velgeren er noe annet enn 0 eller 1, ved `*` eller et mål uten ID med navnerom, eller når prioriteten er lavere enn -1. `conflict` hvis en tidligere endring allerede dekker målet. `wrong_phase` etter innlasting. |
 | `goal_move(target, selector, goal, priority, to)` | Ingenting. Gir målet prioriteten `to`. | Som `goal_remove`, i tillegg til `bad_argument` for en `to` under 0. |
@@ -93,7 +94,7 @@ Under sjekken kan leverandøren bare lese data om spilleren som sjekkes. `player
 
 ## Mob-AI {#mob-ai}
 
-En `"mob_ai"`-leverandør erstatter målene til én mobtype eller legger et lag rundt dem som beskrevet i [Lag](#wraps). Målet for registreringen er ID-en til typen, for eksempel `minecraft:zombie`. Vanilla tar fortsatt hånd om bevegelse, styring av kjøretøy og sanseinntrykk. Du kan ennå ikke registrere deg for typer der AI-en ikke er målstyrt, som villagers, piglins og enderdragen.
+En `"mob_ai"`-leverandør erstatter AI-en til én mobtype eller legger et lag rundt den som beskrevet i [Lag](#wraps). Målet for registreringen er ID-en til typen, for eksempel `minecraft:zombie`. AI-en til en målstyrt mob er målene dens. AI-en til en hjernestyrt mob, for eksempel en villager eller en piglin, er det hjernen gjør i hver tick. Når det står på denne siden at målene til en mob kjører, er det hjernen som kjører hos en hjernestyrt mob. Vanilla tar fortsatt hånd om bevegelse, styring av kjøretøy og sanseinntrykkene til målstyrte mobs. Du kan ikke registrere deg for enderdragen.
 
 ```calx
 import calcite.{AbiError, ENTITY_SNAPSHOT_SIZE, Entity, EntitySnapshot, RegionCtx, Vec3}
@@ -193,7 +194,7 @@ Hvis pluginen til et lag deaktiveres i løpet av en tick, returnerer kall som n�
 
 En tilgangsleverandør kan også være et lag. Hvis den ikke kan svare akkurat nå fordi den kjører høyere i kjeden eller fordi pluginen spør fra sin egen `act`, får sjekken nodens standardverdi. Svaret mellomlagres for resten av ticken som alle andre svar. En leverandør som trenger sine egne svar i denne situasjonen, bør lagre dem selv og la være å spørre hosten.
 
-## Planer for hjernestyrte mobs
+## Planer for hjernestyrte mobs {#brain-schedules}
 
 Bruk `brain_sensor_edit` og `brain_behavior_edit` under innlasting for å fjerne eller flytte innebygde oppføringer hos hjernestyrte mobs som landsbyboere. Du trenger ikke å overta AI-en. Atferdens posisjon er relativ til aktiviteten.
 
@@ -244,7 +245,7 @@ Et mål har navnet på klassen i vanilla uten pakkenavnet, for eksempel `RandomS
 - Hvis denne eller en annen plugin allerede har endret samme mål med samme prioritet, eller hvis én av prioritetene er -1, returnerer neste endring `conflict`. Pluginen som ble lastet inn først, beholder dermed målet. To endringer av samme mål slås aldri sammen.
 - Et mål som flyttes til en prioritet et annet mål har, beholder plassen sin i rekkefølgen typen legger til målene. Velgeren spør målene i samme rekkefølge. Har to mål samme prioritet, får det som ble lagt til først, spørsmålet først. Som i vanilla overtar et mål styringen fra et aktivt mål bare hvis det har et lavere prioritetstall. Mål med lik prioritet erstatter derfor ikke hverandre.
 
-Et fjernet mål står fortsatt på listen, men starter aldri og trekker ingen tilfeldige tall. Resten av målene kjører dermed som om det ikke var der. Hvis målet kjører når endringen trer i kraft, stopper det via sitt eget `stop` ved mobens neste fulle måltick.
+Et fjernet mål står fortsatt på listen, men starter aldri og trekker ingen tilfeldige tall. Resten av målene kjører dermed som om det ikke var der. Hvis målet kjører når endringen trer i kraft, stopper det via sitt eget `stop` ved mobens neste fulle mål-tick.
 
 Sett `@goal(target, priority:, flags:, targets:, every_tick:)` på `fn(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool`. Funksjonen kan også returnere en feil av typen `AbiError`. Den legger til målet etter typens egne mål med `priority` på 0 eller høyere. `flags` er summen av styringsfunksjonene målet overtar. Bruk 1 for bevegelse, 2 for blikk, 4 for hopp og 8 for angrepsmål. Med `targets: true` legges det til blant angrepsmålene. Med `every_tick: true` får det en tick hver gang, mens de fleste målene i vanilla bare får annenhver tick. Hvis flere plugins legger til mål for samme type, kommer målene i innlastingsrekkefølge.
 
@@ -252,8 +253,8 @@ Målvelgeren kaller funksjonen via operasjon 2 i `"mob_ai"`, `goal`, med målets
 
 | Fase | Verdi | Når spør velgeren? | Svar |
 | --- | --- | --- | --- |
-| `GOAL_PHASE_CAN_USE` | 0 | Hver fulle måltick, altså annenhver tick, når målet ikke kjører og hver styringsfunksjon enten er ledig eller brukes av et aktivt mål med høyere tall. | Om målet skal starte. |
-| `GOAL_PHASE_CAN_CONTINUE` | 1 | Hver fulle måltick mens målet kjører. | Om målet skal fortsette. |
+| `GOAL_PHASE_CAN_USE` | 0 | Hver fulle mål-tick, altså annenhver tick, når målet ikke kjører og hver styringsfunksjon enten er ledig eller brukes av et aktivt mål med høyere tall. | Om målet skal starte. |
+| `GOAL_PHASE_CAN_CONTINUE` | 1 | Hver fulle mål-tick mens målet kjører. | Om målet skal fortsette. |
 | `GOAL_PHASE_START` | 2 | Når målet starter. | Leses ikke. |
 | `GOAL_PHASE_STOP` | 3 | Når målet stopper fordi det svarte nei, et annet mål overtok styringen eller styringsfunksjonene ble slått av, for eksempel når moben rir. | Leses ikke. |
 | `GOAL_PHASE_TICK` | 4 | Mens målet kjører, annenhver tick eller hver tick med `every_tick`. | Leses ikke. |
@@ -403,7 +404,7 @@ Registrer deg for `minecraft:water` eller `minecraft:lava`. Dette inkluderer van
 
 `scheduled_tick` kjører bare hvis en planlagt tick fortsatt stemmer med væsken i verdenen. Du kan velge svaret fra vanilla, la cellen være uendret denne ticken eller overstyre nivåfallet, avstanden for søk etter helning, grunnforsinkelsen og omdanningen til kildeblokker. `spread` kjører rett før hver valgt plassering. Et veto hopper over plasseringen uten å lete etter et annet sted.
 
-Ved delegering til vanilla returneres en markør uten at noe endres. Serveren bruker det endelige svaret én gang og faller tilbake på vanilla ved feil eller ugyldig svar. Etterbehandling av chunker, boblekolonner, tilfeldige lavatick og strøm som påvirker entiteter, kaller ikke denne leverandøren.
+Ved delegering til vanilla returneres en markør uten at noe endres. Serveren bruker det endelige svaret én gang og faller tilbake på vanilla ved feil eller ugyldig svar. Etterbehandling av chunker, boblekolonner, tilfeldige lava-tick og strøm som påvirker entiteter, kaller ikke denne leverandøren.
 
 ## Stifinning {#pathfinding}
 
@@ -418,7 +419,7 @@ Hver leverandør oppgir hvilken funksjon den krever. En plugin kan sjekke om fun
 | Leverandør | Funksjon | Operasjoner | Hva de dekker |
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure`, 3 `init`, 4 `shutdown`, 5 `locate_biome`, 6 `base_height` | Generering av chunker i en dimensjon, samlet eller trinnvis. Se [Verdensgenerering](worldgen.md). |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Hvor chunkene i en verden lagres. Lagerfiler støtter `storage_file_read_at`, `storage_file_write_at` og `storage_file_size`. Se [lagring av chunker](../../../../../docs/plugins/STORAGE.md). |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | De eldre lagringsoperasjonene for hele chunker. Du kan ikke registrere deg for dem. En plugin bruker i stedet `storage_claim` for å tilby lagring av en verden. Lagerfilene støtter `storage_file_read_at`, `storage_file_write_at` og `storage_file_size`. `storage_current_handle` returnerer lagerhandlet i alle lagringskall. Se [lagring av chunker](../../../../../docs/plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | AI-en til en mobtype, med én fase som bare leser og én som kan endre, samt mål lagt til av plugins. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Stisøk og nodekostnader for mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Naturlig spawning og spesielle spawnere. |
@@ -435,7 +436,7 @@ Hver leverandør oppgir hvilken funksjon den krever. En plugin kan sjekke om fun
 
 I [referansen for leverandører](api/providers.md) finner du bytene hver operasjon tar imot og returnerer.
 
-Rutes nå: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Registrering for andre leverandører gir feilen `unsupported`, så en plugin med `@override` for en av dem lastes ikke inn. Av operasjonene for `"worldgen"` kalles bare `stage`, og bare for trinnet `terrain`. Av operasjonene for `"combat"` kalles bare `damage`, `invulnerability` og `knockback`. Av operasjonene for `"block_rules"` kalles bare `neighbor_changed`, `random_tick` og `redstone_power`.
+Rutes nå: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Registrering for andre leverandører gir feilen `unsupported`, så en plugin med `@override` for en av dem lastes ikke inn. Alle operasjonene til leverandørene som rutes, blir kalt. En `"worldgen"`-registrering uten `stages:` dekker bare trinnet `terrain`.
 
 Registrer `spawning` for en mobkategori med navnerom, som `minecraft:monster` for `natural`, eller for `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` eller `minecraft:wandering_trader` for `special`. Begge operasjonene returnerer en binær NBT-liste (en tom liste hindrer spawning) eller byten `0` for vanilla. Bruk `provider_claim_ops` for å aktivere `caps` for en kategori og overstyre den globale, regionale eller lokale grensen. Registrer `minecraft:spawner` eller `minecraft:trial_spawner` for å delegere, hoppe over eller erstatte SpawnData for en syklus eller et forsøk som står for tur. Minecarts og spawning under generering av chunker rutes ikke.
 

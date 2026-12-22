@@ -1,7 +1,13 @@
 import type { NextConfig } from 'next';
 import { PHASE_DEVELOPMENT_SERVER } from 'next/constants';
 import { LOCALES, localePath } from './src/lib/i18n/config';
-import { PLUGIN_DOCS } from './src/lib/site';
+
+const storeRedirects = (fromBase: string, toBase: string) => [
+	{ source: fromBase, destination: toBase, permanent: true },
+	{ source: `${fromBase}/plugins`, destination: toBase, permanent: true },
+	{ source: `${fromBase}/plugins/:path+`, destination: `${toBase}/:path+`, permanent: true },
+	{ source: `${fromBase}/:path+`, destination: `${toBase}/:path+`, permanent: true },
+];
 
 // The brand guide and the component sheet are internal: their files end in .internal.tsx, and
 // that's only a page extension under `next dev`, or in a build made with CALCITE_INTERNAL=1. A
@@ -47,16 +53,26 @@ export default function config(phase: string): NextConfig {
 		async redirects() {
 			return [
 				{ source: '/roadmap', destination: '/', permanent: true },
-				{ source: '/en/plugins', destination: PLUGIN_DOCS, permanent: true },
-				...LOCALES.map((locale) => ({ source: localePath(locale, '/plugins'), destination: localePath(locale, PLUGIN_DOCS), permanent: true })),
+				...storeRedirects('/en/store', '/plugins'),
+				...LOCALES.flatMap((locale) => storeRedirects(localePath(locale, '/store'), localePath(locale, '/plugins'))),
+				{ source: '/en/plugins/plugins', destination: '/plugins', permanent: true },
+				{ source: '/en/plugins/plugins/:path+', destination: '/plugins/:path+', permanent: true },
+				...LOCALES.flatMap((locale) => [
+					{ source: localePath(locale, '/plugins/plugins'), destination: localePath(locale, '/plugins'), permanent: true },
+					{ source: localePath(locale, '/plugins/plugins/:path+'), destination: localePath(locale, '/plugins/:path+'), permanent: true },
+				]),
 				{ source: '/discord', destination: 'https://discord.gg/NcmFHKeacQ', permanent: false },
 			];
 		},
 		// Canonical English lives at / without a locale prefix; internally serve it from app/[locale]
 		// via afterFiles rewrites so host binding (-H 127.0.0.1 vs Host: calcitemc.com) never turns
 		// an internal rewrite into an external HTTP proxy hop.
+		// The deployment's reverse proxy sends the browser's /api/v1 calls to the directory. Under
+		// `next dev` there's no proxy, so they go to CALCITE_DIRECTORY_URL from here.
 		async rewrites() {
+			const directory = dev ? process.env.CALCITE_DIRECTORY_URL?.replace(/\/+$/, '') : undefined;
 			return {
+				beforeFiles: directory ? [{ source: '/api/v1/:path*', destination: `${directory}/api/v1/:path*` }] : [],
 				afterFiles: [
 					{ source: '/', destination: '/en' },
 					{

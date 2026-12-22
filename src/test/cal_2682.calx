@@ -1,0 +1,134 @@
+module test.cal_2682
+
+// A player who leaves a level partway through its tick, sent off by a command block minecart, moves
+// everyone who came after them up a place in the list the later mobs are given. What the mobs keep
+// from that list, places in it among it, has to go with it: a mob pushing one of those players read
+// past the list's end, which stopped the server, or read the next player in their stead (CAL-2682).
+//
+// `CASE` runs one of `whole`, `split`, `whole-wrong`, `split-wrong` and `owners` alone.
+
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn join_at(rig: mut Rig, name: String, at: String) {
+    let slot = rig.join(name.copy())
+    rig.console("tp {name} {at}")
+    rig.accept_pending(slot)
+}
+
+// How fast the cow `tag` goes east after the last tick, pushed away from the player just west of it:
+// 0.050 where both it and the player pushed, and 0.027 where only the player's own tick did.
+fn east(rig: mut Rig, tag: String) -> f64 {
+    let motion = answer(mut rig, "data get entity @e[tag={tag},limit=1] Motion")
+    let from = motion.find("[") else panic("no motion for {tag}: {motion}")
+    let to = motion.find("d,") else panic("no motion for {tag}: {motion}")
+    return f64.parse(motion[from + 1..to])!
+}
+
+// One tick with each cow beside its player, which has to push it. Whether Gone has left.
+fn cows_push(rig: mut Rig, name: String, far_cow: bool) -> bool {
+    for (tag, at) in [("first", "20.7 -60 20.5"), ("second", "40.7 -60 0.5"), ("third", "6000.7 -60 0.5"), ("alone", "10.7 -60 40.5")] {
+        rig.console("tp @e[tag={tag}] {at}")
+        rig.console("execute as @e[tag={tag}] run data merge entity @s \{Motion:[0d,0d,0d]\}")
+    }
+    rig.tick()
+    let left = answer(mut rig, String("data get entity Gone Dimension")).contains("the_nether")
+    let when = if left { "as Gone left" } else { "while Gone was there" }
+    let second = east(mut rig, String("second"))
+    check(second > 0.04, "{name}: the cow beside Last didn't push {when}: {second}")
+    if far_cow {
+        let third = east(mut rig, String("third"))
+        check(third > 0.04, "{name}: the cow beside Far didn't push {when}: {third}")
+    }
+    check(east(mut rig, String("alone")) == 0.0, "{name}: the cow beside nobody was pushed {when}")
+    return left
+}
+
+struct Scene {
+    split: bool = false
+    // A player who came in after the one pushed, whom a stale place finds in their stead.
+    after: bool = false
+    // A cow beside the far region's player, who came in after the one who leaves.
+    far_cow: bool = false
+}
+
+fn leaves(v: Vanilla, rsa: RsaKey, name: String, s: Scene) {
+    let (made, _) = one_player(v, rsa, "cal-2682-{name}", String("P0"), true)
+    var rig = made
+    let still = String("NoAI:1b,PersistenceRequired:1b")
+    if s.split {
+        rig.server.enable_live_actors()
+        if not s.far_cow {
+            join_at(mut rig, String("Far"), String("6000 -60 0"))
+        }
+    }
+    // In the order they came into the level: a cow beside a player, whose push makes the places
+    // kept, the cart, the player it sends away, the one pushed, and the cow that pushes them.
+    rig.console(String("tp P0 20.5 -60 20.5"))
+    rig.console("summon cow 20.7 -60 20.5 \{{still},Tags:[\"first\"]\}")
+    rig.console("summon cow 10.7 -60 40.5 \{{still},Tags:[\"alone\"]\}")
+    rig.console(String("summon command_block_minecart 30.5 -60 0.5 \{Command:\"execute in minecraft:the_nether run tp Gone 0 64 0\"\}"))
+    rig.tick_n(2)
+    join_at(mut rig, String("Gone"), String("36.5 -60 6.5"))
+    join_at(mut rig, String("Last"), String("40.5 -60 0.5"))
+    if s.after {
+        join_at(mut rig, String("After"), String("50.5 -60 10.5"))
+    }
+    if s.far_cow {
+        join_at(mut rig, String("Far"), String("6000.5 -60 0.5"))
+    }
+    rig.console("summon cow 40.7 -60 0.5 \{{still},Tags:[\"second\"]\}")
+    if s.far_cow {
+        // Its region's others tick first, so its own turn comes after the other region's.
+        for i in 0..12 {
+            rig.console("summon cow {6020 + i * 3}.5 -60 20.5 \{{still}\}")
+        }
+        rig.console("summon cow 6000.7 -60 0.5 \{{still},Tags:[\"third\"]\}")
+    }
+    rig.tick_n(10)
+    let (regions, _) = rig.server.lockstep_region_counts()
+    check(regions == (if s.split { 2 } else { 1 }), "{name}: {regions} regions")
+    for _ in 0..3 {
+        check(not cows_push(mut rig, name, s.far_cow), "{name}: Gone left with no cart to send them")
+    }
+    rig.console(String("setblock 30 -61 0 redstone_block"))
+    rig.console(String("setblock 30 -60 0 activator_rail[powered=true]"))
+    rig.console(String("tp @e[type=command_block_minecart] 30.5 -60 0.5"))
+    var left = false
+    for _ in 0..12 {
+        left = cows_push(mut rig, name, s.far_cow)
+        if left {
+            break
+        }
+    }
+    check(left, "{name}: the cart sent nobody away")
+    stopped(mut rig)
+    println("{name}: ok")
+}
+
+pub fn main() {
+    set_workers(1)
+    let only = variable("CASE") ?? String("all")
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    for (name, scene) in [
+        ("whole", Scene {}),
+        ("split", Scene { split: true }),
+        ("whole-wrong", Scene { after: true }),
+        ("split-wrong", Scene { split: true, after: true }),
+        ("owners", Scene { split: true, far_cow: true }),
+    ] {
+        if only == "all" or only == name {
+            leaves(v, rsa, String(name), scene)
+        }
+    }
+    println("ok")
+}

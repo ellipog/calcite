@@ -195,7 +195,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## player_kick
 
-Desconecta um jogador informando o motivo.
+Desconecta um jogador informando o motivo. Ainda não está no host: retorna `unsupported`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -420,7 +420,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## player_entity
 
-Retorna a entidade de um jogador local para uso com `entity_snapshot`. Renascer, mudar de mundo ou desconectar invalida o identificador. Outras chamadas de entidade podem retornar `unsupported`.
+Retorna a entidade de um jogador local para uso com `entity_snapshot`. Renascer, mudar de mundo ou desconectar invalida o identificador. As outras chamadas de entidade também o aceitam, exceto `entity_remove` e `entity_nbt_merge`, que retornam `denied` para um jogador.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -766,7 +766,7 @@ Resultado: `u32`. O índice do slot selecionado na barra rápida, de 0 a 8.
 
 ## player_ban_create
 
-Cria um banimento após um comando global ou callback agendado bem-sucedido. Um banimento ativo ou outra alteração pendente para o jogador retorna `conflict`.
+Cria um banimento após um comando global ou callback agendado bem-sucedido e desconecta o jogador se ele estiver online. Um banimento ativo ou outra alteração pendente para o jogador retorna `conflict`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

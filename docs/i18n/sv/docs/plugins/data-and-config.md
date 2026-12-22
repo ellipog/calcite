@@ -64,14 +64,14 @@ En post hittas via sin ägare, sin livslängd och sitt namn. Ägaren är en `Dat
 | `chunk` | Ett chunkhandtag | Chunkens värld och position. Den flyttar med chunken när regioner delas och slås ihop. |
 | `world` | Ett världshandtag | Världens namn. |
 
-Entiteter och chunkar namnges inte för dataanropen ännu, så en `entity`- eller `chunk`-nyckel misslyckas med `stale_handle`. Bara `global`-, `player`- och `world`-poster fungerar i dag. Tabellen anger hur entitets- och chunkposter kommer att behållas.
+Entitetsposter fungerar inte ännu: dataanropen kan inte avgöra vilken entitet ett handtag namnger, så varje `entity`-nyckel misslyckas med `stale_handle`. Tabellen anger hur de kommer att behållas. En chunknyckel är ett handtag från [`chunk_at`](worlds-and-blocks.md#chunks) eller en chunkhändelse.
 
 Livslängden är en `Lifetime`:
 
 | Livslängd | Varar |
 | --- | --- |
 | `saved` | Tills den tas bort. Skrivs bredvid världen vid varje autosparning och vid avstängning, och genom rescue-journalen, så en krasch lämnar den aldrig i otakt med världen. |
-| `session` | I minnet tills dess ägare försvinner (en spelare loggar ut, en entitet tas bort, en chunk laddas ur) eller servern stoppas. En hot restart för den vidare. |
+| `session` | I minnet tills dess ägare försvinner (en spelare loggar ut eller en värld laddas ur) eller servern stoppas. En hot restart för den vidare. En chunks post finns kvar tills servern stoppas, även efter att chunken har laddats ur. |
 
 Sparade poster ligger i `plugins-data/<id>/` bredvid världens katalog, aldrig inuti den, så att världens egna filer förblir som vanilla skriver dem.
 
@@ -81,7 +81,7 @@ Ett anrops egna läsningar ser dess skrivningar direkt. I en region ser senare a
 
 ## Poster med @save och @session {#records-with-save-and-session}
 
-`@save(per: Owner.Player)` sätts på en struct och gör den till en sparad post, en per ägare. `@session` gör en sessionspost. `per` är `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` eller `Owner.World`, fast entitets- och chunkposter fungerar inte ännu. Varje fält behöver ett standardvärde, eftersom en post som inte finns ännu läses som en tom.
+`@save(per: Owner.Player)` sätts på en struct och gör den till en sparad post, en per ägare. `@session` gör en sessionspost. `per` är `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` eller `Owner.World`, fast entitetsposter fungerar inte ännu. Varje fält behöver ett standardvärde, eftersom en post som inte finns ännu läses som en tom.
 
 Structen får tre metoder. Ägarparametern utelämnas för `Owner.Global`:
 
@@ -101,11 +101,11 @@ Dessa fungerar i en region och i den globala instansen, och kräver `persistence
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
-| `data_read(owner, key, lifetime, name)` | Posten som ett NBT-compound, eller tomma bytes om det inte finns någon. | `bad_argument` för en okänd ägare, eller en `global`-nyckel som inte är 0. `bad_handle` för en nyckel som inte är ägarens sorts handtag. `stale_handle` för en spelare eller värld som servern inte känner till, och för varje entitet och chunk. |
+| `data_read(owner, key, lifetime, name)` | Posten som ett NBT-compound, eller tomma bytes om det inte finns någon. | `bad_argument` för en okänd ägare, eller en `global`-nyckel som inte är 0. `bad_handle` för en nyckel som inte är ägarens sorts handtag. `stale_handle` för en spelare, chunk eller värld som servern inte känner till, och för varje entitet. |
 | `data_write(owner, key, lifetime, name, nbt)` | Lagrar posten. | Som `data_read`, och `bad_argument` för ett namn som är tomt eller över 256 byte, en post över 1 MiB eller en okänd livslängd. `bad_layout` om `nbt` inte är ett NBT-compound, om att skriva ut det igen skulle göra en nyckel eller sträng över 65535 byte eller posten över 1 MiB, eller om en sparad post är nästlad för djupt för att sparas. `io_error` om ägarens sparade fil finns men inte kan läsas. |
 | `data_remove(owner, key, lifetime, name)` | Tar bort posten. | Som `data_read`, och `bad_argument` för en okänd livslängd. `io_error` som för `data_write`. Från den globala instansen, `not_found` om det inte finns någon post. I en region lyckas borttagning av en post som saknas. |
 
-I en global kontext med `persistence` ger `player_data_read(uuid, name)` och `player_data_write(uuid, name, nbt)` åtkomst till din plugins sparade poster via UUID, även när spelaren är offline. En post som saknas läses som tomma bytes. Att skriva för en spelare som aldrig har anslutit skapar ingen profil eller session.
+`player_data_read(uuid, name)` och `player_data_write(uuid, name, nbt)` når en spelares sparade poster via UUID, även när hen är offline, men bara från den globala instansen. De är samma poster som `Owner.Player` med `saved` ger, och misslyckas som `data_read` och `data_write` gör. En post som saknas läses som tomma bytes. Att skriva för en spelare som aldrig har anslutit skapar ingen profil eller session. Sessionsposter kräver att spelaren är inloggad.
 
 ## Konfiguration {#config}
 
@@ -120,6 +120,6 @@ Värden läser filen när pluginen laddas, och igen när en [live-omladdning](re
 | `config_read()` | Texten i `config.toml` som den är den här ticken. Region eller global instans. | |
 | `config_write_default(toml)` | Skriver `toml` som konfigurationen om det inte finns någon fil ännu, eller lägger till nycklarna från den som filen saknar. Filen skrivs när laddningen lyckas. `@config` anropar det. Global instans, bara i laddningsfasen. | `bad_argument` om `toml` inte är TOML. `io_error` om den befintliga filen inte kan läsas. En fil som inte kan skrivas loggas. `wrong_phase` efter laddningen. |
 
-Plugindata är skild från var världens chunkar förvaras. En plugin som ville lagra chunkar själv skulle vara en leverantör för chunklagring, som är designad i [kontraktet för leverantörer av världslagring](../../../../../docs/plugins/STORAGE.md) (på engelska) men inte byggd.
+Plugindata är skild från var världens chunkar förvaras. En plugin kan också lagra chunkarna i världar som skapats med `world_create`: se [skapa världar](worlds-and-blocks.md#storage) och [kontraktet för leverantörer av världslagring](../../../../../docs/plugins/STORAGE.md) (på engelska).
 
 Referens: [data](api/data.md), [config](api/config.md).

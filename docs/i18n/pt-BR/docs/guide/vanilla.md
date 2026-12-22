@@ -17,13 +17,13 @@ Um banco de testes oráculo (*oracle rig*) roda as mesmas entradas no código do
 - **Saves.** Um mundo criado pelo vanilla, carregado e salvo pelo Calcite, é lido de volta no vanilla.
 - **Lockstep.** Uma sessão gravada em várias threads e reproduzida em uma dá os mesmos pacotes e linhas.
 
-Como o rig funciona e como rodá-lo está no [README dele](../../rig/README.md).
+Como o rig funciona e como rodá-lo está no [README dele](../../../../../rig/README.md).
 
 ## Movendo um mundo {#moving-a-world}
 
 Os mundos vão e voltam: o Calcite lê e escreve o formato do vanilla, com os arquivos de região, o `level.dat`, os dados dos jogadores e o resto, então um mundo pode ir do vanilla para o Calcite e voltar. Mantenha um backup mesmo assim: o Calcite ainda não tem versão final.
 
-O Calcite atualiza um mundo salvo pela 1.16 ou posterior como o vanilla atualiza. Um mundo de uma versão mais antiga passa primeiro pelo vanilla.
+O Calcite atualiza um mundo de uma versão mais antiga como o vanilla atualiza, com as correções do vanilla a partir da 1.9; como o vanilla, ele lê qualquer coisa mais antiga como se fosse da 1.9. Um mundo ainda no formato McRegion, de antes da 1.2, não é aberto.
 
 ## Datapacks {#data-packs}
 
@@ -31,8 +31,8 @@ Os datapacks de um mundo, na pasta `datapacks` dele, são carregados como o vani
 
 ## Diferenças deliberadas {#deliberate-differences}
 
-Cada ponto em que o Calcite pretende ser diferente do vanilla está listado, com os casos do rig que o cobrem, para que uma correção nunca esconda uma falha e uma falha nunca passe por correção. Cada diferença é um `bug` do vanilla que o Calcite corrige, um `exploit` que ele fecha, o Calcite dizendo quem ele é (`identity`) ou o vanilla dependendo da sua JVM ou do sistema (`platform`).
+Cada ponto em que o Calcite pretende ser diferente do vanilla está listado, com os casos do rig que o cobrem, para que uma correção nunca esconda uma falha e uma falha nunca passe por correção. Cada diferença é um `bug` do vanilla que o Calcite corrige, um `exploit` que ele fecha, uma `feature` em que o Calcite faz mais que o vanilla, o Calcite dizendo quem ele é (`identity`), um atalho que os jogadores não percebem, mas o rig sim (`performance`), ou o vanilla dependendo da sua JVM ou do sistema (`platform`).
 
 <!-- differences -->
 
-A lista, com os casos de cada diferença, está em [`rig/differences/`](../../rig/differences/README.md).
+A lista, com os casos de cada diferença, está em [`rig/differences/`](../../../../../rig/differences/README.md).

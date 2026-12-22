@@ -32,7 +32,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 
 ## provider_call_next
 
-現在の操作でチェーンの次のプロバイダーを実行します。他のプラグインのラッパー、置き換え、またはバニラの実装です。操作につき一度まで。`combat` 操作では `provider_call_vanilla` の実行前に限ります。
+現在の操作でチェーンの次のプロバイダーを実行します。他のプラグインのラッパー、置き換え、またはバニラの実装です。操作につき一度まで。`mob_ai` と `block_rules` 以外では `provider_call_vanilla` の実行前に限ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uin
 
 ## provider_call_vanilla
 
-チェーンの残りを飛ばし、現在の操作のバニラ実装を実行します。操作につき一度まで。`combat` 操作では `provider_call_next` の実行前に限ります。
+チェーンの残りを飛ばし、現在の操作のバニラ実装を実行します。操作につき一度まで。`mob_ai` と `block_rules` 以外では `provider_call_next` の実行前に限ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -423,3 +423,17 @@ int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, 
 | `order` | `i32` | アクティビティ内での移動先 (0 始まり)。削除する場合は -1。 |
 
 成功時は 0 を返します。
+
+## storage_current_handle
+
+このストレージ呼び出しで有効なストアハンドルを返します。`open` が受け取ったものと同じです。プロバイダーは呼び出し間でハンドルを保持する代わりにこれを使えます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 248 | 1.7 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out);
+```
+
+結果: `u64`. 有効なストアハンドル。

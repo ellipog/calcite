@@ -32,7 +32,7 @@ Result: [`handle:provider`](README.md#handles). The claim.
 
 ## provider_call_next
 
-Runs the next provider in the chain for the current operation: another plugin's wrap, a replacement, or vanilla's. Once per operation, and in a `combat` op only where `provider_call_vanilla` hasn't run.
+Runs the next provider in the chain for the current operation: another plugin's wrap, a replacement, or vanilla's. Once per operation, and outside `mob_ai` and `block_rules` only where `provider_call_vanilla` hasn't run.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Result: `bytes`. The operation's output.
 
 ## provider_call_vanilla
 
-Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once per operation, and in a `combat` op only where `provider_call_next` hasn't run.
+Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once per operation, and outside `mob_ai` and `block_rules` only where `provider_call_next` hasn't run.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -423,3 +423,17 @@ int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, 
 | `order` | `i32` | Zero-based destination within the activity, or -1 to remove. |
 
 Returns 0 on success.
+
+## storage_current_handle
+
+Returns the live store handle for this storage call, the same one `open` received. A provider can use it instead of keeping the handle between calls.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 248 | 1.7 | storage | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out);
+```
+
+Result: `u64`. The live store handle.

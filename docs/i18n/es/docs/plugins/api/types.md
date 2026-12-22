@@ -149,7 +149,7 @@ A qué pertenece un registro almacenado y con qué se desplaza (D36).
 | --- | --- | --- |
 | `global` | 0 | La instancia global del plugin. La clave es 0. |
 | `player` | 1 | Un jugador, identificado por su identificador y almacenado por UUID. |
-| `entity` | 2 | Una entidad, identificada por su identificador y almacenada por UUID. |
+| `entity` | 2 | Una entidad, identificada por su identificador. Aún no se admite: toda clave devuelve `stale_handle`. |
 | `chunk` | 3 | Un chunk identificado por su identificador, que se desplaza con las divisiones y fusiones de regiones. |
 | `world` | 4 | Un mundo, identificado por su identificador. |
 
@@ -160,7 +160,7 @@ Cuánto dura un registro almacenado.
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `saved` | 0 | Se guarda junto al mundo al guardar automáticamente y al apagar el servidor, y también en el diario de rescate. |
-| `session` | 1 | Se conserva en memoria hasta que desaparece su dueño o se detiene el servidor, y se mantiene durante los reinicios en caliente. |
+| `session` | 1 | Se conserva en memoria hasta que se va su jugador, desaparece su mundo o se detiene el servidor, y se mantiene durante los reinicios en caliente. Los de un chunk se conservan después de que se descargue. |
 
 ### TaskOwner
 
@@ -170,8 +170,8 @@ A qué sigue una tarea programada. Al dispararse, se ejecuta en la región en la
 | --- | --- | --- |
 | `global` | 0 | La instancia global. La clave es 0. |
 | `player` | 1 | Un jugador, que se descarta al cerrar sesión. |
-| `entity` | 2 | Una entidad, que se descarta al eliminarse. |
-| `chunk` | 3 | Un chunk, que se descarta al descargarse. |
+| `entity` | 2 | Una entidad. Aún no se admite: toda clave devuelve `stale_handle`. |
+| `chunk` | 3 | Un chunk. Una ejecución que toca mientras el chunk no está cargado del todo se omite. |
 
 ### MessageTarget
 
@@ -181,8 +181,8 @@ El destino de un mensaje. Los mensajes se entregan en la barrera, en orden ascen
 | --- | --- | --- |
 | `global` | 0 | La instancia global del plugin. La clave es 0. |
 | `player` | 1 | La región en la que está un jugador. |
-| `entity` | 2 | La región en la que está una entidad. |
-| `chunk` | 3 | La región que contiene un chunk. |
+| `entity` | 2 | La región en la que está una entidad. Aún no se admite: toda clave devuelve `stale_handle`. |
+| `chunk` | 3 | La región que contiene un chunk. Aún no se entrega: el mensaje se acepta y nunca llega. |
 
 ### ProviderMode
 
@@ -290,7 +290,7 @@ Por qué el host llama a `calcite_v1_on_call` de un plugin. Si hay entrada, se l
 | `config_task` | 8 | Un paso de una tarea de configuración. El objetivo es el identificador de la tarea. Al empezar, la entrada es la lista de canales del cliente, separada por NUL y posiblemente vacía. Al responder, es el canal como cadena del protocolo seguido de la carga útil. |
 | `reload` | 9 | El plugin se recargó en caliente tras ejecutarse correctamente `calcite_v1_on_load` y tomar el control la nueva versión. El objetivo es 0 y la entrada es la versión que se reemplazó, en UTF-8. |
 | `rpc` | 10 | Un cliente del servidor de administración llamó a un método registrado con `rpc_register`. El objetivo es el identificador del método y la entrada es el texto JSON de `params` de la solicitud, vacío si no hay parámetros. El resultado se fija con `invocation_output` como texto JSON. Si no se fija, se devuelve `null`. Un estado negativo devuelve el error -32603 con el texto de salida, de hasta 1 KiB, como `data`. Al igual que un fallo de servicio, no se considera un fallo del plugin. Un pánico o un agotamiento del presupuesto devuelve el mismo error sin `data`. |
-| `callback` | 11 | Una función de retorno de un bloque o tipo de entidad personalizados, según `callbacks`. Se invoca en el plugin que registró el tipo. El objetivo es el identificador de la entrada del registro del tipo. La entrada es el bit `BlockCallback` o `EntityCallback` en un u32 en orden de bytes de menor a mayor, seguido de la disposición que indique la función. Se ejecuta en el hilo del tick, en la región del bloque o la entidad y dentro del presupuesto del tick. `use`, `break` e `interact` se ejecutan al actuar el jugador, el `tick` de una entidad al acabar su turno, y `neighbor`, `place`, `tick` y `random_tick` de un bloque al concluir el paso que los provocó, en el orden en que se produjeron. Puede leer los bloques de su región con `block_get`, `blocks_read` y `world_top_y`. La respuesta puede estar vacía. Para `use` e `interact` puede devolver un byte: 1 indica que el plugin se ocupó de la acción y no se ejecuta el código de la plantilla. Para `neighbor`, `tick`, `random_tick` y `place` puede devolver un u32 en orden de bytes de menor a mayor con un retraso de 1 a 72000 ticks, para programar un tick en esa posición si el bloque sigue en el mismo estado. Cualquier otra respuesta se considera un fallo. Una llamada fallida no hace nada más. |
+| `callback` | 11 | Una función de retorno de un bloque o tipo de entidad personalizados, según `callbacks`. Se invoca en el plugin que registró el tipo. El objetivo es el identificador de la entrada del registro del tipo. La entrada es el bit `BlockCallback` o `EntityCallback` en un u32 en orden de bytes de menor a mayor, seguido de la disposición que indique la función. Se ejecuta en el hilo del tick, en la región del bloque o la entidad y dentro del presupuesto del tick. `use`, `break` e `interact` se ejecutan al actuar el jugador, el `tick` de una entidad y después su `physics` al acabar su turno, su `hurt` después de la cadena de combate, y `neighbor`, `place`, `tick` y `random_tick` de un bloque al concluir el paso que los provocó, en el orden en que se produjeron. Puede leer y cambiar los bloques de su región. La respuesta puede estar vacía. Para `use` e `interact` puede devolver un byte: 1 indica que el plugin se ocupó de la acción y no se ejecuta el código de la plantilla. Para `hurt` puede devolver un byte: 1 acepta el golpe. Para `physics` puede devolver un `Vec3`. Para `neighbor`, `tick`, `random_tick` y `place` puede devolver un u32 en orden de bytes de menor a mayor con un retraso de 1 a 72000 ticks, para programar un tick en esa posición si el bloque sigue en el mismo estado. Cualquier otra respuesta se considera un fallo. Una llamada fallida no hace nada más. |
 | `dialog` | 12 | La primera respuesta válida del jugador a un diálogo virtual se envía solo al plugin propietario y se procesa con el presupuesto de cliente. El objetivo es el identificador del objeto virtual. La entrada es un compuesto NBT con `player` (un Long con el identificador del jugador), `button` (un Int, con índice desde cero) y `fields` (un compuesto de Strings no confiables). Devuelve un estado, no un paquete. |
 | `service_undo` | 13 | Se deshizo una llamada a un servicio que solicitó el aviso. Se entrega al terminar la llamada exterior, en el ámbito de la llamada original, con su identificador de servicio y su entrada. |
 | `frame` | 14 | Una trama de protocolo en bruto en una conexión reclamada por este plugin con `connection_translate`, o su aviso de cierre o de inicio de sesión aceptado. `target` empaqueta el estado del protocolo (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 hacia el servidor, 1 hacia el cliente, 2 cerrada, 3 aceptada) y el ID de paquete en red (`target >> 16`, o 0 en `closed` y `accepted`). La entrada (`packet_read` o `invocation_input`) es el cuerpo del paquete sin longitud ni ID, vacío en `closed`, o el perfil NBT definitivo en `accepted`. Usa `packet_cancel` para descartar, `packet_replace` para mantener el mismo ID con otro cuerpo, `frame_replace` para cambiar ID y cuerpo, y `frame_emit` para emitir tramas extra en cualquier dirección (solo `clientbound` en `accepted`). En `closed`, la llamada es de solo lectura. Si una llamada `frame` falla, Calcite falla en modo cerrado y desconecta al cliente. |
@@ -354,7 +354,7 @@ Lo que el selector de objetivos de una criatura pide a un objetivo del plugin en
 
 ### MoveCause
 
-Por qué se movió un jugador.
+Por qué se movió un jugador. Hoy `player_move_block` solo informa de `walk`.
 
 | Valor | Número | Significado |
 | --- | --- | --- |

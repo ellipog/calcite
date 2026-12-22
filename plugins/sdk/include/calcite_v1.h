@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 8u
 #define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 267u
+#define CALCITE_V1_FN_COUNT 268u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1436,6 +1436,7 @@ typedef struct CalciteHostV1 {
     int32_t (*break_batch_result)(void* host, uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_item_lore)(void* host, uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
     int32_t (*player_equipment_effects)(void* host, uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
+    int32_t (*storage_current_handle)(void* host, uint64_t ctx, uint64_t* out);
     int32_t (*worldgen_generator)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
     int32_t (*worldgen_config)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*worldgen_block_get)(void* host, uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -1511,7 +1512,9 @@ CALCITE_V1_IMPORT("random_bytes") int32_t calcite_v1_random_bytes(uint64_t ctx, 
 CALCITE_V1_IMPORT("id_resolve") int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
 /* The namespaced ID of a registry entry. (ID 19) */
 CALCITE_V1_IMPORT("id_name") int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
-/* Whether a registry entry is in a tag, as data packs define it now. (ID 20) */
+/* Whether a registry entry is in a tag, as data packs define it now. Not in the host yet: it
+ * returns `unsupported`. (ID 20)
+ */
 CALCITE_V1_IMPORT("id_in_tag") int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_ptr, size_t tag_len);
 /* Resolves a block state written as commands write one. (ID 21) */
 CALCITE_V1_IMPORT("block_state_resolve") int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, size_t state_len, uint32_t* out);
@@ -1545,7 +1548,7 @@ CALCITE_V1_IMPORT("player_teleport") int32_t calcite_v1_player_teleport(uint64_t
 CALCITE_V1_IMPORT("player_game_mode") int32_t calcite_v1_player_game_mode(uint64_t ctx, uint64_t player, uint32_t* out);
 /* Changes a player's game mode, as `/gamemode` does. (ID 34) */
 CALCITE_V1_IMPORT("player_set_game_mode") int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t mode);
-/* Disconnects a player with a reason. (ID 35) */
+/* Disconnects a player with a reason. Not in the host yet: it returns `unsupported`. (ID 35) */
 CALCITE_V1_IMPORT("player_kick") int32_t calcite_v1_player_kick(uint64_t ctx, uint64_t player, const uint8_t* reason_ptr, size_t reason_len);
 /* The language a player's client is set to. (ID 36) */
 CALCITE_V1_IMPORT("player_locale") int32_t calcite_v1_player_locale(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1583,31 +1586,34 @@ CALCITE_V1_IMPORT("entity_spawn") int32_t calcite_v1_entity_spawn(uint64_t ctx, 
  */
 CALCITE_V1_IMPORT("entity_remove") int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
 /* Asks to teleport an entity, handed over at the barrier when it leaves the region. Normal region
- * calls queue this operation. (ID 43)
+ * calls queue this operation. Returns `denied` in a `player_teleport` handler. (ID 43)
  */
 CALCITE_V1_IMPORT("entity_teleport") int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len);
 /* Sets an entity's velocity. Served in `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`,
  * for the acting mob, applied with its other orders before it moves. Returns `wrong_phase` in
- * `sense`, `can_use` and `can_continue`, `denied` for another entity. Normal region calls queue
- * this operation. (ID 44)
+ * `sense`, `can_use` and `can_continue`, and `denied` in a `mob_ai` call for any entity but its
+ * mob. Normal region calls take any entity in the region and queue this operation. (ID 44)
  */
 CALCITE_V1_IMPORT("entity_set_velocity") int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint8_t* velocity_ptr, size_t velocity_len);
 /* Damages an entity, running vanilla's damage rules and any combat provider. Served in `mob_ai`'s
  * `act` for the acting mob, applied as the call returns, as `/damage` deals it. No player is
  * credited with the damage, so an attacker that is a player, or a tame animal or horse with an
  * owner, returns `bad_argument`. A mob a player hurt in the last 100 ticks still counts as that
- * player's kill, as with `/damage` in vanilla. Returns `wrong_phase` in `sense` and in `goal`,
- * `denied` for another entity. Normal region calls queue this operation. (ID 45)
+ * player's kill, as with `/damage` in vanilla. Returns `wrong_phase` in `sense` and in `goal`, and
+ * `denied` in a `mob_ai` call for any entity but its mob. Normal region calls take any entity in
+ * the region and queue this operation. (ID 45)
  */
 CALCITE_V1_IMPORT("entity_damage") int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, uint64_t source, uint64_t attacker);
 /* Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` for the acting
- * mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, `denied` for
- * another entity. Normal region calls queue this operation. (ID 46)
+ * mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, and `denied`
+ * in a `mob_ai` call for any entity but its mob. Normal region calls take any entity in the region
+ * and queue this operation. (ID 46)
  */
 CALCITE_V1_IMPORT("entity_heal") int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
 /* Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mob, applied as
  * the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense` and in `goal`,
- * `denied` for another entity. Normal region calls queue this operation. (ID 47)
+ * and `denied` in a `mob_ai` call for any entity but its mob. Normal region calls take any entity
+ * in the region and queue this operation. (ID 47)
  */
 CALCITE_V1_IMPORT("entity_add_effect") int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
 /* An entity's full NBT, as `/data get entity` shows it. (ID 48) */
@@ -1685,7 +1691,11 @@ CALCITE_V1_IMPORT("blocks_read") int32_t calcite_v1_blocks_read(uint64_t ctx, ui
 CALCITE_V1_IMPORT("blocks_write") int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
 /* A block entity's NBT, as `/data get block` shows it. (ID 62) */
 CALCITE_V1_IMPORT("block_entity_nbt_read") int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
-/* Merges NBT into a block entity, as `/data merge block` does, and syncs it to clients. (ID 63) */
+/* Merges NBT into a block entity, as `/data merge block` does, and syncs it to clients. Without
+ * `console`, returns `denied` for command blocks, lecterns, signs, hanging signs, spawners and
+ * trial spawners, whose data vanilla lets only operators set. Returns `budget_exceeded` over 1
+ * MiB. (ID 63)
+ */
 CALCITE_V1_IMPORT("block_entity_nbt_merge") int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
 /* A whole chunk section's block states and biomes. (ID 64) */
 CALCITE_V1_IMPORT("chunk_section_read") int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1701,10 +1711,14 @@ CALCITE_V1_IMPORT("chunk_nbt_read") int32_t calcite_v1_chunk_nbt_read(uint64_t c
 CALCITE_V1_IMPORT("inventory_size") int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
 /* The item stack in a slot. (ID 69) */
 CALCITE_V1_IMPORT("inventory_get") int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
-/* Puts an item stack in a slot. (ID 70) */
+/* Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as
+ * `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` in the
+ * same call. (ID 70)
+ */
 CALCITE_V1_IMPORT("inventory_set") int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
 /* Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `inventory_click`
- * without moving items. (ID 71)
+ * without moving items. Returns `unsupported` for another menu type, and `denied` in a
+ * `container_open` or `container_close` handler. (ID 71)
  */
 CALCITE_V1_IMPORT("inventory_open_virtual") int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
 /* Builds an item stack, checking its data components against their codecs. (ID 72) */
@@ -1714,13 +1728,18 @@ CALCITE_V1_IMPORT("item_make") int32_t calcite_v1_item_make(uint64_t ctx, uint64
  */
 CALCITE_V1_IMPORT("item_component") int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);
 /* Subscribes the plugin to an event. The host dispatches only events some plugin subscribed to, so
- * an unused event costs nothing. (ID 74)
+ * an unused event costs nothing. Some events need a capability besides `events`, and return
+ * `missing_capability` without it: `action_audit` for `block_break_check`,
+ * `block_break_committed`, `item_pickup_committed` and `world_restore_result`, `protect_mining`
+ * for `player_break_check` below `observe`, `mine_as_player` for `player_mined` and
+ * `player_break_result`, and `virtual` for `virtual_menu`. (ID 74)
  */
 CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t* out);
 /* Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler
  * uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled,
  * such as a `block_break` that can't be. What a handler does is committed when it returns, whether
- * or not the event ends up cancelled. A veto in `player_break_check` cannot be revoked. (ID 75)
+ * or not the event ends up cancelled. A veto in `player_break_check` or `block_break_check` cannot
+ * be revoked, and trying returns `denied`. (ID 75)
  */
 CALCITE_V1_IMPORT("event_cancel") int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
 /* Whether the current event is cancelled so far. (ID 76) */
@@ -1746,8 +1765,9 @@ CALCITE_V1_IMPORT("event_define") int32_t calcite_v1_event_define(uint64_t ctx, 
  * plugin is in the chain already, is skipped. Returns `denied` for another plugin's event and in a
  * `mob_ai` call, `on_unload` or a permission provider's call, `not_found` for an unknown one,
  * `bad_argument` for a payload without exactly the schema's fields, by name, each once and in its
- * shortest form, or with a raw zero byte in a string, whether or not anyone subscribes, and
- * `wrong_phase` in `on_load`. The fields' types aren't checked. (ID 79)
+ * shortest form, with a raw zero byte in a string, over 1 MiB, or with a value whose NBT type
+ * isn't its field's, whether or not anyone subscribes, and `wrong_phase` in `on_load`. A field of
+ * a type the schema names itself isn't checked further. (ID 79)
  */
 CALCITE_V1_IMPORT("event_fire") int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
 /* Registers a command tree. The host sends it to clients inside vanilla's tree, filtered by
@@ -1765,7 +1785,8 @@ CALCITE_V1_IMPORT("permission_register") int32_t calcite_v1_permission_register(
  */
 CALCITE_V1_IMPORT("permission_check") int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);
 /* Reads a stored record. The host owns the bytes, so they move with their owner across regions and
- * survive reloads. (ID 85)
+ * survive reloads. An entity's records don't work yet: every entity key returns `stale_handle`.
+ * (ID 85)
  */
 CALCITE_V1_IMPORT("data_read") int32_t calcite_v1_data_read(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
 /* Writes a stored record, saved with the world's autosave and journaled in the rescue journal. (ID
@@ -1812,12 +1833,13 @@ CALCITE_V1_IMPORT("block_states_register") int32_t calcite_v1_block_states_regis
 /* Claims a game system for a target, to wrap or replace it. (ID 99) */
 CALCITE_V1_IMPORT("provider_claim") int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint64_t* out);
 /* Runs the next provider in the chain for the current operation: another plugin's wrap, a
- * replacement, or vanilla's. Once per operation, and in a `combat` op only where
+ * replacement, or vanilla's. Once per operation, and outside `mob_ai` and `block_rules` only where
  * `provider_call_vanilla` hasn't run. (ID 100)
  */
 CALCITE_V1_IMPORT("provider_call_next") int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
 /* Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once per
- * operation, and in a `combat` op only where `provider_call_next` hasn't run. (ID 101)
+ * operation, and outside `mob_ai` and `block_rules` only where `provider_call_next` hasn't run.
+ * (ID 101)
  */
 CALCITE_V1_IMPORT("provider_call_vanilla") int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
 /* The chunk and stage this worldgen invocation works on. (ID 102) */
@@ -1844,11 +1866,18 @@ CALCITE_V1_IMPORT("worldgen_add_block_entity") int32_t calcite_v1_worldgen_add_b
  * seeded sampler. It does not advance the stage's random stream. (ID 109)
  */
 CALCITE_V1_IMPORT("worldgen_density") int32_t calcite_v1_worldgen_density(uint64_t ctx, uint64_t function, int32_t x, int32_t y, int32_t z, double* out);
-/* Creates a packet-only object, shown to no one yet. (ID 110) */
+/* Creates a packet-only object, shown to no one yet. Returns `not_found` for a world the server
+ * doesn't have, `wrong_phase` in a `mob_ai` call, and `denied` past the plugin's 4096 objects or
+ * the 128 MiB all plugins' objects share. (ID 110)
+ */
 CALCITE_V1_IMPORT("virtual_create") int32_t calcite_v1_virtual_create(uint64_t ctx, uint32_t kind, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
-/* Changes a packet-only object, resending it to the players who see it. (ID 111) */
+/* Changes a packet-only object, resending it to the players who see it. Fields left out stay as
+ * they were, except for a dialog, whose whole spec is replaced. (ID 111)
+ */
 CALCITE_V1_IMPORT("virtual_update") int32_t calcite_v1_virtual_update(uint64_t ctx, uint64_t object, const uint8_t* spec_ptr, size_t spec_len);
-/* Shows a packet-only object to a player. (ID 112) */
+/* Shows a packet-only object to a player. Showing it again does nothing. Returns `denied` past
+ * what one player may see, or for a dialog another player is looking at. (ID 112)
+ */
 CALCITE_V1_IMPORT("virtual_show") int32_t calcite_v1_virtual_show(uint64_t ctx, uint64_t object, uint64_t player);
 /* Hides a packet-only object from a player. (ID 113) */
 CALCITE_V1_IMPORT("virtual_hide") int32_t calcite_v1_virtual_hide(uint64_t ctx, uint64_t object, uint64_t player);
@@ -1959,7 +1988,8 @@ CALCITE_V1_IMPORT("player_set_op_level") int32_t calcite_v1_player_set_op_level(
 /* Queue removal of your override, restoring the current persistent operator level. (ID 143) */
 CALCITE_V1_IMPORT("player_clear_op_level") int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
 /* Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or
- * disconnecting invalidates the handle. Other entity calls may return `unsupported`. (ID 144)
+ * disconnecting invalidates the handle. The other entity calls take it too, except `entity_remove`
+ * and `entity_nbt_merge`, which return `denied` for a player. (ID 144)
  */
 CALCITE_V1_IMPORT("player_entity") int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
 /* A player's abilities: whether they may fly and are flying, whether they're invulnerable, and
@@ -2014,8 +2044,9 @@ CALCITE_V1_IMPORT("mob_set_target") int32_t calcite_v1_mob_set_target(uint64_t c
  */
 CALCITE_V1_IMPORT("mob_attack") int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 /* Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob, applied
- * as the call returns. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another
- * entity. Normal region calls queue this operation. (ID 152)
+ * as the call returns. Returns `wrong_phase` in `sense` and in `goal`, and `denied` in a `mob_ai`
+ * call for any entity but its mob. Normal region calls take any entity in the region and queue
+ * this operation. (ID 152)
  */
 CALCITE_V1_IMPORT("entity_remove_effect") int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t effect);
 /* Takes a goal out of a goal-driven mob type's goals or target goals, by its vanilla class name,
@@ -2242,20 +2273,23 @@ CALCITE_V1_IMPORT("world_set_weather") int32_t calcite_v1_world_set_weather(uint
  */
 CALCITE_V1_IMPORT("player_selected_slot") int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
 /* Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot
- * off-tick. Poll the same call after `pending`. Reopen the world by name after completion. (ID
- * 199)
+ * off-tick. Poll the same call after `pending`. Reopen the world by name after completion. Returns
+ * `unsupported` while `rescue-journal` is on, which is the default. (ID 199)
  */
 CALCITE_V1_IMPORT("world_snapshot") int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
 /* Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call
- * after `pending`. Reopen the world by name after completion. (ID 200)
+ * after `pending`. Reopen the world by name after completion. Returns `unsupported` while
+ * `rescue-journal` is on, which is the default. (ID 200)
  */
 CALCITE_V1_IMPORT("world_rollback") int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
 /* Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call
- * after `pending`. The template is unchanged. (ID 201)
+ * after `pending`. The template is unchanged. Returns `unsupported` while `rescue-journal` is on,
+ * which is the default. (ID 201)
  */
 CALCITE_V1_IMPORT("world_delete") int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
-/* Creates a player ban after a successful global command or scheduled callback. An active ban or
- * another pending change for this player returns conflict. (ID 202)
+/* Creates a player ban after a successful global command or scheduled callback, and disconnects
+ * the player if they're online. An active ban or another pending change for this player returns
+ * conflict. (ID 202)
  */
 CALCITE_V1_IMPORT("player_ban_create") int32_t calcite_v1_player_ban_create(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len);
 /* Reads the current active player ban during a global command or scheduled callback, without
@@ -2528,97 +2562,101 @@ CALCITE_V1_IMPORT("player_item_lore") int32_t calcite_v1_player_item_lore(uint64
  * changes are discarded. (ID 247)
  */
 CALCITE_V1_IMPORT("player_equipment_effects") int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
+/* Returns the live store handle for this storage call, the same one `open` received. A provider
+ * can use it instead of keeping the handle between calls. (ID 248)
+ */
+CALCITE_V1_IMPORT("storage_current_handle") int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out);
 /* Claims the selected stages for a whole generator. Vanilla is never made for them, so
  * `provider_call_vanilla` returns `unsupported` there. Wraps by other plugins run around the
  * generator's result. If the generator fails or is disabled, new chunks in the dimension wait, and
  * neither vanilla nor another plugin takes its place. The plugin's ID, `version` and `config`
- * identify the generator in every dimension it makes chunks in. (ID 248)
+ * identify the generator in every dimension it makes chunks in. (ID 249)
  */
 CALCITE_V1_IMPORT("worldgen_generator") int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
 /* The generator settings the running claim works with. In a world that already has a generator,
  * these are the ones saved with the world. Returns `unsupported` for a claim made without
- * `worldgen_generator`. (ID 249)
+ * `worldgen_generator`. (ID 250)
  */
 CALCITE_V1_IMPORT("worldgen_config") int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* A block of the chunk being generated, with this call's own section and block writes. In
  * `features`, the eight chunks around it can be read too, as they are when the call starts. Their
  * terrain and caves are always there, but their own features may not be. After
- * `provider_call_vanilla`, reads see vanilla's result. (ID 250)
+ * `provider_call_vanilla`, reads see vanilla's result. (ID 251)
  */
 CALCITE_V1_IMPORT("worldgen_block_get") int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
 /* Sets a block in the chunk being decorated or one of the eight chunks around it, in `features`
  * only. Writes happen after this call's sections, in the order they were made. Writing a whole
- * section drops the blocks set in it before. (ID 251)
+ * section drops the blocks set in it before. (ID 252)
  */
 CALCITE_V1_IMPORT("worldgen_block_set") int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
 /* A whole section, as `worldgen_block_get` reads blocks. In `features`, the eight chunks around
- * the chunk can be read too. (ID 252)
+ * the chunk can be read too. (ID 253)
  */
 CALCITE_V1_IMPORT("worldgen_section_read_at") int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
 /* Schedules a block or fluid tick, which runs once the chunk is loaded in the world. Works in
  * `terrain`, `surface_and_carvers`, `carvers` and `features`. Only `features` reaches the eight
- * chunks around the chunk. (ID 253)
+ * chunks around the chunk. (ID 254)
  */
 CALCITE_V1_IMPORT("worldgen_schedule_tick") int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
 /* Places a placed feature, or a feature if there's no placed feature with that ID, in `features`
  * only. It happens after the call returns, in order with the blocks set, so later reads in the
- * call don't see it. Returns `not_found` if the data packs have neither. (ID 254)
+ * call don't see it. Returns `not_found` if the data packs have neither. (ID 255)
  */
 CALCITE_V1_IMPORT("worldgen_place_feature") int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
 /* Places a structure template, in `features` only, after the call returns and in order with the
  * blocks set. Blocks outside the chunk and the eight around it are left out, so place a larger
- * template from every chunk it reaches. A template that doesn't exist logs a warning. (ID 255)
+ * template from every chunk it reaches. A template that doesn't exist logs a warning. (ID 256)
  */
 CALCITE_V1_IMPORT("worldgen_place_template") int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
 /* Runs parts of vanilla's own work over the result of the call. `structures` and `features` work
  * in `features`, in order with the blocks set. `carvers` works in `surface_and_carvers`, and does
  * nothing where a plugin claims the `carvers` stage. Other combinations return `wrong_phase`. A
  * part that was asked for before in the call, or that ran with `provider_call_vanilla`, returns
- * `conflict`. (ID 256)
+ * `conflict`. (ID 257)
  */
 CALCITE_V1_IMPORT("worldgen_place_vanilla") int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
 /* Asks for a structure to start in the chunk, in `structure_starts` only. Vanilla lays out its
  * pieces, at the heights `base_height` gives where a plugin claims them. A structure that already
- * starts there or can't fit is left out. (ID 257)
+ * starts there or can't fit is left out. (ID 258)
  */
 CALCITE_V1_IMPORT("worldgen_start_structure") int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, uint32_t any_biome);
 /* The biome vanilla's generator for the dimension has at a block, anywhere in the world. Custom
- * biomes aren't included. The dimension's own data-pack settings are used. (ID 258)
+ * biomes aren't included. The dimension's own data-pack settings are used. (ID 259)
  */
 CALCITE_V1_IMPORT("worldgen_biome_at") int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
 /* The climate vanilla's generator for the dimension has at a block, anywhere in the world. (ID
- * 259)
+ * 260)
  */
 CALCITE_V1_IMPORT("worldgen_climate") int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
 /* The height of vanilla's base terrain in a column, anywhere in the world, before surface rules,
- * caves and features. (ID 260)
+ * caves and features. (ID 261)
  */
 CALCITE_V1_IMPORT("worldgen_height_at") int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
 /* The blocks of vanilla's base terrain in a column, anywhere in the world, before surface rules,
- * caves and features. (ID 261)
+ * caves and features. (ID 262)
  */
 CALCITE_V1_IMPORT("worldgen_column_read") int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
-/* The sea level of vanilla's generator for the dimension. (ID 262) */
+/* The sea level of vanilla's generator for the dimension. (ID 263) */
 CALCITE_V1_IMPORT("worldgen_sea_level") int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
 /* Keeps data of this plugin's with the chunk being generated. Later stages read it with
  * `worldgen_data_read`. Once the chunk is in the world, before its `chunk_load` event, it's the
  * chunk's saved data, which `data_read` has under the same key. Not available in
- * `structure_starts` and `biomes`. (ID 263)
+ * `structure_starts` and `biomes`. (ID 264)
  */
 CALCITE_V1_IMPORT("worldgen_data_write") int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
 /* Reads data an earlier stage or this call kept with a chunk. In `features`, the eight chunks
- * around the chunk can be read too. Returns `not_found` if there's none. (ID 264)
+ * around the chunk can be read too. Returns `not_found` if there's none. (ID 265)
  */
 CALCITE_V1_IMPORT("worldgen_data_read") int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
 /* Bytes that any generation worker kept with `worldgen_cache_put` for this claim and world.
  * Returns `not_found` for a key that was never kept or was dropped to make room, so always be
- * ready to work it out again. (ID 265)
+ * ready to work it out again. (ID 266)
  */
 CALCITE_V1_IMPORT("worldgen_cache_get") int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
 /* Shares bytes with every generation worker of this claim and world until they're dropped to make
  * room or the server stops. The bytes must depend only on the key, the seed and the settings, or
  * chunks will differ between runs. If the key is already kept, the first bytes stay. Returns
- * `unsupported` where nothing can be shared. (ID 266)
+ * `unsupported` where nothing can be shared. (ID 267)
  */
 CALCITE_V1_IMPORT("worldgen_cache_put") int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
 
