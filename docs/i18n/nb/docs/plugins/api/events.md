@@ -183,6 +183,7 @@ En kommando skal kjøres fra en spiller i spillerens region eller fra konsollen 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren som sendte kommandoen. Utelates for konsollen. Valgfritt. |
 | `command` | `str` | ja | Kommandoen uten `/`. |
+| `rcon` | `bool` | nei | Om den kom over RCON. Utelates ellers. Valgfritt. |
 
 ## player_interact_block
 

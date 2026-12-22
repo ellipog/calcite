@@ -89,7 +89,7 @@ En egendefinert type implementerer `Argument`. Den angir `READS` (`"word"`, `"ph
 
 | Hjelpefunksjon | Hva den gjør |
 | --- | --- |
-| `CommandInput.read(data)` | Leser inndataene til et kommandokall. `command` er navnet kommandoen ble registrert med, `sender` er avsenderen (en `Source`), `args` gir argumentene etter navn og `suggest` gir argumentet og den uferdige teksten i en forespørsel om fullføring. |
+| `CommandInput.read(data)` | Leser inndataene til et kommandokall. `command` er navnet kommandoen ble registrert med, `label` er navnet slik det ble skrevet, for eksempel `shop:balance`, `sender` er avsenderen (en `Source`), `args` gir argumentene etter navn og `suggest` gir argumentet og den uferdige teksten i en forespørsel om fullføring. |
 | `arg_text(cmd, name)` | Et `String`-argument eller råteksten i et egendefinert argument. |
 | `arg_value<T>(cmd, name)` | Et argument lest som `T`, for eksempel `i32`, `BlockPos` eller `Greedy`. |
 | `arg_player(cmd, name)` | Et `Player`-argument. |
@@ -113,6 +113,7 @@ En spesifikasjon kan mer enn `@command`, for eksempel en sti på flere ord eller
 | `permission` | Noden kommandoen krever, eller en tom streng. |
 | `scope` | `"region"` hvis bare spillere skal kunne kjøre kommandoen, i regionen de er i. `"global"` hvis den skal kjøre i den globale instansen, også fra konsollen og RCON. |
 | `replace` | En bool for en plugin med `whole_world`: ta `/<name>` selv om vanilla har navnet, slik kommandoen til en Bukkit-plugin gjør. Vanillas heter da `/minecraft:<name>`, og funksjoner beholder den som før. Calcites egne navn kan ikke tas. |
+| `namespace` | En av pluginens [datamapper](data-and-config.md) med små bokstaver, for eksempel `shop`: Kommandoen er da `/shop:<name>` i stedet for `/<plugin>:<name>`. Kommandoer med samme `path` og ulike `namespace` er ulike kommandoer, og den første får det korte navnet. Krever rettigheten `data_folder`. |
 
 Et kommandokall som returnerer `COMMAND_ANSWER_UNKNOWN`, sier at kommandoen ikke finnes for avsenderen, som får serverens eget svar på en ukjent kommando.
 

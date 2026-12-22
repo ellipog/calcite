@@ -183,6 +183,7 @@ A command is about to run, from a player in their region or from the console at 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player who sent it, left out for the console. Optional. |
 | `command` | `str` | yes | The command, without the `/`. |
+| `rcon` | `bool` | no | Whether it came over RCON, left out where it didn't. Optional. |
 
 ## player_interact_block
 

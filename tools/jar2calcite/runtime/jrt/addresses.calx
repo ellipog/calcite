@@ -1,0 +1,349 @@
+module jrt.addresses
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BYTE_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, INET4_ADDRESS, INET6_ADDRESS, INET_ADDRESS, INET_SOCKET_ADDRESS, UNKNOWN_HOST_EXCEPTION}
+import jrt.data.{Data}
+import jrt.vm.{Vm}
+
+// `InetAddress` and `InetSocketAddress`: a player's address and what's made from text. A name is never
+// looked up, since that would hold the server up, so one that isn't an address itself is unknown.
+
+const NAME: usize = 0
+const BYTES: usize = 1
+const HOST: usize = 0
+const ADDRESS: usize = 1
+
+fn v4_of(text: String) -> List<u8>? {
+    let parts = text.split(".")
+    if parts.len() != 4 {
+        return none
+    }
+    var out: List<u8> = []
+    for p in parts {
+        let n = i32.parse(p) else return none
+        if n < 0 or n > 255 or p.len() > 3 {
+            return none
+        }
+        out.push(u8.wrap(n))
+    }
+    return some(out)
+}
+
+fn groups_of(text: String) -> List<u8>? {
+    var out: List<u8> = []
+    if text.is_empty() {
+        return some(out)
+    }
+    let parts = text.split(":")
+    for (i, p) in parts.enumerate() {
+        if p.contains(".") {
+            if i + 1 != parts.len() {
+                return none
+            }
+            let last = v4_of(p) else return none
+            out.extend(last)
+            continue
+        }
+        if p.is_empty() or p.len() > 4 {
+            return none
+        }
+        var n: u32 = 0
+        for b in p.to_lower_root().to_bytes() {
+            let digit = if b >= b'0' and b <= b'9' { b - b'0' } else if b >= b'a' and b <= b'f' { b - b'a' + 10 } else { return none }
+            n = n * 16 + u32(digit)
+        }
+        out.push(u8.wrap(n >> 8))
+        out.push(u8.wrap(n))
+    }
+    return some(out)
+}
+
+// The bytes of an address as text, or `none` for a name.
+fn bytes_of(text: String) -> List<u8>? {
+    if let four = v4_of(text) {
+        return some(four)
+    }
+    let plain = text.trim_prefix("[").trim_suffix("]").copy()
+    let whole = plain[..plain.find("%") ?? plain.len()].copy()
+    if not whole.contains(":") {
+        return none
+    }
+    if let (first, last) = whole.split_once("::") {
+        var a = groups_of(first) else return none
+        let b = groups_of(last) else return none
+        if a.len() + b.len() > 14 {
+            return none
+        }
+        while a.len() + b.len() < 16 {
+            a.push(0)
+        }
+        a.extend(b)
+        return some(a)
+    }
+    let all = groups_of(whole) else return none
+    return if all.len() == 16 { some(all) } else { none }
+}
+
+fn new_address(vm: mut Vm, name: Ref, bytes: List<u8>) -> Ref {
+    // Java makes an IPv4 address of one that's written as IPv6.
+    let is_mapped = bytes.len() == 16 and bytes[..10].all(|b| b == 0) and bytes[10] == 255 and bytes[11] == 255
+    let short = if is_mapped { bytes[12..].copy() } else { bytes.copy() }
+    let o = vm.new_object(if short.len() == 4 { INET4_ADDRESS } else { INET6_ADDRESS })
+    vm.put_r(o, NAME, name)
+    let held = vm.new_with(BYTE_ARRAY, Data.Bytes(short.map(|b| i8.wrap(b))))
+    vm.put_r(o, BYTES, held)
+    return o
+}
+
+/// The address `text` is, or null if it isn't one.
+pub fn address_of(vm: mut Vm, text: String) -> Ref {
+    let bytes = bytes_of(text) else return NULL
+    return new_address(mut vm, NULL, bytes)
+}
+
+fn raw(vm: Vm, this: Ref) -> List<u8> ! Thrown {
+    let held = try vm.get_r(this, BYTES)
+    if let Bytes(b) = vm.objects[held.page()].value[held.slot()].data {
+        return b.map(|x| u8.wrap(x))
+    }
+    return []
+}
+
+fn shown(bytes: List<u8>) -> String {
+    if bytes.len() == 4 {
+        return bytes.map(|b| "{b}").join(".")
+    }
+    var out: List<String> = []
+    for i in 0..bytes.len() / 2 {
+        out.push("{u32(bytes[i * 2]) << 8 | u32(bytes[i * 2 + 1]):x}")
+    }
+    return out.join(":")
+}
+
+//@ java/net/InetAddress.getByName(Ljava/lang/String;)Ljava/net/InetAddress;
+pub fn by_name(vm: mut Vm, host: Ref) -> Ref ! Thrown {
+    let text = if host == NULL { String() } else { try vm.text(host) }
+    if text.is_empty() {
+        return loopback(mut vm)
+    }
+    if text == "localhost" {
+        return new_address(mut vm, host, [127, 0, 0, 1])
+    }
+    let found = address_of(mut vm, text)
+    if found == NULL {
+        fail vm.raise(UNKNOWN_HOST_EXCEPTION, "{text}: Name or service not known")
+    }
+    return found
+}
+
+//@ java/net/InetAddress.getByAddress([B)Ljava/net/InetAddress;
+pub fn by_address(vm: mut Vm, bytes: Ref) -> Ref ! Thrown {
+    try vm.not_null(bytes)
+    var all: List<u8> = []
+    if let Bytes(b) = vm.objects[bytes.page()].value[bytes.slot()].data {
+        all = b.map(|x| u8.wrap(x))
+    }
+    if all.len() != 4 and all.len() != 16 {
+        fail vm.raise(UNKNOWN_HOST_EXCEPTION, "addr is of illegal length")
+    }
+    return new_address(mut vm, NULL, all)
+}
+
+//@ java/net/InetAddress.getLoopbackAddress()Ljava/net/InetAddress;
+pub fn loopback(vm: mut Vm) -> Ref {
+    let name = vm.new_text("localhost")
+    return new_address(mut vm, name, [127, 0, 0, 1])
+}
+
+//@ java/net/InetAddress.getHostAddress()Ljava/lang/String;
+pub fn host_address(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = shown(try raw(vm, this))
+    return vm.new_text(text)
+}
+
+//@ java/net/InetAddress.getHostName()Ljava/lang/String;
+//@ java/net/InetAddress.getCanonicalHostName()Ljava/lang/String;
+pub fn host_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.get_r(this, NAME)
+    return if name != NULL { name } else { try host_address(mut vm, this) }
+}
+
+//@ java/net/InetAddress.getAddress()[B
+pub fn address_bytes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let bytes = try raw(vm, this)
+    return vm.new_with(BYTE_ARRAY, Data.Bytes(bytes.map(|b| i8.wrap(b))))
+}
+
+//@ java/net/InetAddress.isLoopbackAddress()Z
+pub fn is_loopback(vm: Vm, this: Ref) -> bool ! Thrown {
+    let b = try raw(vm, this)
+    return if b.len() == 4 { b[0] == 127 } else { b[..15].all(|x| x == 0) and b[15] == 1 }
+}
+
+//@ java/net/InetAddress.isAnyLocalAddress()Z
+pub fn is_any(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try raw(vm, this)).all(|x| x == 0)
+}
+
+//@ java/net/InetAddress.isSiteLocalAddress()Z
+pub fn is_site_local(vm: Vm, this: Ref) -> bool ! Thrown {
+    let b = try raw(vm, this)
+    if b.len() == 16 {
+        return b[0] == 0xFE and b[1] & 0xC0 == 0xC0
+    }
+    return b[0] == 10 or (b[0] == 172 and b[1] & 0xF0 == 16) or (b[0] == 192 and b[1] == 168)
+}
+
+//@ java/net/InetAddress.isLinkLocalAddress()Z
+pub fn is_link_local(vm: Vm, this: Ref) -> bool ! Thrown {
+    let b = try raw(vm, this)
+    return if b.len() == 4 { b[0] == 169 and b[1] == 254 } else { b[0] == 0xFE and b[1] & 0xC0 == 0x80 }
+}
+
+//@ java/net/InetAddress.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return vm.is_a(other, INET_ADDRESS) and (try raw(vm, this)) == (try raw(vm, other))
+}
+
+//@ java/net/InetAddress.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let bytes = try raw(vm, this)
+    var h: i32 = 0
+    for i in 0..bytes.len() / 4 {
+        for k in 0usize..4 {
+            h += i32(bytes[i * 4 + k]) << (24 - i32.wrap(k) * 8)
+        }
+    }
+    return h
+}
+
+fn full(vm: Vm, this: Ref) -> String ! Thrown {
+    let name = try vm.get_r(this, NAME)
+    let first = if name == NULL { String() } else { try vm.text(name) }
+    return "{first}/{shown(try raw(vm, this))}"
+}
+
+//@ java/net/InetAddress.toString()Ljava/lang/String;
+pub fn to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try full(vm, this)
+    return vm.new_text(text)
+}
+
+// `InetSocketAddress`.
+
+fn check_port(vm: mut Vm, port: i32) ! Thrown {
+    if port < 0 or port > 65535 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "port out of range:{port}")
+    }
+}
+
+/// An address with a port, for a player's connection.
+pub fn new_socket(vm: mut Vm, text: String, port: i32) -> Ref {
+    let o = vm.new_object(INET_SOCKET_ADDRESS)
+    let address = address_of(mut vm, text)
+    vm.put_r(o, ADDRESS, address)
+    vm.put_i(o, 0, port)
+    return o
+}
+
+//@ java/net/InetSocketAddress.<init>(Ljava/lang/String;I)V
+pub fn init_named(vm: mut Vm, this: Ref, host: Ref, port: i32) ! Thrown {
+    try vm.not_null(this)
+    try check_port(mut vm, port)
+    if host == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "hostname can't be null")
+    }
+    let text = try vm.text(host)
+    vm.put_r(this, HOST, host)
+    vm.put_i(this, 0, port)
+    let found = if text == "localhost" { loopback(mut vm) } else { address_of(mut vm, text) }
+    vm.put_r(this, ADDRESS, found)
+}
+
+//@ java/net/InetSocketAddress.<init>(Ljava/net/InetAddress;I)V
+pub fn init_with(vm: mut Vm, this: Ref, address: Ref, port: i32) ! Thrown {
+    try vm.not_null(this)
+    try check_port(mut vm, port)
+    let any = new_address(mut vm, NULL, [0, 0, 0, 0])
+    vm.put_r(this, ADDRESS, if address == NULL { any } else { address })
+    vm.put_i(this, 0, port)
+}
+
+//@ java/net/InetSocketAddress.<init>(I)V
+pub fn init_port(vm: mut Vm, this: Ref, port: i32) ! Thrown {
+    try init_with(mut vm, this, NULL, port)
+}
+
+//@ java/net/InetSocketAddress.createUnresolved(Ljava/lang/String;I)Ljava/net/InetSocketAddress;
+pub fn unresolved(vm: mut Vm, host: Ref, port: i32) -> Ref ! Thrown {
+    try check_port(mut vm, port)
+    if host == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "hostname can't be null")
+    }
+    let o = vm.new_object(INET_SOCKET_ADDRESS)
+    vm.put_r(o, HOST, host)
+    vm.put_i(o, 0, port)
+    return o
+}
+
+//@ java/net/InetSocketAddress.getAddress()Ljava/net/InetAddress;
+pub fn socket_address(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ADDRESS)
+}
+
+//@ java/net/InetSocketAddress.getPort()I
+pub fn get_port(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ java/net/InetSocketAddress.isUnresolved()Z
+pub fn is_unresolved(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_r(this, ADDRESS)) == NULL
+}
+
+//@ java/net/InetSocketAddress.getHostName()Ljava/lang/String;
+//@ java/net/InetSocketAddress.getHostString()Ljava/lang/String;
+pub fn socket_host(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let host = try vm.get_r(this, HOST)
+    if host != NULL {
+        return host
+    }
+    let address = vm.peek_r(this, ADDRESS)
+    return try host_name(mut vm, address)
+}
+
+//@ java/net/InetSocketAddress.toString()Ljava/lang/String;
+pub fn socket_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let address = try vm.get_r(this, ADDRESS)
+    let number = vm.peek_i(this, 0)
+    let host = vm.peek_r(this, HOST)
+    var first = String()
+    if address == NULL {
+        first = "{try vm.text(host)}/<unresolved>"
+    } else if host != NULL {
+        first = "{try vm.text(host)}/{shown(try raw(vm, address))}"
+    } else {
+        first = try full(vm, address)
+    }
+    return vm.new_text("{first}:{number}")
+}
+
+//@ java/net/InetSocketAddress.equals(Ljava/lang/Object;)Z
+pub fn socket_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if not vm.is_a(other, INET_SOCKET_ADDRESS) or (try vm.get_i(this, 0)) != vm.peek_i(other, 0) {
+        return false
+    }
+    let a = vm.peek_r(this, ADDRESS)
+    let b = vm.peek_r(other, ADDRESS)
+    if a == NULL or b == NULL {
+        return a == b and (try vm.text(vm.peek_r(this, HOST))).to_lower_root() == (try vm.text(vm.peek_r(other, HOST))).to_lower_root()
+    }
+    return try equals(vm, a, b)
+}
+
+//@ java/net/InetSocketAddress.hashCode()I
+pub fn socket_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let a = try vm.get_r(this, ADDRESS)
+    let h = if a != NULL { try hash_code(vm, a) } else { (try vm.text(vm.peek_r(this, HOST))).to_lower_root().java_hash() }
+    return h + vm.peek_i(this, 0)
+}

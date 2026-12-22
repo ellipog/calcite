@@ -1,0 +1,204 @@
+// The server's own side of Bukkit and Paper against the stand-in host: events as the server brings them,
+// with the fields it gives, the schedulers, commands and the rest of `Server`.
+import code.{start}
+import jrt.addresses
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{EVENT_PRIORITY, JAVA_PLUGIN, OBJECT, PLAYER_ANIMATION_EVENT, PLAYER_CHANGED_WORLD_EVENT, PLAYER_RESOURCE_PACK_STATUS_EVENT, REMOTE_SERVER_COMMAND_EVENT, SERVER_COMMAND_EVENT}
+import jrt.enums_bukkit.{known}
+import jrt.events
+import jrt.happenings.{Happening, Reply}
+import jrt.object.{text_of}
+
+import jrt.player_events
+import jrt.plugins
+import jrt.server_events
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+const PLUGIN_YML: str = ##"
+    name: Server
+    version: '1.0'
+    main: a.Main
+    "##
+
+fn main() {
+    network_addresses()
+    players_events()
+    server_commands()
+    println("server: all passed")
+}
+
+// A machine with a plugin that's enabled, vanilla's three worlds, Ann, who's an operator, and Bob.
+fn server() -> Vm {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    vm.host.add_world("minecraft:the_nether", 0, 256)
+    vm.host.add_world("minecraft:the_end", 0, 256)
+    let ann = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let at = vm.host.player_at(ann)!
+    vm.host.players[at].op = true
+    _ = vm.host.add_player("Bob", 10.0, 70.0, 10.0)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    vm.host.done.clear()
+    return vm
+}
+
+fn the_plugin(vm: mut Vm) -> Ref {
+    let name = vm.new_text("Server")
+    return plugins.plugin_named(mut vm, NULL, name)!
+}
+
+/// Listens to `class` with `run`, which is every listener's from then on.
+fn listen(vm: mut Vm, class: i32, run: fn(mut Vm, Ref, Ref, Ref) ! Thrown) {
+    vm.hooks.execute_event = run
+    let kind = vm.class_object(class)
+    let listener = vm.new_object(OBJECT)
+    let executor = vm.new_object(OBJECT)
+    let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+    let plugin = the_plugin(mut vm)
+    events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+}
+
+/// Notes what an event holds in the places named, such as `r1` and `i2`, as Java joins them to text.
+fn say(vm: mut Vm, event: Ref, places: str) ! Thrown {
+    var out: List<String> = []
+    for p in places.split(" ") {
+        let at = usize(p.byte_at(1)) - 48
+        if p.starts_with("i") {
+            out.push("{vm.peek_i(event, at)}")
+            continue
+        }
+        let o = vm.peek_r(event, at)
+        out.push(if o == NULL { "null" } else { try text_of(mut vm, o) })
+    }
+    vm.host.done.push(out.join(" "))
+}
+
+fn done(vm: mut Vm) -> List<String> {
+    let all = vm.host.done.copy()
+    vm.host.done.clear()
+    return all
+}
+
+/// Brings an event with `fields` as the server does, and gives what it's told back.
+fn ask(vm: mut Vm, run: fn(mut Vm, Happening, mut Reply), fields: List<(str, Tag)>) -> Reply {
+    var reply = Reply()
+    run(mut vm, what(fields), mut reply)
+    return reply
+}
+
+fn what(fields: List<(str, Tag)>) -> Happening {
+    var all = LinkedMap<String, Tag>()
+    for (name, to) in fields {
+        all.insert(String(name), to.copy())
+    }
+    return Happening { fields: all }
+}
+
+/// The same for one it's told nothing of.
+fn bring(vm: mut Vm, run: fn(mut Vm, Happening), fields: List<(str, Tag)>) {
+    run(mut vm, what(fields))
+}
+
+fn same_lines(got: List<String>, want: List<str>, about: str) {
+    assert(got == want.map(|w| String(w)), "{about}: {got}")
+}
+
+fn shown(vm: mut Vm, o: Ref) -> String {
+    return if o == NULL { "null" } else { text_of(mut vm, o)! }
+}
+
+fn network_addresses() {
+    var vm = start()
+    for (given, want) in [
+        ("127.0.0.1", "/127.0.0.1 127.0.0.1 true"), ("192.168.1.20", "/192.168.1.20 192.168.1.20 false"), ("::1", "/0:0:0:0:0:0:0:1 0:0:0:0:0:0:0:1 true"),
+        ("2001:db8::8:800:200c:417a", "/2001:db8:0:0:8:800:200c:417a 2001:db8:0:0:8:800:200c:417a false"), ("::ffff:10.0.0.1", "/10.0.0.1 10.0.0.1 false"),
+        ("localhost", "localhost/127.0.0.1 localhost true"),
+    ] {
+        let text = vm.new_text(String(given))
+        let a = addresses.by_name(mut vm, text)!
+        let name = addresses.host_name(mut vm, a)!
+        let got = "{shown(mut vm, a)} {shown(mut vm, name)} {addresses.is_loopback(vm, a)!}"
+        assert(got == want, "{given}: {got}")
+    }
+    for bad in ["256.1.1.1", "1.2.3", "a::b::c", "1:2:3", "example.com", "12345::", ":", "1:2:3:4:5:6:7:8:9"] {
+        let text = vm.new_text(String(bad))
+        match addresses.by_name(mut vm, text) {
+            ok(a) => panic("{bad} is {shown(mut vm, a)}"),
+            err(e) => {
+                let why = vm.caught(e)
+                assert(shown(mut vm, why).contains("UnknownHostException"), "{bad}: {shown(mut vm, why)}")
+            },
+        }
+    }
+    let s = addresses.new_socket(mut vm, "10.1.2.3", 25565)
+    assert(shown(mut vm, s) == "/10.1.2.3:25565", "a socket's address: {shown(mut vm, s)}")
+}
+
+// Changes a command that says so, and stops another.
+fn on_command(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let name = vm.class_name(vm.class_of(event)!)
+    let line = vm.text(vm.peek_r(event, 1))!
+    vm.host.done.push("{name} {line}")
+    if line.starts_with("change") {
+        let to = vm.new_text("say changed")
+        vm.put_r(event, 1, to)
+    }
+    if line.starts_with("stop") {
+        events.set_cancelled(mut vm, event, true)!
+    }
+}
+
+fn server_commands() {
+    var vm = server()
+    listen(mut vm, SERVER_COMMAND_EVENT, on_command)
+    let left = ask(mut vm, server_events.command, [("command", Tag.String("list"))])
+    assert(left.cancelled == none and left.changes.is_empty(), "a command left alone")
+    let changed = ask(mut vm, server_events.command, [("command", Tag.String("change it"))])
+    assert(changed.cancelled == none and changed.changes == [("command", Tag.String("say changed"))], "a changed one: {changed.changes}")
+    assert(ask(mut vm, server_events.command, [("command", Tag.String("stop"))]).cancelled == some(true), "a stopped one")
+    same_lines(done(mut vm), ["org.bukkit.event.server.ServerCommandEvent list", "org.bukkit.event.server.ServerCommandEvent change it", "org.bukkit.event.server.ServerCommandEvent stop"], "the console's commands")
+    // RCON's is a class below with a list of its own, and a player's is another event.
+    _ = ask(mut vm, server_events.command, [("command", Tag.String("list")), ("rcon", Tag.Byte(1))])
+    _ = ask(mut vm, server_events.command, [("command", Tag.String("list")), ("player", Tag.Long(1))])
+    assert(done(mut vm).is_empty(), "commands that aren't the console's")
+    listen(mut vm, REMOTE_SERVER_COMMAND_EVENT, on_command)
+    _ = ask(mut vm, server_events.command, [("command", Tag.String("list")), ("rcon", Tag.Byte(1))])
+    same_lines(done(mut vm), ["org.bukkit.event.server.RemoteServerCommandEvent list"], "RCON's command")
+}
+
+fn on_changed_world(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try say(mut vm, event, "r1 r2")
+}
+
+fn on_pack(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try say(mut vm, event, "r2 r3")
+}
+
+fn players_events() {
+    var vm = server()
+    listen(mut vm, PLAYER_CHANGED_WORLD_EVENT, on_changed_world)
+    bring(mut vm, player_events.changed_world, [("player", Tag.Long(1)), ("from", Tag.Long(2)), ("to", Tag.Long(1))])
+    same_lines(done(mut vm), ["CraftPlayer\{name=Ann\} CraftWorld\{name=world_nether\}"], "a world change")
+    // A player or a world that's gone brings nothing, and nor does a field of another kind.
+    bring(mut vm, player_events.changed_world, [("player", Tag.Long(9)), ("from", Tag.Long(2))])
+    bring(mut vm, player_events.changed_world, [("player", Tag.Long(1)), ("from", Tag.String("x"))])
+    assert(done(mut vm).is_empty(), "nobody's world change")
+
+    listen(mut vm, PLAYER_RESOURCE_PACK_STATUS_EVENT, on_pack)
+    for (n, name) in ["SUCCESSFULLY_LOADED", "DECLINED", "FAILED_DOWNLOAD", "ACCEPTED", "DOWNLOADED", "INVALID_URL", "FAILED_RELOAD", "DISCARDED"].enumerate() {
+        bring(mut vm, player_events.pack_status, [("player", Tag.Long(2)), ("pack", Tag.String("5cee55bd-2bbd-3d53-8c0b-0b2e3b1a7f11")), ("action", Tag.Int(i32.wrap(n)))])
+        assert(done(mut vm) == ["5cee55bd-2bbd-3d53-8c0b-0b2e3b1a7f11 {name}"], "the pack's status {name}")
+    }
+    // In the configuration phase there's no player yet.
+    bring(mut vm, player_events.pack_status, [("connection", Tag.Long(1)), ("pack", Tag.String("5cee55bd-2bbd-3d53-8c0b-0b2e3b1a7f11")), ("action", Tag.Int(0))])
+    assert(done(mut vm).is_empty(), "a status without a player")
+
+    listen(mut vm, PLAYER_ANIMATION_EVENT, on_pack)
+    bring(mut vm, player_events.swung, [("player", Tag.Long(1)), ("hand", Tag.Int(1))])
+    same_lines(done(mut vm), ["OFF_ARM_SWING OFF_HAND"], "a swing")
+}

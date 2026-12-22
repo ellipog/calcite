@@ -183,6 +183,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | コマンドを送ったプレイヤー。コンソールからの場合は省略されます。 省略できます。 |
 | `command` | `str` | はい | コマンド。先頭の `/` は含みません。 |
+| `rcon` | `bool` | いいえ | RCON 経由で届いたかどうか。そうでない場合は省略されます。 省略できます。 |
 
 ## player_interact_block
 

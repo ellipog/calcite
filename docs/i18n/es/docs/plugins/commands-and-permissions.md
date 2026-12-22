@@ -89,7 +89,7 @@ Un tipo propio del plugin implementa `Argument`: `READS` (`"word"`, `"phrase"` o
 
 | Función auxiliar | Hace |
 | --- | --- |
-| `CommandInput.read(data)` | Lee la entrada de una llamada de comando: `command` (el nombre con el que se registró), `sender` (un `Source`), `args` por nombre, y `suggest`, el argumento y el texto parcial de una solicitud de completado. |
+| `CommandInput.read(data)` | Lee la entrada de una llamada de comando: `command` (el nombre con el que se registró), `label` (el nombre tal como se escribió, como `shop:balance`), `sender` (un `Source`), `args` por nombre, y `suggest`, el argumento y el texto parcial de una solicitud de completado. |
 | `arg_text(cmd, name)` | Un argumento `String`, o el texto sin procesar de un argumento del plugin. |
 | `arg_value<T>(cmd, name)` | Un argumento leído como `T`, como `i32`, `BlockPos` o `Greedy`. |
 | `arg_player(cmd, name)` | Un argumento `Player`. |
@@ -113,6 +113,7 @@ Una especificación da a los comandos más de lo que permite `@command`, como un
 | `permission` | El nodo que necesita, o una cadena vacía. |
 | `scope` | `"region"` solo para jugadores, en su región, o `"global"` para la instancia global, también desde la consola y RCON. |
 | `replace` | Un bool para un plugin con `whole_world`: toma `/<name>` aunque lo tenga vanilla, como hace el comando de un plugin de Bukkit. El de vanilla pasa a ser `/minecraft:<name>`, y las funciones lo conservan como estaba. Los nombres propios de Calcite no se pueden tomar. |
+| `namespace` | Una de las [carpetas de datos](data-and-config.md) del plugin en minúsculas, como `shop`: el comando es entonces `/shop:<name>` en lugar de `/<plugin>:<name>`. Los comandos con el mismo `path` y distinto `namespace` son comandos distintos, y el primero tiene el nombre corto. Requiere la capacidad `data_folder`. |
 
 Una llamada de comando que devuelve `COMMAND_ANSWER_UNKNOWN` indica que ese comando no existe para quien lo envió, que recibe la respuesta del propio servidor a un comando desconocido.
 

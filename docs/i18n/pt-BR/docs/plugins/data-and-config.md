@@ -136,6 +136,8 @@ Um plugin escrito para o Calcite fica melhor com os registros e a configuração
 
 O nome tem de 1 a 64 letras, dígitos, `_`, `-` e `.`, escrito como a pasta. Um plugin não é carregado se a pasta dele for a de outro plugin ou a do código-fonte de algum plugin, sem diferenciar maiúsculas de minúsculas. Se dois plugins indicarem a mesma pasta, nenhum é carregado: remova um deles ou coloque `data_folder` em `deny` para um deles em `plugins/capabilities.toml`. Com `require-trusted-plugins=true`, o operador precisa conceder a capacidade ou confiar no plugin.
 
+`data_folder` também pode ser uma lista, como `["Vault", "Shop"]`, para um plugin que era vários plugins Java. Cada nome segue as mesmas regras, e um caminho então começa com o nome da pasta: `Vault/config.yml`. `data_folder_rename` pode mover um arquivo de uma pasta para outra. Uma linha do log que começa com `[Vault] ` aparece com esse nome no lugar do ID do plugin, e um comando pode ter o nome de uma pasta na frente: veja [comandos](commands-and-permissions.md).
+
 | Chamada | O que faz |
 | --- | --- |
 | `data_folder_read(path)` | Lê um arquivo inteiro, de até 16 MiB. |
