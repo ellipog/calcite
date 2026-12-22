@@ -1647,52 +1647,80 @@ fn is_message(k: Kind) -> bool {
 // reads, with more after it, goes on to its children, or, where it redirects, to the node it
 // redirects to in a context of its own, which is the parse. Of the rest, the first that read to
 // the end, else the first with no failures, else the first.
-fn parse_nodes(t: Tree, node: usize, original: Reader, so_far: Context, level: i32, types: Registry, literal_messages: bool = false) -> Parse {
-    var errors = List<(usize, SyntaxError)>()
-    var potentials = List<Parse>()
-    for child in t.relevant(node, original) {
-        if t.nodes[child].level > level {
+//
+// A redirect, or the only child left to try, is the whole answer, so it goes round the loop
+// instead of deeper: a long `execute as @s as @s ...` would overflow the stack (D2521).
+fn parse_nodes(t: Tree, from: usize, first: Reader, begun: Context, level: i32, types: Registry, literal_messages: bool = false) -> Parse {
+    var node = from
+    var original = first.copy()
+    var so_far = begun.copy()
+    var before = List<Context>()
+    loop {
+        var errors = List<(usize, SyntaxError)>()
+        var potentials = List<Parse>()
+        var usable = List<usize>()
+        for child in t.relevant(node, original) {
+            if t.nodes[child].level <= level {
+                usable.push(child)
+            }
+        }
+        var onward: (usize, Reader, Context)? = none
+        for i in 0..usable.len() {
+            let child = usable[i]
+            var context = so_far.copy()
+            var reader = original.copy()
+            let read_level = if literal_messages and is_message(t.nodes[child].kind) { 0 } else { level }
+            match read_node(t, child, mut reader, mut context, read_level, types) {
+                ok => {},
+                err(e) => {
+                    errors.push((child, e))
+                    continue
+                },
+            }
+            context.command = if t.nodes[child].executable { some(child) } else { none }
+            let redirect = t.nodes[child].redirect
+            let need: usize = if redirect == none { 2 } else { 1 }
+            if reader.at + need <= reader.units.len() {
+                reader.skip()
+                if let to = redirect {
+                    let inner = Context { root: to, start: reader.at, nodes: [], arguments: [], command: none }
+                    before.push(context)
+                    onward = some((to, reader, inner))
+                    break
+                }
+                if potentials.is_empty() and i + 1 == usable.len() {
+                    onward = some((child, reader, context))
+                    break
+                }
+                potentials.push(parse_nodes(t, child, reader, context, level, types, literal_messages))
+            } else {
+                potentials.push(Parse { contexts: [context], reader: reader, errors: [] })
+            }
+        }
+        if let (to, reader, context) = onward {
+            node = to
+            original = reader.copy()
+            so_far = context.copy()
             continue
         }
-        var context = so_far.copy()
-        var reader = original.copy()
-        let read_level = if literal_messages and is_message(t.nodes[child].kind) { 0 } else { level }
-        match read_node(t, child, mut reader, mut context, read_level, types) {
-            ok => {},
-            err(e) => {
-                errors.push((child, e))
-                continue
-            },
-        }
-        context.command = if t.nodes[child].executable { some(child) } else { none }
-        let redirect = t.nodes[child].redirect
-        let need: usize = if redirect == none { 2 } else { 1 }
-        if reader.at + need <= reader.units.len() {
-            reader.skip()
-            if let to = redirect {
-                let inner = Context { root: to, start: reader.at, nodes: [], arguments: [], command: none }
-                let p = parse_nodes(t, to, reader, inner, level, types, literal_messages)
-                var contexts: List<Context> = [context]
-                for c in p.contexts {
-                    contexts.push(c.copy())
+        var found = Parse { contexts: [so_far.copy()], reader: original.copy(), errors: errors }
+        if not potentials.is_empty() {
+            var best: usize = 0
+            for i in 1..potentials.len() {
+                if rank(potentials[i]) < rank(potentials[best]) {
+                    best = i
                 }
-                return Parse { contexts: contexts, reader: p.reader.copy(), errors: p.errors.copy() }
             }
-            potentials.push(parse_nodes(t, child, reader, context, level, types, literal_messages))
-        } else {
-            potentials.push(Parse { contexts: [context], reader: reader, errors: [] })
+            found = potentials.swap_remove(best)
         }
-    }
-    if potentials.is_empty() {
-        return Parse { contexts: [so_far.copy()], reader: original.copy(), errors: errors }
-    }
-    var best: usize = 0
-    for i in 1..potentials.len() {
-        if rank(potentials[i]) < rank(potentials[best]) {
-            best = i
+        if not before.is_empty() {
+            for c in found.contexts {
+                before.push(c.copy())
+            }
+            found.contexts = before
         }
+        return found
     }
-    return potentials.swap_remove(best)
 }
 
 // How brigadier sorts the potential parses: those read to the end first, then those with no
