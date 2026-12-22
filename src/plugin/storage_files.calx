@@ -4,13 +4,17 @@ import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_IO_ERR
 import plugin.async_io.{MAX_BYTES, sandboxed}
 import std.bytes.{hex}
 import std.crypto.{random_bytes}
-import std.fs.{FsError, Kind, create_new, kind, make_dir_all, metadata, open, read_part, remove_file, rename_synced, write_parts}
+import std.fs.{File, FsError, Kind, create_new, kind, make_dir_all, metadata, open, read_part, remove_file, rename_synced}
 import std.path.{join, parent_dir}
+
+/// Maximum open file handles kept per active storage session (evicted LRU and closed on release).
+const MAX_OPEN_FILES: usize = 32
 
 pub struct StorageFiles {
     pub handle: u64
     pub root: String
     pub failure: String? = none
+    open_files: LinkedMap<String, File> = LinkedMap<String, File>()
 }
 
 fn valid_range(offset: u64, len: usize) -> bool {
@@ -40,6 +44,36 @@ fn discard(path: String) {
 }
 
 impl StorageFiles {
+    /// Closes every cached open file handle. Called when the storage session closes, drains, or faults.
+    pub fn close_all(mut self) {
+        loop {
+            let entry = self.open_files.pop_first() else break
+            let (_, file) = entry
+            if let err(_) = file.close() {}
+        }
+    }
+
+    /// Number of currently cached open file handles (for tests).
+    pub fn open_count(self) -> usize {
+        return self.open_files.len()
+    }
+
+    fn evict(mut self, path: String) {
+        if let file = self.open_files.remove(path) {
+            if let err(_) = file.close() {}
+        }
+    }
+
+    fn cache_put(mut self, path: own String, file: own File) {
+        self.evict(path.copy())
+        while self.open_files.len() >= MAX_OPEN_FILES {
+            let oldest = self.open_files.pop_first() else break
+            let (_, old_file) = oldest
+            if let err(_) = old_file.close() {}
+        }
+        self.open_files.insert(path, file)
+    }
+
     fn file_status(mut self, operation: String, error: FsError) -> i32 {
         if error == FsError.NotFound { return STATUS_NOT_FOUND }
         self.failure = some("{operation}: {error}")
@@ -82,14 +116,48 @@ impl StorageFiles {
     }
 
     pub fn read(mut self, name: String, out: mut List<u8>) -> i32 {
+        if let file = self.open_files.remove(name.copy()) {
+            match file.read_part(0, MAX_BYTES + 1) {
+                ok(bytes) => {
+                    self.cache_put(name.copy(), file)
+                    if bytes.len() > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
+                    out.extend(bytes)
+                    return STATUS_OK
+                },
+                err(e) => {
+                    if let err(_) = file.close() {}
+                    return self.file_status("reading file", e)
+                },
+            }
+        }
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
         let status = self.regular(path, true)
         if status != STATUS_OK { return status }
-        match read_part(path, 0, MAX_BYTES + 1) {
-            ok(bytes) => {
-                if bytes.len() > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
-                out.extend(bytes)
-                return STATUS_OK
+        match open(path.copy()) {
+            ok(file) => {
+                match file.read_part(0, MAX_BYTES + 1) {
+                    ok(bytes) => {
+                        self.cache_put(name.copy(), file)
+                        if bytes.len() > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
+                        out.extend(bytes)
+                        return STATUS_OK
+                    },
+                    err(e) => {
+                        if let err(_) = file.close() {}
+                        return self.file_status("reading file", e)
+                    },
+                }
+            },
+            err(FsError.Denied) => {
+                // Fall back to read-only open for read-only files.
+                match read_part(path, 0, MAX_BYTES + 1) {
+                    ok(bytes) => {
+                        if bytes.len() > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
+                        out.extend(bytes)
+                        return STATUS_OK
+                    },
+                    err(e) => return self.file_status("reading file", e),
+                }
             },
             err(e) => return self.file_status("reading file", e),
         }
@@ -97,6 +165,7 @@ impl StorageFiles {
 
     pub fn replace(mut self, name: String, bytes: List<u8>) -> i32 {
         if bytes.len() > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
+        self.evict(name.copy())
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
         let status = self.regular(path, false)
         if status != STATUS_OK { return status }
@@ -114,13 +183,44 @@ impl StorageFiles {
     pub fn read_at(mut self, name: String, offset: u64, len: usize, out: mut List<u8>) -> i32 {
         if len > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
         if not valid_range(offset, len) { return STATUS_BAD_ARGUMENT }
+        if let file = self.open_files.remove(name.copy()) {
+            match file.read_part(offset, len) {
+                ok(bytes) => {
+                    self.cache_put(name.copy(), file)
+                    out.extend(bytes)
+                    return STATUS_OK
+                },
+                err(e) => {
+                    if let err(_) = file.close() {}
+                    return self.file_status("reading at offset {offset}", e)
+                },
+            }
+        }
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
         let status = self.regular(path, true)
         if status != STATUS_OK { return status }
-        match read_part(path, offset, len) {
-            ok(bytes) => {
-                out.extend(bytes)
-                return STATUS_OK
+        match open(path.copy()) {
+            ok(file) => {
+                match file.read_part(offset, len) {
+                    ok(bytes) => {
+                        self.cache_put(name.copy(), file)
+                        out.extend(bytes)
+                        return STATUS_OK
+                    },
+                    err(e) => {
+                        if let err(_) = file.close() {}
+                        return self.file_status("reading at offset {offset}", e)
+                    },
+                }
+            },
+            err(FsError.Denied) => {
+                match read_part(path, offset, len) {
+                    ok(bytes) => {
+                        out.extend(bytes)
+                        return STATUS_OK
+                    },
+                    err(e) => return self.file_status("reading at offset {offset}", e),
+                }
             },
             err(e) => return self.file_status("reading at offset {offset}", e),
         }
@@ -129,6 +229,14 @@ impl StorageFiles {
     pub fn write_at(mut self, name: String, offset: u64, bytes: List<u8>) -> i32 {
         if bytes.len() > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
         if not valid_range(offset, bytes.len()) { return STATUS_BAD_ARGUMENT }
+        if let file = self.open_files.remove(name.copy()) {
+            if let err(e) = file.write_parts([(offset, bytes.copy())], false) {
+                if let err(_) = file.close() {}
+                return self.file_status("writing existing file at offset {offset}", e)
+            }
+            self.cache_put(name.copy(), file)
+            return STATUS_OK
+        }
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
         let missing = match kind(path) {
             ok(none) => true,
@@ -142,13 +250,13 @@ impl StorageFiles {
         let parent = parent_dir(path) ?? self.root.copy()
         if let err(e) = make_dir_all(parent) { return self.file_status("creating parent directory", e) }
         if missing {
-            match create_new(path, 0o600) {
+            match create_new(path.copy(), 0o600) {
                 ok(file) => {
                     if let err(e) = file.write_parts([(offset, bytes.copy())], false) {
                         if let err(_) = file.close() {}
                         return self.file_status("writing new file at offset {offset}", e)
                     }
-                    if let err(e) = file.close() { return self.file_status("closing new file", e) }
+                    self.cache_put(name.copy(), file)
                     return STATUS_OK
                 },
                 err(FsError.Exists) => {
@@ -158,11 +266,32 @@ impl StorageFiles {
                 err(e) => return self.file_status("creating new file", e),
             }
         }
-        if let err(e) = write_parts(path, [(offset, bytes.copy())], false) { return self.file_status("writing existing file at offset {offset}", e) }
+        let file = match open(path.copy()) {
+            ok(f) => f,
+            err(e) => return self.file_status("writing existing file at offset {offset}", e),
+        }
+        if let err(e) = file.write_parts([(offset, bytes.copy())], false) {
+            if let err(_) = file.close() {}
+            return self.file_status("writing existing file at offset {offset}", e)
+        }
+        self.cache_put(name.copy(), file)
         return STATUS_OK
     }
 
     pub fn size(mut self, name: String, out: mut u64) -> i32 {
+        if let file = self.open_files.remove(name.copy()) {
+            match file.size() {
+                ok(s) => {
+                    self.cache_put(name.copy(), file)
+                    out = s
+                    return STATUS_OK
+                },
+                err(e) => {
+                    if let err(_) = file.close() {}
+                    return self.file_status("reading file size", e)
+                },
+            }
+        }
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
         let status = self.regular(path, true)
         if status != STATUS_OK { return status }
@@ -176,6 +305,8 @@ impl StorageFiles {
     }
 
     pub fn rename(mut self, from: String, to: String) -> i32 {
+        self.evict(from.copy())
+        self.evict(to.copy())
         let source = sandboxed(self.root, from) else return STATUS_BAD_ARGUMENT
         let destination = sandboxed(self.root, to) else return STATUS_BAD_ARGUMENT
         let status = self.regular(source, true)
@@ -189,6 +320,7 @@ impl StorageFiles {
     }
 
     pub fn remove(mut self, name: String) -> i32 {
+        self.evict(name.copy())
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
         let status = self.regular(path, true)
         if status != STATUS_OK { return status }
@@ -202,19 +334,38 @@ impl StorageFiles {
             let folder = self.root.copy()
             return self.sync_folder(folder)
         }
+        let nested = name.contains("/")
+        if not nested {
+            if let file = self.open_files.remove(name.copy()) {
+                if let err(e) = file.sync() {
+                    if let err(_) = file.close() {}
+                    return self.file_status("syncing file", e)
+                }
+                self.cache_put(name.copy(), file)
+                return STATUS_OK
+            }
+        }
         let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
-        let status = self.regular(path, true)
-        if status != STATUS_OK { return status }
-        let file = match open(path) {
-            ok(f) => f,
-            err(e) => return self.file_status("opening file to sync", e),
+        if let file = self.open_files.remove(name.copy()) {
+            if let err(e) = file.sync() {
+                if let err(_) = file.close() {}
+                return self.file_status("syncing file", e)
+            }
+            self.cache_put(name.copy(), file)
+        } else {
+            let status = self.regular(path, true)
+            if status != STATUS_OK { return status }
+            let file = match open(path.copy()) {
+                ok(f) => f,
+                err(e) => return self.file_status("opening file to sync", e),
+            }
+            if let err(e) = file.sync() {
+                if let err(_) = file.close() {}
+                return self.file_status("syncing file", e)
+            }
+            self.cache_put(name.copy(), file)
         }
-        if let err(e) = file.sync() {
-            if let err(_) = file.close() {}
-            return self.file_status("syncing file", e)
-        }
-        if let err(e) = file.close() { return self.file_status("closing synced file", e) }
-        if name.contains("/") {
+        if nested {
             var at = path.copy()
             for _ in name.split("/") {
                 let parent = parent_dir(at) else return STATUS_IO_ERROR
