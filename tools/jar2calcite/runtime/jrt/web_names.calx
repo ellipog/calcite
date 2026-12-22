@@ -1,0 +1,857 @@
+module jrt.web_names
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{decode, encode, for_name, standard}
+import jrt.classes.{CHAR_ARRAY, HTTP_COOKIE, ILLEGAL_ARGUMENT_EXCEPTION, IOEXCEPTION, PROXY, PROXY_SELECTOR_IMPL, PROXY_TYPE, REQUESTOR_TYPE, UNSUPPORTED_ENCODING_EXCEPTION}
+import jrt.data.{Data}
+import jrt.files.{place_of}
+import jrt.lang.{library_enum}
+import jrt.net.{HOST, PATH, SCHEME, TEXT, field, new_uri, open_connection, parse_uri, put_text, raise_syntax, set_parts}
+import jrt.object.{text_of}
+import jrt.vm.{MESSAGE, Vm}
+import std.unicode.{Form, normalize}
+import std.url.{decode as percent_decode}
+
+// The parts of `java.net` that only work with text: `URLEncoder` and `URLDecoder`, what's left of `URI`, `IDN`,
+// `HttpCookie`, `Proxy` and passwords.
+
+fn illegal(vm: mut Vm, why: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, why)
+}
+
+fn charset_called(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let text = try vm.text(name)
+    match for_name(mut vm, name) {
+        ok(c) => return c,
+        err(_) => fail vm.raise(UNSUPPORTED_ENCODING_EXCEPTION, text),
+    }
+}
+
+// `URLEncoder` and `URLDecoder`, which are for forms: a space is a `+`.
+
+fn is_plain(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'.' or b == b'-' or b == b'*' or b == b'_'
+}
+
+//@ java/net/URLEncoder.encode(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/lang/String;
+pub fn encode_form(vm: mut Vm, text: Ref, charset: Ref) -> Ref ! Thrown {
+    let given = try vm.text(text)
+    try vm.not_null(charset)
+    var out = String()
+    var waiting = String()
+    for r in given.runes() {
+        let c = u32(r)
+        if c < 128 and (is_plain(u8.wrap(c)) or c == 32) {
+            try put_escaped(vm, mut out, waiting, charset)
+            waiting.clear()
+            out.push(if c == 32 { '+' } else { r })
+        } else {
+            waiting.push(r)
+        }
+    }
+    try put_escaped(vm, mut out, waiting, charset)
+    return vm.new_text(out)
+}
+
+// What needs escaping goes through the charset together, as Java does it.
+fn put_escaped(vm: Vm, out: mut String, text: String, charset: Ref) ! Thrown {
+    if not text.is_empty() {
+        for b in try encode(vm, text, charset) {
+            out.push_str("%{b:02X}")
+        }
+    }
+}
+
+//@ java/net/URLEncoder.encode(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+pub fn encode_form_named(vm: mut Vm, text: Ref, name: Ref) -> Ref ! Thrown {
+    let charset = try charset_called(mut vm, name)
+    return try encode_form(mut vm, text, charset)
+}
+
+//@ java/net/URLEncoder.encode(Ljava/lang/String;)Ljava/lang/String;
+pub fn encode_form_plain(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let charset = standard(mut vm, "UTF_8")
+    return try encode_form(mut vm, text, charset)
+}
+
+fn hex_value(b: u8) -> i32 {
+    return if b >= b'0' and b <= b'9' { i32(b) - 48 } else if b >= b'a' and b <= b'f' { i32(b) - 87 } else if b >= b'A' and b <= b'F' { i32(b) - 55 } else { -1 }
+}
+
+//@ java/net/URLDecoder.decode(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/lang/String;
+pub fn decode_form(vm: mut Vm, text: Ref, charset: Ref) -> Ref ! Thrown {
+    let given = try vm.text(text)
+    try vm.not_null(charset)
+    if not given.contains("%") and not given.contains("+") {
+        return text
+    }
+    let bytes = given.to_bytes()
+    var out = String()
+    var i: usize = 0
+    var from: usize = 0
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push_str("{given[from..i]} ")
+            i += 1
+            from = i
+        } else if bytes[i] == b'%' {
+            out.push_str(given[from..i])
+            var raw: List<u8> = []
+            while i < bytes.len() and bytes[i] == b'%' {
+                if i + 2 >= bytes.len() {
+                    fail illegal(mut vm, "URLDecoder: Incomplete trailing escape (%) pattern")
+                }
+                let high = hex_value(bytes[i + 1])
+                let low = hex_value(bytes[i + 2])
+                if high < 0 or low < 0 {
+                    let wrong = String.from_utf8(bytes[i + 1..i + 3].copy()) ?? "??"
+                    let place = if high < 0 { 0 } else { 1 }
+                    fail illegal(mut vm, "URLDecoder: Illegal hex characters in escape (%) pattern - Error at index {place} in: \"{wrong}\"")
+                }
+                raw.push(u8.wrap(high * 16 + low))
+                i += 3
+            }
+            out.push_str(try decode(vm, raw, charset))
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    out.push_str(given[from..])
+    return vm.new_text(out)
+}
+
+//@ java/net/URLDecoder.decode(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+pub fn decode_form_named(vm: mut Vm, text: Ref, name: Ref) -> Ref ! Thrown {
+    let charset = try charset_called(mut vm, name)
+    return try decode_form(mut vm, text, charset)
+}
+
+//@ java/net/URLDecoder.decode(Ljava/lang/String;)Ljava/lang/String;
+pub fn decode_form_plain(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let charset = standard(mut vm, "UTF_8")
+    return try decode_form(mut vm, text, charset)
+}
+
+// What's left of `URI`.
+
+// Escapes what a part can't have. What's escaped already stays in the parts that may have escapes.
+fn quoted(text: String, allowed: str, keeps_escapes: bool) -> String {
+    var out = String()
+    for r in text.runes() {
+        let c = u32(r)
+        let is_letter = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+        if is_letter or (c < 128 and allowed.contains("{r}")) or c >= 0xA0 {
+            out.push(r)
+        } else if c == 0x25 and keeps_escapes {
+            out.push(r)
+        } else {
+            for b in "{r}".to_bytes() {
+                out.push_str("%{b:02X}")
+            }
+        }
+    }
+    return out
+}
+
+const IN_PATH: str = "-_.!~*'():@&=+$,;/"
+const IN_QUERY: str = "-_.!~*'();/?:@&=+$,[]"
+
+fn text_or_none(vm: Vm, o: Ref) -> String? ! Thrown {
+    return if o == NULL { none } else { some(try vm.text(o)) }
+}
+
+fn open_parts(vm: mut Vm, this: Ref, text: String) ! Thrown {
+    match parse_uri(text) {
+        ok(p) => set_parts(mut vm, this, text, p),
+        err(b) => fail raise_syntax(mut vm, text, b.why, i32.wrap(text[..b.at].utf16_len())),
+    }
+}
+
+// Puts an address together. The authority is as it's written.
+fn joined(vm: mut Vm, this: Ref, scheme: Ref, authority: String?, path: Ref, query: Ref, fragment: Ref) ! Thrown {
+    var out = String()
+    if let s = try text_or_none(vm, scheme) {
+        out.push_str("{s}:")
+    }
+    let way = try text_or_none(vm, path)
+    if let w = way {
+        if scheme != NULL and not w.is_empty() and not w.starts_with("/") {
+            fail raise_syntax(mut vm, "{out}{if let a = authority { "//{a}" } else { "" }}{w}", "Relative path in absolute URI", -1)
+        }
+    }
+    if let a = authority {
+        out.push_str("//{a}")
+    }
+    if let w = way {
+        out.push_str(quoted(w, IN_PATH, false))
+    }
+    if let q = try text_or_none(vm, query) {
+        out.push_str("?{quoted(q, IN_QUERY, false)}")
+    }
+    if let f = try text_or_none(vm, fragment) {
+        out.push_str("#{quoted(f, IN_QUERY, false)}")
+    }
+    try open_parts(mut vm, this, out)
+}
+
+//@ java/net/URI.<init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+pub fn uri_init_all(vm: mut Vm, this: Ref, scheme: Ref, user: Ref, host: Ref, port: i32, path: Ref, query: Ref, fragment: Ref) ! Thrown {
+    var authority: String? = none
+    if let h = try text_or_none(vm, host) {
+        let who = if let u = try text_or_none(vm, user) { "{quoted(u, "-_.!~*'();:&=+$,", false)}@" } else { String() }
+        // An IPv6 address has brackets around it.
+        let place = if h.contains(":") and not h.starts_with("[") { "[{h}]" } else { h.copy() }
+        authority = some("{who}{place}{if port != -1 { ":{port}" } else { "" }}")
+    }
+    try joined(mut vm, this, scheme, authority, path, query, fragment)
+}
+
+//@ java/net/URI.<init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+pub fn uri_init_host(vm: mut Vm, this: Ref, scheme: Ref, host: Ref, path: Ref, fragment: Ref) ! Thrown {
+    try uri_init_all(mut vm, this, scheme, NULL, host, -1, path, NULL, fragment)
+}
+
+//@ java/net/URI.<init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+pub fn uri_init_authority(vm: mut Vm, this: Ref, scheme: Ref, authority: Ref, path: Ref, query: Ref, fragment: Ref) ! Thrown {
+    let given = try text_or_none(vm, authority)
+    var a: String? = none
+    if let g = given {
+        a = some(quoted(g, "-_.!~*'()$,;:@&=+[]", false))
+    }
+    try joined(mut vm, this, scheme, a, path, query, fragment)
+}
+
+//@ java/net/URI.<init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+pub fn uri_init_specific(vm: mut Vm, this: Ref, scheme: Ref, specific: Ref, fragment: Ref) ! Thrown {
+    var out = String()
+    if let s = try text_or_none(vm, scheme) {
+        out.push_str("{s}:")
+    }
+    if let s = try text_or_none(vm, specific) {
+        out.push_str(quoted(s, IN_QUERY, true))
+    }
+    if let f = try text_or_none(vm, fragment) {
+        out.push_str("#{quoted(f, IN_QUERY, false)}")
+    }
+    try open_parts(mut vm, this, out)
+}
+
+// All between the scheme and the fragment.
+fn specific_part(vm: Vm, this: Ref) -> String ! Thrown {
+    let text = (try field(vm, this, TEXT)) ?? ""
+    let from = if let s = try field(vm, this, SCHEME) { s.len() + 1 } else { 0usize }
+    return text[from..text.find("#") ?? text.len()].copy()
+}
+
+//@ java/net/URI.getRawSchemeSpecificPart()Ljava/lang/String;
+pub fn raw_specific(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let part = try specific_part(vm, this)
+    return vm.new_text(part)
+}
+
+//@ java/net/URI.getSchemeSpecificPart()Ljava/lang/String;
+pub fn plain_specific(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let part = try specific_part(vm, this)
+    return vm.new_text(percent_decode(part))
+}
+
+//@ java/net/URI.isOpaque()Z
+pub fn is_opaque(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_r(this, PATH)) == NULL
+}
+
+//@ java/net/URI.parseServerAuthority()Ljava/net/URI;
+pub fn server_authority(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = (try field(vm, this, TEXT)) ?? ""
+    if vm.peek_r(this, 2) != NULL and vm.peek_r(this, HOST) == NULL {
+        fail raise_syntax(mut vm, text, "Illegal character in hostname", -1)
+    }
+    return this
+}
+
+// Takes out each `.`, and each `..` with the name before it. What's left can start with `..`.
+fn normal_path(path: String) -> String {
+    let from_root = path.starts_with("/")
+    var parts: List<String> = []
+    let names = path.split("/")
+    for (i, n) in names.enumerate() {
+        let is_last = i + 1 == names.len()
+        if n.is_empty() and not is_last {
+            continue
+        }
+        if n == "." or (n == ".." and not parts.is_empty() and parts[parts.len() - 1] != "..") {
+            if n == ".." {
+                _ = parts.pop()
+            }
+            if is_last {
+                parts.push("")
+            }
+        } else {
+            parts.push(n.copy())
+        }
+    }
+    let out = "{if from_root { "/" } else { "" }}{parts.join("/")}"
+    // A name with a colon at the start would look like a scheme.
+    let first = out[..out.find("/") ?? out.len()].copy()
+    return if not from_root and first.contains(":") { "./{out}" } else { out }
+}
+
+//@ java/net/URI.normalize()Ljava/net/URI;
+pub fn normalized(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let path = (try field(vm, this, PATH)) else return this
+    let better = normal_path(path)
+    if better == path {
+        return this
+    }
+    let text = (try field(vm, this, TEXT)) ?? ""
+    let before = text[..text.len() - path.len() - after_path(text)].copy()
+    let after = text[text.len() - after_path(text)..].copy()
+    return try new_uri(mut vm, "{before}{better}{after}")
+}
+
+// How long the query and the fragment are, with their marks.
+fn after_path(text: String) -> usize {
+    let end = text.find("#") ?? text.len()
+    let query = text[..end].find("?") ?? end
+    return text.len() - query
+}
+
+//@ java/net/URI.relativize(Ljava/net/URI;)Ljava/net/URI;
+pub fn relativized(vm: mut Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let from = (try field(vm, this, PATH)) else return other
+    let to = (try field(vm, other, PATH)) else return other
+    for at in [SCHEME, 2] {
+        if ((try field(vm, this, at)) ?? "").to_lower_root() != ((try field(vm, other, at)) ?? "").to_lower_root() {
+            return other
+        }
+    }
+    let base = normal_path(from)
+    let child = normal_path(to)
+    let folder = if base.ends_with("/") or base == child { base.copy() } else { "{base}/" }
+    if not child.starts_with(folder) {
+        return other
+    }
+    let text = (try field(vm, other, TEXT)) ?? ""
+    return try new_uri(mut vm, "{child[folder.len()..]}{text[text.len() - after_path(text)..]}")
+}
+
+// `URISyntaxException`. refs past Throwable's: the input and the reason. prims: where it is, or -1.
+
+//@ java/net/URISyntaxException.<init>(Ljava/lang/String;Ljava/lang/String;I)V
+pub fn syntax_init(vm: mut Vm, this: Ref, input: Ref, reason: Ref, index: i32) ! Thrown {
+    let text = try vm.text(input)
+    let why = try vm.text(reason)
+    if index < -1 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    let message = vm.new_text("{why}{if index > -1 { " at index {index}" } else { "" }}: {text}")
+    vm.put_r(this, MESSAGE, message)
+    vm.put_r(this, 3, input)
+    vm.put_r(this, 4, reason)
+    vm.put_i(this, 1, index)
+}
+
+//@ java/net/URISyntaxException.<init>(Ljava/lang/String;Ljava/lang/String;)V
+pub fn syntax_init_plain(vm: mut Vm, this: Ref, input: Ref, reason: Ref) ! Thrown {
+    try syntax_init(mut vm, this, input, reason, -1)
+}
+
+//@ java/net/URISyntaxException.getInput()Ljava/lang/String;
+pub fn syntax_input(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 3)
+}
+
+//@ java/net/URISyntaxException.getReason()Ljava/lang/String;
+pub fn syntax_reason(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 4)
+}
+
+//@ java/net/URISyntaxException.getIndex()I
+pub fn syntax_index(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 1)
+}
+
+// `IDN`: host names with letters outside ASCII, written with Punycode (RFC 3492).
+
+const BASE: i32 = 36
+
+fn adapted(delta: i32, points: i32, is_first: bool) -> i32 {
+    var d = if is_first { delta / 700 } else { delta / 2 }
+    d += d / points
+    var k = 0
+    while d > 455 {
+        d /= 35
+        k += BASE
+    }
+    return k + 36 * d / (d + 38)
+}
+
+fn threshold(k: i32, bias: i32) -> i32 {
+    return if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias }
+}
+
+fn digit_of(d: i32) -> u8 {
+    return u8.wrap(if d < 26 { d + 97 } else { d + 22 })
+}
+
+/// A name's letters as Punycode, without the `xn--`.
+pub fn punycode(label: String) -> String {
+    var points: List<i32> = []
+    var out: List<u8> = []
+    for r in label.runes() {
+        points.push(i32.wrap(u32(r)))
+        if u32(r) < 128 {
+            out.push(u8.wrap(u32(r)))
+        }
+    }
+    let basic = i32.wrap(out.len())
+    var done = basic
+    if basic > 0 {
+        out.push(b'-')
+    }
+    var n = 128
+    var delta = 0
+    var bias = 72
+    while done < i32.wrap(points.len()) {
+        var next = i32.MAX
+        for p in points {
+            if p >= n and p < next {
+                next = p
+            }
+        }
+        delta += (next - n) * (done + 1)
+        n = next
+        for p in points {
+            if p < n {
+                delta += 1
+            }
+            if p == n {
+                var q = delta
+                var k = BASE
+                loop {
+                    let t = threshold(k, bias)
+                    if q < t {
+                        break
+                    }
+                    out.push(digit_of(t + (q - t) % (BASE - t)))
+                    q = (q - t) / (BASE - t)
+                    k += BASE
+                }
+                out.push(digit_of(q))
+                bias = adapted(delta, done + 1, done == basic)
+                delta = 0
+                done += 1
+            }
+        }
+        delta += 1
+        n += 1
+    }
+    return String.from_utf8(out) ?? ""
+}
+
+/// The letters some Punycode is of, or none if it isn't any.
+pub fn from_punycode(text: String) -> String? {
+    var points: List<i32> = []
+    let cut = text.find_last("-")
+    var rest = text.copy()
+    if let at = cut {
+        for b in text[..at].to_bytes() {
+            points.push(i32(b))
+        }
+        rest = text[at + 1..].copy()
+    }
+    var n = 128i64
+    var i = 0i64
+    var bias = 72
+    let bytes = rest.to_bytes()
+    var at: usize = 0
+    while at < bytes.len() {
+        let before = i
+        var weight = 1i64
+        var k = BASE
+        loop {
+            if at >= bytes.len() {
+                return none
+            }
+            let b = bytes[at]
+            at += 1
+            let d = if b >= b'0' and b <= b'9' { i32(b) - 22 } else if b >= b'a' and b <= b'z' { i32(b) - 97 } else if b >= b'A' and b <= b'Z' { i32(b) - 65 } else { return none }
+            i += i64(d) * weight
+            if i > i64(i32.MAX) {
+                return none
+            }
+            let t = threshold(k, bias)
+            if d < t {
+                break
+            }
+            weight *= i64(BASE - t)
+            k += BASE
+        }
+        let count = i64.wrap(points.len()) + 1
+        bias = adapted(i32.wrap(i - before), i32.wrap(count), before == 0)
+        n += i / count
+        i %= count
+        if n > 0x10FFFF or (n >= 0xD800 and n <= 0xDFFF) {
+            return none
+        }
+        points.insert(usize.wrap(i), i32.wrap(n))
+        i += 1
+    }
+    var out = String()
+    for p in points {
+        out.push(rune.try_from(p) ?? '\u{FFFD}')
+    }
+    return some(out)
+}
+
+fn dots_alike(text: String) -> String {
+    return text.replace("\u{3002}", ".").replace("\u{FF0E}", ".").replace("\u{FF61}", ".")
+}
+
+fn is_ascii(text: String) -> bool {
+    return text.to_bytes().all(|b| b < 128)
+}
+
+//@ java/net/IDN.toASCII(Ljava/lang/String;I)Ljava/lang/String;
+pub fn to_ascii(vm: mut Vm, name: Ref, _flags: i32) -> Ref ! Thrown {
+    let given = dots_alike(try vm.text(name))
+    var out: List<String> = []
+    let labels = given.split(".")
+    for (i, label) in labels.enumerate() {
+        if label.is_empty() and (i + 1 < labels.len() and labels.len() > 1) {
+            fail illegal(mut vm, "Empty label is not a legal name")
+        }
+        let made = if is_ascii(label) { label.copy() } else { "xn--{punycode(normalize(normalize(label, Form.NFKC).to_lower_root(), Form.NFKC))}" }
+        if made.len() > 63 {
+            fail illegal(mut vm, "The label in the input is too long")
+        }
+        out.push(made)
+    }
+    return vm.new_text(out.join("."))
+}
+
+//@ java/net/IDN.toASCII(Ljava/lang/String;)Ljava/lang/String;
+pub fn to_ascii_plain(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try to_ascii(mut vm, name, 0)
+}
+
+//@ java/net/IDN.toUnicode(Ljava/lang/String;I)Ljava/lang/String;
+pub fn to_unicode(vm: mut Vm, name: Ref, _flags: i32) -> Ref ! Thrown {
+    let given = dots_alike(try vm.text(name))
+    // What isn't right is left as it is. This never throws.
+    let out = given.split(".").map(|l| if l.to_lower_root().starts_with("xn--") { from_punycode(l[4..].copy()) ?? l.copy() } else { l.copy() })
+    return vm.new_text(out.join("."))
+}
+
+//@ java/net/IDN.toUnicode(Ljava/lang/String;)Ljava/lang/String;
+pub fn to_unicode_plain(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try to_unicode(mut vm, name, 0)
+}
+
+// `Proxy`. refs: its type and its address, a SocketAddress. The server makes every connection itself, so a plugin
+// can have a proxy and tell others of it, but can't go through one.
+
+//@ java/net/Proxy$Type.*:Ljava/net/Proxy$Type;
+pub fn proxy_type(vm: mut Vm, name: String) -> Ref {
+    return library_enum(mut vm, PROXY_TYPE, place_of("DIRECT HTTP SOCKS", name), name)
+}
+
+//@ java/net/Proxy.NO_PROXY:Ljava/net/Proxy;
+pub fn no_proxy(vm: mut Vm) -> Ref {
+    let o = vm.single(PROXY)
+    if vm.peek_r(o, 0) == NULL {
+        let kind = proxy_type(mut vm, "DIRECT")
+        vm.put_r(o, 0, kind)
+    }
+    return o
+}
+
+//@ java/net/Proxy.<init>(Ljava/net/Proxy$Type;Ljava/net/SocketAddress;)V
+pub fn proxy_init(vm: mut Vm, this: Ref, kind: Ref, address: Ref) ! Thrown {
+    if (try vm.get_i(kind, 0)) == 0 or address == NULL {
+        let shown_kind = try text_of(mut vm, kind)
+        let shown_address = if address == NULL { String("null") } else { try text_of(mut vm, address) }
+        fail illegal(mut vm, "type {shown_kind} is not compatible with address {shown_address}")
+    }
+    vm.put_r(this, 0, kind)
+    vm.put_r(this, 1, address)
+}
+
+//@ java/net/Proxy.type()Ljava/net/Proxy$Type;
+pub fn proxy_kind(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/net/Proxy.address()Ljava/net/SocketAddress;
+pub fn proxy_address(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ java/net/Proxy.toString()Ljava/lang/String;
+pub fn proxy_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try vm.get_r(this, 0)
+    let address = vm.peek_r(this, 1)
+    if address == NULL {
+        return vm.new_text("DIRECT")
+    }
+    let a = try text_of(mut vm, kind)
+    let b = try text_of(mut vm, address)
+    return vm.new_text("{a} @ {b}")
+}
+
+//@ java/net/URL.openConnection(Ljava/net/Proxy;)Ljava/net/URLConnection;
+pub fn connection_by(vm: mut Vm, this: Ref, proxy: Ref) -> Ref ! Thrown {
+    if proxy == NULL {
+        fail illegal(mut vm, "proxy can not be null")
+    }
+    if vm.peek_r(proxy, 1) != NULL {
+        fail vm.raise(IOEXCEPTION, "Calcite can't connect through a proxy")
+    }
+    return try open_connection(mut vm, this)
+}
+
+//@ java/net/ProxySelector.<init>()V
+//@ java/net/Authenticator.<init>()V
+pub fn plain_init(_this: Ref) {
+}
+
+//@ java/net/ProxySelector.getDefault()Ljava/net/ProxySelector;
+pub fn default_selector(vm: mut Vm) -> Ref {
+    return vm.single(PROXY_SELECTOR_IMPL)
+}
+
+//@ sun/net/spi/DefaultProxySelector.select(Ljava/net/URI;)Ljava/util/List;
+pub fn select_proxy(vm: mut Vm, _this: Ref, uri: Ref) -> Ref ! Thrown {
+    if uri == NULL {
+        fail illegal(mut vm, "URI can't be null.")
+    }
+    let direct = no_proxy(mut vm)
+    return vm.new_list([direct])
+}
+
+//@ sun/net/spi/DefaultProxySelector.connectFailed(Ljava/net/URI;Ljava/net/SocketAddress;Ljava/io/IOException;)V
+pub fn proxy_failed(_this: Ref, _uri: Ref, _address: Ref, _why: Ref) {
+}
+
+// Passwords.
+
+//@ java/net/PasswordAuthentication.<init>(Ljava/lang/String;[C)V
+pub fn password_init(vm: mut Vm, this: Ref, user: Ref, password: Ref) ! Thrown {
+    vm.put_r(this, 0, user)
+    try vm.not_null(password)
+    // A copy, which the plugin can't clear.
+    var kept: List<u16> = []
+    if let Chars(xs) = vm.objects[password.page()].value[password.slot()].data {
+        kept = xs.copy()
+    }
+    let its_copy = vm.new_with(CHAR_ARRAY, Data.Chars(kept))
+    vm.put_r(this, 1, its_copy)
+}
+
+//@ java/net/PasswordAuthentication.getUserName()Ljava/lang/String;
+pub fn password_user(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/net/PasswordAuthentication.getPassword()[C
+pub fn password_chars(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ java/net/Authenticator$RequestorType.*:Ljava/net/Authenticator$RequestorType;
+pub fn requestor_type(vm: mut Vm, name: String) -> Ref {
+    return library_enum(mut vm, REQUESTOR_TYPE, place_of("PROXY SERVER", name), name)
+}
+
+//@ java/net/Authenticator.requestPasswordAuthentication(Ljava/lang/String;Ljava/net/InetAddress;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/net/URL;Ljava/net/Authenticator$RequestorType;)Ljava/net/PasswordAuthentication;
+pub fn request_password(_host: Ref, _address: Ref, _port: i32, _protocol: Ref, _prompt: Ref, _scheme: Ref, _url: Ref, _kind: Ref) -> Ref {
+    // Java asks the default one, which nobody has set.
+    return NULL
+}
+
+// `HttpCookie`. refs: its name, its value, its path, its domain and its comment. prims: how long it lasts in seconds
+// or -1, whether it's only for HTTPS, whether it's hidden from scripts, its version, and when it was made.
+const C_NAME: usize = 0
+const C_VALUE: usize = 1
+const C_PATH: usize = 2
+const C_DOMAIN: usize = 3
+const C_COMMENT: usize = 4
+const C_AGE: usize = 0
+const C_SECURE: usize = 1
+const C_HIDDEN: usize = 2
+const C_VERSION: usize = 3
+const C_MADE: usize = 4
+
+fn is_cookie_name(name: String) -> bool {
+    return not name.is_empty() and not name.starts_with("$") and name.to_bytes().all(|b| b > 32 and b < 127 and not ",;=".contains("{rune(b)}"))
+}
+
+//@ java/net/HttpCookie.<init>(Ljava/lang/String;Ljava/lang/String;)V
+pub fn cookie_init(vm: mut Vm, this: Ref, name: Ref, value: Ref) ! Thrown {
+    let text = (try vm.text(name)).trim().copy()
+    if not is_cookie_name(text) {
+        fail illegal(mut vm, "Illegal cookie name")
+    }
+    let kept = vm.new_text(text)
+    vm.put_r(this, C_NAME, kept)
+    vm.put_r(this, C_VALUE, value)
+    vm.put_l(this, C_AGE, -1)
+    vm.put_i(this, C_VERSION, 1)
+    let now = vm.host.now_millis()
+    vm.put_l(this, C_MADE, now)
+}
+
+//@ java/net/HttpCookie.parse(Ljava/lang/String;)Ljava/util/List;
+pub fn cookie_parse(vm: mut Vm, header: Ref) -> Ref ! Thrown {
+    var text = try vm.text(header)
+    var version = 0
+    for start in ["set-cookie2:", "set-cookie:"] {
+        if text.to_lower_root().starts_with(start) {
+            version = if start == "set-cookie2:" { 1 } else { 0 }
+            text = text[start.len()..].copy()
+            break
+        }
+    }
+    let parts = text.split(";")
+    let (name, value) = parts[0].split_once("=") else fail illegal(mut vm, "Invalid cookie name-value pair")
+    let o = vm.new_object(HTTP_COOKIE)
+    let n = vm.new_text(name.trim().copy())
+    let v = vm.new_text(unquoted(value.trim().copy()))
+    try cookie_init(mut vm, o, n, v)
+    vm.put_i(o, C_VERSION, version)
+    for p in parts[1..] {
+        let (key, given) = p.split_once("=") ?? (p.copy(), String())
+        let held = unquoted(given.trim().copy())
+        match key.trim().to_lower_root() {
+            "path" => put_text(mut vm, o, C_PATH, some(held)),
+            "domain" => put_text(mut vm, o, C_DOMAIN, some(held)),
+            "comment" => put_text(mut vm, o, C_COMMENT, some(held)),
+            "max-age" => vm.put_l(o, C_AGE, i64.parse(held) ?? -1),
+            "secure" => vm.put_i(o, C_SECURE, 1),
+            "httponly" => vm.put_i(o, C_HIDDEN, 1),
+            _ => {},
+        }
+    }
+    return vm.new_list([o])
+}
+
+fn unquoted(text: String) -> String {
+    return if text.len() > 1 and text.starts_with("\"") and text.ends_with("\"") { text[1..text.len() - 1].copy() } else { text.copy() }
+}
+
+//@ java/net/HttpCookie.getName()Ljava/lang/String;
+pub fn cookie_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, C_NAME)
+}
+
+//@ java/net/HttpCookie.getValue()Ljava/lang/String;
+pub fn cookie_value(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, C_VALUE)
+}
+
+//@ java/net/HttpCookie.setValue(Ljava/lang/String;)V
+pub fn cookie_set_value(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, C_VALUE, to)
+}
+
+//@ java/net/HttpCookie.getPath()Ljava/lang/String;
+pub fn cookie_path(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, C_PATH)
+}
+
+//@ java/net/HttpCookie.setPath(Ljava/lang/String;)V
+pub fn cookie_set_path(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, C_PATH, to)
+}
+
+//@ java/net/HttpCookie.getDomain()Ljava/lang/String;
+pub fn cookie_domain(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, C_DOMAIN)
+}
+
+//@ java/net/HttpCookie.setDomain(Ljava/lang/String;)V
+pub fn cookie_set_domain(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    var lower: String? = none
+    if to != NULL {
+        lower = some((try vm.text(to)).to_lower_root())
+    }
+    put_text(mut vm, this, C_DOMAIN, lower)
+}
+
+//@ java/net/HttpCookie.getComment()Ljava/lang/String;
+pub fn cookie_comment(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, C_COMMENT)
+}
+
+//@ java/net/HttpCookie.setComment(Ljava/lang/String;)V
+pub fn cookie_set_comment(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, C_COMMENT, to)
+}
+
+//@ java/net/HttpCookie.getMaxAge()J
+pub fn cookie_age(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, C_AGE)
+}
+
+//@ java/net/HttpCookie.setMaxAge(J)V
+pub fn cookie_set_age(vm: mut Vm, this: Ref, to: i64) ! Thrown {
+    try vm.set_l(this, C_AGE, to)
+}
+
+//@ java/net/HttpCookie.getSecure()Z
+pub fn cookie_secure(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, C_SECURE)) != 0
+}
+
+//@ java/net/HttpCookie.setSecure(Z)V
+pub fn cookie_set_secure(vm: mut Vm, this: Ref, to: bool) ! Thrown {
+    try vm.set_i(this, C_SECURE, if to { 1 } else { 0 })
+}
+
+//@ java/net/HttpCookie.isHttpOnly()Z
+pub fn cookie_hidden(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, C_HIDDEN)) != 0
+}
+
+//@ java/net/HttpCookie.setHttpOnly(Z)V
+pub fn cookie_set_hidden(vm: mut Vm, this: Ref, to: bool) ! Thrown {
+    try vm.set_i(this, C_HIDDEN, if to { 1 } else { 0 })
+}
+
+//@ java/net/HttpCookie.getVersion()I
+pub fn cookie_version(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, C_VERSION)
+}
+
+//@ java/net/HttpCookie.setVersion(I)V
+pub fn cookie_set_version(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if to != 0 and to != 1 {
+        fail illegal(mut vm, "cookie version should be 0 or 1")
+    }
+    try vm.set_i(this, C_VERSION, to)
+}
+
+//@ java/net/HttpCookie.hasExpired()Z
+pub fn cookie_expired(vm: Vm, this: Ref) -> bool ! Thrown {
+    let age = try vm.get_l(this, C_AGE)
+    return age == 0 or (age > 0 and vm.host.now_millis() - vm.peek_l(this, C_MADE) > age * 1000)
+}
+
+//@ java/net/HttpCookie.toString()Ljava/lang/String;
+pub fn cookie_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = (try field(vm, this, C_NAME)) ?? "null"
+    let value = (try field(vm, this, C_VALUE)) ?? "null"
+    if vm.peek_i(this, C_VERSION) == 0 {
+        return vm.new_text("{name}={value}")
+    }
+    var out = "{name}=\"{value}\""
+    if let p = try field(vm, this, C_PATH) {
+        out.push_str(";$Path=\"{p}\"")
+    }
+    if let d = try field(vm, this, C_DOMAIN) {
+        out.push_str(";$Domain=\"{d}\"")
+    }
+    return vm.new_text(out)
+}
