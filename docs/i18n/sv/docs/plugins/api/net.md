@@ -529,3 +529,41 @@ int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, u
 | `on` | `bool` | Om servern flyttar det de styr. |
 
 Returnerar 0 vid framgång.
+
+## connection_clicks_by_item
+
+Anger om en stapel som en `container_click` på `connection` inte ger några komponenter bara jämförs på föremål och antal, för en översatt klient som inte kan beskriva komponenterna som servern gör. Calcite jämför det ett klick säger att klienten har med det servern har, och skickar det som skiljer sig. Medan det är på betyder `inga komponenter` att de är `okända` i stället för `inga`, så en förtrollad eller namngiven stapel skickas inte på nytt efter varje klick. En stapel som får en komponent, satt eller borttagen, jämförs fortfarande i sin helhet. Klicken flyttar i vilket fall serverns egna staplar, och ett gammalt tillstånds-ID gör fortfarande att allt skickas. Av tills det anges, och behålls tills det anges igen eller anslutningen stängs. Ger `denied` i `PRIORITY_OBSERVE` eller om detta plugin inte tog över anslutningen med `connection_translate`, `wrong_phase` utanför play och vid `closed`, `accepted` och anrop till autentiseringsleverantörer, och `stale_handle` för en annan anslutning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 268 | 1.13 | net | `raw_packets` | `raw_packets` | protokollbunden |
+
+```c
+int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Den aktuella anslutningen, övertagen av detta plugin. |
+| `on` | `bool` | Om staplar utan komponenter bara jämförs på föremål och antal. |
+
+Returnerar 0 vid framgång.
+
+## connection_use_once
+
+Anger om ett klick från en översatt klient bara använder en sak. Ett klick är upp till fyra användningar, i den här ordningen: huvudhanden på blocket eller entiteten, huvudhanden för sig, den andra handen på det, den andra handen för sig. En klient på serverns version stannar vid den första som tas emot, eller som misslyckas på ett block. En äldre klient som får se ett annat block eller föremål i stället för ett den inte känner till tar fel och fortsätter. Medan det är på gör de senare användningarna i ett klick som är över ingenting: deras sekvens bekräftas, och inventariet och de klickade blocken skickas på nytt. Släpps en användning förbi är det nästas tur. De räknas som samma klick i samma tick eller nästa, utan något annat emellan än armrörelser, svar på keep-alive och ping, kvittenser för chunkbuntar och, före en `use_item`, en `move_player_pos_rot` till där spelaren är, med sin `client_tick_end`. En användning som ett plugin avbröt räknas inte som mottagen. Av tills det anges, och behålls tills det anges igen eller anslutningen stängs. Ger `denied` i `PRIORITY_OBSERVE` eller om detta plugin inte tog över anslutningen med `connection_translate`, `wrong_phase` utanför play och vid `closed`, `accepted` och anrop till autentiseringsleverantörer, och `stale_handle` för en annan anslutning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 269 | 1.14 | net | `raw_packets` | `raw_packets` | protokollbunden |
+
+```c
+int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Den aktuella anslutningen, övertagen av detta plugin. |
+| `on` | `bool` | Om användningarna bakom en som togs emot utelämnas tills klicket är över. |
+
+Returnerar 0 vid framgång.

@@ -7,7 +7,7 @@
 /// which everyone is sent. It runs for `SECONDS`, then prints what happened as one line of JSON, with
 /// times in milliseconds since it started:
 ///
-///     calx run --release src/rig/swarm.calx -- PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee[=X,Y,Z]] [--roam=N] [--use-item]
+///     calx run --release src/rig/swarm.calx -- PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee[=X,Y,Z]] [--roam=N] [--use-item] [--held]
 ///
 /// `VIEW` is the server's view distance, which gives the chunks each player should have. It's
 /// the same each run, so runs can be compared, and isn't a test: bench/run.py runs it.
@@ -19,7 +19,11 @@
 /// view of 1024 chunks takes most of an hour to fill. `--wait-for-view` runs on past `SECONDS`
 /// till every bot has its view, for up to `S` seconds more, so a server slow to start on a busy
 /// machine still has its bots join; lockstep runs with it (CAL-1359). `--stop-file` ends the
-/// run early and prints the same JSON report as soon as `PATH` exists (CAL-1948).
+/// run early and prints the same JSON report as soon as `PATH` exists (CAL-1948). `--held` is for
+/// a swarm that's stopped with `SIGSTOP` while others have their turn, as
+/// bench/split_realistic.calx does: its clock stands still meanwhile, so the bots don't say at
+/// once all they'd have said by then, which gets them kicked for spam. It also prints a line as soon
+/// as every bot has its view.
 module rig.swarm
 
 import auth.session.{SessionKeys, iv_pair, x25519_public_der}
@@ -41,6 +45,7 @@ import server.chunks.{in_view_count}
 import std.crypto.{X25519Key}
 import std.env.{args}
 import std.fs.{exists}
+import std.io.{flush}
 import std.json.{Json}
 import std.math.{cos, sin}
 import std.net.{Net, Conn, Event}
@@ -54,6 +59,37 @@ const GOLDEN: f64 = 2.399963229728653
 
 const TICK_NS: u64 = 50000000
 const SECOND: u64 = 1000000000
+
+// A loop that took longer than this was stopped, with `--held`. It's a tick at most when it wasn't,
+// and what came to handle.
+const HELD: u64 = 500000000
+
+// Nanoseconds since the swarm started, without those it was held for.
+struct Clock {
+    held: u64 = 0
+    last: u64 = 0
+}
+
+impl Clock {
+    // The time now, `since` after the start.
+    fn at(mut self, since: u64, may_hold: bool) -> u64 {
+        if may_hold and since - self.last > HELD { self.held += since - self.last }
+        self.last = since
+        return since - self.held
+    }
+}
+
+@test
+fn the_clock_stands_still_while_the_swarm_is_held() {
+    var clock = Clock()
+    assert(clock.at(50000000, true) == 50000000)
+    assert(clock.at(100000000, true) == 100000000)
+    assert(clock.at(10100000000, true) == 100000000)
+    assert(clock.at(10150000000, true) == 150000000)
+    var plain = Clock()
+    assert(plain.at(50000000, false) == 50000000)
+    assert(plain.at(10100000000, false) == 10100000000)
+}
 
 fn number(s: String) -> u64 {
     var n: u64 = 0
@@ -336,7 +372,7 @@ fn pig_type() -> i32 {
 pub fn main() {
     let given = args()
     if given.len() < 5 {
-        panic("usage: swarm PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee[=X,Y,Z]] [--roam=N] [--use-item]")
+        panic("usage: swarm PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee[=X,Y,Z]] [--roam=N] [--use-item] [--held]")
     }
     let port = u16.wrap(number(given[0]))
     let count = number(given[1])
@@ -350,6 +386,7 @@ pub fn main() {
     var melee_at: (f64, f64, f64, i32)? = none
     var roam = 0u64
     var use_item = false
+    var may_hold = false
     var wait_for_view: u64 = 0
     var stop_file: String? = none
     for i in 5..given.len() {
@@ -370,6 +407,8 @@ pub fn main() {
             roam = number(flag[7..])
         } else if flag == "--use-item" {
             use_item = true
+        } else if flag == "--held" {
+            may_hold = true
         } else if flag.starts_with("--wait-for-view=") {
             wait_for_view = number(flag[16..])
         } else if flag.starts_with("--stop-file=") {
@@ -386,10 +425,11 @@ pub fn main() {
     var bots = List<Bot>()
     var bytes: u64 = 0
     let start = unsafe { Instant.now() }
+    var clock = Clock()
     var next_tick: u64 = 0
     var all_loaded: u64? = none
     loop {
-        let now = unsafe { Instant.now() }.nanos_since(start)
+        let now = clock.at(unsafe { Instant.now() }.nanos_since(start), may_hold)
         // The next player joins once its turn has come.
         while u64(bots.len()) < count and u64(bots.len()) * SECOND / rate <= now {
             let i = u64(bots.len())
@@ -426,7 +466,7 @@ pub fn main() {
                 _ => {},
             }
         }
-        let after = unsafe { Instant.now() }.nanos_since(start)
+        let after = clock.at(unsafe { Instant.now() }.nanos_since(start), may_hold)
         for i in 0..bots.len() {
             bots[i].handle(net, after, view_chunks, desired)
         }
@@ -448,6 +488,10 @@ pub fn main() {
             }
             if loaded {
                 all_loaded = some(after)
+                if may_hold {
+                    println("every bot has its view")
+                    flush()
+                }
             }
         }
         if let path = stop_file {

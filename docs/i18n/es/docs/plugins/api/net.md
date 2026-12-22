@@ -529,3 +529,41 @@ int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, u
 | `on` | `bool` | Si el servidor mueve lo que conduce. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## connection_clicks_by_item
+
+Establece si un stack al que un `container_click` en `connection` no da componentes se compara solo por su objeto y cantidad, para un cliente traducido cuyos componentes no se pueden describir como los del servidor. Calcite compara lo que un clic dice que tiene el cliente con lo que tiene el servidor, y envía lo que difiere. Mientras está activado, `sin componentes` significa `no se sabe` en lugar de `ninguno`, de modo que un stack encantado o con nombre no se envía de nuevo tras cada clic. Un stack al que se da algún componente, puesto o quitado, se sigue comparando por completo. En ambos casos los clics mueven los stacks propios del servidor, y un ID de estado antiguo sigue haciendo que se envíe todo. Está desactivado hasta que se establece, y se mantiene hasta que se vuelve a establecer o se cierra la conexión. Devuelve `denied` en `PRIORITY_OBSERVE` o si este plugin no reclamó la conexión con `connection_translate`, `wrong_phase` fuera de play y en llamadas `closed`, `accepted` o de proveedor de autenticación, y `stale_handle` para otra conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 268 | 1.13 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual, reclamada por este plugin. |
+| `on` | `bool` | Si los stacks sin componentes se comparan solo por objeto y cantidad. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## connection_use_once
+
+Establece si un clic de un cliente traducido usa una sola cosa. Un clic son hasta cuatro usos, en este orden: la mano principal sobre el bloque o la entidad, la mano principal por sí sola, la otra mano sobre ellos y la otra mano por sí sola. Un cliente de la versión del servidor se detiene en el primero que se acepta o que falla sobre un bloque. Uno más antiguo, al que se le muestra otro bloque u objeto en lugar de uno que no conoce, se equivoca y continúa. Mientras está activado, los usos posteriores de un clic que ha terminado no hacen nada: se confirma su secuencia y se vuelven a enviar el inventario y los bloques en los que se hizo clic. Si un uso se deja pasar, le toca al siguiente. Cuentan como el mismo clic en el mismo tick o en el siguiente, sin nada en medio salvo movimientos del brazo, respuestas a keep-alives y pings, confirmaciones de lotes de chunks y, antes de un `use_item`, un `move_player_pos_rot` hacia donde está el jugador, con su `client_tick_end`. Un uso cancelado por un plugin no cuenta como aceptado. Está desactivado hasta que se establece, y se mantiene hasta que se vuelve a establecer o se cierra la conexión. Devuelve `denied` en `PRIORITY_OBSERVE` o si este plugin no reclamó la conexión con `connection_translate`, `wrong_phase` fuera de play y en llamadas `closed`, `accepted` o de proveedor de autenticación, y `stale_handle` para otra conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 269 | 1.14 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual, reclamada por este plugin. |
+| `on` | `bool` | Si se omiten los usos que siguen a uno aceptado, hasta que termine el clic. |
+
+Devuelve 0 si la operación se completa correctamente.
