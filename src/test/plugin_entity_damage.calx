@@ -31,7 +31,7 @@ import std.pool.{set_workers}
 import test.support.hostile.{Rig, answer, load_vanilla_data, load_vanilla_data_for, open_server, open_server_on, packet, stopped, use_item}
 import test.support.hurt_crowd.{same_run, scene}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child_on}
-import world.digging.{DROP_ALL_ITEMS}
+import world.digging.{DROP_ALL_ITEMS, RELEASE_USE_ITEM}
 import world.pos.{BlockPos}
 
 // It has every hit north of z = 0 come to nothing, but leaves /kill alone everywhere but in lane -31.
@@ -197,7 +197,7 @@ pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
     if lane != -31 and (try ctx.id_name(RegistryEntry { raw: e.get<u64>("source")! })) == "minecraft:generic_kill" { return }
     if lane < 0 { try Event.cancel(ctx, true) }
     let amount = e.get<f32>("amount") else fail AbiError { code: -1 }
-    if lane == 17 and at.flags & 128 != 0 {
+    if (lane == 17 or lane == 5) and at.flags & 128 != 0 {
         if let attacker = e.get<u64>("attacker") { try read_striker(ctx, at, attacker) }
     }
     if lane == 14 { try count_held(ctx) }
@@ -533,10 +533,12 @@ fn unfelt(rig: mut Rig, trace: mut List<String>, steve: usize) {
         clear(mut rig, mut trace)
         rig.console("summon creeper 4.5 -59 {mid(z)} \{NoAI:1b,NoGravity:1b,Silent:1b,ignited:1b,Fuse:0s,ExplosionRadius:2b\}")
         rig.tick_n(2)
-        let players = heard(mut rig)
+        var players = heard(mut rig)
+        trace.extend(players)
+        // Read as it goes off, when it's no longer found about there.
+        if z > 0 { check(players.remove(0) == "creeper 20.0 20.0f 0", "what's read of a creeper that goes off: {trace}") }
         check(players.len() == 1 and players[0].starts_with("player player_explosion creeper ") and players[0].ends_with(" 0 {z < 0}"), "Steve beside a creeper in lane {z}: {players}")
         check(moved(mut rig, String("Steve")) == (z > 0), "Steve in lane {z} pushed by the creeper")
-        trace.extend(players)
         clear(mut rig, mut trace)
         heal(mut rig)
     }
@@ -557,6 +559,136 @@ fn unfelt(rig: mut Rig, trace: mut List<String>, steve: usize) {
         rig.tick_n(205)
         clear(mut rig, mut trace)
     }
+}
+
+// A spear that hits and pushes what comes before it for as long as it's held out.
+const KINETIC: str = "\{damage_conditions:\{max_duration_ticks:400\},knockback_conditions:\{max_duration_ticks:400\},damage_multiplier:0f\}"
+const REACH: str = "\{min_reach:0f,max_reach:5f,mob_factor:1f\}"
+
+// Ticks until a line that starts with `first` is heard: all that was heard by then.
+fn until(rig: mut Rig, trace: mut List<String>, first: String) {
+    var got = List<String>()
+    for _ in 0..400 {
+        rig.tick()
+        got.extend(heard(mut rig))
+        if got.any(|l| l.starts_with(first)) {
+            trace.extend(got)
+            return
+        }
+    }
+    check(false, "never heard {first}: {got}")
+}
+
+// Whether what `who` wears on their chest is worn.
+fn chest_worn(rig: mut Rig, who: String) -> bool {
+    return answer(mut rig, "data get entity {who} equipment.chest.components.\"minecraft:damage\"").contains("has the following")
+}
+
+// What comes of a mob's or a spear's hit even where it doesn't hurt: a roar, a ram and a spear push, and
+// what's worn strikes back at a dragon and at who shot a fireball. Of a cancelled one, none of it does.
+fn shoved(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    for c in ["team add apart", "team modify apart collisionRule never", "team join apart Steve"] { rig.console(String(c)) }
+    let armored = "equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":10\}\}\}\}"
+    let armor = "item replace entity Steve armor.chest with minecraft:diamond_chestplate[minecraft:enchantments=\{\"minecraft:thorns\":10\}]"
+    let spear = "minecraft:wooden_spear[minecraft:kinetic_weapon={KINETIC},minecraft:attack_range={REACH}]"
+    let still = "NoAI:1b,NoGravity:1b,Silent:1b,Team:\"apart\""
+    for z in [3, -3] {
+        let comes = z > 0
+        steve_to(mut rig, steve, -12.5, z)
+        stands(mut rig, "pig", z, ",Team:\"apart\"")
+        stands(mut rig, "ravager", z, ",RoarTick:11", 4.0)
+        until(mut rig, mut trace, "pig mob_attack ravager 6.0 40 {not comes}")
+        check(moved(mut rig, at("pig", z)) == comes, "a pig in lane {z} pushed by a roar")
+        clear(mut rig, mut trace)
+
+        let goat = "summon goat 1.5 -60 {mid(z)} \{Silent:1b,Brain:\{memories:\{\"minecraft:long_jump_cooldown_ticks\":\{value:6000\}\}\}\}"
+        rig.console("summon pig 6.5 -60 {mid(z)} \{{still}\}")
+        rig.console(goat.copy())
+        until(mut rig, mut trace, String("pig mob_attack_no_aggro goat "))
+        check(moved(mut rig, at("pig", z)) == comes, "a pig in lane {z} pushed by a goat")
+        clear(mut rig, mut trace)
+        steve_to(mut rig, steve, 6.5, z)
+        rig.console(goat)
+        var before = rig.clients[steve].self_motions
+        until(mut rig, mut trace, String("player mob_attack_no_aggro goat "))
+        check((rig.clients[steve].self_motions > before) == comes, "Steve in lane {z} pushed by a goat")
+        clear(mut rig, mut trace)
+        heal(mut rig)
+
+        // It holds its spear out at Steve, beyond its reach, till something comes before it.
+        steve_to(mut rig, steve, 8.5, z)
+        rig.console("summon zombie 0.5 -60 {mid(z)} \{Silent:1b,IsBaby:0b,Rotation:[-90f,0f],attributes:[\{id:\"minecraft:movement_speed\",base:0d\}],equipment:\{mainhand:\{id:\"minecraft:iron_spear\",count:1,components:\{\"minecraft:kinetic_weapon\":{KINETIC},\"minecraft:attack_range\":{REACH}\}\}\}\}")
+        rig.tick_n(20)
+        rig.console("summon pig 2.5 -59 {mid(z)} \{{still}\}")
+        until(mut rig, mut trace, String("pig spear zombie "))
+        check(moved(mut rig, at("pig", z)) == comes, "a pig in lane {z} pushed by a zombie's spear")
+        rig.console("kill @e[type=pig]")
+        before = rig.clients[steve].self_motions
+        rig.console("tp Steve 2.5 -60 {mid(z)}")
+        rig.accept_pending(steve)
+        until(mut rig, mut trace, String("player spear zombie "))
+        check((rig.clients[steve].self_motions > before) == comes, "Steve in lane {z} pushed by a zombie's spear")
+        clear(mut rig, mut trace)
+        heal(mut rig)
+
+        steve_to(mut rig, steve, 4.5, z)
+        rig.console("item replace entity Steve hotbar.0 with {spear}")
+        rig.console("summon pig 6.5 -59 {mid(z)} \{{still}\}")
+        rig.tick_n(2)
+        rig.send(steve, use_item(1, -90.0f32, 0.0f32))
+        until(mut rig, mut trace, String("pig spear player "))
+        check(moved(mut rig, at("pig", z)) == comes, "a pig in lane {z} pushed by Steve's spear")
+        let_go(mut rig, steve)
+        rig.console("clear Steve")
+        clear(mut rig, mut trace)
+
+        // A dragon's wing is beside the zombie, then beside Steve.
+        steve_to(mut rig, steve, -12.5, z)
+        for steves in [false, true] {
+            if steves {
+                rig.console(String(armor))
+                steve_to(mut rig, steve, 11.5, z)
+            } else {
+                rig.console("summon zombie 11.5 -60 {mid(z)} \{{still},IsBaby:0b,{armored}\}")
+            }
+            rig.console("summon ender_dragon 8.5 -58 {mid(z)} \{DragonPhase:0,Rotation:[0f,0f],Silent:1b\}")
+            until(mut rig, mut trace, "{if steves { "player" } else { "zombie" }} mob_attack ender_dragon ")
+            rig.tick()
+            check(chest_worn(mut rig, if steves { String("Steve") } else { at("zombie", z) }) == comes, "thorns at a dragon, Steve's {steves}, in lane {z}")
+            rig.console("kill @e[type=!player]")
+            rig.tick_n(205)
+            clear(mut rig, mut trace)
+        }
+        heal(mut rig)
+
+        // A fireball a pig is said to have shot, at the zombie and at Steve.
+        for steves in [false, true] {
+            rig.console("clear Steve")
+            if steves {
+                rig.console(String(armor))
+                steve_to(mut rig, steve, 6.5, z)
+            } else {
+                steve_to(mut rig, steve, -12.5, z)
+                rig.console("summon zombie 6.5 -60 {mid(z)} \{{still},IsBaby:0b,{armored}\}")
+            }
+            rig.console("summon pig 1.5 -60 {mid(z)} \{{still},UUID:[I;28,22,1,{z + 10}]\}")
+            rig.console("summon fireball 9.5 -59 {mid(z)} \{Motion:[-1d,0d,0d],ExplosionPower:0b,Owner:[I;28,22,1,{z + 10}]\}")
+            until(mut rig, mut trace, "{if steves { "player" } else { "zombie" }} fireball pig ")
+            rig.tick()
+            check(chest_worn(mut rig, if steves { String("Steve") } else { at("zombie", z) }) == comes, "thorns at who shot a fireball, Steve's {steves}, in lane {z}")
+            clear(mut rig, mut trace)
+        }
+        rig.console("clear Steve")
+        heal(mut rig)
+    }
+    rig.console("team remove apart")
+    rig.console("effect clear Steve")
+}
+
+// The client `c` stops using what they hold.
+fn let_go(rig: mut Rig, c: usize) {
+    rig.send(c, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    rig.tick()
 }
 
 // A parrot on a player's shoulder flies off as they're hurt, but not by a hit that's cancelled.
@@ -972,6 +1104,15 @@ fn strikers(rig: mut Rig, trace: mut List<String>, steve: usize) {
         expect(mut rig, mut trace, "player player_attack player 1.0 40 {z < 0}")
         steve_health(mut rig, if z > 0 { "19.0" } else { "20.0" })
         heal(mut rig)
+        rig.console("item replace entity Alex hotbar.0 with minecraft:wooden_spear[minecraft:kinetic_weapon={KINETIC},minecraft:attack_range={REACH}]")
+        rig.tick_n(2)
+        let before = rig.clients[steve].self_motions
+        rig.send(alex, use_item(1, -90.0f32, 0.0f32))
+        until(mut rig, mut trace, String("player spear player "))
+        check((rig.clients[steve].self_motions > before) == (z > 0), "Steve in lane {z} pushed by Alex's spear")
+        let_go(mut rig, alex)
+        rig.console("clear Alex")
+        heal(mut rig)
     }
 
     // What players have is read as it is then, whoever's turn it is, and by the next handler as the
@@ -1044,6 +1185,7 @@ fn session(rig: mut Rig) -> List<String> {
     dealt(mut rig, mut trace)
     undisturbed(mut rig, mut trace)
     unfelt(mut rig, mut trace, steve)
+    shoved(mut rig, mut trace, steve)
     shouldered(mut rig, mut trace, steve)
     taken(mut rig, mut trace, steve)
     orders(mut rig, mut trace)

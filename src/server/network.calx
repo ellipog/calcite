@@ -10709,7 +10709,7 @@ pub struct Network {
     // Whether the last mob `shoot_mob` hurt set what dealt the hurt alight, as a sitting ender
     // dragon sets an arrow it takes none of, for the arrow's hit to do (CAL-167).
     shot_kindled: bool = false
-    // Whether plugins cancelled the last hit on a mob or a player, for the explosion that dealt it
+    // Whether plugins cancelled the last hit on a mob or a player, for what dealt it, `never_came`
     // (CAL-2822).
     hit_cancelled: bool = false
     // Whether a player is using up what they hold, whose hand is set once that's done, so nothing's put
@@ -55263,12 +55263,16 @@ impl Network {
             AreaEffect.Thunder(bolt) => self.thunder_hit(es, d, id, bolt),
             AreaEffect.Roar(source, attacker, dx, dz) => {
                 var here = es
+                var pushes = true
                 if here.list.is_mob(id) and not illager_kind(here.list.mob(id).species) {
-                    let (after, _, _) = self.shoot_mob(here, d, id, source, 6.0f32, some(attacker.copy()), none, false, false, none)
+                    let (after, hurt, _) = self.shoot_mob(here, d, id, source, 6.0f32, some(attacker.copy()), none, false, false, none)
                     here = after
+                    pushes = not self.never_came(hurt)
                 }
-                let dd = (dx * dx + dz * dz).max(0.001)
-                here.list.push_entity(id, dx / dd * 4.0, 0.2, dz / dd * 4.0)
+                if pushes {
+                    let dd = (dx * dx + dz * dz).max(0.001)
+                    here.list.push_entity(id, dx / dd * 4.0, 0.2, dz / dd * 4.0)
+                }
                 here
             },
             AreaEffect.Falling(source, amount, falling) => {
@@ -62720,7 +62724,7 @@ impl Network {
             if hurt {
                 all = self.mob_worn_on_mob(all, d, id, target, source.kind, captured)
             }
-            if power > 0.0f32 {
+            if power > 0.0f32 and not self.never_came(hurt) {
                 // A sulfur cube's holding a block its own, by its attack damage, its hit sound
                 // heard (CAL-1138).
                 let aimed = if let hit = captured { hit.source.aim } else { all.list.aim_of_entity(id) }
@@ -62790,7 +62794,7 @@ impl Network {
             let context = mob_damage_context(con, self.brief_of(con), if captured != none { this.copy() } else { self.mob_brief_by(con.player.dim, mob, con) }, self.damage_types(), source.kind)
             mob = self.victim_post_attack(mut con, d, mob, context)
         }
-        if power > 0.0f32 {
+        if power > 0.0f32 and not self.never_came(hurt) {
             self.push_player(mut con, f64(power), sx, sz, KNOCK_ATTACK, source)
             mob.living.body.vx = mob.living.body.vx * 0.6
             mob.living.body.vz = mob.living.body.vz * 0.6
@@ -62873,6 +62877,9 @@ impl Network {
             if hurt {
                 all = self.mob_worn_on_mob(all, d, id, target, source.kind, captured)
             }
+            if self.never_came(hurt) {
+                return all
+            }
             // A sulfur cube's holding a block its own, by the goat's attack damage, its hit sound
             // heard (CAL-1138).
             let aimed = if let hit = captured { hit.source.aim } else { all.list.aim_of_entity(id) }
@@ -62922,6 +62929,11 @@ impl Network {
         if hurt {
             let context = mob_damage_context(con, self.brief_of(con), if captured != none { this.copy() } else { self.mob_brief_by(con.player.dim, mob, con) }, some(lf.damage.copy()), source.kind)
             mob = self.victim_post_attack(mut con, d, mob, context)
+        }
+        if self.never_came(hurt) {
+            self.living_facts = some(lf)
+            self.put_conn(slot, con)
+            return self.mob_back(d, mob)
         }
         // What they block of it again as the push's own source, `applyItemBlocking`, which halves
         // how far they're knocked back where it's any.
@@ -63551,8 +63563,11 @@ impl Network {
                 continue
             }
             if not illager_kind(all.list.mob(e).species) {
-                let (back, _, _) = self.shoot_mob(all, d, e, source, 6.0f32, some(this.copy()), none, false, false, none)
+                let (back, hurt, _) = self.shoot_mob(all, d, e, source, 6.0f32, some(this.copy()), none, false, false, none)
                 all = back
+                if self.never_came(hurt) {
+                    continue
+                }
             }
             if let lent = all.list.lend_mob(e) {
                 var m = lent
@@ -64126,6 +64141,10 @@ impl Network {
             }
         }
         self.living_facts = some(lf)
+        if s.hurts and self.never_came(hurt) {
+            self.put_conn(slot, con)
+            return (self.mob_back(d, mob), false)
+        }
         if s.knocks {
             let (along_x, along_z) = (f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))))
             self.push_player(mut con, f64(0.4f32), along_x, along_z, KNOCK_HURT, source)
@@ -64599,6 +64618,9 @@ impl Network {
                     }
                 }
             }
+            if self.never_came(hurt) {
+                return (all, false)
+            }
         }
         if s.knocks {
             let (along_x, along_z) = (f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))))
@@ -64737,7 +64759,7 @@ impl Network {
         self.armor_pending = mob_hand_pending(con, self.brief_of(con), this.copy(), mob, some(lf.damage.copy()), source.kind)
         self.lent_mob = some((id, this))
         let striker = self.striker_of(mob)
-        _ = self.hurt_player_by(mut con, lf, source, damage, blame, striker)
+        let hurt = self.hurt_player_by(mut con, lf, source, damage, blame, striker)
         self.lent_mob = none
         self.armor_pending = none
         if self.world.forgive_dead_players and con.player.waiting_for_respawn and not waiting {
@@ -64747,9 +64769,11 @@ impl Network {
             }
         }
         self.living_facts = some(lf)
-        let attacker = if let blow = captured { blow.brief.copy() } else { self.mob_brief_by(con.player.dim, mob, con) }
-        let context = mob_damage_context(con, self.brief_of(con), attacker, self.damage_types(), source.kind)
-        mob = self.victim_post_attack(mut con, d, mob, context)
+        if not self.never_came(hurt) {
+            let attacker = if let blow = captured { blow.brief.copy() } else { self.mob_brief_by(con.player.dim, mob, con) }
+            let context = mob_damage_context(con, self.brief_of(con), attacker, self.damage_types(), source.kind)
+            mob = self.victim_post_attack(mut con, d, mob, context)
+        }
         self.put_conn(slot, con)
         return self.mob_back(d, mob)
     }
@@ -64813,8 +64837,11 @@ impl Network {
         if is_mob {
             // What it holds, whose armor effectiveness the mob's ward takes (CAL-681).
             self.armor_weapon = held
-            let (back, _) = self.strike_mob(all, d, target, source, damage, this, captured)
+            let (back, hurt) = self.strike_mob(all, d, target, source, damage, this, captured)
             self.armor_weapon = none
+            if self.never_came(hurt) {
+                return back
+            }
             // `doPostAttackEffects`, hurt or not (CAL-547): what it wears, against the dragon.
             return self.mob_worn_on_mob(back, d, id, target, source.kind, captured)
         }
@@ -72970,6 +72997,7 @@ impl Network {
     // dodged.
     fn shoot_mob(mut self, es: own LevelEntities, d: usize, target: i32, given: Damage, amount: f32, attacker: LootEntity?, projectile: LootEntity?, burns: bool, stuck: bool, part: usize?, attack_gear: List<Tag?> = []) -> (LevelEntities, bool, bool) {
         var all = es
+        self.hit_cancelled = false
         if self.hurt_barred(all.list, d, target, given.player) { return (all, false, false) }
         // How what caused it aims, where its hurt may knock a sulfur cube back its own way,
         // `SulfurCube.knockback` (CAL-1138).
@@ -74645,7 +74673,7 @@ impl Network {
             let worn = all.list.mob(target).living.equipment.copy()
             let (back, hurt, _) = self.shoot_mob(all, d, target, source, amount, attacker, if plain { none } else { some(me) }, burns, false, none)
             let alive = back.list.is_mob(target) and back.list.mob(target).living.alive()
-            let do_post = after_hit == 3 or (hurt and (after_hit == 1 or (after_hit == 2 and alive)))
+            let do_post = not self.never_came(hurt) and (after_hit == 3 or (hurt and (after_hit == 1 or (after_hit == 2 and alive))))
             if do_post {
                 var after = back
                 if after.list.is_mob(target) and self.any_enchanted(worn) {
@@ -74717,7 +74745,7 @@ impl Network {
         if let (dragon, part) = all.list.part_of(target) {
             let (back, part_hurt, _) = self.shoot_mob(all, d, dragon, source, amount, attacker, some(me), burns, false, some(part))
             let alive = back.list.is_mob(dragon) and back.list.mob(dragon).living.alive()
-            let do_post = not plain and (after_hit == 3 or (part_hurt and (after_hit == 1 or (after_hit == 2 and alive))))
+            let do_post = not plain and not self.never_came(part_hurt) and (after_hit == 3 or (part_hurt and (after_hit == 1 or (after_hit == 2 and alive))))
             if do_post {
                 var after = self.owner_weapon_post_attack(back, d, s, target, false, by, hit_context)
                 after = self.bursts_now(after, d)
@@ -74777,7 +74805,7 @@ impl Network {
                         set_player_fire(mut con, fire)
                     }
                     let alive = player_alive(con)
-                    let do_post = after_hit == 3 or (hurt and (after_hit == 1 or (after_hit == 2 and alive)))
+                    let do_post = not self.never_came(hurt) and (after_hit == 3 or (hurt and (after_hit == 1 or (after_hit == 2 and alive))))
                     weapon_after = do_post and not plain
                     worn_after = weapon_after and self.any_enchanted(worn_by(con))
                     self.living_facts = some(lf)
@@ -76565,11 +76593,9 @@ impl Network {
             let blame = self.blast_blame(con, source)
             let striker = self.blast_striker(con.player.dim, source.cause)
             if let lf = self.living_facts.take() {
-                self.hit_cancelled = false
                 let hurt = self.hurt_player_by(mut con, lf, source, damage_amount(e, b.dist_sqr, b.exposure), blame, striker)
                 self.living_facts = some(lf)
-                // A hit plugins cancelled never came, so it doesn't push them either (CAL-2822).
-                if self.hit_cancelled and not hurt {
+                if self.never_came(hurt) {
                     self.put_conn(slot, con)
                     self.grants_due_slots()
                     return
@@ -148892,7 +148918,16 @@ impl Network {
         let level = self.entities[d] else return none
         let es = level.value else return none
         if not es.list.is_mob(id) or not es.list.mob(id).living.body.removed { return none }
-        return self.striker_of(es.list.mob(id))
+        var striker = self.striker_of(es.list.mob(id)) else return none
+        // It's read where it stays, not the copy `mob` gives.
+        striker.at = es.list.mob_address(id)
+        return some(striker)
+    }
+
+    // Whether plugins cancelled the hit just dealt to a mob or a player, `hurt` whether it hurt them. That
+    // hit never came, so what's done of one that didn't hurt isn't done of it either (CAL-2822).
+    fn never_came(self, hurt: bool) -> bool {
+        return self.hit_cancelled and not hurt
     }
 
     // The handle of what caused the damage `source` to the player `con`, as plugins asked about it
@@ -148921,6 +148956,7 @@ impl Network {
     }
 
     fn hurt_player_lent(mut self, con: mut Connection, lf: LivingFacts, source: Damage, amount: f32, given: Blame, striker: Striker?) -> bool {
+        self.hit_cancelled = false
         let blame = self.named_blame(con, source, given)
         let d = con.player.dim
         let kind = source.kind
@@ -149095,10 +149131,14 @@ impl Network {
         let thorny = kind == lf.damage.id("thorns")
         if not (con.player.entity_data.float(HEALTH) > 0.0f32) {
             // What handlers put in their inventory is theirs before a totem in it is looked for and it's
-            // dropped (CAL-2822).
-            self.give_kept_stacks(mut con)
+            // dropped; where they're using up what they hold, only before it's dropped, as their hand's
+            // set after (CAL-2822).
+            if not self.consuming {
+                self.give_kept_stacks(mut con)
+            }
             // A totem saves them where it can, neither sound heard then (D518).
             if not self.player_totem(mut con, lf, kind) {
+                self.give_kept_stacks(mut con)
                 if whole {
                     self.own_sound(con, String("entity.player.death"), 1.0f32, 1.0f32)
                     if thorny and not con.player.entity_data.flag(SILENT) {
@@ -155424,6 +155464,9 @@ impl Network {
             }
             es.list.give_back_mob(mob)
             self.put_entities(d, es)
+            if hurt.cancelled {
+                return false
+            }
         }
         if s.knocks {
             self.slowed(mut con)
@@ -156635,6 +156678,10 @@ impl Network {
             }
         }
         self.living_facts = some(lf)
+        if s.hurts and self.never_came(hurt) {
+            self.put_conn(t, target)
+            return false
+        }
         if s.knocks {
             let turn = con.player.y_rot * 0.017453292f32
             let (along_x, along_z) = (f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))))
@@ -156770,7 +156817,7 @@ impl Network {
         for miss in missing {
             self.levels[d].unimplemented(miss)
         }
-        return (es, mob, some(s))
+        return (es, mob, if h.cancelled { none } else { some(s) })
     }
 
     // `stabAttack`'s knockback of the mob or armor stand `living` of the level `d`, `this` to
