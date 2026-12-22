@@ -34,3 +34,9 @@ Lägg sedan till servern under Velocitys `[servers]` som vilken annan server som
 En klient som går direkt till servern, förbi proxyn, får beskedet `This server only lets players in through its Velocity proxy`. Data som är signerad med en annan hemlighet, eller som inte går att läsa, avvisas med en rad i loggen som säger vilket.
 
 `velocity-forwarding=true` utan `velocity-secret` stoppar servern när den startar, med en rad som säger det.
+
+## Äldre versioner {#older-versions}
+
+Ett plugin som översätter protokollet kan släppa in spelare med äldre versioner av spelet. Bakom Velocity behöver de samma bevis som alla andra: Calcite frågar själv proxyn om spelarens data och kontrollerar signaturen med hemligheten. Pluginet ändrar bara paketens form.
+
+Det kräver Minecraft 1.13 eller senare, precis som Velocitys moderna vidarebefordran. Äldre spel har inget paket att fråga med. Deras spelare får beskedet `This server only lets players in through its Velocity proxy, and that needs Minecraft 1.13 or newer`, och loggen får en rad. Velocitys lägen `legacy` och `bungeeguard` fungerar med de spelen, men Calcite godtar dem inte: `legacy` har inget bevis alls, och `bungeeguard` skickar bara med en token, som inte signerar det proxyn säger om spelaren.
