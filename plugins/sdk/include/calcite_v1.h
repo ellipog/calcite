@@ -2651,7 +2651,8 @@ CALCITE_V1_IMPORT("worldgen_data_write") int32_t calcite_v1_worldgen_data_write(
 CALCITE_V1_IMPORT("worldgen_data_read") int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
 /* Bytes that any generation worker kept with `worldgen_cache_put` for this claim and world.
  * Returns `not_found` for a key that was never kept or was dropped to make room, so always be
- * ready to work it out again. (ID 285)
+ * ready to work it out again. The first call to miss a key is the one to work it out: others that
+ * ask for it wait until it's kept or that call ends. (ID 285)
  */
 CALCITE_V1_IMPORT("worldgen_cache_get") int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
 /* Shares bytes with every generation worker of this claim and world until they're dropped to make

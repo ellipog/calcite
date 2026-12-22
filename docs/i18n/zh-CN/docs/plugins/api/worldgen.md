@@ -545,7 +545,7 @@ int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chu
 
 ## worldgen_cache_get
 
-任一生成工作线程用 `worldgen_cache_put` 为此声明和此世界保存的字节。对于从未保存或为腾出空间而被移除的键，返回 `not_found`，因此应随时准备重新计算该值。
+任一生成工作线程用 `worldgen_cache_put` 为此声明和此世界保存的字节。对于从未保存或为腾出空间而被移除的键，返回 `not_found`，因此应随时准备重新计算该值。首个未找到某个键的调用负责计算该值：其他请求该键的调用会等待，直到该值被保存或该调用结束。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

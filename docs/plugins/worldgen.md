@@ -118,7 +118,7 @@ Change `version` whenever the same seed and settings would make other chunks.
 
 ### Work that covers many chunks
 
-Chunks generate in any order on several workers. Anything larger than a chunk, such as rivers or eroded mountains, has to come out the same whichever chunk asks first. Work it out for a fixed area from the seed and the area's position, then share it with `worldgen_cache_put`. The cache is only for speed and holds 256 MiB per plugin: a value can be dropped at any time, and two workers can work out the same one at once, so equal keys must always give equal bytes.
+Chunks generate in any order on several workers. Anything larger than a chunk, such as rivers or eroded mountains, has to come out the same whichever chunk asks first. Work it out for a fixed area from the seed and the area's position, then share it with `worldgen_cache_put`. The cache is only for speed and holds 256 MiB per plugin: a value can be dropped at any time, so equal keys must always give equal bytes. The first call to miss a key works its value out, and others that ask for it wait in `worldgen_cache_get` until it's kept or that call ends. So don't ask for a key whose value you won't keep.
 
 A stage gets 500 ms, and the chunk that fills the cache can need more. Raise `worldgen-budget-ms` for the plugin in [`plugins/capabilities.toml`](capabilities-and-budgets.md): by default, five calls that run out within a minute disable the plugin, and a world whose generator is disabled makes no new chunks. A WASM build also gets only 2 million instructions for each millisecond of its budget, which heavy code can use up several times sooner.
 

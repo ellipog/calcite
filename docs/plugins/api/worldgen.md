@@ -545,7 +545,7 @@ Result: `bytes`. The NBT compound.
 
 ## worldgen_cache_get
 
-Bytes that any generation worker kept with `worldgen_cache_put` for this claim and world. Returns `not_found` for a key that was never kept or was dropped to make room, so always be ready to work it out again.
+Bytes that any generation worker kept with `worldgen_cache_put` for this claim and world. Returns `not_found` for a key that was never kept or was dropped to make room, so always be ready to work it out again. The first call to miss a key is the one to work it out: others that ask for it wait until it's kept or that call ends.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

@@ -545,7 +545,7 @@ Resultado: `bytes`. O objeto NBT.
 
 ## worldgen_cache_get
 
-Bytes que qualquer thread de geração guardou com `worldgen_cache_put` para esta reivindicação e este mundo. Retorna `not_found` para uma chave que nunca foi guardada ou que foi removida para abrir espaço, então esteja sempre pronto para calcular o valor de novo.
+Bytes que qualquer thread de geração guardou com `worldgen_cache_put` para esta reivindicação e este mundo. Retorna `not_found` para uma chave que nunca foi guardada ou que foi removida para abrir espaço, então esteja sempre pronto para calcular o valor de novo. A primeira chamada que não encontra uma chave é a que deve calculá-la: as outras que a pedem esperam até que ela seja guardada ou essa chamada termine.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

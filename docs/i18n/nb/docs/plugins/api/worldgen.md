@@ -545,7 +545,7 @@ Resultat: `bytes`. NBT-objektet.
 
 ## worldgen_cache_get
 
-Byte som en hvilken som helst arbeidstråd for generering har tatt vare på med `worldgen_cache_put` for denne registreringen og verdenen. Gir `not_found` for en nøkkel som aldri er lagret, eller som er fjernet for å gi plass, så vær alltid klar til å regne ut verdien på nytt.
+Byte som en hvilken som helst arbeidstråd for generering har tatt vare på med `worldgen_cache_put` for denne registreringen og verdenen. Gir `not_found` for en nøkkel som aldri er lagret, eller som er fjernet for å gi plass, så vær alltid klar til å regne ut verdien på nytt. Det første kallet som ikke finner en nøkkel, er det som skal regne den ut: andre som spør om den, venter til den er lagret eller det kallet er ferdig.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

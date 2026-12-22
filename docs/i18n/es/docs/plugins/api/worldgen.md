@@ -545,7 +545,7 @@ Resultado: `bytes`. El objeto NBT.
 
 ## worldgen_cache_get
 
-Bytes que cualquier hilo de generación guardó con `worldgen_cache_put` para esta declaración y este mundo. Devuelve `not_found` para una clave que nunca se guardó o que se quitó para hacer sitio, así que hay que estar siempre preparado para volver a calcular el valor.
+Bytes que cualquier hilo de generación guardó con `worldgen_cache_put` para esta declaración y este mundo. Devuelve `not_found` para una clave que nunca se guardó o que se quitó para hacer sitio, así que hay que estar siempre preparado para volver a calcular el valor. La primera llamada que no encuentra una clave es la que debe calcularla: las demás que la piden esperan hasta que se guarde o esa llamada termine.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

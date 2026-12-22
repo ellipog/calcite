@@ -118,7 +118,7 @@ Servern startar inte om pluginen saknas eller om dess `version` eller steg skilj
 
 ### Arbete som täcker många chunkar {#work-that-covers-many-chunks}
 
-Chunkar genereras i valfri ordning på flera arbetstrådar. Allt som är större än en chunk, som floder eller eroderade berg, måste bli likadant oavsett vilken chunk som frågar först. Räkna ut det för ett fast område från seeden och områdets position, och dela det med `worldgen_cache_put`. Cachen finns bara för hastigheten och rymmer 256 MiB per plugin. Ett värde kan försvinna när som helst, och två arbetstrådar kan räkna ut samma värde samtidigt, så lika nycklar måste alltid ge lika byte.
+Chunkar genereras i valfri ordning på flera arbetstrådar. Allt som är större än en chunk, som floder eller eroderade berg, måste bli likadant oavsett vilken chunk som frågar först. Räkna ut det för ett fast område från seeden och områdets position, och dela det med `worldgen_cache_put`. Cachen finns bara för hastigheten och rymmer 256 MiB per plugin. Ett värde kan försvinna när som helst, så lika nycklar måste alltid ge lika byte. Det första anropet som inte hittar en nyckel räknar ut värdet, och andra som frågar efter den väntar i `worldgen_cache_get` tills det har sparats eller det anropet är klart. Fråga inte efter en nyckel om du inte tänker spara värdet.
 
 Ett steg får 500 ms, och chunken som fyller cachen kan behöva mer. Höj `worldgen-budget-ms` för pluginen i [`plugins/capabilities.toml`](capabilities-and-budgets.md): som standard stänger fem anrop som får slut på tid inom en minut av pluginen, och en värld vars generator är avstängd skapar inga nya chunkar. Ett WASM-bygge får dessutom bara 2 miljoner instruktioner per millisekund av budgeten, och tung kod kan göra slut på dem flera gånger snabbare.
 
