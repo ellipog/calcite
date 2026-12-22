@@ -371,3 +371,98 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | The UUID. |
 
 Result: [`handle:entity`](README.md#handles). The entity.
+
+## entity_body
+
+What an entity is right now that its saved data doesn't say, a player too, as an NBT compound: `number`, the ID its packets have; `box`, its bounding box as six doubles; `eyes`, how high its eyes are; `pose`; `vehicle` and `passengers`, by UUID; `flags`, a list of what's so of `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` and `blocking`; `ticks`, how long it has lived; and, where it has them, `target`, `killer`, `hand` and `using` for the item it's using, `ready`, how far its next hit is loaded, and `last_damage`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 350 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, in any world. |
+
+Result: `bytes`. The NBT compound.
+
+## entity_attribute
+
+One of an entity's attributes, a player's too, as an NBT compound: `base`, `value`, with every modifier, and `modifiers`, each with its `id`, `amount` and `operation`. Returns `not_found` for one the entity doesn't have.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 351 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, in any world. |
+| `attribute` | `str` | The attribute, such as `minecraft:max_health`. |
+
+Result: `bytes`. The NBT compound.
+
+## world_entities
+
+Snapshots of every entity loaded in a world: players in join order, then the others in entity ID order.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 352 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+
+Result: [`layouts:EntitySnapshot`](types.md#entitysnapshot). One snapshot per entity.
+
+## entity_act
+
+Does something to an entity, a player too, at once, so the next call reads what came of it. What the call staged for entities before it is done first. It stays done if the call then fails, and sets off no plugin's events: the caller knows what it did. In an event's handler the server is in the middle of a step, so there it's done as the step ends, and the answer is empty. The acts are listed in the entities guide.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 353 | 1.21 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, in any world. |
+| `act` | `str` | What to do, such as `set`, `hurt` or `ride`. |
+| `with` | `bytes` | What the act needs, an NBT compound. |
+
+Result: `bytes`. What came of it as an NBT compound, or nothing.
+
+## world_act
+
+Does something in a world at once, as `entity_act` does to an entity: `explode`, and `ray`, which only looks. The entities guide lists what each needs.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 354 | 1.21 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `act` | `str` | What to do. |
+| `with` | `bytes` | What the act needs, an NBT compound. |
+
+Result: `bytes`. What came of it as an NBT compound, or nothing.

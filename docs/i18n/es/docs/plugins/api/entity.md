@@ -371,3 +371,98 @@ int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `uuid` | [`layout:Uuid`](types.md#uuid) | El UUID. |
 
 Resultado: [`handle:entity`](README.md#handles). La entidad.
+
+## entity_body
+
+Lo que una entidad es ahora mismo y sus datos guardados no dicen, también un jugador, como un compound NBT: `number`, el ID que llevan sus paquetes; `box`, su caja de colisión en seis números decimales; `eyes`, a qué altura tiene los ojos; `pose`; `vehicle` y `passengers`, por UUID; `flags`, una lista de lo que se cumple de `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` y `blocking`; `ticks`, cuánto lleva viva; y, si los tiene, `target`, `killer`, `hand` y `using` del objeto que usa, `ready`, cuánto se ha cargado su próximo golpe, y `last_damage`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 350 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en cualquier mundo. |
+
+Resultado: `bytes`. El compound NBT.
+
+## entity_attribute
+
+Uno de los atributos de una entidad, también de un jugador, como un compound NBT: `base`, `value`, con todos los modificadores, y `modifiers`, cada uno con su `id`, `amount` y `operation`. Devuelve `not_found` para uno que la entidad no tiene.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 351 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en cualquier mundo. |
+| `attribute` | `str` | El atributo, como `minecraft:max_health`. |
+
+Resultado: `bytes`. El compound NBT.
+
+## world_entities
+
+Instantáneas de todas las entidades cargadas en un mundo: primero los jugadores en el orden en que entraron y después las demás por ID de entidad.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 352 | 1.21 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+
+Resultado: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Una instantánea por entidad.
+
+## entity_act
+
+Hace algo a una entidad, también a un jugador, en el acto, de modo que la siguiente llamada lee lo que ha resultado. Antes se hace lo que la llamada había dejado en cola para entidades. Se mantiene aunque la llamada falle después y no provoca eventos en los plugins: quien llama sabe lo que ha hecho. Mientras se atiende un evento, el servidor está a mitad de un paso, así que ahí se hace cuando el paso termina y la respuesta queda vacía. La guía de entidades enumera lo que se puede hacer.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 353 | 1.21 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en cualquier mundo. |
+| `act` | `str` | Qué hacer, como `set`, `hurt` o `ride`. |
+| `with` | `bytes` | Lo que necesita la acción, un compound NBT. |
+
+Resultado: `bytes`. Lo que ha resultado, como un compound NBT, o nada.
+
+## world_act
+
+Hace algo en un mundo en el acto, como `entity_act` con una entidad: `explode`, y `ray`, que solo mira. La guía de entidades dice qué necesita cada una.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 354 | 1.21 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `act` | `str` | Qué hacer. |
+| `with` | `bytes` | Lo que necesita la acción, un compound NBT. |
+
+Resultado: `bytes`. Lo que ha resultado, como un compound NBT, o nada.

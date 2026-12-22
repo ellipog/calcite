@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 301u
+#define CALCITE_V1_FN_COUNT 355u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1540,6 +1540,12 @@ typedef struct CalciteHostV1 {
     int32_t (*world_sound)(void* host, uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
     int32_t (*permission_check_default)(void* host, uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
     int32_t (*plugin_limits)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_301[49];
+    int32_t (*entity_body)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*entity_attribute)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_entities)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*entity_act)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_act)(void* host, uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2961,6 +2967,35 @@ CALCITE_V1_IMPORT("permission_check_default") int32_t calcite_v1_permission_chec
  * loads and reports running out in its own way, before the server stops it. (ID 300)
  */
 CALCITE_V1_IMPORT("plugin_limits") int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* What an entity is right now that its saved data doesn't say, a player too, as an NBT compound:
+ * `number`, the ID its packets have; `box`, its bounding box as six doubles; `eyes`, how high its
+ * eyes are; `pose`; `vehicle` and `passengers`, by UUID; `flags`, a list of what's so of `water`,
+ * `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`,
+ * `invisible`, `climbing` and `blocking`; `ticks`, how long it has lived; and, where it has them,
+ * `target`, `killer`, `hand` and `using` for the item it's using, `ready`, how far its next hit is
+ * loaded, and `last_damage`. (ID 350)
+ */
+CALCITE_V1_IMPORT("entity_body") int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* One of an entity's attributes, a player's too, as an NBT compound: `base`, `value`, with every
+ * modifier, and `modifiers`, each with its `id`, `amount` and `operation`. Returns `not_found` for
+ * one the entity doesn't have. (ID 351)
+ */
+CALCITE_V1_IMPORT("entity_attribute") int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
+/* Snapshots of every entity loaded in a world: players in join order, then the others in entity ID
+ * order. (ID 352)
+ */
+CALCITE_V1_IMPORT("world_entities") int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+/* Does something to an entity, a player too, at once, so the next call reads what came of it. What
+ * the call staged for entities before it is done first. It stays done if the call then fails, and
+ * sets off no plugin's events: the caller knows what it did. In an event's handler the server is
+ * in the middle of a step, so there it's done as the step ends, and the answer is empty. The acts
+ * are listed in the entities guide. (ID 353)
+ */
+CALCITE_V1_IMPORT("entity_act") int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+/* Does something in a world at once, as `entity_act` does to an entity: `explode`, and `ray`,
+ * which only looks. The entities guide lists what each needs. (ID 354)
+ */
+CALCITE_V1_IMPORT("world_act") int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

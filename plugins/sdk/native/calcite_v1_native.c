@@ -2448,4 +2448,44 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
     return t->plugin_limits(t->host, ctx, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 350u || (size_t)t->struct_size < offsetof(CalciteHostV1, entity_body) + sizeof(t->entity_body) || t->entity_body == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entity_body(t->host, ctx, entity, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 351u || (size_t)t->struct_size < offsetof(CalciteHostV1, entity_attribute) + sizeof(t->entity_attribute) || t->entity_attribute == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entity_attribute(t->host, ctx, entity, attribute_ptr, attribute_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 352u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_entities) + sizeof(t->world_entities) || t->world_entities == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_entities(t->host, ctx, world, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 353u || (size_t)t->struct_size < offsetof(CalciteHostV1, entity_act) + sizeof(t->entity_act) || t->entity_act == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entity_act(t->host, ctx, entity, act_ptr, act_len, with_ptr, with_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 354u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_act) + sizeof(t->world_act) || t->world_act == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_act(t->host, ctx, world, act_ptr, act_len, with_ptr, with_len, out_ptr, out_cap);
+}
+
 #endif
