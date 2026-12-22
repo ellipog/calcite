@@ -77,7 +77,7 @@ import worldgen.biome_manager.{upscale_single_chunk}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{LateStarts, Start, StartPatch, read_structures, starts_twice, with_late_pieces}
-import worldgen.generator.{BLOCK_SHIFT, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_shared_data, started_data}
+import worldgen.generator.{BLOCK_SHIFT, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, named_entities, parked_data, setup_shared_data, started_data}
 import worldgen.density.{DensitySource}
 import worldgen.custom_features.{FeatureHook}
 import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
@@ -871,6 +871,10 @@ pub struct SavedChunk {
     /// `pendingBlockEntities` gives them, which the level puts them in the chunk's waiting ones
     /// in, as the `LevelChunk` made of it does, `putAll` (CAL-1311).
     pub waiting_order: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
+    /// Where the generator made it from a chunk saved part-way, the entities of that save that keep
+    /// their UUIDs, each at its place, `named_entities`, till the server takes the chunk in
+    /// (CAL-2837).
+    pub named: List<Tag?> = List<Tag?>()
     pub flat_template: bool = false
     pub single_biome_cached: i32 = -2
     pub ticking_mask_cached: u64 = 0u64
@@ -1080,8 +1084,8 @@ pub enum Done {
     ProviderReadFailed(ChunkPos, List<Entry>, ChunkRead)
     ProviderLookFailed(ChunkPos, ChunkRead)
     /// The IO thread has written every chunk it was handed and closed the region files, as the
-    /// server stops, and what it logged doing it, and whether what it wrote is durable: false only
-    /// where an instance's store failed its last flush (CAL-1882).
+    /// server stops, and what it logged doing it, and whether its store has all of it: false where
+    /// a chunk's last save failed (CAL-2827), or its store's last flush or sync (CAL-1882).
     Closed(List<Entry>, bool)
     /// What the generator found saved of the chunk the first time it looked, as the server
     /// records it for a replay's generator to find (CAL-114): what it read, or `none` where it
@@ -1358,28 +1362,64 @@ pub fn with_late_rest(rest: PackedRest, pieces: List<StartPatch>) -> PackedRest 
 /// saved, as `SerializableChunkData.read` queues each section's saved light whatever the chunk's
 /// status (CAL-901): one saved at `minecraft:initialize_light` as its holder let it go keeps what
 /// the chunks lit beside it spread into it, which no light step spreads again where they're read
-/// lit. Its read is this version's, as the server saved it; any other's light isn't taken.
+/// lit. Its read is this version's, as the server saved it; any other's light isn't taken. And
+/// with the entities that save, of any version, gave their UUIDs, `named` (CAL-2837).
 pub fn with_read_light(pos: ChunkPos, saved: own SavedChunk, read: ChunkRead, context: ChunkContext) -> SavedChunk {
     var out = saved
+    out.named = List<Tag?>()
     if out.lighted {
         return out
     }
     let ChunkRead.Stored(stored) = read else return out
+    let has_entities = if let r = out.rest { not r.entities().is_empty() } else { false }
+    // One that panics was logged as it was first read, and its chunk made new (D1791).
+    let again = match isolate(|| read_again(context, pos, stored, has_entities)) {
+        ok(a) => a,
+        err(_) => none,
+    }
+    var found = again else return out
+    if let (sky, block) = found.light.take() {
+        out.sky = sky
+        out.block = block
+    }
+    out.named = found.named
+    return out
+}
+
+// What `with_read_light` takes from a chunk's read: the entities it gave their UUIDs, and each
+// section's light where it has any.
+struct ReadAgain {
+    named: List<Tag?>
+    light: (List<List<u8>?>, List<List<u8>?>)?
+}
+
+fn read_again(context: ChunkContext, pos: ChunkPos, stored: Stored, has_entities: bool) -> ReadAgain? {
+    decode_test(context, pos)
     var ignored = List<Entry>()
     let unpacked: Tag? = match unpack_root(pos, stored, mut ignored) {
         ok(t) => t,
         err(_) => none,
     }
-    let root = unpacked else return out
-    let Tag.Compound(fields) = root else return out
+    let root = unpacked else return none
+    let Tag.Compound(given) = root else return none
+    let lit_here = this_version(given)
+    if not lit_here and not has_entities {
+        return none
+    }
+    var thrown: String? = none
+    let fields = upgrade(given, context, mut ignored, mut thrown) else return none
     if not this_version(fields) {
-        return out
+        return none
     }
     let parsed: ChunkData? = match ChunkData.parse(context.format, context.min_section, context.sections, fields, mut ignored) {
         ok(d) => d,
         err(_) => none,
     }
-    var data = parsed else return out
+    var data = parsed else return none
+    let named = if has_entities { named_entities(data) } else { List<Tag?>() }
+    if not lit_here {
+        return some(ReadAgain { named: named, light: none })
+    }
     let light_count = usize.wrap(context.sections) + 2
     var sky = List<List<u8>?>()
     var block = List<List<u8>?>()
@@ -1407,11 +1447,7 @@ pub fn with_read_light(pos: ChunkPos, saved: own SavedChunk, read: ChunkRead, co
             }
         }
     }
-    if any {
-        out.sky = sky
-        out.block = block
-    }
-    return out
+    return some(ReadAgain { named: named, light: if any { some((sky, block)) } else { none } })
 }
 
 /// What a chunk read from its region file comes to, as vanilla's `ChunkMap.scheduleChunkLoad`
@@ -4480,14 +4516,17 @@ impl IoState {
             sreply.send(base_good and (not gated or (self.gate_failed_from == 0 and self.writes.is_empty())))
         }
         var logged = List<Entry>()
-        // An instance's last flush failing loses what it was handed; Anvil's writes are the
-        // system's once written (CAL-1882).
-        var flushed = true
+        // A save that failed, with no later one of its chunk that worked, is only in the journal
+        // (CAL-2827), and so is what an instance's last flush or a sync of Anvil's couldn't keep
+        // (CAL-1882). An instance's flush that works covers the ones before it, but a close of Anvil's
+        // that works says nothing of a sync that failed before. What a failed journal held back is
+        // written above.
+        var flushed = self.failed_writes.is_empty() and not (self.storage.is_anvil() and self.sync_failed)
         let why = if self.release_on_close { self.storage.close() } else { self.storage.drain() }
         if let e = why {
             logged.extend(self.storage.untold())
             logged.push(Entry.error("Failed to close the region files: {e}"))
-            flushed = not self.release_on_close and self.storage.is_anvil()
+            flushed = false
         }
         var lines = List<Entry>()
         on(logged, io_thread(), mut lines)
@@ -11049,7 +11088,7 @@ impl ChunkJobs {
                 // Told as the IO thread tells its close, so the stop waits for it and logs it.
                 self.closing_away += 1
                 let lines: List<Entry> = [Entry.error("Failed to close the region files: {why}").on(io_thread())]
-                self.to_done.send(Done.Closed(lines, not self.release_on_close and self.unstarted_anvil()))
+                self.to_done.send(Done.Closed(lines, false))
                 self.waker.wake()
             }
             return
@@ -11259,9 +11298,8 @@ impl ChunkJobs {
         return why
     }
 
-    // Whether the store the IO thread would have had is Anvil's, or there's none: a close of
-    // Anvil's that failed lost nothing written, as its writes are the system's once written
-    // (CAL-1882).
+    // Whether the store the IO thread would have had is Anvil's, or there's none: a seal of Anvil's
+    // lets go of its files even where that failed (CAL-1886).
     fn unstarted_anvil(self) -> bool {
         if let s = self.storage {
             return s.is_anvil()

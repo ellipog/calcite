@@ -14,7 +14,7 @@ description: Hitta, installera, uppdatera, ta bort och återställ pluginer med 
 | `/plugin list` eller `/plugin` | Listar de installerade pluginerna: deras versioner, vilka som har en uppdatering, vilka butiken har dragit tillbaka och vad som väntar på en omstart |
 | `/plugin browse [<page>]` | Listar pluginerna i butiken |
 | `/plugin search <words>` | Söker i butiken. Skriv `--page 2` sist för nästa sida |
-| `/plugin info <id>` | Visar en plugins versioner, vad den fungerar med, vad den behöver och vad den ber om |
+| `/plugin info <id>` | Visar en plugins utvecklare och versioner, vad den fungerar med, vad den behöver och vad den ber om |
 | `/plugin install <id>[@<version>]` | Installerar en plugin i den nyaste versionen för din server, om du inte anger en annan |
 | `/plugin update check` | Listar de uppdateringar som finns |
 | `/plugin update <id>`, `/plugin update all` | Uppdaterar en plugin eller alla |

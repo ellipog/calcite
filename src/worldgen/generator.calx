@@ -53,7 +53,7 @@ import world.loot.{Loot}
 import world.mob.{Occasion}
 import world.pos.{ChunkPos}
 import world.states.{StateCodec}
-import world.structure_mobs.{LiveMobs, Seeding, WorldgenMobs, with_structure_tags}
+import world.structure_mobs.{LiveMobs, SEEDED_UUID, Seeding, WorldgenMobs, with_structure_tags}
 import world.variants.{MobFacts}
 import worldgen.beardifier.{Beardifier, beard_kernel}
 import worldgen.biome_manager.{CachedChunkBiomes, ChunkBiomes, SourceBiomes, Zoom, share_chunks, upscale_single_chunk}
@@ -3047,7 +3047,7 @@ pub fn parked_data(format: ChunkFormat, table: BlockStates, p: Parked) -> ChunkD
     data.preserve_biome_palette = true
     data.heightmaps[usize.wrap(WORLD_SURFACE_WG)] = some(surface)
     data.heightmaps[usize.wrap(OCEAN_FLOOR_WG)] = some(floor)
-    data.entities = with_own_uuids(data.entities, p.x, p.z)
+    data.entities = with_own_uuids(data.entities, p.made.saved_entities, p.x, p.z)
     return data
 }
 
@@ -3067,7 +3067,7 @@ pub fn decorated_chunk_with_lut(table: BlockStates, p: own Parked, lut: mut List
     let of = made.filled.ocean_floor.copy()
     var rest = rest_with(made, made.part_way_block_entities(), structures)
     rest.blending = blending
-    rest.entities = with_own_uuids(rest.entities, x, z)
+    rest.entities = with_own_uuids(rest.entities, made.saved_entities, x, z)
     var chunk = to_chunk_with_lut(table, made, biomes, false, mut lut)
     chunk.hold_heights(WORLD_SURFACE_WG, ws)
     chunk.hold_heights(OCEAN_FLOOR_WG, of)
@@ -3191,26 +3191,57 @@ pub fn started_data(format: ChunkFormat, table: BlockStates, x: i32, z: i32, min
     return data
 }
 
-// The entities of the parked chunk at `x`, `z`, each with a UUID of its own, made as
-// `Mth.createInsecureUUID` makes one, from a random seeded by where the chunk is and the entity's
-// place in it. The mobs a structure made were made alike, so they'd have shared one, and vanilla
-// adds only the first of those that do; Calcite draws each its own as it takes in the chunk
-// once it's full (D588).
-fn with_own_uuids(entities: List<Tag>, x: i32, z: i32) -> List<Tag> {
+// The entities of the parked chunk at `x`, `z`, each with a UUID of its own. The first `saved` of
+// them keep the ones they were saved with, and a mob its decoration seeded by where it placed it
+// the one it drew, `SEEDED_UUID` (CAL-2837). The others are given `place_uuid`'s: the mobs a
+// structure made were made alike, so they'd have shared one, and vanilla adds only the first of
+// those that do; Calcite draws each its own as it takes in the chunk (D588).
+fn with_own_uuids(entities: List<Tag>, saved: usize, x: i32, z: i32) -> List<Tag> {
     var out = List<Tag>()
     for i in 0..entities.len() {
         let Tag.Compound(fields) = entities[i] else {
             out.push(entities[i].copy())
             continue
         }
+        if fields.contains("UUID") and (i < saved or fields.contains(SEEDED_UUID)) {
+            out.push(entities[i].copy())
+            continue
+        }
         var tag = fields.copy()
-        var random = AnyRandom.of(false, chunk_key(x, z) ^ (i64.wrap(i) * i64.wrap(0x9E3779B97F4A7C15u64)))
-        let most = (random.next_long() & ~0xF000i64) | 0x4000i64
-        let least = (random.next_long() & 0x3FFFFFFFFFFFFFFFi64) | i64.MIN
-        tag.insert("UUID", Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)]))
+        tag.insert("UUID", place_uuid(x, z, i))
         out.push(Tag.Compound(tag))
     }
     return out
+}
+
+/// The UUID the generator gives the entity at place `i` of the chunk at `x`, `z` as it parks the
+/// chunk, till the server draws it one: made as `Mth.createInsecureUUID` makes one, from a random
+/// seeded by the two places.
+pub fn place_uuid(x: i32, z: i32, i: usize) -> Tag {
+    var random = AnyRandom.of(false, chunk_key(x, z) ^ (i64.wrap(i) * i64.wrap(0x9E3779B97F4A7C15u64)))
+    let most = (random.next_long() & ~0xF000i64) | 0x4000i64
+    let least = (random.next_long() & 0x3FFFFFFFFFFFFFFFi64) | i64.MIN
+    return Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)])
+}
+
+/// The entities of `data`, a chunk's save, that were given their UUIDs, each at its place: by
+/// vanilla, or by Calcite's server as it took in the chunk. None at the place of one the server
+/// never took in, which has `place_uuid`'s, or is still marked as seeded, `SEEDED_UUID`; and an
+/// empty list where the server or vanilla gave none (CAL-2837).
+pub fn named_entities(data: ChunkData) -> List<Tag?> {
+    var out = List<Tag?>()
+    var any = false
+    for (i, tag) in data.entities.enumerate() {
+        var named = false
+        if let Tag.Compound(m) = tag {
+            if let uuid = m.find("UUID") {
+                named = not m.contains(SEEDED_UUID) and uuid != place_uuid(data.pos.x, data.pos.z, i)
+            }
+        }
+        any = any or named
+        out.push(if named { some(tag.copy()) } else { none })
+    }
+    return if any { out } else { List<Tag?>() }
 }
 
 // `BlendingData.SURFACE_BLOCKS`.

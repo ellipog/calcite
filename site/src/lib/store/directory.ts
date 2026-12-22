@@ -89,6 +89,8 @@ export interface Entry {
 	links?: { homepage?: string; source?: string; issues?: string };
 	/** The release's notes. */
 	notes?: string;
+	/** Who published it, as the directory knew them then. The pages show the publisher's name now instead. */
+	creator?: { provider: 'github'; account_id: string; login?: string; name?: string };
 	submission: 'manual' | 'byo_ci';
 	provenance_badge?: 'Verified CI Build';
 	api_version: string;
