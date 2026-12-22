@@ -236,7 +236,7 @@ Make the world real: storage that vanilla can read, Folia-style regions on a loc
   - Every tick runs the global phase, the region phase and then message exchange (D19, D20).
   - Global state such as world time, weather, entity IDs, scoreboards and the player list lives in the central world actor.
   - Run every test with one thread and with many.
-  - Done in Phase 5 (D283): the layout, which splits and merges as players move, the world phase by region, and the check that a session recorded on many threads replays on one. In the server, one owner holds every chunk and player by default (D2279), and only entity work follows the layout: their turns, random streams and mob caps are each region's (CAL-1580). Giving regions their own spawning, random ticks and precipitation is behind `--live-region-actors` and isn't finished (CAL-101). [`global-systems.md`](global-systems.md) says what runs where.
+  - Done in Phase 5 (D283): the layout, which splits and merges as players move, the world phase by region, and the check that a session recorded on many threads replays on one. In the server, one owner holds every chunk, entity and player by default (D2279, D2568). Giving regions their own entity turns, random streams and mob caps (CAL-1580), spawning, random ticks and precipitation is behind `--live-region-actors` and isn't finished (CAL-101). [`global-systems.md`](global-systems.md) says what runs where.
 - **P5.5** Chunk tickets and load levels as vanilla has them: view distance, simulation distance, entity ticking range, forced chunks, and portal and ender pearl tickets. What's loaded and ticking decides how farms behave, so this gets its own parity suite.
 - **P5.6** Chunk loading and generation run as jobs off the region threads, and their completions go into the input log (D21).
 - **P5.7** Lighting: sky light and block light, checked by the light probe.
@@ -484,7 +484,7 @@ The plan's working vocabulary, so it reads the same wherever you take it.
 | Native plugin | A Calx plugin compiled to a shared library and loaded at startup |
 | Oracle rig | The test harness that runs the same inputs through vanilla and Calcite and compares the outputs |
 | Probe | One named function both rig adapters implement, such as an RNG sequence or one generated chunk |
-| Region | A group of chunks ticked by its own actor, Folia-style; regions split and merge as players move. By default the server runs one owner, `WHOLE`, that holds the world, with only entity work split by region. Splitting the rest is opt-in and unfinished |
+| Region | A group of chunks ticked by its own actor, Folia-style; regions split and merge as players move. By default the server runs one owner, `WHOLE`, that holds the world. Splitting it by region is opt-in and unfinished |
 | RNG tape | A log of every random draw with its call site, used to find where two runs diverge |
 | Scoreboard | The rig's report of passing cases per suite, and the only measure of progress |
 | Trusted plugin | A plugin listed in `trusted-plugins`: its source may be built with `unsafe` and `extern`, and with `require-trusted-plugins=true` only a listed plugin's prebuilt library loads |
