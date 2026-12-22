@@ -176,6 +176,7 @@ A command goes to the live instance with the scope `"live"` in its [`command_spe
 | `LIVE_CALL_ENTITY_TICK`, `LIVE_CALL_ITEM_COME` | What `live_entity_watch` asked for. | |
 | `LIVE_CALL_LIVING_DROPS` | A mob died. | The byte 1, then the stacks it drops in place of its own. |
 | `LIVE_CALL_CONTAINER_READ`, `LIVE_CALL_CONTAINER_MAY`, `LIVE_CALL_CONTAINER_FITS`, `LIVE_CALL_CONTAINER_SET` | A hopper, dropper or crafter reaches one of the plugin's blocks. | See [containers](#containers-and-stacks). |
+| `LIVE_CALL_MAP_MARK_CHECK` | A map was drawn anew where one of the plugin's marks is. | See [marks on maps](#marks-on-maps). |
 | `LIVE_CALL_CRAFT` | A crafting grid is tried against a recipe type of the plugin's. | See [data packs](registries.md#in-a-data-pack). |
 
 Each call's input is in the [reference](api/types.md#livecall). Inputs with a record in the SDK, such as `BlockUseCall` or `LiveMenuCall`, are read with its `read(input, at)`. Read the others with `u32_le` and `u64_le` from `std.bytes`. Where a plugin answers nothing, the server goes on as if it weren't there, so call `invocation_output` only where there's an answer. Where the answer starts with whether the plugin handled the call, that's one byte.
@@ -225,6 +226,7 @@ Memory isn't saved. These are:
 | --- | --- |
 | State of a block | Its block entity, with `live_block_entity_write` |
 | State of an entity | On the entity, with `live_entity_keep` |
+| A mark on a map | On the map, with `live_map_mark` |
 | The plugin's own | A record with `data_write`, or a file with `async_file` |
 
 Writing a block entity each tick is slow. Mark it as changed, and write it when it's asked for: at `save`, `stop`, `chunk_unload`, `chunk_watch` and `block_entity_read`. The last is what makes `/data get block` and `/clone` see the state as it is now.
@@ -414,8 +416,26 @@ Both need `modded_clients`. It goes out once the call ends. For everyone who see
 | `live_portal_exit` | Where a nether portal leads. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Scoreboard objectives. |
 | `live_text_resolve` | Fills in the scores, selectors and NBT in a text. |
+| `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | A map's place and scale, and the plugin's marks on it. |
 
 `live_portal_exit` may have to load chunks, which can't happen during a call. The first time it gives `conflict`, and the same call gives the answer from the end of that tick on, for 100 ticks. So keep the wish, and ask again next tick.
+
+### Marks on maps
+
+`live_map_mark` puts a mark on a map, by the map's ID, the `minecraft:map_id` of its stack, and a key of the plugin's. The same key again changes that mark. It looks like a `minecraft:map_decoration_type`, vanilla's or one the plugin [registered](registries.md#what-can-be-registered). It's shown within 63 pixels of the map's middle, and the function says whether it is. The bytes in `data` are the plugin's own, such as where the block is that the mark stands for.
+
+Marks are saved with the map. While the plugin isn't loaded they're kept and not shown. Another plugin's marks can have the same keys, and neither plugin sees or changes the other's. A locked copy of the map has the marks too.
+
+Vanilla takes a banner off a map as the map is drawn anew there and the banner is gone. `map_mark_check` is the same for a mark: it comes with the map's ID, the key and `data` when the column of blocks the mark was put at has been drawn. Look at the block in the world, and call `live_map_unmark` or `live_map_mark` if it isn't as it was. The input:
+
+| Bytes | |
+| --- | --- |
+| 0 to 7 | The world's handle, a `u64` |
+| 8 to 11 | The map's ID, an `i32` |
+| 12 to 15 | How many bytes the key has, a `u32` |
+| From 16 | The key, then `data` |
+
+To have a click with a map put a mark on or take it off, as with a banner, answer `use_block` for `minecraft:filled_map`: `live_map_unmark` where `live_map_mark_data` gives the same as the mark would have, or else `live_map_mark`, unless `live_map` says more than 256 are `counted`.
 
 ## Data packs
 

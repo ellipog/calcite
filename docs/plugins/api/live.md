@@ -2242,3 +2242,83 @@ int32_t calcite_v1_live_entity_swing(uint64_t ctx, uint64_t entity, uint32_t han
 | `to_self` | `bool` | Whether the player's own client is told too, for a swing it didn't start by itself. Not read for others. |
 
 Returns 0 on success.
+
+## live_map
+
+What a map has. `not_found` for one with no data.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 358 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_map(uint64_t ctx, int32_t map, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `map` | `i32` | Its ID, a stack's `minecraft:map_id`. |
+
+Result: [`layout:LiveMap`](types.md#livemap). The map.
+
+## live_map_mark
+
+Puts a mark on a map, or changes the plugin's one with that key: whether it's shown, as it is within 63 pixels of the map's middle. One further out is kept too. It's saved with the map, for as long as the plugin is away too, and shown while the plugin is loaded. A copy a cartography table locks has it as well, one it zooms out hasn't. A client with no entry for the plugin's type isn't sent it. `not_found` for a map with no data.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 359 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_map_mark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint64_t kind, double x, double z, const uint8_t* label_ptr, size_t label_len, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `map` | `i32` | The map's ID. |
+| `key` | `str` | The mark's key, 1 to 256 bytes. Other plugins' keys are apart. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | What it looks like, an entry of `map_decoration_type`, the plugin's or vanilla's. |
+| `x` | `f64` | X in the world. |
+| `z` | `f64` | Z in the world. |
+| `label` | `bytes` | The name under it, an unnamed NBT text component, or nothing. |
+| `data` | `bytes` | Up to 32,768 bytes of the plugin's own, which `map_mark_check` and `live_map_mark_data` give back. |
+
+Returns 1 for yes and 0 for no.
+
+## live_map_unmark
+
+Takes one of the plugin's marks off a map: whether there was one with that key. `not_found` for a map with no data.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 360 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_map_unmark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `map` | `i32` | The map's ID. |
+| `key` | `str` | The mark's key. |
+
+Returns 1 for yes and 0 for no.
+
+## live_map_mark_data
+
+The plugin's own bytes of one of its marks. `not_found` where the map has no such mark, or no data.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 361 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_map_mark_data(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `map` | `i32` | The map's ID. |
+| `key` | `str` | The mark's key. |
+
+Result: `bytes`. What `live_map_mark` was given last.

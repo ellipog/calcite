@@ -65,6 +65,7 @@ The registries a namespaced ID is resolved in or registered into.
 | `loot_table` | 22 | Loot tables. |
 | `dimension` | 23 | Dimensions (level stems). |
 | `villager_profession` | 24 | Villager professions. |
+| `map_decoration_type` | 25 | What marks on maps look like, `live_map_mark`'s. |
 
 ### Heightmap
 
@@ -341,6 +342,7 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `entity_tick` | 43 | An entity of a type `live_entity_watch` asked for is about to tick, riding or not. Input `LiveEntityCall`. No answer. |
 | `item_come` | 44 | An item entity with one of the plugin's items came into a world, new or with its chunk, where `live_entity_watch` asked for it, and no client has it yet: the plugin may take it out with `live_entity_remove` and put an entity of its own there. Input `LiveEntityCall`. No answer. |
 | `craft` | 45 | What a crafting grid makes by a recipe of one of the plugin's `recipe_serializer`s whose definition has `crafting`, `CustomRecipe`'s `matches` and `assemble`: in a crafting table, a player's own grid or a crafter, before the recipes after it in the recipe manager's order. Input: the grid's width and height as little-endian `u32`s, trimmed to what's in it as `CraftingInput` is, the recipe's ID with its length before it as a little-endian `u32`, then in the same way each slot's stack, row by row, with a count of 1. Answer the stack it makes, or nothing where it doesn't match. The answer is kept for the same grid until the recipes are read again or the instance starts anew, so it can depend on nothing else. |
+| `map_mark_check` | 46 | A map someone carries in a hand was drawn anew where one of the plugin's marks is, `checkBanners`: the plugin may change it with `live_map_mark` or take it off with `live_map_unmark` where what it stood for isn't there any more. It comes by the column of blocks the mark was put at, soon after that's drawn, for a map that isn't locked and in a dimension without a ceiling. Input: the world's handle as a little-endian `u64`, the map's ID as a little-endian `i32`, the mark's key with its length before it as a little-endian `u32`, then its data. No answer. |
 | `container_fits` | 60 | `container_may` for a stack to put, asked once for every slot: which of those `container_read` gave the stack may go into, by `canPlaceItem` and `canPlaceItemThroughFace` alone, whatever they hold. Input as for `container_read`, then the stack. Answer the byte 1, then the numbers of those slots as little-endian `u32`s in any order, none where it goes into none. A plugin that answers nothing, or 0, is asked `container_may` for each slot instead from then on, till its instance starts anew, so answer it for all of the plugin's containers or for none. |
 
 ### LiveWatch
@@ -1395,6 +1397,20 @@ A world's time, weather and height. 64 bytes, aligned to 8.
 | `flags` | `u32` | 52 | Bits: 1 raining, 2 thundering, 4 it has a sky, 8 it has a ceiling, 16 water evaporates in it, 32 its time runs, 64 the server's ticks are frozen, and the game rules 128 `block_drops`, 256 `water_source_conversion`, 512 `lava_source_conversion`, 1024 `entity_drops` and 2048 `mob_griefing`, and 4096 the experiment `minecart_improvements`, `useExperimentalMovement`. |
 | `tick_rate` | `f32` | 56 | Ticks a second, 20 for normal. |
 | `max_entity_cramming` | `i32` | 60 | The game rule `max_entity_cramming`. |
+
+### LiveMap
+
+What a map has. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The handle of the world it's of, or 0 where that isn't open. |
+| `center_x` | `i32` | 8 | The X of its middle. |
+| `center_z` | `i32` | 12 | The Z of its middle. |
+| `scale` | `u32` | 16 | Its scale, 0 to 4: each pixel is 1 shifted left by it blocks across. |
+| `counted` | `i32` | 20 | How many of its decorations count toward its limit, `trackCount`. Vanilla adds no banner over 256, `isTrackedCountOverLimit`. |
+| `flags` | `u32` | 24 | Bits: 1 it's locked, 2 it shows who carries it and its frames, 4 it shows them however far they are. |
+| `reserved` | `u32` | 28 | Zero. |
 
 ### LivePortalExit
 
