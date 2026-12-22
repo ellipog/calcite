@@ -39,7 +39,7 @@ import calcite.attrs.{plugin}
 import calcite.kit.{Part, to_bytes}
 import std.nbt.{parse_snbt}
 
-@plugin(id: "crystals", name: "Crystals", version: "0.1.0", api: "1.8")
+@plugin(id: "crystals", name: "Crystals", version: "0.1.0", api: "1.16")
 pub struct Crystals {
     crystal: Crystal
 }
@@ -120,13 +120,13 @@ The [live showcase sample](../../plugins/samples/live_showcase/live_showcase.cal
 ```toml
 id = "crystals"
 version = "0.1.0"
-api_version = "1.8"
+api_version = "1.16"
 capabilities = ["live", "registries"]
 ```
 
 `live` covers every `live_*` function. The other functions need their own capabilities as always: `registries` to register blocks and items, `modded_clients` for blocks and menus only a client with your mod knows and for payloads to it, `files` for `async_file`.
 
-With `require-trusted-plugins=true`, the operator has to list the plugin in `trusted-plugins` or grant `live` ([capabilities](capabilities-and-budgets.md#capabilities)). Without the capability the plugin still loads, but the server never calls a live instance. To tell the operator, ask `has_capability(CAP_LIVE)` in `part_load`. `has_feature(FEATURE_LIVE)` says whether the server has live instances at all, which came with ABI 1.8.
+With `require-trusted-plugins=true`, the operator has to list the plugin in `trusted-plugins` or grant `live` ([capabilities](capabilities-and-budgets.md#capabilities)). Without the capability the plugin still loads, but the server never calls a live instance. To tell the operator, ask `has_capability(CAP_LIVE)` in `part_load`. `has_feature(FEATURE_LIVE)` says whether the server has live instances at all, which came with ABI 1.16.
 
 `calx.toml` lets the package use the `calcite.abi` module, which has `LiveInstance` and `live_call`:
 
