@@ -14,6 +14,12 @@
 /// snapshot, and the rollback point from before. A process killed part way leaves the new
 /// rollback point, so `/update rollback` puts the set from before back.
 ///
+/// **Removal.** `remove` takes the same snapshot and records the same rollback point, then moves
+/// the plugin's bundle aside and only then, where its data goes too, its `plugins-data/<id>` and
+/// `plugins/<id>`. What's aside is deleted once all of it has moved. A failure before that moves
+/// it all back. It never follows a link, and takes out only what's named after the ID in those
+/// two folders and the bundle the loader would load for it.
+///
 /// **Rollback.** `mark_restore` only records that the rollback point goes back at the next boot.
 /// `apply_pending` does it at boot, before any plugin loads, on a start no old server can take
 /// back (`restore_at_boot` leaves it waiting on a hot restart's new process): it copies what's there now into `backups/plugins-replaced-<time>/`
@@ -23,20 +29,21 @@
 /// undone at the next boot from what the pending record says.
 module server.plugin_set
 
-import plugin.bundle.{BUNDLE_EXT, Kind as ArtifactKind, ReadError, discover, may_have_plugins, read_bundle_bytes}
+import plugin.bundle.{BUNDLE_EXT, Kind as ArtifactKind, MANIFEST, ReadError, discover, may_have_plugins, read_bundle_bytes}
 import plugin.directory_index.{VerifiedFile}
 import plugin.directory_review.{submission}
+import plugin.loader.{made_manifest}
 import plugin.manifest.{Manifest, id_problem}
 import server.i18n.{
     updater_plugin_already_installed,
-    Locale, plugin_set_bad_id, plugin_set_bad_name, plugin_set_bundle_unreadable, plugin_set_copy_failed,
+    Locale, plugin_set_bad_id, plugin_set_bad_name, plugin_set_bundle_unreadable, plugin_set_by_hand, plugin_set_copy_failed, plugin_set_several,
     plugin_set_damaged, plugin_set_exists, plugin_set_from_folder, plugin_set_injected, plugin_set_mismatch,
     plugin_set_move_failed, plugin_set_remove_failed, plugin_set_twice, plugin_set_wrong_id, plugin_set_wrong_sha256,
     plugin_set_wrong_version, plugin_set_write_failed,
 }
 import std.bytes.{hex}
 import std.env.{os}
-import std.fs.{File, FsError, Kind, create_new, is_dir, is_file, kind, list, make_dir, make_dir_all, make_link, open_read, read, read_link, read_text, remove_dir_all, remove_file, rename, rename_synced, write_parts}
+import std.fs.{File, FsError, Kind, create_new, is_dir, is_file, kind, list, make_dir, make_dir_all, make_link, metadata, open_read, read, read_link, read_text, remove_dir_all, remove_file, rename, rename_synced, write_parts}
 import std.hash.{Algorithm, Digest, sha256}
 import std.path
 import std.thread.{sleep}
@@ -46,13 +53,18 @@ import std.time.{Timestamp}
 pub const BACKUPS: str = "backups"
 /// The list a finished snapshot holds.
 pub const RECORD: str = "plugin-set.txt"
-/// The file in `BACKUPS` naming the snapshot `/update rollback` goes back to.
+/// The file in `BACKUPS` naming the snapshot `/plugin rollback` goes back to, and `/update rollback`
+/// too unless a build went in since.
 pub const ROLLBACK_POINT: str = "plugin-rollback-point.txt"
 /// The file in `BACKUPS` saying a rollback goes in at the next boot, and how far it got.
 pub const RESTORE_PENDING: str = "plugin-restore-pending.txt"
 
 const RECORD_HEAD: str = "calcite plugin set 1"
 const PLUGINS_ONLY: str = "plugins-only\n"
+const BUILD_SINCE: str = "build-since\n"
+// What `remove` moves aside is named with these around it until it's deleted.
+const REMOVED: str = ".calcite-removed-"
+const PART: str = ".part"
 const PENDING_HEAD: str = "calcite plugin restore 1"
 const PLUGINS: str = "plugins"
 const DATA: str = "plugins-data"
@@ -265,6 +277,8 @@ fn gather(base: String, root: str, rel: String, items: mut List<Item>) ! SetProb
         err(e) => fail SetProblem.Copy(here.copy(), fs_words(e)),
     }
     for name in names {
+        // The backup of the removal that left it has it.
+        if rel.is_empty() and is_leftover(name.copy()) { continue }
         if name.contains("\t") or name.contains("\n") or name.contains("\r") {
             fail SetProblem.BadName(path.join(here.copy(), name.copy()))
         }
@@ -547,14 +561,45 @@ fn read_small(p: String) -> String? {
     }
 }
 
-/// The snapshot `/update rollback` would go back to, where there's one.
+/// The snapshot `/plugin rollback` would go back to, where there's one.
 pub fn rollback_point(backups: String) -> String? {
     let text = read_small(path.join(backups, String(ROLLBACK_POINT))) else return none
-    let dir = if text.starts_with(PLUGINS_ONLY) { text[PLUGINS_ONLY.len()..].trim().copy() } else { text.trim().copy() }
+    var dir = text.trim().copy()
+    for mark in [PLUGINS_ONLY, BUILD_SINCE] {
+        if text.starts_with(mark) { dir = text[mark.len()..].trim().copy() }
+    }
     if dir.is_empty() or not is_dir(dir.copy()) {
         return none
     }
     return some(dir)
+}
+
+/// The snapshot `/update rollback` would go back to: `rollback_point`, unless a Calcite build went
+/// in alone after it (`note_build`), when the build is the last change and the plugins stay.
+pub fn update_rollback_point(backups: String) -> String? {
+    if (read_small(path.join(backups.copy(), String(ROLLBACK_POINT))) ?? String()).starts_with(BUILD_SINCE) {
+        return none
+    }
+    return rollback_point(backups)
+}
+
+/// Does what `note_build` does where the program at `program` was written after the last plugin
+/// change and nothing says so: a Calcite from before that mark put it in, or was killed first.
+pub fn note_newer_build(backups: String, program: String) ! SetProblem {
+    let point = path.join(backups.copy(), String(ROLLBACK_POINT))
+    let ok(at) = metadata(point) else return
+    let ok(p) = metadata(program) else return
+    if p.modified.unix_ms > at.modified.unix_ms and update_rollback_point(backups.copy()) != none {
+        try note_build(backups)
+    }
+}
+
+/// Notes that a Calcite build went in without plugins after the last plugin change (D2520). A
+/// build from before this mark finds no rollback point in the file.
+pub fn note_build(backups: String) ! SetProblem {
+    let dir = rollback_point(backups.copy()) else return
+    var run = Run.new(String())
+    try write_small(path.join(backups, String(ROLLBACK_POINT)), "{BUILD_SINCE}{dir}\n", mut run, "point")
 }
 
 /// Whether restoring the plugin set should leave the current server binary alone.
@@ -816,7 +861,8 @@ fn roots_of(dir: String) -> List<String> ! SetProblem {
     return r.roots
 }
 
-fn unread(e: ReadError) -> String {
+/// Why a file in `plugins/` isn't a plugin Calcite reads.
+pub fn unread(e: ReadError) -> String {
     return match e {
         ReadError.Failed(m) => m.copy(),
         ReadError.Changed(p) => "{p} changed while it was read",
@@ -1082,12 +1128,10 @@ fn installed_at(dir: String) -> List<(String, String, bool)> {
     var out = List<(String, String, bool)>()
     let (found, _) = discover(dir, concurrent: false)
     for a in found {
-        let text = a.manifest.copy() else continue
-        let r = match submission_id(text) {
-            some(id) => id,
-            none => continue,
-        }
-        out.push((r, a.path.copy(), a.kind == ArtifactKind.Bundle))
+        // The loader names a library without a plugin.toml after its file.
+        let id = if let text = a.manifest.copy() { submission_id(text) ?? String() } else { made_manifest(a).id }
+        if id.is_empty() { continue }
+        out.push((id, a.path.copy(), a.kind == ArtifactKind.Bundle))
     }
     return out
 }
@@ -1157,6 +1201,7 @@ fn install_checked(paths: PluginPaths, backups: String, releases: own List<(Stri
         place.old_existed_at_to = place.old_existed_at_to or is_file(to.copy())
         places.push(place)
     }
+    sweep(paths)
     let dest = fresh_dir(backups.copy(), "plugins-before-update")
     let snap = match snapshot_run(paths.copy(), dest, mut run) {
         ok(s) => s,
@@ -1194,6 +1239,222 @@ fn install_checked(paths: PluginPaths, backups: String, releases: own List<(Stri
         },
     }
     return Installed { snapshot: snap.dir, ids: ids }
+}
+
+/// Why `remove` refused or stopped.
+pub enum RemoveProblem {
+    BadId(String, String)
+    /// There's no plugin with the ID, and no data of one where its data was to go.
+    NotThere
+    /// More than one file has the ID: their paths.
+    Several(String)
+    /// A source folder, a loose library, or a link, which an owner removes themselves: the path.
+    ByHand(String)
+    /// Backing up or moving failed, and everything is as it was.
+    Set(SetProblem)
+    /// It failed part way and couldn't put everything back: why, and the snapshot.
+    Stuck(SetProblem, String)
+}
+
+impl RemoveProblem {
+    /// In `loc`, for the console and the log. `NotThere` has no words: the caller names the ID.
+    pub fn describe(self, loc: Locale) -> String {
+        return match self {
+            RemoveProblem.BadId(id, why) => plugin_set_bad_id(loc, id.copy(), why.copy()),
+            RemoveProblem.NotThere => String(),
+            RemoveProblem.Several(paths) => plugin_set_several(loc, paths.copy()),
+            RemoveProblem.ByHand(at) => plugin_set_by_hand(loc, at.copy()),
+            RemoveProblem.Set(e) => e.describe(loc),
+            RemoveProblem.Stuck(e, _) => e.describe(loc),
+        }
+    }
+}
+
+/// What `remove` did.
+pub struct Removed {
+    /// The snapshot taken first, now the rollback point.
+    pub snapshot: String
+    /// Whether the plugin was there, and whether its data went.
+    pub plugin: bool
+    pub data: bool
+    /// Why what was moved aside couldn't all be deleted, if it couldn't.
+    pub left: SetProblem? = none
+}
+
+// One thing `remove` takes out: where it is, and where it's moved to first, a name in `dir` with
+// `stem` in it.
+struct Taken {
+    from: String
+    dir: String
+    stem: String
+    aside: String = String()
+    moved: bool = false
+}
+
+/// `plugins/<id>.calcite`, where an install puts plugin `id`, if there's a file of just that name.
+/// It's looked for in the folder's list, as some systems find `<ID>.calcite` by it too.
+pub fn own_bundle(plugins: String, id: String) -> String? {
+    let ok(names) = list(plugins.copy()) else return none
+    let name = "{id}{BUNDLE_EXT}"
+    return if names.contains(name.copy()) { some(path.join(plugins.copy(), name)) } else { none }
+}
+
+/// Takes plugin `id` out of `paths`, and with `data` its data and its folder in `plugins/`, as
+/// described above. Data can go for a plugin that's no longer there. The caller says `data` only
+/// for a plugin that isn't running, as one that runs writes its data again. `plugins_only` is
+/// false where a Calcite build waits for the same restart, so `/update rollback` takes both back.
+pub fn remove(paths: PluginPaths, backups: String, id: String, data: bool, fault: String = String(), plugins_only: bool = true) -> Removed ! RemoveProblem {
+    var run = Run.new(fault)
+    // The ID is a file name below, so it's checked before any path is made from it.
+    if let why = id_problem(id.copy()) {
+        fail RemoveProblem.BadId(id.copy(), why)
+    }
+    var taken = List<Taken>()
+    var files = List<String>()
+    // Where an install puts it, which is its own even if it can't be read now, unless what's there
+    // is another plugin.
+    var own_file = own_bundle(paths.plugins.copy(), id.copy())
+    for (installed_id, at, is_bundle) in installed_at(paths.plugins.copy()) {
+        if installed_id != id {
+            if own_file == some(at.copy()) { own_file = none }
+            continue
+        }
+        if not is_bundle or not is_plain(at.copy(), Kind.File) {
+            fail RemoveProblem.ByHand(at.copy())
+        }
+        files.push(at.copy())
+    }
+    if files.is_empty() {
+        if let f = own_file {
+            if not is_plain(f.copy(), Kind.File) { fail RemoveProblem.ByHand(f.copy()) }
+            files.push(f.copy())
+        }
+    }
+    if files.len() > 1 {
+        fail RemoveProblem.Several(files.join(", "))
+    }
+    for f in files {
+        taken.push(Taken { from: f.copy(), dir: paths.plugins.copy(), stem: id.copy() })
+    }
+    // `plugins/sdk` is the plugin SDK's, which the loader passes over too.
+    if data {
+        for (root, name) in [(paths.data.copy(), "data"), (paths.plugins.copy(), "files")] {
+            let at = path.join(root.copy(), id.copy())
+            if (name == "files" and id == "sdk") or not exists_at(at.copy()) { continue }
+            // A folder with a plugin.toml is a plugin's source, whatever ID that gives.
+            if not is_plain(at.copy(), Kind.Dir) or (name == "files" and exists_at(path.join(at.copy(), String(MANIFEST)))) {
+                fail RemoveProblem.ByHand(at)
+            }
+            taken.push(Taken { from: at, dir: root.copy(), stem: "{id}-{name}" })
+        }
+    }
+    if taken.is_empty() {
+        fail RemoveProblem.NotThere
+    }
+    sweep(paths)
+    for i in 0..taken.len() {
+        // What `sweep` couldn't delete keeps its name.
+        var n = 1
+        var aside = path.join(taken[i].dir.copy(), "{REMOVED}{taken[i].stem}{PART}")
+        while exists_at(aside.copy()) {
+            n += 1
+            aside = path.join(taken[i].dir.copy(), "{REMOVED}{taken[i].stem}-{n}{PART}")
+        }
+        taken[i].aside = aside
+    }
+    let snap = match snapshot_run(paths.copy(), fresh_dir(backups.copy(), "plugins-before-removal"), mut run) {
+        ok(s) => s,
+        err(e) => fail RemoveProblem.Set(e),
+    }
+    let point = path.join(backups.copy(), String(ROLLBACK_POINT))
+    let point_before = read_small(point.copy())
+    let prefix = if plugins_only { PLUGINS_ONLY } else { "" }
+    if let err(e) = write_small(point.copy(), "{prefix}{snap.dir}\n", mut run, "point") {
+        put_point_back(point, point_before)
+        fail RemoveProblem.Set(e)
+    }
+    match move_aside(mut taken, mut run) {
+        ok => {},
+        err(e) => {
+            match move_back(taken) {
+                ok => {
+                    put_point_back(point, point_before)
+                    fail RemoveProblem.Set(e)
+                },
+                err(_) => fail RemoveProblem.Stuck(e, snap.dir.copy()),
+            }
+        },
+    }
+    var out = Removed { snapshot: snap.dir, plugin: not files.is_empty(), data: taken.len() > files.len() }
+    for t in taken {
+        if let err(e) = delete_at(t.aside.copy()) {
+            out.left = some(e)
+        }
+    }
+    return out
+}
+
+// Whether `name`, in one of the two folders, is what a removal moved aside.
+fn is_leftover(name: String) -> bool {
+    return name.starts_with(REMOVED) and name.ends_with(PART)
+}
+
+// Deletes what earlier removals left aside, killed part way or unable to delete it, which their
+// backups have. What still can't be deleted stays and stops nothing, as the owner was told of it.
+fn sweep(paths: PluginPaths) {
+    for dir in [paths.plugins.copy(), paths.data.copy()] {
+        let ok(names) = list(dir.copy()) else continue
+        for name in names {
+            if is_leftover(name.copy()) {
+                if let err(_) = delete_at(path.join(dir.copy(), name.copy())) {}
+            }
+        }
+    }
+}
+
+// Deletes the file, link or folder at `p`, if there's one. A link goes, not what it names.
+fn delete_at(p: String) ! SetProblem {
+    match kind(p.copy()) {
+        ok(none) => {},
+        ok(some(k)) => {
+            if k == Kind.Dir {
+                if let err(e) = remove_dir_all(p.copy()) {
+                    fail SetProblem.Remove(p.copy(), fs_words(e))
+                }
+            } else if let err(e) = remove_file(p.copy()) {
+                fail SetProblem.Remove(p.copy(), fs_words(e))
+            }
+        },
+        err(e) => fail SetProblem.Remove(p.copy(), fs_words(e)),
+    }
+}
+
+// Whether what's at `p` is of kind `want` itself, and not a link to one.
+fn is_plain(p: String, want: Kind) -> bool {
+    return match kind(p) {
+        ok(some(k)) => k == want,
+        _ => false,
+    }
+}
+
+fn move_aside(taken: mut List<Taken>, run: mut Run) ! SetProblem {
+    var i: usize = 0
+    while i < taken.len() {
+        try move_dir(taken[i].from.copy(), taken[i].aside.copy(), mut run, "aside")
+        taken[i].moved = true
+        i += 1
+    }
+}
+
+fn move_back(taken: List<Taken>) ! SetProblem {
+    for t in taken {
+        // A move whose sync failed has moved all the same.
+        if t.moved or exists_at(t.aside.copy()) {
+            if let err(e) = rename_synced(t.aside.copy(), t.from.copy()) {
+                fail SetProblem.Move(t.aside.copy(), t.from.copy(), fs_words(e))
+            }
+        }
+    }
 }
 
 // Puts the rollback point an install found back, or removes the one it wrote where there was

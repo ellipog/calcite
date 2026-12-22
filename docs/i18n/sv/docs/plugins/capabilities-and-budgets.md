@@ -46,7 +46,7 @@ En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnge
 
 När en plugins anrop i en tick har förbrukat dess tickbudget hoppas dess senare anrop i den ticken över, utan krasch. Meddelanden och uppgifter som körs en gång går inte förlorade: de [väntar till nästa tick](tasks-and-messages.md#messages).
 
-Serverns tickdeadline är skild från en plugins budget. Om den stoppar ett anrop innan pluginen får slut på budget kastar värden anropets väntande effekter. Stoppet räknas inte som en krasch och inaktiverar inte pluginen, och uppspelning stoppar anropet vid den inspelade punkten.
+Serverns tickdeadline är skild från en plugins budget. Den gäller inte ett kommando som ges i konsolen eller över RCON, som körs även i en sen tick. Om den stoppar ett anrop innan pluginen får slut på budget kastar värden anropets väntande effekter. Stoppet räknas inte som en krasch och inaktiverar inte pluginen, och uppspelning stoppar anropet vid den inspelade punkten.
 
 Operatören sätter standardvärdena med `plugin-tick-budget-ms` (1 till 1000) och `plugin-worldgen-budget-ms` (1 till 60000) i `calcite.properties`, och en plugins egna i `plugins/capabilities.toml`, där `tick-budget-ms` går upp till 60000 och `worldgen-budget-ms` upp till 600000:
 
@@ -86,6 +86,10 @@ Ett anrop kraschar när:
 Alla utom en negativ status skriver `crash-reports/plugin-<time>-<id>.txt`, uppställd som vanillas kraschrapporter. Efter en panik, en trap eller ett anrop som stoppats över sin budget nekar en WebAssembly-plugins instans varje senare anrop, som kraschar, tills pluginen laddas om, men dess världsgenereringssteg får en ny instans. En native plugins nästa anrop körs som vanligt.
 
 Efter `plugin-fault-limit` krascher (5 som standard) inom `plugin-fault-window-seconds` (60 som standard) inaktiveras pluginen: den anropas inte längre, dess heap frigörs, och terminalen, loggen och operatörerna i chatten får veta det. Den förblir inaktiverad tills servern startas om, eftersom `/plugin reload` bara tar en plugin som körs. En plugin med pågående världsgenerering inaktiveras när den har lagt sig.
+
+Sätt `plugin-fault-limit=0` för att aldrig inaktivera en plugin för dess krascher, till exempel en översättare som alla spelare på en äldre version är beroende av. För en enda plugin sätter du `fault-limit` (0 till 1000) under `[plugins.<id>]` i `plugins/capabilities.toml`. Den gäller då i stället för serverns gräns.
+
+Med gränsen 0 stoppas ett anrop som kraschar fortfarande, och en klient kopplas fortfarande från när översättaren kraschar på en av dess ramar. I varje tidsfönster får bara de 5 första krascherna en rad i loggen och en kraschrapport. Därefter säger en rad hur många fler det var. En WebAssembly-plugin som har slutat svara efter en panik fortsätter att krascha tills den laddas om.
 
 ## Karantän {#quarantine}
 

@@ -104,7 +104,7 @@ Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一�
 
 ## 安装并检查信任设置 {#install-and-check-trust}
 
-停止服务器后，只将 `package.calcite` 复制到服务器目录下的 `plugins/hello.calcite`，不要解压。为免重复发现同一插件，请将相同 ID 的独立库文件、源码目录和旧版插件包放在 `plugins/` 之外。
+商店中的插件用 `/plugin install` 安装（见[安装插件](../guide/installing-plugins.md)）。要测试自己的插件包，请停止服务器后，只将 `package.calcite` 复制到服务器目录下的 `plugins/hello.calcite`，不要解压。为免重复发现同一插件，请将相同 ID 的独立库文件、源码目录和旧版插件包放在 `plugins/` 之外。
 
 启动服务端。默认情况下，未列入信任列表的包如果带有 `plugin.wasm` 就运行它，否则运行原生库。启用 `require-trusted-plugins=true` 时，若要允许运行原生库，请将清单中的 ID 加入 `trusted-plugins`，或通过 `wasm-plugins` 选择 WASM 构建。`trusted-source-plugins` 只允许在本地以 `--safe-only` 从源码构建。见 [calcite.properties](../guide/configuration.md#plugins)。
 

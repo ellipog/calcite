@@ -960,7 +960,7 @@ Read up to 32 recent mining observations for one online player in this region. P
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 249 | 1.8 | region | `mining_observer` | `core` | version-resilient |
+| 253 | 1.9 | region | `mining_observer` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
@@ -979,7 +979,7 @@ Read the active ore visibility settings without revealing world seeds or decoy k
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 250 | 1.8 | global, region | `mining_observer` | `core` | version-resilient |
+| 254 | 1.9 | global, region | `mining_observer` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -993,7 +993,7 @@ Read aggregate ore visibility counters, without player identities or positions.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 251 | 1.8 | global, region | `mining_observer` | `core` | version-resilient |
+| 255 | 1.9 | global, region | `mining_observer` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1007,7 +1007,7 @@ Read the current visibility lease and supported restrictions for one player in t
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 252 | 1.8 | region | `visibility_control` | `core` | version-resilient |
+| 256 | 1.9 | region | `visibility_control` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1025,7 +1025,7 @@ Queue a temporary stricter profile using the revision returned by player_visibil
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 253 | 1.8 | region | `visibility_control` | `core` | version-resilient |
+| 257 | 1.9 | region | `visibility_control` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);

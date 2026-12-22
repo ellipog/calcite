@@ -8,9 +8,8 @@ export type Tab = 'plugins' | 'ports';
 export const tabPath = (tab: Tab) => (tab === 'plugins' ? STORE_BASE : `${STORE_BASE}/ports`);
 export const projectPath = (tab: Tab, id: string) => (tab === 'plugins' ? `${STORE_BASE}/${id}` : `${STORE_BASE}/ports/${id}`);
 
-/** Provisional: no install command is decided yet (slice D). Shown only while the store is internal,
- *  beside a line saying it's a preview. */
-export const INSTALL_COMMAND = { install: '/plugin install', update: '/update', updateArgs: '--plugins' } as const;
+/** The server's commands (D2520), which docs/guide/installing-plugins.md explains. */
+export const INSTALL_COMMAND = { install: '/plugin install', update: '/plugin update', updateArgs: 'all' } as const;
 
 export const ADMIN = `${STORE_BASE}/admin`;
 export const STUDIO = `${STORE_BASE}/studio`;

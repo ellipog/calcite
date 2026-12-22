@@ -7,7 +7,7 @@ description: Plugin-ABI:t calcite_v1, genererat från sin enda definition, plugi
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Version 1.8, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.9, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når det genom värdtabellen som lämnas till `calcite_v1_bind`; WASM-pluginer importerar samma funktioner från modulen `calcite_v1`. Argument är bara vanliga C- och WASM-värden: heltal, flyttal, 64-bitarshandtag, en kontexttoken och par av pekare och längd in i pluginens eget minne.
 
@@ -56,6 +56,7 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | [Asynkron I/O](async.md) | I/O utanför ticken vars slutföranden kommer in i ticken som inspelade indata, så att `--replay` återskapar dem utan omvärlden (D21). |
 | [Protokoll och anslutningar](net.md) | Råa paket, handskakningen, egna payload-kanaler, konfigurationsuppgifter, ommappning av register och inloggningsbeslut. Funktionerna för råa paket är protokollbundna. |
 | [RPC för hantering](rpc.md) | Metoder som en plugin lägger till i hanteringsserverns JSON-RPC-API, som dess klienter anropar. |
+| [Resurspaket](resource_pack.md) | Paket som en plugin publicerar medan servern kör, och adressen en spelare hämtar vart och ett från. |
 | [Händelser](events.md) | Varje händelse, dess omfång och dess fält. |
 | [Leverantörer](providers.md) | Varje utbytbart spelsystem och dess åtgärder. |
 | [Typer](types.md) | Enum-typer och layouterna för bulkposter. |
@@ -140,6 +141,7 @@ Ett handtag är en `u64`: platsens index i bit 0 till 31, platsens generation i 
 | `services` | 9 | 1.0 | Tjänster som en plugin exporterar och andra anropar, över native pluginer och WASM-pluginer. |
 | `plugin_events` | 10 | 1.0 | Händelser som en plugin definierar och utlöser, och som andra pluginer prenumererar på. Native pluginer och WebAssembly-pluginer har det; en plugin på en annan körmiljö har det inte. |
 | `management_rpc` | 11 | 1.0 | Metoder som en plugin lägger till i hanteringsserverns JSON-RPC-API. |
+| `resource_packs` | 12 | 1.8 | Resurspaket som en plugin publicerar medan servern kör, och som spelarna hämtar från serverns egen port eller från adressen som operatören har angett. |
 
 ## Behörigheter {#capabilities}
 

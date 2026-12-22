@@ -46,7 +46,7 @@ Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console
 
 Quando as chamadas de um plugin em um tick já gastaram o orçamento de tick dele, as chamadas seguintes nesse tick são puladas, sem falha. Mensagens e tarefas que rodam uma vez não se perdem: elas [esperam o tick seguinte](tasks-and-messages.md#messages).
 
-O prazo do tick do servidor é independente do orçamento do plugin. Se o prazo interromper uma chamada antes que o plugin esgote seu orçamento, o servidor descarta os efeitos pendentes da chamada. A interrupção não conta como falha nem desativa o plugin, e a reprodução interrompe a chamada no ponto registrado.
+O prazo do tick do servidor é independente do orçamento do plugin. Ele não vale para um comando dado no console ou por RCON, que é executado mesmo em um tick atrasado. Se o prazo interromper uma chamada antes que o plugin esgote seu orçamento, o servidor descarta os efeitos pendentes da chamada. A interrupção não conta como falha nem desativa o plugin, e a reprodução interrompe a chamada no ponto registrado.
 
 O operador define os padrões com `plugin-tick-budget-ms` (de 1 a 1000) e `plugin-worldgen-budget-ms` (de 1 a 60000) em `calcite.properties`, e os de um plugin em `plugins/capabilities.toml`, onde `tick-budget-ms` vai até 60000 e `worldgen-budget-ms` até 600000:
 
@@ -86,6 +86,10 @@ Uma chamada falha quando:
 Todas, menos um status negativo, gravam `crash-reports/plugin-<hora>-<id>.txt`, no formato dos crash reports do vanilla. Depois de um pânico, um trap ou uma chamada interrompida por estourar o orçamento, a instância de um plugin WebAssembly recusa todas as chamadas seguintes, que falham, até o plugin ser recarregado, embora as etapas de geração do mundo dele recebam uma instância nova. A próxima chamada de um plugin nativo roda normalmente.
 
 Depois de `plugin-fault-limit` falhas (5 por padrão) em `plugin-fault-window-seconds` (60 por padrão), o plugin é desativado: ele não é mais chamado, o heap dele é liberado, e o terminal, o log e os operadores no chat são avisados. Ele continua desativado até o servidor reiniciar, já que `/plugin reload` só aceita um plugin em execução. Um plugin com geração do mundo em andamento é desativado quando ela termina.
+
+Use `plugin-fault-limit=0` para nunca desativar um plugin por causa das falhas dele, por exemplo um tradutor do qual dependem todos os jogadores em uma versão mais antiga. Para um único plugin, defina `fault-limit` (de 0 a 1000) em `[plugins.<id>]` no arquivo `plugins/capabilities.toml`. Para esse plugin, ele substitui o limite do servidor.
+
+Com um limite de 0, uma chamada que falha ainda é interrompida, e o cliente cujo quadro fez o tradutor falhar ainda é desconectado. Em cada janela, só as 5 primeiras falhas geram uma linha no log e um relatório de falha. Depois, uma única linha diz quantas outras houve. Um plugin WebAssembly que parou de responder após um pânico continua falhando até ser recarregado.
 
 ## Quarentena {#quarantine}
 

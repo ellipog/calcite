@@ -1,0 +1,96 @@
+# The one-line installers in site/install and the Windows archive's start.cmd and uninstall.cmd. Lint them, run them
+# against made-up releases on Linux and in Windows PowerShell, then install and start the newest
+# nightly for real: as a system service on Linux, and through start.cmd on Windows.
+#
+# It only reads, and holds no token that can push.
+name: install
+
+on:
+  pull_request:
+    paths:
+      - site/install/**
+      - .github/nightly/*.cmd
+      - .github/workflows/install.yml
+  push:
+    branches: [main]
+    paths:
+      - site/install/**
+      - .github/nightly/*.cmd
+      - .github/workflows/install.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: install-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Lint
+        run: shellcheck -s sh site/install/install.sh && shellcheck site/install/test/install.sh
+
+      - name: Install made-up releases
+        run: bash site/install/test/install.sh
+
+      - name: Install the newest nightly as a service
+        run: |
+          set -euo pipefail
+          sudo sh -s -- --yes --accept-eula --set server-ip=127.0.0.1 --set level-type=minecraft:flat < site/install/install.sh | tee install.log
+          grep -F '=== Your server is running ===' install.log
+          [ "$(ps -o user= -C calcite | sort -u)" = calcite ]
+          sudo calcite console list | grep -F 'There are 0 of a max of 20 players online'
+          sudo calcite stop
+          sudo calcite uninstall
+          sudo test -f /opt/calcite/server.properties
+          sudo test ! -e /opt/calcite/calcite
+          [ ! -e /etc/systemd/system/calcite.service ] && [ ! -e /usr/local/bin/calcite ]
+
+      - name: The service's log
+        if: failure()
+        run: sudo journalctl -u calcite --no-pager | tail -n 100
+
+  windows:
+    name: Windows
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install made-up releases
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File site\install\test\install.ps1
+
+      - name: Install the newest nightly and start it
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'server'
+          powershell -NoProfile -ExecutionPolicy Bypass -File site\install\install.ps1 -Yes -AcceptEula -Dir $dir -Set 'server-ip=127.0.0.1,level-type=minecraft:flat'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $links = 'DesktopDirectory', 'Programs' | ForEach-Object { Join-Path ([Environment]::GetFolderPath($_)) 'Calcite server.lnk' }
+          foreach ($link in $links) {
+            if ((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -ne "$dir\start.cmd") { throw "$link doesn't start the server" }
+          }
+          Copy-Item .github\nightly\start.cmd, .github\nightly\uninstall.cmd $dir
+          Copy-Item site\install\install.ps1 (Join-Path $dir 'setup.ps1')
+          Set-Location $dir
+          # It reads `stop` once it's up. Piped from PowerShell, a byte order mark could come before it.
+          Set-Content stop.txt 'stop' -Encoding ascii
+          cmd.exe /c '.\start.cmd < stop.txt'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not (Test-Path world\level.dat)) { throw 'the server made no world' }
+          powershell -NoProfile -ExecutionPolicy Bypass -File setup.ps1 -Uninstall -Yes
+          if ((Test-Path calcite.exe) -or -not (Test-Path world\level.dat)) { throw 'uninstalling should take the program and leave the world' }
+          if ($links | Where-Object { Test-Path $_ }) { throw 'uninstalling left a shortcut' }

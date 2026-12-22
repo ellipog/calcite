@@ -7,7 +7,7 @@ description: A ABI de plugins calcite_v1, gerada a partir de sua única definiç
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Versão 1.8, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versão 1.9, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a tabela do host recebida em `calcite_v1_bind`; plugins WASM importam as mesmas funções do módulo `calcite_v1`. Os argumentos são valores simples de C e WASM: inteiros, valores de ponto flutuante, identificadores de 64 bits, um token de contexto e pares de ponteiro e comprimento na memória do próprio plugin.
 
@@ -56,6 +56,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | [E/S assíncrona](async.md) | E/S fora do tick. As conclusões entram no tick como entradas registradas, então `--replay` as reproduz sem depender do ambiente externo (D21). |
 | [Protocolo e conexões](net.md) | Pacotes brutos, handshake, canais de payload personalizado, tarefas de configuração, remapeamento de registros e decisões de login. As funções de pacotes brutos são vinculadas à versão do protocolo. |
 | [RPC de gerenciamento](rpc.md) | Métodos que um plugin adiciona à API JSON-RPC do servidor de gerenciamento para os clientes desse servidor chamarem. |
+| [Pacotes de recursos](resource_pack.md) | Pacotes que um plugin publica com o servidor em execução e o endereço de onde um jogador baixa cada um. |
 | [Eventos](events.md) | Todos os eventos, seus escopos e campos. |
 | [Provedores](providers.md) | Todos os sistemas de jogo substituíveis e suas operações. |
 | [Tipos](types.md) | Enums e layouts de registros em lote. |
@@ -140,6 +141,7 @@ Um identificador é um `u64`: o índice do slot nos bits 0 a 31, sua geração n
 | `services` | 9 | 1.0 | Serviços que um plugin exporta e outros chamam, entre plugins nativos e WASM. |
 | `plugin_events` | 10 | 1.0 | Eventos que um plugin define e dispara e que outros plugins assinam. Disponível para plugins nativos e WebAssembly, mas não para os de outros ambientes de execução. |
 | `management_rpc` | 11 | 1.0 | Métodos que um plugin adiciona à API JSON-RPC do servidor de gerenciamento. |
+| `resource_packs` | 12 | 1.8 | Pacotes de recursos que um plugin publica com o servidor em execução e que os jogadores baixam pela própria porta do servidor ou pelo endereço do operador. |
 
 ## Capacidades {#capabilities}
 

@@ -77,7 +77,7 @@ import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
 import plugin.clocks.{CPU_MARK}
-import plugin.loader.{Notice, PluginHost, Settings, WarmPlugins}
+import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings, WarmPlugins}
 import plugin.storage_instance.{PinnedRecovery, StorageFactory}
 import plugin.wasm.{PinnedSidecar, WasmConfig}
 import plugin.wasm_sidecar.{beside_server}
@@ -92,7 +92,9 @@ import server.threads.{here as thread_plan}
 import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, restart_after_wait, restart_way, rollback_binary, run_wasm_upgrade_probe, settle_update}
 import server.i18n.{updater_restart_busy}
 import server.i18n.{log_anti_seed_cracker, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
-import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending}
+import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending, rollback_point}
+import plugin.manifest.{id_problem}
+import server.plugin_store.{StoreLine, changed_since, installed_plugins, reload_lines, rollback_hint}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.plugin_resource_pack.{settings as plugin_resource_pack_settings}
 import server.i18n.{log_plugin_resource_pack}
@@ -277,6 +279,42 @@ fn say(out: mut Log, level: Level, message: String, look: own Look) {
 fn answer(out: mut Log, network: mut Network, by: u64, level: Level, message: own String) {
     network.tell_asker(by, message.copy())
     say(mut out, level, message, Look.Plain)
+}
+
+// What `/plugin` says, to the player `client` is, and to the console where it asked or `logged`
+// says it's told too.
+fn tell_lines(out: mut Log, network: mut Network, lines: List<StoreLine>, client: u64, logged: bool) {
+    for l in lines {
+        network.tell_asker_chat(client, l.chat.copy())
+        if client == 0 or logged {
+            say(mut out, l.level, l.plain.copy(), Look.Plain)
+        }
+    }
+}
+
+// Reloads those of the plugins `ids` that run, whose new versions `/plugin update` put in, as
+// `/plugin reload` does, and says so, or that they start at a restart (D2520). The loader's own
+// notices say how the reload went.
+pub fn reload_updated(out: mut Log, network: mut Network, ids: List<String>, client: u64) {
+    var live = List<String>()
+    for p in network.host_plugins() {
+        if p.runs() and ids.contains(p.id.copy()) { live.push(p.id.copy()) }
+    }
+    var idle = List<String>()
+    for id in ids {
+        if not live.contains(id.copy()) { idle.push(id.copy()) }
+    }
+    var asked: ReloadAsked? = none
+    // `/update --plugins` works while inputs are recorded, but a recording can't hold new code
+    // (D2316).
+    let taped = network.taped()
+    if not live.is_empty() and not taped and not network.stopping() and not network.restart_in_progress() {
+        if let d = mut network.driver.value { asked = some(d.host.ask_reload(some(live.copy()), false)) }
+    }
+    var lines = reload_lines(asked, taped, live, idle, out.locale())
+    let theirs = reload_lines(asked, taped, live, idle, network.asker_locale(client))
+    for i in 0..lines.len() { lines[i].chat = theirs[i].chat.copy() }
+    tell_lines(mut out, mut network, lines, client, true)
 }
 
 // `msg` sent to the updater, which tells the player `by` is, where one asked from chat, what comes
@@ -3259,8 +3297,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // Behind the gate, which listens on the port and offers each client on the supervisor's
     // channel, the server listens nowhere itself (CAL-1041).
     let gate_socket = flag(arguments, "--gate-socket")
+    network.set_pack_downloads(config.plugin_resource_pack_downloads)
     if let name = gate_socket {
         network.set_gate(name.copy())
+        network.set_gate_sends(restarter.gate_sends)
         let gate_port = u16.parse(flag(arguments, "--gate-port") ?? String()) ?? port
         restarter.port = gate_port
         network.set_listen_port(gate_port)
@@ -4057,6 +4097,10 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         if need_flush {
             network.flush_handled()
         }
+        if let problem = network.serve_packs(now) {
+            let loc = out.locale()
+            say(mut out, Level.Warn, log_plugin_resource_pack(loc, problem), Look.Plain)
+        }
         // Every stop signal that came is taken, so one that comes while the server is stopping
         // waits for nothing and changes nothing: the saves run to their end (CAL-571). SIGUSR2
         // asks for a hot restart, and the holder in the server's place passes its own on
@@ -4140,14 +4184,13 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 var up = u
                 let restart_busy = not restarter.can_restart()
                 let update_loc = out.locale()
-                if let ask = network.take_update() {
+                while let ask = network.take_update() {
                     let by = network.update_asker()
                     match ask {
                         UpdateAsk.Check => ask_updater(mut up, by, UpdateMsg.CheckUpdate),
-                        UpdateAsk.PluginSearch(term, client) => up.send(UpdateMsg.SearchPlugins(term, client)),
-                        UpdateAsk.PluginInstall(release, client) => {
-                            if restart_busy { answer(mut out, mut network, client, Level.Warn, updater_restart_busy(update_loc)) }
-                            else { up.send(UpdateMsg.InstallPlugin(release, client)) }
+                        UpdateAsk.Plugin(p) => {
+                            if restart_busy and p.changes() { answer(mut out, mut network, by, Level.Warn, updater_restart_busy(update_loc)) }
+                            else { ask_updater(mut up, by, UpdateMsg.Plugins(p, network.host_plugins(), network.asker_locale(by))) }
                         },
                         UpdateAsk.Rollback => {
                             if restart_busy { answer(mut out, mut network, by, Level.Warn, updater_restart_busy(update_loc)) }
@@ -4159,7 +4202,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                         },
                     }
                 }
-                if let ask = network.take_upgrade() {
+                while let ask = network.take_upgrade() {
                     let by = network.upgrade_asker()
                     match ask {
                         UpgradeAsk.Check => ask_updater(mut up, by, UpdateMsg.CheckUpgrade),
@@ -4173,6 +4216,9 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     match ev {
                         UpdateEvent.Log(level, msg) => say(mut out, level, msg, Look.Plain),
                         UpdateEvent.PluginLog(level, msg, client) => answer(mut out, mut network, client, level, msg),
+                        UpdateEvent.PluginLines { lines, client, logged } => tell_lines(mut out, mut network, lines, client, logged),
+                        UpdateEvent.PluginNames(names) => network.give_plugin_names(names),
+                        UpdateEvent.PluginsUpdated { ids, client } => reload_updated(mut out, mut network, ids, client),
                         UpdateEvent.ReadyHotRestart { tag, commit, auto, client } => {
                             let loc = out.locale()
                             let windows = os() == "windows"
@@ -4715,6 +4761,7 @@ fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, 
     s.locale = locale
     s.compile_source = config.compile_source_plugins or dev
     s.resource_assets = not config.plugin_resource_pack_bind.is_empty() and not config.plugin_resource_pack_url.is_empty()
+    s.pack_url = config.plugin_resource_pack_url.copy()
     s.trusted_source = parse_trusted(config.trusted_source_plugins.copy())
     s.trusted = parse_trusted(config.trusted_plugins.copy())
     s.require_trusted = config.require_trusted_plugins
@@ -4749,19 +4796,24 @@ fn updater_locale(updater: mut Updater?, loc: Locale) {
 
 // Logs what the plugin host has to say, and tells the operators in play, each in their own
 // language, of a plugin disabled for its faults (CAL-1563).
-fn plugin_notices(network: mut Network, out: mut Log) {
+pub fn plugin_notices(network: mut Network, out: mut Log, backups_dir: String? = none) {
     network.flush_plugin_posts()
-    let (limit, window, notices) = if let d = mut network.driver.value {
+    let (window, dir, notices) = if let d = mut network.driver.value {
         if not d.host.has_notices() { return }
-        (usize.wrap(d.host.settings.fault_limit), d.host.settings.fault_window_seconds, d.host.take_notices())
+        (d.host.settings.fault_window_seconds, d.host.settings.dir.copy(), d.host.take_notices())
     } else { return }
+    var refused = List<String>()
     for n in notices {
+        // Some are about a file or the whole folder.
+        if let Notice.Refused(id, _) = n {
+            if id != dir and id_problem(id.copy()) == none { refused.push(id.copy()) }
+        }
         if let Notice.Faulted(f) = n {
             if f.disabled {
                 network.disable_plugin_pack(f.plugin)
             }
         }
-        for e in entries(n.copy(), out.locale(), limit, window) {
+        for e in entries(n.copy(), out.locale(), window) {
             out.entry(String("Server thread"), e)
         }
         if ops_chat(n.copy(), Locale.En, window) != none {
@@ -4772,4 +4824,16 @@ fn plugin_notices(network: mut Network, out: mut Log) {
             network.tell_ops(texts)
         }
     }
+    // Plugins are refused only as the server starts. Where the last plugin change put in the file
+    // of one, that could be why (D2520).
+    if refused.is_empty() { return }
+    let backups = backups_dir.copy() ?? String(BACKUPS)
+    if let point = rollback_point(backups.copy()) {
+        let last = changed_since(point, installed_plugins(dir).0)
+        if refused.any(|id| last.contains(id.copy())) and not restore_pending(backups) {
+            let hint = rollback_hint(out.locale())
+            say(mut out, hint.level, hint.plain, Look.Plain)
+        }
+    }
+    network.plugins_refused.extend(refused)
 }

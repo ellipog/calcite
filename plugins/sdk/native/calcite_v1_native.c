@@ -2032,9 +2032,41 @@ int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out) {
     return t->storage_current_handle(t->host, ctx, out);
 }
 
+int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t source, const uint8_t* data_ptr, size_t data_len, const uint8_t* file_name_ptr, size_t file_name_len, uint32_t callback, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 249u || (size_t)t->struct_size < offsetof(CalciteHostV1, resource_pack_publish) + sizeof(t->resource_pack_publish) || t->resource_pack_publish == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->resource_pack_publish(t->host, ctx, name_ptr, name_len, source, data_ptr, data_len, file_name_ptr, file_name_len, callback, out);
+}
+
+int32_t calcite_v1_resource_pack_withdraw(uint64_t ctx, const uint8_t* name_ptr, size_t name_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 250u || (size_t)t->struct_size < offsetof(CalciteHostV1, resource_pack_withdraw) + sizeof(t->resource_pack_withdraw) || t->resource_pack_withdraw == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->resource_pack_withdraw(t->host, ctx, name_ptr, name_len);
+}
+
+int32_t calcite_v1_resource_pack_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 251u || (size_t)t->struct_size < offsetof(CalciteHostV1, resource_pack_list) + sizeof(t->resource_pack_list) || t->resource_pack_list == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->resource_pack_list(t->host, ctx, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_resource_pack_url(uint64_t ctx, uint64_t connection, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 252u || (size_t)t->struct_size < offsetof(CalciteHostV1, resource_pack_url) + sizeof(t->resource_pack_url) || t->resource_pack_url == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->resource_pack_url(t->host, ctx, connection, name_ptr, name_len, out_ptr, out_cap);
+}
+
 int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 249u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_mining_views) + sizeof(t->player_mining_views) || t->player_mining_views == NULL) {
+    if (t == NULL || t->fn_count <= 253u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_mining_views) + sizeof(t->player_mining_views) || t->player_mining_views == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->player_mining_views(t->host, ctx, player, after, out_ptr, out_cap);
@@ -2042,7 +2074,7 @@ int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t af
 
 int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 250u || (size_t)t->struct_size < offsetof(CalciteHostV1, mining_visibility_settings) + sizeof(t->mining_visibility_settings) || t->mining_visibility_settings == NULL) {
+    if (t == NULL || t->fn_count <= 254u || (size_t)t->struct_size < offsetof(CalciteHostV1, mining_visibility_settings) + sizeof(t->mining_visibility_settings) || t->mining_visibility_settings == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->mining_visibility_settings(t->host, ctx, out_ptr, out_cap);
@@ -2050,7 +2082,7 @@ int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, si
 
 int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 251u || (size_t)t->struct_size < offsetof(CalciteHostV1, mining_visibility_stats) + sizeof(t->mining_visibility_stats) || t->mining_visibility_stats == NULL) {
+    if (t == NULL || t->fn_count <= 255u || (size_t)t->struct_size < offsetof(CalciteHostV1, mining_visibility_stats) + sizeof(t->mining_visibility_stats) || t->mining_visibility_stats == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->mining_visibility_stats(t->host, ctx, out_ptr, out_cap);
@@ -2058,7 +2090,7 @@ int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_
 
 int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 252u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_visibility_profile) + sizeof(t->player_visibility_profile) || t->player_visibility_profile == NULL) {
+    if (t == NULL || t->fn_count <= 256u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_visibility_profile) + sizeof(t->player_visibility_profile) || t->player_visibility_profile == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->player_visibility_profile(t->host, ctx, player, out_ptr, out_cap);
@@ -2066,7 +2098,7 @@ int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint
 
 int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 253u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_visibility_profile) + sizeof(t->player_set_visibility_profile) || t->player_set_visibility_profile == NULL) {
+    if (t == NULL || t->fn_count <= 257u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_visibility_profile) + sizeof(t->player_set_visibility_profile) || t->player_set_visibility_profile == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->player_set_visibility_profile(t->host, ctx, player, revision, profile, ticks);

@@ -960,7 +960,7 @@ Läser upp till 32 av de senaste observationerna för en ansluten spelare i den 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 249 | 1.8 | region | `mining_observer` | `core` | versionstålig |
+| 253 | 1.9 | region | `mining_observer` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
@@ -979,7 +979,7 @@ Läser de aktiva inställningarna för malmsynlighet utan att röja världsfrön
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 250 | 1.8 | global, region | `mining_observer` | `core` | versionstålig |
+| 254 | 1.9 | global, region | `mining_observer` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -993,7 +993,7 @@ Läser samlade räknare för malmsynlighet, utan spelares identiteter eller posi
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 251 | 1.8 | global, region | `mining_observer` | `core` | versionstålig |
+| 255 | 1.9 | global, region | `mining_observer` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1007,7 +1007,7 @@ Läser den aktuella synlighetsprofilen och vilka begränsningar som stöds för 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 252 | 1.8 | region | `visibility_control` | `core` | versionstålig |
+| 256 | 1.9 | region | `visibility_control` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1025,7 +1025,7 @@ Ställer en tillfällig striktare profil i kö med revisionen från `player_visi
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 253 | 1.8 | region | `visibility_control` | `core` | versionstålig |
+| 257 | 1.9 | region | `visibility_control` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);

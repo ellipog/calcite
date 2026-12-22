@@ -104,7 +104,7 @@ Pluginkatalogen godtar bare arkiver i formatet som `--pack-plugin` skriver. Arki
 
 ## Installer og sjekk klareringen {#install-and-check-trust}
 
-Stopp serveren og kopier bare `package.calcite` til `plugins/hello.calcite` i servermappen. La arkivet være pakket. Hold løse biblioteker, kildemapper og eldre pakker med samme ID utenfor `plugins/`, så serveren ikke finner samme plugin flere ganger.
+En plugin i butikken installeres med `/plugin install` ([Installere plugins](../guide/installing-plugins.md)). Vil du teste din egen pakke, stopper du serveren og kopierer bare `package.calcite` til `plugins/hello.calcite` i servermappen. La arkivet være pakket. Hold løse biblioteker, kildemapper og eldre pakker med samme ID utenfor `plugins/`, så serveren ikke finner samme plugin flere ganger.
 
 Start serveren. En pakke som ikke står på listen, kjører som standard `plugin.wasm` hvis den finnes, ellers native-biblioteket. Med `require-trusted-plugins=true` må du legge manifest-ID-en i `trusted-plugins` for å tillate native-biblioteket eller velge WASM-utgaven med `wasm-plugins`. `trusted-source-plugins` gir bare tillatelse til å bygge lokalt fra kildekode med `--safe-only`. Se [calcite.properties](../guide/configuration.md#plugins).
 

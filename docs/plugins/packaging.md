@@ -104,7 +104,7 @@ The plugin directory accepts only archives in the form `--pack-plugin` writes. I
 
 ## Install and check trust
 
-With the server stopped, copy only `package.calcite` to `plugins/hello.calcite` in the server directory. Do not unpack it. Keep loose libraries, source directories and older bundles with the same ID outside `plugins/` to avoid duplicate discovery.
+A plugin in the store installs with `/plugin install` ([Installing plugins](../guide/installing-plugins.md)). To test a package of your own, with the server stopped, copy only `package.calcite` to `plugins/hello.calcite` in the server directory. Do not unpack it. Keep loose libraries, source directories and older bundles with the same ID outside `plugins/` to avoid duplicate discovery.
 
 Start the server. By default, an unlisted bundle runs `plugin.wasm` if present, or its native library otherwise. With `require-trusted-plugins=true`, add its manifest ID to `trusted-plugins` to allow the native library, or select its WASM build with `wasm-plugins`. `trusted-source-plugins` only authorizes local `--safe-only` source builds. See [calcite.properties](../guide/configuration.md#plugins).
 

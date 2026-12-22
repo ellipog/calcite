@@ -63,6 +63,7 @@ Calcite 独自のコマンドはバニラのコマンドの後に並びます。
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | 同じ Minecraft バージョンの最新ビルドをインストールする、新しいビルドがあるかどうかを表示する、または 1 つ前のビルドに戻します（[アップデートとアップグレード](configuration.md#updates-and-upgrades)） |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | 新しい Minecraft バージョンに移るか、利用できる新しいバージョンを一覧表示します（[アップデートとアップグレード](configuration.md#updates-and-upgrades)） |
 | `quarantine list`, `quarantine release <id>` | サーバーをクラッシュさせてワールドから隔離されているものを一覧表示するか、そのうち 1 つの隔離を解除します（[隔離](../hosting.md#the-crash-report-and-the-quarantine)） |
+| `plugin ...` | プラグインの検索、インストール、更新、削除、リロードを行います（[プラグインのインストール](installing-plugins.md)） |
 | `flyspeed [<speed>]` | テスト用にプレイヤーの飛行速度をバニラの倍率で指定します（最大 1,000）。飛行中は移動速度上限も合わせて引き上げられるため、高速飛行時に引き戻されません |
 | `dimension <dimension> [<player>]` | テスト用にプレイヤーを別のディメンションへ移動します |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Calcite のコマンドやゲーム内メッセージの言語を確認・変更します（コンソールから実行するとコンソール UI と Calcite サーバーログの言語も切り替わります） |

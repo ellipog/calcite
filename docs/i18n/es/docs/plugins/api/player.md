@@ -960,7 +960,7 @@ Lee hasta 32 observaciones recientes de un jugador conectado en esta región. Un
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 249 | 1.8 | region | `mining_observer` | `core` | independiente de la versión del protocolo |
+| 253 | 1.9 | region | `mining_observer` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
@@ -979,7 +979,7 @@ Lee la configuración activa de visibilidad de minerales sin revelar semillas ni
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 250 | 1.8 | global, region | `mining_observer` | `core` | independiente de la versión del protocolo |
+| 254 | 1.9 | global, region | `mining_observer` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -993,7 +993,7 @@ Lee los contadores globales de visibilidad de minerales sin identidades ni posic
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 251 | 1.8 | global, region | `mining_observer` | `core` | independiente de la versión del protocolo |
+| 255 | 1.9 | global, region | `mining_observer` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1007,7 +1007,7 @@ Lee el perfil de visibilidad y las restricciones disponibles en la región.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 252 | 1.8 | region | `visibility_control` | `core` | independiente de la versión del protocolo |
+| 256 | 1.9 | region | `visibility_control` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1025,7 +1025,7 @@ Solicita un perfil más estricto. Solo el titular puede renovarlo o retirarlo. S
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 253 | 1.8 | region | `visibility_control` | `core` | independiente de la versión del protocolo |
+| 257 | 1.9 | region | `visibility_control` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);

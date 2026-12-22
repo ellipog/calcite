@@ -34,3 +34,9 @@ velocity-secret=the text of forwarding.secret
 绕过代理直连服务端的客户端会被拒绝，并收到 `This server only lets players in through its Velocity proxy`。签名不匹配或数据无法解析的连接同样会被拒绝，日志会写明具体原因。
 
 如果设置了 `velocity-forwarding=true` 但未配置 `velocity-secret`，服务端会在启动时退出并输出相应错误日志。
+
+## 旧版本 {#older-versions}
+
+协议转换插件可以让旧版本的玩家加入服务器。在 Velocity 后面，这些玩家需要与其他玩家相同的凭证：由 Calcite 自己向代理请求玩家数据，并用密钥验证签名。插件只负责转换数据包的格式。
+
+与 Velocity 的现代转发一样，这需要 Minecraft 1.13 或更高版本。更早的版本没有可用于询问的数据包，这些玩家会收到 `This server only lets players in through its Velocity proxy, and that needs Minecraft 1.13 or newer`，日志中也会记录一行。Velocity 的 `legacy` 和 `bungeeguard` 模式支持这些旧版本，但 Calcite 不接受：`legacy` 完全没有凭证，而 `bungeeguard` 只是附带一个令牌，并不对代理提供的玩家信息签名。

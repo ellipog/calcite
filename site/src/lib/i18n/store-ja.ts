@@ -83,7 +83,8 @@ export const STORE_JA: StoreDict = {
 		copied: 'コピーしました',
 		copyFailed: 'コピーできません',
 		copyNamed: '{cmd} コマンドをコピー',
-		preview: 'プレビューのみです。インストールと更新はまだ動きません。',
+		older: '不明なコマンドと出たら、先に /update を実行してください。',
+		guide: 'プラグインのインストール',
 		trust: '信頼',
 		means: {
 			'WASM Sandboxed': 'サンドボックス内で限られたメモリで動き、使えるのは宣言した機能のうち、あなたが拒否していないものだけです。',

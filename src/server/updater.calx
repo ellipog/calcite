@@ -9,19 +9,17 @@
 /// extracting or swapping the binary.
 module server.updater
 
-import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR}
-import plugin.bundle.{Artifact, Kind, discover, target as plugin_target, wasm_bytes}
+import plugin.bundle.{Artifact, discover, target as plugin_target, wasm_bytes}
+import plugin.capabilities.{CAPABILITIES_FILE, Policy}
 import plugin.directory_client.{FetchProblem, Source, build_time, check_directory, stage_release as stage_plugin_release}
-import plugin.directory_index.{Directory, Index, Release, VerifiedFile, official_directory}
-import plugin.directory_review.{ReleaseVersion, submission}
+import plugin.directory_index.{Directory, Index, VerifiedFile, official_directory}
 import plugin.directory_setting.{DirectorySettings, SettingProblem}
-import plugin.directory_store.{ReleasePin}
 import plugin.loader.{PluginHost, Settings, made_manifest}
-import plugin.manifest.{Manifest, UpgradeProblem, UpgradeTarget, api_of, id_problem}
+import plugin.manifest.{Manifest, UpgradeProblem, UpgradeTarget, id_problem}
 import plugin.wasm.{wasmtime_version as pinned_wasmtime_version}
 import plugin.wasm_capi.{compile_probe}
 import plugin.wasm_sidecar.{library_name}
-import protocol.ids.{PROTOCOL_VERSION, game_version}
+import protocol.ids.{game_version}
 import server.build_info.{BUILD_CHANNEL, BUILD_COMMIT, BUILD_TAG, current_target, is_legacy_target, is_release_build, short_commit}
 import server.i18n.{
     Locale, upgrade_forced_plugins, upgrade_plugin_incompatible, upgrade_plugin_unchecked, upgrade_reason_api, upgrade_reason_mc,
@@ -31,8 +29,10 @@ import server.i18n.{
     updater_dev_build, updater_downloading, updater_downloading_upgrade, updater_invalid_tag, updater_library_kept,
     updater_library_staged, updater_newer_mc, updater_no_builds_for_mc, updater_no_legacy_archive, updater_no_release_for_mc,
     updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip, updater_plugin_withdrawn,
-    updater_plugin_incompatible, updater_plugin_install_usage, updater_plugin_official_required, updater_plugin_search_empty, updater_plugin_search_results,
-    updater_plugin_unknown, updater_plugin_version_unknown, updater_plugin_installed,
+    StoreButton, store_also_installing, store_asks_for, store_asks_for_more, store_data_waits, store_everything_new, store_install_failed, store_installed, store_needed_by,
+    store_needs_grant, store_needs_trust, store_no_rollback, store_not_installed, store_remove_failed, store_removed, store_removed_data,
+    store_removed_with_data, store_restart_to_start, store_rollback_asks, store_rollback_build, store_rollback_waiting, store_runs_on, store_unchecked,
+    store_updated, updater_plugin_official_required,
     updater_plugins_backing_up, updater_plugins_backup_failed, updater_plugins_backup_saved, updater_plugins_checked,
     updater_plugins_install_failed, updater_plugins_installed, updater_plugins_recovery,
     updater_plugins_rollback_failed, updater_plugins_rollback_marked, updater_plugins_rollback_restart,
@@ -42,11 +42,13 @@ import server.i18n.{
     updater_swap_settle_failed, updater_swap_undone, updater_swap_unsettled, updater_up_to_date, updater_update_failed,
     updater_upgrade_check_failed, updater_upgrade_failed, updater_upgrade_wasm_refused, updater_upgrade_wasm_version,
 }
-import server.plugin_set.{BACKUPS, InstallProblem, PluginPaths, free_path, install_verified, mark_restore, rollback_plugins_only, rollback_point, snapshot, unmark_restore}
+import server.plugin_set.{BACKUPS, InstallProblem, PluginPaths, RemoveProblem, free_path, install_verified, mark_restore, note_build, note_newer_build, own_bundle, remove as remove_plugin, restore_pending, rollback_plugins_only, rollback_point, snapshot, unmark_restore, update_rollback_point}
+import server.commands.{PluginAsk}
+import server.plugin_store.{HostPlugin, InstalledPlugin, Installation, PlanProblem, PluginState, Row, Shelf, Step, StoreLine, StoreNames, browse_lines, changed_since, files_of, host_plugin, info_lines, installed_plugins, list_lines, names_row, plain_line, plan_install, plan_update, release_asks_for, release_name, search_lines, shown, slot, standing, update_lines}
 import server.log.{Level, Log, Look}
 import std.bytes.{hex}
 import std.env.{os}
-import std.fs.{copy, is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, rename_synced, set_mode, temp_dir, walk, write, write_parts, write_text}
+import std.fs.{copy, is_dir, is_file, make_dir_all, metadata, read, read_text, remove_dir_all, remove_file, rename, rename_synced, set_mode, set_modified, temp_dir, walk, write, write_parts, write_text}
 import std.hash.{sha256}
 import std.http.{Header, Version, get, head}
 import std.json.{Json, parse}
@@ -668,7 +670,8 @@ fn move_file(from: String, to: String) -> bool ! String {
 }
 
 // Copies `from` to `to` through a file beside `to`, which then replaces `to` by a rename, never by
-// writing into it, as a running program or a loaded library may be mapped from it.
+// writing into it, as a running program or a loaded library may be mapped from it. The copy keeps
+// the modified time, so a program put back isn't taken for a new build (`note_newer_build`).
 fn copy_file(from: String, to: String, executable: bool) -> bool ! String {
     let bytes = match read(from.copy()) {
         ok(b) => b,
@@ -685,6 +688,9 @@ fn copy_file(from: String, to: String, executable: bool) -> bool ! String {
             }
             fail e
         },
+    }
+    if let ok(m) = metadata(from) {
+        if let err(_) = set_modified(tmp.copy(), m.modified) {}
     }
     match move_file(tmp.copy(), to) {
         ok(_) => return true,
@@ -1522,8 +1528,8 @@ pub fn decode_pending_update(line: String) -> StagedUpdate? {
 pub enum UpdateMsg {
     CheckUpdate
     CheckUpgrade
-    SearchPlugins(String, u64)
-    InstallPlugin(String, u64)
+    /// `/plugin`, with the plugins that run as it was asked, and the language of who asked.
+    Plugins(PluginAsk, List<HostPlugin>, Locale)
     ApplyUpdate { tag: String, include_plugins: bool, force: bool }
     ApplyUpgrade { target_version: String, backup: bool, include_plugins: bool, force: bool }
     Rollback
@@ -1541,6 +1547,13 @@ pub enum UpdateEvent {
     /// A line for the console that the player whose handle it carries is told as well, as they
     /// asked for what it's about.
     PluginLog(Level, String, u64)
+    /// What `/plugin` said, for the player whose handle it carries, or 0, and the console: the
+    /// console alone where it asked, and both where `logged`, as what changes the plugins is.
+    PluginLines { lines: List<StoreLine>, client: u64, logged: bool }
+    /// What `/plugin` completes now, from the index just checked.
+    PluginNames(StoreNames)
+    /// New versions of these plugins, by ID, are in `plugins/`, to be reloaded if they run.
+    PluginsUpdated { ids: List<String>, client: u64 }
     ReadyHotRestart { tag: String, commit: String, auto: bool, client: u64 }
     ReadyColdPluginUpdate { tag: String, commit: String, with_binary: bool, client: u64 }
     ReadyColdUpgrade { target_version: String, tag: String, reason: String }
@@ -1606,12 +1619,21 @@ struct UpdaterWorker {
     staged_tag: String = String()
     staged_commit: String = String()
     plugin_client: u64 = 0
+    // The language of the player who asked, where one did from `/plugin`.
+    client_locale: Locale? = none
+    // The plugins `/plugin` put in or updated since this server started: those that don't run
+    // start at the next restart.
+    fresh: List<String> = List<String>()
+    // What `/plugin` completes, as last sent.
+    names: StoreNames = StoreNames {}
 }
 
 @handle
 struct PluginDownloads {
     dir: String = String()
     files: List<VerifiedFile> = []
+    // The release each file is, in the same order.
+    steps: List<Step> = []
 }
 
 impl PluginDownloads {
@@ -1623,19 +1645,23 @@ impl PluginDownloads {
     }
 }
 
-fn plugin_compatible(release: Release, minecraft: String) -> bool {
-    let api = (release.entry.get(String("api_version")) ?? Json.Null).as_str() ?? String()
-    let (major, minor) = match api_of(api) { ok(v) => v, err(_) => return false }
-    if major != ABI_MAJOR or minor > ABI_MINOR { return false }
-    let targets = release.entry.get(String("targets")) ?? Json.Null
-    if targets.get(plugin_target()) == none and targets.get(String("plugin.wasm")) == none { return false }
-    let Json.Array(rows) = release.entry.get(String("compatibility")) ?? Json.Null else return false
-    for row in rows {
-        if (row.get(String("mc_version")) ?? Json.Null).as_str() == some(minecraft.copy()) and row.get(String("protocol")) == some(Json.Int(i64(PROTOCOL_VERSION))) {
-            return true
+// Why `/plugin` can't use the store.
+enum StoreProblem {
+    // calcite.properties' plugin directory settings can't be used.
+    Setting(SettingProblem)
+    // They pick a directory of the owner's own, which isn't the store.
+    Another
+    Fetch(FetchProblem)
+}
+
+impl StoreProblem {
+    fn words(self, loc: Locale) -> String {
+        return match self {
+            StoreProblem.Setting(p) => p.words(loc),
+            StoreProblem.Another => updater_plugin_official_required(loc),
+            StoreProblem.Fetch(p) => p.words(loc),
         }
     }
-    return false
 }
 
 impl UpdaterWorker {
@@ -1742,144 +1768,408 @@ impl UpdaterWorker {
             ok(s) => s,
             err(p) => fail updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)),
         }
-        let (found, _) = discover(self.setup.plugins_dir.copy(), concurrent: false)
-        var downloads = PluginDownloads {}
-        for artifact in found {
-            if artifact.kind != Kind.Bundle {
-                continue
-            }
-            let current = submission(artifact) else continue
-            let (id, version) = (current.id.copy(), current.version.copy())
-            let check = index.update_check(current, ReleasePin.Latest)
+        let shelf = Shelf.of(index, self.setup.current_version.copy())
+        let (disk, _) = installed_plugins(self.setup.plugins_dir.copy())
+        for d in disk {
             // Revoked or taken down since it was installed (CAL-2284): said, and left in place.
-            if check.withdrawn {
-                self.log(Level.Warn, updater_plugin_withdrawn(loc, id, version, directory.id.copy()))
-            }
-            if let next = check.next.copy() {
-                if downloads.dir.is_empty() {
-                    downloads.dir = match temp_dir() {
-                        ok(dir) => dir,
-                        err(e) => fail updater_plugins_stopped(loc, directory.id.copy(), "{e}"),
-                    }
-                }
-                let part = path.join(downloads.dir.copy(), "{next.sha256}.part")
-                match stage_plugin_release(source, index, next, part) {
-                    ok(blob) => downloads.files.push(blob),
-                    err(p) => fail updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)),
-                }
+            if standing(index, shelf, d).withdrawn {
+                self.log(Level.Warn, updater_plugin_withdrawn(loc, d.id.copy(), d.version.copy(), directory.id.copy()))
             }
         }
-        return downloads
+        let (steps, left) = match plan_update(index, shelf, disk, none) {
+            ok(plan) => plan,
+            err(p) => fail p.words(loc),
+        }
+        for p in left {
+            self.log(Level.Warn, p.words(loc))
+        }
+        if steps.is_empty() {
+            return PluginDownloads {}
+        }
+        self.announce(steps, disk)
+        return match fetched(source, index, steps) {
+            ok(downloads) => downloads,
+            err(p) => fail updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)),
+        }
     }
 
-    fn command_index(self) -> (Index, Source) ! String {
-        let loc = self.setup.locale
+    // Sends what `make` says in the language of who asked: in chat to the player who asked, in
+    // theirs, and to the console in the server's, which hears what a player asked only where it's
+    // `logged`.
+    fn say(self, logged: bool, make: Fn(Locale) -> List<StoreLine>) {
+        var lines = make(self.setup.locale)
+        if let theirs = self.client_locale {
+            if theirs != self.setup.locale {
+                let chat = make(theirs)
+                for i in 0..lines.len().min(chat.len()) {
+                    lines[i].chat = chat[i].chat.copy()
+                }
+            }
+        }
+        var o = self.out.copy()
+        o.send(UpdateEvent.PluginLines { lines: lines, client: self.plugin_client, logged: logged })
+    }
+
+    // Sends what `/plugin` completes, with the plugins put in since the last time.
+    fn send_names(mut self) {
+        self.names.fresh = self.fresh.copy()
+        self.out.send(UpdateEvent.PluginNames(self.names.copy()))
+    }
+
+    // The store's index, checked, or why there's none: only the official directory is the store.
+    fn store(mut self) -> (Index, Shelf, Source) ! StoreProblem {
         let directory = match self.plugin_directory() {
             ok(d) => d,
-            err(p) => fail updater_plugins_setting_stopped(loc, p.words(loc)),
+            err(p) => fail StoreProblem.Setting(p),
         }
         if directory.id != official_directory().id {
-            fail updater_plugin_official_required(loc)
+            fail StoreProblem.Another
         }
-        let index = match self.plugin_index(directory.copy()) {
+        let index = match self.plugin_index(directory) {
             ok(i) => i,
-            err(p) => fail updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)),
+            err(p) => fail StoreProblem.Fetch(p),
         }
         let source = match Source.new(self.setup.plugin_source.copy()) {
             ok(s) => s,
-            err(p) => fail updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)),
+            err(p) => fail StoreProblem.Fetch(p),
         }
-        return (index, source)
+        let shelf = Shelf.of(index, self.setup.current_version.copy())
+        self.names = StoreNames.of(shelf, self.fresh)
+        self.send_names()
+        return (index, shelf, source)
     }
 
-    fn search_plugins(self, query: String) ! String {
-        let (index, _) = try self.command_index()
-        let needle = query.trim().to_lower_root()
-        var latest = LinkedMap<String, Release>()
-        for release in index.releases() {
-            let order = if let prior = latest.find(release.id) { prior.order } else { 0 }
-            if release.order > order {
-                latest.insert(release.id.copy(), release.copy())
-            }
+    // The part of `/plugin` that changes nothing.
+    fn show_plugins(mut self, ask: PluginAsk, host: List<HostPlugin>) {
+        let backups = self.setup.backups_dir.copy()
+        if let PluginAsk.Rollback(_) = ask {
+            let point = rollback_point(backups.copy())
+            self.say(false, |loc| {
+                if restore_pending(backups.copy()) {
+                    [plain_line(store_rollback_waiting(loc))]
+                } else if let from = point {
+                    var out = List<StoreLine>()
+                    if self.build_waits() {
+                        out.push(plain_line(store_rollback_build(loc, self.staged_tag.copy()), Level.Warn))
+                    }
+                    var row = Row {}
+                    row.text(store_rollback_asks(loc, from.copy(), String("/plugin rollback confirm")), "yellow")
+                    row.button(loc, StoreButton.RollBack, "/plugin rollback confirm")
+                    out.push(row.done(Level.Warn))
+                    out
+                } else {
+                    [plain_line(store_no_rollback(loc))]
+                }
+            })
+            return
         }
-        var matches = List<String>()
-        for (_, release) in latest {
-            let name = (release.entry.get(String("name")) ?? Json.Null).as_str() ?? release.id.copy()
-            if release.id.contains(needle.copy()) or name.to_lower_root().contains(needle.copy()) {
-                matches.push("{release.id}@{release.version}: {name}")
-                if matches.len() == 10 { break }
-            }
+        let (disk, bad) = installed_plugins(self.setup.plugins_dir.copy())
+        var problem: StoreProblem? = none
+        let checked: (Index, Shelf)? = match self.store() {
+            ok(found) => some((found.0, found.1)),
+            err(p) => {
+                problem = some(p)
+                none
+            },
         }
-        let loc = self.setup.locale
-        self.log(Level.Info, if matches.is_empty() { updater_plugin_search_empty(loc) } else { updater_plugin_search_results(loc, matches.join(", ")) })
+        var at = Installation {
+            disk: disk.copy(),
+            unread: bad,
+            host: host.copy(),
+            fresh: self.fresh.copy(),
+            rolling_back: restore_pending(backups.copy()),
+        }
+        if let PluginAsk.List = ask {
+            if let point = rollback_point(backups) { at.last_change = changed_since(point, disk) }
+        }
+        self.say(false, |loc| {
+            let why = if let p = problem { p.words(loc) } else { String() }
+            match ask {
+                PluginAsk.List => list_lines(checked, why, at, loc),
+                PluginAsk.Info(id) => match info_lines(checked, disk, id.copy(), loc) {
+                    ok(lines) => lines,
+                    err(p) => [plain_line(if why.is_empty() { p.words(loc) } else { store_unchecked(loc, why) }, Level.Error)],
+                },
+                _ => if let (index, shelf) = checked {
+                    match ask {
+                        PluginAsk.Browse(page) => browse_lines(shelf, disk, page, loc),
+                        PluginAsk.Search(query, page) => search_lines(shelf, disk, query.copy(), page, loc),
+                        _ => update_lines(index, shelf, disk, loc),
+                    }
+                } else {
+                    [plain_line(store_unchecked(loc, why), Level.Error)]
+                },
+            }
+        })
     }
 
-    fn requested_plugin(self, wanted: String) -> PluginDownloads ! String {
-        let loc = self.setup.locale
-        let parts = wanted.trim().split("@")
-        if parts.is_empty() { fail updater_plugin_install_usage(loc) }
-        let id = parts[0].copy()
-        if parts.len() > 2 or id_problem(id.copy()) != none {
-            fail updater_plugin_install_usage(loc)
+    // `/plugin install`, `/plugin update`, `/plugin remove` and `/plugin rollback confirm`.
+    fn change_plugins(mut self, ask: PluginAsk, host: List<HostPlugin>) {
+        if restore_pending(self.setup.backups_dir.copy()) {
+            self.say(true, |loc| [plain_line(store_rollback_waiting(loc), Level.Error)])
+            return
         }
-        let version = if parts.len() == 2 {
-            let parsed = ReleaseVersion.parse(parts[1].copy()) else fail updater_plugin_install_usage(loc)
-            some(parsed.text())
-        } else { none }
-        let (index, source) = try self.command_index()
-        var known = false
-        var version_known = false
-        var best: Release? = none
-        for release in index.releases() {
-            if release.id != id { continue }
-            known = true
-            if version != none and version != some(release.version.copy()) { continue }
-            version_known = true
-            if plugin_compatible(release.copy(), self.setup.current_version.copy()) and release.order > (best?.order ?? 0) {
-                best = some(release.copy())
-            }
+        match ask {
+            PluginAsk.Rollback(_) => self.roll_plugins_back(),
+            PluginAsk.Remove(id, data) => self.take_out(id.trim().copy(), data, host),
+            PluginAsk.Install(asked) => self.bring_in(some(asked.copy()), none),
+            PluginAsk.Update(only) => self.bring_in(none, only.copy()),
+            _ => {},
         }
-        if not known { fail updater_plugin_unknown(loc, id) }
-        if not version_known { fail updater_plugin_version_unknown(loc, wanted) }
-        let release = best else fail updater_plugin_incompatible(loc, wanted, self.setup.current_version.copy())
-        var downloads = PluginDownloads {}
-        downloads.dir = match temp_dir() {
-            ok(dir) => dir,
-            err(e) => fail updater_plugins_install_failed(loc, "{e}"),
-        }
-        let part = path.join(downloads.dir.copy(), "{release.sha256}.part")
-        match stage_plugin_release(source, index, release, part) {
-            ok(blob) => downloads.files.push(blob),
-            err(p) => fail updater_plugins_install_failed(loc, p.words(loc)),
-        }
-        return downloads
     }
 
-    fn apply_plugins(self, blobs: PluginDownloads, with_binary: bool, new_only: bool = false) -> bool {
-        let loc = self.setup.locale
+    // Puts in the plugin `asked` for and what it needs, or the update of `only`, or every update.
+    fn bring_in(mut self, asked: String?, only: String?) {
+        let (index, shelf, source) = match self.store() {
+            ok(found) => found,
+            err(p) => {
+                self.say(true, |loc| [plain_line(store_unchecked(loc, p.words(loc)), Level.Error)])
+                return
+            },
+        }
+        let (disk, _) = installed_plugins(self.setup.plugins_dir.copy())
+        var refused: PlanProblem? = none
+        var steps = List<Step>()
+        var left = List<PlanProblem>()
+        if let wanted = asked {
+            match plan_install(index, shelf, disk, wanted.copy()) {
+                ok(plan) => steps = plan,
+                err(p) => refused = some(p),
+            }
+        } else {
+            match plan_update(index, shelf, disk, only) {
+                ok(plan) => {
+                    steps = plan.0
+                    left = plan.1
+                },
+                err(p) => refused = some(p),
+            }
+        }
+        if let p = refused {
+            let level = if let PlanProblem.Newest(_, _) = p { Level.Info } else { Level.Error }
+            self.say(true, |loc| [plain_line(p.words(loc), level)])
+            return
+        }
+        if not left.is_empty() {
+            self.say(true, |loc| {
+                var out = List<StoreLine>()
+                for p in left { out.push(plain_line(p.words(loc), Level.Warn)) }
+                out
+            })
+        }
+        if steps.is_empty() {
+            if left.is_empty() { self.say(true, |loc| [plain_line(store_everything_new(loc))]) }
+            return
+        }
+        self.announce(steps, disk)
+        match fetched(source, index, steps) {
+            ok(downloads) => {
+                let with_binary = not self.staged_tag.is_empty()
+                _ = self.apply_plugins(downloads, with_binary, false, new_only: asked != none)
+            },
+            err(p) => self.say(true, |loc| [plain_line(not_in(loc, steps, asked != none, p.words(loc)), Level.Error)]),
+        }
+    }
+
+    // Says what `steps` bring before any of them is fetched: the plugins that weren't asked for,
+    // the capabilities each new one asks for and a new version asks for beside the installed
+    // one's, and what an owner has to allow before it runs.
+    fn announce(self, steps: List<Step>, disk: List<InstalledPlugin>) {
+        let settings = self.setup.plugin_settings.copy()
+        let file = path.join(self.setup.plugins_dir.copy(), String(CAPABILITIES_FILE))
+        // A file that can't be read stops every plugin from loading, and says so then.
+        let policy: Policy? = match Policy.load(file, settings.trusted.copy(), settings.budgets, strict: settings.require_trusted) {
+            ok(p) => some(p),
+            err(_) => none,
+        }
+        self.say(true, |loc| {
+            var out = List<StoreLine>()
+            for root in steps {
+                if root.release.id != root.root { continue }
+                var needed = Row {}
+                for s in steps {
+                    if s.root != root.root or s.release.id == s.root { continue }
+                    if not needed.is_empty() { needed.text(", ") }
+                    needed.add(names_row([s.copy()], false, loc))
+                }
+                if needed.is_empty() { continue }
+                var row = Row {}
+                row.fill(store_also_installing(loc, slot(1), release_name(root.release)), [needed])
+                out.push(row.done())
+            }
+            for s in steps {
+                let asks = release_asks_for(s.release)
+                var caps = List<String>()
+                for c in asks {
+                    var held = false
+                    for d in disk { held = held or (d.id == s.release.id and d.capabilities.contains(c.copy())) }
+                    if not held { caps.push(shown(c.copy())) }
+                }
+                let name = release_name(s.release)
+                let version = s.release.version.copy()
+                if not caps.is_empty() {
+                    let words = if s.from.is_empty() { store_asks_for(loc, name, version, caps.join(", ")) } else { store_asks_for_more(loc, name, version, caps.join(", ")) }
+                    out.push(plain_line(words, Level.Warn))
+                }
+                let p = policy else continue
+                let id = s.release.id.copy()
+                let targets = s.release.entry.get(String("targets")) ?? Json.Null
+                let runs_wasm = targets.get(String("plugin.wasm")) != none and (settings.wasm_all or settings.wasm_only.contains(id.copy()))
+                if settings.require_trusted and not p.is_trusted(id.copy()) and targets.get(plugin_target()) != none and not runs_wasm {
+                    out.push(plain_line(store_needs_trust(loc, id), Level.Warn))
+                    continue
+                }
+                let denied = p.decide(id.copy(), asks.copy()).denied
+                if not denied.is_empty() {
+                    out.push(plain_line(store_needs_grant(loc, id, shown(denied.join(", "))), Level.Warn))
+                }
+            }
+            out
+        })
+    }
+
+    // Puts `blobs` in after a backup. `with_binary` is for a Calcite build staged with them, which
+    // `/update rollback` then puts back too. Where they `restart` the server, that starts them.
+    // Otherwise the new ones wait for a restart, and the server reloads those that run.
+    fn apply_plugins(mut self, blobs: PluginDownloads, with_binary: bool, restart: bool, new_only: bool = false) -> bool {
         let paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
         match install_verified(paths, self.setup.backups_dir.copy(), blobs.files.copy(), not with_binary, new_only: new_only) {
             ok(installed) => {
-                let ids = installed.ids.join(", ")
-                self.log(Level.Info, if new_only { updater_plugin_installed(loc, ids, installed.snapshot) } else { updater_plugins_installed(loc, ids, installed.snapshot) })
+                if restart {
+                    self.log(Level.Info, updater_plugins_installed(self.setup.locale, installed.ids.join(", "), installed.snapshot))
+                    return true
+                }
+                var updated = List<String>()
+                var added = false
+                for s in blobs.steps {
+                    if s.from.is_empty() { added = true } else { updated.push(s.release.id.copy()) }
+                    if not self.fresh.contains(s.release.id.copy()) { self.fresh.push(s.release.id.copy()) }
+                }
+                self.send_names()
+                self.say(true, |loc| {
+                    var out = List<StoreLine>()
+                    if not updated.is_empty() {
+                        var row = Row {}
+                        row.fill(store_updated(loc, slot(1), installed.snapshot.copy()), [names_row(blobs.steps, true, loc)])
+                        out.push(row.done())
+                    }
+                    if added {
+                        var row = Row {}
+                        row.fill(store_installed(loc, slot(1), installed.snapshot.copy()), [names_row(blobs.steps, false, loc)])
+                        out.push(row.done())
+                        var next = Row {}
+                        next.fill(store_restart_to_start(loc, slot(1)), [names_row(blobs.steps, false, loc)], "yellow")
+                        next.button(loc, StoreButton.Restart, "/restart")
+                        out.push(next.done())
+                    }
+                    out
+                })
+                if not updated.is_empty() {
+                    self.out.send(UpdateEvent.PluginsUpdated { ids: updated, client: self.plugin_client })
+                }
                 return true
             },
             err(e) => {
-                self.log(Level.Error, updater_plugins_install_failed(loc, e.describe(loc)))
-                if let InstallProblem.Stuck(_, backup) = e {
-                    self.log(Level.Error, updater_plugins_recovery(loc, backup.copy()))
-                }
+                self.say(true, |loc| {
+                    var out: List<StoreLine> = [plain_line(not_in(loc, blobs.steps, new_only, e.describe(loc)), Level.Error)]
+                    if let InstallProblem.Stuck(_, backup) = e {
+                        out.push(plain_line(updater_plugins_recovery(loc, backup.copy()), Level.Error))
+                    }
+                    out
+                })
                 return false
             },
         }
     }
 
-    fn apply_plugins_only(mut self, blobs: PluginDownloads, new_only: bool = false) {
+    // `/plugin remove`. A plugin that runs goes on until a restart, and writes its data until
+    // then, so its data goes only once it doesn't.
+    fn take_out(mut self, id: String, data: bool, host: List<HostPlugin>) {
+        let named = shown(id.copy())
+        if id_problem(id.copy()) != none {
+            self.say(true, |loc| [plain_line(store_not_installed(loc, named.copy()), Level.Error)])
+            return
+        }
+        let (disk, _) = installed_plugins(self.setup.plugins_dir.copy())
+        var name = id.copy()
+        // Its own file may be one that can't be read.
+        var own_file = own_bundle(self.setup.plugins_dir.copy(), id.copy())
+        var needed_by = List<String>()
+        for d in disk {
+            if d.id == id {
+                name = shown(d.name.copy())
+                continue
+            }
+            if own_file == some(d.path.copy()) { own_file = none }
+            for need in d.depends {
+                if need.id == id and not need.soft { needed_by.push(d.id.copy()) }
+            }
+        }
+        let here = own_file != none or not files_of(disk, id.copy()).is_empty()
+        if here and not needed_by.is_empty() {
+            self.say(true, |loc| [plain_line(store_needed_by(loc, id.copy(), needed_by.join(", ")), Level.Error)])
+            return
+        }
+        let known = host_plugin(host, id.copy())
+        let runs = if let p = known { p.runs() } else { false }
+        // The server writes the data of a plugin it stopped for its faults too, until it stops.
+        let held = data and (if let p = known { p.state != PluginState.Refused } else { false })
+        let again = "/plugin remove {id} --data"
+        // Taken out already, and still loaded.
+        if not here and (runs or held) {
+            self.say(true, |loc| [plain_line(if data { store_data_waits(loc, id.copy(), again.copy()) } else { store_runs_on(loc, id.copy()) }, Level.Warn)])
+            return
+        }
+        let paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
+        match remove_plugin(paths, self.setup.backups_dir.copy(), id.copy(), data and not held, plugins_only: self.staged_tag.is_empty()) {
+            ok(done) => {
+                self.fresh.retain(|f| f != id)
+                self.send_names()
+                self.say(true, |loc| {
+                    let backup = done.snapshot.copy()
+                    let words = if not done.plugin { store_removed_data(loc, id.copy(), backup) } else if data and not held { store_removed_with_data(loc, name.copy(), backup) } else { store_removed(loc, name.copy(), backup) }
+                    var out: List<StoreLine> = [plain_line(words)]
+                    if let why = done.left { out.push(plain_line(why.describe(loc), Level.Warn)) }
+                    if runs or held {
+                        var row = Row {}
+                        row.text(if data { store_data_waits(loc, name.copy(), again.copy()) } else { store_runs_on(loc, name.copy()) }, "yellow")
+                        row.button(loc, StoreButton.Restart, "/restart")
+                        out.push(row.done())
+                    }
+                    out
+                })
+            },
+            err(RemoveProblem.NotThere) => self.say(true, |loc| [plain_line(store_not_installed(loc, id.copy()), Level.Error)]),
+            err(p) => self.say(true, |loc| {
+                var out: List<StoreLine> = [plain_line(store_remove_failed(loc, id.copy(), p.describe(loc)), Level.Error)]
+                if let RemoveProblem.Stuck(_, backup) = p {
+                    out.push(plain_line(updater_plugins_recovery(loc, backup.copy()), Level.Error))
+                }
+                out
+            }),
+        }
+    }
+
+    // `/plugin rollback confirm`: the plugins and their data go back at a cold restart, which it
+    // asks for, as a hot restart's old process could take the server back and run on with the
+    // folders swapped (D2312). The program stays as it is.
+    fn roll_plugins_back(mut self) {
+        match mark_restore(self.setup.backups_dir.copy()) {
+            ok(some(from)) => {
+                self.say(true, |loc| [plain_line(updater_plugins_rollback_marked(loc, from.copy()))])
+                self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: String("previous"), commit: String(), with_binary: false, client: self.plugin_client })
+            },
+            ok(none) => self.say(true, |loc| [plain_line(store_no_rollback(loc))]),
+            err(e) => self.say(true, |loc| [plain_line(updater_plugins_rollback_failed(loc, e.describe(loc)), Level.Error)]),
+        }
+    }
+
+    // Plugin updates `/update --plugins` found with no new Calcite build. A build staged earlier
+    // that waits for its restart starts with them. Without one nothing restarts.
+    fn apply_plugins_only(mut self, blobs: PluginDownloads) {
         let with_binary = not self.staged_tag.is_empty()
-        if self.apply_plugins(blobs, with_binary, new_only: new_only) {
-            let tag = if with_binary { self.staged_tag.copy() } else if self.setup.current_tag.is_empty() { String("plugins") } else { self.setup.current_tag.copy() }
-            let commit = if with_binary { self.staged_commit.copy() } else { self.setup.current_commit.copy() }
-            self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: tag, commit: commit, with_binary: with_binary, client: self.plugin_client })
+        if self.apply_plugins(blobs, with_binary, with_binary) and with_binary {
+            self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: self.staged_tag.copy(), commit: self.staged_commit.copy(), with_binary: true, client: self.plugin_client })
         }
     }
 
@@ -1944,6 +2234,10 @@ impl UpdaterWorker {
         let loc = self.setup.locale
         var blobs = PluginDownloads {}
         if include_plugins {
+            if restore_pending(self.setup.backups_dir.copy()) {
+                self.log(Level.Error, store_rollback_waiting(loc))
+                return
+            }
             match self.plugin_downloads() {
                 ok(found) => blobs = found,
                 err(why) => {
@@ -2019,7 +2313,7 @@ impl UpdaterWorker {
         let plugins = not blobs.files.is_empty()
         match download_verify_and_swap(self.setup.release_base.copy(), chosen_tag.copy(), self.setup.target.copy(), self.setup.exe_path.copy()) {
             ok(swapped) => {
-                if plugins and not self.apply_plugins(blobs, true) {
+                if plugins and not self.apply_plugins(blobs, true, true) {
                     match rollback_binary(self.setup.exe_path.copy(), past_undone: true) {
                         ok(why) => {
                             self.staged_tag = String()
@@ -2035,6 +2329,7 @@ impl UpdaterWorker {
                 }
                 self.staged_tag = chosen_tag.copy()
                 self.staged_commit = chosen_commit.copy()
+                if not plugins { self.build_alone() }
                 self.log(Level.Info, updater_staged(loc, chosen_tag.copy(), swapped.prev.copy()))
                 self.log_library(chosen_tag.copy(), swapped.library, swapped.unsettled.copy())
                 if plugins {
@@ -2176,6 +2471,7 @@ impl UpdaterWorker {
         }
         match finish_upgrade(verified.take(), self.setup.release_base.copy(), line.tag.copy(), self.setup.target.copy(), self.setup.exe_path.copy()) {
             ok(swapped) => {
+                self.build_alone()
                 self.log(Level.Info, updater_staged_upgrade(loc, line.version.copy(), line.tag.copy(), swapped.prev.copy()))
                 self.log_library(line.tag.copy(), swapped.library, swapped.unsettled.copy())
                 let reason = upgrade_rejoin(loc, line.version.copy())
@@ -2185,7 +2481,14 @@ impl UpdaterWorker {
         }
     }
 
-    // The binary goes back as before. Where the last plugin update left a rollback point, the
+    // A build went in and no plugins with it, so `/update rollback` is the build's from now on.
+    fn build_alone(self) {
+        if let err(e) = note_build(self.setup.backups_dir.copy()) {
+            self.log(Level.Warn, e.describe(self.setup.locale))
+        }
+    }
+
+    // The binary goes back as before. Where a plugin change since the last build left a point, the
     // plugins and their data go back too, at the restart's boot, before any plugin loads: the
     // record of that goes first, and is taken back if the binary's rollback fails.
     fn handle_rollback(mut self) {
@@ -2209,7 +2512,7 @@ impl UpdaterWorker {
             self.log(Level.Info, updater_rollback_undone(loc))
         }
         var plugins_from: String? = none
-        if rollback_point(backups.copy()) != none {
+        if update_rollback_point(backups.copy()) != none {
             match mark_restore(backups.copy()) {
                 ok(from) => plugins_from = from,
                 err(e) => {
@@ -2256,20 +2559,25 @@ impl UpdaterWorker {
         }
     }
 
+    // Whether the build this process put in still waits for its restart. The server's loop puts
+    // the program from before it back where it didn't start.
+    fn build_waits(self) -> bool {
+        if self.staged_tag.is_empty() { return false }
+        let ok(now) = metadata(self.setup.exe_path.copy()) else return true
+        let ok(before) = metadata(prev_binary_path(self.setup.exe_path.copy())) else return true
+        return now.size != before.size or now.modified.unix_ms != before.modified.unix_ms
+    }
+
     fn change(mut self, msg: UpdateMsg, auto: bool) {
         if self.permit.next() == none {
             if not auto { self.log(Level.Warn, updater_restart_busy(self.setup.locale)) }
             return
         }
+        if let err(e) = note_newer_build(self.setup.backups_dir.copy(), self.setup.exe_path.copy()) {
+            self.log(Level.Warn, e.describe(self.setup.locale))
+        }
         match msg {
-            UpdateMsg.InstallPlugin(wanted, client) => {
-                self.plugin_client = client
-                match self.requested_plugin(wanted) {
-                    ok(blobs) => self.apply_plugins_only(blobs, new_only: true),
-                    err(e) => self.log(Level.Error, e),
-                }
-                self.plugin_client = 0
-            },
+            UpdateMsg.Plugins(ask, host, _) => self.change_plugins(ask, host),
             UpdateMsg.ApplyUpdate { tag, include_plugins, force } => self.handle_apply_update(tag, include_plugins, force, auto),
             UpdateMsg.ApplyUpgrade { target_version, backup, include_plugins, force } => self.handle_apply_upgrade(target_version, backup, include_plugins, force),
             UpdateMsg.Rollback => self.handle_rollback(),
@@ -2285,6 +2593,26 @@ impl UpdaterWorker {
             self.handle_check_update(true)
         }
     }
+}
+
+// Why `steps` didn't go in: an install, named by the plugin that was asked for, or an update.
+fn not_in(loc: Locale, steps: List<Step>, install: bool, why: String) -> String {
+    return if install { store_install_failed(loc, release_name(steps[0].release), why) } else { updater_plugins_install_failed(loc, why) }
+}
+
+// Downloads the release of each of `steps` into a temporary folder, each checked against the
+// signed index. Where one can't be had, all of them are dropped.
+fn fetched(source: Source, index: Index, steps: List<Step>) -> PluginDownloads ! FetchProblem {
+    var downloads = PluginDownloads { steps: steps.copy() }
+    downloads.dir = match temp_dir() {
+        ok(dir) => dir,
+        err(e) => fail FetchProblem.Unreachable(String("temp"), "{e}"),
+    }
+    for s in steps {
+        let part = path.join(downloads.dir.copy(), "{s.release.sha256}.part")
+        downloads.files.push(try stage_plugin_release(source, index, s.release.copy(), part))
+    }
+    return downloads
 }
 
 impl Task for UpdaterWorker {
@@ -2346,10 +2674,14 @@ impl UpdaterWorker {
             UpdateMsg.SetLocale(loc) => self.setup.locale = loc,
             UpdateMsg.CheckUpdate => self.handle_check_update(false),
             UpdateMsg.CheckUpgrade => self.handle_check_upgrade(),
-            UpdateMsg.SearchPlugins(query, client) => {
-                self.plugin_client = client
-                if let err(e) = self.search_plugins(query) { self.log(Level.Error, e) }
-                self.plugin_client = 0
+            UpdateMsg.Plugins(ask, host, loc) => {
+                if self.plugin_client != 0 { self.client_locale = some(loc) }
+                if ask.changes() {
+                    self.change(UpdateMsg.Plugins(ask, host, loc), false)
+                } else {
+                    self.show_plugins(ask, host)
+                }
+                self.client_locale = none
             },
             UpdateMsg.RememberStaged { tag, commit } => {
                 self.staged_tag = tag

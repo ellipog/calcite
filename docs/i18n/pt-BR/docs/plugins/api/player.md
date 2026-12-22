@@ -960,7 +960,7 @@ Leia até 32 observações recentes de um jogador conectado nesta região. Um pa
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 249 | 1.8 | region | `mining_observer` | `core` | independente da versão do protocolo |
+| 253 | 1.9 | region | `mining_observer` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
@@ -979,7 +979,7 @@ Leia as configurações ativas de visibilidade de minérios sem revelar sementes
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 250 | 1.8 | global, region | `mining_observer` | `core` | independente da versão do protocolo |
+| 254 | 1.9 | global, region | `mining_observer` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -993,7 +993,7 @@ Leia os contadores agregados de visibilidade de minérios sem identidades nem po
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 251 | 1.8 | global, region | `mining_observer` | `core` | independente da versão do protocolo |
+| 255 | 1.9 | global, region | `mining_observer` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1007,7 +1007,7 @@ Lê o perfil de visibilidade e as restrições disponíveis na região.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 252 | 1.8 | region | `visibility_control` | `core` | independente da versão do protocolo |
+| 256 | 1.9 | region | `visibility_control` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1025,7 +1025,7 @@ Solicita um perfil mais restrito. Só o titular pode renovar ou remover. O míni
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 253 | 1.8 | region | `visibility_control` | `core` | independente da versão do protocolo |
+| 257 | 1.9 | region | `visibility_control` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
