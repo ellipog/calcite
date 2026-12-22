@@ -54,7 +54,7 @@ export function SiteHeader() {
 						</Link>
 					))}
 					<div className="ml-2 flex items-center gap-2">
-						<LangSwitcher />
+						<LangSwitcher compact />
 						<a href={SITE.github} className="group flex items-center gap-1.5 rule px-3 py-2 font-mono text-[13px] leading-none hover:bg-ink hover:text-paper hover:[border-style:solid]">
 							GitHub <span aria-hidden>↗</span>
 						</a>
@@ -88,7 +88,9 @@ export function SiteHeader() {
 						<a href={SITE.github} className="flex items-center justify-between rule-b py-4 font-display text-[28px] leading-none font-bold tracking-tight">
 							GitHub <span className="font-mono text-base font-normal">↗</span>
 						</a>
-						<LangSwitcher variant="row" />
+						<div className="py-4">
+							<LangSwitcher />
+						</div>
 					</div>
 				</nav>
 			)}

@@ -117,6 +117,10 @@ export const CLIENT_ZH: ClientDict = {
 		menu: '菜单',
 		close: '关闭',
 		language: '语言',
+		chooseLanguage: '选择语言',
+		suggestedLanguage: '推荐',
+		searchLanguages: '搜索语言',
+		noLanguages: '没有匹配的语言',
 	},
 	code: {
 		copy: '复制',

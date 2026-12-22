@@ -117,6 +117,10 @@ export const CLIENT_NB: ClientDict = {
 		menu: 'meny',
 		close: 'lukk',
 		language: 'Språk',
+		chooseLanguage: 'Velg språk',
+		suggestedLanguage: 'Foreslått',
+		searchLanguages: 'Søk etter språk',
+		noLanguages: 'Ingen språk samsvarer med søket',
 	},
 	code: {
 		copy: 'kopier',

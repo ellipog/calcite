@@ -117,6 +117,10 @@ export const CLIENT_ES: ClientDict = {
 		menu: 'menú',
 		close: 'cerrar',
 		language: 'Idioma',
+		chooseLanguage: 'Elegir idioma',
+		suggestedLanguage: 'Sugerido',
+		searchLanguages: 'Buscar idiomas',
+		noLanguages: 'No se encontraron idiomas',
 	},
 	code: {
 		copy: 'copiar',

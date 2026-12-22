@@ -3,6 +3,7 @@ import { Bricolage_Grotesque, DM_Mono } from 'next/font/google';
 import { notFound } from 'next/navigation';
 import { LocaleProvider } from '@/components/locale-provider';
 import { SiteFooter } from '@/components/site/footer';
+import { LanguagePicker } from '@/components/site/lang-switcher';
 import { SiteHeader } from '@/components/site/header';
 import { FocusRing } from '@/components/ui/focus-ring';
 import { MarchWatch } from '@/components/ui/march-watch';
@@ -46,6 +47,8 @@ export default async function LocaleLayout({ children, params }: { children: Rea
 	if (!isLocale(locale)) notFound();
 	const serverDict = getServerDict(locale);
 	const clientDict = getClientDict(locale);
+	// Share only the short preview sentences across languages, not the server dictionaries.
+	const previews = LOCALES.map((id) => ({ id, blurb: getServerDict(id).footer.blurb }));
 	return (
 		<html lang={HTML_LANG[locale]} className={`${bricolage.variable} ${dmMono.variable}`}>
 			<body>
@@ -54,9 +57,11 @@ export default async function LocaleLayout({ children, params }: { children: Rea
 						<a href="#main" className="sr-only z-50 bg-ink px-4 py-3 font-mono text-sm text-paper focus:not-sr-only focus:fixed focus:top-2 focus:left-2">
 							{serverDict.site.skipToPage}
 						</a>
-						<SiteHeader />
-						<main id="main">{children}</main>
-						<SiteFooter locale={locale} />
+						<LanguagePicker previews={previews}>
+							<SiteHeader />
+							<main id="main">{children}</main>
+							<SiteFooter locale={locale} />
+						</LanguagePicker>
 					</Toaster>
 					<FocusRing />
 					<MarchWatch />
