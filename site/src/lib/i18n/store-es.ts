@@ -397,6 +397,7 @@ export const STORE_ES: StoreDict = {
 			commands: 'Comandos',
 			trailer: 'Vídeo',
 			authors: 'Autores originales',
+			maintainers: 'Mantenedores del port',
 			description: 'Descripción',
 		},
 		problems: {
@@ -407,6 +408,7 @@ export const STORE_ES: StoreDict = {
 			tags: 'Como máximo {n} etiquetas',
 			commands: 'Como máximo {n} comandos',
 			link: '{field} debe ser un enlace https:// a una página, sin ? ni #',
+			license: '{field} debe ser una expresión SPDX, como MIT o Apache-2.0 OR MIT',
 			hidden: '{field} tiene un carácter oculto, como el de algunos emojis',
 		},
 		chooseCategory: 'Elegir categoría',
