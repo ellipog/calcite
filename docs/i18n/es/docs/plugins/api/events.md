@@ -377,7 +377,7 @@ Se eliminó una entidad por muerte, descarte o desaparición. El servidor aún n
 
 ## entity_damage
 
-Una entidad está a punto de recibir daño. El servidor aún no dispara este evento.
+Un jugador o una criatura está a punto de recibir daño. Si lo cancelas, es como si el golpe nunca hubiera llegado.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -388,8 +388,8 @@ Una entidad está a punto de recibir daño. El servidor aún no dispara este eve
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | El tipo de daño. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | La entidad atacante, si la hay. Opcional. |
-| `amount` | `f32` | sí | El daño antes de aplicar la armadura. |
-| `knockback` | `f64` | sí | La intensidad del empuje. |
+| `amount` | `f32` | sí | El daño antes del escudo y la armadura. Durante el enfriamiento de daño es solo lo que supera al golpe anterior. Finito y como mínimo 0. |
+| `knockback` | `f64` | sí | La intensidad del empujón que acompaña al daño. Finita y como mínimo 0. |
 
 ## entity_death
 
@@ -412,7 +412,7 @@ Murió una criatura.
 
 ## entity_heal
 
-Un jugador está a punto de recuperar salud. Las demás entidades aún no lo disparan.
+Un jugador o una criatura está a punto de recuperar salud.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
