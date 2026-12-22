@@ -1,0 +1,184 @@
+module jrt.object
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BOOLEAN, DOUBLE, FLOAT, INTEGER, LONG}
+import jrt.data.{Data}
+import jrt.table.{Table}
+import jrt.vm.{Vm}
+
+// `java.lang.Object`, and what the rest of the library uses to compare, print, box and look up any
+// object, whether its class is the library's or the plugin's.
+
+//@ java/lang/Object.<init>()V
+pub fn init(_this: Ref) {
+}
+
+//@ java/lang/Object.hashCode()I
+pub fn identity_hash(this: Ref) -> i32 {
+    // Java's is random. This one is spread out, never 0, and the same in every run.
+    return (i32.wrap(this.id) * -1640531527) >>> 4 | 1
+}
+
+//@ java/lang/Object.equals(Ljava/lang/Object;)Z
+pub fn is_same(this: Ref, other: Ref) -> bool {
+    return this == other
+}
+
+//@ java/lang/Object.toString()Ljava/lang/String;
+pub fn describe(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = vm.class_name(try vm.class_of(this))
+    let hash = try hash_of(mut vm, this)
+    return vm.new_text("{name}@{u32.wrap(hash):x}")
+}
+
+//@ java/lang/Object.getClass()Ljava/lang/Class;
+pub fn get_class(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = try vm.class_of(this)
+    return vm.class_object(class)
+}
+
+/// `Objects.hashCode(o)`: 0 for null, or what its class says.
+pub fn hash_of(vm: mut Vm, o: Ref) -> i32 ! Thrown {
+    if o == NULL {
+        return 0
+    }
+    return try (vm.hooks.hash_code)(mut vm, o)
+}
+
+/// `Objects.equals(a, b)`.
+pub fn same(vm: mut Vm, a: Ref, b: Ref) -> bool ! Thrown {
+    if a == b {
+        return true
+    }
+    if a == NULL or b == NULL {
+        return false
+    }
+    return (try (vm.hooks.equals)(mut vm, a, b)) != 0
+}
+
+/// `String.valueOf(o)` as Calx text. A `toString` that gives null is `null`, as Java joins it.
+pub fn text_of(vm: mut Vm, o: Ref) -> String ! Thrown {
+    if o == NULL {
+        return "null"
+    }
+    let shown = try (vm.hooks.to_string)(mut vm, o)
+    return if shown == NULL { "null" } else { try vm.text(shown) }
+}
+
+// Boxes. Each keeps its value in its first number.
+
+pub fn box_int(vm: mut Vm, v: i32) -> Ref {
+    let o = vm.new_object(INTEGER)
+    vm.put_i(o, 0, v)
+    return o
+}
+
+pub fn box_long(vm: mut Vm, v: i64) -> Ref {
+    let o = vm.new_object(LONG)
+    vm.put_l(o, 0, v)
+    return o
+}
+
+pub fn box_float(vm: mut Vm, v: f32) -> Ref {
+    let o = vm.new_object(FLOAT)
+    vm.put_f(o, 0, v)
+    return o
+}
+
+pub fn box_double(vm: mut Vm, v: f64) -> Ref {
+    let o = vm.new_object(DOUBLE)
+    vm.put_d(o, 0, v)
+    return o
+}
+
+pub fn box_bool(vm: mut Vm, v: bool) -> Ref {
+    let o = vm.new_object(BOOLEAN)
+    vm.put_i(o, 0, if v { 1 } else { 0 })
+    return o
+}
+
+// Hash tables, for any class whose payload is a `Data.Table`.
+
+pub fn new_table(vm: mut Vm, class: i32, linked: bool) -> Ref {
+    return vm.new_with(class, Data.Table(Table.new(linked, -1)))
+}
+
+/// The place of `key` in the table `o` holds, or -1.
+pub fn find_key(vm: mut Vm, o: Ref, key: Ref) -> i32 ! Thrown {
+    let hash = try hash_of(mut vm, key)
+    let at = usize(o.id)
+    var node = -1
+    if let Table(t) = vm.objects[at].data {
+        node = t.first(hash)
+    }
+    while node >= 0 {
+        var there = NULL
+        if let Table(t) = vm.objects[at].data {
+            there = t.key(node)
+        }
+        if try same(mut vm, key, there) {
+            return node
+        }
+        if let Table(t) = vm.objects[at].data {
+            node = t.next_same(node)
+        }
+    }
+    return -1
+}
+
+/// `Map.get`: the value, or null.
+pub fn table_get(vm: mut Vm, o: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(o)
+    let node = try find_key(mut vm, o, key)
+    if node >= 0 {
+        if let Table(t) = vm.objects[usize(o.id)].data {
+            return t.value(node)
+        }
+    }
+    return NULL
+}
+
+/// `Map.put`: the value it had before, or null.
+pub fn table_put(vm: mut Vm, o: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
+    try vm.not_null(o)
+    let node = try find_key(mut vm, o, key)
+    let hash = try hash_of(mut vm, key)
+    var before = NULL
+    if let Table(t) = mut vm.objects[usize(o.id)].data {
+        if node >= 0 {
+            before = t.value(node)
+            t.set_value(node, value)
+        } else {
+            _ = t.insert(hash, key, value, false)
+        }
+    }
+    return before
+}
+
+/// `Map.remove`: the value it had, or null.
+pub fn table_remove(vm: mut Vm, o: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(o)
+    let node = try find_key(mut vm, o, key)
+    var before = NULL
+    if node >= 0 {
+        if let Table(t) = mut vm.objects[usize(o.id)].data {
+            before = t.value(node)
+            t.remove(node)
+        }
+    }
+    return before
+}
+
+/// Every key and value in the order Java goes over them.
+pub fn table_entries(vm: Vm, o: Ref) -> List<(Ref, Ref)> ! Thrown {
+    try vm.not_null(o)
+    var out: List<(Ref, Ref)> = []
+    if let Table(t) = vm.objects[usize(o.id)].data {
+        var node = t.start()
+        while node >= 0 {
+            out.push((t.key(node), t.value(node)))
+            node = t.following(node)
+        }
+    }
+    return out
+}

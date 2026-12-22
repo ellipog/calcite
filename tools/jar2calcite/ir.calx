@@ -1,0 +1,826 @@
+module tools.jar2calcite.ir
+
+import tools.jar2calcite.bytecode.{ACONST_NULL, ALOAD, ANEWARRAY, ARRAYLENGTH, ASTORE, ATHROW, CHECKCAST, DCMPG, DCONST, DUP, DUP2_X1, DUP2_X2, DUP_X1, DUP_X2, FCONST, GETFIELD, GETSTATIC, GOTO, I2L, I2S, IADD, IALOAD, IASTORE, ICONST, IFEQ, IFNONNULL, IFNULL, IF_ACMPNE, IF_ICMPEQ, IINC, ILOAD, INEG, INSTANCEOF, INVOKEDYNAMIC, INVOKEINTERFACE, INVOKESPECIAL, INVOKESTATIC, INVOKEVIRTUAL, IRETURN, ISHL, ISTORE, Ins, LCMP, LCONST, LDC, LOOKUPSWITCH, LXOR, MONITORENTER, MONITOREXIT, MULTIANEWARRAY, NEW, NEWARRAY, POP, POP2, PUTFIELD, PUTSTATIC, RETURN, SALOAD, SASTORE, SWAP, TABLESWITCH, decode, jumps, leaves}
+import tools.jar2calcite.classfile.{ClassFile, Code, Member, Method, Signature, signature}
+
+// Turns a method's stack instructions into blocks of statements over named values. It only reads
+// the method and its class: which method a call reaches is worked out later, from the names here.
+
+/// What Java's virtual machine keeps in one local or stack place. A `boolean`, `byte`, `char` and
+/// `short` are an `I`.
+pub enum Kind { I, L, F, D, R }
+
+pub enum Val {
+    Temp(i32, Kind)
+    Local(i32, Kind)
+    /// What the stack holds at this depth where one block goes on to another.
+    Slot(i32, Kind)
+    Int(i32)
+    Long(i64)
+    Float(f32)
+    Double(f64)
+    /// A string constant, by its place in `Body.texts`.
+    Text(i32)
+    Null
+    /// The exception a handler is given.
+    Caught
+}
+
+pub enum CallKind { Virtual, Special, Static, Interface }
+
+/// What `LambdaMetafactory` is asked to make.
+pub struct Lambda {
+    pub interface_name: String
+    pub method: String
+    /// The method's type in the interface, and the one this use of it has.
+    pub erased: String
+    pub exact: String
+    /// The types of what it captures.
+    pub captures: List<String>
+    /// How it calls its target: a method handle's kind, 5 to 9.
+    pub handle: u8
+    pub target: Member
+}
+
+pub enum Op {
+    Copy(Val)
+    SetLocal(i32, Val)
+    SetSlot(i32, Val)
+    /// An arithmetic, bitwise or shift instruction, from `IADD` to `LXOR` but negation.
+    Binary(u8, Val, Val)
+    Negate(Val)
+    /// A conversion, from `I2L` to `I2S`.
+    Convert(u8, Val)
+    /// `LCMP` to `DCMPG`.
+    Compare(u8, Val, Val)
+    GetField(Member, Val)
+    PutField(Member, Val, Val)
+    GetStatic(Member)
+    PutStatic(Member, Val)
+    New(String)
+    /// An array of this element type.
+    NewArray(String, Val)
+    NewMulti(String, List<Val>)
+    Length(Val)
+    /// `IALOAD` to `SALOAD`, with the array and the index.
+    Load(u8, Val, Val)
+    /// `IASTORE` to `SASTORE`, with the array, the index and the value.
+    Store(u8, Val, Val, Val)
+    Cast(String, Val)
+    IsA(String, Val)
+    ClassOf(String)
+    Call(CallKind, Member, List<Val>)
+    /// The text with `\u{1}` for each value, the constants it takes for `\u{2}`, and the values' types.
+    Concat(String, List<String>, List<Val>, List<String>)
+    MakeLambda(Lambda, List<Val>)
+    /// A record's `toString`, `hashCode` or `equals`, with its class, its fields and the values.
+    RecordMethod(String, String, List<Member>, List<Val>)
+    NullCheck(Val)
+    /// Something the converter can't do yet.
+    Unsupported(String)
+}
+
+pub struct Stmt {
+    /// The temporary it sets, or -1.
+    pub dst: i32
+    pub kind: Kind
+    pub op: Op
+    /// Where an exception goes, by its place in `Body.landings`, or -1 for out of the method.
+    pub landing: i32
+}
+
+pub enum End {
+    Goto(i32)
+    /// `IFEQ` to `IF_ACMPNE`, or `IFNULL` and `IFNONNULL`, with both sides and the two blocks.
+    If(u8, Val, Val, i32, i32)
+    Switch(Val, List<(i32, i32)>, i32)
+    Return(Val?)
+    Throw(Val, i32)
+}
+
+pub struct Block {
+    pub stmts: List<Stmt>
+    pub end: End
+}
+
+/// The handlers around a place that can throw, in the order Java tries them, each with the block
+/// it goes to.
+pub struct Landing {
+    pub tries: List<(String?, i32)>
+}
+
+pub struct Body {
+    pub blocks: List<Block>
+    pub landings: List<Landing>
+    pub texts: List<String>
+    /// How many temporaries there are, and how often each is read.
+    pub uses: List<i32>
+    /// The locals the method sets, each with its kind.
+    pub locals: List<(i32, Kind)>
+    pub slots: List<(i32, Kind)>
+    /// The locals its parameters are in, each with its kind.
+    pub params: List<(i32, Kind)>
+}
+
+pub fn kind_of(desc: String) -> Kind {
+    return match desc.byte_at(0) {
+        b'J' => Kind.L,
+        b'F' => Kind.F,
+        b'D' => Kind.D,
+        b'L' | b'[' => Kind.R,
+        _ => Kind.I,
+    }
+}
+
+pub fn val_kind(v: Val) -> Kind {
+    return match v {
+        Temp(_, k) => k,
+        Local(_, k) => k,
+        Slot(_, k) => k,
+        Int(_) => Kind.I,
+        Long(_) => Kind.L,
+        Float(_) => Kind.F,
+        Double(_) => Kind.D,
+        Text(_) | Null | Caught => Kind.R,
+    }
+}
+
+fn is_wide(k: Kind) -> bool {
+    return k == Kind.L or k == Kind.D
+}
+
+struct Builder {
+    class: ClassFile
+    code: List<Ins>
+    handlers: List<(i32, i32, i32, String?)>
+    /// The block that starts at each offset that starts one.
+    starts: Map<i32, i32>
+    /// Each block's stack as it starts, once something goes to it.
+    entry: List<List<Kind>?>
+    pending: List<i32>
+    body: Body
+    stack: List<Val>
+    stmts: List<Stmt>
+    /// The landing for each instruction being translated.
+    landing: i32 = -1
+}
+
+/// `m` as blocks, or what stops it.
+pub fn translate(class: ClassFile, m: Method) -> Body ! String {
+    let code = match m.code {
+        some(c) => c.copy(),
+        none => fail "it has no code",
+    }
+    return try translate_code(class, m, code)
+}
+
+fn translate_code(class: ClassFile, m: Method, code: Code) -> Body ! String {
+    let sig: Signature = try signature(m.desc)
+    var params: List<(i32, Kind)> = []
+    var at = 0
+    if not m.is_static() {
+        params.push((0, Kind.R))
+        at = 1
+    }
+    for p in sig.params {
+        let k = kind_of(p)
+        params.push((at, k))
+        at += if is_wide(k) { 2 } else { 1 }
+    }
+    var b = Builder {
+        class: class.copy(),
+        code: try decode(code.bytes),
+        handlers: [],
+        starts: Map(),
+        entry: [],
+        pending: [],
+        body: Body { blocks: [], landings: [], texts: [], uses: [], locals: [], slots: [], params: params },
+        stack: [],
+        stmts: [],
+    }
+    for h in code.handlers {
+        b.handlers.push((h.start, h.end, h.target, h.catches.copy()))
+    }
+    try b.find_blocks()
+    b.reach(0, [])
+    while let next = b.pending.pop() {
+        try b.translate_block(next)
+    }
+    b.body.drop_unread()
+    return b.body
+}
+
+impl Builder {
+    fn find_blocks(mut self) ! String {
+        var leaders = SortedMap<i32, bool>()
+        leaders.insert(0, true)
+        var offsets = Set<i32>()
+        for i in self.code {
+            offsets.insert(i.at)
+            if jumps(i.op) {
+                leaders.insert(i.a, true)
+                for c in i.cases {
+                    leaders.insert(c.1, true)
+                }
+            }
+            if leaves(i.op) or jumps(i.op) {
+                leaders.insert(i.next, true)
+            }
+        }
+        for h in self.handlers {
+            leaders.insert(h.2, true)
+        }
+        for (at, _) in leaders {
+            if offsets.contains(at) {
+                self.starts.insert(at, i32.wrap(self.entry.len()))
+                self.entry.push(none)
+                self.body.blocks.push(Block { stmts: [], end: End.Goto(-1) })
+            }
+        }
+        if self.entry.is_empty() {
+            fail "it has no instructions"
+        }
+    }
+
+    fn block_at(self, at: i32) -> i32 ! String {
+        let i = self.starts.get(at) else fail "it jumps to {at}, which isn't an instruction"
+        return i
+    }
+
+    // Says `block` starts with `stack`, and queues it the first time.
+    fn reach(mut self, block: i32, stack: List<Kind>) {
+        let i = usize.wrap(block)
+        if self.entry[i] == none {
+            self.entry[i] = some(stack.copy())
+            self.pending.push(block)
+        }
+    }
+
+    fn temp(mut self) -> i32 {
+        self.body.uses.push(0)
+        return i32.wrap(self.body.uses.len()) - 1
+    }
+
+    fn emit(mut self, op: own Op) {
+        self.stmts.push(Stmt { dst: -1, kind: Kind.I, op: op, landing: self.landing })
+    }
+
+    // Adds a statement whose value goes on the stack.
+    fn give(mut self, kind: Kind, op: own Op) {
+        let t = self.temp()
+        self.stmts.push(Stmt { dst: t, kind: kind, op: op, landing: self.landing })
+        self.stack.push(Val.Temp(t, kind))
+    }
+
+    fn pop(mut self) -> Val ! String {
+        let v = self.stack.pop() else fail "it takes from an empty stack"
+        return v
+    }
+
+    fn pop_many(mut self, n: usize) -> List<Val> ! String {
+        if n > self.stack.len() {
+            fail "it takes from an empty stack"
+        }
+        let from = self.stack.len() - n
+        let out = self.stack[from..]
+        self.stack.truncate(from)
+        return out
+    }
+
+    // Takes one place, or two halves of one value, as `dup2` and its kind count them.
+    fn pop_pair(mut self) -> List<Val> ! String {
+        let top = try self.pop()
+        if is_wide(val_kind(top)) {
+            return [top]
+        }
+        let under = try self.pop()
+        return [under, top]
+    }
+
+    fn set_local(mut self, n: i32, v: Val) {
+        let kind = val_kind(v)
+        // What's on the stack keeps the value the local had.
+        for i in 0..self.stack.len() {
+            if let Local(k, old) = self.stack[i] {
+                if k == n {
+                    let t = self.temp()
+                    self.stmts.push(Stmt { dst: t, kind: old, op: Op.Copy(self.stack[i]), landing: -1 })
+                    self.stack[i] = Val.Temp(t, old)
+                }
+            }
+        }
+        if not self.body.locals.contains((n, kind)) {
+            self.body.locals.push((n, kind))
+        }
+        self.emit(Op.SetLocal(n, v))
+    }
+
+    fn text(mut self, s: String) -> Val {
+        let i = self.body.texts.position(|t| t == s) ?? self.body.texts.len()
+        if i == self.body.texts.len() {
+            self.body.texts.push(s.copy())
+        }
+        return Val.Text(i32.wrap(i))
+    }
+
+    fn landing_at(mut self, at: i32) -> i32 ! String {
+        var tries: List<(String?, i32)> = []
+        for h in self.handlers {
+            if at >= h.0 and at < h.1 {
+                tries.push((h.3.copy(), try self.block_at(h.2)))
+                if h.3 == none {
+                    break
+                }
+            }
+        }
+        if tries.is_empty() {
+            return -1
+        }
+        for t in tries {
+            self.reach(t.1, [Kind.R])
+        }
+        let known = self.body.landings.position(|l| l.tries == tries)
+        if let i = known {
+            return i32.wrap(i)
+        }
+        self.body.landings.push(Landing { tries: tries })
+        return i32.wrap(self.body.landings.len()) - 1
+    }
+
+    // Leaves the stack where the next block looks for it.
+    fn leave_stack(mut self) -> List<Kind> {
+        var kinds: List<Kind> = []
+        for i in 0..self.stack.len() {
+            let v = self.stack[i]
+            let k = val_kind(v)
+            let n = i32.wrap(i)
+            kinds.push(k)
+            if not self.body.slots.contains((n, k)) {
+                self.body.slots.push((n, k))
+            }
+            self.stmts.push(Stmt { dst: -1, kind: k, op: Op.SetSlot(n, v), landing: -1 })
+        }
+        return kinds
+    }
+
+    fn translate_block(mut self, block: i32) ! String {
+        let kinds: List<Kind> = self.entry[usize.wrap(block)].copy() ?? []
+        let from = self.first_instruction(block)
+        let handler = self.handlers.any(|h| h.2 == self.code[from].at)
+        self.stack.clear()
+        self.stmts.clear()
+        if handler and kinds.len() == 1 {
+            self.give(Kind.R, Op.Copy(Val.Caught))
+        } else {
+            for (i, k) in kinds.enumerate() {
+                self.give(k, Op.Copy(Val.Slot(i32.wrap(i), k)))
+            }
+        }
+        var i = from
+        let end = loop {
+            if i >= self.code.len() {
+                fail "it runs past its end"
+            }
+            let ins = self.code[i].copy()
+            self.landing = try self.landing_at(ins.at)
+            if let done = try self.step(ins) {
+                break done
+            }
+            i += 1
+            if i < self.code.len() and self.starts.contains(self.code[i].at) {
+                let next = try self.block_at(self.code[i].at)
+                let left = self.leave_stack()
+                self.reach(next, left)
+                break End.Goto(next)
+            }
+        }
+        self.body.blocks[usize.wrap(block)] = Block { stmts: self.stmts.copy(), end: end }
+    }
+
+    fn first_instruction(self, block: i32) -> usize {
+        return self.code.position(|c| self.starts.get(c.at) == some(block)) ?? 0
+    }
+
+    // One instruction. Gives how the block ends if it ends here.
+    fn step(mut self, i: Ins) -> End? ! String {
+        let op = i.op
+        match op {
+            0 => {},
+            ACONST_NULL => self.stack.push(Val.Null),
+            ICONST => self.stack.push(Val.Int(i.a)),
+            LCONST => self.stack.push(Val.Long(i64(i.a))),
+            FCONST => self.stack.push(Val.Float(f32.nearest(i.a))),
+            DCONST => self.stack.push(Val.Double(f64(i.a))),
+            LDC => try self.constant(usize.wrap(i.a)),
+            ILOAD..=ALOAD => self.stack.push(Val.Local(i.a, letter(op - ILOAD))),
+            IALOAD..=SALOAD => {
+                let index = try self.pop()
+                let array = try self.pop()
+                self.give(element(op - IALOAD), Op.Load(op, array, index))
+            },
+            ISTORE..=ASTORE => {
+                let v = try self.pop()
+                self.set_local(i.a, v)
+            },
+            IASTORE..=SASTORE => {
+                let v = try self.pop()
+                let index = try self.pop()
+                let array = try self.pop()
+                self.emit(Op.Store(op, array, index, v))
+            },
+            POP => _ = try self.pop(),
+            POP2 => _ = try self.pop_pair(),
+            DUP..=SWAP => try self.shuffle(op),
+            IADD..=LXOR => {
+                if op >= INEG and op < ISHL {
+                    let v = try self.pop()
+                    self.give(letter(op - INEG), Op.Negate(v))
+                } else {
+                    let b = try self.pop()
+                    let a = try self.pop()
+                    let k = if op < INEG { letter((op - IADD) % 4) } else { letter((op - ISHL) % 2) }
+                    self.give(k, Op.Binary(op, a, b))
+                }
+            },
+            IINC => {
+                let t = self.temp()
+                self.stmts.push(Stmt { dst: t, kind: Kind.I, op: Op.Binary(IADD, Val.Local(i.a, Kind.I), Val.Int(i.b)), landing: -1 })
+                self.set_local(i.a, Val.Temp(t, Kind.I))
+            },
+            I2L..=I2S => {
+                let v = try self.pop()
+                self.give(converted(op), Op.Convert(op, v))
+            },
+            LCMP..=DCMPG => {
+                let b = try self.pop()
+                let a = try self.pop()
+                self.give(Kind.I, Op.Compare(op, a, b))
+            },
+            IFEQ..=IF_ACMPNE | IFNULL | IFNONNULL => {
+                var b = if op >= IFNULL { Val.Null } else { Val.Int(0) }
+                if op >= IF_ICMPEQ and op <= IF_ACMPNE {
+                    b = try self.pop()
+                }
+                let a = try self.pop()
+                let yes = try self.block_at(i.a)
+                let no = try self.block_at(i.next)
+                let left = self.leave_stack()
+                self.reach(no, left)
+                self.reach(yes, left)
+                return some(End.If(op, a, b, yes, no))
+            },
+            GOTO => {
+                let to = try self.block_at(i.a)
+                let left = self.leave_stack()
+                self.reach(to, left)
+                return some(End.Goto(to))
+            },
+            TABLESWITCH | LOOKUPSWITCH => {
+                let v = try self.pop()
+                let left = self.leave_stack()
+                var cases: List<(i32, i32)> = []
+                for c in i.cases {
+                    let to = try self.block_at(c.1)
+                    self.reach(to, left)
+                    cases.push((c.0, to))
+                }
+                let other = try self.block_at(i.a)
+                self.reach(other, left)
+                return some(End.Switch(v, cases, other))
+            },
+            IRETURN..=RETURN => {
+                let v: Val? = if op == RETURN { none } else { some(try self.pop()) }
+                return some(End.Return(v))
+            },
+            GETSTATIC => {
+                let m = try self.class.member(usize.wrap(i.a))
+                self.give(kind_of(m.desc), Op.GetStatic(m))
+            },
+            PUTSTATIC => {
+                let v = try self.pop()
+                let m = try self.class.member(usize.wrap(i.a))
+                self.emit(Op.PutStatic(m, v))
+            },
+            GETFIELD => {
+                let of = try self.pop()
+                let m = try self.class.member(usize.wrap(i.a))
+                self.give(kind_of(m.desc), Op.GetField(m, of))
+            },
+            PUTFIELD => {
+                let v = try self.pop()
+                let of = try self.pop()
+                let m = try self.class.member(usize.wrap(i.a))
+                self.emit(Op.PutField(m, of, v))
+            },
+            INVOKEVIRTUAL..=INVOKEINTERFACE => {
+                let m = try self.class.member(usize.wrap(i.a))
+                let sig = try signature(m.desc)
+                let own_place: usize = if op == INVOKESTATIC { 0 } else { 1 }
+                let args = try self.pop_many(sig.params.len() + own_place)
+                let how = match op {
+                    INVOKEVIRTUAL => CallKind.Virtual,
+                    INVOKESPECIAL => CallKind.Special,
+                    INVOKESTATIC => CallKind.Static,
+                    _ => CallKind.Interface,
+                }
+                self.finish_call(sig.result, Op.Call(how, m, args))
+            },
+            INVOKEDYNAMIC => try self.dynamic(usize.wrap(i.a)),
+            NEW => {
+                let of = try self.class.class_name(usize.wrap(i.a))
+                self.give(Kind.R, Op.New(of))
+            },
+            NEWARRAY => {
+                let n = try self.pop()
+                let of = match i.a {
+                    4 => "Z",
+                    5 => "C",
+                    6 => "F",
+                    7 => "D",
+                    8 => "B",
+                    9 => "S",
+                    10 => "I",
+                    11 => "J",
+                    _ => fail "an array of the unknown type {i.a}",
+                }
+                self.give(Kind.R, Op.NewArray(String(of), n))
+            },
+            ANEWARRAY => {
+                let n = try self.pop()
+                let of = try self.class.class_name(usize.wrap(i.a))
+                self.give(Kind.R, Op.NewArray(if of.starts_with("[") { of } else { "L{of};" }, n))
+            },
+            MULTIANEWARRAY => {
+                let sizes = try self.pop_many(usize.wrap(i.b))
+                let of = try self.class.class_name(usize.wrap(i.a))
+                self.give(Kind.R, Op.NewMulti(of, sizes))
+            },
+            ARRAYLENGTH => {
+                let v = try self.pop()
+                self.give(Kind.I, Op.Length(v))
+            },
+            ATHROW => {
+                let v = try self.pop()
+                return some(End.Throw(v, self.landing))
+            },
+            CHECKCAST => {
+                let v = try self.pop()
+                let of = try self.class.class_name(usize.wrap(i.a))
+                self.give(Kind.R, Op.Cast(of, v))
+            },
+            INSTANCEOF => {
+                let v = try self.pop()
+                let of = try self.class.class_name(usize.wrap(i.a))
+                self.give(Kind.I, Op.IsA(of, v))
+            },
+            // One thread runs all of a plugin's code, so a lock is only the null check it makes.
+            MONITORENTER | MONITOREXIT => {
+                let v = try self.pop()
+                self.emit(Op.NullCheck(v))
+            },
+            _ => fail "instruction {op}, which Java stopped using in version 7",
+        }
+        return none
+    }
+
+    fn finish_call(mut self, result: String, op: own Op) {
+        if result == "V" {
+            self.emit(op)
+        } else {
+            self.give(kind_of(result), op)
+        }
+    }
+
+    fn constant(mut self, i: usize) ! String {
+        match try self.class.constant(i) {
+            Int(v) => self.stack.push(Val.Int(v)),
+            Float(v) => self.stack.push(Val.Float(v)),
+            Long(v) => self.stack.push(Val.Long(v)),
+            Double(v) => self.stack.push(Val.Double(v)),
+            Text(s) => {
+                let written = try self.class.utf8(s)
+                let v = self.text(written)
+                self.stack.push(v)
+            },
+            Class(_) => {
+                let of = try self.class.class_name(i)
+                self.give(Kind.R, Op.ClassOf(of))
+            },
+            _ => self.give(Kind.R, Op.Unsupported("a constant worked out as the class loads")),
+        }
+    }
+
+    // `dup`, `swap` and the rest move values around and make nothing.
+    fn shuffle(mut self, op: u8) ! String {
+        match op {
+            DUP | DUP_X1 | DUP_X2 => {
+                let top = try self.pop()
+                var under: List<Val> = []
+                if op == DUP_X1 {
+                    under = [try self.pop()]
+                } else if op == DUP_X2 {
+                    under = try self.pop_pair()
+                }
+                self.stack.push(top)
+                self.stack.extend(under)
+                self.stack.push(top)
+            },
+            SWAP => {
+                let top = try self.pop()
+                let under = try self.pop()
+                self.stack.push(top)
+                self.stack.push(under)
+            },
+            _ => {
+                let top = try self.pop_pair()
+                var under: List<Val> = []
+                if op == DUP2_X1 {
+                    under = [try self.pop()]
+                } else if op == DUP2_X2 {
+                    under = try self.pop_pair()
+                }
+                self.stack.extend(top)
+                self.stack.extend(under)
+                self.stack.extend(top)
+            },
+        }
+    }
+
+    fn dynamic(mut self, i: usize) ! String {
+        let (which, pair) = match try self.class.constant(i) {
+            InvokeDynamic(b, p) => (b, p),
+            _ => fail "constant {i} isn't a call site",
+        }
+        let (name, desc) = try self.class.name_and_type(pair)
+        let sig = try signature(desc)
+        let args = try self.pop_many(sig.params.len())
+        if which >= self.class.bootstraps.len() {
+            fail "there's no bootstrap method {which}"
+        }
+        let given = self.class.bootstraps[which].args.copy()
+        let (_, maker) = try self.handle(self.class.bootstraps[which].handle)
+        let made_by = "{maker.owner}.{maker.name}"
+        if made_by == "java/lang/invoke/StringConcatFactory.makeConcatWithConstants" and not given.is_empty() {
+            var parts: List<String> = []
+            for k in given[1..] {
+                parts.push(try self.constant_text(k))
+            }
+            let recipe = try self.constant_text(given[0])
+            self.give(Kind.R, Op.Concat(recipe, parts, args, sig.params))
+        } else if made_by == "java/lang/invoke/StringConcatFactory.makeConcat" {
+            self.give(Kind.R, Op.Concat("\u{1}".repeat(args.len()), [], args, sig.params))
+        } else if maker.owner == "java/lang/invoke/LambdaMetafactory" and given.len() >= 3 {
+            let (kind, target) = try self.handle(given[1])
+            let made = Lambda {
+                interface_name: sig.result[1..sig.result.len() - 1].copy(),
+                method: name,
+                erased: try self.method_type(given[0]),
+                exact: try self.method_type(given[2]),
+                captures: sig.params,
+                handle: kind,
+                target: target,
+            }
+            self.give(Kind.R, Op.MakeLambda(made, args))
+        } else if made_by == "java/lang/runtime/ObjectMethods.bootstrap" and given.len() >= 2 {
+            var fields: List<Member> = []
+            for k in given[2..] {
+                fields.push((try self.handle(k)).1)
+            }
+            let of = try self.class.class_name(given[0])
+            self.finish_call(sig.result, Op.RecordMethod(name, of, fields, args))
+        } else {
+            self.finish_call(sig.result, Op.Unsupported("a call set up by {made_by}"))
+        }
+    }
+
+    fn handle(self, i: usize) -> (u8, Member) ! String {
+        let (kind, of) = match try self.class.constant(i) {
+            Handle(k, m) => (k, m),
+            _ => fail "constant {i} isn't a method handle",
+        }
+        return (kind, try self.class.member(of))
+    }
+
+    fn method_type(self, i: usize) -> String ! String {
+        return match try self.class.constant(i) {
+            MethodType(d) => try self.class.utf8(d),
+            _ => fail "constant {i} isn't a method type",
+        }
+    }
+
+    fn constant_text(self, i: usize) -> String ! String {
+        return match try self.class.constant(i) {
+            Text(s) => try self.class.utf8(s),
+            Int(v) => "{v}",
+            Long(v) => "{v}",
+            Float(v) => "{v}",
+            Double(v) => "{v}",
+            _ => fail "constant {i} can't go in a text",
+        }
+    }
+}
+
+// The kinds in the order Java numbers their instructions.
+fn letter(n: u8) -> Kind {
+    return match n {
+        0 => Kind.I,
+        1 => Kind.L,
+        2 => Kind.F,
+        3 => Kind.D,
+        _ => Kind.R,
+    }
+}
+
+fn element(n: u8) -> Kind {
+    return if n > 4 { Kind.I } else { letter(n) }
+}
+
+fn converted(op: u8) -> Kind {
+    return match op {
+        133 | 140 | 143 => Kind.L,
+        134 | 137 | 144 => Kind.F,
+        135 | 138 | 141 => Kind.D,
+        _ => Kind.I,
+    }
+}
+
+/// What a statement reads.
+pub fn reads(op: Op) -> List<Val> {
+    return match op {
+        Copy(a) => [a],
+        SetLocal(_, a) => [a],
+        SetSlot(_, a) => [a],
+        Negate(a) => [a],
+        Convert(_, a) => [a],
+        GetField(_, a) => [a],
+        PutStatic(_, a) => [a],
+        NewArray(_, a) => [a],
+        Length(a) => [a],
+        Cast(_, a) => [a],
+        IsA(_, a) => [a],
+        NullCheck(a) => [a],
+        Binary(_, a, b) => [a, b],
+        Compare(_, a, b) => [a, b],
+        PutField(_, a, b) => [a, b],
+        Load(_, a, b) => [a, b],
+        Store(_, a, b, c) => [a, b, c],
+        NewMulti(_, vs) => vs.copy(),
+        Call(_, _, vs) => vs.copy(),
+        Concat(_, _, vs, _) => vs.copy(),
+        MakeLambda(_, vs) => vs.copy(),
+        RecordMethod(_, _, _, vs) => vs.copy(),
+        GetStatic(_) | New(_) | ClassOf(_) | Unsupported(_) => [],
+    }
+}
+
+/// Whether leaving it out changes nothing when nobody reads its value.
+fn is_quiet(op: Op) -> bool {
+    return match op {
+        Copy(_) | Negate(_) | Convert(_, _) | Compare(_, _, _) | IsA(_, _) => true,
+        Binary(which, _, _) => which < 108 or which > 115 or which % 4 > 1,
+        _ => false,
+    }
+}
+
+impl Body {
+    // Counts how often each temporary is read, and drops the statements whose value nobody reads.
+    fn drop_unread(mut self) {
+        for b in self.blocks {
+            for s in b.stmts {
+                for v in reads(s.op) {
+                    note(mut self.uses, v, 1)
+                }
+            }
+            match b.end {
+                If(_, a, c, _, _) => {
+                    note(mut self.uses, a, 1)
+                    note(mut self.uses, c, 1)
+                },
+                Switch(v, _, _) => note(mut self.uses, v, 1),
+                Return(some(v)) => note(mut self.uses, v, 1),
+                Throw(v, _) => note(mut self.uses, v, 1),
+                _ => {},
+            }
+        }
+        for b in mut self.blocks {
+            var kept: List<Stmt> = []
+            for s in b.stmts.rev() {
+                if s.dst >= 0 and self.uses[usize.wrap(s.dst)] == 0 and is_quiet(s.op) {
+                    for v in reads(s.op) {
+                        note(mut self.uses, v, -1)
+                    }
+                } else {
+                    kept.push(s.copy())
+                }
+            }
+            kept.reverse()
+            b.stmts = kept
+        }
+    }
+}
+
+fn note(uses: mut List<i32>, v: Val, by: i32) {
+    if let Temp(t, _) = v {
+        uses[usize.wrap(t)] += by
+    }
+}

@@ -1,0 +1,820 @@
+module jrt.vm
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, CLASS, CLASS_CAST_EXCEPTION, NEGATIVE_ARRAY_SIZE_EXCEPTION, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, STRING}
+import jrt.data.{Data, Items, Str}
+import jrt.host.{Host}
+
+// The machine: every object, the classes, the static fields and what the library calls back.
+
+pub struct Obj {
+    pub class: i32
+    pub refs: List<Ref>
+    /// Its numbers: an `int` as it is, a `float` and a `double` as their bits.
+    pub prims: List<i64>
+    pub data: Data
+    marked: bool = false
+    live: bool = true
+}
+
+pub struct ClassInfo {
+    /// As Java's bytecode has it, `java/lang/String`.
+    pub name: String
+    pub refs: usize
+    pub prims: usize
+    /// A bit for each class it is.
+    above: List<u64>
+}
+
+/// Methods the library calls on whatever class an object has. The generated code fills them in, for
+/// the library's own classes and the plugin's. A `boolean` is an `i32` here, as in generated code.
+pub struct Hooks {
+    //@ java/lang/Object.hashCode()I
+    pub hash_code: fn(mut Vm, Ref) -> i32 ! Thrown
+    //@ java/lang/Object.equals(Ljava/lang/Object;)Z
+    pub equals: fn(mut Vm, Ref, Ref) -> i32 ! Thrown
+    //@ java/lang/Object.toString()Ljava/lang/String;
+    pub to_string: fn(mut Vm, Ref) -> Ref ! Thrown
+    //@ java/lang/Throwable.getMessage()Ljava/lang/String;
+    pub get_message: fn(mut Vm, Ref) -> Ref ! Thrown
+    //@ java/lang/Comparable.compareTo(Ljava/lang/Object;)I
+    pub compare_to: fn(mut Vm, Ref, Ref) -> i32 ! Thrown
+    //@ java/util/Comparator.compare(Ljava/lang/Object;Ljava/lang/Object;)I
+    pub compare: fn(mut Vm, Ref, Ref, Ref) -> i32 ! Thrown
+    //@ java/lang/Iterable.iterator()Ljava/util/Iterator;
+    pub iterator: fn(mut Vm, Ref) -> Ref ! Thrown
+    //@ java/util/Iterator.hasNext()Z
+    pub has_next: fn(mut Vm, Ref) -> i32 ! Thrown
+    //@ java/util/Iterator.next()Ljava/lang/Object;
+    pub next: fn(mut Vm, Ref) -> Ref ! Thrown
+    //@ java/lang/Runnable.run()V
+    pub run: fn(mut Vm, Ref) ! Thrown
+    //@ java/util/concurrent/Callable.call()Ljava/lang/Object;
+    pub callable: fn(mut Vm, Ref) -> Ref ! Thrown
+    //@ java/util/concurrent/ThreadFactory.newThread(Ljava/lang/Runnable;)Ljava/lang/Thread;
+    pub new_thread: fn(mut Vm, Ref, Ref) -> Ref ! Thrown
+    //@ java/util/function/Function.apply(Ljava/lang/Object;)Ljava/lang/Object;
+    pub apply: fn(mut Vm, Ref, Ref) -> Ref ! Thrown
+    //@ java/util/function/BiFunction.apply(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+    pub apply_two: fn(mut Vm, Ref, Ref, Ref) -> Ref ! Thrown
+    //@ java/util/function/IntFunction.apply(I)Ljava/lang/Object;
+    pub apply_int: fn(mut Vm, Ref, i32) -> Ref ! Thrown
+    //@ java/util/function/Consumer.accept(Ljava/lang/Object;)V
+    pub accept: fn(mut Vm, Ref, Ref) ! Thrown
+    //@ java/util/function/BiConsumer.accept(Ljava/lang/Object;Ljava/lang/Object;)V
+    pub accept_two: fn(mut Vm, Ref, Ref, Ref) ! Thrown
+    //@ java/util/function/Predicate.test(Ljava/lang/Object;)Z
+    pub test_one: fn(mut Vm, Ref, Ref) -> i32 ! Thrown
+    //@ java/util/function/Supplier.get()Ljava/lang/Object;
+    pub supply: fn(mut Vm, Ref) -> Ref ! Thrown
+    //@ org/bukkit/command/CommandExecutor.onCommand(Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z
+    pub on_command: fn(mut Vm, Ref, Ref, Ref, Ref, Ref) -> i32 ! Thrown
+    //@ org/bukkit/command/TabCompleter.onTabComplete(Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Ljava/util/List;
+    pub on_tab_complete: fn(mut Vm, Ref, Ref, Ref, Ref, Ref) -> Ref ! Thrown
+    //@ org/bukkit/plugin/java/JavaPlugin.onLoad()V
+    pub on_load: fn(mut Vm, Ref) ! Thrown
+    //@ org/bukkit/plugin/java/JavaPlugin.onEnable()V
+    pub on_enable: fn(mut Vm, Ref) ! Thrown
+    //@ org/bukkit/plugin/java/JavaPlugin.onDisable()V
+    pub on_disable: fn(mut Vm, Ref) ! Thrown
+}
+
+/// The places of a `JavaPlugin`'s references.
+pub const PLUGIN_NAME: usize = 0
+pub const PLUGIN_FOLDER: usize = 1
+pub const PLUGIN_CONFIG: usize = 2
+pub const PLUGIN_LOGGER: usize = 3
+pub const PLUGIN_DESCRIPTION: usize = 4
+
+/// The places of `Throwable`'s references.
+pub const MESSAGE: usize = 0
+pub const CAUSE: usize = 1
+pub const SUPPRESSED: usize = 2
+
+pub struct Vm {
+    /// Every object. The first is never used, since 0 is null.
+    pub objects: List<Obj>
+    free: List<u32> = []
+    pub classes: List<ClassInfo>
+    /// The plugin's string constants.
+    pub texts: List<Ref> = []
+    static_refs: List<Ref> = []
+    static_prims: List<i64> = []
+    started: List<bool> = []
+    class_objects: Map<i32, Ref> = Map()
+    singles: Map<i32, Ref> = Map()
+    /// Objects the library keeps outside any other object. `keep` and `release` change it.
+    kept: Map<u32, i32> = Map()
+    /// How many objects were there after the last collection.
+    settled: usize = 0
+    /// The files in the plugin's jar that aren't classes, by their path there.
+    pub resources: SortedMap<String, List<u8>> = SortedMap()
+    pub hooks: Hooks
+    pub host: Host
+}
+
+impl Vm {
+    /// An empty machine. Each line of `classes` has a class's name, how many references and numbers
+    /// its objects have, and the numbers of the classes it is.
+    pub fn new(classes: str, static_refs: usize, static_prims: usize, hooks: own Hooks) -> Vm {
+        var vm = Vm { objects: [], classes: [], hooks: hooks, host: Host.new() }
+        vm.objects.push(Obj { class: 0, refs: [], prims: [], data: Data.Nothing })
+        for line in classes.lines() {
+            let parts = line.split_whitespace()
+            if parts.len() < 4 {
+                continue
+            }
+            var above: List<u64> = []
+            for a in parts[3].split(",") {
+                let bit = usize.parse(a) ?? 0
+                while above.len() <= bit / 64 {
+                    above.push(0)
+                }
+                above[bit / 64] |= 1u64 << u32.wrap(bit % 64)
+            }
+            vm.classes.push(ClassInfo { name: parts[0].copy(), refs: usize.parse(parts[1]) ?? 0, prims: usize.parse(parts[2]) ?? 0, above: above })
+            vm.started.push(false)
+        }
+        for _ in 0..static_refs {
+            vm.static_refs.push(NULL)
+        }
+        for _ in 0..static_prims {
+            vm.static_prims.push(0)
+        }
+        return vm
+    }
+
+    /// Does nothing. Generated code calls it so every method uses its machine.
+    pub fn touch(mut self) {
+        self.settled += 0
+    }
+
+    // Making objects.
+
+    fn add(mut self, o: own Obj) -> Ref {
+        if let at = self.free.pop() {
+            self.objects[usize(at)] = o
+            return Ref { id: at }
+        }
+        self.objects.push(o)
+        return Ref { id: u32.wrap(self.objects.len() - 1) }
+    }
+
+    pub fn new_object(mut self, class: i32) -> Ref {
+        let c = usize.wrap(class)
+        var refs: List<Ref> = []
+        for _ in 0..self.classes[c].refs {
+            refs.push(NULL)
+        }
+        var prims: List<i64> = []
+        for _ in 0..self.classes[c].prims {
+            prims.push(0)
+        }
+        return self.add(Obj { class: class, refs: refs, prims: prims, data: Data.Nothing })
+    }
+
+    pub fn new_with(mut self, class: i32, data: own Data) -> Ref {
+        let o = self.new_object(class)
+        self.objects[usize(o.id)].data = data
+        return o
+    }
+
+    pub fn new_text(mut self, text: own String) -> Ref {
+        return self.add(Obj { class: STRING, refs: [], prims: [], data: Data.Text(Str.new(text)) })
+    }
+
+    /// An `ArrayList`.
+    pub fn new_list(mut self, items: own List<Ref>) -> Ref {
+        return self.new_with(ARRAY_LIST, Data.Items(Items { list: items }))
+    }
+
+    pub fn add_text(mut self, text: str) {
+        let t = self.new_text(String(text))
+        self.texts.push(t)
+    }
+
+    /// The one object of `class` the library shares, made when it's first asked for.
+    pub fn single(mut self, class: i32) -> Ref {
+        if let had = self.singles.get(class) {
+            return had
+        }
+        let made = self.new_object(class)
+        self.singles.insert(class, made)
+        return made
+    }
+
+    pub fn class_object(mut self, class: i32) -> Ref {
+        if let had = self.class_objects.get(class) {
+            return had
+        }
+        let made = self.new_object(CLASS)
+        self.put_i(made, 0, class)
+        self.class_objects.insert(class, made)
+        return made
+    }
+
+    // What an object is.
+
+    fn place(self, o: Ref) -> usize ! Thrown {
+        if o.id == 0 or usize(o.id) >= self.objects.len() {
+            fail Thrown.NullPointer
+        }
+        return usize(o.id)
+    }
+
+    pub fn not_null(self, o: Ref) ! Thrown {
+        if o.id == 0 or usize(o.id) >= self.objects.len() {
+            fail Thrown.NullPointer
+        }
+    }
+
+    pub fn class_of(self, o: Ref) -> i32 ! Thrown {
+        return self.objects[try self.place(o)].class
+    }
+
+    pub fn class_name(self, class: i32) -> String {
+        return self.classes[usize.wrap(class)].name.replace("/", ".")
+    }
+
+    /// Whether every `class` is an `above`.
+    pub fn extends(self, class: i32, above: i32) -> bool {
+        let bit = usize.wrap(above)
+        let word = bit / 64
+        let c = usize.wrap(class)
+        return word < self.classes[c].above.len() and (self.classes[c].above[word] >> u32.wrap(bit % 64)) & 1 == 1
+    }
+
+    pub fn is_a(self, o: Ref, class: i32) -> bool {
+        return o.id != 0 and self.extends(self.objects[usize(o.id)].class, class)
+    }
+
+    pub fn cast(self, o: Ref, class: i32) -> Ref ! Thrown {
+        if o.id != 0 and not self.is_a(o, class) {
+            fail Thrown.BadCast(self.objects[usize(o.id)].class, class)
+        }
+        return o
+    }
+
+    /// The text of a `String` or a `StringBuilder`.
+    pub fn text(self, o: Ref) -> String ! Thrown {
+        let at = try self.place(o)
+        let Text(s) = self.objects[at].data else fail Thrown.BadCast(self.objects[at].class, STRING)
+        return s.text.copy()
+    }
+
+    /// The elements of a list the runtime made, such as an `ArrayList`.
+    pub fn items(self, o: Ref) -> List<Ref> ! Thrown {
+        let at = try self.place(o)
+        let Items(xs) = self.objects[at].data else fail Thrown.BadCast(self.objects[at].class, ARRAY_LIST)
+        return xs.list.copy()
+    }
+
+    // Exceptions.
+
+    pub fn new_throwable(mut self, class: i32, message: String) -> Ref {
+        let e = self.new_object(class)
+        let text = self.new_text(message.copy())
+        self.put_r(e, MESSAGE, text)
+        return e
+    }
+
+    /// What `fail` takes to throw a new `class` with this message.
+    pub fn raise(mut self, class: i32, message: String) -> Thrown {
+        return Thrown.Ex(self.new_throwable(class, message))
+    }
+
+    /// The object a handler gets.
+    pub fn caught(mut self, e: Thrown) -> Ref {
+        return match e {
+            Ex(o) => o,
+            NullPointer => self.new_object(NULL_POINTER_EXCEPTION),
+            Arithmetic => self.new_throwable(ARITHMETIC_EXCEPTION, "/ by zero"),
+            Bounds(i, n) => self.new_throwable(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index {i} out of bounds for length {n}"),
+            NegativeSize(n) => self.new_throwable(NEGATIVE_ARRAY_SIZE_EXCEPTION, "{n}"),
+            BadCast(from, to) => {
+                let message = "class {self.class_name(from)} cannot be cast to class {self.class_name(to)}"
+                self.new_throwable(CLASS_CAST_EXCEPTION, message)
+            },
+        }
+    }
+
+    /// What `throw o` throws, which is a `NullPointerException` for null.
+    pub fn thrown(mut self, o: Ref) -> Ref {
+        return if o.id == 0 { self.new_object(NULL_POINTER_EXCEPTION) } else { o }
+    }
+
+    // Fields. `get` and `set` check for null, and `peek` and `put` are for an object that's there.
+
+    pub fn peek_r(self, o: Ref, at: usize) -> Ref {
+        return self.objects[usize(o.id)].refs[at]
+    }
+
+    pub fn peek_l(self, o: Ref, at: usize) -> i64 {
+        return self.objects[usize(o.id)].prims[at]
+    }
+
+    pub fn peek_i(self, o: Ref, at: usize) -> i32 {
+        return i32.wrap(self.peek_l(o, at))
+    }
+
+    pub fn peek_f(self, o: Ref, at: usize) -> f32 {
+        return f32.from_bits(u32.wrap(self.peek_l(o, at)))
+    }
+
+    pub fn peek_d(self, o: Ref, at: usize) -> f64 {
+        return f64.from_bits(u64.wrap(self.peek_l(o, at)))
+    }
+
+    pub fn put_r(mut self, o: Ref, at: usize, v: Ref) {
+        self.objects[usize(o.id)].refs[at] = v
+    }
+
+    pub fn put_l(mut self, o: Ref, at: usize, v: i64) {
+        self.objects[usize(o.id)].prims[at] = v
+    }
+
+    pub fn put_i(mut self, o: Ref, at: usize, v: i32) {
+        self.put_l(o, at, i64(v))
+    }
+
+    pub fn put_f(mut self, o: Ref, at: usize, v: f32) {
+        self.put_l(o, at, i64(v.to_bits()))
+    }
+
+    pub fn put_d(mut self, o: Ref, at: usize, v: f64) {
+        self.put_l(o, at, i64.wrap(v.to_bits()))
+    }
+
+    pub fn get_r(self, o: Ref, at: usize) -> Ref ! Thrown {
+        try self.not_null(o)
+        return self.peek_r(o, at)
+    }
+
+    pub fn get_l(self, o: Ref, at: usize) -> i64 ! Thrown {
+        try self.not_null(o)
+        return self.peek_l(o, at)
+    }
+
+    pub fn get_i(self, o: Ref, at: usize) -> i32 ! Thrown {
+        try self.not_null(o)
+        return self.peek_i(o, at)
+    }
+
+    pub fn get_f(self, o: Ref, at: usize) -> f32 ! Thrown {
+        try self.not_null(o)
+        return self.peek_f(o, at)
+    }
+
+    pub fn get_d(self, o: Ref, at: usize) -> f64 ! Thrown {
+        try self.not_null(o)
+        return self.peek_d(o, at)
+    }
+
+    pub fn set_r(mut self, o: Ref, at: usize, v: Ref) ! Thrown {
+        try self.not_null(o)
+        self.put_r(o, at, v)
+    }
+
+    pub fn set_l(mut self, o: Ref, at: usize, v: i64) ! Thrown {
+        try self.not_null(o)
+        self.put_l(o, at, v)
+    }
+
+    pub fn set_i(mut self, o: Ref, at: usize, v: i32) ! Thrown {
+        try self.not_null(o)
+        self.put_i(o, at, v)
+    }
+
+    pub fn set_f(mut self, o: Ref, at: usize, v: f32) ! Thrown {
+        try self.not_null(o)
+        self.put_f(o, at, v)
+    }
+
+    pub fn set_d(mut self, o: Ref, at: usize, v: f64) ! Thrown {
+        try self.not_null(o)
+        self.put_d(o, at, v)
+    }
+
+    // Static fields.
+
+    pub fn static_r(self, at: usize) -> Ref {
+        return self.static_refs[at]
+    }
+
+    pub fn static_l(self, at: usize) -> i64 {
+        return self.static_prims[at]
+    }
+
+    pub fn static_i(self, at: usize) -> i32 {
+        return i32.wrap(self.static_prims[at])
+    }
+
+    pub fn static_f(self, at: usize) -> f32 {
+        return f32.from_bits(u32.wrap(self.static_prims[at]))
+    }
+
+    pub fn static_d(self, at: usize) -> f64 {
+        return f64.from_bits(u64.wrap(self.static_prims[at]))
+    }
+
+    pub fn set_static_r(mut self, at: usize, v: Ref) {
+        self.static_refs[at] = v
+    }
+
+    pub fn set_static_text(mut self, at: usize, text: usize) {
+        self.static_refs[at] = self.texts[text]
+    }
+
+    pub fn set_static_l(mut self, at: usize, v: i64) {
+        self.static_prims[at] = v
+    }
+
+    pub fn set_static_i(mut self, at: usize, v: i32) {
+        self.static_prims[at] = i64(v)
+    }
+
+    pub fn set_static_f(mut self, at: usize, v: f32) {
+        self.static_prims[at] = i64(v.to_bits())
+    }
+
+    pub fn set_static_d(mut self, at: usize, v: f64) {
+        self.static_prims[at] = i64.wrap(v.to_bits())
+    }
+
+    /// Whether this is the first use of a class, which sets up its static fields.
+    pub fn first_use(mut self, class: i32) -> bool {
+        let c = usize.wrap(class)
+        let first = not self.started[c]
+        self.started[c] = true
+        return first
+    }
+
+    // Arrays.
+
+    pub fn new_bytes(mut self, class: i32, n: i32) -> Ref ! Thrown {
+        return self.add(array(class, Data.Bytes(filled(try size(n), 0i8))))
+    }
+
+    pub fn new_shorts(mut self, class: i32, n: i32) -> Ref ! Thrown {
+        return self.add(array(class, Data.Shorts(filled(try size(n), 0i16))))
+    }
+
+    pub fn new_chars(mut self, class: i32, n: i32) -> Ref ! Thrown {
+        return self.add(array(class, Data.Chars(filled(try size(n), 0u16))))
+    }
+
+    pub fn new_ints(mut self, class: i32, n: i32) -> Ref ! Thrown {
+        return self.add(array(class, Data.Ints(filled(try size(n), 0i32))))
+    }
+
+    pub fn new_longs(mut self, class: i32, n: i32) -> Ref ! Thrown {
+        return self.add(array(class, Data.Longs(filled(try size(n), 0i64))))
+    }
+
+    pub fn new_floats(mut self, class: i32, n: i32) -> Ref ! Thrown {
+        return self.add(array(class, Data.Floats(filled(try size(n), 0.0f32))))
+    }
+
+    pub fn new_doubles(mut self, class: i32, n: i32) -> Ref ! Thrown {
+        return self.add(array(class, Data.Doubles(filled(try size(n), 0.0f64))))
+    }
+
+    pub fn new_refs(mut self, class: i32, n: i32) -> Ref ! Thrown {
+        return self.add(array(class, Data.Refs(filled(try size(n), NULL))))
+    }
+
+    /// An array the library made, such as a `String[]`.
+    pub fn new_array_of(mut self, class: i32, items: own List<Ref>) -> Ref {
+        return self.add(array(class, Data.Refs(items)))
+    }
+
+    /// `new int[2][3]`, whose class has an array of arrays for each size.
+    pub fn new_nested(mut self, class: i32, sizes: List<i32>) -> Ref ! Thrown {
+        for n in sizes {
+            _ = try size(n)
+        }
+        return try self.nested(class, sizes, 0)
+    }
+
+    fn nested(mut self, class: i32, sizes: List<i32>, at: usize) -> Ref ! Thrown {
+        let name = self.classes[usize.wrap(class)].name.copy()
+        let of = name[1..].copy()
+        if at + 1 == sizes.len() {
+            return match of.byte_at(0) {
+                b'Z' | b'B' => try self.new_bytes(class, sizes[at]),
+                b'S' => try self.new_shorts(class, sizes[at]),
+                b'C' => try self.new_chars(class, sizes[at]),
+                b'I' => try self.new_ints(class, sizes[at]),
+                b'J' => try self.new_longs(class, sizes[at]),
+                b'F' => try self.new_floats(class, sizes[at]),
+                b'D' => try self.new_doubles(class, sizes[at]),
+                _ => try self.new_refs(class, sizes[at]),
+            }
+        }
+        let inner = self.class_named(of)
+        var items: List<Ref> = []
+        for _ in 0..sizes[at] {
+            items.push(try self.nested(inner, sizes, at + 1))
+        }
+        return self.new_array_of(class, items)
+    }
+
+    /// The number of the class called `name` in bytecode, added if the program doesn't have it.
+    pub fn class_named(mut self, name: String) -> i32 {
+        if let at = self.classes.position(|c| c.name == name) {
+            return i32.wrap(at)
+        }
+        self.classes.push(ClassInfo { name: name.copy(), refs: 0, prims: 0, above: [1] })
+        self.started.push(true)
+        return i32.wrap(self.classes.len()) - 1
+    }
+
+    pub fn array_length(self, o: Ref) -> i32 ! Thrown {
+        let n = match self.objects[try self.place(o)].data {
+            Bytes(xs) => xs.len(),
+            Shorts(xs) => xs.len(),
+            Chars(xs) => xs.len(),
+            Ints(xs) => xs.len(),
+            Longs(xs) => xs.len(),
+            Floats(xs) => xs.len(),
+            Doubles(xs) => xs.len(),
+            Refs(xs) => xs.len(),
+            _ => 0,
+        }
+        return i32.wrap(n)
+    }
+
+    // Where `i` is in the array `o`, after Java's checks.
+    fn element(self, o: Ref, i: i32) -> (usize, usize) ! Thrown {
+        let n = try self.array_length(o)
+        if i < 0 or i >= n {
+            fail Thrown.Bounds(i, n)
+        }
+        return (usize(o.id), usize.wrap(i))
+    }
+
+    pub fn load_b(self, o: Ref, i: i32) -> i32 ! Thrown {
+        let (at, k) = try self.element(o, i)
+        return match self.objects[at].data {
+            Bytes(xs) => i32(xs[k]),
+            _ => 0,
+        }
+    }
+
+    pub fn load_s(self, o: Ref, i: i32) -> i32 ! Thrown {
+        let (at, k) = try self.element(o, i)
+        return match self.objects[at].data {
+            Shorts(xs) => i32(xs[k]),
+            _ => 0,
+        }
+    }
+
+    pub fn load_c(self, o: Ref, i: i32) -> i32 ! Thrown {
+        let (at, k) = try self.element(o, i)
+        return match self.objects[at].data {
+            Chars(xs) => i32(xs[k]),
+            _ => 0,
+        }
+    }
+
+    pub fn load_i(self, o: Ref, i: i32) -> i32 ! Thrown {
+        let (at, k) = try self.element(o, i)
+        return match self.objects[at].data {
+            Ints(xs) => xs[k],
+            _ => 0,
+        }
+    }
+
+    pub fn load_l(self, o: Ref, i: i32) -> i64 ! Thrown {
+        let (at, k) = try self.element(o, i)
+        return match self.objects[at].data {
+            Longs(xs) => xs[k],
+            _ => 0,
+        }
+    }
+
+    pub fn load_f(self, o: Ref, i: i32) -> f32 ! Thrown {
+        let (at, k) = try self.element(o, i)
+        return match self.objects[at].data {
+            Floats(xs) => xs[k],
+            _ => 0.0,
+        }
+    }
+
+    pub fn load_d(self, o: Ref, i: i32) -> f64 ! Thrown {
+        let (at, k) = try self.element(o, i)
+        return match self.objects[at].data {
+            Doubles(xs) => xs[k],
+            _ => 0.0,
+        }
+    }
+
+    pub fn load_r(self, o: Ref, i: i32) -> Ref ! Thrown {
+        let (at, k) = try self.element(o, i)
+        return match self.objects[at].data {
+            Refs(xs) => xs[k],
+            _ => NULL,
+        }
+    }
+
+    pub fn store_b(mut self, o: Ref, i: i32, v: i32) ! Thrown {
+        let (at, k) = try self.element(o, i)
+        if let Bytes(xs) = mut self.objects[at].data {
+            xs[k] = i8.wrap(v)
+        }
+    }
+
+    pub fn store_s(mut self, o: Ref, i: i32, v: i32) ! Thrown {
+        let (at, k) = try self.element(o, i)
+        if let Shorts(xs) = mut self.objects[at].data {
+            xs[k] = i16.wrap(v)
+        }
+    }
+
+    pub fn store_c(mut self, o: Ref, i: i32, v: i32) ! Thrown {
+        let (at, k) = try self.element(o, i)
+        if let Chars(xs) = mut self.objects[at].data {
+            xs[k] = u16.wrap(v)
+        }
+    }
+
+    pub fn store_i(mut self, o: Ref, i: i32, v: i32) ! Thrown {
+        let (at, k) = try self.element(o, i)
+        if let Ints(xs) = mut self.objects[at].data {
+            xs[k] = v
+        }
+    }
+
+    pub fn store_l(mut self, o: Ref, i: i32, v: i64) ! Thrown {
+        let (at, k) = try self.element(o, i)
+        if let Longs(xs) = mut self.objects[at].data {
+            xs[k] = v
+        }
+    }
+
+    pub fn store_f(mut self, o: Ref, i: i32, v: f32) ! Thrown {
+        let (at, k) = try self.element(o, i)
+        if let Floats(xs) = mut self.objects[at].data {
+            xs[k] = v
+        }
+    }
+
+    pub fn store_d(mut self, o: Ref, i: i32, v: f64) ! Thrown {
+        let (at, k) = try self.element(o, i)
+        if let Doubles(xs) = mut self.objects[at].data {
+            xs[k] = v
+        }
+    }
+
+    pub fn store_r(mut self, o: Ref, i: i32, v: Ref) ! Thrown {
+        let (at, k) = try self.element(o, i)
+        if let Refs(xs) = mut self.objects[at].data {
+            xs[k] = v
+        }
+    }
+
+    // Garbage. Objects are only collected between the server's calls, so code that holds a
+    // reference in a local never loses it.
+
+    /// Keeps `o` until as many `release`s. The library does this for what only it holds.
+    pub fn keep(mut self, o: Ref) {
+        self.kept.insert(o.id, (self.kept.get(o.id) ?? 0) + 1)
+    }
+
+    pub fn release(mut self, o: Ref) {
+        let n = self.kept.get(o.id) ?? 0
+        if n > 1 {
+            self.kept.insert(o.id, n - 1)
+        } else {
+            _ = self.kept.remove(o.id)
+        }
+    }
+
+    pub fn live_count(self) -> usize {
+        return self.objects.len() - 1 - self.free.len()
+    }
+
+    /// Collects if there are twice as many objects as after the last time. Only between calls.
+    pub fn tidy(mut self) {
+        if self.live_count() > self.settled * 2 + 10000 {
+            self.collect()
+        }
+    }
+
+    /// Frees every object nothing reaches. Only between calls.
+    pub fn collect(mut self) {
+        var waiting: List<Ref> = []
+        waiting.extend(self.texts)
+        waiting.extend(self.static_refs)
+        for (_, o) in self.class_objects {
+            waiting.push(o)
+        }
+        for (_, o) in self.singles {
+            waiting.push(o)
+        }
+        for (id, _) in self.kept {
+            waiting.push(Ref { id: id })
+        }
+        while let o = waiting.pop() {
+            let at = usize(o.id)
+            if at == 0 or self.objects[at].marked {
+                continue
+            }
+            self.objects[at].marked = true
+            waiting.extend(self.objects[at].refs)
+            self.objects[at].data.refs(mut waiting)
+        }
+        for i in 1..self.objects.len() {
+            if self.objects[i].marked {
+                self.objects[i].marked = false
+            } else if self.objects[i].live {
+                self.objects[i] = Obj { class: 0, refs: [], prims: [], data: Data.Nothing, live: false }
+                self.free.push(u32.wrap(i))
+            }
+        }
+        self.settled = self.live_count()
+    }
+}
+
+fn array(class: i32, data: own Data) -> Obj {
+    return Obj { class: class, refs: [], prims: [], data: data }
+}
+
+fn size(n: i32) -> usize ! Thrown {
+    if n < 0 {
+        fail Thrown.NegativeSize(n)
+    }
+    return usize.wrap(n)
+}
+
+fn filled<T: Copy>(n: usize, v: T) -> List<T> {
+    var out: List<T> = []
+    out.reserve(n)
+    for _ in 0..n {
+        out.push(v)
+    }
+    return out
+}
+
+// What generated code uses for instructions Calx has no operator for.
+
+pub fn divide_i(a: i32, b: i32) -> i32 ! Thrown {
+    if b == 0 {
+        fail Thrown.Arithmetic
+    }
+    return if b == -1 { 0 - a } else { a / b }
+}
+
+pub fn divide_l(a: i64, b: i64) -> i64 ! Thrown {
+    if b == 0 {
+        fail Thrown.Arithmetic
+    }
+    return if b == -1 { 0 - a } else { a / b }
+}
+
+pub fn remainder_i(a: i32, b: i32) -> i32 ! Thrown {
+    if b == 0 {
+        fail Thrown.Arithmetic
+    }
+    return if b == -1 { 0 } else { a % b }
+}
+
+pub fn remainder_l(a: i64, b: i64) -> i64 ! Thrown {
+    if b == 0 {
+        fail Thrown.Arithmetic
+    }
+    return if b == -1 { 0 } else { a % b }
+}
+
+pub fn compare_longs(a: i64, b: i64) -> i32 {
+    return if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+/// `nan` is what a NaN on either side gives.
+pub fn compare_floats(a: f32, b: f32, nan: i32) -> i32 {
+    return if a < b { -1 } else if a > b { 1 } else if a == b { 0 } else { nan }
+}
+
+pub fn compare_doubles(a: f64, b: f64, nan: i32) -> i32 {
+    return if a < b { -1 } else if a > b { 1 } else if a == b { 0 } else { nan }
+}
+
+pub fn int(b: bool) -> i32 {
+    return if b { 1 } else { 0 }
+}
+
+/// A `char` as text. Half a surrogate pair is `?`, as Java writes one out.
+pub fn char_text(c: i32) -> String {
+    var out = String()
+    if let r = rune.try_from(c & 0xFFFF) {
+        out.push(r)
+    } else {
+        out.push('?')
+    }
+    return out
+}
+
+/// Something the runtime doesn't have, thrown when the plugin gets to it.
+pub fn absent<T>(vm: mut Vm, what: str) -> T ! Thrown {
+    fail vm.raise(NO_SUCH_METHOD_ERROR, what)
+}

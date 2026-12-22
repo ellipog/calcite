@@ -1,0 +1,472 @@
+module tools.jar2calcite.classfile
+
+import std.text.mutf8
+
+// Reads a Java class file. A jar comes from anywhere, so every read is checked and a broken class
+// is an error, never a panic.
+
+pub const ACC_PUBLIC: u16 = 0x0001
+pub const ACC_PRIVATE: u16 = 0x0002
+pub const ACC_STATIC: u16 = 0x0008
+pub const ACC_NATIVE: u16 = 0x0100
+pub const ACC_INTERFACE: u16 = 0x0200
+pub const ACC_ABSTRACT: u16 = 0x0400
+pub const ACC_ENUM: u16 = 0x4000
+
+pub enum Const {
+    Unused
+    Utf8(String)
+    Int(i32)
+    Float(f32)
+    Long(i64)
+    Double(f64)
+    Class(usize)
+    Text(usize)
+    Field(usize, usize)
+    Method(usize, usize)
+    InterfaceMethod(usize, usize)
+    NameAndType(usize, usize)
+    Handle(u8, usize)
+    MethodType(usize)
+    Dynamic(usize, usize)
+    InvokeDynamic(usize, usize)
+}
+
+/// A field or method another class is asked for.
+pub struct Member {
+    pub owner: String
+    pub name: String
+    pub desc: String
+    pub on_interface: bool
+}
+
+/// What a bootstrap method or an annotation is given.
+pub struct Bootstrap {
+    pub handle: usize
+    pub args: List<usize>
+}
+
+pub struct Annotation {
+    pub desc: String
+    pub values: List<(String, String)>
+}
+
+pub struct Field {
+    pub flags: u16
+    pub name: String
+    pub desc: String
+    /// The constant a `static final` field starts with, or 0.
+    pub constant: usize
+}
+
+pub struct Handler {
+    pub start: i32
+    pub end: i32
+    pub target: i32
+    /// The class caught, or none for a `finally`.
+    pub catches: String?
+}
+
+pub struct Code {
+    pub max_locals: usize
+    pub bytes: List<u8>
+    pub handlers: List<Handler>
+}
+
+pub struct Method {
+    pub flags: u16
+    pub name: String
+    pub desc: String
+    pub code: Code?
+    pub annotations: List<Annotation>
+}
+
+pub struct ClassFile {
+    pub major: u16
+    pub flags: u16
+    pub name: String
+    pub super_name: String
+    pub interfaces: List<String>
+    pub consts: List<Const>
+    pub fields: List<Field>
+    pub methods: List<Method>
+    pub bootstraps: List<Bootstrap>
+}
+
+struct Reader {
+    bytes: List<u8>
+    at: usize = 0
+}
+
+impl Reader {
+    fn need(self, n: usize) ! String {
+        if n > self.bytes.len() - self.at {
+            fail "the class ends early, at byte {self.at}"
+        }
+    }
+
+    fn u8(mut self) -> u8 ! String {
+        try self.need(1)
+        self.at += 1
+        return self.bytes[self.at - 1]
+    }
+
+    fn u16(mut self) -> u16 ! String {
+        let high = u16(try self.u8())
+        let low = u16(try self.u8())
+        return high * 256 + low
+    }
+
+    fn u32(mut self) -> u32 ! String {
+        let high = u32(try self.u16())
+        let low = u32(try self.u16())
+        return (high << 16) | low
+    }
+
+    fn u64(mut self) -> u64 ! String {
+        let high = u64(try self.u32())
+        let low = u64(try self.u32())
+        return (high << 32) | low
+    }
+
+    fn index(mut self) -> usize ! String {
+        return usize(try self.u16())
+    }
+
+    fn skip(mut self, n: usize) ! String {
+        try self.need(n)
+        self.at += n
+    }
+}
+
+/// The class in `bytes`.
+pub fn read_class(bytes: own List<u8>) -> ClassFile ! String {
+    var r = Reader { bytes: bytes }
+    if (try r.u32()) != 0xCAFEBABE {
+        fail "not a class file"
+    }
+    _ = try r.u16()
+    let major = try r.u16()
+    var c = ClassFile { major: major, flags: 0, name: "", super_name: "", interfaces: [], consts: try read_consts(mut r), fields: [], methods: [], bootstraps: [] }
+    c.flags = try r.u16()
+    let this_index = try r.index()
+    c.name = try c.class_name(this_index)
+    let super_index = try r.index()
+    if super_index != 0 {
+        c.super_name = try c.class_name(super_index)
+    }
+    for _ in 0..try r.index() {
+        let i = try r.index()
+        c.interfaces.push(try c.class_name(i))
+    }
+    for _ in 0..try r.index() {
+        c.fields.push(try read_field(mut r, c))
+    }
+    for _ in 0..try r.index() {
+        c.methods.push(try read_method(mut r, c))
+    }
+    for _ in 0..try r.index() {
+        let i = try r.index()
+        let n = usize(try r.u32())
+        if (try c.utf8(i)) == "BootstrapMethods" {
+            for _ in 0..try r.index() {
+                let handle = try r.index()
+                var args: List<usize> = []
+                for _ in 0..try r.index() {
+                    args.push(try r.index())
+                }
+                c.bootstraps.push(Bootstrap { handle: handle, args: args })
+            }
+        } else {
+            try r.skip(n)
+        }
+    }
+    return c
+}
+
+fn read_consts(r: mut Reader) -> List<Const> ! String {
+    let count = try r.index()
+    var out: List<Const> = [Const.Unused]
+    while out.len() < count {
+        let tag = try r.u8()
+        match tag {
+            1 => {
+                let n = try r.index()
+                try r.need(n)
+                match mutf8.decode(r.bytes, r.at, r.at + n) {
+                    ok(s) => out.push(Const.Utf8(s)),
+                    err(e) => fail "a broken string at byte {r.at}: {e}",
+                }
+                r.at += n
+            },
+            3 => out.push(Const.Int(i32.wrap(try r.u32()))),
+            4 => out.push(Const.Float(f32.from_bits(try r.u32()))),
+            5 => {
+                out.push(Const.Long(i64.wrap(try r.u64())))
+                out.push(Const.Unused)
+            },
+            6 => {
+                out.push(Const.Double(f64.from_bits(try r.u64())))
+                out.push(Const.Unused)
+            },
+            7 => out.push(Const.Class(try r.index())),
+            8 => out.push(Const.Text(try r.index())),
+            9 | 10 | 11 | 12 | 17 | 18 => {
+                let a = try r.index()
+                let b = try r.index()
+                out.push(match tag {
+                    9 => Const.Field(a, b),
+                    10 => Const.Method(a, b),
+                    11 => Const.InterfaceMethod(a, b),
+                    12 => Const.NameAndType(a, b),
+                    17 => Const.Dynamic(a, b),
+                    _ => Const.InvokeDynamic(a, b),
+                })
+            },
+            15 => {
+                let kind = try r.u8()
+                out.push(Const.Handle(kind, try r.index()))
+            },
+            16 => out.push(Const.MethodType(try r.index())),
+            // A module's or a package's name, which only `module-info` has.
+            19 | 20 => {
+                _ = try r.u16()
+                out.push(Const.Unused)
+            },
+            _ => fail "constant {out.len()} has the unknown tag {tag}",
+        }
+    }
+    return out
+}
+
+fn read_field(r: mut Reader, c: ClassFile) -> Field ! String {
+    let flags = try r.u16()
+    let name = try c.utf8(try r.index())
+    let desc = try c.utf8(try r.index())
+    var constant: usize = 0
+    for _ in 0..try r.index() {
+        let i = try r.index()
+        let n = usize(try r.u32())
+        if (try c.utf8(i)) == "ConstantValue" {
+            constant = try r.index()
+        } else {
+            try r.skip(n)
+        }
+    }
+    return Field { flags: flags, name: name, desc: desc, constant: constant }
+}
+
+fn read_method(r: mut Reader, c: ClassFile) -> Method ! String {
+    let flags = try r.u16()
+    let name = try c.utf8(try r.index())
+    let desc = try c.utf8(try r.index())
+    var m = Method { flags: flags, name: name, desc: desc, code: none, annotations: [] }
+    for _ in 0..try r.index() {
+        let i = try r.index()
+        let n = usize(try r.u32())
+        let what = try c.utf8(i)
+        if what == "Code" {
+            m.code = some(try read_code(mut r, c))
+        } else if what == "RuntimeVisibleAnnotations" {
+            for _ in 0..try r.index() {
+                m.annotations.push(try read_annotation(mut r, c, 0))
+            }
+        } else {
+            try r.skip(n)
+        }
+    }
+    return m
+}
+
+fn read_code(r: mut Reader, c: ClassFile) -> Code ! String {
+    _ = try r.u16()
+    let max_locals = try r.index()
+    let n = usize(try r.u32())
+    try r.need(n)
+    let bytes = r.bytes[r.at..r.at + n]
+    r.at += n
+    var handlers: List<Handler> = []
+    for _ in 0..try r.index() {
+        let start = i32(try r.u16())
+        let end = i32(try r.u16())
+        let target = i32(try r.u16())
+        let caught = try r.index()
+        let catches: String? = if caught == 0 { none } else { some(try c.class_name(caught)) }
+        handlers.push(Handler { start: start, end: end, target: target, catches: catches })
+    }
+    for _ in 0..try r.index() {
+        _ = try r.u16()
+        let size = usize(try r.u32())
+        try r.skip(size)
+    }
+    return Code { max_locals: max_locals, bytes: bytes, handlers: handlers }
+}
+
+fn read_annotation(r: mut Reader, c: ClassFile, depth: i32) -> Annotation ! String {
+    let desc = try c.utf8(try r.index())
+    var values: List<(String, String)> = []
+    for _ in 0..try r.index() {
+        let name = try c.utf8(try r.index())
+        values.push((name, try read_element(mut r, c, depth)))
+    }
+    return Annotation { desc: desc, values: values }
+}
+
+// An annotation's value as text: an enum's constant by its name, and a list in brackets.
+fn read_element(r: mut Reader, c: ClassFile, depth: i32) -> String ! String {
+    if depth > 8 {
+        fail "an annotation nested too deep"
+    }
+    let tag = try r.u8()
+    match tag {
+        b'e' => {
+            _ = try r.u16()
+            return try c.utf8(try r.index())
+        },
+        b'c' | b's' => return try c.utf8(try r.index()),
+        b'@' => return (try read_annotation(mut r, c, depth + 1)).desc,
+        b'[' => {
+            var parts: List<String> = []
+            for _ in 0..try r.index() {
+                parts.push(try read_element(mut r, c, depth + 1))
+            }
+            return "[{parts.join(", ")}]"
+        },
+        _ => {
+            let i = try r.index()
+            return match try c.constant(i) {
+                Int(v) => "{v}",
+                Float(v) => "{v}",
+                Long(v) => "{v}",
+                Double(v) => "{v}",
+                _ => fail "an annotation's value isn't a constant",
+            }
+        },
+    }
+}
+
+impl ClassFile {
+    /// The constant at `i`, which owns its text.
+    pub fn constant(self, i: usize) -> Const ! String {
+        if i >= self.consts.len() {
+            fail "there's no constant {i}"
+        }
+        return self.consts[i].copy()
+    }
+
+    pub fn utf8(self, i: usize) -> String ! String {
+        if i < self.consts.len() {
+            if let Utf8(s) = self.consts[i] {
+                return s.copy()
+            }
+        }
+        fail "constant {i} isn't text"
+    }
+
+    pub fn class_name(self, i: usize) -> String ! String {
+        if i < self.consts.len() {
+            if let Class(name) = self.consts[i] {
+                return try self.utf8(name)
+            }
+        }
+        fail "constant {i} isn't a class"
+    }
+
+    pub fn name_and_type(self, i: usize) -> (String, String) ! String {
+        if i < self.consts.len() {
+            if let NameAndType(name, desc) = self.consts[i] {
+                return (try self.utf8(name), try self.utf8(desc))
+            }
+        }
+        fail "constant {i} isn't a name and a type"
+    }
+
+    /// The field or method constant `i` names.
+    pub fn member(self, i: usize) -> Member ! String {
+        let (class, pair, on_interface) = match try self.constant(i) {
+            Field(a, b) => (a, b, false),
+            Method(a, b) => (a, b, false),
+            InterfaceMethod(a, b) => (a, b, true),
+            _ => fail "constant {i} isn't a field or a method",
+        }
+        let (name, desc) = try self.name_and_type(pair)
+        return Member { owner: try self.class_name(class), name: name, desc: desc, on_interface: on_interface }
+    }
+
+    pub fn is_interface(self) -> bool {
+        return self.flags & ACC_INTERFACE != 0
+    }
+
+    pub fn is_abstract(self) -> bool {
+        return self.flags & ACC_ABSTRACT != 0
+    }
+
+    pub fn find_method(self, name: String, desc: String) -> usize? {
+        for (i, m) in self.methods.enumerate() {
+            if m.name == name and m.desc == desc {
+                return some(i)
+            }
+        }
+        return none
+    }
+}
+
+impl Method {
+    pub fn is_static(self) -> bool {
+        return self.flags & ACC_STATIC != 0
+    }
+
+    pub fn is_abstract(self) -> bool {
+        return self.flags & ACC_ABSTRACT != 0
+    }
+}
+
+/// What a method takes and gives back, from its descriptor.
+pub struct Signature {
+    pub params: List<String>
+    pub result: String
+}
+
+/// Reads a descriptor such as `(ILjava/lang/String;)V`.
+pub fn signature(desc: String) -> Signature ! String {
+    if not desc.starts_with("(") {
+        fail "a broken method type: {desc}"
+    }
+    var params: List<String> = []
+    var at: usize = 1
+    while at < desc.len() and desc.byte_at(at) != b')' {
+        let end = try type_end(desc, at)
+        params.push(desc[at..end].copy())
+        at = end
+    }
+    if at >= desc.len() {
+        fail "a broken method type: {desc}"
+    }
+    let result = desc[at + 1..].copy()
+    if result != "V" and (try type_end(result, 0)) != result.len() {
+        fail "a broken method type: {desc}"
+    }
+    return Signature { params: params, result: result }
+}
+
+fn type_end(desc: String, from: usize) -> usize ! String {
+    var at = from
+    while at < desc.len() and desc.byte_at(at) == b'[' {
+        at += 1
+    }
+    if at < desc.len() {
+        match desc.byte_at(at) {
+            b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' => return at + 1,
+            b'L' => {
+                while at < desc.len() {
+                    if desc.byte_at(at) == b';' {
+                        return at + 1
+                    }
+                    at += 1
+                }
+            },
+            _ => {},
+        }
+    }
+    fail "a broken type: {desc}"
+}

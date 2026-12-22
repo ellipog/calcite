@@ -1,0 +1,286 @@
+module jrt.table
+
+import jrt.base.{NULL, Ref}
+
+// Java's `HashMap` and `LinkedHashMap`, without comparing keys: only the plugin's own code may know
+// how. A caller goes over the nodes with a key's hash and compares them itself. Bins grow and split
+// as Java's do, so going over the keys gives Java's order. Java turns a long bin into a tree, which
+// this doesn't, so more than 8 keys in one bin can come in another order.
+
+struct Node {
+    /// The hash as Java spreads it.
+    hash: i32
+    key: Ref
+    value: Ref
+    /// The next one in its bin, or -1.
+    next: i32
+    /// Its neighbours in the order keys went in.
+    before: i32
+    after: i32
+}
+
+pub struct Table {
+    bins: List<i32> = []
+    nodes: List<Node> = []
+    free: List<i32> = []
+    count: i32 = 0
+    /// How many keys fit before it grows, or the first size asked for while there are no bins.
+    threshold: i32 = 0
+    linked: bool
+    head: i32 = -1
+    tail: i32 = -1
+    /// Counts the keys added and removed, for Java's `ConcurrentModificationException`.
+    changed: i32 = 0
+}
+
+fn spread(hash: i32) -> i32 {
+    return hash ^ (hash >>> 16)
+}
+
+fn power_of_two(n: i32) -> i32 {
+    var size = 1
+    while size < n and size < 1073741824 {
+        size *= 2
+    }
+    return size
+}
+
+impl Table {
+    /// An empty one. `linked` keeps the order keys went in, as `LinkedHashMap` does. `capacity` is
+    /// what Java's constructor takes, or -1 for none.
+    pub fn new(linked: bool, capacity: i32) -> Table {
+        return Table { linked: linked, threshold: if capacity < 0 { 0 } else { power_of_two(capacity) } }
+    }
+
+    pub fn len(self) -> i32 {
+        return self.count
+    }
+
+    pub fn changes(self) -> i32 {
+        return self.changed
+    }
+
+    pub fn is_linked(self) -> bool {
+        return self.linked
+    }
+
+    fn bin(self, spread_hash: i32) -> usize {
+        return usize.wrap(spread_hash & (i32.wrap(self.bins.len()) - 1))
+    }
+
+    fn matching(self, from: i32, hash: i32) -> i32 {
+        var at = from
+        while at >= 0 and self.nodes[usize.wrap(at)].hash != hash {
+            at = self.nodes[usize.wrap(at)].next
+        }
+        return at
+    }
+
+    /// The first node whose key has this `hashCode`, or -1.
+    pub fn first(self, hash: i32) -> i32 {
+        if self.bins.is_empty() {
+            return -1
+        }
+        let h = spread(hash)
+        return self.matching(self.bins[self.bin(h)], h)
+    }
+
+    /// The next node with the same hash as `node`, or -1.
+    pub fn next_same(self, node: i32) -> i32 {
+        let n = usize.wrap(node)
+        return self.matching(self.nodes[n].next, self.nodes[n].hash)
+    }
+
+    pub fn key(self, node: i32) -> Ref {
+        return self.nodes[usize.wrap(node)].key
+    }
+
+    pub fn value(self, node: i32) -> Ref {
+        return self.nodes[usize.wrap(node)].value
+    }
+
+    pub fn set_value(mut self, node: i32, value: Ref) {
+        self.nodes[usize.wrap(node)].value = value
+    }
+
+    /// Adds a key that isn't there. `at_front` puts it first in its bin, as `computeIfAbsent` does.
+    pub fn insert(mut self, hash: i32, key: Ref, value: Ref, at_front: bool) -> i32 {
+        let h = spread(hash)
+        if self.bins.is_empty() or (at_front and self.count > self.threshold) {
+            self.grow()
+        }
+        var made = Node { hash: h, key: key, value: value, next: -1, before: -1, after: -1 }
+        var node = i32.wrap(self.nodes.len())
+        let bin = self.bin(h)
+        if at_front {
+            made.next = self.bins[bin]
+        }
+        if self.linked {
+            made.before = self.tail
+        }
+        if let used = self.free.pop() {
+            node = used
+            self.nodes[usize.wrap(node)] = made
+        } else {
+            self.nodes.push(made)
+        }
+        if at_front or self.bins[bin] < 0 {
+            self.bins[bin] = node
+        } else {
+            self.append(bin, node)
+        }
+        if self.linked {
+            if self.tail >= 0 {
+                self.nodes[usize.wrap(self.tail)].after = node
+            } else {
+                self.head = node
+            }
+            self.tail = node
+        }
+        self.count += 1
+        self.changed += 1
+        if not at_front and self.count > self.threshold {
+            self.grow()
+        }
+        return node
+    }
+
+    fn append(mut self, bin: usize, node: i32) {
+        var at = self.bins[bin]
+        while self.nodes[usize.wrap(at)].next >= 0 {
+            at = self.nodes[usize.wrap(at)].next
+        }
+        self.nodes[usize.wrap(at)].next = node
+    }
+
+    pub fn remove(mut self, node: i32) {
+        let n = usize.wrap(node)
+        let bin = self.bin(self.nodes[n].hash)
+        let next = self.nodes[n].next
+        if self.bins[bin] == node {
+            self.bins[bin] = next
+        } else {
+            var at = self.bins[bin]
+            while self.nodes[usize.wrap(at)].next != node {
+                at = self.nodes[usize.wrap(at)].next
+            }
+            self.nodes[usize.wrap(at)].next = next
+        }
+        if self.linked {
+            let before = self.nodes[n].before
+            let after = self.nodes[n].after
+            if before >= 0 {
+                self.nodes[usize.wrap(before)].after = after
+            } else {
+                self.head = after
+            }
+            if after >= 0 {
+                self.nodes[usize.wrap(after)].before = before
+            } else {
+                self.tail = before
+            }
+        }
+        self.nodes[n].key = NULL
+        self.nodes[n].value = NULL
+        self.free.push(node)
+        self.count -= 1
+        self.changed += 1
+    }
+
+    /// Takes every key out and keeps the bins, as Java does.
+    pub fn clear(mut self) {
+        for i in 0..self.bins.len() {
+            self.bins[i] = -1
+        }
+        self.nodes.clear()
+        self.free.clear()
+        self.count = 0
+        self.head = -1
+        self.tail = -1
+        self.changed += 1
+    }
+
+    /// Makes the room Java makes before `putAll` adds `n` keys.
+    pub fn reserve(mut self, n: i32) {
+        if n <= 0 {
+            return
+        }
+        if self.bins.is_empty() {
+            let want = i32.saturate(f32.nearest(n) / 0.75f32 + 1.0f32)
+            if want > self.threshold {
+                self.threshold = power_of_two(want)
+            }
+            return
+        }
+        while n > self.threshold and self.bins.len() < 1073741824 {
+            self.grow()
+        }
+    }
+
+    fn grow(mut self) {
+        let old = self.bins.copy()
+        var size = i32.wrap(old.len()) * 2
+        if old.is_empty() {
+            size = if self.threshold > 0 { self.threshold } else { 16 }
+        }
+        self.bins = []
+        for _ in 0..size {
+            self.bins.push(-1)
+        }
+        self.threshold = i32.saturate(f32.nearest(size) * 0.75f32)
+        for start in old {
+            var at = start
+            while at >= 0 {
+                let n = usize.wrap(at)
+                let next = self.nodes[n].next
+                self.nodes[n].next = -1
+                let bin = self.bin(self.nodes[n].hash)
+                if self.bins[bin] < 0 {
+                    self.bins[bin] = at
+                } else {
+                    self.append(bin, at)
+                }
+                at = next
+            }
+        }
+    }
+
+    /// The first node in the order Java goes over them, or -1.
+    pub fn start(self) -> i32 {
+        if self.linked {
+            return self.head
+        }
+        return self.from_bin(0)
+    }
+
+    /// The node after `node` in that order, or -1.
+    pub fn following(self, node: i32) -> i32 {
+        let n = usize.wrap(node)
+        if self.linked {
+            return self.nodes[n].after
+        }
+        if self.nodes[n].next >= 0 {
+            return self.nodes[n].next
+        }
+        return self.from_bin(self.bin(self.nodes[n].hash) + 1)
+    }
+
+    fn from_bin(self, bin: usize) -> i32 {
+        var at = bin
+        while at < self.bins.len() {
+            if self.bins[at] >= 0 {
+                return self.bins[at]
+            }
+            at += 1
+        }
+        return -1
+    }
+
+    /// Adds every key and value to `out`, for the garbage collector.
+    pub fn refs(self, out: mut List<Ref>) {
+        for n in self.nodes {
+            out.push(n.key)
+            out.push(n.value)
+        }
+    }
+}

@@ -1,0 +1,612 @@
+module tools.jar2calcite.program
+
+import tools.jar2calcite.classfile.{ClassFile, Member}
+import tools.jar2calcite.ir.{Body, CallKind, Kind, Lambda, kind_of, translate}
+import tools.jar2calcite.library.{Lib, LibFn}
+
+// Finds the part of a plugin that can run, from its main class and the methods the server calls.
+// A method counts once something calls it on a class the plugin makes, so a library packed into
+// the jar costs only what the plugin uses of it.
+
+/// Where a class comes from.
+pub enum Origin {
+    Library(usize)
+    Plugin(usize)
+    Lambda(usize)
+    Array
+    /// A class the plugin names that's in neither.
+    Unknown
+}
+
+pub struct Class {
+    pub name: String
+    pub origin: Origin
+    pub parent: i32
+    pub interfaces: List<i32>
+    pub is_interface: bool
+    /// Itself, what it extends and every interface it has.
+    pub above: List<i32>
+    /// How many places its objects have for references and for numbers, its parents' included.
+    pub refs: i32
+    pub prims: i32
+    /// Whether the plugin makes one.
+    pub made: bool = false
+}
+
+/// A plugin method that can run.
+pub struct Function {
+    pub class: usize
+    pub method: usize
+    pub name: String
+    pub body: Body
+}
+
+pub struct LambdaClass {
+    pub lambda: Lambda
+    pub class: i32
+}
+
+/// Where a field is: in the numbers or the references of an object, or of the static fields.
+pub struct Place {
+    pub kind: Kind
+    pub at: i32
+}
+
+/// What a call ends up at.
+pub enum Target {
+    Function(usize)
+    Library(LibFn)
+    /// The lambda's own code.
+    Lambda(usize)
+    Nothing
+}
+
+/// A method called on whatever class the object has.
+pub struct Virtual {
+    pub owner: String
+    pub name: String
+    pub desc: String
+}
+
+pub struct Program {
+    pub lib: Lib
+    pub files: List<ClassFile>
+    pub classes: List<Class>
+    pub class_ids: Map<String, i32>
+    pub functions: List<Function>
+    pub lambdas: List<LambdaClass>
+    pub virtuals: List<Virtual>
+    /// The static fields' places, by `OWNER.NAME:TYPE`.
+    pub statics: Map<String, Place>
+    pub fields: Map<String, Place>
+    pub static_refs: i32 = 0
+    pub static_prims: i32 = 0
+    /// What the plugin needs that isn't there yet, with the method that needs it.
+    pub missing: SortedMap<String, String> = SortedMap()
+    function_ids: Map<String, usize>
+    virtual_ids: Map<String, usize>
+    lambda_ids: Map<String, usize>
+    queue: List<usize>
+}
+
+/// The program that starts at `main_class`, the one in `plugin.yml`.
+pub fn build(lib: own Lib, files: own List<ClassFile>, main_class: String) -> Program ! String {
+    var p = Program {
+        lib: lib,
+        files: files,
+        classes: [],
+        class_ids: Map(),
+        functions: [],
+        lambdas: [],
+        virtuals: [],
+        statics: Map(),
+        fields: Map(),
+        function_ids: Map(),
+        virtual_ids: Map(),
+        lambda_ids: Map(),
+        queue: [],
+    }
+    try p.add_classes()
+    for k in 0..p.lib.hooks.len() {
+        let h = p.lib.hooks[k].copy()
+        _ = p.need_virtual(h.owner, h.name, h.desc)
+    }
+    // The library on its own, for its tests.
+    if main_class.is_empty() {
+        return p
+    }
+    let root = p.class_ids.get(main_class) else fail "the jar has no class {main_class}, which plugin.yml names as its main class"
+    p.make(root)
+    try p.need_exact(main_class, "<init>", "()V")
+    while let next = p.queue.pop() {
+        try p.follow(next)
+    }
+    return p
+}
+
+impl Program {
+    fn add_classes(mut self) ! String {
+        // A class can come before what it extends, so every name gets its number first.
+        for i in 0..self.lib.classes.len() {
+            let name = self.lib.classes[i].name.copy()
+            self.add_class(name, Origin.Library(i))
+        }
+        for i in 0..self.files.len() {
+            let name = self.files[i].name.copy()
+            if self.class_ids.contains(name) {
+                continue
+            }
+            self.add_class(name, Origin.Plugin(i))
+        }
+        for i in 0..self.classes.len() {
+            match self.classes[i].origin {
+                Library(k) => {
+                    let c = self.lib.classes[k].copy()
+                    self.link(i, c.super_name, c.interfaces, false)
+                    self.classes[i].refs = c.refs
+                    self.classes[i].prims = c.prims
+                },
+                Plugin(k) => {
+                    let up = self.files[k].super_name.copy()
+                    let interfaces = self.files[k].interfaces.copy()
+                    let is_interface = self.files[k].is_interface()
+                    self.link(i, up, interfaces, is_interface)
+                },
+                _ => {},
+            }
+        }
+        for i in 0..self.classes.len() {
+            try self.lay_out(i, 0)
+        }
+    }
+
+    fn add_class(mut self, name: String, origin: own Origin) {
+        self.class_ids.insert(name.copy(), i32.wrap(self.classes.len()))
+        self.classes.push(Class { name: name.copy(), origin: origin, parent: -1, interfaces: [], is_interface: false, above: [], refs: 0, prims: 0 })
+    }
+
+    fn link(mut self, i: usize, up: String, interfaces: List<String>, is_interface: bool) {
+        self.classes[i].is_interface = is_interface
+        if not up.is_empty() {
+            self.classes[i].parent = self.class_id(up)
+        }
+        for name in interfaces {
+            let id = self.class_id(name)
+            self.classes[i].interfaces.push(id)
+        }
+    }
+
+    // Works out what a class is and where its fields go, its parents' first.
+    fn lay_out(mut self, i: usize, depth: i32) ! String {
+        if not self.classes[i].above.is_empty() {
+            return
+        }
+        if depth > 200 {
+            fail "{self.classes[i].name} extends itself"
+        }
+        var above: List<i32> = [i32.wrap(i)]
+        var ups = self.classes[i].interfaces.copy()
+        let parent = self.classes[i].parent
+        if parent >= 0 {
+            ups.insert(0, parent)
+        }
+        for up in ups {
+            try self.lay_out(usize.wrap(up), depth + 1)
+            for a in self.classes[usize.wrap(up)].above {
+                if not above.contains(a) {
+                    above.push(a)
+                }
+            }
+        }
+        var refs = self.classes[i].refs
+        var prims = self.classes[i].prims
+        if parent >= 0 {
+            refs += self.classes[usize.wrap(parent)].refs
+            prims += self.classes[usize.wrap(parent)].prims
+        }
+        if let Plugin(k) = self.classes[i].origin {
+            let owner = self.files[k].name.copy()
+            for f in self.files[k].fields.copy() {
+                let kind = kind_of(f.desc)
+                let key = "{owner}.{f.name}:{f.desc}"
+                if f.flags & 8 != 0 {
+                    let at = if kind == Kind.R { self.static_refs } else { self.static_prims }
+                    if kind == Kind.R {
+                        self.static_refs += 1
+                    } else {
+                        self.static_prims += 1
+                    }
+                    self.statics.insert(key, Place { kind: kind, at: at })
+                } else if kind == Kind.R {
+                    self.fields.insert(key, Place { kind: kind, at: refs })
+                    refs += 1
+                } else {
+                    self.fields.insert(key, Place { kind: kind, at: prims })
+                    prims += 1
+                }
+            }
+        }
+        self.classes[i].refs = refs
+        self.classes[i].prims = prims
+        self.classes[i].above = above
+    }
+
+    /// The number of the class called `name`, or of a new one if it's an array or unknown.
+    pub fn class_id(mut self, name: String) -> i32 {
+        if let id = self.class_ids.get(name) {
+            return id
+        }
+        let id = i32.wrap(self.classes.len())
+        let object = self.class_ids.get("java/lang/Object") ?? 0
+        let is_array = name.starts_with("[")
+        self.add_class(name, if is_array { Origin.Array } else { Origin.Unknown })
+        let i = usize.wrap(id)
+        self.classes[i].parent = object
+        self.classes[i].above = [id, object]
+        if name.starts_with("[L") or name.starts_with("[[") {
+            if let objects = self.class_ids.get("[Ljava/lang/Object;") {
+                self.classes[i].above.push(objects)
+            }
+        }
+        return id
+    }
+
+    pub fn is_a(self, class: i32, above: i32) -> bool {
+        return self.classes[usize.wrap(class)].above.contains(above)
+    }
+
+    pub fn is_plugin(self, name: String) -> bool {
+        if let id = self.class_ids.get(name) {
+            if let Plugin(_) = self.classes[usize.wrap(id)].origin {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// The field `m` names, in its class or the ones it extends.
+    pub fn field(self, m: Member, is_static: bool) -> Place? {
+        let id = self.class_ids.get(m.owner) else return none
+        // A static field can also be an interface's.
+        for up in self.classes[usize.wrap(id)].above {
+            let key = "{self.classes[usize.wrap(up)].name}.{m.name}:{m.desc}"
+            if let place = if is_static { self.statics.get(key) } else { self.fields.get(key) } {
+                return some(place)
+            }
+        }
+        return none
+    }
+
+    // Says the plugin can make a `class`, so calls can reach its methods.
+    fn make(mut self, class: i32) {
+        let i = usize.wrap(class)
+        if self.classes[i].made {
+            return
+        }
+        self.classes[i].made = true
+        for v in 0..self.virtuals.len() {
+            self.reach(class, v)
+        }
+    }
+
+    fn reach(mut self, class: i32, v: usize) {
+        let call = self.virtuals[v].copy()
+        let owner = self.class_id(call.owner)
+        if self.is_a(class, owner) {
+            let t = self.resolve(class, call.name, call.desc)
+            _ = self.need_target(t)
+        }
+    }
+
+    /// The number of a call to `owner.name` on whatever class the object has.
+    pub fn need_virtual(mut self, owner: String, name: String, desc: String) -> usize {
+        let key = "{owner}.{name}{desc}"
+        if let v = self.virtual_ids.get(key) {
+            return v
+        }
+        let v = self.virtuals.len()
+        self.virtuals.push(Virtual { owner: owner.copy(), name: name.copy(), desc: desc.copy() })
+        self.virtual_ids.insert(key, v)
+        for c in 0..self.classes.len() {
+            if self.classes[c].made {
+                self.reach(i32.wrap(c), v)
+            }
+        }
+        return v
+    }
+
+    // The method that runs when `name` is called on a `class`.
+    fn found_in(self, class: i32, name: String, desc: String) -> Target {
+        let c = usize.wrap(class)
+        match self.classes[c].origin {
+            Plugin(k) => {
+                if let m = self.files[k].find_method(name, desc) {
+                    if self.files[k].methods[m].code != none {
+                        return Target.Function(method_key(k, m))
+                    }
+                }
+            },
+            Library(k) => {
+                if let f = self.lib.functions.find("{self.lib.classes[k].name}.{name}{desc}") {
+                    return Target.Library(f.copy())
+                }
+            },
+            Lambda(k) => {
+                let l = self.lambdas[k].lambda.copy()
+                if l.method == name and (l.erased == desc or l.exact == desc) {
+                    return Target.Lambda(k)
+                }
+            },
+            _ => {},
+        }
+        return Target.Nothing
+    }
+
+    // What calling `name` on an object of exactly this `class` runs. A `Function` here still has
+    // the number `method_key` gives, which `need_target` turns into its place in `functions`.
+    fn resolve(self, class: i32, name: String, desc: String) -> Target {
+        var c = class
+        while c >= 0 {
+            let t = self.found_in(c, name, desc)
+            if not is_nothing(t) {
+                return t
+            }
+            c = self.classes[usize.wrap(c)].parent
+        }
+        for up in self.classes[usize.wrap(class)].above {
+            let t = self.found_in(up, name, desc)
+            if not is_nothing(t) {
+                return t
+            }
+        }
+        return Target.Nothing
+    }
+
+    /// `resolve`, with a `Function`'s place in `functions`.
+    pub fn target(self, class: i32, name: String, desc: String) -> Target {
+        let t = self.resolve(class, name, desc)
+        if let Function(key) = t {
+            return Target.Function(self.function_ids.get("{key}") ?? 0)
+        }
+        return t
+    }
+
+    fn need_target(mut self, t: Target) -> Target {
+        if let Function(key) = t {
+            let id = "{key}"
+            if let i = self.function_ids.get(id) {
+                return Target.Function(i)
+            }
+            let file = key / 65536
+            let method = key % 65536
+            let i = self.functions.len()
+            self.function_ids.insert(id, i)
+            let name = "{plain(simple_name(self.files[file].name))}_{plain(self.files[file].methods[method].name)}_{i}"
+            self.functions.push(Function { class: file, method: method, name: name, body: Body { blocks: [], landings: [], texts: [], uses: [], locals: [], slots: [], params: [] } })
+            self.queue.push(i)
+            return Target.Function(i)
+        }
+        return t.copy()
+    }
+
+    // The one method a static, private or `super` call names.
+    fn need_exact(mut self, owner: String, name: String, desc: String) ! String {
+        let id = self.class_id(owner)
+        let t = self.exact(id, owner, name, desc)
+        _ = self.need_target(t)
+    }
+
+    fn exact(self, id: i32, owner: String, name: String, desc: String) -> Target {
+        if name == "<init>" {
+            let own_one = self.found_in(id, name, desc)
+            if not is_nothing(own_one) {
+                return own_one
+            }
+            if let f = self.lib.find(owner, name, desc) {
+                return Target.Library(f)
+            }
+            return Target.Nothing
+        }
+        return self.resolve(id, name, desc)
+    }
+
+    /// `need_exact`'s method, once everything is found.
+    pub fn exact_target(self, owner: String, name: String, desc: String) -> Target {
+        let id = self.class_ids.get(owner) else return Target.Nothing
+        let t = self.exact(id, owner, name, desc)
+        if let Function(key) = t {
+            return Target.Function(self.function_ids.get("{key}") ?? 0)
+        }
+        return t
+    }
+
+    /// The method that sets up a plugin class's static fields, if it or what it extends has one.
+    pub fn setup_of(self, class: i32) -> usize? {
+        if let Plugin(k) = self.classes[usize.wrap(class)].origin {
+            if let m = self.files[k].find_method("<clinit>", "()V") {
+                return self.function_ids.get("{method_key(k, m)}")
+            }
+        }
+        return none
+    }
+
+    // A class's static fields are set up when it's first used, and so are its parents'.
+    fn need_setup(mut self, name: String) {
+        var id = self.class_id(name)
+        while id >= 0 {
+            if let Plugin(k) = self.classes[usize.wrap(id)].origin {
+                if let m = self.files[k].find_method("<clinit>", "()V") {
+                    _ = self.need_target(Target.Function(method_key(k, m)))
+                }
+            }
+            id = self.classes[usize.wrap(id)].parent
+        }
+    }
+
+    /// Whether the call `m` can only reach one method: a private one, or one in a final place.
+    pub fn is_exact(self, how: CallKind, m: Member) -> bool {
+        if how == CallKind.Static or how == CallKind.Special {
+            return true
+        }
+        let id = self.class_ids.get(m.owner) else return false
+        if let Plugin(k) = self.classes[usize.wrap(id)].origin {
+            if let i = self.files[k].find_method(m.name, m.desc) {
+                return self.files[k].methods[i].flags & 2 != 0
+            }
+        }
+        return false
+    }
+
+    /// The lambda made at this place, by its own number.
+    pub fn lambda_at(self, function: usize, statement: String) -> usize {
+        return self.lambda_ids.get("{function}/{statement}") ?? 0
+    }
+
+    // Reads one method and finds everything it needs.
+    fn follow(mut self, at: usize) ! String {
+        let file = self.functions[at].class
+        let method = self.functions[at].method
+        let where_at = "{self.files[file].name}.{self.files[file].methods[method].name}"
+        let body = match translate(self.files[file], self.files[file].methods[method]) {
+            ok(b) => b,
+            err(why) => fail "{where_at}: {why}",
+        }
+        for (b, block) in body.blocks.enumerate() {
+            for (s, stmt) in block.stmts.enumerate() {
+                match stmt.op {
+                    New(name) => {
+                        self.need_setup(name)
+                        let id = self.class_id(name)
+                        self.make(id)
+                    },
+                    GetStatic(m) => {
+                        if self.is_plugin(m.owner) {
+                            self.need_setup(m.owner)
+                        } else if self.lib.find_static(m.owner, m.name, m.desc) == none {
+                            self.miss("{m.owner}.{m.name}:{m.desc}", where_at)
+                        }
+                    },
+                    PutStatic(m, _) => self.need_setup(m.owner),
+                    Cast(name, _) => _ = self.class_id(name),
+                    IsA(name, _) => _ = self.class_id(name),
+                    ClassOf(name) => _ = self.class_id(name),
+                    NewArray(of, _) => _ = self.class_id("[{of}"),
+                    NewMulti(name, _) => _ = self.class_id(name),
+                    Call(how, m, _) => try self.need_call(how, m, where_at),
+                    MakeLambda(l, _) => try self.need_lambda("{at}/{b}.{s}", l, where_at),
+                    RecordMethod(name, _, _, _) => self.miss("a record's {name}", where_at),
+                    Unsupported(what) => self.miss(what, where_at),
+                    _ => {},
+                }
+            }
+        }
+        for l in body.landings {
+            for t in l.tries {
+                if let name = t.0 {
+                    _ = self.class_id(name)
+                }
+            }
+        }
+        self.functions[at].body = body
+    }
+
+    fn miss(mut self, what: String, where_at: String) {
+        if not self.missing.contains(what) {
+            self.missing.insert(what.copy(), where_at.copy())
+        }
+    }
+
+    fn need_call(mut self, how: CallKind, m: Member, where_at: String) ! String {
+        if self.is_exact(how, m) {
+            if how == CallKind.Static {
+                self.need_setup(m.owner)
+            }
+            let id = self.class_id(m.owner)
+            let t = self.exact(id, m.owner, m.name, m.desc)
+            if is_nothing(t) {
+                self.miss("{m.owner}.{m.name}{m.desc}", where_at)
+            }
+            _ = self.need_target(t)
+            return
+        }
+        _ = self.need_virtual(m.owner, m.name, m.desc)
+        // The library's own objects can be behind any of its types.
+        if not self.is_plugin(m.owner) and self.lib.find(m.owner, m.name, m.desc) == none {
+            self.miss("{m.owner}.{m.name}{m.desc}", where_at)
+        }
+    }
+
+    fn need_lambda(mut self, id: String, l: Lambda, where_at: String) ! String {
+        if self.lambda_ids.contains(id) {
+            return
+        }
+        let k = self.lambdas.len()
+        self.lambda_ids.insert(id.copy(), k)
+        let interface_id = self.class_id(l.interface_name)
+        let class = i32.wrap(self.classes.len())
+        let object = self.class_ids.get("java/lang/Object") ?? 0
+        self.add_class("{l.interface_name}$$Lambda${k}", Origin.Lambda(k))
+        let c = usize.wrap(class)
+        self.classes[c].parent = object
+        self.classes[c].interfaces = [interface_id]
+        var above: List<i32> = [class, object]
+        for a in self.classes[usize.wrap(interface_id)].above {
+            if not above.contains(a) {
+                above.push(a)
+            }
+        }
+        self.classes[c].above = above
+        for t in l.captures {
+            if kind_of(t) == Kind.R {
+                self.classes[c].refs += 1
+            } else {
+                self.classes[c].prims += 1
+            }
+        }
+        self.lambdas.push(LambdaClass { lambda: l.copy(), class: class })
+        let how = match l.handle {
+            6 => CallKind.Static,
+            7 | 8 => CallKind.Special,
+            9 => CallKind.Interface,
+            _ => CallKind.Virtual,
+        }
+        if l.handle == 8 {
+            self.need_setup(l.target.owner)
+            let made = self.class_id(l.target.owner)
+            self.make(made)
+        }
+        try self.need_call(how, l.target, where_at)
+        self.make(class)
+    }
+}
+
+// A plugin method's own number, whether or not it's needed yet.
+fn method_key(file: usize, method: usize) -> usize {
+    return file * 65536 + method
+}
+
+pub fn is_nothing(t: Target) -> bool {
+    return match t {
+        Nothing => true,
+        _ => false,
+    }
+}
+
+/// A class's name without its package.
+pub fn simple_name(name: String) -> String {
+    return name[(name.find_last("/") ?? 0)..].trim_prefix("/").copy()
+}
+
+/// `name` with only what a Calx name can have.
+pub fn plain(name: String) -> String {
+    var out = String()
+    for r in name.runes() {
+        if (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z') or (r >= '0' and r <= '9') {
+            out.push(r)
+        } else if not out.is_empty() and not out.ends_with("_") {
+            out.push('_')
+        }
+    }
+    let short = out.trim_suffix("_")
+    return if short.is_empty() { "x" } else { short.copy() }
+}

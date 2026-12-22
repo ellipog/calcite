@@ -1,0 +1,1279 @@
+module tools.jar2calcite.emit
+
+import tools.jar2calcite.classfile.{Member, Signature, signature}
+import tools.jar2calcite.ir.{Block, Body, CallKind, Kind, Stmt, Val, kind_of}
+import tools.jar2calcite.library.{LibFn, VmUse}
+import tools.jar2calcite.program.{Origin, Program, Target, is_nothing, plain}
+
+// Writes a program as Calx. Each Java method becomes a function that takes the machine, `_vm`, and
+// fails with `Thrown` where Java throws. A method that jumps is a loop over its blocks, with the
+// next block's number in `_pc`. Every name starts with `_`, since Java code can leave a value
+// unused and Calx otherwise can't.
+
+/// The generated files, by their path beside the runtime.
+pub struct Written {
+    pub files: List<(String, String)>
+    pub functions: usize
+}
+
+struct Call {
+    text: String
+    fails: bool
+    /// What turns its value into what Java's machine keeps: `int`, `i32` or nothing.
+    wrap: str
+}
+
+struct Writer {
+    p: Program
+    out: String = ""
+    /// The strings the program has, and each one's number.
+    texts: List<String> = []
+    text_ids: Map<String, usize> = Map()
+    /// The runtime's modules it uses, and the names it takes from `jrt.vm`.
+    modules: SortedMap<String, bool> = SortedMap()
+    vm_names: SortedMap<String, bool> = SortedMap()
+    /// The classes that need `ready_N`, and the calls that need `call_N`.
+    ready: List<i32> = []
+    dispatched: List<usize> = []
+    /// The method being written.
+    at: usize = 0
+    body: Body
+    loops: bool = false
+    extra: i32 = 0
+    /// Temporaries that can't be null.
+    sure: Set<i32> = Set()
+    indent: str = "    "
+}
+
+/// `p` as Calx, starting from its `main_class`.
+pub fn write(p: own Program, main_class: String) -> Written ! String {
+    let empty = Body { blocks: [], landings: [], texts: [], uses: [], locals: [], slots: [], params: [] }
+    var w = Writer { p: p, body: empty }
+    for i in 0..w.p.functions.len() {
+        try w.function(i)
+    }
+    for k in 0..w.p.lambdas.len() {
+        try w.lambda(k)
+    }
+    for h in 0..w.p.lib.hooks.len() {
+        w.need_dispatch(h)
+    }
+    var done: usize = 0
+    while done < w.dispatched.len() {
+        let v = w.dispatched[done]
+        try w.dispatcher(v)
+        done += 1
+    }
+    var set_up: usize = 0
+    while set_up < w.ready.len() {
+        let c = w.ready[set_up]
+        w.set_up(c)
+        set_up += 1
+    }
+    try w.start(main_class)
+    let functions = w.p.functions.len()
+    return Written { files: [("jrt/classes.calx", class_constants(w.p)), ("code.calx", w.whole())], functions: functions }
+}
+
+// The library classes' numbers, by their names in the runtime.
+fn class_constants(p: Program) -> String {
+    var out = String("module jrt.classes\n\n")
+    var n = 0
+    for (i, c) in p.classes.enumerate() {
+        if let Library(k) = c.origin {
+            out.push_str("pub const {p.lib.classes[k].constant}: i32 = {i}\n")
+            n += 1
+        }
+    }
+    out.push_str("\n/// The plugin's own classes start here.\npub const FIRST_PLUGIN_CLASS: i32 = {n}\n")
+    return out
+}
+
+fn letter(k: Kind) -> str {
+    return match k {
+        I => "i",
+        L => "l",
+        F => "f",
+        D => "d",
+        R => "r",
+    }
+}
+
+fn calx_type(k: Kind) -> str {
+    return match k {
+        I => "i32",
+        L => "i64",
+        F => "f32",
+        D => "f64",
+        R => "Ref",
+    }
+}
+
+fn empty_value(k: Kind) -> str {
+    return match k {
+        I | L => "0",
+        F | D => "0.0",
+        R => "NULL",
+    }
+}
+
+/// `s` as a Calx string literal.
+fn quoted(s: String) -> String {
+    return "\"{escaped(s)}\""
+}
+
+fn escaped(s: String) -> String {
+    var out = String()
+    for r in s.runes() {
+        match r {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\{' => out.push_str("\\\{"),
+            '\}' => out.push_str("\\\}"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => {
+                if r < ' ' or r == '\u{7F}' or r == '\u{FEFF}' or (r >= '\u{80}' and r <= '\u{9F}') or (r >= '\u{2028}' and r <= '\u{202E}') {
+                    out.push_str("\\u\{{u32(r):x}\}")
+                } else {
+                    out.push(r)
+                }
+            },
+        }
+    }
+    return out
+}
+
+fn double_text(v: f64) -> String {
+    let plain_text = "{v}"
+    if v.is_finite() and not plain_text.contains("E") {
+        return if plain_text.starts_with("-") { "({plain_text})" } else { plain_text }
+    }
+    return "f64.from_bits({v.to_bits()})"
+}
+
+fn float_text(v: f32) -> String {
+    let plain_text = "{v}"
+    if v.is_finite() and not plain_text.contains("E") {
+        return if plain_text.starts_with("-") { "({plain_text}f32)" } else { "{plain_text}f32" }
+    }
+    return "f32.from_bits({v.to_bits()})"
+}
+
+impl Writer {
+    fn line(mut self, text: String) {
+        let indent = self.indent
+        self.out.push_str(indent)
+        self.out.push_str(text)
+        self.out.push('\n')
+    }
+
+    // Takes `name` from `jrt.vm`.
+    fn from_vm(mut self, name: str) -> str {
+        self.vm_names.insert(String(name), true)
+        return name
+    }
+
+    fn name(mut self) -> String {
+        self.extra += 1
+        return "_x{self.extra}"
+    }
+
+    fn text_id(mut self, s: String) -> usize {
+        if let i = self.text_ids.get(s) {
+            return i
+        }
+        let i = self.texts.len()
+        self.texts.push(s.copy())
+        self.text_ids.insert(s.copy(), i)
+        return i
+    }
+
+    // How `v` is written. A string constant gets a name first, since a call that changes `_vm`
+    // can't read it too.
+    fn val(mut self, v: Val) -> String {
+        match v {
+            Temp(t, _) => return "_t{t}",
+            Local(n, k) => return "_l{n}{letter(k)}",
+            Slot(n, k) => return "_s{n}{letter(k)}",
+            Int(n) => return if n < 0 { "({n})" } else { "{n}" },
+            Long(n) => return if n < 0 { "({n}i64)" } else { "{n}i64" },
+            Float(n) => return float_text(n),
+            Double(n) => return double_text(n),
+            Null => {
+                return String(self.from_vm("NULL"))
+            },
+            Caught => return "_ex",
+            Text(i) => {
+                let written = self.body.texts[usize.wrap(i)].copy()
+                let id = self.text_id(written)
+                let name = self.name()
+                self.line("let {name} = _vm.texts[{id}]")
+                return name
+            },
+        }
+    }
+
+    fn vals(mut self, vs: List<Val>) -> List<String> {
+        var out: List<String> = []
+        for v in vs {
+            out.push(self.val(v))
+        }
+        return out
+    }
+
+    // The block an exception goes to from a place with this landing.
+    fn landing_block(self, landing: i32) -> i32 {
+        let l = self.body.landings[usize.wrap(landing)].copy()
+        if l.tries[0].0 == none {
+            return l.tries[0].1
+        }
+        return i32.wrap(self.body.blocks.len()) + landing
+    }
+
+    // A name for the value of `c`, or an exception on its way.
+    fn checked(mut self, c: Call, landing: i32) -> String {
+        if not c.fails and c.wrap.is_empty() {
+            return c.text.copy()
+        }
+        let name = self.name()
+        self.bind("let {name} = ", c, landing)
+        return name
+    }
+
+    // Writes `start`, then what `c` gives, and sends an exception where it goes.
+    fn bind(mut self, start: String, c: Call, landing: i32) {
+        let open = if c.wrap.is_empty() { String() } else { "{c.wrap}(" }
+        let close = if c.wrap.is_empty() { "" } else { ")" }
+        if not c.wrap.is_empty() and c.wrap != "i32" {
+            _ = self.from_vm(c.wrap)
+        }
+        if not c.fails {
+            self.line("{start}{open}{c.text}{close}")
+        } else if landing < 0 {
+            self.line("{start}{open}try {c.text}{close}")
+        } else {
+            let to = self.landing_block(landing)
+            self.line("{start}match {c.text} \{")
+            self.line("    ok(_v) => {open}_v{close},")
+            self.line("    err(_e) => \{")
+            self.line("        _ex = _vm.caught(_e)")
+            self.line("        _pc = {to}")
+            self.line("        continue")
+            self.line("    \},")
+            self.line("\}")
+        }
+    }
+
+    // A call that gives nothing.
+    fn run(mut self, c: Call, landing: i32) {
+        if not c.fails {
+            self.line(c.text)
+        } else if landing < 0 {
+            self.line("try {c.text}")
+        } else {
+            let to = self.landing_block(landing)
+            self.line("if let err(_e) = {c.text} \{")
+            self.line("    _ex = _vm.caught(_e)")
+            self.line("    _pc = {to}")
+            self.line("    continue")
+            self.line("\}")
+        }
+    }
+
+    fn give(mut self, s: Stmt, c: Call) {
+        if s.dst >= 0 and self.body.uses[usize.wrap(s.dst)] > 0 {
+            self.bind("let _t{s.dst} = ", c, s.landing)
+        } else {
+            self.bind("_ = ", c, s.landing)
+        }
+    }
+
+    fn header(mut self, name: String, kinds: List<Kind>, names: List<String>, result: String) {
+        var params = String()
+        for (i, k) in kinds.enumerate() {
+            params.push_str(", {names[i]}: {calx_type(k)}")
+        }
+        let gives = if result == "V" { String() } else { " -> {calx_type(kind_of(result))}" }
+        if kinds.contains(Kind.R) or result.starts_with("L") or result.starts_with("[") {
+            _ = self.from_vm("Ref")
+        }
+        self.out.push_str("fn {name}(_vm: mut Vm{params}){gives} ! Thrown \{\n    _vm.touch()\n")
+    }
+
+    fn function(mut self, i: usize) ! String {
+        let f = self.p.functions[i].copy()
+        self.at = i
+        self.body = f.body.copy()
+        self.extra = 0
+        self.sure.clear()
+        let file = f.class
+        let desc = self.p.files[file].methods[f.method].desc.copy()
+        let sig = try signature(desc)
+        let about = "\n// {self.p.files[file].name}.{self.p.files[file].methods[f.method].name}{desc}\n".replace("\r", "")
+        self.out.push_str(about)
+        var kinds: List<Kind> = []
+        var names: List<String> = []
+        for (n, k) in self.body.params {
+            kinds.push(k)
+            let changes = self.body.locals.contains((n, k))
+            names.push("_{if changes { "p" } else { "l" }}{n}{letter(k)}")
+        }
+        self.header(f.name, kinds, names, sig.result)
+        for (n, k) in self.body.locals.copy() {
+            let start = if self.body.params.contains((n, k)) { "_p{n}{letter(k)}" } else { String(empty_value(k)) }
+            if start == "NULL" {
+                _ = self.from_vm("NULL")
+            }
+            if k == Kind.R {
+                _ = self.from_vm("Ref")
+            }
+            self.line("var _l{n}{letter(k)}: {calx_type(k)} = {start}")
+        }
+        for (n, k) in self.body.slots.copy() {
+            if k == Kind.R {
+                _ = self.from_vm("NULL")
+                _ = self.from_vm("Ref")
+            }
+            self.line("var _s{n}{letter(k)}: {calx_type(k)} = {empty_value(k)}")
+        }
+        self.loops = self.body.blocks.len() > 1 or not self.body.landings.is_empty()
+        let blocks = self.body.blocks.copy()
+        if not self.loops {
+            try self.block(blocks[0], sig.result)
+            self.out.push_str("\}\n")
+            return
+        }
+        if not self.body.landings.is_empty() {
+            _ = self.from_vm("NULL")
+            _ = self.from_vm("Ref")
+            self.line("var _ex: Ref = NULL")
+        }
+        self.line("var _pc: i32 = 0")
+        self.line("loop \{")
+        self.line("    match _pc \{")
+        for (n, b) in blocks.enumerate() {
+            if let Goto(-1) = b.end {
+                continue
+            }
+            self.indent = "        "
+            self.line("{n} => \{")
+            self.indent = "            "
+            try self.block(b, sig.result)
+            self.indent = "        "
+            self.line("\},")
+        }
+        for (n, l) in self.body.landings.copy().enumerate() {
+            if l.tries[0].0 == none {
+                continue
+            }
+            var text = "{blocks.len() + n} => _pc = "
+            var closed = false
+            for (class, to) in l.tries {
+                if let name = class {
+                    text.push_str("if _vm.is_a(_ex, {self.p.class_id(name)}) \{ {to} \} else ")
+                } else {
+                    text.push_str("\{ {to} \}")
+                    closed = true
+                }
+            }
+            if not closed {
+                text.push_str("\{ fail Thrown.Ex(_ex) \}")
+            }
+            self.line("{text},")
+        }
+        self.line("_ => panic(\"no such block\"),")
+        self.indent = "    "
+        self.line("    \}")
+        self.line("\}")
+        self.out.push_str("\}\n")
+    }
+
+    fn block(mut self, b: Block, result: String) ! String {
+        for s in b.stmts {
+            try self.statement(s)
+        }
+        match b.end {
+            Goto(to) => self.line("_pc = {to}"),
+            If(op, a, c, yes, no) => {
+                let left = self.val(a)
+                let right = self.val(c)
+                let sign = match op {
+                    153 | 159 | 165 | 198 => "==",
+                    154 | 160 | 166 | 199 => "!=",
+                    155 | 161 => "<",
+                    156 | 162 => ">=",
+                    157 | 163 => ">",
+                    _ => "<=",
+                }
+                self.line("_pc = if {left} {sign} {right} \{ {yes} \} else \{ {no} \}")
+            },
+            Switch(v, cases, other) => {
+                var by_block = SortedMap<i32, String>()
+                for (n, to) in cases {
+                    if to != other {
+                        let before = if let had = by_block.find(to) { "{had} | " } else { String() }
+                        by_block.insert(to, "{before}{n}")
+                    }
+                }
+                let on = self.val(v)
+                if by_block.is_empty() {
+                    self.line("_pc = {other}")
+                } else {
+                    self.line("_pc = match {on} \{")
+                    for (to, ns) in by_block {
+                        self.line("    {ns} => {to},")
+                    }
+                    self.line("    _ => {other},")
+                    self.line("\}")
+                }
+            },
+            Return(some(v)) => {
+                let text = self.val(v)
+                self.line("return {text}")
+            },
+            Return(none) => {
+                if self.loops or result != "V" {
+                    self.line("return")
+                }
+            },
+            Throw(v, landing) => {
+                let text = self.val(v)
+                if landing < 0 {
+                    self.line("fail Thrown.Ex(_vm.thrown({text}))")
+                } else {
+                    let to = self.landing_block(landing)
+                    self.line("_ex = _vm.thrown({text})")
+                    self.line("_pc = {to}")
+                }
+            },
+        }
+    }
+
+    fn statement(mut self, s: Stmt) ! String {
+        match s.op {
+            Copy(v) => {
+                let text = self.val(v)
+                self.give(s, Call { text: text, fails: false, wrap: "" })
+            },
+            SetLocal(n, v) => {
+                let text = self.val(v)
+                self.line("_l{n}{letter(value_kind(v))} = {text}")
+            },
+            SetSlot(n, v) => {
+                let text = self.val(v)
+                self.line("_s{n}{letter(value_kind(v))} = {text}")
+            },
+            Binary(op, a, b) => {
+                let left = self.val(a)
+                let right = self.val(b)
+                self.arithmetic(s, op, left, right)
+            },
+            Negate(v) => {
+                let text = self.val(v)
+                self.give(s, plain_call("-{text}"))
+            },
+            Convert(op, v) => {
+                let text = self.val(v)
+                self.give(s, plain_call(converted(op, text)))
+            },
+            Compare(op, a, b) => {
+                let left = self.val(a)
+                let right = self.val(b)
+                let how = match op {
+                    148 => "compare_longs({left}, {right})",
+                    149 => "compare_floats({left}, {right}, -1)",
+                    150 => "compare_floats({left}, {right}, 1)",
+                    151 => "compare_doubles({left}, {right}, -1)",
+                    _ => "compare_doubles({left}, {right}, 1)",
+                }
+                _ = self.from_vm(match op {
+                    148 => "compare_longs",
+                    149 | 150 => "compare_floats",
+                    _ => "compare_doubles",
+                })
+                self.give(s, plain_call(how))
+            },
+            GetField(m, v) => {
+                let of = self.val(v)
+                let place = self.p.field(m, false) else fail "no field {m.owner}.{m.name}"
+                self.give(s, may_fail("_vm.get_{letter(place.kind)}({of}, {place.at})"))
+            },
+            PutField(m, v, x) => {
+                let of = self.val(v)
+                let value = self.val(x)
+                let place = self.p.field(m, false) else fail "no field {m.owner}.{m.name}"
+                self.run(may_fail("_vm.set_{letter(place.kind)}({of}, {place.at}, {value})"), s.landing)
+            },
+            GetStatic(m) => {
+                self.class_ready(m.owner, s.landing)
+                if let place = self.p.field(m, true) {
+                    self.give(s, plain_call("_vm.static_{letter(place.kind)}({place.at})"))
+                } else if let (f, by_name) = self.p.lib.find_static(m.owner, m.name, m.desc) {
+                    var args: List<String> = []
+                    if by_name {
+                        args.push(quoted(m.name))
+                    }
+                    let c = self.library_call(f, m.desc, args)
+                    self.give(s, c)
+                } else {
+                    let c = self.absent("{m.owner}.{m.name}", m.desc)
+                    self.give(s, c)
+                }
+            },
+            PutStatic(m, v) => {
+                self.class_ready(m.owner, s.landing)
+                let value = self.val(v)
+                let place = self.p.field(m, true) else fail "no field {m.owner}.{m.name}"
+                self.line("_vm.set_static_{letter(place.kind)}({place.at}, {value})")
+            },
+            New(name) => {
+                self.class_ready(name, s.landing)
+                let id = self.p.class_id(name)
+                self.sure.insert(s.dst)
+                self.give(s, plain_call("_vm.new_object({id})"))
+            },
+            NewArray(of, n) => {
+                let size = self.val(n)
+                let id = self.p.class_id("[{of}")
+                self.sure.insert(s.dst)
+                self.give(s, may_fail("_vm.new_{array_kind(of)}({id}, {size})"))
+            },
+            NewMulti(name, sizes) => {
+                let texts = self.vals(sizes)
+                let id = self.p.class_id(name)
+                self.sure.insert(s.dst)
+                self.give(s, may_fail("_vm.new_nested({id}, [{texts.join(", ")}])"))
+            },
+            Length(v) => {
+                let text = self.val(v)
+                self.give(s, may_fail("_vm.array_length({text})"))
+            },
+            Load(op, a, i) => {
+                let array = self.val(a)
+                let index = self.val(i)
+                self.give(s, may_fail("_vm.load_{element(op - 46)}({array}, {index})"))
+            },
+            Store(op, a, i, v) => {
+                let array = self.val(a)
+                let index = self.val(i)
+                let value = self.val(v)
+                self.run(may_fail("_vm.store_{element(op - 79)}({array}, {index}, {value})"), s.landing)
+            },
+            Cast(name, v) => {
+                let text = self.val(v)
+                let id = self.p.class_id(name)
+                self.give(s, may_fail("_vm.cast({text}, {id})"))
+            },
+            IsA(name, v) => {
+                let text = self.val(v)
+                let id = self.p.class_id(name)
+                self.give(s, Call { text: "_vm.is_a({text}, {id})", fails: false, wrap: "int" })
+            },
+            ClassOf(name) => {
+                self.sure.insert(s.dst)
+                let id = self.p.class_id(name)
+                self.give(s, plain_call("_vm.class_object({id})"))
+            },
+            NullCheck(v) => {
+                let text = self.val(v)
+                self.run(may_fail("_vm.not_null({text})"), s.landing)
+            },
+            Call(how, m, args) => try self.call(s, how, m, args),
+            Concat(recipe, parts, args, types) => try self.concat(s, recipe, parts, args, types),
+            MakeLambda(_, args) => {
+                let k = self.lambda_of(s)
+                let texts = self.vals(args)
+                let name = self.name()
+                let class = self.p.lambdas[k].class
+                self.line("let {name} = _vm.new_object({class})")
+                var refs = 0
+                var prims = 0
+                for (i, v) in args.enumerate() {
+                    let kind = value_kind(v)
+                    let at = if kind == Kind.R { refs } else { prims }
+                    if kind == Kind.R {
+                        refs += 1
+                    } else {
+                        prims += 1
+                    }
+                    self.line("_vm.put_{letter(kind)}({name}, {at}, {texts[i]})")
+                }
+                self.sure.insert(s.dst)
+                self.give(s, plain_call(name))
+            },
+            RecordMethod(name, class, _, args) => {
+                _ = self.vals(args)
+                let result = match name {
+                    "toString" => "Ljava/lang/String;",
+                    _ => "I",
+                }
+                let c = self.absent("{class}.{name} of a record", result)
+                self.give(s, c)
+            },
+            Unsupported(what) => {
+                let c = self.absent(what, if s.kind == Kind.R { "Ljava/lang/Object;" } else { "I" })
+                self.give(s, c)
+            },
+        }
+    }
+
+    // The lambda this statement makes: they're numbered as they're found, by function and place.
+    fn lambda_of(self, s: Stmt) -> usize {
+        for (b, block) in self.body.blocks.enumerate() {
+            for (n, other) in block.stmts.enumerate() {
+                if other.dst == s.dst {
+                    return self.p.lambda_at(self.at, "{b}.{n}")
+                }
+            }
+        }
+        return 0
+    }
+
+    fn arithmetic(mut self, s: Stmt, op: u8, left: String, right: String) {
+        let k = letter(s.kind)
+        let is_whole = s.kind == Kind.I or s.kind == Kind.L
+        let text = match op {
+            96..=99 => "{left} + {right}",
+            100..=103 => "{left} - {right}",
+            104..=107 => "{left} * {right}",
+            108..=111 => "{left} / {right}",
+            112..=115 => "{left} % {right}",
+            120 | 121 => "{left} << {shift(right, s.kind)}",
+            122 | 123 => "{left} >> {shift(right, s.kind)}",
+            124 | 125 => "{left} >>> {shift(right, s.kind)}",
+            126 | 127 => "{left} & {right}",
+            128 | 129 => "{left} | {right}",
+            _ => "{left} ^ {right}",
+        }
+        if is_whole and op >= 108 and op <= 115 {
+            let how = if op < 112 { "divide" } else { "remainder" }
+            _ = self.from_vm(match (op < 112, s.kind == Kind.I) {
+                (true, true) => "divide_i",
+                (true, false) => "divide_l",
+                (false, true) => "remainder_i",
+                (false, false) => "remainder_l",
+            })
+            self.give(s, may_fail("{how}_{k}({left}, {right})"))
+            return
+        }
+        self.give(s, plain_call(text))
+    }
+
+    // Something the runtime doesn't have, which throws when Java gets to it.
+    fn absent(mut self, what: String, desc: String) -> Call {
+        _ = self.from_vm("absent")
+        let kind = if desc == "V" { "i32" } else { calx_type(kind_of(desc)) }
+        if kind == "Ref" {
+            _ = self.from_vm("Ref")
+        }
+        return may_fail("absent<{kind}>(mut _vm, {quoted(what)})")
+    }
+
+    fn library_call(mut self, f: LibFn, result: String, args: List<String>) -> Call {
+        var all: List<String> = []
+        if f.vm == VmUse.Changes {
+            all.push("mut _vm")
+        } else if f.vm == VmUse.Reads {
+            all.push("_vm")
+        }
+        all.extend(args)
+        self.modules.insert(f.module_name.copy(), true)
+        let wrap = match result.byte_at(0) {
+            b'Z' => "int",
+            b'B' | b'S' | b'C' => "i32",
+            _ => "",
+        }
+        return Call { text: "{f.module_name}.{f.name}({all.join(", ")})", fails: f.fails, wrap: wrap }
+    }
+
+    // A function the generated code itself needs, by its Java name.
+    fn library_function(self, key: String) -> LibFn ! String {
+        let f = self.p.lib.functions.find(key) else fail "the runtime has no {key}"
+        return f.copy()
+    }
+
+    // `args` as the runtime's own types, from the machine's.
+    fn library_args(args: List<String>, params: List<String>) -> List<String> {
+        var out: List<String> = []
+        let first = args.len() - params.len()
+        for (i, a) in args.enumerate() {
+            if i < first {
+                out.push(a.copy())
+                continue
+            }
+            out.push(match params[i - first].byte_at(0) {
+                b'Z' => "{a} != 0",
+                b'B' => "i8.wrap({a})",
+                b'S' => "i16.wrap({a})",
+                b'C' => "u16.wrap({a})",
+                _ => a.copy(),
+            })
+        }
+        return out
+    }
+
+    fn target_call(mut self, t: Target, sig: Signature, args: List<String>, what: String) -> Call {
+        return match t {
+            Function(i) => may_fail("{self.p.functions[i].name}({with_vm(args)})"),
+            Library(f) => self.library_call(f, sig.result, Writer.library_args(args, sig.params)),
+            Lambda(k) => may_fail("lambda_{k}({with_vm(args)})"),
+            Nothing => self.absent(what, sig.result),
+        }
+    }
+
+    fn call(mut self, s: Stmt, how: CallKind, m: Member, args: List<Val>) ! String {
+        let texts = self.vals(args)
+        let sig = try signature(m.desc)
+        if how == CallKind.Static {
+            self.class_ready(m.owner, s.landing)
+        }
+        // Java's own `Object()` does nothing.
+        if m.name == "<init>" and m.owner == "java/lang/Object" {
+            return
+        }
+        let c = if self.p.is_exact(how, m) {
+            let t = self.p.exact_target(m.owner, m.name, m.desc)
+            if let Function(_) = t {
+                if how != CallKind.Static {
+                    self.check_null(args[0], texts[0], s.landing)
+                }
+            }
+            self.target_call(t, sig, texts, "{m.owner}.{m.name}{m.desc}")
+        } else {
+            let v = self.p.need_virtual(m.owner, m.name, m.desc)
+            try self.virtual_call(v, some(args[0]), texts, s.landing)
+        }
+        if sig.result == "V" {
+            self.run(c, s.landing)
+        } else {
+            self.give(s, c)
+        }
+    }
+
+    fn check_null(mut self, v: Val, text: String, landing: i32) {
+        let known = match v {
+            Temp(t, _) => self.sure.contains(t),
+            Local(0, Kind.R) => {
+                let f = self.p.functions[self.at].copy()
+                not self.p.files[f.class].methods[f.method].is_static() and not self.body.locals.contains((0, Kind.R))
+            },
+            _ => false,
+        }
+        if not known {
+            self.run(may_fail("_vm.not_null({text})"), landing)
+        }
+    }
+
+    // Each method call `v` can reach, with the classes that go to it, and the library's own.
+    fn choices(self, v: usize) -> (List<(Target, List<i32>)>, Target) {
+        let call = self.p.virtuals[v].copy()
+        var other = Target.Nothing
+        if not self.p.is_plugin(call.owner) {
+            if let f = self.p.lib.find(call.owner, call.name, call.desc) {
+                other = Target.Library(f)
+            }
+        }
+        let owner = self.p.class_ids.get(call.owner) ?? 0
+        var out: List<(Target, List<i32>)> = []
+        for (i, c) in self.p.classes.enumerate() {
+            let id = i32.wrap(i)
+            // The library makes its own objects, so any of its classes can be behind the call.
+            if not (c.made or is_library(c.origin)) or not self.p.is_a(id, owner) {
+                continue
+            }
+            let t = self.p.target(id, call.name, call.desc)
+            if is_nothing(t) or same(t, other) {
+                continue
+            }
+            if let k = out.position(|o| same(o.0, t)) {
+                out[k].1.push(id)
+            } else {
+                out.push((t, [id]))
+            }
+        }
+        return (out, other)
+    }
+
+    fn need_dispatch(mut self, v: usize) {
+        if not self.dispatched.contains(v) {
+            self.dispatched.push(v)
+        }
+    }
+
+    fn virtual_call(mut self, v: usize, receiver: Val?, args: List<String>, landing: i32) -> Call ! String {
+        let call = self.p.virtuals[v].copy()
+        let sig = try signature(call.desc)
+        let (some_of, other) = self.choices(v)
+        let what = "{call.owner}.{call.name}{call.desc}"
+        if some_of.is_empty() {
+            return self.target_call(other, sig, args, what)
+        }
+        if some_of.len() == 1 and is_nothing(other) {
+            if let r = receiver {
+                self.check_null(r, args[0], landing)
+            } else {
+                self.run(may_fail("_vm.not_null({args[0]})"), landing)
+            }
+            return self.target_call(some_of[0].0, sig, args, what)
+        }
+        self.need_dispatch(v)
+        return may_fail("call_{v}_{plain(call.name)}({with_vm(args)})")
+    }
+
+    // One function for all the classes a call can reach.
+    fn dispatcher(mut self, v: usize) ! String {
+        let call = self.p.virtuals[v].copy()
+        let sig = try signature(call.desc)
+        let (some_of, other) = self.choices(v)
+        var kinds: List<Kind> = [Kind.R]
+        var names: List<String> = ["_o"]
+        for (i, p) in sig.params.enumerate() {
+            kinds.push(kind_of(p))
+            names.push("_a{i}")
+        }
+        self.out.push_str("\n// {call.owner}.{call.name}{call.desc}, on any class\n")
+        self.header("call_{v}_{plain(call.name)}", kinds, names, sig.result)
+        self.line("match try _vm.class_of(_o) \{")
+        self.indent = "        "
+        for (t, ids) in some_of {
+            let c = self.target_call(t, sig, names, "")
+            self.arm(ids.map(|i| "{i}").join(" | "), c, sig.result)
+        }
+        let rest = self.target_call(other, sig, names, "{call.owner}.{call.name}{call.desc}")
+        self.arm("_", rest, sig.result)
+        self.indent = "    "
+        self.line("\}")
+        self.out.push_str("\}\n")
+    }
+
+    fn arm(mut self, pattern: String, c: Call, result: String) {
+        let head = if c.fails { "try " } else { "" }
+        if result == "V" {
+            let is_absent = c.text.starts_with("absent<")
+            self.line("{pattern} => {if is_absent { "_ = " } else { "" }}{head}{c.text},")
+        } else if c.wrap.is_empty() {
+            self.line("{pattern} => return {head}{c.text},")
+        } else {
+            if c.wrap == "int" {
+                _ = self.from_vm("int")
+            }
+            self.line("{pattern} => return {c.wrap}({head}{c.text}),")
+        }
+    }
+
+    // Java joins strings with a call the machine sets up. The text is written out instead.
+    fn concat(mut self, s: Stmt, recipe: String, parts: List<String>, args: List<Val>, types: List<String>) ! String {
+        let texts = self.vals(args)
+        var out = String()
+        var next: usize = 0
+        var next_part: usize = 0
+        for r in recipe.runes() {
+            if r == '\u{1}' {
+                if next >= texts.len() {
+                    fail "a broken string join"
+                }
+                let v = texts[next].copy()
+                let shown = match types[next].byte_at(0) {
+                    b'Z' => "{v} != 0",
+                    b'C' => {
+                        _ = self.from_vm("char_text")
+                        "char_text({v})"
+                    },
+                    b'L' | b'[' => {
+                        let f = try self.library_function("java/lang/String.valueOf(Ljava/lang/Object;)Ljava/lang/String;")
+                        let shown_ref = self.library_call(f, "Ljava/lang/String;", [v])
+                        let name = self.checked(shown_ref, s.landing)
+                        self.checked(may_fail("_vm.text({name})"), s.landing)
+                    },
+                    _ => v,
+                }
+                out.push_str("\{{shown}\}")
+                next += 1
+            } else if r == '\u{2}' {
+                if next_part < parts.len() {
+                    out.push_str(escaped(parts[next_part]))
+                }
+                next_part += 1
+            } else {
+                out.push_str(escaped("{r}"))
+            }
+        }
+        self.sure.insert(s.dst)
+        self.give(s, plain_call("_vm.new_text(\"{out}\")"))
+    }
+
+    // Sets a class's static fields up before the first use of it.
+    fn class_ready(mut self, name: String, landing: i32) {
+        let id = self.p.class_id(name)
+        let here_name = self.p.files[self.p.functions[self.at].class].name.copy()
+        let here = self.p.class_id(here_name)
+        if self.p.is_a(here, id) {
+            return
+        }
+        var c = id
+        while c >= 0 {
+            if self.p.setup_of(c) != none {
+                if not self.ready.contains(c) {
+                    self.ready.push(c)
+                }
+                self.run(may_fail("ready_{c}(mut _vm)"), landing)
+                return
+            }
+            c = self.p.classes[usize.wrap(c)].parent
+        }
+    }
+
+    fn set_up(mut self, class: i32) {
+        let name = self.p.classes[usize.wrap(class)].name.copy()
+        self.out.push_str("\n// {name}'s static fields\nfn ready_{class}(_vm: mut Vm) ! Thrown \{\n    if not _vm.first_use({class}) \{\n        return\n    \}\n")
+        var c = self.p.classes[usize.wrap(class)].parent
+        while c >= 0 {
+            if self.p.setup_of(c) != none {
+                if not self.ready.contains(c) {
+                    self.ready.push(c)
+                }
+                self.line("try ready_{c}(mut _vm)")
+                break
+            }
+            c = self.p.classes[usize.wrap(c)].parent
+        }
+        if let f = self.p.setup_of(class) {
+            let setup = self.p.functions[f].name.copy()
+            self.line("try {setup}(mut _vm)")
+        }
+        self.out.push_str("\}\n")
+    }
+
+    // A lambda's one method: what it captured, then what it's given, go to its target.
+    fn lambda(mut self, k: usize) ! String {
+        let l = self.p.lambdas[k].lambda.copy()
+        let erased = try signature(l.erased)
+        let exact = try signature(l.exact)
+        let target = try signature(l.target.desc)
+        self.body = Body { blocks: [], landings: [], texts: [], uses: [], locals: [], slots: [], params: [] }
+        self.extra = 0
+        var kinds: List<Kind> = [Kind.R]
+        var names: List<String> = ["_o"]
+        for (i, p) in erased.params.enumerate() {
+            kinds.push(kind_of(p))
+            names.push("_a{i}")
+        }
+        self.out.push_str("\n// {l.interface_name}.{l.method}, as {l.target.owner}.{l.target.name}\n")
+        self.header("lambda_{k}", kinds, names, erased.result)
+        // What the target takes, the object first unless it's static or makes one.
+        var wants = target.params.copy()
+        if l.handle != 6 and l.handle != 8 {
+            wants.insert(0, "L{l.target.owner};")
+        }
+        var args: List<String> = []
+        var refs = 0
+        var prims = 0
+        for t in l.captures {
+            let kind = kind_of(t)
+            let at = if kind == Kind.R { refs } else { prims }
+            if kind == Kind.R {
+                refs += 1
+            } else {
+                prims += 1
+            }
+            let name = self.name()
+            self.line("let {name} = _vm.peek_{letter(kind)}(_o, {at})")
+            args.push(name)
+        }
+        for i in 0..exact.params.len() {
+            let at = args.len()
+            if at >= wants.len() {
+                fail "a lambda for {l.target.name} with too many values"
+            }
+            args.push(try self.adapt("_a{i}", erased.params[i], exact.params[i], wants[at]))
+        }
+        let what = "{l.target.owner}.{l.target.name}{l.target.desc}"
+        if l.handle == 8 {
+            let id = self.p.class_id(l.target.owner)
+            self.line("let _made = _vm.new_object({id})")
+            args.insert(0, "_made")
+            let t = self.p.exact_target(l.target.owner, "<init>", l.target.desc)
+            let c = self.target_call(t, target, args, what)
+            self.run(c, -1)
+            self.line("return _made")
+            self.out.push_str("\}\n")
+            return
+        }
+        let how = match l.handle {
+            6 => CallKind.Static,
+            7 => CallKind.Special,
+            9 => CallKind.Interface,
+            _ => CallKind.Virtual,
+        }
+        let c = if self.p.is_exact(how, l.target) {
+            let t = self.p.exact_target(l.target.owner, l.target.name, l.target.desc)
+            self.target_call(t, target, args, what)
+        } else {
+            let v = self.p.need_virtual(l.target.owner, l.target.name, l.target.desc)
+            try self.virtual_call(v, none, args, -1)
+        }
+        if target.result == "V" {
+            self.run(c, -1)
+        } else if erased.result == "V" {
+            self.bind("_ = ", c, -1)
+        } else {
+            self.bind("let _r = ", c, -1)
+            let given = try self.adapt("_r", target.result, target.result, erased.result)
+            self.line("return {given}")
+        }
+        self.out.push_str("\}\n")
+    }
+
+    // A value of the type `from`, which is really an `exact`, as a `to`: Java boxes and widens
+    // between a lambda and the method behind it.
+    fn adapt(mut self, v: String, from: String, exact: String, to: String) -> String ! String {
+        let is_ref = kind_of(from) == Kind.R
+        if is_ref and kind_of(to) == Kind.R {
+            if exact != from and exact.starts_with("L") {
+                let id = self.p.class_id(exact[1..exact.len() - 1].copy())
+                return self.checked(may_fail("_vm.cast({v}, {id})"), -1)
+            }
+            return v.copy()
+        }
+        if is_ref {
+            let of = primitive_of(exact) else fail "a lambda turns {exact} into {to}"
+            let (class, method) = boxes(of)
+            let f = try self.library_function("{class}.{method}(){of}")
+            let opening = self.library_call(f, of, [v.copy()])
+            let opened = self.checked(opening, -1)
+            return widened(opened, of, to)
+        }
+        if kind_of(to) == Kind.R {
+            let (class, _) = boxes(from)
+            let f = try self.library_function("{class}.valueOf({from})L{class};")
+            let args = Writer.library_args([v.copy()], [from.copy()])
+            let boxing = self.library_call(f, "L{class};", args)
+            return self.checked(boxing, -1)
+        }
+        return widened(v, from, to)
+    }
+
+    // Everything the machine needs before the plugin runs.
+    fn start(mut self, main_class: String) ! String {
+        var constants = String()
+        for i in 0..self.p.files.len() {
+            let owner = self.p.files[i].name.copy()
+            for f in self.p.files[i].fields.copy() {
+                if f.constant == 0 {
+                    continue
+                }
+                let place = self.p.statics.get("{owner}.{f.name}:{f.desc}") else continue
+                let value = match try self.p.files[i].constant(f.constant) {
+                    Int(v) => "{v}",
+                    Long(v) => "{v}",
+                    Float(v) => float_text(v),
+                    Double(v) => double_text(v),
+                    Text(t) => {
+                        let written = try self.p.files[i].utf8(t)
+                        let id = self.text_id(written)
+                        "{id}"
+                    },
+                    _ => continue,
+                }
+                let how = if place.kind == Kind.R { "text" } else { letter(place.kind) }
+                constants.push_str("    vm.set_static_{how}({place.at}, {value})\n")
+            }
+        }
+        let main_id = if main_class.is_empty() { 0 } else { self.p.class_id(main_class) }
+        self.out.push_str("\nconst CLASSES: str = #\"\n")
+        for c in self.p.classes {
+            self.out.push_str("    {c.name} {c.refs} {c.prims} {c.above.map(|a| "{a}").join(",")}\n")
+        }
+        // A Calx array holds at least one.
+        if self.texts.is_empty() {
+            self.texts.push("")
+        }
+        let text_count = self.texts.len()
+        let static_refs = self.p.static_refs
+        let static_prims = self.p.static_prims
+        self.out.push_str("    \"#\n\nconst TEXTS: [str; {text_count}] = [\n")
+        for t in self.texts {
+            self.out.push_str("    {quoted(t)},\n")
+        }
+        self.out.push_str("]\n\n/// A machine with the plugin's classes, before any of its code has run.\npub fn start() -> Vm \{\n    var vm = Vm.new(CLASSES, {static_refs}, {static_prims}, Hooks \{\n")
+        for (i, h) in self.p.lib.hooks.enumerate() {
+            self.out.push_str("        {h.field}: call_{i}_{plain(h.name)},\n")
+        }
+        self.out.push_str("    \})\n    for t in TEXTS \{\n        vm.add_text(t)\n    \}\n{constants}    return vm\n\}\n")
+        // The library on its own, for its tests, has no plugin to make.
+        if main_class.is_empty() {
+            return
+        }
+        let made = self.p.exact_target(main_class, "<init>", "()V")
+        let c = self.target_call(made, try signature("()V"), ["plugin"], "{main_class}'s constructor")
+        let setup = if self.p.setup_of(main_id) != none { "    try ready_{main_id}(mut _vm)\n" } else { "" }
+        _ = self.from_vm("Ref")
+        self.out.push_str("\n/// Makes the plugin's main class.\npub fn make_plugin(_vm: mut Vm) -> Ref ! Thrown \{\n{setup}    let plugin = _vm.new_object({main_id})\n    try {c.text}\n    return plugin\n\}\n")
+        if not setup.is_empty() and not self.ready.contains(main_id) {
+            self.ready.push(main_id)
+            self.set_up(main_id)
+        }
+    }
+
+    fn whole(mut self) -> String {
+        for name in ["Hooks", "Thrown", "Vm"] {
+            _ = self.from_vm(name)
+        }
+        // Three of them are in `jrt.base`, and the rest in `jrt.vm`.
+        var shared: List<String> = []
+        var names: List<String> = []
+        for (n, _) in self.vm_names {
+            if ["NULL", "Ref", "Thrown"].any(|b| n == b) {
+                shared.push(n.copy())
+            } else {
+                names.push(n.copy())
+            }
+        }
+        var out = "// Generated by tools/jar2calcite.calx. Do not edit.\n\nimport jrt.base.\{{shared.join(", ")}\}\n"
+        self.modules.insert("vm", true)
+        for (m, _) in self.modules {
+            if m == "vm" {
+                out.push_str("import jrt.vm.\{{names.join(", ")}\}\n")
+                continue
+            }
+            out.push_str("import jrt.{m}\n")
+        }
+        out.push_str(self.out)
+        return out
+    }
+}
+
+fn is_library(o: Origin) -> bool {
+    return match o {
+        Library(_) => true,
+        _ => false,
+    }
+}
+
+fn same(a: Target, b: Target) -> bool {
+    return match (a.copy(), b.copy()) {
+        (Function(x), Function(y)) => x == y,
+        (Library(x), Library(y)) => x.name == y.name and x.module_name == y.module_name,
+        (Lambda(x), Lambda(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn with_vm(args: List<String>) -> String {
+    return if args.is_empty() { "mut _vm" } else { "mut _vm, {args.join(", ")}" }
+}
+
+fn plain_call(text: String) -> Call {
+    return Call { text: text.copy(), fails: false, wrap: "" }
+}
+
+fn may_fail(text: String) -> Call {
+    return Call { text: text.copy(), fails: true, wrap: "" }
+}
+
+fn value_kind(v: Val) -> Kind {
+    return match v {
+        Temp(_, k) => k,
+        Local(_, k) => k,
+        Slot(_, k) => k,
+        Int(_) => Kind.I,
+        Long(_) => Kind.L,
+        Float(_) => Kind.F,
+        Double(_) => Kind.D,
+        _ => Kind.R,
+    }
+}
+
+// Java uses only a count's low bits, and Calx takes no constant past the width.
+fn shift(count: String, kind: Kind) -> String {
+    let most = if kind == Kind.L { 63 } else { 31 }
+    if let n = i32.parse(count.trim_prefix("(").trim_suffix(")").copy()) {
+        return "{n & most}"
+    }
+    return count.copy()
+}
+
+fn converted(op: u8, v: String) -> String {
+    return match op {
+        133 | 140 | 143 => if op == 133 { "i64({v})" } else { "i64.saturate({v})" },
+        134 | 137 | 144 => "f32.nearest({v})",
+        135 | 141 => "f64({v})",
+        136 => "i32.wrap({v})",
+        138 => "f64.nearest({v})",
+        139 | 142 => "i32.saturate({v})",
+        145 => "i32(i8.wrap({v}))",
+        146 => "i32(u16.wrap({v}))",
+        _ => "i32(i16.wrap({v}))",
+    }
+}
+
+fn element(n: u8) -> str {
+    return match n {
+        0 => "i",
+        1 => "l",
+        2 => "f",
+        3 => "d",
+        4 => "r",
+        5 => "b",
+        6 => "c",
+        _ => "s",
+    }
+}
+
+fn array_kind(of: String) -> str {
+    return match of.byte_at(0) {
+        b'Z' | b'B' => "bytes",
+        b'S' => "shorts",
+        b'C' => "chars",
+        b'I' => "ints",
+        b'J' => "longs",
+        b'F' => "floats",
+        b'D' => "doubles",
+        _ => "refs",
+    }
+}
+
+// The primitive a box class holds.
+fn primitive_of(desc: String) -> String? {
+    let of = match desc {
+        "Ljava/lang/Boolean;" => "Z",
+        "Ljava/lang/Byte;" => "B",
+        "Ljava/lang/Short;" => "S",
+        "Ljava/lang/Character;" => "C",
+        "Ljava/lang/Integer;" => "I",
+        "Ljava/lang/Long;" => "J",
+        "Ljava/lang/Float;" => "F",
+        "Ljava/lang/Double;" => "D",
+        _ => return none,
+    }
+    return some(String(of))
+}
+
+fn boxes(primitive: String) -> (str, str) {
+    return match primitive.byte_at(0) {
+        b'Z' => ("java/lang/Boolean", "booleanValue"),
+        b'B' => ("java/lang/Byte", "byteValue"),
+        b'S' => ("java/lang/Short", "shortValue"),
+        b'C' => ("java/lang/Character", "charValue"),
+        b'I' => ("java/lang/Integer", "intValue"),
+        b'J' => ("java/lang/Long", "longValue"),
+        b'F' => ("java/lang/Float", "floatValue"),
+        _ => ("java/lang/Double", "doubleValue"),
+    }
+}
+
+fn widened(v: String, from: String, to: String) -> String {
+    let a = kind_of(from)
+    let b = kind_of(to)
+    if a == b {
+        return v.copy()
+    }
+    return match b {
+        L => "i64({v})",
+        F => "f32.nearest({v})",
+        D => if a == Kind.L { "f64.nearest({v})" } else { "f64({v})" },
+        _ => v.copy(),
+    }
+}
