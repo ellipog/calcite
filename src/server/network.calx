@@ -221,7 +221,7 @@ import server.pack_serving.{Downloads, Found as PackFound, asks_http, found as p
 import server.proxy.{CLOSE, DATA, INFO, Offer, PHASE, PROFILE, Records, Resume, gate_hello, phase_byte}
 import server.rays.{Eyes as RayEyes, NEVER as RAY_NEVER, RayStats, Reach as RayReach, ReachStats, Reached as RayReached, Watch as RayWatch, section_of as ray_section_of}
 import server.ray_work.{RayDone, RayJob, RayOp, Rays as RayThreads}
-import server.sending.{CODEC_IDLE_NANOS, INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, append_raw_bytes, written as write_encoded}
+import server.sending.{INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, append_raw_bytes, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter, apply_mask, chat_mask_tag, plugin_chat_mask}
 import server.play.{environment_with, World, WorldState, block_states, component_of as text_of, damage_types_of, entity_tag_kinds, natural_source, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
@@ -275,7 +275,7 @@ import storage.saved.{SavedFiles}
 import storage.store.{DimensionStores, ProviderCheckpoint, RecordKind, RecordStore, StoreId, StoreOwners, WorldId, store_error, store_line}
 import std.fs.{Kind as FsKind, kind as fs_kind}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_UNSUPPORTED}
-import std.fs.{disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write as write_bytes}
+import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{world_gen_id}
@@ -168756,6 +168756,38 @@ fn connected_server(net: Net) -> (Network, Conn, Conn) {
     panic("no connection")
 }
 
+// Drops `server`, and waits until the codec threads it started are gone. They end by themselves
+// once it is, and `calx test` counts what's allocated as soon as a test returns, so it takes what
+// one still holds for a leak (CAL-2802).
+fn end_server(server: own Network) {
+    var started = 0usize
+    {
+        let ended = server
+        started = ended.sending.threads()
+    }
+    if started == 0 { return }
+    for _ in 0..10000 {
+        if codec_threads() == 0 { return }
+        unsafe { thread.sleep(1000000) }
+    }
+    panic("a codec thread didn't end, though its server is gone")
+}
+
+// How many of this process's threads are codec threads, by their names, where the system lists them
+// (Linux). Each has its name before it takes its first batch.
+fn codec_threads() -> usize {
+    let tasks = String("/proc/self/task")
+    if not is_dir(tasks.copy()) { return 0 }
+    var n = 0usize
+    for id in list_dir(tasks.copy())! {
+        // One that ends as it's looked at has no name to read.
+        if let ok(some(name)) = read_text("{tasks}/{id}/comm") {
+            if name.trim() == "Codec" { n += 1 }
+        }
+    }
+    return n
+}
+
 pub fn send_waiting_chunks_for_test(level: own Level, hooks: own NetHooks, remapped: own ConnHooks, replacement: u32, dump: own String) {
     let net = Net.new()!
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }
@@ -169472,24 +169504,16 @@ fn a_hang_closes_only_who_sent_nothing() {
 // (CAL-2739).
 @test
 fn a_closed_client_that_never_reads_is_dropped() {
-    // The one that reads first, as its bytes go to a codec thread. What such a thread holds is taken
-    // for a leak if the test ends before it's gone, so each is waited for, and the others give the
-    // last of it time.
-    var exits = Receiver<bool>()
-    for how in ["reads", "kicked", "silent"] {
-        for _ in 0..closed_client(how, exits.sender()) {
-            assert(unsafe { exits.wait_for(10000000000) } == some(true), "{how}: a codec thread didn't end")
-        }
+    for how in ["kicked", "silent", "reads"] {
+        closed_client(how)
     }
 }
 
-// One client of `a_closed_client_that_never_reads_is_dropped`, `how` it goes. Gives how many codec
-// threads its server started, each of which tells `exited` as it ends.
-fn closed_client(how: str, exited: own Sender<bool>) -> usize {
+// One client of `a_closed_client_that_never_reads_is_dropped`, `how` it goes.
+fn closed_client(how: str) {
     let net = Net.new()!
     let others = Net.new()!
     var server = network_for_test(Link.live(net))
-    server.sending = Sending.with_idle_trim(2, CODEC_IDLE_NANOS, none, some(exited))
     let port = server.listen("127.0.0.1", 0)!
     let client = others.connect("127.0.0.1", port)!
     var events = List<Event>()
@@ -169543,7 +169567,7 @@ fn closed_client(how: str, exited: own Sender<bool>) -> usize {
         assert(last_open >= 29 and last_open <= 33, "{how}: last open after {last_open} s")
     }
     assert(server.open() == 0, "{how}: still open")
-    return server.sending.threads()
+    end_server(server)
 }
 
 // A client with nothing to say till the server, a plugin or others' clients are done isn't closed
@@ -169881,6 +169905,7 @@ fn encrypted_players_are_sent_framed_packets() {
         }
         assert(client.got == sent, "gated {behind}: the client read other packets")
         assert(server.connections[slot]!.value!.out.settled())
+        end_server(server)
     }
 }
 
@@ -169939,6 +169964,7 @@ fn frames_wait_for_an_encoder_away() {
             assert(client.got.len() == sent.len(), "gated {behind}, in a tick {in_tick}: the client read {client.got.len()} packets of {sent.len()}")
             assert(client.got == sent, "gated {behind}, in a tick {in_tick}: the client read other packets")
             assert(server.connections[slot]!.value!.out.settled())
+            end_server(server)
         }
     }
 }
@@ -170007,6 +170033,7 @@ fn encrypted_players_are_answered_at_once() {
         client.read(mut server, sent.len() + 1)
         assert(client.closed, "gated {behind}, encoder away {away}: the kicked player's connection stayed open")
         assert(client.got == sent, "gated {behind}, encoder away {away}: the kicked player read {client.got.len()} packets of {sent.len()}")
+        end_server(server)
     }
 }
 
