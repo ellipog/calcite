@@ -5686,7 +5686,8 @@ impl Entities {
     /// Whether the entity `id` is here and one a projectile may hit that isn't living and nothing
     /// else hurts as a projectile's hit does (CAL-860): a hanging entity, `BlockAttachedEntity`, a
     /// leash knot, primed TNT, a falling block or a shulker's bullet, each `isPickable`; and an
-    /// arrow or a thrown item, which a pack's `#redirectable_projectile` makes one (CAL-1358).
+    /// arrow or a thrown item, which a pack's `#redirectable_projectile` makes one (CAL-1358); and
+    /// a plugin's of a type that's `pickable` (CAL-2676).
     pub fn is_unliving_target(self, id: i32) -> bool {
         if not self.at.contains(id) {
             return false
@@ -5700,6 +5701,7 @@ impl Entities {
             Entity.Fireball(b) => b.kind == SHULKER_BULLET,
             Entity.Arrow(_) => true,
             Entity.Thrown(_) => true,
+            Entity.Custom(c) => c.facts.pickable,
             _ => false,
         }
     }
@@ -5719,6 +5721,7 @@ impl Entities {
             Entity.Fireball(b) => if b.kind == SHULKER_BULLET { some((b.body.copy(), b.silent())) } else { none },
             Entity.Arrow(a) => some((a.body.copy(), a.silent())),
             Entity.Thrown(p) => some((p.body.copy(), p.silent())),
+            Entity.Custom(c) => if c.facts.pickable { some((c.body.copy(), c.data.flag(SILENT))) } else { none },
             _ => none,
         }
     }
@@ -5748,8 +5751,16 @@ impl Entities {
 
     /// The hanging entity `id`, where it's here, set on fire for `ticks` where it has less left,
     /// `igniteForTicks`, as a burning projectile sets what it hits (CAL-860); it never burns down,
-    /// as it doesn't tick `baseTick`, but saves it.
+    /// as it doesn't tick `baseTick`, but saves it. A plugin's entity too (CAL-2676).
     pub fn ignite_hanging(mut self, id: i32, ticks: i32) {
+        if let lent = self.lend_custom(id) {
+            var c = lent
+            c.body.ignite_for(ticks)
+            _ = c.body.set_frozen(0)
+            c.data.set(TICKS_FROZEN, Value.Number(0))
+            self.give_back_custom(c)
+            return
+        }
         var h = self.lend_hanging(id) else return
         h.body.ignite_for(ticks)
         // Its freezing let go, `clearFreeze` (CAL-1106).
@@ -7238,8 +7249,8 @@ impl Entities {
     /// armor stand alive and no marker, and an end crystal; an interaction (CAL-484); primed TNT,
     /// a falling block, a boat, a minecart, a hanging entity and a leash knot (CAL-495); a
     /// shulker bullet; and any other projectile of `#redirectable_projectile` as the packs have
-    /// it, an arrow only out of the ground, `Projectile.isPickable` (CAL-1358). An item, an orb,
-    /// a cloud, an eye and the rest are none.
+    /// it, an arrow only out of the ground, `Projectile.isPickable` (CAL-1358); and a plugin's of a
+    /// type that says so (CAL-2676). An item, an orb, a cloud, an eye and the rest are none.
     pub fn pickable(self, id: i32) -> bool {
         if id < 0 or not self.at.contains(id) {
             return false
@@ -7269,6 +7280,7 @@ impl Entities {
             Entity.Fireball(f) => f.kind == SHULKER_BULLET or self.redirect_named(f.type_name()),
             Entity.Arrow(a) => not a.in_ground() and self.redirect_named(a.type_name()),
             Entity.Thrown(p) => self.redirect_named(p.type_name()),
+            Entity.Custom(c) => c.facts.pickable,
             _ => false,
         }
     }
@@ -8919,6 +8931,14 @@ impl Entities {
             }
         }
         return some(met.hurts.copy())
+    }
+
+    /// Whether the entity `id` is a plugin's of a type that's `pickable` (CAL-2676).
+    pub fn custom_pickable(self, id: i32) -> bool {
+        let i = self.at.get(id) else return false
+        let row = self.stores[self.source(i)].rows[self.offset[i]] else return false
+        let Entity.Custom(c) = row.value! else return false
+        return c.facts.pickable
     }
 
     pub fn custom_takes_hurt(self, id: i32) -> bool {
@@ -18347,7 +18367,7 @@ impl Entities {
                 Entity.Bolt(bolt) => { if kinds & 32768 != 0 and mob_intersects(bolt.body, b) { out.push(id) } },
                 Entity.Omen(omen) => { if kinds & OMENS != 0 and mob_intersects(omen.body, b) { out.push(id) } },
                 Entity.Prop(prop) => { if kinds & PROPS != 0 and mob_intersects(prop.body, b) { out.push(id) } },
-                Entity.Custom(custom) => { if kinds & PROPS != 0 and mob_intersects(custom.body, b) { out.push(id) } },
+                Entity.Custom(custom) => { if kinds & custom_kinds(custom.facts) != 0 and mob_intersects(custom.body, b) { out.push(id) } },
             }
         }
     }
@@ -18552,7 +18572,7 @@ impl Entities {
                 }
             },
             Entity.Custom(custom) => {
-                if kinds & PROPS != 0 and mob_intersects(custom.body, b) {
+                if kinds & custom_kinds(custom.facts) != 0 and mob_intersects(custom.body, b) {
                     out.push(id)
                 }
             },
@@ -19971,7 +19991,7 @@ impl Entities {
                                 found_res = some((cand_id, false, -1, ccx, ccz, ci))
                                 hot_handled = true
                             }
-                        } else if h.kind_bit != PROPS and h.kind_bit != 512 {
+                        } else if h.kind_bit & (PROPS | 512) == 0 {
                             if not cticks {
                                 hot_handled = true
                             } else if h.fast_not_slow {
@@ -24559,7 +24579,8 @@ impl Entities {
 
     // Whether the entity `id` goes through blocks, `noPhysics`, which a shulker's bullet and a
     // hurting projectile don't hit, `canHitEntity`: another bullet, a vex, the ender dragon
-    // (CAL-897). A player isn't among the entities, and never is.
+    // (CAL-897); a plugin's by what it was given, as `goes_through` has it (CAL-2676). A player
+    // isn't among the entities, and never is.
     fn passes_through(self, id: i32) -> bool {
         if not self.at.contains(id) {
             return false
@@ -24571,6 +24592,7 @@ impl Entities {
                 o.living.body.no_physics
             },
             Entity.Fireball(f) => f.body.no_physics,
+            Entity.Custom(c) => c.ghost,
             _ => no_physics_of(e.value!),
         }
     }
@@ -25726,6 +25748,13 @@ impl Entities {
                 a.body.vz = a.body.vz + z
                 Entity.Knot(a)
             },
+            Entity.Custom(c) => {
+                var a = c
+                a.body.vx = a.body.vx + x
+                a.body.vy = a.body.vy + y
+                a.body.vz = a.body.vz + z
+                Entity.Custom(a)
+            },
             other => other,
         }))
     }
@@ -25831,8 +25860,8 @@ impl Entities {
                 continue
             }
             let slot = self.stores[self.source(self.at[found])].rows[self.offset[self.at[found]]] else continue
-            // A hanging entity, a leash knot, primed TNT, a falling block or a shulker's bullet,
-            // each `isPickable` (CAL-860).
+            // A hanging entity, a leash knot, primed TNT, a falling block, a shulker's bullet or a
+            // plugin's pickable entity, each `isPickable` (CAL-860, CAL-2676).
             if let t = unliving_target(slot.value!, found) {
                 out.push(t)
                 continue
@@ -26560,8 +26589,8 @@ impl Entities {
                 continue
             }
             let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
-            // A hanging entity, a leash knot, primed TNT, a falling block or a shulker's bullet,
-            // each `isPickable` (CAL-860).
+            // A hanging entity, a leash knot, primed TNT, a falling block, a shulker's bullet or a
+            // plugin's pickable entity, each `isPickable` (CAL-860, CAL-2676).
             if let t = unliving_target(slot.value!, id) {
                 if a.may_hit(id, false, owner, self.pvp) {
                     out.push(t)
@@ -33197,9 +33226,9 @@ impl Entities {
         }
     }
 
-    // Whether the entity `id` is a hanging entity, a leash knot or a plugin's that hangs on a
-    // block, a `BlockAttachedEntity`, which a push breaks instead of moving (CAL-790, CAL-2676).
-    fn attached(self, id: i32) -> bool {
+    /// Whether the entity `id` is a hanging entity, a leash knot or a plugin's that hangs on a
+    /// block, a `BlockAttachedEntity`, which a push breaks instead of moving (CAL-790, CAL-2676).
+    pub fn attached(self, id: i32) -> bool {
         let i = self.at.get(id) else return false
         let row = self.stores[self.source(i)].rows[self.offset[i]] else return false
         return match row.value! {
@@ -37870,7 +37899,7 @@ fn live_change_body(b: mut Body, data: mut EntityData, to: LiveTouch) -> bool {
 const BLAST_KINDS: i32 = 2047 | FALLING | BOATS | CARTS | PLAYERS | PROPS | KNOTS | HANGING
 
 // `found`'s kinds of what `unliving_target` takes (CAL-860).
-const UNLIVING_KINDS: i32 = HANGING | 2048 | 1024 | FALLING | 512
+const UNLIVING_KINDS: i32 = HANGING | 2048 | 1024 | FALLING | 512 | PICKED
 
 // The entity `e` of the ID `id` as a projectile's target, where it's one `is_unliving_target`
 // names that's alive, `isAlive`, so `canBeHitByProjectile` (CAL-860); none otherwise.
@@ -37885,6 +37914,12 @@ fn unliving_target(e: Entity, id: i32) -> Target? {
                 return none
             }
             f.body.copy()
+        },
+        Entity.Custom(c) => {
+            if not c.facts.pickable {
+                return none
+            }
+            c.body.copy()
         },
         _ => return none,
     }
@@ -37932,6 +37967,12 @@ fn stab_unliving(e: Entity, redirects: bool) -> (Body, bool)? {
                 return none
             }
             (p.body.copy(), true)
+        },
+        Entity.Custom(c) => {
+            if not c.facts.pickable {
+                return none
+            }
+            (c.body.copy(), false)
         },
         _ => return none,
     }
@@ -38740,7 +38781,7 @@ fn hot_of_entity(e: Entity) -> EntityHot {
         Entity.Bolt(p) => hot_from_body(p.body, 32768, p.body.needs_sync, p.body.portal_process == none),
         Entity.Omen(p) => hot_from_body(p.body, OMENS, p.body.needs_sync, p.body.portal_process == none),
         Entity.Prop(p) => hot_from_body(p.body, PROPS, p.body.needs_sync, p.body.portal_process == none),
-        Entity.Custom(p) => hot_from_body(p.body, PROPS, p.body.needs_sync, p.body.portal_process == none),
+        Entity.Custom(p) => hot_from_body(p.body, custom_kinds(p.facts), p.body.needs_sync, p.body.portal_process == none),
     }
 }
 
@@ -38785,6 +38826,15 @@ pub const OMENS: i32 = 1048576
 
 /// The kind `Entities.found` gives markers, interactions and displays by (CAL-484).
 pub const PROPS: i32 = 2097152
+
+// The kind `Entities.found` gives a plugin's pickable entities by besides `PROPS`, so a search for
+// what a projectile may hit finds them and no marker, interaction or display (CAL-2676).
+const PICKED: i32 = 4194304
+
+// The kinds `Entities.found` gives a plugin's entity of the type `facts` by.
+fn custom_kinds(facts: CustomFacts) -> i32 {
+    return if facts.pickable { PROPS | PICKED } else { PROPS }
+}
 
 /// The kind `Entities.found` gives falling blocks by (CAL-243).
 pub const FALLING: i32 = 65536
