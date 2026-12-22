@@ -72,6 +72,10 @@ A task added while the queue runs starts in the next tick, so one that adds itse
 
 A `ForkJoinTask` that waits for another runs it itself if nobody has begun, as Java's does. What nobody waits for runs on the common pool. A `Timer` is a thread with a loop, and runs one task at a time.
 
+## Who called whom
+
+A converted plugin has no Java stack to look at. If it asks for one (`Thread.getStackTrace`, `StackWalker`, `SecurityManager.getClassContext`, or an exception it makes only for that), the converter finds the methods that can get to where it asks, as it does for waits. Each of those is on a list in the machine while it runs, so the answer has every method of the plugin's between the thread's start and the question, by class and name. What's missing is the library's own methods in between, and files and lines. An exception keeps those of these methods that were running when it was made, and in a plugin that never asks its stack is empty. `printStackTrace` prints only frames the plugin set itself.
+
 ## What can't wait yet
 
 What these call is pinned, so a wait in it lets the other threads run on top (3 above) and never lasts into a later tick:

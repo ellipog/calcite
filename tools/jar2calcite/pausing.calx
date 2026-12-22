@@ -39,6 +39,10 @@ struct Finder {
     queue: List<i32> = []
     lambdas_at: i32
     virtuals_at: i32
+    /// Whether every method the library calls back counts, and not only those it can wait in.
+    any_hook: bool = false
+    /// The hooks each of the library's functions leads to, once it has been looked up.
+    leads_to: Map<String, List<i32>> = Map()
 }
 
 impl Finder {
@@ -58,6 +62,13 @@ impl Finder {
 
     // A library function waits by itself, or in a method of the plugin's it calls back.
     fn calls_library(mut self, p: Program, caller: i32, f: LibFn) {
+        if self.any_hook {
+            for h in self.hooks_of(p, f) {
+                let hook = self.virtuals_at + h
+                self.calls(caller, hook)
+            }
+            return
+        }
         if f.waits < 0 {
             return
         }
@@ -71,6 +82,26 @@ impl Finder {
                 self.calls(caller, first + i32.wrap(at))
             }
         }
+    }
+
+    fn hooks_of(mut self, p: Program, f: LibFn) -> List<i32> {
+        let name = "{f.module_name}.{f.name}"
+        if let had = self.leads_to.find(name) {
+            return had.copy()
+        }
+        var out: List<i32> = []
+        if let node = p.lib.reach.place(name) {
+            var used: List<bool> = []
+            for h in p.lib.reach.follow([node], mut used).hooks {
+                if let at = p.lib.hooks.position(|k| k.field == h) {
+                    if not out.contains(i32.wrap(at)) {
+                        out.push(i32.wrap(at))
+                    }
+                }
+            }
+        }
+        self.leads_to.insert(name, out.copy())
+        return out
     }
 
     fn calls_target(mut self, p: Program, caller: i32, t: Target) {
@@ -104,6 +135,22 @@ pub fn find_pausable(p: mut Program) {
         f.callers.push([])
         f.can.push(false)
     }
+    add_calls(p, mut f)
+    f.settle()
+    find_monitors(mut p, mut f)
+    for i in 0..functions {
+        p.functions[i].waits = f.can[i]
+    }
+    for k in 0..lambdas {
+        p.lambdas[k].waits = f.can[functions + k]
+    }
+    p.virtual_waits = f.can[functions + lambdas..]
+}
+
+// Every call there is, from a method, a lambda or whatever a virtual call ends up at.
+fn add_calls(p: Program, f: mut Finder) {
+    let functions = p.functions.len()
+    let lambdas = p.lambdas.len()
     for i in 0..functions {
         for b in p.functions[i].body.blocks {
             for s in b.stmts {
@@ -124,7 +171,7 @@ pub fn find_pausable(p: mut Program) {
             add_call(p, mut f, i32.wrap(functions + k), how, p.lambdas[k].lambda.target)
         }
     }
-    for v in 0..virtuals {
+    for v in 0..p.virtuals.len() {
         let caller = i32.wrap(functions + lambdas + v)
         let (some_of, other) = p.chosen[v].copy()
         for (t, _) in some_of {
@@ -132,15 +179,78 @@ pub fn find_pausable(p: mut Program) {
         }
         f.calls_target(p, caller, other)
     }
+}
+
+// Who asks who called it: `Thread.getStackTrace` and its kind, and an exception that's made only to
+// look at its stack.
+fn asks_who_called(p: Program, i: usize) -> bool {
+    var makes_one = false
+    var looks = false
+    for b in p.functions[i].body.blocks {
+        for s in b.stmts {
+            match s.op {
+                New(name) => {
+                    let class = p.class_ids.get(name) ?? -1
+                    let throwable = p.class_ids.get("java/lang/Throwable") ?? -1
+                    makes_one = makes_one or (class >= 0 and p.is_a(class, throwable))
+                },
+                Call(_, m, _) => {
+                    let is_asked = match m.owner {
+                        "java/lang/StackWalker" => m.name == "getCallerClass" or m.name == "walk" or m.name == "forEach",
+                        "java/lang/Thread" => m.name == "getStackTrace",
+                        "java/lang/SecurityManager" => m.name == "getClassContext",
+                        _ => false,
+                    }
+                    if is_asked {
+                        return true
+                    }
+                    looks = looks or m.name == "getStackTrace"
+                },
+                _ => {},
+            }
+        }
+    }
+    return makes_one and looks
+}
+
+/// Kotlin's own checks for null, which begin nearly every one of its methods. One that fails looks at the
+/// stack for its message. Following all of them for that would slow every Kotlin plugin down.
+const KOTLIN_CHECKS: str = "kotlin/jvm/internal/Intrinsics"
+
+/// Fills in `Function.is_followed`: the methods that can get to where the plugin asks who called it,
+/// itself or through the library. No plugin that doesn't ask has any.
+pub fn find_followed(p: mut Program) {
+    var asking: List<i32> = []
+    for i in 0..p.functions.len() {
+        if asks_who_called(p, i) {
+            if p.files[p.functions[i].class].name.ends_with(KOTLIN_CHECKS) {
+                // Its message then has the thread's own method and not the one it's in.
+                p.functions[i].is_followed = true
+            } else {
+                asking.push(i32.wrap(i))
+            }
+        }
+    }
+    if asking.is_empty() {
+        return
+    }
+    let functions = p.functions.len()
+    let lambdas = p.lambdas.len()
+    var f = Finder { callers: [], can: [], lambdas_at: i32.wrap(functions), virtuals_at: i32.wrap(functions + lambdas), any_hook: true }
+    for _ in 0..functions + lambdas + p.virtuals.len() {
+        f.callers.push([])
+        f.can.push(false)
+    }
+    add_calls(p, mut f)
+    for i in asking {
+        f.mark(i)
+    }
     f.settle()
-    find_monitors(mut p, mut f)
     for i in 0..functions {
-        p.functions[i].waits = f.can[i]
+        if f.can[i] {
+            p.functions[i].is_followed = true
+        }
     }
-    for k in 0..lambdas {
-        p.lambdas[k].waits = f.can[functions + k]
-    }
-    p.virtual_waits = f.can[functions + lambdas..]
 }
 
 fn add_call(p: Program, f: mut Finder, caller: i32, how: CallKind, m: Member) {

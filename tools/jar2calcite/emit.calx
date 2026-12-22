@@ -3,7 +3,7 @@ module tools.jar2calcite.emit
 import tools.jar2calcite.classfile.{ACC_STATIC, Member, Signature, signature}
 import tools.jar2calcite.ir.{Block, Body, CallKind, End, Kind, Stmt, Val, kind_of, reads}
 import tools.jar2calcite.library.{LibFn, VmUse}
-import tools.jar2calcite.pausing.{SYNCHRONIZED, call_waits, find_pausable, target_waits}
+import tools.jar2calcite.pausing.{SYNCHRONIZED, call_waits, find_followed, find_pausable, target_waits}
 import tools.jar2calcite.program.{Program, Target, check_lambda, given_by, is_nothing, is_unseen, lambda_trouble, number_method, plain, primitive_of, taken_by, values_of}
 
 // Writes a program as Calx. Each Java method becomes a function that takes the machine, `_vm`, and
@@ -77,6 +77,7 @@ pub fn write(given: own Program, main_class: String, resources: List<(String, Li
     let empty = Body { blocks: [], landings: [], texts: [], uses: [], locals: [], slots: [], params: [] }
     var p = given
     find_pausable(mut p)
+    find_followed(mut p)
     var w = Writer { p: p, body: empty }
     for i in 0..w.p.functions.len() {
         try w.function(i)
@@ -108,6 +109,7 @@ pub fn write(given: own Program, main_class: String, resources: List<(String, Li
         try w.record_function(n)
     }
     w.enum_setup()
+    w.method_names()
     if not main_class.is_empty() {
         let main_id = w.p.class_id(main_class)
         if w.p.has_setup(main_id) {
@@ -438,10 +440,16 @@ impl Writer {
             names.push("_{if kept.contains((n, k)) { "p" } else { "l" }}{n}{letter(k)}")
         }
         let is_locked = self.p.has_monitors and self.p.files[file].methods[f.method].flags & SYNCHRONIZED != 0
-        if is_locked {
-            self.locked(i, f.name, kinds, names, sig.result)
+        var called = f.name.copy()
+        if f.is_followed {
+            self.followed(i, called, kinds, names, sig.result)
+            called = "{called}_at"
         }
-        self.header(if is_locked { "{f.name}_in" } else { f.name.copy() }, kinds, names, sig.result)
+        if is_locked {
+            self.locked(i, called, kinds, names, sig.result)
+            called = "{called}_in"
+        }
+        self.header(called, kinds, names, sig.result)
         for (n, k) in kept {
             let start = if self.body.params.contains((n, k)) { "_p{n}{letter(k)}" } else { String(empty_value(k)) }
             if start == "NULL" {
@@ -708,6 +716,42 @@ impl Writer {
         self.line("    \},")
         self.line("\}")
         self.out.push_str("\}\n\n")
+    }
+
+    // A method the plugin can want to know of as a caller: it's on the machine's list while it runs.
+    fn followed(mut self, i: usize, name: String, kinds: List<Kind>, names: List<String>, result: String) {
+        let gives = result != "V"
+        self.header(name, kinds, names, result)
+        self.line("_vm.calls.push({i})")
+        self.line("match {name}_at({with_vm(names)}) \{")
+        self.line("    ok{if gives { "(_v)" } else { "" }} => \{")
+        self.line("        _ = _vm.calls.pop()")
+        if gives {
+            self.line("        return _v")
+        }
+        self.line("    \},")
+        self.line("    err(_e) => \{")
+        self.line("        _ = _vm.calls.pop()")
+        self.line("        fail _e")
+        self.line("    \},")
+        self.line("\}")
+        self.out.push_str("\}\n\n")
+    }
+
+    // The class and the name of each of those.
+    fn method_names(mut self) {
+        var rows = String()
+        for i in 0..self.p.functions.len() {
+            let f = self.p.functions[i].copy()
+            if f.is_followed {
+                let owner = self.p.files[f.class].name.copy()
+                let class = self.p.class_id(owner)
+                rows.push_str("        {i} => ({class}, {quoted(self.p.files[f.class].methods[f.method].name)}),\n")
+            }
+        }
+        if not rows.is_empty() {
+            self.out.push_str("\n// The methods that can be asked for as callers\nfn method_of(_method: i32) -> (i32, str) \{\n    return match _method \{\n{rows}        _ => (0, \"\"),\n    \}\n\}\n")
+        }
     }
 
     // A method the library calls only from code this plugin never gets to.
@@ -1730,6 +1774,9 @@ impl Writer {
         }
         if self.p.has_monitors {
             rows.push_str("    vm.waits.has_monitors = true\n")
+        }
+        if self.p.functions.any(|f| f.is_followed) {
+            rows.push_str("    vm.method_of = method_of\n")
         }
         if self.p.makes_updaters {
             self.volatile_fields(mut rows)

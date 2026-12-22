@@ -1,9 +1,9 @@
 module jrt.system
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{FIRST_PLUGIN_CLASS, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IOEXCEPTION, NULL_POINTER_EXCEPTION, PROCESS_HANDLE_IMPL, PROPERTIES, RUNTIME, RUNTIME_VERSION, STACK_WALKER, STACK_WALKER_OPTION, STRING, SYSTEM, UNSATISFIED_LINK_ERROR, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{CLASS_ARRAY, FIRST_PLUGIN_CLASS, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_CALLER_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IOEXCEPTION, NULL_POINTER_EXCEPTION, PROCESS_HANDLE_IMPL, PROPERTIES, RUNTIME, RUNTIME_VERSION, STACK_FRAME_INFO, STACK_WALKER, STACK_WALKER_OPTION, STRING, SYSTEM, UNSATISFIED_LINK_ERROR, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.data.{Data}
-import jrt.iterators.{array_items}
+import jrt.iterators.{array_items, elements}
 import jrt.jobs.{uncaught}
 import jrt.lang.{library_enum}
 import jrt.lists.{fixed_list}
@@ -11,9 +11,11 @@ import jrt.maps.{unmodifiable_map}
 import jrt.object.{box_int, find_key, new_table, table_get, table_put, table_remove}
 import jrt.optionals.{empty}
 import jrt.properties
+import jrt.streams.{stream_of_list}
 import jrt.streams_io.{new_input}
 import jrt.table.{Table}
 import jrt.threads.{thread_is_alive, thread_join, thread_start}
+import jrt.throwable.{describe_frame, frame_class, frame_method, frame_of}
 import jrt.vm.{Vm, absent}
 
 // What `System`, `Runtime` and `ProcessHandle` say about where a plugin runs, and what they won't do for
@@ -632,19 +634,150 @@ pub fn class_value_remove(vm: mut Vm, this: Ref, class: Ref) ! Thrown {
     _ = try table_remove(mut vm, this, class)
 }
 
-// Who calls whom isn't kept, so a `StackWalker` can be made and nothing more, and so can a
-// `SecurityManager`, which plugins make only to ask it the same.
+// `StackWalker`, and the one thing plugins make a `SecurityManager` for: who called. `Vm.calls` has the
+// plugin's methods that lead to where it asks. What Java has of its own between them isn't there.
+
+/// A walker's number says whether it gives classes too.
+const GIVES_CLASSES: usize = 0
 
 //@ java/lang/StackWalker.getInstance()Ljava/lang/StackWalker;
 pub fn stack_walker(vm: mut Vm) -> Ref {
     return vm.new_object(STACK_WALKER)
 }
 
+fn walker(vm: mut Vm, options: List<Ref>) -> Ref ! Thrown {
+    let o = vm.new_object(STACK_WALKER)
+    for option in options {
+        // The first of them is RETAIN_CLASS_REFERENCE.
+        if (try vm.get_i(option, 0)) == 0 {
+            vm.put_i(o, GIVES_CLASSES, 1)
+        }
+    }
+    return o
+}
+
 //@ java/lang/StackWalker.getInstance(Ljava/lang/StackWalker$Option;)Ljava/lang/StackWalker;
+pub fn stack_walker_with(vm: mut Vm, option: Ref) -> Ref ! Thrown {
+    return try walker(mut vm, [option])
+}
+
 //@ java/lang/StackWalker.getInstance(Ljava/util/Set;)Ljava/lang/StackWalker;
-pub fn stack_walker_with(vm: mut Vm, options: Ref) -> Ref ! Thrown {
-    try vm.not_null(options)
-    return vm.new_object(STACK_WALKER)
+pub fn stack_walker_with_all(vm: mut Vm, options: Ref) -> Ref ! Thrown {
+    let all = try elements(mut vm, options)
+    return try walker(mut vm, all)
+}
+
+fn class_of_call(vm: mut Vm, method: i32) -> Ref {
+    let method_of = vm.method_of
+    let (class, _) = method_of(method)
+    return vm.class_object(class)
+}
+
+fn check_classes(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, GIVES_CLASSES)) == 0 {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "No access to RETAIN_CLASS_REFERENCE")
+    }
+}
+
+//@ java/lang/StackWalker.getCallerClass()Ljava/lang/Class;
+pub fn caller_class(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_classes(mut vm, this)
+    let n = vm.calls.len()
+    if n < 2 {
+        fail vm.raise(ILLEGAL_CALLER_EXCEPTION, "no caller frame")
+    }
+    let caller = vm.calls[n - 2]
+    return class_of_call(mut vm, caller)
+}
+
+// The frames from the method that asks on up.
+fn walked(vm: mut Vm, this: Ref) -> List<Ref> ! Thrown {
+    let gives = try vm.get_i(this, GIVES_CLASSES)
+    var out: List<Ref> = []
+    var calls = vm.calls.copy()
+    while let m = calls.pop() {
+        let o = vm.new_object(STACK_FRAME_INFO)
+        let frame = frame_of(mut vm, m)
+        let class = class_of_call(mut vm, m)
+        vm.put_r(o, 0, frame)
+        vm.put_r(o, 1, class)
+        vm.put_i(o, 0, gives)
+        out.push(o)
+    }
+    return out
+}
+
+//@ java/lang/StackWalker.walk(Ljava/util/function/Function;)Ljava/lang/Object;
+pub fn walk(vm: mut Vm, this: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(f)
+    let frames = try walked(mut vm, this)
+    let stream = try stream_of_list(mut vm, frames)
+    return try (vm.hooks.apply)(mut vm, f, stream)
+}
+
+//@ java/lang/StackWalker.forEach(Ljava/util/function/Consumer;)V
+pub fn walk_each(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
+    try vm.not_null(f)
+    for frame in try walked(mut vm, this) {
+        try (vm.hooks.accept)(mut vm, f, frame)
+    }
+}
+
+//@ java/lang/StackFrameInfo.toStackTraceElement()Ljava/lang/StackTraceElement;
+pub fn walked_element(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/lang/StackFrameInfo.getClassName()Ljava/lang/String;
+pub fn walked_class_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try frame_class(vm, try vm.get_r(this, 0))
+}
+
+//@ java/lang/StackFrameInfo.getMethodName()Ljava/lang/String;
+pub fn walked_method(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try frame_method(vm, try vm.get_r(this, 0))
+}
+
+//@ java/lang/StackFrameInfo.getFileName()Ljava/lang/String;
+pub fn walked_file(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return NULL
+}
+
+//@ java/lang/StackFrameInfo.getLineNumber()I
+//@ java/lang/StackFrameInfo.getByteCodeIndex()I
+pub fn walked_line(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return -1
+}
+
+//@ java/lang/StackFrameInfo.isNativeMethod()Z
+pub fn walked_native(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ java/lang/StackFrameInfo.getDeclaringClass()Ljava/lang/Class;
+pub fn walked_class(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_classes(mut vm, this)
+    return vm.peek_r(this, 1)
+}
+
+//@ java/lang/StackFrameInfo.toString()Ljava/lang/String;
+pub fn describe_walked(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let frame = try vm.get_r(this, 0)
+    return try describe_frame(mut vm, frame)
+}
+
+//@ java/lang/SecurityManager.getClassContext()[Ljava/lang/Class;
+pub fn class_context(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var out: List<Ref> = []
+    var calls = vm.calls.copy()
+    while let m = calls.pop() {
+        out.push(class_of_call(mut vm, m))
+    }
+    return vm.new_array_of(CLASS_ARRAY, out)
 }
 
 const WALKER_OPTIONS: [str; 4] = ["RETAIN_CLASS_REFERENCE", "DROP_METHOD_INFO", "SHOW_REFLECT_FRAMES", "SHOW_HIDDEN_FRAMES"]
