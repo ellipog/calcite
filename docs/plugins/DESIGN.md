@@ -204,7 +204,10 @@ Priorities: `early`, `normal`, `late`, `observe` (cannot mutate/cancel). Within 
      "minecraft:overworld" = "alpine"
      ```
 
-   - Full custom chunk generator per dimension or wrap/replace individual chunk stages (`structure_starts`, `biomes`, `terrain`, `surface_and_carvers`, `features`, `initial_mobs`). Spawn position and structure lookup are replace-only.
+   - Full custom chunk generator per dimension or wrap/replace individual chunk stages (`structure_starts`, `biomes`, `terrain`, `surface_and_carvers`, `carvers`, `features`, `initial_mobs`). Spawn position, structure and biome lookup and base heights are replace-only.
+   - A whole generator (`worldgen_generator`, CAL-2663) never falls back to vanilla for a stage it claims: a failed stage leaves the chunk ungenerated, and a failed lookup finds nothing. The world saves its plugin, version, stages and settings in `data/calcite/generator.dat`, and the server refuses to start when the plugin is missing or its version or stages differ. The saved settings win over the plugin's.
+   - The plugin's generation workers share a cache of up to 256 MiB, with keys kept apart by claim and world. It holds only what the key, the seed and the settings decide, so a value dropped or worked out twice changes no chunk, and replay doesn't record it.
+   - Records a stage keeps with a chunk travel among the chunk's generated entities, through part-way saves too, and become the plugin's chunk data once the chunk is in the world.
    - Bulk chunk-section ABI: flat `u32` block-state and biome buffers, heightmaps, block-entity NBT lists, and entity spawn lists cross the ABI once per chunk stage.
    - Worker-thread-safe stateless plugin instances (native scratch heap or Wasmtime `Store` pool), deterministically seeded per `(world_seed, plugin_id, chunk_x, chunk_z, stage)`, supporting custom noise/density/biome sources, custom structures + `/locate`, and `/pregen`.
    - Runtime dynamic worlds: create/load/unload custom worlds and dimensions with custom generators and custom or ephemeral in-memory chunk storage backends.
