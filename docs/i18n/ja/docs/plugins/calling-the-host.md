@@ -46,6 +46,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `abi_version` | ホストの ABI バージョン（`major << 16 \| minor`）。 | |
 | `has_feature` | ホストが `FEATURE_ASYNC_IO` などの機能を提供しているかどうか。 | |
 | `has_capability` | プラグインに `CAP_FILES` などの権限が付与されているかどうか。 | |
+| `plugin_limits` | プラグインが使えるメモリと、1 回の呼び出しで使えるスタックの量。どちらもバイト単位です。ネイティブプラグインではスタックは 0 です。 | |
 | `last_error` | このハンドラー内で最後に失敗した呼び出しの失敗理由を表す文章。なければ空文字列。 | |
 | `log` | `LOG_LEVEL_*` のレベルで、プラグインの ID の下にサーバーログへ 1 行書き込みます。 | 1 つのハンドラーで 128 行または 64 KiB を超えると `budget_exceeded`。 |
 | `plugin_id` | `plugin.toml` に書かれたプラグインの ID。 | |
@@ -82,6 +83,52 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `text_parse` | `<green>Hi <bold>{name}` などのマークアップから作った、NBT 形式のテキストコンポーネント。`kit.Text.parse` がこれをラップしています。 | ワールド生成ワーカーでは `unsupported`。 |
 | `text_plain` | コンポーネントのプレーンテキスト。翻訳は、サーバーのログと同じく英語になります。バニラにないキーでは、コンポーネントのフォールバック、またはキーそのものになります。起動時のプラグインの読み込み中は、バニラのテキストがまだ読み込まれていないため、翻訳は常にフォールバックかキーになります。 | バイト列がテキストコンポーネントでなければ `bad_argument`。ワールド生成ワーカーでは `unsupported`。 |
 
-まだホストにないもの：`server_protocol`、`server_game_version`。これらは `unsupported` を返します。
+## ワールド全体 {#the-whole-world}
+
+プラグインの呼び出しは 1 つのリージョン内か、リージョンのないグローバルスコープで実行され、サーバーのほかの部分には[メッセージ](tasks-and-messages.md#messages)で届きます。変換した Bukkit プラグインのように、単一スレッドのサーバー向けに書かれたコードは、どの呼び出しからでも任意のプレイヤー、ブロック、エンティティに届く必要があります。その場合は `plugin.toml` で `whole_world` を要求します。
+
+```toml
+api_version = "1.20"
+capabilities = ["commands", "events", "world_write", "whole_world"]
+```
+
+すると、イベント、コマンド、タスク、メッセージ、非同期結果、ダイアログ、コールバック、RPC メソッドはサーバースコープで実行され、`ServerCtx` を受け取ります。`ServerCtx` には `RegionCtx` と `GlobalCtx` の両方の呼び出しがあります。リファレンスに「このリージョン内」とあるところは、どのリージョンやワールドでもかまいません。ロード、アンロード、プロバイダー、サービスは通常のスコープのままです。これらの呼び出しは、どのリージョンもティックしていない間にサーバーのスレッドで実行され、その合間にリージョンはこれまでどおり並列にティックします。
+
+```calx
+import calcite.{AbiError, Location, Player, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.20")
+pub struct VisitPlugin {
+    visit: Visit
+}
+
+@command("visit")
+pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("Only players can visit.")
+    let entity = try ctx.player_entity(target)
+    let there = try ctx.entity_snapshot(entity)
+    let world = try ctx.entity_world(entity)
+    try ctx.player_teleport(me, Location { world: world.raw, x: there.x, y: there.y, z: there.z, yaw: there.yaw, pitch: there.pitch })
+    return Text.plain("Visiting {try ctx.player_name(target)} in {try ctx.world_name(world)}.")
+}
+```
+
+呼び出しは自分が行った変更をすぐに読み取れます。移動したプレイヤーとエンティティの位置、設置したブロック、作成または削除したエンティティ、設定したアイテム、ゲームモード、能力、満腹度、経験値がその対象です。ダメージ、回復、エフェクト、ブロックエンティティのデータ、ハイトマップは、後の呼び出しで反映されます。ホストは、呼び出しが成功して戻ったあとに変更を適用し、プレイヤーは到着先のチャンクをロードしてからティックの終わりに移動させます。
+
+| 呼び出し | 戻り値 | 失敗するステータス |
+| --- | --- | --- |
+| `server_worlds` | ロード済みのワールドごとの `WorldInfo`。ハンドル、最も低い Y、高さを含みます。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
+| `chunk_loaded` | 任意のワールドのチャンクがロード済みかどうか。リージョンとグローバルのスコープでも使えます。ロードされていないチャンクは [`terrain_request`](worlds-and-blocks.md) で要求でき、数ティック後に届きます。 | ロードされていないワールドには `stale_handle`。 |
+| `entity_world` | エンティティがいるワールド。リージョンスコープでも使えます。 | `stale_handle` |
+| `entity_by_uuid` | ロード済みのエンティティ、またはオンラインプレイヤーのエンティティを UUID で取得します。サーバースコープ専用です。 | `not_found` |
+| `player_has_played` | プレイヤーが以前このサーバーに来たことがあるかどうか。サーバースコープ専用です。 | |
+| `chunk_load` | 戻る前にチャンクをロードし、なければ生成します。サーバーは待ちますが、プラグインの予算には数えません。エンティティのティックの途中など待てないときと、このティックがプラグインの[ファイル](data-and-config.md)とチャンクをすでに 15 秒待ったときは 0 です。チャンクは後のティックでロードされていることがあります。`world_write` が必要です。サーバースコープ専用です。 | ロードされていないワールドには `stale_handle`。ワールドの端を越えると `bad_argument`。 ネイティブプラグインでは、ロードされていないチャンクに `unsupported`。 |
+| `world_uuid` | ワールド自身の UUID。再起動後も変わりません。ワールドのフォルダーに Bukkit の `uid.dat` があればその値です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。`stale_handle` |
+| `player_op_level` | UUID で調べたオペレーターレベル。オンラインでなくても使え、それ以外の人は 0 です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
+| `player_sound`、`world_sound` | `/playsound` と同じ名前の書き方で、`SOUND_CATEGORY_*` のスライダーを指定して音を鳴らします。リージョンスコープでも使えます。 | ID でない名前や未知のスライダーには `bad_argument`。 |
+| `permission_check_default` | `permission_check` と同じですが、どのプラグインも登録していないノードには呼び出し側の既定値を使います。リージョンとグローバルのスコープでも使えます。 | `stale_handle` |
+| `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players`、`level-name`。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
 
 シグネチャ、スコープ、レイアウトはリファレンス（英語）にあります：[コア](../../../../../docs/plugins/api/core.md)、[サーバー、時間、乱数](../../../../../docs/plugins/api/server.md)、[名前空間付き ID](../../../../../docs/plugins/api/id.md)、[テキスト](../../../../../docs/plugins/api/text.md)。

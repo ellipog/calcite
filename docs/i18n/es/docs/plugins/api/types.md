@@ -138,6 +138,15 @@ Cuándo se ejecuta un manejador respecto a los demás para el mismo evento o paq
 | `late` | 2 | Después de `normal`. Puede cambiar y cancelar el resultado. |
 | `observe` | 3 | Se ejecuta al final y ve el resultado definitivo. No puede cambiarlo. |
 
+### CommandAnswer
+
+Lo que devuelve la llamada a un comando de un plugin cuando no falla.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `done` | 0 | Se ejecutó, como indica cualquier otro valor de cero o más. |
+| `unknown` | 1313820229 | Ese comando no existe para quien lo escribió, que recibe la respuesta del propio servidor a un comando desconocido. Es un número que nadie devuelve por accidente. |
+
 ### PermissionDefault
 
 Quién tiene un nodo de permiso si ningún proveedor de permisos indica lo contrario.
@@ -150,6 +159,7 @@ Quién tiene un nodo de permiso si ningún proveedor de permisos indica lo contr
 | `op_level_3` | 3 | Operadores de nivel 3 o superior. |
 | `op_level_4` | 4 | Operadores de nivel 4. |
 | `nobody` | 5 | Nadie hasta que se conceda el permiso. |
+| `not_op` | 6 | Todos los jugadores que no son operadores. |
 
 ### DataOwner
 
@@ -240,7 +250,7 @@ Lo que hace una operación asíncrona de archivo dentro de la carpeta del plugin
 | `append` | 2 | Añade datos al final del archivo. |
 | `delete` | 3 | Elimina el archivo. |
 | `list` | 4 | Enumera los nombres de una carpeta, uno por línea. |
-| `entries` | 5 | Enumera lo que hay en una carpeta por nombre, uno por línea: su tamaño en bytes, -1 si es una carpeta, cuándo cambió por última vez en milisegundos desde 1970 y su nombre, separados por un espacio. Los enlaces se omiten. Desde 1.20. |
+| `entries` | 5 | Enumera lo que hay en una carpeta por nombre, uno por línea: su tamaño en bytes, -1 si es una carpeta, cuándo cambió por última vez en milisegundos desde 1970 y su nombre, separados por un espacio. Los enlaces se omiten. Desde 1.21. |
 
 ### PackSource
 
@@ -906,6 +916,33 @@ Lo que hizo un jugador en un menú del plugin, `ContainerInput`.
 | `throw` | 4 | Pulsó la tecla de soltar sobre una ranura. |
 | `quick_craft` | 5 | Arrastró sobre ranuras. |
 | `pickup_all` | 6 | Hizo doble clic en una ranura. |
+
+### DataFolderKind
+
+Qué es una ruta de la carpeta de datos del plugin.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `file` | 0 | Un archivo. |
+| `folder` | 1 | Una carpeta. |
+
+### SoundCategory
+
+El control de volumen con el que el cliente reproduce un sonido.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `master` | 0 | Solo el volumen general. |
+| `music` | 1 | Música. |
+| `record` | 2 | Tocadiscos y bloques musicales. |
+| `weather` | 3 | Clima. |
+| `block` | 4 | Bloques. |
+| `hostile` | 5 | Criaturas hostiles. |
+| `neutral` | 6 | Criaturas amistosas. |
+| `player` | 7 | Jugadores. |
+| `ambient` | 8 | Ambiente y entorno. |
+| `voice` | 9 | Voz y diálogo. |
+| `ui` | 10 | La interfaz. |
 
 ## Disposiciones {#layouts}
 
@@ -1616,3 +1653,33 @@ La experiencia del jugador al inicio de la llamada. 12 bytes, con alineación de
 | `level` | `i32` | 0 | Nivel actual. |
 | `progress` | `f32` | 4 | Fracción de la barra completada hacia el siguiente nivel. |
 | `total` | `i32` | 8 | El contador `XpTotal` guardado, independiente del nivel y del progreso. |
+
+### WorldInfo
+
+Un mundo cargado y su altura de construcción. 16 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | El identificador del mundo. |
+| `min_y` | `i32` | 8 | La Y más baja de un bloque. |
+| `height` | `i32` | 12 | Su altura en bloques: la Y más alta de un bloque es `min_y + height - 1`. |
+
+### PluginLimits
+
+Lo que el código de un plugin puede usar en este servidor. 16 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `memory_bytes` | `u64` | 0 | La memoria máxima que puede tener, en bytes. Si necesita más, se detiene. |
+| `stack_bytes` | `u64` | 8 | Cuánta pila puede usar una llamada, en bytes; 0 para un plugin nativo, cuyas llamadas usan la del servidor. Una llamada que baje más se detiene. |
+
+### DataFolderStat
+
+Lo que encontró `data_folder_stat`. 24 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `size` | `u64` | 0 | El tamaño del archivo en bytes, 0 si es una carpeta. |
+| `modified` | `i64` | 8 | Cuándo cambió por última vez, en milisegundos desde 1970. |
+| `kind` | `u32` | 16 | Un `DataFolderKind`. |
+| `reserved` | `u32` | 20 | Cero. |

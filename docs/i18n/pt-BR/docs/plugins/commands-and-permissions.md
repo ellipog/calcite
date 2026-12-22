@@ -96,7 +96,7 @@ Um tipo do próprio plugin implementa `Argument`: `READS` (`"word"`, `"phrase"` 
 | `arg_parsed<T>(cmd, name)` | Um argumento do plugin, lido por `T.parse_arg`. |
 | `need(value, name)` | O valor, ou a falha "missing argument" para um argumento obrigatório que falta. |
 | `reply(ctx, text, failure)` | Envia `text` a quem enviou o comando, em vermelho quando `failure` é true. |
-| `suggest(ctx, options)` | Responde a um pedido de sugestões. As primeiras 256 opções são enviadas. |
+| `suggest(ctx, options)` | Responde a um pedido de sugestões. As primeiras 256 opções são enviadas e substituem o argumento inteiro. Para completar uma palavra posterior de um `greedy`, defina a saída como um compound com `options` e `from`, as unidades UTF-16 antes dessa palavra. |
 | `command_spec(path, args, optional_from, permission, scope)` | Monta a especificação que `command_register` recebe. `arg_spec` monta cada argumento. |
 
 As funções `arg_` retornam `none` para um argumento que não foi dado e falham com um `Text` para um que não pode ser lido como o tipo.
@@ -112,6 +112,9 @@ Uma especificação dá aos comandos mais do que `@command` consegue, como um ca
 | `optional_from` | O índice do primeiro argumento que pode ser omitido, ou o número de argumentos se nenhum puder. |
 | `permission` | O nó de que ele precisa, ou uma string vazia. |
 | `scope` | `"region"` só para jogadores, na região deles, `"global"` para a instância global, também com o console e o RCON, ou `"live"` para o mesmo na [instância live](live-instance.md#the-calls-it-gets) do plugin. |
+| `replace` | Um bool para um plugin com `whole_world`: toma `/<name>` mesmo que o vanilla o tenha, como faz o comando de um plugin Bukkit. O do vanilla passa a ser `/minecraft:<name>`, e as funções o mantêm como era. Os nomes do próprio Calcite não podem ser tomados. |
+
+Uma chamada de comando que retorna `COMMAND_ANSWER_UNKNOWN` diz que esse comando não existe para quem o enviou, que recebe a resposta do próprio servidor a um comando desconhecido.
 
 Cada argumento tem um `name`, um `parser`, `props` opcional e, com `suggest: "ask_server"`, sugestões do plugin. Os parsers são os do vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` e `word`.
 

@@ -138,6 +138,15 @@ Når en håndterer kjører i forhold til andre for samme hendelse eller pakke. V
 | `late` | 2 | Etter `normal`. Kan endre utfallet og avbryte. |
 | `observe` | 3 | Sist. Ser det endelige utfallet og kan ikke endre det. |
 
+### CommandAnswer
+
+Hva et kall til en plugins kommando returnerer når det ikke feilet.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `done` | 0 | Den kjørte, slik alle andre verdier fra null og opp også sier. |
+| `unknown` | 1313820229 | Kommandoen finnes ikke for den som ga den, og serveren svarer som for en ukjent kommando. Tallet er ett ingen returnerer ved et uhell. |
+
 ### PermissionDefault
 
 Hvem som har en tillatelsesnode når ingen tilgangsleverandør bestemmer noe annet.
@@ -150,6 +159,7 @@ Hvem som har en tillatelsesnode når ingen tilgangsleverandør bestemmer noe ann
 | `op_level_3` | 3 | Operatører på nivå 3 eller høyere. |
 | `op_level_4` | 4 | Operatører på nivå 4. |
 | `nobody` | 5 | Ingen før tillatelsen gis. |
+| `not_op` | 6 | Alle spillere som ikke er operatører. |
 
 ### DataOwner
 
@@ -240,7 +250,7 @@ Hva en asynkron filoperasjon gjør i pluginens egen mappe.
 | `append` | 2 | Legger til innhold på slutten av filen. |
 | `delete` | 3 | Fjerner filen. |
 | `list` | 4 | Lister navnene i en mappe, ett per linje. |
-| `entries` | 5 | Lister det som er i en mappe etter navn, ett per linje: størrelsen i byte, -1 for en mappe, når det sist ble endret i millisekunder siden 1970, og navnet, med mellomrom mellom. Lenker utelates. Siden 1.20. |
+| `entries` | 5 | Lister det som er i en mappe etter navn, ett per linje: størrelsen i byte, -1 for en mappe, når det sist ble endret i millisekunder siden 1970, og navnet, med mellomrom mellom. Lenker utelates. Siden 1.21. |
 
 ### PackSource
 
@@ -906,6 +916,33 @@ Det en spiller gjorde i en av pluginens menyer, `ContainerInput`.
 | `throw` | 4 | Trykket på slipp-tasten over en plass. |
 | `quick_craft` | 5 | Dro over plasser. |
 | `pickup_all` | 6 | Dobbeltklikket på en plass. |
+
+### DataFolderKind
+
+Hva en sti i pluginens datamappe er.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `file` | 0 | En fil. |
+| `folder` | 1 | En mappe. |
+
+### SoundCategory
+
+Volumglidebryteren en klient spiller en lyd under.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `master` | 0 | Bare hovedvolumet. |
+| `music` | 1 | Musikk. |
+| `record` | 2 | Platespillere og noteblokker. |
+| `weather` | 3 | Vær. |
+| `block` | 4 | Blokker. |
+| `hostile` | 5 | Fiendtlige skapninger. |
+| `neutral` | 6 | Vennlige skapninger. |
+| `player` | 7 | Spillere. |
+| `ambient` | 8 | Omgivelser. |
+| `voice` | 9 | Stemmer og tale. |
+| `ui` | 10 | Brukergrensesnittet. |
 
 ## Minneoppsett {#layouts}
 
@@ -1616,3 +1653,33 @@ Spillerens erfaring ved starten av callbacken. 12 byte, justert til 4 byte.
 | `level` | `i32` | 0 | Nåværende nivå. |
 | `progress` | `f32` | 4 | Andelen av erfaringsmåleren som er fylt på vei mot neste nivå. |
 | `total` | `i32` | 8 | Den lagrede telleren `XpTotal`, uavhengig av nivå og fremdrift. |
+
+### WorldInfo
+
+En innlastet verden og byggehøyden dens. 16 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Handlet til verdenen. |
+| `min_y` | `i32` | 8 | Laveste Y for en blokk. |
+| `height` | `i32` | 12 | Hvor mange blokker høy den er: høyeste Y for en blokk er `min_y + height - 1`. |
+
+### PluginLimits
+
+Hva koden til en plugin kan bruke på denne serveren. 16 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `memory_bytes` | `u64` | 0 | Hvor mye minne den kan ha, i byte. Trenger den mer, stoppes den. |
+| `stack_bytes` | `u64` | 8 | Hvor mye av stacken et kall kan bruke, i byte, 0 for en native plugin, der kallene bruker serverens egen. Et kall som går dypere, stoppes. |
+
+### DataFolderStat
+
+Det `data_folder_stat` fant. 24 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `size` | `u64` | 0 | Filens størrelse i byte, 0 for en mappe. |
+| `modified` | `i64` | 8 | Når den sist ble endret, i millisekunder siden 1970. |
+| `kind` | `u32` | 16 | En `DataFolderKind`. |
+| `reserved` | `u32` | 20 | Null. |

@@ -218,7 +218,7 @@ En feature-typ från pluginen. Anspråkets mål är typens id, till exempel `cre
 
 | ID | Sedan | Omfång | Feature | Exklusiv |
 | --- | --- | --- | --- | --- |
-| 15 | 1.20 | worldgen | `feature_types` | ja |
+| 15 | 1.21 | worldgen | `feature_types` | ja |
 
 | Åtgärd | ID | Gör | Indata | Utdata |
 | --- | --- | --- | --- | --- |

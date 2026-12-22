@@ -34,7 +34,7 @@ Whether a player has a permission node, asking the permission provider if one is
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 84 | 1.0 | region, global, net, live | none | `core` | version-resilient |
+| 84 | 1.0 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);
@@ -65,3 +65,23 @@ int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* pr
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Who has descendant nodes by default. |
 
 Returns 0 on success.
+
+## permission_check_default
+
+Whether a player has a permission node, as `permission_check` says it, but with the caller's own default for a node no plugin registered. A plugin that makes nodes as it runs, as Bukkit plugins can, passes the default it gave each.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 299 | 1.20 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `node` | `str` | The node. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Who has it where no plugin registered it. |
+
+Returns 1 for yes and 0 for no.

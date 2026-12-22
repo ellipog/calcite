@@ -15,7 +15,7 @@ Inicia uma solicitação HTTP ou HTTPS fora do tick. No escopo net, somente o ca
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 115 | 1.0 | region, global, net, live | `net_http` | `async_io` | independente da versão do protocolo |
+| 115 | 1.0 | region, global, net, server, live | `net_http` | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
@@ -34,7 +34,7 @@ Inicia uma operação de arquivo em `plugins/<id>/files/` fora do tick.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 116 | 1.0 | region, global, live | `files` | `async_io` | independente da versão do protocolo |
+| 116 | 1.0 | region, global, server, live | `files` | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len, uint32_t callback, uint64_t* out);
@@ -55,7 +55,7 @@ Executa uma instrução no banco SQLite do plugin fora do tick. No escopo net, s
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 117 | 1.0 | region, global, net, live | `sqlite` | `async_io` | independente da versão do protocolo |
+| 117 | 1.0 | region, global, net, server, live | `sqlite` | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);
@@ -75,7 +75,7 @@ Abre um socket fora do tick. Cada mensagem recebida conclui a operação novamen
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 118 | 1.0 | region, global, live | `sockets` | `async_io` | independente da versão do protocolo |
+| 118 | 1.0 | region, global, server, live | `sockets` | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -95,7 +95,7 @@ Envia bytes por um socket aberto.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 119 | 1.0 | region, global, live | nenhuma | `async_io` | independente da versão do protocolo |
+| 119 | 1.0 | region, global, server, live | nenhuma | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr, size_t data_len);
@@ -114,7 +114,7 @@ O resultado de uma operação concluída, como consta no log de entrada. Antes d
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 120 | 1.0 | region, global, live | nenhuma | `async_io` | independente da versão do protocolo |
+| 120 | 1.0 | region, global, server, live | nenhuma | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap);
@@ -132,7 +132,7 @@ Cancela uma operação ou fecha um socket.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 121 | 1.0 | region, global, live | nenhuma | `async_io` | independente da versão do protocolo |
+| 121 | 1.0 | region, global, server, live | nenhuma | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
@@ -150,7 +150,7 @@ Escuta fora do tick. O primeiro sucesso confirma a abertura da porta. Os próxim
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 232 | 1.6 | global, live | `udp_listen` | `async_io` | independente da versão do protocolo |
+| 232 | 1.6 | global, server, live | `udp_listen` | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);

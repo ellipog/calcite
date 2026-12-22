@@ -15,7 +15,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 92 | 1.0 | region, global, net, live | なし | `core` | プロトコルバージョンに非依存 |
+| 92 | 1.0 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len, uint32_t flags);
@@ -37,7 +37,7 @@ int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uin
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 93 | 1.0 | region, global, live | `messaging` | `core` | プロトコルバージョンに非依存 |
+| 93 | 1.0 | region, global, server, live | `messaging` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_message_send_plugin(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len);

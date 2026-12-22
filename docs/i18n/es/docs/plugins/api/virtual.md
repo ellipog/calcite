@@ -15,7 +15,7 @@ Crea un objeto que solo se representa mediante paquetes. Aún no se muestra a na
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 110 | 1.0 | region, global, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 110 | 1.0 | region, global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_virtual_create(uint64_t ctx, uint32_t kind, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -34,7 +34,7 @@ Modifica un objeto representado solo mediante paquetes y lo reenvía a los jugad
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 111 | 1.0 | region, global, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 111 | 1.0 | region, global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_virtual_update(uint64_t ctx, uint64_t object, const uint8_t* spec_ptr, size_t spec_len);
@@ -53,7 +53,7 @@ Muestra a un jugador un objeto representado solo mediante paquetes. Volver a mos
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 112 | 1.0 | region, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 112 | 1.0 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_virtual_show(uint64_t ctx, uint64_t object, uint64_t player);
@@ -72,7 +72,7 @@ Oculta a un jugador un objeto representado solo mediante paquetes.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 113 | 1.0 | region, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 113 | 1.0 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_virtual_hide(uint64_t ctx, uint64_t object, uint64_t player);
@@ -91,7 +91,7 @@ Destruye un objeto representado solo mediante paquetes y lo retira para todos lo
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 114 | 1.0 | region, global, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 114 | 1.0 | region, global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);

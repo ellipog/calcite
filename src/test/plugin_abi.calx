@@ -8,7 +8,7 @@
 /// doesn't compile.
 module test.plugin_abi
 
-import plugin.abi_v1.{FN_DATA_WRITE, FN_EVENT_CANCEL, FN_EVENT_CANCELLED, FN_EVENT_FLAGS, FN_SERVER_PLAYERS}
+import plugin.abi_v1.{FN_BLOCK_SET, FN_COMMAND_REGISTER, FN_COMMAND_RUN_CONSOLE, FN_DATA_WRITE, FN_ENTITY_BY_UUID, FN_EVENT_CANCEL, FN_EVENT_CANCELLED, FN_EVENT_FLAGS, FN_SERVER_PLAYERS, FN_WORLD_BORDER}
 import plugin.abi_v1.{
     ABILITIES_SIZE, ABI_MAJOR, ABI_MINOR, ABI_NAME, ABI_VERSION, Abilities, AbiHandle, BLOCK_POS_SIZE, BlockBox,
     BlockPos, CAPS_GRANTED, CAP_EVENTS, CAP_MODDED_CLIENTS, CAP_PLAYER_ADMIN, CAP_PROVIDERS, CAP_RAW_PACKETS,
@@ -22,7 +22,7 @@ import plugin.abi_v1.{
     FN_PLAYER_SET_ABILITIES, FN_PLAYER_SET_GAME_MODE, FN_REGISTRY_REMAP, FN_SERVER_NOW_MILLIS, FN_SERVER_TICK,
     FN_STORAGE_CURRENT_HANDLE, FN_STORAGE_FILE_READ_AT, FN_STORAGE_FILE_SIZE, FN_STORAGE_FILE_WRITE_AT, FN_TAKE_RESULT, FN_TERRAIN_BLOCK_GET,
     FN_TERRAIN_REQUEST, FN_TERRAIN_TOP_Y, FN_WORLDGEN_RAW_SEED, FN_WORLD_CREATE, FN_WORLD_NAME, FN_WORLD_RESTORE, HANDLE_ENTITY, HANDLE_INVENTORY, HANDLE_PLAYER, HANDLE_WORLD, HostV1, Invocation,
-    LOG_LEVEL_INFO, Memory, PLAYER_INFO_SIZE, PlayerInfo, SCOPE_GLOBAL, SCOPE_LIVE, SCOPE_NET, SCOPE_REGION, SCOPE_WORLDGEN,
+    LOG_LEVEL_INFO, Memory, PLAYER_INFO_SIZE, PlayerInfo, SCOPE_GLOBAL, SCOPE_LIVE, SCOPE_NET, SCOPE_REGION, SCOPE_SERVER, SCOPE_WORLDGEN,
     STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_MISSING_CAPABILITY,
     STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE,
     check_call, dispatch, event_field, event_info, fn_by_name, fn_info, provider_info, scope_bit, status_name, valid_block_update,
@@ -218,6 +218,11 @@ fn versions_and_tables() {
         check(not names.contains(String(info.name)), "{info.name} is defined twice")
         names.insert(String(info.name))
         check(info.scopes != 0 and info.scopes < 2 * scope_bit(SCOPE_LIVE), "{info.name} has scopes")
+        // The server scope takes the place of a region's and the global one, but for loading and
+        // what only a mob's own turn orders (CAL-2839).
+        let either = info.scopes & (scope_bit(SCOPE_REGION) | scope_bit(SCOPE_GLOBAL)) != 0
+        let left_out = info.load_only or info.name.starts_with("mob_")
+        check((info.scopes & scope_bit(SCOPE_SERVER) != 0) == (either and not left_out) or ["entity_by_uuid", "player_has_played", "chunk_load"].any(|n| info.name == n), "{info.name} in the server scope")
         check(info.since_minor <= ABI_MINOR, "{info.name} isn't newer than the ABI")
         check(not info.load_only or info.scopes == scope_bit(SCOPE_GLOBAL), "{info.name} is load-only in the global scope alone")
         check(not info.protocol or info.feature == FEATURE_RAW_PACKETS, "protocol-pinned {info.name} is a raw_packets function")
@@ -344,7 +349,7 @@ fn gating() {
     check(wasm_import(FN_CUSTOM_PAYLOAD_CHANNEL)!.params == "Iii", "channel name uses only the current context and output buffer")
     // player_entity is a region call that needs no capability.
     let player_entity = fn_info(FN_PLAYER_ENTITY) ?? panic("player_entity is missing")
-    check(FN_PLAYER_ENTITY == 144 and player_entity.since_minor == 0 and player_entity.scopes == scope_bit(SCOPE_REGION) | scope_bit(SCOPE_LIVE) and player_entity.capability == -1, "player_entity is a 1.0 region call needing no capability")
+    check(FN_PLAYER_ENTITY == 144 and player_entity.since_minor == 0 and player_entity.scopes == scope_bit(SCOPE_REGION) | scope_bit(SCOPE_SERVER) | scope_bit(SCOPE_LIVE) and player_entity.capability == -1, "player_entity is a 1.0 region call needing no capability")
     check(FN_PLAYER_ABILITIES == 145 and FN_PLAYER_SET_ABILITIES == 146 and fn_info(FN_PLAYER_ABILITIES)!.since_minor == 0 and fn_info(FN_PLAYER_SET_ABILITIES)!.since_minor == 0, "ability calls retain their 1.0 slots")
     same(check_call(FN_PLAYER_ENTITY, reg, all_reg), STATUS_OK, "player_entity from a region")
     same(check_call(FN_PLAYER_ENTITY, glob, all_glob), STATUS_WRONG_SCOPE, "player_entity from the global phase")
@@ -353,6 +358,17 @@ fn gating() {
     same(check_call(FN_PLAYER_SET_ABILITIES, reg, no_admin), STATUS_MISSING_CAPABILITY, "player_set_abilities without player_admin")
     same(check_call(FN_PLAYER_SET_ABILITIES, reg, all_reg), STATUS_OK, "player_set_abilities with player_admin")
     same(check_call(FN_PLAYER_SET_ABILITIES, glob, all_glob), STATUS_WRONG_SCOPE, "player_set_abilities from the global phase")
+    // The server scope has a region's calls and the global ones, still by their capabilities, and
+    // none of those for loading (CAL-2839).
+    let anywhere = CtxToken.make(SCOPE_SERVER, false, 19, 3)
+    let reaching = Invocation { token: anywhere, granted: CAPS_GRANTED, features: FEATURES_ALL }
+    same(check_call(FN_PLAYER_ENTITY, anywhere, reaching), STATUS_OK, "player_entity from the server scope")
+    same(check_call(FN_WORLD_BORDER, anywhere, reaching), STATUS_OK, "world_border from the server scope")
+    same(check_call(FN_ENTITY_BY_UUID, anywhere, reaching), STATUS_OK, "entity_by_uuid from the server scope")
+    same(check_call(FN_ENTITY_BY_UUID, reg, all_reg), STATUS_WRONG_SCOPE, "entity_by_uuid from a region")
+    same(check_call(FN_COMMAND_REGISTER, anywhere, reaching), STATUS_WRONG_SCOPE, "command_register from the server scope")
+    same(check_call(FN_COMMAND_RUN_CONSOLE, anywhere, reaching), STATUS_MISSING_CAPABILITY, "command_run_console without console")
+    same(check_call(FN_BLOCK_SET, anywhere, Invocation { token: anywhere, granted: 0, features: FEATURES_ALL }), STATUS_MISSING_CAPABILITY, "block_set without world_write")
     let core_only = Invocation { token: glob, granted: 0xFFFFFFFFFFFFFFFF, features: 1u64 << u64(FEATURE_CORE) }
     same(check_call(FN_WORLD_CREATE, glob, core_only), STATUS_UNSUPPORTED, "world_create on a host without dynamic worlds")
     let worlds = Invocation { token: glob, granted: 0xFFFFFFFFFFFFFFFF, features: core_only.features | (1u64 << u64(FEATURE_DYNAMIC_WORLDS)) }
@@ -376,7 +392,7 @@ fn virtual_menu_abi() {
     for id in [FN_INVENTORY_TRACK_VIRTUAL, FN_INVENTORY_EDIT_VIRTUAL, FN_INVENTORY_CLOSE_VIRTUAL, FN_INVENTORY_SET_VIRTUAL_TITLE] {
         let info = fn_info(id)!
         let since = if id == FN_INVENTORY_SET_VIRTUAL_TITLE { 6u32 } else { 4u32 }
-        check(info.since_minor == since and info.scopes == scope_bit(SCOPE_REGION) | scope_bit(SCOPE_LIVE), "tracked menu version and scope")
+        check(info.since_minor == since and info.scopes == scope_bit(SCOPE_REGION) | scope_bit(SCOPE_SERVER) | scope_bit(SCOPE_LIVE), "tracked menu version and scope")
         same(check_call(id, ctx, no_cap), STATUS_MISSING_CAPABILITY, "virtual menu without virtual")
         same(check_call(id, ctx, no_feature), STATUS_UNSUPPORTED, "missing virtual feature")
         same(check_call(id, global, other), STATUS_WRONG_SCOPE, "virtual menu from global")

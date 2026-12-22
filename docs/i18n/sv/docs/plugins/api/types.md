@@ -138,6 +138,15 @@ När en hanterare körs bland andra för samma händelse eller paket. Inom en pr
 | `late` | 2 | Efter `normal`. Kan ändra och avbryta utfallet. |
 | `observe` | 3 | Sist, och ser det slutliga utfallet. Kan inte ändra det. |
 
+### CommandAnswer
+
+Vad ett anrop till en plugins kommando returnerar när det inte misslyckades.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `done` | 0 | Det kördes, vilket varje annat värde från noll och uppåt också säger. |
+| `unknown` | 1313820229 | Kommandot finns inte för den som gav det, och servern svarar som för ett okänt kommando. Det är ett tal som ingen returnerar av misstag. |
+
 ### PermissionDefault
 
 Vem som har en behörighetsnod när ingen behörighetsleverantör säger något annat.
@@ -150,6 +159,7 @@ Vem som har en behörighetsnod när ingen behörighetsleverantör säger något 
 | `op_level_3` | 3 | Operatörer på nivå 3 och uppåt. |
 | `op_level_4` | 4 | Operatörer på nivå 4. |
 | `nobody` | 5 | Ingen, tills den tilldelas. |
+| `not_op` | 6 | Alla spelare som inte är operatörer. |
 
 ### DataOwner
 
@@ -240,7 +250,7 @@ Vad en asynkron filåtgärd gör, i pluginens egen mapp.
 | `append` | 2 | Lägger till i slutet av filen. |
 | `delete` | 3 | Tar bort filen. |
 | `list` | 4 | Listar en mapps namn, ett per rad. |
-| `entries` | 5 | Listar det som finns i en mapp efter namn, ett per rad: storleken i byte, -1 för en mapp, när det senast ändrades i millisekunder sedan 1970, och namnet, med ett mellanslag mellan dem. Länkar utelämnas. Sedan 1.20. |
+| `entries` | 5 | Listar det som finns i en mapp efter namn, ett per rad: storleken i byte, -1 för en mapp, när det senast ändrades i millisekunder sedan 1970, och namnet, med ett mellanslag mellan dem. Länkar utelämnas. Sedan 1.21. |
 
 ### PackSource
 
@@ -906,6 +916,33 @@ Vad en spelare gjorde i en av pluginens menyer, `ContainerInput`.
 | `throw` | 4 | Tryckte på släpptangenten över en plats. |
 | `quick_craft` | 5 | Drog över platser. |
 | `pickup_all` | 6 | Dubbelklickade på en plats. |
+
+### DataFolderKind
+
+Vad en sökväg i pluginens datamapp är.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `file` | 0 | En fil. |
+| `folder` | 1 | En mapp. |
+
+### SoundCategory
+
+Volymreglaget en klient spelar ett ljud under.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `master` | 0 | Bara huvudvolymen. |
+| `music` | 1 | Musik. |
+| `record` | 2 | Jukeboxar och notblock. |
+| `weather` | 3 | Väder. |
+| `block` | 4 | Block. |
+| `hostile` | 5 | Fientliga varelser. |
+| `neutral` | 6 | Vänliga varelser. |
+| `player` | 7 | Spelare. |
+| `ambient` | 8 | Omgivningen. |
+| `voice` | 9 | Röster och tal. |
+| `ui` | 10 | Gränssnittet. |
 
 ## Layouter {#layouts}
 
@@ -1616,3 +1653,33 @@ En spelares erfarenhet i början av återanropet. 12 byte, justerat till 4.
 | `level` | `i32` | 0 | Nuvarande nivå. |
 | `progress` | `f32` | 4 | Andelen av mätaren som är fylld mot nästa nivå. |
 | `total` | `i32` | 8 | Den lagrade räknaren `XpTotal`, oberoende av nivån och framsteget. |
+
+### WorldInfo
+
+En inläst värld och dess bygghöjd. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Världens handtag. |
+| `min_y` | `i32` | 8 | Lägsta Y för ett block. |
+| `height` | `i32` | 12 | Hur många block hög den är: högsta Y för ett block är `min_y + height - 1`. |
+
+### PluginLimits
+
+Vad ett plugins kod får använda på den här servern. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `memory_bytes` | `u64` | 0 | Hur mycket minne det får ha, i byte. Behöver det mer stoppas det. |
+| `stack_bytes` | `u64` | 8 | Hur mycket av stacken ett anrop får använda, i byte, 0 för ett native plugin, vars anrop använder serverns egen. Ett anrop som går djupare stoppas. |
+
+### DataFolderStat
+
+Det `data_folder_stat` hittade. 24 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `size` | `u64` | 0 | Filens storlek i byte, 0 för en mapp. |
+| `modified` | `i64` | 8 | När den senast ändrades, i millisekunder sedan 1970. |
+| `kind` | `u32` | 16 | En `DataFolderKind`. |
+| `reserved` | `u32` | 20 | Noll. |

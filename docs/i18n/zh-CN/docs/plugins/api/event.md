@@ -34,7 +34,7 @@ int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priori
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 75 | 1.0 | region, global, net, live | 无 | `core` | 不绑定协议版本 |
+| 75 | 1.0 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
@@ -52,7 +52,7 @@ int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 76 | 1.0 | region, global, net, live | 无 | `core` | 不绑定协议版本 |
+| 76 | 1.0 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_event_cancelled(uint64_t ctx);
@@ -66,7 +66,7 @@ int32_t calcite_v1_event_cancelled(uint64_t ctx);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 77 | 1.0 | region, global, net, live | 无 | `core` | 不绑定协议版本 |
+| 77 | 1.0 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
@@ -104,7 +104,7 @@ int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 79 | 1.0 | region, global, live | `messaging` | `plugin_events` | 不绑定协议版本 |
+| 79 | 1.0 | region, global, server, live | `messaging` | `plugin_events` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
@@ -142,7 +142,7 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 275 | 1.17 | region, global, net, live | 无 | `core` | 不绑定协议版本 |
+| 275 | 1.17 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);

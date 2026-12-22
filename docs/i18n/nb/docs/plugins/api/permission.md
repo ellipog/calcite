@@ -34,7 +34,7 @@ Om en spiller har en tillatelsesnode. Spør tilgangsleverandøren hvis en plugin
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 84 | 1.0 | region, global, net, live | ingen | `core` | versjonsuavhengig |
+| 84 | 1.0 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);
@@ -65,3 +65,23 @@ int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* pr
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Hvem som har underordnede noder som standard. |
 
 Returnerer 0 når kallet lykkes.
+
+## permission_check_default
+
+Om en spiller har en rettighetsnode, slik `permission_check` svarer, men med kallerens egen standard for en node ingen plugin har registrert. En plugin som lager noder mens den kjører, slik Bukkit-plugins kan, gir standarden den satte for hver av dem.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 299 | 1.20 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `node` | `str` | Noden. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Hvem som har den når ingen plugin har registrert den. |
+
+Returnerer 1 for ja og 0 for nei.

@@ -36,7 +36,7 @@ Executa o próximo provedor da cadeia para a operação atual: um wrapper de out
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 100 | 1.0 | region, global, worldgen, net, storage, live | nenhuma | `providers` | independente da versão do protocolo |
+| 100 | 1.0 | region, global, worldgen, net, storage, server, live | nenhuma | `providers` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -55,7 +55,7 @@ Executa a implementação do jogo base da operação atual e ignora o restante d
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 101 | 1.0 | region, global, worldgen, net, storage, live | nenhuma | `providers` | independente da versão do protocolo |
+| 101 | 1.0 | region, global, worldgen, net, storage, server, live | nenhuma | `providers` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ O provedor de permissões ativo chama fora da verificação de permissões após
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 136 | 1.0 | global, region, net, live | `providers` | `providers` | independente da versão do protocolo |
+| 136 | 1.0 | global, region, net, server, live | `providers` | `providers` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_permission_invalidate(uint64_t ctx);

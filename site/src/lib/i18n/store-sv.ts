@@ -126,6 +126,9 @@ export const STORE_SV: StoreDict = {
 		mine_from_origin: 'Fortsätter att bryta block åt en spelare som har gått vidare, upp till 16 block från det första',
 		mining_observer: 'Läser vad spelare bryter och vad anti-xray visar dem i närheten',
 		visibility_control: 'Gör anti-xray strängare för en spelare under en stund',
+		whole_world: 'Når alla spelare, block och entiteter från alla anrop',
+		data_folder: 'Läser och skriver en mapp i plugins, till exempel den gamla Java-mappen',
+		hold_tick: 'Kan hålla upp servern lika länge som ett Paper-plugin',
 		live: 'Läser och ändrar världen, dess entiteter och spelarna direkt, med eget minne',
 	},
 	targets: {

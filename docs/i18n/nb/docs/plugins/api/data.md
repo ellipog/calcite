@@ -15,7 +15,7 @@ Leser en lagret post. Hosten eier bytene, så de følger eieren mellom regioner 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 85 | 1.0 | region, global, live | `persistence` | `core` | versjonsuavhengig |
+| 85 | 1.0 | region, global, server, live | `persistence` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_read(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -36,7 +36,7 @@ Skriver en post som lagres når verdenen lagres automatisk, og føres i rescue-j
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 86 | 1.0 | region, global, live | `persistence` | `core` | versjonsuavhengig |
+| 86 | 1.0 | region, global, server, live | `persistence` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_write(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -58,7 +58,7 @@ Fjerner en lagret post.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 87 | 1.0 | region, global, live | `persistence` | `core` | versjonsuavhengig |
+| 87 | 1.0 | region, global, server, live | `persistence` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_remove(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len);
@@ -79,7 +79,7 @@ Leser den kallende pluginens lagrede spillerpost uten at spilleren trenger å v�
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 178 | 1.0 | global, live | `persistence` | `core` | versjonsuavhengig |
+| 178 | 1.0 | global, server, live | `persistence` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_data_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -98,7 +98,7 @@ Skriver den kallende pluginens lagrede spillerpost, også for en UUID som aldri 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 179 | 1.0 | global, live | `persistence` | `core` | versjonsuavhengig |
+| 179 | 1.0 | global, server, live | `persistence` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_data_write(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);

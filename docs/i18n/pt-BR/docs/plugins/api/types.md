@@ -138,6 +138,15 @@ Quando um manipulador roda em relação aos outros do mesmo evento ou pacote. Em
 | `late` | 2 | Depois de `normal`. Pode alterar e cancelar o resultado. |
 | `observe` | 3 | Executa por último e vê o resultado final. Não pode alterá-lo. |
 
+### CommandAnswer
+
+O que a chamada de um comando de um plugin retorna quando não falha.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `done` | 0 | Foi executado, como diz qualquer outro valor de zero ou mais. |
+| `unknown` | 1313820229 | Esse comando não existe para quem o digitou, que recebe a resposta do próprio servidor a um comando desconhecido. É um número que ninguém retorna por acaso. |
+
 ### PermissionDefault
 
 Quem tem um nó de permissão quando nenhum provedor de permissões determina o contrário.
@@ -150,6 +159,7 @@ Quem tem um nó de permissão quando nenhum provedor de permissões determina o 
 | `op_level_3` | 3 | Operadores de nível 3 ou superior. |
 | `op_level_4` | 4 | Operadores de nível 4. |
 | `nobody` | 5 | Ninguém até que a permissão seja concedida. |
+| `not_op` | 6 | Todos os jogadores que não são operadores. |
 
 ### DataOwner
 
@@ -240,7 +250,7 @@ O que uma operação assíncrona de arquivo faz dentro da pasta do próprio plug
 | `append` | 2 | Acrescenta dados ao fim do arquivo. |
 | `delete` | 3 | Remove o arquivo. |
 | `list` | 4 | Lista os nomes em uma pasta, um por linha. |
-| `entries` | 5 | Lista por nome o que há em uma pasta, um item por linha: o tamanho em bytes, -1 para uma pasta, a última alteração em milissegundos desde 1970 e o nome, separados por um espaço. Links ficam de fora. Desde 1.20. |
+| `entries` | 5 | Lista por nome o que há em uma pasta, um item por linha: o tamanho em bytes, -1 para uma pasta, a última alteração em milissegundos desde 1970 e o nome, separados por um espaço. Links ficam de fora. Desde 1.21. |
 
 ### PackSource
 
@@ -906,6 +916,33 @@ O que um jogador fez em um menu do plugin, `ContainerInput`.
 | `throw` | 4 | Apertou a tecla de largar sobre um slot. |
 | `quick_craft` | 5 | Arrastou sobre slots. |
 | `pickup_all` | 6 | Clicou duas vezes em um slot. |
+
+### DataFolderKind
+
+O que é um caminho na pasta de dados do plugin.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `file` | 0 | Um arquivo. |
+| `folder` | 1 | Uma pasta. |
+
+### SoundCategory
+
+O controle de volume com que o cliente toca um som.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `master` | 0 | Só o volume principal. |
+| `music` | 1 | Música. |
+| `record` | 2 | Toca-discos e blocos musicais. |
+| `weather` | 3 | Clima. |
+| `block` | 4 | Blocos. |
+| `hostile` | 5 | Criaturas hostis. |
+| `neutral` | 6 | Criaturas amigáveis. |
+| `player` | 7 | Jogadores. |
+| `ambient` | 8 | Ambiente. |
+| `voice` | 9 | Voz e fala. |
+| `ui` | 10 | A interface. |
 
 ## Layouts {#layouts}
 
@@ -1616,3 +1653,33 @@ A experiência do jogador no início da chamada. 12 bytes, com alinhamento de 4.
 | `level` | `i32` | 0 | Nível atual. |
 | `progress` | `f32` | 4 | Fração preenchida da barra até o próximo nível. |
 | `total` | `i32` | 8 | O contador `XpTotal` salvo, independente do nível e do progresso. |
+
+### WorldInfo
+
+Um mundo carregado e sua altura de construção. 16 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | O identificador do mundo. |
+| `min_y` | `i32` | 8 | O menor Y de um bloco. |
+| `height` | `i32` | 12 | Sua altura em blocos: o maior Y de um bloco é `min_y + height - 1`. |
+
+### PluginLimits
+
+O que o código de um plugin pode usar neste servidor. 16 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `memory_bytes` | `u64` | 0 | O máximo de memória que ele pode ter, em bytes. Se precisar de mais, é interrompido. |
+| `stack_bytes` | `u64` | 8 | Quanto da pilha uma chamada pode usar, em bytes; 0 para um plugin nativo, cujas chamadas usam a do servidor. Uma chamada que vá mais fundo é interrompida. |
+
+### DataFolderStat
+
+O que `data_folder_stat` encontrou. 24 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `size` | `u64` | 0 | O tamanho do arquivo em bytes, 0 para uma pasta. |
+| `modified` | `i64` | 8 | Quando foi alterado pela última vez, em milissegundos desde 1970. |
+| `kind` | `u32` | 16 | Um `DataFolderKind`. |
+| `reserved` | `u32` | 20 | Zero. |

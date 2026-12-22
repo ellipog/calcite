@@ -36,7 +36,7 @@ Runs the next provider in the chain for the current operation: another plugin's 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 100 | 1.0 | region, global, worldgen, net, storage, live | none | `providers` | version-resilient |
+| 100 | 1.0 | region, global, worldgen, net, storage, server, live | none | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -55,7 +55,7 @@ Runs vanilla's implementation of the current operation, skipping the rest of the
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 101 | 1.0 | region, global, worldgen, net, storage, live | none | `providers` | version-resilient |
+| 101 | 1.0 | region, global, worldgen, net, storage, server, live | none | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ The active permissions provider calls this outside a permission check after a pl
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 136 | 1.0 | global, region, net, live | `providers` | `providers` | version-resilient |
+| 136 | 1.0 | global, region, net, server, live | `providers` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_permission_invalidate(uint64_t ctx);

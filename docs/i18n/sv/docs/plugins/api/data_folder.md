@@ -1,0 +1,157 @@
+---
+title: Datamapp
+description: Funktionerna i calcite_v1 i gruppen data_folder.
+---
+
+# Datamapp
+
+Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
+
+En mapp i `plugins/` som läses och skrivs direkt. Sökvägar är relativa till den, med `/` mellan namnen. Ett anrop som misslyckas ger `not_found` när filen eller en mapp på vägen inte finns, `denied` för en sökväg utanför mappen eller en som systemet nekar, `budget_exceeded` över gränserna för anrop och byte, och `io_error` för allt annat. `last_error` säger sedan varför i ord. Tiden i de här anropen räknas inte mot pluginens budgetar.
+
+## data_folder_read
+
+Läser en hel fil. En över 16 MiB ger `io_error`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 283 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+
+```c
+int32_t calcite_v1_data_folder_read(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Filen. |
+
+Resultat: `bytes`. Filens innehåll.
+
+## data_folder_write
+
+Ersätter en hel fil, eller skapar den. Innehållet skrivs bredvid filen och byter sedan namn över den, så en krasch lämnar kvar antingen den gamla filen eller den nya. Mappen den ligger i måste finnas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 284 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+
+```c
+int32_t calcite_v1_data_folder_write(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Filen. |
+| `data` | `bytes` | Det den ska innehålla, högst 16 MiB. |
+
+Returnerar 0 vid framgång.
+
+## data_folder_append
+
+Lägger till i slutet av en fil, eller skapar den. Mappen den ligger i måste finnas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 285 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+
+```c
+int32_t calcite_v1_data_folder_append(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Filen. |
+| `data` | `bytes` | Det som ska läggas till, högst 16 MiB. |
+
+Returnerar 0 vid framgång.
+
+## data_folder_stat
+
+Säger om en sökväg är en fil eller en mapp, hur stor den är och när den senast ändrades. Ger `not_found` när inget finns där.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 286 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+
+```c
+int32_t calcite_v1_data_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Sökvägen, eller tomt för själva datamappen. |
+
+Resultat: [`layout:DataFolderStat`](types.md#datafolderstat). Det som finns där.
+
+## data_folder_list
+
+Listar namnen i en mapp, sorterade efter sina byte.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 287 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+
+```c
+int32_t calcite_v1_data_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Mappen, eller tomt för själva datamappen. |
+
+Resultat: `str`. Namnen med en nollbyte emellan, tomt för en tom mapp.
+
+## data_folder_make
+
+Skapar en mapp och varje mapp som saknas på vägen dit. Ger 1 om den skapade mappen och 0 om den redan fanns. En fil i vägen ger `io_error`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 288 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+
+```c
+int32_t calcite_v1_data_folder_make(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Mappen, eller tomt för själva datamappen. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## data_folder_remove
+
+Tar bort en fil eller en tom mapp. En mapp med något i ger `io_error`, och själva datamappen `denied`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 289 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+
+```c
+int32_t calcite_v1_data_folder_remove(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Filen eller mappen. |
+
+Returnerar 0 vid framgång.
+
+## data_folder_rename
+
+Flyttar en fil eller mapp inom datamappen. En fil ersätter en fil på den nya sökvägen. En mapp kan bara flyttas till en ledig sökväg, annars blir det `io_error`. Mappen den flyttas till måste finnas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 290 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+
+```c
+int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `from` | `str` | Det som ska flyttas. |
+| `to` | `str` | Den nya sökvägen. |
+
+Returnerar 0 vid framgång.

@@ -1,0 +1,157 @@
+---
+title: Carpeta de datos
+description: Funciones de calcite_v1 del grupo de la carpeta de datos.
+---
+
+# Carpeta de datos
+
+Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
+
+Una carpeta de `plugins/` que se lee y se escribe al momento. Las rutas son relativas a ella, con `/` entre los nombres. Una llamada fallida devuelve `not_found` si no existe el archivo o una carpeta del camino, `denied` si la ruta sale de la carpeta o el sistema la rechaza, `budget_exceeded` al superar los límites de llamadas y bytes, e `io_error` en cualquier otro caso. Después, `last_error` explica el motivo. El tiempo de estas llamadas no cuenta para los presupuestos del plugin.
+
+## data_folder_read
+
+Lee un archivo entero. Uno de más de 16 MiB devuelve `io_error`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 283 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_folder_read(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | El archivo. |
+
+Resultado: `bytes`. El contenido del archivo.
+
+## data_folder_write
+
+Reemplaza un archivo entero o lo crea. Se escribe junto al archivo y luego se renombra sobre él, así que un fallo deja el archivo antiguo o el nuevo. La carpeta que lo contiene debe existir.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 284 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_folder_write(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | El archivo. |
+| `data` | `bytes` | Lo que debe contener, como máximo 16 MiB. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## data_folder_append
+
+Añade datos al final de un archivo o lo crea. La carpeta que lo contiene debe existir.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 285 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_folder_append(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | El archivo. |
+| `data` | `bytes` | Lo que se añade, como máximo 16 MiB. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## data_folder_stat
+
+Indica si una ruta es un archivo o una carpeta, su tamaño y cuándo cambió por última vez. Devuelve `not_found` si no hay nada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 286 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | La ruta, o vacía para la propia carpeta de datos. |
+
+Resultado: [`layout:DataFolderStat`](types.md#datafolderstat). Lo que hay en la ruta.
+
+## data_folder_list
+
+Enumera los nombres de una carpeta, ordenados por sus bytes.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 287 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | La carpeta, o vacía para la propia carpeta de datos. |
+
+Resultado: `str`. Los nombres separados por un byte cero, vacío si la carpeta está vacía.
+
+## data_folder_make
+
+Crea una carpeta y todas las que falten en el camino. Devuelve 1 si la creó y 0 si ya existía. Si hay un archivo en medio, devuelve `io_error`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 288 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_folder_make(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | La carpeta, o vacía para la propia carpeta de datos. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## data_folder_remove
+
+Elimina un archivo o una carpeta vacía. Una carpeta con contenido devuelve `io_error`, y la propia carpeta de datos, `denied`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 289 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_folder_remove(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | El archivo o la carpeta. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## data_folder_rename
+
+Mueve un archivo o una carpeta dentro de la carpeta de datos. Un archivo reemplaza al que haya en la ruta nueva. Una carpeta solo puede ir a una ruta libre; si no, devuelve `io_error`. La carpeta de destino debe existir.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 290 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `from` | `str` | Lo que se mueve. |
+| `to` | `str` | Su ruta nueva. |
+
+Devuelve 0 si la operación se completa correctamente.

@@ -15,7 +15,7 @@ description: calcite_v1 消息组中的函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 92 | 1.0 | region, global, net, live | 无 | `core` | 不绑定协议版本 |
+| 92 | 1.0 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len, uint32_t flags);
@@ -37,7 +37,7 @@ int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uin
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 93 | 1.0 | region, global, live | `messaging` | `core` | 不绑定协议版本 |
+| 93 | 1.0 | region, global, server, live | `messaging` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_message_send_plugin(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len);

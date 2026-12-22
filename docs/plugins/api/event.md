@@ -34,7 +34,7 @@ Cancels or uncancels the current event. A cancelled event stays cancelled unless
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 75 | 1.0 | region, global, net, live | none | `core` | version-resilient |
+| 75 | 1.0 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
@@ -52,7 +52,7 @@ Whether the current event is cancelled so far.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 76 | 1.0 | region, global, net, live | none | `core` | version-resilient |
+| 76 | 1.0 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_event_cancelled(uint64_t ctx);
@@ -66,7 +66,7 @@ Changes one of the current event's mutable fields, which later handlers see, and
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 77 | 1.0 | region, global, net, live | none | `core` | version-resilient |
+| 77 | 1.0 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
@@ -104,7 +104,7 @@ Fires a plugin event the plugin defined, running its subscribers in this scope b
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 79 | 1.0 | region, global, live | `messaging` | `plugin_events` | version-resilient |
+| 79 | 1.0 | region, global, server, live | `messaging` | `plugin_events` | version-resilient |
 
 ```c
 int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
@@ -142,7 +142,7 @@ What the handler can do about the current event: whether it can cancel it or cha
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 275 | 1.17 | region, global, net, live | none | `core` | version-resilient |
+| 275 | 1.17 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);

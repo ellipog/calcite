@@ -67,7 +67,7 @@ I følgende tilfeller avviser serveren byttet og lar den gamle versjonen fortset
 - Pluginen er satt i karantene etter krasj, eller en native plugin er lastet inn på nytt 32 ganger i denne serverkjøringen.
 - Den nye versjonen består ikke oppstartskontrollene av API-versjon, protokollversjon, tillit eller bygg.
 - Pluginen genererer terreng, endrer nettverkskroker, fjerner eller erstatter egendefinerte registeroppføringer eller legger til oppføringer mens standardreglene for registre gjelder.
-- Den nye versjonen får andre rettigheter, har et annet tillitsnivå eller leveres med en annen datapack i pakken.
+- Den nye versjonen får andre rettigheter, har et annet tillitsnivå, navngir en annen datamappe eller leveres med en annen datapack i pakken.
 - En avhengig plugin krever en annen versjon og skal ikke selv byttes ut etterpå med en kompatibel versjon. Det samme gjelder hvis den nye versjonen trenger en plugin som ikke kjører i den påkrevde versjonen.
 - Den nye versjonen er inkompatibel med en plugin som kaller en av tjenestene dens, og denne pluginen lastes ikke inn på nytt etterpå.
 - Den nye versjonen fjerner et felt fra en hendelse pluginen definerer, eller endrer typen til et felt eller om feltet kan endres.

@@ -15,7 +15,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 10 | 1.0 | region, global, worldgen, net, storage, live | なし | `core` | プロトコルバージョンに非依存 |
+| 10 | 1.0 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
@@ -29,7 +29,7 @@ int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 11 | 1.0 | region, global, net, live | なし | `core` | プロトコルバージョンに非依存 |
+| 11 | 1.0 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_server_now_millis(uint64_t ctx, int64_t* out);
@@ -43,7 +43,7 @@ int32_t calcite_v1_server_now_millis(uint64_t ctx, int64_t* out);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 12 | 1.0 | region, global, net, live | なし | `core` | プロトコルバージョンに非依存 |
+| 12 | 1.0 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -57,7 +57,7 @@ int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 13 | 1.0 | region, global, live | なし | `core` | プロトコルバージョンに非依存 |
+| 13 | 1.0 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, const uint8_t* permission_ptr, size_t permission_len);
@@ -76,7 +76,7 @@ int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 14 | 1.0 | region, global, worldgen, net, storage, live | なし | `core` | プロトコルバージョンに非依存 |
+| 14 | 1.0 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
@@ -90,7 +90,7 @@ int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 15 | 1.0 | region, global, worldgen, net, storage, live | なし | `core` | プロトコルバージョンに非依存 |
+| 15 | 1.0 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -104,7 +104,7 @@ int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t ou
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 16 | 1.0 | region, global, worldgen, live | なし | `core` | プロトコルバージョンに非依存 |
+| 16 | 1.0 | region, global, worldgen, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
@@ -118,7 +118,7 @@ int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 17 | 1.0 | region, global, worldgen, live | なし | `core` | プロトコルバージョンに非依存 |
+| 17 | 1.0 | region, global, worldgen, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_random_bytes(uint64_t ctx, uint32_t len, uint8_t* out_ptr, size_t out_cap);
@@ -129,3 +129,59 @@ int32_t calcite_v1_random_bytes(uint64_t ctx, uint32_t len, uint8_t* out_ptr, si
 | `len` | `u32` | バイト数。 |
 
 結果: `bytes`. `len` バイトの乱数。
+
+## server_worlds
+
+ロード済みのすべてのワールドを、建築可能な高さとともに返します。先頭はオーバーワールドです。ワールドの名前は `world_name` で取得します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 278 | 1.20 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: [`layouts:WorldInfo`](types.md#worldinfo). ワールドごとに 1 件のレコード。
+
+## server_online_mode
+
+サーバーがプレイヤーのアカウントを Mojang に確認するかどうか（`online-mode`）。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 292 | 1.20 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_online_mode(uint64_t ctx);
+```
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## server_max_players
+
+サーバーが受け入れるプレイヤーの数（`max-players`）。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 293 | 1.20 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_max_players(uint64_t ctx);
+```
+
+件数を返します。 プレイヤーの最大数。
+
+## server_level_name
+
+ワールドのフォルダー名（`level-name`）。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 294 | 1.20 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `str`. `world` などの名前。

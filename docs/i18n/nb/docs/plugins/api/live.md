@@ -15,7 +15,7 @@ Tar en callback pluginens blokker har til gode, utløst av pluginens egne endrin
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 301 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_event(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -29,7 +29,7 @@ Blokktilstanden på en posisjon. Gir `not_found` når chunken ikke er ferdig las
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 302 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_block_get(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
@@ -50,7 +50,7 @@ Alle blokktilstandene i en boks på høyst 4 096 blokker. Gir `not_found` når e
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 303 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -69,7 +69,7 @@ Setter blokktilstanden på en posisjon slik vanillas `setBlock` gjør med `flags
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 304 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_block_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t flags);
@@ -92,7 +92,7 @@ Returnerer 1 for ja og 0 for nei.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 305 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_block_break(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t drop);
@@ -114,7 +114,7 @@ Varsler blokkene rundt en posisjon, eller klientene, om at den er endret.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 306 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_block_update(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side, uint32_t source);
@@ -138,7 +138,7 @@ Et redstone-signal på en posisjon, 0 til 15.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 307 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_signal(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side);
@@ -161,7 +161,7 @@ Setter redstone-signalene en av pluginens blokker gir fra nå av, i stedet for d
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 308 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_signal_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t weak, uint32_t strong, int32_t analog);
@@ -185,7 +185,7 @@ Planlegger en tick for blokken på en posisjon, slik `scheduleTick` gjør. En so
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 309 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_tick_schedule(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t delay, int32_t priority);
@@ -208,7 +208,7 @@ De lagrede dataene til blokkentiteten på en posisjon. Gir `not_found` når det 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 287 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 310 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_block_entity_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -229,7 +229,7 @@ Setter dataene til blokkentiteten på en posisjon. Typen og plasseringen blir so
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 288 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 311 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
@@ -253,7 +253,7 @@ Hvor langt en chunk er lastet. Biter: 1 ferdig lastet, 2 blokkene ticker, 4 enti
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 289 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 312 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -273,7 +273,7 @@ Alle åpne verdener, med overworld først.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 290 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 313 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -287,7 +287,7 @@ Tiden, været og høyden i en verden.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 291 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 314 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_world(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -305,7 +305,7 @@ Den første blokken eller væsken en linje treffer, slik `Level.clip` gjør det.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 315 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_clip(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
@@ -327,7 +327,7 @@ Hvor langt en boks kan flytte seg, slik `Entity.collideBoundingBox` sier: mot bl
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 316 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_collide(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* motion_ptr, size_t motion_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -348,7 +348,7 @@ Sender en nivåhendelse, `levelEvent`, til spillerne i nærheten av en posisjon.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 317 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_level_event(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t event, int32_t data, uint64_t except);
@@ -372,7 +372,7 @@ Viser hvor langt ødeleggelsen av en blokk er kommet, `destroyBlockProgress`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 295 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 318 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_destroy_progress(uint64_t ctx, uint64_t world, int32_t breaker, int32_t x, int32_t y, int32_t z, int32_t progress);
@@ -395,7 +395,7 @@ Spiller av en lyd på en posisjon for spillerne i nærheten, slik `Level.playSou
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 319 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_sound(uint64_t ctx, uint64_t world, uint64_t sound, uint32_t source, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, uint64_t except);
@@ -419,7 +419,7 @@ Viser partikler, slik `ServerLevel.sendParticles` gjør.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 297 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 320 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, float speed, int32_t count, uint32_t far, uint64_t only);
@@ -444,7 +444,7 @@ Varsler sculk-sensorer og andre lyttere om en spillhendelse.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 298 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 321 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_game_event(uint64_t ctx, uint64_t world, const uint8_t* event_ptr, size_t event_len, const uint8_t* at_ptr, size_t at_len, uint64_t entity);
@@ -465,7 +465,7 @@ Utløser en eksplosjon, slik `Level.explode` gjør.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 299 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 322 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_explode(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len);
@@ -489,7 +489,7 @@ Det en blokk dropper, `Block.getDrops`, uten å ødelegge den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 300 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 323 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_drops(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -513,7 +513,7 @@ Trekker loot fra en loot table.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 301 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 324 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_loot(uint64_t ctx, uint64_t world, const uint8_t* table_ptr, size_t table_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -535,7 +535,7 @@ Lyset på en posisjon.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 302 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 325 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_light(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t kind);
@@ -557,7 +557,7 @@ Biomet på en posisjon.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 303 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 326 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_biome(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -578,7 +578,7 @@ Om en blokktilstand kan stå på en posisjon, `canSurvive`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 304 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 327 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_survives(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state);
@@ -600,7 +600,7 @@ Entitetene med bokser som berører en boks, slik `Level.getEntities` finner dem,
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 305 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 328 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entities(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t what, uint8_t* out_ptr, size_t out_cap);
@@ -620,7 +620,7 @@ En entitet slik den er nå. Gir `not_found` når den er borte.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 306 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 329 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -638,7 +638,7 @@ Entiteten med en UUID, også en spillers.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 307 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 330 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -656,7 +656,7 @@ Legger en entitet til i en verden med en gang, slik `addFreshEntity` gjør. En e
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 308 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 331 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
@@ -677,7 +677,7 @@ Dropper en stabel som en item-entitet.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 309 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 332 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_item_spawn(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* motion_ptr, size_t motion_len, const uint8_t* stack_ptr, size_t stack_len, int32_t delay, uint64_t* out);
@@ -699,7 +699,7 @@ Tar en entitet ut av verdenen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 310 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 333 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_remove(uint64_t ctx, uint64_t entity, uint32_t how);
@@ -718,7 +718,7 @@ Flytter en entitet til en posisjon uten å se på det som er imellom.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 311 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 334 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_place(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, uint32_t how);
@@ -738,7 +738,7 @@ Flytter en entitet et stykke, slik `Entity.move` gjør: den stoppes av det den m
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 312 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 335 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_move(uint64_t ctx, uint64_t entity, uint32_t mover, const uint8_t* motion_ptr, size_t motion_len, uint8_t* out_ptr, size_t out_cap);
@@ -758,7 +758,7 @@ Setter farten til en entitet.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 313 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 336 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8_t* motion_ptr, size_t motion_len, uint32_t sync);
@@ -778,7 +778,7 @@ Setter ett tall på en entitet.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 314 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 337 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_set(uint64_t ctx, uint64_t entity, uint32_t what, double value);
@@ -798,7 +798,7 @@ De lagrede dataene til en entitet, slik `/data get entity` viser dem.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 315 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 338 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -816,7 +816,7 @@ Slår data sammen med dataene til en entitet, slik `/data merge entity` gjør.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 316 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 339 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_write(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -835,7 +835,7 @@ Det pluginen har lagret på en entitet. For en entitet av en egen type er det de
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 317 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 340 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_kept(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -853,7 +853,7 @@ Lagrer pluginens egne data på en entitet. De lagres sammen med entiteten: øver
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 318 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 341 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_keep(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -872,7 +872,7 @@ Det en klient får av en entitet av pluginens type når den begynner å se den, 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 319 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 342 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_client(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -892,7 +892,7 @@ Setter en plass i de synkroniserte dataene til en entitet av pluginens type.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 320 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 343 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_slot(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* value_ptr, size_t value_len);
@@ -912,7 +912,7 @@ Skader en entitet, slik `hurtServer` gjør.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 321 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 344 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_hurt(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, float amount, uint64_t source, uint64_t direct);
@@ -934,7 +934,7 @@ Lar en entitet ri en annen, slik `startRiding` gjør. False når den ikke gjorde
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 322 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 345 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_ride(uint64_t ctx, uint64_t entity, uint64_t vehicle, uint32_t force);
@@ -954,7 +954,7 @@ Entitetene som rir en entitet, i rekkefølgen deres.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 323 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 346 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_riders(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -972,7 +972,7 @@ Det en entitet holder eller har på seg, eller stabelen den er eller viser.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 324 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 347 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_stack(uint64_t ctx, uint64_t entity, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -991,7 +991,7 @@ Setter det en entitet holder eller har på seg, eller stabelen den er eller vise
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 325 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 348 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_stack_set(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1011,7 +1011,7 @@ Spillerne som ser en entitet.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 326 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 349 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_watchers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -1029,7 +1029,7 @@ Spillerne som ser en chunk.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 327 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 350 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_chunk_watchers(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1049,7 +1049,7 @@ En spiller slik spilleren er nå.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 328 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 351 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_player(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1067,7 +1067,7 @@ En stabel i inventaret til en spiller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 329 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 352 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_player_stack(uint64_t ctx, uint64_t player, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -1086,7 +1086,7 @@ Setter en stabel i inventaret til en spiller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 330 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 353 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_player_stack_set(uint64_t ctx, uint64_t player, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1106,7 +1106,7 @@ Legger en stabel i inventaret til en spiller, `Inventory.add`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 331 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 354 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_player_give(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
@@ -1126,7 +1126,7 @@ Leser og setter hvor lenge en spiller ikke kan bruke et item.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 332 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 355 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t item, int32_t ticks);
@@ -1146,7 +1146,7 @@ Gir en spiller et kriterium i et advancement.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 333 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 356 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_player_grant(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
@@ -1166,7 +1166,7 @@ Legger til i statistikken til en spiller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 334 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 357 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_player_stat_add(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
@@ -1187,7 +1187,7 @@ Lar en spiller begynne eller slutte å bruke det hånden holder, så lenge iteme
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 335 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 358 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_player_using(uint64_t ctx, uint64_t player, uint32_t hand, uint32_t on);
@@ -1207,7 +1207,7 @@ Returnerer 0 når kallet lykkes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 336 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 359 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_menu_open(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len);
@@ -1227,7 +1227,7 @@ Angir alt som er i menyen fra pluginen som en spiller har åpen. Klienten får d
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 337 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 360 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_menu_slots(uint64_t ctx, uint64_t player, const uint8_t* stacks_ptr, size_t stacks_len, const uint8_t* carried_ptr, size_t carried_len);
@@ -1247,7 +1247,7 @@ Sender én stabel i menyen fra pluginen som en spiller har åpen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 338 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 361 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_menu_slot(uint64_t ctx, uint64_t player, int32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1267,7 +1267,7 @@ Sender ett av tallene i menyen fra pluginen som en spiller har åpen, `Container
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 339 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 362 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_menu_number(uint64_t ctx, uint64_t player, uint32_t index, int32_t value);
@@ -1287,7 +1287,7 @@ Lukker menyen fra pluginen som en spiller har åpen, uten live-kallet `menu_clos
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 340 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 363 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
@@ -1305,7 +1305,7 @@ Beholderen til blokken på en posisjon, for eksempel en kiste, med begge halvdel
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 341 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 364 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
@@ -1326,7 +1326,7 @@ Det som er i plassene i en beholder.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 342 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 365 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -1347,7 +1347,7 @@ Setter en plass i en beholder, og varsler det som følger med på den. `conflict
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 343 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 366 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -1370,7 +1370,7 @@ Plassene i en beholder som kan nås fra en side.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 344 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 367 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_container_side(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
@@ -1392,7 +1392,7 @@ Om en stabel kan legges i en plass i en beholder, eller tas ut av den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 345 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 368 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_container_may(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len, uint32_t side, uint32_t take);
@@ -1417,7 +1417,7 @@ Det som er i en tagg.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 346 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 369 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_tag(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -1436,7 +1436,7 @@ Filene i datapackene i en mappe og mappene under den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 347 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 370 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_resources(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
@@ -1454,7 +1454,7 @@ En fil fra datapackene, slik den høyeste pakken som har den, gir den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 348 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 371 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_resource(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1472,7 +1472,7 @@ Standardkomponentene til et item.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 349 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 372 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_item(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
@@ -1490,7 +1490,7 @@ Hvor lenge et item brenner som drivstoff i en ovn, 0 når det ikke brenner.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 350 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 373 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_burn_time(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len);
@@ -1508,7 +1508,7 @@ Gjør det en spiller ville gjort med en stabel i hånden, uten en spiller: bruke
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 351 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 374 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
@@ -1528,7 +1528,7 @@ En stabel slik pakkene i spillet skriver den, `ItemStack.OPTIONAL_STREAM_CODEC`,
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 352 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 375 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_stack_encode(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
@@ -1546,7 +1546,7 @@ Leser en stabel slik pakkene i spillet skriver den. `bad_argument` når bytene i
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 353 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 376 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_stack_decode(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
@@ -1564,7 +1564,7 @@ Leser en stabel fra JSON slik datapacks skriver den, for eksempel resultatet av 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 354 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 377 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_stack_json(uint64_t ctx, const uint8_t* json_ptr, size_t json_len, uint8_t* out_ptr, size_t out_cap);
@@ -1582,7 +1582,7 @@ Om en spiller får endre blokken på en posisjon i verdenen spilleren er i, `may
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 355 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 378 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_may_build(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z);
@@ -1603,7 +1603,7 @@ Finner det et craftingrutenett lager, også med spillets spesielle oppskrifter: 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 356 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 379 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_craft(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
@@ -1624,7 +1624,7 @@ Alle stablene i inventaret til en spiller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 357 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 380 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_player_stacks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1642,7 +1642,7 @@ Hva en blokktilstand ville blitt på en posisjon når blokken på en av sidene e
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 358 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 381 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_block_shape(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t side);
@@ -1665,7 +1665,7 @@ Det klienter får av en hvilken som helst blokkentitet, `getUpdateTag`, med `id`
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 359 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 382 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_block_entity_client(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -1686,7 +1686,7 @@ Hvor blokken til en nether-portal leder noe som går inn i den. Serveren laster 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 360 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 383 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_portal_exit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
@@ -1708,7 +1708,7 @@ Gir en levende entitet en effekt med en gang, også en spiller, `addEffect`, ell
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 361 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 384 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
@@ -1730,7 +1730,7 @@ Planlegger en tick for væsken på en posisjon, eller fjerner væsketickene som 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 362 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 385 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
@@ -1752,7 +1752,7 @@ Poengsummene i et mål på resultattavlen. `not_found` når det ikke finnes noe 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 363 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 386 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_scores(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
@@ -1770,7 +1770,7 @@ Legger til et mål på resultattavlen: false når det finnes et med det navnet, 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 364 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 387 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
@@ -1790,7 +1790,7 @@ Setter en poengsum. `not_found` når det ikke finnes noe slikt mål, `conflict` 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 365 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 388 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_score_set(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, int32_t value);
@@ -1810,7 +1810,7 @@ Leser statistikken til en spiller, 0 for en som aldri er telt. `not_found` for e
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 366 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 389 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_player_stat_value(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len);
@@ -1830,7 +1830,7 @@ Setter inn det poengsummer, velgere og NBT i en tekstkomponent står for, `Compo
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 367 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 390 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t* text_ptr, size_t text_len, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -1852,7 +1852,7 @@ Tar en entitet til en posisjon i en annen verden, `teleportTo`, også en spiller
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 368 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 391 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* at_ptr, size_t at_len, uint64_t* out);
@@ -1872,7 +1872,7 @@ Setter boksen til en entitet av pluginens type, `setBoundingBox`. Den følger me
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 369 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 392 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_box(uint64_t ctx, uint64_t entity, const uint8_t* box_ptr, size_t box_len);
@@ -1891,7 +1891,7 @@ Setter hvor føttene til en rytter er på en entitet av pluginens type, i stedet
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 370 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 393 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_seat(uint64_t ctx, uint64_t vehicle, uint64_t rider, const uint8_t* offset_ptr, size_t offset_len);
@@ -1911,7 +1911,7 @@ Hvor høyt over føttene en entitet holdes av det den rir, `getVehicleAttachment
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 371 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 394 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_held(uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
@@ -1930,7 +1930,7 @@ Det klienter som kjenner typen, får i stedet for `add_entity` når de begynner 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 372 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 395 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_spawn_data(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
@@ -1951,7 +1951,7 @@ Entiteten med en nettverks-ID i en verden, også en spillers, `Level.getEntity`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 373 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 396 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
@@ -1970,7 +1970,7 @@ Gir en entitet som ikke er pluginens, en synkronisert verdi etter dem klassen de
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 374 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 397 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
@@ -1991,7 +1991,7 @@ Ber om flere live-kall om vanillas entiteter av en type: en mob, minecart eller 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 375 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 398 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);
@@ -2010,7 +2010,7 @@ Lar en blokk fra vanilla gjøre det den gjør når et prosjektil treffer den, `o
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 376 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 399 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_block_projectile(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, const uint8_t* at_ptr, size_t at_len, uint64_t projectile, uint64_t owner);
@@ -2035,7 +2035,7 @@ Gjør det som følger når en levende entitet skader en annen, utenom selve skad
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 377 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 400 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_attacked(uint64_t ctx, uint64_t victim, uint64_t attacker, uint64_t direct, const uint8_t* damage_ptr, size_t damage_len);
@@ -2056,7 +2056,7 @@ Sender en hendelse for en entitet til dem som ser den, også spilleren den gjeld
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 378 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 401 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_event(uint64_t ctx, uint64_t entity, uint32_t event);
@@ -2075,7 +2075,7 @@ Det et ungtre ville vokst til der, uten at det vokser: treet vokser i en egen ve
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 379 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 402 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_tree(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -2097,7 +2097,7 @@ Slipper en entitet gjennom en blokk, så den ikke kolliderer med den. Det er én
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 380 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 403 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
@@ -2119,7 +2119,7 @@ Slipper ut ett item fra en stabel slik en dispenser der ville gjort, etter iteme
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 381 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 404 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_dispense(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
@@ -2142,7 +2142,7 @@ Lar blokker virke på en av pluginens egne entiteter, `applyEffectsFromBlocks`, 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 382 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 405 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_block_effects(uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
@@ -2161,7 +2161,7 @@ Resultat: `bytes`. Det som ville skadet den, i rekkefølge: hver er kjøretids-I
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 383 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 406 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z);
@@ -2183,7 +2183,7 @@ Gir en av pluginens blokker egne bokser der den står, i stedet for `collision` 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 384 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 407 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
@@ -2206,7 +2206,7 @@ Om spillmodusen til en spiller lar spilleren bruke en stabel på en blokk eller 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 385 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 408 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len, uint32_t breaks);
@@ -2229,7 +2229,7 @@ Svinger armen til en spiller, en mob eller et rustningsstativ for dem som ser de
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 386 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 409 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t to_self);
@@ -2249,7 +2249,7 @@ Det et kart har. `not_found` for et uten data.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 387 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 410 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_map(uint64_t ctx, int32_t map, uint8_t* out_ptr, size_t out_cap);
@@ -2267,7 +2267,7 @@ Setter et merke på et kart, eller endrer det pluginen har med den nøkkelen. Sv
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 388 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 411 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_map_mark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint64_t kind, double x, double z, const uint8_t* label_ptr, size_t label_len, const uint8_t* data_ptr, size_t data_len);
@@ -2291,7 +2291,7 @@ Tar et av pluginens merker bort fra et kart. Svaret er om det fantes et med den 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 389 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 412 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_map_unmark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len);
@@ -2310,7 +2310,7 @@ Pluginens egne byte for et av merkene sine. `not_found` når kartet ikke har et 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 390 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 413 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_map_mark_data(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -2329,7 +2329,7 @@ Oppdaterer én verdi fra en eldre versjon av spillet til denne, slik serveren gj
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 395 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 418 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_data_fix(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* nbt_ptr, size_t nbt_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -2349,7 +2349,7 @@ Gjør det blokken på en posisjon gjør etter at den er plassert, `Block.setPlac
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 396 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 419 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
@@ -2371,7 +2371,7 @@ Om det andre plugins verner med `world_guards_set`, hindrer denne pluginen i å 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 398 | 1.20 | live | `live` | `live` | versjonsuavhengig |
+| 421 | 1.21 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);

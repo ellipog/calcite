@@ -36,7 +36,7 @@ Kjører neste leverandør i kjeden for den aktive operasjonen. Det kan være et 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 100 | 1.0 | region, global, worldgen, net, storage, live | ingen | `providers` | versjonsuavhengig |
+| 100 | 1.0 | region, global, worldgen, net, storage, server, live | ingen | `providers` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -55,7 +55,7 @@ Kjører vanillas implementasjon av den aktive operasjonen og hopper over resten 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 101 | 1.0 | region, global, worldgen, net, storage, live | ingen | `providers` | versjonsuavhengig |
+| 101 | 1.0 | region, global, worldgen, net, storage, server, live | ingen | `providers` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ Den aktive tilgangsleverandøren kaller denne funksjonen utenfor en tillatelsess
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 136 | 1.0 | global, region, net, live | `providers` | `providers` | versjonsuavhengig |
+| 136 | 1.0 | global, region, net, server, live | `providers` | `providers` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_permission_invalidate(uint64_t ctx);

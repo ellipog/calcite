@@ -1,0 +1,157 @@
+---
+title: Datamappe
+description: Funksjonene i gruppen data_folder i calcite_v1.
+---
+
+# Datamappe
+
+Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
+
+Én mappe i `plugins/`, lest og skrevet med én gang. Stier er relative til den, med `/` mellom navnene. Et kall som mislykkes, gir `not_found` når filen eller en mappe på veien ikke finnes, `denied` for en sti utenfor mappen eller en systemet nekter, `budget_exceeded` over grensene for kall og byte, og `io_error` for alt annet. `last_error` sier så hvorfor i klartekst. Tiden disse kallene bruker, teller ikke mot pluginens budsjetter.
+
+## data_folder_read
+
+Leser en hel fil. En over 16 MiB gir `io_error`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 283 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_folder_read(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Filen. |
+
+Resultat: `bytes`. Innholdet i filen.
+
+## data_folder_write
+
+Erstatter en hel fil, eller lager den. Innholdet skrives ved siden av filen, som så får det nye navnet over seg, så et krasj etterlater enten den gamle filen eller den nye. Mappen den ligger i, må finnes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 284 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_folder_write(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Filen. |
+| `data` | `bytes` | Det den skal inneholde, høyst 16 MiB. |
+
+Returnerer 0 når kallet lykkes.
+
+## data_folder_append
+
+Legger til på slutten av en fil, eller lager den. Mappen den ligger i, må finnes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 285 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_folder_append(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Filen. |
+| `data` | `bytes` | Det som skal legges til, høyst 16 MiB. |
+
+Returnerer 0 når kallet lykkes.
+
+## data_folder_stat
+
+Sier om en sti er en fil eller en mappe, hvor stor den er, og når den sist ble endret. Gir `not_found` når ingenting er der.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 286 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Stien, eller tomt for selve datamappen. |
+
+Resultat: [`layout:DataFolderStat`](types.md#datafolderstat). Det som er der.
+
+## data_folder_list
+
+Lister navnene i en mappe, sortert etter bytene.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 287 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Mappen, eller tomt for selve datamappen. |
+
+Resultat: `str`. Navnene med en nullbyte mellom seg, tomt for en tom mappe.
+
+## data_folder_make
+
+Lager en mappe og hver manglende mappe på veien til den. Gir 1 hvis den laget mappen, og 0 hvis den alt var der. En fil i veien gir `io_error`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 288 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_folder_make(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Mappen, eller tomt for selve datamappen. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## data_folder_remove
+
+Fjerner en fil eller en tom mappe. En mappe med noe i gir `io_error`, og selve datamappen `denied`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 289 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_folder_remove(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Filen eller mappen. |
+
+Returnerer 0 når kallet lykkes.
+
+## data_folder_rename
+
+Flytter en fil eller mappe innenfor datamappen. En fil erstatter en fil på den nye stien. En mappe kan bare flyttes til en ledig sti, ellers blir det `io_error`. Mappen den flyttes til, må finnes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 290 | 1.20 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `from` | `str` | Det som skal flyttes. |
+| `to` | `str` | Den nye stien. |
+
+Returnerer 0 når kallet lykkes.

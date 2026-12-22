@@ -34,7 +34,7 @@ Finds another plugin's service by a version requirement.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 95 | 1.0 | region, global, net, live | `messaging` | `services` | version-resilient |
+| 95 | 1.0 | region, global, net, server, live | `messaging` | `services` | version-resilient |
 
 ```c
 int32_t calcite_v1_service_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* version_ptr, size_t version_len, uint64_t* out);
@@ -54,7 +54,7 @@ Calls a function of another plugin's service, in the caller's scope. What the se
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 96 | 1.0 | region, global, net, live | `messaging` | `services` | version-resilient |
+| 96 | 1.0 | region, global, net, server, live | `messaging` | `services` | version-resilient |
 
 ```c
 int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t function, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);

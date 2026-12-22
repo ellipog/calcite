@@ -15,7 +15,7 @@ Pluginens konfigurasjon i denne ticken. Ny innlasting trer i kraft ved barrieren
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 88 | 1.0 | region, global, net, live | ingen | `core` | versjonsuavhengig |
+| 88 | 1.0 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_config_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

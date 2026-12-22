@@ -15,7 +15,7 @@ En entitets position, rörelse, hälsa och flaggor. Spelare serveras överallt. 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 40 | 1.0 | region, live | ingen | `core` | versionstålig |
+| 40 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -33,7 +33,7 @@ Spawnar en entitet, som `/summon` gör, när anropet returnerar. Den tar sitt id
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 41 | 1.0 | region, live | `world_write` | `core` | versionstålig |
+| 41 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
@@ -54,7 +54,7 @@ Tar bort en entitet utan att döda den, och släpper ingenting. Vanliga regionan
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 42 | 1.0 | region, live | `world_write` | `core` | versionstålig |
+| 42 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
@@ -72,7 +72,7 @@ Ber om att teleportera en entitet, som lämnas över vid barriären när den lä
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 43 | 1.0 | region, live | `world_write` | `core` | versionstålig |
+| 43 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len);
@@ -91,7 +91,7 @@ Sätter en entitets hastighet. Serveras i `mob_ai`s `act`, och i ett måls `star
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 44 | 1.0 | region, live | `world_write` | `core` | versionstålig |
+| 44 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint8_t* velocity_ptr, size_t velocity_len);
@@ -110,7 +110,7 @@ Skadar en entitet, och kör vanillas skaderegler och eventuell stridsleverantör
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 45 | 1.0 | region, live | `world_write` | `core` | versionstålig |
+| 45 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, uint64_t source, uint64_t attacker);
@@ -131,7 +131,7 @@ Läker en levande entitet, högst upp till dess maximala hälsa. Serveras i `mob
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 46 | 1.0 | region, live | `world_write` | `core` | versionstålig |
+| 46 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
@@ -150,7 +150,7 @@ Ger en levande entitet en effekt. Serveras i `mob_ai`s `act` för den agerande m
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 47 | 1.0 | region, live | `world_write` | `core` | versionstålig |
+| 47 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
@@ -172,7 +172,7 @@ En entitets fullständiga NBT, som `/data get entity` visar den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 48 | 1.0 | region, live | ingen | `core` | versionstålig |
+| 48 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -190,7 +190,7 @@ Slår ihop NBT med en entitet, som `/data merge entity` gör.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 49 | 1.0 | region, live | `world_write` | `core` | versionstålig |
+| 49 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -209,7 +209,7 @@ Returnerar 0 vid framgång.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 50 | 1.0 | region, live | ingen | `core` | versionstålig |
+| 50 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -323,7 +323,7 @@ Tar bort en effekt från en levande entitet. Serveras i `mob_ai`s `act` för den
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 152 | 1.0 | region, live | `world_write` | `core` | versionstålig |
+| 152 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t effect);
@@ -335,3 +335,39 @@ int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t 
 | `effect` | [`handle:registry_entry`](README.md#handles) | Effekten. |
 
 Returnerar 0 vid framgång.
+
+## entity_world
+
+Världen en entitet är i. Fungerar även för en spelares entitet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 280 | 1.20 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
+
+Resultat: [`handle:world`](README.md#handles). Världen.
+
+## entity_by_uuid
+
+En inläst entitet i valfri värld, efter dess UUID. En spelares UUID ger spelarens entitet om spelaren är online. Returnerar `not_found` när ingen sådan entitet är inläst.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 281 | 1.20 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID:t. |
+
+Resultat: [`handle:entity`](README.md#handles). Entiteten.

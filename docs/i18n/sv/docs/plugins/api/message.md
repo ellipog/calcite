@@ -15,7 +15,7 @@ Skickar ett meddelande till en av pluginens egna instanser, levererat vid barri�
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 92 | 1.0 | region, global, net, live | ingen | `core` | versionstålig |
+| 92 | 1.0 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len, uint32_t flags);
@@ -37,7 +37,7 @@ Skickar ett meddelande till en annan plugins globala instans, levererat vid barr
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 93 | 1.0 | region, global, live | `messaging` | `core` | versionstålig |
+| 93 | 1.0 | region, global, server, live | `messaging` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_message_send_plugin(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len);

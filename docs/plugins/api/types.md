@@ -138,6 +138,15 @@ When a handler runs among others for the same event or packet. Within a priority
 | `late` | 2 | After `normal`. Can change and cancel the outcome. |
 | `observe` | 3 | Last, seeing the final outcome. Can't change it. |
 
+### CommandAnswer
+
+What a plugin's command call returns when it didn't fail.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `done` | 0 | It ran, as any other value of zero or more says. |
+| `unknown` | 1313820229 | There's no such command for whoever gave it, who gets the server's own answer for an unknown command. It's a number nobody returns by accident. |
+
 ### PermissionDefault
 
 Who has a permission node when no permission provider says otherwise.
@@ -150,6 +159,7 @@ Who has a permission node when no permission provider says otherwise.
 | `op_level_3` | 3 | Operators of level 3 and up. |
 | `op_level_4` | 4 | Operators of level 4. |
 | `nobody` | 5 | No one, until granted. |
+| `not_op` | 6 | Every player who isn't an operator. |
 
 ### DataOwner
 
@@ -240,7 +250,7 @@ What an async file operation does, inside the plugin's own folder.
 | `append` | 2 | Appends to the file. |
 | `delete` | 3 | Removes the file. |
 | `list` | 4 | Lists a folder's names, one per line. |
-| `entries` | 5 | Lists what's in a folder by name, one per line: its size in bytes, -1 for a folder, when it last changed in milliseconds since 1970, and its name, with a space between them. Links are left out. Since 1.20. |
+| `entries` | 5 | Lists what's in a folder by name, one per line: its size in bytes, -1 for a folder, when it last changed in milliseconds since 1970, and its name, with a space between them. Links are left out. Since 1.21. |
 
 ### PackSource
 
@@ -906,6 +916,33 @@ What a player did in a plugin's menu, `ContainerInput`.
 | `throw` | 4 | Pressed the drop key over a slot. |
 | `quick_craft` | 5 | Dragged over slots. |
 | `pickup_all` | 6 | Double-clicked a slot. |
+
+### DataFolderKind
+
+What a path in the plugin's data folder is.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `file` | 0 | A file. |
+| `folder` | 1 | A folder. |
+
+### SoundCategory
+
+The volume slider a client plays a sound under.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `master` | 0 | Master volume alone. |
+| `music` | 1 | Music. |
+| `record` | 2 | Jukeboxes and note blocks. |
+| `weather` | 3 | Weather. |
+| `block` | 4 | Blocks. |
+| `hostile` | 5 | Hostile creatures. |
+| `neutral` | 6 | Friendly creatures. |
+| `player` | 7 | Players. |
+| `ambient` | 8 | Ambient and environment. |
+| `voice` | 9 | Voice and speech. |
+| `ui` | 10 | The interface. |
 
 ## Layouts
 
@@ -1616,3 +1653,33 @@ A player's experience at the start of the callback. 12 bytes, aligned to 4.
 | `level` | `i32` | 0 | Current level. |
 | `progress` | `f32` | 4 | Fraction of the bar filled toward the next level. |
 | `total` | `i32` | 8 | The stored `XpTotal` counter, independent of the level and progress. |
+
+### WorldInfo
+
+A loaded world and its build height. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `min_y` | `i32` | 8 | The lowest block Y. |
+| `height` | `i32` | 12 | How many blocks high it is: the highest block Y is `min_y + height - 1`. |
+
+### PluginLimits
+
+What a plugin's code may use on this server. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `memory_bytes` | `u64` | 0 | The most memory it may have, in bytes. One that needs more is stopped. |
+| `stack_bytes` | `u64` | 8 | How much of the stack a call may use, in bytes, 0 for a native plugin, whose calls run on the server's own. A call that goes deeper is stopped. |
+
+### DataFolderStat
+
+What `data_folder_stat` found. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `size` | `u64` | 0 | The file's size in bytes, 0 for a folder. |
+| `modified` | `i64` | 8 | When it was last changed, in milliseconds since 1970. |
+| `kind` | `u32` | 16 | A `DataFolderKind`. |
+| `reserved` | `u32` | 20 | Zero. |

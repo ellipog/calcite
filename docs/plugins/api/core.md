@@ -15,7 +15,7 @@ The host's ABI version. A plugin built against a later minor version checks feat
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 1.0 | region, global, worldgen, net, storage, live | none | `core` | version-resilient |
+| 0 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_abi_version(uint64_t ctx, uint32_t* out);
@@ -29,7 +29,7 @@ Whether this host provides a feature (`host.has(feature)`).
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1 | 1.0 | region, global, worldgen, net, storage, live | none | `core` | version-resilient |
+| 1 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_has_feature(uint64_t ctx, uint32_t feature);
@@ -47,7 +47,7 @@ Whether this plugin was granted a capability.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 2 | 1.0 | region, global, worldgen, net, storage, live | none | `core` | version-resilient |
+| 2 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_has_capability(uint64_t ctx, uint32_t capability);
@@ -65,7 +65,7 @@ Why the last call in this invocation failed, in words, for logs and messages.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 3 | 1.0 | region, global, worldgen, net, storage, live | none | `core` | version-resilient |
+| 3 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_last_error(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -79,7 +79,7 @@ Writes a line to the server log under the plugin's name.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 4 | 1.0 | region, global, worldgen, net, storage, live | none | `core` | version-resilient |
+| 4 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_log(uint64_t ctx, uint32_t level, const uint8_t* message_ptr, size_t message_len);
@@ -98,7 +98,7 @@ The plugin's ID, from its `plugin.toml`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 5 | 1.0 | region, global, worldgen, net, storage, live | none | `core` | version-resilient |
+| 5 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_plugin_id(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ The input of the current call from the host, as its `CallKind` describes. Inputs
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 6 | 1.0 | region, global, worldgen, net, storage, live | none | `core` | version-resilient |
+| 6 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_invocation_input(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ Sets the output of the current call from the host: a provider operation's or ser
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 7 | 1.0 | region, global, worldgen, net, storage, live | none | `core` | version-resilient |
+| 7 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_invocation_output(uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
@@ -144,7 +144,7 @@ Reads up to `len` bytes of a scratch buffer starting at `offset`, for large resu
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 8 | 1.0 | region, global, worldgen, net, storage, live | none | `core` | version-resilient |
+| 8 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Frees a scratch buffer before the invocation ends, which would free it anyway.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 9 | 1.0 | region, global, worldgen, net, storage, live | none | `core` | version-resilient |
+| 9 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
@@ -182,10 +182,24 @@ The whole result of this invocation's last call whose `str`, `bytes` or layout r
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 135 | 1.0 | region, global, worldgen, net, storage, live | none | `core` | version-resilient |
+| 135 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 Result: `bytes`. The kept result bytes.
+
+## plugin_limits
+
+How much memory and stack this plugin may use here, which its operator can change with `heap-mb`. A plugin with a memory manager of its own, as one converted from Java has, asks as it loads and reports running out in its own way, before the server stops it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 300 | 1.20 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: [`layout:PluginLimits`](types.md#pluginlimits). The limits.

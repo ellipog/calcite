@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `spec` | `bytes` | En NBT-compound: `path`, de faste ordene, `args`, argumentene med Brigadier-parserne, `optional_from`, indeksen til det første valgfrie, `permission`, noden, og `scope`: `region` for spillere, `global` også for konsollen, eller `live` for begge, kjørt av pluginens live-instans. |
+| `spec` | `bytes` | En NBT-compound med `path` (de faste ordene), `args` (argumentene med tilhørende Brigadier-parsere), `optional_from` (indeksen til det første valgfrie argumentet), `permission` (noden) og `scope` (`region` for spillere, `global` hvis konsollen også skal kunne kjøre kommandoen, eller `live` for begge, kjørt av pluginens live-instans). I tillegg `replace` (en bool, for å ta et navn vanilla har, som krever `whole_world`). |
 
 Resultat: [`handle:command`](README.md#handles). Kommandoen.
 
@@ -33,7 +33,7 @@ Svarer den som sendte den aktive kommandoen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 81 | 1.0 | region, global, live | ingen | `core` | versjonsuavhengig |
+| 81 | 1.0 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_command_reply(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint32_t failure);
@@ -52,7 +52,7 @@ Kjører en kommando som konsollen ved barrieren.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 82 | 1.0 | global, live | `console` | `core` | versjonsuavhengig |
+| 82 | 1.0 | global, server, live | `console` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, size_t line_len);

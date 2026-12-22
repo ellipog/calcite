@@ -120,6 +120,48 @@ The host reads the file when the plugin loads, and again when a [live reload](re
 | `config_read()` | The text of `config.toml` as of this tick. Region or global instance. | |
 | `config_write_default(toml)` | Writes `toml` as the config if there's no file yet, or adds the keys from it that the file lacks. The file is written when the load succeeds. `@config` calls it. Global instance, load phase only. | `bad_argument` if `toml` isn't TOML. `io_error` if the existing file can't be read. A file that can't be written is logged. `wrong_phase` after load. |
 
+## The data folder
+
+A plugin that was a Java plugin has its files in `plugins/<Name>/`, and reads and writes them in the middle of its code. It can keep doing both. `data_folder` in `plugin.toml` names one folder in `plugins/`, and the calls below work in it and answer at once, `on_load` included:
+
+```toml
+id = "sethome"
+version = "1.0.0"
+api_version = "1.0"
+capabilities = ["data_folder"]
+data_folder = "SetHome"
+```
+
+A plugin written for Calcite does better with the records and config above, or with [`async_file`](async-io.md), which doesn't hold up the tick.
+
+The name is 1 to 64 letters, digits, `_`, `-` and `.`, spelled as the folder is. A plugin isn't loaded if its folder is the folder of another plugin or of a plugin's sources, whatever the case of the letters. If two plugins name one folder, neither is loaded: remove one, or put `data_folder` under `deny` for one in `plugins/capabilities.toml`. With `require-trusted-plugins=true`, the operator has to grant the capability or trust the plugin.
+
+| Call | Does |
+| --- | --- |
+| `data_folder_read(path)` | Reads a whole file, up to 16 MiB. |
+| `data_folder_write(path, data)` | Replaces or makes a file, up to 16 MiB. It's written beside the file and renamed over it, so a crash of the server leaves the old file or the new one. |
+| `data_folder_append(path, data)` | Adds to the end of a file, or makes it. |
+| `data_folder_stat(path)` | A `DataFolderStat`: file or folder, size, and when it was last changed. |
+| `data_folder_list(path)` | The names in a folder, sorted, with a zero byte between them. |
+| `data_folder_make(path)` | Makes a folder and those missing on the way. 1 if it made it, 0 if it was there. |
+| `data_folder_remove(path)` | Removes a file or an empty folder. |
+| `data_folder_rename(from, to)` | Moves a file or folder. A file replaces a file. |
+
+They work in a region, the global instance and `NetCtx`. A path is relative to the folder, has `/` between names and is at most 512 bytes. An empty path is the folder itself, for `stat`, `list` and `make`. `write`, `append` and `rename` don't make the folder a file goes in. A failed call says why in `last_error`, such as `plugins/SetHome/homes.yml: not found`:
+
+| Status | When |
+| --- | --- |
+| `not_found` | The file, or a folder on the way to it, isn't there. |
+| `denied` | The path leaves the folder or passes through a link, the system refuses it, the file is read-only, or it's `plugin.toml` right in the folder. |
+| `io_error` | Anything else: a full disk, a folder where a file is wanted, a folder that isn't empty, or a file over 16 MiB. |
+| `budget_exceeded` | The plugin has made 4,096 calls or moved 64 MiB in this tick, or this tick has waited 15 seconds for plugins' files and [chunks](calling-the-host.md), all plugins together. That's less where `crash-hang-seconds` is under 25. In `on_load` and `on_unload` it's 65,536 calls and 1 GiB, with no time limit as the server starts and stops. |
+
+The server waits for the disk, as Paper does, so a slow disk makes a slow tick. That time isn't charged to the plugin: it doesn't count toward its [budgets](capabilities-and-budgets.md#what-a-budget-measures), and can't make a call fault.
+
+What a call writes stays, even if the call then fails. While a [reload](reloading.md) loads a new version, or a hot restart's new process is on trial, changes are kept in memory, where the plugin's own calls see them, and are written once it takes over. A recording keeps what every call came to, file contents included, and a replay reads and writes nothing.
+
+If the folder's name is the plugin's own ID, whatever the case, no data pack is read from `plugins/<id>/data/`.
+
 Plugin data is separate from where the world's chunks are kept. A plugin can also store the chunks of worlds made with `world_create`: see [creating worlds](worlds-and-blocks.md#storage) and the [world storage provider contract](STORAGE.md).
 
-Reference: [data](api/data.md), [config](api/config.md).
+Reference: [data](api/data.md), [config](api/config.md), [data folder](api/data_folder.md).

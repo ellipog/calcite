@@ -15,7 +15,7 @@ Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provid
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 115 | 1.0 | region, global, net, live | `net_http` | `async_io` | version-resilient |
+| 115 | 1.0 | region, global, net, server, live | `net_http` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
@@ -34,7 +34,7 @@ Starts a file operation under `plugins/<id>/files/`, off the tick.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 116 | 1.0 | region, global, live | `files` | `async_io` | version-resilient |
+| 116 | 1.0 | region, global, server, live | `files` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len, uint32_t callback, uint64_t* out);
@@ -55,7 +55,7 @@ Runs a statement on the plugin's own SQLite database, off the tick. In net scope
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 117 | 1.0 | region, global, net, live | `sqlite` | `async_io` | version-resilient |
+| 117 | 1.0 | region, global, net, server, live | `sqlite` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);
@@ -75,7 +75,7 @@ Opens a socket off the tick. Each message it receives completes the operation ag
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 118 | 1.0 | region, global, live | `sockets` | `async_io` | version-resilient |
+| 118 | 1.0 | region, global, server, live | `sockets` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -95,7 +95,7 @@ Sends bytes on an open socket.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 119 | 1.0 | region, global, live | none | `async_io` | version-resilient |
+| 119 | 1.0 | region, global, server, live | none | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr, size_t data_len);
@@ -114,7 +114,7 @@ The result of a completed operation, as recorded in the input log. Gives `pendin
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 120 | 1.0 | region, global, live | none | `async_io` | version-resilient |
+| 120 | 1.0 | region, global, server, live | none | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap);
@@ -132,7 +132,7 @@ Cancels an operation, or closes a socket.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 121 | 1.0 | region, global, live | none | `async_io` | version-resilient |
+| 121 | 1.0 | region, global, server, live | none | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
@@ -150,7 +150,7 @@ Listens off the tick. The first success confirms the bind. Later callbacks carry
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 232 | 1.6 | global, live | `udp_listen` | `async_io` | version-resilient |
+| 232 | 1.6 | global, server, live | `udp_listen` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);

@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `spec` | `bytes` | Um composto NBT: `path`, as palavras literais; `args`, os argumentos com seus analisadores do Brigadier; `optional_from`, o índice do primeiro opcional; `permission`, o nó; e `scope`, `region` para jogadores, `global` também para o console, ou `live` para ambos, executado pela instância live do plugin. |
+| `spec` | `bytes` | Um composto NBT: `path`, as palavras literais; `args`, os argumentos com seus analisadores do Brigadier; `optional_from`, o índice do primeiro opcional; `permission`, o nó; e `scope`, `region` para jogadores, `global` também para o console, ou `live` para ambos, executado pela instância live do plugin. Além disso, `replace` (um bool, para tomar um nome que o vanilla tem, o que exige `whole_world`). |
 
 Resultado: [`handle:command`](README.md#handles). O comando.
 
@@ -33,7 +33,7 @@ Responde ao emissor do comando atual.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 81 | 1.0 | region, global, live | nenhuma | `core` | independente da versão do protocolo |
+| 81 | 1.0 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_command_reply(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint32_t failure);
@@ -52,7 +52,7 @@ Executa um comando como o console na barreira.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 82 | 1.0 | global, live | `console` | `core` | independente da versão do protocolo |
+| 82 | 1.0 | global, server, live | `console` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, size_t line_len);

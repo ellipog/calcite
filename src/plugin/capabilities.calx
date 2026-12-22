@@ -18,6 +18,8 @@
 /// fault-limit = 0
 /// ```
 ///
+/// A plugin with `hold_tick` has twice the default memory where the operator left that as it is.
+///
 /// `deny` takes away a capability. A plugin listed in `trusted-plugins` in calcite.properties may
 /// load a prebuilt native library in strict mode and is compiled from source with `--allow-unsafe`;
 /// in strict mode it's also granted every capability it asks for except `session_op`,
@@ -25,7 +27,7 @@
 /// `mining_observer` and `visibility_control`.
 module plugin.capabilities
 
-import plugin.abi_v1.{CAPS_GRANTED}
+import plugin.abi_v1.{CAPS_GRANTED, CAP_HOLD_TICK, PluginLimits}
 import std.fs.{kind, read_text}
 import std.toml
 import std.toml.{Toml}
@@ -34,11 +36,12 @@ import std.toml.{Toml}
 pub const CAPABILITIES_FILE: str = "capabilities.toml"
 
 /// Each capability's name, at its bit.
-pub const CAPABILITY_NAMES: [str; 29] = [
+pub const CAPABILITY_NAMES: [str; 32] = [
     "events", "commands", "world_write", "player_admin", "persistence", "messaging", "virtual", "files", "sqlite",
     "registries", "providers", "dynamic_worlds", "console", "net_http", "sockets", "raw_packets", "auth",
     "modded_clients", "session_op", "management_rpc", "moderation", "mine_as_player", "protect_mining", "action_audit",
-    "udp_listen", "mine_from_origin", "mining_observer", "visibility_control", "live",
+    "udp_listen", "mine_from_origin", "mining_observer", "visibility_control", "whole_world", "data_folder",
+    "hold_tick", "live",
 ]
 
 /// The default tick handler budget, in milliseconds a plugin may run each tick.
@@ -53,6 +56,14 @@ pub const DEFAULT_WORLDGEN_BUDGET_MS: i32 = 500
 pub const MOST_FAULT_LIMIT: i32 = 1000
 /// The default plugin heap, in MiB.
 pub const DEFAULT_HEAP_MB: i32 = 256
+/// The same for a plugin with `hold_tick`, whose code was made for a server with memory to spare
+/// (CAL-2839).
+pub const HOLD_HEAP_MB: i32 = 512
+/// How much of the stack a call into a WebAssembly plugin may use, in bytes: four times Wasmtime's
+/// own default, for the methods of a converted plugin that call themselves (CAL-2839). It's the
+/// engine's, so every such plugin has it. It's taken from the thread the call is made on, which has
+/// 8 MiB, and a call in a call from the same: `loader.may_lend` sees that there's enough.
+pub const WASM_STACK: usize = 2097152
 
 /// The bit of the capability named `name`, or none for a name the ABI doesn't have.
 pub fn capability_bit(name: String) -> u32? {
@@ -85,6 +96,9 @@ pub struct Budgets {
     pub worldgen_ms: i32 = DEFAULT_WORLDGEN_BUDGET_MS
     /// MiB its heap may hold.
     pub heap_mb: i32 = DEFAULT_HEAP_MB
+    /// Whether it may hold the tick up, with `hold_tick` (CAL-2839): `tick_ms` is then how long,
+    /// and the server's tick deadline doesn't stop it.
+    pub holds: bool = false
 }
 
 impl Budgets {
@@ -279,6 +293,30 @@ impl Policy {
             b.heap_mb = g.heap_mb ?? b.heap_mb
         }
         return b
+    }
+
+    /// `id`'s budgets with the capabilities `granted` (CAL-2839): with `hold_tick` it has `hold_ms`
+    /// in a tick, or what the operator gave it by name.
+    pub fn budgets_with(self, id: String, granted: u64, hold_ms: i32) -> Budgets {
+        var b = self.budgets(id.copy())
+        if granted & (1u64 << CAP_HOLD_TICK) == 0 { return b }
+        b.holds = true
+        b.frame_ms = some(b.frame_limit_ms())
+        var (named, sized) = (false, b.heap_mb != DEFAULT_HEAP_MB)
+        if let g = self.grant_of(id) {
+            named = g.tick_ms != none
+            sized = sized or g.heap_mb != none
+        }
+        if not named { b.tick_ms = hold_ms.max(b.tick_ms) }
+        if not sized { b.heap_mb = HOLD_HEAP_MB }
+        return b
+    }
+}
+
+impl Budgets {
+    /// What `plugin_limits` answers a plugin with these budgets.
+    pub fn limits(self, native: bool) -> PluginLimits {
+        return PluginLimits { memory_bytes: u64.wrap(self.heap_mb.max(1)) * 1048576, stack_bytes: if native { 0 } else { u64(WASM_STACK) } }
     }
 }
 

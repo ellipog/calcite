@@ -15,7 +15,7 @@ How many slots an inventory has.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 68 | 1.0 | region, live | none | `core` | version-resilient |
+| 68 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
@@ -33,7 +33,7 @@ The item stack in a slot.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 69 | 1.0 | region, live | none | `core` | version-resilient |
+| 69 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -52,7 +52,7 @@ Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 70 | 1.0 | region, live | `world_write` | `core` | version-resilient |
+| 70 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
@@ -72,7 +72,7 @@ Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `in
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 71 | 1.0 | region, live | `virtual` | `virtual` | version-resilient |
+| 71 | 1.0 | region, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
@@ -92,7 +92,7 @@ Builds an item stack, checking its data components against their codecs.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 72 | 1.0 | region, global, worldgen, net, storage, live | none | `core` | version-resilient |
+| 72 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ One data component of an item stack, with the item's default if the stack doesn'
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 73 | 1.0 | region, global, worldgen, net, storage, live | none | `core` | version-resilient |
+| 73 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);
@@ -131,7 +131,7 @@ Track a pending virtual menu once during the call that opens it. Only the owner 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 221 | 1.4 | region, live | `virtual` | `virtual` | version-resilient |
+| 221 | 1.4 | region, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
@@ -150,7 +150,7 @@ Edit a copy of the displayed slots in your open menu. Changes apply together whe
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 222 | 1.4 | region, live | `virtual` | `virtual` | version-resilient |
+| 222 | 1.4 | region, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
@@ -169,7 +169,7 @@ Queue a close for your open menu. It takes effect after a successful call only i
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 223 | 1.4 | region, live | `virtual` | `virtual` | version-resilient |
+| 223 | 1.4 | region, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
@@ -188,7 +188,7 @@ Stage a new title on a tracked virtual chest edit. Title and slots apply togethe
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | region, live | `virtual` | `virtual` | version-resilient |
+| 231 | 1.6 | region, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
@@ -207,7 +207,7 @@ Read this plugin's last committed grant number for the sender of a region comman
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 237 | 1.6 | region, live | `world_write` | `core` | version-resilient |
+| 237 | 1.6 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -225,7 +225,7 @@ Stage one all-or-nothing addition to the sender's 36 hotbar and inventory slots.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 238 | 1.6 | region, live | `world_write` | `core` | version-resilient |
+| 238 | 1.6 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
@@ -245,7 +245,7 @@ Replace this plugin's display lore for one viewer's inventory and open container
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 246 | 1.7 | region, live | none | `core` | version-resilient |
+| 246 | 1.7 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);

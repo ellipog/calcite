@@ -36,7 +36,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 100 | 1.0 | region, global, worldgen, net, storage, live | 无 | `providers` | 不绑定协议版本 |
+| 100 | 1.0 | region, global, worldgen, net, storage, server, live | 无 | `providers` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -55,7 +55,7 @@ int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uin
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 101 | 1.0 | region, global, worldgen, net, storage, live | 无 | `providers` | 不绑定协议版本 |
+| 101 | 1.0 | region, global, worldgen, net, storage, server, live | 无 | `providers` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 136 | 1.0 | global, region, net, live | `providers` | `providers` | 不绑定协议版本 |
+| 136 | 1.0 | global, region, net, server, live | `providers` | `providers` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_permission_invalidate(uint64_t ctx);
