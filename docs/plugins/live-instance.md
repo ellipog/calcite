@@ -175,7 +175,7 @@ A command goes to the live instance with the scope `"live"` in its [`command_spe
 | `LIVE_CALL_ENTITY_LOAD`, `LIVE_CALL_ENTITY_UNLOAD`, `LIVE_CALL_ENTITY_SAVE`, `LIVE_CALL_ENTITY_SEEN`, `LIVE_CALL_ENTITY_DISMOUNT` | An entity of one of the plugin's types came, left, is about to be saved, came into a player's view or lost a rider. | For the last three, see [entities](#entities). |
 | `LIVE_CALL_ENTITY_TICK`, `LIVE_CALL_ITEM_COME` | What `live_entity_watch` asked for. | |
 | `LIVE_CALL_LIVING_DROPS` | A mob died. | The byte 1, then the stacks it drops in place of its own. |
-| `LIVE_CALL_CONTAINER_READ`, `LIVE_CALL_CONTAINER_MAY`, `LIVE_CALL_CONTAINER_SET` | A hopper, dropper or crafter reaches one of the plugin's blocks. | See [containers](#containers-and-stacks). |
+| `LIVE_CALL_CONTAINER_READ`, `LIVE_CALL_CONTAINER_MAY`, `LIVE_CALL_CONTAINER_FITS`, `LIVE_CALL_CONTAINER_SET` | A hopper, dropper or crafter reaches one of the plugin's blocks. | See [containers](#containers-and-stacks). |
 | `LIVE_CALL_CRAFT` | A crafting grid is tried against a recipe type of the plugin's. | See [data packs](registries.md#in-a-data-pack). |
 
 Each call's input is in the [reference](api/types.md#livecall). Inputs with a record in the SDK, such as `BlockUseCall` or `LiveMenuCall`, are read with its `read(input, at)`. Read the others with `u32_le` and `u64_le` from `std.bytes`. Where a plugin answers nothing, the server goes on as if it weren't there, so call `invocation_output` only where there's an answer. Where the answer starts with whether the plugin handled the call, that's one byte.
@@ -369,7 +369,7 @@ A stack is its item's runtime ID as a little-endian `u32`, the count as a little
 | `live_craft` | What a crafting grid makes. |
 | `live_act`, `live_dispense` | Use a stack as a player would without a player, or as a dispenser would. |
 
-For hoppers, droppers and crafters to reach the plugin's own block, its definition has `container: 1b` and the instance answers three calls: `container_read` with the byte 1 and the slots the side reaches, `container_may` with whether a stack may go in or out, and `container_set` takes the slot's new stack.
+For hoppers, droppers and crafters to reach the plugin's own block, its definition has `container: 1b` and the instance answers three calls: `container_read` with the byte 1 and the slots the side reaches, `container_may` with whether a stack may go in or out, and `container_set` takes the slot's new stack. Answer `container_fits` too, with the byte 1 and every slot a stack fits: that's one call for all slots in place of a `container_may` for each.
 
 ## Menus
 
@@ -506,6 +506,7 @@ Most of these came up while the Create mod was made into a plugin.
 - **What clients can make the plugin remember.** A payload can name any position, player or number. Limit how much is kept for each player, and drop it at `player_leave`.
 - **An old handle.** An entity in another world has another handle. Keep UUIDs for what has to last, and look them up with `live_entity_by_uuid`.
 - **An answer to `craft` that depends on more than the grid.** The server keeps each answer.
+- **`live_craft` for a recipe of the plugin's own code.** A live call can't be made within another, so `live_craft` doesn't ask `craft`, and finds none of the recipes whose `recipe_serializer` has `crafting`. A plugin that crafts by itself has to try those too. For the same reason `entity_save` and `block_entity_read` don't come during a call: `live_entity_read` gives what was kept last.
 - **A debug build in use.** See [limits](#limits).
 
 ## Testing

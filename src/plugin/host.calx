@@ -2081,8 +2081,13 @@ impl CoreState {
 
     /// Ends the invocation, so its token is stale from now on.
     pub fn end(mut self) {
-        self.effects = 0
         self.bindings = none
+        self.end_lent()
+    }
+
+    /// `end`, but for its bindings.
+    fn end_lent(mut self) {
+        self.effects = 0
         if self.stage_random != none { self.stage_random = none }
         self.live = 0
         if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
@@ -2320,6 +2325,31 @@ unsafe fn state_at(addr: u64) -> Box<CoreState> {
 pub unsafe fn services_at(addr: u64) -> Box<ServiceHost> {
     let cell: [u64; 1] = [addr]
     return unsafe { cell.as_ptr().cast<*ServiceHost>().read().to_box() }
+}
+
+/// What a call that changed nothing has reserved for changes, or none where it made some for
+/// `collect_effects` to take.
+pub fn reserved_only(addr: u64) -> usize? {
+    if addr == 0 { return some(0) }
+    let s = unsafe { state_at(addr) }
+    let reserved = if s.value.effects == 0 { some(s.value.effect_budget - s.value.effect_left) } else { none }
+    unsafe { _ = s.into_ptr() }
+    return reserved
+}
+
+// Swaps the values of `a` and `b` where they are, copying nothing they hold.
+fn swap_bindings(a: mut Bindings, b: mut Bindings) {
+    unsafe {
+        let from = addr_of(mut a)
+        let words = (from.add(1).addr() - from.addr()) / 8
+        let x = from.cast<u64>()
+        let y = addr_of(mut b).cast<u64>()
+        for i in 0..words {
+            let held = x.read_at(i)
+            x.write_at(i, y.read_at(i))
+            y.write_at(i, held)
+        }
+    }
 }
 
 // Called after the guest returns or traps, before ending the invocation.
@@ -8188,6 +8218,21 @@ impl HostBox {
         self.state.value.bindings = some(bindings.copy())
         self.state.value.reload_epoch = epoch
         return self.ctx.value.state
+    }
+
+    /// `attach` that lends `bindings` itself instead of a copy, till `end_lent` with the same: what
+    /// calls it reads nothing of it meanwhile (CAL-2676).
+    pub fn lend(mut self, bindings: mut Bindings, epoch: u64) -> u64 {
+        if self.state.value.bindings == none { self.state.value.bindings = some(Bindings.empty(none)) }
+        if let there = mut self.state.value.bindings { swap_bindings(mut there, mut bindings) }
+        self.state.value.reload_epoch = epoch
+        return self.ctx.value.state
+    }
+
+    /// Ends the invocation `lend` began, and gives `bindings` back.
+    pub fn end_lent(mut self, bindings: mut Bindings) {
+        if let there = mut self.state.value.bindings { swap_bindings(mut there, mut bindings) }
+        self.state.value.end_lent()
     }
 
     pub fn wasm_host(self) -> dyn HostV1 {
