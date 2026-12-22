@@ -15,7 +15,7 @@ An entity's position, motion, health and flags. Players are served everywhere. M
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 40 | 1.0 | region | none | `core` | version-resilient |
+| 40 | 1.0 | region, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -33,7 +33,7 @@ Spawns an entity, as `/summon` does, once the call returns. It takes its ID and 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 41 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 41 | 1.0 | region, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
@@ -54,7 +54,7 @@ Removes an entity without killing it, dropping nothing. Normal region calls queu
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 42 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 42 | 1.0 | region, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
@@ -72,7 +72,7 @@ Asks to teleport an entity, handed over at the barrier when it leaves the region
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 43 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 43 | 1.0 | region, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len);
@@ -91,7 +91,7 @@ Sets an entity's velocity. Served in `mob_ai`'s `act`, and a goal's `start`, `st
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 44 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 44 | 1.0 | region, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint8_t* velocity_ptr, size_t velocity_len);
@@ -110,7 +110,7 @@ Damages an entity, running vanilla's damage rules and any combat provider. Serve
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 45 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 45 | 1.0 | region, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, uint64_t source, uint64_t attacker);
@@ -131,7 +131,7 @@ Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 46 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 46 | 1.0 | region, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
@@ -150,7 +150,7 @@ Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mo
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 47 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 47 | 1.0 | region, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
@@ -172,7 +172,7 @@ An entity's full NBT, as `/data get entity` shows it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 48 | 1.0 | region | none | `core` | version-resilient |
+| 48 | 1.0 | region, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -190,7 +190,7 @@ Merges NBT into an entity, as `/data merge entity` does.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 49 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 49 | 1.0 | region, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -209,7 +209,7 @@ Snapshots of every entity whose position is in a box, in one call. Served in `mo
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 50 | 1.0 | region | none | `core` | version-resilient |
+| 50 | 1.0 | region, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -228,7 +228,7 @@ Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 147 | 1.0 | region | `providers` | `providers` | version-resilient |
+| 147 | 1.0 | region, live | `providers` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len, double speed);
@@ -248,7 +248,7 @@ Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 148 | 1.0 | region | `providers` | `providers` | version-resilient |
+| 148 | 1.0 | region, live | `providers` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
@@ -266,7 +266,7 @@ Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 149 | 1.0 | region | `providers` | `providers` | version-resilient |
+| 149 | 1.0 | region, live | `providers` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len);
@@ -285,7 +285,7 @@ Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 150 | 1.0 | region | `providers` | `providers` | version-resilient |
+| 150 | 1.0 | region, live | `providers` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target);
@@ -304,7 +304,7 @@ Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 151 | 1.0 | region | `providers` | `providers` | version-resilient |
+| 151 | 1.0 | region, live | `providers` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
@@ -323,7 +323,7 @@ Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the actin
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 152 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 152 | 1.0 | region, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t effect);

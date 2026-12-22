@@ -294,6 +294,51 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 | `dialog` | 12 | The player's first valid answer to a virtual dialog, sent only to its owner on the client budget. The target is the virtual object handle. Input is an NBT compound with player (a Long player handle), button (an Int, zero-based) and fields (a compound of untrusted Strings). Its return value is a status, not a packet. |
 | `service_undo` | 13 | An opted-in service invocation was undone. Delivered after the outermost call ends, in the invocation's scope, with the original service handle and input. |
 | `frame` | 14 | A raw protocol frame on a connection this plugin claimed with `connection_translate`, or its close or login-accepted notice. `target` packs the protocol state (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 serverbound, 1 clientbound, 2 closed, 3 accepted) and wire packet ID (`target >> 16`, or 0 on `closed` and `accepted`). The input (`packet_read` or `invocation_input`) is the packet body without its length or packet ID, empty on `closed`, or the resolved profile NBT on `accepted`. Use `packet_cancel` to drop, `packet_replace` to keep the same packet ID with a new body, `frame_replace` to change both packet ID and body, and `frame_emit` to emit extra frames in either direction (`clientbound` only on `accepted`). On `closed`, the call is read-only. If a `frame` call fails or traps, Calcite fails closed and disconnects the client. |
+| `live` | 15 | A call of the plugin's live instance. The target is a `LiveCall` and the input what that call says. |
+
+### LiveCall
+
+What the server calls a live instance for, beside the calls every plugin gets.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `start` | 1 | The worlds are open. It's the first call of the instance, and of a new one after a fault or a reload. No input. |
+| `stop` | 2 | The server is stopping, before its last save: write what changed. No input. |
+| `level_tick` | 3 | A world's block entities have ticked. Input: the world's handle as a little-endian `u64`. |
+| `tick_end` | 4 | Every world has ticked. No input. |
+| `chunk_load` | 5 | A chunk with block entities of the plugin's is fully loaded. Input: the world's handle as a little-endian `u64`, the chunk's X and Z as little-endian `i32`s, then for each of those block entities its X, Y and Z as little-endian `i32`s and its block state as a little-endian `u32`. |
+| `save` | 6 | The server is about to save everything and runs on: write what changed. No input. |
+| `chunk_unload` | 7 | A chunk with block entities of the plugin's is no longer fully loaded: write what changed in it. Input as for `chunk_load`. |
+| `use_block` | 8 | A player uses a block, any block with anything in hand, before the block and what they hold do anything. Input `BlockUseCall`. Answer 1 if it's handled, or 0. |
+| `item_use_on` | 9 | A player uses one of the plugin's items on a block that didn't handle it. Input `BlockUseCall`. Answer 1 if it's handled, or 0. |
+| `item_use` | 10 | A player uses what they hold in the air. Input `EntityInteractCall`, with no entity. Answer 1 if it's handled, or 0. |
+| `use_entity` | 11 | A player uses an entity, any with anything in hand, before the entity does anything. Input `EntityInteractCall`. Answer 1 if it's handled, or 0. |
+| `attack_block` | 12 | A player starts to break a block. Input `BlockUseCall`. Answer 1 if it's handled and the block stays, or 0. |
+| `attack_entity` | 13 | A player attacks an entity. Input `EntityInteractCall`. Answer 1 if it's handled and the entity isn't hurt, or 0. |
+
+### LiveUpdate
+
+What `live_block_update` tells.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `neighbors` | 0 | `updateNeighborsAt`: the six blocks around it. |
+| `neighbors_except` | 1 | `updateNeighborsAtExceptFromFacing`: the blocks around it but the one on `side`. |
+| `comparators` | 2 | `updateNeighbourForOutputSignal`: the comparators that read it. |
+| `one` | 3 | `neighborChanged` for the block itself. |
+| `clients` | 4 | `sendBlockUpdated`: the block and its block entity are sent again. |
+
+### LiveSignal
+
+Which redstone signal `live_signal` reads.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `best` | 0 | `getBestNeighborSignal`: the strongest signal the blocks around it give it. |
+| `from` | 1 | `getSignal`: what the block at the position gives a block on its other side from `side`. |
+| `direct_from` | 2 | `getDirectSignal`, as `from`. |
+| `direct_to` | 3 | `getDirectSignalTo`: the strongest direct signal the blocks around it give it. |
+| `analog` | 4 | `getAnalogOutputSignal`: what a comparator on `side` reads from it. |
 
 ### TranslateFlag
 
@@ -318,6 +363,8 @@ A custom block's callbacks, a bit each, as its definition's `callbacks` names th
 | `use` | 8 | `useWithoutItem` and `useItemOn`: a player used it. Before the template's own. Input `BlockUseCall`. |
 | `break` | 16 | `playerDestroy`: a player broke it. After the template's own. Input `BlockBreakCall`. |
 | `place` | 32 | `onPlace`: it was placed. After the template's own. Input `BlockPlaceCall`. |
+| `remove` | 64 | It was replaced by a block that isn't it. Input `BlockPlaceCall`, whose `state` is the state it was and `old` the one there now. |
+| `shape` | 128 | `updateShape`: a block beside it changed shape. After the template's own. Input `BlockNeighborCall`, whose `source` is the block there and `orientation` the side it's on: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
 
 ### EntityCallback
 

@@ -58,6 +58,7 @@ import plugin.host.{AheadCall, AheadRun, BlockWrite, Effects, EntityOrder, MAX_S
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
+import plugin.abi_v1.{CALL_KIND_LIVE, CAP_LIVE, FEATURE_LIVE}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_WORLD_WRITE, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
@@ -77,7 +78,7 @@ import world.brain.{BrainEdit, BrainTable}
 import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
-import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameCall, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
+import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameCall, Guard, LIVE_ROOT, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate, unfollowed_at}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.act_service.{MAX_ACT_JOURNAL, decode as decode_act_journal, encode as encode_act_journal}
@@ -482,6 +483,12 @@ pub struct Plugin {
 }
 
 impl Plugin {
+    // Whether its call of `kind` in `scope` runs in its live instance, whose memory lasts: with the
+    // `live` capability, all but those of worldgen, which run on workers, and of raw packets.
+    fn keeps_live(self, scope: u32, kind: u32) -> bool {
+        return self.granted & (1u64 << CAP_LIVE) != 0 and scope != SCOPE_WORLDGEN and kind != CALL_KIND_FRAME
+    }
+
     pub fn replay_hash(self) -> String {
         return if self.artifact.kind == Kind.Source { self.cache_entry.copy() } else { self.artifact.hash.copy() }
     }
@@ -3945,7 +3952,7 @@ impl PluginHost {
         var ready = warm
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
         host.settings.replays = host.settings.replays or tape.tape_replays()
-        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL) | (1u64 << FEATURE_MANAGEMENT_RPC)
+        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL) | (1u64 << FEATURE_MANAGEMENT_RPC) | (1u64 << FEATURE_LIVE)
         let (found, unreadable) = discover(host.settings.dir.copy())
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
@@ -5581,10 +5588,11 @@ impl PluginHost {
         return shared
     }
 
-    pub fn call(mut self, i: usize, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, slot: usize = SLOT_BY_KIND, tick_limited: bool = true) -> Outcome {
+    pub fn call(mut self, i: usize, handler: String, scope: u32, asked: Budget, kind: u32, subject: u64, input: List<u8>, slot: usize = SLOT_BY_KIND, tick_limited: bool = true) -> Outcome {
         if i >= self.plugins.len() or not self.calls_run(i) {
             return Outcome { status: none, fault: none, micros: 0 }
         }
+        let budget = if self.plugins[i].keeps_live(scope, kind) { Budget.Live } else { asked }
         self.bindings.plugin = u32.wrap(i)
         self.bindings.terrain_ticket_limit = self.settings.terrain_ticket_limit
         self.bindings.terrain_requests_open = (self.bindings.levels != none or self.bindings.terrain_levels != none) and slot != SLOT_SUGGEST
@@ -5645,7 +5653,7 @@ impl PluginHost {
         self.bindings.batch_mining = none
         self.bindings.restoring = none
         if not tick_limited { _ = self.plugins[i].guard.swap_tick_cutoff(saved_cutoff) }
-        if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
+        if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or kind == CALL_KIND_LIVE or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
             out.output = plugin_output(self.plugins[i])
         }
         if slot == SLOT_BLOCK_POWER and out.fault == none and out.status != none and out.code() >= 0 {
@@ -5765,6 +5773,29 @@ impl PluginHost {
         }
         self.resolve_after_disables(claims)
         return out
+    }
+
+    /// The plugins that keep a live instance and whose calls run (CAL-2676).
+    pub fn live_plugins(self) -> List<u32> {
+        var out = List<u32>()
+        for i in 0..self.plugins.len() {
+            if self.plugins[i].granted & (1u64 << CAP_LIVE) != 0 and self.calls_run(i) { out.push(u32.wrap(i)) }
+        }
+        return out
+    }
+
+    /// What tells the live instance plugin `i` keeps from one before or after it, or none where it
+    /// keeps none or its calls don't run (CAL-2676).
+    pub fn live_epoch(self, i: u32) -> u64? {
+        let p = usize(i)
+        if p >= self.plugins.len() or self.plugins[p].granted & (1u64 << CAP_LIVE) == 0 or not self.calls_run(p) { return none }
+        return some(self.plugins[p].reload_epoch)
+    }
+
+    /// Whether plugin `i`'s live instance still has its memory, which a call that failed frees
+    /// (CAL-2676).
+    pub fn holds_live(self, i: u32) -> bool {
+        return usize(i) < self.plugins.len() and self.plugins[usize(i)].guard.holds_live()
     }
 
     // Whether plugin `i`'s calls run: it's enabled, and so is the account of its terrain pool
@@ -8123,6 +8154,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
     // A service's own time leaves out every service it calls; any other call's, only those that
     // faulted (CAL-1760).
     let clock = if budget == Budget.Service { routed_clock(bindings.service_clock) } else { bindings.service_clock }
+    let live = p.keeps_live(scope, kind)
     return match mut p.backend {
         Backend.Native(lib) => {
             let state = lib.attach(bindings, p.reload_epoch)
@@ -8145,6 +8177,8 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                     let at = lib.call_entry()
                     let frame = if scope == SCOPE_NET and kind == CALL_KIND_FRAME and bindings.net.connection_heap and lib.frame_root != 0 {
                         some(FrameCall { connection: bindings.net.connection, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call })
+                    } else if live and lib.frame_root != 0 {
+                        some(FrameCall { connection: LIVE_ROOT, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call, live: true })
                     } else { none }
                     p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state, frame: frame, service_clock: bindings.service_clock, cap: if bindings.lent { bindings.service_fuel } else { -1 }, own_cap: bindings.lent and bindings.service_own)
                 },

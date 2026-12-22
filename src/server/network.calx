@@ -226,9 +226,10 @@ import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_rep
 import server.i18n.{anti_xray_layers, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
 import server.i18n.{log_plugin_asset_conflict, log_plugin_resource_pack, plugin_invalid_provider_starts}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
+import plugin.abi_v1.{CALL_KIND_LIVE, CtxToken, HostV1, Invocation, LIVE_CALL_ATTACK_BLOCK, LIVE_CALL_ATTACK_ENTITY, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, LIVE_CALL_ITEM_USE, LIVE_CALL_ITEM_USE_ON, LIVE_CALL_LEVEL_TICK, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_CALL_TICK_END, LIVE_CALL_USE_BLOCK, LIVE_CALL_USE_ENTITY, LIVE_SIGNAL_ANALOG, LIVE_SIGNAL_BEST, LIVE_SIGNAL_DIRECT_FROM, LIVE_SIGNAL_DIRECT_TO, LIVE_SIGNAL_FROM, LIVE_UPDATE_CLIENTS, LIVE_UPDATE_COMPARATORS, LIVE_UPDATE_NEIGHBORS, LIVE_UPDATE_NEIGHBORS_EXCEPT, LIVE_UPDATE_ONE, REGISTRY_ITEM, SCOPE_LIVE, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_NOT_FOUND}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
-import world.callbacks.{BLOCK_BREAK, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_USE, BlockAsk, ENTITY_COLLIDE, ENTITY_HURT, ENTITY_INTERACT, ENTITY_PHYSICS, ENTITY_TICK, EntityAsk}
+import world.callbacks.{BLOCK_BREAK, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_USE, BlockAsk, ENTITY_COLLIDE, ENTITY_HURT, ENTITY_INTERACT, ENTITY_PHYSICS, ENTITY_TICK, EntityAsk}
 import world.level_queue.{MAX_GENERATION, PluginBlock, QueueEntry as LevelEntry}
 import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
@@ -290,7 +291,7 @@ import world.vault.{VAULT_ACTIVE, VAULT_EJECTING, VAULT_INACTIVE, VAULT_UNLOCKIN
 import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialConfig, TrialData, TrialFull, WAITING_FOR_PLAYERS, WAITING_FOR_REWARD_EJECTION, empty_spawn, entity_of, full_numbers, names_entity}
 import world.block_entity_updates.{be_after_pre_remove}
 import world.block_rules.{BlockRuleCalls, BlockRules, RuleAction, RuleAsk, RuleCall, RuleSkips}
-import worldgen.signals.{vanilla_strong_of, vanilla_weak_of}
+import worldgen.signals.{best_neighbour_signal, direct_signal, signal, strongly_powered, vanilla_strong_of, vanilla_weak_of}
 import world.currents.{InFluids, apply_impulses, current_impulse, fluids_seen_in, normalize}
 import world.flowing.{FLUID_ROUTED, FLUID_VANILLA, FluidCell, FluidDecision, FluidRules, Liquid, VanillaFluidRules}
 import world.damage.{damage_tag_names, Aim, BYPASSES_COOLDOWN, BYPASSES_INVULNERABILITY, DAMAGES_HELMET, Damage, DamageTypes, IS_FALL, IS_FIRE, IS_FREEZING, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, ShotAim, resists}
@@ -415,7 +416,7 @@ import world.goals.{Bred, GoalSelector, GoalTable, Grazed, PluginGoal, sees as l
 import world.mob.{GOAL_PHASE_START, GoalAnswer, GoalCalls}
 import world.enchanting_table.{bookshelves, enchantable, enchanted_with, table_offers, table_picks}
 import world.anvil.{Anvil, anvil_result, remove_component_named, repairs, valid_name}
-import world.analog_output.{book_pages}
+import world.analog_output.{analog_output, book_pages}
 import world.grindstone.{crafting_enchantments, damageable as stack_damageable, enchantments_type, levels_of, set_component}
 import world.enchanting.{upgrade}
 import world.menu.{can_pick_up, menu_of}
@@ -9411,6 +9412,10 @@ pub struct Network {
     path_host: u64 = 0
     // What this tick's custom block and entity callbacks read, once the first is called (CAL-2160).
     tick_callbacks: CallbackFrame? = none
+    // The plugins whose live instance is up, each with its epoch then, and whether one may start:
+    // from the server's start till its last save (CAL-2676).
+    live_on: Map<u32, u64> = Map<u32, u64>()
+    live_open: bool = false
     /// How many entries a level's queue still had as the tick ended, which a test checks never
     /// happens: each step drains its own (CAL-2160).
     pub queue_left: u64 = 0
@@ -11361,6 +11366,7 @@ impl Network {
         for d in self.all_levels() {
             self.broadcast_changes(d)
         }
+        self.live_save(false)
         // Handed to the saver as one, so it writes them in one go (CAL-909).
         self.stop_plugins(true)
         if let held = self.saving.take() {
@@ -14869,6 +14875,7 @@ impl Network {
     // flush save path (`ServerChunkCache.save(true)` + `PersistentEntitySectionManager.saveAll()`)
     // and syncs all storage to disk before returning (`saved_synced`, CAL-1130, CAL-1418).
     fn save_all(mut self, force: bool, flush: bool) -> bool {
+        self.live_save(false)
         self.note_alloc_activity()
         if flush {
             if let s = mut self.saving { s.begin_flush() }
@@ -17731,6 +17738,7 @@ impl Network {
     }
 
     fn finish_tick(mut self, now: u64) {
+        if self.has_live() { self.live_calls(LIVE_CALL_TICK_END, []) }
         // Every step drains what it queued; any calls left as the tick ends are counted, which a
         // test checks never happens, and made (CAL-2160, D2371).
         for d in 0..self.levels.len() {
@@ -20795,6 +20803,7 @@ impl Network {
         }
         self.make_drops(d)
         self.send_level_events(d)
+        if runs and self.levels[d].empty_time < EMPTY_TICKS { self.live_level_tick(d) }
         // `entityManager.tick` (CAL-148).
         let p_em_0 = self.profiler.clock_ns()
         self.tick_entity_chunks(d)
@@ -34742,11 +34751,21 @@ impl Network {
     // `generation` + 1.
     fn call_back(mut self, d: usize, caller: (u32, u64, u32), bit: u32, rest: List<u8>, cx: i32, cz: i32, generation: u32, allow_draws: bool = true) -> List<u8>? {
         if self.driver.value == none { return none }
-        let frame = self.callback_frame()
         let (plugin, handle, _) = caller
         var input = List<u8>()
         put_u32_le(mut input, bit)
         input.extend(rest)
+        // One that keeps a live instance is called in it, with the server lent to it (CAL-2676).
+        let live = if let dr = self.driver.value { dr.host.live_epoch(plugin) != none } else { false }
+        if live {
+            if not self.live_ready(plugin) { return none }
+            let before = self.levels[d].queue.generation
+            self.levels[d].queue.generation = generation + 1
+            let answered = self.live_call(plugin, CALL_KIND_CALLBACK, handle, input)
+            self.levels[d].queue.generation = before
+            return answered
+        }
+        let frame = self.callback_frame()
         let lent = LentLevel.of(self.levels, d)
         let outer = self.levels[d].queue.generation
         self.levels[d].queue.generation = generation + 1
@@ -34787,6 +34806,8 @@ impl Network {
     fn drain_queue(mut self, d: usize) {
         if d >= self.levels.len() { return }
         if not self.levels[d].queue.waiting() { return }
+        // What a live instance's call queues waits till it ends, but what it takes itself.
+        if self.driver.value == none { return }
         loop {
             let q = self.levels[d].queue.pop() else break
             match q.entry {
@@ -34858,19 +34879,14 @@ impl Network {
     // it answered, as `scheduleTick` schedules one at its normal priority, where the block is
     // still that state as the answer comes.
     fn block_callback(mut self, d: usize, ask: BlockAsk, generation: u32) {
-        if self.levels[d].read_block(ask.x, ask.y, ask.z) != some(ask.state) { return }
         let caller = self.callback_caller(REGISTRY_BLOCK, ask.state) else return
         if caller.2 & ask.bit == 0 { return }
-        let world = self.plugin_world_handle(d)
-        let moved: u32 = if ask.moved { 1 } else { 0 }
-        let rest = if ask.bit == BLOCK_NEIGHBOR {
-            BlockNeighborCall { world: world, x: ask.x, y: ask.y, z: ask.z, state: ask.state, source: entry_handle(REGISTRY_BLOCK, ask.other).raw, moved: moved, orientation: ask.orientation }.encode()
-        } else if ask.bit == BLOCK_PLACE {
-            BlockPlaceCall { world: world, x: ask.x, y: ask.y, z: ask.z, state: ask.state, old: ask.other, moved: moved }.encode()
-        } else {
-            BlockTickCall { world: world, x: ask.x, y: ask.y, z: ask.z, state: ask.state }.encode()
-        }
-        let answer = self.call_back(d, caller, ask.bit, rest, ask.x >> 4, ask.z >> 4, generation) else return
+        // A live instance keeps count of its blocks, so it's told of each that came and went,
+        // whatever's there now (CAL-2676).
+        let live = if let dr = self.driver.value { dr.host.live_epoch(caller.0) != none } else { false }
+        if not live and ask.bit != BLOCK_REMOVE and self.levels[d].read_block(ask.x, ask.y, ask.z) != some(ask.state) { return }
+        let input = self.ask_input(d, ask)
+        let answer = self.call_back(d, caller, ask.bit, input, ask.x >> 4, ask.z >> 4, generation) else return
         let delay = delay_of(answer) else return
         if self.levels[d].read_block(ask.x, ask.y, ask.z) != some(ask.state) { return }
         let shared = self.levels[d].shared_env() else return
@@ -87232,6 +87248,11 @@ impl Network {
         if not run_promoted {
             self.promote_run(d, run)
         }
+        if not self.live_on.is_empty() {
+            for (pos, change) in changes {
+                if change != FullChange.Shown { self.live_chunk_changed(d, pos, change != FullChange.Gone) }
+            }
+        }
         // The entities of each chunk come to tick its entities go to the tick list's end, as
         // `updateChunkStatus` has each start ticking, `startTicking`, after the players there are
         // (CAL-184); the level's entities told which chunks tick theirs, for what moves between
@@ -87365,6 +87386,7 @@ impl Network {
             return
         }
         for pos in self.levels[d].take_full_drops() {
+            self.live_chunk_changed(d, pos, false)
             let k = pos.pack()
             self.track_unpromoted(d, k)
             self.stop_tracking_chunk(d, pos)
@@ -98781,7 +98803,7 @@ impl Network {
             self.any_use_replaced = false
             self.any_use_stack = none
             // A demo that's over uses nothing, `PASS`, `DemoMode.useItemOn` (CAL-507).
-            let consumed = if self.demo_over(mut con) { false } else { self.use_on_block(mut con, hand, x, y, z, face, at_x, at_y, at_z, u.inside) }
+            let consumed = if self.demo_over(mut con) { false } else if self.live_use_block(mut con, LIVE_CALL_USE_BLOCK, hand, face, x, y, z, (at_x, at_y, at_z)) { true } else { self.use_on_block(mut con, hand, x, y, z, face, at_x, at_y, at_z, u.inside) }
             // What it dropped, a full composter's bone meal, is made as it's dropped, before its
             // sound (CAL-160); what the use was heard to do is sent as it's done, before what
             // follows (CAL-142).
@@ -99119,6 +99141,9 @@ impl Network {
             return false
         }
         let used = stack.copy()
+        if let owner = self.item_plugin(stack) {
+            if self.live_use_block(mut con, LIVE_CALL_ITEM_USE_ON, hand, face, x, y, z, (at_x, at_y, at_z), some(owner)) { return true }
+        }
         if self.item_use_on(mut con, hand, stack, placement, can_place) {
             // An item interaction, as every `Item.useOn` that succeeds is, so
             // `applyAfterUseComponentSideEffects` of what it was (CAL-495).
@@ -105199,6 +105224,10 @@ impl Network {
                 self.send_block(mut con, f, x, y, z)
                 return
             }
+            if self.live_use_block(mut con, LIVE_CALL_ATTACK_BLOCK, 0, direction, x, y, z, (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)) {
+                self.send_block(mut con, f, x, y, z)
+                return
+            }
             if con.player.abilities.instabuild {
                 self.destroy_and_ack(mut con, x, y, z)
                 return
@@ -105791,7 +105820,8 @@ impl Network {
             return String("not_harvestable")
         }
         if let items = self.items {
-            if items.component(held.copy(), String("minecraft:tool")) == none or not has_correct_tool(some(held.copy()), i32.wrap(f.template(block)), items) {
+            let (dug, needs) = f.dug_as(block)
+            if items.component(held.copy(), String("minecraft:tool")) == none or not has_correct_tool(some(held.copy()), dug, items, needs) {
                 return String("not_harvestable")
             }
             // Check the ordinary cost without drawing the Unbreaking roll twice.
@@ -106084,7 +106114,8 @@ impl Network {
         if let items = self.items {
             let (boost, fatigue) = dig_effects(con.player.effects)
             let block = f.block(state)
-            return destroy_progress(held, i32.wrap(f.template(block)), items, mut con.player.attributes, con.player.eye_in_water, con.player.on_ground, boost, fatigue, some(f.hardness(block)))
+            let (dug, needs) = f.dug_as(block)
+            return destroy_progress(held, dug, items, mut con.player.attributes, con.player.eye_in_water, con.player.on_ground, boost, fatigue, some(f.hardness(block)), needs)
         }
         return 0.0f32
     }
@@ -106631,7 +106662,8 @@ impl Network {
             if not can_destroy(held, items, instabuild) {
                 return false
             }
-            correct = has_correct_tool(held, i32.wrap(f.template(block)), items)
+            let (dug, needs) = f.dug_as(block)
+            correct = has_correct_tool(held, dug, items, needs)
         }
         if game_master(f, block) and not (instabuild and con.player.level >= GAMEMASTERS) {
             self.levels[d].block_updated(x, y, z)
@@ -108433,6 +108465,7 @@ impl Network {
         if not self.living_ready(d) {
             return true
         }
+        if self.has_live() and self.entity_interact_in_reach(con, d, id) and self.live_use(mut con, LIVE_CALL_ATTACK_ENTITY, 0, some(id)) { return true }
         let es = self.take_entities(d)
         if let part = es.list.dragon_part(id) {
             // An ender dragon's part, `getEntityOrPart` (D608), through which it's hurt, made once
@@ -114591,6 +114624,7 @@ impl Network {
                 return true
             }
         }
+        if self.has_live() and self.entity_interact_in_reach(con, d, p.entity_id) and self.live_use(mut con, LIVE_CALL_USE_ENTITY, hand, some(p.entity_id)) { return true }
         var es = self.take_entities(d)
         var mob = es.list.lend_mob(p.entity_id) else {
             if let knot = es.list.lend_knot(p.entity_id) {
@@ -143912,6 +143946,7 @@ impl Network {
             return
         }
         if self.plugins_listen(EVENT_PLAYER_USE_ITEM) and not self.allow_hand_use(mut con, hand) { return }
+        if self.live_use(mut con, LIVE_CALL_ITEM_USE, hand, none) { return }
         let d = con.player.dim
         let item = stack_item(some(held.copy()))
         // Thrown items keep the stack directly in their entity compound.
@@ -162549,6 +162584,7 @@ impl Network {
         if self.started {
             self.server_lifecycle(EVENT_SERVER_STOPPING)
         }
+        self.live_save(true)
     }
 
     /// `server/started`, as `initServer` ends.
@@ -162557,6 +162593,8 @@ impl Network {
             self.started = true
             self.server_lifecycle(EVENT_SERVER_STARTED)
         }
+        self.live_open = true
+        for p in self.live_plugins() { _ = self.live_ready(p) }
         self.rpc_notify("server/started", none)
     }
 
@@ -167644,4 +167682,561 @@ fn ray_forget(con: mut Connection) {
     con.player.ray_away = false
     con.player.ray_ops.clear()
     con.player.ray_gen = 0
+}
+
+// The server lent to a plugin's live instance while one call of it runs (CAL-2676): the network at
+// `at`, whose driver is out of its box until the call ends, so nothing it does calls a plugin; the
+// plugin's number; the custom registries, which say whose callbacks `live_event` takes; and a
+// result kept until the plugin's buffer fits it. Each function reaches the network by its address
+// for the time it runs and hands it back, as the turns that borrow the driver do.
+struct LentServer {
+    at: u64
+    plugin: u32
+    custom: Shared<PluginRegistries>
+    kept: List<u8>? = none
+}
+
+unsafe fn network_at(addr: u64) -> Box<Network> {
+    let cell: [u64; 1] = [addr]
+    return unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+}
+
+impl HostV1 for LentServer {
+    // `NativeCtx.call_live` checks the call against the plugin's own invocation first.
+    fn invocation(self, ctx: CtxToken) -> Invocation? {
+        return some(Invocation { token: ctx, granted: u64.MAX, features: u64.MAX })
+    }
+
+    fn keep_result(mut self, ctx: CtxToken, data: List<u8>) {
+        self.kept = some(data.copy())
+    }
+
+    fn take_kept(mut self, ctx: CtxToken) -> List<u8>? {
+        return self.kept.take()
+    }
+
+    fn live_event(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        n.value.live_event(self.plugin, self.custom.value, mut out)
+        unsafe { _ = n.into_ptr() }
+        return STATUS_OK
+    }
+
+    fn live_block_get(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, out: mut u32) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        var status = STATUS_STALE_HANDLE
+        if let d = n.value.live_world(world.raw) {
+            status = STATUS_NOT_FOUND
+            if n.value.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) {
+                if let state = n.value.levels[d].read_block(x, y, z) {
+                    out = state
+                    status = STATUS_OK
+                }
+            }
+        }
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_blocks_read(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, out: mut List<u8>) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.live_blocks(world.raw, box, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_block_set(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, state: u32, flags: u32) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.live_set(world.raw, x, y, z, state, flags)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_block_break(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, drop: bool) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.live_break(world.raw, x, y, z, drop)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_block_update(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, what: u32, side: u32, source: u32) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.live_update(world.raw, x, y, z, what, side, source)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_signal(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, what: u32, side: u32) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.live_signal_of(world.raw, x, y, z, what, side)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_signal_set(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, weak: u32, strong: u32, analog: i32) -> i32 {
+        if weak >= 1 << 24 or strong >= 1 << 24 or analog < -1 or analog > 15 { return STATUS_BAD_ARGUMENT }
+        var n = unsafe { network_at(self.at) }
+        var status = STATUS_STALE_HANDLE
+        if let d = n.value.live_world(world.raw) {
+            status = STATUS_NOT_FOUND
+            if n.value.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) {
+                n.value.levels[d].keep_signals(x, y, z, weak, strong, analog)
+                status = STATUS_OK
+            }
+        }
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_tick_schedule(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, delay: u32, priority: i32) -> i32 {
+        if delay > 72000 or priority < -3 or priority > 3 { return STATUS_BAD_ARGUMENT }
+        var n = unsafe { network_at(self.at) }
+        var status = STATUS_STALE_HANDLE
+        if let d = n.value.live_world(world.raw) {
+            status = n.value.live_schedule(d, x, y, z, i32.wrap(delay), priority)
+        }
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_block_entity_read(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, out: mut List<u8>) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        var status = STATUS_STALE_HANDLE
+        if let d = n.value.live_world(world.raw) {
+            status = STATUS_NOT_FOUND
+            if let saved = n.value.levels[d].saved_block_entity(x, y, z) {
+                status = match block_data_order(saved).write_any(mut out) {
+                    ok => STATUS_OK,
+                    err(_) => STATUS_INTERNAL,
+                }
+            }
+        }
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_block_entity_write(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, saved: List<u8>, client: List<u8>, send: bool) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.live_block_entity_put(world.raw, x, y, z, saved, client, send)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_chunk_state(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, chunk_z: i32) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        var status = STATUS_STALE_HANDLE
+        if let d = n.value.live_world(world.raw) {
+            let pos = ChunkPos { x: chunk_x, z: chunk_z }
+            status = 0
+            if n.value.levels[d].full(pos) {
+                status = 1
+                if n.value.levels[d].block_ticking(pos) { status |= 2 }
+                if n.value.levels[d].entity_ticking(pos) { status |= 4 }
+            }
+        }
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+}
+
+// A nameless binary NBT compound a live instance gave, none for no bytes, or the status of what's
+// wrong with it.
+fn live_nbt(bytes: List<u8>) -> JavaHashMap<String, Tag>? ! i32 {
+    if bytes.is_empty() { return none }
+    var at: usize = 0
+    var limit = Accounter.unlimited()
+    let tag = match read_any(bytes, mut at, mut limit) {
+        ok(t) => t,
+        err(_) => fail STATUS_BAD_LAYOUT,
+    }
+    if at != bytes.len() { fail STATUS_BAD_LAYOUT }
+    let Tag.Compound(fields) = tag else fail STATUS_BAD_ARGUMENT
+    return some(fields.copy())
+}
+
+// The signal `live_signal` asks for, of the block at x, y, z and the side `d`.
+fn live_power(f: Facts, level: Level, x: i32, y: i32, z: i32, what: u32, d: i32) -> i32 ! Thrown {
+    if what == LIVE_SIGNAL_BEST { return try best_neighbour_signal(f, level, x, y, z, true) }
+    if what == LIVE_SIGNAL_FROM { return try signal(f, level, x, y, z, d, true) }
+    if what == LIVE_SIGNAL_DIRECT_FROM { return try direct_signal(f, level, x, y, z, d, true) }
+    if what == LIVE_SIGNAL_DIRECT_TO { return try strongly_powered(f, level, x, y, z, true) }
+    let state = level.read_block(x, y, z) else return 0
+    if not f.has_analog_output(f.block(state)) { return 0 }
+    return try analog_output(f, level, state, x, y, z, d)
+}
+
+// A plugin's live instance (CAL-2676): the server's calls of it, and what it does to the server
+// while one runs.
+impl Network {
+    // The world a handle names, without the driver, which is lent while a live call runs.
+    fn live_world(self, raw: u64) -> usize? {
+        for d in 0..self.world.dims.len() {
+            if not self.world.dims[d].inactive and self.plugin_world_handle(d) == raw { return some(d) }
+        }
+        return none
+    }
+
+    // One call of plugin `plugin`'s live instance with the server lent to it: what it answered, or
+    // none where it failed, its calls don't run, or a live call is running already. Everything
+    // else a call of it reads is bound as a callback's is, with no region of its own.
+    fn live_call(mut self, plugin: u32, kind: u32, target: u64, input: List<u8>) -> List<u8>? {
+        if self.driver.value == none { return none }
+        let frame = self.callback_frame()
+        let entities = self.lend_region_entities(frame.worlds.copy(), frame.owners.copy())
+        let at = unsafe { u64(addr_of(mut self).addr()) }
+        var dr = self.driver.value.take() else return none
+        dr.host.bindings.worlds = some(frame.worlds.copy())
+        dr.host.bindings.owners = frame.owners.copy()
+        dr.host.bindings.profiles = some(frame.profiles.copy())
+        dr.host.bindings.online = some(frame.directory.copy())
+        dr.host.bindings.conn_snapshots = some(frame.conn_snapshots.copy())
+        dr.host.bindings.region_entities = some(entities)
+        dr.host.bindings.levels = some(LentLevels.of(self.levels))
+        dr.host.bindings.live = some(LentServer { at: at, plugin: plugin, custom: dr.host.bindings.custom.copy() })
+        let out = dr.host.call(usize(plugin), String("live"), SCOPE_LIVE, PluginBudget.Live, kind, target, input, slot: SLOT_CALLBACK)
+        dr.host.bindings.live = none
+        dr.host.bindings.region_entities = none
+        unbind_mob_ai(mut dr.host)
+        self.driver.value = some(dr)
+        self.queue_plugin_writes()
+        if out.fault != none {
+            _ = self.live_on.remove(plugin)
+            return none
+        }
+        if out.status == none or out.code() < 0 { return none }
+        return some(out.output.copy())
+    }
+
+    // Whether plugin `plugin`'s live instance is up, started first where it's new: as the worlds
+    // open, after a reload, or after a call of it that failed, which lost what it held.
+    fn live_ready(mut self, plugin: u32) -> bool {
+        var found: u64? = none
+        var held = false
+        if let dr = self.driver.value {
+            found = dr.host.live_epoch(plugin)
+            held = dr.host.holds_live(plugin)
+        }
+        let epoch = found else return false
+        if held and self.live_on.get(plugin) == some(epoch) { return true }
+        if not self.live_open { return false }
+        // On already as it starts, so what the start sets off finds it so.
+        self.live_on.insert(plugin, epoch)
+        if self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_START), []) == none {
+            _ = self.live_on.remove(plugin)
+            return false
+        }
+        for d in 0..self.levels.len() {
+            for pos in self.levels[d].told_chunks() {
+                let input = self.live_chunk(d, pos, plugin) else continue
+                _ = self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_CHUNK_LOAD), input)
+            }
+        }
+        return self.live_on.contains(plugin)
+    }
+
+    // Calls every live instance for `call`, those not up yet started first.
+    fn live_calls(mut self, call: u32, input: List<u8>) {
+        for p in self.live_plugins() {
+            if self.live_ready(p) { _ = self.live_call(p, CALL_KIND_LIVE, u64(call), input) }
+        }
+    }
+
+    // Calls the live instances for `call`, which the player of `con` set off, in turn until one
+    // answers that it handled it, with them lent back among the others so the calls find them as
+    // they are now; only plugin `only`'s where that's given.
+    fn live_asks(mut self, con: mut Connection, call: u32, input: List<u8>, only: u32? = none) -> bool {
+        let plugins = self.live_plugins()
+        let lent = self.lend_player(con)
+        self.tick_callbacks = none
+        var handled = false
+        for p in plugins {
+            if handled or (only != none and only != some(p)) or not self.live_ready(p) { continue }
+            let answer = self.live_call(p, CALL_KIND_LIVE, u64(call), input) else continue
+            handled = answered_handled(answer)
+        }
+        self.tick_callbacks = none
+        self.take_lent(mut con, lent)
+        return handled
+    }
+
+    // Whether a live instance handled the use, or for `LIVE_CALL_ATTACK_BLOCK` the first hit, of
+    // the block at x, y, z by the player of `con`, on its `face` at `at`, with what their hand
+    // `hand` holds.
+    fn live_use_block(mut self, con: mut Connection, call: u32, hand: i32, face: i32, x: i32, y: i32, z: i32, at: (f64, f64, f64), only: u32? = none) -> bool {
+        if not self.has_live() { return false }
+        let d = con.player.dim
+        let state = self.levels[d].read_block(x, y, z) else return false
+        var flags: u32 = 0
+        if con.player.shift { flags |= 1 }
+        if held_in(con, hand) != none { flags |= 2 }
+        let input = BlockUseCall { world: self.plugin_world_handle(d), x: x, y: y, z: z, state: state, player: plugin_player(con), hand: u32.wrap(hand), face: u32.wrap(face), flags: flags, hit_x: at.0, hit_y: at.1, hit_z: at.2 }.encode()
+        return self.live_asks(mut con, call, input, only)
+    }
+
+    // Whether a live instance handled the player of `con`'s use of what their hand `hand` holds
+    // in the air, or their use or attack of the entity `id`.
+    fn live_use(mut self, con: mut Connection, call: u32, hand: i32, id: i32?) -> bool {
+        if not self.has_live() { return false }
+        let flags: u32 = if con.player.shift { 2 } else { 0 }
+        let entity = if let i = id { mob_handle(i) } else { 0u64 }
+        let input = EntityInteractCall { entity: entity, world: self.plugin_world_handle(con.player.dim), player: plugin_player(con), hand: u32.wrap(hand), flags: flags, x: 0.0, y: 0.0, z: 0.0 }.encode()
+        return self.live_asks(mut con, call, input)
+    }
+
+    // The plugin whose custom item `stack` is, or none.
+    fn item_plugin(self, stack: Tag) -> u32? {
+        let dr = self.driver.value else return none
+        let entry = dr.host.bindings.custom.value.named(REGISTRY_ITEM, stack_item(some(stack.copy()))) else return none
+        return some(entry.plugin)
+    }
+
+    fn live_plugins(self) -> List<u32> {
+        return if let dr = self.driver.value { dr.host.live_plugins() } else { List<u32>() }
+    }
+
+    // Whether any plugin keeps a live instance.
+    fn has_live(self) -> bool {
+        return not self.live_plugins().is_empty()
+    }
+
+    // The input of `chunk_load` and `chunk_unload` for plugin `plugin`: the world, the chunk and
+    // the plugin's block entities in it; none where it has none there.
+    fn live_chunk(self, d: usize, pos: ChunkPos, plugin: u32) -> List<u8>? {
+        let found = self.levels[d].custom_block_entities_of(pos)
+        if found.is_empty() { return none }
+        var out = List<u8>()
+        put_u64_le(mut out, self.plugin_world_handle(d))
+        put_u32_le(mut out, u32.wrap(pos.x))
+        put_u32_le(mut out, u32.wrap(pos.z))
+        var any = false
+        for (at, state) in found {
+            let caller = self.callback_caller(REGISTRY_BLOCK, state) else continue
+            if caller.0 != plugin { continue }
+            any = true
+            put_u32_le(mut out, u32.wrap(at.x))
+            put_u32_le(mut out, u32.wrap(at.y))
+            put_u32_le(mut out, u32.wrap(at.z))
+            put_u32_le(mut out, state)
+        }
+        return if any { some(out) } else { none }
+    }
+
+    // Tells the live instances that are up the chunk at `pos` of the level `d` is full now, or no
+    // longer: only those with block entities in it.
+    fn live_chunk_changed(mut self, d: usize, pos: ChunkPos, loaded: bool) {
+        if self.live_on.is_empty() or self.driver.value == none { return }
+        for (p, _) in self.live_on.copy() {
+            let input = self.live_chunk(d, pos, p) else continue
+            _ = self.live_call(p, CALL_KIND_LIVE, u64(if loaded { LIVE_CALL_CHUNK_LOAD } else { LIVE_CALL_CHUNK_UNLOAD }), input)
+        }
+    }
+
+    // The live instances' turn in the level `d`, as its block entities have ticked, and what they
+    // left waiting.
+    fn live_level_tick(mut self, d: usize) {
+        if not self.has_live() { return }
+        var input = List<u8>()
+        put_u64_le(mut input, self.plugin_world_handle(d))
+        self.live_calls(LIVE_CALL_LEVEL_TICK, input)
+        self.drain_queue(d)
+    }
+
+    // Has the live instances write what they changed, as everything's about to be saved, for the
+    // last time where the server's stopping.
+    fn live_save(mut self, stopping: bool) {
+        if self.live_on.is_empty() { return }
+        for (p, _) in self.live_on.copy() {
+            _ = self.live_call(p, CALL_KIND_LIVE, u64(if stopping { LIVE_CALL_STOP } else { LIVE_CALL_SAVE }), [])
+        }
+        if stopping {
+            self.live_open = false
+            self.live_on.clear()
+        }
+        self.drain_between()
+    }
+
+    // The oldest callback waiting for a block of plugin `plugin`'s in any level, as `live_event`
+    // gives it: the entry's handle, the callback's bit, then its input. Nothing where none waits.
+    fn live_event(mut self, plugin: u32, custom: PluginRegistries, out: mut List<u8>) {
+        for d in 0..self.levels.len() {
+            if self.levels[d].queue.is_empty() { continue }
+            let taken = self.levels[d].queue.take_callback(|ask| {
+                if let (owner, _, bits) = custom.caller(REGISTRY_BLOCK, ask.state) { owner == plugin and bits & ask.bit != 0 } else { false }
+            })
+            let ask = taken else continue
+            let (_, handle, _) = custom.caller(REGISTRY_BLOCK, ask.state) else continue
+            put_u64_le(mut out, handle)
+            put_u32_le(mut out, ask.bit)
+            out.extend(self.ask_input(d, ask))
+            return
+        }
+    }
+
+    // The input of the block callback `ask` in the level `d`, after its bit.
+    fn ask_input(self, d: usize, ask: BlockAsk) -> List<u8> {
+        let world = self.plugin_world_handle(d)
+        let moved: u32 = if ask.moved { 1 } else { 0 }
+        if ask.bit == BLOCK_NEIGHBOR or ask.bit == BLOCK_SHAPE {
+            return BlockNeighborCall { world: world, x: ask.x, y: ask.y, z: ask.z, state: ask.state, source: entry_handle(REGISTRY_BLOCK, ask.other).raw, moved: moved, orientation: ask.orientation }.encode()
+        }
+        if ask.bit == BLOCK_PLACE or ask.bit == BLOCK_REMOVE {
+            return BlockPlaceCall { world: world, x: ask.x, y: ask.y, z: ask.z, state: ask.state, old: ask.other, moved: moved }.encode()
+        }
+        return BlockTickCall { world: world, x: ask.x, y: ask.y, z: ask.z, state: ask.state }.encode()
+    }
+
+    fn live_blocks(self, world: u64, box: BlockBox, out: mut List<u8>) -> i32 {
+        let d = self.live_world(world) else return STATUS_STALE_HANDLE
+        if box.max_x < box.min_x or box.max_y < box.min_y or box.max_z < box.min_z { return STATUS_BAD_ARGUMENT }
+        let count = (i64(box.max_x) - i64(box.min_x) + 1).saturating_mul(i64(box.max_y) - i64(box.min_y) + 1).saturating_mul(i64(box.max_z) - i64(box.min_z) + 1)
+        if count > 4096 { return STATUS_BAD_ARGUMENT }
+        for cz in (box.min_z >> 4)..=(box.max_z >> 4) {
+            for cx in (box.min_x >> 4)..=(box.max_x >> 4) {
+                if not self.levels[d].full(ChunkPos { x: cx, z: cz }) { return STATUS_NOT_FOUND }
+            }
+        }
+        for y in box.min_y..=box.max_y {
+            for z in box.min_z..=box.max_z {
+                for x in box.min_x..=box.max_x {
+                    put_u32_le(mut out, self.levels[d].read_block(x, y, z) ?? 0)
+                }
+            }
+        }
+        return STATUS_OK
+    }
+
+    // Lends the level `d` what a block set in it may read, as `plugin_set` does, for `live_changed`
+    // to take back.
+    fn live_change(mut self, d: usize) -> (bool, usize?) {
+        self.give_env(d)
+        self.ensure_recipes()
+        self.levels[d].recipes = self.world.recipes.copy()
+        self.refresh_entity_place(d)
+        let lent_maps = self.maps_acquire(d)
+        let previous = self.sequences_at
+        self.sequences_to(d)
+        return (lent_maps, previous)
+    }
+
+    // Takes back what `live_change` lent, then has what the change dropped made, its events sent
+    // and its mobs told.
+    fn live_changed(mut self, d: usize, lent: (bool, usize?)) {
+        self.maps_release(d, lent.0)
+        self.restore_sequences(lent.1)
+        self.heard_now(d)
+    }
+
+    fn live_set(mut self, world: u64, x: i32, y: i32, z: i32, state: u32, flags: u32) -> i32 {
+        let d = self.live_world(world) else return STATUS_STALE_HANDLE
+        if state >= self.levels[d].state_total() or flags >= 1024 { return STATUS_BAD_ARGUMENT }
+        if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return STATUS_NOT_FOUND }
+        let lent = self.live_change(d)
+        let placed = self.write_block(d, x, y, z, state, i32.wrap(flags))
+        self.levels[d].forget_replaced_hopper(x, y, z)
+        self.live_changed(d, lent)
+        return if placed { 1 } else { 0 }
+    }
+
+    fn live_break(mut self, world: u64, x: i32, y: i32, z: i32, drop: bool) -> i32 {
+        let d = self.live_world(world) else return STATUS_STALE_HANDLE
+        if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return STATUS_NOT_FOUND }
+        let lent = self.live_change(d)
+        var gone = false
+        if let shared = self.levels[d].shared_env() {
+            match self.destroy_level_block(d, shared.value, x, y, z, drop) {
+                ok(changed) => gone = changed,
+                err(thrown) => self.levels[d].unimplemented(thrown.message),
+            }
+        }
+        self.levels[d].forget_replaced_hopper(x, y, z)
+        self.live_changed(d, lent)
+        return if gone { 1 } else { 0 }
+    }
+
+    fn live_update(mut self, world: u64, x: i32, y: i32, z: i32, what: u32, side: u32, source: u32) -> i32 {
+        let d = self.live_world(world) else return STATUS_STALE_HANDLE
+        if side > 5 or source >= self.levels[d].state_total() { return STATUS_BAD_ARGUMENT }
+        if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return STATUS_NOT_FOUND }
+        if what == LIVE_UPDATE_CLIENTS {
+            self.levels[d].block_updated(x, y, z)
+            return STATUS_OK
+        }
+        let lent = self.live_change(d)
+        var status = STATUS_OK
+        if let shared = self.levels[d].shared_env() {
+            let Env { facts: f, .. } = shared.value
+            let block = f.block(source)
+            let scope = self.begin_block_navigation(d)
+            if what == LIVE_UPDATE_NEIGHBORS {
+                self.levels[d].update_neighbours(x, y, z, block)
+            } else if what == LIVE_UPDATE_NEIGHBORS_EXCEPT {
+                self.levels[d].update_neighbours_except(x, y, z, block, i32.wrap(side), none, none)
+            } else if what == LIVE_UPDATE_COMPARATORS {
+                match update_output_signal(f, mut self.levels[d], block, x, y, z) {
+                    ok => {},
+                    err(thrown) => self.levels[d].unimplemented(thrown.message),
+                }
+            } else if what == LIVE_UPDATE_ONE {
+                if let state = self.levels[d].read_block(x, y, z) {
+                    self.levels[d].neighbour_update(state, x, y, z, block, BlockPos { x: x, y: y, z: z }, false, none)
+                }
+            } else {
+                status = STATUS_BAD_ARGUMENT
+            }
+            _ = self.end_block_navigation(d, scope)
+        }
+        self.live_changed(d, lent)
+        return status
+    }
+
+    fn live_signal_of(mut self, world: u64, x: i32, y: i32, z: i32, what: u32, side: u32) -> i32 {
+        let d = self.live_world(world) else return STATUS_STALE_HANDLE
+        if side > 5 { return STATUS_BAD_ARGUMENT }
+        if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return STATUS_NOT_FOUND }
+        self.give_env(d)
+        if what > LIVE_SIGNAL_ANALOG { return STATUS_BAD_ARGUMENT }
+        let shared = self.levels[d].shared_env() else return STATUS_NOT_FOUND
+        match live_power(shared.value.facts, self.levels[d], x, y, z, what, i32.wrap(side)) {
+            ok(power) => return power.max(0).min(15),
+            err(thrown) => {
+                self.levels[d].unimplemented(thrown.message)
+                return 0
+            },
+        }
+    }
+
+    fn live_schedule(mut self, d: usize, x: i32, y: i32, z: i32, delay: i32, priority: i32) -> i32 {
+        if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return STATUS_NOT_FOUND }
+        self.give_env(d)
+        let shared = self.levels[d].shared_env() else return STATUS_NOT_FOUND
+        let state = self.levels[d].read_block(x, y, z) else return STATUS_NOT_FOUND
+        self.levels[d].schedule_block_tick(shared.value.facts.block(state), x, y, z, delay, priority)
+        return STATUS_OK
+    }
+
+    fn live_block_entity_put(mut self, world: u64, x: i32, y: i32, z: i32, saved: List<u8>, client: List<u8>, send: bool) -> i32 {
+        let d = self.live_world(world) else return STATUS_STALE_HANDLE
+        let fields = match live_nbt(saved) {
+            ok(f) => f,
+            err(status) => return status,
+        }
+        let shown = match live_nbt(client) {
+            ok(f) => f,
+            err(status) => return status,
+        }
+        self.give_env(d)
+        if self.levels[d].put_custom_block_entity(x, y, z, fields, shown) {
+            if send { self.levels[d].block_updated(x, y, z) }
+            return STATUS_OK
+        }
+        if self.levels[d].saved_block_entity(x, y, z) == none { return STATUS_NOT_FOUND }
+        if let given = fields {
+            match self.data_write(Accessor.Block(d, x, y, z), Tag.Compound(given)) {
+                ok => {},
+                err(_) => return STATUS_BAD_ARGUMENT,
+            }
+        }
+        if send { self.levels[d].block_updated(x, y, z) }
+        return STATUS_OK
+    }
 }

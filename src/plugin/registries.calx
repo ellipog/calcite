@@ -41,7 +41,7 @@ import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import resources.identifier.{Identifier}
 import world.attributes.{attribute_id, attribute_id_str}
 import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
-import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_USE}
+import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_USE}
 import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
 import world.effects.{SPEED, effect_id}
@@ -49,7 +49,7 @@ import world.entity_facts.{entity_template as vanilla_entity_template}
 import world.state_shapes.{StateRow}
 import world.pos.{BlockPos}
 import world.states.{ExtraBlock, StateCodec, counts_past_i32}
-import worldgen.facts.{ExtraBlockFacts, ExtraStateFacts, Facts, extra_state_flags}
+import worldgen.facts.{ExtraBlockFacts, ExtraStateFacts, Facts, IGNORE_ENTITY, IMMOVEABLE, POPPED, PUSH_ONLY, PUSH_PULL, extra_state_flags}
 
 /// How many registries `calcite_v1`'s `Registry` enum has.
 pub const REGISTRY_COUNT: u32 = 25
@@ -62,9 +62,17 @@ const MAX_BLOCK_STATES: u32 = 65536
 /// block whose behavior the world's code gives it; `hardness` and `resistance`; `sound`, a
 /// `minecraft:block_sound_set`; `light` and `opacity`, from 0 to 15; `collision` and `outline`,
 /// lists of boxes `[x0, y0, z0, x1, y1, z1]` in sixteenths; `weak` and `strong`, its redstone
-/// signal toward every side, or `conductor`; `replaceable`, `random_ticks`; `shown`, the vanilla
+/// signal toward every side, or `conductor`; `replaceable`, `random_ticks`; `fluid`, the fluid in
+/// it, and `fluid_level`; `occludes`, `occlusion`, the faces its occlusion shape covers as bits in
+/// `Direction` order, and `shape_occludes`, which are how it hides light and its neighbours;
+/// `skylight`, whether the sky's light falls through it whole; `solid`, `suffocates`, `burns`,
+/// whether lava sets it alight, `air` and `map_color`; `push`, what a piston does to it,
+/// `push_pull`, `push`, `popped`, `immoveable` or `ignore_entity`; `bounce`, how much of a fall it
+/// gives back; `analog`, whether a comparator reads it; `loot_table`; `tool`, whether it only
+/// drops for the right tool, which its own block tags then say, not its template's; `shown`, the vanilla
 /// state a vanilla client is sent in its place; `callbacks`, a list of `neighbor`, `tick`,
-/// `random_tick`, `use`, `break` and `place`; `block_entity`, its block entity type; `item`, its
+/// `random_tick`, `use`, `break`, `place`, `remove` and `shape`; `block_entity`,
+/// its block entity type; `item`, its
 /// block item; and its states, `properties`, `default` and `states`, as `block_states_register`
 /// reads them.
 ///
@@ -78,6 +86,11 @@ pub struct BlockDef {
     pub resistance: f32? = none
     pub sound: String? = none
     pub base: StateSettings = StateSettings()
+    pub push: u32? = none
+    pub bounce: f32? = none
+    pub analog: bool? = none
+    pub loot_table: String? = none
+    pub tool: bool? = none
     pub callbacks: u32 = 0
     pub block_entity: String? = none
     pub item: String? = none
@@ -105,6 +118,20 @@ pub struct StateSettings {
     pub conductor: bool? = none
     pub replaceable: bool? = none
     pub random_ticks: bool? = none
+    /// Its fluid's ID and `level`, as `LiquidBlock` has it: 0 for a source, 1 to 7 for a flow
+    /// that much lower, 8 for a falling one.
+    pub fluid: String? = none
+    pub fluid_level: i32 = 0
+    /// The faces its occlusion shape covers, a bit each in `Direction` order.
+    pub occlusion: i32? = none
+    pub occludes: bool? = none
+    pub shape_occludes: bool? = none
+    pub skylight: bool? = none
+    pub solid: bool? = none
+    pub suffocates: bool? = none
+    pub burns: bool? = none
+    pub air: bool? = none
+    pub map_color: i32? = none
 }
 
 /// A custom item: `max_stack`, from 1 to 99 (default 64), `components`, the components every
@@ -1219,19 +1246,32 @@ impl PluginRegistries {
         return self.resolve(registry, name) != none
     }
 
-    /// The custom block whose state `state` is, with the state's settings, or none for a
-    /// vanilla state.
-    pub fn block_state(self, state: u32) -> (Entry, StateSettings)? {
-        if state < self.vanilla_states {
-            return none
-        }
-        for e in self.entries[usize(REGISTRY_BLOCK)] {
-            let Def.Block(b) = e.def else continue
-            if b.numbered and state >= b.first_state and state < b.first_state + u32.wrap(b.states.len()) {
-                return some((e.copy(), b.states[usize(state - b.first_state)].copy()))
+    // Where among the custom blocks the one of the state `state` is, or none: they're numbered in
+    // the order they were registered, those not numbered yet last.
+    fn block_of_state(self, state: u32) -> usize? {
+        if state < self.vanilla_states { return none }
+        var lo = 0usize
+        var hi = self.entries[usize(REGISTRY_BLOCK)].len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let Def.Block(b) = self.entries[usize(REGISTRY_BLOCK)][mid].def else return none
+            if not b.numbered or state < b.first_state {
+                hi = mid
+            } else if state >= b.first_state + u32.wrap(b.states.len()) {
+                lo = mid + 1
+            } else {
+                return some(mid)
             }
         }
         return none
+    }
+
+    /// The custom block whose state `state` is, with the state's settings, or none for a
+    /// vanilla state.
+    pub fn block_state(self, state: u32) -> (Entry, StateSettings)? {
+        let at = self.block_of_state(state) else return none
+        let Def.Block(b) = self.entries[usize(REGISTRY_BLOCK)][at].def else return none
+        return some((self.entries[usize(REGISTRY_BLOCK)][at].copy(), b.states[usize(state - b.first_state)].copy()))
     }
 
     /// Whom a custom block's or entity type's callbacks call (CAL-2160): the plugin that
@@ -1240,14 +1280,10 @@ impl PluginRegistries {
     /// the callbacks it handles; none for a vanilla one, or one that handles none.
     pub fn caller(self, registry: u32, id: u32) -> (u32, u64, u32)? {
         if registry == REGISTRY_BLOCK {
-            if id < self.vanilla_states { return none }
-            for e in self.entries[usize(REGISTRY_BLOCK)] {
-                let Def.Block(b) = e.def else continue
-                if b.numbered and id >= b.first_state and id < b.first_state + u32.wrap(b.states.len()) {
-                    return if b.callbacks == 0 { none } else { some((e.plugin, entry_handle(REGISTRY_BLOCK, e.id).raw, b.callbacks)) }
-                }
-            }
-            return none
+            let at = self.block_of_state(id) else return none
+            let (plugin, entry) = (self.entries[usize(REGISTRY_BLOCK)][at].plugin, self.entries[usize(REGISTRY_BLOCK)][at].id)
+            let Def.Block(b) = self.entries[usize(REGISTRY_BLOCK)][at].def else return none
+            return if b.callbacks == 0 { none } else { some((plugin, entry_handle(REGISTRY_BLOCK, entry).raw, b.callbacks)) }
         }
         if registry == REGISTRY_BLOCK_ENTITY_TYPE {
             let e = self.entry(registry, id) else return none
@@ -1282,12 +1318,12 @@ impl PluginRegistries {
         return false
     }
 
-    /// Whether any custom block handles neighbor, random tick, or place callbacks, which regional
+    /// Whether any custom block handles callbacks of block changes and random ticks, which regional
     /// weather ticks may trigger.
     pub fn has_weather_block_callbacks(self) -> bool {
         for e in self.entries[usize(REGISTRY_BLOCK)] {
             let Def.Block(b) = e.def else continue
-            if (b.callbacks & (BLOCK_NEIGHBOR | BLOCK_RANDOM_TICK | BLOCK_PLACE)) != 0 { return true }
+            if (b.callbacks & (BLOCK_NEIGHBOR | BLOCK_RANDOM_TICK | BLOCK_PLACE | BLOCK_REMOVE | BLOCK_SHAPE)) != 0 { return true }
         }
         return false
     }
@@ -1365,8 +1401,8 @@ impl PluginRegistries {
             for i in 0..b.states.len() {
                 let s = b.states[i].copy()
                 let template = templates[i]
-                rows.push(StateRow { template: template, collision: s.collision.copy(), outline: s.outline.copy() })
-                flags.push(extra_state_flags(table.flags(template), state_facts(template, s, b.block_entity != none, b.callbacks)))
+                rows.push(StateRow { template: template, collision: s.collision.copy(), outline: s.outline.copy(), map_color: if let c = s.map_color { some(u32.wrap(c)) } else { none } })
+                flags.push(extra_state_flags(table.flags(template), state_facts(template, s, b.block_entity != none, b.callbacks, self.fluid_bits(s))))
                 let blocks = match s.collision {
                     some(boxes) => not boxes.is_empty() and not (s.replaceable ?? false),
                     none => if s.replaceable ?? false { false } else { table.counts_in(OCEAN_FLOOR, template) },
@@ -1386,12 +1422,33 @@ impl PluginRegistries {
             let templates = self.state_templates(codec, b)
             var states = List<ExtraStateFacts>()
             for i in 0..b.states.len() {
-                states.push(state_facts(templates[i], b.states[i], b.block_entity != none, b.callbacks))
+                states.push(state_facts(templates[i], b.states[i], b.block_entity != none, b.callbacks, self.fluid_bits(b.states[i])))
             }
             let block = codec.block_of(template_state(codec, b.template, self.vanilla_states))
-            extra.push(ExtraBlockFacts { template: block, block_entity: b.block_entity.copy(), states: states, hardness: b.hardness, resistance: b.resistance, sound: b.sound.copy(), callbacks: b.callbacks })
+            var waterlogged = false
+            for (name, _) in b.properties {
+                if name == "waterlogged" { waterlogged = true }
+            }
+            extra.push(ExtraBlockFacts { template: block, block_entity: b.block_entity.copy(), states: states, hardness: b.hardness, resistance: b.resistance, sound: b.sound.copy(), callbacks: b.callbacks, push: b.push, analog: b.analog, loot_table: b.loot_table.copy(), waterlogged: waterlogged, bounce: b.bounce, tool: b.tool })
         }
         return facts.with_blocks(codec.copy(), table.copy(), extra)
+    }
+
+    // A state's own fluid as `Facts` packs one, `state_fluids`' bits, or none for its template's.
+    // A fluid that isn't vanilla's or registered is empty.
+    fn fluid_bits(self, s: StateSettings) -> u8? {
+        let name = s.fluid else return none
+        let id = match name {
+            "minecraft:empty" => 0u32,
+            "minecraft:water" => 1,
+            "minecraft:lava" => 2,
+            _ => self.by_name[usize(REGISTRY_FLUID)].get(name) ?? u32.MAX,
+        }
+        if id == 0 or (id == u32.MAX) { return some(0) }
+        let raw = if name.starts_with("minecraft:") { id } else { self.bases[usize(REGISTRY_FLUID)] + id }
+        if raw > 7 { return some(0) }
+        let (amount, source) = if s.fluid_level == 0 { (8, 128u32) } else if s.fluid_level < 8 { (8 - s.fluid_level, 0u32) } else { (8, 0u32) }
+        return some(u8.wrap(source | (raw << 4) | u32.wrap(amount)))
     }
 
     /// The vanilla state each of the custom block `b`'s states takes what it doesn't give itself
@@ -1777,7 +1834,30 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         }
         b.sound = try opt_id(m, "sound")
         b.base = try read_settings(m)
-        b.callbacks = try flags_of(m, "callbacks", ["neighbor", "tick", "random_tick", "use", "break", "place"])
+        if m.contains("push") {
+            let name = try str_key(m, "push")
+            b.push = some(match name {
+                "push_pull" => PUSH_PULL,
+                "push" => PUSH_ONLY,
+                "popped" => POPPED,
+                "immoveable" => IMMOVEABLE,
+                "ignore_entity" => IGNORE_ENTITY,
+                _ => fail "push {name} isn't push_pull, push, popped, immoveable or ignore_entity",
+            })
+        }
+        if m.contains("bounce") {
+            let bounce = try float_or(m, "bounce", 0.0f32)
+            if not (bounce >= 0.0f32 and bounce <= 1.0f32) {
+                fail "bounce {bounce} isn't from 0 to 1"
+            }
+            b.bounce = some(bounce)
+        }
+        if m.contains("analog") {
+            b.analog = some(try bool_or(m, "analog", false))
+        }
+        b.loot_table = try opt_id(m, "loot_table")
+        b.tool = try opt_bool(m, "tool")
+        b.callbacks = try flags_of(m, "callbacks", ["neighbor", "tick", "random_tick", "use", "break", "place", "remove", "shape"])
         b.block_entity = try opt_id(m, "block_entity")
         b.item = try opt_id(m, "item")
         return Def.Block(b)
@@ -2061,7 +2141,7 @@ fn box_bytes(boxes: List<List<f64>>) -> usize {
 }
 
 fn nested_bytes(settings: StateSettings) -> usize {
-    var bytes = optional_bytes(settings.shown)
+    var bytes = optional_bytes(settings.shown) + optional_bytes(settings.fluid)
     if let boxes = settings.collision { bytes += box_bytes(boxes) }
     if let boxes = settings.outline { bytes += box_bytes(boxes) }
     if let weak = settings.weak { bytes += weak.capacity() }
@@ -2270,6 +2350,37 @@ fn merged(base: StateSettings, over: StateSettings) -> StateSettings {
     if over.random_ticks != none {
         out.random_ticks = over.random_ticks
     }
+    if over.fluid != none {
+        out.fluid = over.fluid.copy()
+        out.fluid_level = over.fluid_level
+    }
+    if over.occlusion != none {
+        out.occlusion = over.occlusion
+    }
+    if over.occludes != none {
+        out.occludes = over.occludes
+    }
+    if over.shape_occludes != none {
+        out.shape_occludes = over.shape_occludes
+    }
+    if over.skylight != none {
+        out.skylight = over.skylight
+    }
+    if over.solid != none {
+        out.solid = over.solid
+    }
+    if over.suffocates != none {
+        out.suffocates = over.suffocates
+    }
+    if over.burns != none {
+        out.burns = over.burns
+    }
+    if over.air != none {
+        out.air = over.air
+    }
+    if over.map_color != none {
+        out.map_color = over.map_color
+    }
     return out
 }
 
@@ -2306,7 +2417,39 @@ fn read_settings(m: JavaHashMap<String, Tag>) -> StateSettings ! String {
     if m.contains("random_ticks") {
         s.random_ticks = some(try bool_or(m, "random_ticks", false))
     }
+    if m.contains("fluid") {
+        s.fluid = some(try id_or(m, "fluid", String("minecraft:empty")))
+        s.fluid_level = try level_of(m, "fluid_level")
+    }
+    if m.contains("occlusion") {
+        let faces = try int_or(m, "occlusion", 0)
+        if faces < 0 or faces > 63 {
+            fail "occlusion {faces} isn't from 0 to 63"
+        }
+        s.occlusion = some(faces)
+    }
+    s.occludes = try opt_bool(m, "occludes")
+    s.shape_occludes = try opt_bool(m, "shape_occludes")
+    s.skylight = try opt_bool(m, "skylight")
+    s.solid = try opt_bool(m, "solid")
+    s.suffocates = try opt_bool(m, "suffocates")
+    s.burns = try opt_bool(m, "burns")
+    s.air = try opt_bool(m, "air")
+    if m.contains("map_color") {
+        let color = try int_or(m, "map_color", 0)
+        if color < 0 or color > 63 {
+            fail "map_color {color} isn't from 0 to 63"
+        }
+        s.map_color = some(color)
+    }
     return s
+}
+
+fn opt_bool(m: JavaHashMap<String, Tag>, key: str) -> bool? ! String {
+    if not m.contains(key) {
+        return none
+    }
+    return some(try bool_or(m, key, false))
 }
 
 fn level_of(m: JavaHashMap<String, Tag>, key: str) -> i32 ! String {
@@ -2544,7 +2687,7 @@ fn template_state(codec: StateCodec, name: String, vanilla: u32) -> u32 {
 // The facts a custom state starts from: `template`'s, with its own settings, and a block entity
 // where its block has one. A block whose plugin handles its `random_tick` ticks randomly in each
 // state that doesn't say otherwise (CAL-2160).
-fn state_facts(template: u32, s: StateSettings, block_entity: bool, callbacks: u32) -> ExtraStateFacts {
+fn state_facts(template: u32, s: StateSettings, block_entity: bool, callbacks: u32, fluid: u8?) -> ExtraStateFacts {
     return ExtraStateFacts {
         template: template,
         block_entity: some(block_entity),
@@ -2557,6 +2700,15 @@ fn state_facts(template: u32, s: StateSettings, block_entity: bool, callbacks: u
         outline: s.outline.copy(),
         weak: s.weak.copy(),
         strong: s.strong.copy(),
+        fluid: fluid,
+        occlusion: if let faces = s.occlusion { some(u8.wrap(faces)) } else { none },
+        occludes: s.occludes,
+        shape_occludes: s.shape_occludes,
+        skylight: s.skylight,
+        solid: s.solid,
+        suffocates: s.suffocates,
+        burns: s.burns,
+        air: s.air,
     }
 }
 

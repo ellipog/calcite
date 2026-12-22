@@ -52,6 +52,11 @@ pub const MAX_CONNECTION_HEAPS: usize = 256
 pub const FUEL_PER_MS: i64 = 1000000
 /// A load's or an unload's budget, in milliseconds.
 pub const LOAD_BUDGET_MS: i32 = 5000
+/// How long one call of a live instance may take, on the clock and in fuel: only a call that hangs
+/// runs past it.
+pub const LIVE_BUDGET_MS: i32 = 60000
+/// The `FrameCall.connection` of a plugin's live instance, no connection's handle.
+pub const LIVE_ROOT: u64 = u64.MAX
 /// `plugin-fault-limit`'s default: faults within the window that disable a plugin.
 pub const DEFAULT_FAULT_LIMIT: i32 = 5
 /// `plugin-fault-window-seconds`'s default.
@@ -155,6 +160,9 @@ pub enum Budget {
     /// that would start after it is skipped, its packet going as it was, so however many packets a
     /// tick sends, its hooks add at most a tick budget and one call to the tick.
     Outbound
+    /// A call of a plugin's live instance, or any call of a plugin that keeps one made from the
+    /// server's own steps: `LIVE_BUDGET_MS`, for each call.
+    Live
 }
 
 /// What went wrong in a call.
@@ -831,6 +839,8 @@ pub struct FrameCall {
     pub len: u32
     pub invoke: fn(u64, u64, u32, u64, u32) -> i32
     pub swap: (fn(u64, u64) -> u64)? = none
+    /// Whether it's a call of the plugin's live instance, `LIVE_ROOT`, rather than a connection's.
+    pub live: bool = false
 }
 
 fn swap_root(entry: u64, value: u64) -> u64 {
@@ -896,6 +906,12 @@ enum PrepareConnection {
 }
 
 impl Guard {
+    /// Whether it holds the memory of its plugin's live instance: not before that's first called,
+    /// nor once a call of it failed.
+    pub fn holds_live(self) -> bool {
+        return self.connections.contains(LIVE_ROOT)
+    }
+
     pub fn release_connection(mut self, handle: u64) {
         _ = self.connections.remove(handle)
     }
@@ -1617,6 +1633,7 @@ impl Guard {
             },
             Budget.Worldgen => i64(self.budgets.worldgen_ms),
             Budget.Load => i64(LOAD_BUDGET_MS),
+            Budget.Live => i64(LIVE_BUDGET_MS),
             Budget.Service => i64(self.budgets.tick_ms),
             Budget.Client => {
                 let all = u64.wrap(self.budgets.tick_ms) * 1000000
@@ -1846,12 +1863,13 @@ impl Guard {
         var detach: u64 = 0
         var ran_frame = false
         var reject_reason: String? = none
-        let closing_frame = if let call = frame { ((call.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED) } else { false }
+        let live_call = if let call = frame { call.live } else { false }
+        let closing_frame = if let call = frame { not live_call and ((call.target >> 8) & 0xFFu64) == u64(FRAME_DIRECTION_CLOSED) } else { false }
         let use_connection_heap = if let call = frame { not closing_frame or self.connections.contains(call.connection) } else { false }
         let fuel = if limited { cap } else { ms * FUEL_PER_MS }
         let frame_limit = self.budgets.frame_limit_ms()
         let frame_ms = if frame_limit < 1 { 1i64 } else { i64(frame_limit) }
-        let frame_fuel = frame_ms * FUEL_PER_MS
+        let frame_fuel = if live_call { i64(LIVE_BUDGET_MS) * FUEL_PER_MS } else { frame_ms * FUEL_PER_MS }
         let guest_cpu_start = if trace { unsafe { cx_clock_thread_cpu_ns() } } else { 0u64 }
         let guest_start = if trace { unsafe { cx_clock_ns() } } else { 0u64 }
         if use_connection_heap {
@@ -1940,7 +1958,7 @@ impl Guard {
                 }
             }
         }
-        if ran_frame and (stop != none or closing_frame or (returned ?? 0) < 0) {
+        if ran_frame and (stop != none or closing_frame or (not live_call and (returned ?? 0) < 0)) {
             if let call = frame {
                 self.release_connection(call.connection)
             }

@@ -76,6 +76,8 @@ struct ScopeSpec {
     name: String
     bit: u32
     ctx: String
+    /// The scopes whose functions it may call too, but those of the load phase.
+    includes: List<String> = []
     doc: String = ""
 }
 
@@ -2348,6 +2350,33 @@ fn gen_sdk_abi(sch: Schema) -> String {
     lines.push(String(#"    return result"#))
     lines.push(String(#"}"#))
     lines.push(String(#""#))
+    lines.push(String(#"/// The live instance of a native plugin with the `live` capability: what it keeps between"#))
+    lines.push(String(#"/// calls, until the server stops, a call of it fails or the plugin is reloaded."#))
+    lines.push(String(#"pub interface LiveInstance {"#))
+    lines.push(String(#"    /// One call of the plugin, of any kind, with what `calcite_v1_on_call` was given."#))
+    lines.push(String(#"    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32"#))
+    lines.push(String(#"}"#))
+    lines.push(String(#""#))
+    lines.push(String(#"struct LiveRoot {"#))
+    lines.push(String(#"    instance: dyn LiveInstance"#))
+    lines.push(String(#"}"#))
+    lines.push(String(#""#))
+    lines.push(String(#"/// Has the plugin's live instance take a call, made with `create` on the first. A call the"#))
+    lines.push(String(#"/// server makes outside it, as one of a worldgen provider's, returns `STATUS_INTERNAL`."#))
+    lines.push(String(#"pub fn live_call(ctx: u64, kind: u32, target: u64, input_len: u32, create: fn() -> dyn LiveInstance) -> i32 {"#))
+    lines.push(String(#"    let raw = unsafe { calcite_sdk_frame_root(0) }"#))
+    lines.push(String(#"    if raw == 0 { return STATUS_INTERNAL }"#))
+    lines.push(String(#"    let cell: [u64; 1] = [raw]"#))
+    lines.push(String(#"    var root = if raw == 1 {"#))
+    lines.push(String(#"        Box(LiveRoot { instance: create() })"#))
+    lines.push(String(#"    } else {"#))
+    lines.push(String(#"        unsafe { cell.as_ptr().cast<*LiveRoot>().read().to_box() }"#))
+    lines.push(String(#"    }"#))
+    lines.push(String(#"    let result = root.value.instance.call(ctx, kind, target, input_len)"#))
+    lines.push(String(#"    unsafe { _ = calcite_sdk_frame_root(u64(root.into_ptr().addr())) }"#))
+    lines.push(String(#"    return result"#))
+    lines.push(String(#"}"#))
+    lines.push(String(#""#))
     lines.push(String(#"fn wire_bool(b: bool) -> u32 {"#))
     lines.push(String(#"    return if b { 1 } else { 0 }"#))
     lines.push(String(#"}"#))
@@ -3224,9 +3253,17 @@ fn load(file: String) -> Schema {
         ok(t) => t ?? die("gen_plugin_abi: {file} isn't UTF-8"),
         err(e) => die("gen_plugin_abi: reading {file}: {e}"),
     }
-    let sch = match Schema.from_toml_text(text) {
+    var sch = match Schema.from_toml_text(text) {
         ok(s) => s,
         err(e) => die("gen_plugin_abi: {file}: {e}"),
+    }
+    for s in sch.scope.copy() {
+        for i in 0..sch.function.len() {
+            let given = sch.function[i].scopes.copy()
+            if not sch.function[i].load_only and not given.contains(s.name) and s.includes.any(|name| given.contains(name)) {
+                sch.function[i].scopes.push(s.name.copy())
+            }
+        }
     }
     let errors = validate(sch)
     if not errors.is_empty() {
@@ -3248,6 +3285,8 @@ struct Args {
     schema: String = SCHEMA
     /// The folder the generated paths are under, rather than the repository's root.
     out: String?
+    /// Leave the translated reference as it is, for while a change is being worked on.
+    english_only: bool = false
     /// List the reference translation keys, source fingerprints, and English prose.
     list_reference_prose: bool = false
 }
@@ -3273,7 +3312,7 @@ pub fn main() {
     }
     let calx = find_calx()
     var files = generate(sch)
-    files.extend(localized_docs(sch, repo))
+    if not args.english_only { files.extend(localized_docs(sch, repo)) }
     for i in 0..files.len() {
         if files[i].calx {
             files[i].text = formatted(calx.copy(), files[i].rel.copy(), files[i].text.copy())
@@ -3294,8 +3333,10 @@ pub fn main() {
     }
     var extra: List<String> = []
     var doc_dirs: List<String> = [String(DOCS_DIR)]
-    for locale in DOCS_LOCALES {
-        doc_dirs.push(docs_dir(String(locale)))
+    if not args.english_only {
+        for locale in DOCS_LOCALES {
+            doc_dirs.push(docs_dir(String(locale)))
+        }
     }
     for dir in doc_dirs {
         let docs = path.join(base.copy(), dir.copy())

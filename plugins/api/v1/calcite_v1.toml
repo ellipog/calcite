@@ -12,7 +12,7 @@
 [abi]
 name = "calcite_v1"
 major = 1
-minor = 7
+minor = 8
 import_module = "calcite_v1"
 c_prefix = "calcite_v1_"
 plugin_event_base = 65536
@@ -43,7 +43,7 @@ scope_bits = 4
 flag_bits = 4
 doc = """
 The context token is a `u64` minted by the host for each invocation: the invocation slot in bits \
-0 to 31, its serial in bits 32 to 55, the scope (1 region, 2 global, 3 worldgen, 4 net, 5 storage) in bits \
+0 to 31, its serial in bits 32 to 55, the scope (1 region, 2 global, 3 worldgen, 4 net, 5 storage, 6 live) in bits \
 56 to 59, and flags in bits 60 to 63, where bit 60 marks the load phase. Every function takes it \
 first. A token that doesn't match the exact token the host minted for a live invocation gives \
 `stale_context`.\
@@ -190,6 +190,13 @@ bit = 4
 ctx = "StorageCtx"
 doc = "A pinned provider instance's storage worker. Its store handle is not valid in other invocations."
 
+[[scope]]
+name = "live"
+bit = 5
+ctx = "LiveCtx"
+includes = ["region", "global"]
+doc = "The plugin's live instance, on the server thread, between the server's own steps: a `LiveCall`, or a callback of the plugin's. What it changes in the world changes at once. Needs the `live` capability."
+
 # Features. `has_feature(bit)` says whether this host provides a group of functions; a plugin checks
 # before relying on any feature other than `core`.
 
@@ -252,6 +259,12 @@ doc = "Events one plugin defines and fires, which other plugins subscribe to. Na
 name = "management_rpc"
 bit = 11
 doc = "Methods a plugin adds to the management server's JSON-RPC API."
+
+[[feature]]
+name = "live"
+bit = 12
+since = "1.8"
+doc = "A live instance: memory that lasts between the plugin's calls, other than those for worldgen and raw packets, and functions that read and change the world at once. Native plugins only."
 
 # Capabilities. A plugin requests them in `plugin.toml`. `granted = true` ones are granted on
 # request in either mode; with `require-trusted-plugins=true` the rest need the operator to grant
@@ -413,6 +426,13 @@ bit = 25
 granted = false
 since = "1.6"
 doc = "Allow `try_break_as_player` outside ordinary reach within 16 blocks of the original harvest. Also needs `mine_as_player`. With `require-trusted-plugins=true`, both need explicit grants, even for trusted plugins."
+
+[[capability]]
+name = "live"
+bit = 26
+granted = false
+since = "1.8"
+doc = "Keep memory between calls, and change every world, entity and player at once, on the server thread, with no tick budget."
 
 # Handle kinds. `storable` handles can be kept across ticks, saved in session data and sent in
 # messages (D24, D43); the others are only valid in the invocation that produced them.
@@ -782,6 +802,48 @@ values = [
     { name = "dialog", value = 12, doc = "The player's first valid answer to a virtual dialog, sent only to its owner on the client budget. The target is the virtual object handle. Input is an NBT compound with player (a Long player handle), button (an Int, zero-based) and fields (a compound of untrusted Strings). Its return value is a status, not a packet." },
     { name = "service_undo", value = 13, doc = "An opted-in service invocation was undone. Delivered after the outermost call ends, in the invocation's scope, with the original service handle and input." },
     { name = "frame", value = 14, since = "1.3", doc = "A raw protocol frame on a connection this plugin claimed with `connection_translate`, or its close or login-accepted notice. `target` packs the protocol state (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 serverbound, 1 clientbound, 2 closed, 3 accepted) and wire packet ID (`target >> 16`, or 0 on `closed` and `accepted`). The input (`packet_read` or `invocation_input`) is the packet body without its length or packet ID, empty on `closed`, or the resolved profile NBT on `accepted`. Use `packet_cancel` to drop, `packet_replace` to keep the same packet ID with a new body, `frame_replace` to change both packet ID and body, and `frame_emit` to emit extra frames in either direction (`clientbound` only on `accepted`). On `closed`, the call is read-only. If a `frame` call fails or traps, Calcite fails closed and disconnects the client." },
+    { name = "live", value = 15, since = "1.8", doc = "A call of the plugin's live instance. The target is a `LiveCall` and the input what that call says." },
+]
+
+[[enum]]
+name = "LiveCall"
+doc = "What the server calls a live instance for, beside the calls every plugin gets."
+values = [
+    { name = "start", value = 1, doc = "The worlds are open. It's the first call of the instance, and of a new one after a fault or a reload. No input." },
+    { name = "stop", value = 2, doc = "The server is stopping, before its last save: write what changed. No input." },
+    { name = "level_tick", value = 3, doc = "A world's block entities have ticked. Input: the world's handle as a little-endian `u64`." },
+    { name = "tick_end", value = 4, doc = "Every world has ticked. No input." },
+    { name = "chunk_load", value = 5, doc = "A chunk with block entities of the plugin's is fully loaded. Input: the world's handle as a little-endian `u64`, the chunk's X and Z as little-endian `i32`s, then for each of those block entities its X, Y and Z as little-endian `i32`s and its block state as a little-endian `u32`." },
+    { name = "save", value = 6, doc = "The server is about to save everything and runs on: write what changed. No input." },
+    { name = "chunk_unload", value = 7, doc = "A chunk with block entities of the plugin's is no longer fully loaded: write what changed in it. Input as for `chunk_load`." },
+    { name = "use_block", value = 8, doc = "A player uses a block, any block with anything in hand, before the block and what they hold do anything. Input `BlockUseCall`. Answer 1 if it's handled, or 0." },
+    { name = "item_use_on", value = 9, doc = "A player uses one of the plugin's items on a block that didn't handle it. Input `BlockUseCall`. Answer 1 if it's handled, or 0." },
+    { name = "item_use", value = 10, doc = "A player uses what they hold in the air. Input `EntityInteractCall`, with no entity. Answer 1 if it's handled, or 0." },
+    { name = "use_entity", value = 11, doc = "A player uses an entity, any with anything in hand, before the entity does anything. Input `EntityInteractCall`. Answer 1 if it's handled, or 0." },
+    { name = "attack_block", value = 12, doc = "A player starts to break a block. Input `BlockUseCall`. Answer 1 if it's handled and the block stays, or 0." },
+    { name = "attack_entity", value = 13, doc = "A player attacks an entity. Input `EntityInteractCall`. Answer 1 if it's handled and the entity isn't hurt, or 0." },
+]
+
+[[enum]]
+name = "LiveUpdate"
+doc = "What `live_block_update` tells."
+values = [
+    { name = "neighbors", value = 0, doc = "`updateNeighborsAt`: the six blocks around it." },
+    { name = "neighbors_except", value = 1, doc = "`updateNeighborsAtExceptFromFacing`: the blocks around it but the one on `side`." },
+    { name = "comparators", value = 2, doc = "`updateNeighbourForOutputSignal`: the comparators that read it." },
+    { name = "one", value = 3, doc = "`neighborChanged` for the block itself." },
+    { name = "clients", value = 4, doc = "`sendBlockUpdated`: the block and its block entity are sent again." },
+]
+
+[[enum]]
+name = "LiveSignal"
+doc = "Which redstone signal `live_signal` reads."
+values = [
+    { name = "best", value = 0, doc = "`getBestNeighborSignal`: the strongest signal the blocks around it give it." },
+    { name = "from", value = 1, doc = "`getSignal`: what the block at the position gives a block on its other side from `side`." },
+    { name = "direct_from", value = 2, doc = "`getDirectSignal`, as `from`." },
+    { name = "direct_to", value = 3, doc = "`getDirectSignalTo`: the strongest direct signal the blocks around it give it." },
+    { name = "analog", value = 4, doc = "`getAnalogOutputSignal`: what a comparator on `side` reads from it." },
 ]
 
 [[enum]]
@@ -805,6 +867,8 @@ values = [
     { name = "use", value = 8, doc = "`useWithoutItem` and `useItemOn`: a player used it. Before the template's own. Input `BlockUseCall`." },
     { name = "break", value = 16, doc = "`playerDestroy`: a player broke it. After the template's own. Input `BlockBreakCall`." },
     { name = "place", value = 32, doc = "`onPlace`: it was placed. After the template's own. Input `BlockPlaceCall`." },
+    { name = "remove", value = 64, since = "1.8", doc = "It was replaced by a block that isn't it. Input `BlockPlaceCall`, whose `state` is the state it was and `old` the one there now." },
+    { name = "shape", value = 128, since = "1.8", doc = "`updateShape`: a block beside it changed shape. After the template's own. Input `BlockNeighborCall`, whose `source` is the block there and `orientation` the side it's on: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east." },
 ]
 
 [[enum]]
@@ -1681,6 +1745,11 @@ doc = "Raw packets, the handshake, custom payload channels, configuration tasks,
 name = "rpc"
 title = "Management RPC"
 doc = "Methods a plugin adds to the management server's JSON-RPC API, which its clients call."
+
+[[group]]
+name = "live"
+title = "Live instance"
+doc = "What a plugin's live instance calls. Each function acts at once and sees what the ones before it did. Positions are in any loaded chunk of any world."
 
 # Functions. `ret` is what a non-negative return means: `status` (always 0), `count` or `bool`;
 # a function with a `result` returns its length in bytes for `str`, `bytes` and layouts, and 0
@@ -4886,6 +4955,216 @@ since = "1.7"
 doc = "Returns the live store handle for this storage call, the same one `open` received. A provider can use it instead of keeping the handle between calls."
 params = []
 result = { type = "u64", doc = "The live store handle." }
+
+[[function]]
+id = 249
+name = "live_event"
+group = "live"
+scopes = ["live"]
+feature = "live"
+since = "1.8"
+capability = "live"
+doc = "Takes the oldest callback the plugin's blocks are owed, which its own changes brought about: the target as a little-endian `u64`, then the input. Gives 0 bytes when none waits. Those not taken are called as the call ends."
+params = []
+result = { type = "bytes", doc = "The callback, or nothing." }
+
+[[function]]
+id = 250
+name = "live_block_get"
+group = "live"
+scopes = ["live"]
+feature = "live"
+since = "1.8"
+capability = "live"
+doc = "The block state at a position. Gives `not_found` where its chunk isn't fully loaded, and air's state above or below the world."
+params = [
+    { name = "world", type = "handle:world", doc = "The world." },
+    { name = "x", type = "i32", doc = "X." },
+    { name = "y", type = "i32", doc = "Y." },
+    { name = "z", type = "i32", doc = "Z." },
+]
+result = { type = "u32", doc = "The runtime block-state ID." }
+
+[[function]]
+id = 251
+name = "live_blocks_read"
+group = "live"
+scopes = ["live"]
+feature = "live"
+since = "1.8"
+capability = "live"
+doc = "Every block state in a box of at most 4,096 blocks. Gives `not_found` where a chunk of it isn't fully loaded."
+params = [
+    { name = "world", type = "handle:world", doc = "The world." },
+    { name = "box", type = "layout:BlockBox", doc = "The box." },
+]
+result = { type = "bytes", doc = "One little-endian `u32` state per block, in Y, then Z, then X order." }
+
+[[function]]
+id = 252
+name = "live_block_set"
+group = "live"
+scopes = ["live"]
+feature = "live"
+since = "1.8"
+capability = "live"
+ret = "bool"
+doc = "Sets the block state at a position as vanilla's `setBlock` does with `flags`. The callbacks it brings about for the plugin's own blocks wait in `live_event`."
+params = [
+    { name = "world", type = "handle:world", doc = "The world." },
+    { name = "x", type = "i32", doc = "X." },
+    { name = "y", type = "i32", doc = "Y." },
+    { name = "z", type = "i32", doc = "Z." },
+    { name = "state", type = "u32", doc = "The runtime block-state ID." },
+    { name = "flags", type = "enum:BlockUpdate", doc = "How it's applied." },
+]
+
+[[function]]
+id = 253
+name = "live_block_break"
+group = "live"
+scopes = ["live"]
+feature = "live"
+since = "1.8"
+capability = "live"
+ret = "bool"
+doc = "Breaks the block at a position as vanilla's `destroyBlock` does, with its particles and sound."
+params = [
+    { name = "world", type = "handle:world", doc = "The world." },
+    { name = "x", type = "i32", doc = "X." },
+    { name = "y", type = "i32", doc = "Y." },
+    { name = "z", type = "i32", doc = "Z." },
+    { name = "drop", type = "bool", doc = "Whether it drops what breaking it without a tool gives." },
+]
+
+[[function]]
+id = 254
+name = "live_block_update"
+group = "live"
+scopes = ["live"]
+feature = "live"
+since = "1.8"
+capability = "live"
+doc = "Tells the blocks around a position, or clients, that it changed."
+params = [
+    { name = "world", type = "handle:world", doc = "The world." },
+    { name = "x", type = "i32", doc = "X." },
+    { name = "y", type = "i32", doc = "Y." },
+    { name = "z", type = "i32", doc = "Z." },
+    { name = "what", type = "enum:LiveUpdate", doc = "Who's told." },
+    { name = "side", type = "u32", doc = "The side `what` says: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east." },
+    { name = "source", type = "u32", doc = "The block state whose block changed." },
+]
+
+[[function]]
+id = 255
+name = "live_signal"
+group = "live"
+scopes = ["live"]
+feature = "live"
+since = "1.8"
+capability = "live"
+ret = "count"
+returns = "The signal."
+doc = "A redstone signal at a position, 0 to 15."
+params = [
+    { name = "world", type = "handle:world", doc = "The world." },
+    { name = "x", type = "i32", doc = "X." },
+    { name = "y", type = "i32", doc = "Y." },
+    { name = "z", type = "i32", doc = "Z." },
+    { name = "what", type = "enum:LiveSignal", doc = "Which signal." },
+    { name = "side", type = "u32", doc = "The side `what` says: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east." },
+]
+
+[[function]]
+id = 256
+name = "live_signal_set"
+group = "live"
+scopes = ["live"]
+feature = "live"
+since = "1.8"
+capability = "live"
+doc = "Sets the redstone signals a block of the plugin's gives from now on, in place of its state's, until the block goes. Update the blocks around it afterwards."
+params = [
+    { name = "world", type = "handle:world", doc = "The world." },
+    { name = "x", type = "i32", doc = "X." },
+    { name = "y", type = "i32", doc = "Y." },
+    { name = "z", type = "i32", doc = "Z." },
+    { name = "weak", type = "u32", doc = "`getSignal` for each side, 4 bits each, from side 0 in the lowest." },
+    { name = "strong", type = "u32", doc = "`getDirectSignal` for each side, in the same way." },
+    { name = "analog", type = "i32", doc = "What comparators read from it, 0 to 15, or -1 for nothing." },
+]
+
+[[function]]
+id = 257
+name = "live_tick_schedule"
+group = "live"
+scopes = ["live"]
+feature = "live"
+since = "1.8"
+capability = "live"
+doc = "Schedules a tick for the block at a position, as `scheduleTick` does. One already waiting there for that block stays as it is."
+params = [
+    { name = "world", type = "handle:world", doc = "The world." },
+    { name = "x", type = "i32", doc = "X." },
+    { name = "y", type = "i32", doc = "Y." },
+    { name = "z", type = "i32", doc = "Z." },
+    { name = "delay", type = "u32", doc = "In how many ticks." },
+    { name = "priority", type = "i32", doc = "Its priority, -3 to 3, the lowest first. 0 is normal." },
+]
+
+[[function]]
+id = 258
+name = "live_block_entity_read"
+group = "live"
+scopes = ["live"]
+feature = "live"
+since = "1.8"
+capability = "live"
+doc = "The saved data of the block entity at a position. Gives `not_found` where there's none."
+params = [
+    { name = "world", type = "handle:world", doc = "The world." },
+    { name = "x", type = "i32", doc = "X." },
+    { name = "y", type = "i32", doc = "Y." },
+    { name = "z", type = "i32", doc = "Z." },
+]
+result = { type = "bytes", doc = "A nameless binary NBT compound." }
+
+[[function]]
+id = 259
+name = "live_block_entity_write"
+group = "live"
+scopes = ["live"]
+feature = "live"
+since = "1.8"
+capability = "live"
+doc = "Sets the data of the block entity at a position. Its type and place stay as they are. For a block entity of the plugin's, `client` is what clients get, now and with the chunk; for any other, vanilla decides."
+params = [
+    { name = "world", type = "handle:world", doc = "The world." },
+    { name = "x", type = "i32", doc = "X." },
+    { name = "y", type = "i32", doc = "Y." },
+    { name = "z", type = "i32", doc = "Z." },
+    { name = "saved", type = "bytes", doc = "What's saved, a nameless binary NBT compound, or nothing to leave that as it is." },
+    { name = "client", type = "bytes", doc = "What clients get, a nameless binary NBT compound, or nothing to leave that as it is." },
+    { name = "send", type = "bool", doc = "Whether the players who see the chunk are sent it now." },
+]
+
+[[function]]
+id = 260
+name = "live_chunk_state"
+group = "live"
+scopes = ["live"]
+feature = "live"
+since = "1.8"
+capability = "live"
+ret = "count"
+returns = "The bits."
+doc = "How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick."
+params = [
+    { name = "world", type = "handle:world", doc = "The world." },
+    { name = "chunk_x", type = "i32", doc = "The chunk's X." },
+    { name = "chunk_z", type = "i32", doc = "The chunk's Z." },
+]
 
 # Events. A handler gets its fields as an NBT compound keyed by field name (read with
 # `invocation_input`) and changes `mutable` ones with `event_set_field`. Field types map to NBT as:

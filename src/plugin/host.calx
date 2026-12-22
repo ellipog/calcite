@@ -30,7 +30,7 @@ import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BRE
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, check_call, dispatch, event_info, fn_info, status_name}
-import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
+import plugin.abi_v1.{CAP_AUTH, CAP_LIVE, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.abi_v1.{PROVIDER_TRADES}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
@@ -49,7 +49,7 @@ import plugin.abi_v1.{PROVIDER_PATHFINDING, PROVIDER_PATHFINDING_OP_FIND_PATH}
 import plugin.pathfinding.{PATH_OPS, path_answer_valid, vanilla_path}
 import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_TERRAIN}
-import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, FN_HAS_FEATURE, PLUGIN_EVENT_BASE}
+import plugin.abi_v1.{FEATURE_LIVE, FEATURE_PLUGIN_EVENTS, FN_LIVE_EVENT, FN_HAS_FEATURE, PLUGIN_EVENT_BASE}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable}
@@ -110,6 +110,9 @@ pub const LOG_LINES: usize = 128
 // list capacity, an entry and allocator headers.
 pub const EFFECT_BYTES: usize = 8 * 1048576
 const EFFECT_OVERHEAD: usize = 256
+/// What a call of a plugin with the `live` capability can use in their place. Its live calls
+/// change the world at once, and it may register a whole mod's blocks and items as it loads.
+pub const LIVE_EFFECT_BYTES: usize = 512 * 1048576
 
 /// A plugin's memory as a native plugin has it: the process's own, read and written in place.
 /// Nothing can check a native pointer, so only a null pointer with bytes, or a range that wraps
@@ -1727,6 +1730,8 @@ pub struct Bindings {
     /// callbacks' read them, while the server that bound them is in the middle of the tick on its
     /// own thread (CAL-2200).
     pub levels: dyn LentWorlds? = none
+    /// The server itself, in a call of a plugin's live instance (CAL-2676).
+    pub live: dyn HostV1? = none
     pub terrain_levels: dyn LentWorlds? = none
     pub terrain_requests_open: bool = false
     pub terrain_ticket_limit: usize = DEFAULT_TERRAIN_TICKETS
@@ -1922,6 +1927,7 @@ pub struct CoreState {
     // Host-owned until collect_effects takes the box, including on failure.
     effects: u64 = 0
     effect_left: usize = 0
+    effect_budget: usize = 0
     // The token of the invocation running now, or 0 between calls.
     live: u64 = 0
     serial: u32 = 0
@@ -2040,7 +2046,7 @@ impl CoreState {
 
     /// Starts an invocation in `scope`, with the load flag if `load`, handed `input`: the token
     /// the plugin's call is given. Called outside the plugin's heap, before its call.
-    pub fn begin(mut self, scope: u32, load: bool, input: List<u8>) -> CtxToken {
+    pub fn begin(mut self, scope: u32, load: bool, input: List<u8>, wide: bool = false) -> CtxToken {
         self.serial = (self.serial + 1) & 0xffffff
         if self.serial == 0 {
             self.serial = 1
@@ -2048,8 +2054,10 @@ impl CoreState {
         let token = CtxToken.make(scope, load, self.serial, 0)
         self.live = token.raw
         if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
-        self.scratch_left = EFFECT_BYTES
-        self.effect_left = EFFECT_BYTES
+        let budget = if wide { LIVE_EFFECT_BYTES } else { EFFECT_BYTES }
+        self.scratch_left = budget
+        self.effect_left = budget
+        self.effect_budget = budget
         if not self.input.is_empty() { self.input.clear() }
         if not input.is_empty() { self.input.extend(input) }
         if not self.out.is_empty() { self.out.clear() }
@@ -2327,7 +2335,7 @@ pub fn collect_effects(addr: u64, keep: bool) -> Effects {
         if keep { result = e.value.copy() }
         else { result.reload_registration_rejected = e.value.reload_registration_rejected }
     }
-    if keep { result.reserved = EFFECT_BYTES - s.value.effect_left }
+    if keep { result.reserved = s.value.effect_budget - s.value.effect_left }
     unsafe { _ = s.into_ptr() }
     return result
 }
@@ -8052,11 +8060,34 @@ impl NativeCtx {
         return over
     }
 
+    // Runs a function of the live scope, which the server that lent itself answers.
+    fn call_live(mut self, id: u32, ctx: CtxToken, args: List<u64>) -> i32 {
+        let now = self.host.invocation(ctx) else return STATUS_STALE_CONTEXT
+        let checked = check_call(id, ctx, now)
+        if checked != STATUS_OK { return checked }
+        var s = unsafe { state_at(self.state) }
+        var status = STATUS_WRONG_PHASE
+        var kept: List<u8>? = none
+        if let b = mut s.value.bindings {
+            if let live = mut b.live {
+                status = dispatch(mut live, mut self.mem, id, ctx, args)
+                kept = live.take_kept(ctx)
+            }
+        }
+        unsafe {
+            _ = s.into_ptr()
+        }
+        if let bytes = kept { self.host.keep_result(ctx, bytes) }
+        return status
+    }
+
     fn call(mut self, id: u32, ctx: CtxToken, args: List<u64>) -> i32 {
         let status = if id == FN_LOG and args.len() == 3 and self.over_log_budget(args[2]) {
             let now = self.host.invocation(ctx) else return STATUS_STALE_CONTEXT
             let checked = check_call(id, ctx, now)
             if checked == STATUS_OK { STATUS_BUDGET_EXCEEDED } else { checked }
+        } else if id >= FN_LIVE_EVENT and fn_live(id) {
+            self.call_live(id, ctx, args)
         } else {
             dispatch(mut self.host, mut self.mem, id, ctx, args)
         }
@@ -8072,6 +8103,11 @@ impl NativeCtx {
         }
         return status
     }
+}
+
+fn fn_live(id: u32) -> bool {
+    let info = fn_info(id) else return false
+    return info.feature == FEATURE_LIVE
 }
 
 /// Runs ABI function `id` for the plugin whose `NativeCtx` is at the address `host`, with `ctx`
@@ -8108,6 +8144,8 @@ pub struct HostBox {
     state: Box<CoreState>
     at: u64
     host_features: u64
+    // Whether its calls get `LIVE_EFFECT_BYTES`.
+    wide: bool
 }
 
 impl HostBox {
@@ -8165,7 +8203,7 @@ impl HostBox {
             let core = CoreHost { granted: granted, features: features, state: state_addr }
             let cp = Box(NativeCtx { host: core, mem: NativeMemory {}, state: state_addr }).into_ptr()
             let at = u64(cp.addr())
-            return HostBox { ctx: cp.to_box(), state: state, at: at, host_features: features }
+            return HostBox { ctx: cp.to_box(), state: state, at: at, host_features: features, wide: granted & (1u64 << u64(CAP_LIVE)) != 0 }
         }
     }
 
@@ -8189,7 +8227,7 @@ impl HostBox {
 
     /// Starts an invocation, as `CoreState.begin` does.
     pub fn begin(mut self, scope: u32, load: bool, input: List<u8>) -> CtxToken {
-        return self.state.value.begin(scope, load, input)
+        return self.state.value.begin(scope, load, input, self.wide)
     }
 
     /// Slot zero belongs to the persistent host. Scratch hosts share one
@@ -8212,7 +8250,7 @@ impl HostBox {
 
     /// The token for the plugin's load, in the global scope.
     pub fn begin_load(mut self) -> CtxToken {
-        return self.state.value.begin(SCOPE_GLOBAL, true, [])
+        return self.state.value.begin(SCOPE_GLOBAL, true, [], self.wide)
     }
 
     /// Ends the invocation.

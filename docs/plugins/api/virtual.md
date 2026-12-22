@@ -15,7 +15,7 @@ Creates a packet-only object, shown to no one yet. Returns `not_found` for a wor
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 110 | 1.0 | region, global | `virtual` | `virtual` | version-resilient |
+| 110 | 1.0 | region, global, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_virtual_create(uint64_t ctx, uint32_t kind, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -34,7 +34,7 @@ Changes a packet-only object, resending it to the players who see it. Fields lef
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 111 | 1.0 | region, global | `virtual` | `virtual` | version-resilient |
+| 111 | 1.0 | region, global, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_virtual_update(uint64_t ctx, uint64_t object, const uint8_t* spec_ptr, size_t spec_len);
@@ -53,7 +53,7 @@ Shows a packet-only object to a player. Showing it again does nothing. Returns `
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 112 | 1.0 | region | `virtual` | `virtual` | version-resilient |
+| 112 | 1.0 | region, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_virtual_show(uint64_t ctx, uint64_t object, uint64_t player);
@@ -72,7 +72,7 @@ Hides a packet-only object from a player.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 113 | 1.0 | region | `virtual` | `virtual` | version-resilient |
+| 113 | 1.0 | region, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_virtual_hide(uint64_t ctx, uint64_t object, uint64_t player);
@@ -91,7 +91,7 @@ Destroys a packet-only object, removing it from every player who sees it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 114 | 1.0 | region, global | `virtual` | `virtual` | version-resilient |
+| 114 | 1.0 | region, global, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);

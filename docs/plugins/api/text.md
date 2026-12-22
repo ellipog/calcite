@@ -15,7 +15,7 @@ Parses MiniMessage-style markup into a text component: colors, styles, click and
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 23 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
+| 23 | 1.0 | region, global, worldgen, net, storage, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_text_parse(uint64_t ctx, const uint8_t* markup_ptr, size_t markup_len, uint8_t* out_ptr, size_t out_cap);
@@ -33,7 +33,7 @@ A text component's plain text, with translatable parts in English.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 24 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
+| 24 | 1.0 | region, global, worldgen, net, storage, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_text_plain(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);

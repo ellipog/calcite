@@ -5,10 +5,10 @@
 module worldgen.facts
 
 import random.source.{position_seed}
-import world.callbacks.{BLOCK_NEIGHBOR}
+import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_SHAPE}
 import registry.registry.{Registry}
 import world.block_facts.{COLLISION_EMPTY, COLLISION_FACE_SHIFT, COLLISION_FULL_BLOCK, COLLISION_TOP_ANY, FLUID_SOURCE, IGNITED_BY_LAVA, LIQUID, REDSTONE_CONDUCTOR, REPLACEABLE, SOLID, STURDY_CENTER_SHIFT, STURDY_FULL_SHIFT, STURDY_RIGID_SHIFT, analog_classes, block_classes, block_entity_blocks, direct_signal_classes, has_analog_classes, own_signal_classes, signal_classes, signal_source_classes, block_entity_names, block_instruments, class_names, instrument_names, instruments_above, wall_cover, own_suffocation, class_parents, dynamic_shape_blocks, fire_odds, flammable_blocks, outline_differs, liquid_containers, neighbour_classes, place_classes, place_on_classes, poi_states, precipitation_classes, push_reactions, toggle_sound_blocks, toggle_sounds_off, toggle_sounds_on, button_tick_blocks, button_ticks, plate_weight_blocks, plate_weights, unbreakable_blocks, random_tick_classes, removal_classes, shape_classes, small_stack_items, small_stack_sizes, tick_classes, state_facts, state_fluids, state_mirrors_front_back, state_mirrors_left_right, state_occlusion, state_turns, survive_classes, waterloggable_blocks}
-import world.block_flags.{AIR, BLOCK_ENTITY, COLLISION_TOP_FULL, LARGE_COLLISION, LIGHT_DAMPENING_SHIFT, LIGHT_EMISSION_SHIFT, OFFSET, RANDOMLY_TICKING, SOLID_RENDER, state_flags}
+import world.block_flags.{AIR, BLOCK_ENTITY, CAN_OCCLUDE, COLLISION_TOP_FULL, FLUID, FLUID_RANDOMLY_TICKING, LARGE_COLLISION, LIGHT_DAMPENING_SHIFT, LIGHT_EMISSION_SHIFT, OFFSET, PROPAGATES_SKYLIGHT_DOWN, RANDOMLY_TICKING, SHAPE_FOR_LIGHT_OCCLUSION, SOLID_RENDER, state_flags}
 import world.chunk.{BlockStates}
 import world.block_facts.{block_sound_set_keys, destroy_speeds, explosion_resistances, loot_table_blocks, loot_table_names, state_place_sounds, xp_range_blocks}
 import world.state_shapes.{ShapeTable}
@@ -559,6 +559,8 @@ struct Tables {
     // block's `neighbor` callback does (CAL-2160). One row, so the fast neighbour updates read
     // no more than the class did.
     plain_neighbours: List<bool>
+    // Whether each block's shape updates may be skipped, in the same way.
+    plain_shapes: List<bool>
     places: List<u32>
     removals: List<u32>
     ticks: List<u32>
@@ -648,6 +650,10 @@ struct Tables {
     brushable_class: u32
     exp_flags: List<u16>
     loot_tables: List<String?>
+    /// What custom blocks give back of a fall, where it's their own.
+    bounces: Map<u32, f32> = Map<u32, f32>()
+    /// Whether custom blocks that say so need the right tool.
+    own_tools: Map<u32, bool> = Map<u32, bool>()
     wire_power_of: List<u8>
     wire_mask_of: List<u8>
     wire_power_prop: Prop?
@@ -1192,6 +1198,15 @@ pub struct ExtraBlockFacts {
     pub states: List<ExtraStateFacts>
     /// The callbacks its plugin handles for it, `world.callbacks`'s bits (CAL-2160).
     pub callbacks: u32 = 0
+    /// What a piston does to it, whether a comparator reads it, its loot table, whether it's a
+    /// `SimpleWaterloggedBlock`, and how much of a fall it gives back.
+    pub push: u32? = none
+    pub analog: bool? = none
+    pub loot_table: String? = none
+    pub waterlogged: bool = false
+    pub bounce: f32? = none
+    /// Whether it needs the right tool to drop, its own tags saying which that is.
+    pub tool: bool? = none
 }
 
 /// One of a custom block's states: the vanilla state whose flags, facts, fluid, occlusion and
@@ -1212,6 +1227,17 @@ pub struct ExtraStateFacts {
     /// Its weak and strong signal toward each direction, 6 each in `Direction` order.
     pub weak: List<u8>? = none
     pub strong: List<u8>? = none
+    /// Its fluid, packed as `state_fluids` packs one.
+    pub fluid: u8? = none
+    /// The faces its occlusion shape covers, a bit each.
+    pub occlusion: u8? = none
+    pub occludes: bool? = none
+    pub shape_occludes: bool? = none
+    pub skylight: bool? = none
+    pub solid: bool? = none
+    pub suffocates: bool? = none
+    pub burns: bool? = none
+    pub air: bool? = none
 }
 
 impl Facts {
@@ -1399,6 +1425,10 @@ impl Facts {
             }
         }
         let neighbours = neighbour_classes()
+        var plain_shapes = List<bool>()
+        for class in shape_classes() {
+            plain_shapes.push(class == plain_class)
+        }
         var plain_neighbours = List<bool>()
         for class in neighbours {
             plain_neighbours.push(class == plain_class)
@@ -2080,6 +2110,7 @@ impl Facts {
                 shapes: shape_arr,
                 neighbours: neighbours,
                 plain_neighbours: plain_neighbours,
+                plain_shapes: plain_shapes,
                 places: place_classes(),
                 removals: removal_classes(),
                 ticks: tick_classes(),
@@ -2242,6 +2273,7 @@ impl Facts {
             t.shapes.push(t.shapes[from])
             t.neighbours.push(t.neighbours[from])
             t.plain_neighbours.push(t.plain_neighbours[from] and b.callbacks & BLOCK_NEIGHBOR == 0)
+            t.plain_shapes.push(t.plain_shapes[from] and b.callbacks & BLOCK_SHAPE == 0)
             t.lid_blocks.push(t.lid_blocks[from])
             t.places.push(t.places[from])
             t.removals.push(t.removals[from])
@@ -2256,14 +2288,20 @@ impl Facts {
             t.block_fast_bits.push(t.block_fast_bits[from])
             t.signal_kinds.push(t.signal_kinds[from])
             t.analogs.push(t.analogs[from])
-            t.push_reactions.push(t.push_reactions[from])
+            t.push_reactions.push(b.push ?? t.push_reactions[from])
             t.ignite.push(t.ignite[from])
             t.burn.push(t.burn[from])
             t.instruments.push(t.instruments[from])
             t.multiface_has_faces.push(0)
             t.multiface_slot.push(0xFFFF)
             t.exp_flags.push(t.exp_flags[from])
-            t.loot_tables.push(t.loot_tables[from].copy())
+            t.loot_tables.push(if b.loot_table != none { b.loot_table.copy() } else { t.loot_tables[from].copy() })
+            if let needs = b.tool {
+                t.own_tools.insert(count, needs)
+            }
+            if let bounce = b.bounce {
+                t.bounces.insert(count, bounce)
+            }
             if let be = b.block_entity {
                 var kind: u32? = none
                 for i in 0..t.entity_names.len() {
@@ -2298,7 +2336,9 @@ impl Facts {
                 if outline_full != (bits & COLLISION_FULL_BLOCK != 0) {
                     t.outline_flipped.insert(state)
                 }
-                if let own_rule = self.t.value.own_suffocation.get(s.template) {
+                if let own_rule = s.suffocates {
+                    t.own_suffocation.insert(state, own_rule)
+                } else if let own_rule = self.t.value.own_suffocation.get(s.template) {
                     t.own_suffocation.insert(state, own_rule)
                 }
                 t.movement.append(s.template, s.collision, mut shape_ids)
@@ -2317,8 +2357,8 @@ impl Facts {
                         t.wall_covers.insert(state, mask)
                     }
                 }
-                t.fluids.push(t.fluids[at])
-                t.occlusion.push(t.occlusion[at])
+                t.fluids.push(s.fluid ?? t.fluids[at])
+                t.occlusion.push(s.occlusion ?? t.occlusion[at])
                 t.turns.push(0)
                 t.mirrors_left_right.push(0)
                 t.mirrors_front_back.push(0)
@@ -2351,8 +2391,18 @@ impl Facts {
             }
         }
         t.analog_blocks = widened_like(t.analog_blocks, extra, self.block_count, count)
+        for i in 0..extra.len() {
+            if extra[i].analog == some(true) {
+                t.analog_blocks.add(self.block_count + u32.wrap(i))
+            }
+        }
         t.flammable = widened_like(t.flammable, extra, self.block_count, count)
         t.waterlogged_blocks = widened_like(t.waterlogged_blocks, extra, self.block_count, count)
+        for i in 0..extra.len() {
+            if extra[i].waterlogged {
+                t.waterlogged_blocks.add(self.block_count + u32.wrap(i))
+            }
+        }
         t.containers = widened_like(t.containers, extra, self.block_count, count)
         t.dynamic = widened_like(t.dynamic, extra, self.block_count, count)
         t.is_multiface = t.is_multiface.widened(count)
@@ -2366,6 +2416,20 @@ impl Facts {
         out.tags = Shared(next_tags)
         out.t = Shared(t)
         return out
+    }
+
+    /// The block whose tags say which tools dig `block`, and whether it needs the right one where
+    /// it's a custom block that says so: itself then, else its template.
+    pub fn dug_as(self, block: u32) -> (i32, bool?) {
+        if let needs = self.t.value.own_tools.get(block) {
+            return (i32.wrap(block), some(needs))
+        }
+        return (i32.wrap(self.template(block)), none)
+    }
+
+    /// How much of a fall a custom block with a bounce of its own gives back.
+    pub fn bounce(self, block: u32) -> f32? {
+        return self.t.value.bounces.get(block)
     }
 
     /// The vanilla row for sparse tables, including loot exceptions and tool rules.
@@ -3348,7 +3412,12 @@ impl Facts {
     }
 
     pub fn is_plain_shape(self, block: u32) -> bool {
-        return self.t.value.shapes[usize(block)] == self.t.value.plain_class
+        return self.t.value.plain_shapes[usize(block)]
+    }
+
+    /// Whether all its shape updates do is schedule its water, so a dry one's may be skipped.
+    pub fn is_water_shape(self, block: u32) -> bool {
+        return self.shape_kind(block) == SHAPE_WATERLOGGED_ONLY and self.block_callbacks(block) & BLOCK_SHAPE == 0
     }
 
     pub fn is_falling_shape(self, block: u32) -> bool {
@@ -4342,7 +4411,29 @@ pub fn extra_state_flags(template: u32, s: ExtraStateFacts) -> u32 {
             }
         }
     }
+    if let fluid = s.fluid {
+        f = with_flag(f & ~FLUID_RANDOMLY_TICKING, FLUID, fluid != 0)
+    }
+    if let occludes = s.occludes {
+        f = with_flag(f, CAN_OCCLUDE, occludes)
+    }
+    if let faces = s.occlusion {
+        f = with_flag(f, SOLID_RENDER, faces == 63 and f & CAN_OCCLUDE != 0)
+    }
+    if let shaped = s.shape_occludes {
+        f = with_flag(f, SHAPE_FOR_LIGHT_OCCLUSION, shaped)
+    }
+    if let falls = s.skylight {
+        f = with_flag(f, PROPAGATES_SKYLIGHT_DOWN, falls)
+    }
+    if let air = s.air {
+        f = with_flag(f, AIR, air)
+    }
     return f
+}
+
+fn with_flag(flags: u32, bit: u32, on: bool) -> u32 {
+    return if on { flags | bit } else { flags & ~bit }
 }
 
 fn full_shape(boxes: List<List<f64>>) -> bool {
@@ -4363,6 +4454,12 @@ fn full_shape(boxes: List<List<f64>>) -> bool {
 // reach a block's height. A face is sturdy as `isFaceSturdy` has it of a shape on sixteenths:
 // `FULL` where the face is covered, `CENTER` its middle 4 by 4, and `RIGID` its ring 2 wide.
 fn extra_facts(template: u32, s: ExtraStateFacts) -> u32 {
+    let f = shape_facts(template, s)
+    let solid = if let own_rule = s.solid { with_flag(f, SOLID, own_rule) } else { f }
+    return if let burns = s.burns { with_flag(solid, IGNITED_BY_LAVA, burns) } else { solid }
+}
+
+fn shape_facts(template: u32, s: ExtraStateFacts) -> u32 {
     var f = template
     if let r = s.replaceable {
         f = if r { f | REPLACEABLE } else { f & ~REPLACEABLE }

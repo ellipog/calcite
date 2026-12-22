@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 7u
-#define CALCITE_V1_ABI_VERSION 0x10007u
-#define CALCITE_V1_FN_COUNT 249u
+#define CALCITE_V1_ABI_MINOR 8u
+#define CALCITE_V1_ABI_VERSION 0x10008u
+#define CALCITE_V1_FN_COUNT 261u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -106,6 +106,7 @@ extern "C" {
 #define CALCITE_V1_SCOPE_WORLDGEN 3u
 #define CALCITE_V1_SCOPE_NET 4u
 #define CALCITE_V1_SCOPE_STORAGE 5u
+#define CALCITE_V1_SCOPE_LIVE 6u
 
 #define CALCITE_V1_FEATURE_CORE 0u
 #define CALCITE_V1_FEATURE_WORLDGEN 1u
@@ -119,6 +120,7 @@ extern "C" {
 #define CALCITE_V1_FEATURE_SERVICES 9u
 #define CALCITE_V1_FEATURE_PLUGIN_EVENTS 10u
 #define CALCITE_V1_FEATURE_MANAGEMENT_RPC 11u
+#define CALCITE_V1_FEATURE_LIVE 12u
 
 #define CALCITE_V1_CAP_EVENTS 0u
 #define CALCITE_V1_CAP_COMMANDS 1u
@@ -146,6 +148,7 @@ extern "C" {
 #define CALCITE_V1_CAP_ACTION_AUDIT 23u
 #define CALCITE_V1_CAP_UDP_LISTEN 24u
 #define CALCITE_V1_CAP_MINE_FROM_ORIGIN 25u
+#define CALCITE_V1_CAP_LIVE 26u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -295,6 +298,30 @@ extern "C" {
 #define CALCITE_V1_CALL_KIND_DIALOG 12u
 #define CALCITE_V1_CALL_KIND_SERVICE_UNDO 13u
 #define CALCITE_V1_CALL_KIND_FRAME 14u
+#define CALCITE_V1_CALL_KIND_LIVE 15u
+#define CALCITE_V1_LIVE_CALL_START 1u
+#define CALCITE_V1_LIVE_CALL_STOP 2u
+#define CALCITE_V1_LIVE_CALL_LEVEL_TICK 3u
+#define CALCITE_V1_LIVE_CALL_TICK_END 4u
+#define CALCITE_V1_LIVE_CALL_CHUNK_LOAD 5u
+#define CALCITE_V1_LIVE_CALL_SAVE 6u
+#define CALCITE_V1_LIVE_CALL_CHUNK_UNLOAD 7u
+#define CALCITE_V1_LIVE_CALL_USE_BLOCK 8u
+#define CALCITE_V1_LIVE_CALL_ITEM_USE_ON 9u
+#define CALCITE_V1_LIVE_CALL_ITEM_USE 10u
+#define CALCITE_V1_LIVE_CALL_USE_ENTITY 11u
+#define CALCITE_V1_LIVE_CALL_ATTACK_BLOCK 12u
+#define CALCITE_V1_LIVE_CALL_ATTACK_ENTITY 13u
+#define CALCITE_V1_LIVE_UPDATE_NEIGHBORS 0u
+#define CALCITE_V1_LIVE_UPDATE_NEIGHBORS_EXCEPT 1u
+#define CALCITE_V1_LIVE_UPDATE_COMPARATORS 2u
+#define CALCITE_V1_LIVE_UPDATE_ONE 3u
+#define CALCITE_V1_LIVE_UPDATE_CLIENTS 4u
+#define CALCITE_V1_LIVE_SIGNAL_BEST 0u
+#define CALCITE_V1_LIVE_SIGNAL_FROM 1u
+#define CALCITE_V1_LIVE_SIGNAL_DIRECT_FROM 2u
+#define CALCITE_V1_LIVE_SIGNAL_DIRECT_TO 3u
+#define CALCITE_V1_LIVE_SIGNAL_ANALOG 4u
 #define CALCITE_V1_TRANSLATE_FLAG_OWN_LOGIN 1u
 #define CALCITE_V1_TRANSLATE_FLAG_CONNECTION_HEAP 2u
 #define CALCITE_V1_TRANSLATE_FLAG_NOTIFY_ACCEPTED 4u
@@ -305,6 +332,8 @@ extern "C" {
 #define CALCITE_V1_BLOCK_CALLBACK_USE 8u
 #define CALCITE_V1_BLOCK_CALLBACK_BREAK 16u
 #define CALCITE_V1_BLOCK_CALLBACK_PLACE 32u
+#define CALCITE_V1_BLOCK_CALLBACK_REMOVE 64u
+#define CALCITE_V1_BLOCK_CALLBACK_SHAPE 128u
 #define CALCITE_V1_ENTITY_CALLBACK_TICK 1u
 #define CALCITE_V1_ENTITY_CALLBACK_PHYSICS 2u
 #define CALCITE_V1_ENTITY_CALLBACK_COLLIDE 4u
@@ -1414,6 +1443,18 @@ typedef struct CalciteHostV1 {
     int32_t (*player_item_lore)(void* host, uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
     int32_t (*player_equipment_effects)(void* host, uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
     int32_t (*storage_current_handle)(void* host, uint64_t ctx, uint64_t* out);
+    int32_t (*live_event)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_block_get)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+    int32_t (*live_blocks_read)(void* host, uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_block_set)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t flags);
+    int32_t (*live_block_break)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t drop);
+    int32_t (*live_block_update)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side, uint32_t source);
+    int32_t (*live_signal)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side);
+    int32_t (*live_signal_set)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t weak, uint32_t strong, int32_t analog);
+    int32_t (*live_tick_schedule)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t delay, int32_t priority);
+    int32_t (*live_block_entity_read)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_block_entity_write)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
+    int32_t (*live_chunk_state)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2520,6 +2561,50 @@ CALCITE_V1_IMPORT("player_equipment_effects") int32_t calcite_v1_player_equipmen
  * can use it instead of keeping the handle between calls. (ID 248)
  */
 CALCITE_V1_IMPORT("storage_current_handle") int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out);
+/* Takes the oldest callback the plugin's blocks are owed, which its own changes brought about: the
+ * target as a little-endian `u64`, then the input. Gives 0 bytes when none waits. Those not taken
+ * are called as the call ends. (ID 249)
+ */
+CALCITE_V1_IMPORT("live_event") int32_t calcite_v1_live_event(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* The block state at a position. Gives `not_found` where its chunk isn't fully loaded, and air's
+ * state above or below the world. (ID 250)
+ */
+CALCITE_V1_IMPORT("live_block_get") int32_t calcite_v1_live_block_get(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+/* Every block state in a box of at most 4,096 blocks. Gives `not_found` where a chunk of it isn't
+ * fully loaded. (ID 251)
+ */
+CALCITE_V1_IMPORT("live_blocks_read") int32_t calcite_v1_live_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
+/* Sets the block state at a position as vanilla's `setBlock` does with `flags`. The callbacks it
+ * brings about for the plugin's own blocks wait in `live_event`. (ID 252)
+ */
+CALCITE_V1_IMPORT("live_block_set") int32_t calcite_v1_live_block_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t flags);
+/* Breaks the block at a position as vanilla's `destroyBlock` does, with its particles and sound.
+ * (ID 253)
+ */
+CALCITE_V1_IMPORT("live_block_break") int32_t calcite_v1_live_block_break(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t drop);
+/* Tells the blocks around a position, or clients, that it changed. (ID 254) */
+CALCITE_V1_IMPORT("live_block_update") int32_t calcite_v1_live_block_update(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side, uint32_t source);
+/* A redstone signal at a position, 0 to 15. (ID 255) */
+CALCITE_V1_IMPORT("live_signal") int32_t calcite_v1_live_signal(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side);
+/* Sets the redstone signals a block of the plugin's gives from now on, in place of its state's,
+ * until the block goes. Update the blocks around it afterwards. (ID 256)
+ */
+CALCITE_V1_IMPORT("live_signal_set") int32_t calcite_v1_live_signal_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t weak, uint32_t strong, int32_t analog);
+/* Schedules a tick for the block at a position, as `scheduleTick` does. One already waiting there
+ * for that block stays as it is. (ID 257)
+ */
+CALCITE_V1_IMPORT("live_tick_schedule") int32_t calcite_v1_live_tick_schedule(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t delay, int32_t priority);
+/* The saved data of the block entity at a position. Gives `not_found` where there's none. (ID 258) */
+CALCITE_V1_IMPORT("live_block_entity_read") int32_t calcite_v1_live_block_entity_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+/* Sets the data of the block entity at a position. Its type and place stay as they are. For a
+ * block entity of the plugin's, `client` is what clients get, now and with the chunk; for any
+ * other, vanilla decides. (ID 259)
+ */
+CALCITE_V1_IMPORT("live_block_entity_write") int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
+/* How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick. (ID
+ * 260)
+ */
+CALCITE_V1_IMPORT("live_chunk_state") int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

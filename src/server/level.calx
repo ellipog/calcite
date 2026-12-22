@@ -92,11 +92,11 @@ import world.be_components.{no_lock}
 import world.portal.{PortalLevel}
 import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
 import world.blocks.{STATE_COUNT}
-import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_TICK, BlockAsk, NO_ORIENTATION}
+import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BlockAsk, NO_ORIENTATION}
 import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.registries.{Def as PluginDef, PluginRegistries}
 import world.block_entity_ticks.{PLUGIN_TICKER}
-import world.block_entity_updates.{custom_update_tag}
+import world.block_entity_updates.{CLIENT_DATA, custom_update_tag}
 import world.level_queue.{LevelQueue, QueueEntry}
 import server.rays.{Reach as RayReach, Terrain as RayTerrain, TerrainView as RayTerrainView}
 import server.ray_work.{ColumnNow, ColumnWords}
@@ -197,7 +197,7 @@ import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
 import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium, read_end_gateway, read_end_podium}
-import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_LIQUID, EXP_MOVING_PISTON, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_WIRE, SHAPE_WATERLOGGED_ONLY, SIGNAL_COMPARATOR, SIGNAL_FROM_WORLD, TICK_FALLING, VIB_FLAG_OCCLUDES, horizontal, opposite, step_x, step_y, step_z}
+import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_LIQUID, EXP_MOVING_PISTON, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_WIRE, SIGNAL_COMPARATOR, SIGNAL_FROM_WORLD, TICK_FALLING, VIB_FLAG_OCCLUDES, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, RegistryGenTables, TemplatePlacement, TerrainHook, Worker, setup_data}
 import worldgen.terrain_tape.{ReplayTerrain, TerrainTape}
 import worldgen.density.{data_json}
@@ -3265,6 +3265,10 @@ pub struct WeatherReadiness {
 
 pub struct Level {
     pub custom_block_entities: Shared<PluginRegistries>? = none
+    /// The signals plugins' live instances set for their blocks, by packed position, until each
+    /// goes: weak and strong toward each side, 4 bits each from side 0, and what comparators read,
+    /// -1 for nothing.
+    kept_signals: Map<i64, (u32, u32, i32)> = Map<i64, (u32, u32, i32)>()
     pub straw_leave_default: bool = false
     pub straw_leave_biomes: List<bool?> = List<bool?>()
     terrain_trial: (Shared<Owners>, TerrainLoan)? = none
@@ -19048,6 +19052,7 @@ impl Level {
                 return
             },
         }
+        if state >= STATE_COUNT { self.ask_block(f, BLOCK_SHAPE, state, x, y, z, f.block(neighbour), false, orientation: u32.wrap(d)) }
         match self.update_or_destroy_with_notice(e, state, made, x, y, z, flags, limit, notify) {
             ok => {},
             err(t) => self.report(t.message),
@@ -19308,7 +19313,7 @@ impl Level {
                 }
                 if let ns = ns_opt {
                     let b = f.block(ns)
-                    if not f.is_plain_shape(b) and not (skip_wire and b == wire) and not (f.shape_kind(b) == SHAPE_WATERLOGGED_ONLY and not f.state_waterlogged(ns)) {
+                    if not f.is_plain_shape(b) and not (skip_wire and b == wire) and not (f.is_water_shape(b) and not f.state_waterlogged(ns)) {
                         if self.update_count == 0 {
                             same_chunk = false
                         }
@@ -19443,7 +19448,7 @@ impl Level {
                         }
                         if let ns = ns_opt {
                             let nb = f.block(ns)
-                            if not f.is_plain_shape(nb) and not (skip_wire and nb == wire) and not (f.shape_kind(nb) == SHAPE_WATERLOGGED_ONLY and not f.state_waterlogged(ns)) {
+                            if not f.is_plain_shape(nb) and not (skip_wire and nb == wire) and not (f.is_water_shape(nb) and not f.state_waterlogged(ns)) {
                                 if fast_fall_shape and f.is_falling_shape(nb) and f.block_callbacks(nb) == 0 {
                                     let nt = self.new_tick(nb, nx, ny, nz, if nb == f.ids.dragon_egg { 5 } else { 2 }, 0)
                                     let nk = pack_chunk(nx >> 4, nz >> 4)
@@ -27281,6 +27286,10 @@ impl Level {
         }
         let moved = flags & UPDATE_MOVE_BY_PISTON != 0
         var hooks_ran = false
+        if old >= STATE_COUNT and old_block != block {
+            if not self.kept_signals.is_empty() { _ = self.kept_signals.remove(BlockPos { x: x, y: y, z: z }.pack()) }
+            self.ask_block(f, BLOCK_REMOVE, old, x, y, z, state, moved)
+        }
         if old_block != block and f.has_block_entity(old) and not keeps_block_entity(f, old, state) {
             self.remove_block_entity(k, BlockPos { x: x, y: y, z: z }, flags & UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS == 0, old)
             hooks_ran = true
@@ -36079,6 +36088,74 @@ fn in_valid_across(x: i32, z: i32) -> bool {
 }
 
 impl Level {
+    /// Sets the custom block entity at x, y, z as its plugin's live instance says: what it saves,
+    /// `saved`, in place of all but its ID and place, and what clients get of it, `client`, kept
+    /// beside that under `CLIENT_DATA`. With none for either, that stays as it is. Whether there's
+    /// a custom one there.
+    pub fn put_custom_block_entity(mut self, x: i32, y: i32, z: i32, saved: JavaHashMap<String, Tag>?, client: JavaHashMap<String, Tag>?) -> bool {
+        let shared = self.shared_env() else return false
+        let f = shared.value.facts.copy()
+        let state = self.block_state(x, y, z) else return false
+        if not f.has_block_entity(state) { return false }
+        let kind = f.block_entity_kind(f.block(state)) else return false
+        if self.custom_block_entity_id(kind) == none { return false }
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let pos = BlockPos { x: x, y: y, z: z }
+        self.ensure_block_entity(f, k, pos, state)
+        if let Tag.Compound(tags) = mut self.columns.block_entities[k].find(pos) {
+            if let fields = saved {
+                var next = JavaHashMap<String, Tag>()
+                for key in ["id", "x", "y", "z", CLIENT_DATA] {
+                    if let kept = tags.find(key) { next.insert(String(key), kept.copy()) }
+                }
+                for (key, value) in fields {
+                    if not next.contains(key) { next.insert(key.copy(), value.copy()) }
+                }
+                tags = next
+            }
+            if let fields = client { tags.insert(String(CLIENT_DATA), Tag.Compound(fields.copy())) }
+        } else {
+            return false
+        }
+        self.touched(k)
+        return true
+    }
+
+    /// The custom block entities of the chunk at `pos`, each with where it is and its block's state
+    /// (CAL-2676).
+    pub fn custom_block_entities_of(self, pos: ChunkPos) -> List<(BlockPos, u32)> {
+        var out = List<(BlockPos, u32)>()
+        if self.custom_block_entities == none { return out }
+        for (at, tag) in self.block_entities_of(pos.pack()) {
+            let kind = kind_of(tag) else continue
+            if self.custom_block_entity_id(kind) == none { continue }
+            let state = self.block_state(at.x, at.y, at.z) else continue
+            out.push((at, state))
+        }
+        return out
+    }
+
+    /// The chunks told full to the entities, `take_full_changes`, in the order of their places
+    /// (CAL-2676).
+    pub fn told_chunks(self) -> List<ChunkPos> {
+        var keys = List<i64>()
+        for k in self.full_told { keys.push(k) }
+        for k in self.full_hidden { keys.push(k) }
+        keys.sort()
+        return keys.map(|k| unpacked(k))
+    }
+
+    /// Sets the signals the custom block at x, y, z gives, as `kept_signals` keeps them, until it
+    /// goes.
+    pub fn keep_signals(mut self, x: i32, y: i32, z: i32, weak: u32, strong: u32, analog: i32) {
+        self.kept_signals.insert(BlockPos { x: x, y: y, z: z }.pack(), (weak, strong, analog))
+    }
+
+    /// Whether the chunk at `pos` is in range for its blocks to tick, `shouldTickBlocksAt`.
+    pub fn block_ticking(self, pos: ChunkPos) -> bool {
+        return self.dm.in_block_ticking_range(pos.pack())
+    }
+
     /// Like `BlockLevel.source_of`, but matching `EntityReference.getEntity` /
     /// `ServerLevel.getEntity`: returns an empty `EventSource` for a removed player so
     /// `Projectile.getOwner()` and damage-cause lookups never leak removed players into new game
@@ -36844,6 +36921,10 @@ impl Level {
         }
         let moved = flags & UPDATE_MOVE_BY_PISTON != 0
         var hooks_ran = false
+        if old >= STATE_COUNT and old_block != block {
+            if not self.kept_signals.is_empty() { _ = self.kept_signals.remove(BlockPos { x: x, y: y, z: z }.pack()) }
+            self.ask_block(f, BLOCK_REMOVE, old, x, y, z, state, moved)
+        }
         // The block entity of the block replaced goes, unless the block set keeps it, what it holds
         // dropping first unless `UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS` (CAL-115).
         if old_block != block and f.has_block_entity(old) and not keeps_block_entity(f, old, state) {
@@ -36941,7 +37022,19 @@ impl Level {
 // their chunks are full; its ticks, each due in the delay vanilla gives it; and its light.
 impl BlockAccess for Level {
     fn has_power_rule(self) -> bool {
-        return self.power_claimed
+        return self.power_claimed or not self.kept_signals.is_empty()
+    }
+
+    fn kept_power(self, x: i32, y: i32, z: i32, d: i32, direct: bool) -> i32? {
+        if self.kept_signals.is_empty() { return none }
+        let (weak, strong, _) = self.kept_signals.get(BlockPos { x: x, y: y, z: z }.pack()) else return none
+        return some(i32.wrap(((if direct { strong } else { weak }) >> (u32.wrap(d) * 4)) & 15))
+    }
+
+    fn kept_analog(self, x: i32, y: i32, z: i32) -> i32? {
+        if self.kept_signals.is_empty() { return none }
+        let (_, _, analog) = self.kept_signals.get(BlockPos { x: x, y: y, z: z }.pack()) else return none
+        return if analog < 0 { none } else { some(analog) }
     }
 
     fn block_rules(self) -> BlockRules? {

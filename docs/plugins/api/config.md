@@ -15,7 +15,7 @@ The plugin's config as of this tick. A reload takes effect at the barrier.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 88 | 1.0 | region, global, net | none | `core` | version-resilient |
+| 88 | 1.0 | region, global, net, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_config_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

@@ -15,7 +15,7 @@ Reads a stored record. The host owns the bytes, so they move with their owner ac
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 85 | 1.0 | region, global | `persistence` | `core` | version-resilient |
+| 85 | 1.0 | region, global, live | `persistence` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_read(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -36,7 +36,7 @@ Writes a stored record, saved with the world's autosave and journaled in the res
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 86 | 1.0 | region, global | `persistence` | `core` | version-resilient |
+| 86 | 1.0 | region, global, live | `persistence` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_write(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -58,7 +58,7 @@ Removes a stored record.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 87 | 1.0 | region, global | `persistence` | `core` | version-resilient |
+| 87 | 1.0 | region, global, live | `persistence` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_remove(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len);
@@ -79,7 +79,7 @@ Reads the calling plugin's saved player record without requiring a live player. 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 178 | 1.0 | global | `persistence` | `core` | version-resilient |
+| 178 | 1.0 | global, live | `persistence` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_data_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -98,7 +98,7 @@ Writes the calling plugin's saved player record, even for a UUID that has never 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 179 | 1.0 | global | `persistence` | `core` | version-resilient |
+| 179 | 1.0 | global, live | `persistence` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_data_write(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
