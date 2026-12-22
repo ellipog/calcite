@@ -41,7 +41,7 @@ import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import resources.identifier.{Identifier}
 import world.attributes.{attribute_id, attribute_id_str}
 import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
-import world.callbacks.{BLOCK_CALLBACK_NAMES, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_USE}
+import world.callbacks.{BLOCK_CALLBACK_NAMES, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_USE, ITEM_CALLBACK_NAMES}
 import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
 import world.effects.{SPEED, effect_id}
@@ -160,12 +160,18 @@ pub struct StateSettings {
 /// stack of it has unless it says otherwise, `block`, the block it places, `base`, the vanilla
 /// item a vanilla client is shown in its place, and `creative`, whether a creative client's stack
 /// can make it (default true).
+/// `use_duration`, how many ticks a use of it lasts, its `getUseDuration`; `crafting_remainder`, the
+/// item one of it leaves as it's used up, its `getCraftingRemainder`; and `callbacks`, a list of
+/// `ITEM_CALLBACK_NAMES` (CAL-2676).
 pub struct ItemDef {
     pub max_stack: i32 = 64
     pub components: Tag? = none
     pub block: String? = none
     pub base: String? = none
     pub creative: bool = true
+    pub use_duration: i32? = none
+    pub crafting_remainder: String? = none
+    pub callbacks: u32 = 0
 }
 
 /// A custom block entity type: `blocks`, the blocks it can be at; `ticks`, whether it ticks; and
@@ -653,6 +659,8 @@ pub struct PluginRegistries {
     // Whether a custom item's defaults may widen a mob's reach mid-tick, `far_defaults`, set as
     // it's added, as no entry is changed or taken out but by a restart (CAL-2588).
     far_items: bool = false
+    // The callbacks any custom item has, a bit each, so nothing's looked up where none has one.
+    item_callbacks: u32 = 0
 }
 
 impl PluginRegistries {
@@ -820,6 +828,9 @@ impl PluginRegistries {
                             if not item.creative {
                                 ext.uncreative.push(e.name.copy())
                             }
+                        }
+                        if let left = item.crafting_remainder {
+                            ext.remainders.insert(e.name.copy(), left.copy())
                         }
                     },
                     Def.Component(part) => {
@@ -1205,6 +1216,7 @@ impl PluginRegistries {
             if far_defaults(i) {
                 self.far_items = true
             }
+            self.item_callbacks |= i.callbacks
         }
         let index = u32.wrap(self.entries[usize(registry)].len())
         let runtime = self.bases[usize(registry)] + index
@@ -1337,6 +1349,11 @@ impl PluginRegistries {
             let Def.BlockEntity(be) = e.def else return none
             return if be.ticks { some((e.plugin, entry_handle(registry, id).raw, BLOCK_CALLBACK_TICK)) } else { none }
         }
+        if registry == REGISTRY_ITEM {
+            let e = self.entry(registry, id) else return none
+            let Def.Item(i) = e.def else return none
+            return if i.callbacks == 0 { none } else { some((e.plugin, entry_handle(registry, id).raw, i.callbacks)) }
+        }
         if registry != REGISTRY_ENTITY_TYPE { return none }
         let base = self.bases[usize(registry)]
         if id < base { return none }
@@ -1347,10 +1364,16 @@ impl PluginRegistries {
         return if en.callbacks == 0 { none } else { some((plugin, entry_handle(REGISTRY_ENTITY_TYPE, entry).raw, en.callbacks)) }
     }
 
-    /// Whether a custom block or entity type has callbacks or a custom block entity type ticks,
-    /// which the server may call in an entity's or a player's turn, its plugin enabled or not
-    /// (CAL-2549).
+    /// The callbacks any custom item has, a bit each.
+    pub fn items_call_back(self) -> u32 {
+        return self.item_callbacks
+    }
+
+    /// Whether a custom block, item or entity type has callbacks or a custom block entity type
+    /// ticks, which the server may call in an entity's or a player's turn, its plugin enabled or
+    /// not (CAL-2549).
     pub fn calls_back(self) -> bool {
+        if self.item_callbacks != 0 { return true }
         for registry in [REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE] {
             for e in self.entries[usize(registry)] {
                 let calls = match e.def {
@@ -1852,7 +1875,7 @@ fn typed_bytes(def: Def) -> usize {
     match def {
         Def.Block(b) => return text_bytes(b.template) + optional_bytes(b.display) + optional_bytes(b.sound) + optional_bytes(b.block_entity) + optional_bytes(b.item) + nested_bytes(b.base),
         Def.Item(i) => {
-            var bytes = optional_bytes(i.block) + optional_bytes(i.base)
+            var bytes = optional_bytes(i.block) + optional_bytes(i.base) + optional_bytes(i.crafting_remainder)
             if let components = i.components { bytes += tag_bytes(components) }
             return bytes
         },
@@ -1883,7 +1906,7 @@ fn typed_bytes(def: Def) -> usize {
 /// The keys `read_def` reads in an item's definition. The SDK's `@item` takes exactly these as
 /// fields. test.plugin_sdk_content checks both that list and `read_def`'s item branch against it,
 /// so a key read here and missing there fails that test.
-pub const ITEM_KEYS: [str; 5] = ["max_stack", "components", "block", "base", "creative"]
+pub const ITEM_KEYS: [str; 8] = ["max_stack", "components", "block", "base", "creative", "use_duration", "crafting_remainder", "callbacks"]
 
 /// The keys `read_def` reads in an entity type's definition, which the SDK's `@entity` takes as
 /// fields, checked against both as `ITEM_KEYS` is.
@@ -1979,6 +2002,13 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
             }
         }
         i.creative = try bool_or(m, "creative", i.creative)
+        if m.contains("use_duration") {
+            let ticks = try int_or(m, "use_duration", 1)
+            if ticks < 1 { fail "use_duration {ticks} isn't at least 1" }
+            i.use_duration = some(ticks)
+        }
+        i.crafting_remainder = try opt_id(m, "crafting_remainder")
+        i.callbacks = try flags_of(m, "callbacks", ITEM_CALLBACK_NAMES[..])
         if let Tag.Compound(components) = i.components {
             if let data = components.find(CUSTOM_DATA) {
                 if has_marker(data) {
