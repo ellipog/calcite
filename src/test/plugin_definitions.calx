@@ -4,7 +4,8 @@
 /// through it, `isPathfindable`; its friction and explosion resistance; the item it's picked as,
 /// `getCloneItemStack`, from its definition or its plugin; states without the block's block
 /// entity; and an entity type whose motion isn't sent, `trackDeltas`, that has no gravity, and
-/// that what it rides holds above its feet, `getVehicleAttachmentPoint`.
+/// that what it rides holds above its feet, `getVehicleAttachmentPoint`. And how copper of a
+/// plugin's weathers and waxes, `WeatheringCopper` and `HoneycombItem`.
 module test.plugin_definitions
 
 import nbt.snbt.{parse}
@@ -16,15 +17,18 @@ import protocol.wire.{Reader}
 import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Registry}
 import std.env.{variable}
-import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.hostile.{Rig, answer, packet, stopped, use_on}
 import test.support.plugin_fixture.{fixture_dir, live_server, published, run_child}
+import world.block_flags.{RANDOMLY_TICKING}
 import world.blocks.{STATE_COUNT}
 import world.chunk.{BlockStates}
+import world.copper.{age, first, next, previous, waxed, waxed_state, weathers}
 import world.entity_facts.{COMPUTATION_AIR, COMPUTATION_LAND, COMPUTATION_WATER, PATH_BLOCKED, PATH_OPEN}
 import world.explosion.{Calculator, resistance}
 import world.movement.{MovementStates}
 import world.paths.{PathStates}
 import world.pos.{BlockPos}
+import world.random_ticks.{RandomTicks}
 import worldgen.facts.{Facts}
 
 const ID: str = "defs"
@@ -56,6 +60,9 @@ fn register(ctx: GlobalCtx) ! AbiError {
     _ = try ctx.registry_register(REGISTRY_BLOCK, "contact", nbt("\{template:'minecraft:stone',wire:32\}"))
     _ = try ctx.registry_register(REGISTRY_BLOCK, "pipe", nbt("\{template:'minecraft:stone',picked:'minecraft:stick',callbacks:[]\}"))
     _ = try ctx.registry_register(REGISTRY_BLOCK, "wheel", nbt("\{template:'minecraft:stone',callbacks:['pick']\}"))
+    for (name, more) in [("tiles", "weathers:'defs:exposed_tiles',waxed:'defs:waxed_tiles'"), ("exposed_tiles", "age:1,weathers:'defs:weathered_tiles'"), ("weathered_tiles", "age:2"), ("new_tiles", "age:0"), ("waxed_tiles", "")] {
+        _ = try ctx.registry_register(REGISTRY_BLOCK, name, nbt("\{template:'minecraft:stone',properties:\{half:['top','bottom']\},default:\{half:'bottom'\},{more}\}"))
+    }
     _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "tank", nbt("\{blocks:['defs:tank']\}"))
     _ = try ctx.registry_register(REGISTRY_BLOCK, "tank", nbt("\{template:'minecraft:stone',block_entity:'defs:tank',properties:\{full:['false','true']\},default:\{full:'false'\},states:[\{when:\{full:'false'\},has_block_entity:0b\}]\}"))
     _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "glue", nbt("\{width:0.5f,height:0.5f,update_interval:1,sync_velocity:0b,no_gravity:1b,no_physics:1b,held:[0.0d,0.19d,0.0d]\}"))
@@ -169,6 +176,53 @@ fn states_say_what_they_are() {
     check(types[..usize(STATE_COUNT)] == own_types and computations[..usize(STATE_COUNT)] == own_computations, String("a vanilla state's path type changed"))
 }
 
+@test
+fn copper_weathers() {
+    let regs = Registries { synced: [], builtin: builtin_registries() }
+    var r = PluginRegistries.of(regs, STATE_COUNT)
+    // Each block's four states: `half` first, and in the third block with its values the other way.
+    for (name, snbt) in [
+        ("slab", "\{weathers: \"t:exposed\", waxed: \"t:waxed\", properties: \{half: [\"top\", \"bottom\"], wet: [\"true\", \"false\"]\}\}"),
+        ("exposed", "\{age: 1, weathers: \"t:oxidized\", properties: \{half: [\"top\", \"bottom\"], wet: [\"true\", \"false\"]\}\}"),
+        ("oxidized", "\{age: 3, properties: \{half: [\"bottom\", \"top\"], wet: [\"true\", \"false\"]\}\}"),
+        ("waxed", "\{properties: \{half: [\"top\", \"bottom\"], wet: [\"true\", \"false\"]\}\}"),
+        ("lost", "\{weathers: \"t:nowhere\"\}"),
+        ("plain", "\{\}"),
+    ] {
+        let (status, _) = r.register(7, "t", REGISTRY_BLOCK, String(name), def(snbt))
+        check(status == STATUS_OK, "{name}: {status} {r.last_error}")
+    }
+    let (status, _) = r.register(7, "t", REGISTRY_BLOCK, String("bad"), def("\{age: 4\}"))
+    check(status == STATUS_BAD_ARGUMENT and r.last_error.contains("age 4"), "an age of 4: {status} {r.last_error}")
+    r.freeze()
+    let base = BlockStates.new([1], [1], 2)
+    let vanilla = Facts.new(builtin(regs, "block"), builtin(regs, "fluid"), base.copy())!
+    let codec = r.states_codec(vanilla.codec)
+    let f = r.world_facts(vanilla, codec, r.states_table(base, codec))
+    let (slab, exposed, oxidized, wax, lost, plain) = (STATE_COUNT, STATE_COUNT + 4, STATE_COUNT + 8, STATE_COUNT + 12, STATE_COUNT + 16, STATE_COUNT + 17)
+    for s in [slab, exposed, oxidized, lost] { check(weathers(f, f.block(s)), "{s} isn't copper that weathers") }
+    for s in [wax, plain] { check(not weathers(f, f.block(s)), "{s} weathers") }
+    check(age(f, slab) == 0 and age(f, exposed) == 1 and age(f, oxidized) == 3, String("ages"))
+    for i in 0..4u32 {
+        // The oxidized one has its halves the other way round.
+        let last = oxidized + (i + 2) % 4
+        check(next(f, slab + i) == some(exposed + i) and next(f, exposed + i) == some(last), "after {i}: {next(f, slab + i)} {next(f, exposed + i)}")
+        check(previous(f, last) == some(exposed + i) and previous(f, exposed + i) == some(slab + i) and first(f, last) == slab + i, "before {i}")
+        check(waxed_state(f, slab + i) == some(wax + i), "waxed {i}: {waxed_state(f, slab + i)}")
+    }
+    check(next(f, oxidized) == none and next(f, lost) == none and previous(f, slab) == none and first(f, slab) == slab, String("the ends"))
+    check(waxed_state(f, exposed) == none and waxed(f, f.block(wax)) and not waxed(f, f.block(slab)) and not waxed(f, f.block(plain)), String("which are waxed"))
+    for (s, ticks) in [(slab, true), (exposed, true), (oxidized, false), (wax, false)] {
+        check((f.flags(s) & RANDOMLY_TICKING != 0) == ticks, "whether {s} ticks at random")
+    }
+    // Vanilla's as they were.
+    let cut = f.default_state(f.block_named("minecraft:cut_copper")!)
+    let further = f.default_state(f.block_named("minecraft:exposed_cut_copper")!)
+    let covered = f.default_state(f.block_named("minecraft:waxed_cut_copper")!)
+    check(next(f, cut) == some(further) and previous(f, further) == some(cut) and waxed_state(f, cut) == some(covered) and waxed(f, f.block(covered)), String("vanilla's copper"))
+    _ = RandomTicks.new(f)!
+}
+
 fn state_of(rig: Rig, name: str) -> u32 {
     let d = rig.server.driver.value else panic("no plugins")
     let e = d.host.bindings.custom.value.named(REGISTRY_BLOCK, String(name)) else panic("no {name}")
@@ -276,6 +330,33 @@ fn a_world_goes_by_them() {
     check(answer(mut rig, String(entity)).contains("defs:tank"), String("a full tank has no block entity"))
     put(mut rig, 50, "defs:tank")
     check(not answer(mut rig, String(entity)).contains("defs:tank"), String("an emptied tank has a block entity"))
+
+    // Tiles weather, their half kept, but not beside younger copper, which stays as it is where it
+    // says no block it weathers into.
+    rig.console(String("gamerule random_tick_speed 4096"))
+    rig.console(String("setblock 60 -60 0 defs:tiles[half=top]"))
+    rig.console(String("setblock 70 -60 0 defs:exposed_tiles"))
+    rig.console(String("setblock 71 -60 0 defs:new_tiles"))
+    rig.console(String("tp Steve 66.5 -60 4.5"))
+    rig.tick_n(3)
+    var waited = 0
+    while not is(mut rig, 60, "defs:weathered_tiles[half=top]") {
+        check(waited < 2000, "tiles don't weather: {answer(mut rig, String("execute if block 60 -60 0 defs:tiles"))}")
+        rig.tick_n(1)
+        waited += 1
+    }
+    check(is(mut rig, 70, "defs:exposed_tiles") and is(mut rig, 71, "defs:new_tiles"), String("tiles by younger copper weathered"))
+    rig.console(String("gamerule random_tick_speed 0"))
+
+    // A honeycomb waxes them.
+    rig.console(String("setblock 60 -60 0 defs:tiles[half=top]"))
+    rig.console(String("tp Steve 60.5 -60 -1.5"))
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:honeycomb"))
+    rig.tick_n(2)
+    rig.accept_pending(steve)
+    rig.send(steve, use_on(BlockPos { x: 60, y: -60, z: 0 }, 1))
+    rig.tick_n(2)
+    check(is(mut rig, 60, "defs:waxed_tiles[half=top]"), String("tiles weren't waxed"))
 
     // A crate's motion is sent as it changes, and glue's isn't.
     rig.console(String("tp Steve 20.5 -60 24.5"))
