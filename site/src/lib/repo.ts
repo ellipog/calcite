@@ -185,7 +185,9 @@ let DECISIONS: Map<string, Decision> | undefined;
 export function decisions(): Map<string, Decision> {
 	DECISIONS ??= new Map([
 		...decisionRows(read('docs/decisions.md')),
-		...readdirSync(join(ROOT, 'docs/decisions')).flatMap((f) => decisionFile(read(`docs/decisions/${f}`), `docs/decisions/${f}`)),
+		...readdirSync(join(ROOT, 'docs/decisions'))
+			.filter((f) => /^D\d+\.md$/.test(f))
+			.flatMap((f) => decisionFile(read(`docs/decisions/${f}`), `docs/decisions/${f}`)),
 	]);
 	return DECISIONS;
 }

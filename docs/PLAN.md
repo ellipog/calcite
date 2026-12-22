@@ -376,7 +376,7 @@ New drops arrive roughly quarterly, so treat each one as a routine update rather
 
 ## Decisions
 
-Every decision is in [`decisions.md`](decisions.md), or from D2560 on in a file of its own in [`decisions/`](decisions/README.md), with the date and the phase it applies from. New questions go there too.
+Every decision is in [`decisions.md`](decisions.md), or from D2560 on in a file of its own in [`decisions/`](decisions/README.md), with the date and the phase it applies from. New ones go in `decisions/`.
 
 Notes on licensing and legal questions:
 

@@ -36,9 +36,9 @@ test('old store URLs permanently redirect to /plugins within their locale, and /
 });
 
 test("a decision's id in the text links to it, with three digits or four", () => {
-	const html = renderToStaticMarkup(<Markdown source="Settled (D16), then again (D2306), and D9999 isn't one." path="docs/plugins/STORAGE.md" />);
+	const html = renderToStaticMarkup(<Markdown source="Settled (D16), then again (D2306, D2560), and D9999 isn't one." path="docs/plugins/STORAGE.md" />);
 	const links = [...html.matchAll(/<a [^>]*href="([^"]+)"[^>]*title="([^"]+)"[^>]*>(D\d+)<\/a>/g)].map((m) => [m[3], m[1].replace(SITE.blob, ''), m[2].slice(0, 15)]);
-	assert.deepEqual(links, [['D16', 'docs/decisions.md', 'Plugin instance'], ['D2306', 'docs/decisions.md', 'Rescue recovery']]);
+	assert.deepEqual(links, [['D16', 'docs/decisions.md', 'Plugin instance'], ['D2306', 'docs/decisions.md', 'Rescue recovery'], ['D2560', 'docs/decisions/D2560.md', 'A new decision ']]);
 });
 
 // Use the generated files, not the index table that drives discovery.
