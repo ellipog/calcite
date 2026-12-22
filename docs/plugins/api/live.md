@@ -375,13 +375,13 @@ Shows how far a block is broken, `destroyBlockProgress`.
 | 266 | 1.8 | live | `live` | `live` | version-resilient |
 
 ```c
-int32_t calcite_v1_live_destroy_progress(uint64_t ctx, int32_t breaker, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t progress);
+int32_t calcite_v1_live_destroy_progress(uint64_t ctx, uint64_t world, int32_t breaker, int32_t x, int32_t y, int32_t z, int32_t progress);
 ```
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `breaker` | `i32` | Whose progress it is: an entity's network ID, or a number of the plugin's own below 0. |
 | `world` | [`handle:world`](README.md#handles) | The world. |
+| `breaker` | `i32` | Whose progress it is: an entity's network ID, or a number of the plugin's own below 0. |
 | `x` | `i32` | X. |
 | `y` | `i32` | Y. |
 | `z` | `i32` | Z. |
@@ -632,7 +632,7 @@ int32_t calcite_v1_live_entity(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, 
 
 Result: [`layout:LiveEntity`](types.md#liveentity). The entity.
 
-## live_entity_named
+## live_entity_by_uuid
 
 The entity with a UUID, a player's too.
 
@@ -641,7 +641,7 @@ The entity with a UUID, a player's too.
 | 278 | 1.8 | live | `live` | `live` | version-resilient |
 
 ```c
-int32_t calcite_v1_live_entity_named(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
+int32_t calcite_v1_live_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
 ```
 
 | Parameter | Type | Description |
@@ -1160,7 +1160,7 @@ int32_t calcite_v1_live_player_grant(uint64_t ctx, uint64_t player, const uint8_
 
 Returns 1 for yes and 0 for no.
 
-## live_player_stat
+## live_player_stat_add
 
 Adds to a player's statistic.
 
@@ -1169,7 +1169,7 @@ Adds to a player's statistic.
 | 305 | 1.8 | live | `live` | `live` | version-resilient |
 
 ```c
-int32_t calcite_v1_live_player_stat(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
+int32_t calcite_v1_live_player_stat_add(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
 ```
 
 | Parameter | Type | Description |
@@ -1595,7 +1595,7 @@ int32_t calcite_v1_live_may_build(uint64_t ctx, uint64_t player, int32_t x, int3
 | `y` | `i32` | Y. |
 | `z` | `i32` | Z. |
 
-Returns the count. 1 if they may, else 0.
+Returns 1 for yes and 0 for no.
 
 ## live_craft
 
@@ -1704,7 +1704,7 @@ Result: [`layout:LivePortalExit`](types.md#liveportalexit). Where it comes out.
 
 ## live_entity_effect
 
-Gives a living entity an effect at once, a player too, `addEffect`, or takes one or all away, `removeEffect` and `removeAllEffects`.
+Gives a living entity an effect at once, a player too, `addEffect`, or takes one or all away, `removeEffect` and `removeAllEffects`: whether that changed its effects.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1722,7 +1722,7 @@ int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8
 | `amplifier` | `i32` | Its level less one, 0 to 255. |
 | `flags` | `u32` | Bits: 1 ambient, as a beacon's, 2 particles, 4 an icon. |
 
-Returns the count. 1 if it changed the entity's effects, else 0.
+Returns 1 for yes and 0 for no.
 
 ## live_fluid_tick
 
@@ -1766,7 +1766,7 @@ Result: `bytes`. Its title as an unnamed NBT text component with its length befo
 
 ## live_objective_add
 
-Adds a scoreboard objective. `not_found` for an unknown criterion.
+Adds a scoreboard objective: false where there's one of that name, which stays as it is. `not_found` for an unknown criterion.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1782,7 +1782,7 @@ int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, siz
 | `criterion` | `str` | What it counts, `dummy` for what's set alone. |
 | `title` | `bytes` | Its title, an unnamed NBT text component, or nothing for its name. |
 
-Returns the count. 1 if it's new, or 0 where there's one of that name, which stays as it is.
+Returns 1 for yes and 0 for no.
 
 ## live_score_set
 
@@ -2006,7 +2006,7 @@ Returns 0 on success.
 
 ## live_block_projectile
 
-Has a vanilla block do what it does of a projectile that hits it, `onProjectileHit`, as a bell rings and a chorus flower breaks. How fast the projectile is, whether it burns and what type it is are read of it. No plugin is told, neither with `projectile_hit` nor with a callback.
+Has a vanilla block do what it does of a projectile that hits it, `onProjectileHit`, as a bell rings and a chorus flower breaks: whether the block is one that does something of a projectile. How fast the projectile is, whether it burns and what type it is are read of it. No plugin is told, neither with `projectile_hit` nor with a callback.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2027,7 +2027,7 @@ int32_t calcite_v1_live_block_projectile(uint64_t ctx, uint64_t world, int32_t x
 | `projectile` | [`handle:entity`](README.md#handles) | The projectile, in that world. |
 | `owner` | [`handle:entity`](README.md#handles) | Whose it is, `getOwner`, or 0. May be the null handle. |
 
-Returns the count. 1 if the block is one that does something of a projectile, else 0.
+Returns 1 for yes and 0 for no.
 
 ## live_entity_attacked
 
@@ -2136,7 +2136,7 @@ int32_t calcite_v1_live_dispense(uint64_t ctx, uint64_t world, int32_t x, int32_
 
 Result: `bytes`. The stack as it's left: one fewer, worn, what it's turned into, or as it was where nothing came of it. What it leaves besides, such as an empty bucket of several, is thrown out in front.
 
-## live_entity_effects
+## live_entity_block_effects
 
 Has blocks act on a plugin's own entity, `applyEffectsFromBlocks`, from where it was at the start of its last tick to where it is: portals, cobwebs, bubble columns, powder snow, honey, pressure plates, tripwires, fire and water, and the plugins' `inside` and `step_on`. For one the plugin moves, once a tick after the move. A portal takes it through at its next tick. One without physics isn't met by any.
 
@@ -2145,7 +2145,7 @@ Has blocks act on a plugin's own entity, `applyEffectsFromBlocks`, from where it
 | 353 | 1.8 | live | `live` | `live` | version-resilient |
 
 ```c
-int32_t calcite_v1_live_entity_effects(uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_live_entity_block_effects(uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Description |
@@ -2175,11 +2175,11 @@ int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t
 | `y` | `i32` | Y. |
 | `z` | `i32` | Z. |
 
-Returns the count. 1 if they may, else 0.
+Returns 1 for yes and 0 for no.
 
 ## live_block_boxes
 
-Gives a block of the plugin's boxes of its own where it is, in place of its state's `collision` and `outline`: what moves is stopped by them, projectiles hit them, and lines that go by outlines, `live_clip`'s too, meet them. For a block whose definition has `own_shape`, else `unsupported`. They go with its block entity and its chunk, and aren't saved or sent to clients: set them as the block entity loads and as what decides them changes. What stands on or hangs from the block still goes by its `support`. `not_found` where the chunk isn't loaded.
+Gives a block of the plugin's boxes of its own where it is, in place of its state's `collision` and `outline`: what moves is stopped by them, projectiles hit them, and lines that go by outlines, `live_clip`'s too, meet them. Where the state has an empty `collision` they're only its `outline`, and nothing that moves is stopped by them, projectiles included. For a block whose definition has `own_shape`, else `unsupported`. They go with its block entity and its chunk, and aren't saved or sent to clients: set them as the block entity loads and as what decides them changes. What stands on or hangs from the block still goes by its `support`. `not_found` where the chunk isn't loaded.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2221,7 +2221,7 @@ int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_
 | `stack` | `bytes` | The stack, or nothing for an empty hand. |
 | `breaks` | `bool` | Whether it's to break the block, else to use the stack on it. |
 
-Returns the count. 1 if they may, else 0.
+Returns 1 for yes and 0 for no.
 
 ## live_entity_swing
 

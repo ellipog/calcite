@@ -10,11 +10,11 @@ description: Putting a plugin's new version in place on a running server with /p
 ## What happens
 
 1. The command answers at once. The new version is made ready off the tick: the host finds the plugin's file by its ID, checks it and decides its capabilities as a start does, and extracts, builds or copies its native library, or compiles its WASM module.
-2. At the end of a tick, the old version's `on_unload` runs, then the new version's `on_load`.
+2. At the end of a tick, the old version's [live instance](live-instance.md#the-life-of-an-instance), if it has one, gets `save` and `stop`. Then its `on_unload` runs, and the new version's `on_load`.
 3. If that succeeds, the new version takes the old one's place in the load order. Its `@on_reload` function runs with the version it replaced, and players get the new command tree.
 4. Operators are told it reloaded, from which version to which, and how long the swap took, or why it didn't.
 
-If the new version fails to get ready, or its `on_load` fails or faults, the old version runs on as it was: its commands, permission nodes, tasks, events, mob claims and config are put back, and what the new version stored, sent or drew is dropped. Its `on_unload` has run by then, and it isn't loaded again, as when a hot restart fails.
+If the new version fails to get ready, or its `on_load` fails or faults, the old version runs on as it was: its commands, permission nodes, tasks, events, mob claims and config are put back, and what the new version stored, sent or drew is dropped. Its `on_unload` has run by then, and it isn't loaded again, as when a hot restart fails. Its live instance gets `start` again.
 
 ## What the new version keeps
 
@@ -26,7 +26,7 @@ If the new version fails to get ready, or its `on_load` fails or faults, the old
 | Its place in the load order, and the mob types it claims again in `on_load`. | Events it subscribed to. The new version subscribes in `on_load`. |
 | The goals it adds again in `on_load` as the old version added them, with the same priority and controls and in the same order. They keep their places in mobs, running or not, and the new version answers their calls. | Goal and path edits. The new version makes its own in `on_load`. A goal it no longer adds, or adds another way, is taken out of its mobs at the next tick without a `stop` call, and a malus or path type it no longer sets goes back to vanilla's at the next tick. |
 | Other plugins' handles to the services it exports again, at a version they asked for. | Its own lookups of other plugins' services. The new version looks them up again. |
-| | The memory of its [live instance](live-instance.md#the-life-of-an-instance), which isn't told to save first. |
+| | The memory of its [live instance](live-instance.md#the-life-of-an-instance), which is told to save first. |
 | | Its virtual objects. They're removed from every player once the new version has loaded. |
 
 The config is read again before the new version's `on_load`, so `Config.get` returns what the file holds now. The defaults the new version writes to it are saved once it takes over, so a version refused after its `on_load` leaves the file as it was.

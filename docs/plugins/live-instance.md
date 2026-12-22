@@ -162,7 +162,7 @@ A command goes to the live instance with the scope `"live"` in its [`command_spe
 | `LIVE_CALL_TICK_END` | Every world has ticked. | |
 | `LIVE_CALL_CHUNK_LOAD`, `LIVE_CALL_CHUNK_UNLOAD` | A chunk with block entities of the plugin's is fully loaded, or no longer. | |
 | `LIVE_CALL_CHUNK_WATCH` | A player's client is about to get such a chunk. | |
-| `LIVE_CALL_SAVE`, `LIVE_CALL_STOP` | The server is about to save everything, or to stop. | |
+| `LIVE_CALL_SAVE`, `LIVE_CALL_STOP` | The server is about to save everything. After that `stop`, where the server stops or the plugin is reloaded. | |
 | `LIVE_CALL_BLOCK_ENTITY_DATA` | The server put NBT into one of the plugin's block entities. | |
 | `LIVE_CALL_BLOCK_ENTITY_READ` | The server is about to read one. | |
 | `LIVE_CALL_BLOCK_FIT` | `/setblock`, `/fill` or a structure puts down a block with the `shape` callback. | The state it has there. |
@@ -174,11 +174,11 @@ A command goes to the live instance with the scope `"live"` in its [`command_spe
 | `LIVE_CALL_PAYLOAD` | A client sent a payload on a channel in the plugin's namespace. | |
 | `LIVE_CALL_ENTITY_LOAD`, `LIVE_CALL_ENTITY_UNLOAD`, `LIVE_CALL_ENTITY_SAVE`, `LIVE_CALL_ENTITY_SEEN`, `LIVE_CALL_ENTITY_DISMOUNT` | An entity of one of the plugin's types came, left, is about to be saved, came into a player's view or lost a rider. | For the last three, see [entities](#entities). |
 | `LIVE_CALL_ENTITY_TICK`, `LIVE_CALL_ITEM_COME` | What `live_entity_watch` asked for. | |
-| `LIVE_CALL_LIVING_DROPS` | A mob died. | The stacks it drops in place of its own. |
+| `LIVE_CALL_LIVING_DROPS` | A mob died. | The byte 1, then the stacks it drops in place of its own. |
 | `LIVE_CALL_CONTAINER_READ`, `LIVE_CALL_CONTAINER_MAY`, `LIVE_CALL_CONTAINER_SET` | A hopper, dropper or crafter reaches one of the plugin's blocks. | See [containers](#containers-and-stacks). |
 | `LIVE_CALL_CRAFT` | A crafting grid is tried against a recipe type of the plugin's. | See [data packs](registries.md#in-a-data-pack). |
 
-Each call's input is in the [reference](api/types.md#livecall). Inputs with a record in the SDK, such as `BlockUseCall` or `LiveMenuCall`, are read with its `read(input, at)`. Read the others with `u32_le` and `u64_le` from `std.bytes`. Where a plugin answers nothing, the server goes on as if it weren't there, so call `invocation_output` only where there's an answer.
+Each call's input is in the [reference](api/types.md#livecall). Inputs with a record in the SDK, such as `BlockUseCall` or `LiveMenuCall`, are read with its `read(input, at)`. Read the others with `u32_le` and `u64_le` from `std.bytes`. Where a plugin answers nothing, the server goes on as if it weren't there, so call `invocation_output` only where there's an answer. Where the answer starts with whether the plugin handled the call, that's one byte.
 
 A chunk's input has 16 bytes for the world and the chunk, then 16 for each block entity:
 
@@ -199,11 +199,11 @@ fn places(input: List<u8>) -> List<(i32, i32, i32)> {
 1. **Load.** `part_load` runs in the ordinary heap, before any world is open. Register blocks, items, commands and channels here. Nothing it keeps in memory reaches the instance.
 2. **Start.** Once the worlds are open the instance is made, and gets `start`. Then come `chunk_load` for each loaded chunk with block entities of the plugin's, `entity_load` for each entity of its types and `player_join` for each player.
 3. **Running.** Ticks, callbacks and the rest.
-4. **Stop.** `stop` comes before the last save. The memory is freed with the server.
+4. **Stop.** `save` and then `stop` come before the last save. The memory is freed with the server.
 
 A pre-warmed `/restart` hands the world to a new process. The old instance gets `save` before that, not `stop`, and the new process starts one of its own.
 
-`/plugin reload` replaces the instance. The old one gets neither `save` nor `stop`, and `on_unload` runs in the ordinary heap, without the instance. The new one gets the call with the kind `CALL_KIND_RELOAD` in the global scope if the part passes it on, then `start` and the rest. What wasn't written into block entities, entities or records by then is lost, so write changes soon after they happen if the plugin is to survive a reload. A plugin that registers blocks can only be reloaded where the [rules for reloading](reloading.md#when-its-refused) let it.
+`/plugin reload` replaces the instance. The old one gets `entity_save` for its entities, `save` and `stop`, as when the server stops. Then `on_unload` runs in the ordinary heap, without the instance. The new one gets the call with the kind `CALL_KIND_RELOAD` in the global scope if the part passes it on, then `start`, and `chunk_load`, `entity_load` and `player_join` for all there is, as after a restart. Its menus are closed. If the new version is refused after the old one stopped, the old one's memory is still there, and it gets `start` and the rest again. So clear everything at `start`. A plugin that registers blocks can only be reloaded where the [rules for reloading](reloading.md#when-its-refused) let it.
 
 ### Ticks
 
@@ -237,7 +237,7 @@ A call that panics or runs out of its budget is stopped, and the instance's memo
 
 A call that returns a negative status is a fault too, but the memory isn't freed: the same instance gets `start`, `chunk_load` and the rest again. So clear everything at `start`, or each block entity is there twice. Better, never return a negative status. Log the error and return 0, as the example does.
 
-After 5 faults in 60 seconds the plugin is [disabled](capabilities-and-budgets.md#faults) until the server restarts. Its blocks stay, and do nothing.
+After 5 faults in 60 seconds the plugin is [disabled](capabilities-and-budgets.md#faults) until the server restarts. Its instance gets no `save` or `stop` then, as its calls no longer run: what it hadn't written into block entities, entities or records is lost. Its blocks stay, and do nothing.
 
 ## What a change sets off
 
@@ -280,7 +280,7 @@ Positions are three `i32`s after the world's handle. Worlds come with most calls
 | `live_block_break` | Breaks a block with its particles, sound and, if asked, its drops. |
 | `live_block_update` | Tells neighbours, comparators or clients that a block changed, by a `LIVE_UPDATE_*`. |
 | `live_block_shape`, `live_survives` | What a state would become beside another, and whether it could stand at a place. |
-| `live_block_boxes` | Gives one block collision and outline boxes of its own, where its definition has `own_shape`. |
+| `live_block_boxes` | Gives one block collision and outline boxes of its own, where its definition has `own_shape`. Where its state's `collision` is empty they're only its outline, and things still pass through it. |
 | `live_signal`, `live_signal_set` | Read a redstone signal, and set those one of the plugin's blocks gives. |
 | `live_tick_schedule`, `live_fluid_tick` | Schedule a tick of the block or fluid at a place. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | A block entity's saved data, and what clients get of it. |
@@ -312,7 +312,7 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | Function | Does |
 | --- | --- |
 | `live_entities`, `live_entity` | The entities in a box, by `LIVE_ENTITIES_*` kinds, or one, as a `LiveEntity`. |
-| `live_entity_named`, `live_entity_numbered` | Find one by UUID, or by the network ID a client's packet names. |
+| `live_entity_by_uuid`, `live_entity_numbered` | Find one by UUID, or by the network ID a client's packet names. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Add one, drop a stack, take one away. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Put it somewhere, move it as far as blocks let it, set its velocity, take it to another world. |
 | `live_entity_set` | Sets one number of it, by a `LIVE_FIELD_*`: health, fire, fall distance and so on. |
@@ -322,7 +322,7 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Riding, who rides, where a rider sits. |
 | `live_entity_stack`, `live_entity_stack_set` | What it holds, wears or is, by a `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | What clients are told of it: synced values, data as they start to see it, a spawn packet of the mod's own, synced values on entities that aren't the plugin's. |
-| `live_entity_box`, `live_entity_through`, `live_entity_effects` | Its box, a block it goes through, and what the blocks it's in do to it. |
+| `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Its box, a block it goes through, and what the blocks it's in do to it. |
 | `live_entity_watch` | Asks for `entity_load`, `entity_unload` and `entity_tick` of vanilla's entities of a type, or for `item_come`. |
 | `live_watchers` | The players who see it. |
 | `live_collide`, `live_clip` | How far a box can move, and what a line meets. |
@@ -349,7 +349,7 @@ Handles stay valid while the entity is in its world. One that goes to another wo
 | `live_player` | Position, reach, game mode, selected slot, food, levels and flags, as a `LivePlayer`. |
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Their inventory, slots 0 to 40. |
 | `live_player_cooldown`, `live_player_using` | An item's cooldown, and holding down use. |
-| `live_player_grant`, `live_player_stat`, `live_player_stat_value` | Give an advancement's criterion, add to a statistic, read one. |
+| `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Give an advancement's criterion, add to a statistic, read one. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Whether spawn protection and the world border let them, or someone who isn't online, change a block, and whether their game mode does. |
 
 A player has two handles: their own, which `live_player` takes, and that of their entity, `LivePlayer.entity`, which the entity functions take. Before the plugin changes a block for a player where vanilla wouldn't have asked already, call `live_may_build` and `live_may_use`. The server checks neither for `live_block_set`.
@@ -369,7 +369,7 @@ A stack is its item's runtime ID as a little-endian `u32`, the count as a little
 | `live_craft` | What a crafting grid makes. |
 | `live_act`, `live_dispense` | Use a stack as a player would without a player, or as a dispenser would. |
 
-For hoppers, droppers and crafters to reach the plugin's own block, its definition has `container: 1b` and the instance answers three calls: `container_read` with 1 and the slots the side reaches, `container_may` with whether a stack may go in or out, and `container_set` takes the slot's new stack.
+For hoppers, droppers and crafters to reach the plugin's own block, its definition has `container: 1b` and the instance answers three calls: `container_read` with the byte 1 and the slots the side reaches, `container_may` with whether a stack may go in or out, and `container_set` takes the slot's new stack.
 
 ## Menus
 
@@ -504,7 +504,7 @@ Most of these came up while the Create mod was made into a plugin.
 - **A machine cut in half by an unloaded chunk.** Its other end reads as `not_found`. Leave it as it is, and put it right at that chunk's `chunk_load`.
 - **Data sent too often.** A client gets a block entity's data with the chunk, and `chunk_watch` comes right before that. Write what goes on by itself, such as an angle, there, and use `send` only for changes a client can't work out.
 - **What clients can make the plugin remember.** A payload can name any position, player or number. Limit how much is kept for each player, and drop it at `player_leave`.
-- **An old handle.** An entity in another world has another handle. Keep UUIDs for what has to last, and look them up with `live_entity_named`.
+- **An old handle.** An entity in another world has another handle. Keep UUIDs for what has to last, and look them up with `live_entity_by_uuid`.
 - **An answer to `craft` that depends on more than the grid.** The server keeps each answer.
 - **A debug build in use.** See [limits](#limits).
 

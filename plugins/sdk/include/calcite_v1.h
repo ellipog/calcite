@@ -1983,7 +1983,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_clip)(void* host, uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_collide)(void* host, uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* motion_ptr, size_t motion_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_level_event)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t event, int32_t data, uint64_t except);
-    int32_t (*live_destroy_progress)(void* host, uint64_t ctx, int32_t breaker, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t progress);
+    int32_t (*live_destroy_progress)(void* host, uint64_t ctx, uint64_t world, int32_t breaker, int32_t x, int32_t y, int32_t z, int32_t progress);
     int32_t (*live_sound)(void* host, uint64_t ctx, uint64_t world, uint64_t sound, uint32_t source, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, uint64_t except);
     int32_t (*live_particles)(void* host, uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, float speed, int32_t count, uint32_t far, uint64_t only);
     int32_t (*live_game_event)(void* host, uint64_t ctx, uint64_t world, const uint8_t* event_ptr, size_t event_len, const uint8_t* at_ptr, size_t at_len, uint64_t entity);
@@ -1995,7 +1995,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_survives)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state);
     int32_t (*live_entities)(void* host, uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t what, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_entity)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
-    int32_t (*live_entity_named)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
+    int32_t (*live_entity_by_uuid)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
     int32_t (*live_entity_spawn)(void* host, uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
     int32_t (*live_item_spawn)(void* host, uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* motion_ptr, size_t motion_len, const uint8_t* stack_ptr, size_t stack_len, int32_t delay, uint64_t* out);
     int32_t (*live_entity_remove)(void* host, uint64_t ctx, uint64_t entity, uint32_t how);
@@ -2022,7 +2022,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_player_give)(void* host, uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_player_cooldown)(void* host, uint64_t ctx, uint64_t player, uint32_t item, int32_t ticks);
     int32_t (*live_player_grant)(void* host, uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
-    int32_t (*live_player_stat)(void* host, uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
+    int32_t (*live_player_stat_add)(void* host, uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
     int32_t (*live_player_using)(void* host, uint64_t ctx, uint64_t player, uint32_t hand, uint32_t on);
     int32_t (*live_menu_open)(void* host, uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len);
     int32_t (*live_menu_slots)(void* host, uint64_t ctx, uint64_t player, const uint8_t* stacks_ptr, size_t stacks_len, const uint8_t* carried_ptr, size_t carried_len);
@@ -2070,7 +2070,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_tree)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_entity_through)(void* host, uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
     int32_t (*live_dispense)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
-    int32_t (*live_entity_effects)(void* host, uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_entity_block_effects)(void* host, uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_may_build_as)(void* host, uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z);
     int32_t (*live_block_boxes)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
     int32_t (*live_may_use)(void* host, uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len, uint32_t breaks);
@@ -3240,7 +3240,7 @@ CALCITE_V1_IMPORT("live_collide") int32_t calcite_v1_live_collide(uint64_t ctx, 
 /* Sends a level event, `levelEvent`, to the players near a position. (ID 265) */
 CALCITE_V1_IMPORT("live_level_event") int32_t calcite_v1_live_level_event(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t event, int32_t data, uint64_t except);
 /* Shows how far a block is broken, `destroyBlockProgress`. (ID 266) */
-CALCITE_V1_IMPORT("live_destroy_progress") int32_t calcite_v1_live_destroy_progress(uint64_t ctx, int32_t breaker, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t progress);
+CALCITE_V1_IMPORT("live_destroy_progress") int32_t calcite_v1_live_destroy_progress(uint64_t ctx, uint64_t world, int32_t breaker, int32_t x, int32_t y, int32_t z, int32_t progress);
 /* Plays a sound at a position for the players near it, as `Level.playSound` does. (ID 267) */
 CALCITE_V1_IMPORT("live_sound") int32_t calcite_v1_live_sound(uint64_t ctx, uint64_t world, uint64_t sound, uint32_t source, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, uint64_t except);
 /* Shows particles, as `ServerLevel.sendParticles` does. (ID 268) */
@@ -3268,7 +3268,7 @@ CALCITE_V1_IMPORT("live_entities") int32_t calcite_v1_live_entities(uint64_t ctx
 /* An entity as it is now. Gives `not_found` once it's gone. (ID 277) */
 CALCITE_V1_IMPORT("live_entity") int32_t calcite_v1_live_entity(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 /* The entity with a UUID, a player's too. (ID 278) */
-CALCITE_V1_IMPORT("live_entity_named") int32_t calcite_v1_live_entity_named(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
+CALCITE_V1_IMPORT("live_entity_by_uuid") int32_t calcite_v1_live_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
 /* Adds an entity to a world at once, as `addFreshEntity` does. An entity type of the plugin's
  * needs no NBT. (ID 279)
  */
@@ -3339,7 +3339,7 @@ CALCITE_V1_IMPORT("live_player_cooldown") int32_t calcite_v1_live_player_cooldow
 /* Gives a player an advancement's criterion. (ID 304) */
 CALCITE_V1_IMPORT("live_player_grant") int32_t calcite_v1_live_player_grant(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
 /* Adds to a player's statistic. (ID 305) */
-CALCITE_V1_IMPORT("live_player_stat") int32_t calcite_v1_live_player_stat(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
+CALCITE_V1_IMPORT("live_player_stat_add") int32_t calcite_v1_live_player_stat_add(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
 /* Has a player start or stop using what they hold, for as long as the item is used, or till the
  * plugin stops it where the item has no time of its own. (ID 306)
  */
@@ -3427,7 +3427,7 @@ CALCITE_V1_IMPORT("live_block_entity_client") int32_t calcite_v1_live_block_enti
  */
 CALCITE_V1_IMPORT("live_portal_exit") int32_t calcite_v1_live_portal_exit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
 /* Gives a living entity an effect at once, a player too, `addEffect`, or takes one or all away,
- * `removeEffect` and `removeAllEffects`. (ID 332)
+ * `removeEffect` and `removeAllEffects`: whether that changed its effects. (ID 332)
  */
 CALCITE_V1_IMPORT("live_entity_effect") int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
 /* Schedules a tick of the fluid that's at a position, or takes out the fluid ticks waiting there.
@@ -3436,7 +3436,9 @@ CALCITE_V1_IMPORT("live_entity_effect") int32_t calcite_v1_live_entity_effect(ui
 CALCITE_V1_IMPORT("live_fluid_tick") int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
 /* The scores of a scoreboard objective. `not_found` where there's no such objective. (ID 334) */
 CALCITE_V1_IMPORT("live_scores") int32_t calcite_v1_live_scores(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
-/* Adds a scoreboard objective. `not_found` for an unknown criterion. (ID 335) */
+/* Adds a scoreboard objective: false where there's one of that name, which stays as it is.
+ * `not_found` for an unknown criterion. (ID 335)
+ */
 CALCITE_V1_IMPORT("live_objective_add") int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
 /* Sets a score. `not_found` where there's no such objective, `conflict` for one whose criterion
  * the game counts by itself, as `health`. (ID 336)
@@ -3494,9 +3496,9 @@ CALCITE_V1_IMPORT("live_entity_extra") int32_t calcite_v1_live_entity_extra(uint
  */
 CALCITE_V1_IMPORT("live_entity_watch") int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);
 /* Has a vanilla block do what it does of a projectile that hits it, `onProjectileHit`, as a bell
- * rings and a chorus flower breaks. How fast the projectile is, whether it burns and what type it
- * is are read of it. No plugin is told, neither with `projectile_hit` nor with a callback. (ID
- * 347)
+ * rings and a chorus flower breaks: whether the block is one that does something of a projectile.
+ * How fast the projectile is, whether it burns and what type it is are read of it. No plugin is
+ * told, neither with `projectile_hit` nor with a callback. (ID 347)
  */
 CALCITE_V1_IMPORT("live_block_projectile") int32_t calcite_v1_live_block_projectile(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, const uint8_t* at_ptr, size_t at_len, uint64_t projectile, uint64_t owner);
 /* Does what comes after a living entity hurt another besides the damage: the attacker has hurt it
@@ -3531,7 +3533,7 @@ CALCITE_V1_IMPORT("live_dispense") int32_t calcite_v1_live_dispense(uint64_t ctx
  * plugin moves, once a tick after the move. A portal takes it through at its next tick. One
  * without physics isn't met by any. (ID 353)
  */
-CALCITE_V1_IMPORT("live_entity_effects") int32_t calcite_v1_live_entity_effects(uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
+CALCITE_V1_IMPORT("live_entity_block_effects") int32_t calcite_v1_live_entity_block_effects(uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
 /* `live_may_build` for someone who needn't be on the server, by their UUID: whether they're an
  * operator, or the position is outside the spawn's protection, and within the world border and the
  * world's height. (ID 354)
@@ -3539,10 +3541,12 @@ CALCITE_V1_IMPORT("live_entity_effects") int32_t calcite_v1_live_entity_effects(
 CALCITE_V1_IMPORT("live_may_build_as") int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z);
 /* Gives a block of the plugin's boxes of its own where it is, in place of its state's `collision`
  * and `outline`: what moves is stopped by them, projectiles hit them, and lines that go by
- * outlines, `live_clip`'s too, meet them. For a block whose definition has `own_shape`, else
- * `unsupported`. They go with its block entity and its chunk, and aren't saved or sent to clients:
- * set them as the block entity loads and as what decides them changes. What stands on or hangs
- * from the block still goes by its `support`. `not_found` where the chunk isn't loaded. (ID 355)
+ * outlines, `live_clip`'s too, meet them. Where the state has an empty `collision` they're only
+ * its `outline`, and nothing that moves is stopped by them, projectiles included. For a block
+ * whose definition has `own_shape`, else `unsupported`. They go with its block entity and its
+ * chunk, and aren't saved or sent to clients: set them as the block entity loads and as what
+ * decides them changes. What stands on or hangs from the block still goes by its `support`.
+ * `not_found` where the chunk isn't loaded. (ID 355)
  */
 CALCITE_V1_IMPORT("live_block_boxes") int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
 /* Whether a player's game mode lets them use a stack on a block or break the block with it,
