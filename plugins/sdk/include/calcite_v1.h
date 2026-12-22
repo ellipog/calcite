@@ -1184,14 +1184,16 @@ typedef struct CalciteV1EntityHurtCall {
     uint64_t attacker;
     float amount;
     uint32_t reserved;
+    uint64_t direct;
 } CalciteV1EntityHurtCall;
-CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1EntityHurtCall) == 40, "CalciteV1EntityHurtCall is 40 bytes");
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1EntityHurtCall) == 48, "CalciteV1EntityHurtCall is 48 bytes");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, entity) == 0, "CalciteV1EntityHurtCall.entity is at 0");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, world) == 8, "CalciteV1EntityHurtCall.world is at 8");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, damage_type) == 16, "CalciteV1EntityHurtCall.damage_type is at 16");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, attacker) == 24, "CalciteV1EntityHurtCall.attacker is at 24");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, amount) == 32, "CalciteV1EntityHurtCall.amount is at 32");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, reserved) == 36, "CalciteV1EntityHurtCall.reserved is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, direct) == 40, "CalciteV1EntityHurtCall.direct is at 40");
 
 /* A loaded world's real border. */
 typedef struct CalciteV1WorldBorderState {

@@ -1182,7 +1182,7 @@ A custom entity's `collide` callback, after the 4-byte callback bit. Reports ove
 
 ### EntityHurtCall
 
-A custom entity's `hurt` callback, after the 4-byte callback bit. Runs after the combat chain; 1 accepts the hit, and 0 or no answer ignores it. 40 bytes, aligned to 8.
+A custom entity's `hurt` callback, after the 4-byte callback bit. Runs after the combat chain; 1 accepts the hit, and 0 or no answer ignores it. 48 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
@@ -1192,6 +1192,7 @@ A custom entity's `hurt` callback, after the 4-byte callback bit. Runs after the
 | `attacker` | `u64` | 24 | The attacker's handle, or 0 for none. |
 | `amount` | `f32` | 32 | The damage. |
 | `reserved` | `u32` | 36 | Zero. |
+| `direct` | `u64` | 40 | The handle of the entity that dealt it, `getDirectEntity`, such as the attacker's arrow, or 0 for none. |
 
 ### WorldBorderState
 
