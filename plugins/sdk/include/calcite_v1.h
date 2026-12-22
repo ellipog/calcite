@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 17u
-#define CALCITE_V1_ABI_VERSION 0x10011u
-#define CALCITE_V1_FN_COUNT 276u
+#define CALCITE_V1_ABI_MINOR 18u
+#define CALCITE_V1_ABI_VERSION 0x10012u
+#define CALCITE_V1_FN_COUNT 277u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -309,6 +309,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_FLAG_CANCELLABLE 1u
 #define CALCITE_V1_EVENT_FLAG_WRITABLE 2u
 #define CALCITE_V1_EVENT_FLAG_CANCELLED 4u
+#define CALCITE_V1_PARTICLE_FLAG_FORCE 1u
 #define CALCITE_V1_BLOCK_CALLBACK_NEIGHBOR 1u
 #define CALCITE_V1_BLOCK_CALLBACK_TICK 2u
 #define CALCITE_V1_BLOCK_CALLBACK_RANDOM_TICK 4u
@@ -1460,6 +1461,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_show_experience)(void* host, uint64_t ctx, uint64_t player, int32_t level, float progress);
     int32_t (*connection_resend)(void* host, uint64_t ctx, uint64_t connection);
     int32_t (*event_flags)(void* host, uint64_t ctx, uint32_t* out);
+    int32_t (*particle_show)(void* host, uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1656,7 +1658,8 @@ CALCITE_V1_IMPORT("world_top_y") int32_t calcite_v1_world_top_y(uint64_t ctx, ui
  */
 CALCITE_V1_IMPORT("world_play_sound") int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
 /* Shows particles within vanilla's normal 32-block range. The position must be in the calling
- * region. Particle types that need options return `unsupported`. (ID 57)
+ * region. Particle types with options return `unsupported`: show those with `particle_show`. (ID
+ * 57)
  */
 CALCITE_V1_IMPORT("world_particles") int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
 /* The block state at a position, from the world as it is while the call runs. In `mob_ai`'s
@@ -2165,7 +2168,7 @@ CALCITE_V1_IMPORT("container_set_loot_table") int32_t calcite_v1_container_set_l
  */
 CALCITE_V1_IMPORT("player_play_sound") int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
 /* Sends particles only to this player in the calling region, without a server-side distance check.
- * Particle types that need options return `unsupported`. (ID 167)
+ * Particle types with options return `unsupported`: show those with `particle_show`. (ID 167)
  */
 CALCITE_V1_IMPORT("player_particles") int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
 /* Wraps or replaces selected chunk stages for a dimension. Spawn position and structure lookup are
@@ -2785,6 +2788,13 @@ CALCITE_V1_IMPORT("connection_resend") int32_t calcite_v1_connection_resend(uint
  * neither `cancellable` nor `writable`. Returns `wrong_phase` outside an event handler. (ID 275)
  */
 CALCITE_V1_IMPORT("event_flags") int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
+/* Shows particles of any vanilla type, with the options `/particle` takes, such as the color of
+ * `minecraft:dust` or the block of `minecraft:block`. The position must be in the calling region
+ * unless `player` is given. Returns `bad_argument` for a type or options that vanilla doesn't read
+ * or an item that can't be sent, and `unsupported` for a particle type that a plugin registered.
+ * (ID 276)
+ */
+CALCITE_V1_IMPORT("particle_show") int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

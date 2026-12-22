@@ -327,6 +327,14 @@ Hva `event_flags` sier om den aktive hendelsen. Et sett med bitflagg.
 | `writable` | 2 | Håndtereren kan endre minst ett av feltene. `event_set_field` kan likevel avvise et annet, for eksempel `drops` i `block_break` når noen items allerede har spawnet. |
 | `cancelled` | 4 | Den er avbrutt så langt, som `event_cancelled` sier. |
 
+### ParticleFlag
+
+Hvordan `particle_show` viser en partikkel. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `force` | 1 | Som `/particle` med `force`: opptil 512 blokker unna, også for spillere som har skrudd ned partikler. Uten denne biten viser en klient ingen som er over 32 blokker unna. |
+
 ### BlockCallback
 
 Callbackene til en egendefinert blokk har én bit hver, som angitt i `callbacks` i definisjonen. De avgjør hvilke blokkmetoder fra vanilla pluginen håndterer for blokken.

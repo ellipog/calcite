@@ -396,9 +396,34 @@ pub fn turned(ctx: RegionCtx, src: Source) -> Text ! Text {
 | --- | --- | --- |
 | `world_play_sound(world, sound, at, volume, pitch)` | Reproduce un evento de sonido para los jugadores que están dentro del alcance que le da vanilla. El volumen y el tono normales son 1. | `bad_argument` para un volumen o un tono negativo o no finito, o una posición fuera del mundo. `bad_handle` para algo que no es un evento de sonido. `out_of_region`. |
 | `world_particles(world, particle, at, spread, count, speed)` | Muestra partículas a los jugadores que están a 32 bloques o menos. | `bad_argument` para una cantidad o una velocidad negativa, o una posición fuera del mundo. `bad_handle` para algo que no es un tipo de partícula. `out_of_region`. `unsupported` para una partícula que necesita opciones. |
+| `particle_show(world, particle, at, spread, count, speed, flags, player)` | Muestra una partícula con sus opciones a los jugadores que están a 32 bloques o menos, o a un solo `player`. Con `PARTICLE_FLAG_FORCE` en `flags`, se ve hasta a 512 bloques y también la ven quienes han reducido las partículas, como con `/particle` y `force`. Sin él, un cliente no muestra las que están a más de 32 bloques. | `bad_argument` para un tipo o unas opciones que vanilla no lee, un objeto que no se puede enviar, una partícula de más de 1 MiB, un indicador desconocido, una cantidad o una velocidad negativa, una posición fuera del mundo o un `world` que no es el del `player`. `bad_layout` para un NBT roto. `out_of_region`, también para un `player` de otra región u otro mundo. `stale_handle` para un `player` que se fue o murió. `unsupported` para un tipo de partícula que registró un plugin. |
 
 `player_play_sound(player, sound, at, volume, pitch)` y `player_particles(player, particle, at, spread, count, speed)` envían a un solo jugador, por lejos que esté el punto, y fallan igual. La posición está en el mundo del jugador.
 
-Las partículas que necesitan opciones, que ninguna de estas llamadas puede dar, son `block`, `block_marker`, `falling_dust`, `dust_pillar`, `block_crumble`, `dust`, `dust_color_transition`, `effect`, `instant_effect`, `entity_effect`, `tinted_leaves`, `flash`, `item`, `vibration`, `trail`, `shriek`, `sculk_charge`, `dragon_breath`, `current_down`, `bubble_column_up` y las cuatro `geyser`.
+Las partículas con opciones son `block`, `block_marker`, `falling_dust`, `dust_pillar`, `block_crumble`, `dust`, `dust_color_transition`, `effect`, `instant_effect`, `entity_effect`, `tinted_leaves`, `flash`, `item`, `vibration`, `trail`, `shriek`, `sculk_charge`, `dragon_breath`, `current_down`, `bubble_column_up` y las cuatro `geyser`. Solo `particle_show` puede mostrarlas. `particle` es un compuesto NBT con el `type` y sus opciones, con los nombres de `/particle`, y lo crea `calcite.kit.Particle`:
+
+| Método | Partícula |
+| --- | --- |
+| `Particle.dust(color, scale: 1.0)` | Polvo del color `0xRRGGBB`, con una escala de 0.01 a 4. |
+| `Particle.dust_transition(from, to, scale: 1.0)` | Polvo que pasa de un color a otro. |
+| `Particle.block(state, name: "minecraft:block")` | Trozos de un bloque, con su estado escrito como lo da `block_state_name`. `name` elige otra de las partículas hechas de un bloque. |
+| `Particle.item(stack)` | Trozos de un ítem, como lo da `item_make`. |
+| `Particle.of(name)` | Cualquier tipo. `set(option, value)` le da una opción. |
+
+Esto muestra polvo naranja alrededor del jugador a todos los que están cerca:
+
+```calx
+@command("glow")
+pub fn glow(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let here = try ctx.player_location(player)
+    let at = Vec3 { x: here.x, y: here.y + 1.0, z: here.z }
+    let spread = Vec3 { x: 0.3, y: 0.5, z: 0.3 }
+    let dust = Particle.dust(0xff8000)
+    try ctx.particle_show(World { raw: here.world }, dust.bytes(), at, spread, 20, 0.0, 0, none)
+}
+```
+
+`particle_show` es de la API 1.18. Un servidor anterior carga el plugin igualmente, sea nativo o WASM, pero allí la llamada devuelve `unsupported` y no muestra nada. `unsupported` es también lo que devuelve un tipo de partícula propio de un plugin, así que comprueba antes que `ctx.abi_version()` sea al menos `0x10012`, que es 1.18.
 
 Referencia (en inglés): [mundo](../../../../../docs/plugins/api/world.md), [bloque](../../../../../docs/plugins/api/block.md).

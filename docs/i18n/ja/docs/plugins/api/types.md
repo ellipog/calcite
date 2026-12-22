@@ -327,6 +327,14 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `writable` | 2 | ハンドラーがフィールドを少なくとも一つ変更できる。すでにドロップを生成した `block_break` の `drops` など、ほかのフィールドは `event_set_field` が拒否することもある。 |
 | `cancelled` | 4 | 今の時点でキャンセルされている。`event_cancelled` と同じ。 |
 
+### ParticleFlag
+
+`particle_show` がパーティクルを表示する方法。 ビット集合です。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `force` | 1 | `/particle` の `force` と同じ。512 ブロック先まで、パーティクルを減らす設定のプレイヤーにも表示する。このビットがなければ、クライアントは 32 ブロックより遠いものを表示しない。 |
+
 ### BlockCallback
 
 カスタムブロックのコールバック。定義の `callbacks` に名前を指定し、各コールバックに 1 ビットを割り当てる。プラグインが処理するバニラのブロックメソッドを表す。

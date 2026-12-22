@@ -327,6 +327,14 @@ O que `event_flags` informa sobre o evento atual. Um conjunto de bits.
 | `writable` | 2 | O manipulador pode alterar pelo menos um dos campos. `event_set_field` ainda pode recusar outro, como `drops` de `block_break` depois que algum item já apareceu. |
 | `cancelled` | 4 | Está cancelado até o momento, como informa `event_cancelled`. |
 
+### ParticleFlag
+
+Como `particle_show` mostra uma partícula. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `force` | 1 | Como `/particle` com `force`: a até 512 blocos, e também para jogadores que reduziram as partículas. Sem este bit, um cliente não mostra as que estão a mais de 32 blocos. |
+
 ### BlockCallback
 
 Os callbacks de um bloco personalizado, um bit por callback, conforme os nomes em `callbacks` na definição. Indicam quais métodos do bloco vanilla o plugin implementa.
