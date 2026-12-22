@@ -1,0 +1,169 @@
+/// CAL-2728: a warden hears nothing made by a dying entity or an armor stand,
+/// `Warden.canTargetEntity`, even where it's left the level by the time the warden's told: an
+/// armor stand killed by a command, broken by a player, blown up or burnt, a pig splashing into
+/// water in the tick it's gone, and a player killed. Each warden then hears the same event from what
+/// it may target, so it was listening. A sneaking player who dies as they land avoided its hearing
+/// that, as in vanilla.
+module test.cal_2728
+
+import protocol.play.{ON_GROUND, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerInput}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, packet, stopped}
+
+const DIE: str = "minecraft:entity_die"
+const SPLASH: str = "minecraft:splash"
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let (made, c) = one_player(v, rsa, String("cal2728"), String("Breaker"), true)
+    var rig = made
+    for command in ["gamemode creative Breaker", "forceload add 0 0 20 170", "tp Breaker 13.5 -60 40.5 90 0"] {
+        rig.console(command)
+    }
+    rig.tick()
+    rig.accept_pending(c)
+    rig.tick()
+
+    // Killed by a command.
+    warden(mut rig, 0)
+    rig.console("summon armor_stand 10.5 -60 0.5 \{Tags:[\"killed\"]\}")
+    rig.tick()
+    rig.console("kill @e[tag=killed]")
+    rig.tick()
+    unheard(mut rig, 0, DIE, "an armor stand killed by a command")
+    boat_dies(mut rig, 0)
+
+    // Broken by a player.
+    warden(mut rig, 40)
+    rig.console("summon armor_stand 10.5 -60 40.5 \{Tags:[\"broken\"]\}")
+    rig.tick()
+    let id = tagged(rig, "broken") ?? panic("no armor stand to break")
+    rig.send(c, packet(ServerboundAttack { entity_id: id }, State.Play))
+    rig.tick()
+    assert(tagged(rig, "broken") == none, "the player didn't break the armor stand")
+    unheard(mut rig, 40, DIE, "an armor stand a player broke")
+    boat_dies(mut rig, 40)
+
+    // Broken by an explosion's damage, as by an arrow or anything else that isn't a player's hit.
+    warden(mut rig, 60)
+    rig.console("summon armor_stand 10.5 -60 60.5 \{Tags:[\"blown\"]\}")
+    rig.tick()
+    rig.console("damage @e[tag=blown,limit=1] 10 minecraft:explosion")
+    rig.tick()
+    unheard(mut rig, 60, DIE, "an armor stand blown up")
+    assert(tagged(rig, "blown") == none, "the explosion didn't break the armor stand")
+    boat_dies(mut rig, 60)
+
+    // Burnt, in its own tick.
+    warden(mut rig, 80)
+    rig.console("summon armor_stand 10.5 -60 80.5 \{Tags:[\"burnt\"],Health:2.0f,Fire:20s\}")
+    for _ in 0..30 {
+        if tagged(rig, "burnt") == none { break }
+        rig.tick()
+        unheard(mut rig, 80, DIE, "a burning armor stand")
+    }
+    assert(tagged(rig, "burnt") == none, "the armor stand didn't burn")
+    boat_dies(mut rig, 80)
+
+    // Dying, and gone in the tick it splashes.
+    rig.console("fill 9 -61 119 11 -61 121 water")
+    warden(mut rig, 120)
+    rig.console("summon pig 10.5 -60 124.5 \{Tags:[\"dying\"],NoAI:1b,Health:0.0f,DeathTime:18s\}")
+    rig.tick()
+    assert(tagged(rig, "dying") != none, "the dying pig went too soon")
+    rig.console("tp @e[tag=dying] 10.5 -61 120.5")
+    rig.tick()
+    assert(tagged(rig, "dying") == none, "the dying pig stayed")
+    unheard(mut rig, 120, SPLASH, "a pig that died as it splashed")
+    rig.console("summon pig 10.5 -60 124.5 \{Tags:[\"live\"],NoAI:1b\}")
+    rig.tick()
+    rig.console("tp @e[tag=live] 10.5 -61 120.5")
+    rig.tick()
+    heard(mut rig, 120, SPLASH, "a live pig's splash")
+
+    // A player killed.
+    rig.console("tp Breaker 10.5 -60 160.5")
+    rig.tick()
+    rig.accept_pending(c)
+    rig.console("gamemode survival Breaker")
+    warden(mut rig, 160)
+    rig.console("kill Breaker")
+    rig.tick()
+    unheard(mut rig, 160, DIE, "a player killed")
+    boat_dies(mut rig, 160)
+    stopped(mut rig)
+
+    // A sneaking player who dies as they land.
+    let (again, faller) = one_player(v, rsa, String("cal2728-fall"), String("Faller"), true)
+    rig = again
+    for command in ["gamerule natural_health_regeneration false", "damage Faller 19 minecraft:generic"] { rig.console(command) }
+    // Till a smaller hit counts again.
+    for _ in 0..20 { rig.tick() }
+    rig.console("tp Faller 10.5 -50 0.5")
+    rig.tick()
+    rig.accept_pending(faller)
+    warden(mut rig, 0)
+    rig.console("advancement revoke Faller everything")
+    rig.send(faller, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    for y in [-52.0, -54.0, -56.0, -58.0] {
+        rig.send(faller, packet(ServerboundMovePlayerPos { x: 10.5, y: y, z: 0.5, flags: 0u8 }, State.Play))
+        rig.send(faller, packet(ServerboundClientTickEnd {}, State.Play))
+    }
+    rig.send(faller, packet(ServerboundMovePlayerPos { x: 10.5, y: -60.0, z: 0.5, flags: ON_GROUND }, State.Play))
+    rig.tick()
+    let health = answer(mut rig, "data get entity Faller Health")
+    assert(health.ends_with(": 0.0f"), "the fall didn't kill: {health}")
+    let got = answer(mut rig, "execute if entity @a[name=Faller,advancements=\{minecraft:adventure/avoid_vibration=true\}]")
+    assert(got.contains("Test passed"), "a sneaking player who died as they landed avoided nothing: {got}")
+    unheard(mut rig, 0, "minecraft:hit_ground", "a player who died as they landed")
+
+    stopped(mut rig)
+    println("ok")
+}
+
+// A warden at `z` that won't dig down, ticked once so it listens.
+fn warden(rig: mut Rig, z: i32) {
+    rig.console("summon warden 4.5 -60 {z}.5 \{Tags:[\"w{z}\"],Brain:\{memories:\{\"minecraft:dig_cooldown\":\{value:\{\},ttl:1200L\}\}\}\}")
+    rig.tick()
+}
+
+// What the warden at `z` keeps of what it heard.
+fn listener(rig: mut Rig, z: i32) -> String {
+    return answer(mut rig, "data get entity @e[tag=w{z},limit=1] listener")
+}
+
+// Looked at a tick on too, as a warden is only told in a tick of what happened between two.
+fn unheard(rig: mut Rig, z: i32, event: str, what: str) {
+    for _ in 0..2 {
+        let kept = listener(mut rig, z)
+        assert(kept.contains("selector") and not kept.contains(event), "a warden heard {what}: {kept}")
+        rig.tick()
+    }
+}
+
+fn heard(rig: mut Rig, z: i32, event: str, what: str) {
+    var kept = listener(mut rig, z)
+    if not kept.contains(event) {
+        rig.tick()
+        kept = listener(mut rig, z)
+    }
+    assert(kept.contains(event), "a warden missed {what}: {kept}")
+}
+
+// A boat, which isn't living, killed by a command, which the warden at `z` hears.
+fn boat_dies(rig: mut Rig, z: i32) {
+    rig.console("summon oak_boat 10.5 -60 {z}.5 \{Tags:[\"b{z}\"]\}")
+    rig.console("kill @e[tag=b{z}]")
+    rig.tick()
+    heard(mut rig, z, DIE, "a boat killed")
+}
+
+// The ID of the entity of the Overworld tagged `tag`, if it's there.
+fn tagged(rig: Rig, tag: str) -> i32? {
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.contains(String(tag)) { return some(p.id) }
+    }
+    return none
+}

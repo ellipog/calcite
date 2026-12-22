@@ -12938,12 +12938,6 @@ impl Network {
             if self.entities[d] == none {
                 continue
             }
-            if let cx_eb_8843 = self.entities[d] {
-                let es_ref = cx_eb_8843.value else panic("empty es")
-                if es_ref.journal_unloaded.is_empty() {
-                    continue
-                }
-            }
             var es = self.take_entities(d)
             var keys = List<i32>()
             for (id, _) in es.trackers {
@@ -34963,7 +34957,7 @@ impl Network {
     fn player_callbacks(mut self, phase: PluginPhase) {
         let net = phase == PluginPhase.Packet and self.net_callbacks()
         let services = phase != PluginPhase.Equipment and self.has_plugin_services()
-        if services and phase == PluginPhase.Packet { self.tell_departures(true) }
+        if phase == PluginPhase.Packet and (services or self.plugins_keep_owners()) { self.tell_departures(true) }
         var regional = false
         let joins = if let driver = self.driver.value {
             let listens = (phase == PluginPhase.Packet or phase == PluginPhase.Join) and (driver.host.listens(EVENT_PLAYER_JOIN) or driver.host.listens(EVENT_HOT_RESTART_ADOPT))
@@ -39044,7 +39038,9 @@ impl Network {
         }
         self.apply_plugin_world_changes()
         if not self.has_plugin_services() {
-            self.tell_departures(false)
+            let kept = self.plugins_keep_owners()
+            self.tell_departures(kept)
+            if kept { self.settle_unloaded_plugins() }
             return
         }
         let world = self.plugin_snapshot()
@@ -39053,6 +39049,22 @@ impl Network {
         if let d = mut self.driver.value { d.host.barrier_services_after(world, gone) }
         self.return_finder()
         self.plugin_broadcasts()
+    }
+
+    fn plugins_keep_owners(self) -> bool {
+        return if let d = self.driver.value { d.host.keeps_owners() } else { false }
+    }
+
+    // With no plugin loaded, what those there were keep on the entities and chunks that went since
+    // the last barrier goes too, so nothing's left of a dead entity's saved records (CAL-2746).
+    fn settle_unloaded_plugins(mut self) {
+        let worlds = PluginSnapshot { worlds: self.plugin_worlds() }
+        let gone = self.take_departures(worlds)
+        if gone.is_empty() { return }
+        let world = self.plugin_snapshot()
+        self.lend_finder(world)
+        if let d = mut self.driver.value { d.host.settle_departures(world, gone) }
+        self.return_finder()
     }
 
     // Has every level say what leaves it from now, while plugins may keep something on it, or no
@@ -39079,7 +39091,7 @@ impl Network {
     // plugin keeps anything on an entity or a chunk.
     fn take_departures(mut self, world: PluginSnapshot) -> Departures {
         var gone = Departures()
-        let kept = if let d = self.driver.value { d.host.keeps_owners() } else { false }
+        let kept = self.plugins_keep_owners()
         for d in 0..self.levels.len() {
             if not self.levels[d].unloaded_full.is_empty() {
                 if kept and d < world.worlds.len() and world.worlds[d].0 != 0 {
@@ -39124,7 +39136,7 @@ impl Network {
     // a level's entities are out in the middle of a step, only the data writes are made, as the
     // next barrier does the rest.
     fn settle_plugin_owners(mut self) {
-        if not self.has_plugin_services() { return }
+        if not self.has_plugin_services() and not self.plugins_keep_owners() { return }
         var whole = true
         for slot in self.entities {
             if let bx = slot {
@@ -73972,8 +73984,7 @@ impl Network {
         // What its effects do as it's killed, after its drops (CAL-1144).
         let gone = if h.broken != none or h.killed { self.stand_removal(d, mut a) } else { none }
         let at = (a.living.body.x, a.living.body.y, a.living.body.z)
-        var me = a.living.body.event_source(none)
-        me.living = true
+        let me = a.event_source()
         let caused = self.cause_source(d, all.list, source)
         if not h.hurt {
             a.living.body.fire = fire
@@ -115853,7 +115864,7 @@ impl Network {
                 }
             }
             let logged = if named { message } else { none }
-            let died_as = EventSource { id: id, uuid: some(mob.living.body.uuid), living: true, consumed: mob.xp_consumed }
+            let died_as = EventSource { id: id, uuid: some(mob.living.body.uuid), living: true, consumed: mob.xp_consumed, untargetable: true }
             in_raid = self.mob_dies(mut con, d, mut es, lf, mut mob, source, lf.damage.tags_of(source.kind), died_as, logged)
             die_quench = mob.take_quench()
         }
@@ -145757,7 +145768,7 @@ impl Network {
                         blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
                     }
                 }
-                let by = EventSource { id: living.body.id, uuid: some(living.body.uuid), dampens: living.body.dampens }
+                let by = EventSource { id: living.body.id, uuid: some(living.body.uuid), dampens: living.body.dampens, untargetable: living.dead_or_dying() }
                 self.effect_on_blocks(d, lv, what, x, y, z, by, blocking, mut living.body.random, mut missing)
             },
             Attacked.Function(name) => {
@@ -150445,7 +150456,7 @@ impl Network {
             }
             if let cx_eb_128738 = self.entities[d] {
                 let es_ref = cx_eb_128738.value else panic("empty es")
-                if es_ref.journal_unloaded.is_empty() {
+                if es_ref.list.hooks_gone.is_empty() {
                     continue
                 }
             }
@@ -161198,16 +161209,16 @@ fn player_burning(con: Connection, ticks: i32) -> i32 {
 // whether they're on the ground and what they hit, the block they stand on and their fall, and
 // what's left of their random (D421); their fire, `set_player_fire`; the body kept for the next.
 // The player of `con` as the source of a game event (CAL-275): their entity ID and UUID, whether
-// they're a spectator or step carefully, holding shift, and they're the player behind it.
+// they're a spectator or step carefully, holding shift, and they're the player behind it; dying
+// where they've no health left, `isDeadOrDying` (CAL-2728).
 fn event_source_of(con: Connection) -> EventSource {
     let uuid = match con.profile { some(prof) => some((prof.id.most, prof.id.least)), none => none }
-    return EventSource { id: con.player.entity_id, uuid: uuid, player: true, careful: con.player.shift, spectator: con.player.mode == GameType.Spectator, responsible: uuid, living: true, consumed: con.player.xp_consumed, removed: con.player.removed }
+    return EventSource { id: con.player.entity_id, uuid: uuid, player: true, careful: con.player.shift, spectator: con.player.mode == GameType.Spectator, responsible: uuid, living: true, consumed: con.player.xp_consumed, untargetable: con.player.entity_data.float(HEALTH) <= 0.0f32, removed: con.player.removed }
 }
 
-// An armor stand as what makes a game event, living, as a catalyst asks of its death (CAL-1017).
+// An armor stand as what makes its death's game event, with the player behind it.
 fn stand_source(a: ArmorStand) -> EventSource {
-    var me = a.living.body.event_source(none)
-    me.living = true
+    var me = a.event_source()
     if let dmg = a.living.last_damage {
         me.responsible = dmg.player
     }
