@@ -2,6 +2,7 @@
 /// (CAL-2822): asked once before anything of the hit is done, which lands as it would where it's
 /// left alone; cancelled, it never came; changed, it deals and pushes what's left of it, while the
 /// hits after are held against it as it came. What a handler asks for is done once the hit is over.
+/// And `entity_heal` as each way the game heals a mob comes to it, the same way.
 /// A session of it all, recorded with 1 worker and with 4, replays the same, and with split region
 /// owners it's asked in the same order on 1 worker and on 4. A plugin that hears every hit and
 /// changes nothing leaves each player's packets as they'd be with none, on 1 and 4 workers, split
@@ -15,7 +16,7 @@ import plugin.notices.{why}
 import plugin.service_host.{LiveInputs}
 import plugin.wasm.{WasmConfig}
 import protocol.ids.{packet_names}
-import protocol.play.{ServerboundAttack}
+import protocol.play.{ServerboundAttack, ServerboundInteract}
 import protocol.state.{Bound, State}
 import server.i18n.{Locale}
 import server.link.{Link}
@@ -35,9 +36,9 @@ import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes
 // put where it lands, in lane 25 what it hits is taken out, in lane 26 the attacker is hit back, and
 // in lane 27 what can be read of it is. In lane 28 it tries what an amount can't be. In lane 18 it
 // sets the speed of what a projectile hits as it hears of the hit, and again as it hears of the
-// damage.
+// damage. A mob's heals it takes the same way, and leaves players' alone.
 const WARD: str = #"
-import calcite.{AbiError, BlockBox, BlockPos, Entity, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, Vec3, World}
+import calcite.{AbiError, BlockBox, BlockPos, Entity, EntitySnapshot, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, Vec3, World}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, from_bytes, to_bytes}
 import std.nbt.{Tag}
@@ -47,6 +48,8 @@ pub struct Ward {
     shot: Shot
     hit: Hit
     seen: Seen
+    mend: Mend
+    mended: Mended
 }
 
 fn kind_of(ctx: RegionCtx, raw: u64) -> String ! AbiError {
@@ -60,6 +63,26 @@ fn overworld(ctx: RegionCtx) -> World ! AbiError {
 
 fn speed_up(ctx: RegionCtx, raw: u64, up: f64) ! AbiError {
     try ctx.entity_set_velocity(Entity { raw: raw }, Vec3 { x: 0.0, y: up, z: 0.0 })
+}
+
+// A marker and a block of gold where `at` is.
+fn put_down(ctx: RegionCtx, at: EntitySnapshot) ! AbiError {
+    let world = try overworld(ctx)
+    _ = try ctx.entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:marker"), Vec3 { x: at.x, y: at.y, z: at.z }, [])
+    let gold = try ctx.block_state_resolve(String("minecraft:gold_block"))
+    try ctx.block_set(world, BlockPos { x: i32.saturate(at.x.floor()), y: i32.saturate(at.y.floor()) - 2, z: i32.saturate(at.z.floor()) }, gold, 3u32)
+}
+
+// What's read of `at` in the middle of its turn, and of what's beside it.
+fn read_all(ctx: RegionCtx, at: EntitySnapshot) ! AbiError {
+    let Tag.Compound(saved) = try from_bytes(try ctx.entity_nbt_read(Entity { raw: at.entity })) else fail AbiError { code: -1 }
+    let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()))
+    var told = "{saved["Health"].to_snbt()} {saved.contains("Pos")}"
+    for other in try ctx.entities_in_box(try overworld(ctx), BlockBox { min_x: x - 4, min_y: y - 2, min_z: z, max_x: x + 4, max_y: y + 2, max_z: z }) {
+        let read = if let err(refused) = ctx.entity_nbt_read(Entity { raw: other.entity }) { "{refused.code}" } else { String("read") }
+        told.push_str(", {try kind_of(ctx, other.entity)} {other.health} {read}")
+    }
+    try ctx.log(LOG_LEVEL_INFO, told)
 }
 
 @on("projectile_hit")
@@ -81,29 +104,14 @@ pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
     if lane == 21 { try ctx.event_set_field("amount", to_bytes(Tag.Float(0.0f32))) }
     if lane == 22 { try ctx.event_set_field("knockback", to_bytes(Tag.Double(1.0))) }
     if lane == 23 { try ctx.event_set_field("knockback", to_bytes(Tag.Double(0.0))) }
-    if lane == 24 {
-        let world = try overworld(ctx)
-        _ = try ctx.entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:marker"), Vec3 { x: at.x, y: at.y, z: at.z }, [])
-        let gold = try ctx.block_state_resolve(String("minecraft:gold_block"))
-        try ctx.block_set(world, BlockPos { x: i32.saturate(at.x.floor()), y: i32.saturate(at.y.floor()) - 2, z: lane }, gold, 3u32)
-    }
+    if lane == 24 { try put_down(ctx, at) }
     if lane == 25 { try ctx.entity_remove(me) }
     if lane == 26 {
         if let attacker = e.get<u64>("attacker") {
             try ctx.entity_damage(Entity { raw: attacker }, 1.0f32, try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:thorns"), none)
         }
     }
-    if lane == 27 {
-        let Tag.Compound(saved) = try from_bytes(try ctx.entity_nbt_read(me)) else fail AbiError { code: -1 }
-        let (x, y) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()))
-        let near = try ctx.entities_in_box(try overworld(ctx), BlockBox { min_x: x - 4, min_y: y - 2, min_z: lane, max_x: x + 4, max_y: y + 2, max_z: lane })
-        var told = "{saved["Health"].to_snbt()} {saved.contains("Pos")}"
-        for other in near {
-            let read = if let err(refused) = ctx.entity_nbt_read(Entity { raw: other.entity }) { "{refused.code}" } else { String("read") }
-            told.push_str(", {try kind_of(ctx, other.entity)} {other.health} {read}")
-        }
-        try ctx.log(LOG_LEVEL_INFO, told)
-    }
+    if lane == 27 { try read_all(ctx, at) }
     if lane == 28 {
         try ctx.event_set_field("amount", to_bytes(Tag.Float(1.5f32)))
         for bad in [Tag.Float(-0.5f32), Tag.Float(f32.NAN), Tag.Float(f32.INFINITY), Tag.Int(1)] {
@@ -126,9 +134,28 @@ pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
     let push = (e.get<f64>("knockback")! * 100.0).round()
     try ctx.log(LOG_LEVEL_INFO, "{who} {source} {by} {e.get<f32>("amount")!} {push} {try ctx.event_cancelled()}")
 }
+
+@on("entity_heal")
+pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = try ctx.entity_snapshot(Entity { raw: e.get<u64>("entity")! })
+    if at.flags & 128 != 0 { return }
+    let lane = i32.saturate(at.z.floor())
+    if lane < 0 { try Event.cancel(ctx, true) }
+    if lane == 20 { try ctx.event_set_field("amount", to_bytes(Tag.Float(e.get<f32>("amount")! / 2.0f32))) }
+    if lane == 21 { try ctx.event_set_field("amount", to_bytes(Tag.Float(0.0f32))) }
+    if lane == 24 { try put_down(ctx, at) }
+    if lane == 27 { try read_all(ctx, at) }
+}
+
+@on("entity_heal", priority: Priority.Observe)
+pub fn mended(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity")!
+    if (try ctx.entity_snapshot(Entity { raw: raw })).flags & 128 != 0 { return }
+    try ctx.log(LOG_LEVEL_INFO, "{try kind_of(ctx, raw)} heals {e.get<f32>("amount")!} {e.get<String>("reason")!} {try ctx.event_cancelled()}")
+}
 "#
 
-// It hears every hit and reads what's about it, and leaves it alone.
+// It hears every hit and heal and reads what's about it, and leaves it alone.
 const WITNESS: str = #"
 import calcite.{AbiError, BlockBox, Entity, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -137,10 +164,20 @@ import calcite.kit.{Event}
 @plugin(id: "witness", api: "1.10")
 pub struct Witness {
     hit: Hit
+    mend: Mend
 }
 
 @on("entity_damage")
 pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
+    try look(ctx, e)
+}
+
+@on("entity_heal")
+pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
+    try look(ctx, e)
+}
+
+fn look(ctx: RegionCtx, e: Event) ! AbiError {
     let raw = e.get<u64>("entity") else fail AbiError { code: -1 }
     let at = try ctx.entity_snapshot(Entity { raw: raw })
     if at.flags & 128 == 0 { assert(not (try ctx.entity_nbt_read(Entity { raw: raw })).is_empty()) }
@@ -225,7 +262,7 @@ fn at(kind: str, z: i32) -> String {
 }
 
 // `kind`, which stays where it is, in lane `z`, 10 above the ground, with the values `nbt` too.
-fn stands(rig: mut Rig, kind: str, z: i32, nbt: str = "", x: f64 = 6.5) {
+fn stands(rig: mut Rig, kind: str, z: i32, nbt: String = "", x: f64 = 6.5) {
     rig.console("summon {kind} {x} -50 {mid(z)} \{NoAI:1b,NoGravity:1b,Silent:1b{nbt}\}")
 }
 
@@ -380,6 +417,84 @@ fn orders(rig: mut Rig, trace: mut List<String>) {
     clear(mut rig, mut trace)
 }
 
+// The ways the game heals a mob, in its own turn and by what's done to it.
+fn healed(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    let hurt = ",Health:2f"
+    for z in [3, 5, -5, 20, 21, 24] { stands(mut rig, "cow", z, "{if z == 3 { "" } else { hurt }},active_effects:[\{id:\"minecraft:regeneration\",duration:50,amplifier:0b\}]") }
+    rig.tick_n(3)
+    expect(mut rig, mut trace, "cow heals 1.0 regen false, cow heals 1.0 regen true, cow heals 0.5 regen false, cow heals 0.0 regen false, cow heals 1.0 regen false")
+    for (z, want) in [(3, "10.0"), (5, "3.0"), (-5, "2.0"), (20, "2.5"), (21, "2.0"), (24, "3.0")] { health(mut rig, "cow", z, want) }
+    passes(mut rig, "if entity @e[type=marker,x=6.5,y=-50,z=24.5,distance=..0.1]")
+    for z in [7, -7] {
+        stands(mut rig, "cow", z, hurt)
+        rig.console("effect give {at("cow", z)} minecraft:instant_health 1 0")
+    }
+    rig.tick_n(3)
+    expect(mut rig, mut trace, "cow heals 4.0 magic false, cow heals 4.0 magic true")
+    health(mut rig, "cow", 7, "6.0")
+    health(mut rig, "cow", -7, "2.0")
+    for z in [17, -17] { stands(mut rig, "allay", z, ",Health:4f") }
+    rig.tick_n(12)
+    expect_each(mut rig, mut trace, ["allay heals 1.0 regen false", "allay heals 1.0 regen true"])
+    health(mut rig, "allay", -17, "4.0")
+    clear(mut rig, mut trace)
+
+    // By a potion that breaks on it, by a cloud, and by the kill of a wither's skull it shot.
+    for z in [9, -9] {
+        stands(mut rig, "cow", z, hurt)
+        rig.console("summon splash_potion 6.5 -47 {mid(z)} \{Motion:[0d,-0.5d,0d],Item:\{id:\"minecraft:splash_potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:healing\"\}\}\}\}")
+    }
+    rig.tick_n(8)
+    expect(mut rig, mut trace, "cow heals 4.0 magic false, cow heals 4.0 magic true")
+    health(mut rig, "cow", 9, "6.0")
+    health(mut rig, "cow", -9, "2.0")
+    for z in [11, -11] {
+        stands(mut rig, "cow", z, hurt)
+        rig.console("summon area_effect_cloud 6.5 -50 {mid(z)} \{Radius:1.0f,Duration:20,WaitTime:0,ReapplicationDelay:200,potion_contents:\{custom_effects:[\{id:\"minecraft:instant_health\",duration:1\}]\}\}")
+    }
+    rig.tick_n(8)
+    expect(mut rig, mut trace, "cow heals 2.0 magic false, cow heals 2.0 magic true")
+    health(mut rig, "cow", 11, "4.0")
+    health(mut rig, "cow", -11, "2.0")
+    clear(mut rig, mut trace)
+    for (z, n) in [(13, 1), (-13, 2)] {
+        stands(mut rig, "zombie", z, ",IsBaby:0b,Health:5f,UUID:[I;2822,0,0,{n}]", 0.5)
+        stands(mut rig, "chicken", 13, "", 12.5)
+        rig.console("summon wither_skull 12.5 -48 13.5 \{Owner:[I;2822,0,0,{n}],Motion:[0d,-0.8d,0d]\}")
+        rig.tick_n(6)
+        expect(mut rig, mut trace, "chicken wither_skull zombie 8.0 40 false, zombie heals 5.0 wither {z < 0}")
+        health(mut rig, "zombie", z, if z > 0 { "10.0" } else { "5.0" })
+        rig.console("kill @e[type=chicken]")
+        rig.tick_n(25)
+    }
+    clear(mut rig, mut trace)
+
+    // By what a player gives it, which is used up all the same.
+    for (kind, item, z, start, amount, done) in [("iron_golem", "iron_ingot", 15, "50", "25.0", "75.0"), ("iron_golem", "iron_ingot", -15, "50", "25.0", "50.0"), ("horse", "wheat", 15, "4", "2.0", "6.0"), ("horse", "wheat", 20, "4", "1.0", "5.0"), ("horse", "wheat", -15, "4", "2.0", "4.0")] {
+        rig.console("item replace entity Steve weapon.mainhand with minecraft:{item} 3")
+        steve_to(mut rig, steve, 4.5, z)
+        rig.console("summon {kind} 6.5 -60 {mid(z)} \{NoAI:1b,Silent:1b,Health:{start}f,Tame:1b\}")
+        rig.tick_n(3)
+        let shown = rig.clients[steve].seen.len()
+        let given = rig.clients[steve].seen[shown - 1]
+        rig.send(steve, packet(ServerboundInteract { entity_id: given, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        rig.tick_n(2)
+        expect(mut rig, mut trace, "{kind} heals {amount} eating {z < 0}")
+        health(mut rig, kind, z, done)
+        reads(mut rig, "Steve SelectedItem.count", ": 2")
+        clear(mut rig, mut trace)
+    }
+    rig.console("clear Steve")
+
+    stands(mut rig, "cow", 27, "", 8.5)
+    stands(mut rig, "pig", 27, ",Health:4f,active_effects:[\{id:\"minecraft:regeneration\",duration:50,amplifier:0b\}]")
+    rig.tick_n(2)
+    let told = heard(mut rig)
+    check(told.len() == 2 and told[0].starts_with("4.0f true, ") and told[0].contains("pig 4.0 read") and told[0].contains("cow 10.0 ") and told[1] == "pig heals 1.0 regen false", "what's read of a pig that heals beside a cow: {told}")
+    trace.extend(told)
+    clear(mut rig, mut trace)
+}
+
 fn steve_health(rig: mut Rig, want: str) {
     reads(mut rig, "Steve Health", ": {want}f")
 }
@@ -475,6 +590,7 @@ fn session(rig: mut Rig) -> List<String> {
     dealt(mut rig, mut trace)
     taken(mut rig, mut trace, steve)
     orders(mut rig, mut trace)
+    healed(mut rig, mut trace, steve)
     player(mut rig, mut trace, steve)
     check(not rig.server.went_unasked(), String("the plugin wasn't asked about a hurt on the server's thread"))
     return trace
@@ -567,8 +683,8 @@ fn split(dir: String) {
         rig.tick()
         trace.push("tick {tick}: {heard(mut rig).join(", ")}")
     }
-    for want in [" on_fire ", " drown ", " cactus ", " lava ", " freeze ", " fall ", " magic ", " wither ", " mob_attack ", " hot_floor ", " true", " false"] {
-        check(trace.any(|l| l.contains(want)), "{threads} workers: no hurt of{want}in\n{trace.join("\n")}")
+    for want in [" on_fire ", " drown ", " cactus ", " lava ", " freeze ", " fall ", " magic ", " wither ", " mob_attack ", " hot_floor ", " true", " false", "cow heals 1.0 regen false", "cow heals 1.0 regen true", "allay heals 1.0 regen"] {
+        check(trace.any(|l| l.contains(want)), "{threads} workers: no hurt or heal of {want} in\n{trace.join("\n")}")
     }
     let (kept, again) = rig.server.turns_again(0)
     check(kept > again and again > 20, "{threads} workers: {kept} turns kept in case, and {again} dropped")
