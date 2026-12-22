@@ -934,6 +934,10 @@ struct Connection {
     status_protocol: i32 = 0
     // When the connection last sent something, in the caller's nanoseconds.
     last_read: u64
+    // Whether that may have come while the tick before the last sweep ran. What a tick's end reads
+    // is given the time the tick started, so it counts as sent by the next one's start instead:
+    // else a tick over 30 seconds would close everyone at the one after it (CAL-2741).
+    read_in_tick: bool = false
     // How many connections the server accepted before it, as its place in
     // `ServerConnectionListener`'s list (CAL-302).
     accepted: u64 = 0
@@ -1926,6 +1930,15 @@ fn adopt_event(host: mut PluginHost, player: OnlinePlayer, how: u32) {
 // dropped.
 fn login_waits(c: Connection) -> bool {
     return c.phase == Phase.Login and c.hooks.own_login() and (c.login == LoginState.PreAuth or c.login == LoginState.Verifying or c.login == LoginState.WaitingForDupe)
+}
+
+// Whether `c`'s client has nothing to send until the server, a plugin or other players' clients
+// are done, so it isn't closed for its silence (CAL-2741). Each of these ends on its own: a login
+// by `MAX_LOGIN_TICKS`, a handshake as its turn comes, one held at the end of configuration in the
+// next tick or by its keep-alives, and one after a hot restart after 100 ticks. One a plugin's
+// budget for clients defers isn't among them, as what its client sends counts though it's unread.
+fn waits_on_server(c: Connection) -> bool {
+    return c.held or c.registry_join_waiting or c.pending_handshake != none or c.deferred_auth != none or login_waits(c) or (c.phase == Phase.Login and c.login == LoginState.PreAuth)
 }
 
 // The event a player's join callback is: `hot_restart_adopt` for one a hot restart carried
@@ -29805,9 +29818,24 @@ impl Network {
         self.link.sweep(now)
         for i in 0..self.connections.len() {
             var stale = false
-            if let cx_cb_23076 = self.connections[i] {
-                let c = cx_cb_23076.value else panic("empty conn")
-                stale = not c.closing and not c.gone and now > c.last_read and now - c.last_read >= READ_TIMEOUT_NS
+            if let boxed = mut self.connections[i] {
+                if let c = mut boxed.value {
+                    if waits_on_server(c) {
+                        // Its 30 seconds start once the server has answered, in the next tick at
+                        // the soonest.
+                        c.last_read = now
+                        c.read_in_tick = true
+                    } else if c.last_read == now {
+                        c.read_in_tick = true
+                    } else if c.read_in_tick {
+                        c.last_read = now
+                        c.read_in_tick = false
+                    } else {
+                        stale = not c.closing and not c.gone and now > c.last_read and now - c.last_read >= READ_TIMEOUT_NS
+                    }
+                } else {
+                    panic("empty conn")
+                }
             }
             if stale {
                 var con = self.take_conn(i) else continue
@@ -31049,7 +31077,6 @@ impl Network {
                         if not con.closing and not con.gone and not con.carried.record_plain and not con.held and con.started and con.phase == Phase.Play and not con.registry_configuring and not con.carried.reconfiguring and con.pending_handshake == none {
                             let chunk = self.link.read(con.conn)
                             if chunk.is_empty() {
-                                con.last_read = now
                                 fast_done = true
                             } else {
                                 con.bytes_in += u64(chunk.len())
@@ -31234,7 +31261,9 @@ impl Network {
                         } else {
                             self.link.read_into(con.conn, mut read_buf)
                             if read_buf.is_empty() {
-                                con.last_read = now
+                                // What a plugin's budget for clients left unread is read once
+                                // there's more of it, whether or not the client sends more.
+                                if con.codec.waiting() > 0 { fallback_conn = some(con.conn) }
                             } else if fast_play_allowed and con.phase == Phase.Play and not con.registry_configuring and not con.carried.reconfiguring and con.pending_handshake == none {
                                 con.bytes_in += u64(read_buf.len())
                                 con.codec.push(read_buf.copy())
@@ -31381,28 +31410,31 @@ impl Network {
     // Reads what arrived on the connection and answers it. False when it's to close.
     fn serve(mut self, con: mut Connection, now: u64) -> bool {
         if con.carried.record_plain {
-            con.bytes_in += u64(self.link.record_adopted_read(con.conn, mut con.codec))
-        } else {
-            let chunk = self.link.read(con.conn)
-            con.bytes_in += u64(chunk.len())
-            con.codec.push(chunk)
+            let came = self.link.record_adopted_read(con.conn, mut con.codec)
+            return self.serve_after_read(mut con, came, now)
         }
-        return self.serve_after_read(mut con, now)
+        let chunk = self.link.read(con.conn)
+        return self.serve_pre_read(mut con, chunk, now)
     }
 
     fn serve_pre_read(mut self, con: mut Connection, chunk: List<u8>, now: u64) -> bool {
-        con.bytes_in += u64(chunk.len())
         con.codec.push(chunk)
-        return self.serve_after_read(mut con, now)
+        return self.serve_after_read(mut con, chunk.len(), now)
     }
 
-    fn serve_after_read(mut self, con: mut Connection, now: u64) -> bool {
-        con.last_read = now
+    // `came` bytes were read, none where a tick's end found nothing: that isn't something the
+    // client sent, so it starts neither its 30 seconds again nor the connection (CAL-2741).
+    fn serve_after_read(mut self, con: mut Connection, came: usize, now: u64) -> bool {
+        if came > 0 {
+            con.bytes_in += u64(came)
+            con.last_read = now
+        }
         if con.phase == Phase.Handshake and con.pending_handshake == none and self.publishes_packs() and asks_http(con.codec.peek()) {
             self.asks_pack = some(con.conn)
             return true
         }
         if not con.started {
+            if came == 0 { return true }
             con.started = true
             if self.status.enabled and self.status.legacy_enabled {
                 let (kind, host) = classify_details(con.codec.peek())
@@ -164829,13 +164861,17 @@ const VIEW_SKIPPED: u8 = 2
 const VIEW_TRANSLATED: u8 = 3
 const VIEW_FAILED: u8 = 4
 
-fn connected_server(net: Net) -> (Network, Conn, Conn) {
-    let port = net.listen("127.0.0.1", 0)!
-    let client = net.connect("127.0.0.1", port)!
+fn network_for_test(link: own Link) -> Network {
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: 256, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("test"), 1, none), motd: "test" }
     let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
-    var server = Network.new(Link.live(net), status, settings, Language.empty(), Services.offline(), configuration, World.defaults())
+    return Network.new(link, status, settings, Language.empty(), Services.offline(), configuration, World.defaults())
+}
+
+fn connected_server(net: Net) -> (Network, Conn, Conn) {
+    let port = net.listen("127.0.0.1", 0)!
+    let client = net.connect("127.0.0.1", port)!
+    var server = network_for_test(Link.live(net))
     var events = List<Event>()
     for _ in 0..5 {
         net.poll(1000, mut events)
@@ -165331,6 +165367,17 @@ fn waiting_server(net: Net, wait: str) -> (Network, Conn, Conn) {
         con.phase = Phase.Configuration
         con.outbound = State.Configuration
         con.held = true
+    } else if wait == "registry" {
+        con.phase = Phase.Configuration
+        con.outbound = State.Configuration
+        con.registry_join_waiting = true
+    } else if wait == "plugin login" {
+        con.phase = Phase.Login
+        con.login = LoginState.Authenticating
+        con.deferred_auth = some(DeferredAuth { token: 1, plugin: 0, revision: 0, faults: 0, deadline: MAX_LOGIN_TICKS })
+    } else if wait == "login turn" {
+        con.phase = Phase.Login
+        con.login = LoginState.PreAuth
     } else {
         server.install_plugins(PluginHost.empty())
         con.phase = Phase.Play
@@ -165429,6 +165476,188 @@ fn open_received_unread(server: Network, conn: Conn) -> (bool, usize, usize) {
         if let con = boxed.value { return (not con.closing and not con.gone, usize.wrap(con.received), con.codec.waiting()) }
     }
     return (false, 0usize, 0usize)
+}
+
+// A second on the clock the server's ticks and sweeps are handed.
+const A_SECOND: u64 = 1000000000
+
+// A tick's end at `now`, and the loop's sweep after it.
+fn end_tick(server: mut Network, now: u64) {
+    server.read_arrived(now)
+    server.sweep(now)
+}
+
+// A client that sends nothing is closed after 30 seconds though the server reads its connection
+// at each tick's end, and one whose pre-1.7 ping comes after such a read is answered. The input
+// log replays the same (CAL-2741).
+@test
+fn an_empty_read_isnt_something_sent() {
+    for recorded in [false, true] {
+        let net = Net.new()!
+        var server = network_for_test(if recorded { Link.record(net) } else { Link.live(net) })
+        let port = server.listen("127.0.0.1", 0)!
+        _ = net.connect("127.0.0.1", port)!
+        let pinger = net.connect("127.0.0.1", port)!
+        var events = List<Event>()
+        var conns = List<Conn>()
+        for _ in 0..100 {
+            if conns.len() == 2 { break }
+            net.poll(50, mut events)
+            for e in events {
+                if let Event.Accepted(c) = e { conns.push(c) }
+                _ = server.handle(e, 0)
+            }
+        }
+        var answer = List<u8>()
+        var last_open = 0
+        for second in 1..35 {
+            let now = u64.wrap(second) * A_SECOND
+            if second == 3 { net.write(pinger, [0xFE, 0x01]) }
+            net.poll(20, mut events)
+            for e in events {
+                if e == Event.Received(pinger) { _ = net.read(pinger, mut answer) }
+                _ = server.handle(e, now)
+            }
+            server.tick(now)
+            server.sweep(now)
+            for c in conns {
+                if server.conn_received(c) != none { last_open = second }
+            }
+        }
+        assert(not answer.is_empty(), "recorded {recorded}: the old ping got no answer")
+        assert(last_open == 29, "recorded {recorded}: the silent client was last open after {last_open} s")
+        if not recorded { continue }
+        _ = server.take_logs()
+        var replayed = network_for_test(Link.replay(server.take_log())!)
+        let report = replayed.replay_all()
+        assert(report.same(), "the replay differs: {report.to_string()}")
+    }
+}
+
+// A server that hung for longer than 30 seconds reads what came meanwhile before it closes anyone
+// for their silence (CAL-2741).
+@test
+fn a_hang_closes_only_who_sent_nothing() {
+    let net = Net.new()!
+    let others = Net.new()!
+    let (network, silent, _) = connected_server(net)
+    var server = network
+    let port = server.listen("127.0.0.1", 0)!
+    var clients = List<Conn>()
+    for _ in 0..4 { clients.push(others.connect("127.0.0.1", port)!) }
+    var events = List<Event>()
+    var players = List<Conn>()
+    for _ in 0..100 {
+        if players.len() == clients.len() { break }
+        others.poll(10, mut events)
+        net.poll(10, mut events)
+        for e in events {
+            if let Event.Accepted(c) = e { players.push(c) }
+            _ = server.handle(e, 0)
+        }
+    }
+    assert(players.len() == clients.len(), "{players.len()} players connected")
+    for c in players {
+        var con = server.take_conn(c.slot())!
+        con.started = true
+        con.phase = Phase.Play
+        con.outbound = State.Play
+        server.put_conn(c.slot(), con)
+    }
+    end_tick(mut server, A_SECOND)
+    // The tick that starts at 2 s hangs for 35. Two of them send as it does, read at its end, and
+    // the others once it's over, with no poll of the server's before the next tick's.
+    let one = a_payload_packet()
+    for (sent, at) in [(0usize, 2u64), (2usize, 37u64)] {
+        for i in sent..sent + 2 { others.write(clients[i], one) }
+        for _ in 0..5 { others.poll(20, mut events) }
+        end_tick(mut server, at * A_SECOND)
+    }
+    for i in 0..players.len() {
+        let now = open_received_unread(server, players[i])
+        assert(now == (true, 1usize, 0usize), "player {i}, who sent a packet during the hang: {now}")
+    }
+    assert(server.conn_received(silent) == none, "the client that sent nothing is still open")
+
+    // Nor are they closed in the ticks run at once to catch up, but 30 seconds on.
+    for ms in 1u64..40 { end_tick(mut server, 37 * A_SECOND + ms * 1000000) }
+    for i in 0..players.len() {
+        assert(server.conn_received(players[i]) != none, "player {i} was closed as the server caught up")
+    }
+    end_tick(mut server, 68 * A_SECOND)
+    for i in 0..players.len() {
+        assert(server.conn_received(players[i]) == none, "player {i}, silent since the hang, is still open")
+    }
+}
+
+// A client with nothing to say till the server, a plugin or others' clients are done isn't closed
+// for its silence, and has its 30 seconds once they are (CAL-2741).
+@test
+fn silence_isnt_timed_while_the_server_is_busy() {
+    for wait in ["handshake", "login", "configuration", "registry", "plugin login", "login turn"] {
+        let net = Net.new()!
+        let (network, conn, _) = waiting_server(net, wait)
+        var server = network
+        for second in 1u64..60 {
+            end_tick(mut server, second * A_SECOND)
+            assert(server.conn_received(conn) != none, "{wait}: closed after {second} s of the server's own wait")
+        }
+        var con = server.take_conn(conn.slot())!
+        con.pending_handshake = none
+        con.held = false
+        con.registry_join_waiting = false
+        con.deferred_auth = none
+        con.login = LoginState.ProtocolSwitching
+        server.put_conn(conn.slot(), con)
+        // Answered in a tick that comes after a hang, it has its 30 seconds from there.
+        server.sweep(100 * A_SECOND)
+        server.sweep(129 * A_SECOND)
+        assert(server.conn_received(conn) != none, "{wait}: closed 29 s after the server's wait ended")
+        server.sweep(130 * A_SECOND)
+        assert(server.conn_received(conn) == none, "{wait}: open 30 s after the server's wait ended")
+    }
+}
+
+// What comes counts as sent when it comes, though a plugin's budget for clients leaves it unread,
+// and is read once there's budget again without the client sending more (CAL-2741).
+@test
+fn unread_bytes_count_as_sent_when_they_come() {
+    let one = a_payload_packet()
+    for how in ["live", "recorded", "adopted"] {
+        let net = Net.new()!
+        let (network, conn, client) = waiting_server(net, "play")
+        var server = network
+        if how != "live" {
+            server.link = Link.record(net)
+            var con = server.take_conn(conn.slot())!
+            con.carried.record_plain = how == "adopted"
+            server.put_conn(conn.slot(), con)
+        }
+        end_tick(mut server, 20 * A_SECOND)
+        net.write(client, one)
+        var events = List<Event>()
+        for _ in 0..200 {
+            if server.conn_received(conn) == some(u64(one.len())) { break }
+            net.poll(20, mut events)
+            end_tick(mut server, 29 * A_SECOND)
+        }
+        let waited = open_received_unread(server, conn)
+        assert(waited == (true, 0usize, one.len()), "{how}: while there's no budget: {waited}")
+        // The next tick, by whose start it had come.
+        end_tick(mut server, 30 * A_SECOND)
+        if let d = mut server.driver.value { d.host.waiting_clients.clear() }
+        end_tick(mut server, 59 * A_SECOND)
+        let resumed = open_received_unread(server, conn)
+        assert(resumed == (true, 1usize, 0usize), "{how}: once there's budget: {resumed}")
+        end_tick(mut server, 60 * A_SECOND)
+        assert(server.conn_received(conn) == none, "{how}: open 30 s after its client last sent something")
+    }
+}
+
+// A play packet that changes nothing, framed.
+fn a_payload_packet() -> List<u8> {
+    let payload: List<u8> = [7; 100]
+    return preframe_plain(encode_play_with(ServerboundCustomPayload { channel: Identifier { namespace: "test", path: "silence" }, payload: payload }, none), -1)!
 }
 
 @test
