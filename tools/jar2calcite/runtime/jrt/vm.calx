@@ -1,10 +1,10 @@
 module jrt.vm
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, CLASS, CLASS_CAST_EXCEPTION, CLONEABLE, CRAFT_SOUND, ENTITY_TYPE, ERROR, EXCEPTION_IN_INITIALIZER_ERROR, ILLEGAL_STATE_EXCEPTION, MATERIAL, NEGATIVE_ARRAY_SIZE_EXCEPTION, NO_CLASS_DEF_FOUND_ERROR, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, SERIALIZABLE, STRING}
+import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, CLASS, CLASS_CAST_EXCEPTION, CLONEABLE, ERROR, EXCEPTION_IN_INITIALIZER_ERROR, ILLEGAL_STATE_EXCEPTION, NEGATIVE_ARRAY_SIZE_EXCEPTION, NO_CLASS_DEF_FOUND_ERROR, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, SERIALIZABLE, STRING}
 import jrt.data.{Data, Items, Str}
 import jrt.host.{Host}
-import jrt.waits.{Waits}
+import jrt.waits.{Frame, Waits}
 
 // The machine: every object, the classes, the static fields and what the library calls back.
 
@@ -227,6 +227,24 @@ pub struct Hooks {
     pub next_element: fn(mut Vm, Ref) -> Ref ! Thrown
     //@ java/util/concurrent/Executor.execute(Ljava/lang/Runnable;)V
     pub execute: fn(mut Vm, Ref, Ref) ! Thrown
+    //@ java/util/concurrent/ThreadPoolExecutor.beforeExecute(Ljava/lang/Thread;Ljava/lang/Runnable;)V
+    pub before_execute: fn(mut Vm, Ref, Ref, Ref) ! Thrown
+    //@ java/util/concurrent/ThreadPoolExecutor.afterExecute(Ljava/lang/Runnable;Ljava/lang/Throwable;)V
+    pub after_execute: fn(mut Vm, Ref, Ref, Ref) ! Thrown
+    //@ java/util/concurrent/ThreadPoolExecutor.terminated()V
+    pub terminated: fn(mut Vm, Ref) ! Thrown
+    //@ java/util/concurrent/RejectedExecutionHandler.rejectedExecution(Ljava/lang/Runnable;Ljava/util/concurrent/ThreadPoolExecutor;)V
+    pub rejected: fn(mut Vm, Ref, Ref, Ref) ! Thrown
+    //@ java/util/concurrent/FutureTask.done()V
+    pub task_done: fn(mut Vm, Ref) ! Thrown
+    //@ java/util/concurrent/Delayed.getDelay(Ljava/util/concurrent/TimeUnit;)J
+    pub get_delay: fn(mut Vm, Ref, Ref) -> i64 ! Thrown
+    //@ java/util/concurrent/Phaser.onAdvance(II)Z
+    pub on_advance: fn(mut Vm, Ref, i32, i32) -> i32 ! Thrown
+    //@ java/util/Queue.offer(Ljava/lang/Object;)Z
+    pub offer: fn(mut Vm, Ref, Ref) -> i32 ! Thrown
+    //@ java/util/Queue.poll()Ljava/lang/Object;
+    pub poll: fn(mut Vm, Ref) -> Ref ! Thrown
     //@ java/lang/Thread$UncaughtExceptionHandler.uncaughtException(Ljava/lang/Thread;Ljava/lang/Throwable;)V
     pub uncaught: fn(mut Vm, Ref, Ref, Ref) ! Thrown
     //@ java/lang/ThreadLocal.initialValue()Ljava/lang/Object;
@@ -307,14 +325,49 @@ pub struct Vm {
     settled: usize = 0
     /// The files in the plugin's jar that aren't classes, by their path there.
     pub resources: SortedMap<String, List<u8>> = SortedMap()
+    /// The plugin's methods, for library code that couldn't go on after a wait. What they call can't
+    /// stop halfway.
     pub hooks: Hooks
+    /// The same, for library code that can: `//~ pausable` functions only.
+    pub pausable: Hooks
     /// Sets up one of the plugin's enums, so it has its constants, and says whether it's one it can.
     pub set_up: fn(mut Vm, i32) -> bool ! Thrown
     pub handlers: List<Handler> = []
     pub host: Host
     pub waits: Waits = Waits()
-    /// Whether the plugin uses the network at all, so its tasks may have to wait for it.
-    pub uses_network: bool = true
+    /// The jobs that have stopped to wait, by their object.
+    pub stopped: Map<u32, Stopped> = Map()
+    /// What the job that's stopping waits for, on its way to the queue.
+    pub wanted: Want? = none
+}
+
+/// What a job waits for.
+pub struct Want {
+    /// What waits, for an exception that says it would never end.
+    pub what: str
+    /// Whether it's there, given `on` and `n`. It runs none of the plugin's code.
+    pub check: fn(mut Vm, Ref, i64) -> bool
+    pub on: Ref = NULL
+    pub n: i64 = 0
+    /// When it stops waiting, in nanoseconds.
+    pub until: i64 = i64.MAX
+    /// Whether `Thread.interrupt` ends it.
+    pub breaks: bool = true
+    /// Whether it comes from outside, in a later tick.
+    pub outside: bool = false
+    /// Whether it can wait for the next tick once the queue has begun this one's.
+    pub lazy: bool = false
+    /// Whether the others get a turn first, even if it's there already.
+    pub rests: bool = false
+}
+
+pub struct Stopped {
+    pub frames: List<Frame>
+    pub monitors: List<Ref>
+    pub want: Want
+    /// Its place among those that have stopped, and the tick it did.
+    pub turn: i64
+    pub tick: i64
 }
 
 /// How far a class is with setting up its static fields. One that's being set up is `Used` already,
@@ -324,26 +377,11 @@ enum Setup { Unused, Used, Broken }
 /// Where a `Class` has what stopped its class from being set up, or null.
 const SETUP_FAILURE: usize = 0
 
-/// The plugin's memory as it was, for a task that has to start again. It has a copy of each object
-/// that can change. A string never does, nor one of Bukkit's materials, sounds or entity types, and
-/// those are most of what a plugin has: they stay where they are.
-pub struct Saved {
-    count: usize
-    objects: List<(usize, Obj)>
-    free: List<u32>
-    static_refs: List<Ref>
-    static_prims: List<i64>
-    started: List<Setup>
-    class_objects: Map<i32, Ref>
-    singles: Map<i32, Ref>
-    kept: Map<u32, i32>
-}
-
 impl Vm {
     /// An empty machine. Each line of `classes` has a class's name, how many references and numbers
     /// its objects have, the numbers of the classes it is, and `interface` or `unknown` if it's that.
     pub fn new(classes: str, static_refs: usize, static_prims: usize, hooks: own Hooks) -> Vm {
-        var vm = Vm { objects: [], classes: [], hooks: hooks, set_up: has_no_enums, host: Host.new() }
+        var vm = Vm { objects: [], classes: [], pausable: hooks, hooks: hooks, set_up: has_no_enums, host: Host.new() }
         vm.objects.push(Obj { class: 0, refs: [], prims: [], data: Data.Nothing })
         for line in classes.lines() {
             let parts = line.split_whitespace()
@@ -376,52 +414,80 @@ impl Vm {
         self.settled += 0
     }
 
-    // Memory as it was.
+    // Time, as the plugin sees it.
 
-    pub fn save(self) -> Saved {
-        var objects: List<(usize, Obj)> = []
-        for i in 1..self.objects.len() {
-            if self.objects[i].live and not never_changes(self.objects[i].class) {
-                objects.push((i, self.objects[i].copy()))
-            }
-        }
-        return Saved {
-            count: self.objects.len(),
-            objects: objects,
-            free: self.free.copy(),
-            static_refs: self.static_refs.copy(),
-            static_prims: self.static_prims.copy(),
-            started: self.started.copy(),
-            class_objects: self.class_objects.copy(),
-            singles: self.singles.copy(),
-            kept: self.kept.copy(),
-        }
+    pub fn now_nanos(self) -> i64 {
+        return (self.host.now_millis() * 1000000).max(self.waits.ahead)
     }
 
-    pub fn restore(mut self, was: own Saved) {
-        // Nothing is collected while a task runs, so what was there still is, and what's new is after
-        // it or in a place that was free.
-        self.objects.truncate(was.count)
-        for at in was.free {
-            if self.objects[usize(at)].live {
-                self.objects[usize(at)] = nothing()
-            }
+    pub fn now_millis(self) -> i64 {
+        return self.now_nanos().floor_div(1000000)
+    }
+
+    // Stopping halfway and going on, as `THREADS.md` says.
+
+    /// Whether the job that runs is on its way back to where it stopped, so the function that asks
+    /// was in the middle of something.
+    pub fn goes_on(self) -> bool {
+        return self.waits.to_go != 0
+    }
+
+    /// Whether the next function to go on is `who`.
+    pub fn goes_into(self, who: i32) -> bool {
+        if self.waits.to_go == 0 {
+            return false
         }
-        var objects = was.objects
-        while let (i, o) = objects.pop() {
-            self.objects[i] = o
+        let run = self.waits.runs.len() - 1
+        return self.waits.runs[run].back[self.waits.runs[run].back.len() - 1].who == who
+    }
+
+    /// The frame of `who`, if the job is on its way back into it. It asks before anything else.
+    pub fn back_to(mut self, who: i32) -> Frame? {
+        if not self.goes_into(who) {
+            return none
         }
-        self.free = was.free
-        self.static_refs = was.static_refs
-        self.static_prims = was.static_prims
-        self.class_objects = was.class_objects
-        self.singles = was.singles
-        self.kept = was.kept
-        // A class `class_named` added since stays, and has nothing to set up.
-        let had = was.started.len()
-        for i in 0..self.started.len() {
-            self.started[i] = if i >= had { Setup.Used } else { was.started[i] }
+        let run = self.waits.runs.len() - 1
+        self.waits.to_go -= 1
+        return self.waits.runs[run].back.pop()
+    }
+
+    /// `back_to` for a method of the plugin's, which only asks when the job goes on somewhere.
+    pub fn frame(mut self, who: i32) -> Frame ! Thrown {
+        if let f = self.back_to(who) {
+            return f
         }
+        // Something that says it can go on after a wait took another way this time.
+        let run = self.waits.runs.len() - 1
+        self.waits.runs[run].back.clear()
+        self.waits.to_go = 0
+        fail self.raise(ILLEGAL_STATE_EXCEPTION, "a thread that waited couldn't go on where it was")
+    }
+
+    /// Puts a frame aside if `e` is a wait, and gives `e` for the function to fail with.
+    pub fn leave(mut self, e: Thrown, who: i32, refs: own List<Ref>, prims: own List<i64>) -> Thrown {
+        if e == Thrown.Waiting {
+            self.stop_in(Frame { who: who, refs: refs, prims: prims })
+        }
+        return e
+    }
+
+    pub fn stop_in(mut self, frame: own Frame) {
+        let run = self.waits.runs.len() - 1
+        self.waits.runs[run].out.push(frame)
+    }
+
+    /// Starts a call that can't stop halfway. `unpin` takes what it gives once the call is over,
+    /// however that went.
+    pub fn pin(mut self) -> usize {
+        let hidden = self.waits.to_go
+        self.waits.to_go = 0
+        self.waits.pins += 1
+        return hidden
+    }
+
+    pub fn unpin(mut self, hidden: usize) {
+        self.waits.to_go = hidden
+        self.waits.pins -= 1
     }
 
     // Making objects.
@@ -570,11 +636,11 @@ impl Vm {
                 let message = "class {self.class_name(from)} cannot be cast to class {self.class_name(to)}"
                 self.new_throwable(CLASS_CAST_EXCEPTION, message)
             },
-            Waiting => self.new_throwable(ILLEGAL_STATE_EXCEPTION, "this can't wait for the network here"),
+            Waiting => self.new_throwable(ILLEGAL_STATE_EXCEPTION, "this can't wait here"),
         }
     }
 
-    /// The object a Java handler gets. A task that ends to wait goes past every one, `finally` too.
+    /// The object a Java handler gets. A job that stops to wait goes past every one, `finally` too.
     pub fn landed(mut self, e: Thrown) -> Ref ! Thrown {
         if e == Thrown.Waiting {
             fail e
@@ -748,10 +814,6 @@ impl Vm {
 
     /// What the use of a class throws when setting up its static fields threw `e`.
     pub fn failed_use(mut self, class: i32, e: Thrown) -> Thrown {
-        // The task starts again later, with memory as it was before.
-        if e == Thrown.Waiting {
-            return e
-        }
         let thrown = self.caught(e)
         let said = match self.text(self.peek_r(thrown, MESSAGE)) {
             ok(t) => ": {t}",
@@ -1097,6 +1159,14 @@ impl Vm {
         for (id, _) in self.kept {
             waiting.push(Ref { id: id })
         }
+        for (id, s) in self.stopped {
+            waiting.push(Ref { id: id })
+            waiting.push(s.want.on)
+            waiting.extend(s.monitors)
+            for f in s.frames {
+                waiting.extend(f.refs)
+            }
+        }
         while let o = waiting.pop() {
             let at = usize(o.id)
             if at == 0 or self.objects[at].marked {
@@ -1127,10 +1197,6 @@ fn has_no_enums(vm: mut Vm, _class: i32) -> bool ! Thrown {
 // A free place.
 fn nothing() -> Obj {
     return Obj { class: 0, refs: [], prims: [], data: Data.Nothing, live: false }
-}
-
-fn never_changes(class: i32) -> bool {
-    return class == STRING or class == MATERIAL or class == CRAFT_SOUND or class == ENTITY_TYPE
 }
 
 fn array(class: i32, data: own Data) -> Obj {

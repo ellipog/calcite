@@ -1,0 +1,740 @@
+module jrt.jobs
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ILLEGAL_MONITOR_STATE_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INTERRUPTED_EXCEPTION, IOEXCEPTION, JOB, JOBS, THREAD}
+import jrt.data.{Data, Items}
+import jrt.throwable.{log_lines, stack_text}
+import jrt.vm.{Stopped, Vm, Want}
+import jrt.waits.{EXCHANGE_FRAME, Frame, HttpAsk, HttpResult, Run, WAIT_FRAME}
+
+// A plugin's Java threads, on the one it has. `tools/jar2calcite/THREADS.md` says why it's like this.
+//
+// Work for a thread is a job in a queue, and the generated main module calls `run_due` each tick to
+// run the ones whose time has come, one after another. A job that has to wait stops in the middle and
+// goes on later. The queue is for the rest of the library too, such as Bukkit's scheduler:
+//
+//     let job = after_ticks(mut vm, work, thread, 20, 0)    // in 20 ticks, once
+//     let job = after_ticks(mut vm, work, thread, 1, 5)     // next tick, then every 5
+//     let job = after_nanos(mut vm, work, thread, 0, 0, false)
+//     cancel(mut vm, job)
+//
+// `work` is any `Runnable`, the library's or the plugin's, and `thread` the `Thread` that
+// `Thread.currentThread()` gives while it runs, or `NULL` for the server's own. A thread does one job
+// at a time. The queue keeps the job, so a caller only needs it to cancel it or to ask about it.
+//
+// Code that waits calls `pause` with what it waits for, and `until` first of all:
+//
+//     let ends = until(mut vm, nanos)
+//     while not try_it(mut vm, this) {
+//         if not try pause(mut vm, Want { what: "Lock.lock", check: is_free, on: this, until: ends }) {
+//             return false    // its time is up
+//         }
+//     }
+
+// A job's references and numbers.
+const WORK: usize = 0
+const ON: usize = 1
+const DUE: usize = 0
+const EVERY: usize = 1
+const IN_TICKS: usize = 2
+const STATE: usize = 3
+const TURN: usize = 4
+const FROM_END: usize = 5
+
+// A job's states. One that has stopped to wait still runs.
+const WAITS: i32 = 0
+const RUNS: i32 = 1
+const OVER: i32 = 2
+
+// The queue's.
+const CURRENT: usize = 0
+const SERVER: usize = 1
+/// The handler for every thread's exceptions.
+pub const HANDLER: usize = 2
+const JOB_COUNT: usize = 0
+const TICK: usize = 1
+const THREAD_COUNT: usize = 2
+pub const UNNAMED_COUNT: usize = 3
+pub const POOL_COUNT: usize = 4
+/// Whether the queue is what runs, and not something the server called.
+const IS_AT_IT: usize = 5
+
+// A `Thread`'s.
+pub const THREAD_WORK: usize = 0
+pub const THREAD_NAME: usize = 1
+pub const THREAD_HANDLER: usize = 2
+pub const THREAD_LOADER: usize = 3
+pub const THREAD_GROUP: usize = 4
+pub const IS_STARTED: usize = 0
+pub const IS_DONE: usize = 1
+pub const IS_DAEMON: usize = 2
+pub const PRIORITY: usize = 3
+pub const THREAD_NUMBER: usize = 4
+pub const IS_INTERRUPTED: usize = 5
+/// What `LockSupport.unpark` gives it.
+pub const PERMIT: usize = 6
+pub const IS_VIRTUAL: usize = 7
+
+// The most jobs one call of `run_due` runs. The rest wait for the next.
+const MOST_RUNS: i32 = 10000
+
+// How far one wait may move the plugin's clock: a minute, after which Paper stops a server that hangs.
+const MOST_AHEAD: i64 = 60000000000
+
+/// Never, as the end of a wait.
+pub const NEVER: i64 = i64.MAX
+
+pub fn queue(vm: mut Vm) -> Ref {
+    let q = vm.single(JOBS)
+    if vm.peek_l(q, JOB_COUNT) == 0 {
+        vm.objects[usize(q.id)].data = Data.Items(Items { list: [] })
+        vm.put_l(q, JOB_COUNT, 1)
+    }
+    return q
+}
+
+/// The next number of one of the queue's counts, from 0.
+pub fn next_of(vm: mut Vm, count: usize) -> i64 {
+    let q = queue(mut vm)
+    let n = vm.peek_l(q, count)
+    vm.put_l(q, count, n + 1)
+    return n
+}
+
+/// A number past every job's so far, for what a pool has to run in turn.
+pub fn next_turn(vm: mut Vm) -> i64 {
+    return next_of(mut vm, JOB_COUNT)
+}
+
+fn jobs(vm: mut Vm) -> List<Ref> {
+    let q = queue(mut vm)
+    if let Items(xs) = vm.objects[usize(q.id)].data {
+        return xs.list.copy()
+    }
+    return []
+}
+
+fn add_job(vm: mut Vm, work: Ref, thread: Ref, due: i64, every: i64, in_ticks: bool, from_end: bool) -> Ref {
+    let job = vm.new_object(JOB)
+    let turn = next_turn(mut vm)
+    vm.put_r(job, WORK, work)
+    vm.put_r(job, ON, thread)
+    vm.put_l(job, DUE, due)
+    vm.put_l(job, EVERY, every)
+    vm.put_i(job, IN_TICKS, if in_ticks { 1 } else { 0 })
+    vm.put_l(job, TURN, turn)
+    vm.put_i(job, FROM_END, if from_end { 1 } else { 0 })
+    let q = usize(queue(mut vm).id)
+    if let Items(xs) = mut vm.objects[q].data {
+        xs.list.push(job)
+    }
+    return job
+}
+
+fn drop_job(vm: mut Vm, job: Ref) {
+    vm.put_i(job, STATE, OVER)
+    let q = usize(queue(mut vm).id)
+    if let Items(xs) = mut vm.objects[q].data {
+        if let at = xs.list.position(|j| j == job) {
+            _ = xs.list.remove(at)
+        }
+    }
+}
+
+/// Runs `work` in `ticks` ticks, and then every `every` ticks unless that's 0. With 0 ticks it runs
+/// in the next `run_due`, or in this one if a job adds it.
+pub fn after_ticks(vm: mut Vm, work: Ref, thread: Ref, ticks: i64, every: i64) -> Ref {
+    let now = current_tick(mut vm)
+    return add_job(mut vm, work, thread, now.saturating_add(ticks.max(0)), every.max(0), true, false)
+}
+
+/// Runs `work` in `delay` nanoseconds, and then every `every` unless that's 0, counted from when it
+/// was due, or with `from_end` from when it finished. A job added while `run_due` works waits for
+/// the next one, so a job that adds itself again can't hold the server up.
+pub fn after_nanos(vm: mut Vm, work: Ref, thread: Ref, delay: i64, every: i64, from_end: bool) -> Ref {
+    let now = vm.now_nanos()
+    return add_job(mut vm, work, thread, now.saturating_add(delay.max(0)), every.max(0), false, from_end)
+}
+
+/// Takes a job out of the queue. False if it's over already. One that's running finishes, and
+/// doesn't come again.
+pub fn cancel(vm: mut Vm, job: Ref) -> bool {
+    let state = vm.peek_i(job, STATE)
+    if state == OVER {
+        return false
+    }
+    let repeats = vm.peek_l(job, EVERY) > 0
+    if vm.stopped.contains(job.id) {
+        vm.put_l(job, EVERY, 0)
+        return repeats
+    }
+    drop_job(mut vm, job)
+    return state == WAITS or repeats
+}
+
+/// Whether a job is still to run, now or again later.
+pub fn is_waiting(vm: Vm, job: Ref) -> bool {
+    let state = vm.peek_i(job, STATE)
+    return state == WAITS or (state == RUNS and vm.peek_l(job, EVERY) > 0)
+}
+
+pub fn is_running(vm: Vm, job: Ref) -> bool {
+    return vm.peek_i(job, STATE) == RUNS
+}
+
+/// How many times `run_due` has been called.
+pub fn current_tick(vm: mut Vm) -> i64 {
+    let q = queue(mut vm)
+    return vm.peek_l(q, TICK)
+}
+
+/// Whether the server's own thread is the one running, as `Bukkit.isPrimaryThread` asks.
+pub fn is_server_thread(vm: mut Vm) -> bool {
+    let q = queue(mut vm)
+    return vm.peek_r(q, CURRENT) == NULL
+}
+
+// Threads.
+
+pub fn set_up_thread(vm: mut Vm, this: Ref, work: Ref, name: Ref) {
+    let number = next_of(mut vm, THREAD_COUNT)
+    vm.put_r(this, THREAD_WORK, work)
+    vm.put_r(this, THREAD_NAME, name)
+    vm.put_i(this, PRIORITY, 5)
+    vm.put_l(this, THREAD_NUMBER, number + 1)
+}
+
+/// A thread of the library's own, such as one of a scheduler's, that counts as started.
+pub fn new_thread(vm: mut Vm, name: String) -> Ref {
+    let t = vm.new_object(THREAD)
+    let text = vm.new_text(name.copy())
+    set_up_thread(mut vm, t, NULL, text)
+    vm.put_i(t, IS_STARTED, 1)
+    return t
+}
+
+fn server_thread(vm: mut Vm) -> Ref {
+    let q = queue(mut vm)
+    let had = vm.peek_r(q, SERVER)
+    if had != NULL {
+        return had
+    }
+    let made = new_thread(mut vm, "Server thread")
+    vm.put_r(q, SERVER, made)
+    return made
+}
+
+/// The `Thread` that runs now.
+pub fn current(vm: mut Vm) -> Ref {
+    let q = queue(mut vm)
+    let now = vm.peek_r(q, CURRENT)
+    return if now == NULL { server_thread(mut vm) } else { now }
+}
+
+/// Whether a thread has a job that's under way or still to come.
+pub fn has_work(vm: mut Vm, thread: Ref) -> bool {
+    return jobs(mut vm).any(|j| vm.peek_r(j, ON) == thread)
+}
+
+/// What a thread that has stopped waits for, and none for one that hasn't.
+pub fn wanted_by(vm: mut Vm, thread: Ref) -> Want? {
+    let on = if thread == server_thread(mut vm) { NULL } else { thread }
+    for job in jobs(mut vm) {
+        if vm.peek_r(job, ON) == on and vm.stopped.contains(job.id) {
+            return want_of(vm, job)
+        }
+    }
+    return none
+}
+
+/// Whether the thread that runs was interrupted, which this takes note of.
+pub fn take_interrupt(vm: mut Vm) -> bool {
+    let t = current(mut vm)
+    let was = vm.peek_i(t, IS_INTERRUPTED) != 0
+    vm.put_i(t, IS_INTERRUPTED, 0)
+    return was
+}
+
+// Running jobs.
+
+// Whether a thread is in the middle of a job, waiting in it or not.
+fn is_busy(vm: mut Vm, thread: Ref) -> bool {
+    if thread == NULL {
+        let q = queue(mut vm)
+        if vm.peek_i(q, IS_AT_IT) == 0 {
+            return true
+        }
+    }
+    return jobs(mut vm).any(|j| vm.peek_i(j, STATE) == RUNS and vm.peek_r(j, ON) == thread)
+}
+
+// What a job that has stopped waits for.
+fn want_of(vm: Vm, job: Ref) -> Want? {
+    if let s = vm.stopped.find(job.id) {
+        return some(s.want)
+    }
+    return none
+}
+
+// Whether a job waits for something from outside, which only a later tick brings.
+fn asks_outside(vm: Vm) -> bool {
+    for (_, s) in vm.stopped {
+        if s.want.outside {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a job can go on now or, if it hasn't begun and it's `due`, begin. `at_first` is whether the
+// queue hasn't run anything in this tick yet.
+fn can_run(vm: mut Vm, job: Ref, due: bool, at_first: bool) -> bool {
+    let thread = vm.peek_r(job, ON)
+    if let want = want_of(vm, job) {
+        if want.lazy and not at_first {
+            return false
+        }
+        if thread == NULL {
+            let q = queue(mut vm)
+            if vm.peek_i(q, IS_AT_IT) == 0 {
+                return false
+            }
+            // Nothing from outside can end it any more, so it has to look for another way.
+            if not want.outside and not asks_outside(vm) {
+                return true
+            }
+        }
+        let on = if thread == NULL { server_thread(mut vm) } else { thread }
+        if want.until <= vm.now_nanos() or (want.breaks and vm.peek_i(on, IS_INTERRUPTED) != 0) {
+            return true
+        }
+        return (want.check)(mut vm, want.on, want.n)
+    }
+    return due and vm.peek_i(job, STATE) == WAITS and not is_busy(mut vm, thread)
+}
+
+/// Runs every job that's due, given the time in milliseconds since 1970. The main module calls this
+/// once a tick.
+pub fn run_due(vm: mut Vm, now: i64) {
+    let q = queue(mut vm)
+    let tick = vm.peek_l(q, TICK) + 1
+    vm.put_l(q, TICK, tick)
+    let first_new = vm.peek_l(q, JOB_COUNT)
+    vm.waits.before = vm.waits.at
+    vm.waits.at = now * 1000000
+    vm.waits.newest = first_new
+    vm.waits.left = MOST_RUNS
+    vm.put_i(q, IS_AT_IT, 1)
+    var at_first = true
+    loop {
+        var due: List<(i64, i64, i64, Ref)> = []
+        for job in jobs(mut vm) {
+            let by_tick = vm.peek_i(job, IN_TICKS) == 1
+            let is_new = not by_tick and vm.peek_l(job, TURN) >= first_new
+            let is_due = not is_new and vm.peek_l(job, DUE) <= (if by_tick { tick } else { vm.now_nanos() })
+            if can_run(mut vm, job, is_due, at_first) {
+                if let s = vm.stopped.find(job.id) {
+                    due.push((0, 0, s.turn, job))
+                } else {
+                    due.push((if by_tick { 1 } else { 2 }, vm.peek_l(job, DUE), vm.peek_l(job, TURN), job))
+                }
+            }
+        }
+        if due.is_empty() {
+            break
+        }
+        due.sort_by_key(|d| (d.0, d.1, d.2))
+        for d in due {
+            // An earlier one can have cancelled it, taken what it waited for or be on its thread.
+            if vm.waits.left > 0 and can_run(mut vm, d.3, true, at_first) {
+                vm.waits.left -= 1
+                run_job(mut vm, d.3)
+            }
+        }
+        at_first = false
+        if vm.waits.left == 0 {
+            break
+        }
+    }
+    vm.put_i(q, IS_AT_IT, 0)
+    vm.waits.newest = NEVER
+}
+
+// Says whose the monitors of a job are that doesn't run now.
+fn put_down(vm: mut Vm, monitors: List<Ref>, thread: Ref) {
+    for o in monitors {
+        let (_, times) = vm.waits.taken.get(o.id) ?? (NULL, 0)
+        vm.waits.taken.insert(o.id, (thread, times + 1))
+    }
+}
+
+fn pick_up(vm: mut Vm, monitors: List<Ref>) {
+    for o in monitors {
+        let (thread, times) = vm.waits.taken.get(o.id) ?? (NULL, 0)
+        if times > 1 {
+            vm.waits.taken.insert(o.id, (thread, times - 1))
+        } else {
+            _ = vm.waits.taken.remove(o.id)
+        }
+    }
+}
+
+// Runs a job until it's over or stops, or goes on with one that had stopped.
+//~ boundary
+fn run_job(vm: mut Vm, job: Ref) {
+    let q = queue(mut vm)
+    let before = vm.peek_r(q, CURRENT)
+    let thread = vm.peek_r(job, ON)
+    let work = vm.peek_r(job, WORK)
+    let me = if thread == NULL { server_thread(mut vm) } else { thread }
+    let below = vm.waits.runs[vm.waits.runs.len() - 1].monitors.copy()
+    let whose = current(mut vm)
+    put_down(mut vm, below, whose)
+    let was = (vm.waits.pins, vm.waits.to_go, vm.waits.woke)
+    let now = vm.now_nanos()
+    var run = Run()
+    var woke = if vm.peek_i(job, IN_TICKS) == 1 { now } else { vm.peek_l(job, DUE) }
+    if let had = vm.stopped.remove(job.id) {
+        var s = had
+        pick_up(mut vm, s.monitors)
+        woke = s.want.until
+        while let f = s.frames.pop() {
+            run.back.insert(0, f)
+        }
+        run.monitors = s.monitors.copy()
+    }
+    vm.waits.pins = 0
+    vm.waits.to_go = run.back.len()
+    // It woke when its time came, and not when the tick did.
+    vm.waits.woke = woke.max(vm.waits.before).min(now)
+    vm.waits.runs.push(run)
+    vm.put_i(job, STATE, RUNS)
+    vm.put_r(q, CURRENT, thread)
+    vm.wanted = none
+    var has_stopped = false
+    if let err(e) = (vm.pausable.run)(mut vm, work) {
+        let want = vm.wanted.take()
+        if e == Thrown.Waiting and want != none {
+            has_stopped = true
+            vm.wanted = want
+        } else {
+            uncaught(mut vm, me, e)
+        }
+    }
+    let last = vm.waits.runs.pop() ?? Run()
+    vm.waits.pins = was.0
+    vm.waits.to_go = was.1
+    vm.waits.woke = was.2
+    vm.put_r(q, CURRENT, before)
+    pick_up(mut vm, below)
+    if has_stopped {
+        if let want = vm.wanted.take() {
+            put_down(mut vm, last.monitors, me)
+            vm.waits.stops += 1
+            let turn = vm.waits.stops
+            let tick = vm.peek_l(q, TICK)
+            vm.stopped.insert(job.id, Stopped { frames: last.out.copy(), monitors: last.monitors.copy(), want: want, turn: turn, tick: tick })
+        }
+        return
+    }
+    if thread != NULL and thread == work {
+        vm.put_i(thread, IS_DONE, 1)
+    }
+    let every = vm.peek_l(job, EVERY)
+    if vm.peek_i(job, STATE) != RUNS {
+        return
+    }
+    if every == 0 {
+        drop_job(mut vm, job)
+        return
+    }
+    let from = if vm.peek_i(job, IN_TICKS) == 1 { current_tick(mut vm) } else if vm.peek_i(job, FROM_END) == 1 { vm.now_nanos() } else { vm.peek_l(job, DUE) }
+    vm.put_l(job, DUE, from.saturating_add(every))
+    vm.put_i(job, STATE, WAITS)
+}
+
+// Runs the first job of another thread that can, while this one waits. False if there's none. The
+// server's jobs can only run while it isn't in the middle of something, and then the ones for its
+// next tick can too.
+fn run_other(vm: mut Vm) -> bool {
+    let waits = is_server_thread(mut vm)
+    let tick = current_tick(mut vm) + (if waits { 0i64 } else { 1 })
+    let now = vm.now_nanos()
+    let newest = vm.waits.newest
+    vm.waits.newest = NEVER
+    var best = NULL
+    var first = i64.MAX
+    for job in jobs(mut vm) {
+        let is_due = vm.peek_l(job, DUE) <= (if vm.peek_i(job, IN_TICKS) == 1 { tick } else { now })
+        if (waits and vm.peek_r(job, ON) == NULL) or not can_run(mut vm, job, is_due, true) {
+            continue
+        }
+        if let s = vm.stopped.find(job.id) {
+            if s.turn < first {
+                first = s.turn
+                best = job
+            }
+        } else if best == NULL or (first == i64.MAX and vm.peek_i(job, IN_TICKS) == vm.peek_i(best, IN_TICKS) and vm.peek_l(job, DUE) < vm.peek_l(best, DUE)) {
+            best = job
+        }
+    }
+    if best != NULL {
+        run_job(mut vm, best)
+    }
+    vm.waits.newest = newest
+    return best != NULL
+}
+
+// The next time that something another thread does falls due.
+fn next_time(vm: mut Vm) -> i64 {
+    let waits = is_server_thread(mut vm)
+    let now = vm.now_nanos()
+    var next = NEVER
+    for job in jobs(mut vm) {
+        if waits and vm.peek_r(job, ON) == NULL {
+            continue
+        }
+        var at = NEVER
+        if let s = vm.stopped.find(job.id) {
+            at = s.want.until
+        } else if vm.peek_i(job, STATE) == WAITS and vm.peek_i(job, IN_TICKS) == 0 {
+            at = vm.peek_l(job, DUE)
+        }
+        if at > now and at < next {
+            next = at
+        }
+    }
+    return next
+}
+
+/// When a wait of `nanos` from now ends, or `NEVER`. Everything that waits asks this first, as a job
+/// that goes on after a wait has the end it had.
+pub fn until(vm: mut Vm, nanos: i64) -> i64 {
+    if let f = vm.back_to(WAIT_FRAME) {
+        return f.prims[0]
+    }
+    return if nanos == NEVER { NEVER } else { vm.now_nanos().saturating_add(nanos.max(0)) }
+}
+
+/// Waits. True once what it waits for is there, and false once its time is up.
+//~ pausable
+pub fn pause(vm: mut Vm, want: Want) -> bool ! Thrown {
+    let most = vm.now_nanos().saturating_add(MOST_AHEAD)
+    var rests = want.rests
+    loop {
+        if not rests {
+            if want.breaks and take_interrupt(mut vm) {
+                fail Thrown.Ex(vm.new_object(INTERRUPTED_EXCEPTION))
+            }
+            if (want.check)(mut vm, want.on, want.n) {
+                return true
+            }
+            if want.until <= vm.now_nanos() {
+                return false
+            }
+        }
+        rests = false
+        if vm.waits.pins == 0 and (not is_server_thread(mut vm) or want.outside or asks_outside(vm)) {
+            vm.stop_in(Frame { who: WAIT_FRAME, prims: [want.until] })
+            vm.wanted = some(want)
+            fail Thrown.Waiting
+        }
+        // It can't stop, so the others get their turn while it stands here.
+        if run_other(mut vm) {
+            continue
+        }
+        let next = next_time(mut vm).min(want.until)
+        if next <= most {
+            vm.waits.ahead = next
+        } else if want.until != NEVER {
+            vm.waits.ahead = most
+            return false
+        } else {
+            fail vm.raise(ILLEGAL_STATE_EXCEPTION, "{want.what} would wait for ever: nothing the plugin's other threads do ends it, and here it can't wait for a later tick")
+        }
+    }
+}
+
+fn never(vm: mut Vm, _on: Ref, _n: i64) -> bool {
+    vm.touch()
+    return false
+}
+
+fn is_later_tick(vm: mut Vm, _on: Ref, n: i64) -> bool {
+    return current_tick(mut vm) > n
+}
+
+/// `Thread.sleep`.
+//~ pausable
+pub fn sleep(vm: mut Vm, nanos: i64) ! Thrown {
+    if nanos <= 0 {
+        try give_way(mut vm)
+        return
+    }
+    // One of a tick's many sleeps counts from the one before it, as nothing else takes time here.
+    let from = if is_server_thread(mut vm) { vm.now_nanos() } else { vm.waits.woke }
+    var ends = from.saturating_add(nanos)
+    if let f = vm.back_to(WAIT_FRAME) {
+        ends = f.prims[0]
+    }
+    if take_interrupt(mut vm) {
+        fail vm.raise(INTERRUPTED_EXCEPTION, "sleep interrupted")
+    }
+    _ = try pause(mut vm, Want { what: "Thread.sleep", check: never, until: ends, breaks: false, on: NULL })
+    vm.waits.woke = ends.min(vm.now_nanos())
+}
+
+/// `Thread.yield`: the other threads get a turn. A thread that asks for something over and over does
+/// it once a tick.
+//~ pausable
+pub fn give_way(vm: mut Vm) ! Thrown {
+    if vm.back_to(WAIT_FRAME) != none {
+        return
+    }
+    if vm.waits.pins > 0 or is_server_thread(mut vm) {
+        _ = run_other(mut vm)
+        return
+    }
+    let tick = current_tick(mut vm)
+    _ = try pause(mut vm, Want { what: "Thread.yield", check: is_later_tick, n: tick, breaks: false })
+}
+
+/// Prints an exception nothing caught as Java does, or gives it to the thread's handler.
+pub fn uncaught(vm: mut Vm, on: Ref, e: Thrown) {
+    let error = vm.caught(e)
+    let q = queue(mut vm)
+    var handler = vm.peek_r(on, THREAD_HANDLER)
+    if handler == NULL {
+        handler = vm.peek_r(q, HANDLER)
+    }
+    if handler != NULL {
+        // Java ignores what a handler throws.
+        if let err(_) = (vm.hooks.uncaught)(mut vm, handler, on, error) {}
+        return
+    }
+    let name = match vm.text(vm.peek_r(on, THREAD_NAME)) {
+        ok(t) => t,
+        err(_) => String(),
+    }
+    let stack = match stack_text(mut vm, error) {
+        ok(t) => t,
+        err(_) => vm.class_name(vm.objects[usize(error.id)].class),
+    }
+    log_lines(mut vm, "WARN", "Exception in thread \"{name}\" {stack}")
+}
+
+// Monitors, in a plugin where a thread can wait while it has one. In all others `synchronized` is only
+// a null check.
+
+fn is_mine(vm: Vm, o: Ref) -> bool {
+    return vm.waits.runs[vm.waits.runs.len() - 1].monitors.contains(o)
+}
+
+// The queue asks this for a thread that has stopped too, so who asks is part of the question.
+fn is_free(vm: mut Vm, o: Ref, me: i64) -> bool {
+    vm.touch()
+    let (thread, _) = vm.waits.taken.get(o.id) else return true
+    return i64(thread.id) == me
+}
+
+/// Whether the thread that runs has `o`'s monitor, as `Thread.holdsLock` asks.
+pub fn holds_monitor(vm: mut Vm, o: Ref) -> bool {
+    if is_mine(vm, o) {
+        return true
+    }
+    let (thread, _) = vm.waits.taken.get(o.id) else return false
+    return thread == current(mut vm)
+}
+
+/// `monitorenter`.
+//~ pausable
+pub fn enter(vm: mut Vm, o: Ref) ! Thrown {
+    try vm.not_null(o)
+    if not vm.waits.taken.is_empty() or vm.goes_on() {
+        _ = until(mut vm, NEVER)
+        let me = current(mut vm)
+        _ = try pause(mut vm, Want { what: "synchronized", check: is_free, on: o, n: i64(me.id), breaks: false })
+    }
+    let run = vm.waits.runs.len() - 1
+    vm.waits.runs[run].monitors.push(o)
+}
+
+/// `enter`, in a place that can't stop.
+//~ boundary
+pub fn enter_now(vm: mut Vm, o: Ref) ! Thrown {
+    let hidden = vm.pin()
+    if let err(e) = enter(mut vm, o) {
+        vm.unpin(hidden)
+        fail e
+    }
+    vm.unpin(hidden)
+}
+
+/// `monitorexit`.
+pub fn exit(vm: mut Vm, o: Ref) ! Thrown {
+    try vm.not_null(o)
+    let run = vm.waits.runs.len() - 1
+    var at = vm.waits.runs[run].monitors.len()
+    while at > 0 {
+        at -= 1
+        if vm.waits.runs[run].monitors[at] == o {
+            _ = vm.waits.runs[run].monitors.remove(at)
+            return
+        }
+    }
+    fail not_the_owner(mut vm)
+}
+
+pub fn not_the_owner(vm: mut Vm) -> Thrown {
+    return vm.raise(ILLEGAL_MONITOR_STATE_EXCEPTION, "current thread is not owner")
+}
+
+/// Gives a monitor back however often it was entered, for `Object.wait`, and says how often.
+pub fn let_go(vm: mut Vm, o: Ref) -> i64 {
+    let run = vm.waits.runs.len() - 1
+    let had = vm.waits.runs[run].monitors.len()
+    vm.waits.runs[run].monitors.retain(|m| m != o)
+    return i64.wrap(had - vm.waits.runs[run].monitors.len())
+}
+
+/// Takes it again as often.
+pub fn take_again(vm: mut Vm, o: Ref, times: i64) {
+    let run = vm.waits.runs.len() - 1
+    for _ in 0..times {
+        vm.waits.runs[run].monitors.push(o)
+    }
+}
+
+// The web.
+
+fn is_answered(vm: mut Vm, _on: Ref, id: i64) -> bool {
+    if vm.waits.answers.contains(id) {
+        return true
+    }
+    let result = vm.host.http_result(id)
+    if result == HttpResult.Waiting {
+        return false
+    }
+    vm.waits.answers.insert(id, result)
+    return true
+}
+
+/// The answer to a request, or why there's none. The host has its own limit for how long it takes.
+/// `breaks` is whether `Thread.interrupt` ends it.
+//~ pausable
+pub fn exchange(vm: mut Vm, ask: HttpAsk, breaks: bool) -> HttpResult ! Thrown {
+    var id: i64 = 0
+    if let f = vm.back_to(EXCHANGE_FRAME) {
+        id = f.prims[0]
+    } else {
+        if vm.waits.pins > 0 {
+            fail vm.raise(IOEXCEPTION, "Calcite can't wait for {ask.url} here, since the whole server would stop. A scheduled task or another thread can")
+        }
+        id = vm.host.http_start(ask)
+    }
+    let ends = until(mut vm, NEVER)
+    if let err(e) = pause(mut vm, Want { what: "the network", check: is_answered, n: id, until: ends, outside: true, breaks: breaks }) {
+        fail vm.leave(e, EXCHANGE_FRAME, [], [id])
+    }
+    return vm.waits.answers.remove(id) ?? HttpResult.Waiting
+}

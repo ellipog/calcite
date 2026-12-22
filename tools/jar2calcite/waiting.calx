@@ -1,0 +1,213 @@
+module tools.jar2calcite.waiting
+
+// Finds which of the library's functions can wait, as `THREADS.md` explains, from their text. A
+// function can wait if it calls `pause`, a function that can, or the plugin through `vm.pausable`. One
+// that can has to say so in a line above it:
+//
+//     //~ pausable     Called again after a wait, it gets to the same place with nothing done twice.
+//     //~ boundary     No wait gets past it: it pins what it calls, or it's the queue itself.
+
+/// The one function that waits.
+const PAUSE: str = "jobs.pause"
+
+/// What a function can wait for.
+pub struct Waits {
+    /// Something of the library's own, such as `Thread.sleep`.
+    pub itself: bool = false
+    /// The plugin's methods it can wait in, by their field in `Hooks`.
+    pub hooks: List<String> = []
+}
+
+struct Found {
+    module_name: String
+    name: String
+    is_pausable: bool
+    is_boundary: bool
+    /// What it calls, as `module.function`.
+    calls: List<String> = []
+    waits: Waits = Waits()
+    /// Through what it can wait, for a message.
+    by: String = ""
+}
+
+/// What each function that can wait waits for, by `module.function`. `files` are the runtime's
+/// modules, by name, with their text.
+pub fn find_waits(files: List<(String, String)>) -> Map<String, Waits> ! String {
+    var all: List<Found> = []
+    for (name, text) in files {
+        read_functions(name, text, mut all)
+    }
+    var places: Map<String, usize> = Map()
+    for (i, f) in all.enumerate() {
+        places.insert("{f.module_name}.{f.name}", i)
+    }
+    // Who calls each.
+    var callers: List<List<usize>> = all.map(|_| List<usize>())
+    var waiting: List<usize> = []
+    for i in 0..all.len() {
+        for c in all[i].calls.copy() {
+            if let to = places.get(c) {
+                if not callers[to].contains(i) {
+                    callers[to].push(i)
+                }
+            }
+        }
+        if "{all[i].module_name}.{all[i].name}" == PAUSE {
+            all[i].waits.itself = true
+        }
+        if all[i].waits.itself or not all[i].waits.hooks.is_empty() {
+            waiting.push(i)
+        }
+    }
+    while let i = waiting.pop() {
+        if all[i].is_boundary {
+            continue
+        }
+        let from = all[i].waits.copy()
+        for c in callers[i].copy() {
+            var has_more = false
+            if from.itself and not all[c].waits.itself {
+                all[c].waits.itself = true
+                has_more = true
+            }
+            for h in from.hooks {
+                if not all[c].waits.hooks.contains(h) {
+                    all[c].waits.hooks.push(h.copy())
+                    has_more = true
+                }
+            }
+            if has_more {
+                if all[c].by.is_empty() {
+                    all[c].by = "{all[i].module_name}.{all[i].name}"
+                }
+                waiting.push(c)
+            }
+        }
+    }
+    var wrong: List<String> = []
+    var out: Map<String, Waits> = Map()
+    for f in all {
+        let can = f.waits.itself or not f.waits.hooks.is_empty()
+        if can and not f.is_pausable and not f.is_boundary {
+            wrong.push("{f.module_name}.{f.name} can wait{if f.by.is_empty() { String() } else { ", in {f.by}" }}, and no `//~ pausable` line says it can go on afterwards")
+        } else if not can and (f.is_pausable or f.is_boundary) {
+            wrong.push("{f.module_name}.{f.name} says it can wait, and nothing in it does")
+        }
+        if can and not f.is_boundary {
+            out.insert("{f.module_name}.{f.name}", f.waits.copy())
+        }
+    }
+    if not wrong.is_empty() {
+        let more = if wrong.len() > 30 { "\n  and {wrong.len() - 30} more" } else { String() }
+        fail "{wrong[..wrong.len().min(30)].join("\n  ")}{more}"
+    }
+    return out
+}
+
+// The functions in a module, but for the methods of its types.
+fn read_functions(module_name: String, text: String, all: mut List<Found>) {
+    var names: Map<String, String> = Map()
+    var modules: Map<String, String> = Map()
+    var is_pausable = false
+    var is_boundary = false
+    var current: Found? = none
+    for line in text.lines() {
+        if current != none {
+            if line == "\}" {
+                if let f = current.take() {
+                    all.push(f)
+                }
+                continue
+            }
+            if not line.trim_start().starts_with("//") {
+                if let f = mut current {
+                    read_line(line.copy(), module_name, names, modules, mut f)
+                }
+            }
+            continue
+        }
+        if line.starts_with("import jrt.") {
+            read_import(line[11..].copy(), mut names, mut modules)
+        } else if line.starts_with("//~ pausable") {
+            is_pausable = true
+        } else if line.starts_with("//~ boundary") {
+            is_boundary = true
+        } else if line.starts_with("fn ") or line.starts_with("pub fn ") {
+            let rest = line[(line.find("fn ") ?? 0) + 3..]
+            let end = rest.find("(") ?? rest.len()
+            let end_name = rest[..end].find("<") ?? end
+            let f = Found { module_name: module_name.copy(), name: rest[..end_name].copy(), is_pausable: is_pausable, is_boundary: is_boundary }
+            is_pausable = false
+            is_boundary = false
+            current = some(f)
+        }
+    }
+}
+
+// `x.{a, b as c}`, or `x` or `x as y`.
+fn read_import(what: String, names: mut Map<String, String>, modules: mut Map<String, String>) {
+    if let open = what.find(".\{") {
+        let from = what[..open].copy()
+        for part in what[open + 2..].trim_suffix("\}").split(", ") {
+            let (name, called) = part.split_once(" as ") ?? (part.copy(), part.copy())
+            names.insert(called, "{from}.{name}")
+        }
+    } else {
+        let (name, called) = what.split_once(" as ") ?? (what.copy(), what.copy())
+        modules.insert(called.trim().copy(), name.trim().copy())
+    }
+}
+
+fn is_name_byte(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_'
+}
+
+// Every name before a `(` is a call, in the text inside a string too.
+fn read_line(line: String, module_name: String, names: Map<String, String>, modules: Map<String, String>, f: mut Found) {
+    let marker = "(vm.pausable."
+    var at: usize = 0
+    while let found = line[at..].find(marker) {
+        let from = at + found + marker.len()
+        var end = from
+        while end < line.len() and is_name_byte(line.byte_at(end)) {
+            end += 1
+        }
+        let hook = line[from..end].copy()
+        if not f.waits.hooks.contains(hook) {
+            f.waits.hooks.push(hook)
+        }
+        at = end
+    }
+    var i: usize = 0
+    while i < line.len() {
+        if not is_name_byte(line.byte_at(i)) {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < line.len() and is_name_byte(line.byte_at(i)) {
+            i += 1
+        }
+        if i >= line.len() or line.byte_at(i) != b'(' {
+            continue
+        }
+        let name = line[from..i].copy()
+        var call = String()
+        if from > 0 and line.byte_at(from - 1) == b'.' {
+            var start = from - 1
+            while start > 0 and is_name_byte(line.byte_at(start - 1)) {
+                start -= 1
+            }
+            if let m = modules.find(line[start..from - 1].copy()) {
+                call = "{m}.{name}"
+            }
+        } else if let whole = names.find(name) {
+            call = whole.copy()
+        } else {
+            call = "{module_name}.{name}"
+        }
+        if not call.is_empty() and not f.calls.contains(call) {
+            f.calls.push(call)
+        }
+    }
+}

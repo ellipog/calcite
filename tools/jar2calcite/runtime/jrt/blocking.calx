@@ -1,0 +1,832 @@
+module jrt.blocking
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{DELAY_QUEUE, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LINKED_BLOCKING_DEQUE, PRIORITY_BLOCKING_QUEUE, SHARED_QUEUE, SNAPSHOT_ITR, SYNCHRONOUS_NODE, SYNCHRONOUS_QUEUE}
+import jrt.data.{Data, Items}
+import jrt.functions.{test}
+import jrt.iterators.{bad_state, elements, held, held_at, is_ours, no_element, unsupported}
+import jrt.jobs.{NEVER, pause, until}
+import jrt.object.{same}
+import jrt.queues.{queue_init_copy, queue_offer, queue_poll, queue_remove}
+import jrt.times.{time_unit, unit_nanos}
+import jrt.vm.{Vm, Want}
+import jrt.waits.{HAND_OVER_FRAME}
+
+// The queues of `java.util.concurrent`. They all hold a Data.Items in order, or a heap, and share
+// their methods through the class `calcite/SharedQueue`, which Java doesn't have. Their iterators go
+// over what was there when they were made, which Java's may do too.
+
+// A queue's number: the most it holds. Its reference is a comparator, or null.
+const ROOM: usize = 0
+
+fn is_heap(vm: Vm, q: Ref) -> bool {
+    return vm.is_a(q, PRIORITY_BLOCKING_QUEUE) or vm.is_a(q, DELAY_QUEUE)
+}
+
+fn has_room(vm: mut Vm, q: Ref, _n: i64) -> bool {
+    vm.touch()
+    return held(vm, q) < vm.peek_i(q, ROOM)
+}
+
+fn has_any(vm: mut Vm, q: Ref, _n: i64) -> bool {
+    return size_now(mut vm, q) > 0
+}
+
+// For a pool, whose queue can be a class of the plugin's own.
+
+/// How many a queue has.
+pub fn size_now(vm: mut Vm, q: Ref) -> i32 {
+    if is_ours(vm, q) {
+        return held(vm, q).max(0)
+    }
+    return if let ok(n) = (vm.hooks.size)(mut vm, q) { n } else { 0 }
+}
+
+/// Adds to a queue, unless it's full.
+pub fn offer_now(vm: mut Vm, q: Ref, x: Ref) -> bool ! Thrown {
+    if is_ours(vm, q) {
+        return try add_end(mut vm, q, x, true)
+    }
+    return (try (vm.hooks.offer)(mut vm, q, x)) != 0
+}
+
+/// Takes the first of a queue, or gives null if it's empty.
+pub fn poll_now(vm: mut Vm, q: Ref) -> Ref ! Thrown {
+    if is_ours(vm, q) {
+        return try take_end(mut vm, q, false)
+    }
+    return try (vm.hooks.poll)(mut vm, q)
+}
+
+/// Takes the first of a queue, waiting for one if it has to. Null once its time is up.
+//~ pausable
+pub fn waiting_now(vm: mut Vm, q: Ref, nanos: i64) -> Ref ! Thrown {
+    let ends = until(mut vm, nanos)
+    loop {
+        if not try pause(mut vm, Want { what: "BlockingQueue.take", check: has_any, on: q, until: ends }) {
+            return NULL
+        }
+        let x = try poll_now(mut vm, q)
+        if x != NULL {
+            return x
+        }
+    }
+}
+
+fn add_end(vm: mut Vm, q: Ref, x: Ref, last: bool) -> bool ! Thrown {
+    try vm.not_null(q)
+    try vm.not_null(x)
+    if vm.is_a(q, SYNCHRONOUS_QUEUE) {
+        return try hand_over(mut vm, q, x)
+    }
+    if not has_room(mut vm, q, 0) {
+        return false
+    }
+    if is_heap(vm, q) {
+        return try queue_offer(mut vm, q, x)
+    }
+    if let Items(xs) = mut vm.objects[usize(q.id)].data {
+        let at = if last { xs.list.len() } else { 0 }
+        xs.list.insert(at, x)
+        xs.changes += 1
+    }
+    return true
+}
+
+fn take_end(vm: mut Vm, q: Ref, last: bool) -> Ref ! Thrown {
+    try vm.not_null(q)
+    if vm.is_a(q, SYNCHRONOUS_QUEUE) {
+        return take_offered(mut vm, q)
+    }
+    if vm.is_a(q, DELAY_QUEUE) {
+        let first = held_at(vm, q, 0)
+        if first == NULL or (try delay_of(mut vm, first)) > 0 {
+            return NULL
+        }
+    }
+    if is_heap(vm, q) {
+        return try queue_poll(mut vm, q)
+    }
+    if let Items(xs) = mut vm.objects[usize(q.id)].data {
+        if not xs.list.is_empty() {
+            xs.changes += 1
+            return xs.list.remove(if last { xs.list.len() - 1 } else { 0 })
+        }
+    }
+    return NULL
+}
+
+// Making them.
+
+fn set_up(vm: mut Vm, this: Ref, room: i32) ! Thrown {
+    if room <= 0 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    vm.objects[usize(this.id)].data = Data.Items(Items { list: [] })
+    vm.put_i(this, ROOM, room)
+}
+
+//@ java/util/concurrent/LinkedBlockingQueue.<init>()V
+//@ java/util/concurrent/LinkedBlockingDeque.<init>()V
+//@ java/util/concurrent/LinkedTransferQueue.<init>()V
+//@ java/util/concurrent/ConcurrentLinkedQueue.<init>()V
+//@ java/util/concurrent/ConcurrentLinkedDeque.<init>()V
+//@ java/util/concurrent/PriorityBlockingQueue.<init>()V
+//@ java/util/concurrent/DelayQueue.<init>()V
+pub fn init(vm: mut Vm, this: Ref) ! Thrown {
+    try set_up(mut vm, this, i32.MAX)
+}
+
+//@ java/util/concurrent/LinkedBlockingQueue.<init>(I)V
+//@ java/util/concurrent/LinkedBlockingDeque.<init>(I)V
+//@ java/util/concurrent/ArrayBlockingQueue.<init>(I)V
+pub fn init_room(vm: mut Vm, this: Ref, room: i32) ! Thrown {
+    try set_up(mut vm, this, room)
+}
+
+//@ java/util/concurrent/ArrayBlockingQueue.<init>(IZ)V
+pub fn init_fair(vm: mut Vm, this: Ref, room: i32, _fair: bool) ! Thrown {
+    try set_up(mut vm, this, room)
+}
+
+//@ java/util/concurrent/ArrayBlockingQueue.<init>(IZLjava/util/Collection;)V
+pub fn init_room_copy(vm: mut Vm, this: Ref, room: i32, _fair: bool, c: Ref) ! Thrown {
+    try set_up(mut vm, this, room)
+    for x in try elements(mut vm, c) {
+        if not try add_end(mut vm, this, x, true) {
+            fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+        }
+    }
+}
+
+//@ java/util/concurrent/LinkedBlockingQueue.<init>(Ljava/util/Collection;)V
+//@ java/util/concurrent/LinkedBlockingDeque.<init>(Ljava/util/Collection;)V
+//@ java/util/concurrent/LinkedTransferQueue.<init>(Ljava/util/Collection;)V
+//@ java/util/concurrent/ConcurrentLinkedQueue.<init>(Ljava/util/Collection;)V
+//@ java/util/concurrent/ConcurrentLinkedDeque.<init>(Ljava/util/Collection;)V
+//@ java/util/concurrent/DelayQueue.<init>(Ljava/util/Collection;)V
+pub fn init_copy(vm: mut Vm, this: Ref, c: Ref) ! Thrown {
+    try set_up(mut vm, this, i32.MAX)
+    for x in try elements(mut vm, c) {
+        _ = try add_end(mut vm, this, x, true)
+    }
+}
+
+//@ java/util/concurrent/PriorityBlockingQueue.<init>(I)V
+pub fn init_heap(vm: mut Vm, this: Ref, room: i32) ! Thrown {
+    try init_heap_order(mut vm, this, room, NULL)
+}
+
+//@ java/util/concurrent/PriorityBlockingQueue.<init>(ILjava/util/Comparator;)V
+pub fn init_heap_order(vm: mut Vm, this: Ref, room: i32, order: Ref) ! Thrown {
+    if room < 1 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    try set_up(mut vm, this, i32.MAX)
+    vm.put_r(this, 0, order)
+}
+
+//@ java/util/concurrent/PriorityBlockingQueue.<init>(Ljava/util/Collection;)V
+pub fn init_heap_copy(vm: mut Vm, this: Ref, c: Ref) ! Thrown {
+    try set_up(mut vm, this, i32.MAX)
+    try queue_init_copy(mut vm, this, c)
+}
+
+//@ java/util/concurrent/PriorityBlockingQueue.comparator()Ljava/util/Comparator;
+pub fn heap_order(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+// Without waiting.
+
+//@ calcite/SharedQueue.offer(Ljava/lang/Object;)Z
+//@ calcite/SharedQueue.offerLast(Ljava/lang/Object;)Z
+pub fn offer(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    return try add_end(mut vm, this, x, true)
+}
+
+//@ calcite/SharedQueue.offerFirst(Ljava/lang/Object;)Z
+pub fn offer_first(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    return try add_end(mut vm, this, x, false)
+}
+
+fn add_or_throw(vm: mut Vm, q: Ref, x: Ref, last: bool) ! Thrown {
+    if not try add_end(mut vm, q, x, last) {
+        let what = if vm.is_a(q, LINKED_BLOCKING_DEQUE) { "Deque" } else { "Queue" }
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "{what} full")
+    }
+}
+
+//@ calcite/SharedQueue.add(Ljava/lang/Object;)Z
+pub fn add(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    try add_or_throw(mut vm, this, x, true)
+    return true
+}
+
+//@ calcite/SharedQueue.addLast(Ljava/lang/Object;)V
+pub fn add_last(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    try add_or_throw(mut vm, this, x, true)
+}
+
+//@ calcite/SharedQueue.addFirst(Ljava/lang/Object;)V
+//@ calcite/SharedQueue.push(Ljava/lang/Object;)V
+pub fn add_first(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    try add_or_throw(mut vm, this, x, false)
+}
+
+//@ calcite/SharedQueue.addAll(Ljava/util/Collection;)Z
+pub fn add_all(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(c)
+    if c == this {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    let xs = try elements(mut vm, c)
+    for x in xs {
+        try add_or_throw(mut vm, this, x, true)
+    }
+    return not xs.is_empty()
+}
+
+//@ calcite/SharedQueue.poll()Ljava/lang/Object;
+//@ calcite/SharedQueue.pollFirst()Ljava/lang/Object;
+pub fn poll(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try take_end(mut vm, this, false)
+}
+
+//@ calcite/SharedQueue.pollLast()Ljava/lang/Object;
+pub fn poll_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try take_end(mut vm, this, true)
+}
+
+fn or_throw(vm: mut Vm, x: Ref) -> Ref ! Thrown {
+    if x == NULL {
+        fail no_element(mut vm)
+    }
+    return x
+}
+
+//@ calcite/SharedQueue.remove()Ljava/lang/Object;
+//@ calcite/SharedQueue.removeFirst()Ljava/lang/Object;
+//@ calcite/SharedQueue.pop()Ljava/lang/Object;
+pub fn remove_first(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let x = try take_end(mut vm, this, false)
+    return try or_throw(mut vm, x)
+}
+
+//@ calcite/SharedQueue.removeLast()Ljava/lang/Object;
+pub fn remove_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let x = try take_end(mut vm, this, true)
+    return try or_throw(mut vm, x)
+}
+
+//@ calcite/SharedQueue.peek()Ljava/lang/Object;
+//@ calcite/SharedQueue.peekFirst()Ljava/lang/Object;
+pub fn peek(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return held_at(vm, this, 0)
+}
+
+//@ calcite/SharedQueue.peekLast()Ljava/lang/Object;
+pub fn peek_last(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return held_at(vm, this, held(vm, this) - 1)
+}
+
+//@ calcite/SharedQueue.element()Ljava/lang/Object;
+//@ calcite/SharedQueue.getFirst()Ljava/lang/Object;
+pub fn get_first(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let x = try peek(vm, this)
+    return try or_throw(mut vm, x)
+}
+
+//@ calcite/SharedQueue.getLast()Ljava/lang/Object;
+pub fn get_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let x = try peek_last(vm, this)
+    return try or_throw(mut vm, x)
+}
+
+//@ calcite/SharedQueue.remainingCapacity()I
+pub fn room_left(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let room = try vm.get_i(this, ROOM)
+    return if room == i32.MAX { room } else { room - held(vm, this) }
+}
+
+fn take_at(vm: mut Vm, q: Ref, i: usize) {
+    if let Items(xs) = mut vm.objects[usize(q.id)].data {
+        _ = xs.list.remove(i)
+        xs.changes += 1
+    }
+}
+
+fn remove_one(vm: mut Vm, q: Ref, x: Ref, from_end: bool) -> bool ! Thrown {
+    try vm.not_null(q)
+    if x == NULL {
+        return false
+    }
+    if is_heap(vm, q) {
+        return try queue_remove(mut vm, q, x)
+    }
+    let n = held(vm, q)
+    for k in 0..n {
+        let i = if from_end { n - 1 - k } else { k }
+        let there = held_at(vm, q, i)
+        if there != NULL and try same(mut vm, x, there) {
+            take_at(mut vm, q, usize.wrap(i))
+            return true
+        }
+    }
+    return false
+}
+
+//@ calcite/SharedQueue.remove(Ljava/lang/Object;)Z
+//@ calcite/SharedQueue.removeFirstOccurrence(Ljava/lang/Object;)Z
+pub fn remove(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    return try remove_one(mut vm, this, x, false)
+}
+
+//@ calcite/SharedQueue.removeLastOccurrence(Ljava/lang/Object;)Z
+pub fn remove_from_end(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    return try remove_one(mut vm, this, x, true)
+}
+
+//@ calcite/SharedQueue.contains(Ljava/lang/Object;)Z
+pub fn contains(vm: mut Vm, this: Ref, x: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if x == NULL {
+        return false
+    }
+    for there in try vm.items(this) {
+        if try same(mut vm, x, there) {
+            return true
+        }
+    }
+    return false
+}
+
+//@ calcite/SharedQueue.clear()V
+pub fn clear(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if let Items(xs) = mut vm.objects[usize(this.id)].data {
+        xs.list.clear()
+        xs.changes += 1
+    }
+}
+
+// Takes out what a test, or being in a collection, says yes or no to.
+fn keep(vm: mut Vm, q: Ref, f: Ref, in_it: bool, wanted: bool) -> bool ! Thrown {
+    try vm.not_null(q)
+    try vm.not_null(f)
+    var is_changed = false
+    for x in try vm.items(q) {
+        let yes = if in_it { (try (vm.hooks.contains)(mut vm, f, x)) != 0 } else { try test(mut vm, f, x) }
+        if yes != wanted {
+            if drop_same(mut vm, q, x) {
+                is_changed = true
+            }
+        }
+    }
+    return is_changed
+}
+
+// Takes out `x` itself, and not one that's equal to it.
+fn drop_same(vm: mut Vm, q: Ref, x: Ref) -> bool {
+    var at: usize? = none
+    if let Items(xs) = vm.objects[usize(q.id)].data {
+        at = xs.list.position(|y| y == x)
+    }
+    let i = at else return false
+    take_at(mut vm, q, i)
+    return true
+}
+
+//@ calcite/SharedQueue.removeIf(Ljava/util/function/Predicate;)Z
+pub fn remove_if(vm: mut Vm, this: Ref, f: Ref) -> bool ! Thrown {
+    return try keep(mut vm, this, f, false, false)
+}
+
+//@ calcite/SharedQueue.removeAll(Ljava/util/Collection;)Z
+pub fn remove_all(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
+    return try keep(mut vm, this, c, true, false)
+}
+
+//@ calcite/SharedQueue.retainAll(Ljava/util/Collection;)Z
+pub fn retain_all(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
+    return try keep(mut vm, this, c, true, true)
+}
+
+fn drain(vm: mut Vm, q: Ref, into: Ref, most: i32) -> i32 ! Thrown {
+    try vm.not_null(q)
+    try vm.not_null(into)
+    if into == q {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    var n = 0
+    while n < most {
+        let x = try take_end(mut vm, q, false)
+        if x == NULL {
+            break
+        }
+        _ = try (vm.hooks.add)(mut vm, into, x)
+        n += 1
+    }
+    return n
+}
+
+//@ java/util/concurrent/BlockingQueue.drainTo(Ljava/util/Collection;)I
+pub fn drain_to(vm: mut Vm, this: Ref, into: Ref) -> i32 ! Thrown {
+    return try drain(mut vm, this, into, i32.MAX)
+}
+
+//@ java/util/concurrent/BlockingQueue.drainTo(Ljava/util/Collection;I)I
+pub fn drain_some(vm: mut Vm, this: Ref, into: Ref, most: i32) -> i32 ! Thrown {
+    return try drain(mut vm, this, into, most)
+}
+
+// Waiting.
+
+//~ pausable
+fn put_waiting(vm: mut Vm, q: Ref, x: Ref, nanos: i64, last: bool) -> bool ! Thrown {
+    let ends = until(mut vm, nanos)
+    try vm.not_null(q)
+    try vm.not_null(x)
+    loop {
+        if not try pause(mut vm, Want { what: "BlockingQueue.put", check: has_room, on: q, until: ends }) {
+            return false
+        }
+        if try add_end(mut vm, q, x, last) {
+            return true
+        }
+    }
+}
+
+//~ pausable
+fn take_waiting(vm: mut Vm, q: Ref, nanos: i64, last: bool) -> Ref ! Thrown {
+    let ends = until(mut vm, nanos)
+    try vm.not_null(q)
+    loop {
+        if not try pause(mut vm, Want { what: "BlockingQueue.take", check: has_any, on: q, until: ends }) {
+            return NULL
+        }
+        let x = try take_end(mut vm, q, last)
+        if x != NULL {
+            return x
+        }
+    }
+}
+
+//@ calcite/SharedQueue.put(Ljava/lang/Object;)V
+//@ calcite/SharedQueue.putLast(Ljava/lang/Object;)V
+//~ pausable
+pub fn put(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    _ = try put_waiting(mut vm, this, x, NEVER, true)
+}
+
+//@ calcite/SharedQueue.putFirst(Ljava/lang/Object;)V
+//~ pausable
+pub fn put_first(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    _ = try put_waiting(mut vm, this, x, NEVER, false)
+}
+
+//@ calcite/SharedQueue.offer(Ljava/lang/Object;JLjava/util/concurrent/TimeUnit;)Z
+//@ calcite/SharedQueue.offerLast(Ljava/lang/Object;JLjava/util/concurrent/TimeUnit;)Z
+//~ pausable
+pub fn offer_for(vm: mut Vm, this: Ref, x: Ref, n: i64, unit: Ref) -> bool ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try put_waiting(mut vm, this, x, nanos, true)
+}
+
+//@ calcite/SharedQueue.offerFirst(Ljava/lang/Object;JLjava/util/concurrent/TimeUnit;)Z
+//~ pausable
+pub fn offer_first_for(vm: mut Vm, this: Ref, x: Ref, n: i64, unit: Ref) -> bool ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try put_waiting(mut vm, this, x, nanos, false)
+}
+
+//@ calcite/SharedQueue.take()Ljava/lang/Object;
+//@ calcite/SharedQueue.takeFirst()Ljava/lang/Object;
+//~ pausable
+pub fn take(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try take_waiting(mut vm, this, NEVER, false)
+}
+
+//@ calcite/SharedQueue.takeLast()Ljava/lang/Object;
+//~ pausable
+pub fn take_last(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try take_waiting(mut vm, this, NEVER, true)
+}
+
+//@ calcite/SharedQueue.poll(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;
+//@ calcite/SharedQueue.pollFirst(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;
+//~ pausable
+pub fn poll_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try take_waiting(mut vm, this, nanos, false)
+}
+
+//@ calcite/SharedQueue.pollLast(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;
+//~ pausable
+pub fn poll_last_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try take_waiting(mut vm, this, nanos, true)
+}
+
+// `DelayQueue`: the first can only be taken once its own delay is over.
+
+fn delay_of(vm: mut Vm, x: Ref) -> i64 ! Thrown {
+    let nanos = try time_unit(mut vm, "NANOSECONDS")
+    return try (vm.hooks.get_delay)(mut vm, x, nanos)
+}
+
+fn is_another_first(vm: mut Vm, q: Ref, first: i64) -> bool {
+    vm.touch()
+    return i64(held_at(vm, q, 0).id) != first
+}
+
+//~ pausable
+fn take_delayed(vm: mut Vm, q: Ref, nanos: i64) -> Ref ! Thrown {
+    // The end of all the waits below, which each have one of their own.
+    var ends = NEVER
+    if let f = vm.back_to(HAND_OVER_FRAME) {
+        ends = f.prims[0]
+    } else if nanos != NEVER {
+        ends = vm.now_nanos().saturating_add(nanos.max(0))
+    }
+    _ = until(mut vm, NEVER)
+    loop {
+        let x = try take_end(mut vm, q, false)
+        if x != NULL {
+            return x
+        }
+        if ends <= vm.now_nanos() {
+            return NULL
+        }
+        let head = held_at(vm, q, 0)
+        let due = if head == NULL { NEVER } else { vm.now_nanos().saturating_add(try delay_of(mut vm, head)) }
+        if let err(e) = pause(mut vm, Want { what: "DelayQueue.take", check: is_another_first, on: q, n: i64(head.id), until: due.min(ends) }) {
+            fail vm.leave(e, HAND_OVER_FRAME, [], [ends])
+        }
+    }
+}
+
+//@ java/util/concurrent/DelayQueue.take()Ljava/lang/Object;
+//~ pausable
+pub fn delayed_take(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try take_delayed(mut vm, this, NEVER)
+}
+
+//@ java/util/concurrent/DelayQueue.poll(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;
+//~ pausable
+pub fn delayed_poll_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    try vm.not_null(this)
+    return try take_delayed(mut vm, this, nanos)
+}
+
+// `SynchronousQueue`, which holds nothing: one thread gives straight to another. Who waits to give and
+// who waits to take are lists in the queue's second and third references, each a node with what's given
+// and whether the other side has come.
+
+const GIVERS: usize = 1
+const TAKERS: usize = 2
+
+//@ java/util/concurrent/SynchronousQueue.<init>()V
+pub fn init_synchronous(vm: mut Vm, this: Ref) ! Thrown {
+    try set_up(mut vm, this, i32.MAX)
+    vm.put_i(this, ROOM, 0)
+}
+
+//@ java/util/concurrent/SynchronousQueue.<init>(Z)V
+pub fn init_synchronous_fair(vm: mut Vm, this: Ref, _fair: bool) ! Thrown {
+    try init_synchronous(mut vm, this)
+}
+
+fn line_up(vm: mut Vm, q: Ref, where_at: usize, node: Ref) {
+    if vm.peek_r(q, where_at) == NULL {
+        let made = vm.new_list([])
+        vm.put_r(q, where_at, made)
+    }
+    let list = usize(vm.peek_r(q, where_at).id)
+    if let Items(xs) = mut vm.objects[list].data {
+        xs.list.push(node)
+    }
+}
+
+fn next_in_line(vm: mut Vm, q: Ref, where_at: usize) -> Ref {
+    let list = vm.peek_r(q, where_at)
+    if list != NULL {
+        if let Items(xs) = mut vm.objects[usize(list.id)].data {
+            if not xs.list.is_empty() {
+                return xs.list.remove(0)
+            }
+        }
+    }
+    return NULL
+}
+
+fn leave_line(vm: mut Vm, q: Ref, where_at: usize, node: Ref) {
+    let list = vm.peek_r(q, where_at)
+    if list != NULL {
+        if let Items(xs) = mut vm.objects[usize(list.id)].data {
+            xs.list.retain(|n| n != node)
+        }
+    }
+}
+
+// `offer`: only if somebody waits to take it.
+fn hand_over(vm: mut Vm, q: Ref, x: Ref) -> bool ! Thrown {
+    let taker = next_in_line(mut vm, q, TAKERS)
+    if taker == NULL {
+        return false
+    }
+    vm.put_r(taker, 0, x)
+    vm.put_i(taker, 0, 1)
+    return true
+}
+
+// `poll`: only if somebody waits to give.
+fn take_offered(vm: mut Vm, q: Ref) -> Ref {
+    let giver = next_in_line(mut vm, q, GIVERS)
+    if giver == NULL {
+        return NULL
+    }
+    vm.put_i(giver, 0, 1)
+    return vm.peek_r(giver, 0)
+}
+
+fn has_met(vm: mut Vm, node: Ref, _n: i64) -> bool {
+    vm.touch()
+    return vm.peek_i(node, 0) != 0
+}
+
+// Waits in one of the two lines. Gives its node, and whether the other side came.
+//~ pausable
+fn meet(vm: mut Vm, q: Ref, where_at: usize, x: Ref, nanos: i64) -> (Ref, bool) ! Thrown {
+    var node = NULL
+    if let f = vm.back_to(HAND_OVER_FRAME) {
+        node = f.refs[0]
+    } else {
+        node = vm.new_object(SYNCHRONOUS_NODE)
+        vm.put_r(node, 0, x)
+        line_up(mut vm, q, where_at, node)
+    }
+    let ends = until(mut vm, nanos)
+    match pause(mut vm, Want { what: "SynchronousQueue", check: has_met, on: node, until: ends }) {
+        ok(came) => {
+            if not came {
+                leave_line(mut vm, q, where_at, node)
+            }
+            return (node, came)
+        },
+        err(e) => {
+            if e != Thrown.Waiting {
+                leave_line(mut vm, q, where_at, node)
+            }
+            fail vm.leave(e, HAND_OVER_FRAME, [node], [])
+        },
+    }
+}
+
+//~ pausable
+fn give(vm: mut Vm, q: Ref, x: Ref, nanos: i64) -> bool ! Thrown {
+    try vm.not_null(q)
+    try vm.not_null(x)
+    if not vm.goes_on() and try hand_over(mut vm, q, x) {
+        return true
+    }
+    let (_, came) = try meet(mut vm, q, GIVERS, x, nanos)
+    return came
+}
+
+//~ pausable
+fn receive(vm: mut Vm, q: Ref, nanos: i64) -> Ref ! Thrown {
+    try vm.not_null(q)
+    if not vm.goes_on() {
+        let x = take_offered(mut vm, q)
+        if x != NULL {
+            return x
+        }
+    }
+    let (node, came) = try meet(mut vm, q, TAKERS, NULL, nanos)
+    return if came { vm.peek_r(node, 0) } else { NULL }
+}
+
+//@ java/util/concurrent/SynchronousQueue.put(Ljava/lang/Object;)V
+//~ pausable
+pub fn synchronous_put(vm: mut Vm, this: Ref, x: Ref) ! Thrown {
+    _ = try give(mut vm, this, x, NEVER)
+}
+
+//@ java/util/concurrent/SynchronousQueue.offer(Ljava/lang/Object;JLjava/util/concurrent/TimeUnit;)Z
+//~ pausable
+pub fn synchronous_offer_for(vm: mut Vm, this: Ref, x: Ref, n: i64, unit: Ref) -> bool ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try give(mut vm, this, x, nanos)
+}
+
+//@ java/util/concurrent/SynchronousQueue.take()Ljava/lang/Object;
+//~ pausable
+pub fn synchronous_take(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try receive(mut vm, this, NEVER)
+}
+
+//@ java/util/concurrent/SynchronousQueue.poll(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;
+//~ pausable
+pub fn synchronous_poll_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try receive(mut vm, this, nanos)
+}
+
+// Going over them.
+
+const NEXT: usize = 0
+const LAST: usize = 1
+const CAN_REMOVE: usize = 2
+
+/// An iterator over `xs`, which are `owner`'s elements now. It never finds that they changed.
+pub fn snapshot_iterator(vm: mut Vm, owner: Ref, xs: own List<Ref>, at: i32, can_remove: bool) -> Ref {
+    let o = vm.new_with(SNAPSHOT_ITR, Data.Items(Items { list: xs }))
+    vm.put_r(o, 0, owner)
+    vm.put_i(o, NEXT, at)
+    vm.put_i(o, LAST, -1)
+    vm.put_i(o, CAN_REMOVE, if can_remove { 1 } else { 0 })
+    return o
+}
+
+//@ calcite/SharedQueue.iterator()Ljava/util/Iterator;
+pub fn iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let xs = try vm.items(this)
+    return snapshot_iterator(mut vm, this, xs, 0, true)
+}
+
+//@ calcite/SharedQueue.descendingIterator()Ljava/util/Iterator;
+pub fn iterator_back(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var xs = try vm.items(this)
+    xs.reverse()
+    return snapshot_iterator(mut vm, this, xs, 0, true)
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList$COWIterator.hasNext()Z
+pub fn snapshot_has_next(vm: Vm, this: Ref) -> bool {
+    return vm.peek_i(this, NEXT) < held(vm, this)
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList$COWIterator.next()Ljava/lang/Object;
+pub fn snapshot_next(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = vm.peek_i(this, NEXT)
+    if at >= held(vm, this) {
+        fail no_element(mut vm)
+    }
+    vm.put_i(this, NEXT, at + 1)
+    vm.put_i(this, LAST, at)
+    return held_at(vm, this, at)
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList$COWIterator.hasPrevious()Z
+pub fn snapshot_has_previous(vm: Vm, this: Ref) -> bool {
+    return vm.peek_i(this, NEXT) > 0
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList$COWIterator.previous()Ljava/lang/Object;
+pub fn snapshot_previous(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = vm.peek_i(this, NEXT) - 1
+    if at < 0 {
+        fail no_element(mut vm)
+    }
+    vm.put_i(this, NEXT, at)
+    return held_at(vm, this, at)
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList$COWIterator.nextIndex()I
+pub fn snapshot_next_index(vm: Vm, this: Ref) -> i32 {
+    return vm.peek_i(this, NEXT)
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList$COWIterator.previousIndex()I
+pub fn snapshot_previous_index(vm: Vm, this: Ref) -> i32 {
+    return vm.peek_i(this, NEXT) - 1
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList$COWIterator.remove()V
+pub fn snapshot_remove(vm: mut Vm, this: Ref) ! Thrown {
+    if vm.peek_i(this, CAN_REMOVE) == 0 {
+        fail unsupported(mut vm)
+    }
+    let last_at = vm.peek_i(this, LAST)
+    if last_at < 0 {
+        fail bad_state(mut vm)
+    }
+    vm.put_i(this, LAST, -1)
+    let owner = vm.peek_r(this, 0)
+    let x = held_at(vm, this, last_at)
+    if vm.is_a(owner, SHARED_QUEUE) {
+        _ = drop_same(mut vm, owner, x)
+    }
+}
+
+//@ java/util/concurrent/CopyOnWriteArrayList$COWIterator.set(Ljava/lang/Object;)V
+//@ java/util/concurrent/CopyOnWriteArrayList$COWIterator.add(Ljava/lang/Object;)V
+pub fn snapshot_cannot(vm: mut Vm, _this: Ref, _x: Ref) ! Thrown {
+    fail unsupported(mut vm)
+}

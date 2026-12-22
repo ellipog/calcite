@@ -3,19 +3,19 @@ module jrt.scheduler
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{ASYNC_TURN, CRAFT_SCHEDULER, CRAFT_TASK, ILLEGAL_PLUGIN_ACCESS_EXCEPTION, ILLEGAL_STATE_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.events.{full_name}
-import jrt.game.{ASYNC_THREAD, LAST_TASK, TASKS, add_to, game_number, keep_in, kept_in, list_in, listed, log_thrown, need, set_game_number, set_listed}
+import jrt.game.{ASYNC_THREADS, LAST_TASK, TASKS, add_to, game_number, keep_in, kept_in, list_in, listed, log_thrown, need, set_game_number, set_listed}
+import jrt.jobs
 import jrt.object.{same}
-import jrt.tasks.{goes_on}
-import jrt.threads
 import jrt.vm.{Vm, int}
 
-// Bukkit's scheduler, on the queue Java's own executors use, `jrt.threads`. That runs what's due by
-// the tick it's for, then as it was added, which is Bukkit's order. A task never runs in the tick that
-// schedules it, so a delay of 0 is one of 1.
+// Bukkit's scheduler, on the queue Java's own threads use, `jrt.jobs`. That runs what's due by the tick
+// it's for, then as it was added, which is Bukkit's order. A task never runs in the tick that schedules
+// it, so a delay of 0 is one of 1.
 //
 // The machine has one thread, so asynchronous tasks run on the server's too, after the tick's others:
 // when its turn comes, one goes to the back of the queue for the same tick. While it runs,
-// `Thread.currentThread()` is another thread, and it can wait for a task on the server's.
+// `Thread.currentThread()` is another thread, one that no other task has, so it can wait for a task on
+// the server's thread and for anything else.
 
 // A task's references and numbers.
 const OWNER: usize = 0
@@ -61,21 +61,27 @@ fn schedule(vm: mut Vm, plugin: Ref, work: Ref, plan: Plan) -> Ref ! Thrown {
     vm.put_i(task, TAKES_TASK, int(plan.takes_task))
     let all = list_in(mut vm, TASKS)
     add_to(mut vm, all, task)
-    let thread = if plan.is_async { async_thread(mut vm, plugin) } else { NULL }
-    let job = threads.after_ticks(mut vm, task, thread, plan.delay.max(1), period.max(0))
+    let job = jobs.after_ticks(mut vm, task, NULL, plan.delay.max(1), period.max(0))
     vm.put_r(task, JOB, job)
     return task
 }
 
-// The thread asynchronous tasks say they're on.
+// A thread for an asynchronous task: the first that has nothing to do, or a new one.
 fn async_thread(vm: mut Vm, plugin: Ref) -> Ref {
-    let had = kept_in(mut vm, ASYNC_THREAD)
-    if had != NULL {
-        return had
+    if kept_in(mut vm, ASYNC_THREADS) == NULL {
+        let made = vm.new_list([])
+        keep_in(mut vm, ASYNC_THREADS, made)
+    }
+    let all = kept_in(mut vm, ASYNC_THREADS)
+    for t in listed(vm, all) {
+        if not jobs.has_work(mut vm, t) {
+            return t
+        }
     }
     let name = plugin_name(vm, plugin)
-    let made = threads.new_thread(mut vm, "Craft Scheduler Thread - 1 - {name}")
-    keep_in(mut vm, ASYNC_THREAD, made)
+    let number = listed(vm, all).len() + 1
+    let made = jobs.new_thread(mut vm, "Craft Scheduler Thread - {number} - {name}")
+    add_to(mut vm, all, made)
     return made
 }
 
@@ -85,30 +91,34 @@ fn plugin_name(vm: Vm, plugin: Ref) -> String {
 
 /// What the queue calls when it's a task's turn.
 //@ org/bukkit/craftbukkit/scheduler/CraftTask.run()V
+//~ pausable
 pub fn take_turn(vm: mut Vm, task: Ref) ! Thrown {
     if vm.peek_i(task, ASYNC) == 0 {
         try run_now(mut vm, task)
         return
     }
     if vm.peek_l(task, PERIOD) != CANCELLED {
-        // A job of its own, since a repeated task can come again while this one waits for the network.
+        // A job of its own, since a repeated task can come again while this one waits.
         let turn = vm.new_object(ASYNC_TURN)
         vm.put_r(turn, 0, task)
-        let thread = kept_in(mut vm, ASYNC_THREAD)
-        _ = threads.after_ticks(mut vm, turn, thread, 0, 0)
+        let plugin = vm.peek_r(task, OWNER)
+        let thread = async_thread(mut vm, plugin)
+        _ = jobs.after_ticks(mut vm, turn, thread, 0, 0)
     }
 }
 
 /// An asynchronous task's turn, after the tick's others.
 //@ calcite/AsyncTurn.run()V
+//~ pausable
 pub fn take_async_turn(vm: mut Vm, turn: Ref) ! Thrown {
     let task = vm.peek_r(turn, 0)
     try run_now(mut vm, task)
 }
 
+//~ pausable
 fn run_now(vm: mut Vm, task: Ref) ! Thrown {
-    // One that's cancelled while it waits for the network has started, so it finishes.
-    if vm.peek_l(task, PERIOD) == CANCELLED and not goes_on(vm) {
+    // One that's cancelled while it waits has started, so it finishes.
+    if vm.peek_l(task, PERIOD) == CANCELLED and not vm.goes_on() {
         return
     }
     let is_async = vm.peek_i(task, ASYNC) != 0
@@ -128,12 +138,13 @@ fn run_now(vm: mut Vm, task: Ref) ! Thrown {
     }
 }
 
+//~ pausable
 fn run(vm: mut Vm, task: Ref) ! Thrown {
     let work = vm.peek_r(task, WORK)
     if vm.peek_i(task, TAKES_TASK) != 0 {
-        try (vm.hooks.accept)(mut vm, work, task)
+        try (vm.pausable.accept)(mut vm, work, task)
     } else {
-        try (vm.hooks.run)(mut vm, work)
+        try (vm.pausable.run)(mut vm, work)
     }
 }
 
@@ -147,7 +158,7 @@ fn stop(vm: mut Vm, task: Ref) {
     vm.put_l(task, PERIOD, CANCELLED)
     take_out(mut vm, task)
     let job = vm.peek_r(task, JOB)
-    _ = threads.cancel(mut vm, job)
+    _ = jobs.cancel(mut vm, job)
 }
 
 fn waiting(vm: mut Vm, number: i32) -> Ref {

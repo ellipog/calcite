@@ -1,0 +1,1668 @@
+module jrt.pools
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.blocking.{offer_now, poll_now, size_now, waiting_now}
+import jrt.classes.{CALLABLE_ADAPTER, CANCELLATION_EXCEPTION, DEFAULT_THREAD_FACTORY, DELAYED_WORK_QUEUE, EXECUTION_EXCEPTION, FIRST_PLUGIN_CLASS, FORK_JOIN_POOL, FUTURE_STATE, FUTURE_TASK, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LINKED_BLOCKING_QUEUE, POOL, POOL_WORKER, REJECTED_EXECUTION_EXCEPTION, SCHEDULED_FUTURE_TASK, SCHEDULED_THREAD_POOL_EXECUTOR, SYNCHRONOUS_QUEUE, THREAD, THREAD_POOL_EXECUTOR, TIMEOUT_EXCEPTION}
+import jrt.data.{Data, Items}
+import jrt.jobs.{IS_DAEMON, IS_INTERRUPTED, IS_VIRTUAL, NEVER, POOL_COUNT, current, next_of, next_turn, pause, set_up_thread, uncaught, until}
+import jrt.lang.{library_enum}
+import jrt.object.{describe, text_of}
+import jrt.threads.{thread_start}
+import jrt.throwable.{caused_by}
+import jrt.times.{time_unit, unit_convert, unit_nanos}
+import jrt.vm.{Vm, Want, absent}
+import jrt.waits.{INVOKE_ALL_FRAME}
+
+// Executors. A pool's threads are workers, as in Java: each takes work from the pool's queue, runs it
+// and comes back for more. So its sizes, names, queue and refusals are Java's. `jrt.jobs` runs a
+// worker as it runs any thread, and one that finds no work stops there until there's some.
+//
+// A worker does one thing in a turn, then the others get theirs. What's added while the queue runs
+// waits for the next tick, so work that adds itself again can't hold the server up.
+
+// A pool's references: its ThreadFactory or null for Java's own, an ArrayList of its workers, its
+// queue, and its RejectedExecutionHandler or null for the one that throws.
+const FACTORY: usize = 0
+const WORKERS: usize = 1
+const QUEUE: usize = 2
+const REFUSAL: usize = 3
+
+// Its numbers.
+const CORE: usize = 0
+const MOST: usize = 1
+/// How long a worker past `CORE` waits for work, in nanoseconds.
+const KEEP: usize = 2
+/// 0 while it runs, 1 once it's shut, and 2 when it doesn't do what's in its queue either.
+const STATE: usize = 3
+const NUMBER: usize = 4
+const KEEPS_DELAYED: usize = 5
+const KEEPS_REPEATED: usize = 6
+const DONE_COUNT: usize = 7
+const LARGEST: usize = 8
+/// Whether `CORE`'s workers end too when there's no work.
+const CORE_ENDS: usize = 9
+const KIND: usize = 10
+const MADE_COUNT: usize = 11
+
+// Its kinds, which only decide what its threads are called.
+const PLAIN: i32 = 0
+const FORKS: i32 = 1
+/// The one every plugin shares in Java, which `CompletableFuture` uses. It's never shut.
+const COMMON: i32 = 2
+const PER_TASK: i32 = 3
+
+// A worker's references: its pool, its thread, and what it runs now or null.
+const OF: usize = 0
+const THREAD_OF: usize = 1
+const TASK: usize = 2
+// Its numbers: whether what it runs has begun, how much more it may take in this tick, whether it
+// waits for work, and whether it has done anything yet.
+const HAS_BEGUN: usize = 0
+const LEFT: usize = 1
+const IS_IDLE: usize = 2
+const HAS_WORKED: usize = 3
+
+fn set_up_pool(vm: mut Vm, pool: Ref, core: i32, most: i32, keep: i64, queue: Ref, factory: Ref, refusal: Ref) {
+    let workers = vm.new_list([])
+    vm.put_r(pool, FACTORY, factory)
+    vm.put_r(pool, WORKERS, workers)
+    vm.put_r(pool, QUEUE, queue)
+    vm.put_r(pool, REFUSAL, refusal)
+    vm.put_i(pool, CORE, core)
+    vm.put_i(pool, MOST, most)
+    vm.put_l(pool, KEEP, keep)
+    vm.put_i(pool, KEEPS_DELAYED, 1)
+    // Java numbers its own factories, and a pool with another has none.
+    if factory == NULL {
+        let number = next_of(mut vm, POOL_COUNT) + 1
+        vm.put_l(pool, NUMBER, number)
+    }
+}
+
+fn new_queue(vm: mut Vm, class: i32) -> Ref {
+    let q = vm.new_with(class, Data.Items(Items { list: [] }))
+    if class == LINKED_BLOCKING_QUEUE {
+        vm.put_i(q, 0, i32.MAX)
+    }
+    return q
+}
+
+fn new_fixed(vm: mut Vm, size: i32, factory: Ref) -> Ref {
+    let pool = vm.new_object(THREAD_POOL_EXECUTOR)
+    let queue = new_queue(mut vm, LINKED_BLOCKING_QUEUE)
+    set_up_pool(mut vm, pool, size, size, 0, queue, factory, NULL)
+    return pool
+}
+
+fn new_cached(vm: mut Vm, factory: Ref) -> Ref {
+    let pool = vm.new_object(THREAD_POOL_EXECUTOR)
+    let queue = new_queue(mut vm, SYNCHRONOUS_QUEUE)
+    set_up_pool(mut vm, pool, 0, i32.MAX, 60000000000, queue, factory, NULL)
+    return pool
+}
+
+fn new_forks(vm: mut Vm, pool: Ref, size: i32, factory: Ref) {
+    let queue = new_queue(mut vm, LINKED_BLOCKING_QUEUE)
+    vm.put_i(pool, KIND, FORKS)
+    set_up_pool(mut vm, pool, size, size, 60000000000, queue, factory, NULL)
+    vm.put_i(pool, CORE_ENDS, 1)
+}
+
+/// `ForkJoinPool.commonPool()`. Its worker count is as good as endless, so work that waits never keeps
+/// other work from starting.
+//@ java/util/concurrent/ForkJoinPool.commonPool()Ljava/util/concurrent/ForkJoinPool;
+pub fn common_pool(vm: mut Vm) -> Ref {
+    let pool = vm.single(FORK_JOIN_POOL)
+    if vm.peek_r(pool, WORKERS) == NULL {
+        let queue = new_queue(mut vm, SYNCHRONOUS_QUEUE)
+        let workers = vm.new_list([])
+        vm.put_r(pool, WORKERS, workers)
+        vm.put_r(pool, QUEUE, queue)
+        vm.put_i(pool, MOST, i32.MAX)
+        vm.put_l(pool, KEEP, 60000000000)
+        vm.put_i(pool, KIND, COMMON)
+    }
+    return pool
+}
+
+// A pool made by one of the functions here, and not a plugin's own `Executor`.
+fn check_pool(vm: Vm, pool: Ref) ! Thrown {
+    try vm.not_null(pool)
+    _ = try vm.cast(pool, POOL)
+    try vm.not_null(vm.peek_r(pool, WORKERS))
+}
+
+fn workers_of(vm: Vm, pool: Ref) -> List<Ref> {
+    if let Items(xs) = vm.objects[usize(vm.peek_r(pool, WORKERS).id)].data {
+        return xs.list.copy()
+    }
+    return []
+}
+
+fn is_scheduled(vm: Vm, pool: Ref) -> bool {
+    return vm.is_a(pool, SCHEDULED_THREAD_POOL_EXECUTOR)
+}
+
+// A new thread for a worker, named as Java's own factories do.
+fn own_thread(vm: mut Vm, pool: Ref, worker: Ref) -> Ref {
+    let count = vm.peek_l(pool, MADE_COUNT) + 1
+    vm.put_l(pool, MADE_COUNT, count)
+    let number = vm.peek_l(pool, NUMBER)
+    let kind = vm.peek_i(pool, KIND)
+    let name = match kind {
+        COMMON => "ForkJoinPool.commonPool-worker-{count}",
+        FORKS => "ForkJoinPool-{number}-worker-{count}",
+        PER_TASK => String(),
+        _ => "pool-{number}-thread-{count}",
+    }
+    let text = vm.new_text(name)
+    let t = vm.new_object(THREAD)
+    set_up_thread(mut vm, t, worker, text)
+    if kind != PLAIN {
+        vm.put_i(t, IS_DAEMON, 1)
+    }
+    if kind == PER_TASK {
+        vm.put_i(t, IS_VIRTUAL, 1)
+    }
+    return t
+}
+
+// Starts a worker with something to run first, or null to look in the queue. False if the factory
+// gave no thread.
+fn add_worker(vm: mut Vm, pool: Ref, first: Ref) -> bool ! Thrown {
+    let worker = vm.new_object(POOL_WORKER)
+    vm.put_r(worker, OF, pool)
+    vm.put_r(worker, TASK, first)
+    vm.put_l(worker, LEFT, -1)
+    let factory = vm.peek_r(pool, FACTORY)
+    let thread = if factory == NULL { own_thread(mut vm, pool, worker) } else { try (vm.hooks.new_thread)(mut vm, factory, worker) }
+    if thread == NULL {
+        return false
+    }
+    vm.put_r(worker, THREAD_OF, thread)
+    let list = usize(vm.peek_r(pool, WORKERS).id)
+    var count = 0
+    if let Items(xs) = mut vm.objects[list].data {
+        xs.list.push(worker)
+        count = i32.wrap(xs.list.len())
+    }
+    let largest = vm.peek_i(pool, LARGEST)
+    vm.put_i(pool, LARGEST, largest.max(count))
+    try thread_start(mut vm, thread)
+    return true
+}
+
+fn has_queued(vm: mut Vm, pool: Ref) -> bool {
+    let q = vm.peek_r(pool, QUEUE)
+    return size_now(mut vm, q) > 0
+}
+
+// Whether the first of a scheduled pool's tasks is due. One added while the queue runs is only due in
+// the next tick, unless it's one that comes again.
+fn is_first_due(vm: Vm, pool: Ref) -> bool {
+    if let Items(xs) = vm.objects[usize(vm.peek_r(pool, QUEUE).id)].data {
+        if xs.list.is_empty() {
+            return false
+        }
+        let first = xs.list[0]
+        return vm.peek_l(first, TASK_DUE) <= vm.now_nanos() and vm.peek_l(first, TASK_TURN) < vm.waits.newest
+    }
+    return false
+}
+
+// Whether a worker has something to do, if only to end.
+fn has_task(vm: mut Vm, worker: Ref, _n: i64) -> bool {
+    let pool = vm.peek_r(worker, OF)
+    let state = vm.peek_i(pool, STATE)
+    if vm.peek_r(worker, TASK) != NULL or state == 2 {
+        return true
+    }
+    if is_scheduled(vm, pool) {
+        return is_first_due(vm, pool) or (state == 1 and not has_queued(mut vm, pool))
+    }
+    return state == 1 or has_queued(mut vm, pool)
+}
+
+// Gets a worker something to run. False if it's to end.
+//~ pausable
+fn find_task(vm: mut Vm, worker: Ref, pool: Ref) -> bool ! Thrown {
+    // One that has done something lets the others have their turn first.
+    let rests = not vm.goes_on() and vm.peek_i(worker, HAS_WORKED) != 0
+    let q = vm.peek_r(pool, QUEUE)
+    let can_end = vm.peek_i(pool, CORE_ENDS) != 0 or workers_of(vm, pool).len() > usize.wrap(vm.peek_i(pool, CORE))
+    let keep = if can_end { vm.peek_l(pool, KEEP) } else { NEVER }
+    let ends = until(mut vm, keep)
+    loop {
+        let state = vm.peek_i(pool, STATE)
+        if state == 2 or (state == 1 and not has_queued(mut vm, pool) and vm.peek_r(worker, TASK) == NULL) {
+            return false
+        }
+        let there = i64(size_now(mut vm, q))
+        let allowed = vm.peek_l(worker, LEFT)
+        vm.put_l(worker, LEFT, if allowed < 0 { there } else { allowed.min(there) })
+        let is_late = vm.peek_l(worker, LEFT) <= 0 and not is_scheduled(vm, pool)
+        vm.put_i(worker, IS_IDLE, 1)
+        let found = try pause(mut vm, Want { what: "a pool's thread", check: has_task, on: worker, until: ends, breaks: false, lazy: is_late, rests: rests })
+        vm.put_i(worker, IS_IDLE, 0)
+        if vm.peek_r(worker, TASK) != NULL {
+            return true
+        }
+        if not found {
+            return false
+        }
+        if is_late {
+            let now_there = i64(size_now(mut vm, q))
+            vm.put_l(worker, LEFT, now_there)
+        }
+        if vm.peek_i(pool, STATE) == 2 {
+            return false
+        }
+        let task = try poll_now(mut vm, q)
+        if task != NULL {
+            let left = vm.peek_l(worker, LEFT)
+            vm.put_l(worker, LEFT, left - 1)
+            vm.put_r(worker, TASK, task)
+            return true
+        }
+    }
+}
+
+// Runs what a worker has, which it remembers itself.
+//~ pausable
+fn run_task(vm: mut Vm, worker: Ref, pool: Ref) ! Thrown {
+    let task = vm.peek_r(worker, TASK)
+    if vm.peek_i(worker, HAS_BEGUN) == 0 {
+        vm.put_i(worker, HAS_BEGUN, 1)
+        if vm.peek_i(pool, STATE) < 2 {
+            // `shutdownNow` before this one began isn't its concern.
+            let t = vm.peek_r(worker, THREAD_OF)
+            vm.put_i(t, IS_INTERRUPTED, 0)
+        }
+        if is_a_plugins(vm, pool) {
+            let t = vm.peek_r(worker, THREAD_OF)
+            try (vm.hooks.before_execute)(mut vm, pool, t, task)
+        }
+    }
+    var error = NULL
+    if let err(e) = (vm.pausable.run)(mut vm, task) {
+        if e == Thrown.Waiting {
+            fail e
+        }
+        error = vm.caught(e)
+    }
+    vm.put_i(worker, HAS_BEGUN, 0)
+    vm.put_i(worker, HAS_WORKED, 1)
+    vm.put_r(worker, TASK, NULL)
+    let done = vm.peek_l(pool, DONE_COUNT)
+    vm.put_l(pool, DONE_COUNT, done + 1)
+    if is_a_plugins(vm, pool) {
+        try (vm.hooks.after_execute)(mut vm, pool, task, error)
+    }
+    if error != NULL {
+        fail Thrown.Ex(error)
+    }
+}
+
+fn is_a_plugins(vm: Vm, o: Ref) -> bool {
+    return vm.objects[usize(o.id)].class >= FIRST_PLUGIN_CLASS
+}
+
+// Takes a worker out of its pool. One that ended by an exception gets another in its place.
+fn end_worker(vm: mut Vm, worker: Ref, pool: Ref, has_failed: bool) ! Thrown {
+    let list = usize(vm.peek_r(pool, WORKERS).id)
+    var left: usize = 0
+    if let Items(xs) = mut vm.objects[list].data {
+        xs.list.retain(|w| w != worker)
+        left = xs.list.len()
+    }
+    let state = vm.peek_i(pool, STATE)
+    let has_more = has_queued(mut vm, pool)
+    if state < 2 and (has_failed or (has_more and left == 0)) and (state == 0 or has_more) {
+        _ = try add_worker(mut vm, pool, NULL)
+    } else if state > 0 and left == 0 and is_a_plugins(vm, pool) {
+        try (vm.hooks.terminated)(mut vm, pool)
+    }
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor$Worker.run()V
+//~ pausable
+pub fn worker_run(vm: mut Vm, this: Ref) ! Thrown {
+    let pool = try vm.get_r(this, OF)
+    loop {
+        if vm.peek_r(this, TASK) == NULL or vm.peek_i(this, IS_IDLE) != 0 {
+            if not try find_task(mut vm, this, pool) {
+                try end_worker(mut vm, this, pool, false)
+                return
+            }
+        }
+        if let err(e) = run_task(mut vm, this, pool) {
+            if e == Thrown.Waiting {
+                fail e
+            }
+            if vm.peek_i(pool, KIND) == PLAIN {
+                try end_worker(mut vm, this, pool, true)
+                fail e
+            }
+            // A ForkJoinPool's threads live on.
+            let me = current(mut vm)
+            uncaught(mut vm, me, e)
+        }
+    }
+}
+
+// Refusing work.
+
+//@ java/util/concurrent/ThreadPoolExecutor$AbortPolicy.<init>()V
+//@ java/util/concurrent/ThreadPoolExecutor$CallerRunsPolicy.<init>()V
+//@ java/util/concurrent/ThreadPoolExecutor$DiscardPolicy.<init>()V
+//@ java/util/concurrent/ThreadPoolExecutor$DiscardOldestPolicy.<init>()V
+pub fn policy_init(_this: Ref) {
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor$AbortPolicy.rejectedExecution(Ljava/lang/Runnable;Ljava/util/concurrent/ThreadPoolExecutor;)V
+pub fn abort(vm: mut Vm, _this: Ref, work: Ref, pool: Ref) ! Thrown {
+    let task = try text_of(mut vm, work)
+    let shown = try text_of(mut vm, pool)
+    fail vm.raise(REJECTED_EXECUTION_EXCEPTION, "Task {task} rejected from {shown}")
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor$CallerRunsPolicy.rejectedExecution(Ljava/lang/Runnable;Ljava/util/concurrent/ThreadPoolExecutor;)V
+pub fn caller_runs(vm: mut Vm, _this: Ref, work: Ref, pool: Ref) ! Thrown {
+    if (try vm.get_i(pool, STATE)) == 0 {
+        try (vm.hooks.run)(mut vm, work)
+    }
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor$DiscardPolicy.rejectedExecution(Ljava/lang/Runnable;Ljava/util/concurrent/ThreadPoolExecutor;)V
+pub fn discard(_this: Ref, _work: Ref, _pool: Ref) {
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor$DiscardOldestPolicy.rejectedExecution(Ljava/lang/Runnable;Ljava/util/concurrent/ThreadPoolExecutor;)V
+pub fn discard_oldest(vm: mut Vm, _this: Ref, work: Ref, pool: Ref) ! Thrown {
+    if (try vm.get_i(pool, STATE)) == 0 {
+        let q = vm.peek_r(pool, QUEUE)
+        _ = try poll_now(mut vm, q)
+        try execute(mut vm, pool, work)
+    }
+}
+
+fn refuse(vm: mut Vm, pool: Ref, work: Ref) ! Thrown {
+    let refusal = vm.peek_r(pool, REFUSAL)
+    if refusal == NULL {
+        try abort(mut vm, NULL, work, pool)
+        return
+    }
+    try (vm.hooks.rejected)(mut vm, refusal, work, pool)
+}
+
+// Giving work.
+
+//@ java/util/concurrent/Executor.execute(Ljava/lang/Runnable;)V
+pub fn execute(vm: mut Vm, this: Ref, work: Ref) ! Thrown {
+    try check_pool(vm, this)
+    try vm.not_null(work)
+    if is_scheduled(vm, this) {
+        // This kind keeps what work throws in a future nobody has, so it's never printed.
+        _ = try schedule_task(mut vm, this, work, false, NULL, 0, 0)
+        return
+    }
+    if vm.peek_i(this, STATE) != 0 {
+        try refuse(mut vm, this, work)
+        return
+    }
+    let workers = workers_of(vm, this)
+    let count = i32.wrap(workers.len())
+    if count < vm.peek_i(this, CORE) and try add_worker(mut vm, this, work) {
+        return
+    }
+    let q = vm.peek_r(this, QUEUE)
+    if vm.is_a(q, SYNCHRONOUS_QUEUE) {
+        // It has no room, so work goes straight to a worker that waits, or a new one.
+        for w in workers {
+            if vm.peek_i(w, IS_IDLE) != 0 and vm.peek_r(w, TASK) == NULL {
+                vm.put_r(w, TASK, work)
+                return
+            }
+        }
+    } else if try offer_now(mut vm, q, work) {
+        if workers_of(vm, this).is_empty() {
+            _ = try add_worker(mut vm, this, NULL)
+        }
+        return
+    }
+    if count < vm.peek_i(this, MOST) and try add_worker(mut vm, this, work) {
+        return
+    }
+    try refuse(mut vm, this, work)
+}
+
+fn new_task(vm: mut Vm, class: i32, work: Ref, is_callable: bool, result: Ref) -> Ref {
+    let task = vm.new_object(class)
+    vm.put_r(task, TASK_WORK, work)
+    vm.put_r(task, TASK_RESULT, result)
+    vm.put_i(task, TASK_CALLS, if is_callable { 1 } else { 0 })
+    return task
+}
+
+// `submit`, on any executor that extends Java's own.
+fn submit_task(vm: mut Vm, pool: Ref, work: Ref, is_callable: bool, result: Ref) -> Ref ! Thrown {
+    try vm.not_null(pool)
+    try vm.not_null(work)
+    if is_scheduled(vm, pool) {
+        return try schedule_task(mut vm, pool, work, is_callable, result, 0, 0)
+    }
+    let task = new_task(mut vm, FUTURE_TASK, work, is_callable, result)
+    try (vm.hooks.execute)(mut vm, pool, task)
+    return task
+}
+
+//@ java/util/concurrent/AbstractExecutorService.<init>()V
+pub fn service_init(_this: Ref) {
+}
+
+//@ java/util/concurrent/AbstractExecutorService.submit(Ljava/lang/Runnable;)Ljava/util/concurrent/Future;
+pub fn submit(vm: mut Vm, this: Ref, work: Ref) -> Ref ! Thrown {
+    return try submit_task(mut vm, this, work, false, NULL)
+}
+
+//@ java/util/concurrent/AbstractExecutorService.submit(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/Future;
+pub fn submit_with(vm: mut Vm, this: Ref, work: Ref, result: Ref) -> Ref ! Thrown {
+    return try submit_task(mut vm, this, work, false, result)
+}
+
+//@ java/util/concurrent/AbstractExecutorService.submit(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;
+pub fn submit_call(vm: mut Vm, this: Ref, work: Ref) -> Ref ! Thrown {
+    return try submit_task(mut vm, this, work, true, NULL)
+}
+
+//@ java/util/concurrent/AbstractExecutorService.newTaskFor(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/RunnableFuture;
+pub fn task_for(vm: mut Vm, _this: Ref, work: Ref, result: Ref) -> Ref ! Thrown {
+    try vm.not_null(work)
+    return new_task(mut vm, FUTURE_TASK, work, false, result)
+}
+
+//@ java/util/concurrent/AbstractExecutorService.newTaskFor(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/RunnableFuture;
+pub fn task_for_call(vm: mut Vm, _this: Ref, work: Ref) -> Ref ! Thrown {
+    try vm.not_null(work)
+    return new_task(mut vm, FUTURE_TASK, work, true, NULL)
+}
+
+/// Each task's future, all of them done.
+//@ java/util/concurrent/AbstractExecutorService.invokeAll(Ljava/util/Collection;)Ljava/util/List;
+//~ pausable
+pub fn invoke_all(vm: mut Vm, this: Ref, tasks: Ref) -> Ref ! Thrown {
+    return try invoke_each(mut vm, this, tasks, NEVER)
+}
+
+//@ java/util/concurrent/AbstractExecutorService.invokeAll(Ljava/util/Collection;JLjava/util/concurrent/TimeUnit;)Ljava/util/List;
+//~ pausable
+pub fn invoke_all_for(vm: mut Vm, this: Ref, tasks: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try invoke_each(mut vm, this, tasks, nanos)
+}
+
+fn submit_each(vm: mut Vm, pool: Ref, tasks: Ref) -> Ref ! Thrown {
+    var futures: List<Ref> = []
+    let it = try (vm.hooks.iterator)(mut vm, tasks)
+    while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+        let task = try (vm.hooks.next)(mut vm, it)
+        futures.push(try submit_call(mut vm, pool, task))
+    }
+    return vm.new_list(futures)
+}
+
+fn are_all_done(vm: mut Vm, list: Ref, _n: i64) -> bool {
+    vm.touch()
+    if let Items(xs) = vm.objects[usize(list.id)].data {
+        return xs.list.all(|f| vm.peek_i(f, TASK_STATE) != TASK_WAITS)
+    }
+    return true
+}
+
+//~ pausable
+fn invoke_each(vm: mut Vm, pool: Ref, tasks: Ref, nanos: i64) -> Ref ! Thrown {
+    var list = NULL
+    if let f = vm.back_to(INVOKE_ALL_FRAME) {
+        list = f.refs[0]
+    } else {
+        list = try submit_each(mut vm, pool, tasks)
+    }
+    let ends = until(mut vm, nanos)
+    match pause(mut vm, Want { what: "ExecutorService.invokeAll", check: are_all_done, on: list, until: ends }) {
+        ok(true) => {},
+        ok(false) => {
+            for f in try vm.items(list) {
+                _ = try task_cancel(mut vm, f, true)
+            }
+        },
+        err(e) => {
+            if e != Thrown.Waiting {
+                for f in try vm.items(list) {
+                    _ = try task_cancel(mut vm, f, true)
+                }
+            }
+            fail vm.leave(e, INVOKE_ALL_FRAME, [list], [])
+        },
+    }
+    return list
+}
+
+// The first that worked, or the last once they've all failed.
+fn first_done(vm: Vm, list: Ref) -> Ref {
+    var last = NULL
+    if let Items(xs) = vm.objects[usize(list.id)].data {
+        for f in xs.list {
+            let state = vm.peek_i(f, TASK_STATE)
+            if state == TASK_DONE {
+                return f
+            }
+            if state == TASK_WAITS {
+                last = NULL
+                for g in xs.list {
+                    if vm.peek_i(g, TASK_STATE) == TASK_DONE {
+                        return g
+                    }
+                }
+                return NULL
+            }
+            last = f
+        }
+    }
+    return last
+}
+
+fn is_one_done(vm: mut Vm, list: Ref, _n: i64) -> bool {
+    vm.touch()
+    return first_done(vm, list) != NULL
+}
+
+//@ java/util/concurrent/AbstractExecutorService.invokeAny(Ljava/util/Collection;)Ljava/lang/Object;
+//~ pausable
+pub fn invoke_any(vm: mut Vm, this: Ref, tasks: Ref) -> Ref ! Thrown {
+    return try invoke_one(mut vm, this, tasks, NEVER)
+}
+
+//@ java/util/concurrent/AbstractExecutorService.invokeAny(Ljava/util/Collection;JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;
+//~ pausable
+pub fn invoke_any_for(vm: mut Vm, this: Ref, tasks: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try invoke_one(mut vm, this, tasks, nanos)
+}
+
+//~ pausable
+fn invoke_one(vm: mut Vm, pool: Ref, tasks: Ref, nanos: i64) -> Ref ! Thrown {
+    var list = NULL
+    if let f = vm.back_to(INVOKE_ALL_FRAME) {
+        list = f.refs[0]
+    } else {
+        list = try submit_each(mut vm, pool, tasks)
+        if (try vm.items(list)).is_empty() {
+            fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+        }
+    }
+    let ends = until(mut vm, nanos)
+    var is_late = false
+    match pause(mut vm, Want { what: "ExecutorService.invokeAny", check: is_one_done, on: list, until: ends }) {
+        ok(in_time) => is_late = not in_time,
+        err(e) => fail vm.leave(e, INVOKE_ALL_FRAME, [list], []),
+    }
+    let one = first_done(vm, list)
+    for f in try vm.items(list) {
+        _ = try task_cancel(mut vm, f, true)
+    }
+    if is_late {
+        fail Thrown.Ex(vm.new_object(TIMEOUT_EXCEPTION))
+    }
+    return try task_result(mut vm, one)
+}
+
+// Making pools.
+
+//@ java/util/concurrent/Executors.defaultThreadFactory()Ljava/util/concurrent/ThreadFactory;
+//@ java/util/concurrent/Executors.privilegedThreadFactory()Ljava/util/concurrent/ThreadFactory;
+pub fn default_factory(vm: mut Vm) -> Ref {
+    let f = vm.new_object(DEFAULT_THREAD_FACTORY)
+    let number = next_of(mut vm, POOL_COUNT) + 1
+    vm.put_l(f, 0, number)
+    return f
+}
+
+//@ java/util/concurrent/Executors$DefaultThreadFactory.newThread(Ljava/lang/Runnable;)Ljava/lang/Thread;
+pub fn default_factory_thread(vm: mut Vm, this: Ref, work: Ref) -> Ref ! Thrown {
+    let number = try vm.get_l(this, 0)
+    let count = vm.peek_l(this, 1) + 1
+    vm.put_l(this, 1, count)
+    let name = vm.new_text("pool-{number}-thread-{count}")
+    let t = vm.new_object(THREAD)
+    set_up_thread(mut vm, t, work, name)
+    return t
+}
+
+//@ java/util/concurrent/Executors.newSingleThreadExecutor()Ljava/util/concurrent/ExecutorService;
+pub fn pool_single(vm: mut Vm) -> Ref {
+    return new_fixed(mut vm, 1, NULL)
+}
+
+//@ java/util/concurrent/Executors.newSingleThreadExecutor(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;
+pub fn pool_single_with(vm: mut Vm, factory: Ref) -> Ref ! Thrown {
+    try vm.not_null(factory)
+    return new_fixed(mut vm, 1, factory)
+}
+
+fn check_size(vm: mut Vm, size: i32, least: i32) ! Thrown {
+    if size < least {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+}
+
+//@ java/util/concurrent/Executors.newFixedThreadPool(I)Ljava/util/concurrent/ExecutorService;
+pub fn pool_fixed(vm: mut Vm, size: i32) -> Ref ! Thrown {
+    try check_size(mut vm, size, 1)
+    return new_fixed(mut vm, size, NULL)
+}
+
+//@ java/util/concurrent/Executors.newFixedThreadPool(ILjava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;
+pub fn pool_fixed_with(vm: mut Vm, size: i32, factory: Ref) -> Ref ! Thrown {
+    try check_size(mut vm, size, 1)
+    try vm.not_null(factory)
+    return new_fixed(mut vm, size, factory)
+}
+
+//@ java/util/concurrent/Executors.newCachedThreadPool()Ljava/util/concurrent/ExecutorService;
+pub fn pool_cached(vm: mut Vm) -> Ref {
+    return new_cached(mut vm, NULL)
+}
+
+//@ java/util/concurrent/Executors.newCachedThreadPool(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;
+pub fn pool_cached_with(vm: mut Vm, factory: Ref) -> Ref ! Thrown {
+    try vm.not_null(factory)
+    return new_cached(mut vm, factory)
+}
+
+//@ java/util/concurrent/Executors.newWorkStealingPool()Ljava/util/concurrent/ExecutorService;
+pub fn pool_stealing(vm: mut Vm) -> Ref {
+    let pool = vm.new_object(FORK_JOIN_POOL)
+    new_forks(mut vm, pool, 4, NULL)
+    return pool
+}
+
+//@ java/util/concurrent/Executors.newWorkStealingPool(I)Ljava/util/concurrent/ExecutorService;
+pub fn pool_stealing_sized(vm: mut Vm, size: i32) -> Ref ! Thrown {
+    try check_size(mut vm, size, 1)
+    let pool = vm.new_object(FORK_JOIN_POOL)
+    new_forks(mut vm, pool, size, NULL)
+    return pool
+}
+
+//@ java/util/concurrent/Executors.newVirtualThreadPerTaskExecutor()Ljava/util/concurrent/ExecutorService;
+pub fn pool_virtual(vm: mut Vm) -> Ref {
+    let pool = new_cached(mut vm, NULL)
+    vm.put_i(pool, KIND, PER_TASK)
+    vm.put_l(pool, KEEP, 0)
+    return pool
+}
+
+//@ java/util/concurrent/Executors.newThreadPerTaskExecutor(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;
+pub fn pool_per_task(vm: mut Vm, factory: Ref) -> Ref ! Thrown {
+    try vm.not_null(factory)
+    let pool = new_cached(mut vm, factory)
+    vm.put_l(pool, KEEP, 0)
+    return pool
+}
+
+/// What these add only keeps a plugin from casting the pool to more than it asked for.
+//@ java/util/concurrent/Executors.unconfigurableExecutorService(Ljava/util/concurrent/ExecutorService;)Ljava/util/concurrent/ExecutorService;
+//@ java/util/concurrent/Executors.unconfigurableScheduledExecutorService(Ljava/util/concurrent/ScheduledExecutorService;)Ljava/util/concurrent/ScheduledExecutorService;
+pub fn pool_as_it_is(vm: Vm, pool: Ref) -> Ref ! Thrown {
+    try vm.not_null(pool)
+    return pool
+}
+
+//@ java/util/concurrent/Executors.callable(Ljava/lang/Runnable;)Ljava/util/concurrent/Callable;
+pub fn callable_of(vm: mut Vm, work: Ref) -> Ref ! Thrown {
+    return try callable_with(mut vm, work, NULL)
+}
+
+//@ java/util/concurrent/Executors.callable(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/Callable;
+pub fn callable_with(vm: mut Vm, work: Ref, result: Ref) -> Ref ! Thrown {
+    try vm.not_null(work)
+    let c = vm.new_object(CALLABLE_ADAPTER)
+    vm.put_r(c, 0, work)
+    vm.put_r(c, 1, result)
+    return c
+}
+
+//@ java/util/concurrent/Executors$RunnableAdapter.call()Ljava/lang/Object;
+//~ pausable
+pub fn adapter_call(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let work = try vm.get_r(this, 0)
+    try (vm.pausable.run)(mut vm, work)
+    return vm.peek_r(this, 1)
+}
+
+fn init_pool(vm: mut Vm, this: Ref, core: i32, most: i32, keep: i64, unit: Ref, queue: Ref, factory: Ref, refusal: Ref) ! Thrown {
+    if core < 0 or most <= 0 or most < core or keep < 0 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    let nanos = try unit_nanos(vm, unit, keep)
+    try vm.not_null(queue)
+    set_up_pool(mut vm, this, core, most, nanos, queue, factory, refusal)
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.<init>(IIJLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/BlockingQueue;)V
+pub fn pool_init(vm: mut Vm, this: Ref, core: i32, most: i32, keep: i64, unit: Ref, queue: Ref) ! Thrown {
+    try init_pool(mut vm, this, core, most, keep, unit, queue, NULL, NULL)
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.<init>(IIJLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/BlockingQueue;Ljava/util/concurrent/ThreadFactory;)V
+pub fn pool_init_factory(vm: mut Vm, this: Ref, core: i32, most: i32, keep: i64, unit: Ref, queue: Ref, factory: Ref) ! Thrown {
+    try vm.not_null(factory)
+    try init_pool(mut vm, this, core, most, keep, unit, queue, factory, NULL)
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.<init>(IIJLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/BlockingQueue;Ljava/util/concurrent/RejectedExecutionHandler;)V
+pub fn pool_init_refusal(vm: mut Vm, this: Ref, core: i32, most: i32, keep: i64, unit: Ref, queue: Ref, refusal: Ref) ! Thrown {
+    try vm.not_null(refusal)
+    try init_pool(mut vm, this, core, most, keep, unit, queue, NULL, refusal)
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.<init>(IIJLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/BlockingQueue;Ljava/util/concurrent/ThreadFactory;Ljava/util/concurrent/RejectedExecutionHandler;)V
+pub fn pool_init_all(vm: mut Vm, this: Ref, core: i32, most: i32, keep: i64, unit: Ref, queue: Ref, factory: Ref, refusal: Ref) ! Thrown {
+    try vm.not_null(factory)
+    try vm.not_null(refusal)
+    try init_pool(mut vm, this, core, most, keep, unit, queue, factory, refusal)
+}
+
+/// What a plugin's own pool can do around each piece of work.
+//@ java/util/concurrent/ThreadPoolExecutor.beforeExecute(Ljava/lang/Thread;Ljava/lang/Runnable;)V
+pub fn before_execute(_this: Ref, _thread: Ref, _work: Ref) {
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.afterExecute(Ljava/lang/Runnable;Ljava/lang/Throwable;)V
+pub fn after_execute(_this: Ref, _work: Ref, _error: Ref) {
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.terminated()V
+pub fn terminated(_this: Ref) {
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.getQueue()Ljava/util/concurrent/BlockingQueue;
+pub fn pool_queue(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, QUEUE)
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.getCorePoolSize()I
+pub fn pool_core(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, CORE)
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.setCorePoolSize(I)V
+pub fn pool_set_core(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    try check_pool(vm, this)
+    if to < 0 or vm.peek_i(this, MOST) < to {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    let more = to - vm.peek_i(this, CORE)
+    vm.put_i(this, CORE, to)
+    // It starts as many more as there's work for.
+    let q = vm.peek_r(this, QUEUE)
+    var wanted = more.min(size_now(mut vm, q))
+    while wanted > 0 and i32.wrap(workers_of(vm, this).len()) < to {
+        _ = try add_worker(mut vm, this, NULL)
+        wanted -= 1
+    }
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.getMaximumPoolSize()I
+pub fn pool_most(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, MOST)
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.setMaximumPoolSize(I)V
+pub fn pool_set_most(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if to <= 0 or to < try vm.get_i(this, CORE) {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    vm.put_i(this, MOST, to)
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.getKeepAliveTime(Ljava/util/concurrent/TimeUnit;)J
+pub fn pool_keep(vm: mut Vm, this: Ref, unit: Ref) -> i64 ! Thrown {
+    let nanos = try vm.get_l(this, KEEP)
+    let from = try time_unit(mut vm, "NANOSECONDS")
+    return try unit_convert(vm, unit, nanos, from)
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.setKeepAliveTime(JLjava/util/concurrent/TimeUnit;)V
+pub fn pool_set_keep(vm: mut Vm, this: Ref, n: i64, unit: Ref) ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    if n < 0 {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    if n == 0 and (try vm.get_i(this, CORE_ENDS)) != 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Core threads must have nonzero keep alive times")
+    }
+    try vm.set_l(this, KEEP, nanos)
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.allowCoreThreadTimeOut(Z)V
+pub fn pool_let_core_end(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    if on and (try vm.get_l(this, KEEP)) <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Core threads must have nonzero keep alive times")
+    }
+    try vm.set_i(this, CORE_ENDS, if on { 1 } else { 0 })
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.allowsCoreThreadTimeOut()Z
+pub fn pool_core_ends(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, CORE_ENDS)) != 0
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.getThreadFactory()Ljava/util/concurrent/ThreadFactory;
+pub fn pool_factory(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try vm.get_r(this, FACTORY)
+    if given != NULL {
+        return given
+    }
+    // Java's own, which goes on from where the pool's names are.
+    let f = vm.new_object(DEFAULT_THREAD_FACTORY)
+    let (number, count) = (vm.peek_l(this, NUMBER), vm.peek_l(this, MADE_COUNT))
+    vm.put_l(f, 0, number)
+    vm.put_l(f, 1, count)
+    vm.put_r(this, FACTORY, f)
+    return f
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.setThreadFactory(Ljava/util/concurrent/ThreadFactory;)V
+pub fn pool_set_factory(vm: mut Vm, this: Ref, factory: Ref) ! Thrown {
+    try vm.not_null(factory)
+    try vm.set_r(this, FACTORY, factory)
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.getRejectedExecutionHandler()Ljava/util/concurrent/RejectedExecutionHandler;
+pub fn pool_refusal(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, REFUSAL)
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.setRejectedExecutionHandler(Ljava/util/concurrent/RejectedExecutionHandler;)V
+pub fn pool_set_refusal(vm: mut Vm, this: Ref, refusal: Ref) ! Thrown {
+    try vm.not_null(refusal)
+    try vm.set_r(this, REFUSAL, refusal)
+}
+
+fn active(vm: Vm, pool: Ref) -> i32 {
+    return i32.wrap(workers_of(vm, pool).count(|w| vm.peek_i(w, HAS_BEGUN) != 0))
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.getActiveCount()I
+//@ java/util/concurrent/ForkJoinPool.getActiveThreadCount()I
+pub fn pool_active(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try check_pool(vm, this)
+    return active(vm, this)
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.getPoolSize()I
+//@ java/util/concurrent/ForkJoinPool.getPoolSize()I
+pub fn pool_size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try check_pool(vm, this)
+    return i32.wrap(workers_of(vm, this).len())
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.getLargestPoolSize()I
+pub fn pool_largest(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, LARGEST)
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.getCompletedTaskCount()J
+pub fn pool_done(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, DONE_COUNT)
+}
+
+// The work a pool has that nothing has begun.
+fn queued(vm: mut Vm, pool: Ref) -> i32 {
+    let q = vm.peek_r(pool, QUEUE)
+    let begun = active(vm, pool)
+    let given = i32.wrap(workers_of(vm, pool).count(|w| vm.peek_r(w, TASK) != NULL))
+    return size_now(mut vm, q) + given - begun
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.getTaskCount()J
+pub fn pool_count(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    try check_pool(vm, this)
+    return vm.peek_l(this, DONE_COUNT) + i64(active(vm, this)) + i64(queued(mut vm, this))
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.prestartCoreThread()Z
+pub fn pool_start_one(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try check_pool(vm, this)
+    return i32.wrap(workers_of(vm, this).len()) < vm.peek_i(this, CORE) and try add_worker(mut vm, this, NULL)
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.prestartAllCoreThreads()I
+pub fn pool_start_all(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    var n = 0
+    while try pool_start_one(mut vm, this) {
+        n += 1
+    }
+    return n
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.remove(Ljava/lang/Runnable;)Z
+pub fn pool_remove(vm: mut Vm, this: Ref, work: Ref) -> bool ! Thrown {
+    try check_pool(vm, this)
+    let q = vm.peek_r(this, QUEUE)
+    if let Items(xs) = mut vm.objects[usize(q.id)].data {
+        if let at = xs.list.position(|x| x == work) {
+            _ = xs.list.remove(at)
+            xs.changes += 1
+            return true
+        }
+    }
+    return false
+}
+
+/// A cancelled task leaves the queue at once here.
+//@ java/util/concurrent/ThreadPoolExecutor.purge()V
+pub fn pool_purge(vm: Vm, this: Ref) ! Thrown {
+    try check_pool(vm, this)
+}
+
+// `ForkJoinPool`.
+
+//@ java/util/concurrent/ForkJoinPool.<init>()V
+pub fn forks_init(vm: mut Vm, this: Ref) {
+    new_forks(mut vm, this, 4, NULL)
+}
+
+//@ java/util/concurrent/ForkJoinPool.<init>(I)V
+pub fn forks_init_sized(vm: mut Vm, this: Ref, size: i32) ! Thrown {
+    try check_size(mut vm, size, 1)
+    new_forks(mut vm, this, size, NULL)
+}
+
+//@ java/util/concurrent/ForkJoinPool.getParallelism()I
+pub fn forks_size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let core = try vm.get_i(this, CORE)
+    return if core == 0 { common_size() } else { core }
+}
+
+/// As a server with four cores has it, since a plugin can't see how many this one has.
+//@ java/util/concurrent/ForkJoinPool.getCommonPoolParallelism()I
+pub fn common_size() -> i32 {
+    return 3
+}
+
+//@ java/util/concurrent/ForkJoinPool.awaitQuiescence(JLjava/util/concurrent/TimeUnit;)Z
+//~ pausable
+pub fn forks_await_quiet(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> bool ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    let ends = until(mut vm, nanos)
+    try check_pool(vm, this)
+    return try pause(mut vm, Want { what: "ForkJoinPool.awaitQuiescence", check: is_quiet, on: this, until: ends, breaks: false })
+}
+
+fn is_quiet(vm: mut Vm, pool: Ref, _n: i64) -> bool {
+    return active(vm, pool) == 0 and queued(mut vm, pool) == 0
+}
+
+//@ java/util/concurrent/ForkJoinPool.isQuiescent()Z
+pub fn forks_is_quiet(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try check_pool(vm, this)
+    return is_quiet(mut vm, this, 0)
+}
+
+// Ending pools.
+
+// What a scheduled pool gives up when it's shut down: repeated work, and what's delayed if it's been
+// told to.
+fn drop_after_shutdown(vm: mut Vm, pool: Ref) {
+    let now = vm.now_nanos()
+    let q = vm.peek_r(pool, QUEUE)
+    var kept: List<Ref> = []
+    if let ok(all) = vm.items(q) {
+        for task in all {
+            let is_repeated = vm.peek_l(task, TASK_EVERY) > 0
+            let stays = if is_repeated { vm.peek_i(pool, KEEPS_REPEATED) != 0 } else { vm.peek_i(pool, KEEPS_DELAYED) != 0 or vm.peek_l(task, TASK_DUE) <= now }
+            if stays {
+                kept.push(task)
+            } else if vm.peek_i(task, TASK_STATE) == TASK_WAITS {
+                vm.put_i(task, TASK_STATE, TASK_CANCELLED)
+            }
+        }
+    }
+    if let Items(xs) = mut vm.objects[usize(q.id)].data {
+        xs.list = kept
+    }
+}
+
+//@ java/util/concurrent/ExecutorService.shutdown()V
+pub fn shutdown(vm: mut Vm, this: Ref) ! Thrown {
+    try check_pool(vm, this)
+    if vm.peek_i(this, KIND) == COMMON {
+        return
+    }
+    let state = vm.peek_i(this, STATE)
+    vm.put_i(this, STATE, state.max(1))
+    if is_scheduled(vm, this) {
+        drop_after_shutdown(mut vm, this)
+    }
+}
+
+//@ java/util/concurrent/ExecutorService.shutdownNow()Ljava/util/List;
+pub fn shutdown_now(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_pool(vm, this)
+    if vm.peek_i(this, KIND) == COMMON {
+        return vm.new_list([])
+    }
+    vm.put_i(this, STATE, 2)
+    var never_ran: List<Ref> = []
+    for w in workers_of(vm, this) {
+        // One it was given and hasn't looked at was as good as in the queue.
+        if vm.peek_i(w, HAS_BEGUN) == 0 and vm.peek_r(w, TASK) != NULL {
+            never_ran.push(vm.peek_r(w, TASK))
+            vm.put_r(w, TASK, NULL)
+        }
+        let t = vm.peek_r(w, THREAD_OF)
+        vm.put_i(t, IS_INTERRUPTED, 1)
+    }
+    let q = vm.peek_r(this, QUEUE)
+    loop {
+        let next = if is_scheduled(vm, this) { take_first(mut vm, q) } else { try poll_now(mut vm, q) }
+        if next == NULL {
+            break
+        }
+        never_ran.push(next)
+    }
+    return vm.new_list(never_ran)
+}
+
+//@ java/util/concurrent/ExecutorService.isShutdown()Z
+pub fn is_shutdown(vm: Vm, this: Ref) -> bool ! Thrown {
+    try check_pool(vm, this)
+    return vm.peek_i(this, STATE) != 0
+}
+
+fn has_ended(vm: mut Vm, pool: Ref, _n: i64) -> bool {
+    if vm.peek_i(pool, STATE) == 0 or has_queued(mut vm, pool) {
+        return false
+    }
+    // An idle worker ends as soon as it's its turn, which in Java is at once.
+    return workers_of(vm, pool).all(|w| vm.peek_i(w, IS_IDLE) != 0 and vm.peek_r(w, TASK) == NULL)
+}
+
+//@ java/util/concurrent/ExecutorService.isTerminated()Z
+pub fn is_terminated(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try check_pool(vm, this)
+    return has_ended(mut vm, this, 0)
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.isTerminating()Z
+//@ java/util/concurrent/ForkJoinPool.isTerminating()Z
+pub fn is_terminating(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try is_shutdown(vm, this)) and not has_ended(mut vm, this, 0)
+}
+
+//@ java/util/concurrent/ExecutorService.awaitTermination(JLjava/util/concurrent/TimeUnit;)Z
+//~ pausable
+pub fn await_termination(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> bool ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    let ends = until(mut vm, nanos)
+    try check_pool(vm, this)
+    return try pause(mut vm, Want { what: "ExecutorService.awaitTermination", check: has_ended, on: this, until: ends })
+}
+
+//@ java/util/concurrent/ExecutorService.close()V
+//~ pausable
+pub fn pool_close(vm: mut Vm, this: Ref) ! Thrown {
+    try shutdown(mut vm, this)
+    if vm.peek_i(this, KIND) == COMMON {
+        return
+    }
+    let ends = until(mut vm, NEVER)
+    _ = try pause(mut vm, Want { what: "ExecutorService.close", check: has_ended, on: this, until: ends, breaks: false })
+}
+
+//@ java/util/concurrent/ThreadPoolExecutor.toString()Ljava/lang/String;
+pub fn describe_pool(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_pool(vm, this)
+    let name = try vm.text(try describe(mut vm, this))
+    let state = if vm.peek_i(this, STATE) == 0 { "Running" } else if has_ended(mut vm, this, 0) { "Terminated" } else { "Shutting down" }
+    // The threads of one that has ended are gone.
+    let size = if state == "Terminated" { 0usize } else { workers_of(vm, this).len() }
+    let (busy, wait, done) = (active(vm, this), queued(mut vm, this), vm.peek_l(this, DONE_COUNT))
+    return vm.new_text("{name}[{state}, pool size = {size}, active threads = {busy}, queued tasks = {wait}, completed tasks = {done}]")
+}
+
+// Work that's due later. A scheduled pool's queue has its tasks by when they're due, and then as they
+// were added.
+
+fn queue_task(vm: mut Vm, q: Ref, task: Ref) {
+    let due = (vm.peek_l(task, TASK_DUE), vm.peek_l(task, TASK_TURN))
+    var at: usize = 0
+    if let Items(xs) = vm.objects[usize(q.id)].data {
+        at = xs.list.len()
+        while at > 0 and (vm.peek_l(xs.list[at - 1], TASK_DUE), vm.peek_l(xs.list[at - 1], TASK_TURN)) > due {
+            at -= 1
+        }
+    }
+    if let Items(xs) = mut vm.objects[usize(q.id)].data {
+        xs.list.insert(at, task)
+        xs.changes += 1
+    }
+}
+
+fn take_first(vm: mut Vm, q: Ref) -> Ref {
+    if let Items(xs) = mut vm.objects[usize(q.id)].data {
+        if not xs.list.is_empty() {
+            xs.changes += 1
+            return xs.list.remove(0)
+        }
+    }
+    return NULL
+}
+
+// `every` is above 0 for work that comes again so long after it was due, and below for so long after
+// it ended.
+fn schedule_task(vm: mut Vm, pool: Ref, work: Ref, is_callable: bool, result: Ref, delay: i64, every: i64) -> Ref ! Thrown {
+    try check_pool(vm, pool)
+    try vm.not_null(work)
+    let task = new_task(mut vm, SCHEDULED_FUTURE_TASK, work, is_callable, result)
+    let due = vm.now_nanos().saturating_add(delay.max(0))
+    let turn = next_turn(mut vm)
+    vm.put_r(task, TASK_POOL, pool)
+    vm.put_l(task, TASK_DUE, due)
+    vm.put_l(task, TASK_EVERY, every.abs())
+    vm.put_i(task, TASK_FROM_END, if every < 0 { 1 } else { 0 })
+    vm.put_l(task, TASK_TURN, turn)
+    if vm.peek_i(pool, STATE) != 0 {
+        try refuse(mut vm, pool, task)
+        return task
+    }
+    let q = vm.peek_r(pool, QUEUE)
+    queue_task(mut vm, q, task)
+    let count = i32.wrap(workers_of(vm, pool).len())
+    if count < vm.peek_i(pool, CORE) or count == 0 {
+        _ = try add_worker(mut vm, pool, NULL)
+    }
+    return task
+}
+
+fn new_scheduled(vm: mut Vm, size: i32, factory: Ref) -> Ref {
+    let pool = vm.new_object(SCHEDULED_THREAD_POOL_EXECUTOR)
+    set_up_scheduled(mut vm, pool, size, factory, NULL)
+    return pool
+}
+
+fn set_up_scheduled(vm: mut Vm, pool: Ref, size: i32, factory: Ref, refusal: Ref) {
+    let q = new_queue(mut vm, DELAYED_WORK_QUEUE)
+    set_up_pool(mut vm, pool, size, i32.MAX, 10000000, q, factory, refusal)
+}
+
+//@ java/util/concurrent/Executors.newSingleThreadScheduledExecutor()Ljava/util/concurrent/ScheduledExecutorService;
+pub fn pool_scheduled_single(vm: mut Vm) -> Ref {
+    return new_scheduled(mut vm, 1, NULL)
+}
+
+//@ java/util/concurrent/Executors.newSingleThreadScheduledExecutor(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ScheduledExecutorService;
+pub fn pool_scheduled_single_with(vm: mut Vm, factory: Ref) -> Ref ! Thrown {
+    try vm.not_null(factory)
+    return new_scheduled(mut vm, 1, factory)
+}
+
+//@ java/util/concurrent/Executors.newScheduledThreadPool(I)Ljava/util/concurrent/ScheduledExecutorService;
+pub fn pool_scheduled(vm: mut Vm, size: i32) -> Ref ! Thrown {
+    try check_size(mut vm, size, 0)
+    return new_scheduled(mut vm, size, NULL)
+}
+
+//@ java/util/concurrent/Executors.newScheduledThreadPool(ILjava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ScheduledExecutorService;
+pub fn pool_scheduled_with(vm: mut Vm, size: i32, factory: Ref) -> Ref ! Thrown {
+    try check_size(mut vm, size, 0)
+    try vm.not_null(factory)
+    return new_scheduled(mut vm, size, factory)
+}
+
+//@ java/util/concurrent/ScheduledThreadPoolExecutor.<init>(I)V
+pub fn scheduled_init(vm: mut Vm, this: Ref, size: i32) ! Thrown {
+    try check_size(mut vm, size, 0)
+    set_up_scheduled(mut vm, this, size, NULL, NULL)
+}
+
+//@ java/util/concurrent/ScheduledThreadPoolExecutor.<init>(ILjava/util/concurrent/ThreadFactory;)V
+pub fn scheduled_init_with(vm: mut Vm, this: Ref, size: i32, factory: Ref) ! Thrown {
+    try check_size(mut vm, size, 0)
+    try vm.not_null(factory)
+    set_up_scheduled(mut vm, this, size, factory, NULL)
+}
+
+//@ java/util/concurrent/ScheduledThreadPoolExecutor.<init>(ILjava/util/concurrent/RejectedExecutionHandler;)V
+pub fn scheduled_init_refusal(vm: mut Vm, this: Ref, size: i32, refusal: Ref) ! Thrown {
+    try check_size(mut vm, size, 0)
+    try vm.not_null(refusal)
+    set_up_scheduled(mut vm, this, size, NULL, refusal)
+}
+
+//@ java/util/concurrent/ScheduledThreadPoolExecutor.<init>(ILjava/util/concurrent/ThreadFactory;Ljava/util/concurrent/RejectedExecutionHandler;)V
+pub fn scheduled_init_all(vm: mut Vm, this: Ref, size: i32, factory: Ref, refusal: Ref) ! Thrown {
+    try check_size(mut vm, size, 0)
+    try vm.not_null(factory)
+    try vm.not_null(refusal)
+    set_up_scheduled(mut vm, this, size, factory, refusal)
+}
+
+//@ java/util/concurrent/ScheduledThreadPoolExecutor.setExecuteExistingDelayedTasksAfterShutdownPolicy(Z)V
+pub fn scheduled_keep_delayed(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try vm.set_i(this, KEEPS_DELAYED, if on { 1 } else { 0 })
+    if not on and vm.peek_i(this, STATE) != 0 {
+        drop_after_shutdown(mut vm, this)
+    }
+}
+
+//@ java/util/concurrent/ScheduledThreadPoolExecutor.getExecuteExistingDelayedTasksAfterShutdownPolicy()Z
+pub fn scheduled_keeps_delayed(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, KEEPS_DELAYED)) != 0
+}
+
+//@ java/util/concurrent/ScheduledThreadPoolExecutor.setContinueExistingPeriodicTasksAfterShutdownPolicy(Z)V
+pub fn scheduled_keep_repeated(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try vm.set_i(this, KEEPS_REPEATED, if on { 1 } else { 0 })
+    if not on and vm.peek_i(this, STATE) != 0 {
+        drop_after_shutdown(mut vm, this)
+    }
+}
+
+//@ java/util/concurrent/ScheduledThreadPoolExecutor.getContinueExistingPeriodicTasksAfterShutdownPolicy()Z
+pub fn scheduled_keeps_repeated(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, KEEPS_REPEATED)) != 0
+}
+
+/// A cancelled task always leaves the queue at once here.
+//@ java/util/concurrent/ScheduledThreadPoolExecutor.setRemoveOnCancelPolicy(Z)V
+pub fn scheduled_remove_cancelled(vm: Vm, this: Ref, _on: bool) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ java/util/concurrent/ScheduledThreadPoolExecutor.getRemoveOnCancelPolicy()Z
+pub fn scheduled_removes_cancelled(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ java/util/concurrent/ScheduledExecutorService.schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;
+pub fn schedule(vm: mut Vm, this: Ref, work: Ref, delay: i64, unit: Ref) -> Ref ! Thrown {
+    let nanos = try unit_nanos(vm, unit, delay)
+    return try schedule_task(mut vm, this, work, false, NULL, nanos, 0)
+}
+
+//@ java/util/concurrent/ScheduledExecutorService.schedule(Ljava/util/concurrent/Callable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;
+pub fn schedule_call(vm: mut Vm, this: Ref, work: Ref, delay: i64, unit: Ref) -> Ref ! Thrown {
+    let nanos = try unit_nanos(vm, unit, delay)
+    return try schedule_task(mut vm, this, work, true, NULL, nanos, 0)
+}
+
+fn schedule_repeated(vm: mut Vm, pool: Ref, work: Ref, delay: i64, every: i64, unit: Ref, from_end: bool) -> Ref ! Thrown {
+    try vm.not_null(work)
+    let first = try unit_nanos(vm, unit, delay)
+    let nanos = try unit_nanos(vm, unit, every)
+    try check_size(mut vm, if every > 0 { 1 } else { 0 }, 1)
+    return try schedule_task(mut vm, pool, work, false, NULL, first, if from_end { 0 - nanos } else { nanos })
+}
+
+//@ java/util/concurrent/ScheduledExecutorService.scheduleAtFixedRate(Ljava/lang/Runnable;JJLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;
+pub fn schedule_rate(vm: mut Vm, this: Ref, work: Ref, delay: i64, every: i64, unit: Ref) -> Ref ! Thrown {
+    return try schedule_repeated(mut vm, this, work, delay, every, unit, false)
+}
+
+//@ java/util/concurrent/ScheduledExecutorService.scheduleWithFixedDelay(Ljava/lang/Runnable;JJLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;
+pub fn schedule_delay(vm: mut Vm, this: Ref, work: Ref, delay: i64, every: i64, unit: Ref) -> Ref ! Thrown {
+    return try schedule_repeated(mut vm, this, work, delay, every, unit, true)
+}
+
+// `FutureTask`, which `submit` and `schedule` give.
+
+// Its references. `TASK_RUNNER` is the thread that runs it, and `TASK_TELLS` a queue that gets it once
+// it's done, for a CompletionService.
+const TASK_WORK: usize = 0
+const TASK_RESULT: usize = 1
+const TASK_ERROR: usize = 2
+const TASK_POOL: usize = 3
+const TASK_RUNNER: usize = 4
+const TASK_TELLS: usize = 5
+const TASK_STATE: usize = 0
+const TASK_CALLS: usize = 1
+// Only in a scheduled one.
+const TASK_DUE: usize = 2
+const TASK_EVERY: usize = 3
+const TASK_FROM_END: usize = 4
+const TASK_TURN: usize = 5
+const TASK_WAITS: i32 = 0
+const TASK_DONE: i32 = 1
+const TASK_FAILED: i32 = 2
+const TASK_CANCELLED: i32 = 3
+
+//@ java/util/concurrent/FutureTask.<init>(Ljava/util/concurrent/Callable;)V
+pub fn task_init_call(vm: mut Vm, this: Ref, work: Ref) ! Thrown {
+    try vm.not_null(work)
+    vm.put_r(this, TASK_WORK, work)
+    vm.put_i(this, TASK_CALLS, 1)
+}
+
+//@ java/util/concurrent/FutureTask.<init>(Ljava/lang/Runnable;Ljava/lang/Object;)V
+pub fn task_init(vm: mut Vm, this: Ref, work: Ref, result: Ref) ! Thrown {
+    try vm.not_null(work)
+    vm.put_r(this, TASK_WORK, work)
+    vm.put_r(this, TASK_RESULT, result)
+}
+
+// Says a task is over, to whoever wants to know.
+fn is_over(vm: mut Vm, task: Ref) ! Thrown {
+    let q = vm.peek_r(task, TASK_TELLS)
+    if q != NULL {
+        _ = try offer_now(mut vm, q, task)
+    }
+    if is_a_plugins(vm, task) {
+        try (vm.hooks.task_done)(mut vm, task)
+    }
+}
+
+/// For a plugin's own kind of task to do something once it's done.
+//@ java/util/concurrent/FutureTask.done()V
+pub fn task_was_done(_this: Ref) {
+}
+
+// Runs what a task has. What it gives or throws is in the task afterwards, unless it comes again.
+//~ pausable
+fn run_once(vm: mut Vm, task: Ref, comes_again: bool) -> bool ! Thrown {
+    // One that's cancelled while it waits has started, so it finishes.
+    if not vm.goes_on() {
+        if vm.peek_i(task, TASK_STATE) != TASK_WAITS or vm.peek_r(task, TASK_RUNNER) != NULL {
+            return false
+        }
+        let me = current(mut vm)
+        vm.put_r(task, TASK_RUNNER, me)
+    }
+    let work = vm.peek_r(task, TASK_WORK)
+    var result = vm.peek_r(task, TASK_RESULT)
+    var error = NULL
+    if vm.peek_i(task, TASK_CALLS) == 1 {
+        match (vm.pausable.callable)(mut vm, work) {
+            ok(v) => result = v,
+            err(e) => error = try vm.landed(e),
+        }
+    } else if let err(e) = (vm.pausable.run)(mut vm, work) {
+        error = try vm.landed(e)
+    }
+    vm.put_r(task, TASK_RUNNER, NULL)
+    // It can have been cancelled meanwhile.
+    if vm.peek_i(task, TASK_STATE) != TASK_WAITS {
+        return false
+    }
+    if error != NULL {
+        // One that throws doesn't come again.
+        vm.put_r(task, TASK_ERROR, error)
+        vm.put_i(task, TASK_STATE, TASK_FAILED)
+        try is_over(mut vm, task)
+        return false
+    }
+    if not comes_again {
+        vm.put_r(task, TASK_RESULT, result)
+        vm.put_i(task, TASK_STATE, TASK_DONE)
+        try is_over(mut vm, task)
+    }
+    return true
+}
+
+//@ java/util/concurrent/FutureTask.run()V
+//~ pausable
+pub fn task_run(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    _ = try run_once(mut vm, this, false)
+}
+
+//@ java/util/concurrent/FutureTask.runAndReset()Z
+//~ pausable
+pub fn task_run_again(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return try run_once(mut vm, this, true)
+}
+
+//@ java/util/concurrent/ScheduledThreadPoolExecutor$ScheduledFutureTask.run()V
+//~ pausable
+pub fn scheduled_task_run(vm: mut Vm, this: Ref) ! Thrown {
+    let every = try vm.get_l(this, TASK_EVERY)
+    if every == 0 {
+        _ = try run_once(mut vm, this, false)
+        return
+    }
+    if try run_once(mut vm, this, true) {
+        let pool = vm.peek_r(this, TASK_POOL)
+        let from = if vm.peek_i(this, TASK_FROM_END) != 0 { vm.now_nanos() } else { vm.peek_l(this, TASK_DUE) }
+        vm.put_l(this, TASK_DUE, from.saturating_add(every))
+        if vm.peek_i(pool, STATE) == 0 or (vm.peek_i(pool, STATE) == 1 and vm.peek_i(pool, KEEPS_REPEATED) != 0) {
+            let q = vm.peek_r(pool, QUEUE)
+            queue_task(mut vm, q, this)
+        } else {
+            vm.put_i(this, TASK_STATE, TASK_CANCELLED)
+        }
+    }
+}
+
+//@ java/util/concurrent/FutureTask.set(Ljava/lang/Object;)V
+pub fn task_set(vm: mut Vm, this: Ref, value: Ref) ! Thrown {
+    if (try vm.get_i(this, TASK_STATE)) == TASK_WAITS {
+        vm.put_r(this, TASK_RESULT, value)
+        vm.put_i(this, TASK_STATE, TASK_DONE)
+        try is_over(mut vm, this)
+    }
+}
+
+//@ java/util/concurrent/FutureTask.setException(Ljava/lang/Throwable;)V
+pub fn task_set_error(vm: mut Vm, this: Ref, error: Ref) ! Thrown {
+    if (try vm.get_i(this, TASK_STATE)) == TASK_WAITS {
+        vm.put_r(this, TASK_ERROR, error)
+        vm.put_i(this, TASK_STATE, TASK_FAILED)
+        try is_over(mut vm, this)
+    }
+}
+
+fn check_task(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    _ = try vm.cast(this, FUTURE_TASK)
+}
+
+//@ java/util/concurrent/Future.cancel(Z)Z
+pub fn task_cancel(vm: mut Vm, this: Ref, interrupt: bool) -> bool ! Thrown {
+    try check_task(vm, this)
+    if vm.peek_i(this, TASK_STATE) != TASK_WAITS {
+        return false
+    }
+    vm.put_i(this, TASK_STATE, TASK_CANCELLED)
+    let runner = vm.peek_r(this, TASK_RUNNER)
+    if interrupt and runner != NULL {
+        vm.put_i(runner, IS_INTERRUPTED, 1)
+    }
+    let pool = vm.peek_r(this, TASK_POOL)
+    if pool != NULL {
+        let q = vm.peek_r(pool, QUEUE)
+        if let Items(xs) = mut vm.objects[usize(q.id)].data {
+            xs.list.retain(|t| t != this)
+        }
+    }
+    try is_over(mut vm, this)
+    return true
+}
+
+//@ java/util/concurrent/Future.isDone()Z
+pub fn task_is_done(vm: Vm, this: Ref) -> bool ! Thrown {
+    try check_task(vm, this)
+    return vm.peek_i(this, TASK_STATE) != TASK_WAITS
+}
+
+//@ java/util/concurrent/Future.isCancelled()Z
+pub fn task_is_cancelled(vm: Vm, this: Ref) -> bool ! Thrown {
+    try check_task(vm, this)
+    return vm.peek_i(this, TASK_STATE) == TASK_CANCELLED
+}
+
+fn task_result(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let state = vm.peek_i(this, TASK_STATE)
+    if state == TASK_CANCELLED {
+        fail Thrown.Ex(vm.new_object(CANCELLATION_EXCEPTION))
+    }
+    if state == TASK_FAILED {
+        let error = vm.peek_r(this, TASK_ERROR)
+        fail Thrown.Ex(try caused_by(mut vm, EXECUTION_EXCEPTION, error))
+    }
+    return vm.peek_r(this, TASK_RESULT)
+}
+
+fn is_done(vm: mut Vm, task: Ref, _n: i64) -> bool {
+    vm.touch()
+    return vm.peek_i(task, TASK_STATE) != TASK_WAITS
+}
+
+//~ pausable
+fn wait_for(vm: mut Vm, task: Ref, nanos: i64) -> Ref ! Thrown {
+    let ends = until(mut vm, nanos)
+    try check_task(vm, task)
+    // One that's done gives its result to an interrupted thread too.
+    if not is_done(mut vm, task, 0) and not try pause(mut vm, Want { what: "Future.get", check: is_done, on: task, until: ends }) {
+        fail Thrown.Ex(vm.new_object(TIMEOUT_EXCEPTION))
+    }
+    return try task_result(mut vm, task)
+}
+
+//@ java/util/concurrent/Future.get()Ljava/lang/Object;
+//~ pausable
+pub fn task_get(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try wait_for(mut vm, this, NEVER)
+}
+
+//@ java/util/concurrent/Future.get(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;
+//~ pausable
+pub fn task_get_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    return try wait_for(mut vm, this, nanos)
+}
+
+//@ java/util/concurrent/Future.resultNow()Ljava/lang/Object;
+pub fn task_result_now(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_task(vm, this)
+    let why = match vm.peek_i(this, TASK_STATE) {
+        TASK_DONE => return vm.peek_r(this, TASK_RESULT),
+        TASK_FAILED => "Task completed with exception",
+        TASK_CANCELLED => "Task was cancelled",
+        _ => "Task has not completed",
+    }
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, why)
+}
+
+//@ java/util/concurrent/Future.exceptionNow()Ljava/lang/Throwable;
+pub fn task_error_now(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_task(vm, this)
+    let why = match vm.peek_i(this, TASK_STATE) {
+        TASK_FAILED => return vm.peek_r(this, TASK_ERROR),
+        TASK_DONE => "Task completed with a result",
+        TASK_CANCELLED => "Task was cancelled",
+        _ => "Task has not completed",
+    }
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, why)
+}
+
+const FUTURE_STATES: [str; 4] = ["RUNNING", "SUCCESS", "FAILED", "CANCELLED"]
+
+//@ java/util/concurrent/Future$State.*:Ljava/util/concurrent/Future$State;
+pub fn future_state_named(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let at = FUTURE_STATES.position(|s| name == s) else return try absent<Ref>(mut vm, "that java/util/concurrent/Future$State")
+    return library_enum(mut vm, FUTURE_STATE, i32.wrap(at), name)
+}
+
+//@ java/util/concurrent/Future.state()Ljava/util/concurrent/Future$State;
+pub fn task_state(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_task(vm, this)
+    let at = usize.wrap(vm.peek_i(this, TASK_STATE))
+    return try future_state_named(mut vm, String(FUTURE_STATES[at]))
+}
+
+//@ java/util/concurrent/FutureTask.toString()Ljava/lang/String;
+pub fn describe_task(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.text(try describe(mut vm, this))
+    let (work, error) = (vm.peek_r(this, TASK_WORK), vm.peek_r(this, TASK_ERROR))
+    let state = match vm.peek_i(this, TASK_STATE) {
+        TASK_DONE => String("Completed normally"),
+        TASK_FAILED => "Completed exceptionally: {try text_of(mut vm, error)}",
+        TASK_CANCELLED => String("Cancelled"),
+        _ => "Not completed, task = {try text_of(mut vm, work)}",
+    }
+    return vm.new_text("{name}[{state}]")
+}
+
+//@ java/util/concurrent/Delayed.getDelay(Ljava/util/concurrent/TimeUnit;)J
+pub fn task_delay(vm: mut Vm, this: Ref, unit: Ref) -> i64 ! Thrown {
+    try check_task(vm, this)
+    let left = vm.peek_l(this, TASK_DUE) - vm.now_nanos()
+    let nanos = try time_unit(mut vm, "NANOSECONDS")
+    return try unit_convert(vm, unit, left, nanos)
+}
+
+//@ java/util/concurrent/RunnableScheduledFuture.isPeriodic()Z
+pub fn task_repeats(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_l(this, TASK_EVERY)) != 0
+}
+
+// `ExecutorCompletionService`. Its references are the executor and the queue its finished tasks go in.
+
+//@ java/util/concurrent/ExecutorCompletionService.<init>(Ljava/util/concurrent/Executor;)V
+pub fn completion_init(vm: mut Vm, this: Ref, executor: Ref) ! Thrown {
+    let q = new_queue(mut vm, LINKED_BLOCKING_QUEUE)
+    try completion_init_with(mut vm, this, executor, q)
+}
+
+//@ java/util/concurrent/ExecutorCompletionService.<init>(Ljava/util/concurrent/Executor;Ljava/util/concurrent/BlockingQueue;)V
+pub fn completion_init_with(vm: mut Vm, this: Ref, executor: Ref, queue: Ref) ! Thrown {
+    try vm.not_null(executor)
+    try vm.not_null(queue)
+    vm.put_r(this, 0, executor)
+    vm.put_r(this, 1, queue)
+}
+
+fn submit_told(vm: mut Vm, this: Ref, task: Ref) -> Ref ! Thrown {
+    let executor = try vm.get_r(this, 0)
+    let q = vm.peek_r(this, 1)
+    vm.put_r(task, TASK_TELLS, q)
+    try (vm.hooks.execute)(mut vm, executor, task)
+    return task
+}
+
+//@ java/util/concurrent/CompletionService.submit(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;
+pub fn completion_submit(vm: mut Vm, this: Ref, work: Ref) -> Ref ! Thrown {
+    let task = try task_for_call(mut vm, this, work)
+    return try submit_told(mut vm, this, task)
+}
+
+//@ java/util/concurrent/CompletionService.submit(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/Future;
+pub fn completion_submit_with(vm: mut Vm, this: Ref, work: Ref, result: Ref) -> Ref ! Thrown {
+    let task = try task_for(mut vm, this, work, result)
+    return try submit_told(mut vm, this, task)
+}
+
+//@ java/util/concurrent/CompletionService.poll()Ljava/util/concurrent/Future;
+pub fn completion_poll(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let q = try vm.get_r(this, 1)
+    return try poll_now(mut vm, q)
+}
+
+//@ java/util/concurrent/CompletionService.take()Ljava/util/concurrent/Future;
+//~ pausable
+pub fn completion_take(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let q = try vm.get_r(this, 1)
+    return try waiting_now(mut vm, q, NEVER)
+}
+
+//@ java/util/concurrent/CompletionService.poll(JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/Future;
+//~ pausable
+pub fn completion_poll_for(vm: mut Vm, this: Ref, n: i64, unit: Ref) -> Ref ! Thrown {
+    let nanos = try unit_nanos(vm, unit, n)
+    let q = try vm.get_r(this, 1)
+    return try waiting_now(mut vm, q, nanos)
+}
