@@ -1,0 +1,153 @@
+module jrt.proxies
+
+import jrt.annotations.{annotation_equals, annotation_hash, annotation_text, value_named}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ERROR, ILLEGAL_ARGUMENT_EXCEPTION, INTERNAL_ERROR, METHOD, NULL_POINTER_EXCEPTION, OBJECT, OBJECT_ARRAY, RUNTIME_EXCEPTION, UNDECLARED_THROWABLE_EXCEPTION}
+import jrt.dynamic.{ABOUT, AN_ANNOTATION, A_FUNCTION, A_PROXY, HANDLER, dynamic_kind, new_dynamic}
+import jrt.handles.{call_function}
+import jrt.meta.{types_of}
+import jrt.mirrors.{box_value, class_of_type, elements, interfaces_of, is_reference, new_member, notes_of, number_of, unbox}
+import jrt.throwable.{init_wrapping}
+import jrt.vm.{Vm}
+
+// Calls on the objects of classes made as the plugin runs. The generated code sends each here with
+// the method's type and its arguments in boxes, and takes the result out of its own.
+
+/// What calling `name` on `this` gives, for a class that has it from the interface `owner`.
+pub fn called(vm: mut Vm, this: Ref, owner: i32, name: str, desc: str, args: List<Ref>) -> Ref ! Thrown {
+    let (_, gives) = types_of(desc)
+    let kind = vm.peek_i(this, 0)
+    if kind == AN_ANNOTATION {
+        return try annotation_answer(mut vm, this, name, args)
+    }
+    if kind == A_FUNCTION {
+        let given = try call_function(mut vm, this, args)
+        return try fitting(mut vm, given, gives)
+    }
+    let (m, throws) = method_for(mut vm, owner, name, desc)
+    let handler = vm.peek_r(this, HANDLER)
+    let given = if args.is_empty() { NULL } else { vm.new_array_of(OBJECT_ARRAY, args.copy()) }
+    let invoke = vm.hooks.invoke_handler
+    match invoke(mut vm, handler, this, m, given) {
+        ok(v) => return try fitting(mut vm, v, gives),
+        err(e) => {
+            let thrown = try vm.landed(e)
+            var is_said = vm.is_a(thrown, RUNTIME_EXCEPTION) or vm.is_a(thrown, ERROR)
+            if let all = throws {
+                for t in all {
+                    is_said = is_said or vm.is_a(thrown, vm.class_named(t))
+                }
+            } else {
+                is_said = true
+            }
+            if is_said {
+                fail Thrown.Ex(thrown)
+            }
+            // The interface doesn't say it throws that.
+            let wrapped = vm.new_object(UNDECLARED_THROWABLE_EXCEPTION)
+            init_wrapping(mut vm, wrapped, thrown)
+            fail Thrown.Ex(wrapped)
+        },
+    }
+}
+
+// The `Method` a handler is given: where `owner` has it, or the interface above it that says it, and
+// what it throws if that's known. `Object`'s own are `Object`'s.
+fn method_for(vm: mut Vm, owner: i32, name: str, desc: str) -> (Ref, List<String>?) {
+    if (name == "equals" and desc == "(Ljava/lang/Object;)Z") or (name == "hashCode" and desc == "()I") or (name == "toString" and desc == "()Ljava/lang/String;") {
+        let its_place_in = place_in(mut vm, OBJECT, name, desc)
+        return (new_member(mut vm, METHOD, OBJECT, its_place_in, name, desc), some([]))
+    }
+    var waiting: List<i32> = [owner]
+    var at: usize = 0
+    while at < waiting.len() {
+        let class = waiting[at]
+        let place = place_in(mut vm, class, name, desc)
+        if place >= 0 {
+            let throws = notes_of(mut vm, class).value.methods[usize.wrap(place)].throws.copy()
+            return (new_member(mut vm, METHOD, class, place, name, desc), some(throws))
+        }
+        waiting.extend(interfaces_of(mut vm, class))
+        at += 1
+    }
+    return (new_member(mut vm, METHOD, owner, -1, name, desc), none)
+}
+
+fn place_in(vm: mut Vm, class: i32, name: str, desc: str) -> i32 {
+    let at = notes_of(mut vm, class).value.methods.position(|m| m.name == name and m.desc == desc) else return -1
+    return i32.wrap(at)
+}
+
+// `v` as the method's own type, which the code that called it goes by.
+fn fitting(vm: mut Vm, v: Ref, gives: String) -> Ref ! Thrown {
+    if gives == "V" {
+        return NULL
+    }
+    let class = class_of_type(mut vm, gives)
+    if is_reference(gives) {
+        return try vm.cast(v, class)
+    }
+    if v == NULL {
+        fail Thrown.Ex(vm.new_object(NULL_POINTER_EXCEPTION))
+    }
+    let kind = gives.byte_at(0)
+    let n = unbox(vm, v, kind) else fail Thrown.BadCast(vm.class_at(v), class)
+    return box_value(mut vm, kind, n)
+}
+
+fn annotation_answer(vm: mut Vm, this: Ref, name: str, args: List<Ref>) -> Ref ! Thrown {
+    if name == "annotationType" and args.is_empty() {
+        return vm.peek_r(this, ABOUT)
+    }
+    if name == "equals" and args.len() == 1 {
+        let is_same = try annotation_equals(mut vm, this, args[0])
+        return box_value(mut vm, b'Z', if is_same { 1 } else { 0 })
+    }
+    if name == "hashCode" and args.is_empty() {
+        let hash = try annotation_hash(mut vm, this)
+        return box_value(mut vm, b'I', i64(hash))
+    }
+    if name == "toString" and args.is_empty() {
+        let text = try annotation_text(mut vm, this)
+        return vm.new_text(text)
+    }
+    let message = "the annotation {try annotation_text(mut vm, this)} has no {name}"
+    let v = (try value_named(mut vm, this, name)) else fail vm.raise(INTERNAL_ERROR, message)
+    return v
+}
+
+//@ java/lang/reflect/Proxy.newProxyInstance(Ljava/lang/ClassLoader;[Ljava/lang/Class;Ljava/lang/reflect/InvocationHandler;)Ljava/lang/Object;
+pub fn new_proxy(vm: mut Vm, _loader: Ref, interfaces: Ref, handler: Ref) -> Ref ! Thrown {
+    try vm.not_null(handler)
+    try vm.not_null(interfaces)
+    var all: List<i32> = []
+    for i in try elements(vm, interfaces) {
+        let class = try number_of(vm, i)
+        if not vm.classes[usize.wrap(class)].is_interface {
+            let its_message = "{vm.class_name(class)} is not an interface"
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, its_message)
+        }
+        if all.contains(class) {
+            let message = "repeated interface: {vm.class_name(class)}"
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+        }
+        all.push(class)
+    }
+    let made = new_dynamic(mut vm, all, A_PROXY)
+    vm.put_r(made, HANDLER, handler)
+    return made
+}
+
+//@ java/lang/reflect/Proxy.isProxyClass(Ljava/lang/Class;)Z
+pub fn is_proxy_class(vm: Vm, class: Ref) -> bool ! Thrown {
+    return vm.classes[usize.wrap(try number_of(vm, class))].is_dynamic
+}
+
+//@ java/lang/reflect/Proxy.getInvocationHandler(Ljava/lang/Object;)Ljava/lang/reflect/InvocationHandler;
+pub fn invocation_handler(vm: mut Vm, proxy: Ref) -> Ref ! Thrown {
+    try vm.not_null(proxy)
+    if dynamic_kind(vm, proxy) != A_PROXY {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "not a proxy instance")
+    }
+    return vm.peek_r(proxy, HANDLER)
+}

@@ -1,0 +1,471 @@
+module jrt.annotations
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ANNOTATION, ANNOTATION_ARRAY, ANNOTATION_ARRAYS, CLASS, ELEMENT_TYPE, ELEMENT_TYPE_ARRAY, ENUM, FIRST_PLUGIN_CLASS, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_MAP, NULL_POINTER_EXCEPTION, OBJECT, RETENTION_POLICY, RETENTION_POLICY_ARRAY}
+import jrt.dynamic.{ABOUT, AN_ANNOTATION, VALUES, dynamic_kind, new_dynamic}
+import jrt.lang.{all_constants, clone, enum_value_of, library_enum}
+import jrt.meta.{Note, NoteValue, notes_in, types_of, value_in}
+import jrt.mirrors.{box_value, class_object_of, class_of_type, elements, is_reference, notes_of, number_of, slashed, type_name}
+import jrt.object.{hash_of, new_table, same, table_entries, table_get, table_put, text_of}
+import jrt.vm.{Vm, absent}
+
+// Annotations as the plugin runs. One is an object made for its interface, with its values by name,
+// which start as its interface's defaults. Java leaves out one whose interface isn't there.
+
+const INHERITED: str = "Ljava/lang/annotation/Inherited;"
+
+// `RetentionPolicy` and `ElementType`.
+
+const POLICIES: [str; 3] = ["SOURCE", "CLASS", "RUNTIME"]
+const PLACES: [str; 12] = ["TYPE", "FIELD", "METHOD", "PARAMETER", "CONSTRUCTOR", "LOCAL_VARIABLE", "ANNOTATION_TYPE", "PACKAGE", "TYPE_PARAMETER", "TYPE_USE", "MODULE", "RECORD_COMPONENT"]
+
+fn constants(vm: mut Vm, class: i32, array: i32, names: List<str>) -> Ref {
+    var all: List<Ref> = []
+    for (i, name) in names.enumerate() {
+        all.push(library_enum(mut vm, class, i32.wrap(i), String(name)))
+    }
+    return vm.new_array_of(array, all)
+}
+
+fn constant(vm: mut Vm, class: i32, names: List<str>, name: Ref) -> Ref ! Thrown {
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Name is null")
+    }
+    let wanted = try vm.text(name)
+    let at = names.position(|n| wanted == n) else {
+        let message = "No enum constant {vm.class_name(class)}.{wanted}"
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, message)
+    }
+    return library_enum(mut vm, class, i32.wrap(at), wanted)
+}
+
+//@ java/lang/annotation/RetentionPolicy.*:Ljava/lang/annotation/RetentionPolicy;
+pub fn retention_policy(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let text = vm.new_text(name.copy())
+    return try constant(mut vm, RETENTION_POLICY, POLICIES.to_list(), text)
+}
+
+//@ java/lang/annotation/RetentionPolicy.values()[Ljava/lang/annotation/RetentionPolicy;
+pub fn retention_policies(vm: mut Vm) -> Ref {
+    return constants(mut vm, RETENTION_POLICY, RETENTION_POLICY_ARRAY, POLICIES.to_list())
+}
+
+//@ java/lang/annotation/RetentionPolicy.valueOf(Ljava/lang/String;)Ljava/lang/annotation/RetentionPolicy;
+pub fn retention_policy_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try constant(mut vm, RETENTION_POLICY, POLICIES.to_list(), name)
+}
+
+//@ java/lang/annotation/ElementType.*:Ljava/lang/annotation/ElementType;
+pub fn element_type(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let text = vm.new_text(name.copy())
+    return try constant(mut vm, ELEMENT_TYPE, PLACES.to_list(), text)
+}
+
+//@ java/lang/annotation/ElementType.values()[Ljava/lang/annotation/ElementType;
+pub fn element_types(vm: mut Vm) -> Ref {
+    return constants(mut vm, ELEMENT_TYPE, ELEMENT_TYPE_ARRAY, PLACES.to_list())
+}
+
+//@ java/lang/annotation/ElementType.valueOf(Ljava/lang/String;)Ljava/lang/annotation/ElementType;
+pub fn element_type_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try constant(mut vm, ELEMENT_TYPE, PLACES.to_list(), name)
+}
+
+// Annotations.
+
+/// The object for an annotation, or null if the program doesn't have its interface.
+pub fn made_of(vm: mut Vm, note: Note) -> Ref ! Thrown {
+    let class = class_of_type(mut vm, note.desc)
+    if not vm.classes[usize.wrap(class)].is_known or not vm.extends(class, ANNOTATION) {
+        return NULL
+    }
+    let made = new_dynamic(mut vm, [class], AN_ANNOTATION)
+    let about = vm.class_object(class)
+    vm.put_r(made, ABOUT, about)
+    let values = new_table(mut vm, LINKED_HASH_MAP, true)
+    vm.put_r(made, VALUES, values)
+    let notes = notes_of(mut vm, class)
+    for m in notes.value.methods {
+        let given = note.values.find(|v| v.0 == m.name)
+        let (_, gives) = types_of(m.desc)
+        var value = NULL
+        if let v = given {
+            value = try value_of(mut vm, v.1, gives)
+        } else if let v = value_in(m.default_value) {
+            value = try value_of(mut vm, v, gives)
+        } else {
+            continue
+        }
+        let name = vm.new_text(m.name.copy())
+        _ = try table_put(mut vm, values, name, value)
+    }
+    // One of the library's own interfaces has nothing about its methods.
+    if notes.value.methods.is_empty() {
+        for (name, v) in note.values {
+            let value = try value_of(mut vm, v, "")
+            let key = vm.new_text(name.copy())
+            _ = try table_put(mut vm, values, key, value)
+        }
+    }
+    return made
+}
+
+/// The annotation of a type in a text of `jrt.meta`'s, as it's written there.
+pub fn note_on(text: String, desc: str) -> Note? {
+    return if text.is_empty() { none } else { notes_in(text).find(|n| n.desc == desc) }
+}
+
+// A value as an object of the type `desc`, a number in its box.
+fn value_of(vm: mut Vm, v: NoteValue, desc: String) -> Ref ! Thrown {
+    match v {
+        Number(kind, n) => return box_value(mut vm, kind, n),
+        Text(s) => return vm.new_text(s.copy()),
+        ClassOf(of) => return class_object_of(mut vm, of),
+        EnumOf(of, name) => {
+            let class = class_of_type(mut vm, of)
+            if class < FIRST_PLUGIN_CLASS {
+                let holder = vm.class_object(class)
+                let its_name = vm.new_text(name.copy())
+                return try enum_value_of(mut vm, holder, its_name)
+            }
+            let all = (try all_constants(mut vm, class)) else return try absent<Ref>(mut vm, "an enum in an annotation that the converter left out")
+            for c in all {
+                if (try vm.text(vm.peek_r(c, 0))) == name {
+                    return c
+                }
+            }
+            return NULL
+        },
+        Nested(note) => return try made_of(mut vm, note),
+        Many(all) => {
+            let of = if desc.starts_with("[") { desc[1..].copy() } else { type_in(all) }
+            let class = vm.class_named("[{of}")
+            let n = i32.wrap(all.len())
+            let array = match of.byte_at(0) {
+                b'Z' | b'B' => try vm.new_bytes(class, n),
+                b'S' => try vm.new_shorts(class, n),
+                b'C' => try vm.new_chars(class, n),
+                b'I' => try vm.new_ints(class, n),
+                b'J' => try vm.new_longs(class, n),
+                b'F' => try vm.new_floats(class, n),
+                b'D' => try vm.new_doubles(class, n),
+                _ => try vm.new_refs(class, n),
+            }
+            for (i, x) in all.enumerate() {
+                let at = i32.wrap(i)
+                if is_reference(of) {
+                    let item = try value_of(mut vm, x, of)
+                    try vm.store_r(array, at, item)
+                } else if let Number(_, k) = x {
+                    match of.byte_at(0) {
+                        b'Z' | b'B' => try vm.store_b(array, at, i32.wrap(k)),
+                        b'S' => try vm.store_s(array, at, i32.wrap(k)),
+                        b'C' => try vm.store_c(array, at, i32.wrap(k)),
+                        b'I' => try vm.store_i(array, at, i32.wrap(k)),
+                        b'J' => try vm.store_l(array, at, k),
+                        b'F' => try vm.store_f(array, at, f32.from_bits(u32.wrap(k))),
+                        _ => try vm.store_d(array, at, f64.from_bits(u64.wrap(k))),
+                    }
+                }
+            }
+            return array
+        },
+    }
+}
+
+// The type of what's in a list, where nothing else says it.
+fn type_in(all: List<NoteValue>) -> String {
+    if all.is_empty() {
+        return "Ljava/lang/Object;"
+    }
+    return match all[0] {
+        Number(kind, _) => "{char(kind)}",
+        Text(_) => "Ljava/lang/String;",
+        ClassOf(_) => "Ljava/lang/Class;",
+        EnumOf(of, _) => of.copy(),
+        Nested(note) => note.desc.copy(),
+        Many(_) => "Ljava/lang/Object;",
+    }
+}
+
+/// The annotations in a text of `jrt.meta`'s, as objects.
+pub fn all_in(vm: mut Vm, text: String) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    for note in notes_in(text) {
+        let made = try made_of(mut vm, note)
+        if made != NULL {
+            out.push(made)
+        }
+    }
+    return out
+}
+
+pub fn array_of(vm: mut Vm, all: List<Ref>) -> Ref {
+    return vm.new_array_of(ANNOTATION_ARRAY, all.copy())
+}
+
+/// The one of the type `class` in a text, or null. Only that one is made.
+pub fn one_in(vm: mut Vm, text: String, class: Ref) -> Ref ! Thrown {
+    let desc = "L{slashed(vm, try number_of(vm, class))};"
+    let note = notes_in(text).find(|n| n.desc == desc) else return NULL
+    return try made_of(mut vm, note)
+}
+
+/// A class's annotations with those it inherits, each as its text's note.
+fn notes_on(vm: mut Vm, class: i32) -> List<Note> {
+    var out = notes_in(notes_of(mut vm, class).value.annotations)
+    var up = vm.classes[usize.wrap(class)].parent
+    while up >= 0 and up != OBJECT {
+        for note in notes_in(notes_of(mut vm, up).value.annotations) {
+            if out.any(|n| n.desc == note.desc) {
+                continue
+            }
+            let of = class_of_type(mut vm, note.desc)
+            if notes_in(notes_of(mut vm, of).value.annotations).any(|n| n.desc == INHERITED) {
+                out.push(note.copy())
+            }
+        }
+        up = vm.classes[usize.wrap(up)].parent
+    }
+    return out
+}
+
+//@ java/lang/Class.getAnnotations()[Ljava/lang/annotation/Annotation;
+pub fn class_annotations(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    let class = try number_of(vm, this)
+    for note in notes_on(mut vm, class) {
+        let made = try made_of(mut vm, note)
+        if made != NULL {
+            out.push(made)
+        }
+    }
+    return array_of(mut vm, out)
+}
+
+//@ java/lang/Class.getDeclaredAnnotations()[Ljava/lang/annotation/Annotation;
+pub fn class_own_annotations(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = try number_of(vm, this)
+    let text = notes_of(mut vm, class).value.annotations.copy()
+    let all = try all_in(mut vm, text)
+    return array_of(mut vm, all)
+}
+
+//@ java/lang/Class.getAnnotation(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;
+pub fn class_annotation(vm: mut Vm, this: Ref, of: Ref) -> Ref ! Thrown {
+    let desc = "L{slashed(vm, try number_of(vm, of))};"
+    let class = try number_of(vm, this)
+    let note = notes_on(mut vm, class).find(|n| n.desc == desc) else return NULL
+    return try made_of(mut vm, note)
+}
+
+//@ java/lang/Class.getDeclaredAnnotation(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;
+pub fn class_own_annotation(vm: mut Vm, this: Ref, of: Ref) -> Ref ! Thrown {
+    let class = try number_of(vm, this)
+    let text = notes_of(mut vm, class).value.annotations.copy()
+    return try one_in(mut vm, text, of)
+}
+
+/// The ones of a type among `all`, with those in the one that holds several, as `@Repeatable` has it.
+pub fn by_type(vm: mut Vm, all: List<Ref>, of: Ref) -> Ref ! Thrown {
+    let class = try number_of(vm, of)
+    var out: List<Ref> = []
+    for a in all {
+        if vm.is_a(a, class) {
+            out.push(a)
+            continue
+        }
+        let key = vm.new_text("value")
+        let values = vm.peek_r(a, VALUES)
+        let inside = try table_get(mut vm, values, key)
+        if inside != NULL and slashed(vm, vm.class_at(inside)) == "[L{slashed(vm, class)};" {
+            out.extend(try elements(vm, inside))
+        }
+    }
+    let message = "[L{slashed(vm, class)};"
+    let array = vm.class_named(message)
+    return vm.new_array_of(array, out)
+}
+
+//@ java/lang/Class.getAnnotationsByType(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;
+//@ java/lang/Class.getDeclaredAnnotationsByType(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;
+pub fn class_annotations_by_type(vm: mut Vm, this: Ref, of: Ref) -> Ref ! Thrown {
+    let all = try elements(vm, try class_annotations(mut vm, this))
+    return try by_type(mut vm, all, of)
+}
+
+/// The annotations of each of `count` parameters, given those of the last ones.
+pub fn on_parameters(vm: mut Vm, texts: List<String>, count: usize) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    let missing = if count > texts.len() { count - texts.len() } else { 0 }
+    for i in 0..count {
+        let text = if i < missing { String() } else { texts[i - missing].copy() }
+        let all = try all_in(mut vm, text)
+        out.push(array_of(mut vm, all))
+    }
+    return vm.new_array_of(ANNOTATION_ARRAYS, out)
+}
+
+/// `default_value` of an annotation's method, or null.
+pub fn default_of(vm: mut Vm, text: String, desc: String) -> Ref ! Thrown {
+    let v = value_in(text) else return NULL
+    let (_, gives) = types_of(desc)
+    return try value_of(mut vm, v, gives)
+}
+
+// What an annotation answers.
+
+/// The value called `name`, or none if it has no such thing. An array is a new one each time.
+pub fn value_named(vm: mut Vm, this: Ref, name: String) -> Ref? ! Thrown {
+    let key = vm.new_text(name.copy())
+    let values = vm.peek_r(this, VALUES)
+    let found = try table_get(mut vm, values, key)
+    if found == NULL {
+        return none
+    }
+    if slashed(vm, vm.class_at(found)).starts_with("[") {
+        return some(try clone(mut vm, found))
+    }
+    return some(found)
+}
+
+// The values as Java compares and adds them up: an array by what's in it.
+fn same_value(vm: mut Vm, a: Ref, b: Ref) -> bool ! Thrown {
+    let class = vm.class_at(a)
+    if not slashed(vm, class).starts_with("[") {
+        return try same(mut vm, a, b)
+    }
+    if b == NULL or vm.class_at(b) != class {
+        return false
+    }
+    if let Refs(_) = vm.objects[a.page()].value[a.slot()].data {
+        let left = try elements(vm, a)
+        let right = try elements(vm, b)
+        if left.len() != right.len() {
+            return false
+        }
+        for (i, x) in left.enumerate() {
+            if not (try same(mut vm, x, right[i])) {
+                return false
+            }
+        }
+        return true
+    }
+    return vm.objects[a.page()].value[a.slot()].data == vm.objects[b.page()].value[b.slot()].data
+}
+
+fn hash_value(vm: mut Vm, v: Ref) -> i32 ! Thrown {
+    if not slashed(vm, vm.class_at(v)).starts_with("[") {
+        return try hash_of(mut vm, v)
+    }
+    var hash = 1
+    for item in try boxed(mut vm, v) {
+        hash = hash * 31 + try hash_of(mut vm, item)
+    }
+    return hash
+}
+
+// What's in any array, each number in its box.
+fn boxed(vm: mut Vm, array: Ref) -> List<Ref> ! Thrown {
+    let kind = slashed(vm, vm.class_at(array)).byte_at(1)
+    if kind == b'L' or kind == b'[' {
+        return try elements(vm, array)
+    }
+    var out: List<Ref> = []
+    for i in 0..try vm.array_length(array) {
+        let v = match kind {
+            b'Z' | b'B' => i64(try vm.load_b(array, i)),
+            b'S' => i64(try vm.load_s(array, i)),
+            b'C' => i64(try vm.load_c(array, i)),
+            b'I' => i64(try vm.load_i(array, i)),
+            b'J' => try vm.load_l(array, i),
+            b'F' => i64((try vm.load_f(array, i)).to_bits()),
+            _ => i64.wrap((try vm.load_d(array, i)).to_bits()),
+        }
+        out.push(box_value(mut vm, kind, v))
+    }
+    return out
+}
+
+pub fn annotation_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if this == other {
+        return true
+    }
+    if dynamic_kind(vm, other) != AN_ANNOTATION or vm.class_at(this) != vm.class_at(other) {
+        return false
+    }
+    let theirs = vm.peek_r(other, VALUES)
+    for (name, v) in try table_entries(vm, vm.peek_r(this, VALUES)) {
+        let there = try table_get(mut vm, theirs, name)
+        if not (try same_value(mut vm, v, there)) {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn annotation_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    var hash = 0
+    for (name, v) in try table_entries(vm, vm.peek_r(this, VALUES)) {
+        let of_name = try hash_of(mut vm, name)
+        hash += (127 * of_name) ^ try hash_value(mut vm, v)
+    }
+    return hash
+}
+
+/// `@a.b.Limit(value=5, names={"x"})`, or only the value where that's all there is.
+pub fn annotation_text(vm: mut Vm, this: Ref) -> String ! Thrown {
+    let class = try number_of(vm, vm.peek_r(this, ABOUT))
+    let all = try table_entries(vm, vm.peek_r(this, VALUES))
+    var parts: List<String> = []
+    for (name, v) in all {
+        let shown = try value_text(mut vm, v)
+        let called = try vm.text(name)
+        parts.push(if all.len() == 1 and called == "value" { shown } else { "{called}={shown}" })
+    }
+    return "@{vm.class_name(class).replace("$", ".")}({parts.join(", ")})"
+}
+
+// A value as it's written in Java.
+fn value_text(vm: mut Vm, v: Ref) -> String ! Thrown {
+    let class = vm.class_at(v)
+    let name = slashed(vm, class)
+    if name.starts_with("[") {
+        var parts: List<String> = []
+        for item in try boxed(mut vm, v) {
+            parts.push(try value_text(mut vm, item))
+        }
+        return "\{{parts.join(", ")}\}"
+    }
+    if class == CLASS {
+        return "{type_name(slashed(vm, try number_of(vm, v))).replace("$", ".")}.class"
+    }
+    if vm.is_a(v, ENUM) {
+        return try vm.text(vm.peek_r(v, 0))
+    }
+    let text = try text_of(mut vm, v)
+    return match name {
+        "java/lang/String" => "\"{escaped(text)}\"",
+        "java/lang/Character" => "'{escaped(text)}'",
+        "java/lang/Long" => "{text}L",
+        "java/lang/Float" => "{text}f",
+        "java/lang/Byte" => "(byte)0x{u8.wrap(vm.peek_i(v, 0)):02x}",
+        _ => text,
+    }
+}
+
+fn escaped(text: String) -> String {
+    var out = String()
+    for r in text.runes() {
+        match r {
+            '"' => out.push_str("\\\""),
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(r),
+        }
+    }
+    return out
+}

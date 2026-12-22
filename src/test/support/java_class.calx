@@ -39,6 +39,15 @@
 /// - `typeswitch TYPE LABEL...` and `enumswitch TYPE LABEL...` for a `switch` with patterns, where a
 ///   label is an argument as above or `enum:a.B:NAME`.
 ///
+/// What reflection sees besides the code, in the words of the class file:
+///
+/// - In a method: `annotation`, `signature TYPE`, `throws CLASS...`, `parameters NAME...`,
+///   `parameter-annotation PLACE TYPE NAME=VALUE...` and, in an annotation's, `default VALUE`.
+/// - After a field: `field-annotation` and `field-signature`.
+/// - In a class: `class-annotation`, `class-signature`, `inner CLASS OUTER NAME FLAGS...` with `-` for
+///   an outer class or a name it hasn't got, `enclosing CLASS [NAME TYPE]`, and `component NAME TYPE
+///   [SIGNATURE]` for a record's.
+///
 /// `raw 1 2 3` writes bytes as they are, `again N` the last instruction N more times (not a jump, which
 /// would go elsewhere from there), `stack STACK LOCALS` says how much a method needs (20 and
 /// 20 without it), `attribute NAME BYTE...` adds one to the class, or to the field or method being
@@ -87,6 +96,15 @@ struct Code {
     jumps: List<Jump> = []
     catches: List<(String, String, String, String)> = []
     annotations: List<List<u8>> = []
+    /// Each parameter's.
+    on_parameters: SortedMap<usize, List<List<u8>>> = SortedMap()
+    attributes: List<List<u8>> = []
+}
+
+/// A field, up to its attributes, and those.
+struct FieldPart {
+    start: List<u8>
+    annotations: List<List<u8>> = []
     attributes: List<List<u8>> = []
 }
 
@@ -99,7 +117,11 @@ struct Class {
     pool: List<u8> = []
     places: Map<String, u16> = Map()
     next: u16 = 1
-    fields: List<List<u8>> = []
+    fields: List<FieldPart> = []
+    annotations: List<List<u8>> = []
+    /// The lines of its list of nested classes, and a record's components.
+    inner: List<List<u8>> = []
+    components: List<List<u8>> = []
     methods: List<List<u8>> = []
     boots: List<List<u8>> = []
     attributes: List<List<u8>> = []
@@ -340,6 +362,12 @@ impl Class {
         self.bytes([0, 0])
     }
 
+    fn name_and_type(mut self, name: String, desc: String) -> u16 {
+        let n = self.utf8(name)
+        let d = self.utf8(desc)
+        return self.two(12, n, d)
+    }
+
     fn attribute(mut self, name: String, bytes: List<u8>) -> List<u8> {
         var b: List<u8> = []
         put_u16_be(mut b, self.utf8(name))
@@ -519,6 +547,41 @@ impl Class {
                     m.annotations.push(a)
                 }
             },
+            "signature" => {
+                let at = self.utf8(w[1])
+                self.of_method("Signature", two_bytes(at))
+            },
+            "throws" => {
+                var b: List<u8> = []
+                put_u16_be(mut b, u16.wrap(w.len() - 1))
+                for x in w[1..] {
+                    put_u16_be(mut b, self.one(7, x))
+                }
+                self.of_method("Exceptions", b)
+            },
+            "parameters" => {
+                var b: List<u8> = [u8.wrap(w.len() - 1)]
+                for x in w[1..] {
+                    put_u16_be(mut b, self.utf8(x))
+                    put_u16_be(mut b, 0)
+                }
+                self.of_method("MethodParameters", b)
+            },
+            "default" => {
+                var b: List<u8> = []
+                self.element(mut b, w[1])
+                self.of_method("AnnotationDefault", b)
+            },
+            "parameter-annotation" => {
+                let a = self.annotation(w[1..])
+                let place = usize.wrap(number(w[1]))
+                if let m = mut self.method {
+                    if not m.on_parameters.contains(place) {
+                        m.on_parameters.insert(place, [])
+                    }
+                    m.on_parameters[place].push(a)
+                }
+            },
             "lambda" => self.lambda(w),
             "concat" => {
                 var given: List<u16> = []
@@ -585,6 +648,89 @@ impl Class {
             maker = self.handle(6, "java/lang/invoke/LambdaMetafactory.metafactory", METAFACTORY)
         }
         self.call_site(w[1][cut + 1..].copy(), site, maker, given)
+    }
+
+    fn of_method(mut self, name: str, bytes: List<u8>) {
+        let a = self.attribute(name, bytes)
+        if let m = mut self.method {
+            m.attributes.push(a)
+        }
+    }
+
+    // `inner CLASS OUTER NAME FLAGS...`
+    fn nested(mut self, w: List<String>) {
+        var b: List<u8> = []
+        put_u16_be(mut b, self.one(7, w[1]))
+        put_u16_be(mut b, if w[2] == "-" { 0 } else { self.one(7, w[2]) })
+        put_u16_be(mut b, if w[3] == "-" { 0 } else { self.utf8(w[3]) })
+        var flags: u16 = 0
+        for x in w[4..] {
+            flags |= flag_of(x)
+        }
+        put_u16_be(mut b, flags)
+        self.inner.push(b)
+    }
+
+    fn component(mut self, w: List<String>) {
+        var b: List<u8> = []
+        put_u16_be(mut b, self.utf8(w[1]))
+        put_u16_be(mut b, self.utf8(w[2]))
+        put_u16_be(mut b, if w.len() > 3 { 1 } else { 0 })
+        if w.len() > 3 {
+            let at = self.utf8(w[3])
+            b.extend(self.attribute("Signature", two_bytes(at)))
+        }
+        self.components.push(b)
+    }
+
+    // What's said of the class or of its last field, and whether `w` was such a line.
+    fn about(mut self, w: List<String>) -> bool {
+        match w[0] {
+            "class-annotation" => {
+                let a = self.annotation(w)
+                self.annotations.push(a)
+            },
+            "class-signature" => {
+                let at = self.utf8(w[1])
+                let a = self.attribute("Signature", two_bytes(at))
+                self.attributes.push(a)
+            },
+            "field-annotation" => {
+                let a = self.annotation(w)
+                let last = self.fields.len() - 1
+                self.fields[last].annotations.push(a)
+            },
+            "field-signature" => {
+                let at = self.utf8(w[1])
+                let a = self.attribute("Signature", two_bytes(at))
+                let last = self.fields.len() - 1
+                self.fields[last].attributes.push(a)
+            },
+            "inner" => self.nested(w),
+            "component" => self.component(w),
+            "enclosing" => {
+                var b: List<u8> = []
+                put_u16_be(mut b, self.one(7, w[1]))
+                put_u16_be(mut b, if w.len() > 3 { self.name_and_type(w[2], w[3]) } else { 0 })
+                let a = self.attribute("EnclosingMethod", b)
+                self.attributes.push(a)
+            },
+            _ => return false,
+        }
+        return true
+    }
+
+    // `parts` after how many there are, as the attribute `name`, or nothing if there are none.
+    fn counted(mut self, name: str, parts: List<List<u8>>) -> List<List<u8>> {
+        if parts.is_empty() {
+            return []
+        }
+        var b: List<u8> = []
+        put_u16_be(mut b, u16.wrap(parts.len()))
+        for x in parts {
+            b.extend(x)
+        }
+        return [self.attribute(name, b)]
     }
 
     // `annotation TYPE NAME=VALUE...`
@@ -654,11 +800,27 @@ impl Class {
         put_u16_be(mut f, flags)
         put_u16_be(mut f, self.utf8(w[1]))
         put_u16_be(mut f, self.utf8(w[2]))
-        put_u16_be(mut f, if constant == 0 { 0 } else { 1 })
+        var made = FieldPart { start: f }
         if constant != 0 {
-            f.extend(self.attribute("ConstantValue", two_bytes(constant)))
+            made.attributes.push(self.attribute("ConstantValue", two_bytes(constant)))
         }
-        self.fields.push(f)
+        self.fields.push(made)
+    }
+
+    // Every field with its attributes.
+    fn done_fields(mut self) -> List<List<u8>> {
+        var out: List<List<u8>> = []
+        for f in self.fields.copy() {
+            var attributes = f.attributes.copy()
+            attributes.extend(self.counted("RuntimeVisibleAnnotations", f.annotations))
+            var b = f.start.copy()
+            put_u16_be(mut b, u16.wrap(attributes.len()))
+            for a in attributes {
+                b.extend(a)
+            }
+            out.push(b)
+        }
+        return out
     }
 
     fn end_method(mut self) {
@@ -691,13 +853,24 @@ impl Class {
             put_u16_be(mut c, 0)
             attributes.push(self.attribute("Code", c))
         }
-        if not m.annotations.is_empty() {
-            var a: List<u8> = []
-            put_u16_be(mut a, u16.wrap(m.annotations.len()))
-            for x in m.annotations {
-                a.extend(x)
+        attributes.extend(self.counted("RuntimeVisibleAnnotations", m.annotations))
+        if not m.on_parameters.is_empty() {
+            let count = m.desc.split(";").len().max(m.on_parameters.len())
+            var each: List<List<List<u8>>> = []
+            for place in 0..count {
+                each.push(if let all = m.on_parameters.find(place) { all.copy() } else { [] })
             }
-            attributes.push(self.attribute("RuntimeVisibleAnnotations", a))
+            while not each.is_empty() and each[each.len() - 1].is_empty() {
+                _ = each.pop()
+            }
+            var a: List<u8> = [u8.wrap(each.len())]
+            for all in each {
+                put_u16_be(mut a, u16.wrap(all.len()))
+                for x in all {
+                    a.extend(x)
+                }
+            }
+            attributes.push(self.attribute("RuntimeVisibleParameterAnnotations", a))
         }
         var b: List<u8> = []
         put_u16_be(mut b, m.flags)
@@ -721,6 +894,13 @@ impl Class {
             kinds.push(self.one(7, i))
         }
         var attributes = self.attributes.copy()
+        let annotations = self.annotations.copy()
+        attributes.extend(self.counted("RuntimeVisibleAnnotations", annotations))
+        let inner = self.inner.copy()
+        attributes.extend(self.counted("InnerClasses", inner))
+        let components = self.components.copy()
+        attributes.extend(self.counted("Record", components))
+        let fields = self.done_fields()
         if not self.boots.is_empty() {
             var all: List<u8> = []
             put_u16_be(mut all, u16.wrap(self.boots.len()))
@@ -740,7 +920,7 @@ impl Class {
         for k in kinds {
             put_u16_be(mut b, k)
         }
-        for part in [self.fields.copy(), self.methods.copy(), attributes] {
+        for part in [fields, self.methods.copy(), attributes] {
             put_u16_be(mut b, u16.wrap(part.len()))
             for x in part {
                 b.extend(x)
@@ -849,7 +1029,7 @@ pub fn files_of(text: String) -> List<(String, List<u8>)> {
             } else {
                 c.attributes.push(a)
             }
-        } else {
+        } else if not c.about(w) {
             c.line(line, w)
         }
     }
