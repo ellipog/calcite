@@ -78,7 +78,59 @@ What this can't take away is the noise from the second CPU of each core, the sha
 
 ## Results
 
-The historical runs below timed one server at a time, and predate the fixed encoder cap. In those runs, changing the pool width also changed packet encoding capacity, so the comparisons do not isolate region-worker scaling.
+### 40 bots on 22 December 2026
+
+Three rounds on an Intel Core i9-13900K (8 cores with two CPUs each and 16 with one, 46.7 GiB of memory, Linux 7.3.6), at loads of 42 to 47 from other work. The server is revision `104eafc4b`, built with Calx `0.1.0-nightly.202612211340`, and its fixture was prepared with a 512-block radius. The settings were the ones [above](#on-a-busy-machine) with these two changed:
+
+```sh
+export CALCITE_REALISTIC_SERVER_CPUS=0,2,4,6,8,10,12,14,1,3,5,7,9,11,13,15
+export CALCITE_REALISTIC_MODES=whole,split-1,split-2,split-4,split-8,split-16
+```
+
+Times are in ms/tick, the median of the rounds (lowest to highest). [`results/split-realistic-linux.json`](results/split-realistic-linux.json) has every round.
+
+| Mode | Mean | p50 | p95 | p99 | Mean against WHOLE (95% range) | By round |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| WHOLE | 100.1 (97.5 to 106.5) | 95.4 (94.2 to 106.8) | 165.6 (143.8 to 174.9) | 278.9 (253.6 to 315.0) | | |
+| Split 1 | 104.6 (99.1 to 113.2) | 100.9 (97.5 to 110.6) | 150.5 (135.5 to 178.6) | 295.5 (283.5 to 349.1) | +2.7% (-1.7 to +7.1) | -1.2 to +6.5 |
+| Split 2 | 84.6 (83.9 to 91.1) | 82.8 (80.6 to 85.1) | 131.1 (126.6 to 136.2) | 221.6 (215.2 to 410.2) | -13.1% (-20.7 to -5.6) | -21.0 to -1.8 |
+| Split 4 | 74.8 (67.9 to 75.5) | 71.8 (63.6 to 72.0) | 118.9 (100.6 to 123.8) | 208.0 (202.9 to 209.0) | -29.1% (-35.0 to -23.1) | -30.9 to -25.8 |
+| Split 8 | 72.8 (65.4 to 76.2) | 66.9 (63.4 to 71.8) | 120.9 (93.8 to 144.0) | 207.9 (174.1 to 213.8) | -29.2% (-34.3 to -24.1) | -34.9 to -25.5 |
+| Split 16 | 70.8 (66.4 to 73.3) | 66.8 (62.9 to 70.0) | 108.8 (93.4 to 122.1) | 177.4 (169.9 to 219.7) | -32.6% (-36.0 to -29.2) | -35.7 to -29.8 |
+
+Split was faster from 2 threads up, but no mode reached the 50 ms tick budget. The ranges for 4, 8 and 16 threads overlap, so this doesn't say which is fastest. Read the gains on 8 and 16 threads as at least this much: other work took part of the cores, and the eight sites make eight regions, so 16 threads are more than there are regions.
+
+In 20-second profiles of the same server, the tick thread was outside every parallel loop for 74% of the tick on 4 threads and 79% on 8. More threads can't shorten that part.
+
+A phase counts as slower in split when the whole 95% range of its change is above zero. From 2 threads up, none was. On one thread, three were:
+
+| Phase | Split 1 against WHOLE, ms/tick (95% range) |
+| --- | ---: |
+| Chunk ticking | +2.9 (+1.7 to +4.2) |
+| Network and packets | +0.4 (+0.1 to +0.8) |
+| Scheduled tasks | +0.3 (+0.1 to +0.5) |
+
+WHOLE runs with four workers here and split 1 with one, so that isn't the cost of splitting alone.
+
+Each phase in every mode, in ms/tick, the median of the rounds:
+
+| Phase | WHOLE | Split 1 | Split 2 | Split 4 | Split 8 | Split 16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Entities | 64.50 | 63.78 | 52.94 | 46.74 | 45.25 | 45.43 |
+| Chunk ticking | 21.79 | 24.64 | 16.40 | 12.67 | 10.80 | 10.94 |
+| Block entities | 4.14 | 3.58 | 3.53 | 3.59 | 3.59 | 3.50 |
+| Network and packets | 4.09 | 4.45 | 4.29 | 4.45 | 4.56 | 4.44 |
+| Between ticks | 2.55 | 2.92 | 2.24 | 2.37 | 3.85 | 2.01 |
+| Scheduled tasks | 2.50 | 2.75 | 2.49 | 2.44 | 2.41 | 2.38 |
+| Block and fluid ticks | 1.06 | 1.18 | 0.78 | 0.65 | 0.70 | 0.80 |
+| Other | 0.48 | 0.46 | 0.38 | 0.42 | 0.40 | 0.40 |
+| Saving and journal | 0.45 | 0.40 | 0.44 | 0.44 | 0.45 | 0.51 |
+| Block events | 0.02 | 0.02 | 0.02 | 0.02 | 0.02 | 0.02 |
+| Datapack functions | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
+
+### Earlier runs
+
+These timed one server at a time, and split has changed a lot since, so don't compare their times with the ones above. They also predate the fixed encoder cap. In those runs, changing the pool width also changed packet encoding capacity, so the comparisons do not isolate region-worker scaling.
 
 Five rotating rounds on an eight-vCPU Intel Xeon Linux VM, using server revision `0530d6db9` and Calx `0.1.0-nightly.202612162121`. Values are the median per-leg statistic (minimum to maximum across rounds), in ms/tick.
 
@@ -94,7 +146,7 @@ WHOLE had the lowest median at every reported percentile. No split pool reached 
 
 [Light chart](https://raw.githubusercontent.com/ellipog/calcite/media/charts/tick/split-realistic/split-realistic.png) · [Dark chart](https://raw.githubusercontent.com/ellipog/calcite/media/charts/tick/split-realistic/split-realistic-dark.png)
 
-### 40-bot run
+#### 40-bot run
 
 Use a separate fixture to measure 40 bots on terrain pregenerated to a 512-block radius (4,096 chunks per site). This changes both the bot count and pregeneration radius compared with the table above.
 
@@ -115,7 +167,7 @@ Five rotating rounds, in ms/tick. Values are the median per-leg statistic (minim
 
 Neither layout reached the 50 ms tick budget, even at 40 bots. In the separate 40-bot profiles, chunk ticking took 15.082 ms/tick in WHOLE and 46.657 at split pool 4. Random ticks and precipitation (8.305 vs 29.372) and natural spawning (3.999 vs 13.688) accounted for most of that gap. Both profiles recorded zero world generation time.
 
-### Phase profile
+#### Phase profile
 
 Separate profiler runs covered 227 WHOLE ticks and 213 split pool 4 ticks. Values are wall-clock ms per profiled tick. Chunk subphases are included in chunk ticking, not additive to it.
 
