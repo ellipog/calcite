@@ -48,7 +48,7 @@ Result: `str`. The ID.
 
 ## id_in_tag
 
-Whether a registry entry is in a tag, as data packs define it now. Not in the host yet: it returns `unsupported`.
+Whether a registry entry is in a tag, as data packs define it now. So far only for blocks in a call of the `feature` provider: `unsupported` for anything else. In a live call, `live_tag` has what's in a tag.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
