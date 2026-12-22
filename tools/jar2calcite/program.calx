@@ -51,9 +51,11 @@ pub struct Handler {
     pub class: i32
     pub function: usize
     /// The event's class, from the method's one parameter.
-    pub event: String
-    /// As the annotation has it, `NORMAL` unless it says otherwise.
-    pub priority: String
+    pub event: i32
+    /// 0 for `LOWEST` up to 5 for `MONITOR`.
+    pub priority: i32
+    /// The event's `getHandlerList()`, its own or the nearest it inherits.
+    pub list: Target
     pub ignore_cancelled: bool
 }
 
@@ -302,34 +304,79 @@ impl Program {
         }
     }
 
-    // The server finds these by their annotation, in the class and what it extends.
+    // The server finds these by their annotation. As Bukkit does, it takes every method of the
+    // listener's own class, and the public ones it inherits and doesn't override. A method the Java
+    // compiler added, such as a bridge, has a copy of the annotation and doesn't count.
     fn add_handlers(mut self, class: i32) {
+        var seen = Set<String>()
         var at = class
         while at >= 0 {
             if let Plugin(k) = self.classes[usize.wrap(at)].origin {
                 for m in 0..self.files[k].methods.len() {
                     let method = self.files[k].methods[m].copy()
-                    let a = method.annotations.position(|x| x.desc == "Lorg/bukkit/event/EventHandler;") else continue
-                    let event = method.desc.trim_prefix("(L").trim_suffix(";)V").copy()
-                    if event.contains(";") or not method.desc.starts_with("(L") {
+                    let key = "{method.name}{method.desc}"
+                    if seen.contains(key) {
                         continue
                     }
-                    var priority = String("NORMAL")
-                    var ignore = false
-                    for (key, value) in method.annotations[a].values {
-                        if key == "priority" {
-                            priority = value.copy()
-                        } else if key == "ignoreCancelled" {
-                            ignore = value != "0" and value != "false"
-                        }
+                    seen.insert(key)
+                    if method.flags & 0x1048 != 0 or (at != class and method.flags & 1 == 0) {
+                        continue
                     }
-                    if let Function(f) = self.need_target(Target.Function(method_key(k, m))) {
-                        self.handlers.push(Handler { class: class, function: f, event: event, priority: priority, ignore_cancelled: ignore })
-                    }
+                    self.add_handler(class, k, m)
                 }
             }
             at = self.classes[usize.wrap(at)].parent
         }
+    }
+
+    fn add_handler(mut self, class: i32, file: usize, m: usize) {
+        let method = self.files[file].methods[m].copy()
+        let a = method.annotations.position(|x| x.desc == "Lorg/bukkit/event/EventHandler;") else return
+        let name = method.desc.trim_prefix("(L").trim_suffix(";)V").copy()
+        if name.contains(";") or not method.desc.starts_with("(L") {
+            return
+        }
+        var priority = 2
+        var ignore = false
+        for (key, value) in method.annotations[a].values {
+            if key == "priority" {
+                priority = match value {
+                    "LOWEST" => 0,
+                    "LOW" => 1,
+                    "HIGH" => 3,
+                    "HIGHEST" => 4,
+                    "MONITOR" => 5,
+                    _ => 2,
+                }
+            } else if key == "ignoreCancelled" {
+                ignore = value != "0"
+            }
+        }
+        let event = self.class_id(name)
+        let list = self.handler_list(event)
+        if is_nothing(list) {
+            let where_at = "{self.files[file].name}.{method.name}"
+            self.miss("the event {name}", where_at)
+            return
+        }
+        if let Function(f) = self.need_target(Target.Function(method_key(file, m))) {
+            self.handlers.push(Handler { class: class, function: f, event: event, priority: priority, list: list, ignore_cancelled: ignore })
+        }
+    }
+
+    // An event class's own static `getHandlerList()`, or the nearest one it inherits.
+    fn handler_list(mut self, event: i32) -> Target {
+        var c = event
+        while c >= 0 {
+            let t = self.found_in(c, "getHandlerList", "()Lorg/bukkit/event/HandlerList;")
+            if not is_nothing(t) {
+                let name = self.classes[usize.wrap(c)].name.copy()
+                self.need_setup(name)
+                return self.need_target(t)
+            }
+            c = self.classes[usize.wrap(c)].parent
+        }
+        return Target.Nothing
     }
 
     fn reach(mut self, class: i32, v: usize) {
