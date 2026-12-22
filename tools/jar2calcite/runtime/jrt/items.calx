@@ -1,0 +1,956 @@
+module jrt.items
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bukkit_text.{coded}
+import jrt.classes.{CRAFT_ITEM_STACK, ENCHANTMENT, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ITEM_FLAG, ITEM_RARITY, ITEM_STACK, LINKED_HASH_MAP, STRING}
+import jrt.enchants.{check_level, conflict, enchantment_key, enchantment_ref, fits}
+import jrt.enums_bukkit.{constant_name, find_constant, is_item, known}
+import jrt.game.{array_of, component, elements, json_of, need}
+import jrt.legacy.{text_json}
+import jrt.maps.{unmodifiable_map}
+import jrt.materials.{durability_of, item_name_key, material_name, material_ref, rarity_of, stack_size_of}
+import jrt.object.{box_int, new_table, table_entries, table_put, text_of}
+import jrt.sets.{unmodifiable_set}
+import jrt.slots.{new_item, set_stack, stack_of}
+import jrt.stack.{AIR, Stack, child, compound, flag, is_set, listed_tags, tag_hash}
+import jrt.text_tags.{json_tag, settled, tag_json}
+import jrt.vm.{Vm}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+
+// `ItemStack`. It holds the item as the server has it, and `set_stack` changes one that's in an
+// inventory there too. `ItemMeta` is in `jrt.meta`.
+
+/// An `ItemStack` from the compound with an `id`, a `count` and `components`. Air for no item.
+pub fn stack_ref(vm: mut Vm, nbt: Tag) -> Ref {
+    return new_item(mut vm, tidy(Stack.from_nbt(nbt)))
+}
+
+/// The compound an `ItemStack` is to the server, or `none` for null and for no item.
+pub fn stack_nbt(vm: Vm, item: Ref) -> Tag? ! Thrown {
+    return if item == NULL { none } else { (try stack_of(vm, item)).to_nbt() }
+}
+
+/// The item with its texts as Minecraft writes them, so two that show the same are the same.
+pub fn tidy(stack: own Stack) -> Stack {
+    var s = stack
+    for name in ["custom_name", "item_name"] {
+        if let t = s.part(name) {
+            s.put(name, settled(t))
+        }
+    }
+    if let List(lines) = s.part("lore") ?? Tag.End {
+        s.put("lore", Tag.List(lines.map(|l| settled(l))))
+    }
+    return s
+}
+
+/// An `ItemStack[]`, with null where there's none.
+pub fn item_array(vm: mut Vm, all: own List<Ref>) -> Ref {
+    return array_of(mut vm, "org/bukkit/inventory/ItemStack", all)
+}
+
+/// Text with `§` codes as a component in NBT, or `none` for null.
+pub fn text_tag(vm: mut Vm, text: Ref) -> Tag? ! Thrown {
+    if text == NULL {
+        return none
+    }
+    let shown = try vm.text(text)
+    let json = try text_json(mut vm, shown)
+    return some(settled(json_tag(json)))
+}
+
+/// A component object in NBT, or `none` for null.
+pub fn component_tag(vm: Vm, o: Ref) -> Tag? ! Thrown {
+    let json = (try json_of(vm, o)) else return none
+    return some(settled(json_tag(json)))
+}
+
+/// A component in NBT as an object, or null.
+pub fn tag_component(vm: mut Vm, t: Tag?) -> Ref {
+    let there = t.copy() else return NULL
+    return component(mut vm, tag_json(there))
+}
+
+/// A component in NBT as text with `§` codes.
+pub fn tag_text(t: Tag) -> String {
+    return coded(tag_json(t) ?? "\"\"")
+}
+
+// Making them.
+
+// The item a constructor makes.
+fn made_of(vm: mut Vm, material: Ref, amount: i32) -> Stack ! Thrown {
+    try need(mut vm, material, "Material cannot be null")
+    let name = try material_name(vm, material)
+    if not try is_item(vm, material) {
+        let shown = try constant_name(vm, material)
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{shown} isn't an item")
+    }
+    if amount <= 0 and name != "air" {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "amount must be greater than 0")
+    }
+    return Stack.new(name, amount)
+}
+
+//@ org/bukkit/inventory/ItemStack.<init>()V
+pub fn init(vm: mut Vm, this: Ref) ! Thrown {
+    try set_stack(mut vm, this, Stack())
+}
+
+//@ org/bukkit/inventory/ItemStack.<init>(Lorg/bukkit/Material;)V
+pub fn init_type(vm: mut Vm, this: Ref, material: Ref) ! Thrown {
+    let made = try made_of(mut vm, material, 1)
+    try set_stack(mut vm, this, made)
+}
+
+//@ org/bukkit/inventory/ItemStack.<init>(Lorg/bukkit/Material;I)V
+pub fn init_amount(vm: mut Vm, this: Ref, material: Ref, amount: i32) ! Thrown {
+    let made = try made_of(mut vm, material, amount)
+    try set_stack(mut vm, this, made)
+}
+
+//@ org/bukkit/inventory/ItemStack.<init>(Lorg/bukkit/Material;IS)V
+pub fn init_damage(vm: mut Vm, this: Ref, material: Ref, amount: i32, damage: i16) ! Thrown {
+    var made = try made_of(mut vm, material, amount)
+    if damage != 0 {
+        put_damage(mut vm, mut made, i32(damage))
+    }
+    try set_stack(mut vm, this, made)
+}
+
+//@ org/bukkit/inventory/ItemStack.<init>(Lorg/bukkit/Material;ISLjava/lang/Byte;)V
+pub fn init_data(vm: mut Vm, this: Ref, material: Ref, amount: i32, damage: i16, _data: Ref) ! Thrown {
+    try init_damage(mut vm, this, material, amount, damage)
+}
+
+//@ org/bukkit/inventory/ItemStack.<init>(Lorg/bukkit/inventory/ItemStack;)V
+pub fn init_copy(vm: mut Vm, this: Ref, other: Ref) ! Thrown {
+    try need(mut vm, other, "Cannot copy null stack")
+    let same = try stack_of(vm, other)
+    try set_stack(mut vm, this, same)
+}
+
+//@ org/bukkit/inventory/ItemStack.of(Lorg/bukkit/Material;)Lorg/bukkit/inventory/ItemStack;
+pub fn of(vm: mut Vm, material: Ref) -> Ref ! Thrown {
+    let made = try made_of(mut vm, material, 1)
+    return new_item(mut vm, made)
+}
+
+//@ org/bukkit/inventory/ItemStack.of(Lorg/bukkit/Material;I)Lorg/bukkit/inventory/ItemStack;
+pub fn of_amount(vm: mut Vm, material: Ref, amount: i32) -> Ref ! Thrown {
+    let made = try made_of(mut vm, material, amount)
+    return new_item(mut vm, made)
+}
+
+//@ org/bukkit/inventory/ItemStack.empty()Lorg/bukkit/inventory/ItemStack;
+pub fn empty(vm: mut Vm) -> Ref {
+    return new_item(mut vm, Stack())
+}
+
+/// A copy, which isn't in any inventory.
+//@ org/bukkit/inventory/ItemStack.clone()Lorg/bukkit/inventory/ItemStack;
+//@ org/bukkit/inventory/ItemStack.clone()Ljava/lang/Object;
+//@ org/bukkit/inventory/ItemStack.ensureServerConversions()Lorg/bukkit/inventory/ItemStack;
+pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = try vm.class_of(this)
+    let same = try stack_of(vm, this)
+    // A plugin's own kind of item stays one.
+    let made = vm.new_object(if class == CRAFT_ITEM_STACK { ITEM_STACK } else { class })
+    try set_stack(mut vm, made, same)
+    return made
+}
+
+//@ org/bukkit/inventory/ItemStack.asOne()Lorg/bukkit/inventory/ItemStack;
+pub fn as_one(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try as_quantity(mut vm, this, 1)
+}
+
+//@ org/bukkit/inventory/ItemStack.asQuantity(I)Lorg/bukkit/inventory/ItemStack;
+pub fn as_quantity(vm: mut Vm, this: Ref, amount: i32) -> Ref ! Thrown {
+    var same = try stack_of(vm, this)
+    same.count = amount
+    return new_item(mut vm, same)
+}
+
+//@ org/bukkit/inventory/ItemStack.withType(Lorg/bukkit/Material;)Lorg/bukkit/inventory/ItemStack;
+pub fn with_type(vm: mut Vm, this: Ref, material: Ref) -> Ref ! Thrown {
+    let made = try clone(mut vm, this)
+    try set_type(mut vm, made, material)
+    return made
+}
+
+// What it is and how many.
+
+//@ org/bukkit/inventory/ItemStack.getType()Lorg/bukkit/Material;
+pub fn get_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try stack_of(vm, this)
+    return material_ref(mut vm, if s.is_empty() { AIR } else { s.id })
+}
+
+//@ org/bukkit/inventory/ItemStack.setType(Lorg/bukkit/Material;)V
+pub fn set_type(vm: mut Vm, this: Ref, material: Ref) ! Thrown {
+    try need(mut vm, material, "Material cannot be null")
+    let name = try material_name(vm, material)
+    var s = try stack_of(vm, this)
+    let was = s.id.copy()
+    if name == "air" {
+        s = Stack()
+    } else {
+        if s.is_empty() {
+            s.count = 1
+        }
+        s.id = "minecraft:{name}"
+        keep_what_fits(mut vm, mut s, was)
+    }
+    try set_stack(mut vm, this, s)
+}
+
+/// Takes out of an item that was a `was` what only that kind has: a head's owner, a potion's effects.
+pub fn keep_what_fits(vm: mut Vm, s: mut Stack, was: String) {
+    let before = kind_of(was)
+    let now = kind_of(s.id)
+    if before != now {
+        for name in parts_of_kind(before) {
+            if not parts_of_kind(now).any(|n| n == name) {
+                s.reset(name)
+            }
+        }
+    }
+    if durability_of(mut vm, s.id) == 0 and not s.has("max_damage") {
+        s.reset("damage")
+    }
+}
+
+/// Which `ItemMeta` an item has, by its ID, or empty for the plain one.
+pub fn kind_of(id: String) -> str {
+    let name = id.trim_prefix("minecraft:")
+    return match name {
+        "written_book" => "written_book",
+        "writable_book" => "writable_book",
+        "leather_helmet" | "leather_chestplate" | "leather_leggings" | "leather_boots" | "wolf_armor" => "colorable_armor",
+        "leather_horse_armor" => "leather",
+        "potion" | "splash_potion" | "lingering_potion" | "tipped_arrow" => "potion",
+        "firework_rocket" => "firework",
+        "firework_star" => "firework_star",
+        "enchanted_book" => "enchanted_book",
+        "shield" => "shield",
+        "knowledge_book" => "knowledge_book",
+        "tropical_fish_bucket" => "tropical_fish",
+        "axolotl_bucket" => "axolotl",
+        "crossbow" => "crossbow",
+        "suspicious_stew" => "stew",
+        "compass" => "compass",
+        "goat_horn" => "instrument",
+        "ominous_bottle" => "ominous_bottle",
+        "armor_stand" => "armor_stand",
+        "filled_map" => "map",
+        _ => if name.ends_with("_head") or name.ends_with("_skull") {
+            "skull"
+        } else if name.ends_with("_banner") {
+            "banner"
+        } else if name.ends_with("_spawn_egg") {
+            "spawn_egg"
+        } else if name == "bundle" or name.ends_with("_bundle") {
+            "bundle"
+        } else if name.ends_with("_map") {
+            "map"
+        } else if ["_helmet", "_chestplate", "_leggings", "_boots"].any(|end| name.ends_with(end)) {
+            "armor"
+        } else if has_block_state(name.copy()) {
+            "block_state"
+        } else {
+            ""
+        },
+    }
+}
+
+// Whether a block is one with a state of its own that an item can carry.
+fn has_block_state(name: String) -> bool {
+    for end in ["_sign", "_shelf", "shulker_box", "campfire", "copper_chest", "_golem_statue", "command_block", "furnace", "sculk_sensor", "vault"] {
+        if name.ends_with(end) {
+            return true
+        }
+    }
+    return [
+        "barrel",
+        "beacon",
+        "bee_nest",
+        "beehive",
+        "bell",
+        "brewing_stand",
+        "chest",
+        "chiseled_bookshelf",
+        "comparator",
+        "conduit",
+        "crafter",
+        "creaking_heart",
+        "daylight_detector",
+        "decorated_pot",
+        "dispenser",
+        "dropper",
+        "enchanting_table",
+        "ender_chest",
+        "hopper",
+        "jigsaw",
+        "jukebox",
+        "lectern",
+        "sculk_catalyst",
+        "sculk_shrieker",
+        "smoker",
+        "spawner",
+        "structure_block",
+        "suspicious_gravel",
+        "suspicious_sand",
+        "test_block",
+        "test_instance_block",
+        "trapped_chest",
+        "trial_spawner",
+    ].any(|n| name == n)
+}
+
+/// The components that belong to one kind of item, which a meta of another doesn't take.
+fn parts_of_kind(kind: str) -> List<str> {
+    return match kind {
+        "skull" => ["profile", "note_block_sound"],
+        "written_book" => ["written_book_content"],
+        "writable_book" => ["writable_book_content"],
+        "colorable_armor" => ["trim", "dyed_color"],
+        "armor" => ["trim"],
+        "leather" => ["dyed_color"],
+        "potion" => ["potion_contents", "potion_duration_scale"],
+        "firework" => ["fireworks"],
+        "firework_star" => ["firework_explosion"],
+        "enchanted_book" => ["stored_enchantments"],
+        "banner" => ["banner_patterns"],
+        "shield" => ["banner_patterns", "base_color"],
+        "knowledge_book" => ["recipes"],
+        "tropical_fish" => ["tropical_fish/pattern", "tropical_fish/base_color", "tropical_fish/pattern_color", "bucket_entity_data"],
+        "axolotl" => ["axolotl/variant", "bucket_entity_data"],
+        "crossbow" => ["charged_projectiles"],
+        "stew" => ["suspicious_stew_effects"],
+        "compass" => ["lodestone_tracker"],
+        "instrument" => ["instrument"],
+        "ominous_bottle" => ["ominous_bottle_amplifier"],
+        "map" => ["map_id", "map_color", "map_decorations", "map_post_processing"],
+        "bundle" => ["bundle_contents"],
+        "spawn_egg" | "armor_stand" => ["entity_data"],
+        "block_state" => ["block_entity_data", "container", "container_loot", "lock", "bees", "pot_decorations", "sign_text_front", "sign_text_back", "waxed"],
+        _ => [],
+    }
+}
+
+//@ org/bukkit/inventory/ItemStack.getAmount()I
+pub fn get_amount(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let s = try stack_of(vm, this)
+    return if s.is_empty() { 0 } else { s.count }
+}
+
+//@ org/bukkit/inventory/ItemStack.setAmount(I)V
+pub fn set_amount(vm: mut Vm, this: Ref, amount: i32) ! Thrown {
+    var s = try stack_of(vm, this)
+    s.count = amount
+    try set_stack(mut vm, this, s)
+}
+
+//@ org/bukkit/inventory/ItemStack.isEmpty()Z
+pub fn is_empty(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try stack_of(vm, this)).is_empty()
+}
+
+/// The most of an item in a slot, by its own component if it has one.
+pub fn most_of(vm: mut Vm, s: Stack) -> i32 {
+    return s.int_part("max_stack_size") ?? stack_size_of(mut vm, s.id)
+}
+
+//@ org/bukkit/inventory/ItemStack.getMaxStackSize()I
+pub fn max_stack_size(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let s = try stack_of(vm, this)
+    return most_of(mut vm, s)
+}
+
+//@ org/bukkit/inventory/ItemStack.add()Lorg/bukkit/inventory/ItemStack;
+pub fn add_one(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try add(mut vm, this, 1)
+}
+
+//@ org/bukkit/inventory/ItemStack.add(I)Lorg/bukkit/inventory/ItemStack;
+pub fn add(vm: mut Vm, this: Ref, more: i32) -> Ref ! Thrown {
+    let s = try stack_of(vm, this)
+    let most = most_of(mut vm, s)
+    try set_amount(mut vm, this, (s.count + more).min(most))
+    return this
+}
+
+//@ org/bukkit/inventory/ItemStack.subtract()Lorg/bukkit/inventory/ItemStack;
+pub fn subtract_one(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try subtract(mut vm, this, 1)
+}
+
+//@ org/bukkit/inventory/ItemStack.subtract(I)Lorg/bukkit/inventory/ItemStack;
+pub fn subtract(vm: mut Vm, this: Ref, less: i32) -> Ref ! Thrown {
+    let s = try stack_of(vm, this)
+    try set_amount(mut vm, this, (s.count - less).max(0))
+    return this
+}
+
+// How worn it is.
+
+/// Sets how worn an item is. None at all is how it is of its own.
+pub fn put_damage(vm: mut Vm, s: mut Stack, damage: i32) {
+    if damage == 0 and durability_of(mut vm, s.id) > 0 {
+        s.reset("damage")
+    } else {
+        s.put("damage", Tag.Int(damage.max(0)))
+    }
+}
+
+//@ org/bukkit/inventory/ItemStack.getDurability()S
+pub fn get_durability(vm: Vm, this: Ref) -> i16 ! Thrown {
+    return i16.wrap((try stack_of(vm, this)).int_part("damage") ?? 0)
+}
+
+/// How worn it is, not how much is left, whatever the name says.
+//@ org/bukkit/inventory/ItemStack.setDurability(S)V
+pub fn set_durability(vm: mut Vm, this: Ref, durability: i16) ! Thrown {
+    var s = try stack_of(vm, this)
+    let most = s.int_part("max_damage") ?? durability_of(mut vm, s.id)
+    if s.is_empty() or most == 0 {
+        return
+    }
+    put_damage(mut vm, mut s, i32(durability).max(0).min(most))
+    try set_stack(mut vm, this, s)
+}
+
+// Comparing them.
+
+//@ org/bukkit/inventory/ItemStack.isSimilar(Lorg/bukkit/inventory/ItemStack;)Z
+pub fn is_similar(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if other == NULL {
+        return false
+    }
+    let a = try stack_of(vm, this)
+    let b = try stack_of(vm, other)
+    if a.is_empty() or b.is_empty() {
+        return a.is_empty() and b.is_empty()
+    }
+    return a.is_like(b)
+}
+
+//@ org/bukkit/inventory/ItemStack.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(other, ITEM_STACK) {
+        return false
+    }
+    return (try is_similar(vm, this, other)) and (try get_amount(vm, this)) == (try get_amount(vm, other))
+}
+
+//@ org/bukkit/inventory/ItemStack.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let s = try stack_of(vm, this)
+    if s.is_empty() {
+        return 0
+    }
+    let own_parts = if s.parts.is_empty() { 0 } else { tag_hash(Tag.Compound(s.parts.copy())) }
+    return ((31 + s.id.java_hash()) * 31 + s.count) * 31 + own_parts
+}
+
+// Enchantments. An enchanted book has its own in another component, which only its meta tells of.
+
+/// The levels in a component of enchantments, by each one's whole ID.
+pub fn levels_in(s: Stack, part: str) -> LinkedMap<String, Tag> {
+    return compound(s.part(part))
+}
+
+/// Gives an item other enchantments. None at all is how most are of their own.
+pub fn put_levels(s: mut Stack, part: str, levels: own LinkedMap<String, Tag>) {
+    if levels.is_empty() {
+        s.reset(part)
+    } else {
+        s.put(part, Tag.Compound(levels))
+    }
+}
+
+pub fn level_of(vm: mut Vm, s: Stack, part: str, enchantment: Ref) -> i32 ! Thrown {
+    try need(mut vm, enchantment, "Enchantment cannot be null")
+    let key = try enchantment_key(vm, enchantment)
+    let levels = levels_in(s, part)
+    let t = levels.find(key) else return 0
+    return i32.wrap(t.as_int() ?? 0)
+}
+
+/// A map from each `Enchantment` to its level.
+pub fn level_map(vm: mut Vm, s: Stack, part: str) -> Ref ! Thrown {
+    let out = new_table(mut vm, LINKED_HASH_MAP, true)
+    for (key, level) in levels_in(s, part) {
+        let enchantment = enchantment_ref(mut vm, key)
+        let boxed = box_int(mut vm, i32.wrap(level.as_int() ?? 0))
+        _ = try table_put(mut vm, out, enchantment, boxed)
+    }
+    return out
+}
+
+//@ org/bukkit/inventory/ItemStack.containsEnchantment(Lorg/bukkit/enchantments/Enchantment;)Z
+pub fn contains_enchantment(vm: mut Vm, this: Ref, enchantment: Ref) -> bool ! Thrown {
+    let s = try stack_of(vm, this)
+    return (try level_of(mut vm, s, "enchantments", enchantment)) > 0
+}
+
+//@ org/bukkit/inventory/ItemStack.getEnchantmentLevel(Lorg/bukkit/enchantments/Enchantment;)I
+pub fn enchantment_level(vm: mut Vm, this: Ref, enchantment: Ref) -> i32 ! Thrown {
+    let s = try stack_of(vm, this)
+    return try level_of(mut vm, s, "enchantments", enchantment)
+}
+
+//@ org/bukkit/inventory/ItemStack.getEnchantments()Ljava/util/Map;
+pub fn get_enchantments(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try stack_of(vm, this)
+    let levels = try level_map(mut vm, s, "enchantments")
+    return try unmodifiable_map(mut vm, levels)
+}
+
+//@ org/bukkit/inventory/ItemStack.addUnsafeEnchantment(Lorg/bukkit/enchantments/Enchantment;I)V
+pub fn add_unsafe_enchantment(vm: mut Vm, this: Ref, enchantment: Ref, level: i32) ! Thrown {
+    try need(mut vm, enchantment, "Enchantment cannot be null")
+    var s = try stack_of(vm, this)
+    if s.is_empty() {
+        return
+    }
+    let key = try enchantment_key(vm, enchantment)
+    var levels = levels_in(s, "enchantments")
+    // Minecraft has levels up to this one, and none for a level of 0.
+    if level <= 0 {
+        _ = levels.remove(key)
+    } else {
+        levels.insert(key, Tag.Int(level.min(255)))
+    }
+    put_levels(mut s, "enchantments", levels)
+    try set_stack(mut vm, this, s)
+}
+
+//@ org/bukkit/inventory/ItemStack.addEnchantment(Lorg/bukkit/enchantments/Enchantment;I)V
+pub fn add_enchantment(vm: mut Vm, this: Ref, enchantment: Ref, level: i32) ! Thrown {
+    try need(mut vm, enchantment, "Enchantment cannot be null")
+    try check_level(mut vm, enchantment, level)
+    let s = try stack_of(vm, this)
+    if not try fits(vm, enchantment, s.id) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Specified enchantment cannot be applied to this itemstack")
+    }
+    try add_unsafe_enchantment(mut vm, this, enchantment, level)
+}
+
+// The pairs in a map from enchantments to levels.
+fn pairs(vm: mut Vm, all: Ref) -> List<(Ref, i32)> ! Thrown {
+    try need(mut vm, all, "Enchantments cannot be null")
+    var out: List<(Ref, i32)> = []
+    let set = try (vm.hooks.entry_set)(mut vm, all)
+    for entry in try elements(mut vm, set) {
+        let key = try (vm.hooks.get_key)(mut vm, entry)
+        let value = try (vm.hooks.get_value)(mut vm, entry)
+        out.push((try vm.cast(key, ENCHANTMENT), try vm.get_i(value, 0)))
+    }
+    return out
+}
+
+//@ org/bukkit/inventory/ItemStack.addEnchantments(Ljava/util/Map;)V
+pub fn add_enchantments(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    for (enchantment, level) in try pairs(mut vm, all) {
+        try add_enchantment(mut vm, this, enchantment, level)
+    }
+}
+
+//@ org/bukkit/inventory/ItemStack.addUnsafeEnchantments(Ljava/util/Map;)V
+pub fn add_unsafe_enchantments(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    for (enchantment, level) in try pairs(mut vm, all) {
+        try add_unsafe_enchantment(mut vm, this, enchantment, level)
+    }
+}
+
+/// Gives the level it had.
+//@ org/bukkit/inventory/ItemStack.removeEnchantment(Lorg/bukkit/enchantments/Enchantment;)I
+pub fn remove_enchantment(vm: mut Vm, this: Ref, enchantment: Ref) -> i32 ! Thrown {
+    let had = try enchantment_level(mut vm, this, enchantment)
+    if had > 0 {
+        try add_unsafe_enchantment(mut vm, this, enchantment, 0)
+    }
+    return had
+}
+
+//@ org/bukkit/inventory/ItemStack.removeEnchantments()V
+pub fn remove_enchantments(vm: mut Vm, this: Ref) ! Thrown {
+    var s = try stack_of(vm, this)
+    s.reset("enchantments")
+    try set_stack(mut vm, this, s)
+}
+
+/// Whether an enchantment doesn't go with one of those in a component.
+pub fn conflicts_in(vm: mut Vm, s: Stack, part: str, enchantment: Ref) -> bool ! Thrown {
+    try need(mut vm, enchantment, "Enchantment cannot be null")
+    for (key, _) in levels_in(s, part) {
+        let there = enchantment_ref(mut vm, key)
+        if there != enchantment and try conflict(mut vm, there, enchantment) {
+            return true
+        }
+    }
+    return false
+}
+
+// Lore, on the item itself as Paper has it.
+
+/// The lines of an item's lore, or `none` for no lore.
+pub fn lore_lines(s: Stack) -> List<Tag>? {
+    let lines = listed_tags(s.part("lore"))
+    return if lines.is_empty() { none } else { some(lines) }
+}
+
+pub fn lore_texts(vm: mut Vm, s: Stack) -> Ref {
+    let lines = lore_lines(s) else return NULL
+    var out: List<Ref> = []
+    for line in lines {
+        let text = vm.new_text(tag_text(line))
+        out.push(text)
+    }
+    return vm.new_list(out)
+}
+
+pub fn lore_components(vm: mut Vm, s: Stack) -> Ref {
+    let lines = lore_lines(s) else return NULL
+    var out: List<Ref> = []
+    for line in lines {
+        let made = tag_component(mut vm, some(line.copy()))
+        out.push(made)
+    }
+    return vm.new_list(out)
+}
+
+/// Gives an item lore from a list of texts, or takes it away for null and for no lines.
+pub fn put_lore_texts(vm: mut Vm, s: mut Stack, given: Ref) ! Thrown {
+    var lines: List<Tag> = []
+    if given != NULL {
+        for line in try elements(mut vm, given) {
+            var text = line
+            if line == NULL {
+                text = vm.new_text("")
+            }
+            // What isn't text shows as text all the same.
+            if not vm.is_a(text, STRING) {
+                let shown = try text_of(mut vm, text)
+                text = vm.new_text(shown)
+            }
+            lines.push((try text_tag(mut vm, text)) ?? Tag.String(""))
+        }
+    }
+    put_lines(mut s, lines)
+}
+
+/// Gives an item lore from a list of components.
+pub fn put_lore_components(vm: mut Vm, s: mut Stack, given: Ref) ! Thrown {
+    var lines: List<Tag> = []
+    if given != NULL {
+        for line in try elements(mut vm, given) {
+            lines.push((try component_tag(vm, line)) ?? Tag.String(""))
+        }
+    }
+    put_lines(mut s, lines)
+}
+
+fn put_lines(s: mut Stack, lines: own List<Tag>) {
+    if lines.is_empty() {
+        s.reset("lore")
+    } else {
+        s.put("lore", Tag.List(lines))
+    }
+}
+
+//@ org/bukkit/inventory/ItemStack.getLore()Ljava/util/List;
+pub fn get_lore(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try stack_of(vm, this)
+    return lore_texts(mut vm, s)
+}
+
+//@ org/bukkit/inventory/ItemStack.lore()Ljava/util/List;
+pub fn lore(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try stack_of(vm, this)
+    return lore_components(mut vm, s)
+}
+
+//@ org/bukkit/inventory/ItemStack.setLore(Ljava/util/List;)V
+pub fn set_lore(vm: mut Vm, this: Ref, lines: Ref) ! Thrown {
+    var s = try stack_of(vm, this)
+    try put_lore_texts(mut vm, mut s, lines)
+    try set_stack(mut vm, this, s)
+}
+
+//@ org/bukkit/inventory/ItemStack.lore(Ljava/util/List;)V
+pub fn set_lore_components(vm: mut Vm, this: Ref, lines: Ref) ! Thrown {
+    var s = try stack_of(vm, this)
+    try put_lore_components(mut vm, mut s, lines)
+    try set_stack(mut vm, this, s)
+}
+
+// Flags, which are the parts of the tooltip that are hidden.
+
+/// The components a flag hides.
+fn hidden_by(flag_name: String) -> List<str> {
+    return match flag_name {
+        "HIDE_ENCHANTS" => ["enchantments"],
+        "HIDE_ATTRIBUTES" => ["attribute_modifiers"],
+        "HIDE_UNBREAKABLE" => ["unbreakable"],
+        "HIDE_DESTROYS" => ["can_break"],
+        "HIDE_PLACED_ON" => ["can_place_on"],
+        "HIDE_DYE" => ["dyed_color"],
+        "HIDE_ARMOR_TRIM" => ["trim"],
+        "HIDE_STORED_ENCHANTS" => ["stored_enchantments"],
+        _ => ["banner_patterns", "bees", "block_entity_data", "block_state", "bundle_contents", "charged_projectiles", "container", "container_loot", "firework_explosion", "fireworks", "instrument", "map_id", "painting/variant", "pot_decorations", "potion_contents", "tropical_fish/pattern", "written_book_content"],
+    }
+}
+
+fn hidden_parts(s: Stack) -> List<String> {
+    var out: List<String> = []
+    for t in listed_tags(child_tag(s, "tooltip_display", "hidden_components")) {
+        out.push((t.as_str() ?? "").trim_prefix("minecraft:").copy())
+    }
+    return out
+}
+
+fn child_tag(s: Stack, part: str, name: str) -> Tag? {
+    let m = compound(s.part(part))
+    let t = m.find(name) else return none
+    return some(t.copy())
+}
+
+/// Whether an item hides everything a flag is for.
+pub fn has_flag(s: Stack, flag_name: String) -> bool {
+    let hidden = hidden_parts(s)
+    return hidden_by(flag_name).all(|n| hidden.any(|h| h == n))
+}
+
+/// Hides what a flag is for, or shows it again.
+pub fn put_flag(s: mut Stack, flag_name: String, hide: bool) {
+    var hidden = hidden_parts(s)
+    for name in hidden_by(flag_name) {
+        if hide {
+            if not hidden.any(|h| h == name) {
+                hidden.push(String(name))
+            }
+        } else {
+            hidden.retain(|h| h != name)
+        }
+    }
+    var m = compound(s.part("tooltip_display"))
+    if hidden.is_empty() {
+        _ = m.remove("hidden_components")
+    } else {
+        m.insert("hidden_components", Tag.List(hidden.map(|h| Tag.String("minecraft:{h}"))))
+    }
+    put_tooltip(mut s, m)
+}
+
+fn put_tooltip(s: mut Stack, m: own LinkedMap<String, Tag>) {
+    if m.is_empty() {
+        s.reset("tooltip_display")
+    } else {
+        s.put("tooltip_display", Tag.Compound(m))
+    }
+}
+
+/// Whether an item shows no tooltip at all.
+pub fn hides_tooltip(s: Stack) -> bool {
+    return is_set(compound(s.part("tooltip_display")), "hide_tooltip", false)
+}
+
+pub fn put_hides_tooltip(s: mut Stack, hide: bool) {
+    var m = compound(s.part("tooltip_display"))
+    if hide {
+        m.insert("hide_tooltip", flag(true))
+    } else {
+        _ = m.remove("hide_tooltip")
+    }
+    put_tooltip(mut s, m)
+}
+
+/// Hides or shows what each flag in an array is for.
+pub fn put_flags(vm: Vm, s: mut Stack, flags: Ref, hide: bool) ! Thrown {
+    for i in 0..try vm.array_length(flags) {
+        let f = try vm.load_r(flags, i)
+        put_flag(mut s, try constant_name(vm, f), hide)
+    }
+}
+
+/// A set of the flags an item has.
+pub fn flag_set(vm: mut Vm, s: Stack) -> Ref ! Thrown {
+    let out = new_table(mut vm, HASH_SET, true)
+    for name in ["HIDE_ENCHANTS", "HIDE_ATTRIBUTES", "HIDE_UNBREAKABLE", "HIDE_DESTROYS", "HIDE_PLACED_ON", "HIDE_ADDITIONAL_TOOLTIP", "HIDE_DYE", "HIDE_ARMOR_TRIM", "HIDE_STORED_ENCHANTS"] {
+        if has_flag(s, name) {
+            let f = known(mut vm, ITEM_FLAG, name)
+            _ = try table_put(mut vm, out, f, NULL)
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/inventory/ItemStack.addItemFlags([Lorg/bukkit/inventory/ItemFlag;)V
+pub fn add_flags(vm: mut Vm, this: Ref, flags: Ref) ! Thrown {
+    var s = try stack_of(vm, this)
+    try put_flags(vm, mut s, flags, true)
+    try set_stack(mut vm, this, s)
+}
+
+//@ org/bukkit/inventory/ItemStack.removeItemFlags([Lorg/bukkit/inventory/ItemFlag;)V
+pub fn remove_flags(vm: mut Vm, this: Ref, flags: Ref) ! Thrown {
+    var s = try stack_of(vm, this)
+    try put_flags(vm, mut s, flags, false)
+    try set_stack(mut vm, this, s)
+}
+
+//@ org/bukkit/inventory/ItemStack.getItemFlags()Ljava/util/Set;
+pub fn get_flags(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try stack_of(vm, this)
+    let all = try flag_set(mut vm, s)
+    return try unmodifiable_set(mut vm, all)
+}
+
+//@ org/bukkit/inventory/ItemStack.hasItemFlag(Lorg/bukkit/inventory/ItemFlag;)Z
+pub fn has_item_flag(vm: Vm, this: Ref, which: Ref) -> bool ! Thrown {
+    return has_flag(try stack_of(vm, this), try constant_name(vm, which))
+}
+
+// Its name.
+
+/// An item's rarity as Minecraft has it. An enchantment makes a common one rarer.
+pub fn rarity_name(s: Stack) -> String {
+    let own_one = s.text_part("rarity") ?? rarity_of(s.id)
+    if not s.has("enchantments") {
+        return own_one
+    }
+    return match own_one {
+        "common" | "uncommon" => "rare",
+        "rare" => "epic",
+        _ => own_one,
+    }
+}
+
+fn rarity_color(name: String) -> str {
+    return match name {
+        "uncommon" => "yellow",
+        "rare" => "aqua",
+        "epic" => "light_purple",
+        _ => "white",
+    }
+}
+
+//@ org/bukkit/inventory/ItemStack.getRarity()Lorg/bukkit/inventory/ItemRarity;
+pub fn get_rarity(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = rarity_name(try stack_of(vm, this)).to_upper_root()
+    return find_constant(mut vm, ITEM_RARITY, name)
+}
+
+fn object(pairs_in: own List<(str, Json)>) -> Json {
+    var m = LinkedMap<String, Json>()
+    for (key, value) in pairs_in {
+        m.insert(String(key), value.copy())
+    }
+    return Json.Object(m)
+}
+
+fn as_json(t: Tag) -> Json {
+    let text = tag_json(t) ?? "\"\""
+    return if let ok(j) = parse(text) { j } else { Json.Str("") }
+}
+
+/// The name a client shows for an item, without its rarity's colour.
+pub fn shown_name(vm: mut Vm, s: Stack) -> Json {
+    if let own_name = s.part("custom_name") {
+        return object([("italic", Json.Bool(true)), ("text", Json.Str("")), ("extra", Json.Array([as_json(own_name)]))])
+    }
+    if let named = s.part("item_name") {
+        return as_json(named)
+    }
+    let key = if let String(kind) = child_tag(s, "potion_contents", "potion") ?? Tag.End {
+        "item.minecraft.{s.id.trim_prefix("minecraft:")}.effect.{plain_potion(kind)}"
+    } else {
+        item_name_key(mut vm, s.id)
+    }
+    return object([("translate", Json.Str(key))])
+}
+
+// A stronger or a longer potion has the name of the usual one.
+fn plain_potion(kind: String) -> String {
+    return kind.trim_prefix("minecraft:").trim_prefix("long_").trim_prefix("strong_").copy()
+}
+
+//@ org/bukkit/inventory/ItemStack.effectiveName()Lnet/kyori/adventure/text/Component;
+pub fn effective_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try stack_of(vm, this)
+    let color = rarity_color(rarity_name(s))
+    let name = shown_name(mut vm, s)
+    let whole = object([("text", Json.Str("")), ("extra", Json.Array([name])), ("color", Json.Str(String(color)))])
+    return component(mut vm, some("{whole}"))
+}
+
+/// The name in brackets as chat has it, with the item in its hover.
+//@ org/bukkit/inventory/ItemStack.displayName()Lnet/kyori/adventure/text/Component;
+pub fn display_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try stack_of(vm, this)
+    let name = shown_name(mut vm, s)
+    let inner = object([("text", Json.Str("")), ("extra", Json.Array([name]))])
+    var pairs_out: List<(str, Json)> = [("translate", Json.Str("chat.square_brackets")), ("with", Json.Array([inner]))]
+    if not s.is_empty() {
+        pairs_out.push(("color", Json.Str(String(rarity_color(rarity_name(s))))))
+        var hover = LinkedMap<String, Json>()
+        hover.insert("action", Json.Str("show_item"))
+        hover.insert("id", Json.Str(s.id.copy()))
+        if s.count != 1 {
+            hover.insert("count", Json.Int(i64(s.count)))
+        }
+        if not s.parts.is_empty() {
+            hover.insert("components", as_json(Tag.Compound(s.parts.copy())))
+        }
+        pairs_out.push(("hover_event", Json.Object(hover)))
+    }
+    return component(mut vm, some("{object(pairs_out)}"))
+}
+
+//@ org/bukkit/inventory/ItemStack.translationKey()Ljava/lang/String;
+//@ org/bukkit/inventory/ItemStack.getTranslationKey()Ljava/lang/String;
+pub fn translation_key(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try stack_of(vm, this)
+    let key = if let String(kind) = child_tag(s, "potion_contents", "potion") ?? Tag.End {
+        "item.minecraft.{s.id.trim_prefix("minecraft:")}.effect.{plain_potion(kind)}"
+    } else {
+        item_name_key(mut vm, s.id)
+    }
+    return vm.new_text(key)
+}
+
+/// The entries of a table that a `Map` parameter is, for callers that have one of the library's.
+pub fn map_pairs(vm: mut Vm, map: Ref) -> List<(Ref, Ref)> ! Thrown {
+    if let Table(_) = vm.objects[map.page()].value[map.slot()].data {
+        return try table_entries(vm, map)
+    }
+    var out: List<(Ref, Ref)> = []
+    let set = try (vm.hooks.entry_set)(mut vm, map)
+    for entry in try elements(mut vm, set) {
+        let key = try (vm.hooks.get_key)(mut vm, entry)
+        let value = try (vm.hooks.get_value)(mut vm, entry)
+        out.push((key, value))
+    }
+    return out
+}
+
+/// The items in a component that's a list of them.
+pub fn items_part(s: Stack, part: str) -> List<Stack> {
+    return listed_tags(s.part(part)).map(|t| Stack.from_nbt(t))
+}
+
+/// What a component that's a compound says at `name`.
+pub fn sub_part(s: Stack, part: str, name: str) -> Tag? {
+    return child_tag(s, part, name)
+}
+
+/// `child` for a component.
+pub fn part_child(s: Stack, part: str, name: str) -> LinkedMap<String, Tag> {
+    return child(compound(s.part(part)), name)
+}
