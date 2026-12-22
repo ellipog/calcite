@@ -49,7 +49,7 @@ import server.contain.{Budget, ContainTest, Site, contained_report}
 import server.crash.{Category, ContainedReport, ContainedTarget, CrashReport, ReportKind, chunk_file, sanitize_name}
 import server.i18n.{Locale, ParkEvent, ParkFailure, ParkLine}
 import server.log.{Entry, Look}
-import server.threads.{MAX_IO_WORKERS, MAX_IO_WORKERS_BULK, here}
+import server.threads.{here, readers_at_once, savers_at_once}
 import std.c.{CLibrary}
 import std.env.{os}
 import std.net.{Waker}
@@ -8191,7 +8191,7 @@ impl GenOut {
             s.to_io.send(Ask.Whole(ChunkPos { x: x, z: z }))
             progressed = true
         }
-        if s.to_tasks == none and s.made == none and sched.ready() > 0 {
+        if s.to_tasks == none and s.made == none and sched.needs_worker() {
             ensure_made(mut s)
         }
         if let t = s.to_tasks.take() {
@@ -10684,9 +10684,7 @@ impl ChunkJobs {
             self.start_gen()
         }
         self.drain_io_depth()
-        let io_limit = if self.bulk { 4usize } else { MAX_IO_WORKERS.min(2usize) }
-        let reader_cap = self.most.min(io_limit)
-        if self.started == 0 or (self.reads_out >= self.started * 4 and self.started < reader_cap) {
+        if self.started == 0 or (self.reads_out >= self.started * 4 and self.started < readers_at_once(self.most, self.bulk)) {
             self.add_worker()
         }
         self.flush_pending_gen_time()
@@ -10700,9 +10698,7 @@ impl ChunkJobs {
         self.start()
         self.start_gen()
         self.drain_io_depth()
-        let io_limit = if self.bulk { 4usize } else { MAX_IO_WORKERS.min(2usize) }
-        let reader_cap = self.most.min(io_limit)
-        if self.started == 0 or (self.reads_out >= self.started * 4 and self.started < reader_cap) {
+        if self.started == 0 or (self.reads_out >= self.started * 4 and self.started < readers_at_once(self.most, self.bulk)) {
             self.add_worker()
         }
         var reply = Receiver<Proto>()
@@ -10737,9 +10733,7 @@ impl ChunkJobs {
         self.start()
         self.start_gen()
         self.drain_io_depth()
-        let io_limit = if self.bulk { 4usize } else { MAX_IO_WORKERS.min(2usize) }
-        let reader_cap = self.most.min(io_limit)
-        if self.started == 0 or (self.reads_out >= self.started * 4 and self.started < reader_cap) {
+        if self.started == 0 or (self.reads_out >= self.started * 4 and self.started < readers_at_once(self.most, self.bulk)) {
             self.add_worker()
         }
         var seq: u64 = 0
@@ -10761,12 +10755,7 @@ impl ChunkJobs {
         self.drain_io_depth()
         self.saves_sent += 1
         let in_flight_saves = self.encoding_out
-        let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else if self.save_pressured_flag { 2usize } else { 1usize }
-        let saver_cap = if self.bulk {
-            (self.most / 2).max(1usize).min(4usize)
-        } else {
-            self.most.min(io_limit)
-        }
+        let saver_cap = savers_at_once(self.most, self.bulk, self.save_pressured_flag)
         let spawn_threshold = if self.bulk { self.savers * 32 } else { self.savers * 12 }
         if self.savers < saver_cap and (self.savers == 0 or in_flight_saves >= spawn_threshold or self.save_pressured_flag) {
             let tables = self.ensure_save_tables()
@@ -10876,6 +10865,18 @@ impl ChunkJobs {
                 self.add_saver(tables.copy())
             }
             self.notify_gen_saver_count()
+        }
+    }
+
+    /// For a test: tells the generator whether a big backlog waits to be saved, as the IO thread
+    /// tells it.
+    pub fn press_saves_for_test(mut self, pressed: bool) {
+        self.start()
+        self.start_gen()
+        if let held = self.to_gen.take() {
+            var g = held
+            g.send(GenIn.SavePressure(pressed))
+            self.to_gen = some(g)
         }
     }
 

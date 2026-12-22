@@ -608,7 +608,7 @@ Indica si un chunk de cualquier mundo cargado está cargado, de modo que se pued
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.19 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 279 | 1.20 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -628,7 +628,7 @@ Carga un chunk antes de volver, y lo genera si no existe, para poder leer sus bl
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 290 | 1.19 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 291 | 1.20 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -648,7 +648,7 @@ El UUID propio de un mundo, el mismo tras un reinicio: el que Bukkit dejó en `u
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.19 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 295 | 1.20 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -666,7 +666,7 @@ Reproduce un sonido para todos los jugadores que estén lo bastante cerca para o
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 297 | 1.19 | region, server | ninguna | `core` | independiente de la versión del protocolo |
+| 298 | 1.20 | region, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);

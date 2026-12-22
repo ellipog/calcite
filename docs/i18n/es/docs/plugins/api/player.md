@@ -1163,7 +1163,7 @@ Indica si un jugador ya ha estado en este servidor, conectado o no: tiene datos 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.19 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 282 | 1.20 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ El nivel de operador de un jugador, esté conectado o no.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 295 | 1.19 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 296 | 1.20 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1199,7 +1199,7 @@ Reproduce un sonido para un jugador, con el nombre que usa `/playsound`, así qu
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.19 | region, server | ninguna | `core` | independiente de la versión del protocolo |
+| 297 | 1.20 | region, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);

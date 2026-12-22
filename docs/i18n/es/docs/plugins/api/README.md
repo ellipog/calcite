@@ -7,7 +7,7 @@ description: La ABI de plugins calcite_v1, generada a partir de su única defini
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Versión 1.19, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versión 1.20, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la tabla del host que reciben en `calcite_v1_bind`; los de WASM importan las mismas funciones del módulo `calcite_v1`. Los argumentos son valores simples de C y WASM: enteros, flotantes, identificadores de 64 bits, un token de contexto y pares de puntero y longitud en la memoria del propio plugin.
 
@@ -97,7 +97,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | `worldgen` | 3 | `WorldgenCtx` | Un hilo de chunks: una etapa de generación o una llamada de almacenamiento. No tiene estado y deriva la semilla de la del mundo, el plugin, el chunk y la etapa, así que las llamadas pueden ejecutarse en cualquier orden y en paralelo. |
 | `net` | 4 | `NetCtx` | Procesamiento de red de una conexión: consultas de estado, inicio de sesión, configuración, paquetes sin procesar y cargas personalizadas, antes o fuera del tick de región. |
 | `storage` | 5 | `StorageCtx` | Hilo de almacenamiento de una instancia de proveedor fijada al mundo. Su identificador de almacén no es válido en otras llamadas. |
-| `server` | 6 | `ServerCtx` | Todo el servidor, en un solo hilo mientras no se procesa ninguna región: cada evento, comando, tarea, mensaje y resultado asíncrono de un plugin con `whole_world`, en lugar del ámbito de región o global. Cualquier jugador conectado, bloque y entidad, de cualquier región y mundo, cuenta como si estuviera en esta región. Los cambios de una llamada se ven en sus lecturas posteriores y se aplican cuando vuelve, si termina bien. La carga, la descarga, los proveedores y los servicios conservan sus ámbitos habituales. Desde 1.19. |
+| `server` | 6 | `ServerCtx` | Todo el servidor, en un solo hilo mientras no se procesa ninguna región: cada evento, comando, tarea, mensaje y resultado asíncrono de un plugin con `whole_world`, en lugar del ámbito de región o global. Cualquier jugador conectado, bloque y entidad, de cualquier región y mundo, cuenta como si estuviera en esta región. Los cambios de una llamada se ven en sus lecturas posteriores y se aplican cuando vuelve, si termina bien. La carga, la descarga, los proveedores y los servicios conservan sus ámbitos habituales. Desde 1.20. |
 
 ## Tokens de contexto {#context-tokens}
 
@@ -144,7 +144,7 @@ Un identificador es un `u64`: el índice del slot en los bits 0 a 31, su generac
 | `plugin_events` | 10 | 1.0 | Eventos que un plugin define y dispara y a los que se suscriben otros. Están disponibles para plugins nativos y WebAssembly, no para los de otros entornos de ejecución. |
 | `management_rpc` | 11 | 1.0 | Métodos que un plugin añade a la API JSON-RPC del servidor de administración. |
 | `resource_packs` | 12 | 1.8 | Paquetes de recursos que un plugin publica con el servidor en marcha y que los jugadores descargan desde el propio puerto del servidor o desde la dirección del operador. |
-| `data_folder` | 13 | 1.19 | Una carpeta de `plugins/` que un plugin lee y escribe al momento, como la que tenía cuando era un plugin de Java. |
+| `data_folder` | 13 | 1.20 | Una carpeta de `plugins/` que un plugin lee y escribe al momento, como la que tenía cuando era un plugin de Java. |
 
 ## Capacidades {#capabilities}
 
@@ -192,7 +192,7 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | --- | --- |
 | `events` | `event_subscribe`, `event_lookup` |
 | `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `chunk_load` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |

@@ -608,7 +608,7 @@ Informa se um chunk de qualquer mundo carregado está carregado, para que seus b
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.19 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
+| 279 | 1.20 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -628,7 +628,7 @@ Carrega um chunk antes de retornar, e o gera se ele não existir, para que os bl
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 290 | 1.19 | server | `world_write` | `core` | independente da versão do protocolo |
+| 291 | 1.20 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -648,7 +648,7 @@ O UUID próprio de um mundo, o mesmo depois de reiniciar: o que o Bukkit deixou 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.19 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
+| 295 | 1.20 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -666,7 +666,7 @@ Toca um som para todos os jogadores perto o bastante para ouvi-lo, com o mesmo t
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 297 | 1.19 | region, server | nenhuma | `core` | independente da versão do protocolo |
+| 298 | 1.20 | region, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);

@@ -342,7 +342,7 @@ Världen en entitet är i. Fungerar även för en spelares entitet.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.19 | region, server | ingen | `core` | versionstålig |
+| 280 | 1.20 | region, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
@@ -360,7 +360,7 @@ En inläst entitet i valfri värld, efter dess UUID. En spelares UUID ger spelar
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.19 | server | ingen | `core` | versionstålig |
+| 281 | 1.20 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);

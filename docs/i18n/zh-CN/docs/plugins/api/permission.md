@@ -72,7 +72,7 @@ int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* pr
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 298 | 1.19 | region, global, server | 无 | `core` | 不绑定协议版本 |
+| 299 | 1.20 | region, global, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
