@@ -90,7 +90,7 @@ Bara en autentiserad lokal brygga utan Java-chattsession kan skicka icke-tom lit
 
 En `"permissions"`-leverantör besvarar varje `permission_check`, från pluginer och från vanillas kommandon. Åtgärd 0, `check`, får spelarens handtag som en little-endian `u64` och sedan noden i UTF-8. Den returnerar en byte: 1 beviljad, 0 nekad, 2 ingen åsikt, så att nodens standardvärde gäller.
 
-Under en kontroll får leverantören bara läsa spelaren som kontrolleras: `player_location` och `player_game_mode` svarar för den spelaren, och andra spelares handtag är `stale_handle`. Ett kontrollresultat cachas i regionen resten av ticken. Om leverantören har använt 90 % av sin tickbudget, eller om kontrollen misslyckas, nekas noden i stället för att följa standardvärdet.
+Under en kontroll får leverantören bara läsa spelaren som kontrolleras: `player_location` och `player_game_mode` svarar för den spelaren, och andra spelares handtag är `stale_handle`. Ett kontrollresultat cachas i regionen resten av ticken. Om leverantören har använt 90 % av sin tickbudget, eller om kontrollen misslyckas, nekas noden i stället för att följa standardvärdet. När en leverantör inaktiveras för sina krascher går noderna inte tillbaka till sina standardvärden: bara operatörer på nivå 4 har dem, tills en annan plugin tar över behörigheterna eller servern startas om. Ingen får en nod med standardvärdet `nobody`. Med `plugin-permission-fallback=true` i `calcite.properties` gäller standardvärdena i stället.
 
 ## Mobb-AI {#mob-ai}
 

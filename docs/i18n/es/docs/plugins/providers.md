@@ -90,7 +90,7 @@ Solo un puente local autenticado sin sesión de chat de Java puede enviar texto 
 
 Un proveedor `"permissions"` responde a cada `permission_check`, tanto de los plugins como de los comandos de vanilla. La op 0, `check`, recibe el handle del jugador como un `u64` little-endian y después el nodo en UTF-8. Devuelve un byte: 1 concedido, 0 denegado, 2 sin opinión, de modo que se aplica el valor predeterminado del nodo.
 
-Durante una comprobación, el proveedor solo puede leer al jugador que se comprueba: `player_location` y `player_game_mode` responden para ese jugador, y los handles de otros jugadores dan `stale_handle`. El resultado de una comprobación se guarda en caché en la región durante el resto del tick. Si el proveedor ya ha gastado el 90 % de su presupuesto del tick, o si su comprobación falla, el nodo se deniega en lugar de usar su valor predeterminado.
+Durante una comprobación, el proveedor solo puede leer al jugador que se comprueba: `player_location` y `player_game_mode` responden para ese jugador, y los handles de otros jugadores dan `stale_handle`. El resultado de una comprobación se guarda en caché en la región durante el resto del tick. Si el proveedor ya ha gastado el 90 % de su presupuesto del tick, o si su comprobación falla, el nodo se deniega en lugar de usar su valor predeterminado. Cuando un proveedor se desactiva por sus fallos, los nodos no vuelven a sus valores predeterminados: solo los tienen los operadores de nivel 4, hasta que otro plugin se encargue de los permisos o se reinicie el servidor. Nadie obtiene un nodo cuyo valor predeterminado es `nobody`. Con `plugin-permission-fallback=true` en `calcite.properties` se usan los valores predeterminados.
 
 ## IA de mobs {#mob-ai}
 

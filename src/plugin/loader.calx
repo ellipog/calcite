@@ -174,6 +174,9 @@ pub struct Settings {
     /// `plugin-fault-limit` and `plugin-fault-window-seconds`.
     pub fault_limit: i32 = 5
     pub fault_window_seconds: i32 = 60
+    /// `plugin-permission-fallback`: whether permission nodes go by their defaults once the plugin
+    /// that decides them is disabled for its faults, not to operators of level 4 alone.
+    pub permission_fallback: bool = false
     /// The `calx` that builds source plugins.
     pub calx: String = "calx"
     /// The features this host provides, one bit each.
@@ -399,6 +402,9 @@ pub enum Notice {
     MoreFaults(String, u64)
     /// A protection handler was disabled. Its checks now refuse every break.
     MiningBlocked(String)
+    /// The plugin that decided permissions was disabled: its ID, and whether nodes go by their
+    /// defaults, not to operators of level 4 alone (CAL-2799).
+    PermissionsLost(String, bool)
     /// Deferred work ran after the server started listening: its name and microseconds.
     Deferred(String, u64)
     /// A plugin replaced a packet a client sent with bytes that don't read as one, and the
@@ -6055,9 +6061,11 @@ impl PluginHost {
                 }
             }
         }
-        if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
+        let decided = self.bindings.permissions == some(u32.wrap(i))
+        if decided { self.drop_permissions() }
         let id = self.plugins[i].manifest.id.copy()
         self.drop_services(id)
+        if decided { self.lose_permissions(id) }
         self.plugins[i].enabled = false
         let epoch = self.plugins[i].reload_epoch
         self.discard_mining(i, epoch)
@@ -6429,7 +6437,7 @@ impl PluginHost {
     fn select_permissions(mut self) {
         var claims = List<usize>()
         for i in 0..self.plugins.len() {
-            if self.plugins[i].permission_priority != none { claims.push(i) }
+            if self.plugins[i].enabled and self.plugins[i].permission_priority != none { claims.push(i) }
         }
         if claims.is_empty() { return }
         var winner = claims[0]
@@ -6452,6 +6460,7 @@ impl PluginHost {
             err(_) => self.notices.push(Notice.InvalidPermissionOverride),
         }
         self.bindings.permissions = some(u32.wrap(winner))
+        if let s = mut self.services { s.value.permissions.lose_provider(false) }
         self.permissions_changed()
         if claims.len() > 1 {
             var others = List<String>()
@@ -6468,6 +6477,17 @@ impl PluginHost {
         self.permission_conflict = none
         self.bindings.permissions = none
         self.permissions_changed()
+    }
+
+    // What `id` denied is unknown once it's disabled, so by default no one gets through for its
+    // being gone but operators of level 4, who can see to it (CAL-2799). It's told of where some
+    // plugin's node is open to more than them.
+    fn lose_permissions(mut self, id: String) {
+        let s = mut self.services else return
+        if not self.settings.permission_fallback { s.value.permissions.lose_provider(true) }
+        if s.value.permissions.any_open() {
+            self.notices.push(Notice.PermissionsLost(id.copy(), self.settings.permission_fallback))
+        }
     }
 
     fn permissions_changed(mut self) {
