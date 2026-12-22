@@ -1,0 +1,1958 @@
+module jrt.buffers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chars.{char_array, from_units, give as give_text, sequence, units_of as sequence_units}
+import jrt.charsets.{Coding, coding, decode_as, encode, encode_as, units_of}
+import jrt.classes.{BUFFER, BUFFER_OVERFLOW_EXCEPTION, BUFFER_UNDERFLOW_EXCEPTION, BYTE_ARRAY, BYTE_BUFFER, BYTE_ORDER, CHARSET_DECODER, CHARSET_ENCODER, CHAR_ARRAY, CHAR_BUFFER, CODER_RESULT, CODING_ERROR_ACTION, DIRECT_BYTE_BUFFER, DOUBLE_ARRAY, DOUBLE_BUFFER, FLOAT_ARRAY, FLOAT_BUFFER, HEAP_BYTE_BUFFER, HEAP_CHAR_BUFFER, HEAP_DOUBLE_BUFFER, HEAP_FLOAT_BUFFER, HEAP_INT_BUFFER, HEAP_LONG_BUFFER, HEAP_SHORT_BUFFER, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, INT_ARRAY, INT_BUFFER, INVALID_MARK_EXCEPTION, ISO_8859_1, LONG_ARRAY, LONG_BUFFER, MALFORMED_INPUT_EXCEPTION, READ_ONLY_BUFFER_EXCEPTION, SHORT_ARRAY, SHORT_BUFFER, UNMAPPABLE_CHARACTER_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION, US_ASCII}
+import jrt.data.{Data}
+import jrt.vm.{Vm}
+
+// `java.nio`'s buffers and the encoders and decoders that work on them.
+//
+// Every buffer is a part of an array: a `wrap`, a `slice` and a view such as `asIntBuffer` have the same one,
+// so a change in one shows in the others. A view's array is the bytes, and the others' has their own kind.
+// A value goes through here as the 64 bits it has in an object's numbers.
+
+const ARRAY: usize = 0
+const OFFSET: usize = 0
+const CAPACITY: usize = 1
+const LIMIT: usize = 2
+const POSITION: usize = 3
+const MARK: usize = 4
+const FLAGS: usize = 5
+
+const READ_ONLY: i32 = 1
+const LITTLE: i32 = 2
+const DIRECT: i32 = 4
+
+fn bare(vm: mut Vm, class: i32) -> Thrown {
+    return Thrown.Ex(vm.new_object(class))
+}
+
+fn illegal(vm: mut Vm, why: String) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, why)
+}
+
+// How many bytes one of its values takes.
+fn size_of(vm: Vm, this: Ref) -> i32 {
+    return if vm.is_a(this, BYTE_BUFFER) {
+        1
+    } else if vm.is_a(this, CHAR_BUFFER) or vm.is_a(this, SHORT_BUFFER) {
+        2
+    } else if vm.is_a(this, INT_BUFFER) or vm.class_at(this) == HEAP_FLOAT_BUFFER {
+        4
+    } else {
+        8
+    }
+}
+
+fn new_buffer(vm: mut Vm, class: i32, array: Ref, offset: i32, room: i32, flags: i32) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_r(o, ARRAY, array)
+    vm.put_i(o, OFFSET, offset)
+    vm.put_i(o, CAPACITY, room)
+    vm.put_i(o, LIMIT, room)
+    vm.put_i(o, MARK, -1)
+    vm.put_i(o, FLAGS, flags)
+    return o
+}
+
+// The bits of `size` bytes, from the place `at` in an array of them.
+fn load_bytes(vm: Vm, array: Ref, at: i32, size: i32, little: bool) -> i64 {
+    var v: u64 = 0
+    if let Bytes(xs) = vm.objects[array.page()].value[array.slot()].data {
+        for k in 0..size {
+            let i = if little { at + size - 1 - k } else { at + k }
+            v = v << 8 | u64(u8.wrap(xs[usize.wrap(i)]))
+        }
+    }
+    return match size {
+        1 => i64(i8.wrap(v)),
+        2 => i64(i16.wrap(v)),
+        4 => i64(i32.wrap(v)),
+        _ => i64.wrap(v),
+    }
+}
+
+fn store_bytes(vm: mut Vm, array: Ref, at: i32, size: i32, little: bool, v: i64) {
+    if let Bytes(xs) = mut vm.objects[array.page()].value[array.slot()].data {
+        for k in 0..size {
+            let i = if little { at + k } else { at + size - 1 - k }
+            xs[usize.wrap(i)] = i8.wrap(v >> (k * 8))
+        }
+    }
+}
+
+// The value at `i`, which its callers have checked.
+fn load(vm: Vm, this: Ref, i: i32) -> i64 {
+    let array = vm.peek_r(this, ARRAY)
+    let offset = vm.peek_i(this, OFFSET)
+    let at = usize.wrap(offset + i)
+    return match vm.objects[array.page()].value[array.slot()].data {
+        Bytes(xs) => {
+            let size = size_of(vm, this)
+            if size == 1 {
+                i64(xs[at])
+            } else {
+                let v = load_bytes(vm, array, offset + i * size, size, vm.peek_i(this, FLAGS) & LITTLE != 0)
+                // A char and a float's bits have no sign.
+                if vm.is_a(this, CHAR_BUFFER) { v & 0xFFFF } else if vm.class_at(this) == HEAP_FLOAT_BUFFER { v & 0xFFFFFFFF } else { v }
+            }
+        },
+        Chars(xs) => i64(xs[at]),
+        Shorts(xs) => i64(xs[at]),
+        Ints(xs) => i64(xs[at]),
+        Longs(xs) => xs[at],
+        Floats(xs) => i64(xs[at].to_bits()),
+        Doubles(xs) => i64.wrap(xs[at].to_bits()),
+        _ => 0,
+    }
+}
+
+fn store(vm: mut Vm, this: Ref, i: i32, v: i64) {
+    let array = vm.peek_r(this, ARRAY)
+    let offset = vm.peek_i(this, OFFSET)
+    let at = usize.wrap(offset + i)
+    let size = size_of(vm, this)
+    let little = vm.peek_i(this, FLAGS) & LITTLE != 0
+    var is_view = false
+    match mut vm.objects[array.page()].value[array.slot()].data {
+        Bytes(xs) => {
+            if size == 1 {
+                xs[at] = i8.wrap(v)
+            } else {
+                is_view = true
+            }
+        },
+        Chars(xs) => xs[at] = u16.wrap(v),
+        Shorts(xs) => xs[at] = i16.wrap(v),
+        Ints(xs) => xs[at] = i32.wrap(v),
+        Longs(xs) => xs[at] = v,
+        Floats(xs) => xs[at] = f32.from_bits(u32.wrap(v)),
+        Doubles(xs) => xs[at] = f64.from_bits(u64.wrap(v)),
+        _ => {},
+    }
+    if is_view {
+        store_bytes(mut vm, array, offset + i * size, size, little, v)
+    }
+}
+
+// `Buffer`.
+
+//@ java/nio/Buffer.capacity()I
+pub fn capacity(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, CAPACITY)
+}
+
+//@ java/nio/Buffer.limit()I
+pub fn limit(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, LIMIT)
+}
+
+//@ java/nio/Buffer.position()I
+pub fn position(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, POSITION)
+}
+
+//@ java/nio/Buffer.remaining()I
+//@ java/nio/CharBuffer.length()I
+pub fn remaining(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.get_i(this, LIMIT)) - vm.peek_i(this, POSITION)
+}
+
+//@ java/nio/Buffer.hasRemaining()Z
+pub fn has_remaining(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try remaining(vm, this)) > 0
+}
+
+//@ java/nio/CharBuffer.isEmpty()Z
+pub fn is_empty(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try remaining(vm, this)) == 0
+}
+
+//@ java/nio/Buffer.isReadOnly()Z
+pub fn is_read_only(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, FLAGS)) & READ_ONLY != 0
+}
+
+//@ java/nio/Buffer.isDirect()Z
+pub fn is_direct(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, FLAGS)) & DIRECT != 0
+}
+
+//@ java/nio/Buffer.limit(I)Ljava/nio/Buffer;
+//@ java/nio/ByteBuffer.limit(I)Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.limit(I)Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.limit(I)Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.limit(I)Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.limit(I)Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.limit(I)Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.limit(I)Ljava/nio/DoubleBuffer;
+//@ java/nio/ByteBuffer.limit(I)Ljava/nio/Buffer;
+//@ java/nio/CharBuffer.limit(I)Ljava/nio/Buffer;
+//@ java/nio/ShortBuffer.limit(I)Ljava/nio/Buffer;
+//@ java/nio/IntBuffer.limit(I)Ljava/nio/Buffer;
+//@ java/nio/LongBuffer.limit(I)Ljava/nio/Buffer;
+//@ java/nio/FloatBuffer.limit(I)Ljava/nio/Buffer;
+//@ java/nio/DoubleBuffer.limit(I)Ljava/nio/Buffer;
+pub fn set_limit(vm: mut Vm, this: Ref, to: i32) -> Ref ! Thrown {
+    let most = try vm.get_i(this, CAPACITY)
+    if to > most or to < 0 {
+        fail illegal(mut vm, if to < 0 { "newLimit < 0: ({to} < 0)" } else { "newLimit > capacity: ({to} > {most})" })
+    }
+    vm.put_i(this, LIMIT, to)
+    if vm.peek_i(this, POSITION) > to {
+        vm.put_i(this, POSITION, to)
+    }
+    if vm.peek_i(this, MARK) > to {
+        vm.put_i(this, MARK, -1)
+    }
+    return this
+}
+
+//@ java/nio/Buffer.position(I)Ljava/nio/Buffer;
+//@ java/nio/ByteBuffer.position(I)Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.position(I)Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.position(I)Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.position(I)Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.position(I)Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.position(I)Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.position(I)Ljava/nio/DoubleBuffer;
+//@ java/nio/ByteBuffer.position(I)Ljava/nio/Buffer;
+//@ java/nio/CharBuffer.position(I)Ljava/nio/Buffer;
+//@ java/nio/ShortBuffer.position(I)Ljava/nio/Buffer;
+//@ java/nio/IntBuffer.position(I)Ljava/nio/Buffer;
+//@ java/nio/LongBuffer.position(I)Ljava/nio/Buffer;
+//@ java/nio/FloatBuffer.position(I)Ljava/nio/Buffer;
+//@ java/nio/DoubleBuffer.position(I)Ljava/nio/Buffer;
+pub fn set_position(vm: mut Vm, this: Ref, to: i32) -> Ref ! Thrown {
+    let most = try vm.get_i(this, LIMIT)
+    if to > most or to < 0 {
+        fail illegal(mut vm, if to < 0 { "newPosition < 0: ({to} < 0)" } else { "newPosition > limit: ({to} > {most})" })
+    }
+    vm.put_i(this, POSITION, to)
+    if vm.peek_i(this, MARK) > to {
+        vm.put_i(this, MARK, -1)
+    }
+    return this
+}
+
+//@ java/nio/Buffer.clear()Ljava/nio/Buffer;
+//@ java/nio/ByteBuffer.clear()Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.clear()Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.clear()Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.clear()Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.clear()Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.clear()Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.clear()Ljava/nio/DoubleBuffer;
+//@ java/nio/ByteBuffer.clear()Ljava/nio/Buffer;
+//@ java/nio/CharBuffer.clear()Ljava/nio/Buffer;
+//@ java/nio/ShortBuffer.clear()Ljava/nio/Buffer;
+//@ java/nio/IntBuffer.clear()Ljava/nio/Buffer;
+//@ java/nio/LongBuffer.clear()Ljava/nio/Buffer;
+//@ java/nio/FloatBuffer.clear()Ljava/nio/Buffer;
+//@ java/nio/DoubleBuffer.clear()Ljava/nio/Buffer;
+pub fn clear(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let most = try vm.get_i(this, CAPACITY)
+    vm.put_i(this, LIMIT, most)
+    vm.put_i(this, POSITION, 0)
+    vm.put_i(this, MARK, -1)
+    return this
+}
+
+//@ java/nio/Buffer.flip()Ljava/nio/Buffer;
+//@ java/nio/ByteBuffer.flip()Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.flip()Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.flip()Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.flip()Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.flip()Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.flip()Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.flip()Ljava/nio/DoubleBuffer;
+//@ java/nio/ByteBuffer.flip()Ljava/nio/Buffer;
+//@ java/nio/CharBuffer.flip()Ljava/nio/Buffer;
+//@ java/nio/ShortBuffer.flip()Ljava/nio/Buffer;
+//@ java/nio/IntBuffer.flip()Ljava/nio/Buffer;
+//@ java/nio/LongBuffer.flip()Ljava/nio/Buffer;
+//@ java/nio/FloatBuffer.flip()Ljava/nio/Buffer;
+//@ java/nio/DoubleBuffer.flip()Ljava/nio/Buffer;
+pub fn flip(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, POSITION)
+    vm.put_i(this, LIMIT, at)
+    vm.put_i(this, POSITION, 0)
+    vm.put_i(this, MARK, -1)
+    return this
+}
+
+//@ java/nio/Buffer.rewind()Ljava/nio/Buffer;
+//@ java/nio/ByteBuffer.rewind()Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.rewind()Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.rewind()Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.rewind()Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.rewind()Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.rewind()Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.rewind()Ljava/nio/DoubleBuffer;
+//@ java/nio/ByteBuffer.rewind()Ljava/nio/Buffer;
+//@ java/nio/CharBuffer.rewind()Ljava/nio/Buffer;
+//@ java/nio/ShortBuffer.rewind()Ljava/nio/Buffer;
+//@ java/nio/IntBuffer.rewind()Ljava/nio/Buffer;
+//@ java/nio/LongBuffer.rewind()Ljava/nio/Buffer;
+//@ java/nio/FloatBuffer.rewind()Ljava/nio/Buffer;
+//@ java/nio/DoubleBuffer.rewind()Ljava/nio/Buffer;
+pub fn rewind(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.set_i(this, POSITION, 0)
+    vm.put_i(this, MARK, -1)
+    return this
+}
+
+//@ java/nio/Buffer.mark()Ljava/nio/Buffer;
+//@ java/nio/ByteBuffer.mark()Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.mark()Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.mark()Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.mark()Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.mark()Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.mark()Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.mark()Ljava/nio/DoubleBuffer;
+//@ java/nio/ByteBuffer.mark()Ljava/nio/Buffer;
+//@ java/nio/CharBuffer.mark()Ljava/nio/Buffer;
+//@ java/nio/ShortBuffer.mark()Ljava/nio/Buffer;
+//@ java/nio/IntBuffer.mark()Ljava/nio/Buffer;
+//@ java/nio/LongBuffer.mark()Ljava/nio/Buffer;
+//@ java/nio/FloatBuffer.mark()Ljava/nio/Buffer;
+//@ java/nio/DoubleBuffer.mark()Ljava/nio/Buffer;
+pub fn mark(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, POSITION)
+    vm.put_i(this, MARK, at)
+    return this
+}
+
+//@ java/nio/Buffer.reset()Ljava/nio/Buffer;
+//@ java/nio/ByteBuffer.reset()Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.reset()Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.reset()Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.reset()Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.reset()Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.reset()Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.reset()Ljava/nio/DoubleBuffer;
+//@ java/nio/ByteBuffer.reset()Ljava/nio/Buffer;
+//@ java/nio/CharBuffer.reset()Ljava/nio/Buffer;
+//@ java/nio/ShortBuffer.reset()Ljava/nio/Buffer;
+//@ java/nio/IntBuffer.reset()Ljava/nio/Buffer;
+//@ java/nio/LongBuffer.reset()Ljava/nio/Buffer;
+//@ java/nio/FloatBuffer.reset()Ljava/nio/Buffer;
+//@ java/nio/DoubleBuffer.reset()Ljava/nio/Buffer;
+pub fn reset(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, MARK)
+    if at < 0 {
+        fail bare(mut vm, INVALID_MARK_EXCEPTION)
+    }
+    vm.put_i(this, POSITION, at)
+    return this
+}
+
+//@ java/nio/Buffer.hasArray()Z
+pub fn has_array(vm: Vm, this: Ref) -> bool ! Thrown {
+    // A view of bytes has none of its own kind.
+    let array = try vm.get_r(this, ARRAY)
+    return vm.peek_i(this, FLAGS) & (READ_ONLY | DIRECT) == 0 and (vm.class_at(array) == BYTE_ARRAY) == vm.is_a(this, BYTE_BUFFER)
+}
+
+fn no_array(vm: mut Vm, this: Ref) -> Thrown {
+    let read_only = vm.peek_i(this, FLAGS) & READ_ONLY != 0
+    return bare(mut vm, if read_only { READ_ONLY_BUFFER_EXCEPTION } else { UNSUPPORTED_OPERATION_EXCEPTION })
+}
+
+//@ java/nio/Buffer.array()Ljava/lang/Object;
+//@ java/nio/ByteBuffer.array()[B
+//@ java/nio/CharBuffer.array()[C
+//@ java/nio/ShortBuffer.array()[S
+//@ java/nio/IntBuffer.array()[I
+//@ java/nio/LongBuffer.array()[J
+//@ java/nio/FloatBuffer.array()[F
+//@ java/nio/DoubleBuffer.array()[D
+pub fn get_array(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if not try has_array(vm, this) {
+        fail no_array(mut vm, this)
+    }
+    return vm.peek_r(this, ARRAY)
+}
+
+//@ java/nio/Buffer.arrayOffset()I
+pub fn array_offset(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    if not try has_array(vm, this) {
+        fail no_array(mut vm, this)
+    }
+    return vm.peek_i(this, OFFSET)
+}
+
+// Making one.
+
+fn check_capacity(vm: mut Vm, n: i32) ! Thrown {
+    if n < 0 {
+        fail illegal(mut vm, "capacity < 0: ({n} < 0)")
+    }
+}
+
+//@ java/nio/ByteBuffer.allocate(I)Ljava/nio/ByteBuffer;
+pub fn allocate(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    try check_capacity(mut vm, n)
+    let array = try vm.new_bytes(BYTE_ARRAY, n)
+    return new_buffer(mut vm, HEAP_BYTE_BUFFER, array, 0, n, 0)
+}
+
+//@ java/nio/ByteBuffer.allocateDirect(I)Ljava/nio/ByteBuffer;
+pub fn allocate_direct(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    try check_capacity(mut vm, n)
+    let array = try vm.new_bytes(BYTE_ARRAY, n)
+    return new_buffer(mut vm, DIRECT_BYTE_BUFFER, array, 0, n, DIRECT)
+}
+
+//@ java/nio/CharBuffer.allocate(I)Ljava/nio/CharBuffer;
+pub fn allocate_chars(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    try check_capacity(mut vm, n)
+    let array = try vm.new_chars(CHAR_ARRAY, n)
+    return new_buffer(mut vm, HEAP_CHAR_BUFFER, array, 0, n, 0)
+}
+
+//@ java/nio/ShortBuffer.allocate(I)Ljava/nio/ShortBuffer;
+pub fn allocate_shorts(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    try check_capacity(mut vm, n)
+    let array = try vm.new_shorts(SHORT_ARRAY, n)
+    return new_buffer(mut vm, HEAP_SHORT_BUFFER, array, 0, n, 0)
+}
+
+//@ java/nio/IntBuffer.allocate(I)Ljava/nio/IntBuffer;
+pub fn allocate_ints(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    try check_capacity(mut vm, n)
+    let array = try vm.new_ints(INT_ARRAY, n)
+    return new_buffer(mut vm, HEAP_INT_BUFFER, array, 0, n, 0)
+}
+
+//@ java/nio/LongBuffer.allocate(I)Ljava/nio/LongBuffer;
+pub fn allocate_longs(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    try check_capacity(mut vm, n)
+    let array = try vm.new_longs(LONG_ARRAY, n)
+    return new_buffer(mut vm, HEAP_LONG_BUFFER, array, 0, n, 0)
+}
+
+//@ java/nio/FloatBuffer.allocate(I)Ljava/nio/FloatBuffer;
+pub fn allocate_floats(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    try check_capacity(mut vm, n)
+    let array = try vm.new_floats(FLOAT_ARRAY, n)
+    return new_buffer(mut vm, HEAP_FLOAT_BUFFER, array, 0, n, 0)
+}
+
+//@ java/nio/DoubleBuffer.allocate(I)Ljava/nio/DoubleBuffer;
+pub fn allocate_doubles(vm: mut Vm, n: i32) -> Ref ! Thrown {
+    try check_capacity(mut vm, n)
+    let array = try vm.new_doubles(DOUBLE_ARRAY, n)
+    return new_buffer(mut vm, HEAP_DOUBLE_BUFFER, array, 0, n, 0)
+}
+
+fn class_for(vm: Vm, array: Ref) -> i32 {
+    return match vm.objects[array.page()].value[array.slot()].data {
+        Bytes(_) => HEAP_BYTE_BUFFER,
+        Chars(_) => HEAP_CHAR_BUFFER,
+        Shorts(_) => HEAP_SHORT_BUFFER,
+        Ints(_) => HEAP_INT_BUFFER,
+        Longs(_) => HEAP_LONG_BUFFER,
+        Floats(_) => HEAP_FLOAT_BUFFER,
+        _ => HEAP_DOUBLE_BUFFER,
+    }
+}
+
+//@ java/nio/ByteBuffer.wrap([B)Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.wrap([C)Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.wrap([S)Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.wrap([I)Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.wrap([J)Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.wrap([F)Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.wrap([D)Ljava/nio/DoubleBuffer;
+pub fn wrap(vm: mut Vm, array: Ref) -> Ref ! Thrown {
+    let n = try vm.array_length(array)
+    let class = class_for(vm, array)
+    return new_buffer(mut vm, class, array, 0, n, 0)
+}
+
+//@ java/nio/ByteBuffer.wrap([BII)Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.wrap([CII)Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.wrap([SII)Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.wrap([III)Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.wrap([JII)Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.wrap([FII)Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.wrap([DII)Ljava/nio/DoubleBuffer;
+pub fn wrap_part(vm: mut Vm, array: Ref, from: i32, count: i32) -> Ref ! Thrown {
+    let n = try vm.array_length(array)
+    if from < 0 or count < 0 or from > n - count {
+        fail bare(mut vm, INDEX_OUT_OF_BOUNDS_EXCEPTION)
+    }
+    let o = try wrap(mut vm, array)
+    vm.put_i(o, POSITION, from)
+    vm.put_i(o, LIMIT, from + count)
+    return o
+}
+
+//@ java/nio/CharBuffer.wrap(Ljava/lang/CharSequence;)Ljava/nio/CharBuffer;
+pub fn wrap_text(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let units = sequence_units(try sequence(mut vm, text))
+    let n = i32.wrap(units.len())
+    let array = char_array(mut vm, units)
+    return new_buffer(mut vm, HEAP_CHAR_BUFFER, array, 0, n, READ_ONLY)
+}
+
+// Another buffer on a part of the same array, from the place `from` of this one.
+fn sharing(vm: mut Vm, this: Ref, from: i32, count: i32, more_flags: i32) -> Ref {
+    let class = vm.class_at(this)
+    let array = vm.peek_r(this, ARRAY)
+    // A view counts its array in bytes.
+    let step = if vm.class_at(array) == BYTE_ARRAY { size_of(vm, this) } else { 1 }
+    let offset = vm.peek_i(this, OFFSET) + from * step
+    let flags = vm.peek_i(this, FLAGS) | more_flags
+    return new_buffer(mut vm, class, array, offset, count, flags)
+}
+
+// The order of the bytes isn't handed on by a byte buffer, which starts with the big end again.
+fn without_order(vm: mut Vm, this: Ref, made: Ref) -> Ref {
+    if vm.is_a(this, BYTE_BUFFER) {
+        let flags = vm.peek_i(made, FLAGS)
+        vm.put_i(made, FLAGS, flags & (READ_ONLY | DIRECT))
+    }
+    return made
+}
+
+//@ java/nio/Buffer.slice()Ljava/nio/Buffer;
+//@ java/nio/ByteBuffer.slice()Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.slice()Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.slice()Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.slice()Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.slice()Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.slice()Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.slice()Ljava/nio/DoubleBuffer;
+//@ java/nio/ByteBuffer.slice()Ljava/nio/Buffer;
+//@ java/nio/CharBuffer.slice()Ljava/nio/Buffer;
+//@ java/nio/ShortBuffer.slice()Ljava/nio/Buffer;
+//@ java/nio/IntBuffer.slice()Ljava/nio/Buffer;
+//@ java/nio/LongBuffer.slice()Ljava/nio/Buffer;
+//@ java/nio/FloatBuffer.slice()Ljava/nio/Buffer;
+//@ java/nio/DoubleBuffer.slice()Ljava/nio/Buffer;
+pub fn slice(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let from = try vm.get_i(this, POSITION)
+    let count = vm.peek_i(this, LIMIT) - from
+    let made = sharing(mut vm, this, from, count, 0)
+    return without_order(mut vm, this, made)
+}
+
+//@ java/nio/Buffer.slice(II)Ljava/nio/Buffer;
+//@ java/nio/ByteBuffer.slice(II)Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.slice(II)Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.slice(II)Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.slice(II)Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.slice(II)Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.slice(II)Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.slice(II)Ljava/nio/DoubleBuffer;
+//@ java/nio/ByteBuffer.slice(II)Ljava/nio/Buffer;
+//@ java/nio/CharBuffer.slice(II)Ljava/nio/Buffer;
+//@ java/nio/ShortBuffer.slice(II)Ljava/nio/Buffer;
+//@ java/nio/IntBuffer.slice(II)Ljava/nio/Buffer;
+//@ java/nio/LongBuffer.slice(II)Ljava/nio/Buffer;
+//@ java/nio/FloatBuffer.slice(II)Ljava/nio/Buffer;
+//@ java/nio/DoubleBuffer.slice(II)Ljava/nio/Buffer;
+pub fn slice_part(vm: mut Vm, this: Ref, from: i32, count: i32) -> Ref ! Thrown {
+    let most = try vm.get_i(this, LIMIT)
+    if from < 0 or count < 0 or from > most - count {
+        fail bare(mut vm, INDEX_OUT_OF_BOUNDS_EXCEPTION)
+    }
+    let made = sharing(mut vm, this, from, count, 0)
+    return without_order(mut vm, this, made)
+}
+
+fn alike(vm: mut Vm, this: Ref, more_flags: i32) -> Ref ! Thrown {
+    let n = try vm.get_i(this, CAPACITY)
+    let made = sharing(mut vm, this, 0, n, more_flags)
+    for at in [LIMIT, POSITION, MARK] {
+        let v = vm.peek_i(this, at)
+        vm.put_i(made, at, v)
+    }
+    return without_order(mut vm, this, made)
+}
+
+//@ java/nio/Buffer.duplicate()Ljava/nio/Buffer;
+//@ java/nio/ByteBuffer.duplicate()Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.duplicate()Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.duplicate()Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.duplicate()Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.duplicate()Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.duplicate()Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.duplicate()Ljava/nio/DoubleBuffer;
+//@ java/nio/ByteBuffer.duplicate()Ljava/nio/Buffer;
+//@ java/nio/CharBuffer.duplicate()Ljava/nio/Buffer;
+//@ java/nio/ShortBuffer.duplicate()Ljava/nio/Buffer;
+//@ java/nio/IntBuffer.duplicate()Ljava/nio/Buffer;
+//@ java/nio/LongBuffer.duplicate()Ljava/nio/Buffer;
+//@ java/nio/FloatBuffer.duplicate()Ljava/nio/Buffer;
+//@ java/nio/DoubleBuffer.duplicate()Ljava/nio/Buffer;
+pub fn duplicate(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try alike(mut vm, this, 0)
+}
+
+//@ java/nio/ByteBuffer.asReadOnlyBuffer()Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.asReadOnlyBuffer()Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.asReadOnlyBuffer()Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.asReadOnlyBuffer()Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.asReadOnlyBuffer()Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.asReadOnlyBuffer()Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.asReadOnlyBuffer()Ljava/nio/DoubleBuffer;
+pub fn as_read_only(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try alike(mut vm, this, READ_ONLY)
+}
+
+fn view(vm: mut Vm, this: Ref, class: i32, size: i32) -> Ref ! Thrown {
+    let from = try vm.get_i(this, POSITION)
+    let count = (vm.peek_i(this, LIMIT) - from) / size
+    let array = vm.peek_r(this, ARRAY)
+    let offset = vm.peek_i(this, OFFSET) + from
+    let flags = vm.peek_i(this, FLAGS)
+    return new_buffer(mut vm, class, array, offset, count, flags)
+}
+
+//@ java/nio/ByteBuffer.asCharBuffer()Ljava/nio/CharBuffer;
+pub fn as_chars(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try view(mut vm, this, HEAP_CHAR_BUFFER, 2)
+}
+
+//@ java/nio/ByteBuffer.asShortBuffer()Ljava/nio/ShortBuffer;
+pub fn as_shorts(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try view(mut vm, this, HEAP_SHORT_BUFFER, 2)
+}
+
+//@ java/nio/ByteBuffer.asIntBuffer()Ljava/nio/IntBuffer;
+pub fn as_ints(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try view(mut vm, this, HEAP_INT_BUFFER, 4)
+}
+
+//@ java/nio/ByteBuffer.asLongBuffer()Ljava/nio/LongBuffer;
+pub fn as_longs(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try view(mut vm, this, HEAP_LONG_BUFFER, 8)
+}
+
+//@ java/nio/ByteBuffer.asFloatBuffer()Ljava/nio/FloatBuffer;
+pub fn as_floats(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try view(mut vm, this, HEAP_FLOAT_BUFFER, 4)
+}
+
+//@ java/nio/ByteBuffer.asDoubleBuffer()Ljava/nio/DoubleBuffer;
+pub fn as_doubles(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try view(mut vm, this, HEAP_DOUBLE_BUFFER, 8)
+}
+
+// `ByteOrder`, one object for each.
+
+//@ java/nio/ByteOrder.*:Ljava/nio/ByteOrder;
+pub fn byte_order(vm: mut Vm, name: String) -> Ref {
+    return order_object(mut vm, name == "LITTLE_ENDIAN")
+}
+
+fn order_object(vm: mut Vm, little: bool) -> Ref {
+    let holder = vm.single(BYTE_ORDER)
+    var both: List<Ref> = []
+    if let Refs(xs) = vm.objects[holder.page()].value[holder.slot()].data {
+        both = xs.copy()
+    } else {
+        for v in [0, 1] {
+            let o = vm.new_object(BYTE_ORDER)
+            vm.put_i(o, 0, v)
+            both.push(o)
+        }
+        vm.set_data(holder, Data.Refs(both.copy()))
+    }
+    return both[if little { 1 } else { 0 }]
+}
+
+//@ java/nio/ByteOrder.nativeOrder()Ljava/nio/ByteOrder;
+pub fn native_order(vm: mut Vm) -> Ref {
+    return order_object(mut vm, true)
+}
+
+//@ java/nio/ByteOrder.toString()Ljava/lang/String;
+pub fn order_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let little = (try vm.get_i(this, 0)) != 0
+    return vm.new_text(if little { "LITTLE_ENDIAN" } else { "BIG_ENDIAN" })
+}
+
+//@ java/nio/ByteBuffer.order()Ljava/nio/ByteOrder;
+//@ java/nio/CharBuffer.order()Ljava/nio/ByteOrder;
+//@ java/nio/ShortBuffer.order()Ljava/nio/ByteOrder;
+//@ java/nio/IntBuffer.order()Ljava/nio/ByteOrder;
+//@ java/nio/LongBuffer.order()Ljava/nio/ByteOrder;
+//@ java/nio/FloatBuffer.order()Ljava/nio/ByteOrder;
+//@ java/nio/DoubleBuffer.order()Ljava/nio/ByteOrder;
+pub fn get_order(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let flags = try vm.get_i(this, FLAGS)
+    // A buffer on an array of its own kind has the machine's order.
+    let is_bytes = vm.class_at(vm.peek_r(this, ARRAY)) == BYTE_ARRAY
+    return order_object(mut vm, flags & LITTLE != 0 or not is_bytes)
+}
+
+//@ java/nio/ByteBuffer.order(Ljava/nio/ByteOrder;)Ljava/nio/ByteBuffer;
+pub fn set_order(vm: mut Vm, this: Ref, order: Ref) -> Ref ! Thrown {
+    let flags = (try vm.get_i(this, FLAGS)) & (READ_ONLY | DIRECT)
+    let little = order == NULL or vm.peek_i(order, 0) != 0
+    vm.put_i(this, FLAGS, if little { flags | LITTLE } else { flags })
+    return this
+}
+
+// Reading and writing.
+
+// The place of the next `n`, which it goes past.
+fn next_read(vm: mut Vm, this: Ref, n: i32) -> i32 ! Thrown {
+    let at = try vm.get_i(this, POSITION)
+    if vm.peek_i(this, LIMIT) - at < n {
+        fail bare(mut vm, BUFFER_UNDERFLOW_EXCEPTION)
+    }
+    vm.put_i(this, POSITION, at + n)
+    return at
+}
+
+fn writable(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, FLAGS)) & READ_ONLY != 0 {
+        fail bare(mut vm, READ_ONLY_BUFFER_EXCEPTION)
+    }
+}
+
+fn next_write(vm: mut Vm, this: Ref, n: i32) -> i32 ! Thrown {
+    try writable(mut vm, this)
+    let at = vm.peek_i(this, POSITION)
+    if vm.peek_i(this, LIMIT) - at < n {
+        fail bare(mut vm, BUFFER_OVERFLOW_EXCEPTION)
+    }
+    vm.put_i(this, POSITION, at + n)
+    return at
+}
+
+fn check_at(vm: mut Vm, this: Ref, at: i32, n: i32) ! Thrown {
+    let most = try vm.get_i(this, LIMIT)
+    if at < 0 or at > most - n {
+        if n == 1 {
+            fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index {at} out of bounds for length {most}")
+        }
+        fail bare(mut vm, INDEX_OUT_OF_BOUNDS_EXCEPTION)
+    }
+}
+
+fn take(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let at = try next_read(mut vm, this, 1)
+    return load(vm, this, at)
+}
+
+fn take_at(vm: mut Vm, this: Ref, at: i32) -> i64 ! Thrown {
+    try check_at(mut vm, this, at, 1)
+    return load(vm, this, at)
+}
+
+fn give(vm: mut Vm, this: Ref, v: i64) -> Ref ! Thrown {
+    let at = try next_write(mut vm, this, 1)
+    store(mut vm, this, at, v)
+    return this
+}
+
+fn give_at(vm: mut Vm, this: Ref, at: i32, v: i64) -> Ref ! Thrown {
+    try writable(mut vm, this)
+    try check_at(mut vm, this, at, 1)
+    store(mut vm, this, at, v)
+    return this
+}
+
+//@ java/nio/ByteBuffer.get()B
+pub fn get_byte(vm: mut Vm, this: Ref) -> i8 ! Thrown {
+    return i8.wrap(try take(mut vm, this))
+}
+
+//@ java/nio/CharBuffer.get()C
+pub fn get_char(vm: mut Vm, this: Ref) -> u16 ! Thrown {
+    return u16.wrap(try take(mut vm, this))
+}
+
+//@ java/nio/ShortBuffer.get()S
+pub fn get_short(vm: mut Vm, this: Ref) -> i16 ! Thrown {
+    return i16.wrap(try take(mut vm, this))
+}
+
+//@ java/nio/IntBuffer.get()I
+pub fn get_int(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try take(mut vm, this))
+}
+
+//@ java/nio/LongBuffer.get()J
+pub fn get_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return try take(mut vm, this)
+}
+
+//@ java/nio/FloatBuffer.get()F
+pub fn get_float(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    return f32.from_bits(u32.wrap(try take(mut vm, this)))
+}
+
+//@ java/nio/DoubleBuffer.get()D
+pub fn get_double(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return f64.from_bits(u64.wrap(try take(mut vm, this)))
+}
+
+//@ java/nio/ByteBuffer.get(I)B
+pub fn get_byte_at(vm: mut Vm, this: Ref, at: i32) -> i8 ! Thrown {
+    return i8.wrap(try take_at(mut vm, this, at))
+}
+
+//@ java/nio/CharBuffer.get(I)C
+pub fn get_char_at(vm: mut Vm, this: Ref, at: i32) -> u16 ! Thrown {
+    return u16.wrap(try take_at(mut vm, this, at))
+}
+
+//@ java/nio/ShortBuffer.get(I)S
+pub fn get_short_at(vm: mut Vm, this: Ref, at: i32) -> i16 ! Thrown {
+    return i16.wrap(try take_at(mut vm, this, at))
+}
+
+//@ java/nio/IntBuffer.get(I)I
+pub fn get_int_at(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    return i32.wrap(try take_at(mut vm, this, at))
+}
+
+//@ java/nio/LongBuffer.get(I)J
+pub fn get_long_at(vm: mut Vm, this: Ref, at: i32) -> i64 ! Thrown {
+    return try take_at(mut vm, this, at)
+}
+
+//@ java/nio/FloatBuffer.get(I)F
+pub fn get_float_at(vm: mut Vm, this: Ref, at: i32) -> f32 ! Thrown {
+    return f32.from_bits(u32.wrap(try take_at(mut vm, this, at)))
+}
+
+//@ java/nio/DoubleBuffer.get(I)D
+pub fn get_double_at(vm: mut Vm, this: Ref, at: i32) -> f64 ! Thrown {
+    return f64.from_bits(u64.wrap(try take_at(mut vm, this, at)))
+}
+
+//@ java/nio/ByteBuffer.put(B)Ljava/nio/ByteBuffer;
+pub fn put_byte(vm: mut Vm, this: Ref, v: i8) -> Ref ! Thrown {
+    return try give(mut vm, this, i64(v))
+}
+
+//@ java/nio/CharBuffer.put(C)Ljava/nio/CharBuffer;
+pub fn put_char(vm: mut Vm, this: Ref, v: u16) -> Ref ! Thrown {
+    return try give(mut vm, this, i64(v))
+}
+
+//@ java/nio/ShortBuffer.put(S)Ljava/nio/ShortBuffer;
+pub fn put_short(vm: mut Vm, this: Ref, v: i16) -> Ref ! Thrown {
+    return try give(mut vm, this, i64(v))
+}
+
+//@ java/nio/IntBuffer.put(I)Ljava/nio/IntBuffer;
+pub fn put_int(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    return try give(mut vm, this, i64(v))
+}
+
+//@ java/nio/LongBuffer.put(J)Ljava/nio/LongBuffer;
+pub fn put_long(vm: mut Vm, this: Ref, v: i64) -> Ref ! Thrown {
+    return try give(mut vm, this, v)
+}
+
+//@ java/nio/FloatBuffer.put(F)Ljava/nio/FloatBuffer;
+pub fn put_float(vm: mut Vm, this: Ref, v: f32) -> Ref ! Thrown {
+    return try give(mut vm, this, i64(v.to_bits()))
+}
+
+//@ java/nio/DoubleBuffer.put(D)Ljava/nio/DoubleBuffer;
+pub fn put_double(vm: mut Vm, this: Ref, v: f64) -> Ref ! Thrown {
+    return try give(mut vm, this, i64.wrap(v.to_bits()))
+}
+
+//@ java/nio/ByteBuffer.put(IB)Ljava/nio/ByteBuffer;
+pub fn put_byte_at(vm: mut Vm, this: Ref, at: i32, v: i8) -> Ref ! Thrown {
+    return try give_at(mut vm, this, at, i64(v))
+}
+
+//@ java/nio/CharBuffer.put(IC)Ljava/nio/CharBuffer;
+pub fn put_char_at(vm: mut Vm, this: Ref, at: i32, v: u16) -> Ref ! Thrown {
+    return try give_at(mut vm, this, at, i64(v))
+}
+
+//@ java/nio/ShortBuffer.put(IS)Ljava/nio/ShortBuffer;
+pub fn put_short_at(vm: mut Vm, this: Ref, at: i32, v: i16) -> Ref ! Thrown {
+    return try give_at(mut vm, this, at, i64(v))
+}
+
+//@ java/nio/IntBuffer.put(II)Ljava/nio/IntBuffer;
+pub fn put_int_at(vm: mut Vm, this: Ref, at: i32, v: i32) -> Ref ! Thrown {
+    return try give_at(mut vm, this, at, i64(v))
+}
+
+//@ java/nio/LongBuffer.put(IJ)Ljava/nio/LongBuffer;
+pub fn put_long_at(vm: mut Vm, this: Ref, at: i32, v: i64) -> Ref ! Thrown {
+    return try give_at(mut vm, this, at, v)
+}
+
+//@ java/nio/FloatBuffer.put(IF)Ljava/nio/FloatBuffer;
+pub fn put_float_at(vm: mut Vm, this: Ref, at: i32, v: f32) -> Ref ! Thrown {
+    return try give_at(mut vm, this, at, i64(v.to_bits()))
+}
+
+//@ java/nio/DoubleBuffer.put(ID)Ljava/nio/DoubleBuffer;
+pub fn put_double_at(vm: mut Vm, this: Ref, at: i32, v: f64) -> Ref ! Thrown {
+    return try give_at(mut vm, this, at, i64.wrap(v.to_bits()))
+}
+
+// Many at once, to an array of its own kind and from one.
+
+fn check_part(vm: mut Vm, array: Ref, from: i32, count: i32) ! Thrown {
+    let n = try vm.array_length(array)
+    if from < 0 or count < 0 or from > n - count {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Range [{from}, {from} + {count}) out of bounds for length {n}")
+    }
+}
+
+// Copies values between a buffer and an array, by a buffer on the array.
+fn copy_values(vm: mut Vm, from: Ref, from_at: i32, to: Ref, to_at: i32, count: i32) {
+    // The two can overlap in one array, so they're all read first.
+    let from_array = vm.peek_r(from, ARRAY)
+    let to_array = vm.peek_r(to, ARRAY)
+    if vm.is_a(from, BYTE_BUFFER) and vm.is_a(to, BYTE_BUFFER) {
+        let start = usize.wrap(vm.peek_i(from, OFFSET) + from_at)
+        let place = usize.wrap(vm.peek_i(to, OFFSET) + to_at)
+        var part: List<i8> = []
+        if let Bytes(xs) = vm.objects[from_array.page()].value[from_array.slot()].data {
+            part = xs[start..start + usize.wrap(count)].copy()
+        }
+        if let Bytes(xs) = mut vm.objects[to_array.page()].value[to_array.slot()].data {
+            for (i, b) in part.enumerate() {
+                xs[place + i] = b
+            }
+        }
+        return
+    }
+    var values: List<i64> = []
+    values.reserve(usize.wrap(count))
+    for i in 0..count {
+        values.push(load(vm, from, from_at + i))
+    }
+    for (i, v) in values.enumerate() {
+        store(mut vm, to, to_at + i32.wrap(i), v)
+    }
+}
+
+//@ java/nio/ByteBuffer.get([BII)Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.get([CII)Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.get([SII)Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.get([III)Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.get([JII)Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.get([FII)Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.get([DII)Ljava/nio/DoubleBuffer;
+pub fn get_part(vm: mut Vm, this: Ref, to: Ref, from: i32, count: i32) -> Ref ! Thrown {
+    try check_part(mut vm, to, from, count)
+    let at = try next_read(mut vm, this, count)
+    let whole = try wrap(mut vm, to)
+    copy_values(mut vm, this, at, whole, from, count)
+    return this
+}
+
+//@ java/nio/ByteBuffer.get([B)Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.get([C)Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.get([S)Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.get([I)Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.get([J)Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.get([F)Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.get([D)Ljava/nio/DoubleBuffer;
+pub fn get_all(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    let n = try vm.array_length(to)
+    return try get_part(mut vm, this, to, 0, n)
+}
+
+//@ java/nio/ByteBuffer.get(I[BII)Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.get(I[CII)Ljava/nio/CharBuffer;
+//@ java/nio/IntBuffer.get(I[III)Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.get(I[JII)Ljava/nio/LongBuffer;
+pub fn get_part_at(vm: mut Vm, this: Ref, at: i32, to: Ref, from: i32, count: i32) -> Ref ! Thrown {
+    try check_part(mut vm, to, from, count)
+    try check_at(mut vm, this, at, count)
+    let whole = try wrap(mut vm, to)
+    copy_values(mut vm, this, at, whole, from, count)
+    return this
+}
+
+//@ java/nio/ByteBuffer.get(I[B)Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.get(I[C)Ljava/nio/CharBuffer;
+//@ java/nio/IntBuffer.get(I[I)Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.get(I[J)Ljava/nio/LongBuffer;
+pub fn get_all_at(vm: mut Vm, this: Ref, at: i32, to: Ref) -> Ref ! Thrown {
+    let n = try vm.array_length(to)
+    return try get_part_at(mut vm, this, at, to, 0, n)
+}
+
+//@ java/nio/ByteBuffer.put([BII)Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.put([CII)Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.put([SII)Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.put([III)Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.put([JII)Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.put([FII)Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.put([DII)Ljava/nio/DoubleBuffer;
+pub fn put_part(vm: mut Vm, this: Ref, from_array: Ref, from: i32, count: i32) -> Ref ! Thrown {
+    try check_part(mut vm, from_array, from, count)
+    let at = try next_write(mut vm, this, count)
+    let whole = try wrap(mut vm, from_array)
+    copy_values(mut vm, whole, from, this, at, count)
+    return this
+}
+
+//@ java/nio/ByteBuffer.put([B)Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.put([C)Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.put([S)Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.put([I)Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.put([J)Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.put([F)Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.put([D)Ljava/nio/DoubleBuffer;
+pub fn put_all(vm: mut Vm, this: Ref, from_array: Ref) -> Ref ! Thrown {
+    let n = try vm.array_length(from_array)
+    return try put_part(mut vm, this, from_array, 0, n)
+}
+
+//@ java/nio/ByteBuffer.put(I[BII)Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.put(I[CII)Ljava/nio/CharBuffer;
+//@ java/nio/IntBuffer.put(I[III)Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.put(I[JII)Ljava/nio/LongBuffer;
+pub fn put_part_at(vm: mut Vm, this: Ref, at: i32, from_array: Ref, from: i32, count: i32) -> Ref ! Thrown {
+    try check_part(mut vm, from_array, from, count)
+    try writable(mut vm, this)
+    try check_at(mut vm, this, at, count)
+    let whole = try wrap(mut vm, from_array)
+    copy_values(mut vm, whole, from, this, at, count)
+    return this
+}
+
+//@ java/nio/ByteBuffer.put(I[B)Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.put(I[C)Ljava/nio/CharBuffer;
+//@ java/nio/IntBuffer.put(I[I)Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.put(I[J)Ljava/nio/LongBuffer;
+pub fn put_all_at(vm: mut Vm, this: Ref, at: i32, from_array: Ref) -> Ref ! Thrown {
+    let n = try vm.array_length(from_array)
+    return try put_part_at(mut vm, this, at, from_array, 0, n)
+}
+
+//@ java/nio/ByteBuffer.put(Ljava/nio/ByteBuffer;)Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.put(Ljava/nio/CharBuffer;)Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.put(Ljava/nio/ShortBuffer;)Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.put(Ljava/nio/IntBuffer;)Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.put(Ljava/nio/LongBuffer;)Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.put(Ljava/nio/FloatBuffer;)Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.put(Ljava/nio/DoubleBuffer;)Ljava/nio/DoubleBuffer;
+pub fn put_buffer(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if from == this {
+        fail illegal(mut vm, "The source buffer is this buffer")
+    }
+    let count = try remaining(vm, from)
+    let at = try next_write(mut vm, this, count)
+    let start = try next_read(mut vm, from, count)
+    copy_values(mut vm, from, start, this, at, count)
+    return this
+}
+
+//@ java/nio/ByteBuffer.compact()Ljava/nio/ByteBuffer;
+//@ java/nio/CharBuffer.compact()Ljava/nio/CharBuffer;
+//@ java/nio/ShortBuffer.compact()Ljava/nio/ShortBuffer;
+//@ java/nio/IntBuffer.compact()Ljava/nio/IntBuffer;
+//@ java/nio/LongBuffer.compact()Ljava/nio/LongBuffer;
+//@ java/nio/FloatBuffer.compact()Ljava/nio/FloatBuffer;
+//@ java/nio/DoubleBuffer.compact()Ljava/nio/DoubleBuffer;
+pub fn compact(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try writable(mut vm, this)
+    let at = vm.peek_i(this, POSITION)
+    let count = vm.peek_i(this, LIMIT) - at
+    copy_values(mut vm, this, at, this, 0, count)
+    let most = vm.peek_i(this, CAPACITY)
+    vm.put_i(this, POSITION, count)
+    vm.put_i(this, LIMIT, most)
+    vm.put_i(this, MARK, -1)
+    return this
+}
+
+// A `ByteBuffer`'s other values, by its order.
+
+fn read_wide(vm: mut Vm, this: Ref, size: i32) -> i64 ! Thrown {
+    let at = try next_read(mut vm, this, size)
+    return load_bytes(vm, vm.peek_r(this, ARRAY), vm.peek_i(this, OFFSET) + at, size, vm.peek_i(this, FLAGS) & LITTLE != 0)
+}
+
+fn read_wide_at(vm: mut Vm, this: Ref, at: i32, size: i32) -> i64 ! Thrown {
+    try check_at(mut vm, this, at, size)
+    return load_bytes(vm, vm.peek_r(this, ARRAY), vm.peek_i(this, OFFSET) + at, size, vm.peek_i(this, FLAGS) & LITTLE != 0)
+}
+
+fn write_wide(vm: mut Vm, this: Ref, size: i32, v: i64) -> Ref ! Thrown {
+    let at = try next_write(mut vm, this, size)
+    return write_there(mut vm, this, at, size, v)
+}
+
+fn write_wide_at(vm: mut Vm, this: Ref, at: i32, size: i32, v: i64) -> Ref ! Thrown {
+    try writable(mut vm, this)
+    try check_at(mut vm, this, at, size)
+    return write_there(mut vm, this, at, size, v)
+}
+
+fn write_there(vm: mut Vm, this: Ref, at: i32, size: i32, v: i64) -> Ref {
+    let array = vm.peek_r(this, ARRAY)
+    let place = vm.peek_i(this, OFFSET) + at
+    let little = vm.peek_i(this, FLAGS) & LITTLE != 0
+    store_bytes(mut vm, array, place, size, little, v)
+    return this
+}
+
+//@ java/nio/ByteBuffer.getChar()C
+pub fn read_char(vm: mut Vm, this: Ref) -> u16 ! Thrown {
+    return u16.wrap(try read_wide(mut vm, this, 2))
+}
+
+//@ java/nio/ByteBuffer.getShort()S
+pub fn read_short(vm: mut Vm, this: Ref) -> i16 ! Thrown {
+    return i16.wrap(try read_wide(mut vm, this, 2))
+}
+
+//@ java/nio/ByteBuffer.getInt()I
+pub fn read_int(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try read_wide(mut vm, this, 4))
+}
+
+//@ java/nio/ByteBuffer.getLong()J
+pub fn read_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return try read_wide(mut vm, this, 8)
+}
+
+//@ java/nio/ByteBuffer.getFloat()F
+pub fn read_float(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    return f32.from_bits(u32.wrap(try read_wide(mut vm, this, 4)))
+}
+
+//@ java/nio/ByteBuffer.getDouble()D
+pub fn read_double(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return f64.from_bits(u64.wrap(try read_wide(mut vm, this, 8)))
+}
+
+//@ java/nio/ByteBuffer.getChar(I)C
+pub fn read_char_at(vm: mut Vm, this: Ref, at: i32) -> u16 ! Thrown {
+    return u16.wrap(try read_wide_at(mut vm, this, at, 2))
+}
+
+//@ java/nio/ByteBuffer.getShort(I)S
+pub fn read_short_at(vm: mut Vm, this: Ref, at: i32) -> i16 ! Thrown {
+    return i16.wrap(try read_wide_at(mut vm, this, at, 2))
+}
+
+//@ java/nio/ByteBuffer.getInt(I)I
+pub fn read_int_at(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    return i32.wrap(try read_wide_at(mut vm, this, at, 4))
+}
+
+//@ java/nio/ByteBuffer.getLong(I)J
+pub fn read_long_at(vm: mut Vm, this: Ref, at: i32) -> i64 ! Thrown {
+    return try read_wide_at(mut vm, this, at, 8)
+}
+
+//@ java/nio/ByteBuffer.getFloat(I)F
+pub fn read_float_at(vm: mut Vm, this: Ref, at: i32) -> f32 ! Thrown {
+    return f32.from_bits(u32.wrap(try read_wide_at(mut vm, this, at, 4)))
+}
+
+//@ java/nio/ByteBuffer.getDouble(I)D
+pub fn read_double_at(vm: mut Vm, this: Ref, at: i32) -> f64 ! Thrown {
+    return f64.from_bits(u64.wrap(try read_wide_at(mut vm, this, at, 8)))
+}
+
+//@ java/nio/ByteBuffer.putChar(C)Ljava/nio/ByteBuffer;
+pub fn write_char(vm: mut Vm, this: Ref, v: u16) -> Ref ! Thrown {
+    return try write_wide(mut vm, this, 2, i64(v))
+}
+
+//@ java/nio/ByteBuffer.putShort(S)Ljava/nio/ByteBuffer;
+pub fn write_short(vm: mut Vm, this: Ref, v: i16) -> Ref ! Thrown {
+    return try write_wide(mut vm, this, 2, i64(v))
+}
+
+//@ java/nio/ByteBuffer.putInt(I)Ljava/nio/ByteBuffer;
+pub fn write_int(vm: mut Vm, this: Ref, v: i32) -> Ref ! Thrown {
+    return try write_wide(mut vm, this, 4, i64(v))
+}
+
+//@ java/nio/ByteBuffer.putLong(J)Ljava/nio/ByteBuffer;
+pub fn write_long(vm: mut Vm, this: Ref, v: i64) -> Ref ! Thrown {
+    return try write_wide(mut vm, this, 8, v)
+}
+
+//@ java/nio/ByteBuffer.putFloat(F)Ljava/nio/ByteBuffer;
+pub fn write_float(vm: mut Vm, this: Ref, v: f32) -> Ref ! Thrown {
+    return try write_wide(mut vm, this, 4, i64(v.to_bits()))
+}
+
+//@ java/nio/ByteBuffer.putDouble(D)Ljava/nio/ByteBuffer;
+pub fn write_double(vm: mut Vm, this: Ref, v: f64) -> Ref ! Thrown {
+    return try write_wide(mut vm, this, 8, i64.wrap(v.to_bits()))
+}
+
+//@ java/nio/ByteBuffer.putChar(IC)Ljava/nio/ByteBuffer;
+pub fn write_char_at(vm: mut Vm, this: Ref, at: i32, v: u16) -> Ref ! Thrown {
+    return try write_wide_at(mut vm, this, at, 2, i64(v))
+}
+
+//@ java/nio/ByteBuffer.putShort(IS)Ljava/nio/ByteBuffer;
+pub fn write_short_at(vm: mut Vm, this: Ref, at: i32, v: i16) -> Ref ! Thrown {
+    return try write_wide_at(mut vm, this, at, 2, i64(v))
+}
+
+//@ java/nio/ByteBuffer.putInt(II)Ljava/nio/ByteBuffer;
+pub fn write_int_at(vm: mut Vm, this: Ref, at: i32, v: i32) -> Ref ! Thrown {
+    return try write_wide_at(mut vm, this, at, 4, i64(v))
+}
+
+//@ java/nio/ByteBuffer.putLong(IJ)Ljava/nio/ByteBuffer;
+pub fn write_long_at(vm: mut Vm, this: Ref, at: i32, v: i64) -> Ref ! Thrown {
+    return try write_wide_at(mut vm, this, at, 8, v)
+}
+
+//@ java/nio/ByteBuffer.putFloat(IF)Ljava/nio/ByteBuffer;
+pub fn write_float_at(vm: mut Vm, this: Ref, at: i32, v: f32) -> Ref ! Thrown {
+    return try write_wide_at(mut vm, this, at, 4, i64(v.to_bits()))
+}
+
+//@ java/nio/ByteBuffer.putDouble(ID)Ljava/nio/ByteBuffer;
+pub fn write_double_at(vm: mut Vm, this: Ref, at: i32, v: f64) -> Ref ! Thrown {
+    return try write_wide_at(mut vm, this, at, 8, i64.wrap(v.to_bits()))
+}
+
+// What's left of one, for the rest of the library.
+
+/// The bytes from its position to its limit, which it goes past.
+pub fn take_bytes(vm: mut Vm, this: Ref, most: i32) -> List<u8> ! Thrown {
+    let count = (try remaining(vm, this)).min(most.max(0))
+    let at = try next_read(mut vm, this, count)
+    var out: List<u8> = []
+    out.reserve(usize.wrap(count))
+    for i in 0..count {
+        out.push(u8.wrap(load(vm, this, at + i)))
+    }
+    return out
+}
+
+/// Adds bytes to it, as `put(byte[])` does.
+pub fn give_bytes(vm: mut Vm, this: Ref, bytes: List<u8>) ! Thrown {
+    let at = try next_write(mut vm, this, i32.wrap(bytes.len()))
+    for (i, b) in bytes.enumerate() {
+        store(mut vm, this, at + i32.wrap(i), i64(i8.wrap(b)))
+    }
+}
+
+pub fn wrap_bytes(vm: mut Vm, bytes: List<u8>) -> Ref {
+    let array = vm.new_with(BYTE_ARRAY, Data.Bytes(bytes.map(|b| i8.wrap(b))))
+    return new_buffer(mut vm, HEAP_BYTE_BUFFER, array, 0, i32.wrap(bytes.len()), 0)
+}
+
+pub fn wrap_units(vm: mut Vm, units: own List<u16>) -> Ref {
+    let n = i32.wrap(units.len())
+    let array = char_array(mut vm, units)
+    return new_buffer(mut vm, HEAP_CHAR_BUFFER, array, 0, n, 0)
+}
+
+fn rest_of(vm: Vm, this: Ref) -> List<i64> ! Thrown {
+    let from = try vm.get_i(this, POSITION)
+    var out: List<i64> = []
+    for i in from..vm.peek_i(this, LIMIT) {
+        out.push(load(vm, this, i))
+    }
+    return out
+}
+
+fn rest_units(vm: Vm, this: Ref) -> List<u16> ! Thrown {
+    return (try rest_of(vm, this)).map(|v| u16.wrap(v))
+}
+
+// `CharBuffer` as a `CharSequence`.
+
+//@ java/nio/CharBuffer.toString()Ljava/lang/String;
+pub fn chars_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let units = try rest_units(vm, this)
+    return give_text(mut vm, from_units(units))
+}
+
+//@ java/nio/CharBuffer.charAt(I)C
+pub fn char_at(vm: mut Vm, this: Ref, i: i32) -> u16 ! Thrown {
+    let at = try vm.get_i(this, POSITION)
+    if i < 0 or i >= vm.peek_i(this, LIMIT) - at {
+        fail bare(mut vm, INDEX_OUT_OF_BOUNDS_EXCEPTION)
+    }
+    return u16.wrap(load(vm, this, at + i))
+}
+
+//@ java/nio/CharBuffer.subSequence(II)Ljava/lang/CharSequence;
+//@ java/nio/CharBuffer.subSequence(II)Ljava/nio/CharBuffer;
+pub fn sub_sequence(vm: mut Vm, this: Ref, from: i32, to: i32) -> Ref ! Thrown {
+    let at = try vm.get_i(this, POSITION)
+    if from < 0 or to < from or to > vm.peek_i(this, LIMIT) - at {
+        fail bare(mut vm, INDEX_OUT_OF_BOUNDS_EXCEPTION)
+    }
+    let made = try duplicate(mut vm, this)
+    vm.put_i(made, POSITION, at + from)
+    vm.put_i(made, LIMIT, at + to)
+    return made
+}
+
+//@ java/nio/CharBuffer.put(Ljava/lang/String;)Ljava/nio/CharBuffer;
+pub fn put_text(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    let units = sequence_units(try sequence(mut vm, text))
+    let at = try next_write(mut vm, this, i32.wrap(units.len()))
+    for (i, c) in units.enumerate() {
+        store(mut vm, this, at + i32.wrap(i), i64(c))
+    }
+    return this
+}
+
+//@ java/nio/CharBuffer.append(C)Ljava/nio/CharBuffer;
+pub fn append_char(vm: mut Vm, this: Ref, c: u16) -> Ref ! Thrown {
+    return try put_char(mut vm, this, c)
+}
+
+//@ java/nio/CharBuffer.append(Ljava/lang/CharSequence;)Ljava/nio/CharBuffer;
+pub fn append_text(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    if text == NULL {
+        let word = vm.new_text("null")
+        return try put_text(mut vm, this, word)
+    }
+    return try put_text(mut vm, this, text)
+}
+
+// Comparing, by what's left in each.
+
+//@ java/nio/ByteBuffer.equals(Ljava/lang/Object;)Z
+//@ java/nio/CharBuffer.equals(Ljava/lang/Object;)Z
+//@ java/nio/ShortBuffer.equals(Ljava/lang/Object;)Z
+//@ java/nio/IntBuffer.equals(Ljava/lang/Object;)Z
+//@ java/nio/LongBuffer.equals(Ljava/lang/Object;)Z
+//@ java/nio/FloatBuffer.equals(Ljava/lang/Object;)Z
+//@ java/nio/DoubleBuffer.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    for class in [BYTE_BUFFER, CHAR_BUFFER, SHORT_BUFFER, INT_BUFFER, LONG_BUFFER] {
+        if vm.is_a(this, class) != vm.is_a(other, class) {
+            return false
+        }
+    }
+    if other == NULL or not vm.is_a(other, BUFFER) or size_of(vm, this) != size_of(vm, other) {
+        return false
+    }
+    let xs = try rest_of(vm, this)
+    let ys = try rest_of(vm, other)
+    let kind = fraction_size(vm, this)
+    if kind == 0 {
+        return xs == ys
+    }
+    if xs.len() != ys.len() {
+        return false
+    }
+    for (x, y) in xs.zip(ys) {
+        if compare_fractions(fraction(x, kind), fraction(y, kind)) != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+// 4 for a `FloatBuffer`, 8 for a `DoubleBuffer` and 0 for the others.
+fn fraction_size(vm: Vm, this: Ref) -> i32 {
+    return if vm.is_a(this, FLOAT_BUFFER) { 4 } else if vm.is_a(this, DOUBLE_BUFFER) { 8 } else { 0 }
+}
+
+fn fraction(v: i64, size: i32) -> f64 {
+    return if size == 4 { f64(f32.from_bits(u32.wrap(v))) } else { f64.from_bits(u64.wrap(v)) }
+}
+
+// Both zeros are the same here, and a NaN is the same as another and after everything else.
+fn compare_fractions(x: f64, y: f64) -> i32 {
+    return if x < y {
+        -1
+    } else if x > y {
+        1
+    } else if x == y {
+        0
+    } else if x == x {
+        -1
+    } else if y == y {
+        1
+    } else {
+        0
+    }
+}
+
+//@ java/nio/ByteBuffer.hashCode()I
+//@ java/nio/CharBuffer.hashCode()I
+//@ java/nio/ShortBuffer.hashCode()I
+//@ java/nio/IntBuffer.hashCode()I
+//@ java/nio/LongBuffer.hashCode()I
+//@ java/nio/FloatBuffer.hashCode()I
+//@ java/nio/DoubleBuffer.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    var h = 1
+    let xs = try rest_of(vm, this)
+    let kind = fraction_size(vm, this)
+    for k in 0..xs.len() {
+        // From the last, each as an int.
+        let v = xs[xs.len() - 1 - k]
+        h = h * 31 + (if kind == 0 { i32.wrap(v) } else { i32.saturate(fraction(v, kind)) })
+    }
+    return h
+}
+
+//@ java/nio/ByteBuffer.compareTo(Ljava/nio/ByteBuffer;)I
+//@ java/nio/CharBuffer.compareTo(Ljava/nio/CharBuffer;)I
+//@ java/nio/ShortBuffer.compareTo(Ljava/nio/ShortBuffer;)I
+//@ java/nio/IntBuffer.compareTo(Ljava/nio/IntBuffer;)I
+//@ java/nio/LongBuffer.compareTo(Ljava/nio/LongBuffer;)I
+//@ java/nio/FloatBuffer.compareTo(Ljava/nio/FloatBuffer;)I
+//@ java/nio/DoubleBuffer.compareTo(Ljava/nio/DoubleBuffer;)I
+//@ java/nio/FloatBuffer.compareTo(Ljava/lang/Object;)I
+//@ java/nio/DoubleBuffer.compareTo(Ljava/lang/Object;)I
+//@ java/nio/ByteBuffer.compareTo(Ljava/lang/Object;)I
+//@ java/nio/CharBuffer.compareTo(Ljava/lang/Object;)I
+//@ java/nio/ShortBuffer.compareTo(Ljava/lang/Object;)I
+//@ java/nio/IntBuffer.compareTo(Ljava/lang/Object;)I
+//@ java/nio/LongBuffer.compareTo(Ljava/lang/Object;)I
+pub fn compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    let xs = try rest_of(vm, this)
+    let ys = try rest_of(vm, other)
+    let kind = fraction_size(vm, this)
+    for (x, y) in xs.zip(ys) {
+        let by = if kind != 0 {
+            compare_fractions(fraction(x, kind), fraction(y, kind))
+        } else if size_of(vm, this) <= 2 {
+            // A byte's, a char's and a short's difference is given as it is.
+            i32.wrap(x - y)
+        } else if x < y {
+            -1
+        } else if x > y {
+            1
+        } else {
+            0
+        }
+        if by != 0 {
+            return by
+        }
+    }
+    return i32.wrap(xs.len()) - i32.wrap(ys.len())
+}
+
+//@ java/nio/ByteBuffer.toString()Ljava/lang/String;
+//@ java/nio/ShortBuffer.toString()Ljava/lang/String;
+//@ java/nio/IntBuffer.toString()Ljava/lang/String;
+//@ java/nio/LongBuffer.toString()Ljava/lang/String;
+//@ java/nio/FloatBuffer.toString()Ljava/lang/String;
+//@ java/nio/DoubleBuffer.toString()Ljava/lang/String;
+pub fn buffer_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var name = vm.class_name(try vm.class_of(this))
+    let flags = vm.peek_i(this, FLAGS)
+    var end = String(if flags & READ_ONLY != 0 { "R" } else { "" })
+    if not vm.is_a(this, BYTE_BUFFER) and vm.class_at(vm.peek_r(this, ARRAY)) == BYTE_ARRAY {
+        name = name.replace("Heap", if flags & DIRECT != 0 { "Direct" } else { "ByteBufferAs" })
+        let is_little = flags & LITTLE != 0
+        let order = if flags & DIRECT != 0 { if is_little { "U" } else { "S" } } else if is_little { "L" } else { "B" }
+        end = "{end}{order}"
+    }
+    let shape = "[pos={vm.peek_i(this, POSITION)} lim={vm.peek_i(this, LIMIT)} cap={vm.peek_i(this, CAPACITY)}]"
+    return vm.new_text("{name}{end}{shape}")
+}
+
+// Encoders and decoders. refs: the Charset. prims: what they do with bad input, and with a character the
+// charset hasn't got: 0 to say so, 1 to leave it out, 2 to put something in its place.
+
+const REPORT: i32 = 0
+const IGNORE: i32 = 1
+const REPLACE: i32 = 2
+
+//@ java/nio/charset/CodingErrorAction.*:Ljava/nio/charset/CodingErrorAction;
+pub fn error_action(vm: mut Vm, name: String) -> Ref {
+    let holder = vm.single(CODING_ERROR_ACTION)
+    var all: List<Ref> = []
+    if let Refs(xs) = vm.objects[holder.page()].value[holder.slot()].data {
+        all = xs.copy()
+    } else {
+        for v in 0..3 {
+            let o = vm.new_object(CODING_ERROR_ACTION)
+            vm.put_i(o, 0, v)
+            all.push(o)
+        }
+        vm.set_data(holder, Data.Refs(all.copy()))
+    }
+    return all[match name {
+        "REPORT" => 0,
+        "IGNORE" => 1,
+        _ => 2,
+    }]
+}
+
+//@ java/nio/charset/CodingErrorAction.toString()Ljava/lang/String;
+pub fn error_action_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let v = try vm.get_i(this, 0)
+    return vm.new_text(if v == REPORT { "REPORT" } else if v == IGNORE { "IGNORE" } else { "REPLACE" })
+}
+
+fn new_coder(vm: mut Vm, class: i32, charset: Ref) -> Ref ! Thrown {
+    try vm.not_null(charset)
+    let o = vm.new_object(class)
+    vm.put_r(o, 0, charset)
+    return o
+}
+
+//@ java/nio/charset/Charset.newDecoder()Ljava/nio/charset/CharsetDecoder;
+pub fn new_decoder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try new_coder(mut vm, CHARSET_DECODER, this)
+}
+
+//@ java/nio/charset/Charset.newEncoder()Ljava/nio/charset/CharsetEncoder;
+pub fn new_encoder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try new_coder(mut vm, CHARSET_ENCODER, this)
+}
+
+//@ java/nio/charset/CharsetDecoder.onMalformedInput(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetDecoder;
+//@ java/nio/charset/CharsetEncoder.onMalformedInput(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetEncoder;
+pub fn on_malformed(vm: mut Vm, this: Ref, action: Ref) -> Ref ! Thrown {
+    if action == NULL {
+        fail illegal(mut vm, "Null action")
+    }
+    let v = vm.peek_i(action, 0)
+    try vm.set_i(this, 0, v)
+    return this
+}
+
+//@ java/nio/charset/CharsetDecoder.onUnmappableCharacter(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetDecoder;
+//@ java/nio/charset/CharsetEncoder.onUnmappableCharacter(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetEncoder;
+pub fn on_unmappable(vm: mut Vm, this: Ref, action: Ref) -> Ref ! Thrown {
+    if action == NULL {
+        fail illegal(mut vm, "Null action")
+    }
+    let v = vm.peek_i(action, 0)
+    try vm.set_i(this, 1, v)
+    return this
+}
+
+//@ java/nio/charset/CharsetDecoder.charset()Ljava/nio/charset/Charset;
+//@ java/nio/charset/CharsetEncoder.charset()Ljava/nio/charset/Charset;
+pub fn coder_charset(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/nio/charset/CharsetDecoder.reset()Ljava/nio/charset/CharsetDecoder;
+//@ java/nio/charset/CharsetEncoder.reset()Ljava/nio/charset/CharsetEncoder;
+pub fn coder_reset(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.set_i(this, 2, 0)
+    return this
+}
+
+//@ java/nio/charset/CharsetEncoder.averageBytesPerChar()F
+pub fn average_bytes(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return match try coding(vm, try vm.get_r(this, 0)) {
+        Utf8 => 1.1,
+        Latin1 | Ascii => 1.0,
+        _ => 2.0,
+    }
+}
+
+//@ java/nio/charset/CharsetEncoder.maxBytesPerChar()F
+pub fn most_bytes(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return match try coding(vm, try vm.get_r(this, 0)) {
+        Utf8 => 3.0,
+        Latin1 | Ascii => 1.0,
+        Utf16 => 4.0,
+        _ => 2.0,
+    }
+}
+
+//@ java/nio/charset/CharsetDecoder.averageCharsPerByte()F
+pub fn average_chars(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return match try coding(vm, try vm.get_r(this, 0)) {
+        Utf8 | Latin1 | Ascii => 1.0,
+        _ => 0.5,
+    }
+}
+
+//@ java/nio/charset/CharsetDecoder.maxCharsPerByte()F
+pub fn most_chars(vm: Vm, this: Ref) -> f32 ! Thrown {
+    try vm.not_null(this)
+    return 1.0
+}
+
+// How many bytes the first character of some takes, or how many of them are wrong, 0 if there's too little
+// to tell. UTF-8 only.
+fn first_utf8(bytes: List<u8>) -> (i32, bool) {
+    let a = bytes[0]
+    if a < 0x80 {
+        return (1, true)
+    }
+    let (want, low, high): (i32, u8, u8) = if a >= 0xC2 and a <= 0xDF {
+        (2, 0x80, 0xBF)
+    } else if a >= 0xE0 and a <= 0xEF {
+        (3, if a == 0xE0 { 0xA0 } else { 0x80 }, if a == 0xED { 0x9F } else { 0xBF })
+    } else if a >= 0xF0 and a <= 0xF4 {
+        (4, if a == 0xF0 { 0x90 } else { 0x80 }, if a == 0xF4 { 0x8F } else { 0xBF })
+    } else {
+        return (1, false)
+    }
+    for i in 1..want {
+        let at = usize.wrap(i)
+        if at >= bytes.len() {
+            return (0, false)
+        }
+        let b = bytes[at]
+        let good = if i == 1 { b >= low and b <= high } else { b >= 0x80 and b <= 0xBF }
+        if not good {
+            return (i, false)
+        }
+    }
+    return (want, true)
+}
+
+// What a decoder or an encoder made of its input: how much of it is used, why it stopped, as a `CoderResult`
+// says it, and how long what's wrong there is.
+struct Turned<T> {
+    out: List<T>,
+    used: usize,
+    kind: i32,
+    wrong: usize,
+}
+
+const UNDERFLOW: i32 = 0
+const OVERFLOW: i32 = 1
+const MALFORMED: i32 = 2
+const UNMAPPABLE: i32 = 3
+
+// Reads bytes from `from` on as a decoder does. With `ends`, a character that's cut off is wrong too.
+fn decoded(bytes: List<u8>, from: usize, how: Coding, action: i32, room: usize, ends: bool) -> Turned<u16> {
+    var out: List<u16> = []
+    var at = from
+    while at < bytes.len() {
+        if bytes[at] < 0x80 and (how == Coding.Utf8 or how == Coding.Ascii) {
+            if out.len() == room {
+                return Turned { out, used: at, kind: OVERFLOW, wrong: 0 }
+            }
+            out.push(u16(bytes[at]))
+            at += 1
+            continue
+        }
+        var made: List<u16> = []
+        var used: usize = 1
+        var good = true
+        match how {
+            Utf8 => {
+                let (n, fits) = first_utf8(bytes[at..(at + 4).min(bytes.len())])
+                if n == 0 and not ends {
+                    return Turned { out, used: at, kind: UNDERFLOW, wrong: 0 }
+                }
+                used = if n == 0 { bytes.len() - at } else { usize.wrap(n) }
+                good = fits
+                if good {
+                    made = units_of(decode_as(bytes[at..at + used], how))
+                }
+            },
+            Latin1 => made.push(u16(bytes[at])),
+            Ascii => good = false,
+            _ => {
+                let c = unit_at(bytes, at, how)
+                let next = unit_at(bytes, at + 2, how)
+                if c < 0 or (c >= 0xD800 and c <= 0xDBFF and next < 0) {
+                    if not ends {
+                        return Turned { out, used: at, kind: UNDERFLOW, wrong: 0 }
+                    }
+                    used = bytes.len() - at
+                    good = false
+                } else if c >= 0xD800 and c <= 0xDBFF {
+                    used = 4
+                    good = next >= 0xDC00 and next <= 0xDFFF
+                    made = [u16.wrap(c), u16.wrap(next)]
+                } else {
+                    used = 2
+                    good = c < 0xDC00 or c > 0xDFFF
+                    made = [u16.wrap(c)]
+                }
+            },
+        }
+        if not good {
+            if action == REPORT {
+                return Turned { out, used: at, kind: MALFORMED, wrong: used }
+            }
+            made = if action == REPLACE { [0xFFFD] } else { [] }
+        }
+        if out.len() + made.len() > room {
+            return Turned { out, used: at, kind: OVERFLOW, wrong: 0 }
+        }
+        out.extend(made)
+        at += used
+    }
+    return Turned { out, used: at, kind: UNDERFLOW, wrong: 0 }
+}
+
+// The unit two bytes make, or -1 where they end.
+fn unit_at(bytes: List<u8>, at: usize, how: Coding) -> i32 {
+    if at + 2 > bytes.len() {
+        return -1
+    }
+    let (a, b) = (i32(bytes[at]), i32(bytes[at + 1]))
+    return if how == Coding.Utf16Little { a | b << 8 } else { a << 8 | b }
+}
+
+// Which of UTF-16's two orders a decoder has come to, and how many bytes say so at the start of its input.
+fn settled(vm: mut Vm, decoder: Ref, bytes: List<u8>) -> (Coding, usize) ! Thrown {
+    let how = try coding(vm, try vm.get_r(decoder, 0))
+    if how != Coding.Utf16 {
+        return (how, 0)
+    }
+    let known = vm.peek_i(decoder, 2)
+    if known != 0 or bytes.len() < 2 {
+        return (if known == 2 { Coding.Utf16Little } else { Coding.Utf16Big }, 0)
+    }
+    let first = unit_at(bytes, 0, Coding.Utf16Big)
+    vm.put_i(decoder, 2, if first == 0xFFFE { 2 } else { 1 })
+    return (if first == 0xFFFE { Coding.Utf16Little } else { Coding.Utf16Big }, if first == 0xFFFE or first == 0xFEFF { 2 } else { 0 })
+}
+
+fn coding_failure(vm: mut Vm, kind: i32, n: i32) -> Thrown {
+    return vm.raise(if kind == MALFORMED { MALFORMED_INPUT_EXCEPTION } else { UNMAPPABLE_CHARACTER_EXCEPTION }, "Input length = {n}")
+}
+
+const ALL: usize = 2147483647
+
+/// All of some bytes by a `CharsetDecoder`, for a reader that has one.
+pub fn decode_whole(vm: mut Vm, decoder: Ref, bytes: List<u8>) -> List<u16> ! Thrown {
+    try vm.set_i(decoder, 2, 0)
+    let (how, from) = try settled(mut vm, decoder, bytes)
+    let made = decoded(bytes, from, how, vm.peek_i(decoder, 0), ALL, true)
+    if made.kind != UNDERFLOW {
+        fail coding_failure(mut vm, made.kind, i32.wrap(made.wrong))
+    }
+    return made.out
+}
+
+//@ java/nio/charset/CharsetDecoder.decode(Ljava/nio/ByteBuffer;)Ljava/nio/CharBuffer;
+pub fn decode(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    let bytes = try take_bytes(mut vm, from, 2147483647)
+    let units = try decode_whole(mut vm, this, bytes)
+    return wrap_units(mut vm, units)
+}
+
+//@ java/nio/charset/Charset.decode(Ljava/nio/ByteBuffer;)Ljava/nio/CharBuffer;
+pub fn charset_decode(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    let how = try coding(vm, this)
+    let bytes = try take_bytes(mut vm, from, 2147483647)
+    return wrap_units(mut vm, units_of(decode_as(bytes, how)))
+}
+
+// `CoderResult`. prims: 0 for underflow, 1 for overflow, 2 for malformed and 3 for unmappable, and how long.
+
+fn new_result(vm: mut Vm, kind: i32, length: i32) -> Ref {
+    if kind == 0 {
+        return vm.single(CODER_RESULT)
+    }
+    let o = vm.new_object(CODER_RESULT)
+    vm.put_i(o, 0, kind)
+    vm.put_i(o, 1, length)
+    return o
+}
+
+//@ java/nio/charset/CoderResult.*:Ljava/nio/charset/CoderResult;
+pub fn result_constant(vm: mut Vm, name: String) -> Ref {
+    return new_result(mut vm, if name == "UNDERFLOW" { 0 } else { 1 }, 0)
+}
+
+//@ java/nio/charset/CoderResult.isUnderflow()Z
+pub fn is_underflow(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) == 0
+}
+
+//@ java/nio/charset/CoderResult.isOverflow()Z
+pub fn is_overflow(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) == 1
+}
+
+//@ java/nio/charset/CoderResult.isError()Z
+pub fn is_error(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) >= 2
+}
+
+//@ java/nio/charset/CoderResult.isMalformed()Z
+pub fn is_malformed(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) == 2
+}
+
+//@ java/nio/charset/CoderResult.isUnmappable()Z
+pub fn is_unmappable(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) == 3
+}
+
+//@ java/nio/charset/CoderResult.length()I
+pub fn result_length(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    if (try vm.get_i(this, 0)) < 2 {
+        fail bare(mut vm, UNSUPPORTED_OPERATION_EXCEPTION)
+    }
+    return vm.peek_i(this, 1)
+}
+
+//@ java/nio/charset/CoderResult.throwException()V
+pub fn result_throw(vm: mut Vm, this: Ref) ! Thrown {
+    let kind = try vm.get_i(this, 0)
+    let n = vm.peek_i(this, 1)
+    fail match kind {
+        0 => bare(mut vm, BUFFER_UNDERFLOW_EXCEPTION),
+        1 => bare(mut vm, BUFFER_OVERFLOW_EXCEPTION),
+        _ => coding_failure(mut vm, kind, n),
+    }
+}
+
+//@ java/nio/charset/CharsetDecoder.decode(Ljava/nio/ByteBuffer;Ljava/nio/CharBuffer;Z)Ljava/nio/charset/CoderResult;
+pub fn decode_into(vm: mut Vm, this: Ref, from: Ref, to: Ref, ends: bool) -> Ref ! Thrown {
+    let start = try vm.get_i(from, POSITION)
+    let bytes = (try rest_of(vm, from)).map(|b| u8.wrap(b))
+    let (how, skipped) = try settled(mut vm, this, bytes)
+    let room = usize.wrap(try remaining(vm, to))
+    let made = decoded(bytes, skipped, how, vm.peek_i(this, 0), room, ends)
+    try give_units(mut vm, to, made.out)
+    vm.put_i(from, POSITION, start + i32.wrap(made.used))
+    return new_result(mut vm, made.kind, i32.wrap(made.wrong))
+}
+
+/// Adds units to a `CharBuffer`, as `put(char[])` does.
+pub fn give_units(vm: mut Vm, this: Ref, units: List<u16>) ! Thrown {
+    let at = try next_write(mut vm, this, i32.wrap(units.len()))
+    for (i, c) in units.enumerate() {
+        store(mut vm, this, at + i32.wrap(i), i64(c))
+    }
+}
+
+//@ java/nio/charset/CharsetDecoder.flush(Ljava/nio/CharBuffer;)Ljava/nio/charset/CoderResult;
+//@ java/nio/charset/CharsetEncoder.flush(Ljava/nio/ByteBuffer;)Ljava/nio/charset/CoderResult;
+pub fn coder_flush(vm: mut Vm, this: Ref, _to: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return new_result(mut vm, 0, 0)
+}
+
+// The bytes of some units. Half a pair is malformed, and a character the charset hasn't got unmappable.
+fn encoded(vm: Vm, this: Ref, units: List<u16>, room: usize, ends: bool) -> Turned<u8> ! Thrown {
+    let charset = try vm.get_r(this, 0)
+    let how = try coding(vm, charset)
+    let on_bad = vm.peek_i(this, 0)
+    let on_missing = vm.peek_i(this, 1)
+    var out: List<u8> = []
+    var at: usize = 0
+    if how == Coding.Utf16 and not units.is_empty() and vm.peek_i(this, 2) == 0 {
+        out = [0xFE, 0xFF]
+    }
+    while at < units.len() {
+        let c = units[at]
+        var used: usize = 1
+        var wrong = UNDERFLOW
+        if c >= 0xD800 and c <= 0xDFFF {
+            if c <= 0xDBFF and at + 1 == units.len() and not ends {
+                return Turned { out, used: at, kind: UNDERFLOW, wrong: 0 }
+            }
+            if c <= 0xDBFF and at + 1 < units.len() and units[at + 1] >= 0xDC00 and units[at + 1] <= 0xDFFF {
+                used = 2
+            } else {
+                wrong = MALFORMED
+            }
+        }
+        if wrong == UNDERFLOW and ((how == Coding.Latin1 and (c > 0xFF or used == 2)) or (how == Coding.Ascii and (c > 0x7F or used == 2))) {
+            wrong = UNMAPPABLE
+        }
+        var made: List<u8> = []
+        if wrong != UNDERFLOW {
+            let action = if wrong == MALFORMED { on_bad } else { on_missing }
+            if action == REPORT {
+                return Turned { out, used: at, kind: wrong, wrong: used }
+            }
+            if action == REPLACE {
+                made = [b'?']
+                if how == Coding.Utf16 or how == Coding.Utf16Big {
+                    made = [0xFF, 0xFD]
+                } else if how == Coding.Utf16Little {
+                    made = [0xFD, 0xFF]
+                }
+            }
+        } else {
+            let as_plain = if how == Coding.Utf16 { Coding.Utf16Big } else { how }
+            made = encode_as(from_units(units[at..at + used]).text, as_plain)
+        }
+        if out.len() + made.len() > room {
+            return Turned { out, used: at, kind: OVERFLOW, wrong: 0 }
+        }
+        out.extend(made)
+        at += used
+    }
+    return Turned { out, used: at, kind: UNDERFLOW, wrong: 0 }
+}
+
+//@ java/nio/charset/CharsetEncoder.encode(Ljava/nio/CharBuffer;)Ljava/nio/ByteBuffer;
+pub fn encode_buffer(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    try vm.set_i(this, 2, 0)
+    let units = try rest_units(vm, from)
+    let made = try encoded(vm, this, units, ALL, true)
+    if made.kind != UNDERFLOW {
+        fail coding_failure(mut vm, made.kind, i32.wrap(made.wrong))
+    }
+    let end = vm.peek_i(from, LIMIT)
+    vm.put_i(from, POSITION, end)
+    return wrap_bytes(mut vm, made.out)
+}
+
+//@ java/nio/charset/CharsetEncoder.encode(Ljava/nio/CharBuffer;Ljava/nio/ByteBuffer;Z)Ljava/nio/charset/CoderResult;
+pub fn encode_into(vm: mut Vm, this: Ref, from: Ref, to: Ref, ends: bool) -> Ref ! Thrown {
+    let units = try rest_units(vm, from)
+    let start = vm.peek_i(from, POSITION)
+    let room = usize.wrap(try remaining(vm, to))
+    let made = try encoded(vm, this, units, room, ends)
+    try give_bytes(mut vm, to, made.out)
+    vm.put_i(from, POSITION, start + i32.wrap(made.used))
+    // UTF-16's mark comes once.
+    vm.put_i(this, 2, 1)
+    return new_result(mut vm, made.kind, i32.wrap(made.wrong))
+}
+
+//@ java/nio/charset/CharsetEncoder.canEncode(C)Z
+pub fn can_encode_char(vm: Vm, this: Ref, c: u16) -> bool ! Thrown {
+    return try can(vm, this, [c])
+}
+
+//@ java/nio/charset/CharsetEncoder.canEncode(Ljava/lang/CharSequence;)Z
+pub fn can_encode(vm: mut Vm, this: Ref, text: Ref) -> bool ! Thrown {
+    let units = sequence_units(try sequence(mut vm, text))
+    return try can(vm, this, units)
+}
+
+fn can(vm: Vm, this: Ref, units: List<u16>) -> bool ! Thrown {
+    let most: u16 = match vm.class_of(try vm.get_r(this, 0)) {
+        ok(class) => if class == ISO_8859_1 { 0xFF } else if class == US_ASCII { 0x7F } else { 0xFFFF },
+        err(_) => 0xFFFF,
+    }
+    return units.all(|c| c <= most) and from_units(units.copy()).exact.is_empty()
+}
+
+//@ java/nio/charset/Charset.canEncode()Z
+pub fn charset_can(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ java/nio/charset/Charset.encode(Ljava/lang/String;)Ljava/nio/ByteBuffer;
+pub fn charset_encode_text(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    let t = try vm.text(text)
+    let bytes = try encode(vm, t, this)
+    return wrap_bytes(mut vm, bytes)
+}
+
+//@ java/nio/charset/Charset.encode(Ljava/nio/CharBuffer;)Ljava/nio/ByteBuffer;
+pub fn charset_encode(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    let units = try rest_units(vm, from)
+    let bytes = try encode(vm, from_units(units).text, this)
+    let end = vm.peek_i(from, LIMIT)
+    vm.put_i(from, POSITION, end)
+    return wrap_bytes(mut vm, bytes)
+}
