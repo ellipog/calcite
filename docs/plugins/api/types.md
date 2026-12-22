@@ -315,6 +315,15 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `use_entity` | 11 | A player uses an entity, any with anything in hand, before the entity does anything. Input `EntityInteractCall`. Answer 1 if it's handled, or 0. |
 | `attack_block` | 12 | A player starts to break a block. Input `BlockUseCall`. Answer 1 if it's handled and the block stays, or 0. |
 | `attack_entity` | 13 | A player attacks an entity. Input `EntityInteractCall`. Answer 1 if it's handled and the entity isn't hurt, or 0. |
+| `menu_click` | 14 | A player clicked in a menu `live_menu_open` opened. Input `LiveMenuCall`. The plugin moves the stacks and sends the menu again. |
+| `menu_button` | 15 | A player pressed a button of a menu `live_menu_open` opened. Input `LiveMenuCall`. |
+| `menu_close` | 16 | A player closed a menu `live_menu_open` opened, left or died. Input `LiveMenuCall`. |
+| `entity_load` | 17 | An entity of one of the plugin's types came into a world, new or with its chunk. Input `LiveEntityCall`. |
+| `entity_unload` | 18 | An entity of one of the plugin's types left a world: its chunk was saved, or it's gone for good. Input `LiveEntityCall`, then 1 as a little-endian `u32` where it's gone for good, else 0. |
+| `living_drops` | 19 | A living entity died, before what it drops is there. Input `LiveEntityCall`, the damage type's ID with its length before it as a little-endian `u32`, then in the same way each stack. Answer nothing to leave the drops as they are, or 1 as a little-endian `u32` and then in the same way each stack it drops in their place. |
+| `reload` | 20 | The data packs were read again: tags, recipes and the rest may differ. No input. |
+| `player_join` | 21 | A player joined and is in the world. Input: their handle as a little-endian `u64`. |
+| `player_leave` | 22 | A player is about to leave. Input: their handle as a little-endian `u64`. |
 
 ### LiveUpdate
 
@@ -599,6 +608,180 @@ What happened to a tracked virtual menu.
 | `click` | 1 | The current menu received a click that was not cancelled. |
 | `closed` | 2 | The view closed and is no longer valid. |
 | `rejected` | 3 | The requested menu did not open. |
+
+### SoundSource
+
+Which volume setting a sound follows.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `master` | 0 | Master. |
+| `music` | 1 | Music. |
+| `records` | 2 | Jukeboxes and note blocks. |
+| `weather` | 3 | Weather. |
+| `blocks` | 4 | Blocks. |
+| `hostile` | 5 | Hostile mobs. |
+| `neutral` | 6 | Friendly mobs. |
+| `players` | 7 | Players. |
+| `ambient` | 8 | Ambient. |
+| `voice` | 9 | Voice. |
+| `ui` | 10 | The interface. |
+
+### LiveClip
+
+Which shape of a block a line meets, `ClipContext.Block`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `collider` | 0 | Its collision shape. |
+| `outline` | 1 | Its outline. |
+| `visual` | 2 | Its visual shape. |
+| `fall_damage` | 3 | Its collision shape, or a whole block where it resets falls. |
+
+### LiveClipFluid
+
+Which fluids a line meets, `ClipContext.Fluid`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `none` | 0 | None. |
+| `source` | 1 | Sources. |
+| `any` | 2 | All. |
+| `water` | 3 | Water. |
+
+### LiveExplosion
+
+What an explosion does to blocks, `Level.ExplosionInteraction`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `none` | 0 | Nothing. |
+| `block` | 1 | Breaks them, as a bed does. |
+| `mob` | 2 | Breaks them where mobs may. |
+| `tnt` | 3 | Breaks them, as TNT does. |
+| `trigger` | 4 | Triggers them, as a wind charge does. |
+
+### LiveLight
+
+Which light `live_light` reads.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `sky` | 0 | The sky's, not less at night. |
+| `block` | 1 | What blocks give. |
+| `both` | 2 | `getMaxLocalRawBrightness`: the brighter of the two, with the sky's as dark as it is now. |
+
+### LiveEntities
+
+Which entities `live_entities` gives. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `players` | 1 | Players. |
+| `items` | 2 | Item entities. |
+| `living` | 4 | Other living entities. |
+| `own` | 8 | Entities of the plugin's types. |
+| `others` | 16 | The rest. |
+
+### LiveRemove
+
+How `live_entity_remove` takes an entity away.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `discard` | 0 | It's gone, as `discard` does. |
+| `kill` | 1 | It dies, as `kill` does, with what it drops. |
+
+### LivePlace
+
+How `live_entity_place` moves an entity.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `set` | 0 | `setPos` and its rotation: clients see it move there. For a player, only the server's side changes. |
+| `teleport` | 1 | `teleportTo`: clients see it there at once. |
+
+### LiveMover
+
+What moves an entity, `MoverType`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `self` | 0 | Itself. |
+| `player` | 1 | A player. |
+| `piston` | 2 | A piston. |
+| `shulker_box` | 3 | A shulker box. |
+| `shulker` | 4 | A shulker. |
+
+### LiveField
+
+A number of an entity's that `live_entity_set` sets.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `on_ground` | 0 | Whether it's on the ground. |
+| `fall_distance` | 1 | How far it has fallen. |
+| `fire_ticks` | 2 | For how many ticks it burns. |
+| `no_gravity` | 3 | Whether gravity doesn't pull it. |
+| `air` | 4 | Its air, in ticks. |
+| `invulnerable` | 5 | Whether it can't be hurt. |
+| `silent` | 6 | Whether it makes no sounds. |
+| `glowing` | 7 | Whether it glows. |
+| `invisible` | 8 | Whether it's invisible. |
+| `head_yaw` | 9 | Its head's yaw, in degrees. |
+| `body_yaw` | 10 | Its body's yaw, in degrees. |
+| `health` | 11 | Its health. |
+| `item_age` | 12 | An item entity's age, in ticks. |
+| `pickup_delay` | 13 | For how many ticks an item entity can't be picked up. |
+| `portal_cooldown` | 14 | For how many ticks it can't use a portal. |
+| `exhaustion` | 15 | What's added to a player's food exhaustion. |
+| `no_physics` | 16 | Whether it goes through blocks. |
+| `sneaking` | 17 | Whether it sneaks. |
+| `fire_immune` | 18 | Whether fire doesn't hurt an item entity. |
+
+### LiveSlot
+
+Where an entity has a stack.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `main_hand` | 0 | Its main hand. |
+| `off_hand` | 1 | Its offhand. |
+| `feet` | 2 | Its feet. |
+| `legs` | 3 | Its legs. |
+| `chest` | 4 | Its chest. |
+| `head` | 5 | Its head. |
+| `body` | 6 | Its body, such as a horse's armor. |
+| `saddle` | 7 | Its saddle. |
+| `item` | 8 | The stack an item entity is. |
+
+### LiveActKind
+
+What `live_act` does.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `use_item_on` | 0 | Uses the block at the position, then the stack on it, as a right click does. |
+| `use_item` | 1 | Uses the stack in the air. |
+| `use_entity` | 2 | Uses the entity, then the stack on it. |
+| `attack_entity` | 3 | Hits the entity. |
+| `hit_block` | 4 | Starts to break the block, as a left click does, without breaking it. |
+| `break_block` | 5 | Breaks the block with the stack, `ServerPlayerGameMode.destroyBlock`. |
+| `place_only` | 6 | Uses the stack on the block without using the block first. |
+
+### LiveMenuInput
+
+What a player did in a plugin's menu, `ContainerInput`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `pickup` | 0 | Clicked a slot. |
+| `quick_move` | 1 | Clicked a slot with shift. |
+| `swap` | 2 | Pressed a number key or the offhand key over a slot. |
+| `clone` | 3 | Clicked a slot with the middle button. |
+| `throw` | 4 | Pressed the drop key over a slot. |
+| `quick_craft` | 5 | Dragged over slots. |
+| `pickup_all` | 6 | Double-clicked a slot. |
 
 ## Layouts
 
@@ -1044,6 +1227,163 @@ A player's food level and saturation. 8 bytes, aligned to 4.
 | --- | --- | --- | --- |
 | `food` | `i32` | 0 | Food level from 0 through 20. |
 | `saturation` | `f32` | 4 | Saturation from 0 through the food level. |
+
+### Aabb
+
+A box between two corners. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `min_x` | `f64` | 0 | The lowest X. |
+| `min_y` | `f64` | 8 | The lowest Y. |
+| `min_z` | `f64` | 16 | The lowest Z. |
+| `max_x` | `f64` | 24 | The highest X. |
+| `max_y` | `f64` | 32 | The highest Y. |
+| `max_z` | `f64` | 40 | The highest Z. |
+
+### LiveWorld
+
+A world's time, weather and height. 64 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `game_time` | `i64` | 0 | How many ticks it has run, `getGameTime`. |
+| `day_time` | `i64` | 8 | The time of its clock, `getOverworldClockTime` in the overworld, in ticks. |
+| `seed` | `i64` | 16 | Its seed. |
+| `rain` | `f32` | 24 | How hard it rains, 0 to 1. |
+| `thunder` | `f32` | 28 | How hard it thunders, 0 to 1. |
+| `min_y` | `i32` | 32 | Its lowest block. |
+| `height` | `i32` | 36 | How many blocks high it is. |
+| `sea_level` | `i32` | 40 | Its sea level. |
+| `sky_darken` | `i32` | 44 | How much darker than at noon its sky is, `getSkyDarken`. |
+| `difficulty` | `u32` | 48 | Its difficulty: 0 peaceful, 1 easy, 2 normal, 3 hard. |
+| `flags` | `u32` | 52 | Bits: 1 raining, 2 thundering, 4 it has a sky, 8 it has a ceiling, 16 water evaporates in it, 32 its time runs. |
+| `tick_rate` | `f32` | 56 | Ticks a second, 20 for normal. |
+| `reserved` | `u32` | 60 | Zero. |
+
+### LiveHit
+
+Where a line met a block. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Where it met it, X, or the line's end. |
+| `y` | `f64` | 8 | Where it met it, Y, or the line's end. |
+| `z` | `f64` | 16 | Where it met it, Z, or the line's end. |
+| `block_x` | `i32` | 24 | The block's X. |
+| `block_y` | `i32` | 28 | The block's Y. |
+| `block_z` | `i32` | 32 | The block's Z. |
+| `side` | `u32` | 36 | The side it met: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
+| `hit` | `u32` | 40 | 1 where it met a block, else 0. |
+| `inside` | `u32` | 44 | 1 where the line starts inside the block, else 0. |
+
+### LiveEntity
+
+An entity as it is now. 192 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | The entity's handle. |
+| `kind` | `u64` | 8 | The entity type's `registry_entry` handle. |
+| `uuid_most` | `u64` | 16 | The most significant half of its UUID. |
+| `uuid_least` | `u64` | 24 | The least significant half of its UUID. |
+| `world` | `u64` | 32 | The world it's in. |
+| `vehicle` | `u64` | 40 | What it rides, or 0. |
+| `x` | `f64` | 48 | X. |
+| `y` | `f64` | 56 | Y, of its feet. |
+| `z` | `f64` | 64 | Z. |
+| `vx` | `f64` | 72 | Velocity along X, in blocks per tick. A player's is what they last moved. |
+| `vy` | `f64` | 80 | Velocity along Y, in blocks per tick. |
+| `vz` | `f64` | 88 | Velocity along Z, in blocks per tick. |
+| `min_x` | `f64` | 96 | Its box's lowest X. |
+| `min_y` | `f64` | 104 | Its box's lowest Y. |
+| `min_z` | `f64` | 112 | Its box's lowest Z. |
+| `max_x` | `f64` | 120 | Its box's highest X. |
+| `max_y` | `f64` | 128 | Its box's highest Y. |
+| `max_z` | `f64` | 136 | Its box's highest Z. |
+| `fall_distance` | `f64` | 144 | How far it has fallen, in blocks. |
+| `yaw` | `f32` | 152 | Yaw, in degrees. |
+| `pitch` | `f32` | 156 | Pitch, in degrees. |
+| `head_yaw` | `f32` | 160 | Its head's yaw, in degrees. |
+| `eye_height` | `f32` | 164 | How far its eyes are above its feet. |
+| `health` | `f32` | 168 | Health, or 0 for an entity that isn't living. |
+| `step_height` | `f32` | 172 | How high it steps, `maxUpStep`. |
+| `age` | `i32` | 176 | How many ticks it has lived, or an item entity's age. |
+| `id` | `i32` | 180 | Its network ID. |
+| `flags` | `u32` | 184 | Bits: 1 on ground, 2 sneaking, 4 sprinting, 8 on fire, 16 invisible, 32 glowing, 64 living, 128 a player, 256 dead or gone, 512 an item entity, 1024 in water, 2048 a baby, 4096 without gravity, 8192 it has riders, 16384 others collide with it, 32768 others push it, 65536 a spectator, 131072 fire doesn't hurt it, 262144 pistons ignore it. |
+| `item` | `u32` | 188 | An item entity's item, its runtime ID, else 0. |
+
+### LivePlayer
+
+A player as they are now. 112 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `player` | `u64` | 0 | The player's handle. |
+| `entity` | `u64` | 8 | Their entity's handle. |
+| `connection` | `u64` | 16 | Their connection's handle. |
+| `world` | `u64` | 24 | The world they're in. |
+| `x` | `f64` | 32 | X. |
+| `y` | `f64` | 40 | Y, of their feet. |
+| `z` | `f64` | 48 | Z. |
+| `eye_y` | `f64` | 56 | Y, of their eyes. |
+| `block_reach` | `f64` | 64 | How far they reach blocks. |
+| `entity_reach` | `f64` | 72 | How far they reach entities. |
+| `yaw` | `f32` | 80 | Yaw, in degrees. |
+| `pitch` | `f32` | 84 | Pitch, in degrees. |
+| `game_mode` | `u32` | 88 | Their `GameMode`. |
+| `selected` | `u32` | 92 | The hotbar slot in hand, 0 to 8. |
+| `flags` | `u32` | 96 | Bits: 1 sneaking, 2 sprinting, 4 on ground, 8 flying, 16 may build, 32 doesn't use up what they place, 64 can't be hurt, 128 swimming, 256 left-handed, 512 dead, 1024 using an item, 2048 in water. |
+| `food` | `i32` | 100 | Food, 0 to 20. |
+| `levels` | `i32` | 104 | Experience levels. |
+| `using_ticks` | `i32` | 108 | For how many more ticks they use what they hold. |
+
+### LiveAct
+
+What `live_act` does, where and by whom. 104 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | The most significant half of the UUID of the player it's done for, or 0. |
+| `owner_least` | `u64` | 8 | The least significant half of it. |
+| `entity` | `u64` | 16 | The entity used or hit, or 0. |
+| `x` | `f64` | 24 | Where who does it stands, X. |
+| `y` | `f64` | 32 | Where who does it stands, Y, of their feet. |
+| `z` | `f64` | 40 | Where who does it stands, Z. |
+| `hit_x` | `f64` | 48 | Where the click hits, X. |
+| `hit_y` | `f64` | 56 | Where the click hits, Y. |
+| `hit_z` | `f64` | 64 | Where the click hits, Z. |
+| `yaw` | `f32` | 72 | Which way they face, in degrees. |
+| `pitch` | `f32` | 76 | How far down they look, in degrees. |
+| `block_x` | `i32` | 80 | The block's X. |
+| `block_y` | `i32` | 84 | The block's Y. |
+| `block_z` | `i32` | 88 | The block's Z. |
+| `kind` | `u32` | 92 | A `LiveActKind`. |
+| `side` | `u32` | 96 | The side of the block: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
+| `flags` | `u32` | 100 | Bits: 1 sneaking, 2 as in creative mode. |
+
+### LiveMenuCall
+
+The input of the live calls `menu_click`, `menu_button` and `menu_close`. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `player` | `u64` | 0 | The player's handle. |
+| `window` | `u32` | 8 | The window's number, from `live_menu_open`. |
+| `slot` | `i32` | 12 | The slot clicked, or -999 outside. The button of `menu_button`. |
+| `button` | `i32` | 16 | The mouse button, the hotbar slot or the stage of a drag, as the client sends it. |
+| `input` | `u32` | 20 | A `LiveMenuInput`. |
+
+### LiveEntityCall
+
+The start of the input of the live calls about one entity. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | The entity's handle. |
+| `world` | `u64` | 8 | The world's handle. |
+| `kind` | `u64` | 16 | The entity type's `registry_entry` handle. |
+| `source` | `u64` | 24 | Who's behind it, for `living_drops`, or 0. |
 
 ### ExperienceStatus
 

@@ -266,3 +266,1258 @@ int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_
 | `chunk_z` | `i32` | The chunk's Z. |
 
 Returns the count. The bits.
+
+## live_worlds
+
+Every open world, the overworld first.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 261 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. Their handles, each a little-endian `u64`.
+
+## live_world
+
+A world's time, weather and height.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 262 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_world(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+
+Result: [`layout:LiveWorld`](types.md#liveworld). The world as it is now.
+
+## live_clip
+
+The first block or fluid a line meets, as `Level.clip` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 263 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_clip(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Where it starts. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Where it ends. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Which shape of each block counts. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Which fluids count. |
+
+Result: [`layout:LiveHit`](types.md#livehit). What it met.
+
+## live_collide
+
+How far a box can move, as `Entity.collideBoundingBox` says: against blocks, the world border and solid entities, without stepping up.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 264 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_collide(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* motion_ptr, size_t motion_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `box` | [`layout:Aabb`](types.md#aabb) | The box. |
+| `motion` | [`layout:Vec3`](types.md#vec3) | How far it's to move. |
+| `entity` | [`handle:entity`](README.md#handles) | The entity that moves, which the box isn't stopped by, or 0. |
+
+Result: [`layout:Vec3`](types.md#vec3). How far it goes.
+
+## live_level_event
+
+Sends a level event, `levelEvent`, to the players near a position.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 265 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_level_event(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t event, int32_t data, uint64_t except);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `event` | `i32` | The event's number. |
+| `data` | `i32` | Its data. |
+| `except` | [`handle:player`](README.md#handles) | A player who isn't sent it, or 0. |
+
+Returns 0 on success.
+
+## live_destroy_progress
+
+Shows how far a block is broken, `destroyBlockProgress`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 266 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_destroy_progress(uint64_t ctx, int32_t breaker, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t progress);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `breaker` | `i32` | Whose progress it is: an entity's network ID, or a number of the plugin's own below 0. |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `progress` | `i32` | 0 to 9, or -1 to clear it. |
+
+Returns 0 on success.
+
+## live_sound
+
+Plays a sound at a position for the players near it, as `Level.playSound` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 267 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_sound(uint64_t ctx, uint64_t world, uint64_t sound, uint32_t source, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, uint64_t except);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `sound` | [`handle:registry_entry`](README.md#handles) | The sound event. |
+| `source` | [`enum:SoundSource`](types.md#soundsource) | Which volume setting it follows. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where. |
+| `volume` | `f32` | Volume, 1 for normal. |
+| `pitch` | `f32` | Pitch, 1 for normal. |
+| `except` | [`handle:player`](README.md#handles) | A player who isn't sent it, or 0. |
+
+Returns 0 on success.
+
+## live_particles
+
+Shows particles, as `ServerLevel.sendParticles` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 268 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, float speed, int32_t count, uint32_t far, uint64_t only);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `particle` | `bytes` | The particle as a nameless binary NBT compound: its `type` and options, as `/particle` reads them. |
+| `at` | [`layout:Vec3`](types.md#vec3) | The center. |
+| `spread` | [`layout:Vec3`](types.md#vec3) | The spread along each axis. |
+| `speed` | `f32` | Their speed. |
+| `count` | `i32` | How many, or 0 for one that moves along `spread`. |
+| `far` | `bool` | Whether players up to 512 blocks away see them, not 32. |
+| `only` | [`handle:player`](README.md#handles) | The one player to show them to, or 0 for everyone near. |
+
+Returns 0 on success.
+
+## live_game_event
+
+Tells sculk sensors and other listeners of a game event.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 269 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_game_event(uint64_t ctx, uint64_t world, const uint8_t* event_ptr, size_t event_len, const uint8_t* at_ptr, size_t at_len, uint64_t entity);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `event` | `str` | The game event's ID. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where. |
+| `entity` | [`handle:entity`](README.md#handles) | Who caused it, or 0. |
+
+Returns 0 on success.
+
+## live_explode
+
+Sets off an explosion, as `Level.explode` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 270 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_explode(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `at` | [`layout:Vec3`](types.md#vec3) | The center. |
+| `power` | `f32` | Its power, 4 for TNT. |
+| `fire` | `bool` | Whether it leaves fire. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | What it does to blocks. |
+| `source` | [`handle:entity`](README.md#handles) | Who caused it, or 0. |
+| `damage` | `str` | The damage type's ID, or nothing for an explosion's own. |
+
+Returns 0 on success.
+
+## live_drops
+
+What a block drops, `Block.getDrops`, without breaking it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 271 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_drops(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `state` | `u32` | The runtime block-state ID to break there. |
+| `tool` | `bytes` | The stack it's broken with, or nothing. |
+| `entity` | [`handle:entity`](README.md#handles) | Who breaks it, or 0. |
+
+Result: `bytes`. The stacks, each with its length before it as a little-endian `u32`.
+
+## live_loot
+
+Rolls a loot table.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 272 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_loot(uint64_t ctx, uint64_t world, const uint8_t* table_ptr, size_t table_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `table` | `str` | The loot table's ID. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where. |
+| `tool` | `bytes` | The tool of the roll, a stack, or nothing. |
+| `entity` | [`handle:entity`](README.md#handles) | The entity of the roll, or 0. |
+
+Result: `bytes`. The stacks, each with its length before it as a little-endian `u32`.
+
+## live_light
+
+The light at a position.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 273 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_light(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t kind);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `kind` | [`enum:LiveLight`](types.md#livelight) | Which light. |
+
+Returns the count. The light, 0 to 15.
+
+## live_biome
+
+The biome at a position.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 274 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_biome(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Result: `bytes`. The biome's ID.
+
+## live_survives
+
+Whether a block state could stand at a position, `canSurvive`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 275 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_survives(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `state` | `u32` | The runtime block-state ID. |
+
+Returns 1 for yes and 0 for no.
+
+## live_entities
+
+The entities whose boxes touch a box, as `Level.getEntities` finds them, without spectators.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 276 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entities(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t what, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `box` | [`layout:Aabb`](types.md#aabb) | The box. |
+| `what` | [`enum:LiveEntities`](types.md#liveentities) | Which kinds, one or more bits. |
+
+Result: [`layouts:LiveEntity`](types.md#liveentity). The entities.
+
+## live_entity
+
+An entity as it is now. Gives `not_found` once it's gone.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 277 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, a player's too. |
+
+Result: [`layout:LiveEntity`](types.md#liveentity). The entity.
+
+## live_entity_named
+
+The entity with a UUID, a player's too.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 278 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_named(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | The UUID. |
+
+Result: [`handle:entity`](README.md#handles). The entity.
+
+## live_entity_spawn
+
+Adds an entity to a world at once, as `addFreshEntity` does. An entity type of the plugin's needs no NBT.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 279 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | The entity type. |
+| `at` | [`layout:Location`](types.md#location) | Where. Its `world` isn't read. |
+| `nbt` | `bytes` | What `/summon` would take, a nameless binary NBT compound, or nothing. |
+
+Result: [`handle:entity`](README.md#handles). The entity.
+
+## live_item_spawn
+
+Drops a stack as an item entity.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 280 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_item_spawn(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* motion_ptr, size_t motion_len, const uint8_t* stack_ptr, size_t stack_len, int32_t delay, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where. |
+| `motion` | [`layout:Vec3`](types.md#vec3) | Its velocity. |
+| `stack` | `bytes` | The stack. |
+| `delay` | `i32` | For how many ticks it can't be picked up, or 32767 for ever. |
+
+Result: [`handle:entity`](README.md#handles). The item entity.
+
+## live_entity_remove
+
+Takes an entity out of the world.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 281 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_remove(uint64_t ctx, uint64_t entity, uint32_t how);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, not a player's. |
+| `how` | [`enum:LiveRemove`](types.md#liveremove) | How it goes. |
+
+Returns 0 on success.
+
+## live_entity_place
+
+Moves an entity to a position without looking at what's in between.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 282 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_place(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, uint32_t how);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, a player's too. |
+| `at` | [`layout:Location`](types.md#location) | Where to, and which way it faces. Its `world` has to be the one it's in, or 0. |
+| `how` | [`enum:LivePlace`](types.md#liveplace) | How it gets there. |
+
+Returns 0 on success.
+
+## live_entity_move
+
+Moves an entity by a distance, as `Entity.move` does: stopped by what it meets, with its block and fall effects.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 283 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_move(uint64_t ctx, uint64_t entity, uint32_t mover, const uint8_t* motion_ptr, size_t motion_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, not a player's. |
+| `mover` | [`enum:LiveMover`](types.md#livemover) | What moves it. |
+| `motion` | [`layout:Vec3`](types.md#vec3) | How far. |
+
+Result: [`layout:Vec3`](types.md#vec3). How far it went.
+
+## live_entity_motion
+
+Sets an entity's velocity.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 284 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8_t* motion_ptr, size_t motion_len, uint32_t sync);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, a player's too. |
+| `motion` | [`layout:Vec3`](types.md#vec3) | The velocity, in blocks per tick. |
+| `sync` | `bool` | Whether clients are sent it now, `hurtMarked`. |
+
+Returns 0 on success.
+
+## live_entity_set
+
+Sets one number of an entity.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 285 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_set(uint64_t ctx, uint64_t entity, uint32_t what, double value);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, a player's too. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Which. |
+| `value` | `f64` | What to, 0 or 1 for one that's true or false. |
+
+Returns 0 on success.
+
+## live_entity_read
+
+An entity's saved data, as `/data get entity` shows it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 286 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, a player's too. |
+
+Result: `bytes`. A nameless binary NBT compound.
+
+## live_entity_write
+
+Merges data into an entity's, as `/data merge entity` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 287 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_write(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, not a player's. |
+| `nbt` | `bytes` | A nameless binary NBT compound. |
+
+Returns 0 on success.
+
+## live_entity_kept
+
+What the plugin keeps on an entity.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 288 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_kept(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, a player's too. |
+
+Result: `bytes`. The nameless binary NBT compound `live_entity_keep` set, or nothing.
+
+## live_entity_keep
+
+Keeps data of the plugin's own on an entity. It's saved with the entity.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 289 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_keep(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, a player's too. |
+| `nbt` | `bytes` | A nameless binary NBT compound, or nothing to keep nothing. |
+
+Returns 0 on success.
+
+## live_entity_client
+
+What a client gets of an entity of the plugin's type as it starts to see it, after the entity's own packets, from now on.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 290 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_client(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `channel` | `str` | The custom payload channel it's sent on. |
+| `payload` | `bytes` | The payload. |
+
+Returns 0 on success.
+
+## live_entity_slot
+
+Sets a synced data slot of an entity of the plugin's type.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 291 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_slot(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `slot` | `u32` | The slot's place in the entity type's `data`, from 0. |
+| `value` | `bytes` | The value, written as the slot's codec writes it to the network. |
+
+Returns 0 on success.
+
+## live_entity_hurt
+
+Hurts an entity, as `hurtServer` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 292 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_hurt(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, float amount, uint64_t source, uint64_t direct);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, a player's too. |
+| `damage` | `str` | The damage type's ID. |
+| `amount` | `f32` | How much. |
+| `source` | [`handle:entity`](README.md#handles) | Who's behind it, or 0. |
+| `direct` | [`handle:entity`](README.md#handles) | What hit it, or 0. |
+
+Returns 1 for yes and 0 for no.
+
+## live_entity_ride
+
+Has an entity ride another, as `startRiding` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 293 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_ride(uint64_t ctx, uint64_t entity, uint64_t vehicle, uint32_t force);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, a player's too. |
+| `vehicle` | [`handle:entity`](README.md#handles) | What it rides, or 0 to get off. |
+| `force` | `bool` | Whether it may even where it couldn't by itself. |
+
+Returns 1 for yes and 0 for no.
+
+## live_entity_riders
+
+The entities that ride one, in their order.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 294 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_riders(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+
+Result: `bytes`. Their handles, each a little-endian `u64`.
+
+## live_entity_stack
+
+What an entity holds or wears, or the stack of an item entity.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 295 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_stack(uint64_t ctx, uint64_t entity, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `slot` | [`enum:LiveSlot`](types.md#liveslot) | Where it is. |
+
+Result: `bytes`. The stack, or nothing.
+
+## live_entity_stack_set
+
+Sets what an entity holds or wears, or the stack of an item entity.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 296 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_stack_set(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `slot` | [`enum:LiveSlot`](types.md#liveslot) | Where it is. |
+| `stack` | `bytes` | The stack, or nothing. |
+
+Returns 0 on success.
+
+## live_watchers
+
+The players who see an entity.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 297 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_watchers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. A player sees themselves. |
+
+Result: `bytes`. Their handles, each a little-endian `u64`.
+
+## live_chunk_watchers
+
+The players who see a chunk.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 298 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_chunk_watchers(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `chunk_x` | `i32` | The chunk's X. |
+| `chunk_z` | `i32` | The chunk's Z. |
+
+Result: `bytes`. Their handles, each a little-endian `u64`.
+
+## live_player
+
+A player as they are now.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 299 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+
+Result: [`layout:LivePlayer`](types.md#liveplayer). The player.
+
+## live_player_stack
+
+A stack in a player's inventory.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 300 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_stack(uint64_t ctx, uint64_t player, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `slot` | `u32` | The slot: 0 to 35 the inventory with the hotbar first, 36 to 39 feet, legs, chest and head, 40 the offhand. |
+
+Result: `bytes`. The stack, or nothing.
+
+## live_player_stack_set
+
+Sets a stack in a player's inventory.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_stack_set(uint64_t ctx, uint64_t player, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `slot` | `u32` | The slot, as in `live_player_stack`. |
+| `stack` | `bytes` | The stack, or nothing. |
+
+Returns 0 on success.
+
+## live_player_give
+
+Puts a stack into a player's inventory, `Inventory.add`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_give(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `stack` | `bytes` | The stack. |
+| `drop` | `bool` | Whether what doesn't fit is dropped at their feet. |
+
+Result: `bytes`. What didn't fit and wasn't dropped, a stack, or nothing.
+
+## live_player_cooldown
+
+Reads and sets how long a player can't use an item.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 303 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t item, int32_t ticks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `item` | `u32` | The item's runtime ID. |
+| `ticks` | `i32` | For how many ticks from now, or -1 to leave it as it is. |
+
+Returns the count. The ticks left before the call.
+
+## live_player_grant
+
+Gives a player an advancement's criterion.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 304 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_grant(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `advancement` | `str` | The advancement's ID. |
+| `criterion` | `str` | The criterion, or nothing for all of them. |
+
+Returns 1 for yes and 0 for no.
+
+## live_player_stat
+
+Adds to a player's statistic.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 305 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_stat(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `kind` | `str` | The statistic's type, such as `minecraft:used`. |
+| `name` | `str` | What it counts, such as `minecraft:stick`. |
+| `amount` | `i32` | How much to add. |
+
+Returns 0 on success.
+
+## live_player_using
+
+Has a player start or stop using what they hold.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 306 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_using(uint64_t ctx, uint64_t player, uint32_t hand, uint32_t on);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `hand` | `u32` | 0 the main hand, 1 the offhand. |
+| `on` | `bool` | Whether they start. |
+
+Returns 0 on success.
+
+## live_menu_open
+
+Opens a menu of the plugin's for a player, closing the one they have open. What the player does in it comes as the live calls `menu_click`, `menu_button` and `menu_close`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 307 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_menu_open(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `menu` | [`handle:registry_entry`](README.md#handles) | The menu type. |
+| `title` | `bytes` | The title, a nameless binary NBT text component. Nothing to send no packet, for a plugin that sends its own. |
+
+Returns the count. The window's number.
+
+## live_menu_slots
+
+Sends everything in the plugin's menu a player has open.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 308 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_menu_slots(uint64_t ctx, uint64_t player, const uint8_t* stacks_ptr, size_t stacks_len, const uint8_t* carried_ptr, size_t carried_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `stacks` | `bytes` | Each slot's stack, with its length before it as a little-endian `u32`. |
+| `carried` | `bytes` | The stack on the cursor, or nothing. |
+
+Returns 0 on success.
+
+## live_menu_slot
+
+Sends one stack of the plugin's menu a player has open.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 309 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_menu_slot(uint64_t ctx, uint64_t player, int32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `slot` | `i32` | The slot, or -1 for the cursor. |
+| `stack` | `bytes` | The stack, or nothing. |
+
+Returns 0 on success.
+
+## live_menu_number
+
+Sends one of the numbers of the plugin's menu a player has open, `ContainerData`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 310 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_menu_number(uint64_t ctx, uint64_t player, uint32_t index, int32_t value);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `index` | `u32` | Which. |
+| `value` | `i32` | The number, -32768 to 32767. |
+
+Returns 0 on success.
+
+## live_menu_close
+
+Closes the plugin's menu a player has open, without the live call `menu_close`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 311 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+
+Returns 0 on success.
+
+## live_container
+
+The container of the block at a position, such as a chest, with both halves of a double one. Gives `not_found` where there's none.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 312 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Returns the count. How many slots it has.
+
+## live_container_read
+
+What's in a container's slots.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 313 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Result: `bytes`. For each slot with a stack its number and the stack's length as little-endian `u32`s, then the stack.
+
+## live_container_set
+
+Sets a slot of a container, and tells what watches it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 314 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `slot` | `u32` | The slot. |
+| `stack` | `bytes` | The stack, or nothing. |
+
+Returns 0 on success.
+
+## live_container_side
+
+The slots of a container that can be reached from a side.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 315 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_container_side(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | The side: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
+
+Result: `bytes`. Each slot's number, as a little-endian `u32`.
+
+## live_container_may
+
+Whether a stack may be put into a slot of a container, or taken from it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 316 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_container_may(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len, uint32_t side, uint32_t take);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `slot` | `u32` | The slot. |
+| `stack` | `bytes` | The stack. |
+| `side` | `u32` | The side it goes through, or 6 for none. |
+| `take` | `bool` | Whether it's taken. |
+
+Returns 1 for yes and 0 for no.
+
+## live_tag
+
+What a tag holds.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 317 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_tag(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `registry` | `str` | The registry, such as `minecraft:item`. |
+| `tag` | `str` | The tag's ID, without `#`. |
+
+Result: `bytes`. Each entry's runtime ID, as a little-endian `u32`, in the tag's order.
+
+## live_resources
+
+The files of the data packs in a folder and those below it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 318 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_resources(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `folder` | `str` | The folder in each namespace, such as `recipe`. |
+
+Result: `bytes`. Each file's ID with its folder and ending, such as `create:recipe/crafting/shaft.json`, each ended by a zero byte, sorted.
+
+## live_resource
+
+A data pack file, as the highest pack that has it gives it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 319 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_resource(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `id` | `str` | The file, as `live_resources` names it. |
+
+Result: `bytes`. What's in it.
+
+## live_item
+
+An item's default components.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 320 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_item(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `item` | `u32` | The item's runtime ID. |
+
+Result: `bytes`. A nameless binary NBT compound of each component by its ID, as data packs write them.
+
+## live_burn_time
+
+How long an item burns as a furnace's fuel, 0 where it doesn't.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 321 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_burn_time(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | The stack. |
+
+Returns the count. The ticks.
+
+## live_act
+
+Does what a player would do with a stack in hand, without a player: it uses it, or breaks a block or hits an entity with it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 322 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `act` | [`layout:LiveAct`](types.md#liveact) | What's done, where and by whom. |
+| `stack` | `bytes` | The stack in the main hand, or nothing. |
+
+Result: `bytes`. What came of it: 1 as a little-endian `u32` where it did something, else 0, the stack in hand afterwards with its length before it, and so each stack that would have gone into the player's inventory.
