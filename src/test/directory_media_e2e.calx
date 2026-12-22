@@ -9,11 +9,12 @@ module test.directory_media_e2e
 // for an ID the uploader doesn't own, one that isn't an image, one too large, and a gallery image
 // with no alt text. A takedown removes the image everywhere and blocks it. A trailer (CAL-2108) goes
 // the same way as WebM, with its metadata voided. A service without a
-// media host has no image routes.
+// media host has no image routes. An image taken down while the WebDAV store is away is gone from
+// the media host at once, and from the WebDAV store when the service next starts (CAL-2113).
 
 import directory.settings.{MediaSettings}
 import std.bytes.{hex}
-import std.fs.{exists, make_dir_all, read, remove_dir_all, temp_dir}
+import std.fs.{exists, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
 import std.hash.{sha256}
 import std.http
 import std.http.{Header}
@@ -23,7 +24,7 @@ import std.thread.{sleep}
 import std.time.{Instant}
 import test.support.directory_uploads.{upload}
 import test.support.directory_web.{ADMIN, DISK_BLOBS, h, header, json_of, refused, send, service_settings, signed_in, started, write_headers}
-import test.support.fake_dav.{Fake, finish, requests, start_with_image_gate}
+import test.support.fake_dav.{Fake, finish, requests, start, start_with_image_gate}
 import test.support.fake_github.{FakeGitHub}
 import test.support.webm_files.{trailer}
 
@@ -436,8 +437,54 @@ fn on_remote() {
     println("ok on_remote")
 }
 
+fn taken_down_while_away() {
+    let fake = start("fail-delete", String())
+    let dir = temp_dir()!
+    let gh = FakeGitHub.start("kid-1")
+    let tables = "[blobs]\nbackend = \"remote\"\nurl = \"{fake.base}\"\ncache = \"cache\"\ncache_bytes = 1048576\n"
+    var settings = service_settings(dir.copy(), gh, false, tables)
+    settings.media = some(MediaSettings { listen_host: String("127.0.0.1"), listen_port: 0, public_url: String(MEDIA) })
+    var svc = started(settings.copy())
+    let port = svc.port
+    let (admin_session, admin_form) = signed_in(port, ADMIN)
+    let (me, my_form) = signed_in(port, PUBLISHER)
+    let admin = write_headers(admin_session, admin_form)
+    let mine = write_headers(me, my_form)
+    let release = upload("sample", "1.0.0", "media")
+    let staged = send("POST", port, String("/api/v1/uploads"), mine.copy(), release.copy())
+    check(staged.status == 202, "the release staged: {staged.status}")
+    changed(port, admin.copy(), "POST", "/api/v1/admin/reviews/{digest(release)}", String(#"{"decision":"approve"}"#), "the release approved")
+    let icon = str_at(media_in(post_image(port, mine, "kind=icon", png(320, 320, 1)), 202, "the icon"), "/sha256")
+    changed(port, admin.copy(), "POST", "/api/v1/admin/media/{icon}", String(#"{"id":"sample","decision":"approve"}"#), "the icon approved")
+    let url = "{MEDIA}media/{icon}.png"
+    check(at_media("GET", svc.media_port, url.copy(), []).status == 200, "the icon public")
+
+    let away = "{fake.root}/fail-delete"
+    let file = "{fake.root}/media/{icon}.png"
+    write(away.copy(), [1u8].to_list())!
+    changed(port, admin, "POST", "/api/v1/admin/media/{icon}/takedown", String(#"{"reason":"not theirs to post"}"#), "taken down while the WebDAV store is away")
+    no_stale_media(svc.media_port, url.copy(), icon.copy(), "the icon")
+    check(listing(port).get(String("icon")) == some(Json.Null) and exists(file.copy()), "off the listing, its file still there")
+    svc.stop()
+
+    remove_file(away)!
+    svc = started(settings)
+    let began = unsafe { Instant.now() }
+    while exists(file.copy()) and unsafe { Instant.now() }.nanos_since(began) < 30000000000 {
+        unsafe { sleep(10000000) }
+    }
+    check(not exists(file), "its file goes when the service starts")
+    check(at_media("GET", svc.media_port, url, []).status == 404, "and it stays gone")
+    svc.stop()
+    gh.stop()
+    _ = finish(fake)
+    remove_dir_all(dir)!
+    println("ok taken_down_while_away")
+}
+
 pub fn main() {
     on_disk()
     on_remote()
+    taken_down_while_away()
     println("ok")
 }
