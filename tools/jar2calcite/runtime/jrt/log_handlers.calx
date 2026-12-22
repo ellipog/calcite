@@ -1,0 +1,543 @@
+module jrt.log_handlers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{charset_of, encode, signed}
+import jrt.classes.{DATE, ERROR_MANAGER, EXCEPTION, FILE_OUTPUT_STREAM, ILLEGAL_ARGUMENT_EXCEPTION, LEVEL, LOG_STREAM, NO_SUCH_FILE_EXCEPTION, OBJECT_ARRAY, SIMPLE_FORMATTER, UTF_8, XMLFORMATTER}
+import jrt.format.{string_format}
+import jrt.lang.{print_object, system_err}
+import jrt.log_records.{MILLIS, RECORD_BUNDLE, RECORD_CLASS, RECORD_LEVEL, RECORD_LOGGER, RECORD_MESSAGE, RECORD_METHOD, RECORD_THROWN, RECORD_VALUES, SEQUENCE, THREAD_NUMBER, forward, level, message_text}
+import jrt.streams_io.{charset_named, file_out_init_text_add, put_bytes}
+import jrt.system.{get_property}
+import jrt.throwable.{stack_text}
+import jrt.times.{date_text, describe_instant, instant_millis}
+import jrt.vm.{Vm}
+
+// What a plugin can hang on a logger: the handlers Java has, the one Paper puts on the root, and the
+// formatters that make text of a record.
+
+// `Handler`: what every one has. refs: its formatter, its level or null for all, its filter, its
+// encoding and its error manager.
+
+const FORMATTER: usize = 0
+const LEVEL_AT: usize = 1
+const FILTER: usize = 2
+const ENCODING: usize = 3
+const ERRORS: usize = 4
+
+//@ java/util/logging/Handler.<init>()V
+//@ java/util/logging/Formatter.<init>()V
+//@ java/util/logging/SimpleFormatter.<init>()V
+//@ java/util/logging/XMLFormatter.<init>()V
+//@ java/util/logging/ErrorManager.<init>()V
+pub fn init_nothing(_this: Ref) {
+}
+
+//@ java/util/logging/Handler.getFormatter()Ljava/util/logging/Formatter;
+pub fn handler_formatter(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, FORMATTER)
+}
+
+//@ java/util/logging/Handler.setFormatter(Ljava/util/logging/Formatter;)V
+pub fn set_handler_formatter(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    try vm.set_r(this, FORMATTER, to)
+}
+
+//@ java/util/logging/Handler.getLevel()Ljava/util/logging/Level;
+pub fn handler_level(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, LEVEL_AT)
+    return if had == NULL { try level(mut vm, "ALL") } else { had }
+}
+
+//@ java/util/logging/Handler.setLevel(Ljava/util/logging/Level;)V
+pub fn set_handler_level(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    try vm.set_r(this, LEVEL_AT, to)
+}
+
+//@ java/util/logging/Handler.getFilter()Ljava/util/logging/Filter;
+pub fn handler_filter(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, FILTER)
+}
+
+//@ java/util/logging/Handler.setFilter(Ljava/util/logging/Filter;)V
+pub fn set_handler_filter(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, FILTER, to)
+}
+
+//@ java/util/logging/Handler.getEncoding()Ljava/lang/String;
+pub fn handler_encoding(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ENCODING)
+}
+
+//@ java/util/logging/Handler.setEncoding(Ljava/lang/String;)V
+pub fn set_handler_encoding(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    if to != NULL {
+        _ = try charset_named(mut vm, to)
+    }
+    try vm.set_r(this, ENCODING, to)
+}
+
+//@ java/util/logging/Handler.getErrorManager()Ljava/util/logging/ErrorManager;
+pub fn handler_errors(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_r(this, ERRORS)) == NULL {
+        let made = vm.new_object(ERROR_MANAGER)
+        vm.put_r(this, ERRORS, made)
+    }
+    return vm.peek_r(this, ERRORS)
+}
+
+//@ java/util/logging/Handler.setErrorManager(Ljava/util/logging/ErrorManager;)V
+pub fn set_handler_errors(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    try vm.set_r(this, ERRORS, to)
+}
+
+//@ java/util/logging/Handler.reportError(Ljava/lang/String;Ljava/lang/Exception;I)V
+pub fn report_error(vm: mut Vm, this: Ref, message: Ref, e: Ref, code: i32) ! Thrown {
+    let errors = try handler_errors(mut vm, this)
+    try (vm.hooks.report_error)(mut vm, errors, message, e, code)
+}
+
+//@ java/util/logging/ErrorManager.error(Ljava/lang/String;Ljava/lang/Exception;I)V
+pub fn first_error(vm: mut Vm, this: Ref, message: Ref, e: Ref, code: i32) ! Thrown {
+    // It says so once, and is quiet about the next.
+    if (try vm.get_i(this, 0)) != 0 {
+        return
+    }
+    vm.put_i(this, 0, 1)
+    let more = if message == NULL { String() } else { ": {try vm.text(message)}" }
+    let stack = if e == NULL { String() } else { "{try stack_text(mut vm, e)}\n" }
+    let to = system_err(mut vm)
+    let text = vm.new_text("java.util.logging.ErrorManager: {code}{more}\n{stack}")
+    try print_object(mut vm, to, text)
+}
+
+//@ java/util/logging/Handler.isLoggable(Ljava/util/logging/LogRecord;)Z
+pub fn handler_takes(vm: mut Vm, this: Ref, record: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if record == NULL {
+        return false
+    }
+    let at = vm.peek_r(this, LEVEL_AT)
+    let value = try vm.get_i(vm.peek_r(record, RECORD_LEVEL), 0)
+    if at != NULL and (value < vm.peek_i(at, 0) or vm.peek_i(at, 0) == i32.MAX) {
+        return false
+    }
+    let filter = vm.peek_r(this, FILTER)
+    return filter == NULL or (try (vm.hooks.passes_filter)(mut vm, filter, record)) != 0
+}
+
+/// What sends a line on to the server's log, as the one Paper puts on the root logger.
+//@ org/bukkit/craftbukkit/util/ForwardLogHandler.publish(Ljava/util/logging/LogRecord;)V
+pub fn forward_publish(vm: mut Vm, _this: Ref, record: Ref) ! Thrown {
+    let at = try vm.get_r(record, RECORD_LEVEL)
+    // One a plugin made itself is none of the three it knows.
+    if (try vm.class_of(at)) != LEVEL {
+        return
+    }
+    let name = vm.peek_r(record, RECORD_LOGGER)
+    let shown = if name == NULL { String("null") } else { try vm.text(name) }
+    var text = try record_text(mut vm, record)
+    let e = vm.peek_r(record, RECORD_THROWN)
+    if e != NULL {
+        let stack = try stack_text(mut vm, e)
+        text = "{text}\n{stack}"
+    }
+    let value = vm.peek_i(at, 0)
+    forward(mut vm, shown, value, text)
+}
+
+//@ org/bukkit/craftbukkit/util/ForwardLogHandler.flush()V
+//@ org/bukkit/craftbukkit/util/ForwardLogHandler.close()V
+pub fn forward_nothing(_this: Ref) {
+}
+
+// Formatters.
+
+// A record's message with its values in it.
+fn record_text(vm: mut Vm, record: Ref) -> String ! Thrown {
+    let message = vm.peek_r(record, RECORD_MESSAGE)
+    let values = vm.peek_r(record, RECORD_VALUES)
+    let bundle = vm.peek_r(record, RECORD_BUNDLE)
+    return try message_text(mut vm, message, values, bundle)
+}
+
+//@ java/util/logging/Formatter.formatMessage(Ljava/util/logging/LogRecord;)Ljava/lang/String;
+pub fn format_message(vm: mut Vm, _this: Ref, record: Ref) -> Ref ! Thrown {
+    if (try vm.get_r(record, RECORD_MESSAGE)) == NULL {
+        return NULL
+    }
+    let text = try record_text(mut vm, record)
+    return vm.new_text(text)
+}
+
+//@ java/util/logging/Formatter.getHead(Ljava/util/logging/Handler;)Ljava/lang/String;
+//@ java/util/logging/Formatter.getTail(Ljava/util/logging/Handler;)Ljava/lang/String;
+pub fn no_text(vm: mut Vm, _this: Ref, _handler: Ref) -> Ref {
+    return vm.new_text(String())
+}
+
+fn text_at(vm: Vm, record: Ref, at: usize) -> String ! Thrown {
+    let had = vm.peek_r(record, at)
+    return if had == NULL { String() } else { try vm.text(had) }
+}
+
+fn dated(vm: mut Vm, record: Ref) -> Ref {
+    let o = vm.new_object(DATE)
+    let millis = vm.peek_l(record, MILLIS)
+    vm.put_l(o, 0, millis)
+    return o
+}
+
+//@ java/util/logging/SimpleFormatter.format(Ljava/util/logging/LogRecord;)Ljava/lang/String;
+pub fn simple_format(vm: mut Vm, _this: Ref, record: Ref) -> Ref ! Thrown {
+    let at = try vm.get_r(record, RECORD_LEVEL)
+    // Where it comes from: its method if that's known, or else its logger.
+    let class = try text_at(vm, record, RECORD_CLASS)
+    let method = try text_at(vm, record, RECORD_METHOD)
+    let logger = try text_at(vm, record, RECORD_LOGGER)
+    let from = if class.is_empty() { logger.copy() } else if method.is_empty() { class } else { "{class} {method}" }
+    let message = try record_text(mut vm, record)
+    let e = vm.peek_r(record, RECORD_THROWN)
+    let stack = if e == NULL { String() } else { "\n{try stack_text(mut vm, e)}\n" }
+    let level_name = try vm.text(vm.peek_r(at, 0))
+    let date = dated(mut vm, record)
+    let key = vm.new_text("java.util.logging.SimpleFormatter.format")
+    let pattern = try get_property(mut vm, key)
+    if pattern == NULL {
+        let when = try vm.text(try date_text(mut vm, date, "MMM dd, yyyy h:mm:ss a"))
+        return vm.new_text("{when} {from}\n{level_name}: {message}{stack}\n")
+    }
+    var values: List<Ref> = [date]
+    for text in [from, logger, level_name, message, stack] {
+        values.push(vm.new_text(text.copy()))
+    }
+    let array = vm.new_array_of(OBJECT_ARRAY, values)
+    return try string_format(mut vm, pattern, array)
+}
+
+fn escaped(text: String) -> String {
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+//@ java/util/logging/XMLFormatter.getHead(Ljava/util/logging/Handler;)Ljava/lang/String;
+pub fn xml_head(vm: mut Vm, _this: Ref, handler: Ref) -> Ref ! Thrown {
+    let given = if handler == NULL { NULL } else { vm.peek_r(handler, ENCODING) }
+    let encoding = if given == NULL { String("UTF-8") } else { try vm.text(given) }
+    return vm.new_text("<?xml version=\"1.0\" encoding=\"{encoding}\" standalone=\"no\"?>\n<!DOCTYPE log SYSTEM \"logger.dtd\">\n<log>\n")
+}
+
+//@ java/util/logging/XMLFormatter.getTail(Ljava/util/logging/Handler;)Ljava/lang/String;
+pub fn xml_tail(vm: mut Vm, _this: Ref, _handler: Ref) -> Ref {
+    return vm.new_text("</log>\n")
+}
+
+//@ java/util/logging/XMLFormatter.format(Ljava/util/logging/LogRecord;)Ljava/lang/String;
+pub fn xml_format(vm: mut Vm, _this: Ref, record: Ref) -> Ref ! Thrown {
+    let at = try vm.get_r(record, RECORD_LEVEL)
+    let millis = vm.peek_l(record, MILLIS)
+    let instant = instant_millis(mut vm, millis)
+    let when = try vm.text(try describe_instant(mut vm, instant))
+    var out = "<record>\n  <date>{when}</date>\n  <millis>{millis}</millis>\n  <nanos>0</nanos>\n  <sequence>{vm.peek_l(record, SEQUENCE)}</sequence>\n"
+    let logger = try text_at(vm, record, RECORD_LOGGER)
+    if vm.peek_r(record, RECORD_LOGGER) != NULL {
+        out.push_str("  <logger>{escaped(logger)}</logger>\n")
+    }
+    out.push_str("  <level>{escaped(try vm.text(vm.peek_r(at, 0)))}</level>\n")
+    for (place, tag) in [(RECORD_CLASS, "class"), (RECORD_METHOD, "method")] {
+        if vm.peek_r(record, place) != NULL {
+            out.push_str("  <{tag}>{escaped(try text_at(vm, record, place))}</{tag}>\n")
+        }
+    }
+    out.push_str("  <thread>{vm.peek_l(record, THREAD_NUMBER)}</thread>\n")
+    let message = try record_text(mut vm, record)
+    out.push_str("  <message>{escaped(message)}</message>\n")
+    let e = vm.peek_r(record, RECORD_THROWN)
+    if e != NULL {
+        let shown = try (vm.hooks.to_string)(mut vm, e)
+        out.push_str("  <exception>\n    <message>{escaped(if shown == NULL { String("null") } else { try vm.text(shown) })}</message>\n  </exception>\n")
+    }
+    out.push_str("</record>\n")
+    return vm.new_text(out)
+}
+
+// The handlers that write: to any stream, to `System.err` and to files.
+
+/// Where a `StreamHandler` writes.
+const STREAM: usize = 5
+const HAS_HEAD: usize = 0
+
+fn prepare(vm: mut Vm, this: Ref, least: str, formatter: i32) ! Thrown {
+    let at = try level(mut vm, String(least))
+    vm.put_r(this, LEVEL_AT, at)
+    let made = vm.new_object(formatter)
+    vm.put_r(this, FORMATTER, made)
+}
+
+//@ java/util/logging/StreamHandler.<init>()V
+pub fn stream_init(vm: mut Vm, this: Ref) ! Thrown {
+    try prepare(mut vm, this, "INFO", SIMPLE_FORMATTER)
+}
+
+//@ java/util/logging/StreamHandler.<init>(Ljava/io/OutputStream;Ljava/util/logging/Formatter;)V
+pub fn stream_init_with(vm: mut Vm, this: Ref, to: Ref, formatter: Ref) ! Thrown {
+    try stream_init(mut vm, this)
+    try vm.not_null(formatter)
+    vm.put_r(this, FORMATTER, formatter)
+    try set_stream(mut vm, this, to)
+}
+
+//@ java/util/logging/ConsoleHandler.<init>()V
+pub fn console_init(vm: mut Vm, this: Ref) ! Thrown {
+    try stream_init(mut vm, this)
+    let to = system_err(mut vm)
+    vm.put_r(this, STREAM, to)
+}
+
+//@ java/util/logging/StreamHandler.setOutputStream(Ljava/io/OutputStream;)V
+pub fn set_stream(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    try end_stream(mut vm, this)
+    vm.put_r(this, STREAM, to)
+    vm.put_i(this, HAS_HEAD, 0)
+}
+
+fn put_text(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    let to = vm.peek_r(this, STREAM)
+    if to == NULL or text == NULL {
+        return
+    }
+    if (try vm.class_of(to)) == LOG_STREAM {
+        try print_object(mut vm, to, text)
+        return
+    }
+    let encoding = vm.peek_r(this, ENCODING)
+    let charset = if encoding == NULL { charset_of(mut vm, UTF_8) } else { try charset_named(mut vm, encoding) }
+    let bytes = try encode(vm, try vm.text(text), charset)
+    try put_bytes(mut vm, to, signed(bytes))
+}
+
+fn put_head(vm: mut Vm, this: Ref) ! Thrown {
+    if vm.peek_i(this, HAS_HEAD) != 0 {
+        return
+    }
+    vm.put_i(this, HAS_HEAD, 1)
+    let formatter = vm.peek_r(this, FORMATTER)
+    let head = try (vm.hooks.log_head)(mut vm, formatter, this)
+    try put_text(mut vm, this, head)
+}
+
+// Tells the handler's error manager, as Java does instead of throwing.
+fn note_error(vm: mut Vm, this: Ref, e: Thrown, code: i32) ! Thrown {
+    let o = try vm.landed(e)
+    if not vm.is_a(o, EXCEPTION) {
+        fail Thrown.Ex(o)
+    }
+    try report_error(mut vm, this, NULL, o, code)
+}
+
+//@ java/util/logging/StreamHandler.publish(Ljava/util/logging/LogRecord;)V
+pub fn stream_publish(vm: mut Vm, this: Ref, record: Ref) ! Thrown {
+    if not (try handler_takes(mut vm, this, record)) or vm.peek_r(this, STREAM) == NULL {
+        return
+    }
+    let formatter = vm.peek_r(this, FORMATTER)
+    var text = NULL
+    match (vm.hooks.format_record)(mut vm, formatter, record) {
+        ok(made) => text = made,
+        err(e) => {
+            try note_error(mut vm, this, e, 5)
+            return
+        },
+    }
+    if let err(e) = put_head(mut vm, this) {
+        try note_error(mut vm, this, e, 1)
+        return
+    }
+    if let err(e) = put_text(mut vm, this, text) {
+        try note_error(mut vm, this, e, 1)
+    }
+}
+
+//@ java/util/logging/StreamHandler.flush()V
+pub fn stream_flush(vm: mut Vm, this: Ref) ! Thrown {
+    let to = try vm.get_r(this, STREAM)
+    if to != NULL {
+        if let err(e) = (vm.hooks.flush)(mut vm, to) {
+            try note_error(mut vm, this, e, 2)
+        }
+    }
+}
+
+// Writes the end and closes what it writes to.
+fn end_stream(vm: mut Vm, this: Ref) ! Thrown {
+    let to = try vm.get_r(this, STREAM)
+    if to == NULL {
+        return
+    }
+    try put_head(mut vm, this)
+    let formatter = vm.peek_r(this, FORMATTER)
+    let tail = try (vm.hooks.log_tail)(mut vm, formatter, this)
+    try put_text(mut vm, this, tail)
+    try stream_flush(mut vm, this)
+    try (vm.hooks.close)(mut vm, to)
+    vm.put_r(this, STREAM, NULL)
+}
+
+//@ java/util/logging/StreamHandler.close()V
+pub fn stream_close(vm: mut Vm, this: Ref) ! Thrown {
+    if let err(e) = end_stream(mut vm, this) {
+        try note_error(mut vm, this, e, 3)
+    }
+}
+
+//@ java/util/logging/ConsoleHandler.publish(Ljava/util/logging/LogRecord;)V
+pub fn console_publish(vm: mut Vm, this: Ref, record: Ref) ! Thrown {
+    try stream_publish(mut vm, this, record)
+}
+
+//@ java/util/logging/ConsoleHandler.close()V
+pub fn console_close(vm: mut Vm, this: Ref) ! Thrown {
+    try stream_flush(mut vm, this)
+}
+
+// `FileHandler`. Its last reference is the name it was given, and its numbers past the first are how
+// many bytes a file can have, how many files it goes through, whether it writes on the end of what's
+// there, and how many bytes the file has now.
+
+const PATTERN: usize = 6
+const LIMIT: usize = 1
+const COUNT: usize = 2
+const APPENDS: usize = 3
+const WRITTEN: usize = 4
+
+// The name of the file that's `generation` files old.
+fn file_named(vm: Vm, this: Ref, generation: i64) -> String ! Thrown {
+    let pattern = try vm.text(vm.peek_r(this, PATTERN))
+    let count = vm.peek_l(this, COUNT)
+    var out = String()
+    var has_generation = false
+    var is_special = false
+    for r in pattern.runes() {
+        if not is_special {
+            if r == '%' {
+                is_special = true
+            } else {
+                out.push(r)
+            }
+            continue
+        }
+        is_special = false
+        match r {
+            't' => out.push_str("/tmp"),
+            'h' => out.push_str("."),
+            'g' => {
+                out.push_str("{generation}")
+                has_generation = true
+            },
+            'u' => out.push('0'),
+            '%' => out.push('%'),
+            _ => {
+                out.push('%')
+                out.push(r)
+            },
+        }
+    }
+    return if count > 1 and not has_generation { "{out}.{generation}" } else { out }
+}
+
+fn open_file(vm: mut Vm, this: Ref, append: bool) ! Thrown {
+    let path = try file_named(vm, this, 0)
+    let folder = path[..path.find_last("/") ?? 0].copy()
+    if not folder.is_empty() and vm.host.file_info(folder) == none {
+        // Java makes a file to say it's taken first, and that's the one it can't make.
+        fail vm.raise(NO_SUCH_FILE_EXCEPTION, "{path}.lck")
+    }
+    let size = if append { if let info = vm.host.file_info(path) { info.size } else { 0 } } else { 0 }
+    let name = vm.new_text(path)
+    let to = vm.new_object(FILE_OUTPUT_STREAM)
+    try file_out_init_text_add(mut vm, to, name, append)
+    vm.put_r(this, STREAM, to)
+    vm.put_i(this, HAS_HEAD, 0)
+    vm.put_l(this, WRITTEN, size)
+}
+
+// Makes each file one older, and begins a new one.
+fn turn_over(vm: mut Vm, this: Ref) ! Thrown {
+    try end_stream(mut vm, this)
+    let count = vm.peek_l(this, COUNT)
+    var i = count - 2
+    while i >= 0 {
+        let from = try file_named(vm, this, i)
+        let to = try file_named(vm, this, i + 1)
+        if vm.host.file_info(from) != none {
+            _ = vm.host.rename_file(from, to)
+        }
+        i -= 1
+    }
+    try open_file(mut vm, this, false)
+}
+
+//@ java/util/logging/FileHandler.<init>(Ljava/lang/String;JIZ)V
+pub fn file_init_all(vm: mut Vm, this: Ref, pattern: Ref, limit: i64, count: i32, append: bool) ! Thrown {
+    let text = try vm.text(pattern)
+    if limit < 0 or count < 1 or text.is_empty() {
+        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+    }
+    try prepare(mut vm, this, "ALL", XMLFORMATTER)
+    vm.put_r(this, PATTERN, pattern)
+    vm.put_l(this, LIMIT, limit)
+    vm.put_l(this, COUNT, i64(count))
+    vm.put_i(this, APPENDS, if append { 1 } else { 0 })
+    if append {
+        try open_file(mut vm, this, true)
+    } else {
+        try turn_over(mut vm, this)
+    }
+}
+
+//@ java/util/logging/FileHandler.<init>(Ljava/lang/String;)V
+pub fn file_init(vm: mut Vm, this: Ref, pattern: Ref) ! Thrown {
+    try file_init_all(mut vm, this, pattern, 0, 1, false)
+}
+
+//@ java/util/logging/FileHandler.<init>(Ljava/lang/String;Z)V
+pub fn file_init_append(vm: mut Vm, this: Ref, pattern: Ref, append: bool) ! Thrown {
+    try file_init_all(mut vm, this, pattern, 0, 1, append)
+}
+
+//@ java/util/logging/FileHandler.<init>(Ljava/lang/String;II)V
+pub fn file_init_sizes(vm: mut Vm, this: Ref, pattern: Ref, limit: i32, count: i32) ! Thrown {
+    try file_init_all(mut vm, this, pattern, i64(limit), count, false)
+}
+
+//@ java/util/logging/FileHandler.<init>(Ljava/lang/String;IIZ)V
+pub fn file_init_int(vm: mut Vm, this: Ref, pattern: Ref, limit: i32, count: i32, append: bool) ! Thrown {
+    try file_init_all(mut vm, this, pattern, i64(limit), count, append)
+}
+
+//@ java/util/logging/FileHandler.publish(Ljava/util/logging/LogRecord;)V
+pub fn file_publish(vm: mut Vm, this: Ref, record: Ref) ! Thrown {
+    if not try handler_takes(mut vm, this, record) {
+        return
+    }
+    try stream_publish(mut vm, this, record)
+    try stream_flush(mut vm, this)
+    let limit = vm.peek_l(this, LIMIT)
+    if limit <= 0 {
+        return
+    }
+    let path = try file_named(vm, this, 0)
+    let size = if let info = vm.host.file_info(path) { info.size } else { 0 }
+    if size >= limit {
+        if let err(e) = turn_over(mut vm, this) {
+            try note_error(mut vm, this, e, 4)
+        }
+    }
+}
+
+//@ java/util/logging/FileHandler.close()V
+pub fn file_close(vm: mut Vm, this: Ref) ! Thrown {
+    try stream_close(mut vm, this)
+}
