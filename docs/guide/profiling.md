@@ -39,6 +39,7 @@ When stopped:
 - Unless `--local` is passed or `profile-upload=false` is set in `calcite.properties`, Calcite uploads a gzipped copy in the background (never blocking a tick) to `profile-url` (default `https://calcitemc.com`) and prints a clickable link.
 - By default, uploaded profiles are **ephemeral**: anyone with the random URL can read the link while open (up to 2 hours), and the first browser tab that opens it owns the session and deletes it 15 seconds after closing. A link nobody opens is deleted after 15 minutes. Click **Share for 24h** in the viewer (or run `/profile stop --share`) to create a world-readable link that lasts 24 hours.
 - Profiles never include player names, UUIDs, or IP addresses. They do include busy chunk coordinates, dimension IDs, datapack function IDs, OS/CPU/RAM counts, and the server commit.
+- They also say what the server ran with: its build, with the commit, the branch and whether it had local changes, the processor's name, whether it could tell it was in a container, how many threads each pool has, and the settings and game rules that affect speed. No setting that holds free text, a path, an address or a port is ever included, nor the world's name. Vanilla's data packs are named, and others only counted.
 
 Other `/profile` subcommands:
 
