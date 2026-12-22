@@ -7,7 +7,7 @@ description: 用 /plugin 查找、安装、更新、删除和回滚插件。
 
 `/plugin` 从[插件商店](https://calcitemc.com/plugins)安装插件并保持更新。只有服务器所有者（权限等级 4）和控制台可以使用。如果你的服务器提示 `/plugin list` 是未知命令，请先运行 `/update`。
 
-## 命令
+## 命令 {#commands}
 
 | 命令 | 作用 |
 | --- | --- |
@@ -26,7 +26,7 @@ description: 用 /plugin 查找、安装、更新、删除和回滚插件。
 
 通过 RCON 运行时，结果会写入服务器日志。只有设置了 `restart-into-from-rcon=true`，才能通过 RCON 安装、更新、删除或回滚插件。
 
-## 哪些操作需要重启
+## 哪些操作需要重启 {#what-needs-a-restart}
 
 | 变更 | 何时生效 |
 | --- | --- |
@@ -37,7 +37,7 @@ description: 用 /plugin 查找、安装、更新、删除和回滚插件。
 
 只有回滚会自动重启服务器。其他变更请在合适的时候使用 `/restart`。在 Linux 和 macOS 上，玩家会保持连接。
 
-## 安装之前
+## 安装之前 {#before-you-install}
 
 - **它依赖的其他插件**会一起安装，并会先列出名称。如果商店里没有适合你服务器的版本，则什么都不会安装。
 - **它所需的权限**会在放入文件之前列出。更新时只列出当前版本没有要求过的权限。
@@ -45,7 +45,7 @@ description: 用 /plugin 查找、安装、更新、删除和回滚插件。
 
 所有内容都来自官方商店。服务器在放入插件之前会校验商店的签名和文件的 SHA-256，这一步无法跳过。如果你设置了自己的[插件目录](configuration.md#the-plugin-directory)，`/plugin` 不会从中安装，请改用 `/update --plugins`。
 
-## 删除插件
+## 删除插件 {#removing-a-plugin}
 
 如果有其他插件依赖某个插件，必须先删除那个依赖它的插件。
 
@@ -53,7 +53,7 @@ description: 用 /plugin 查找、安装、更新、删除和回滚插件。
 
 `/plugin` 只删除 `.calcite` 文件。如果插件是文件夹、链接或独立的库文件，请自行删除。
 
-## 备份与回滚
+## 备份与回滚 {#backups-and-rollback}
 
 每次安装、更新和删除之前，服务器会把 `plugins/` 和 `plugins-data/` 复制到 `backups/` 中的新文件夹，并告诉你位置。如果复制失败，则不做任何改动。
 
@@ -63,6 +63,6 @@ description: 用 /plugin 查找、安装、更新、删除和回滚插件。
 
 服务器不会删除旧备份。
 
-## 同时更新 Calcite 和插件
+## 同时更新 Calcite 和插件 {#updating-calcite-and-plugins-together}
 
 `/update --plugins` 会更新 Calcite 和所有插件。如果有新的 Calcite 构建，服务器会用它重启。如果只有插件有更新，效果与 `/plugin update all` 相同，不会重启。自动更新不会改动插件。

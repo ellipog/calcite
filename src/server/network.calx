@@ -37,6 +37,7 @@ import server.game_tests.{GameTests, NONE, TestBatch, TestBlock, TestDef, TestGr
 import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
 import protocol.codec.{Decoder, frame_packet_for, preframe_body, preframe_compressed, preframe_plain, preframe_plain_into}
 import protocol.compression.{DeflatedTail, compress_spliced, deflate_tail}
+import protocol.frame.{MAX_FRAME}
 import protocol.common.{ChatVisibility, ClientInformation, ClientboundClearDialog, ClientboundCustomPayload, ServerboundCustomPayload, ClientboundDisconnect, ClientboundShowDialog, ClientboundStoreCookie, ClientboundTransfer, DialogHolder, HumanoidArm, ClientboundKeepAlive, ClientboundPostEffects, ClientboundResourcePackPop, ClientboundResourcePackPush, ResourcePackAction, ServerboundKeepAlive}
 import protocol.configuration.{ClientboundCodeOfConduct, ClientboundFinishConfiguration, ConfigurationIn}
 import protocol.handshake.{ClientIntent, ClientIntention, ConnectionDetails, HandshakeIn}
@@ -57,7 +58,7 @@ import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
 import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
-import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED}
+import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN}
 import plugin.net_hooks.{ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Problem as PluginProblem, ReloadAsked, ReloadRegistries, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
@@ -622,6 +623,16 @@ const EXTRA_CLIENTS: usize = 256
 
 /// How many ticks a login may take before it's closed, as vanilla's `MAX_TICKS_BEFORE_LOGIN`.
 pub const MAX_LOGIN_TICKS: i32 = 600
+
+/// The most bytes a client that isn't in the world yet may have sent, unread, while the server has
+/// its connection wait (CAL-2575): one frame of the longest, which any connection may have the
+/// server keep while the frame comes, as in vanilla. A real client has sent a few KB by then.
+const MOST_UNREAD: usize = MAX_FRAME + 3
+
+/// The same for a client in play, whose packets can wait on plugins' budget for clients
+/// (CAL-2019) as long as its keep-alives let it, 30 seconds: 8 MiB, where a real client sends a few
+/// KB a second, with room for an item or a book as long as a frame holds.
+const MOST_UNREAD_IN_PLAY: usize = 4 * MOST_UNREAD
 
 /// How many `status_ping` events a tick fires at most, and how many `pre_auth` events, so a peer
 /// that opens connection after connection can't have the plugins called for each (D2315). A
@@ -31514,7 +31525,7 @@ impl Network {
                 return false
             }
             if con.held or con.pending_handshake != none or self.deferred(con) or login_waits(con) {
-                return true
+                return self.may_wait(mut con)
             }
             let body = match con.codec.next() {
                 ok(some(b)) => b,
@@ -31530,6 +31541,21 @@ impl Network {
                 return false
             }
         }
+    }
+
+    // Whether `con` may go on waiting with what its client has sent unread: at most `MOST_UNREAD`,
+    // or `MOST_UNREAD_IN_PLAY`. `rate-limit` counts packets as they're read, so without this a
+    // client that waits could have the server keep all it sends (CAL-2575). One past it is told
+    // what one past `rate-limit` is, where its state has a disconnect packet, and is to close.
+    fn may_wait(mut self, con: mut Connection) -> bool {
+        let most = if con.phase == Phase.Play { MOST_UNREAD_IN_PLAY } else { MOST_UNREAD }
+        if con.codec.waiting() <= most {
+            return true
+        }
+        if con.phase == Phase.Login or con.phase == Phase.Configuration or con.phase == Phase.Play {
+            self.tell(mut con, Component.translatable("disconnect.exceeded_packet_rate", []))
+        }
+        return false
     }
 
     // Handles one packet. False when the connection is to close. Each packet that decodes counts
@@ -165344,6 +165370,123 @@ fn ticking_server(net: Net) -> (Network, usize) {
     server.put_conn(conn.slot(), con)
     server.set_entity_slot(2, conn.slot())
     return (server, conn.slot())
+}
+
+// A server whose one connection waits, unread, as each of `decode`'s waits has it.
+fn waiting_server(net: Net, wait: str) -> (Network, Conn, Conn) {
+    let (network, conn, client) = connected_server(net)
+    var server = network
+    var con = server.take_conn(conn.slot())!
+    con.started = true
+    if wait == "handshake" {
+        con.pending_handshake = some(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login })
+    } else if wait == "login" {
+        con.phase = Phase.Login
+        con.login = LoginState.Verifying
+        con.hooks.translator = some(0)
+        con.hooks.translate_flags = TRANSLATE_FLAG_OWN_LOGIN
+    } else if wait == "configuration" {
+        con.phase = Phase.Configuration
+        con.outbound = State.Configuration
+        con.held = true
+    } else {
+        server.install_plugins(PluginHost.empty())
+        con.phase = Phase.Play
+        con.outbound = State.Play
+        if let d = mut server.driver.value { d.host.waiting_clients.push(plugin_client(con, PROTOCOL_STATE_PLAY)) }
+    }
+    server.put_conn(conn.slot(), con)
+    return (server, conn, client)
+}
+
+// Sends `n` bytes from `client`, and says how many wait unread once they've all come, or none
+// where the connection closed.
+fn unread_after(net: Net, server: mut Network, conn: Conn, client: Conn, n: usize) -> usize? {
+    let before = server.conn_received(conn) else return none
+    let want = before + u64(n)
+    let bytes: List<u8> = [1; n]
+    net.write(client, bytes)
+    var events = List<Event>()
+    for _ in 0..2000 {
+        let got = server.conn_received(conn) else return none
+        if got == want { return some(server.connections[conn.slot()]!.value!.codec.waiting()) }
+        net.poll(100, mut events)
+        for e in events { _ = server.handle(e, 0) }
+    }
+    panic("the client's bytes never came")
+}
+
+// What a client sends while its connection waits is kept, up to a limit no real client reaches,
+// and past it the connection closes, so it can't fill the server's memory (CAL-2575).
+@test
+fn unread_bytes_are_limited_while_waiting() {
+    var grew = List<String>()
+    for wait in ["handshake", "login", "configuration", "play"] {
+        let net = Net.new()!
+        let (network, conn, client) = waiting_server(net, wait)
+        var server = network
+        let most = if wait == "play" { MOST_UNREAD_IN_PLAY } else { MOST_UNREAD }
+        assert(unread_after(net, mut server, conn, client, most) == some(most), "{wait}: a client at the limit was closed, or lost what it sent")
+        if unread_after(net, mut server, conn, client, 1) != none {
+            let kept = unread_after(net, mut server, conn, client, 4 * most) ?? 0
+            grew.push("{wait} {kept}")
+            continue
+        }
+        if wait == "handshake" or wait == "login" { continue }
+        var told = List<u8>()
+        var events = List<Event>()
+        for _ in 0..100 {
+            net.poll(50, mut events)
+            for e in events {
+                if e == Event.Received(client) { _ = net.read(client, mut told) }
+                _ = server.handle(e, 0)
+            }
+            if not told.is_empty() { break }
+        }
+        var decoder = Decoder.new()
+        decoder.push(told)
+        var r = Reader.new(decoder.next()!!)
+        _ = r.varint()!
+        let reason = ClientboundDisconnect.read(mut r)!.reason.get_string(Language.empty())
+        assert(reason == "disconnect.exceeded_packet_rate", "{wait}: the client was told {reason}")
+    }
+    assert(grew.is_empty(), "bytes kept unread past the limit: {grew}")
+}
+
+// The limit is on what waits: a burst past it that's read as it comes, as after a pause, closes
+// nothing, and what waited within it is read once the wait ends (CAL-2575).
+@test
+fn unread_limit_spares_bursts_that_are_read() {
+    let payload: List<u8> = [7; 32000]
+    let one = preframe_plain(encode_play_with(ServerboundCustomPayload { channel: Identifier { namespace: "test", path: "burst" }, payload: payload }, none), -1)!
+    let net = Net.new()!
+    let (network, conn, _) = waiting_server(net, "play")
+    var server = network
+
+    let within = MOST_UNREAD_IN_PLAY / one.len()
+    var waited = List<u8>()
+    for _ in 0..within { waited.extend(one) }
+    server.receive_pre_read(conn, waited, 0)
+    assert(open_received_unread(server, conn) == (true, 0usize, waited.len()), "what waits within the limit was read, dropped or closed on")
+    if let d = mut server.driver.value { d.host.waiting_clients.clear() }
+    server.receive_pre_read(conn, [], 0)
+    let resumed = open_received_unread(server, conn)
+    assert(resumed == (true, within, 0usize), "{within} packets waited: {resumed}")
+
+    let more = 2 * within
+    var burst = List<u8>()
+    for _ in 0..more { burst.extend(one) }
+    server.receive_pre_read(conn, burst, 0)
+    let after = open_received_unread(server, conn)
+    assert(after == (true, within + more, 0usize), "{more} packets, {burst.len()} bytes, came with nothing waiting: {after}")
+}
+
+// Whether `conn` is open, how many packets were read on it and how many bytes wait unread.
+fn open_received_unread(server: Network, conn: Conn) -> (bool, usize, usize) {
+    if let boxed = server.connections[conn.slot()] {
+        if let con = boxed.value { return (not con.closing and not con.gone, usize.wrap(con.received), con.codec.waiting()) }
+    }
+    return (false, 0usize, 0usize)
 }
 
 @test
