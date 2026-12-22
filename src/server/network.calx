@@ -11319,15 +11319,6 @@ impl Network {
         if not self.deferred_worlds.is_empty() {
             return some(String("pending pinned-world recovery requires a cold restart"))
         }
-        for slot in 0..self.connections.len() {
-            if let cx_cb = self.connections[slot] {
-                if let con = cx_cb.value {
-                    if not con.gone and not con.closing and (con.hooks.translator != none or con.hooks.remap.has_any_fallback()) {
-                        return some(String("connections translated by a plugin require transfer restart"))
-                    }
-                }
-            }
-        }
         return none
     }
 
@@ -11675,7 +11666,8 @@ impl Network {
     /// closed as their client's close does, so what's on the cursor and in the crafting grid goes
     /// back into their inventory, `close_screens_for_restart` (CAL-910); each connection still
     /// logging in or configuring told the server is restarting and closed, as it can't be handed
-    /// over; then everything saved as `stop` saves it, but kept, since the server may yet run on:
+    /// over, and each player whose connection a plugin translates too, who then leaves as anyone does
+    /// (D2530); then everything saved as `stop` saves it, but kept, since the server may yet run on:
     /// the players, each level's chunks, the generator's too, with their entities and points of
     /// interest, then the world's data and `level.dat`, with vanilla's lines.
     pub fn freeze_for_restart(mut self, now: u64) {
@@ -11713,6 +11705,23 @@ impl Network {
                     self.tell(mut con, why)
                 }
                 self.close(mut con)
+            } else if left_behind(con) and not con.closing and not con.gone {
+                // While its translator still runs, as its client can't read the reason without it.
+                let why = self.rejoin_reason_for(self.player_locale(con))
+                self.tell(mut con, why)
+                self.close(mut con)
+            }
+            self.put_conn(slot, con)
+        }
+        // They're taken out once each is closed, so none is told of another's leaving through a
+        // translator that's done with them; and with them those whose connection closed before the
+        // freeze, whom no tick comes for before the plugins stop.
+        for slot in 0..self.connections.len() {
+            var con = self.take_conn(slot) else continue
+            if left_behind(con) and in_world(con) {
+                self.lost(mut con)
+                con.listed_out = true
+                con.handled = true
             }
             self.put_conn(slot, con)
         }
@@ -12071,13 +12080,14 @@ impl Network {
 
     /// Each player in the world's socket, as `handed` hands it, with their entity ID, in the order
     /// they joined: what a hot restart's new process started before the freeze is handed, and
-    /// whom it can take over once it's warm (CAL-909).
+    /// whom it can take over once it's warm (CAL-909). Without those a restart leaves behind,
+    /// `left_behind`.
     pub fn in_world_sockets(self, sockets: Net) -> List<(i64, i32)> {
         var fds = List<(i64, i32)>()
         for slot in self.by_joining() {
             if let cx_cb_8151 = self.connections[slot] {
                 let con = cx_cb_8151.value else panic("empty conn")
-                if in_world(con) and not con.closing and not con.gone {
+                if in_world(con) and not con.closing and not con.gone and not left_behind(con) {
                     if let fd = sockets.socket(con.conn) {
                         if fd >= 0 {
                             fds.push((fd, con.player.entity_id))
@@ -31037,6 +31047,26 @@ impl Network {
         let es = cx_eb_23572.value else panic("empty es")
         if not es.list.is_mob(id) { return none }
         return es.list.mob(id).target_unchecked()
+    }
+
+    /// For tests: what the hoglin `id` of the level `d` attacks, what it avoids and the grown
+    /// hoglins it sees, by its brain, none where it isn't a mob there (CAL-2631).
+    pub fn hoglin_brain(self, d: usize, id: i32) -> (i32?, i32?, List<i32>)? {
+        let cx_eb_2631 = self.entities[d] else return none
+        let es = cx_eb_2631.value else panic("empty es")
+        if not es.list.is_mob(id) { return none }
+        let hog = es.list.mob(id)
+        return some((hog.brain_target(), hog.brain_avoided(), hog.adult_hoglins_seen()))
+    }
+
+    /// For tests: the grown piglins the piglin `id` of the level `d` has near it and the player it
+    /// sees and may attack, by its brain, none where it isn't a mob there (CAL-2634).
+    pub fn piglin_brain(self, d: usize, id: i32) -> (List<i32>, i32?)? {
+        let cx_eb_2634 = self.entities[d] else return none
+        let es = cx_eb_2634.value else panic("empty es")
+        if not es.list.is_mob(id) { return none }
+        let piglin = es.list.mob(id)
+        return some((piglin.adult_piglins_near(), piglin.piglin_told_reads().1))
     }
 
     /// For tests: the ID of the owner the mob `id` of the level `d` found as its last turn began,
@@ -58199,11 +58229,14 @@ impl Network {
         var all = es
         self.refresh_entity_place_from(d, mut all.list)
         self.send_level_events(d)
-        // What a comparator reads of it, by the minecarts on it now (CAL-386).
+        // What a comparator reads of it, by the minecarts on it now (CAL-386), in an owner's turn
+        // with the others' as the cut has them (CAL-2629).
         var output = List<CartOutput>()
+        let view = all.list.callback_view()
         if let shared = self.levels[d].shared_env() {
             output = all.list.cart_output(shared.value.facts, (x, y, z))
         }
+        all.list.restore_view(view)
         let lent_maps = self.maps_acquire(d)
         self.levels[d].rail_by(x, y, z, carts, output)
         self.maps_release(d, lent_maps)
@@ -60424,8 +60457,11 @@ impl Network {
                             all.list.give_back_mob(hog)
                         }
                     }
-                    if let at = self.entity_place(all, target) {
-                        all = if retreat { self.hoglins_retreat(all, d, others, target, at) } else { self.hoglins_told(all, others, target, at) }
+                    let view = all.list.callback_view()
+                    let place = self.entity_place(all, target)
+                    all.list.restore_view(view)
+                    if let at = place {
+                        all = self.hoglins_told(all, d, HoglinAlert { dim: d, target: target, at: at, hoglins: others, retreat: retreat })
                     }
                 }
             }
@@ -61153,77 +61189,129 @@ impl Network {
         return all
     }
 
-    // `HoglinAi.broadcastAttackTarget` of `target` to the hoglins `of`, each taking it up where it's
-    // nearer than the one it has, else that one again, `setAttackTargetIfCloserThanCurrent`, where
-    // it isn't pacified (CAL-200), `target` at `at`. Where the place of the one it has can't be found,
-    // it takes up `target`.
-    fn hoglins_told(self, es: own LevelEntities, of: List<i32>, target: i32, at: (f64, f64, f64)) -> LevelEntities {
+    // The hoglins of the alert `a`, lent out of `es` of the level `d` in turn, told of its target,
+    // `HoglinAi.broadcastAttackTarget`, or, where it says so, to retreat from it, `broadcastRetreat`
+    // (CAL-200): each attacks what `hoglin_takes` has it take, where it isn't pacified, or avoids
+    // it, its ticks drawn from the level's random. Another owner's hoglin, in an owner's turn, waits
+    // until every turn is done, as its own could read a target no other owner's had at the cut
+    // (CAL-2305), and then weighs what it avoided and attacked where they were when it should have
+    // been told, mobs as the cut has them (CAL-2631).
+    fn hoglins_told(mut self, es: own LevelEntities, d: usize, a: HoglinAlert) -> LevelEntities {
         var all = es
-        let (tx, ty, tz) = at
-        for h in of {
-            var hog = all.list.lend_mob(h) else continue
-            var chosen = target
-            if let cur = hog.brain_target() {
-                if let p = self.entity_place(all, cur) {
-                    let (cx, cy, cz) = p
-                    let (bx, by, bz) = (hog.living.body.x, hog.living.body.y, hog.living.body.z)
-                    let to_cur = (cx - bx) * (cx - bx) + (cy - by) * (cy - by) + (cz - bz) * (cz - bz)
-                    let to_new = (tx - bx) * (tx - bx) + (ty - by) * (ty - by) + (tz - bz) * (tz - bz)
-                    if to_cur < to_new {
-                        chosen = cur
+        for h in a.hoglins {
+            var hog = all.list.lend_mob(h) else {
+                if held_elsewhere(all.list, h) {
+                    var kept = a.copy()
+                    kept.hoglins = [h]
+                    kept.waits = true
+                    let view = all.list.callback_view()
+                    if all.list.is_mob(h) {
+                        let seen = all.list.mob(h)
+                        for held in [seen.brain_avoided(), seen.target_unchecked()] {
+                            let id = held else continue
+                            let at = self.entity_place(all, id) else continue
+                            kept.had.push((id, at))
+                        }
                     }
+                    all.list.restore_view(view)
+                    for earlier in self.hoglin_alerts {
+                        if earlier.waits and earlier.hoglins.contains(h) {
+                            kept.had.push((earlier.target, earlier.at))
+                        }
+                    }
+                    self.hoglin_alerts.push(kept)
                 }
+                continue
             }
-            hog.hoglin_alerted(chosen)
+            let view = all.list.callback_view()
+            let (to, at) = self.hoglin_takes(all, hog, a)
+            all.list.restore_view(view)
+            if a.retreat {
+                var random = self.levels[d].lend_level_random()
+                hog.hoglin_retreat(to, at, none, none, mut random)
+                self.levels[d].give_back_level_random(random)
+            } else {
+                hog.hoglin_alerted(to)
+            }
             all.list.give_back_mob(hog)
         }
         return all
     }
 
-    // `HoglinAi.broadcastRetreat` of the hoglins `of`, lent out of `es` in turn, from `from`, at
-    // `at` (CAL-200): each retreats from the nearest of it, what it avoids and its target, their
-    // places found among the level's entities and players, `retreatFromNearestTarget`, its ticks
-    // drawn from the level `d`'s random.
-    fn hoglins_retreat(mut self, es: own LevelEntities, d: usize, of: List<i32>, from: i32, at: (f64, f64, f64)) -> LevelEntities {
-        var all = es
-        for h in of {
-            var hog = all.list.lend_mob(h) else continue
-            let avoided = match hog.brain_avoided() {
-                some(id) => self.entity_place(all, id),
-                none => none,
+    // What the hoglin `hog` takes of the alert `a`, and where that is (CAL-200): its target, or the
+    // one it attacks where that's nearer, `setAttackTargetIfCloserThanCurrent`; to retreat, the
+    // nearest of its target, what it avoids and what it attacks, `retreatFromNearestTarget`. Each is
+    // where the alert says it had it, else where `es` or a player has it, if it's found.
+    fn hoglin_takes(self, es: LevelEntities, hog: Mob, a: HoglinAlert) -> (i32, (f64, f64, f64)) {
+        var (to, to_at) = (a.target, a.at)
+        for held in [if a.retreat { hog.brain_avoided() } else { none }, hog.brain_target()] {
+            let id = held else continue
+            var place: (f64, f64, f64)? = none
+            for (had, had_at) in a.had {
+                if had == id {
+                    place = some(had_at)
+                }
             }
-            let targeted = match hog.brain_target() {
-                some(id) => self.entity_place(all, id),
-                none => none,
+            let at = place ?? self.entity_place(es, id) else continue
+            if feet_sqr(hog, at) < feet_sqr(hog, to_at) {
+                to = id
+                to_at = at
             }
-            var random = self.levels[d].lend_level_random()
-            hog.hoglin_retreat(from, at, avoided, targeted, mut random)
-            self.levels[d].give_back_level_random(random)
-            all.list.give_back_mob(hog)
         }
-        return all
+        return (to, to_at)
     }
 
     // The piglins of the level `d` told of what hurt one of them or of a hoglin hunted while its
     // entities `all` were out, as `broadcastAngerTarget` and `broadcastRetreat` tell them then and
-    // there (CAL-200). Another owner's piglin, in an owner's turn, stays in its alert until its own
-    // owner has it, in its turn or at the barrier (CAL-2572).
+    // there (CAL-200). Another owner's piglin, in an owner's turn, stays in its alert (CAL-2572)
+    // until every turn is done, as its own could read a target no other owner's had at the cut
+    // (CAL-2305), and then weighs what it was angry at and the player it saw as they were when it
+    // should have been told, mobs and what it saw as the cut has them (CAL-2634).
     fn tell_piglins(mut self, all: mut LevelEntities, d: usize) {
         var left = List<PiglinAlert>()
         for a in self.piglin_alerts.copy() {
-            if a.dim != d {
+            if a.dim != d or (a.waits and all.list.cut_open()) {
                 left.push(a.copy())
                 continue
             }
-            var held = List<i32>()
             for p in a.piglins {
                 var told = all.list.lend_mob(p) else {
                     if held_elsewhere(all.list, p) {
-                        held.push(p)
+                        var kept = a.copy()
+                        kept.piglins = [p]
+                        kept.waits = true
+                        let held_view = all.list.callback_view()
+                        if not a.retreat and all.list.is_mob(p) {
+                            let (angry, seen) = self.told_reads(all, d, all.list.mob(p))
+                            if let n = angry {
+                                kept.had.push(n)
+                            }
+                            kept.saw = seen
+                        }
+                        all.list.restore_view(held_view)
+                        for earlier in left {
+                            if earlier.waits and earlier.piglins.contains(p) {
+                                if let n = if earlier.universal { earlier.saw } else { some(earlier.target) } {
+                                    kept.had.push(n)
+                                }
+                            }
+                        }
+                        left.push(kept)
                     }
                     continue
                 }
-                let (current, player) = self.told_reads(all, d, told)
+                let view = all.list.callback_view()
+                var (current, player) = self.told_reads(all, d, told)
+                all.list.restore_view(view)
+                if a.waits {
+                    let (angry, _) = told.piglin_told_reads()
+                    for n in a.had {
+                        if angry == some(n.uuid) {
+                            current = some(n)
+                        }
+                    }
+                    player = a.saw
+                }
                 var random = self.levels[d].lend_level_random()
                 if a.retreat {
                     told.piglin_retreat(a.target, mut random)
@@ -61232,11 +61320,6 @@ impl Network {
                 }
                 self.levels[d].give_back_level_random(random)
                 all.list.give_back_mob(told)
-            }
-            if not held.is_empty() {
-                var kept = a.copy()
-                kept.piglins = held
-                left.push(kept)
             }
         }
         self.piglin_alerts = left
@@ -85042,15 +85125,15 @@ impl Network {
         // The hoglins told of what hurt one of them while its level's entities were out, as
         // `broadcastAttackTarget` tells them then and there (CAL-200).
         if not self.hoglin_alerts.is_empty() {
-            var left = List<HoglinAlert>()
-            for a in self.hoglin_alerts.copy() {
-                if a.dim == d {
-                    all = self.hoglins_told(all, a.hoglins.copy(), a.target, a.at)
+            let alerts = self.hoglin_alerts.copy()
+            self.hoglin_alerts = List<HoglinAlert>()
+            for a in alerts {
+                if a.dim == d and not (a.waits and all.list.cut_open()) {
+                    all = self.hoglins_told(all, d, a)
                 } else {
-                    left.push(a.copy())
+                    self.hoglin_alerts.push(a.copy())
                 }
             }
-            self.hoglin_alerts = left
         }
         if not self.piglin_alerts.is_empty() {
             self.tell_piglins(mut all, d)
@@ -160772,6 +160855,13 @@ fn use_is_over(c: Connection) -> bool {
     return c.hooks.use_once and c.player.tick_count - ended.tick <= 1
 }
 
+// Whether a hot restart can't hand `c` over: what a plugin that translates it knows of it is in
+// this process, and the new one's plugin would start in the middle of its stream; and so with the
+// IDs a plugin gave it stand-ins for (D2530).
+fn left_behind(c: Connection) -> bool {
+    return c.hooks.translator != none or c.hooks.remap.has_any_fallback()
+}
+
 fn pending_quit(c: Connection) -> bool {
     return (c.closing or c.gone or c.listed_out) and not c.handled and (c.phase == Phase.Play or c.registry_configuring) and not c.carried.reconfiguring and not c.player.join_refused and c.profile != none
 }
@@ -163680,6 +163770,12 @@ struct HoglinAlert {
     target: i32
     at: (f64, f64, f64)
     hoglins: List<i32>
+    // Whether those told are to retreat from it, `broadcastRetreat`, rather than attack it.
+    retreat: bool = false
+    // Whether its one hoglin, another owner's, waits for every turn to be done to be told, and
+    // where what it avoids and attacks was when it should have been (CAL-2631).
+    waits: bool = false
+    had: List<(i32, (f64, f64, f64))> = List<(i32, (f64, f64, f64))>()
 }
 
 // The grown piglins a piglin had near it, `piglins`, to tell of what hurt it, `target`, in the
@@ -163693,6 +163789,11 @@ struct PiglinAlert {
     universal: bool
     // Whether those told are to retreat from it, `broadcastRetreat`, rather than be angry at it.
     retreat: bool = false
+    // Whether its one piglin, another owner's, waits for every turn to be done to be told, and what
+    // it may be angry at and the player it saw as they were when it should have been (CAL-2634).
+    waits: bool = false
+    had: List<Near> = List<Near>()
+    saw: Near? = none
 }
 
 // Whether `id` is another owner's row of `list` while an owner's turn runs, which only its own
@@ -163704,6 +163805,13 @@ fn held_elsewhere(list: Entities, id: i32) -> bool {
     }
     let home = list.owner_slot(id) else return false
     return home != k
+}
+
+// How far the place `p` is from the feet of the mob `m`, squared, `distanceToSqr`.
+fn feet_sqr(m: Mob, p: (f64, f64, f64)) -> f64 {
+    let (x, y, z) = p
+    let (dx, dy, dz) = (m.living.body.x - x, m.living.body.y - y, m.living.body.z - z)
+    return dx * dx + dy * dy + dz * dz
 }
 
 // What a player's attack did to a mob, `player_attack`, an armor stand, `attack_stand` (D441), or
