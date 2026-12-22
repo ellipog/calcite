@@ -117,6 +117,8 @@ export const CLIENT_SV: ClientDict = {
 		menu: 'meny',
 		close: 'stäng',
 		language: 'Språk',
+		chooseLanguage: 'Välj språk',
+		suggestedLanguage: 'Föreslaget',
 	},
 	code: {
 		copy: 'kopiera',
