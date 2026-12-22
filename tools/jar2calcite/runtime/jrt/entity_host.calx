@@ -1,9 +1,11 @@
 module jrt.entity_host
 
-import jrt.bodies.{AttributeChange, AttributeState, Body, Hurt, RayHit, Seen, changed, merged, place_tags, tag_at, tag_of, tag_uuid, uuid_tag}
+import jrt.bodies.{AttributeChange, AttributeState, Blow, Body, Hurt, RayHit, Seen, changed, merged, place_tags, tag_at, tag_of, tag_uuid, uuid_tag}
 import jrt.fake_entities.{FakeEntity, number, place_in}
 import jrt.host.{Host}
 import jrt.outside.{Place, Uuid}
+import jrt.potions.{effect_tag, tag_effect}
+import jrt.stack.{Effect}
 import std.nbt.{Tag}
 
 // What's outside the machine for entities. This one is a stand-in for tests, as `jrt/host.calx` is,
@@ -34,6 +36,19 @@ pub fn put_entity(h: mut Host, kind: String, at: Place, tag: Tag) -> Uuid {
     let stands = Body { number: n, box: (at.x - 0.3, at.y, at.z - 0.3, at.x + 0.3, at.y + 1.95, at.z + 0.3), eye_height: 1.74 }
     h.bodies.all.push(FakeEntity { id: id, kind: kind.copy(), world: at.world.copy(), tag: merged(Tag.Compound(base), tag), body: stands, attributes: attributes })
     return id
+}
+
+/// Has the server do one of the things in `docs/plugins/entities.md` to an entity, and gives what it
+/// says came of it, or `none` where it refused.
+pub fn act(h: mut Host, who: Uuid, what: str, fields: List<(str, Tag)>) -> Tag? {
+    h.done.push("{what} {h.named(who)}{fields.map(|f| " {f.0}={f.1}").join("")}")
+    return if h.bodies.at(who) != none or h.player_at(who) != none { some(Tag.Compound(LinkedMap())) } else { none }
+}
+
+/// Asks the server something of an entity that changes nothing. A test puts the answers in `answers`.
+pub fn look(h: Host, who: Uuid, what: str, fields: List<(str, Tag)>) -> Tag? {
+    _ = fields
+    return if let t = h.bodies.answers.find("{who.text()} {what}") { some(t.copy()) } else { none }
 }
 
 // What they are.
@@ -131,6 +146,7 @@ pub fn change_attribute(h: mut Host, who: Uuid, key: String, change: AttributeCh
         Base(v) => h.done.push("attribute {h.named(who)} {key} base {v}"),
         Add(m, is_kept) => h.done.push("attribute {h.named(who)} {key} add {m.id} {m.amount} {m.operation} {is_kept}"),
         Remove(id) => h.done.push("attribute {h.named(who)} {key} remove {id}"),
+        Reset => h.done.push("attribute {h.named(who)} {key} reset"),
     }
     if let at = h.bodies.at(who) {
         h.bodies.all[at].attributes.insert(key.copy(), now)
@@ -197,10 +213,61 @@ pub fn set_velocity(h: mut Host, who: Uuid, to: (f64, f64, f64)) -> bool {
     return h.player_at(who) != none
 }
 
-/// Hurts an entity as something of the damage type `kind` would. `by` is who's behind it, and `direct`
-/// what touched it, an arrow for one.
-pub fn hurt(h: mut Host, who: Uuid, amount: f32, kind: String, by: Uuid?, direct: Uuid?) -> Hurt {
-    h.done.push("hurt {h.named(who)} {amount} {kind} {if let b = by { h.named(b) } else { String("nobody") }} {direct != none}")
+/// What protects an entity from an amount of a damage type, a part for each thing that does, as the
+/// server's `get_guards` says it. `none` where it wouldn't be hurt at all.
+pub fn guards(h: Host, who: Uuid, kind: String, amount: f32) -> Tag? {
+    _ = kind
+    _ = amount
+    let e = saved(h, who, "") else return if h.player_at(who) != none { some(Tag.Compound(LinkedMap())) } else { none }
+    if number(e, "Invulnerable") != 0.0 {
+        return none
+    }
+    return some(tag_at(e, "Guards") ?? Tag.Compound(LinkedMap()))
+}
+
+/// Gives an entity a potion effect, and says whether that changed anything.
+pub fn give_effect(h: mut Host, who: Uuid, e: Effect) -> bool {
+    h.done.push("effect {h.named(who)} {e.key} {e.duration} {e.amplifier} {e.ambient} {e.particles} {e.icon}")
+    let had = effects_of(h, who)
+    if let old = had.find(|o| o.key == e.key) {
+        if old.amplifier > e.amplifier or (old.amplifier == e.amplifier and (old.duration == -1 or (e.duration != -1 and old.duration >= e.duration))) {
+            return false
+        }
+    }
+    var now = had.filter(|o| o.key != e.key).map(|o| o.copy())
+    now.push(e.copy())
+    return put_effects(mut h, who, now)
+}
+
+/// Takes a potion effect away, or all of them, and says whether there was any.
+pub fn take_effect(h: mut Host, who: Uuid, key: String?) -> bool {
+    h.done.push("no effect {h.named(who)} {if let k = key { k.copy() } else { String("any") }}")
+    let had = effects_of(h, who)
+    let left = if let k = key { had.filter(|o| o.key != k).map(|o| o.copy()) } else { [] }
+    if left.len() == had.len() {
+        return false
+    }
+    return put_effects(mut h, who, left)
+}
+
+fn effects_of(h: Host, who: Uuid) -> List<Effect> {
+    if let List(all) = saved(h, who, "active_effects") ?? Tag.End {
+        return all.map(|t| tag_effect(t))
+    }
+    return []
+}
+
+fn put_effects(h: mut Host, who: Uuid, all: List<Effect>) -> bool {
+    let done = h.done.len()
+    let was = change_saved(mut h, who, tag_of("active_effects", Tag.List(all.map(|e| effect_tag(e)))))
+    h.done = h.done[..done].copy()
+    return was
+}
+
+/// Hurts an entity.
+pub fn hurt(h: mut Host, who: Uuid, blow: Blow) -> Hurt {
+    let amount = blow.fixed ?? blow.amount
+    h.done.push("hurt {h.named(who)} {amount} {blow.kind} {if let b = blow.by { h.named(b) } else { String("nobody") }} {blow.direct != none}{if blow.waits { " after" } else { "" }}")
     if let at = h.bodies.at(who) {
         let left = (f32.nearest(number(h.bodies.all[at].tag, "Health")) - amount).max(0.0)
         h.bodies.all[at].tag = merged(h.bodies.all[at].tag, tag_of("Health", Tag.Float(left)))

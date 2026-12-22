@@ -3,9 +3,11 @@ module jrt.entity_host
 import calcite.{Entity, Location, REGISTRY_ENTITY_TYPE, RegistryEntry, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, Vec3}
 import calcite.abi
 import calcite.kit.{from_bytes, to_bytes}
-import jrt.bodies.{AttributeChange, AttributeState, Body, Hurt, Modifier, RayHit, Seen, changed, merged, tag_at, tag_of, tag_uuid}
+import jrt.bodies.{AttributeChange, AttributeState, Blow, Body, Hurt, Modifier, RayHit, Seen, changed, merged, tag_at, tag_of, tag_uuid}
 import jrt.host.{Host, theirs}
 import jrt.outside.{Place, Uuid}
+import jrt.potions.{effect_tag, tag_effect}
+import jrt.stack.{Effect}
 import std.nbt.{Tag}
 
 // What's outside the machine for entities, on Calcite's plugin SDK. It has the same functions as the
@@ -142,6 +144,8 @@ pub fn body(h: Host, who: Uuid) -> Body? {
     out.killer = tag_uuid(t.get("killer") ?? Tag.End)
     out.using_hand = whole(t, "hand", -1)
     out.using_left = whole(t, "using", 0)
+    out.using_for = whole(t, "used", 0)
+    out.using = t.get("item")
     out.attack_ready = f32.nearest(decimal(t, "ready", 1.0))
     out.last_damage = f32.nearest(decimal(t, "last_damage", 0.0))
     out.no_damage_ticks = whole(t, "no_damage_ticks", 0)
@@ -209,6 +213,7 @@ pub fn change_attribute(h: mut Host, who: Uuid, key: String, change: AttributeCh
             fields.push(("keep", flag(is_kept)))
         },
         Remove(id) => fields.push(("remove", Tag.String(id.copy()))),
+        Reset => fields.push(("reset", flag(true))),
     }
     if act(mut h, who, "attribute", fields) == none {
         return false
@@ -290,19 +295,65 @@ pub fn move_to(h: mut Host, who: Uuid, to: Place) -> bool {
     return is_done
 }
 
-pub fn hurt(h: mut Host, who: Uuid, amount: f32, kind: String, by: Uuid?, direct: Uuid?) -> Hurt {
-    var fields: List<(str, Tag)> = [("type", Tag.String(kind.copy())), ("amount", Tag.Float(amount))]
-    if let b = by {
+pub fn guards(h: Host, who: Uuid, kind: String, amount: f32) -> Tag? {
+    let said = look(h, who, "get_guards", [("type", Tag.String(kind.copy())), ("amount", Tag.Float(amount))]) else return none
+    return said.get("guards")
+}
+
+pub fn give_effect(h: mut Host, who: Uuid, e: Effect) -> bool {
+    let flags = (if e.ambient { 1 } else { 0 }) | (if e.particles { 2 } else { 0 }) | (if e.icon { 4 } else { 0 })
+    let said = act(mut h, who, "effect", [("id", Tag.String(e.key.copy())), ("duration", Tag.Int(e.duration)), ("amplifier", Tag.Int(e.amplifier)), ("flags", Tag.Int(flags))]) else return false
+    if h.waiting.is_later {
+        var now = effects_of(h, who).filter(|o| o.key != e.key).map(|o| o.copy())
+        now.push(e.copy())
+        h.waiting.save(who, tag_of("active_effects", Tag.List(now.map(|o| effect_tag(o)))))
+        return true
+    }
+    return whole(said, "changed", 0) == 1
+}
+
+pub fn take_effect(h: mut Host, who: Uuid, key: String?) -> bool {
+    let had = effects_of(h, who)
+    let said = act(mut h, who, "remove_effect", if let k = key { [("id", Tag.String(k.copy()))] } else { [] }) else return false
+    if h.waiting.is_later {
+        let left = if let k = key { had.filter(|o| o.key != k).map(|o| o.copy()) } else { [] }
+        h.waiting.save(who, tag_of("active_effects", Tag.List(left.map(|o| effect_tag(o)))))
+        return left.len() != had.len()
+    }
+    return whole(said, "changed", 0) == 1
+}
+
+fn effects_of(h: Host, who: Uuid) -> List<Effect> {
+    if let List(all) = saved(h, who, "active_effects") ?? Tag.End {
+        return all.map(|t| tag_effect(t))
+    }
+    return []
+}
+
+pub fn hurt(h: mut Host, who: Uuid, blow: Blow) -> Hurt {
+    // The plugin's listeners have heard of it by now.
+    var fields: List<(str, Tag)> = [("type", Tag.String(blow.kind.copy())), ("amount", Tag.Float(blow.amount)), ("told", flag(true))]
+    if let left = blow.fixed {
+        fields.push(("final", Tag.Float(left)))
+    }
+    if blow.waits {
+        fields.push(("after", flag(true)))
+    }
+    if let b = blow.by {
         if let e = handle(h, b) {
             fields.push(("by", long(e.raw)))
         }
     }
-    if let d = direct {
+    if let d = blow.direct {
         if let e = handle(h, d) {
             fields.push(("direct", long(e.raw)))
         }
     }
     let said = act(mut h, who, "hurt", fields) else return Hurt.Nothing
+    if blow.waits {
+        h.waiting.save(who, tag_of("Health", Tag.Float(0.0)))
+        return Hurt.Died
+    }
     if h.waiting.is_later {
         return Hurt.Hurt
     }
@@ -313,7 +364,10 @@ pub fn hurt(h: mut Host, who: Uuid, amount: f32, kind: String, by: Uuid?, direct
 }
 
 pub fn kill(h: mut Host, who: Uuid) -> bool {
-    return act(mut h, who, "kill", []) != none
+    // It waits for the call to be over, so that the death is told.
+    let is_done = act(mut h, who, "kill", [("after", flag(true))]) != none
+    h.waiting.save(who, tag_of("Health", Tag.Float(0.0)))
+    return is_done
 }
 
 pub fn mount(h: mut Host, who: Uuid, on: Uuid?) -> bool {

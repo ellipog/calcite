@@ -308,6 +308,7 @@ import world.block_rules.{BlockRuleCalls, BlockRules, RuleAction, RuleAsk, RuleC
 import worldgen.signals.{vanilla_strong_of, vanilla_weak_of}
 import world.currents.{InFluids, apply_impulses, current_impulse, fluids_seen_in, normalize}
 import world.flowing.{FLUID_ROUTED, FLUID_VANILLA, FluidCell, FluidDecision, FluidRules, Liquid, VanillaFluidRules}
+import world.damage_worn.{Worn, damage_parts}
 import world.damage.{damage_tag_names, Aim, BYPASSES_COOLDOWN, BYPASSES_INVULNERABILITY, DAMAGES_HELMET, Damage, DamageTypes, IS_FALL, IS_FIRE, IS_FREEZING, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, ShotAim, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
 import world.entity_errors.{entity_field_errors, player_field_errors}
@@ -8457,6 +8458,16 @@ fn book_title(content: Tag?) -> String? {
     return some(raw)
 }
 
+// What the player `con` has to protect them (CAL-2835).
+fn player_worn(con: Connection) -> Worn {
+    var gear = List<Tag?>()
+    for slot in 0..8usize { gear.push(worn_in(con, slot)) }
+    return Worn {
+        armor: f32.nearest(con.player.attributes.value(attribute_id(String("armor")) ?? 0).floor()), toughness: f32.nearest(con.player.attributes.value(attribute_id(String("armor_toughness")) ?? 0)),
+        resistance: con.player.effects.amplifier(RESISTANCE), absorption: con.player.entity_data.float(ABSORPTION), gear: gear, last_hurt: con.player.last_hurt, cooldown: con.player.damage_cooldown,
+    }
+}
+
 // What a plugin may change of a player's data that's kept as they were saved with it (CAL-2835).
 const PLAYER_KEPT: [str; 6] = ["CustomName", "CustomNameVisible", "Glowing", "HasVisualFire", "Tags", "data"]
 
@@ -10466,6 +10477,8 @@ pub struct Network {
     // the plugins to be told of once it's over: the world, the place, and whether they're new
     // (CAL-2839).
     loading_for_plugin: bool = false
+    // Whether a plugin that deals the hurt that's going on told its listeners of it itself (CAL-2835).
+    hurt_told: bool = false
     // How long the pass such a call makes may wait.
     plugin_waits: u64? = none
     late_loads: List<(usize, ChunkPos, bool)> = []
@@ -41473,7 +41486,12 @@ impl Network {
                 if kind < 0 { return LiveAnswer.Refused(STATUS_NOT_FOUND, "no such damage type") }
                 let causer = self.handled_in(m, "by")
                 let dealer = self.handled_in(m, "direct") ?? causer
-                let hurt = self.damage_dealt(d, picked, float_field(m, "amount", 0.0f32), Damage { kind: kind }, dealer, causer ?? dealer, point_field(m, "at"))
+                var dmg = Damage { kind: kind }
+                if m.contains("final") { dmg.fixed = some(float_field(m, "final", 0.0f32).max(0.0f32)) }
+                // Its plugin told its listeners of the hurt itself, but not of what comes of it.
+                self.hurt_told = m.contains("told")
+                let hurt = self.damage_dealt(d, picked, float_field(m, "amount", 0.0f32), dmg, dealer, causer ?? dealer, point_field(m, "at"))
+                self.hurt_told = false
                 var out = JavaHashMap<String, Tag>()
                 out.insert(String("hurt"), Tag.Byte(if hurt { 1 } else { 0 }))
                 out.insert(String("dead"), Tag.Byte(if self.picked_dead(picked) { 1 } else { 0 }))
@@ -41495,6 +41513,12 @@ impl Network {
                     },
                 }
                 return done
+            },
+            "effect" | "remove_effect" => {
+                let changed = self.plugin_effect(picked, d, what == "effect", m)
+                var out = JavaHashMap<String, Tag>()
+                out.insert(String("changed"), Tag.Byte(if changed { 1 } else { 0 }))
+                return LiveAnswer.Done(Tag.Compound(out))
             },
             "ride" => {
                 let onto = self.handled_in(m, "on")
@@ -41705,6 +41729,82 @@ impl Network {
             },
         }
         return if came == STATUS_OK { LiveAnswer.Done(Tag.End) } else { LiveAnswer.Refused(came, "the attribute stayed as it was") }
+    }
+
+    // `effect`: one given as `effect give` gives it, and `remove_effect`: one taken, or all where it
+    // names none. Whether anything changed.
+    fn plugin_effect(mut self, who: Picked, d: usize, gives: bool, m: JavaHashMap<String, Tag>) -> bool {
+        if not self.living_ready(d) { return false }
+        var kind: i32? = none
+        if let name = text_field(m, "id") {
+            kind = effect_id(name)
+            if kind == none { return false }
+        }
+        var e = ActiveEffect.new(kind ?? 0, int_or(m, "duration", 0), int_or(m, "amplifier", 0).max(0).min(255))
+        let flags = int_or(m, "flags", 6)
+        e.now.ambient = flags & 1 != 0
+        e.now.visible = flags & 2 != 0
+        e.now.show_icon = flags & 4 != 0
+        match who {
+            Picked.Entity(_, id) => {
+                let lf = self.living_facts.take() else return false
+                let changed = if gives { self.effect_entity(d, id, lf, e) } else { self.clear_entity_effects(d, id, lf, kind) }
+                self.living_facts = some(lf)
+                self.show_outside_tick(d)
+                return changed
+            },
+            Picked.Player(slot) => {
+                var con = self.take_conn(slot) else return false
+                var changed = false
+                if gives {
+                    changed = self.effect_player(mut con, e, none)
+                } else if let lf = self.living_facts.take() {
+                    var gone: List<i32> = []
+                    for held in con.player.effects.list { if kind == none or kind == some(held.id) { gone.push(held.id) } }
+                    for id in gone { _ = con.player.effects.remove(lf, id, mut con.player.attributes, mut con.player.entity_data) }
+                    changed = not gone.is_empty()
+                    self.living_facts = some(lf)
+                    self.tell_effects(mut con)
+                }
+                self.put_conn(slot, con)
+                return changed
+            },
+        }
+    }
+
+    // `get_guards`: what protects `who` from `amount` of the damage type `kind` now, or none where it
+    // wouldn't be hurt at all.
+    fn plugin_guards(mut self, who: Picked, m: JavaHashMap<String, Tag>) -> Tag? {
+        let name = text_field(m, "type") ?? String("minecraft:generic")
+        let amount = float_field(m, "amount", 0.0f32)
+        let d = match who { Picked.Entity(at, _) => at, Picked.Player(slot) => self.connections[slot]!.value!.player.dim }
+        if not self.living_ready(d) { return none }
+        let lf = self.living_facts.take() else return none
+        let kind = lf.damage.id_named(name)
+        var found: JavaHashMap<String, Tag>? = none
+        if kind >= 0 {
+            let source = Damage { kind: kind }
+            let cold = lf.damage.is(kind, IS_FREEZING)
+            match who {
+                Picked.Entity(_, id) => {
+                    if let bx = self.entities[d] { if let es = bx.value { if es.list.is_mob(id) {
+                        let living = es.list.mob(id).living.copy()
+                        if not living.invulnerable_to(lf.damage, source, living.fire_immune, false) and not living.dead_or_dying() {
+                            found = damage_parts(lf.damage, kind, amount, living.worn_against(cold and lf.freeze_hurts_extra.contains(living.kind)))
+                        }
+                    } else if es.list.picking(id) != none { found = some(JavaHashMap<String, Tag>()) } } }
+                },
+                Picked.Player(slot) => {
+                    if let con = self.take_conn(slot) {
+                        let is_safe = self.spares(con, lf.damage, source) or (con.player.abilities.invulnerable and not lf.damage.is(kind, BYPASSES_INVULNERABILITY)) or not player_alive(con)
+                        if not is_safe { found = damage_parts(lf.damage, kind, amount, player_worn(con)) }
+                        self.put_conn(slot, con)
+                    }
+                },
+            }
+        }
+        self.living_facts = some(lf)
+        return if let all = found { some(Tag.Compound(all)) } else { none }
     }
 
     // `ride`: on `onto`, or off what it rides where that's none. Whether it's so now.
@@ -41968,6 +42068,12 @@ impl Network {
                 for key in keys {
                     if let Tag.Str(name) = key { if all.contains(name) { out.insert(name.copy(), all[name].copy()) } }
                 }
+                return LiveAnswer.Done(Tag.Compound(out))
+            },
+            "get_guards" => {
+                let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
+                var out = JavaHashMap<String, Tag>()
+                if let found = self.plugin_guards(who, m) { out.insert(String("guards"), found) }
                 return LiveAnswer.Done(Tag.Compound(out))
             },
             "get_stat" => {
@@ -149667,7 +149773,7 @@ impl Network {
         }
         // The plugins' `entity_damage`, for a hit its cooldown wouldn't leave out (CAL-2839).
         self.hit_knock = none
-        if self.dry == none and self.plugins_listen(EVENT_ENTITY_DAMAGE) and
+        if self.dry == none and not self.hurt_told and self.plugins_listen(EVENT_ENTITY_DAMAGE) and
             cooldown_rule(damage, con.player.last_hurt, con.player.damage_cooldown, lf.damage.is(kind, BYPASSES_COOLDOWN)).0 != HIT_IGNORE {
             let left = self.player_damage_event(mut con, lf.damage, source, damage) else return false
             damage = left
@@ -157866,6 +157972,8 @@ impl Network {
                 }
             }
         }
+        // What a plugin made of it in the end (CAL-2835).
+        if let fixed = source.fixed { dealt = fixed }
         let (max_health, max_absorption) = player_maxes(con.player.attributes)
         let absorption = con.player.entity_data.float(ABSORPTION)
         let original = dealt
