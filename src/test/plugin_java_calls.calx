@@ -18,6 +18,7 @@ import std.env.{variable}
 import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Net}
 import std.path.{join}
+import std.time.{Instant}
 import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes, run_child}
 
@@ -48,13 +49,15 @@ pub struct Begun {
     pub reload: String = ""
 }
 
-/// What can be asked while plugins load, before the server knows.
+/// What can be asked while plugins load, before the server knows. It does as a plugin's reloaded.
 pub struct Early {}
 
 impl Part for Early {
     fn part_load(ctx: GlobalCtx) ! AbiError {
-        let err(e) = ctx.server_max_players() else fail AbiError { code: STATUS_WRONG_PHASE }
-        if e.code != STATUS_WRONG_PHASE { fail e }
+        match ctx.server_max_players() {
+            ok(n) => { if n != 37 { fail AbiError { code: STATUS_BAD_ARGUMENT } } },
+            err(e) => { if e.code != STATUS_WRONG_PHASE { fail e } },
+        }
         try ctx.permission_register("asks.players", PERMISSION_DEFAULT_NOT_OP)
     }
 }
@@ -100,12 +103,14 @@ pub fn load_far(ctx: ServerCtx, x: i32) -> Text ! Text {
         },
     }
     let state = try ctx.block_state_name(try ctx.block_get(w, BlockPos { x: x * 16 + 3, y: -61, z: x * 16 + 5 }))
-    try ctx.block_set(w, BlockPos { x: x * 16 + 3, y: -60, z: x * 16 + 5 }, try ctx.block_state_resolve("minecraft:gold_block"), 3)
+    let above = BlockPos { x: x * 16 + 3, y: -60, z: x * 16 + 5 }
+    let was = try ctx.block_state_name(try ctx.block_get(w, above))
+    try ctx.block_set(w, above, try ctx.block_state_resolve("minecraft:gold_block"), 3)
     for (cx, cz) in [(1875000, 0), (0, -1875001), (100000000, 0)] {
         let err(e) = ctx.chunk_load(w, cx, cz) else fail Text.plain("loaded a chunk past the world's edge")
         if e.code != STATUS_BAD_ARGUMENT { fail Text.plain("past the edge: {e.name()}") }
     }
-    return Text.plain("far {before} {there} {try ctx.chunk_loaded(w, x, x)} {state} edge.")
+    return Text.plain("far {before} {there} {try ctx.chunk_loaded(w, x, x)} {state} under {was}, edge.")
 }
 
 @command("noise")
@@ -229,24 +234,23 @@ fn exercise(dir: String, runtime: String) {
 
     said(mut rig, ann, "asks:facts", "facts false 37 world 26.4.1 779 op 0 4 uuid true true began 3 true .")
 
-    // A chunk far from everyone, read and changed by the call that loads it, twice. A native plugin
-    // can't wait for one, and is told so.
+    // A chunk far from everyone, read and changed by the call that loads it. It unloads again, and
+    // the block it set is there the next time. A native plugin can't wait for one, and is told so.
     if runtime == "wasm" {
-        said(mut rig, ann, "asks:far 3000", "far false true true minecraft:grass_block[snowy=false] edge.")
-        said(mut rig, ann, "asks:far 3000", "far true true true minecraft:grass_block[snowy=false] edge.")
-        said(mut rig, ann, "asks:far -2000", "far false true true minecraft:grass_block[snowy=false] edge.")
-        rig.server.rcon("execute if block 48003 -60 48005 minecraft:gold_block")
-        let set = rig.server.rcon_reply()
-        assert(set.contains("Test passed"), "the block in the chunk it loaded: {set}")
+        said(mut rig, ann, "asks:far 3000", "far false true true minecraft:grass_block[snowy=false] under minecraft:air, edge.")
+        rig.tick_n(20)
+        said(mut rig, ann, "asks:far 3000", "far false true true minecraft:grass_block[snowy=false] under minecraft:gold_block, edge.")
+        said(mut rig, ann, "asks:far -2000", "far false true true minecraft:grass_block[snowy=false] under minecraft:air, edge.")
     } else {
         said(mut rig, ann, "asks:far 3000", "far false can't wait.")
-        said(mut rig, ann, "asks:far 0", "far true true true minecraft:grass_block[snowy=false] edge.")
+        said(mut rig, ann, "asks:far 0", "far true true true minecraft:grass_block[snowy=false] under minecraft:air, edge.")
         assert(faults(mut rig).is_empty(), "refusing isn't a fault")
     }
 
-    rig.clients[bob].sounds.clear()
+    rig.clients[bob].listening = true
     said(mut rig, ann, "asks:noise Bob", "noise true true.")
     let heard = rig.clients[bob].sounds.copy()
+    rig.clients[bob].listening = false
     assert(heard.any(|s| s.source == 7 and s.sound.id > 0 and s.volume == 1.0f32), "the enderman under players: {heard.len()}")
     assert(heard.any(|s| s.source == 3 and s.sound.id == 0 and s.sound.name == "pack:horn" and s.pitch == 2.0f32), "a pack's sound under weather")
     assert(heard.any(|s| s.source == 6 and s.sound.id > 0), "the cat under friendly creatures")
@@ -260,9 +264,17 @@ fn exercise(dir: String, runtime: String) {
     // A new version in its place sees who's here as it starts.
     rig.console("plugin reload asks")
     let start = rig.server.driver.value!.host.plugins[0].reload_epoch
-    for _ in 0..600 {
+    let began = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.plugins[0].reload_epoch == start {
+        if let d = mut rig.server.driver.value {
+            for n in d.host.take_notices() {
+                if let Notice.NotReloaded(_, _, problem) = n { panic("not reloaded: {why(problem, Locale.En)}") }
+            }
+        }
+        // It's made ready off the tick.
+        assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "the reload never finished")
         rig.tick()
-        if rig.server.driver.value!.host.plugins[0].reload_epoch != start { break }
+        rig.wait_step()
     }
     said(mut rig, ann, "asks:facts", "began 3 true 1.0.0 with 2.")
     let wrong = faults(mut rig)
