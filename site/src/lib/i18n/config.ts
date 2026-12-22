@@ -115,16 +115,14 @@ export function pickLocale(acceptLanguage: string | null | undefined): Locale {
 		.filter((x) => x.tag && x.q > 0)
 		.sort((a, b) => b.q - a.q || a.idx - b.idx);
 
-	for (const { tag } of parsed) {
-		const base = tag.split('-')[0];
-		if (base === 'zh') return 'zh';
-		if (base === 'ja') return 'ja';
-		if (base === 'es') return 'es';
-		if (base === 'pt') return 'pt';
-		// Bokmål, the macrolanguage tag and Nynorsk all get Bokmål, the nearest we have.
-		if (base === 'nb' || base === 'no' || base === 'nn') return 'nb';
-		if (base === 'sv') return 'sv';
-		if (base === 'en') return 'en';
+	return preferredLocale(parsed.map(({ tag }) => tag)) ?? DEFAULT_LOCALE;
+}
+
+/** Unlike routing, the picker must not suggest English for an unsupported browser language. */
+export function preferredLocale(tags: readonly string[]): Locale | undefined {
+	for (const tag of tags) {
+		const base = tag.toLowerCase().split(/[-_]/)[0];
+		if (base === 'no' || base === 'nn') return 'nb';
+		if (isLocale(base)) return base;
 	}
-	return DEFAULT_LOCALE;
 }
