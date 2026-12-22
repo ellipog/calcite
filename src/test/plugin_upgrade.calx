@@ -19,17 +19,18 @@ import server.i18n.{
     upgrade_reason_unknown_protocol, upgrade_refused_plugins,
 }
 import server.plugin_set.{
-    InstallProblem, PluginPaths, Release, RestoreProblem, check_snapshot, install, mark_restore, restore_at_boot,
+    InstallProblem, PluginPaths, ROLLBACK_POINT, Release, RestoreProblem, check_snapshot, install, mark_restore, restore_at_boot,
     restore_pending, rollback_point, unmark_restore,
 }
 import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name, prev_binary_path, staging_binary_path, staging_library_path, swap_journal_path, update_undone_path}
 import std.bytes.{hex}
 import std.env.{os, variable}
-import std.fs.{Kind, exists, kind, list, make_dir_all, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.fs.{Kind, exists, kind, list, make_dir_all, metadata, read, read_text, remove_dir_all, remove_file, set_modified, temp_dir, write, write_text}
 import std.hash.{sha256}
 import std.http.server.{Response, Server}
 import std.path.{join}
 import std.process.{exit}
+import std.time.{Timestamp}
 import std.tar.{Writer as TarWriter}
 import std.zip.{Writer as ZipWriter}
 import std.crypto.{RsaKey}
@@ -37,7 +38,8 @@ import std.net.{Net}
 import test.support.hostile.{Rig, load_vanilla_data, open_server, stopped}
 import test.support.plugin_fixture.{fixture_dir, live_server, plugin_host, published, run_child}
 
-const KEEPER: str = #"
+/// A native plugin that loads and does nothing.
+pub const KEEPER: str = #"
 import calcite.{GlobalCtx}
 
 @export_c("calcite_v1_on_load")
@@ -237,6 +239,7 @@ fn ask_with(dir: String, api: str, protocol: str, msg: own UpdateMsg, wasmtime: 
                 },
                 UpdateEvent.ReadyColdPluginUpdate { tag: _, commit: _, with_binary: _, client: _ } => panic("unexpected plugin update"),
                 UpdateEvent.PluginLog(_, _, _) => panic("unexpected player plugin command log"),
+                UpdateEvent.PluginLines { lines: _, client: _, logged: _ } | UpdateEvent.PluginNames(_) | UpdateEvent.PluginsUpdated { ids: _, client: _ } => panic("unexpected plugin command"),
             }
         }
         guard += 1
@@ -278,6 +281,14 @@ fn incompatible(why: String) -> String {
 
 fn unchecked(why: String) -> String {
     return upgrade_plugin_unchecked(Locale.En, String("keeper"), String("1.0.0"), String(TARGET), why, String(FORCE))
+}
+
+// The program `exe` written as `text`, a minute older than the last plugin change, as one that no
+// update has replaced since is.
+fn older_program(exe: String, backups: String, text: str) {
+    write_text(exe.copy(), text)!
+    let changed = metadata(join(backups, String(ROLLBACK_POINT)))!.modified
+    set_modified(exe, Timestamp { unix_ms: changed.unix_ms - 60000 })!
 }
 
 // Refused, with nothing backed up or downloaded.
@@ -434,7 +445,7 @@ fn exercise(dir: String) {
     // rollback puts the plugins back alone and leaves the program, though a `.prev` is there
     // (CAL-1998).
     let exe = join(dir.copy(), exe_name())
-    write_text(exe.copy(), "RUNNING")!
+    older_program(exe.copy(), backups.copy(), "RUNNING")
     write_text(prev_binary_path(exe.copy()), "BEFORE")!
     write_text(update_undone_path(exe.copy()), "marked")!
     let plugins_only = ask(dir.copy(), "1.0.0", UpdateMsg.Rollback)
@@ -454,7 +465,7 @@ fn exercise(dir: String) {
     if exists(prev_binary_path(exe.copy())) {
         remove_file(prev_binary_path(exe.copy()))!
     }
-    write_text(exe.copy(), "NEWER")!
+    older_program(exe.copy(), backups.copy(), "NEWER")
     write_text("{exe}.kept", "OLDER")!
     write_text(swap_journal_path(exe.copy()), "update leave\n")!
     let back = ask(dir.copy(), "1.0.0", UpdateMsg.Rollback)

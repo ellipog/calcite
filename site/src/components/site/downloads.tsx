@@ -15,6 +15,7 @@ import {
 	mb,
 	targetAvailability,
 	releaseDownloadBase,
+	installCommand,
 	startCommand,
 	TARGET_LIST,
 	releasePageUrl,
@@ -108,6 +109,8 @@ export function Downloads({
 		}
 	};
 
+	// The installers take the newest nightly, so an older release goes without.
+	const install = versions.length === 0 || release.tag === versions[0].tag ? installCommand(target) : null;
 	const activeIndex = TARGET_LIST.findIndex((t) => t.id === selected);
 
 	return (
@@ -139,6 +142,13 @@ export function Downloads({
 					</div>
 				</div>
 				<div className="grid min-w-0 content-center gap-3 rule p-5 sm:p-7">
+					{install && (
+						<>
+							<h2 className="font-display text-2xl font-bold tracking-tight">{d.oneCommand}</h2>
+							<CodeBlock code={install} lang={target.lang} comment={null} className="[&_pre]:whitespace-pre-wrap [&_pre]:[overflow-wrap:anywhere]" />
+							<p className="text-sm leading-normal">{d.oneCommandNote}</p>
+						</>
+					)}
 					<h2 className="font-display text-2xl font-bold tracking-tight">{d.howToStart}</h2>
 					<CodeBlock code={startCommand(target)} lang={target.lang} comment={null} className="[&_pre]:whitespace-pre-wrap [&_pre]:[overflow-wrap:anywhere]" />
 					<p className="text-sm leading-normal">{dict.tools.eula} <a href={href('/docs/start')} className="link">{dict.nav.docs} →</a></p>

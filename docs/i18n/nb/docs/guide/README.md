@@ -14,20 +14,22 @@ Calcite har bestått kontrollpunktene for fase 0 til 6 i [planen](../../../../PL
 - utforske verdener som genereres slik vanilla genererer dem, i Oververdenen, Nether og Enden, med datapacks som Terralith, mens serveren lagrer og laster dem i vanillas format
 - spille survival som i vanilla: knuse, plassere og bruke blokker og items, inventar, crafting, smelting, brygging, enchanting og handel; mobs med AI, avl og spawning; redstone, væsker og tick for blokker; kamp, effekter, loot og advancements; raid, Enderdragen og Wither.
 
-Riggen sammenligner hver av disse med vanillas egen server, pakke for pakke. [Forskjellene](../../../../../rig/differences/README.md) som Calcite beholder med vilje, er listet opp. Vanillas kommandoer virker, blant dem `ban`, `whitelist` og `op`, sammen med funksjoner, predikater, item-modifikatorer og oppskrifter fra datapacks, `/reload` og `/datapack`. Når noen støter på noe Calcite ikke har ennå, skrives det i konsollen som «… isn't in Calcite yet». I fase 7 utvikler vi støtte for plugins.
+Riggen sammenligner hver av disse med vanillas egen server, pakke for pakke. [Forskjellene](../../../../../rig/differences/README.md) som Calcite beholder med vilje, er listet opp. Vanillas kommandoer virker, blant dem `ban`, `whitelist` og `op`, sammen med funksjoner, predikater, item-modifikatorer og oppskrifter fra datapacks, `/reload` og `/datapack`. Når noen støter på noe Calcite ikke har ennå, skrives det i konsollen som «… isn't in Calcite yet». [Plugins](installing-plugins.md) installeres med `/plugin`.
 
 På Linux og macOS holder spillerne seg tilkoblet mens serveren starter på nytt med en ny versjon, og gjennom et krasj, som koster høyst omtrent et kvart sekund med spilling: se [Omstarter, krasj og hosting](../hosting.md).
 
 ## Sider {#pages}
 
 1. [Kom i gang](start.md)
-2. [Konfigurasjon](configuration.md)
-3. [Omstarter, krasj og hosting](../hosting.md)
-4. [Docker og serverpaneler](docker.md)
-5. [Forhåndsgenerering av chunker](../pregen.md)
-6. [Bak en proxy](proxies.md)
-7. [Konsollen](console.md)
-8. [Opptak og avspilling](recording.md)
-9. [Verdener og vanilla](vanilla.md)
-10. [Profilering](profiling.md)
-11. [Din første native Calx-plugin](../plugins/first-plugin.md)
+2. [Spill med venner](friends.md)
+3. [Konfigurasjon](configuration.md)
+4. [Omstarter, krasj og hosting](../hosting.md)
+5. [Docker og serverpaneler](docker.md)
+6. [Forhåndsgenerering av chunker](../pregen.md)
+7. [Bak en proxy](proxies.md)
+8. [Konsollen](console.md)
+9. [Installere plugins](installing-plugins.md)
+10. [Opptak og avspilling](recording.md)
+11. [Verdener og vanilla](vanilla.md)
+12. [Profilering](profiling.md)
+13. [Din første native Calx-plugin](../plugins/first-plugin.md)

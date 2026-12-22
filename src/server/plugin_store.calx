@@ -1,0 +1,1062 @@
+/// What `/plugin` shows, and what an install or update of plugins from the store brings with it
+/// (CAL-2678, D2520).
+///
+/// Nothing here fetches or writes. The updater's thread checks the signed index and finds the
+/// installed plugins, and this module turns them into chat and console lines, or into the releases
+/// that go in together. A plugin from the store is shown with a link to its page, made from its
+/// checked ID alone, never from an address in its entry. Names, summaries and authors come from
+/// whoever wrote the plugin, so they're escaped and cut before they're shown (CAL-1836).
+module server.plugin_store
+
+import chat.component.{ClickEvent, Component, HoverEvent, Style, TextColor}
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR}
+import plugin.bundle.{Kind, discover, target as plugin_target}
+import plugin.directory_index.{Index, Release}
+import plugin.directory_review.{ReleaseVersion, Review, submission}
+import plugin.escape.{clipped, escaped}
+import plugin.directory_store.{ReleasePin}
+import plugin.loader.{ReloadAsked, made_manifest}
+import plugin.manifest.{Dependency, Manifest, Version, VersionReq, api_of, id_problem}
+import protocol.ids.{PROTOCOL_VERSION}
+import server.i18n.{
+    Locale, StoreButton, StoreField, cmd_plugin_reload_busy, cmd_plugin_reload_nothing, cmd_plugin_reload_recording, cmd_plugin_reload_readying,
+    cmd_plugin_reload_stopping, cmd_plugin_reload_unknown, store_button, store_cant_update, store_empty, store_everything_new, store_field,
+    store_reload_later, store_restart_to_start,
+    store_installed_mark, store_installed_title, store_last_page, store_missing_dependency, store_newest, store_next_restart, store_no_capabilities,
+    store_none_installed, store_not_for_server, store_not_from, store_not_installed, store_not_running, store_open, store_page_title,
+    store_removed_mark, store_rollback_hint, store_rollback_waiting, store_search_title, store_unchecked, store_unreadable, store_update_to,
+    store_second_copy, store_updates_title, store_twice, store_version_withdrawn, store_withdrawn_mark, store_wrong_dependency, updater_plugin_already_installed,
+    updater_plugin_incompatible, updater_plugin_install_usage, updater_plugin_search_empty, updater_plugin_unknown,
+    updater_plugin_version_unknown,
+}
+import server.log.{Level}
+import server.plugin_set.{unread}
+import std.json.{Json}
+import std.path
+
+/// The plugin store. Every link a server gives is under it.
+pub const STORE_URL: str = "https://calcitemc.com/plugins"
+/// How many plugins a page of `/plugin browse` and `/plugin search` has.
+pub const PAGE_SIZE: usize = 8
+// How many versions `/plugin info` names.
+const VERSIONS_SHOWN: usize = 8
+// The longest summary the store takes, in bytes, which `/plugin info` shows whole.
+const SUMMARY_MAX: usize = 256
+
+/// What became of a plugin the server had when it started, or that was reloaded since.
+pub enum PluginState {
+    Runs
+    /// Disabled for its faults. It's still loaded, and the server still holds its data.
+    Stopped
+    /// It didn't load.
+    Refused
+}
+
+/// A plugin as the tick thread knows it when a command is run.
+pub struct HostPlugin {
+    pub id: String
+    pub name: String = String()
+    pub version: String = String()
+    /// The SHA-256 of the file it was loaded from, or empty for a source plugin and a refused one.
+    pub hash: String = String()
+    pub state: PluginState = PluginState.Runs
+}
+
+impl HostPlugin {
+    pub fn runs(self) -> bool {
+        return self.state == PluginState.Runs
+    }
+}
+
+/// The plugin `id` of `host`, if the server knows it.
+pub fn host_plugin(host: List<HostPlugin>, id: String) -> HostPlugin? {
+    for p in host {
+        if p.id == id { return some(p.copy()) }
+    }
+    return none
+}
+
+/// A plugin in `plugins/`.
+pub struct InstalledPlugin {
+    pub id: String
+    pub name: String
+    /// As its plugin.toml writes it, or empty for a library without one.
+    pub version: String
+    pub number: Version
+    pub hash: String
+    pub path: String
+    /// Whether it's a `.calcite` bundle, the only kind these commands put in or take out.
+    pub bundle: bool
+    pub depends: List<Dependency>
+    pub capabilities: List<String>
+    /// What the index knows a release by, where its version is one a release can have.
+    pub review: Review?
+}
+
+/// The plugins in `dir`, and the path of each file there that isn't one Calcite reads, with why.
+pub fn installed_plugins(dir: String) -> (List<InstalledPlugin>, List<(String, String)>) {
+    var out = List<InstalledPlugin>()
+    var bad = List<(String, String)>()
+    let (found, errors) = discover(dir.copy(), concurrent: false)
+    for e in errors {
+        bad.push((dir.copy(), unread(e)))
+    }
+    for a in found {
+        let m = if let text = a.manifest.copy() {
+            match Manifest.parse(text) {
+                ok(m) => m,
+                err(why) => {
+                    bad.push((a.path.copy(), escaped(why)))
+                    continue
+                },
+            }
+        } else { made_manifest(a) }
+        out.push(InstalledPlugin {
+            id: m.id.copy(),
+            name: m.name.copy(),
+            version: m.version_text.copy(),
+            number: m.version.copy(),
+            hash: a.hash.copy(),
+            path: a.path.copy(),
+            bundle: a.kind == Kind.Bundle,
+            depends: m.depends.copy(),
+            capabilities: m.capabilities.copy(),
+            review: submission(a),
+        })
+    }
+    return (out, bad)
+}
+
+fn installed_as(disk: List<InstalledPlugin>, id: String) -> InstalledPlugin? {
+    for d in disk {
+        if d.id == id { return some(d.copy()) }
+    }
+    return none
+}
+
+/// The files in `plugins/` that are plugin `id`. The loader takes the first and refuses the rest.
+pub fn files_of(disk: List<InstalledPlugin>, id: String) -> List<String> {
+    var out = List<String>()
+    for d in disk {
+        if d.id == id { out.push(d.path.copy()) }
+    }
+    return out
+}
+
+/// The IDs of the plugins in `disk` whose files aren't in the backup at `point`, so rolling back to
+/// it would change them.
+pub fn changed_since(point: String, disk: List<InstalledPlugin>) -> List<String> {
+    let (before, _) = installed_plugins(path.join(point.copy(), "plugins"))
+    var out = List<String>()
+    for d in disk {
+        let same = if let old = installed_as(before, d.id.copy()) { old.hash == d.hash } else { false }
+        if not same { out.push(d.id.copy()) }
+    }
+    return out
+}
+
+/// A line for a player's chat, and the same for the console, with addresses written out.
+pub struct StoreLine {
+    pub level: Level = Level.Info
+    pub chat: Component
+    pub plain: String
+}
+
+/// A line as it's put together. `text` goes in both forms, `chat` and `console` in one.
+pub struct Row {
+    parts: List<Component> = List<Component>()
+    plain: String = String()
+}
+
+impl Row {
+    pub fn text(mut self, words: String, color: str = "gray") {
+        self.chat(words, color)
+        self.plain.push_str(words)
+    }
+
+    pub fn chat(mut self, words: String, color: str = "gray") {
+        self.parts.push(Component.literal(words).colored(String(color)))
+    }
+
+    pub fn console(mut self, words: String) {
+        self.plain.push_str(words)
+    }
+
+    /// `name` as a link to `url` in the store.
+    pub fn link(mut self, name: String, url: String, loc: Locale) {
+        var st = Style()
+        st.color = TextColor.named(String("aqua"))
+        st.underlined = some(true)
+        st.click_event = some(ClickEvent.OpenUrl(url.copy()))
+        st.hover_event = some(HoverEvent.ShowText(Box(Component.literal(store_open(loc, name.copy())))))
+        self.parts.push(Component.literal(name).styled(st))
+        self.plain.push_str(name)
+    }
+
+    /// `[word]` in chat. `runs` is for a command that only reads. One that changes the server
+    /// goes in the chat box, for the owner to send.
+    pub fn button(mut self, loc: Locale, word: StoreButton, command: String, runs: bool = false) {
+        var st = Style()
+        st.color = TextColor.named(if runs { String("yellow") } else { String("green") })
+        st.click_event = some(if runs { ClickEvent.RunCommand(command.copy()) } else { ClickEvent.SuggestCommand(command.copy()) })
+        st.hover_event = some(HoverEvent.ShowText(Box(Component.literal(command))))
+        if not self.is_empty() { self.parts.push(Component.literal(" ")) }
+        self.parts.push(Component.literal("[{store_button(loc, word)}]").styled(st))
+    }
+
+    pub fn add(mut self, other: Row) {
+        for p in other.parts {
+            self.parts.push(p.copy())
+        }
+        self.plain.push_str(other.plain)
+    }
+
+    /// `words` with each of `slots` where `slot(n)` stands in it.
+    pub fn fill(mut self, words: String, slots: List<Row>, color: str = "gray") {
+        var run = String()
+        for r in words.runes() {
+            let c = usize(u32(r))
+            if c >= 1 and c <= slots.len() {
+                if not run.is_empty() {
+                    self.text(run, color)
+                }
+                run = String()
+                self.add(slots[c - 1])
+            } else {
+                run.push(r)
+            }
+        }
+        if not run.is_empty() {
+            self.text(run, color)
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.parts.is_empty()
+    }
+
+    pub fn done(own self, level: Level = Level.Info) -> StoreLine {
+        var chat = Component.empty()
+        chat.extra = self.parts
+        return StoreLine { level: level, chat: chat, plain: self.plain }
+    }
+}
+
+/// What a message is given in place of a name, for `Row.fill` to put a link in. Shown text never
+/// has these characters, as `escaped` writes them out.
+pub fn slot(n: usize) -> String {
+    var out = String()
+    out.push(rune(u8.wrap(n)))
+    return out
+}
+
+/// `words` alone, red for an error and yellow for a warning.
+pub fn plain_line(words: String, level: Level = Level.Info) -> StoreLine {
+    var row = Row {}
+    row.text(words, if level == Level.Error { "red" } else if level == Level.Warn { "yellow" } else { "gray" })
+    return row.done(level)
+}
+
+/// `text` from a plugin's author, as a line shows it.
+pub fn shown(text: String) -> String {
+    return escaped(clipped(text))
+}
+
+fn text_of(v: Json, key: str) -> String? {
+    return (v.get(String(key)) ?? Json.Null).as_str()
+}
+
+fn texts_of(v: Json, key: str) -> List<String> {
+    var out = List<String>()
+    let Json.Array(items) = v.get(String(key)) ?? Json.Null else return out
+    for i in items {
+        if let s = i.as_str() { out.push(s) }
+    }
+    return out
+}
+
+/// A release's name, or its ID where its entry gives none.
+pub fn release_name(r: Release) -> String {
+    return shown(text_of(r.entry, "name") ?? r.id.copy())
+}
+
+/// The store's page for `r`. A port has its page among the ports.
+pub fn store_url(r: Release) -> String {
+    return if r.entry.get(String("port")) != none { "{STORE_URL}/ports/{r.id}" } else { "{STORE_URL}/{r.id}" }
+}
+
+/// The capabilities `r` asks for, those only an owner grants among them.
+pub fn release_asks_for(r: Release) -> List<String> {
+    var out = texts_of(r.entry, "capabilities")
+    for c in texts_of(r.entry, "owner_granted_capabilities") {
+        out.push(c.copy())
+    }
+    return out
+}
+
+// The row of `r` that names this server's Minecraft version and protocol.
+fn row_for(r: Release, minecraft: String) -> Json? {
+    let Json.Array(rows) = r.entry.get(String("compatibility")) ?? Json.Null else return none
+    for row in rows {
+        if text_of(row, "mc_version") == some(minecraft.copy()) and row.get(String("protocol")) == some(Json.Int(i64(PROTOCOL_VERSION))) {
+            return some(row.copy())
+        }
+    }
+    return none
+}
+
+/// Whether `r` runs on this server: its plugin API, a build for this system or WASM, and its
+/// Minecraft version and protocol.
+pub fn runs_here(r: Release, minecraft: String) -> bool {
+    let (major, minor) = match api_of(text_of(r.entry, "api_version") ?? String()) {
+        ok(v) => v,
+        err(_) => return false,
+    }
+    if major != ABI_MAJOR or minor > ABI_MINOR { return false }
+    let targets = r.entry.get(String("targets")) ?? Json.Null
+    if targets.get(plugin_target()) == none and targets.get(String("plugin.wasm")) == none { return false }
+    return row_for(r, minecraft) != none
+}
+
+// The plugins `r` needs on this server, by ID, each with the versions it takes.
+fn needs(r: Release, minecraft: String) -> List<(String, String)> {
+    var out = List<(String, String)>()
+    let row = row_for(r, minecraft) else return out
+    let Json.Object(deps) = (row.get(String("server")) ?? Json.Null).get(String("dependencies")) ?? Json.Null else return out
+    for (id, req) in deps {
+        out.push((id.copy(), req.as_str() ?? String("*")))
+    }
+    return out
+}
+
+/// A checked index's releases, for the Minecraft version this server runs.
+pub struct Shelf {
+    pub releases: List<Release>
+    pub minecraft: String
+}
+
+impl Shelf {
+    pub fn of(index: Index, minecraft: String) -> Shelf {
+        return Shelf { releases: index.releases(), minecraft: minecraft.copy() }
+    }
+
+    /// The releases of `id`, newest first.
+    pub fn versions(self, id: String) -> List<Release> {
+        var out = List<Release>()
+        for r in self.releases {
+            if r.id == id { out.push(r.copy()) }
+        }
+        out.sort_by_key(|r| -r.order)
+        return out
+    }
+
+    /// The release of `id` this server would take: the newest that runs here, at a version `req`
+    /// takes, published after `after`.
+    pub fn pick(self, id: String, req: VersionReq?, after: i64 = 0) -> Release? {
+        for r in self.versions(id) {
+            if r.order <= after or not runs_here(r, self.minecraft.copy()) { continue }
+            if let want = req {
+                let v = match Version.parse(r.version.copy()) { ok(v) => v, err(_) => continue }
+                if not want.matches(v) { continue }
+            }
+            return some(r.copy())
+        }
+        return none
+    }
+
+    /// Each plugin's release to show, the one this server would take or else the newest, by name.
+    pub fn plugins(self) -> List<Release> {
+        var ids = List<String>()
+        for r in self.releases {
+            if not ids.contains(r.id.copy()) { ids.push(r.id.copy()) }
+        }
+        var out = List<(String, Release)>()
+        for id in ids {
+            if let r = self.shows(id) {
+                out.push((release_name(r).to_lower_root(), r))
+            }
+        }
+        out.sort_by(|a, b| "{a.0} {a.1.id}".cmp("{b.0} {b.1.id}"))
+        var sorted = List<Release>()
+        for (_, r) in out { sorted.push(r.copy()) }
+        return sorted
+    }
+
+    fn shows(self, id: String) -> Release? {
+        if let r = self.pick(id.copy(), none) { return some(r) }
+        for r in self.versions(id) { return some(r.copy()) }
+        return none
+    }
+
+    /// The plugins `query` is in the ID, name, summary or a tag of, those with it in the ID or name
+    /// first.
+    pub fn search(self, query: String) -> List<Release> {
+        let needle = query.trim().to_lower_root()
+        var named = List<Release>()
+        var others = List<Release>()
+        for r in self.plugins() {
+            if r.id.contains(needle.copy()) or release_name(r).to_lower_root().contains(needle.copy()) {
+                named.push(r.copy())
+                continue
+            }
+            var found = (text_of(r.entry, "summary") ?? String()).to_lower_root().contains(needle.copy())
+            for t in texts_of(r.entry, "tags") {
+                found = found or t.to_lower_root().contains(needle.copy())
+            }
+            if found { others.push(r.copy()) }
+        }
+        for r in others { named.push(r.copy()) }
+        return named
+    }
+}
+
+/// A release that goes in.
+pub struct Step {
+    pub release: Release
+    /// The installed version it takes the place of, or empty for a new plugin.
+    pub from: String = String()
+    /// The ID of the plugin that was asked for and brought this one with it, or its own.
+    pub root: String
+}
+
+/// Why releases can't go in.
+pub enum PlanProblem {
+    /// What was typed isn't `<id>` or `<id>@<version>`.
+    Usage
+    /// The store has no such plugin.
+    Unknown(String)
+    /// The store has the plugin, but not that version.
+    NoVersion(String)
+    Withdrawn(String)
+    /// None of what was asked for runs on this server: it, and the Minecraft version.
+    NotForServer(String, String)
+    Installed(String)
+    NotInstalled(String)
+    /// The installed plugin isn't one of the index's releases.
+    NotFromStore(String)
+    /// It's the newest already: its name and version.
+    Newest(String, String)
+    /// A plugin, by name, needs another at these versions, and the store has none for this server.
+    Missing(String, String, String)
+    /// A plugin, by name, needs another at these versions, and that one would be at this version.
+    Wrong(String, String, String, String)
+    /// More than one file is the plugin: its ID and their paths.
+    Twice(String, String)
+}
+
+impl PlanProblem {
+    pub fn words(self, loc: Locale) -> String {
+        return match self {
+            PlanProblem.Usage => updater_plugin_install_usage(loc),
+            PlanProblem.Unknown(id) => updater_plugin_unknown(loc, id.copy()),
+            PlanProblem.NoVersion(release) => updater_plugin_version_unknown(loc, release.copy()),
+            PlanProblem.Withdrawn(release) => store_version_withdrawn(loc, release.copy()),
+            PlanProblem.NotForServer(release, minecraft) => updater_plugin_incompatible(loc, release.copy(), minecraft.copy()),
+            PlanProblem.Installed(id) => updater_plugin_already_installed(loc, id.copy()),
+            PlanProblem.NotInstalled(id) => store_not_installed(loc, id.copy()),
+            PlanProblem.NotFromStore(id) => store_cant_update(loc, id.copy()),
+            PlanProblem.Newest(name, version) => store_newest(loc, name.copy(), version.copy()),
+            PlanProblem.Missing(name, dep, req) => store_missing_dependency(loc, name.copy(), dep.copy(), req.copy()),
+            PlanProblem.Wrong(name, dep, req, found) => store_wrong_dependency(loc, name.copy(), dep.copy(), req.copy(), found.copy()),
+            PlanProblem.Twice(id, files) => store_twice(loc, id.copy(), files.copy()),
+        }
+    }
+}
+
+// A plan that can't go in: the plugin that was asked for, and why.
+struct Refused {
+    root: String
+    why: PlanProblem
+}
+
+fn step_of(steps: List<Step>, id: String) -> Step? {
+    for s in steps {
+        if s.release.id == id { return some(s.copy()) }
+    }
+    return none
+}
+
+// `wanted`, and after them the plugins they need that aren't installed, each at the newest version
+// that fits, or why they can't go in: a need that can't be met, or an installed plugin that the
+// new versions would break. An installed plugin that wasn't asked for is never changed.
+fn settled(shelf: Shelf, disk: List<InstalledPlugin>, wanted: List<Step>) -> List<Step> ! Refused {
+    var steps = wanted.copy()
+    var i: usize = 0
+    while i < steps.len() {
+        let s = steps[i].copy()
+        i += 1
+        for (dep, req_text) in needs(s.release, shelf.minecraft.copy()) {
+            let shown_req = shown(req_text.copy())
+            let req = match VersionReq.parse(req_text.copy()) {
+                ok(r) => r,
+                err(_) => fail Refused { root: s.root.copy(), why: PlanProblem.Missing(release_name(s.release), dep.copy(), shown_req) },
+            }
+            let there: (Version, String)? = if let other = step_of(steps, dep.copy()) {
+                match Version.parse(other.release.version.copy()) {
+                    ok(v) => some((v, other.release.version.copy())),
+                    err(_) => none,
+                }
+            } else if let d = installed_as(disk, dep.copy()) {
+                some((d.number.copy(), d.version.copy()))
+            } else { none }
+            if let (version, text) = there {
+                if not req.matches(version) {
+                    // Where the installed version would do, it's the other's update that can't go in.
+                    var root = s.root.copy()
+                    if let d = installed_as(disk, dep.copy()) {
+                        if let other = step_of(steps, dep.copy()) {
+                            if req.matches(d.number) { root = other.root.copy() }
+                        }
+                    }
+                    fail Refused { root: root, why: PlanProblem.Wrong(release_name(s.release), dep.copy(), shown_req, shown(text)) }
+                }
+                continue
+            }
+            let found = shelf.pick(dep.copy(), some(req)) else {
+                fail Refused { root: s.root.copy(), why: PlanProblem.Missing(release_name(s.release), dep.copy(), shown_req) }
+            }
+            steps.push(Step { release: found, root: s.root.copy() })
+        }
+    }
+    for d in disk {
+        if step_of(steps, d.id.copy()) != none { continue }
+        for need in d.depends {
+            if need.soft { continue }
+            let s = step_of(steps, need.id.copy()) else continue
+            let new = match Version.parse(s.release.version.copy()) { ok(v) => v, err(_) => continue }
+            let old = installed_as(disk, need.id.copy())
+            // One that's broken already isn't broken by this. Where it lacks the plugin, though, the
+            // version that goes in has to be one it takes.
+            let held = if let o = old { need.req.matches(o.number) } else { true }
+            if held and not need.req.matches(new) {
+                fail Refused { root: s.root.copy(), why: PlanProblem.Wrong(shown(d.name.copy()), need.id.copy(), shown(need.req.text.copy()), s.release.version.copy()) }
+            }
+        }
+    }
+    return steps
+}
+
+/// What `/plugin install <asked>` puts in: the plugin, and those it needs that aren't here.
+pub fn plan_install(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, asked: String) -> List<Step> ! PlanProblem {
+    let parts = asked.trim().split("@")
+    let id = parts[0].copy()
+    if parts.len() > 2 or id_problem(id.copy()) != none {
+        fail PlanProblem.Usage
+    }
+    let version: String? = if parts.len() == 2 {
+        let parsed = ReleaseVersion.parse(parts[1].copy()) else fail PlanProblem.Usage
+        some(parsed.text())
+    } else { none }
+    if installed_as(disk, id.copy()) != none {
+        fail PlanProblem.Installed(id)
+    }
+    let all = shelf.versions(id.copy())
+    let release = if let v = version {
+        var found: Release? = none
+        for r in all {
+            if r.version == v { found = some(r.copy()) }
+        }
+        let r = found else {
+            for w in index.withdrawn {
+                if w.id == id and w.version == v { fail PlanProblem.Withdrawn("{id}@{v}") }
+            }
+            fail if all.is_empty() { PlanProblem.Unknown(id) } else { PlanProblem.NoVersion("{id}@{v}") }
+        }
+        if not runs_here(r, shelf.minecraft.copy()) { fail PlanProblem.NotForServer("{id}@{v}", shelf.minecraft.copy()) }
+        r
+    } else {
+        if all.is_empty() { fail PlanProblem.Unknown(id) }
+        let newest = shelf.pick(id.copy(), none) else fail PlanProblem.NotForServer(id, shelf.minecraft.copy())
+        newest
+    }
+    return match settled(shelf, disk, [Step { release: release, root: id.copy() }]) {
+        ok(steps) => steps,
+        err(r) => fail r.why,
+    }
+}
+
+/// What the store says of an installed plugin.
+pub struct Standing {
+    /// Whether it's one of the index's releases, published or withdrawn.
+    pub listed: bool = false
+    pub withdrawn: bool = false
+    /// The newest release after it that runs here.
+    pub next: Release? = none
+    /// A release of it to link and name it by.
+    pub release: Release? = none
+}
+
+pub fn standing(index: Index, shelf: Shelf, d: InstalledPlugin) -> Standing {
+    var out = Standing {}
+    if not d.bundle { return out }
+    let review = d.review.copy() else return out
+    let check = index.update_check(review, ReleasePin.Latest)
+    let order = check.order else return out
+    out.listed = true
+    out.withdrawn = check.withdrawn
+    out.next = shelf.pick(d.id.copy(), none, after: order)
+    out.release = shelf.shows(d.id.copy())
+    return out
+}
+
+/// The updates `/plugin update` puts in, all of them or only that of `only`, and why each plugin
+/// left out of all of them was.
+pub fn plan_update(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, only: String?) -> (List<Step>, List<PlanProblem>) ! PlanProblem {
+    if let id = only {
+        if id_problem(id.copy()) != none { fail PlanProblem.NotInstalled(shown(id.copy())) }
+        let d = installed_as(disk, id.copy()) else fail PlanProblem.NotInstalled(id.copy())
+        let files = files_of(disk, id.copy())
+        if files.len() > 1 { fail PlanProblem.Twice(id.copy(), files.join(", ")) }
+        let s = standing(index, shelf, d)
+        if not s.listed { fail PlanProblem.NotFromStore(id.copy()) }
+        let next = s.next else fail PlanProblem.Newest(shown(d.name.copy()), d.version.copy())
+        return match settled(shelf, disk, [Step { release: next.copy(), from: d.version.copy(), root: id.copy() }]) {
+            ok(steps) => (steps, []),
+            err(r) => fail r.why,
+        }
+    }
+    var wanted = List<Step>()
+    var left = List<PlanProblem>()
+    for d in disk {
+        let files = files_of(disk, d.id.copy())
+        if files.len() > 1 {
+            if files[0] == d.path { left.push(PlanProblem.Twice(d.id.copy(), files.join(", "))) }
+            continue
+        }
+        if let next = standing(index, shelf, d).next {
+            wanted.push(Step { release: next, from: d.version.copy(), root: d.id.copy() })
+        }
+    }
+    loop {
+        match settled(shelf, disk, wanted) {
+            ok(steps) => return (steps, left),
+            err(r) => {
+                let gone = r.root.copy()
+                left.push(r.why)
+                wanted.retain(|s| s.release.id != gone)
+            },
+        }
+    }
+}
+
+/// The IDs and versions `/plugin` completes, from the last index checked in this run.
+pub struct StoreNames {
+    /// Each plugin in the store with its versions, newest first.
+    pub store: List<(String, List<String>)> = List<(String, List<String>)>()
+    /// The IDs `/plugin` put in since the server started, which may not run yet.
+    pub fresh: List<String> = List<String>()
+}
+
+impl StoreNames {
+    pub fn of(shelf: Shelf, fresh: List<String>) -> StoreNames {
+        var out = StoreNames { fresh: fresh.copy() }
+        for r in shelf.plugins() {
+            var versions = List<String>()
+            for v in shelf.versions(r.id.copy()) { versions.push(v.version.copy()) }
+            out.store.push((r.id.copy(), versions))
+        }
+        return out
+    }
+
+    /// What completes the argument at `at` of the command tree, typed as far as `typed`, with
+    /// `host` the plugins the server knows.
+    pub fn complete(self, at: String, typed: String, host: List<HostPlugin>) -> List<String> {
+        var here = List<String>()
+        var runs = List<String>()
+        for p in host {
+            here.push(p.id.copy())
+            if p.runs() { runs.push(p.id.copy()) }
+        }
+        if at == "plugin reload id" { return runs }
+        for id in self.fresh {
+            if not here.contains(id.copy()) { here.push(id.copy()) }
+        }
+        if at == "plugin update id" or at == "plugin remove id" { return here }
+        var out = List<String>()
+        if at == "plugin install release" {
+            if let mark = typed.find("@") {
+                for (id, versions) in self.store {
+                    if id != typed[..mark] { continue }
+                    for v in versions { out.push("{id}@{v}") }
+                }
+                return out
+            }
+            for (id, _) in self.store {
+                if not here.contains(id.copy()) { out.push(id.copy()) }
+            }
+            return out
+        }
+        if at == "plugin info id" {
+            for (id, _) in self.store { out.push(id.copy()) }
+            for id in here {
+                if not out.contains(id.copy()) { out.push(id.copy()) }
+            }
+        }
+        return out
+    }
+}
+
+// How many pages `count` things fill.
+fn pages_of(count: usize) -> usize {
+    return (count + PAGE_SIZE - 1) / PAGE_SIZE
+}
+
+/// The page `asked`, from 1, of `count` things: its number, how many pages there are, and the
+/// first and last of its things. None where there's no such page.
+pub fn page_of(asked: i32, count: usize) -> (usize, usize, usize, usize)? {
+    let pages = pages_of(count)
+    let page = usize.wrap(asked)
+    if asked < 1 or page > pages { return none }
+    let from = (page - 1) * PAGE_SIZE
+    return some((page, pages, from, (from + PAGE_SIZE).min(count)))
+}
+
+// `id` after a name that isn't it, as the commands take the ID.
+fn with_id(row: mut Row, name: String, id: String) {
+    if name != id {
+        row.text(" ({id})", "dark_gray")
+    }
+}
+
+// A plugin of the store in a page of them.
+fn store_row(r: Release, shelf: Shelf, disk: List<InstalledPlugin>, loc: Locale) -> StoreLine {
+    let name = release_name(r)
+    var row = Row {}
+    row.link(name.copy(), store_url(r), loc)
+    with_id(mut row, name, r.id.copy())
+    row.text(" {r.version}", "white")
+    if let s = text_of(r.entry, "summary") {
+        row.text(" {shown(s)}")
+    }
+    let here = installed_as(disk, r.id.copy())
+    if let d = here {
+        row.text(", {store_installed_mark(loc, shown(d.version.copy()))}", "green")
+    } else if not runs_here(r, shelf.minecraft.copy()) {
+        row.text(", {store_not_for_server(loc)}", "red")
+    }
+    row.console(", {store_url(r)}")
+    row.button(loc, StoreButton.Info, "/plugin info {r.id}", runs: true)
+    if here == none and runs_here(r, shelf.minecraft.copy()) {
+        row.button(loc, StoreButton.Install, "/plugin install {r.id}")
+    }
+    return row.done()
+}
+
+fn title(words: String) -> Row {
+    var row = Row {}
+    row.text(words, "gold")
+    return row
+}
+
+// One page of `found`, with buttons to `<command>1` and so on for the pages beside it.
+fn page_lines(found: List<Release>, asked: i32, shelf: Shelf, disk: List<InstalledPlugin>, search: String?, loc: Locale) -> List<StoreLine> {
+    let (page, pages, from, to) = match page_of(asked, found.len()) {
+        some(p) => p,
+        none => return [plain_line(store_last_page(loc, pages_of(found.len())), Level.Warn)],
+    }
+    let words = if let q = search { store_search_title(loc, shown(q.copy()), page, pages) } else { store_page_title(loc, page, pages) }
+    let command = if let q = search { "/plugin search {q} --page " } else { String("/plugin browse ") }
+    var out: List<StoreLine> = [title(words).done()]
+    for i in from..to {
+        out.push(store_row(found[i], shelf, disk, loc))
+    }
+    if pages > 1 {
+        var nav = Row {}
+        if page > 1 { nav.button(loc, StoreButton.Previous, "{command}{page - 1}", runs: true) }
+        if page < pages {
+            nav.button(loc, StoreButton.Next, "{command}{page + 1}", runs: true)
+            nav.console("{command}{page + 1}")
+        }
+        out.push(nav.done())
+    }
+    return out
+}
+
+/// `/plugin browse <page>`.
+pub fn browse_lines(shelf: Shelf, disk: List<InstalledPlugin>, page: i32, loc: Locale) -> List<StoreLine> {
+    let all = shelf.plugins()
+    if all.is_empty() { return [plain_line(store_empty(loc))] }
+    return page_lines(all, page, shelf, disk, none, loc)
+}
+
+/// `/plugin search <query> --page <page>`.
+pub fn search_lines(shelf: Shelf, disk: List<InstalledPlugin>, query: String, page: i32, loc: Locale) -> List<StoreLine> {
+    let found = shelf.search(query.copy())
+    if found.is_empty() { return [plain_line(updater_plugin_search_empty(loc))] }
+    return page_lines(found, page, shelf, disk, some(query.copy()), loc)
+}
+
+// A line of `/plugin info`.
+fn field(loc: Locale, name: StoreField, value: String) -> StoreLine {
+    return plain_line(store_field(loc, name, value))
+}
+
+fn capabilities_line(loc: Locale, caps: List<String>) -> StoreLine {
+    var names = List<String>()
+    for c in caps { names.push(shown(c.copy())) }
+    return field(loc, StoreField.AsksFor, if names.is_empty() { store_no_capabilities(loc) } else { names.join(", ") })
+}
+
+/// `/plugin info <id>`, for a plugin in the store, one that's only installed, or neither. `shelf`
+/// is none where the store couldn't be checked.
+pub fn info_lines(checked: (Index, Shelf)?, disk: List<InstalledPlugin>, asked: String, loc: Locale) -> List<StoreLine> ! PlanProblem {
+    let id = asked.trim().copy()
+    if id_problem(id.copy()) != none { fail PlanProblem.Unknown(shown(id)) }
+    let here = installed_as(disk, id.copy())
+    var found: Release? = none
+    if let (_, shelf) = checked { found = shelf.shows(id.copy()) }
+    var out = List<StoreLine>()
+    if let r = found {
+        let (index, shelf) = checked!
+        let name = release_name(r)
+        let fits = runs_here(r, shelf.minecraft.copy())
+        var head = Row {}
+        head.link(name.copy(), store_url(r), loc)
+        with_id(mut head, name, id.copy())
+        head.text(" {r.version}", "white")
+        if let d = here { head.text(", {store_installed_mark(loc, shown(d.version.copy()))}", "green") }
+        if not fits { head.text(", {store_not_for_server(loc)}", "red") }
+        out.push(head.done())
+        if let s = text_of(r.entry, "summary") { out.push(plain_line(if s.len() <= SUMMARY_MAX { escaped(s) } else { shown(s) })) }
+        // Only a port's entry names its authors.
+        if let port = r.entry.get(String("port")) {
+            var authors = List<String>()
+            for a in texts_of(port, "authors") { authors.push(shown(a.copy())) }
+            if not authors.is_empty() { out.push(field(loc, StoreField.Authors, authors.join(", "))) }
+        }
+        var versions = List<String>()
+        for v in shelf.versions(id.copy()) {
+            if versions.len() == VERSIONS_SHOWN {
+                versions.push(String("…"))
+                break
+            }
+            versions.push(v.version.copy())
+        }
+        out.push(field(loc, StoreField.Versions, versions.join(", ")))
+        out.push(field(loc, StoreField.WorksWith, works_with(r)))
+        out.push(capabilities_line(loc, release_asks_for(r)))
+        var wants = List<String>()
+        for (dep, req) in needs(r, shelf.minecraft.copy()) { wants.push("{dep} {shown(req.copy())}") }
+        if not wants.is_empty() { out.push(field(loc, StoreField.Needs, wants.join(", "))) }
+        var foot = Row {}
+        foot.console(store_url(r))
+        if let d = here {
+            if standing(index, shelf, d).next != none { foot.button(loc, StoreButton.Update, "/plugin update {id}") }
+            foot.button(loc, StoreButton.Remove, "/plugin remove {id}")
+        } else if fits {
+            foot.button(loc, StoreButton.Install, "/plugin install {id}")
+        }
+        out.push(foot.done())
+        return out
+    }
+    let d = here else fail PlanProblem.Unknown(id)
+    var head = title(shown(d.name.copy()))
+    with_id(mut head, d.name.copy(), id.copy())
+    head.text(" {shown(d.version.copy())}", "white")
+    if checked != none { head.text(", {store_not_from(loc)}") }
+    out.push(head.done())
+    out.push(capabilities_line(loc, d.capabilities.copy()))
+    var wants = List<String>()
+    for need in d.depends {
+        if not need.soft { wants.push("{need.id} {shown(need.req.text.copy())}") }
+    }
+    if not wants.is_empty() { out.push(field(loc, StoreField.Needs, wants.join(", "))) }
+    return out
+}
+
+// The Minecraft versions and systems `r` has builds for.
+fn works_with(r: Release) -> String {
+    var versions = List<String>()
+    if let Json.Array(rows) = r.entry.get(String("compatibility")) ?? Json.Null {
+        for row in rows {
+            let v = shown(text_of(row, "mc_version") ?? String())
+            if not versions.contains(v.copy()) { versions.push(v) }
+        }
+    }
+    var systems = List<String>()
+    if let Json.Object(targets) = r.entry.get(String("targets")) ?? Json.Null {
+        for (key, _) in targets { systems.push(if key == "plugin.wasm" { String("WASM") } else { shown(key.copy()) }) }
+    }
+    return "Minecraft {versions.join(", ")} ({systems.join(", ")})"
+}
+
+/// What `/plugin list` goes by, beside the store.
+pub struct Installation {
+    pub disk: List<InstalledPlugin> = List<InstalledPlugin>()
+    /// The files in `plugins/` that couldn't be read, and why.
+    pub unread: List<(String, String)> = List<(String, String)>()
+    pub host: List<HostPlugin> = List<HostPlugin>()
+    /// The IDs these commands put in since the server started.
+    pub fresh: List<String> = List<String>()
+    /// Whether a plugin rollback waits for the next restart, and the plugins one would change.
+    pub rolling_back: bool = false
+    pub last_change: List<String> = List<String>()
+}
+
+/// `/plugin list`: each installed plugin, what waits for a restart, and what the store says of it.
+/// `problem` is why the store couldn't be checked, where it couldn't.
+pub fn list_lines(checked: (Index, Shelf)?, problem: String, at: Installation, loc: Locale) -> List<StoreLine> {
+    var out = List<StoreLine>()
+    var gone = List<HostPlugin>()
+    for p in at.host {
+        if p.runs() and installed_as(at.disk, p.id.copy()) == none { gone.push(p.copy()) }
+    }
+    if at.disk.is_empty() and gone.is_empty() and at.unread.is_empty() {
+        var none_here = title(store_none_installed(loc))
+        none_here.button(loc, StoreButton.Browse, "/plugin browse", runs: true)
+        out.push(none_here.done())
+        return out
+    }
+    var head = title(store_installed_title(loc, at.disk.len()))
+    head.button(loc, StoreButton.Browse, "/plugin browse", runs: true)
+    var updates: usize = 0
+    var stopped = false
+    var rows = List<StoreLine>()
+    for d in at.disk {
+        let name = shown(d.name.copy())
+        var row = Row {}
+        if files_of(at.disk, d.id.copy())[0] != d.path {
+            row.text(name.copy(), "white")
+            with_id(mut row, name, d.id.copy())
+            row.text(" {shown(d.version.copy())}", "white")
+            row.text(", {store_second_copy(loc, shown(d.path.copy()))}", "red")
+            rows.push(row.done())
+            continue
+        }
+        let s = if let (index, shelf) = checked { standing(index, shelf, d) } else { Standing {} }
+        if s.listed and s.release != none {
+            row.link(name.copy(), store_url(s.release!), loc)
+        } else {
+            row.text(name.copy(), "white")
+        }
+        with_id(mut row, name, d.id.copy())
+        // The version that runs, then what the restart brings.
+        let known = host_plugin(at.host, d.id.copy())
+        let runs = if let p = known { p.runs() } else { false }
+        let same = if let p = known {
+            // What a refused plugin's file was isn't known, but these commands put none in since.
+            if p.state == PluginState.Refused { not at.fresh.contains(d.id.copy()) }
+            else if p.hash.is_empty() or d.hash.is_empty() { p.version == d.version }
+            else { p.hash == d.hash }
+        } else { false }
+        let version = if runs { shown(known!.version.copy()) } else { shown(d.version.copy()) }
+        if not version.is_empty() { row.text(" {version}", "white") }
+        if not same {
+            row.text(", {store_next_restart(loc, if shown(d.version.copy()) == version { String() } else { shown(d.version.copy()) })}", "yellow")
+        } else if not runs {
+            stopped = stopped or at.last_change.contains(d.id.copy())
+            row.text(", {store_not_running(loc)}", "red")
+        }
+        if checked != none {
+            if not s.listed { row.text(", {store_not_from(loc)}") }
+            if s.withdrawn { row.text(", {store_withdrawn_mark(loc)}", "red") }
+            if let next = s.next {
+                updates += 1
+                row.text(", {store_update_to(loc, next.version.copy())}", "green")
+            }
+            if let r = s.release { row.console(", {store_url(r)}") }
+        }
+        if s.next != none { row.button(loc, StoreButton.Update, "/plugin update {d.id}") }
+        row.button(loc, StoreButton.Info, "/plugin info {d.id}", runs: true)
+        rows.push(row.done())
+    }
+    for r in gone {
+        let name = shown(r.name.copy())
+        var row = Row {}
+        row.text(name.copy(), "white")
+        with_id(mut row, name, r.id.copy())
+        row.text(" {shown(r.version.copy())}", "white")
+        row.text(", {store_removed_mark(loc)}", "yellow")
+        rows.push(row.done())
+    }
+    if updates > 1 { head.button(loc, StoreButton.UpdateAll, "/plugin update all") }
+    out.push(head.done())
+    for r in rows { out.push(r.copy()) }
+    for (file, why) in at.unread {
+        out.push(plain_line(store_unreadable(loc, file.copy(), why.copy()), Level.Warn))
+    }
+    if not problem.is_empty() { out.push(plain_line(store_unchecked(loc, problem), Level.Warn)) }
+    if at.rolling_back {
+        out.push(plain_line(store_rollback_waiting(loc), Level.Warn))
+    } else if stopped {
+        out.push(rollback_hint(loc))
+    }
+    return out
+}
+
+/// Tells an owner whose plugin didn't load how to undo the last plugin change.
+pub fn rollback_hint(loc: Locale) -> StoreLine {
+    var row = Row {}
+    row.text(store_rollback_hint(loc, String("/plugin rollback")), "yellow")
+    row.button(loc, StoreButton.RollBack, "/plugin rollback")
+    return row.done(Level.Warn)
+}
+
+/// What `/plugin update` says once the new versions of `live`, which run, and `idle`, which don't,
+/// are in: `asked` is what the live reload of `live` answered, or none where the server records its
+/// inputs, `taped`, or stops or restarts.
+pub fn reload_lines(asked: ReloadAsked?, taped: bool, live: List<String>, idle: List<String>, loc: Locale) -> List<StoreLine> {
+    var out = List<StoreLine>()
+    if not live.is_empty() {
+        var why: String? = none
+        match asked {
+            some(ReloadAsked.Readying(ids)) => out.push(plain_line(cmd_plugin_reload_readying(loc, ids.join(", ")))),
+            some(ReloadAsked.Busy) => why = some(cmd_plugin_reload_busy(loc)),
+            some(ReloadAsked.Unknown(id)) => why = some(cmd_plugin_reload_unknown(loc, id.copy())),
+            some(ReloadAsked.Nothing) => why = some(cmd_plugin_reload_nothing(loc)),
+            none => why = some(if taped { cmd_plugin_reload_recording(loc) } else { cmd_plugin_reload_stopping(loc) }),
+        }
+        if let w = why {
+            var row = Row {}
+            row.text(store_reload_later(loc, live.join(", "), w), "yellow")
+            row.button(loc, StoreButton.Restart, "/restart")
+            out.push(row.done(Level.Warn))
+        }
+    }
+    if not idle.is_empty() {
+        var row = Row {}
+        row.text(store_restart_to_start(loc, idle.join(", ")), "yellow")
+        row.button(loc, StoreButton.Restart, "/restart")
+        out.push(row.done())
+    }
+    return out
+}
+
+/// `/plugin update check`: each installed plugin with a newer version for this server.
+pub fn update_lines(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, loc: Locale) -> List<StoreLine> {
+    var rows = List<StoreLine>()
+    for d in disk {
+        let s = standing(index, shelf, d)
+        let next = s.next else continue
+        let name = shown(d.name.copy())
+        var row = Row {}
+        row.link(name.copy(), store_url(next), loc)
+        with_id(mut row, name, d.id.copy())
+        row.text(" {shown(d.version.copy())}", "white")
+        row.text(", {store_update_to(loc, next.version.copy())}", "green")
+        if s.withdrawn { row.text(", {store_withdrawn_mark(loc)}", "red") }
+        row.console(", {store_url(next)}")
+        row.button(loc, StoreButton.Update, "/plugin update {d.id}")
+        rows.push(row.done())
+    }
+    if rows.is_empty() { return [plain_line(store_everything_new(loc))] }
+    var head = title(store_updates_title(loc, rows.len()))
+    if rows.len() > 1 { head.button(loc, StoreButton.UpdateAll, "/plugin update all") }
+    var out: List<StoreLine> = [head.done()]
+    for r in rows { out.push(r.copy()) }
+    return out
+}
+
+/// The releases of `steps` that replace a plugin, or the new ones, as `Name 1.0.0, Other 2.1.0`.
+pub fn names_row(steps: List<Step>, replaced: bool, loc: Locale) -> Row {
+    var row = Row {}
+    var first = true
+    for s in steps {
+        if s.from.is_empty() == replaced { continue }
+        if not first { row.text(", ") }
+        first = false
+        row.link(release_name(s.release), store_url(s.release), loc)
+        row.text(" {s.release.version}", "white")
+    }
+    return row
+}

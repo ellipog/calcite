@@ -17,7 +17,7 @@ import java.uuid.{Uuid}
 import nbt.path.{NbtPath}
 import nbt.snbt.{SyntaxError, from_units, units_of}
 import nbt.tag.{Tag}
-import protocol.play.{ClientboundCommands, CommandNode, NodeKind}
+import protocol.play.{ClientboundCommands, CommandNode, CustomSuggestion, NodeKind}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
@@ -632,8 +632,50 @@ pub enum UpdateAsk {
     Check
     Rollback
     Apply(String, bool, bool)
-    PluginSearch(String, u64)
-    PluginInstall(String, u64)
+    Plugin(PluginAsk)
+}
+
+/// What `plugin` asks for, but for its `reload` (CAL-2678).
+pub enum PluginAsk {
+    List
+    /// A page of the store, from 1.
+    Browse(i32)
+    /// Words, and the page of what has them.
+    Search(String, i32)
+    Info(String)
+    /// An ID, or `<id>@<version>`.
+    Install(String)
+    UpdateCheck
+    /// The one plugin, by ID, or none for all of them.
+    Update(String?)
+    /// A plugin's ID, and whether its data goes too.
+    Remove(String, bool)
+    /// Whether it was confirmed.
+    Rollback(bool)
+}
+
+impl PluginAsk {
+    /// Whether it changes the server's plugins, so a restart that's under way stops it.
+    pub fn changes(self) -> bool {
+        return match self {
+            PluginAsk.Install(_) | PluginAsk.Update(_) | PluginAsk.Remove(_, _) => true,
+            PluginAsk.Rollback(confirmed) => confirmed,
+            PluginAsk.List | PluginAsk.Browse(_) | PluginAsk.Search(_, _) | PluginAsk.Info(_) | PluginAsk.UpdateCheck => false,
+        }
+    }
+}
+
+// A search's words and page, from `<words> [--page <n>]`.
+fn search_of(query: String) -> PluginAsk {
+    let mark = " --page "
+    if let at = query.find_last(mark) {
+        if let page = i32.parse(query[at + mark.len()..].trim().copy()) {
+            if page > 0 {
+                return PluginAsk.Search(query[..at].trim().copy(), page)
+            }
+        }
+    }
+    return PluginAsk.Search(query.trim().copy(), 1)
 }
 
 /// What `upgrade` asks for (CAL-1545): cross-Minecraft-version upgrade with pre-upgrade world
@@ -1039,17 +1081,32 @@ pub fn full_tree() -> Tree {
     _ = t.add(update, Node.literal("check", true, 0))
     _ = t.add(update, Node.literal("rollback", true, 0))
     _ = t.add(update, Node.argument("options", "greedy_string", [], true))
-    let plugin = t.add(0, Node.literal("plugin", false, OWNERS))
+    // `plugin`, the installed plugins and the store's, the owners' alone (CAL-2678).
+    let plugin = t.add(0, Node.literal("plugin", true, OWNERS))
+    _ = t.add(plugin, Node.literal("list", true, 0))
+    let browse = t.add(plugin, Node.literal("browse", true, 0))
+    _ = t.add(browse, Node.argument("page", "integer", int_min(1), true))
     let search = t.add(plugin, Node.literal("search", false, 0))
     _ = t.add(search, Node.argument("query", "greedy_string", [], true))
+    let info = t.add(plugin, Node.literal("info", false, 0))
+    _ = t.add(info, plugin_named("id", "word"))
     let install = t.add(plugin, Node.literal("install", false, 0))
-    _ = t.add(install, Node.argument("release", "greedy_string", [], true))
+    _ = t.add(install, plugin_named("release", "greedy_string"))
+    let renew = t.add(plugin, Node.literal("update", true, 0))
+    _ = t.add(renew, Node.literal("check", true, 0))
+    _ = t.add(renew, Node.literal("all", true, 0))
+    _ = t.add(renew, plugin_named("id", "word"))
+    let remove = t.add(plugin, Node.literal("remove", false, 0))
+    let gone = t.add(remove, plugin_named("id", "word"))
+    _ = t.add(gone, Node.literal("--data", true, 0))
+    let back = t.add(plugin, Node.literal("rollback", true, 0))
+    _ = t.add(back, Node.literal("confirm", true, 0))
     // `plugin reload all|<id> [--cascade]`: a plugin's new version in place of the one running
     // (CAL-1734), and with `--cascade` the new versions of the plugins that depend on it after it
     // (CAL-2045).
     let reload = t.add(plugin, Node.literal("reload", false, 0))
     _ = t.add(reload, Node.literal("all", true, 0))
-    let one = t.add(reload, Node.argument("id", "word", [], true))
+    let one = t.add(reload, plugin_named("id", "word"))
     _ = t.add(one, Node.literal("--cascade", true, 0))
     let upgrade = t.add(0, Node.literal("upgrade", true, OWNERS))
     _ = t.add(upgrade, Node.literal("check", true, 0))
@@ -1063,6 +1120,14 @@ pub fn full_tree() -> Tree {
     let prof = t.add(0, Node.literal("profile", false, ADMINS))
     profile_subcommands(mut t, prof)
     return t
+}
+
+// An argument that names a plugin, whose completions the client asks the server for,
+// `minecraft:ask_server`: `Network.custom_suggestions` gives them.
+fn plugin_named(name: str, parser: str) -> Node {
+    var n = Node.argument(name, parser, [], true)
+    n.suggestions = some(CustomSuggestion { kind: 0, literals: [] })
+    return n
 }
 
 fn profile_subcommands(t: mut Tree, parent: usize) {
@@ -1651,20 +1716,40 @@ fn command_of(t: Tree, c: Context, original: String) -> Parsed {
         }
         return Parsed.QuarantineList
     }
-    if first == "plugin" and words.len() > 1 {
-        if words[1] == "search" {
-            return Parsed.Update(UpdateAsk.PluginSearch(text(c.argument("query")), 0))
-        }
-        if words[1] == "install" {
-            return Parsed.Update(UpdateAsk.PluginInstall(text(c.argument("release")), 0))
-        }
-        if words[1] == "reload" {
-            if words.len() > 2 and words[2] == "all" {
+    if first == "plugin" {
+        let second = if words.len() > 1 { words[1].copy() } else { String("list") }
+        let third = if words.len() > 2 { words[2].copy() } else { String() }
+        if second == "reload" {
+            if third == "all" {
                 return Parsed.PluginReload(none, false)
             }
             let cascade = words.len() > 3 and words[3] == "--cascade"
             return Parsed.PluginReload(some(text(c.argument("id"))), cascade)
         }
+        let ask = if second == "browse" {
+            PluginAsk.Browse(int_of(c.argument("page")) ?? 1)
+        } else if second == "search" {
+            search_of(text(c.argument("query")))
+        } else if second == "info" {
+            PluginAsk.Info(text(c.argument("id")))
+        } else if second == "install" {
+            PluginAsk.Install(text(c.argument("release")))
+        } else if second == "update" {
+            if third.is_empty() or third == "check" {
+                PluginAsk.UpdateCheck
+            } else if third == "all" {
+                PluginAsk.Update(none)
+            } else {
+                PluginAsk.Update(some(text(c.argument("id"))))
+            }
+        } else if second == "remove" {
+            PluginAsk.Remove(text(c.argument("id")), words.len() > 3)
+        } else if second == "rollback" {
+            PluginAsk.Rollback(third == "confirm")
+        } else {
+            PluginAsk.List
+        }
+        return Parsed.Update(UpdateAsk.Plugin(ask))
     }
     if first == "update" {
         if words.len() > 1 and words[1] == "check" {
