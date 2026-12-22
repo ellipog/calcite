@@ -5863,7 +5863,7 @@ impl PluginHost {
             }
         }
         let holds = self.plugins[i].guard.budgets.holds and budget != Budget.Load and budget != Budget.Worldgen
-        let since = unsafe { Instant.now() }
+        let since = if holds { some(self.held_stamp()) } else { none }
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
         self.bindings.terrain_requests_open = false
         self.bindings.terrain_held = none
@@ -5872,7 +5872,10 @@ impl PluginHost {
         self.bindings.mining = none
         self.bindings.batch_mining = none
         self.bindings.restoring = none
-        if holds { self.note_held(i, handler, unsafe { Instant.now() }.nanos_since(since).max(out.nanos)) }
+        if let start = since {
+            let (wall, held) = self.held_since(start, out.nanos)
+            self.note_held(i, handler, wall, held)
+        }
         if not tick_limited { _ = self.plugins[i].guard.swap_tick_cutoff(saved_cutoff) }
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
             out.output = plugin_output(self.plugins[i])
@@ -6915,11 +6918,28 @@ impl PluginHost {
         for p in mut self.plugins { p.guard.leave_tick() }
     }
 
-    // Notes what plugin `i`, which may hold the tick up, took over a call of `handler`, its files
-    // included, and lets no other such plugin start one once they've held it for long enough
-    // (CAL-2839).
-    fn note_held(mut self, i: usize, handler: String, ns: u64) {
-        self.held_ns += ns
+    // The time now, the thread's CPU time, and what plugins have waited for so far with none of it:
+    // their files, and chunks being read or made.
+    fn held_stamp(self) -> (u64, u64, u64) {
+        let waits = self.bindings.folder_clock
+        return (self.call_clock.now(), self.call_clock.cpu_now(), clock_ns(waits).saturating_sub(clock_ns(fault_cpu_clock(waits))))
+    }
+
+    // How long a call that began at `start` took, and how much of that it held the server's thread
+    // up: its CPU time and what it waited for. Time the thread had no processor on a busy machine
+    // isn't the plugin's doing (CAL-1967). On a set clock both are the call's own time, `ns`.
+    fn held_since(self, start: (u64, u64, u64), ns: u64) -> (u64, u64) {
+        if self.bindings.folder_clock == 0 { return (ns, ns) }
+        let (now, cpu, waited) = self.held_stamp()
+        let wall = now.saturating_sub(start.0)
+        return (wall, (cpu.saturating_sub(start.1) + waited.saturating_sub(start.2)).min(wall))
+    }
+
+    // Notes that a call of `handler` in plugin `i`, which may hold the tick up, took `wall`, its
+    // files included, of which `ns` is its doing. No other such plugin starts a call once they've
+    // taken long enough together (CAL-2839).
+    fn note_held(mut self, i: usize, handler: String, wall: u64, ns: u64) {
+        self.held_ns += wall
         let id = self.plugins[i].manifest.id.copy()
         var h = self.held_up.remove(id) ?? HeldUp { plugin: id.copy() }
         h.tick_ns += ns
