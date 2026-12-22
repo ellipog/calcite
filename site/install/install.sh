@@ -666,7 +666,6 @@ if [ -f "$SYSTEM/$NAME.service" ] && grep -qxF "WorkingDirectory=$DIR" "$SYSTEM/
     UNITS=$SYSTEM
     FIFO=/run/$NAME.stdin
     ctl() { systemctl "$@"; }
-    if [ "$(id -u)" -ne 0 ] && [ "${1:-}" != status ]; then fail "Use sudo: sudo $COMMAND $*"; fi
 elif [ -f "$USER_UNITS/$NAME.service" ] && grep -qxF "WorkingDirectory=$DIR" "$USER_UNITS/$NAME.service"; then
     UNITS=$USER_UNITS
     XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
@@ -676,6 +675,7 @@ elif [ -f "$USER_UNITS/$NAME.service" ] && grep -qxF "WorkingDirectory=$DIR" "$U
 else
     UNITS=""
 fi
+if [ "$COMMAND" != "$DIR/manage" ] && [ "$(id -u)" -ne 0 ] && [ "${1:-}" != status ]; then fail "Use sudo: sudo $COMMAND $*"; fi
 # Reads a file of the server's as the server's user, who could have made it a link to one that only
 # root can read.
 own() { if [ "$COMMAND" != "$DIR/manage" ]; then runuser -u calcite -- "$@"; else "$@"; fi; }
@@ -690,7 +690,7 @@ begin() {
     while [ "$waited" -lt 180 ]; do
         sleep 1
         waited=$((waited + 1))
-        if [ -n "$(find "$log" -newer "$mark" 2> /dev/null)" ] && grep -q 'Done (.*)! For help' "$log"; then
+        if [ -n "$(find "$log" -newer "$mark" 2> /dev/null)" ] && own grep -q 'Done (.*)! For help' "$log"; then
             rm -f -- "$mark"
             echo "The server is running."
             return
@@ -899,7 +899,7 @@ start_service() {
         waited=$((waited + 1))
         printf '.'
         new=$(find "$log" -newer "$WORK/started" 2> /dev/null) || new=""
-        if [ -n "$new" ] && grep -q 'Done (.*)! For help' "$log"; then
+        if [ -n "$new" ] && own grep -q 'Done (.*)! For help' "$log"; then
             printf '\n'
             return 0
         fi
@@ -920,11 +920,11 @@ start_service() {
 why_not() {
     WHY="It stopped while it was starting."
     if [ -n "$1" ]; then
-        if grep -qiE 'address already in use|something else is listening' "$log"; then
+        if own grep -qiE 'address already in use|something else is listening' "$log"; then
             WHY="Port $port is already in use on this machine. Change server-port in $DIR/server.properties."
-        elif grep -q 'FAILED TO BIND TO PORT' "$log"; then
+        elif own grep -q 'FAILED TO BIND TO PORT' "$log"; then
             WHY="It couldn't use the address in $DIR/server.properties. Check server-ip there, which is empty on most servers, and server-port."
-        elif grep -q 'You need to agree to the EULA' "$log"; then
+        elif own grep -q 'You need to agree to the EULA' "$log"; then
             WHY="Minecraft's EULA isn't agreed to: set eula=true in $DIR/eula.txt."
         fi
         say ""
