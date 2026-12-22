@@ -1,0 +1,666 @@
+module jrt.persistence
+
+import jrt.bags.{Keeper}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BOOLEAN, BYTE, BYTE_ARRAY, CLASS, CRAFT_CHUNK, CRAFT_ENTITY, CRAFT_PLAYER, CRAFT_WORLD, DATA_ADAPTER_CONTEXT, DATA_CONTAINER, DATA_LIST_TYPE, DATA_LIST_TYPES, DATA_TYPE, DOUBLE, FLOAT, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, IOEXCEPTION, ITEM_META, ITEM_STACK, LONG, NO_SUCH_METHOD_ERROR, SHORT, STRING}
+import jrt.data.{Data}
+import jrt.enums_bukkit.{new_key, whole_key}
+import jrt.game.{ENUMS, elements, name_in, named_in, need, table_in}
+import jrt.object.{box_bool, box_double, box_float, box_int, box_long, new_table, shared_box, table_put}
+import jrt.outside.{Uuid}
+import jrt.slots.{set_stack, stack_of}
+import jrt.stack.{Stack, child, compound, same_parts}
+import jrt.vm.{Vm}
+import std.nbt.{Compression, NbtFile, Tag}
+
+// `org.bukkit.persistence`: what plugins keep on items, entities, chunks and worlds.
+//
+// A container is a view of what its owner has, so a change is there at once, as on Paper. One a plugin
+// makes for itself, or gets out of another, has no owner and keeps its own. An item has them in its
+// custom data under the name Paper has for them, so they're the same item on both.
+
+const VALUES: str = "PublicBukkitValues"
+const OWNER: usize = 0
+
+/// What a `PersistentDataType` of the library's stores, by the number of its tag in NBT, and two of its own.
+const BYTE_TAG: i32 = 1
+const SHORT_TAG: i32 = 2
+const INT_TAG: i32 = 3
+const LONG_TAG: i32 = 4
+const FLOAT_TAG: i32 = 5
+const DOUBLE_TAG: i32 = 6
+const BYTES_TAG: i32 = 7
+const STRING_TAG: i32 = 8
+const LIST_TAG: i32 = 9
+const COMPOUND_TAG: i32 = 10
+const INTS_TAG: i32 = 11
+const LONGS_TAG: i32 = 12
+const YES_NO: i32 = 13
+const CONTAINERS: i32 = 14
+/// Not one of the library's: the plugin's own class says.
+const THEIRS: i32 = 0
+
+const TYPES: str = "BYTE:1 SHORT:2 INTEGER:3 LONG:4 FLOAT:5 DOUBLE:6 BYTE_ARRAY:7 STRING:8 TAG_CONTAINER_ARRAY:14 TAG_CONTAINER:10 INTEGER_ARRAY:11 LONG_ARRAY:12 BOOLEAN:13"
+
+// Containers.
+
+/// The container of whatever has one: an item, its meta, an entity, a chunk or a world.
+pub fn container_of(vm: mut Vm, owner: Ref) -> Ref {
+    let o = vm.new_with(DATA_CONTAINER, Data.Item(Box(Stack())))
+    vm.put_r(o, OWNER, owner)
+    return o
+}
+
+/// A container with values of its own.
+pub fn new_container(vm: mut Vm, values: own LinkedMap<String, Tag>) -> Ref {
+    return vm.new_with(DATA_CONTAINER, Data.Item(Box(Stack { parts: values })))
+}
+
+fn keeper(vm: Vm, owner: Ref) -> Keeper? {
+    if vm.is_a(owner, CRAFT_PLAYER) or vm.is_a(owner, CRAFT_ENTITY) {
+        return some(Keeper.Entity(Uuid { most: vm.peek_l(owner, 0), least: vm.peek_l(owner, 1) }))
+    }
+    if vm.is_a(owner, CRAFT_WORLD) {
+        let ok(id) = vm.text(vm.peek_r(owner, 0)) else return none
+        return some(Keeper.World(id))
+    }
+    if vm.is_a(owner, CRAFT_CHUNK) {
+        let world = vm.peek_r(owner, 0)
+        let ok(id) = vm.text(vm.peek_r(world, 0)) else return none
+        return some(Keeper.Chunk(id, vm.peek_i(owner, 0), vm.peek_i(owner, 1)))
+    }
+    return none
+}
+
+fn is_item(vm: Vm, owner: Ref) -> bool {
+    return vm.is_a(owner, ITEM_META) or vm.is_a(owner, ITEM_STACK)
+}
+
+/// What a container has, by each key's whole text.
+pub fn values_of(vm: Vm, this: Ref) -> LinkedMap<String, Tag> ! Thrown {
+    let owner = try vm.get_r(this, OWNER)
+    if owner == NULL {
+        return (try stack_of(vm, this)).parts
+    }
+    if is_item(vm, owner) {
+        return child(compound((try stack_of(vm, owner)).part("custom_data")), VALUES)
+    }
+    let k = keeper(vm, owner) else return LinkedMap()
+    return vm.host.bags.kept(k)
+}
+
+fn set_values(vm: mut Vm, this: Ref, values: own LinkedMap<String, Tag>) ! Thrown {
+    let owner = try vm.get_r(this, OWNER)
+    if owner == NULL {
+        vm.set_data(this, Data.Item(Box(Stack { parts: values })))
+        return
+    }
+    if is_item(vm, owner) {
+        var s = try stack_of(vm, owner)
+        var data = compound(s.part("custom_data"))
+        if values.is_empty() {
+            _ = data.remove(VALUES)
+        } else {
+            data.insert(VALUES, Tag.Compound(values))
+        }
+        if data.is_empty() {
+            s.reset("custom_data")
+        } else {
+            s.put("custom_data", Tag.Compound(data))
+        }
+        if vm.is_a(owner, ITEM_STACK) {
+            try set_stack(mut vm, owner, s)
+        } else {
+            vm.set_data(owner, Data.Item(Box(s)))
+        }
+        return
+    }
+    if let k = keeper(vm, owner) {
+        vm.host.bags.keep(k, values)
+    }
+}
+
+//@ io/papermc/paper/persistence/PersistentDataViewHolder.getPersistentDataContainer()Lio/papermc/paper/persistence/PersistentDataContainerView;
+//@ org/bukkit/persistence/PersistentDataHolder.getPersistentDataContainer()Lorg/bukkit/persistence/PersistentDataContainer;
+//@ org/bukkit/inventory/ItemStack.getPersistentDataContainer()Lio/papermc/paper/persistence/PersistentDataContainerView;
+pub fn get_container(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return container_of(mut vm, this)
+}
+
+/// Whether the item changed.
+//@ org/bukkit/inventory/ItemStack.editPersistentDataContainer(Ljava/util/function/Consumer;)Z
+pub fn edit_container(vm: mut Vm, this: Ref, consumer: Ref) -> bool ! Thrown {
+    let was = try stack_of(vm, this)
+    if was.is_empty() {
+        return false
+    }
+    let c = container_of(mut vm, this)
+    try (vm.hooks.accept)(mut vm, consumer, c)
+    return true
+}
+
+// Types.
+
+//@ org/bukkit/persistence/PersistentDataType.*:Lorg/bukkit/persistence/PersistentDataType;
+pub fn type_constant(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let all = types(mut vm)
+    let found = named_in(vm, all, name)
+    if found == NULL {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "org.bukkit.persistence.PersistentDataType.{name}")
+    }
+    return found
+}
+
+fn types(vm: mut Vm) -> Ref {
+    let all = table_in(mut vm, ENUMS)
+    if let Table(t) = vm.objects[all.page()].value[all.slot()].data {
+        let node = t.first(DATA_TYPE)
+        if node >= 0 {
+            return t.value(node)
+        }
+    }
+    let made = new_table(mut vm, HASH_SET, true)
+    for word in TYPES.split(" ") {
+        if let (name, number) = word.split_once(":") {
+            let o = vm.new_object(DATA_TYPE)
+            vm.put_i(o, 0, i32.parse(number) ?? 0)
+            name_in(mut vm, made, name, o)
+        }
+    }
+    let key = vm.class_object(DATA_TYPE)
+    if let Table(t) = mut vm.objects[all.page()].value[all.slot()].data {
+        _ = t.insert(DATA_TYPE, key, made, false)
+    }
+    return made
+}
+
+//@ org/bukkit/persistence/PersistentDataType.LIST:Lorg/bukkit/persistence/ListPersistentDataTypeProvider;
+pub fn list_types(vm: mut Vm) -> Ref {
+    return vm.single(DATA_LIST_TYPES)
+}
+
+/// A type for lists of what another stores.
+//@ org/bukkit/persistence/ListPersistentDataTypeProvider.listTypeFrom(Lorg/bukkit/persistence/PersistentDataType;)Lorg/bukkit/persistence/ListPersistentDataType;
+pub fn list_type_from(vm: mut Vm, _this: Ref, of: Ref) -> Ref ! Thrown {
+    try vm.not_null(of)
+    let o = vm.new_object(DATA_LIST_TYPE)
+    vm.put_i(o, 0, LIST_TAG)
+    vm.put_r(o, 0, of)
+    return o
+}
+
+fn list_type(vm: mut Vm, this: Ref, name: str) -> Ref ! Thrown {
+    let of = try type_constant(mut vm, name)
+    return try list_type_from(mut vm, this, of)
+}
+
+//@ org/bukkit/persistence/ListPersistentDataTypeProvider.bytes()Lorg/bukkit/persistence/ListPersistentDataType;
+pub fn list_bytes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try list_type(mut vm, this, "BYTE")
+}
+
+//@ org/bukkit/persistence/ListPersistentDataTypeProvider.shorts()Lorg/bukkit/persistence/ListPersistentDataType;
+pub fn list_shorts(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try list_type(mut vm, this, "SHORT")
+}
+
+//@ org/bukkit/persistence/ListPersistentDataTypeProvider.integers()Lorg/bukkit/persistence/ListPersistentDataType;
+pub fn list_integers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try list_type(mut vm, this, "INTEGER")
+}
+
+//@ org/bukkit/persistence/ListPersistentDataTypeProvider.longs()Lorg/bukkit/persistence/ListPersistentDataType;
+pub fn list_longs(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try list_type(mut vm, this, "LONG")
+}
+
+//@ org/bukkit/persistence/ListPersistentDataTypeProvider.floats()Lorg/bukkit/persistence/ListPersistentDataType;
+pub fn list_floats(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try list_type(mut vm, this, "FLOAT")
+}
+
+//@ org/bukkit/persistence/ListPersistentDataTypeProvider.doubles()Lorg/bukkit/persistence/ListPersistentDataType;
+pub fn list_doubles(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try list_type(mut vm, this, "DOUBLE")
+}
+
+//@ org/bukkit/persistence/ListPersistentDataTypeProvider.booleans()Lorg/bukkit/persistence/ListPersistentDataType;
+pub fn list_booleans(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try list_type(mut vm, this, "BOOLEAN")
+}
+
+//@ org/bukkit/persistence/ListPersistentDataTypeProvider.strings()Lorg/bukkit/persistence/ListPersistentDataType;
+pub fn list_strings(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try list_type(mut vm, this, "STRING")
+}
+
+//@ org/bukkit/persistence/ListPersistentDataTypeProvider.byteArrays()Lorg/bukkit/persistence/ListPersistentDataType;
+pub fn list_byte_arrays(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try list_type(mut vm, this, "BYTE_ARRAY")
+}
+
+//@ org/bukkit/persistence/ListPersistentDataTypeProvider.integerArrays()Lorg/bukkit/persistence/ListPersistentDataType;
+pub fn list_int_arrays(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try list_type(mut vm, this, "INTEGER_ARRAY")
+}
+
+//@ org/bukkit/persistence/ListPersistentDataTypeProvider.longArrays()Lorg/bukkit/persistence/ListPersistentDataType;
+pub fn list_long_arrays(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try list_type(mut vm, this, "LONG_ARRAY")
+}
+
+//@ org/bukkit/persistence/ListPersistentDataTypeProvider.dataContainers()Lorg/bukkit/persistence/ListPersistentDataType;
+pub fn list_containers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try list_type(mut vm, this, "TAG_CONTAINER")
+}
+
+//@ org/bukkit/persistence/ListPersistentDataType.elementType()Lorg/bukkit/persistence/PersistentDataType;
+pub fn element_type(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+// Bytecode's name for what each kind is in Java, which is what a plugin's own type gives the class of.
+fn class_for(kind: i32) -> str {
+    return match kind {
+        BYTE_TAG => "java/lang/Byte",
+        SHORT_TAG => "java/lang/Short",
+        INT_TAG => "java/lang/Integer",
+        LONG_TAG => "java/lang/Long",
+        FLOAT_TAG => "java/lang/Float",
+        DOUBLE_TAG => "java/lang/Double",
+        BYTES_TAG => "[B",
+        STRING_TAG => "java/lang/String",
+        COMPOUND_TAG => "org/bukkit/persistence/PersistentDataContainer",
+        INTS_TAG => "[I",
+        LONGS_TAG => "[J",
+        YES_NO => "java/lang/Boolean",
+        CONTAINERS => "[Lorg/bukkit/persistence/PersistentDataContainer;",
+        _ => "java/util/List",
+    }
+}
+
+// What a type stores, asking the plugin's own class for one of those.
+fn kind_of(vm: mut Vm, of: Ref) -> i32 ! Thrown {
+    try need(mut vm, of, "The provided type cannot be null")
+    if vm.is_a(of, DATA_TYPE) {
+        return vm.peek_i(of, 0)
+    }
+    return THEIRS
+}
+
+fn stored_kind(vm: mut Vm, of: Ref) -> i32 ! Thrown {
+    let own_one = try kind_of(mut vm, of)
+    if own_one != THEIRS {
+        return own_one
+    }
+    let class = try (vm.hooks.primitive_type)(mut vm, of)
+    let number = try vm.get_i(try vm.cast(class, CLASS), 0)
+    let name = vm.classes[usize.wrap(number)].name.copy()
+    for kind in [BYTE_TAG, SHORT_TAG, INT_TAG, LONG_TAG, FLOAT_TAG, DOUBLE_TAG, BYTES_TAG, STRING_TAG, COMPOUND_TAG, INTS_TAG, LONGS_TAG, CONTAINERS, LIST_TAG] {
+        if name == class_for(kind) {
+            return kind
+        }
+    }
+    let shown = vm.class_name(number)
+    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Could not find a valid TagAdapter implementation for the requested type {shown}")
+}
+
+//@ org/bukkit/persistence/PersistentDataType.getPrimitiveType()Ljava/lang/Class;
+pub fn primitive_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try vm.get_i(this, 0)
+    let number = vm.class_named(String(class_for(if kind == YES_NO { BYTE_TAG } else { kind })))
+    return vm.class_object(number)
+}
+
+//@ org/bukkit/persistence/PersistentDataType.getComplexType()Ljava/lang/Class;
+pub fn complex_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try vm.get_i(this, 0)
+    let number = vm.class_named(String(class_for(kind)))
+    return vm.class_object(number)
+}
+
+fn new_byte(vm: mut Vm, v: i8) -> Ref {
+    return shared_box(mut vm, BYTE, usize.wrap(i32(v) + 128), 256, i64(v))
+}
+
+fn new_short(vm: mut Vm, v: i16) -> Ref {
+    let o = vm.new_object(SHORT)
+    vm.put_i(o, 0, i32(v))
+    return o
+}
+
+//@ org/bukkit/persistence/PersistentDataType.toPrimitive(Ljava/lang/Object;Lorg/bukkit/persistence/PersistentDataAdapterContext;)Ljava/lang/Object;
+pub fn to_primitive(vm: mut Vm, this: Ref, value: Ref, _context: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, 0)) != YES_NO {
+        return value
+    }
+    let yes = try vm.get_i(try vm.cast(value, BOOLEAN), 0)
+    return new_byte(mut vm, i8.wrap(yes))
+}
+
+//@ org/bukkit/persistence/PersistentDataType.fromPrimitive(Ljava/lang/Object;Lorg/bukkit/persistence/PersistentDataAdapterContext;)Ljava/lang/Object;
+pub fn from_primitive(vm: mut Vm, this: Ref, value: Ref, _context: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, 0)) != YES_NO {
+        return value
+    }
+    let n = try vm.get_i(try vm.cast(value, BYTE), 0)
+    return box_bool(mut vm, n != 0)
+}
+
+// A value as it's stored.
+fn written(vm: mut Vm, of: Ref, value: Ref) -> Tag ! Thrown {
+    let own_one = try kind_of(mut vm, of)
+    if own_one == THEIRS {
+        let kind = try stored_kind(mut vm, of)
+        let context = vm.single(DATA_ADAPTER_CONTEXT)
+        let plain = try (vm.hooks.to_primitive)(mut vm, of, value, context)
+        return try write_kind(mut vm, kind, of, plain)
+    }
+    return try write_kind(mut vm, own_one, of, value)
+}
+
+fn write_kind(vm: mut Vm, kind: i32, of: Ref, value: Ref) -> Tag ! Thrown {
+    try vm.not_null(value)
+    match kind {
+        YES_NO => return Tag.Byte(i8.wrap(try vm.get_i(try vm.cast(value, BOOLEAN), 0))),
+        BYTE_TAG => return Tag.Byte(i8.wrap(try vm.get_i(try vm.cast(value, BYTE), 0))),
+        SHORT_TAG => return Tag.Short(i16.wrap(try vm.get_i(try vm.cast(value, SHORT), 0))),
+        INT_TAG => return Tag.Int(try vm.get_i(value, 0)),
+        LONG_TAG => return Tag.Long(try vm.get_l(try vm.cast(value, LONG), 0)),
+        FLOAT_TAG => return Tag.Float(try vm.get_f(try vm.cast(value, FLOAT), 0)),
+        DOUBLE_TAG => return Tag.Double(try vm.get_d(try vm.cast(value, DOUBLE), 0)),
+        STRING_TAG => return Tag.String(try vm.text(try vm.cast(value, STRING))),
+        COMPOUND_TAG => return Tag.Compound(try values_of(vm, try vm.cast(value, DATA_CONTAINER))),
+        BYTES_TAG => {
+            if let Bytes(xs) = vm.objects[value.page()].value[value.slot()].data {
+                return Tag.ByteArray(xs.copy())
+            }
+        },
+        INTS_TAG => {
+            if let Ints(xs) = vm.objects[value.page()].value[value.slot()].data {
+                return Tag.IntArray(xs.copy())
+            }
+        },
+        LONGS_TAG => {
+            if let Longs(xs) = vm.objects[value.page()].value[value.slot()].data {
+                return Tag.LongArray(xs.copy())
+            }
+        },
+        CONTAINERS => {
+            var all: List<Tag> = []
+            for i in 0..try vm.array_length(value) {
+                let one = try vm.load_r(value, i)
+                all.push(Tag.Compound(try values_of(vm, try vm.cast(one, DATA_CONTAINER))))
+            }
+            return Tag.List(all)
+        },
+        _ => {
+            // A plugin's own type for lists doesn't say what's in them, so each goes by its class.
+            let each = if vm.is_a(of, DATA_LIST_TYPE) { vm.peek_r(of, 0) } else { NULL }
+            var all: List<Tag> = []
+            for one in try elements(mut vm, value) {
+                all.push(if each != NULL { try written(mut vm, each, one) } else { try write_any(mut vm, one) })
+            }
+            return Tag.List(all)
+        },
+    }
+    fail Thrown.BadCast(vm.class_at(value), vm.class_named(String(class_for(kind))))
+}
+
+fn write_any(vm: mut Vm, value: Ref) -> Tag ! Thrown {
+    let class = try vm.class_of(value)
+    let kind = match class {
+        BYTE => BYTE_TAG,
+        SHORT => SHORT_TAG,
+        LONG => LONG_TAG,
+        FLOAT => FLOAT_TAG,
+        DOUBLE => DOUBLE_TAG,
+        STRING => STRING_TAG,
+        DATA_CONTAINER => COMPOUND_TAG,
+        BYTE_ARRAY => BYTES_TAG,
+        _ => INT_TAG,
+    }
+    return try write_kind(mut vm, kind, NULL, value)
+}
+
+// Whether a tag is one a kind stores.
+fn fits(kind: i32, t: Tag) -> bool {
+    return match kind {
+        YES_NO => i32(t.id()) == BYTE_TAG,
+        CONTAINERS => i32(t.id()) == LIST_TAG,
+        _ => i32(t.id()) == kind,
+    }
+}
+
+// A stored value as Java has it.
+fn read(vm: mut Vm, of: Ref, t: Tag) -> Ref ! Thrown {
+    let own_one = try kind_of(mut vm, of)
+    if own_one == THEIRS {
+        let kind = try stored_kind(mut vm, of)
+        let plain = try read_kind(mut vm, kind, of, t)
+        let context = vm.single(DATA_ADAPTER_CONTEXT)
+        return try (vm.hooks.from_primitive)(mut vm, of, plain, context)
+    }
+    return try read_kind(mut vm, own_one, of, t)
+}
+
+fn read_kind(vm: mut Vm, kind: i32, of: Ref, t: Tag) -> Ref ! Thrown {
+    if not fits(kind, t) {
+        let shown = class_for(kind).replace("/", ".")
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The found tag instance ({t.kind_name()}) cannot store {shown[(shown.find_last(".") ?? 0)..].trim_prefix(".")}")
+    }
+    if kind == YES_NO {
+        return box_bool(mut vm, t.as_bool() ?? false)
+    }
+    match t {
+        List(all) => {
+            var out: List<Ref> = []
+            if kind == CONTAINERS {
+                for one in all {
+                    out.push(new_container(mut vm, compound(some(one.copy()))))
+                }
+                let class = vm.class_named("[Lorg/bukkit/persistence/PersistentDataContainer;")
+                return vm.new_array_of(class, out)
+            }
+            let each = if vm.is_a(of, DATA_LIST_TYPE) { vm.peek_r(of, 0) } else { NULL }
+            for one in all {
+                out.push(if each != NULL { try read(mut vm, each, one) } else { try read_any(mut vm, one) })
+            }
+            return vm.new_list(out)
+        },
+        _ => return try read_any(mut vm, t),
+    }
+}
+
+fn read_any(vm: mut Vm, t: Tag) -> Ref ! Thrown {
+    return match t {
+        Byte(n) => new_byte(mut vm, n),
+        Short(n) => new_short(mut vm, n),
+        Int(n) => box_int(mut vm, n),
+        Long(n) => box_long(mut vm, n),
+        Float(f) => box_float(mut vm, f),
+        Double(f) => box_double(mut vm, f),
+        String(s) => vm.new_text(s.copy()),
+        Compound(m) => new_container(mut vm, m.copy()),
+        ByteArray(xs) => vm.new_with(BYTE_ARRAY, Data.Bytes(xs.copy())),
+        IntArray(xs) => {
+            let class = vm.class_named("[I")
+            vm.new_with(class, Data.Ints(xs.copy()))
+        },
+        LongArray(xs) => {
+            let class = vm.class_named("[J")
+            vm.new_with(class, Data.Longs(xs.copy()))
+        },
+        List(all) => {
+            var out: List<Ref> = []
+            for one in all {
+                out.push(try read_any(mut vm, one))
+            }
+            vm.new_list(out)
+        },
+        End => NULL,
+    }
+}
+
+// What's done with them.
+
+fn key_text(vm: mut Vm, key: Ref) -> String ! Thrown {
+    try need(mut vm, key, "The NamespacedKey key cannot be null")
+    return try whole_key(vm, key)
+}
+
+//@ org/bukkit/persistence/PersistentDataContainer.set(Lorg/bukkit/NamespacedKey;Lorg/bukkit/persistence/PersistentDataType;Ljava/lang/Object;)V
+pub fn set(vm: mut Vm, this: Ref, key: Ref, of: Ref, value: Ref) ! Thrown {
+    try vm.not_null(this)
+    let name = try key_text(mut vm, key)
+    try need(mut vm, of, "The provided type cannot be null")
+    try need(mut vm, value, "The provided value cannot be null")
+    let t = try written(mut vm, of, value)
+    var values = try values_of(vm, this)
+    values.insert(name, t)
+    try set_values(mut vm, this, values)
+}
+
+fn find(vm: mut Vm, this: Ref, key: Ref) -> Tag? ! Thrown {
+    try vm.not_null(this)
+    let name = try key_text(mut vm, key)
+    let values = try values_of(vm, this)
+    let t = values.find(name) else return none
+    return some(t.copy())
+}
+
+//@ io/papermc/paper/persistence/PersistentDataContainerView.get(Lorg/bukkit/NamespacedKey;Lorg/bukkit/persistence/PersistentDataType;)Ljava/lang/Object;
+pub fn get(vm: mut Vm, this: Ref, key: Ref, of: Ref) -> Ref ! Thrown {
+    let t = (try find(mut vm, this, key)) else {
+        try need(mut vm, of, "The provided type cannot be null")
+        return NULL
+    }
+    return try read(mut vm, of, t)
+}
+
+//@ io/papermc/paper/persistence/PersistentDataContainerView.getOrDefault(Lorg/bukkit/NamespacedKey;Lorg/bukkit/persistence/PersistentDataType;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn get_or(vm: mut Vm, this: Ref, key: Ref, of: Ref, otherwise: Ref) -> Ref ! Thrown {
+    let found = try get(mut vm, this, key, of)
+    return if found == NULL { otherwise } else { found }
+}
+
+//@ io/papermc/paper/persistence/PersistentDataContainerView.has(Lorg/bukkit/NamespacedKey;Lorg/bukkit/persistence/PersistentDataType;)Z
+pub fn has_as(vm: mut Vm, this: Ref, key: Ref, of: Ref) -> bool ! Thrown {
+    let found = try find(mut vm, this, key)
+    let kind = try stored_kind(mut vm, of)
+    return if let t = found { fits(kind, t) } else { false }
+}
+
+//@ io/papermc/paper/persistence/PersistentDataContainerView.has(Lorg/bukkit/NamespacedKey;)Z
+pub fn has(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    return (try find(mut vm, this, key)) != none
+}
+
+//@ org/bukkit/persistence/PersistentDataContainer.remove(Lorg/bukkit/NamespacedKey;)V
+pub fn remove(vm: mut Vm, this: Ref, key: Ref) ! Thrown {
+    try vm.not_null(this)
+    let name = try key_text(mut vm, key)
+    var values = try values_of(vm, this)
+    if values.remove(name) != none {
+        try set_values(mut vm, this, values)
+    }
+}
+
+//@ io/papermc/paper/persistence/PersistentDataContainerView.getKeys()Ljava/util/Set;
+pub fn get_keys(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let out = new_table(mut vm, HASH_SET, false)
+    for (name, _) in try values_of(vm, this) {
+        // Another server's plugin can't have put anything there under a name that isn't a key.
+        if let (namespace, path) = name.split_once(":") {
+            let key = new_key(mut vm, namespace, path)
+            _ = try table_put(mut vm, out, key, NULL)
+        }
+    }
+    return out
+}
+
+//@ io/papermc/paper/persistence/PersistentDataContainerView.isEmpty()Z
+pub fn is_empty(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try values_of(vm, this)).is_empty()
+}
+
+//@ io/papermc/paper/persistence/PersistentDataContainerView.getSize()I
+pub fn get_size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try values_of(vm, this)).len())
+}
+
+//@ io/papermc/paper/persistence/PersistentDataContainerView.copyTo(Lorg/bukkit/persistence/PersistentDataContainer;Z)V
+pub fn copy_to(vm: mut Vm, this: Ref, other: Ref, replace: bool) ! Thrown {
+    try need(mut vm, other, "The target container cannot be null")
+    let mine = try values_of(vm, this)
+    var theirs = try values_of(vm, other)
+    for (name, t) in mine {
+        if replace or not theirs.contains(name) {
+            theirs.insert(name.copy(), t.copy())
+        }
+    }
+    try set_values(mut vm, other, theirs)
+}
+
+//@ io/papermc/paper/persistence/PersistentDataContainerView.getAdapterContext()Lorg/bukkit/persistence/PersistentDataAdapterContext;
+pub fn adapter_context(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.single(DATA_ADAPTER_CONTEXT)
+}
+
+//@ org/bukkit/persistence/PersistentDataAdapterContext.newPersistentDataContainer()Lorg/bukkit/persistence/PersistentDataContainer;
+pub fn context_new(vm: mut Vm, _this: Ref) -> Ref {
+    return new_container(mut vm, LinkedMap())
+}
+
+//@ io/papermc/paper/persistence/PersistentDataContainerView.serializeToBytes()[B
+pub fn to_bytes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let values = try values_of(vm, this)
+    var file = NbtFile.new(Tag.Compound(values))
+    file.compression = Compression.None
+    let bytes = file.encode().map(|b| i8.wrap(b))
+    return vm.new_with(BYTE_ARRAY, Data.Bytes(bytes))
+}
+
+//@ org/bukkit/persistence/PersistentDataContainer.readFromBytes([B)V
+pub fn from_bytes(vm: mut Vm, this: Ref, bytes: Ref) ! Thrown {
+    try from_bytes_with(mut vm, this, bytes, true)
+}
+
+//@ org/bukkit/persistence/PersistentDataContainer.readFromBytes([BZ)V
+pub fn from_bytes_with(vm: mut Vm, this: Ref, bytes: Ref, clear: bool) ! Thrown {
+    try vm.not_null(this)
+    var raw: List<u8> = []
+    for i in 0..try vm.array_length(bytes) {
+        raw.push(u8.wrap(try vm.load_b(bytes, i)))
+    }
+    match NbtFile.decode(raw) {
+        ok(file) => {
+            var values = if clear { LinkedMap<String, Tag>() } else { try values_of(vm, this) }
+            for (name, t) in compound(some(file.root)) {
+                values.insert(name.copy(), t.copy())
+            }
+            try set_values(mut vm, this, values)
+        },
+        err(e) => fail vm.raise(IOEXCEPTION, "{e}"),
+    }
+}
+
+//@ org/bukkit/craftbukkit/persistence/CraftPersistentDataContainer.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(other, DATA_CONTAINER) {
+        return false
+    }
+    return same_parts(try values_of(vm, this), try values_of(vm, other))
+}
+
+//@ org/bukkit/craftbukkit/persistence/CraftPersistentDataContainer.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return jrt_hash(Tag.Compound(try values_of(vm, this)))
+}
+
+fn jrt_hash(t: Tag) -> i32 {
+    return "{t}".java_hash()
+}

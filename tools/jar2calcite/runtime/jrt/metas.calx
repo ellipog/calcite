@@ -1,0 +1,1415 @@
+module jrt.metas
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ARMOR_TRIM, BANNER_PATTERN, BOOK_GENERATION, CRAFT_META_BOOK, FIREWORK_EFFECT, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, ITEM_STACK, POTION_EFFECT}
+import jrt.colors.{dye_name, dye_ref, firework_ref, firework_tag, rgb_of, solid}
+import jrt.entries.{entry_key}
+import jrt.enums_bukkit.{PLACE, entity_type_of, key_text, known, new_key, whole_key}
+import jrt.game.{elements, need}
+import jrt.items.{component_tag, conflicts_in, items_part, level_map, level_of, levels_in, stack_nbt, sub_part, tag_component, tag_text}
+import jrt.legacy.{text_json}
+import jrt.locations.{new_location}
+import jrt.meta.{add_level, has_part, key_part, mark_part, put_part, remove_level}
+import jrt.outside.{Uuid}
+import jrt.players.{offline_named, offline_ref}
+import jrt.potions.{effect_of, effect_refs, effect_tag, effect_type_key, potion_effects, potion_key, potion_ref, tag_effect}
+import jrt.profiles.{new_profile, profile_of, profile_tag, tag_profile}
+import jrt.registries.{instrument_ref, pattern_type_ref, trim_material_ref, trim_pattern_ref}
+import jrt.slots.{new_item, stack_of}
+import jrt.stack.{Effect, Stack, compound, flag, int_in, is_set, listed_tags, text_in}
+import jrt.text_tags.{json_tag, settled}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of, world_ref}
+import std.nbt.{Tag}
+
+// The kinds of `ItemMeta`: heads, books, dyed and trimmed armour, potions, fireworks, banners and the
+// rest. Each is about one or two of the item's components, and `jrt.meta` has what they share.
+
+fn array_items(vm: Vm, a: Ref) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    for i in 0..try vm.array_length(a) {
+        out.push(try vm.load_r(a, i))
+    }
+    return out
+}
+
+// Changes what a component that's a compound has at `name`. One with nothing left goes.
+fn put_sub(vm: mut Vm, this: Ref, part: str, name: str, value: own Tag?) ! Thrown {
+    var m = compound((try stack_of(vm, this)).part(part))
+    if let t = value {
+        m.insert(String(name), t)
+    } else {
+        _ = m.remove(name)
+    }
+    try put_part(mut vm, this, part, if m.is_empty() { none } else { some(Tag.Compound(m)) })
+}
+
+fn get_sub(vm: Vm, this: Ref, part: str, name: str) -> Tag? ! Thrown {
+    return sub_part(try stack_of(vm, this), part, name)
+}
+
+fn text_or_null(vm: mut Vm, text: String?) -> Ref {
+    return if let t = text { vm.new_text(t.copy()) } else { NULL }
+}
+
+fn check_index(vm: mut Vm, i: i32, n: usize) ! Thrown {
+    if i < 0 or usize.wrap(i) >= n {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index {i} out of bounds for length {n}")
+    }
+}
+
+// Heads.
+
+/// The longest name an account could ever have.
+const NAME_LENGTH: usize = 16
+
+//@ org/bukkit/inventory/meta/SkullMeta.hasOwner()Z
+pub fn has_owner(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has_part(vm, this, "profile")
+}
+
+//@ org/bukkit/inventory/meta/SkullMeta.getPlayerProfile()Lcom/destroystokyo/paper/profile/PlayerProfile;
+//@ org/bukkit/inventory/meta/SkullMeta.getOwnerProfile()Lorg/bukkit/profile/PlayerProfile;
+pub fn get_owner_profile(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = (try stack_of(vm, this)).part("profile") else return NULL
+    return tag_profile(mut vm, t)
+}
+
+//@ org/bukkit/inventory/meta/SkullMeta.setPlayerProfile(Lcom/destroystokyo/paper/profile/PlayerProfile;)V
+//@ org/bukkit/inventory/meta/SkullMeta.setOwnerProfile(Lorg/bukkit/profile/PlayerProfile;)V
+pub fn set_owner_profile(vm: mut Vm, this: Ref, profile: Ref) ! Thrown {
+    let t: Tag? = if profile == NULL { none } else { some(try profile_tag(vm, profile)) }
+    try put_part(mut vm, this, "profile", t)
+}
+
+//@ org/bukkit/inventory/meta/SkullMeta.getOwner()Ljava/lang/String;
+pub fn get_owner(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let profile = try get_owner_profile(mut vm, this)
+    return if profile == NULL { NULL } else { vm.peek_r(profile, 0) }
+}
+
+//@ org/bukkit/inventory/meta/SkullMeta.setOwner(Ljava/lang/String;)Z
+pub fn set_owner(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    if name == NULL {
+        try put_part(mut vm, this, "profile", none)
+        return true
+    }
+    if (try vm.text(name)).utf16_len() > NAME_LENGTH {
+        return false
+    }
+    let profile = new_profile(mut vm, NULL, name)
+    try set_owner_profile(mut vm, this, profile)
+    return true
+}
+
+//@ org/bukkit/inventory/meta/SkullMeta.getOwningPlayer()Lorg/bukkit/OfflinePlayer;
+pub fn get_owning_player(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let profile = try get_owner_profile(mut vm, this)
+    if profile == NULL {
+        return NULL
+    }
+    let id = vm.peek_r(profile, 1)
+    if id != NULL {
+        let who = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+        return offline_ref(mut vm, who)
+    }
+    let name = vm.peek_r(profile, 0)
+    if name == NULL {
+        return NULL
+    }
+    let text = try vm.text(name)
+    return offline_named(mut vm, text)
+}
+
+/// Someone online gives the head their skin at once, and the client looks up anyone else's.
+//@ org/bukkit/inventory/meta/SkullMeta.setOwningPlayer(Lorg/bukkit/OfflinePlayer;)Z
+pub fn set_owning_player(vm: mut Vm, this: Ref, who: Ref) -> bool ! Thrown {
+    if who == NULL {
+        try put_part(mut vm, this, "profile", none)
+        return true
+    }
+    let id = Uuid { most: try vm.get_l(who, 0), least: try vm.get_l(who, 1) }
+    let profile = profile_of(mut vm, id)
+    if vm.peek_r(profile, 0) == NULL {
+        let name = vm.peek_r(who, 0)
+        vm.put_r(profile, 0, name)
+    }
+    try set_owner_profile(mut vm, this, profile)
+    return true
+}
+
+//@ org/bukkit/inventory/meta/SkullMeta.getNoteBlockSound()Lorg/bukkit/NamespacedKey;
+pub fn get_note_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try key_part(mut vm, this, "note_block_sound")
+}
+
+//@ org/bukkit/inventory/meta/SkullMeta.setNoteBlockSound(Lorg/bukkit/NamespacedKey;)V
+pub fn set_note_sound(vm: mut Vm, this: Ref, key: Ref) ! Thrown {
+    let t: Tag? = if key == NULL { none } else { some(Tag.String(try whole_key(vm, key))) }
+    try put_part(mut vm, this, "note_block_sound", t)
+}
+
+// Books. A written one's pages are components, and one still being written has plain text.
+
+const WRITTEN: str = "written_book_content"
+const WRITABLE: str = "writable_book_content"
+const TITLE_LENGTH: usize = 32
+const MOST_PAGES: usize = 100
+const PAGE_LENGTH: usize = 1024
+
+fn book_part(vm: Vm, this: Ref) -> str {
+    return if vm.is_a(this, CRAFT_META_BOOK) { WRITABLE } else { WRITTEN }
+}
+
+// A page or a title, which Minecraft can have a filtered text beside.
+fn unfiltered(t: Tag) -> Tag {
+    if let Compound(m) = t {
+        if let raw = m.find("raw") {
+            return raw.copy()
+        }
+    }
+    return t.copy()
+}
+
+fn pages_of(vm: Vm, this: Ref) -> List<Tag> ! Thrown {
+    return listed_tags(try get_sub(vm, this, book_part(vm, this), "pages")).map(|p| unfiltered(p))
+}
+
+fn put_pages(vm: mut Vm, this: Ref, pages: own List<Tag>) ! Thrown {
+    var all = pages
+    all.truncate(MOST_PAGES)
+    let part = book_part(vm, this)
+    try put_sub(mut vm, this, part, "pages", if all.is_empty() { none } else { some(Tag.List(all)) })
+}
+
+fn shortened(text: String, most: usize) -> String {
+    if text.utf16_len() <= most {
+        return text.copy()
+    }
+    var out = String()
+    var n: usize = 0
+    for r in text.runes() {
+        n += "{r}".utf16_len()
+        if n > most {
+            break
+        }
+        out.push(r)
+    }
+    return out
+}
+
+// A page from text with `§` codes, which a book that's being written keeps as it is.
+fn text_page(vm: mut Vm, this: Ref, text: Ref) -> Tag ! Thrown {
+    let given = if text == NULL { String() } else { try vm.text(text) }
+    let shown = shortened(given, PAGE_LENGTH)
+    if book_part(vm, this) == WRITABLE {
+        return Tag.String(shown)
+    }
+    let json = try text_json(mut vm, shown)
+    return settled(json_tag(json))
+}
+
+fn component_page(vm: Vm, this: Ref, page: Ref) -> Tag ! Thrown {
+    let t = (try component_tag(vm, page)) ?? Tag.String("")
+    return if book_part(vm, this) == WRITABLE { Tag.String(tag_text(t)) } else { t }
+}
+
+fn page_text(vm: Vm, this: Ref, page: Tag) -> String {
+    return if book_part(vm, this) == WRITABLE { page.as_str() ?? "" } else { tag_text(page) }
+}
+
+//@ org/bukkit/inventory/meta/WritableBookMeta.hasPages()Z
+pub fn has_pages(vm: Vm, this: Ref) -> bool ! Thrown {
+    return not (try pages_of(vm, this)).is_empty()
+}
+
+//@ org/bukkit/inventory/meta/WritableBookMeta.getPageCount()I
+pub fn page_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try pages_of(vm, this)).len())
+}
+
+fn check_page(vm: mut Vm, page: i32, n: usize) ! Thrown {
+    if page < 1 or usize.wrap(page) > n {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid page number ({page}/{n})")
+    }
+}
+
+//@ org/bukkit/inventory/meta/WritableBookMeta.getPage(I)Ljava/lang/String;
+pub fn get_page(vm: mut Vm, this: Ref, page: i32) -> Ref ! Thrown {
+    let all = try pages_of(vm, this)
+    try check_page(mut vm, page, all.len())
+    let text = page_text(vm, this, all[usize.wrap(page) - 1])
+    return vm.new_text(text)
+}
+
+//@ org/bukkit/inventory/meta/WritableBookMeta.setPage(ILjava/lang/String;)V
+pub fn set_page(vm: mut Vm, this: Ref, page: i32, text: Ref) ! Thrown {
+    var all = try pages_of(vm, this)
+    try check_page(mut vm, page, all.len())
+    all[usize.wrap(page) - 1] = try text_page(mut vm, this, text)
+    try put_pages(mut vm, this, all)
+}
+
+//@ org/bukkit/inventory/meta/WritableBookMeta.getPages()Ljava/util/List;
+pub fn get_pages(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for page in try pages_of(vm, this) {
+        let text = page_text(vm, this, page)
+        let o = vm.new_text(text)
+        out.push(o)
+    }
+    return vm.new_list(out)
+}
+
+fn add_texts(vm: mut Vm, this: Ref, texts: List<Ref>, first: bool) ! Thrown {
+    var all = if first { List<Tag>() } else { try pages_of(vm, this) }
+    for text in texts {
+        all.push(try text_page(mut vm, this, text))
+    }
+    try put_pages(mut vm, this, all)
+}
+
+//@ org/bukkit/inventory/meta/WritableBookMeta.setPages(Ljava/util/List;)V
+pub fn set_pages(vm: mut Vm, this: Ref, pages: Ref) ! Thrown {
+    let texts = try elements(mut vm, pages)
+    try add_texts(mut vm, this, texts, true)
+}
+
+//@ org/bukkit/inventory/meta/WritableBookMeta.setPages([Ljava/lang/String;)V
+pub fn set_pages_array(vm: mut Vm, this: Ref, pages: Ref) ! Thrown {
+    let texts = try array_items(vm, pages)
+    try add_texts(mut vm, this, texts, true)
+}
+
+//@ org/bukkit/inventory/meta/WritableBookMeta.addPage([Ljava/lang/String;)V
+pub fn add_page(vm: mut Vm, this: Ref, pages: Ref) ! Thrown {
+    let texts = try array_items(vm, pages)
+    try add_texts(mut vm, this, texts, false)
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.page(I)Lnet/kyori/adventure/text/Component;
+pub fn page_component(vm: mut Vm, this: Ref, number: i32) -> Ref ! Thrown {
+    let all = try pages_of(vm, this)
+    try check_page(mut vm, number, all.len())
+    return tag_component(mut vm, some(all[usize.wrap(number) - 1].copy()))
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.page(ILnet/kyori/adventure/text/Component;)V
+pub fn set_page_component(vm: mut Vm, this: Ref, number: i32, to: Ref) ! Thrown {
+    var all = try pages_of(vm, this)
+    try check_page(mut vm, number, all.len())
+    all[usize.wrap(number) - 1] = try component_page(vm, this, to)
+    try put_pages(mut vm, this, all)
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.pages()Ljava/util/List;
+pub fn page_components(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for t in try pages_of(vm, this) {
+        out.push(tag_component(mut vm, some(t.copy())))
+    }
+    return vm.new_list(out)
+}
+
+fn add_components(vm: mut Vm, this: Ref, more: List<Ref>, first: bool) ! Thrown {
+    var all = if first { List<Tag>() } else { try pages_of(vm, this) }
+    for c in more {
+        all.push(try component_page(vm, this, c))
+    }
+    try put_pages(mut vm, this, all)
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.pages(Ljava/util/List;)Lorg/bukkit/inventory/meta/BookMeta;
+pub fn set_pages_components(vm: mut Vm, this: Ref, all: Ref) -> Ref ! Thrown {
+    let more = try elements(mut vm, all)
+    try add_components(mut vm, this, more, true)
+    return this
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.pages([Lnet/kyori/adventure/text/Component;)Lorg/bukkit/inventory/meta/BookMeta;
+pub fn set_pages_component_array(vm: mut Vm, this: Ref, all: Ref) -> Ref ! Thrown {
+    let more = try array_items(vm, all)
+    try add_components(mut vm, this, more, true)
+    return this
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.addPages([Lnet/kyori/adventure/text/Component;)V
+pub fn add_pages(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    let more = try array_items(vm, all)
+    try add_components(mut vm, this, more, false)
+}
+
+// Minecraft wants a title and an author of a written book, even if they're empty.
+fn put_written(vm: mut Vm, this: Ref, name: str, value: own Tag?) ! Thrown {
+    var m = compound((try stack_of(vm, this)).part(WRITTEN))
+    if let t = value {
+        m.insert(String(name), t)
+    } else {
+        _ = m.remove(name)
+    }
+    for need_one in ["title", "author"] {
+        if not m.contains(need_one) {
+            m.insert(String(need_one), Tag.String(""))
+        }
+    }
+    try put_part(mut vm, this, WRITTEN, some(Tag.Compound(m)))
+}
+
+fn written_text(vm: Vm, this: Ref, name: str) -> String? ! Thrown {
+    let t = (try get_sub(vm, this, WRITTEN, name)) else return none
+    let text = unfiltered(t).as_str() ?? ""
+    return if text.is_empty() { none } else { some(text) }
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.hasTitle()Z
+pub fn has_title(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try written_text(vm, this, "title")) != none
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.getTitle()Ljava/lang/String;
+pub fn get_title(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = try written_text(vm, this, "title")
+    return text_or_null(mut vm, t)
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.setTitle(Ljava/lang/String;)Z
+pub fn set_title(vm: mut Vm, this: Ref, title: Ref) -> bool ! Thrown {
+    if title == NULL {
+        try put_written(mut vm, this, "title", none)
+        return true
+    }
+    let text = try vm.text(title)
+    if text.utf16_len() > TITLE_LENGTH {
+        return false
+    }
+    try put_written(mut vm, this, "title", some(Tag.String(text)))
+    return true
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.title()Lnet/kyori/adventure/text/Component;
+pub fn title_component(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = (try written_text(vm, this, "title")) else return NULL
+    return tag_component(mut vm, some(Tag.String(t)))
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.title(Lnet/kyori/adventure/text/Component;)Lorg/bukkit/inventory/meta/BookMeta;
+pub fn set_title_component(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    let t = try component_tag(vm, to)
+    try put_written(mut vm, this, "title", if let c = t { some(Tag.String(tag_text(c))) } else { none })
+    return this
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.hasAuthor()Z
+pub fn has_author(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try written_text(vm, this, "author")) != none
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.getAuthor()Ljava/lang/String;
+pub fn get_author(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = try written_text(vm, this, "author")
+    return text_or_null(mut vm, t)
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.setAuthor(Ljava/lang/String;)V
+pub fn set_author(vm: mut Vm, this: Ref, author: Ref) ! Thrown {
+    let t: Tag? = if author == NULL { none } else { some(Tag.String(try vm.text(author))) }
+    try put_written(mut vm, this, "author", t)
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.author()Lnet/kyori/adventure/text/Component;
+pub fn author_component(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = (try written_text(vm, this, "author")) else return NULL
+    return tag_component(mut vm, some(Tag.String(t)))
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.author(Lnet/kyori/adventure/text/Component;)Lorg/bukkit/inventory/meta/BookMeta;
+pub fn set_author_component(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    let t = try component_tag(vm, to)
+    try put_written(mut vm, this, "author", if let c = t { some(Tag.String(tag_text(c))) } else { none })
+    return this
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.hasGeneration()Z
+pub fn has_generation(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try get_sub(vm, this, WRITTEN, "generation")) != none
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.getGeneration()Lorg/bukkit/inventory/meta/BookMeta$Generation;
+pub fn get_generation(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = (try get_sub(vm, this, WRITTEN, "generation")) else return NULL
+    let names = ["ORIGINAL", "COPY_OF_ORIGINAL", "COPY_OF_COPY", "TATTERED"]
+    let n = usize.wrap(i32.wrap(t.as_int() ?? 0))
+    return known(mut vm, BOOK_GENERATION, if n < 4 { names[n] } else { "ORIGINAL" })
+}
+
+//@ org/bukkit/inventory/meta/BookMeta.setGeneration(Lorg/bukkit/inventory/meta/BookMeta$Generation;)V
+pub fn set_generation(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let t: Tag? = if to == NULL { none } else { some(Tag.Int(try vm.get_i(to, PLACE))) }
+    try put_written(mut vm, this, "generation", t)
+}
+
+// Dyed leather, and trims.
+
+/// The colour leather has of its own.
+pub const LEATHER: i32 = 0xA06540
+
+//@ org/bukkit/inventory/meta/LeatherArmorMeta.isDyed()Z
+pub fn is_dyed(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has_part(vm, this, "dyed_color")
+}
+
+//@ org/bukkit/inventory/meta/LeatherArmorMeta.getColor()Lorg/bukkit/Color;
+pub fn get_leather_color(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = (try stack_of(vm, this)).int_part("dyed_color") ?? LEATHER
+    return solid(mut vm, n & 0xFFFFFF)
+}
+
+//@ org/bukkit/inventory/meta/LeatherArmorMeta.setColor(Lorg/bukkit/Color;)V
+pub fn set_leather_color(vm: mut Vm, this: Ref, color: Ref) ! Thrown {
+    let t: Tag? = if color == NULL { none } else { some(Tag.Int(try rgb_of(vm, color))) }
+    try put_part(mut vm, this, "dyed_color", t)
+}
+
+//@ org/bukkit/inventory/meta/ArmorMeta.hasTrim()Z
+pub fn has_trim(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has_part(vm, this, "trim")
+}
+
+//@ org/bukkit/inventory/meta/ArmorMeta.getTrim()Lorg/bukkit/inventory/meta/trim/ArmorTrim;
+pub fn get_trim(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = (try stack_of(vm, this)).part("trim") else return NULL
+    let m = compound(some(t))
+    let o = vm.new_object(ARMOR_TRIM)
+    let material = trim_material_ref(mut vm, text_in(m, "material") ?? "")
+    vm.put_r(o, 0, material)
+    let pattern = trim_pattern_ref(mut vm, text_in(m, "pattern") ?? "")
+    vm.put_r(o, 1, pattern)
+    return o
+}
+
+//@ org/bukkit/inventory/meta/ArmorMeta.setTrim(Lorg/bukkit/inventory/meta/trim/ArmorTrim;)V
+pub fn set_trim(vm: mut Vm, this: Ref, trim: Ref) ! Thrown {
+    var t: Tag? = none
+    if trim != NULL {
+        var m = LinkedMap<String, Tag>()
+        m.insert("material", Tag.String(try entry_key(vm, vm.peek_r(trim, 0))))
+        m.insert("pattern", Tag.String(try entry_key(vm, vm.peek_r(trim, 1))))
+        t = some(Tag.Compound(m))
+    }
+    try put_part(mut vm, this, "trim", t)
+}
+
+//@ org/bukkit/inventory/meta/trim/ArmorTrim.<init>(Lorg/bukkit/inventory/meta/trim/TrimMaterial;Lorg/bukkit/inventory/meta/trim/TrimPattern;)V
+pub fn init_trim(vm: mut Vm, this: Ref, material: Ref, pattern: Ref) ! Thrown {
+    try need(mut vm, material, "material must not be null")
+    try need(mut vm, pattern, "pattern must not be null")
+    try vm.set_r(this, 0, material)
+    vm.put_r(this, 1, pattern)
+}
+
+//@ org/bukkit/inventory/meta/trim/ArmorTrim.getMaterial()Lorg/bukkit/inventory/meta/trim/TrimMaterial;
+pub fn trim_material(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ org/bukkit/inventory/meta/trim/ArmorTrim.getPattern()Lorg/bukkit/inventory/meta/trim/TrimPattern;
+pub fn trim_pattern(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ org/bukkit/inventory/meta/trim/ArmorTrim.equals(Ljava/lang/Object;)Z
+pub fn trim_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, ARMOR_TRIM) and vm.peek_r(this, 0) == vm.peek_r(other, 0) and vm.peek_r(this, 1) == vm.peek_r(other, 1)
+}
+
+//@ org/bukkit/inventory/meta/trim/ArmorTrim.hashCode()I
+pub fn trim_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try vm.get_r(this, 0)).id) * 31 + i32.wrap(vm.peek_r(this, 1).id)
+}
+
+// Maps.
+
+//@ org/bukkit/inventory/meta/MapMeta.hasMapId()Z
+//@ org/bukkit/inventory/meta/MapMeta.hasMapView()Z
+pub fn has_map_id(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has_part(vm, this, "map_id")
+}
+
+//@ org/bukkit/inventory/meta/MapMeta.getMapId()I
+pub fn get_map_id(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try stack_of(vm, this)).int_part("map_id") ?? 0
+}
+
+//@ org/bukkit/inventory/meta/MapMeta.setMapId(I)V
+pub fn set_map_id(vm: mut Vm, this: Ref, id: i32) ! Thrown {
+    try put_part(mut vm, this, "map_id", some(Tag.Int(id)))
+}
+
+//@ org/bukkit/inventory/meta/MapMeta.isScaling()Z
+pub fn is_scaling(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try stack_of(vm, this)).part("map_post_processing") == some(Tag.Int(1))
+}
+
+//@ org/bukkit/inventory/meta/MapMeta.setScaling(Z)V
+pub fn set_scaling(vm: mut Vm, this: Ref, yes: bool) ! Thrown {
+    try put_part(mut vm, this, "map_post_processing", if yes { some(Tag.Int(1)) } else { none })
+}
+
+//@ org/bukkit/inventory/meta/MapMeta.hasColor()Z
+pub fn has_map_color(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has_part(vm, this, "map_color")
+}
+
+//@ org/bukkit/inventory/meta/MapMeta.getColor()Lorg/bukkit/Color;
+pub fn get_map_color(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = (try stack_of(vm, this)).int_part("map_color") else return NULL
+    return solid(mut vm, n & 0xFFFFFF)
+}
+
+//@ org/bukkit/inventory/meta/MapMeta.setColor(Lorg/bukkit/Color;)V
+pub fn set_map_color(vm: mut Vm, this: Ref, color: Ref) ! Thrown {
+    let t: Tag? = if color == NULL { none } else { some(Tag.Int(try rgb_of(vm, color))) }
+    try put_part(mut vm, this, "map_color", t)
+}
+
+// Potions, and stew, which has its effects in another component.
+
+const POTION: str = "potion_contents"
+const STEW: str = "suspicious_stew_effects"
+
+//@ org/bukkit/inventory/meta/PotionMeta.hasBasePotionType()Z
+pub fn has_base(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try get_sub(vm, this, POTION, "potion")) != none
+}
+
+//@ org/bukkit/inventory/meta/PotionMeta.getBasePotionType()Lorg/bukkit/potion/PotionType;
+pub fn get_base(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = (try get_sub(vm, this, POTION, "potion")) else return NULL
+    return potion_ref(mut vm, t.as_str() ?? "")
+}
+
+//@ org/bukkit/inventory/meta/PotionMeta.setBasePotionType(Lorg/bukkit/potion/PotionType;)V
+pub fn set_base(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let t: Tag? = if to == NULL { none } else { some(Tag.String(try potion_key(vm, to))) }
+    try put_sub(mut vm, this, POTION, "potion", t)
+}
+
+fn custom_effects(vm: Vm, this: Ref) -> List<Effect> ! Thrown {
+    return listed_tags(try get_sub(vm, this, POTION, "custom_effects")).map(|t| tag_effect(t))
+}
+
+fn put_custom(vm: mut Vm, this: Ref, all: List<Effect>) ! Thrown {
+    try put_sub(mut vm, this, POTION, "custom_effects", if all.is_empty() { none } else { some(Tag.List(all.map(|e| effect_tag(e)))) })
+}
+
+//@ org/bukkit/inventory/meta/PotionMeta.hasCustomEffects()Z
+pub fn has_custom_effects(vm: Vm, this: Ref) -> bool ! Thrown {
+    return not (try custom_effects(vm, this)).is_empty()
+}
+
+//@ org/bukkit/inventory/meta/PotionMeta.getCustomEffects()Ljava/util/List;
+pub fn get_custom_effects(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try custom_effects(vm, this)
+    let refs = effect_refs(mut vm, all)
+    return vm.new_list(refs)
+}
+
+//@ org/bukkit/inventory/meta/PotionMeta.getAllEffects()Ljava/util/List;
+pub fn get_all_effects(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var all: List<Effect> = []
+    if let base = try get_sub(vm, this, POTION, "potion") {
+        all = potion_effects(base.as_str() ?? "")
+    }
+    all.extend(try custom_effects(vm, this))
+    let refs = effect_refs(mut vm, all)
+    return vm.new_list(refs)
+}
+
+// Adds an effect, in the place of one of its type if there is one.
+fn with_effect(had: List<Effect>, e: Effect, overwrite: bool) -> List<Effect>? {
+    var all = had.copy()
+    if let at = all.position(|x| x.key == e.key) {
+        if not overwrite or all[at] == e {
+            return none
+        }
+        all[at] = e.copy()
+    } else {
+        all.push(e.copy())
+    }
+    return some(all)
+}
+
+//@ org/bukkit/inventory/meta/PotionMeta.addCustomEffect(Lorg/bukkit/potion/PotionEffect;Z)Z
+pub fn add_custom_effect(vm: mut Vm, this: Ref, effect: Ref, overwrite: bool) -> bool ! Thrown {
+    try need(mut vm, effect, "Potion effect cannot be null")
+    let e = try effect_of(vm, try vm.cast(effect, POTION_EFFECT))
+    let all = with_effect(try custom_effects(vm, this), e, overwrite) else return false
+    try put_custom(mut vm, this, all)
+    return true
+}
+
+//@ org/bukkit/inventory/meta/PotionMeta.removeCustomEffect(Lorg/bukkit/potion/PotionEffectType;)Z
+pub fn remove_custom_effect(vm: mut Vm, this: Ref, kind: Ref) -> bool ! Thrown {
+    try need(mut vm, kind, "Potion effect type cannot be null")
+    let key = try effect_type_key(vm, kind)
+    let had = try custom_effects(vm, this)
+    let left = had.filter(|e| e.key != key)
+    if left.len() == had.len() {
+        return false
+    }
+    try put_custom(mut vm, this, left)
+    return true
+}
+
+//@ org/bukkit/inventory/meta/PotionMeta.hasCustomEffect(Lorg/bukkit/potion/PotionEffectType;)Z
+pub fn has_custom_effect(vm: mut Vm, this: Ref, kind: Ref) -> bool ! Thrown {
+    try need(mut vm, kind, "Potion effect type cannot be null")
+    let key = try effect_type_key(vm, kind)
+    return (try custom_effects(vm, this)).any(|e| e.key == key)
+}
+
+//@ org/bukkit/inventory/meta/PotionMeta.setMainEffect(Lorg/bukkit/potion/PotionEffectType;)Z
+pub fn set_main_effect(vm: mut Vm, this: Ref, kind: Ref) -> bool ! Thrown {
+    try need(mut vm, kind, "Potion effect type cannot be null")
+    let key = try effect_type_key(vm, kind)
+    var all = try custom_effects(vm, this)
+    let at = all.position(|e| e.key == key) else return false
+    if at == 0 {
+        return false
+    }
+    let first = all.remove(at)
+    all.insert(0, first)
+    try put_custom(mut vm, this, all)
+    return true
+}
+
+//@ org/bukkit/inventory/meta/PotionMeta.clearCustomEffects()Z
+pub fn clear_custom_effects(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let had = try has_custom_effects(vm, this)
+    try put_custom(mut vm, this, [])
+    return had
+}
+
+//@ org/bukkit/inventory/meta/PotionMeta.hasColor()Z
+pub fn has_potion_color(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try get_sub(vm, this, POTION, "custom_color")) != none
+}
+
+//@ org/bukkit/inventory/meta/PotionMeta.getColor()Lorg/bukkit/Color;
+pub fn get_potion_color(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = (try get_sub(vm, this, POTION, "custom_color")) else return NULL
+    return solid(mut vm, i32.wrap(t.as_int() ?? 0) & 0xFFFFFF)
+}
+
+//@ org/bukkit/inventory/meta/PotionMeta.setColor(Lorg/bukkit/Color;)V
+pub fn set_potion_color(vm: mut Vm, this: Ref, color: Ref) ! Thrown {
+    let t: Tag? = if color == NULL { none } else { some(Tag.Int(try rgb_of(vm, color))) }
+    try put_sub(mut vm, this, POTION, "custom_color", t)
+}
+
+//@ org/bukkit/inventory/meta/PotionMeta.hasCustomPotionName()Z
+pub fn has_potion_name(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try get_sub(vm, this, POTION, "custom_name")) != none
+}
+
+//@ org/bukkit/inventory/meta/PotionMeta.getCustomPotionName()Ljava/lang/String;
+pub fn get_potion_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = (try get_sub(vm, this, POTION, "custom_name")) else return NULL
+    return vm.new_text(t.as_str() ?? "")
+}
+
+//@ org/bukkit/inventory/meta/PotionMeta.setCustomPotionName(Ljava/lang/String;)V
+pub fn set_potion_name(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    let t: Tag? = if name == NULL { none } else { some(Tag.String(try vm.text(name))) }
+    try put_sub(mut vm, this, POTION, "custom_name", t)
+}
+
+fn stew_effects(vm: Vm, this: Ref) -> List<Effect> ! Thrown {
+    var out: List<Effect> = []
+    for t in listed_tags((try stack_of(vm, this)).part(STEW)) {
+        let m = compound(some(t.copy()))
+        out.push(Effect { key: text_in(m, "id") ?? "minecraft:speed", duration: int_in(m, "duration", 160) })
+    }
+    return out
+}
+
+fn put_stew(vm: mut Vm, this: Ref, all: List<Effect>) ! Thrown {
+    var tags: List<Tag> = []
+    for e in all {
+        var m = LinkedMap<String, Tag>()
+        m.insert("id", Tag.String(e.key.copy()))
+        if e.duration != 160 {
+            m.insert("duration", Tag.Int(e.duration))
+        }
+        tags.push(Tag.Compound(m))
+    }
+    try put_part(mut vm, this, STEW, if tags.is_empty() { none } else { some(Tag.List(tags)) })
+}
+
+//@ org/bukkit/inventory/meta/SuspiciousStewMeta.hasCustomEffects()Z
+pub fn stew_has_effects(vm: Vm, this: Ref) -> bool ! Thrown {
+    return not (try stew_effects(vm, this)).is_empty()
+}
+
+//@ org/bukkit/inventory/meta/SuspiciousStewMeta.getCustomEffects()Ljava/util/List;
+pub fn stew_get_effects(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try stew_effects(vm, this)
+    let refs = effect_refs(mut vm, all)
+    return vm.new_list(refs)
+}
+
+/// Stew keeps what an effect is and how long it lasts, and nothing else.
+//@ org/bukkit/inventory/meta/SuspiciousStewMeta.addCustomEffect(Lorg/bukkit/potion/PotionEffect;Z)Z
+pub fn stew_add_effect(vm: mut Vm, this: Ref, effect: Ref, overwrite: bool) -> bool ! Thrown {
+    try need(mut vm, effect, "Potion effect cannot be null")
+    let given = try effect_of(vm, try vm.cast(effect, POTION_EFFECT))
+    let e = Effect { key: given.key, duration: given.duration }
+    let all = with_effect(try stew_effects(vm, this), e, overwrite) else return false
+    try put_stew(mut vm, this, all)
+    return true
+}
+
+//@ org/bukkit/inventory/meta/SuspiciousStewMeta.removeCustomEffect(Lorg/bukkit/potion/PotionEffectType;)Z
+pub fn stew_remove_effect(vm: mut Vm, this: Ref, kind: Ref) -> bool ! Thrown {
+    try need(mut vm, kind, "Potion effect type cannot be null")
+    let key = try effect_type_key(vm, kind)
+    let had = try stew_effects(vm, this)
+    let left = had.filter(|e| e.key != key)
+    if left.len() == had.len() {
+        return false
+    }
+    try put_stew(mut vm, this, left)
+    return true
+}
+
+//@ org/bukkit/inventory/meta/SuspiciousStewMeta.hasCustomEffect(Lorg/bukkit/potion/PotionEffectType;)Z
+pub fn stew_has_effect(vm: mut Vm, this: Ref, kind: Ref) -> bool ! Thrown {
+    try need(mut vm, kind, "Potion effect type cannot be null")
+    let key = try effect_type_key(vm, kind)
+    return (try stew_effects(vm, this)).any(|e| e.key == key)
+}
+
+//@ org/bukkit/inventory/meta/SuspiciousStewMeta.clearCustomEffects()Z
+pub fn stew_clear(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let had = try stew_has_effects(vm, this)
+    try put_stew(mut vm, this, [])
+    return had
+}
+
+// Fireworks.
+
+const ROCKET: str = "fireworks"
+
+fn explosions(vm: Vm, this: Ref) -> List<Tag> ! Thrown {
+    return listed_tags(try get_sub(vm, this, ROCKET, "explosions"))
+}
+
+// Minecraft leaves out how high one flies when it's the usual, and the component when it says nothing.
+fn put_rocket(vm: mut Vm, this: Ref, name: str, value: own Tag?) ! Thrown {
+    var m = compound((try stack_of(vm, this)).part(ROCKET))
+    if let t = value {
+        m.insert(String(name), t)
+    } else {
+        _ = m.remove(name)
+    }
+    try put_part(mut vm, this, ROCKET, if m.is_empty() { none } else { some(Tag.Compound(m)) })
+}
+
+fn put_explosions(vm: mut Vm, this: Ref, all: own List<Tag>) ! Thrown {
+    try put_rocket(mut vm, this, "explosions", if all.is_empty() { none } else { some(Tag.List(all)) })
+}
+
+fn add_all_effects(vm: mut Vm, this: Ref, more: List<Ref>) ! Thrown {
+    var all = try explosions(vm, this)
+    for e in more {
+        try need(mut vm, e, "effects cannot contain null FireworkEffect")
+        let firework = try vm.cast(e, FIREWORK_EFFECT)
+        all.push(try firework_tag(mut vm, firework))
+    }
+    try put_explosions(mut vm, this, all)
+}
+
+//@ org/bukkit/inventory/meta/FireworkMeta.addEffect(Lorg/bukkit/FireworkEffect;)V
+pub fn add_effect(vm: mut Vm, this: Ref, effect: Ref) ! Thrown {
+    try need(mut vm, effect, "FireworkEffect cannot be null")
+    try add_all_effects(mut vm, this, [effect])
+}
+
+//@ org/bukkit/inventory/meta/FireworkMeta.addEffects([Lorg/bukkit/FireworkEffect;)V
+pub fn add_effects(vm: mut Vm, this: Ref, effects: Ref) ! Thrown {
+    try need(mut vm, effects, "effects cannot be null")
+    let more = try array_items(vm, effects)
+    try add_all_effects(mut vm, this, more)
+}
+
+//@ org/bukkit/inventory/meta/FireworkMeta.addEffects(Ljava/lang/Iterable;)V
+pub fn add_effects_in(vm: mut Vm, this: Ref, effects: Ref) ! Thrown {
+    try need(mut vm, effects, "effects cannot be null")
+    let more = try elements(mut vm, effects)
+    try add_all_effects(mut vm, this, more)
+}
+
+//@ org/bukkit/inventory/meta/FireworkMeta.getEffects()Ljava/util/List;
+pub fn get_effects(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for t in try explosions(vm, this) {
+        out.push(try firework_ref(mut vm, t))
+    }
+    return vm.new_list(out)
+}
+
+//@ org/bukkit/inventory/meta/FireworkMeta.getEffectsSize()I
+pub fn effects_size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try explosions(vm, this)).len())
+}
+
+//@ org/bukkit/inventory/meta/FireworkMeta.hasEffects()Z
+pub fn has_effects(vm: Vm, this: Ref) -> bool ! Thrown {
+    return not (try explosions(vm, this)).is_empty()
+}
+
+//@ org/bukkit/inventory/meta/FireworkMeta.removeEffect(I)V
+pub fn remove_effect(vm: mut Vm, this: Ref, at: i32) ! Thrown {
+    var all = try explosions(vm, this)
+    try check_index(mut vm, at, all.len())
+    _ = all.remove(usize.wrap(at))
+    try put_explosions(mut vm, this, all)
+}
+
+//@ org/bukkit/inventory/meta/FireworkMeta.clearEffects()V
+pub fn clear_effects(vm: mut Vm, this: Ref) ! Thrown {
+    try put_explosions(mut vm, this, [])
+}
+
+//@ org/bukkit/inventory/meta/FireworkMeta.hasPower()Z
+pub fn has_power(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try get_sub(vm, this, ROCKET, "flight_duration")) != none
+}
+
+//@ org/bukkit/inventory/meta/FireworkMeta.getPower()I
+pub fn get_power(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let t = (try get_sub(vm, this, ROCKET, "flight_duration")) else return 0
+    return i32.wrap(t.as_int() ?? 0)
+}
+
+//@ org/bukkit/inventory/meta/FireworkMeta.setPower(I)V
+pub fn set_power(vm: mut Vm, this: Ref, power: i32) ! Thrown {
+    if power < 0 or power > 255 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "power must be between 0 and 255 (inclusive): {power}")
+    }
+    try put_rocket(mut vm, this, "flight_duration", some(Tag.Byte(i8.wrap(power))))
+}
+
+//@ org/bukkit/inventory/meta/FireworkEffectMeta.hasEffect()Z
+pub fn star_has_effect(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has_part(vm, this, "firework_explosion")
+}
+
+//@ org/bukkit/inventory/meta/FireworkEffectMeta.getEffect()Lorg/bukkit/FireworkEffect;
+pub fn star_get_effect(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = (try stack_of(vm, this)).part("firework_explosion") else return NULL
+    return try firework_ref(mut vm, t)
+}
+
+//@ org/bukkit/inventory/meta/FireworkEffectMeta.setEffect(Lorg/bukkit/FireworkEffect;)V
+pub fn star_set_effect(vm: mut Vm, this: Ref, effect: Ref) ! Thrown {
+    let t: Tag? = if effect == NULL { none } else { some(try firework_tag(mut vm, effect)) }
+    try put_part(mut vm, this, "firework_explosion", t)
+}
+
+// Enchanted books.
+
+const STORED: str = "stored_enchantments"
+
+//@ org/bukkit/inventory/meta/EnchantmentStorageMeta.hasStoredEnchants()Z
+pub fn has_stored(vm: Vm, this: Ref) -> bool ! Thrown {
+    return not levels_in(try stack_of(vm, this), STORED).is_empty()
+}
+
+//@ org/bukkit/inventory/meta/EnchantmentStorageMeta.hasStoredEnchant(Lorg/bukkit/enchantments/Enchantment;)Z
+pub fn has_stored_one(vm: mut Vm, this: Ref, enchantment: Ref) -> bool ! Thrown {
+    return (try stored_level(mut vm, this, enchantment)) > 0
+}
+
+//@ org/bukkit/inventory/meta/EnchantmentStorageMeta.getStoredEnchantLevel(Lorg/bukkit/enchantments/Enchantment;)I
+pub fn stored_level(vm: mut Vm, this: Ref, enchantment: Ref) -> i32 ! Thrown {
+    let s = try stack_of(vm, this)
+    return try level_of(mut vm, s, STORED, enchantment)
+}
+
+//@ org/bukkit/inventory/meta/EnchantmentStorageMeta.getStoredEnchants()Ljava/util/Map;
+pub fn get_stored(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try stack_of(vm, this)
+    return try level_map(mut vm, s, STORED)
+}
+
+//@ org/bukkit/inventory/meta/EnchantmentStorageMeta.addStoredEnchant(Lorg/bukkit/enchantments/Enchantment;IZ)Z
+pub fn add_stored(vm: mut Vm, this: Ref, enchantment: Ref, level: i32, any_level: bool) -> bool ! Thrown {
+    return try add_level(mut vm, this, STORED, enchantment, level, any_level)
+}
+
+//@ org/bukkit/inventory/meta/EnchantmentStorageMeta.removeStoredEnchant(Lorg/bukkit/enchantments/Enchantment;)Z
+pub fn remove_stored(vm: mut Vm, this: Ref, enchantment: Ref) -> bool ! Thrown {
+    return try remove_level(mut vm, this, STORED, enchantment)
+}
+
+//@ org/bukkit/inventory/meta/EnchantmentStorageMeta.hasConflictingStoredEnchant(Lorg/bukkit/enchantments/Enchantment;)Z
+pub fn stored_conflicts(vm: mut Vm, this: Ref, enchantment: Ref) -> bool ! Thrown {
+    let s = try stack_of(vm, this)
+    return try conflicts_in(mut vm, s, STORED, enchantment)
+}
+
+// Banners and shields.
+
+const PATTERNS: str = "banner_patterns"
+
+/// A `Pattern` of a dye and a type.
+pub fn new_pattern(vm: mut Vm, color: Ref, kind: Ref) -> Ref {
+    let o = vm.new_object(BANNER_PATTERN)
+    vm.put_r(o, 0, color)
+    vm.put_r(o, 1, kind)
+    return o
+}
+
+/// A pattern as a banner has it.
+pub fn pattern_tag(vm: Vm, o: Ref) -> Tag ! Thrown {
+    var m = LinkedMap<String, Tag>()
+    m.insert("pattern", Tag.String(try entry_key(vm, try vm.get_r(o, 1))))
+    m.insert("color", Tag.String(try dye_name(vm, vm.peek_r(o, 0))))
+    return Tag.Compound(m)
+}
+
+pub fn tag_pattern(vm: mut Vm, t: Tag) -> Ref {
+    let m = compound(some(t.copy()))
+    let color = dye_ref(mut vm, text_in(m, "color") ?? "white")
+    let kind = pattern_type_ref(mut vm, text_in(m, "pattern") ?? "minecraft:base")
+    return new_pattern(mut vm, color, kind)
+}
+
+//@ org/bukkit/block/banner/Pattern.<init>(Lorg/bukkit/DyeColor;Lorg/bukkit/block/banner/PatternType;)V
+pub fn init_pattern(vm: mut Vm, this: Ref, color: Ref, kind: Ref) ! Thrown {
+    try vm.set_r(this, 0, color)
+    vm.put_r(this, 1, kind)
+}
+
+//@ org/bukkit/block/banner/Pattern.getColor()Lorg/bukkit/DyeColor;
+pub fn pattern_color(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ org/bukkit/block/banner/Pattern.getPattern()Lorg/bukkit/block/banner/PatternType;
+pub fn pattern_kind(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ org/bukkit/block/banner/Pattern.equals(Ljava/lang/Object;)Z
+pub fn pattern_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, BANNER_PATTERN) and vm.peek_r(this, 0) == vm.peek_r(other, 0) and vm.peek_r(this, 1) == vm.peek_r(other, 1)
+}
+
+//@ org/bukkit/block/banner/Pattern.hashCode()I
+pub fn pattern_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try vm.get_r(this, 0)).id) * 31 + i32.wrap(vm.peek_r(this, 1).id)
+}
+
+fn patterns(vm: Vm, this: Ref) -> List<Tag> ! Thrown {
+    return listed_tags((try stack_of(vm, this)).part(PATTERNS))
+}
+
+fn put_patterns(vm: mut Vm, this: Ref, all: own List<Tag>) ! Thrown {
+    try put_part(mut vm, this, PATTERNS, if all.is_empty() { none } else { some(Tag.List(all)) })
+}
+
+//@ org/bukkit/inventory/meta/BannerMeta.getPatterns()Ljava/util/List;
+pub fn get_patterns(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for t in try patterns(vm, this) {
+        out.push(tag_pattern(mut vm, t))
+    }
+    return vm.new_list(out)
+}
+
+//@ org/bukkit/inventory/meta/BannerMeta.setPatterns(Ljava/util/List;)V
+pub fn set_patterns(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    var tags: List<Tag> = []
+    for p in try elements(mut vm, all) {
+        tags.push(try pattern_tag(vm, p))
+    }
+    try put_patterns(mut vm, this, tags)
+}
+
+//@ org/bukkit/inventory/meta/BannerMeta.addPattern(Lorg/bukkit/block/banner/Pattern;)V
+pub fn add_pattern(vm: mut Vm, this: Ref, pattern: Ref) ! Thrown {
+    var all = try patterns(vm, this)
+    all.push(try pattern_tag(vm, pattern))
+    try put_patterns(mut vm, this, all)
+}
+
+//@ org/bukkit/inventory/meta/BannerMeta.getPattern(I)Lorg/bukkit/block/banner/Pattern;
+pub fn get_pattern(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let all = try patterns(vm, this)
+    try check_index(mut vm, at, all.len())
+    return tag_pattern(mut vm, all[usize.wrap(at)])
+}
+
+//@ org/bukkit/inventory/meta/BannerMeta.removePattern(I)Lorg/bukkit/block/banner/Pattern;
+pub fn remove_pattern(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    var all = try patterns(vm, this)
+    try check_index(mut vm, at, all.len())
+    let gone = all.remove(usize.wrap(at))
+    try put_patterns(mut vm, this, all)
+    return tag_pattern(mut vm, gone)
+}
+
+//@ org/bukkit/inventory/meta/BannerMeta.setPattern(ILorg/bukkit/block/banner/Pattern;)V
+pub fn set_pattern(vm: mut Vm, this: Ref, at: i32, pattern: Ref) ! Thrown {
+    var all = try patterns(vm, this)
+    try check_index(mut vm, at, all.len())
+    all[usize.wrap(at)] = try pattern_tag(vm, pattern)
+    try put_patterns(mut vm, this, all)
+}
+
+//@ org/bukkit/inventory/meta/BannerMeta.numberOfPatterns()I
+pub fn pattern_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try patterns(vm, this)).len())
+}
+
+//@ org/bukkit/inventory/meta/ShieldMeta.getBaseColor()Lorg/bukkit/DyeColor;
+pub fn get_base_color(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = (try stack_of(vm, this)).text_part("base_color") else return NULL
+    return dye_ref(mut vm, name)
+}
+
+//@ org/bukkit/inventory/meta/ShieldMeta.setBaseColor(Lorg/bukkit/DyeColor;)V
+pub fn set_base_color(vm: mut Vm, this: Ref, color: Ref) ! Thrown {
+    let t: Tag? = if color == NULL { none } else { some(Tag.String(try dye_name(vm, color))) }
+    try put_part(mut vm, this, "base_color", t)
+}
+
+// Things that hold items.
+
+fn stacks_of(vm: mut Vm, all: List<Stack>) -> Ref {
+    var out: List<Ref> = []
+    for s in all {
+        out.push(new_item(mut vm, s.copy()))
+    }
+    return vm.new_list(out)
+}
+
+fn put_items(vm: mut Vm, this: Ref, part: str, all: Ref) ! Thrown {
+    var tags: List<Tag> = []
+    if all != NULL {
+        for o in try elements(mut vm, all) {
+            if let t = try stack_nbt(vm, o) {
+                tags.push(t.copy())
+            }
+        }
+    }
+    try put_part(mut vm, this, part, if tags.is_empty() { none } else { some(Tag.List(tags)) })
+}
+
+fn add_item(vm: mut Vm, this: Ref, part: str, item: Ref) ! Thrown {
+    var tags = listed_tags((try stack_of(vm, this)).part(part))
+    if let t = try stack_nbt(vm, try vm.cast(item, ITEM_STACK)) {
+        tags.push(t.copy())
+    }
+    try put_part(mut vm, this, part, if tags.is_empty() { none } else { some(Tag.List(tags)) })
+}
+
+//@ org/bukkit/inventory/meta/CrossbowMeta.hasChargedProjectiles()Z
+pub fn has_charged(vm: Vm, this: Ref) -> bool ! Thrown {
+    return not items_part(try stack_of(vm, this), "charged_projectiles").is_empty()
+}
+
+//@ org/bukkit/inventory/meta/CrossbowMeta.getChargedProjectiles()Ljava/util/List;
+pub fn get_charged(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = items_part(try stack_of(vm, this), "charged_projectiles")
+    return stacks_of(mut vm, all)
+}
+
+//@ org/bukkit/inventory/meta/CrossbowMeta.setChargedProjectiles(Ljava/util/List;)V
+pub fn set_charged(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    try put_items(mut vm, this, "charged_projectiles", all)
+}
+
+//@ org/bukkit/inventory/meta/CrossbowMeta.addChargedProjectile(Lorg/bukkit/inventory/ItemStack;)V
+pub fn add_charged(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    try need(mut vm, item, "item")
+    try add_item(mut vm, this, "charged_projectiles", item)
+}
+
+//@ org/bukkit/inventory/meta/BundleMeta.hasItems()Z
+pub fn has_items(vm: Vm, this: Ref) -> bool ! Thrown {
+    return not items_part(try stack_of(vm, this), "bundle_contents").is_empty()
+}
+
+//@ org/bukkit/inventory/meta/BundleMeta.getItems()Ljava/util/List;
+pub fn get_items(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = items_part(try stack_of(vm, this), "bundle_contents")
+    return stacks_of(mut vm, all)
+}
+
+//@ org/bukkit/inventory/meta/BundleMeta.setItems(Ljava/util/List;)V
+pub fn set_items(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    try put_items(mut vm, this, "bundle_contents", all)
+}
+
+//@ org/bukkit/inventory/meta/BundleMeta.addItem(Lorg/bukkit/inventory/ItemStack;)V
+pub fn add_bundle_item(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    try need(mut vm, item, "item is null or air")
+    try add_item(mut vm, this, "bundle_contents", item)
+}
+
+// The rest.
+
+const COMPASS: str = "lodestone_tracker"
+
+//@ org/bukkit/inventory/meta/CompassMeta.hasLodestone()Z
+pub fn has_lodestone(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try get_sub(vm, this, COMPASS, "target")) != none
+}
+
+//@ org/bukkit/inventory/meta/CompassMeta.isLodestoneCompass()Z
+pub fn is_lodestone_compass(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has_part(vm, this, COMPASS)
+}
+
+//@ org/bukkit/inventory/meta/CompassMeta.getLodestone()Lorg/bukkit/Location;
+pub fn get_lodestone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = (try get_sub(vm, this, COMPASS, "target")) else return NULL
+    let m = compound(some(t))
+    var at: List<i32> = [0, 0, 0]
+    if let pos = m.find("pos") {
+        if let IntArray(p) = pos {
+            if p.len() == 3 {
+                at = p.copy()
+            }
+        }
+    }
+    let world = world_ref(mut vm, text_in(m, "dimension") ?? "minecraft:overworld")
+    return new_location(mut vm, world, (f64(at[0]), f64(at[1]), f64(at[2])), 0.0, 0.0)
+}
+
+//@ org/bukkit/inventory/meta/CompassMeta.setLodestone(Lorg/bukkit/Location;)V
+pub fn set_lodestone(vm: mut Vm, this: Ref, at: Ref) ! Thrown {
+    if at == NULL {
+        try put_sub(mut vm, this, COMPASS, "target", none)
+        return
+    }
+    let world = try vm.get_r(at, 0)
+    try need(mut vm, world, "world is null")
+    var m = LinkedMap<String, Tag>()
+    m.insert("dimension", Tag.String(try id_of(vm, world)))
+    m.insert("pos", Tag.IntArray([i32.saturate(vm.peek_d(at, 0).floor()), i32.saturate(vm.peek_d(at, 1).floor()), i32.saturate(vm.peek_d(at, 2).floor())]))
+    try put_sub(mut vm, this, COMPASS, "target", some(Tag.Compound(m)))
+}
+
+//@ org/bukkit/inventory/meta/CompassMeta.isLodestoneTracked()Z
+pub fn is_tracked(vm: Vm, this: Ref) -> bool ! Thrown {
+    let s = try stack_of(vm, this)
+    return s.has(COMPASS) and is_set(compound(s.part(COMPASS)), "tracked", true)
+}
+
+//@ org/bukkit/inventory/meta/CompassMeta.setLodestoneTracked(Z)V
+pub fn set_tracked(vm: mut Vm, this: Ref, yes: bool) ! Thrown {
+    // Tracking is what one that says nothing does.
+    if yes and not try has_part(vm, this, COMPASS) {
+        try mark_part(mut vm, this, COMPASS, true)
+        return
+    }
+    try put_sub(mut vm, this, COMPASS, "tracked", if yes { none } else { some(flag(false)) })
+}
+
+//@ org/bukkit/inventory/meta/CompassMeta.clearLodestone()V
+pub fn clear_lodestone(vm: mut Vm, this: Ref) ! Thrown {
+    try put_part(mut vm, this, COMPASS, none)
+}
+
+//@ org/bukkit/inventory/meta/MusicInstrumentMeta.getInstrument()Lorg/bukkit/MusicInstrument;
+pub fn get_instrument(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = (try stack_of(vm, this)).text_part("instrument") else return NULL
+    return instrument_ref(mut vm, name)
+}
+
+//@ org/bukkit/inventory/meta/MusicInstrumentMeta.setInstrument(Lorg/bukkit/MusicInstrument;)V
+pub fn set_instrument(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let t: Tag? = if to == NULL { none } else { some(Tag.String(try entry_key(vm, to))) }
+    try put_part(mut vm, this, "instrument", t)
+}
+
+//@ org/bukkit/inventory/meta/OminousBottleMeta.hasAmplifier()Z
+pub fn has_amplifier(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has_part(vm, this, "ominous_bottle_amplifier")
+}
+
+//@ org/bukkit/inventory/meta/OminousBottleMeta.getAmplifier()I
+pub fn get_amplifier(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try stack_of(vm, this)).int_part("ominous_bottle_amplifier") ?? 0
+}
+
+//@ org/bukkit/inventory/meta/OminousBottleMeta.setAmplifier(I)V
+pub fn set_amplifier(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if to < 0 or to > 4 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Amplifier must be in range [0, 4]")
+    }
+    try put_part(mut vm, this, "ominous_bottle_amplifier", some(Tag.Int(to)))
+}
+
+//@ org/bukkit/inventory/meta/KnowledgeBookMeta.hasRecipes()Z
+pub fn has_recipes(vm: Vm, this: Ref) -> bool ! Thrown {
+    return not listed_tags((try stack_of(vm, this)).part("recipes")).is_empty()
+}
+
+//@ org/bukkit/inventory/meta/KnowledgeBookMeta.getRecipes()Ljava/util/List;
+pub fn get_recipes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for t in listed_tags((try stack_of(vm, this)).part("recipes")) {
+        let id = t.as_str() ?? ""
+        let (namespace, path) = id.split_once(":") ?? (String("minecraft"), id.copy())
+        out.push(new_key(mut vm, namespace, path))
+    }
+    return vm.new_list(out)
+}
+
+fn add_recipes(vm: mut Vm, this: Ref, keys: List<Ref>, first: bool) ! Thrown {
+    var all = if first { List<Tag>() } else { listed_tags((try stack_of(vm, this)).part("recipes")) }
+    for key in keys {
+        all.push(Tag.String(try whole_key(vm, key)))
+    }
+    try put_part(mut vm, this, "recipes", if all.is_empty() { none } else { some(Tag.List(all)) })
+}
+
+//@ org/bukkit/inventory/meta/KnowledgeBookMeta.setRecipes(Ljava/util/List;)V
+pub fn set_recipes(vm: mut Vm, this: Ref, keys: Ref) ! Thrown {
+    let all = try elements(mut vm, keys)
+    try add_recipes(mut vm, this, all, true)
+}
+
+//@ org/bukkit/inventory/meta/KnowledgeBookMeta.addRecipe([Lorg/bukkit/NamespacedKey;)V
+pub fn add_recipe(vm: mut Vm, this: Ref, keys: Ref) ! Thrown {
+    let all = try array_items(vm, keys)
+    try add_recipes(mut vm, this, all, false)
+}
+
+/// What an egg that says nothing of its own hatches is in its name, and Bukkit doesn't tell it here.
+//@ org/bukkit/inventory/meta/SpawnEggMeta.getCustomSpawnedType()Lorg/bukkit/entity/EntityType;
+pub fn get_spawned(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = (try get_sub(vm, this, "entity_data", "id")) else return NULL
+    return entity_type_of(mut vm, t.as_str() ?? "")
+}
+
+//@ org/bukkit/inventory/meta/SpawnEggMeta.setCustomSpawnedType(Lorg/bukkit/entity/EntityType;)V
+pub fn set_spawned(vm: mut Vm, this: Ref, kind: Ref) ! Thrown {
+    let t: Tag? = if kind == NULL { none } else { some(Tag.String(try key_text(vm, kind))) }
+    try put_sub(mut vm, this, "entity_data", "id", t)
+}
+
+//@ org/bukkit/inventory/meta/TropicalFishBucketMeta.hasBodyColor()Z
+pub fn has_body_color(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has_part(vm, this, "tropical_fish/base_color")
+}
+
+//@ org/bukkit/inventory/meta/TropicalFishBucketMeta.hasPatternColor()Z
+pub fn has_pattern_color(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has_part(vm, this, "tropical_fish/pattern_color")
+}
+
+//@ org/bukkit/inventory/meta/TropicalFishBucketMeta.hasPattern()Z
+//@ org/bukkit/inventory/meta/TropicalFishBucketMeta.hasVariant()Z
+pub fn has_fish_pattern(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try has_part(vm, this, "tropical_fish/pattern")
+}
+
+fn dye_part(vm: mut Vm, this: Ref, part: str) -> Ref ! Thrown {
+    let name = (try stack_of(vm, this)).text_part(part) else return NULL
+    return dye_ref(mut vm, name)
+}
+
+fn put_dye(vm: mut Vm, this: Ref, part: str, color: Ref) ! Thrown {
+    try vm.not_null(color)
+    let name = try dye_name(vm, color)
+    try put_part(mut vm, this, part, some(Tag.String(name)))
+}
+
+//@ org/bukkit/inventory/meta/TropicalFishBucketMeta.getBodyColor()Lorg/bukkit/DyeColor;
+pub fn get_body_color(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try dye_part(mut vm, this, "tropical_fish/base_color")
+}
+
+//@ org/bukkit/inventory/meta/TropicalFishBucketMeta.setBodyColor(Lorg/bukkit/DyeColor;)V
+pub fn set_body_color(vm: mut Vm, this: Ref, color: Ref) ! Thrown {
+    try put_dye(mut vm, this, "tropical_fish/base_color", color)
+}
+
+//@ org/bukkit/inventory/meta/TropicalFishBucketMeta.getPatternColor()Lorg/bukkit/DyeColor;
+pub fn get_pattern_color(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try dye_part(mut vm, this, "tropical_fish/pattern_color")
+}
+
+//@ org/bukkit/inventory/meta/TropicalFishBucketMeta.setPatternColor(Lorg/bukkit/DyeColor;)V
+pub fn set_pattern_color(vm: mut Vm, this: Ref, color: Ref) ! Thrown {
+    try put_dye(mut vm, this, "tropical_fish/pattern_color", color)
+}
+
+fn stand_flag(vm: Vm, this: Ref, name: str) -> bool ! Thrown {
+    let t = (try get_sub(vm, this, "entity_data", name)) else return false
+    return t.as_bool() ?? false
+}
+
+fn put_stand(vm: mut Vm, this: Ref, name: str, yes: bool) ! Thrown {
+    try put_sub(mut vm, this, "entity_data", name, some(flag(yes)))
+    // An item's entity data has to say what of.
+    try put_sub(mut vm, this, "entity_data", "id", some(Tag.String("minecraft:armor_stand")))
+}
+
+//@ com/destroystokyo/paper/inventory/meta/ArmorStandMeta.isInvisible()Z
+pub fn is_invisible(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try stand_flag(vm, this, "Invisible")
+}
+
+//@ com/destroystokyo/paper/inventory/meta/ArmorStandMeta.setInvisible(Z)V
+pub fn set_invisible(vm: mut Vm, this: Ref, yes: bool) ! Thrown {
+    try put_stand(mut vm, this, "Invisible", yes)
+}
+
+//@ com/destroystokyo/paper/inventory/meta/ArmorStandMeta.hasNoBasePlate()Z
+pub fn has_no_base(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try stand_flag(vm, this, "NoBasePlate")
+}
+
+//@ com/destroystokyo/paper/inventory/meta/ArmorStandMeta.setNoBasePlate(Z)V
+pub fn set_no_base(vm: mut Vm, this: Ref, yes: bool) ! Thrown {
+    try put_stand(mut vm, this, "NoBasePlate", yes)
+}
+
+//@ com/destroystokyo/paper/inventory/meta/ArmorStandMeta.shouldShowArms()Z
+pub fn shows_arms(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try stand_flag(vm, this, "ShowArms")
+}
+
+//@ com/destroystokyo/paper/inventory/meta/ArmorStandMeta.setShowArms(Z)V
+pub fn set_shows_arms(vm: mut Vm, this: Ref, yes: bool) ! Thrown {
+    try put_stand(mut vm, this, "ShowArms", yes)
+}
+
+//@ com/destroystokyo/paper/inventory/meta/ArmorStandMeta.isSmall()Z
+pub fn is_small(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try stand_flag(vm, this, "Small")
+}
+
+//@ com/destroystokyo/paper/inventory/meta/ArmorStandMeta.setSmall(Z)V
+pub fn set_small(vm: mut Vm, this: Ref, yes: bool) ! Thrown {
+    try put_stand(mut vm, this, "Small", yes)
+}
+
+//@ com/destroystokyo/paper/inventory/meta/ArmorStandMeta.isMarker()Z
+pub fn is_marker(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try stand_flag(vm, this, "Marker")
+}
+
+//@ com/destroystokyo/paper/inventory/meta/ArmorStandMeta.setMarker(Z)V
+pub fn set_marker(vm: mut Vm, this: Ref, yes: bool) ! Thrown {
+    try put_stand(mut vm, this, "Marker", yes)
+}
