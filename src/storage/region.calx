@@ -808,6 +808,29 @@ impl RegionFile {
     }
 
     fn write_pending(mut self, pending: mut List<(ChunkPos, List<u8>)>, now: i32, sync: bool, lines: mut List<Entry>) ! FsError {
+        // Each large chunk's bytes, in a file of their own until the header has its place, and where it
+        // goes then. A write that fails before that removes them, where vanilla leaves them: on a full
+        // disk they'd take the room that what comes next needs (CAL-2940). From then on they may be the
+        // chunk's only copy.
+        var moved: List<(String, String)> = []
+        var pointed = false
+        match self.write_moving(mut pending, now, sync, mut moved, mut pointed, mut lines) {
+            ok => {},
+            err(e) => {
+                if not pointed {
+                    for (temporary, _) in moved {
+                        match remove_file(temporary) {
+                            ok => {},
+                            err(_) => {},
+                        }
+                    }
+                }
+                fail e
+            },
+        }
+    }
+
+    fn write_moving(mut self, pending: mut List<(ChunkPos, List<u8>)>, now: i32, sync: bool, moved: mut List<(String, String)>, pointed: mut bool, lines: mut List<Entry>) ! FsError {
         self.ensure_external_files()
         var raw_off = List<u64>()
         var raw_padded = List<usize>()
@@ -821,7 +844,6 @@ impl RegionFile {
         var freed: List<i32> = []
         var gone: List<(usize, String)> = []
         let old_size = self.size
-        var moved: List<(String, String)> = []
         while let item = pending.pop() {
             let (pos, data) = item
             let i = index_of(pos)
@@ -850,12 +872,12 @@ impl RegionFile {
                 // `tmp<a random unsigned long>.tmp` beside it,
                 // `Files.createTempFile(externalFileDir, "tmp", null)` (CAL-1128).
                 let temporary = temp_path("{self.folder}/tmp", ".tmp")
+                moved.push((temporary.copy(), external))
                 try write(temporary, outside)
                 if sync {
                     try write_parts(temporary, [], true)
                 }
                 self.set_external(i)
-                moved.push((temporary, external))
                 let stub: List<u8> = [0, 0, 0, 1, data[4] | EXTERNAL_FLAG]
                 let padded_len = usize.wrap(SECTOR)
                 let off = u64.wrap(i64(at) * SECTOR)
@@ -974,6 +996,7 @@ impl RegionFile {
         if let e = write_err {
             fail e
         }
+        pointed = true
         try self.write_header(sync)
         for (temporary, external) in moved {
             if sync {

@@ -50,7 +50,9 @@
 /// over. Then each file's last record and each chunk's newest is written over it with D188's
 /// writers and the region writer, what it replaces copied first to `applied-<time>/replaced/`, each
 /// read back as `calcite --check-world` reads it (CAL-1036), and the journal moved to
-/// `applied-<time>/`. The last 3 are kept.
+/// `applied-<time>/`. The last 3 are kept. Where that fails, what was replaced is put back and the journal
+/// moved to `refused-<time>/`. Where something can't be put back, `applied-<time>/` is made the folder of an
+/// attempt that was begun, below, so the server doesn't start and the next start goes on with it (CAL-2940).
 ///
 /// **Through a store** (CAL-1876, D2306): `recover_through` takes each region folder's store from
 /// a `RecoveryStores`. Where every one is the world's own region files, recovery is as above, byte
@@ -112,7 +114,7 @@ import json.tree.{Json, parse_object}
 import nbt.tag.{Accounter, Tag}
 import plugin.storage.{FOLDER as PLUGIN_FOLDER, file_problem as plugin_file_problem}
 import protocol.ids.{DATA_VERSION}
-import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_half_applied, log_rescue_matched, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_folder_unseen, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
+import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_half_applied, log_rescue_matched, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_not_put_back, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_folder_unseen, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
 import server.log.{Entry}
 import server.i18n.{rescue_why_corrupt_revision}
 import std.bytes.{from_hex, hex, put_u32_le, u16_le, u32_le, u64_le}
@@ -2845,7 +2847,15 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
     let replaced = join(applied.copy(), String("replaced"))
     var done = Applied()
     done.tick = tick
-    var failed: String? = none
+    // What marks the world as part way to the journal's, should this fail and not be able to put it back,
+    // written while there's still room for it: then the folder only has to be renamed (CAL-2940).
+    var attempt = Attempt { level: level.copy(), id: hex(random_bytes(16)), journals: List<(String, u64, String)>(), plan: plan_digest(latest, order), changing: true, world: world_id.copy(), stores: through.copy() }
+    for (_, _, file) in journals {
+        let name = path.file_name(file.copy()) ?? file.copy()
+        if let v = sums.find(name) { attempt.journals.push((name, v.0, v.1.copy())) }
+    }
+    let marker = join(applied.copy(), String(ATTEMPT))
+    var failed = mark_attempt(applied.copy(), marker.copy(), attempt, mut stores)
     // Each file written, with what it held before, none where it wasn't there.
     var before = List<(String, List<u8>?)>()
     var written = List<String>()
@@ -2853,6 +2863,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
     var folders = List<String>()
     var chunks = Map<String, List<(ChunkPos, List<u8>?)>>()
     for key in order {
+        if failed != none { break }
         let payload = latest[key].payload.copy()
         let target = target_of(key) else continue
         match target {
@@ -3032,13 +3043,18 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
     }
     if let f = failed {
         // What was written put back as it was, and the journal set aside.
-        for (key, old) in before {
-            let file = file_in(world, key)
-            match old {
-                some(o) => put_back(file, o.copy()),
-                none => forget(file),
+        if let (key, why) = put_all_back(world, before) {
+            // The world's part way to the journal's then, so the folder's made one a start through a store
+            // left so has: the next start goes on with the journal till it's applied (CAL-2940).
+            var error = why
+            let recovering = join(rescue.copy(), attempt.folder())
+            if let err(e) = rename_recovering(applied.copy(), recovering.copy(), mut stores, true) {
+                error = "{error}; {applied} can't be moved to {recovering}: {e}"
             }
+            lines.push(Entry.error(log_rescue_not_put_back(loc, rescue.copy(), f.copy(), key, error)))
+            return Recovery.Retry(f)
         }
+        if exists(replaced.copy()) { forget(marker) } else { forget_dir(applied.copy()) }
         let aside = "refused-{stamp}"
         if let why = retire(rescue.copy(), level.copy(), some(aside.copy()), files, sums, mut stores, loc, mut lines) {
             return cant_let_go(rescue, rescue_why_also(loc, f.copy(), why), loc, mut lines)
@@ -3058,6 +3074,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         }
         return Recovery.Matched
     }
+    forget(marker)
     let to = "applied-{stamp}"
     if let why = retire(rescue.copy(), level.copy(), some(to.copy()), files, sums, mut stores, loc, mut lines) {
         return cant_let_go(rescue, why, loc, mut lines)
@@ -3923,13 +3940,49 @@ fn keep_old(world: String, replaced: String, rel: String, before: mut List<(Stri
     return none
 }
 
-// The file `key` held, `bytes`, copied to `key` in the folder `replaced`; why not if it can't be.
+/// Puts back what each file of `world` in `before` held, as a recovery that fails does, and removes those
+/// that weren't there: the first that can't be, and why. One that still holds it is left alone, such as the
+/// one the recovery couldn't write. It stops at the first that can't be put back, and goes in an order that
+/// leaves no region file naming a file that isn't there, wherever it stops (CAL-2940): one only says that a
+/// chunk of over 255 sectors is in a file of its own, so such files go before the region files, and what the
+/// recovery made goes last.
+pub fn put_all_back(world: String, before: List<(String, List<u8>?)>) -> (String, String)? {
+    for owned in [true, false] {
+        for (key, old) in before {
+            let o = old else continue
+            if key.ends_with(".mcc") != owned { continue }
+            let file = file_in(world, key)
+            if let ok(now) = read(file.copy()) {
+                if now == o { continue }
+            }
+            if let err(e) = replace_file(file, o.copy()) { return some((key.copy(), "{e}")) }
+        }
+    }
+    for (key, old) in before {
+        if old != none { continue }
+        let file = file_in(world, key)
+        // Gone already, or something that isn't a file, which no recovery makes.
+        if not is_file(file.copy()) { continue }
+        if let err(e) = remove_file(file) { return some((key.copy(), "{e}")) }
+    }
+    return none
+}
+
+// Writes `a` to `marker` in the folder `applied`, made first. Why not, if it can't be.
+fn mark_attempt<S: RecoveryStores>(applied: String, marker: String, a: Attempt, stores: mut S) -> String? {
+    if let err(e) = make_dir_all(applied.copy()) { return some("{applied} can't be made: {e}") }
+    return write_synced(marker, a.bytes(), PART, mut stores, true)
+}
+
+// The file `key` held, `bytes`, copied to `key` in the folder `replaced`; why not if it can't be. Half a copy
+// is removed, as it may have filled the disk, which leaves no room to put back what's been replaced.
 fn keep_copy(replaced: String, key: String, bytes: List<u8>) -> String? {
     let to = join(replaced.copy(), key.copy())
     if let err(e) = make_dir_all(path.parent_dir(to.copy()) ?? replaced.copy()) {
         return some("{to} can't be made: {e}")
     }
     if let err(e) = write_parts(to.copy(), [(0u64, bytes.copy())], true) {
+        forget(to.copy())
         return some("{to} can't be written: {e}")
     }
     return none
@@ -5176,13 +5229,6 @@ fn forget_dir(dir: String) {
 
 fn make_quietly(dir: String) {
     match make_dir_all(dir) {
-        ok => {},
-        err(_) => {},
-    }
-}
-
-fn put_back(file: String, bytes: own List<u8>) {
-    match replace_file(file, bytes) {
         ok => {},
         err(_) => {},
     }

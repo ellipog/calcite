@@ -13,10 +13,11 @@ import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import server.i18n.{Locale}
 import server.log.{Entry}
-import std.fs.{exists, is_dir, list, make_dir_all, read, remove_dir_all, rename, temp_dir, write}
+import std.env.{os}
+import std.fs.{exists, is_dir, list, make_dir_all, read, remove_dir_all, rename, set_mode, temp_dir, write}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
-import storage.rescue.{FORMAT, Header, Journal, JournalSetup, KIND_FILE, MAGIC, PROVIDER_PREFIX, Record, Recovery, file_hash, file_start, frame, journal_files, prepare_rescue_folder, provider_file_start, read_journal, record_problem, recover, recover_level, remove_journals, rescue_folder, spatial_key, target_of}
+import storage.rescue.{FORMAT, Header, Journal, JournalSetup, KIND_FILE, MAGIC, PROVIDER_PREFIX, Record, Recovery, file_hash, file_start, frame, journal_files, prepare_rescue_folder, provider_file_start, put_all_back, read_journal, record_problem, recover, recover_level, remove_journals, rescue_folder, spatial_key, target_of}
 import storage.world.{gzipped}
 import world.pos.{ChunkPos}
 
@@ -443,6 +444,8 @@ pub fn main() {
     writing(dir.copy())
     spatial_records(dir.copy())
     large_records(dir.copy())
+    puts_back("{dir}/back")
+    left_part_way("{dir}/part_way")
     restarted_log(dir.copy())
     separate_levels("{dir}/separate")
     upgrade_legacy_rescue("{dir}/upgrade")
@@ -683,6 +686,98 @@ fn large_records(dir: String) {
         }
     }
     check_bool(bytes_of("{rescue}/applied-2026-12-22_23-00-02/replaced/{region}/c.0.0.mcc") == was[5..], true, String("the chunk's own file replaced, kept"))
+}
+
+// What a recovery that fails puts back (CAL-2940), of a world with a large chunk before it, in a file of its
+// own, and one after it. Where something can't be, no chunk's own file is gone that a region file still
+// names: neither the one that was there nor the one the recovery made.
+fn puts_back(dir: String) {
+    let (region, own_file, made, stuck) = (String("region/r.0.0.mca"), String("region/c.0.0.mcc"), String("region/c.1.0.mcc"), String("data/stuck.dat"))
+    let before: List<(String, List<u8>?)> = [(stuck.copy(), some("stuck".to_bytes())), (made.copy(), none), (own_file.copy(), some("own".to_bytes())), (region.copy(), some("region".to_bytes()))]
+    for (name, blocked) in [("nothing", ""), ("own_file", "region/c.0.0.mcc"), ("region_file", "region/r.0.0.mca")] {
+        let w = "{dir}/{name}"
+        make_dir_all("{w}/region")!
+        make_dir_all("{w}/data")!
+        write("{w}/{made}", "made".to_bytes())!
+        // The recovery took the first chunk's own file away, as it wrote a small one over it.
+        write("{w}/{region}", "recovered".to_bytes())!
+        // The one the recovery couldn't write still holds what it did, and still can't be written.
+        write("{w}/{stuck}", "stuck".to_bytes())!
+        set_mode("{w}/{stuck}", 0o444)!
+        // A folder where a file goes keeps it from being put back.
+        if not blocked.is_empty() {
+            if blocked == region { rename("{w}/{region}", "{w}/region/aside")! }
+            make_dir_all("{w}/{blocked}/in the way")!
+        }
+        let left = put_all_back(w.copy(), before)
+        set_mode("{w}/{stuck}", 0o644)!
+        if blocked.is_empty() {
+            check_bool(left == none, true, String("all put back"))
+            check_bool(bytes_of("{w}/{region}") == "region".to_bytes() and bytes_of("{w}/{own_file}") == "own".to_bytes() and not exists("{w}/{made}"), true, String("each as it was"))
+            continue
+        }
+        let (key, _) = left ?? panic("{blocked} was put back over a folder")
+        check_bool(key == blocked, true, "the one that can't be put back: {key}")
+        check_bool(exists("{w}/{made}"), true, "{blocked}: the file the recovered region file names")
+        if blocked == own_file {
+            check_bool(bytes_of("{w}/{region}") == "recovered".to_bytes(), true, String("no region file put back that names a file that isn't"))
+        } else {
+            check_bool(bytes_of("{w}/{own_file}") == "own".to_bytes(), true, String("the chunk's own file before its region file"))
+        }
+    }
+}
+
+// A recovery that fails and can't put everything back (CAL-2940), as on a full disk: here the region folder
+// takes no new files, though the region file in it can be written. The server doesn't start, however often,
+// until the journal can be applied, and then all of it is.
+fn left_part_way(dir: String) {
+    if os() != "linux" { return }
+    let w = "{dir}/world"
+    let rescue = "{dir}/rescue/world"
+    world(w.copy())
+    let region = String("dimensions/minecraft/overworld/region")
+    let ents = String("dimensions/minecraft/overworld/entities")
+    let (a, b) = (ChunkPos { x: 0, z: 0 }, ChunkPos { x: 1, z: 0 })
+    var lines = List<Entry>()
+    var blocks = RegionStorage.new("{w}/{region}", true)
+    blocks.write([(a, some(chunk(a, 100, 1))), (b, some(chunk(b, 100, 1)))], 1, mut lines)!
+    blocks.close()!
+    var j = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+    add(mut j, 150, [("players/data/{UUID}.dat", player(UUID, 5.0)), (spatial_key(region, a), chunk(a, 150, 2)), (spatial_key(ents, b), entities(b, "journal"))], mut lines)
+    j.close()
+    let blocked = "{w}/{ents}/r.0.0.mca"
+    make_dir_all(blocked.copy())!
+    set_mode("{w}/{region}", 0o555)!
+    // Someone who may write anywhere, as root may, puts it back all the same.
+    let anywhere = match write("{w}/{region}/probe", "".to_bytes()) {
+        ok => true,
+        err(_) => false,
+    }
+    if anywhere {
+        set_mode("{w}/{region}", 0o755)!
+        return
+    }
+    for i in 0usize..3 {
+        if i == 2 {
+            set_mode("{w}/{region}", 0o755)!
+            remove_dir_all(blocked.copy())!
+        }
+        let r = recover(rescue.copy(), w.copy(), String("world"), "2026-12-22_23-30-0{i}", none, mut lines)
+        let last = lines[lines.len() - 1].message.copy()
+        if i == 2 {
+            let Recovery.Done(_) = r else panic("not applied: {last}")
+            check_bool(name_of("{w}/{ents}", b) == "journal", true, String("the entity chunk"))
+        } else {
+            let Recovery.Retry(why) = r else panic("{i}: the server starts: {last}")
+            check_bool(why.contains(if i == 0 { "{ents} can't be written" } else { "can't be" }), true, "{i}: {why}")
+            check_bool(last.contains(if i == 0 { "couldn't be put back as it was either, at {region}/r.0.0.mca" } else { "Nothing was put back" }), true, "{i}: {last}")
+            check(i64.wrap(journal_files(rescue.copy(), String("journal")).len()), 1, "{i}: the journal kept")
+        }
+        check(i64(n_of("{w}/{region}", a)), 2, "{i}: the chunk part way")
+        check(i64(n_of("{w}/{region}", b)), 1, "{i}: the chunk that isn't in the journal")
+        check_bool(bytes_of("{w}/players/data/{UUID}.dat") == player(UUID, if i == 0 { 20.0 } else { 5.0 }), true, "{i}: the player, put back once, then the journal's")
+    }
+    check(i64.wrap(journal_files(rescue.copy(), String("journal")).len()), 0, String("the journal let go"))
 }
 
 // An entity thread's log in `rescue`, of the server started at `started_ms`.
