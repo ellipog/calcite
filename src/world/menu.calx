@@ -38,7 +38,7 @@ import world.grindstone.{grind_experience, grind_result, grindable, set_componen
 import world.bundle_weight.{Weight, content_weight, item_weight, most_to_add, stacked_weight}
 import world.crafting.{Input, crafting_index, find as find_crafting, look, made_by, matches_recipe, remaining as left_in_grid, wanted as wanted_craft}
 import world.equal.{same_patch, same_value}
-import world.inventory.{Inventory, MENU_SLOTS, kept_pick, pick_marked, pick_unmarked}
+import world.inventory.{Inventory, MENU_SLOTS, OFFHAND, armor as armor_slot, kept_pick, pick_marked, pick_unmarked}
 import world.recipes.{Placing, RecipeBook, Recipes}
 import world.stacked.{Stacked}
 
@@ -385,6 +385,9 @@ pub struct HashedStack {
     pub hashes: List<i32> = List<i32>()
     /// Each component type the patch takes away.
     pub removed: List<i32> = List<i32>()
+    /// Whether it says nothing of its components, so it's compared by its item and count alone:
+    /// one said to have none by a client a plugin translates, `connection_clicks_by_item`.
+    pub by_item: bool = false
 }
 
 impl HashedStack {
@@ -433,6 +436,8 @@ impl HashedStack {
     /// same types taken away and each component set hashing the same, with `items`' codecs. A
     /// custom item a vanilla client is shown as its base is compared as it was shown (CAL-2079),
     /// so a client that holds a stale view of it is sent the slot again.
+    /// One that says nothing of its components, `by_item`, matches any stack of its item and
+    /// count.
     pub fn matches(self, stack: Tag?, items: ItemCodecs) -> bool {
         if let t = stack {
             if let shown = items.shown_stack(t) {
@@ -464,6 +469,9 @@ impl HashedStack {
         }
         if self.count != count or want != item {
             return false
+        }
+        if self.by_item {
+            return true
         }
         var removed: usize = 0
         var added: usize = 0
@@ -856,12 +864,71 @@ impl Menu {
         while self.last.len() < self.size {
             self.last.push(none)
         }
-        if n >= self.size or same_stack(self.last[n].copy(), current.copy()) {
+        if n >= self.size or same_stack(self.last[n], current) {
             return false
         }
         self.all_empty_clean = false
         self.last[n] = current.copy()
         return true
+    }
+
+    /// Whether slot `n`, which still holds `current`, has nothing to tell: its listeners last saw
+    /// it and the client has it, so neither `listen` nor `sync_slot` would do anything. It reads
+    /// the stacks where they are, as a menu left open asks it of every slot every tick.
+    pub fn still(self, n: usize, current: Tag?) -> bool {
+        if n >= self.size or n >= self.last.len() or not same_stack(self.last[n], current) {
+            return false
+        }
+        if self.suppressed or not self.synced {
+            return true
+        }
+        if n >= self.remote.len() {
+            return false
+        }
+        return match self.remote[n] {
+            Remote.Sent(s) => same_stack(s, current),
+            _ => false,
+        }
+    }
+
+    /// `still` of a stack as a block entity saves it, its `Slot` beside what makes the stack.
+    pub fn still_saved(self, n: usize, saved: Tag) -> bool {
+        if n >= self.size or n >= self.last.len() or not same_saved(self.last[n], saved) {
+            return false
+        }
+        if self.suppressed or not self.synced {
+            return true
+        }
+        if n >= self.remote.len() {
+            return false
+        }
+        return match self.remote[n] {
+            Remote.Sent(s) => same_saved(s, saved),
+            _ => false,
+        }
+    }
+
+    /// `still` of slot `n`, which is the inventory menu's slot `at` of `inv`.
+    pub fn still_mine(self, n: usize, inv: Inventory, at: usize) -> bool {
+        if inv.menu_slot_is_empty(at) {
+            return self.still(n, none)
+        }
+        if at == 0 {
+            return self.still(n, inv.result)
+        }
+        if at <= 4 {
+            return self.still(n, inv.crafting[at - 1])
+        }
+        if at <= 8 {
+            return self.still(n, inv.equipment[armor_slot(at)])
+        }
+        if at <= 35 {
+            return self.still(n, inv.items[at])
+        }
+        if at <= 44 {
+            return self.still(n, inv.items[at - 36])
+        }
+        return at == 45 and self.still(n, inv.equipment[OFFHAND])
     }
 
     /// `synchronizeSlotToRemote` of slot `n`, which holds `current`: whether the client hasn't
@@ -3956,7 +4023,12 @@ fn damaged(stack: Tag, items: ItemCodecs) -> bool {
 /// A stack's count, 0 for nothing, 1 where `ItemStack.CODEC` wrote none.
 pub fn count_of(stack: Tag?) -> i32 {
     let s = stack else return 0
-    let Tag.Compound(m) = s else return 0
+    return held_count(s)
+}
+
+// `count_of` a stack that's there.
+fn held_count(stack: Tag) -> i32 {
+    let Tag.Compound(m) = stack else return 0
     if not m.contains("count") {
         return 1
     }
@@ -4069,6 +4141,12 @@ pub fn same_stack(a: Tag?, b: Tag?) -> bool {
         return true
     }
     return count_of(a) == count_of(b) and same_components(a, b)
+}
+
+// `same_stack` of `kept` and a stack that's there, `saved`, which may have its `Slot` with it.
+fn same_saved(kept: Tag?, saved: Tag) -> bool {
+    let k = kept else return false
+    return held_count(k) == held_count(saved) and same_held_components(k, saved)
 }
 
 // The item of `stack`, air where it has none, as `ItemStack.EMPTY`'s, the empty stack a piglin

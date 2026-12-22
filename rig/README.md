@@ -299,7 +299,7 @@ Before it opens Mate's connection, the bot says Mate's name on its own connectio
 
 ### Builds, the vanilla cache and cleanup
 
-`sessions.calx` builds Calcite and the bot only when something they're built from has changed. Beside each executable in `build/rig/<platform>` is a key, `calcite.key` (`calcite.exe.key` on Windows), a hash of every module the program imports from its main file, by place and bytes, and of the calx that builds it ([`inputs.calx`](runner/inputs.calx), CAL-666).
+`sessions.calx` builds Calcite and the bot only when something they're built from has changed. Beside each executable in `build/rig/<platform>` is a key, `calcite.key` (`calcite.exe.key` on Windows), a hash of every module the program imports from its main file, by place and bytes, and of the calx that builds it ([`inputs.calx`](runner/inputs.calx), CAL-666). The ports the servers listen on come from [`free_port.calx`](runner/free_port.calx), a program of its own, since a port it asked for is free again only once it ends.
 
 Vanilla's side of a configuration is cached in the main checkout's `build/rig/vanilla-cache`, shared by its worktrees, or in `CALCITE_VANILLA_CACHE` ([`vanilla_cache.calx`](runner/vanilla_cache.calx), CAL-667). An entry is keyed on everything that reaches vanilla's run: the prepared folder but its port, vanilla's command line with the repository's place taken out, the agent's sources, `versions.json` and the JDK, the scenarios the bot runs and the part of the bot they reach, the configuration's console commands, the runner's code that prepares and records, and the calx. The part of the bot a session reaches ([`bot_slice.calx`](runner/bot_slice.calx), CAL-673) is its items, across the modules it imports, that its `main` reaches by name for those scenarios, with the bot's tests of which scenario it runs written for them. So a change to Calcite's server code the bot doesn't run, or to another scenario's steps, keeps a session's recording. A configuration in `VARIES`, whose vanilla runs aren't the same twice, is always recorded. A run that differs where vanilla came from the cache runs again with `--fresh-vanilla`, and that run's output is the one shown; the first pass's is kept in `build/rig/sessions/first-pass.txt`. `--fresh-vanilla` records vanilla whatever the cache has and keeps the new recording, as the Phase 6 gate's run does. The cache stays under 20 GiB, `CALCITE_VANILLA_CACHE_GB`, the entries used longest ago going first.
 
@@ -1331,12 +1331,13 @@ Without `--online`, the server is offline and the client is `RealClient`, with n
 ```sh
 calx rig/lockstep.calx                 # two sessions recorded with 4 bots on 8 chunk workers, each replayed
 calx rig/lockstep.calx --raw --split   # raw packet bytes too, with a bot far from spawn
+calx rig/lockstep.calx --regroup       # three busy regions that keep joining and parting
 calx rig/lockstep.calx --mob-ai        # with plugins that wrap mob AI loaded
 ```
 
 [`lockstep.calx`](lockstep.calx) records Calcite's release build as bots walk into new terrain, then plays the input log back on one thread with `--replay`. Any packet or line that differs fails, with where it first was (`G5.3`, [D283](../docs/decisions.md)). Each session after the first carries on in the world the last one left, with the bots seeing 2 chunks further, so it finishes the chunks the last left part-way. `--bots`, `--seconds`, `--workers` and `--sessions` change the run, and `--server` and `--swarm` use builds you already have.
 
-`--raw` also compares the full packet bytes, and replays on `--pool` workers (4) as well as on one. `--split` teleports a bot away from spawn, so the world has more than one region. `--actors` turns on `--live-region-actors`, which is off by default and unfinished.
+`--raw` also compares the full packet bytes, and replays on `--pool` workers (4) as well as on one. `--split` teleports a bot away from spawn, so the world has more than one region. `--actors` turns on `--live-region-actors`, which is off by default and unfinished. `--regroup` turns on all three, in a flat world with mobs and redstone at five sites, and teleports three groups of bots so their regions join or part every 1.5 seconds, for at least 40 seconds. It fails if they didn't join and part four times.
 
 One flag at a time runs it with a plugin loaded, or a scene set up, that a replay has to repeat: `--terrain`, `--mob-ai`, `--hooks`, `--virtual`, `--combat`, `--block-rules`, `--redstone-power`, `--physics`, `--pathfinding`, `--fluid-rules`, `--spawning`, `--raids`, `--trades` and `--portal-riders`. The script's header says what each loads.
 

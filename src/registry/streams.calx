@@ -161,6 +161,8 @@ pub struct Streams {
     pub all: List<Stream>
     names: Map<String, usize>
     types: Map<String, usize>
+    // An effect's details, which may hold those of an effect it hides.
+    effect: usize
 }
 
 /// A stack off the network, as `ItemStack.OPTIONAL_STREAM_CODEC` reads one: its item, how many,
@@ -182,6 +184,10 @@ pub enum Decoded {
 }
 
 const MAX: usize = 2147483647
+
+// The most components within components, and effects hidden by effects, a packet's item may have.
+// Past 512, both a release and a debug build overflow an 8 MiB stack before 1000.
+const MOST_NESTED: usize = 64
 
 // The member a profile read as a part of one is marked with, which its codec doesn't read, so
 // it's sent again as a part where it has an ID and a name too.
@@ -230,7 +236,7 @@ fn empty_compound() -> Tag {
 impl Streams {
     /// Every component type's stream codec.
     pub fn new() -> Streams {
-        var s = Streams { all: List<Stream>(), names: Map<String, usize>(), types: Map<String, usize>() }
+        var s = Streams { all: List<Stream>(), names: Map<String, usize>(), types: Map<String, usize>(), effect: MAX }
         s.build()
         return s
     }
@@ -529,6 +535,7 @@ impl Streams {
         detail_fields.push(def("show_icon", flag, Tag.Byte(1i8)))
         detail_fields.push(field("hidden_effect", hidden_effect))
         self.all[details] = Stream.Record(detail_fields)
+        self.effect = details
         let mob_effect = self.registry("minecraft:mob_effect")
         let effect_fields: List<StreamField> = [field("id", mob_effect)]
         let effect_id = self.record(effect_fields)
@@ -1261,6 +1268,9 @@ impl Streams {
 
     /// Reads a value with the stream at `at`, as the NBT its codec can read, as typed JSON: a
     /// record's fields with their names, an optional field that isn't there left out.
+    ///
+    /// Most kinds are read by a function of their own, which keeps a debug build's frame of this
+    /// one small for items within items, as `Codecs.read_in`'s is (CAL-2776).
     pub fn read(self, at: usize, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
         match self.all[at] {
             Stream.VarInt => return number(try rd.varint()),
@@ -1277,312 +1287,258 @@ impl Streams {
             Stream.Id => return Json.Str((try read_id(mut rd)).to_string()),
             Stream.Unit => return Json.Object(List<Member>()),
             Stream.Nbt => return (try read_nbt_tag(mut rd, Accounter.with_quota(2097152))).to_typed_json(),
-            Stream.Decoded(name, trusted) => {
-                let tag = try read_nbt_tag(mut rd, if trusted { Accounter.unlimited() } else { Accounter.with_quota(DEFAULT_QUOTA) })
-                let codec = c.find(name.copy()) else fail DecodeError { message: "Calcite reads the stream of {name} not yet" }
-                var refs = Refs.new()
-                var got = c.read(codec, tag.to_typed_json(), r, mut refs)
-                if let e = got.error.take() {
-                    fail DecodeError { message: "io.netty.handler.codec.DecoderException: Failed to decode: {e} {tag.to_snbt()}" }
-                }
-                return (got.value.take() ?? Tag.End).to_typed_json()
-            },
+            Stream.Decoded(name, trusted) => return try read_decoded(name, trusted, mut rd, c, r),
             Stream.Compound => return (try read_compound(mut rd)).to_typed_json(),
             Stream.Snbt => return Json.Str((try read_compound(mut rd)).to_snbt()),
             Stream.UniqueId => {
                 let u = try rd.uuid()
                 return Tag.IntArray(u.ints()).to_typed_json()
             },
-            Stream.Pos => {
-                let l = try rd.i64()
-                let p: List<i32> = [i32.wrap(l >> 38), i32.wrap((l << 52) >> 52), i32.wrap((l << 26) >> 38)]
-                return Tag.IntArray(p).to_typed_json()
-            },
-            Stream.Names(list, bound) => {
-                let i = try rd.varint()
-                let n = i32.wrap(list.len())
-                var k = i
-                if i < 0 or i >= n {
-                    k = match bound {
-                        Bound.Zero => 0,
-                        Bound.Clamp => if i < 0 { 0 } else { n - 1 },
-                        Bound.Wrap => ((i % n) + n) % n,
-                    }
-                }
-                return Json.Str(list[usize.wrap(k)].copy())
-            },
-            Stream.Sparse(ids) => {
-                let i = try rd.varint()
-                var fallback = String()
-                var first = true
-                for (id, name) in ids {
-                    if first {
-                        fallback = name.copy()
-                        first = false
-                    }
-                    if id == i {
-                        return Json.Str(name.copy())
-                    }
-                }
-                return Json.Str(fallback)
-            },
+            Stream.Pos => return try read_pos(mut rd),
+            Stream.Names(list, bound) => return try read_name(list, bound, mut rd),
+            Stream.Sparse(ids) => return try read_sparse(ids, mut rd),
             Stream.Flag(off, on) => return Json.Str(if try rd.bool() { on.copy() } else { off.copy() }),
-            Stream.Registry(registry) => {
-                let id = try rd.varint()
-                let name = entry_of(r, registry.copy(), id) else fail no_value(id)
-                return Json.Str(name)
-            },
-            Stream.Holder(registry, direct) => {
-                let id = try rd.varint()
-                if id == 0 {
-                    return try self.read(direct, mut rd, c, r)
-                }
-                let entry = i32.wrap(i64(id) - 1)
-                let name = entry_of(r, registry.copy(), entry) else fail no_value(entry)
-                return Json.Str(name)
-            },
-            Stream.HolderSet(registry) => {
-                let n = i64(try rd.varint()) - 1
-                if n < -1 {
-                    fail DecodeError { message: "java.lang.IllegalArgumentException: Illegal Capacity: {n}" }
-                }
-                if n == -1 {
-                    let tag = try read_id(mut rd)
-                    if not has_tag(r, registry.copy(), tag.copy()) {
-                        fail DecodeError { message: String("java.util.NoSuchElementException: No value present") }
-                    }
-                    return Json.Str("#{tag.to_string()}")
-                }
-                var items = List<Json>()
-                var i: i64 = 0
-                while i < n {
-                    let id = try rd.varint()
-                    let name = entry_of(r, registry.copy(), id) else fail no_value(id)
-                    items.push(Json.Str(name))
-                    i += 1
-                }
-                return Json.Array(items)
-            },
+            Stream.Registry(registry) => return try read_entry(registry, mut rd, r),
+            Stream.Holder(registry, direct) => return try self.read_holder(registry, direct, mut rd, c, r),
+            Stream.HolderSet(registry) => return try read_holder_set(registry, mut rd, r),
             Stream.ListOf(of, max) => {
                 let n = try list_count(mut rd, max, Made.Array)
-                var items = List<Json>()
-                for _ in 0..n {
-                    items.push(try self.read(of, mut rd, c, r))
-                }
-                return Json.Array(items)
+                return try self.read_each(of, n, mut rd, c, r)
             },
             Stream.Compact(of) => {
                 let n = try list_count(mut rd, MAX, Made.Array)
-                var items = List<Json>()
-                for _ in 0..n {
-                    items.push(try self.read(of, mut rd, c, r))
-                }
-                return Json.Array(items)
+                return try self.read_each(of, n, mut rd, c, r)
             },
-            Stream.Fixed(of, n) => {
-                var items = List<Json>()
-                for _ in 0..n {
-                    items.push(try self.read(of, mut rd, c, r))
-                }
-                return Json.Array(items)
-            },
-            Stream.Set(of) => {
-                let n = try list_count(mut rd, MAX, Made.Hashed)
-                var items = List<Json>()
-                var seen = List<String>()
-                for _ in 0..n {
-                    let v = try self.read(of, mut rd, c, r)
-                    let key = json_text(v)
-                    if not seen.contains(key) {
-                        seen.push(key.copy())
-                        items.push(v)
-                    }
-                }
-                return Json.Array(items)
-            },
+            Stream.Fixed(of, n) => return try self.read_each(of, n, mut rd, c, r),
+            Stream.Set(of) => return try self.read_set(of, mut rd, c, r),
             Stream.Properties(of) => {
                 let n = try list_count(mut rd, 16, Made.Loop)
-                var items = List<Json>()
-                for _ in 0..n {
-                    items.push(try self.read(of, mut rd, c, r))
-                }
-                return Json.Array(items)
+                return try self.read_each(of, n, mut rd, c, r)
             },
-            Stream.Optional(of) => {
-                if not try rd.bool() {
-                    return Json.Null
-                }
-                return try self.read(of, mut rd, c, r)
-            },
-            Stream.Record(fields) => {
-                var members = List<Member>()
-                for f in fields {
-                    let v = try self.read(f.of, mut rd, c, r)
-                    if v != Json.Null {
-                        members.push(Member { key: f.name.copy(), value: v })
-                    }
-                }
-                return Json.Object(members)
-            },
-            Stream.Inline(parts) => {
-                var members = List<Member>()
-                for part in parts {
-                    match try self.read(part, mut rd, c, r) {
-                        Json.Object(more) => {
-                            for m in more {
-                                members.push(Member { key: m.key.copy(), value: m.value.copy() })
-                            }
-                        },
-                        _ => {},
-                    }
-                }
-                return Json.Object(members)
-            },
-            Stream.Map(key, of, held) => {
-                let made = match held {
-                    Held.InList => Made.Array,
-                    _ => Made.Hashed,
-                }
-                let n = try list_count(mut rd, MAX, made)
-                var members = List<Member>()
-                for _ in 0..n {
-                    let k = json_text(try self.read(key, mut rd, c, r))
-                    let v = try self.read(of, mut rd, c, r)
-                    put_member(mut members, k, v)
-                }
-                match held {
-                    Held.OpenHash => return Json.Object(open_hash_order(members, n)),
-                    _ => {},
-                }
-                return Json.Object(members)
-            },
-            Stream.Either(left, right, side) => {
-                if try rd.bool() {
-                    return try self.read(left, mut rd, c, r)
-                }
-                let v = try self.read(right, mut rd, c, r)
-                // A part of a profile stays one, though it has an ID and a name as a whole one has.
-                match side {
-                    Side.Profile => {
-                        match v {
-                            Json.Object(members) => {
-                                var marked = members.copy()
-                                marked.push(Member { key: partial_key(), value: truth(true) })
-                                return Json.Object(marked)
-                            },
-                            _ => {},
-                        }
-                    },
-                    _ => {},
-                }
-                return v
-            },
-            Stream.Dispatch(key, name, kinds) => {
-                let kind = json_text(try self.read(key, mut rd, c, r))
-                for (each, of) in kinds {
-                    if each == kind {
-                        var members = List<Member>()
-                        members.push(Member { key: name.copy(), value: Json.Str(kind.copy()) })
-                        match try self.read(of, mut rd, c, r) {
-                            Json.Object(more) => {
-                                for m in more {
-                                    members.push(Member { key: m.key.copy(), value: m.value.copy() })
-                                }
-                            },
-                            _ => {},
-                        }
-                        return Json.Object(members)
-                    }
-                }
-                fail DecodeError { message: "Calcite reads the stream of {kind} not yet" }
-            },
-            Stream.Typed(kind) => {
-                let id = try self.read(kind, mut rd, c, r)
-                let data = try read_compound(mut rd)
-                var members = List<Member>()
-                members.push(Member { key: String("id"), value: id })
-                match data {
-                    Tag.Compound(m) => {
-                        for (k, v) in m {
-                            if k != "id" {
-                                members.push(Member { key: k.copy(), value: v.to_typed_json() })
-                            }
-                        }
-                    },
-                    _ => {},
-                }
-                return Json.Object(members)
-            },
-            Stream.Slots(of) => {
-                let n = try list_count(mut rd, 256, Made.Array)
-                var items = List<Json>()
-                for slot in 0..n {
-                    if try rd.bool() {
-                        let v = try self.read(of, mut rd, c, r)
-                        var members = List<Member>()
-                        members.push(Member { key: String("slot"), value: number(i32.wrap(slot)) })
-                        members.push(Member { key: String("item"), value: v })
-                        items.push(Json.Object(members))
-                    }
-                }
-                // Vanilla keeps the empty slots after the last filled one, which the slots don't
-                // say, so the last says how many there were, where its codec doesn't read it.
-                let last = items.len()
-                if last > 0 {
-                    let filled = usize.wrap(i64.parse(json_number(member_of(items[last - 1], String("slot")))) ?? 0)
-                    if filled + 1 < n {
-                        var marked = match items[last - 1] {
-                            Json.Object(members) => members.copy(),
-                            _ => List<Member>(),
-                        }
-                        marked.push(Member { key: slots_key(), value: number(i32.wrap(n)) })
-                        items[last - 1] = Json.Object(marked)
-                    }
-                }
-                return Json.Array(items)
-            },
-            Stream.Template => {
-                let id = try rd.varint()
-                let item = entry_of(r, String("minecraft:item"), id) else fail no_value(id)
-                let count = try rd.varint()
-                let patch = try self.read_patch(mut rd, c, r)
-                if count == 0 or item == "minecraft:air" {
-                    fail DecodeError { message: String("java.lang.IllegalStateException: Item must be non-empty") }
-                }
-                var members = List<Member>()
-                members.push(Member { key: String("id"), value: Json.Str(item) })
-                members.push(Member { key: String("count"), value: number(count) })
-                if not patch.is_empty() {
-                    members.push(Member { key: String("components"), value: Json.Object(patch) })
-                }
-                return Json.Object(members)
-            },
+            Stream.Optional(of) => return try self.read_optional(of, mut rd, c, r),
+            Stream.Record(fields) => return try self.read_record(fields, mut rd, c, r),
+            Stream.Inline(parts) => return try self.read_inline(parts, mut rd, c, r),
+            Stream.Map(key, of, held) => return try self.read_map(key, of, held, mut rd, c, r),
+            Stream.Either(left, right, side) => return try self.read_either(left, right, side, mut rd, c, r),
+            Stream.Dispatch(key, name, kinds) => return try self.read_dispatch(key, name, kinds, mut rd, c, r),
+            Stream.Typed(kind) => return try self.read_typed(kind, mut rd, c, r),
+            Stream.Slots(of) => return try self.read_slots(of, mut rd, c, r),
+            Stream.Template => return try self.read_template(mut rd, c, r),
             Stream.Patch => return Json.Object(try self.read_patch(mut rd, c, r)),
-            Stream.Exact => {
-                let n = try list_count(mut rd, MAX, Made.Array)
-                var members = List<Member>()
-                for _ in 0..n {
-                    let type_id = try rd.varint()
-                    let name = entry_of(r, String("minecraft:data_component_type"), type_id) else fail no_value(type_id)
-                    let v = try self.read_component(name, mut rd, c, r)
-                    put_member(mut members, name, v)
-                }
-                return Json.Object(members)
-            },
-            Stream.Partial => {
-                let n = try list_count(mut rd, 64, Made.Array)
-                var members = List<Member>()
-                for _ in 0..n {
-                    let test = try rd.bool()
-                    let id = try rd.varint()
-                    let registry = if test { String("minecraft:data_component_predicate_type") } else { String("minecraft:data_component_type") }
-                    let name = entry_of(r, registry, id) else fail no_value(id)
-                    let v = (try read_nbt_tag(mut rd, Accounter.with_quota(DEFAULT_QUOTA))).to_typed_json()
-                    put_member(mut members, name, v)
-                }
-                return Json.Object(members)
-            },
+            Stream.Exact => return try self.read_exact(mut rd, c, r),
+            Stream.Partial => return try read_partial(mut rd, r),
         }
+    }
+
+    fn read_holder(self, registry: String, direct: usize, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
+        let id = try rd.varint()
+        if id == 0 {
+            return try self.read(direct, mut rd, c, r)
+        }
+        let entry = i32.wrap(i64(id) - 1)
+        let name = entry_of(r, registry.copy(), entry) else fail no_value(entry)
+        return Json.Str(name)
+    }
+
+    // `n` values, each with the stream at `of`.
+    fn read_each(self, of: usize, n: usize, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
+        var items = List<Json>()
+        for _ in 0..n {
+            items.push(try self.read(of, mut rd, c, r))
+        }
+        return Json.Array(items)
+    }
+
+    fn read_set(self, of: usize, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
+        let n = try list_count(mut rd, MAX, Made.Hashed)
+        var items = List<Json>()
+        var seen = List<String>()
+        for _ in 0..n {
+            let v = try self.read(of, mut rd, c, r)
+            let key = json_text(v)
+            if not seen.contains(key) {
+                seen.push(key.copy())
+                items.push(v)
+            }
+        }
+        return Json.Array(items)
+    }
+
+    fn read_optional(self, of: usize, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
+        if not try rd.bool() {
+            return Json.Null
+        }
+        // A hidden effect is the one value that holds its own kind with no component between.
+        if of != self.effect {
+            return try self.read(of, mut rd, c, r)
+        }
+        try go_deeper(mut rd)
+        let hidden = try self.read(of, mut rd, c, r)
+        rd.nested -= 1
+        return hidden
+    }
+
+    fn read_record(self, fields: List<StreamField>, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
+        var members = List<Member>()
+        for f in fields {
+            let v = try self.read(f.of, mut rd, c, r)
+            if v != Json.Null {
+                members.push(Member { key: f.name.copy(), value: v })
+            }
+        }
+        return Json.Object(members)
+    }
+
+    fn read_inline(self, parts: List<usize>, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
+        var members = List<Member>()
+        for part in parts {
+            match try self.read(part, mut rd, c, r) {
+                Json.Object(more) => {
+                    for m in more {
+                        members.push(Member { key: m.key.copy(), value: m.value.copy() })
+                    }
+                },
+                _ => {},
+            }
+        }
+        return Json.Object(members)
+    }
+
+    fn read_map(self, key: usize, of: usize, held: Held, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
+        let made = match held {
+            Held.InList => Made.Array,
+            _ => Made.Hashed,
+        }
+        let n = try list_count(mut rd, MAX, made)
+        var members = List<Member>()
+        for _ in 0..n {
+            let k = json_text(try self.read(key, mut rd, c, r))
+            let v = try self.read(of, mut rd, c, r)
+            put_member(mut members, k, v)
+        }
+        match held {
+            Held.OpenHash => return Json.Object(open_hash_order(members, n)),
+            _ => {},
+        }
+        return Json.Object(members)
+    }
+
+    fn read_either(self, left: usize, right: usize, side: Side, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
+        if try rd.bool() {
+            return try self.read(left, mut rd, c, r)
+        }
+        let v = try self.read(right, mut rd, c, r)
+        // A part of a profile stays one, though it has an ID and a name as a whole one has.
+        match side {
+            Side.Profile => {
+                match v {
+                    Json.Object(members) => {
+                        var marked = members.copy()
+                        marked.push(Member { key: partial_key(), value: truth(true) })
+                        return Json.Object(marked)
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+        return v
+    }
+
+    fn read_dispatch(self, key: usize, name: String, kinds: List<(String, usize)>, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
+        let kind = json_text(try self.read(key, mut rd, c, r))
+        for (each, of) in kinds {
+            if each == kind {
+                var members = List<Member>()
+                members.push(Member { key: name.copy(), value: Json.Str(kind.copy()) })
+                match try self.read(of, mut rd, c, r) {
+                    Json.Object(more) => {
+                        for m in more {
+                            members.push(Member { key: m.key.copy(), value: m.value.copy() })
+                        }
+                    },
+                    _ => {},
+                }
+                return Json.Object(members)
+            }
+        }
+        fail DecodeError { message: "Calcite reads the stream of {kind} not yet" }
+    }
+
+    fn read_typed(self, kind: usize, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
+        let id = try self.read(kind, mut rd, c, r)
+        let data = try read_compound(mut rd)
+        var members = List<Member>()
+        members.push(Member { key: String("id"), value: id })
+        match data {
+            Tag.Compound(m) => {
+                for (k, v) in m {
+                    if k != "id" {
+                        members.push(Member { key: k.copy(), value: v.to_typed_json() })
+                    }
+                }
+            },
+            _ => {},
+        }
+        return Json.Object(members)
+    }
+
+    fn read_slots(self, of: usize, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
+        let n = try list_count(mut rd, 256, Made.Array)
+        var items = List<Json>()
+        for slot in 0..n {
+            if try rd.bool() {
+                let v = try self.read(of, mut rd, c, r)
+                var members = List<Member>()
+                members.push(Member { key: String("slot"), value: number(i32.wrap(slot)) })
+                members.push(Member { key: String("item"), value: v })
+                items.push(Json.Object(members))
+            }
+        }
+        // Vanilla keeps the empty slots after the last filled one, which the slots don't say, so
+        // the last says how many there were, where its codec doesn't read it.
+        let last = items.len()
+        if last > 0 {
+            let filled = usize.wrap(i64.parse(json_number(member_of(items[last - 1], String("slot")))) ?? 0)
+            if filled + 1 < n {
+                var marked = match items[last - 1] {
+                    Json.Object(members) => members.copy(),
+                    _ => List<Member>(),
+                }
+                marked.push(Member { key: slots_key(), value: number(i32.wrap(n)) })
+                items[last - 1] = Json.Object(marked)
+            }
+        }
+        return Json.Array(items)
+    }
+
+    fn read_template(self, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
+        let id = try rd.varint()
+        let item = entry_of(r, String("minecraft:item"), id) else fail no_value(id)
+        let count = try rd.varint()
+        let patch = try self.read_patch(mut rd, c, r)
+        if count == 0 or item == "minecraft:air" {
+            fail DecodeError { message: String("java.lang.IllegalStateException: Item must be non-empty") }
+        }
+        var members = List<Member>()
+        members.push(Member { key: String("id"), value: Json.Str(item) })
+        members.push(Member { key: String("count"), value: number(count) })
+        if not patch.is_empty() {
+            members.push(Member { key: String("components"), value: Json.Object(patch) })
+        }
+        return Json.Object(members)
+    }
+
+    fn read_exact(self, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
+        let n = try list_count(mut rd, MAX, Made.Array)
+        var members = List<Member>()
+        for _ in 0..n {
+            let type_id = try rd.varint()
+            let name = entry_of(r, String("minecraft:data_component_type"), type_id) else fail no_value(type_id)
+            let v = try self.read_component(name, mut rd, c, r)
+            put_member(mut members, name, v)
+        }
+        return Json.Object(members)
     }
 
     /// Reads a patch as `DataComponentPatch.STREAM_CODEC` does: how many types it sets and takes
@@ -1617,6 +1573,7 @@ impl Streams {
                     fail DecodeError { message: "java.lang.IndexOutOfBoundsException: length: {size} is out of the {rd.left()} bytes left" }
                 }
                 var slice = Reader.new(try rd.bytes(usize.wrap(size)))
+                slice.nested = rd.nested
                 try self.read_component(name, mut slice, c, r)
             } else {
                 try self.read_component(name, mut rd, c, r)
@@ -1646,9 +1603,14 @@ impl Streams {
         return self.types.get(name)
     }
 
+    /// Reads the value of the component `name`. Items within items come back here, so this is
+    /// where a client's packet is kept from nesting until the stack overflows (D2523).
     pub fn read_component(self, name: String, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
         if let at = self.types.get(name.copy()) {
-            return try self.read(at, mut rd, c, r)
+            try go_deeper(mut rd)
+            let value = try self.read(at, mut rd, c, r)
+            rd.nested -= 1
+            return value
         }
         if let ext = r.item_extensions {
             if let part = ext.value.components.find(name.copy()) {
@@ -2355,6 +2317,104 @@ pub fn filter_wire(value: mut Tag, part: WirePart, r: Registries) -> bool {
         }
     }
     return changed
+}
+
+fn read_decoded(name: String, trusted: bool, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
+    let tag = try read_nbt_tag(mut rd, if trusted { Accounter.unlimited() } else { Accounter.with_quota(DEFAULT_QUOTA) })
+    let codec = c.find(name.copy()) else fail DecodeError { message: "Calcite reads the stream of {name} not yet" }
+    var refs = Refs.new()
+    var got = c.read(codec, tag.to_typed_json(), r, mut refs)
+    if let e = got.error.take() {
+        fail DecodeError { message: "io.netty.handler.codec.DecoderException: Failed to decode: {e} {tag.to_snbt()}" }
+    }
+    return (got.value.take() ?? Tag.End).to_typed_json()
+}
+
+fn read_pos(rd: mut Reader) -> Json ! DecodeError {
+    let l = try rd.i64()
+    let p: List<i32> = [i32.wrap(l >> 38), i32.wrap((l << 52) >> 52), i32.wrap((l << 26) >> 38)]
+    return Tag.IntArray(p).to_typed_json()
+}
+
+fn read_name(list: List<String>, bound: Bound, rd: mut Reader) -> Json ! DecodeError {
+    let i = try rd.varint()
+    let n = i32.wrap(list.len())
+    var k = i
+    if i < 0 or i >= n {
+        k = match bound {
+            Bound.Zero => 0,
+            Bound.Clamp => if i < 0 { 0 } else { n - 1 },
+            Bound.Wrap => ((i % n) + n) % n,
+        }
+    }
+    return Json.Str(list[usize.wrap(k)].copy())
+}
+
+fn read_sparse(ids: List<(i32, String)>, rd: mut Reader) -> Json ! DecodeError {
+    let i = try rd.varint()
+    var fallback = String()
+    var first = true
+    for (id, name) in ids {
+        if first {
+            fallback = name.copy()
+            first = false
+        }
+        if id == i {
+            return Json.Str(name.copy())
+        }
+    }
+    return Json.Str(fallback)
+}
+
+fn read_entry(registry: String, rd: mut Reader, r: Registries) -> Json ! DecodeError {
+    let id = try rd.varint()
+    let name = entry_of(r, registry.copy(), id) else fail no_value(id)
+    return Json.Str(name)
+}
+
+fn read_holder_set(registry: String, rd: mut Reader, r: Registries) -> Json ! DecodeError {
+    let n = i64(try rd.varint()) - 1
+    if n < -1 {
+        fail DecodeError { message: "java.lang.IllegalArgumentException: Illegal Capacity: {n}" }
+    }
+    if n == -1 {
+        let tag = try read_id(mut rd)
+        if not has_tag(r, registry.copy(), tag.copy()) {
+            fail DecodeError { message: String("java.util.NoSuchElementException: No value present") }
+        }
+        return Json.Str("#{tag.to_string()}")
+    }
+    var items = List<Json>()
+    var i: i64 = 0
+    while i < n {
+        let id = try rd.varint()
+        let name = entry_of(r, registry.copy(), id) else fail no_value(id)
+        items.push(Json.Str(name))
+        i += 1
+    }
+    return Json.Array(items)
+}
+
+fn read_partial(rd: mut Reader, r: Registries) -> Json ! DecodeError {
+    let n = try list_count(mut rd, 64, Made.Array)
+    var members = List<Member>()
+    for _ in 0..n {
+        let test = try rd.bool()
+        let id = try rd.varint()
+        let registry = if test { String("minecraft:data_component_predicate_type") } else { String("minecraft:data_component_type") }
+        let name = entry_of(r, registry, id) else fail no_value(id)
+        let v = (try read_nbt_tag(mut rd, Accounter.with_quota(DEFAULT_QUOTA))).to_typed_json()
+        put_member(mut members, name, v)
+    }
+    return Json.Object(members)
+}
+
+// One level further into what an item off the network nests, or a failure past the most (D2523).
+fn go_deeper(rd: mut Reader) ! DecodeError {
+    if rd.nested == MOST_NESTED {
+        fail DecodeError { message: "an item nests deeper than {MOST_NESTED}" }
+    }
+    rd.nested += 1
 }
 
 // What `IdMap.byIdOrThrow` throws for an ID that isn't there.

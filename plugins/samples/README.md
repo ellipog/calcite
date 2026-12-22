@@ -31,6 +31,12 @@ Zombie heart adds an edible red-dye item to the drops of zombies killed by playe
 
 Supply drops places loot chests near online players and removes expired chests that no one opened. Build from `supplydrop/` with `calx build --plugin supplydrop.calx` or `calx build --target wasm32 supplydrop.calx`. [Package the build](../../docs/plugins/packaging.md) with [`supplydrop.toml`](supplydrop/supplydrop.toml) as `plugin.toml`. Include the supplied `data/` directory in a native bundle, or copy it to `plugins/supplydrop/data/` for either runtime. With `require-trusted-plugins=true`, a bundle's own `data/` loads only if the plugin is in `trusted-plugins`. Set `every` and `lifetime` in ticks, `min_players`, `radius` in blocks, and `loot` in `plugins/supplydrop/config.toml`. A drop tries the player's column if its chosen column is unavailable. An expired crate waits until a player is in a region that can edit it.
 
+## Pack links
+
+Pack links publishes resource packs and gives players links to them. `/pack` lists the packs, and a click on one downloads it in the browser. The command uses `packlink.use`.
+
+Build [`packlink.calx`](packlink/packlink.calx) from `packlink/` with `calx build --plugin packlink.calx` or `calx build --target wasm32 packlink.calx`. Install the binary beside [`packlink.toml`](packlink/packlink.toml). Put finished zips, or folders with a `pack.mcmeta`, in `plugins/packlink/files/`, and name them in `plugins/packlink/config.toml`, for example `packs = ["blocks.zip", "sounds"]`. Players download from the game's own port. See [Resource packs](../../docs/plugins/resource-packs.md).
+
 ## Modded client showcase
 
 Build [`modded_showcase.calx`](modded_showcase/modded_showcase.calx) from `modded_showcase/` with `calx build --plugin modded_showcase.calx` or `calx build --target wasm32 modded_showcase.calx`. Install the binary beside [`modded_showcase.toml`](modded_showcase/modded_showcase.toml). It needs grants for `registries` and `modded_clients`, under `[plugins.modded_showcase]` in `plugins/capabilities.toml`.

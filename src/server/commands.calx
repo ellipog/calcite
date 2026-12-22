@@ -10,7 +10,7 @@ module server.commands
 
 import chat.component.{ClickEvent, Component}
 import command.coordinates.{Coordinates}
-import command.dispatcher.{BlockInput, BlockTest, Context, Holder, ItemInput, Kind, Message, NOWHERE, Node, Parse, PluginRun, ResourceNames, Tree, Value, finish, parse as dispatch, signable}
+import command.dispatcher.{BlockInput, BlockTest, Context, Holder, ItemInput, Kind, Message, NOWHERE, Node, Parse, PluginRun, ResourceNames, Tree, Value, finish, parse as dispatch, parse_collecting, signable}
 import command.item_test.{ItemTest}
 import command.selector.{Doubles, Ints, Selector}
 import java.uuid.{Uuid}
@@ -20,6 +20,7 @@ import nbt.tag.{Tag}
 import protocol.play.{ClientboundCommands, CommandNode, CustomSuggestion, NodeKind}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
+import registry.validation.{LootGiven}
 import resources.identifier.{Identifier}
 import server.pregen.{Pattern, Shape}
 import storage.level.{MINECART_IMPROVEMENTS}
@@ -1030,6 +1031,8 @@ pub struct Failure {
     /// Whether it stands for an exception that isn't a `CommandSyntaxException`, which nothing
     /// that runs commands catches, so it stops the command queue (CAL-750).
     pub thrown: bool = false
+    /// What's logged as the command is read, a loot argument's problems (CAL-2686).
+    pub logged: String? = none
 }
 
 impl Failure {
@@ -1041,7 +1044,7 @@ impl Failure {
     /// A reader's syntax error, as a failure.
     pub fn of(e: own SyntaxError) -> Failure {
         let cursor = if e.cursor == NOWHERE { -1 } else { i32.wrap(e.cursor) }
-        return Failure { message: e.message, input: e.input, cursor: cursor }
+        return Failure { message: e.message, input: e.input, cursor: cursor, logged: e.logged }
     }
 }
 
@@ -1330,7 +1333,17 @@ pub fn parse(input: String, level: i32, types: Registry) -> Parsed ! Failure {
 /// commands it may not use aren't there for it. One that reads but has nothing here to run it is
 /// `Unrun`.
 pub fn parse_in(t: Tree, input: String, level: i32, types: Registry) -> Parsed ! Failure {
-    let p = dispatch(t, input.copy(), level, types)
+    return try parsed_of(t, dispatch(t, input.copy(), level, types))
+}
+
+/// `parse_in` of a function's command, whose loot arguments aren't checked as they're read but
+/// put in `given`, to be checked once it's read (CAL-2686).
+pub fn parse_line(t: Tree, input: String, level: i32, types: Registry, given: mut List<LootGiven>) -> Parsed ! Failure {
+    return try parsed_of(t, parse_collecting(t, input, level, types, mut given))
+}
+
+// What a parse gives to run, or why there's nothing.
+fn parsed_of(t: Tree, p: Parse) -> Parsed ! Failure {
     let c = match finish(p) {
         ok(c) => c,
         err(e) => fail Failure.of(e),
@@ -1339,7 +1352,7 @@ pub fn parse_in(t: Tree, input: String, level: i32, types: Registry) -> Parsed !
     if first == "execute" or (first == "return" and p.contexts.len() > 1) {
         return execute_of(t, p)
     }
-    return command_of(t, c, p.reader.text)
+    return command_of(t, c, p.reader.text.value)
 }
 
 // The names of the nodes a context read, from the node it started at where that isn't the root,
@@ -1383,7 +1396,7 @@ fn execute_of(t: Tree, p: Parse) -> Parsed {
         }
         return Parsed.Unrun(join(words))
     }
-    let run = command_of(t, p.contexts[n - 1], p.reader.text)
+    let run = command_of(t, p.contexts[n - 1], p.reader.text.value)
     if let Parsed.Unrun(path) = run {
         return Parsed.Unrun(path.copy())
     }
@@ -2647,9 +2660,10 @@ fn slots_of(v: Value?) -> SlotsGiven? {
 }
 
 /// The names of the message arguments `input` has, read as `parse_in` reads it, each with what
-/// was written for it, which a client signs, `SignableCommand.of`.
+/// was written for it, which a client signs, `SignableCommand.of`. Its loot arguments aren't
+/// checked here, as they are as it's read to run.
 pub fn signable_in(t: Tree, input: String, level: i32, types: Registry) -> List<(String, String)> {
-    return signable(t, dispatch(t, input, level, types))
+    return signable(t, dispatch(t, input, level, types, true))
 }
 
 // Words joined by spaces.
@@ -3268,16 +3282,27 @@ fn usage_text(n: Node) -> String {
     }
 }
 
+/// What `help_node` finds: the node, and what's logged as the command's read.
+pub struct HelpNode {
+    pub node: usize?
+    pub logged: List<String>
+}
+
 /// The node a parse of `input` for `help <command>` ends at, the last it read, or none where it
-/// read nothing.
-pub fn help_node(t: Tree, input: String, level: i32, types: Registry) -> usize? {
+/// read nothing; and what's wrong with a loot argument in it, which the parse logs (CAL-2686).
+pub fn help_node(t: Tree, input: String, level: i32, types: Registry) -> HelpNode {
     let p = dispatch(t, input, level, types)
-    var last: usize? = none
+    var out = HelpNode { node: none, logged: List<String>() }
     // The first context's, as `getContext().getNodes()` gives them.
     for n in p.contexts[0].nodes {
-        last = some(n.node)
+        out.node = some(n.node)
     }
-    return last
+    for (_, e) in p.errors {
+        if let line = e.logged {
+            out.logged.push(line.copy())
+        }
+    }
+    return out
 }
 
 /// The text vanilla shows under a failure's message, as `Commands.finishParsing` makes it: in

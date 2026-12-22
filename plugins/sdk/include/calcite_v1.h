@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 8u
-#define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 368u
+#define CALCITE_V1_ABI_MINOR 16u
+#define CALCITE_V1_ABI_VERSION 0x10010u
+#define CALCITE_V1_FN_COUNT 393u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -120,8 +120,9 @@ extern "C" {
 #define CALCITE_V1_FEATURE_SERVICES 9u
 #define CALCITE_V1_FEATURE_PLUGIN_EVENTS 10u
 #define CALCITE_V1_FEATURE_MANAGEMENT_RPC 11u
-#define CALCITE_V1_FEATURE_LIVE 12u
-#define CALCITE_V1_FEATURE_FEATURE_TYPES 13u
+#define CALCITE_V1_FEATURE_RESOURCE_PACKS 12u
+#define CALCITE_V1_FEATURE_LIVE 13u
+#define CALCITE_V1_FEATURE_FEATURE_TYPES 14u
 
 #define CALCITE_V1_CAP_EVENTS 0u
 #define CALCITE_V1_CAP_COMMANDS 1u
@@ -149,7 +150,9 @@ extern "C" {
 #define CALCITE_V1_CAP_ACTION_AUDIT 23u
 #define CALCITE_V1_CAP_UDP_LISTEN 24u
 #define CALCITE_V1_CAP_MINE_FROM_ORIGIN 25u
-#define CALCITE_V1_CAP_LIVE 26u
+#define CALCITE_V1_CAP_MINING_OBSERVER 26u
+#define CALCITE_V1_CAP_VISIBILITY_CONTROL 27u
+#define CALCITE_V1_CAP_LIVE 28u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -274,6 +277,10 @@ extern "C" {
 #define CALCITE_V1_FILE_OP_DELETE 3u
 #define CALCITE_V1_FILE_OP_LIST 4u
 #define CALCITE_V1_FILE_OP_ENTRIES 5u
+#define CALCITE_V1_PACK_SOURCE_FILE 0u
+#define CALCITE_V1_PACK_SOURCE_FOLDER 1u
+#define CALCITE_V1_PACK_SOURCE_ZIP 2u
+#define CALCITE_V1_PACK_SOURCE_ENTRIES 3u
 #define CALCITE_V1_SOCKET_KIND_TCP 0u
 #define CALCITE_V1_SOCKET_KIND_UDP 1u
 #define CALCITE_V1_SOCKET_KIND_WEBSOCKET 2u
@@ -497,6 +504,8 @@ extern "C" {
 #define CALCITE_V1_VIRTUAL_MENU_PHASE_CLICK 1u
 #define CALCITE_V1_VIRTUAL_MENU_PHASE_CLOSED 2u
 #define CALCITE_V1_VIRTUAL_MENU_PHASE_REJECTED 3u
+#define CALCITE_V1_VISIBILITY_PROFILE_ORDINARY 0u
+#define CALCITE_V1_VISIBILITY_PROFILE_STRICT_RAYS 1u
 #define CALCITE_V1_SOUND_SOURCE_MASTER 0u
 #define CALCITE_V1_SOUND_SOURCE_MUSIC 1u
 #define CALCITE_V1_SOUND_SOURCE_RECORDS 2u
@@ -674,6 +683,13 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_EFFECT_REMOVED 70u
 #define CALCITE_V1_EVENT_PLAYER_ITEM_WEAR 71u
 #define CALCITE_V1_EVENT_PLAYER_EQUIPMENT_CHANGED 72u
+#define CALCITE_V1_EVENT_PLAYER_ACTION 73u
+#define CALCITE_V1_EVENT_BLOCK_PLACED 74u
+#define CALCITE_V1_EVENT_PISTON_COMMITTED 75u
+#define CALCITE_V1_EVENT_PLAYER_ATTACK_ENTITY 76u
+#define CALCITE_V1_EVENT_PLAYER_BOXES_CHANGED 77u
+#define CALCITE_V1_EVENT_PLAYER_EXPERIENCE_GAIN 78u
+#define CALCITE_V1_EVENT_PLAYER_LEVEL_CHANGE 79u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1994,6 +2010,31 @@ typedef struct CalciteHostV1 {
     int32_t (*player_item_lore)(void* host, uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
     int32_t (*player_equipment_effects)(void* host, uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
     int32_t (*storage_current_handle)(void* host, uint64_t ctx, uint64_t* out);
+    int32_t (*resource_pack_publish)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t source, const uint8_t* data_ptr, size_t data_len, const uint8_t* file_name_ptr, size_t file_name_len, uint32_t callback, uint64_t* out);
+    int32_t (*resource_pack_withdraw)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*resource_pack_list)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*resource_pack_url)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_mining_views)(void* host, uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*mining_visibility_settings)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*mining_visibility_stats)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_visibility_profile)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_visibility_profile)(void* host, uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
+    int32_t (*world_changes_watch)(void* host, uint64_t ctx, uint64_t world, uint32_t kinds);
+    int32_t (*world_changes_read)(void* host, uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_guards_set)(void* host, uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
+    int32_t (*world_edit)(void* host, uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
+    int32_t (*world_edit_read)(void* host, uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_edit_end)(void* host, uint64_t ctx, uint64_t world, int64_t edit);
+    int32_t (*world_copy)(void* host, uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
+    int32_t (*player_set_time)(void* host, uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
+    int32_t (*player_set_weather)(void* host, uint64_t ctx, uint64_t player, int32_t weather);
+    int32_t (*connection_server_steers)(void* host, uint64_t ctx, uint64_t connection, uint32_t on);
+    int32_t (*connection_clicks_by_item)(void* host, uint64_t ctx, uint64_t connection, uint32_t on);
+    int32_t (*connection_use_once)(void* host, uint64_t ctx, uint64_t connection, uint32_t on);
+    int32_t (*player_teleport_cost_points)(void* host, uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t points);
+    int32_t (*player_give_levels)(void* host, uint64_t ctx, uint64_t player, int32_t levels);
+    int32_t (*player_set_experience)(void* host, uint64_t ctx, uint64_t player, const uint8_t* experience_ptr, size_t experience_len);
+    int32_t (*player_show_experience)(void* host, uint64_t ctx, uint64_t player, int32_t level, float progress);
     int32_t (*live_event)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_block_get)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
     int32_t (*live_blocks_read)(void* host, uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -2329,8 +2370,9 @@ CALCITE_V1_IMPORT("block_get") int32_t calcite_v1_block_get(uint64_t ctx, uint64
  * for another world or a position outside the calling region, `bad_argument` for a position above
  * or below the world, a state that isn't one or an unknown flag, `not_found` where its chunk isn't
  * fully loaded, `budget_exceeded` past 32,768 blocks in one call, its services' included, and
- * `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. (ID
- * 59)
+ * `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call.
+ * Where another plugin's box refuses the change (`world_guards_set`), the block stays as it is.
+ * (ID 59)
  */
 CALCITE_V1_IMPORT("block_set") int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
 /* Every block state in a box, in one call, each block as `block_get` reads it. A box holds at most
@@ -2442,8 +2484,7 @@ CALCITE_V1_IMPORT("permission_register") int32_t calcite_v1_permission_register(
  */
 CALCITE_V1_IMPORT("permission_check") int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);
 /* Reads a stored record. The host owns the bytes, so they move with their owner across regions and
- * survive reloads. An entity's records don't work yet: every entity key returns `stale_handle`.
- * (ID 85)
+ * survive reloads. (ID 85)
  */
 CALCITE_V1_IMPORT("data_read") int32_t calcite_v1_data_read(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
 /* Writes a stored record, saved with the world's autosave and journaled in the rescue journal. (ID
@@ -2464,9 +2505,10 @@ CALCITE_V1_IMPORT("config_write_default") int32_t calcite_v1_config_write_defaul
 CALCITE_V1_IMPORT("task_schedule") int32_t calcite_v1_task_schedule(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 /* Cancels a task. (ID 91) */
 CALCITE_V1_IMPORT("task_cancel") int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);
-/* Sends a message to one of the plugin's own instances, delivered at the barrier. From a net call,
- * it goes out once the call returns successfully, so a payload handler can hand work to the region
- * holding its player. (ID 92)
+/* Sends a message to one of the plugin's own instances, delivered at the barrier. Success means
+ * the message was accepted, not that it arrived: its target can still go before then. From a net
+ * call, it goes out once the call returns successfully, so a payload handler can hand work to the
+ * region holding its player. (ID 92)
  */
 CALCITE_V1_IMPORT("message_send") int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len, uint32_t flags);
 /* Sends a message to another plugin's global instance, delivered at the barrier. (ID 93) */
@@ -3220,362 +3262,557 @@ CALCITE_V1_IMPORT("player_equipment_effects") int32_t calcite_v1_player_equipmen
  * can use it instead of keeping the handle between calls. (ID 248)
  */
 CALCITE_V1_IMPORT("storage_current_handle") int32_t calcite_v1_storage_current_handle(uint64_t ctx, uint64_t* out);
+/* Publishes a resource pack for players to download, off the tick. Calcite reads or zips it,
+ * checks that it is a zip with a `pack.mcmeta` at its root, hashes it and keeps its own copy, so
+ * later changes to the plugin's files don't change what is served. The pack is up when the
+ * callback runs, and stays up until it is withdrawn, replaced or the plugin unloads. A live reload
+ * and a hot restart keep it; publish it again after an ordinary start. Publishing the same name
+ * again replaces the pack once the new one is ready, and leaves the old one up if it fails. No
+ * player is offered the pack: give them the address from `resource_pack_url`. A pack can be 64
+ * MiB, and a plugin can have 128 packs of 512 MiB together. Returns `denied` for a path outside
+ * the folder or with 256 operations in flight. (ID 249)
+ */
+CALCITE_V1_IMPORT("resource_pack_publish") int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t source, const uint8_t* data_ptr, size_t data_len, const uint8_t* file_name_ptr, size_t file_name_len, uint32_t callback, uint64_t* out);
+/* Takes back one of this plugin's published packs, or all of them. From the region scope it takes
+ * effect at the end of the tick. A download that has started finishes; a new request gets 404.
+ * Players who have loaded the pack keep it. A name with no pack is no error. (ID 250)
+ */
+CALCITE_V1_IMPORT("resource_pack_withdraw") int32_t calcite_v1_resource_pack_withdraw(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+/* Lists this plugin's published packs by name. (ID 251) */
+CALCITE_V1_IMPORT("resource_pack_list") int32_t calcite_v1_resource_pack_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* The address a player downloads one of this plugin's packs from. It is `plugin-resource-pack-url`
+ * followed by `<sha1>.zip` when the operator has set that. Otherwise it is
+ * `http://<host>:<port>/<sha1>.zip`, with the host and port that player's client connected to, and
+ * the game port answers it. Returns `not_found` for a name with no pack. Returns `denied` without
+ * the setting when the address can't be known: behind Velocity forwarding, or when the client sent
+ * a host that isn't a plain name or IP address. (ID 252)
+ */
+CALCITE_V1_IMPORT("resource_pack_url") int32_t calcite_v1_resource_pack_url(uint64_t ctx, uint64_t connection, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Read up to 32 recent mining observations for one online player in this region. Packet evidence
+ * describes a queued presentation, without confirming receipt, vision or intent. Unsupported or
+ * missing observations remain unknown. (ID 253)
+ */
+CALCITE_V1_IMPORT("player_mining_views") int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
+/* Read the active ore visibility settings without revealing world seeds or decoy keys. (ID 254) */
+CALCITE_V1_IMPORT("mining_visibility_settings") int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Read aggregate ore visibility counters, without player identities or positions. (ID 255) */
+CALCITE_V1_IMPORT("mining_visibility_stats") int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Read the current visibility lease and supported restrictions for one player in this region. (ID
+ * 256)
+ */
+CALCITE_V1_IMPORT("player_visibility_profile") int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Queue a temporary stricter profile using the revision returned by player_visibility_profile.
+ * Only the owning plugin can renew or clear its lease. The operator's world settings remain the
+ * minimum. Read back the next frame to confirm. (ID 257)
+ */
+CALCITE_V1_IMPORT("player_set_visibility_profile") int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
+/* Sets what this plugin watches of a world's changes. While any plugin watches, the server keeps
+ * every change of a block, and where asked of what containers and other block entities hold and of
+ * what becomes of each dropped item, whatever made it, in the order it happened. It starts with
+ * the next tick, replaces what the plugin watched there before, goes on through a reload, and ends
+ * when the plugin unloads or is disabled. Read the changes with `world_changes_read`. (ID 258)
+ */
+CALCITE_V1_IMPORT("world_changes_watch") int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t kinds);
+/* Reads a page of the changes kept for a watched world, oldest first, without using them up for
+ * another plugin. Asking for changes from a number on says this plugin is done with those before
+ * it, which the server forgets once every plugin watching the world is. It keeps at most 262,144
+ * changes or 32 MiB of data and drops the oldest past that, which the page counts as missed.
+ * Returns `not_found` for a world this plugin doesn't watch yet and `wrong_phase` in a call that
+ * can't read the world. (ID 259)
+ */
+CALCITE_V1_IMPORT("world_changes_read") int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
+/* Replaces the boxes of a world this plugin guards. The server refuses what a box denies by
+ * itself, without calling the plugin, on every thread that ticks the world, and goes on doing so
+ * if the plugin is disabled by a fault or its budget. The boxes hold from the next tick until
+ * they're replaced or the plugin unloads. A reload keeps them, and so does a restart: they're
+ * saved with the world and hold before its first tick. Those of a plugin that isn't there wait for
+ * it. Among a plugin's boxes the highest priority that says anything of a cause decides, and a
+ * refusal wins a tie; no plugin's box can allow what another's refuses. The causes a box may name
+ * are 2 what another plugin changes, 3 what a command changes, 4 TNT, 5 creepers, 6 fireballs, 7
+ * the wither, 8 other explosions, 9 fire spreading, 10 fire burning blocks away, 11 lava lighting
+ * fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17
+ * falling blocks, 18 dispensers, 20 mobs, 21 growth, by bone meal too, 22 grass, mushrooms and
+ * sculk spreading, 23 leaves, coral, grass and nylium dying, 24 snow and ice forming, 25 snow and
+ * ice melting, 26 farmland drying and 27 copper weathering. Four more aren't changes of a block:
+ * 32 a player hurting another where either is in the box, 33 mobs spawning by themselves or from a
+ * spawner, 34 a player being hurt at all, and 35 item frames, paintings, armor stands, vehicles
+ * and end crystals being hurt by a projectile, a mob or an explosion. The rest are what players
+ * do, which a box refuses all but its members: 36 breaking blocks, hanging entities, stands and
+ * vehicles, 37 placing or altering them, 38 using doors, buttons, levers, beds and workstations,
+ * 39 opening what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41
+ * hurting animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure
+ * plates and tripwires, 45 going into the box and 46 out of it, on foot, riding, through a portal
+ * or moved by another plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or
+ * chorus fruit from there or to there. So is 53, arriving in the box by a command's teleport,
+ * joining or respawning. Someone who would join or respawn there goes to the world's spawn, even
+ * if a box refuses that too. Members are spared 2 and 3 as well, and no plugin's box stops that
+ * plugin. The last are 50 a player hurt by a fall, 51 a player hurt by a mob, 52 monsters spawning
+ * where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these for
+ * members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than
+ * players, and changing their data and items. An explosion a box refuses also leaves the item
+ * frames, paintings, stands, vehicles and dropped items in it. Returns `bad_argument` for a
+ * malformed box or any other cause. (ID 260)
+ */
+CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
+/* Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with
+ * the next tick, changes the blocks in the order given, at most `rate` in a tick, loads the chunks
+ * it needs as it reaches them, and goes on if the plugin unloads. Blocks it replaces drop nothing,
+ * whatever they hold. A block that isn't the expected one, or that another plugin's box refuses,
+ * is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with
+ * `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit
+ * still running when the server stops isn't finished later, and one whose undo rows find no more
+ * room stops there. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows
+ * held in the world, and `bad_argument` for malformed rows, an unknown block state or a height
+ * outside the world. (ID 261)
+ */
+CALCITE_V1_IMPORT("world_edit") int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
+/* How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the
+ * last block changed first, or for a `world_copy` what it copied. Give those rows to `world_edit`
+ * to undo it; each expects the block the edit left, so what changed since stays. An ended edit is
+ * kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's queued. (ID
+ * 262)
+ */
+CALCITE_V1_IMPORT("world_edit_read") int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
+/* Stops one of this plugin's edits where it is as the next tick starts, keeping the rows that undo
+ * what it did, or forgets one that has ended. (ID 263)
+ */
+CALCITE_V1_IMPORT("world_edit_end") int32_t calcite_v1_world_edit_end(uint64_t ctx, uint64_t world, int64_t edit);
+/* Queues a copy of a box anywhere in a world into rows `world_edit` takes. It starts with the next
+ * tick, reads at most `rate` blocks in a tick and loads the chunks it needs as it reaches them,
+ * one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the
+ * first copied first, and forget it with `world_edit_end`. What changes behind it while it runs
+ * isn't in it. Add the same offset to every row's place to paste them elsewhere. A copy that would
+ * hold more than 64 MiB with this plugin's edits stops there. Returns `budget_exceeded` for more
+ * than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round
+ * or outside the world. (ID 264)
+ */
+CALCITE_V1_IMPORT("world_copy") int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
+/* Shows one player their own time of day, on the default clock of whichever world they're in,
+ * after a successful call. Nothing changes for the server or anyone else. It lasts until it's set
+ * again, they leave, the server restarts or the plugin stops or reloads. Where two plugins set it,
+ * the last one counts. (ID 265)
+ */
+CALCITE_V1_IMPORT("player_set_time") int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
+/* Shows one player their own weather, in worlds that have weather, after a successful call.
+ * Nothing changes for the server or anyone else, and lightning still strikes where it does. It
+ * lasts as long as `player_set_time` does. (ID 266)
+ */
+CALCITE_V1_IMPORT("player_set_weather") int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
+/* Sets whether the server moves what the player on `connection` steers, for a translated client
+ * from before clients did that themselves. While on, a horse, camel, pig, strider, nautilus, happy
+ * ghast, boat or raft they steer is moved by the keys of their last `player_input`, their look and
+ * their riding jumps, as a current client would have moved it. It is sent to them as to everyone
+ * who sees it, and their `move_vehicle` for it is ignored. Off until set, and kept until set again
+ * or the connection closes. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim
+ * the connection with `connection_translate`, `wrong_phase` outside play and on `closed`,
+ * `accepted` and auth-provider calls, and `stale_handle` for another connection. (ID 267)
+ */
+CALCITE_V1_IMPORT("connection_server_steers") int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);
+/* Sets whether a stack that a `container_click` on `connection` gives no components is compared by
+ * its item and count alone, for a translated client whose components can't be told of as the
+ * server's are. Calcite compares what a click says the client has with what the server has, and
+ * sends what differs. While on, `no components` means `not known` instead of `none`, so an
+ * enchanted or named stack isn't sent again after every click. A stack given any component, set or
+ * removed, is still compared in full. Clicks move the server's own stacks either way, and a stale
+ * state ID still sends everything. Off until set, and kept until set again or the connection
+ * closes. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection
+ * with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and
+ * auth-provider calls, and `stale_handle` for another connection. (ID 268)
+ */
+CALCITE_V1_IMPORT("connection_clicks_by_item") int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);
+/* Sets whether one click of a translated client uses one thing. A click is up to four uses, in
+ * this order: the main hand on the block or entity, the main hand by itself, the other hand on it,
+ * the other hand by itself. A client of the server's version stops at the first that's taken, or
+ * that fails on a block. An older one that's shown another block or item in the place of one it
+ * doesn't know works that out wrongly and goes on. While on, the later uses of a click that's over
+ * do nothing: their sequence is acknowledged, and the inventory and the clicked blocks are sent
+ * again. Where a use passes, the next has its turn. They count as the same click in the same tick
+ * or the next, with nothing between but swings, answers to keep-alives and pings, chunk batch
+ * receipts and, before a `use_item`, one `move_player_pos_rot` to where the player is, or to
+ * anywhere while they ride something, with its `client_tick_end`. A use a plugin cancelled doesn't
+ * count as taken. Off until set, and kept until set again or the connection closes. Returns
+ * `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with
+ * `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider
+ * calls, and `stale_handle` for another connection. (ID 269)
+ */
+CALCITE_V1_IMPORT("connection_use_once") int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32_t on);
+/* `player_teleport_cost` with a price in experience points, which are worth the same at every
+ * level. The player can spend the points up to their level and those in their bar, not the stored
+ * total. The points are taken only when the move succeeds. Zero uses `player_teleport`. (ID 270)
+ */
+CALCITE_V1_IMPORT("player_teleport_cost_points") int32_t calcite_v1_player_teleport_cost_points(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t points);
+/* Gives a living player in this region whole levels after a successful call, as `/xp add <player>
+ * <levels> levels` does. The bar keeps how full it is. (ID 271)
+ */
+CALCITE_V1_IMPORT("player_give_levels") int32_t calcite_v1_player_give_levels(uint64_t ctx, uint64_t player, int32_t levels);
+/* Replaces a living player's level, bar and stored total after a successful call and sends them to
+ * the client. What `player_experience` read earlier puts that experience back exactly. Plays no
+ * level-up sound. (ID 272)
+ */
+CALCITE_V1_IMPORT("player_set_experience") int32_t calcite_v1_player_set_experience(uint64_t ctx, uint64_t player, const uint8_t* experience_ptr, size_t experience_len);
+/* Shows a player another level and bar, such as a countdown, without changing their experience. It
+ * stays until their real experience is next sent, as when it changes or they respawn. Show what
+ * `player_experience` reads to put it back. (ID 273)
+ */
+CALCITE_V1_IMPORT("player_show_experience") int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t level, float progress);
 /* Takes the oldest callback the plugin's blocks are owed, which its own changes brought about: the
  * target as a little-endian `u64`, then the input. Gives 0 bytes when none waits. Those not taken
  * are called as the call ends. A rider that left one of the plugin's entities comes first, with 0
  * for the target, then the `LiveCall` `entity_dismount` as a little-endian `u32` and its input:
- * `live_entity_place` puts it elsewhere. (ID 249)
+ * `live_entity_place` puts it elsewhere. (ID 274)
  */
 CALCITE_V1_IMPORT("live_event") int32_t calcite_v1_live_event(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* The block state at a position. Gives `not_found` where its chunk isn't fully loaded, and air's
- * state above or below the world. (ID 250)
+ * state above or below the world. (ID 275)
  */
 CALCITE_V1_IMPORT("live_block_get") int32_t calcite_v1_live_block_get(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
 /* Every block state in a box of at most 4,096 blocks. Gives `not_found` where a chunk of it isn't
- * fully loaded. (ID 251)
+ * fully loaded. (ID 276)
  */
 CALCITE_V1_IMPORT("live_blocks_read") int32_t calcite_v1_live_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
 /* Sets the block state at a position as vanilla's `setBlock` does with `flags`. The callbacks it
- * brings about for the plugin's own blocks wait in `live_event`. (ID 252)
+ * brings about for the plugin's own blocks wait in `live_event`. (ID 277)
  */
 CALCITE_V1_IMPORT("live_block_set") int32_t calcite_v1_live_block_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t flags);
 /* Breaks the block at a position as vanilla's `destroyBlock` does, with its particles and sound.
- * (ID 253)
+ * (ID 278)
  */
 CALCITE_V1_IMPORT("live_block_break") int32_t calcite_v1_live_block_break(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t drop);
-/* Tells the blocks around a position, or clients, that it changed. (ID 254) */
+/* Tells the blocks around a position, or clients, that it changed. (ID 279) */
 CALCITE_V1_IMPORT("live_block_update") int32_t calcite_v1_live_block_update(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side, uint32_t source);
-/* A redstone signal at a position, 0 to 15. (ID 255) */
+/* A redstone signal at a position, 0 to 15. (ID 280) */
 CALCITE_V1_IMPORT("live_signal") int32_t calcite_v1_live_signal(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side);
 /* Sets the redstone signals a block of the plugin's gives from now on, in place of its state's,
- * until the block goes. Update the blocks around it afterwards. (ID 256)
+ * until the block goes. Update the blocks around it afterwards. (ID 281)
  */
 CALCITE_V1_IMPORT("live_signal_set") int32_t calcite_v1_live_signal_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t weak, uint32_t strong, int32_t analog);
 /* Schedules a tick for the block at a position, as `scheduleTick` does. One already waiting there
- * for that block stays as it is. (ID 257)
+ * for that block stays as it is. (ID 282)
  */
 CALCITE_V1_IMPORT("live_tick_schedule") int32_t calcite_v1_live_tick_schedule(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t delay, int32_t priority);
-/* The saved data of the block entity at a position. Gives `not_found` where there's none. (ID 258) */
+/* The saved data of the block entity at a position. Gives `not_found` where there's none. (ID 283) */
 CALCITE_V1_IMPORT("live_block_entity_read") int32_t calcite_v1_live_block_entity_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 /* Sets the data of the block entity at a position. Its type and place stay as they are. For a
  * block entity of the plugin's, `client` is what clients get, now and with the chunk; for any
- * other, vanilla decides. (ID 259)
+ * other, vanilla decides. (ID 284)
  */
 CALCITE_V1_IMPORT("live_block_entity_write") int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
 /* How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick. (ID
- * 260)
+ * 285)
  */
 CALCITE_V1_IMPORT("live_chunk_state") int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
-/* Every open world, the overworld first. (ID 261) */
+/* Every open world, the overworld first. (ID 286) */
 CALCITE_V1_IMPORT("live_worlds") int32_t calcite_v1_live_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-/* A world's time, weather and height. (ID 262) */
+/* A world's time, weather and height. (ID 287) */
 CALCITE_V1_IMPORT("live_world") int32_t calcite_v1_live_world(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
-/* The first block or fluid a line meets, as `Level.clip` does. (ID 263) */
+/* The first block or fluid a line meets, as `Level.clip` does. (ID 288) */
 CALCITE_V1_IMPORT("live_clip") int32_t calcite_v1_live_clip(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
 /* How far a box can move, as `Entity.collideBoundingBox` says: against blocks, the world border
- * and solid entities, without stepping up. (ID 264)
+ * and solid entities, without stepping up. (ID 289)
  */
 CALCITE_V1_IMPORT("live_collide") int32_t calcite_v1_live_collide(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* motion_ptr, size_t motion_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
-/* Sends a level event, `levelEvent`, to the players near a position. (ID 265) */
+/* Sends a level event, `levelEvent`, to the players near a position. (ID 290) */
 CALCITE_V1_IMPORT("live_level_event") int32_t calcite_v1_live_level_event(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t event, int32_t data, uint64_t except);
-/* Shows how far a block is broken, `destroyBlockProgress`. (ID 266) */
+/* Shows how far a block is broken, `destroyBlockProgress`. (ID 291) */
 CALCITE_V1_IMPORT("live_destroy_progress") int32_t calcite_v1_live_destroy_progress(uint64_t ctx, uint64_t world, int32_t breaker, int32_t x, int32_t y, int32_t z, int32_t progress);
-/* Plays a sound at a position for the players near it, as `Level.playSound` does. (ID 267) */
+/* Plays a sound at a position for the players near it, as `Level.playSound` does. (ID 292) */
 CALCITE_V1_IMPORT("live_sound") int32_t calcite_v1_live_sound(uint64_t ctx, uint64_t world, uint64_t sound, uint32_t source, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, uint64_t except);
-/* Shows particles, as `ServerLevel.sendParticles` does. (ID 268) */
+/* Shows particles, as `ServerLevel.sendParticles` does. (ID 293) */
 CALCITE_V1_IMPORT("live_particles") int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, float speed, int32_t count, uint32_t far, uint64_t only);
-/* Tells sculk sensors and other listeners of a game event. (ID 269) */
+/* Tells sculk sensors and other listeners of a game event. (ID 294) */
 CALCITE_V1_IMPORT("live_game_event") int32_t calcite_v1_live_game_event(uint64_t ctx, uint64_t world, const uint8_t* event_ptr, size_t event_len, const uint8_t* at_ptr, size_t at_len, uint64_t entity);
-/* Sets off an explosion, as `Level.explode` does. (ID 270) */
+/* Sets off an explosion, as `Level.explode` does. (ID 295) */
 CALCITE_V1_IMPORT("live_explode") int32_t calcite_v1_live_explode(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len);
-/* What a block drops, `Block.getDrops`, without breaking it. (ID 271) */
+/* What a block drops, `Block.getDrops`, without breaking it. (ID 296) */
 CALCITE_V1_IMPORT("live_drops") int32_t calcite_v1_live_drops(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
-/* Rolls a loot table. (ID 272) */
+/* Rolls a loot table. (ID 297) */
 CALCITE_V1_IMPORT("live_loot") int32_t calcite_v1_live_loot(uint64_t ctx, uint64_t world, const uint8_t* table_ptr, size_t table_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
-/* The light at a position. (ID 273) */
+/* The light at a position. (ID 298) */
 CALCITE_V1_IMPORT("live_light") int32_t calcite_v1_live_light(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t kind);
-/* The biome at a position. (ID 274) */
+/* The biome at a position. (ID 299) */
 CALCITE_V1_IMPORT("live_biome") int32_t calcite_v1_live_biome(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
-/* Whether a block state could stand at a position, `canSurvive`. (ID 275) */
+/* Whether a block state could stand at a position, `canSurvive`. (ID 300) */
 CALCITE_V1_IMPORT("live_survives") int32_t calcite_v1_live_survives(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state);
 /* The entities whose boxes touch a box, as `Level.getEntities` finds them, without spectators. An
  * ender dragon's parts come after the rest, with the `others`: `live_entity`, `live_entity_hurt`,
  * `live_entity_attacked` and `live_explode` take them, and to all other functions they're gone.
- * (ID 276)
+ * (ID 301)
  */
 CALCITE_V1_IMPORT("live_entities") int32_t calcite_v1_live_entities(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t what, uint8_t* out_ptr, size_t out_cap);
-/* An entity as it is now. Gives `not_found` once it's gone. (ID 277) */
+/* An entity as it is now. Gives `not_found` once it's gone. (ID 302) */
 CALCITE_V1_IMPORT("live_entity") int32_t calcite_v1_live_entity(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
-/* The entity with a UUID, a player's too. (ID 278) */
+/* The entity with a UUID, a player's too. (ID 303) */
 CALCITE_V1_IMPORT("live_entity_by_uuid") int32_t calcite_v1_live_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
 /* Adds an entity to a world at once, as `addFreshEntity` does. An entity type of the plugin's
- * needs no NBT. (ID 279)
+ * needs no NBT. (ID 304)
  */
 CALCITE_V1_IMPORT("live_entity_spawn") int32_t calcite_v1_live_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
-/* Drops a stack as an item entity. (ID 280) */
+/* Drops a stack as an item entity. (ID 305) */
 CALCITE_V1_IMPORT("live_item_spawn") int32_t calcite_v1_live_item_spawn(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* motion_ptr, size_t motion_len, const uint8_t* stack_ptr, size_t stack_len, int32_t delay, uint64_t* out);
-/* Takes an entity out of the world. (ID 281) */
+/* Takes an entity out of the world. (ID 306) */
 CALCITE_V1_IMPORT("live_entity_remove") int32_t calcite_v1_live_entity_remove(uint64_t ctx, uint64_t entity, uint32_t how);
-/* Moves an entity to a position without looking at what's in between. (ID 282) */
+/* Moves an entity to a position without looking at what's in between. (ID 307) */
 CALCITE_V1_IMPORT("live_entity_place") int32_t calcite_v1_live_entity_place(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, uint32_t how);
 /* Moves an entity by a distance, as `Entity.move` does: stopped by what it meets, with its block
- * and fall effects. (ID 283)
+ * and fall effects. (ID 308)
  */
 CALCITE_V1_IMPORT("live_entity_move") int32_t calcite_v1_live_entity_move(uint64_t ctx, uint64_t entity, uint32_t mover, const uint8_t* motion_ptr, size_t motion_len, uint8_t* out_ptr, size_t out_cap);
-/* Sets an entity's velocity. (ID 284) */
+/* Sets an entity's velocity. (ID 309) */
 CALCITE_V1_IMPORT("live_entity_motion") int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8_t* motion_ptr, size_t motion_len, uint32_t sync);
-/* Sets one number of an entity. (ID 285) */
+/* Sets one number of an entity. (ID 310) */
 CALCITE_V1_IMPORT("live_entity_set") int32_t calcite_v1_live_entity_set(uint64_t ctx, uint64_t entity, uint32_t what, double value);
-/* An entity's saved data, as `/data get entity` shows it. (ID 286) */
+/* An entity's saved data, as `/data get entity` shows it. (ID 311) */
 CALCITE_V1_IMPORT("live_entity_read") int32_t calcite_v1_live_entity_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
-/* Merges data into an entity's, as `/data merge entity` does. (ID 287) */
+/* Merges data into an entity's, as `/data merge entity` does. (ID 312) */
 CALCITE_V1_IMPORT("live_entity_write") int32_t calcite_v1_live_entity_write(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
 /* What the plugin keeps on an entity. For an entity of a type of its own that's what's at the top
  * level of the entity's NBT, from `/summon`, structures and saved chunks too, but for what every
- * entity saves and the values of its synced data. (ID 288)
+ * entity saves and the values of its synced data. (ID 313)
  */
 CALCITE_V1_IMPORT("live_entity_kept") int32_t calcite_v1_live_entity_kept(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 /* Keeps data of the plugin's own on an entity. It's saved with the entity: at the top level of its
  * NBT where it's of a type of the plugin's own, and under `calcite:` and the plugin's ID in its
  * custom data, `data`, otherwise. In an entity of its own, keys every entity saves go under `data`
  * too, and those named like its synced data are left out, as `live_entity_slot` sets them. (ID
- * 289)
+ * 314)
  */
 CALCITE_V1_IMPORT("live_entity_keep") int32_t calcite_v1_live_entity_keep(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
 /* What a client gets of an entity of the plugin's type as it starts to see it, after the entity's
  * own packets, from now on. It isn't saved. Players near a new entity see it as
- * `live_entity_spawn` adds it: send those, `live_watchers`, the payload yourself. (ID 290)
+ * `live_entity_spawn` adds it: send those, `live_watchers`, the payload yourself. (ID 315)
  */
 CALCITE_V1_IMPORT("live_entity_client") int32_t calcite_v1_live_entity_client(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
-/* Sets a synced data slot of an entity of the plugin's type. (ID 291) */
+/* Sets a synced data slot of an entity of the plugin's type. (ID 316) */
 CALCITE_V1_IMPORT("live_entity_slot") int32_t calcite_v1_live_entity_slot(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* value_ptr, size_t value_len);
-/* Hurts an entity, as `hurtServer` does. (ID 292) */
+/* Hurts an entity, as `hurtServer` does. (ID 317) */
 CALCITE_V1_IMPORT("live_entity_hurt") int32_t calcite_v1_live_entity_hurt(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, float amount, uint64_t source, uint64_t direct);
-/* Has an entity ride another, as `startRiding` does. (ID 293) */
+/* Has an entity ride another, as `startRiding` does. (ID 318) */
 CALCITE_V1_IMPORT("live_entity_ride") int32_t calcite_v1_live_entity_ride(uint64_t ctx, uint64_t entity, uint64_t vehicle, uint32_t force);
-/* The entities that ride one, in their order. (ID 294) */
+/* The entities that ride one, in their order. (ID 319) */
 CALCITE_V1_IMPORT("live_entity_riders") int32_t calcite_v1_live_entity_riders(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
-/* What an entity holds or wears, or the stack it is or shows. (ID 295) */
+/* What an entity holds or wears, or the stack it is or shows. (ID 320) */
 CALCITE_V1_IMPORT("live_entity_stack") int32_t calcite_v1_live_entity_stack(uint64_t ctx, uint64_t entity, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
 /* Sets what an entity holds or wears, or the stack it is or shows. Those who see it get it at
- * once. (ID 296)
+ * once. (ID 321)
  */
 CALCITE_V1_IMPORT("live_entity_stack_set") int32_t calcite_v1_live_entity_stack_set(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
-/* The players who see an entity. (ID 297) */
+/* The players who see an entity. (ID 322) */
 CALCITE_V1_IMPORT("live_watchers") int32_t calcite_v1_live_watchers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
-/* The players who see a chunk. (ID 298) */
+/* The players who see a chunk. (ID 323) */
 CALCITE_V1_IMPORT("live_chunk_watchers") int32_t calcite_v1_live_chunk_watchers(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
-/* A player as they are now. (ID 299) */
+/* A player as they are now. (ID 324) */
 CALCITE_V1_IMPORT("live_player") int32_t calcite_v1_live_player(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
-/* A stack in a player's inventory. (ID 300) */
+/* A stack in a player's inventory. (ID 325) */
 CALCITE_V1_IMPORT("live_player_stack") int32_t calcite_v1_live_player_stack(uint64_t ctx, uint64_t player, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
-/* Sets a stack in a player's inventory. (ID 301) */
+/* Sets a stack in a player's inventory. (ID 326) */
 CALCITE_V1_IMPORT("live_player_stack_set") int32_t calcite_v1_live_player_stack_set(uint64_t ctx, uint64_t player, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
-/* Puts a stack into a player's inventory, `Inventory.add`. (ID 302) */
+/* Puts a stack into a player's inventory, `Inventory.add`. (ID 327) */
 CALCITE_V1_IMPORT("live_player_give") int32_t calcite_v1_live_player_give(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
-/* Reads and sets how long a player can't use an item. (ID 303) */
+/* Reads and sets how long a player can't use an item. (ID 328) */
 CALCITE_V1_IMPORT("live_player_cooldown") int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t item, int32_t ticks);
-/* Gives a player an advancement's criterion. (ID 304) */
+/* Gives a player an advancement's criterion. (ID 329) */
 CALCITE_V1_IMPORT("live_player_grant") int32_t calcite_v1_live_player_grant(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
-/* Adds to a player's statistic. (ID 305) */
+/* Adds to a player's statistic. (ID 330) */
 CALCITE_V1_IMPORT("live_player_stat_add") int32_t calcite_v1_live_player_stat_add(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
 /* Has a player start or stop using what they hold, for as long as the item is used, or till the
- * plugin stops it where the item has no time of its own. (ID 306)
+ * plugin stops it where the item has no time of its own. (ID 331)
  */
 CALCITE_V1_IMPORT("live_player_using") int32_t calcite_v1_live_player_using(uint64_t ctx, uint64_t player, uint32_t hand, uint32_t on);
 /* Opens a menu of the plugin's for a player, closing the one they have open. `unsupported` where a
  * title is given and their client doesn't know the menu type. What the player does in it comes as
- * the live calls `menu_click`, `menu_button` and `menu_close`. (ID 307)
+ * the live calls `menu_click`, `menu_button` and `menu_close`. (ID 332)
  */
 CALCITE_V1_IMPORT("live_menu_open") int32_t calcite_v1_live_menu_open(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len);
 /* Says everything that's in the plugin's menu a player has open. The client is sent what it
- * doesn't have. (ID 308)
+ * doesn't have. (ID 333)
  */
 CALCITE_V1_IMPORT("live_menu_slots") int32_t calcite_v1_live_menu_slots(uint64_t ctx, uint64_t player, const uint8_t* stacks_ptr, size_t stacks_len, const uint8_t* carried_ptr, size_t carried_len);
-/* Sends one stack of the plugin's menu a player has open. (ID 309) */
+/* Sends one stack of the plugin's menu a player has open. (ID 334) */
 CALCITE_V1_IMPORT("live_menu_slot") int32_t calcite_v1_live_menu_slot(uint64_t ctx, uint64_t player, int32_t slot, const uint8_t* stack_ptr, size_t stack_len);
-/* Sends one of the numbers of the plugin's menu a player has open, `ContainerData`. (ID 310) */
+/* Sends one of the numbers of the plugin's menu a player has open, `ContainerData`. (ID 335) */
 CALCITE_V1_IMPORT("live_menu_number") int32_t calcite_v1_live_menu_number(uint64_t ctx, uint64_t player, uint32_t index, int32_t value);
-/* Closes the plugin's menu a player has open, without the live call `menu_close`. (ID 311) */
+/* Closes the plugin's menu a player has open, without the live call `menu_close`. (ID 336) */
 CALCITE_V1_IMPORT("live_menu_close") int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
 /* The container of the block at a position, such as a chest, with both halves of a double one.
- * Gives `not_found` where there's none. (ID 312)
+ * Gives `not_found` where there's none. (ID 337)
  */
 CALCITE_V1_IMPORT("live_container") int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
-/* What's in a container's slots. (ID 313) */
+/* What's in a container's slots. (ID 338) */
 CALCITE_V1_IMPORT("live_container_read") int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
-/* Sets a slot of a container, and tells what watches it. (ID 314) */
+/* Sets a slot of a container, and tells what watches it. (ID 339) */
 CALCITE_V1_IMPORT("live_container_set") int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
-/* The slots of a container that can be reached from a side. (ID 315) */
+/* The slots of a container that can be reached from a side. (ID 340) */
 CALCITE_V1_IMPORT("live_container_side") int32_t calcite_v1_live_container_side(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
-/* Whether a stack may be put into a slot of a container, or taken from it. (ID 316) */
+/* Whether a stack may be put into a slot of a container, or taken from it. (ID 341) */
 CALCITE_V1_IMPORT("live_container_may") int32_t calcite_v1_live_container_may(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len, uint32_t side, uint32_t take);
-/* What a tag holds. (ID 317) */
+/* What a tag holds. (ID 342) */
 CALCITE_V1_IMPORT("live_tag") int32_t calcite_v1_live_tag(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
-/* The files of the data packs in a folder and those below it. (ID 318) */
+/* The files of the data packs in a folder and those below it. (ID 343) */
 CALCITE_V1_IMPORT("live_resources") int32_t calcite_v1_live_resources(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
-/* A data pack file, as the highest pack that has it gives it. (ID 319) */
+/* A data pack file, as the highest pack that has it gives it. (ID 344) */
 CALCITE_V1_IMPORT("live_resource") int32_t calcite_v1_live_resource(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
-/* An item's default components. (ID 320) */
+/* An item's default components. (ID 345) */
 CALCITE_V1_IMPORT("live_item") int32_t calcite_v1_live_item(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
-/* How long an item burns as a furnace's fuel, 0 where it doesn't. (ID 321) */
+/* How long an item burns as a furnace's fuel, 0 where it doesn't. (ID 346) */
 CALCITE_V1_IMPORT("live_burn_time") int32_t calcite_v1_live_burn_time(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len);
 /* Does what a player would do with a stack in hand, without a player: it uses it, or breaks a
  * block or hits an entity with it. Other plugins aren't asked, no statistic or advancement comes
  * of it, what it kills gives no experience, and it doesn't stand in the way of a block it places.
  * A use that takes time, as eating or drawing a bow does, only starts: it answers 1 and the stack
  * as it was. What a block broken or a mob killed drops lies in the world; `living_drops` comes
- * after the call. (ID 322)
+ * after the call. (ID 347)
  */
 CALCITE_V1_IMPORT("live_act") int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
 /* A stack as the game's packets write it, `ItemStack.OPTIONAL_STREAM_CODEC`, for a payload that
- * holds one. (ID 323)
+ * holds one. (ID 348)
  */
 CALCITE_V1_IMPORT("live_stack_encode") int32_t calcite_v1_live_stack_encode(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
 /* Reads a stack as the game's packets write it. `bad_argument` where the bytes don't start with
- * one. (ID 324)
+ * one. (ID 349)
  */
 CALCITE_V1_IMPORT("live_stack_decode") int32_t calcite_v1_live_stack_decode(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
 /* Reads a stack from JSON as data packs write it, a recipe's result for one: `id`, `count` and
- * `components`. `bad_argument` where it doesn't read. (ID 325)
+ * `components`. `bad_argument` where it doesn't read. (ID 350)
  */
 CALCITE_V1_IMPORT("live_stack_json") int32_t calcite_v1_live_stack_json(uint64_t ctx, const uint8_t* json_ptr, size_t json_len, uint8_t* out_ptr, size_t out_cap);
 /* Whether a player may change the block at a position of the world they're in, `mayInteract`: it's
- * outside the spawn's protection, or they're an operator, and within the world border. Their game
- * mode doesn't count: `live_may_use` is for that. (ID 326)
+ * outside the spawn's protection, or they're an operator, it's within the world border, and no
+ * plugin's `world_guards_set` keeps them from building or breaking there. Their game mode doesn't
+ * count: `live_may_use` is for that. (ID 351)
  */
 CALCITE_V1_IMPORT("live_may_build") int32_t calcite_v1_live_may_build(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z);
 /* Finds what a crafting grid makes, the game's special recipes too: fireworks, dyes, repairs and
- * the like. `not_found` where it makes nothing. (ID 327)
+ * the like. `not_found` where it makes nothing. (ID 352)
  */
 CALCITE_V1_IMPORT("live_craft") int32_t calcite_v1_live_craft(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
-/* Every stack of a player's inventory. (ID 328) */
+/* Every stack of a player's inventory. (ID 353) */
 CALCITE_V1_IMPORT("live_player_stacks") int32_t calcite_v1_live_player_stacks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 /* What a block state would become at a position as the block on one of its sides changes shape,
- * `updateShape`. Nothing is set, though the state may schedule a tick there as it would. (ID 329)
+ * `updateShape`. Nothing is set, though the state may schedule a tick there as it would. (ID 354)
  */
 CALCITE_V1_IMPORT("live_block_shape") int32_t calcite_v1_live_block_shape(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t side);
 /* What clients are sent of any block entity, `getUpdateTag`, with its `id`. `not_found` where
- * there's none. (ID 330)
+ * there's none. (ID 355)
  */
 CALCITE_V1_IMPORT("live_block_entity_client") int32_t calcite_v1_live_block_entity_client(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 /* Where a nether portal's block leads something that goes in at it. The server loads chunks for it
  * and makes the portal on the other side where there's none, which it can't do during a call: the
  * first call answers `conflict` and has it looked up as the tick ends, before `tick_end`, and the
- * same call answers it for 100 ticks after that. `not_found` where it leads nowhere. (ID 331)
+ * same call answers it for 100 ticks after that. `not_found` where it leads nowhere. (ID 356)
  */
 CALCITE_V1_IMPORT("live_portal_exit") int32_t calcite_v1_live_portal_exit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
 /* Gives a living entity an effect at once, a player too, `addEffect`, or takes one or all away,
- * `removeEffect` and `removeAllEffects`: whether that changed its effects. (ID 332)
+ * `removeEffect` and `removeAllEffects`: whether that changed its effects. (ID 357)
  */
 CALCITE_V1_IMPORT("live_entity_effect") int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
 /* Schedules a tick of the fluid that's at a position, or takes out the fluid ticks waiting there.
- * Nothing happens where there's no fluid to tick. (ID 333)
+ * Nothing happens where there's no fluid to tick. (ID 358)
  */
 CALCITE_V1_IMPORT("live_fluid_tick") int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
-/* The scores of a scoreboard objective. `not_found` where there's no such objective. (ID 334) */
+/* The scores of a scoreboard objective. `not_found` where there's no such objective. (ID 359) */
 CALCITE_V1_IMPORT("live_scores") int32_t calcite_v1_live_scores(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
 /* Adds a scoreboard objective: false where there's one of that name, which stays as it is.
- * `not_found` for an unknown criterion. (ID 335)
+ * `not_found` for an unknown criterion. (ID 360)
  */
 CALCITE_V1_IMPORT("live_objective_add") int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
 /* Sets a score. `not_found` where there's no such objective, `conflict` for one whose criterion
- * the game counts by itself, as `health`. (ID 336)
+ * the game counts by itself, as `health`. (ID 361)
  */
 CALCITE_V1_IMPORT("live_score_set") int32_t calcite_v1_live_score_set(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, int32_t value);
 /* Reads a player's statistic, 0 for one that never counted. `not_found` for an unknown one. (ID
- * 337)
+ * 362)
  */
 CALCITE_V1_IMPORT("live_player_stat_value") int32_t calcite_v1_live_player_stat_value(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len);
 /* Puts what scores, selectors and NBT in a text component stand for in their place,
  * `ComponentUtils.resolve`, as a command block at a position would. `bad_argument` where one of
- * them can't be read. (ID 338)
+ * them can't be read. (ID 363)
  */
 CALCITE_V1_IMPORT("live_text_resolve") int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t* text_ptr, size_t text_len, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 /* Takes an entity to a position in another world, `teleportTo`, a player too, off what it rides
  * and with all that rides it. It can't use a portal for a while then, `setPortalCooldown`.
  * `not_found` where the chunk there isn't fully loaded, and `conflict` where a plugin refuses a
- * player's teleport or the entity is in that world already. (ID 339)
+ * player's teleport or the entity is in that world already. (ID 364)
  */
 CALCITE_V1_IMPORT("live_entity_level") int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* at_ptr, size_t at_len, uint64_t* out);
 /* Sets the box of an entity of the plugin's type, `setBoundingBox`. It moves along with the
  * entity, staying as it is relative to its position, until it's set again. What looks for entities
  * in a box finds it only where its position is within 2 blocks of the 16-block sections the box
- * touches, as in vanilla. It isn't saved. (ID 340)
+ * touches, as in vanilla. It isn't saved. (ID 365)
  */
 CALCITE_V1_IMPORT("live_entity_box") int32_t calcite_v1_live_entity_box(uint64_t ctx, uint64_t entity, const uint8_t* box_ptr, size_t box_len);
 /* Sets where a rider's feet are on an entity of the plugin's type, in place of its seat. One that
  * rides it already is there at once, and each tick from then on, until it's set again or the rider
- * is off. Set it before `live_entity_ride` for one that's about to ride it. (ID 341)
+ * is off. Set it before `live_entity_ride` for one that's about to ride it. (ID 366)
  */
 CALCITE_V1_IMPORT("live_entity_seat") int32_t calcite_v1_live_entity_seat(uint64_t ctx, uint64_t vehicle, uint64_t rider, const uint8_t* offset_ptr, size_t offset_len);
 /* How far above its feet an entity is held by what it rides, `getVehicleAttachmentPoint`, turned
- * as it is: a seat less this is where its feet are. (ID 342)
+ * as it is: a seat less this is where its feet are. (ID 367)
  */
 CALCITE_V1_IMPORT("live_entity_held") int32_t calcite_v1_live_entity_held(uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
 /* What clients that know the type get in place of `add_entity` as they start to see an entity of
  * the plugin's type: a custom payload whose body is `add_entity`'s, the entity's ID first, then
  * the payload given here. It isn't saved. Players near an entity that `live_entity_spawn` adds get
  * its packets as the live call ends, before any payload that call sends, so set it right after
- * that. Nothing is sent to those who see it already. (ID 343)
+ * that. Nothing is sent to those who see it already. (ID 368)
  */
 CALCITE_V1_IMPORT("live_entity_spawn_data") int32_t calcite_v1_live_entity_spawn_data(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
-/* The entity with a network ID in a world, a player's too, `Level.getEntity`. (ID 344) */
+/* The entity with a network ID in a world, a player's too, `Level.getEntity`. (ID 369) */
 CALCITE_V1_IMPORT("live_entity_numbered") int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
 /* Gives an entity that isn't the plugin's a synced value past those its class has in vanilla, as a
  * mod's own `defineId` does, or sets it again. It goes out in a packet of its own as the tick
  * ends, where the value changed, to those who see the entity, a player it's on too, and to those
  * who come to see it later. Only clients that have the plugin's entity types, items or blocks get
- * it. It isn't saved, and an entity that goes to another world is another one. (ID 345)
+ * it. It isn't saved, and an entity that goes to another world is another one. (ID 370)
  */
 CALCITE_V1_IMPORT("live_entity_extra") int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
 /* Asks for more live calls about vanilla's entities of a type: a mob's, a minecart's or a boat's,
  * or of items. It holds till the instance ends. `entity_load` comes for those there already too,
- * once this call ends. (ID 346)
+ * once this call ends. (ID 371)
  */
 CALCITE_V1_IMPORT("live_entity_watch") int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);
 /* Has a vanilla block do what it does of a projectile that hits it, `onProjectileHit`, as a bell
  * rings and a chorus flower breaks: whether the block is one that does something of a projectile.
  * How fast the projectile is, whether it burns and what type it is are read of it. No plugin is
- * told, neither with `projectile_hit` nor with a callback. (ID 347)
+ * told, neither with `projectile_hit` nor with a callback. (ID 372)
  */
 CALCITE_V1_IMPORT("live_block_projectile") int32_t calcite_v1_live_block_projectile(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, const uint8_t* at_ptr, size_t at_len, uint64_t projectile, uint64_t owner);
 /* Does what comes after a living entity hurt another besides the damage: the attacker has hurt it
  * last, `setLastHurtMob`, so their tamed wolves go for it, and what the victim wears and what the
  * attacker holds do what their enchantments do then, `EnchantmentHelper.doPostAttackEffects`, as
- * thorns hurt back. Call it after `live_entity_hurt` where that answered 1. (ID 348)
+ * thorns hurt back. Call it after `live_entity_hurt` where that answered 1. (ID 373)
  */
 CALCITE_V1_IMPORT("live_entity_attacked") int32_t calcite_v1_live_entity_attacked(uint64_t ctx, uint64_t victim, uint64_t attacker, uint64_t direct, const uint8_t* damage_ptr, size_t damage_len);
 /* Sends an entity's event to those who see it, a player it's of too, `broadcastEntityEvent`: 46
- * for the particles of a teleport, for example. Only clients do something of it. (ID 349)
+ * for the particles of a teleport, for example. Only clients do something of it. (ID 374)
  */
 CALCITE_V1_IMPORT("live_entity_event") int32_t calcite_v1_live_entity_event(uint64_t ctx, uint64_t entity, uint32_t event);
 /* What a sapling would grow to there, without growing it: its tree is grown in a world of its own,
  * with the block below the sapling (dirt for any of `#minecraft:dirt`) everywhere below it, those
  * of its kind among the 8 around it beside it, and air elsewhere, from the world's random, which
  * goes on as if it had grown. Podzol isn't put anywhere. The first call in a world takes longer,
- * as it makes what grows trees. (ID 350)
+ * as it makes what grows trees. (ID 375)
  */
 CALCITE_V1_IMPORT("live_tree") int32_t calcite_v1_live_tree(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint8_t* out_ptr, size_t out_cap);
 /* Lets an entity through a block, which it then doesn't collide with. It's one block at a time,
- * and isn't saved. (ID 351)
+ * and isn't saved. (ID 376)
  */
 CALCITE_V1_IMPORT("live_entity_through") int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
 /* Dispenses one of a stack as a dispenser there would, by the item's
  * `minecraft:dispense_behavior`, without a dispenser: with its sound and smoke. `not_found` where
- * the chunks around aren't loaded. A plugin's own items aren't asked about. (ID 352)
+ * the chunks around aren't loaded. A plugin's own items aren't asked about. (ID 377)
  */
 CALCITE_V1_IMPORT("live_dispense") int32_t calcite_v1_live_dispense(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
 /* Has blocks act on a plugin's own entity, `applyEffectsFromBlocks`, from where it was at the
  * start of its last tick to where it is: portals, cobwebs, bubble columns, powder snow, honey,
  * pressure plates, tripwires, fire and water, and the plugins' `inside` and `step_on`. For one the
  * plugin moves, once a tick after the move. A portal takes it through at its next tick. One
- * without physics isn't met by any. (ID 353)
+ * without physics isn't met by any. (ID 378)
  */
 CALCITE_V1_IMPORT("live_entity_block_effects") int32_t calcite_v1_live_entity_block_effects(uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
 /* `live_may_build` for someone who needn't be on the server, by their UUID: whether they're an
  * operator, or the position is outside the spawn's protection, and within the world border and the
- * world's height. (ID 354)
+ * world's height, where no plugin's `world_guards_set` keeps them from building or breaking. (ID
+ * 379)
  */
 CALCITE_V1_IMPORT("live_may_build_as") int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z);
 /* Gives a block of the plugin's boxes of its own where it is, in place of its state's `collision`
@@ -3585,53 +3822,53 @@ CALCITE_V1_IMPORT("live_may_build_as") int32_t calcite_v1_live_may_build_as(uint
  * whose definition has `own_shape`, else `unsupported`. They go with its block entity and its
  * chunk, and aren't saved or sent to clients: set them as the block entity loads and as what
  * decides them changes. What stands on or hangs from the block still goes by its `support`.
- * `not_found` where the chunk isn't loaded. (ID 355)
+ * `not_found` where the chunk isn't loaded. (ID 380)
  */
 CALCITE_V1_IMPORT("live_block_boxes") int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
 /* Whether a player's game mode lets them use a stack on a block or break the block with it,
  * `mayUseItemAt` and `blockActionRestricted`: always where they may build, and else, in adventure
  * mode, where the stack's `can_place_on` or `can_break` has the block. A spectator breaks nothing.
  * Spawn protection and the world border are `live_may_build`'s. `not_found` where the chunk isn't
- * loaded. (ID 356)
+ * loaded. (ID 381)
  */
 CALCITE_V1_IMPORT("live_may_use") int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len, uint32_t breaks);
 /* Swings a player's, a mob's or an armor stand's arm for those who see them, `swing` with
  * `SwingAnimation.DEFAULT`. As in vanilla, nothing is sent while an earlier swing is in its first
  * half, nor for a player whose item in that hand has `swings` false. The player's attack strength
- * stays as it is. `bad_argument` for what isn't living. (ID 357)
+ * stays as it is. `bad_argument` for what isn't living. (ID 382)
  */
 CALCITE_V1_IMPORT("live_entity_swing") int32_t calcite_v1_live_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t to_self);
-/* What a map has. `not_found` for one with no data. (ID 358) */
+/* What a map has. `not_found` for one with no data. (ID 383) */
 CALCITE_V1_IMPORT("live_map") int32_t calcite_v1_live_map(uint64_t ctx, int32_t map, uint8_t* out_ptr, size_t out_cap);
 /* Puts a mark on a map, or changes the plugin's one with that key: whether it's shown, as it is
  * within 63 pixels of the map's middle. One further out is kept too. It's saved with the map, for
  * as long as the plugin is away too, and shown while the plugin is loaded. A copy a cartography
  * table locks has it as well, one it zooms out hasn't. A client with no entry for the plugin's
- * type isn't sent it. `not_found` for a map with no data. (ID 359)
+ * type isn't sent it. `not_found` for a map with no data. (ID 384)
  */
 CALCITE_V1_IMPORT("live_map_mark") int32_t calcite_v1_live_map_mark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint64_t kind, double x, double z, const uint8_t* label_ptr, size_t label_len, const uint8_t* data_ptr, size_t data_len);
 /* Takes one of the plugin's marks off a map: whether there was one with that key. `not_found` for
- * a map with no data. (ID 360)
+ * a map with no data. (ID 385)
  */
 CALCITE_V1_IMPORT("live_map_unmark") int32_t calcite_v1_live_map_unmark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len);
 /* The plugin's own bytes of one of its marks. `not_found` where the map has no such mark, or no
- * data. (ID 361)
+ * data. (ID 386)
  */
 CALCITE_V1_IMPORT("live_map_mark_data") int32_t calcite_v1_live_map_mark_data(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
 /* The next bits of the random a feature is placed with, `BitRandomSource.next`. What places
  * features after it goes on from where it stops. Only in a call of the `feature` provider:
- * `wrong_phase` in any other. `bad_argument` for a number of bits other than 1 to 32. (ID 362)
+ * `wrong_phase` in any other. `bad_argument` for a number of bits other than 1 to 32. (ID 387)
  */
 CALCITE_V1_IMPORT("worldgen_random_next") int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
 /* `getHeight` where a feature is being placed: one above the highest block a heightmap counts in a
  * column, or the world's lowest Y where it counts none. Only in a call of the `feature` provider:
  * `wrong_phase` in any other. `bad_argument` for a heightmap there isn't, and `out_of_region` past
- * the chunks the feature may write in, 3 by 3 around the one decorated. (ID 363)
+ * the chunks the feature may write in, 3 by 3 around the one decorated. (ID 388)
  */
 CALCITE_V1_IMPORT("worldgen_height") int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
 /* The block states of a box where a feature is being placed, what the feature wrote in it too.
  * Only in a call of the `feature` provider: `wrong_phase` in any other. `bad_argument` for a box
- * whose second corner is below its first, or with more than 33 blocks a side. (ID 364)
+ * whose second corner is below its first, or with more than 33 blocks a side. (ID 389)
  */
 CALCITE_V1_IMPORT("worldgen_blocks_read") int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
 /* Puts block states down where a feature is being placed, in their sections as ores are,
@@ -3639,7 +3876,7 @@ CALCITE_V1_IMPORT("worldgen_blocks_read") int32_t calcite_v1_worldgen_blocks_rea
  * block entity is made. Only in a call of the `feature` provider: `wrong_phase` in any other.
  * `bad_argument` for a state there isn't, `bad_layout` for a row that isn't whole, and
  * `out_of_region` where the feature may not write or outside the world. Then none of them is put
- * down. (ID 365)
+ * down. (ID 390)
  */
 CALCITE_V1_IMPORT("worldgen_blocks_write") int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);
 /* Brings one value from an older version of the game up to this one's, as the server does with its
@@ -3647,13 +3884,13 @@ CALCITE_V1_IMPORT("worldgen_blocks_write") int32_t calcite_v1_worldgen_blocks_wr
  * `text_component` for one text, or `block_state` for one block state, `Name` and `Properties`. A
  * value as new as this version comes back as it was, and so does what only a mod knows.
  * `not_found` for another kind, `bad_layout` where the bytes aren't NBT, and `bad_argument` where
- * the value can't be read as its kind. (ID 366)
+ * the value can't be read as its kind. (ID 391)
  */
 CALCITE_V1_IMPORT("live_data_fix") int32_t calcite_v1_live_data_fix(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* nbt_ptr, size_t nbt_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
 /* Does what the block at a position does once it's been placed, `Block.setPlacedBy` with nobody
  * who placed it: a bed's and a door's other half, the wither of a finished pattern, a tripwire's
  * line, a command block's power. Call it after `live_block_set`. A block with nothing to do then
- * does nothing. (ID 367)
+ * does nothing. (ID 392)
  */
 CALCITE_V1_IMPORT("live_block_placed") int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
 

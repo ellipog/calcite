@@ -510,3 +510,60 @@ int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t
 ```
 
 结果： `str`. 包含命名空间的完整频道 ID。
+
+## connection_server_steers
+
+设置是否由服务器移动 `connection` 上的玩家所驾驭的坐骑或载具，用于客户端尚不自行移动它们的旧版本的转译客户端。启用期间，玩家驾驭的马、骆驼、猪、炽足兽、鹦鹉螺、快乐恶魂、船或竹筏会按其最近一次 `player_input` 的按键、视线和骑乘跳跃移动，与当前客户端移动它的方式相同。移动会像发送给其他能看到它的人一样发送给该玩家，并忽略其针对它的 `move_vehicle`。默认关闭，设置后一直保持，直到再次设置或连接关闭。在 `PRIORITY_OBSERVE` 中或本插件未用 `connection_translate` 接管该连接时返回 `denied`，在 play 之外以及 `closed`、`accepted` 和身份验证提供者调用中返回 `wrong_phase`，其他连接返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 267 | 1.12 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 由本插件接管的当前连接。 |
+| `on` | `bool` | 是否由服务器移动其驾驭的对象。 |
+
+成功时返回 0。
+
+## connection_clicks_by_item
+
+设置当 `connection` 上的 `container_click` 未给出某个物品堆的组件时，是否仅按物品和数量比较该物品堆，用于无法像服务器那样描述组件的转译客户端。Calcite 会将点击所述的客户端内容与服务器的内容比较，并发送不同之处。启用期间，`没有组件` 表示 `未知` 而非 `无`，因此附魔或已命名的物品堆不会在每次点击后重新发送。给出了任何组件（设置或移除）的物品堆仍会完整比较。无论哪种情况，点击移动的都是服务器自己的物品堆，过期的状态 ID 仍会导致发送全部内容。默认关闭，设置后一直保持，直到再次设置或连接关闭。在 `PRIORITY_OBSERVE` 中或本插件未用 `connection_translate` 接管该连接时返回 `denied`，在 play 之外以及 `closed`、`accepted` 和身份验证提供者调用中返回 `wrong_phase`，其他连接返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 268 | 1.13 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 由本插件接管的当前连接。 |
+| `on` | `bool` | 是否仅按物品和数量比较没有组件的物品堆。 |
+
+成功时返回 0。
+
+## connection_use_once
+
+设置转译客户端的一次点击是否只使用一样东西。一次点击最多包含四次使用，顺序如下：主手对方块或实体、主手单独使用、副手对其使用、副手单独使用。与服务器版本相同的客户端会在第一次被接受或对方块失败的使用处停止。较旧的客户端看到的是替代方块或替代物品，会判断错误并继续下去。启用期间，已结束的点击中靠后的使用不起任何作用：其序列号会得到确认，物品栏和被点击的方块会重新发送。如果某次使用没有任何效果，则轮到下一次。只有在同一刻或下一刻，且中间除了挥手、对保活和 ping 的应答、区块批次回执，以及 `use_item` 之前一个指向玩家当前位置（骑乘时可为任意位置）的 `move_player_pos_rot` 及其 `client_tick_end` 之外没有其他内容时，才算同一次点击。被插件取消的使用不算被接受。默认关闭，设置后一直保持，直到再次设置或连接关闭。在 `PRIORITY_OBSERVE` 中或本插件未用 `connection_translate` 接管该连接时返回 `denied`，在 play 之外以及 `closed`、`accepted` 和身份验证提供者调用中返回 `wrong_phase`，其他连接返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 269 | 1.14 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 由本插件接管的当前连接。 |
+| `on` | `bool` | 在点击结束之前，是否略去排在被接受的使用之后的使用。 |
+
+成功时返回 0。

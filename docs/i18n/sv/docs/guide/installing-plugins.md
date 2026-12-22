@@ -7,7 +7,7 @@ description: Hitta, installera, uppdatera, ta bort och återställ pluginer med 
 
 `/plugin` installerar pluginer från [pluginbutiken](https://calcitemc.com/plugins) och håller dem uppdaterade. Bara serverägare (behörighetsnivå 4) och konsolen kan använda det. Om `/plugin list` är ett okänt kommando på din server kör du `/update` först.
 
-## Kommandon
+## Kommandon {#commands}
 
 | Kommando | Vad det gör |
 | --- | --- |
@@ -26,7 +26,7 @@ I chatten öppnar namnet på en plugin dess sida i butiken, och knapparna efter 
 
 Via RCON hamnar svaren i serverns logg. RCON kan bara installera, uppdatera, ta bort eller återställa pluginer med `restart-into-from-rcon=true`.
 
-## Vad som kräver en omstart
+## Vad som kräver en omstart {#what-needs-a-restart}
 
 | Ändring | När den börjar gälla |
 | --- | --- |
@@ -37,15 +37,15 @@ Via RCON hamnar svaren i serverns logg. RCON kan bara installera, uppdatera, ta 
 
 Bara en återställning startar om servern av sig själv. Annars använder du `/restart` när det passar. På Linux och macOS är spelarna anslutna hela tiden.
 
-## Innan du installerar
+## Innan du installerar {#before-you-install}
 
-- **Andra pluginer den behöver** installeras tillsammans med den och nämns först. Om butiken saknar en version av någon av dem som passar din server installeras ingenting.
+- **Andra pluginer den behöver** installeras tillsammans med den, i versioner som fungerar ihop, och nämns först. Om det inte finns versioner som passar både din server och varandra installeras ingenting.
 - **Vad den ber om** får du veta innan filen läggs in. Vid en uppdatering nämns bara det som versionen du har inte bad om.
 - **Med `require-trusted-plugins=true`** säger servern till om pluginen inte läses in förrän du lägger till den i `trusted-plugins`, eller vilka behörigheter du måste ge den. Se [Pluginer](configuration.md#plugins).
 
 Allt kommer från den officiella butiken. Servern kontrollerar butikens signatur och filens SHA-256 innan den lägger in en plugin, och det går inte att hoppa över. Om du har angett en egen [pluginkatalog](configuration.md#the-plugin-directory) installerar `/plugin` inte från den. Använd `/update --plugins` i stället.
 
-## Ta bort en plugin
+## Ta bort en plugin {#removing-a-plugin}
 
 En plugin som en annan behöver kan inte tas bort förrän den andra är borttagen.
 
@@ -53,7 +53,7 @@ En plugin som en annan behöver kan inte tas bort förrän den andra är borttag
 
 `/plugin` tar bort `.calcite`-filer. Är pluginen en mapp, en länk eller ett löst bibliotek får du ta bort den själv.
 
-## Säkerhetskopior och återställning
+## Säkerhetskopior och återställning {#backups-and-rollback}
 
 Före varje installation, uppdatering och borttagning kopierar servern `plugins/` och `plugins-data/` till en ny mapp i `backups/` och säger var den är. Om det misslyckas ändras ingenting.
 
@@ -63,6 +63,6 @@ Om en plugin inte läses in efter en omstart startar servern utan den, och logge
 
 Servern raderar inte gamla säkerhetskopior.
 
-## Uppdatera Calcite och pluginer tillsammans
+## Uppdatera Calcite och pluginer tillsammans {#updating-calcite-and-plugins-together}
 
 `/update --plugins` uppdaterar Calcite och alla pluginer. Finns det en ny version av Calcite startar servern om med den. Är det bara pluginer som har uppdateringar fungerar det som `/plugin update all` och startar inte om servern. Automatiska uppdateringar rör aldrig pluginer.

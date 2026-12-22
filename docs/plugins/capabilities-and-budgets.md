@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 By default (`require-trusted-plugins=false`), any known capability listed in `plugin.toml` is granted unless listed under `deny` in `plugins/capabilities.toml`. When a plugin is automatically granted elevated capabilities (outside the 9 basic ones and not already granted by the operator), Calcite logs them at startup.
 
-Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 27 capabilities are granted on request, and the other 18 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
+Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 29 capabilities are granted on request, and the other 20 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
 
 ```toml
 [plugins.notes]
@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request.
+In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request.
 
 A plugin that asks for a capability it isn't granted still loads. The console names what it wasn't granted, `has_capability` returns false for it, and each function that needs it returns `missing_capability`. A [reload](reloading.md) whose new version would be granted other capabilities is refused, so the change needs a restart.
 
@@ -47,7 +47,7 @@ A plugin that asks for a capability it isn't granted still loads. The console na
 
 Once a plugin's calls in a tick have spent its tick budget, its later calls in that tick are skipped, with no fault. Messages and tasks that run once aren't lost: they [wait for the next tick](tasks-and-messages.md#messages).
 
-The server's tick deadline is separate from a plugin's budget. If it stops a call before the plugin runs out of budget, the host discards the call's pending effects. The stop does not count as a fault or disable the plugin, and replay stops the call at the recorded point.
+The server's tick deadline is separate from a plugin's budget. A command given to the console or over RCON isn't held to it, and runs even in a late tick. If it stops a call before the plugin runs out of budget, the host discards the call's pending effects. The stop does not count as a fault or disable the plugin, and replay stops the call at the recorded point.
 
 The operator sets the defaults with `plugin-tick-budget-ms` (1 to 1000) and `plugin-worldgen-budget-ms` (1 to 60000) in `calcite.properties`, and a plugin's own in `plugins/capabilities.toml`, where `tick-budget-ms` goes up to 60000 and `worldgen-budget-ms` up to 600000:
 
@@ -85,6 +85,8 @@ A call faults when:
 - its `on_call` returns a negative status, except a service's or a handler's for another plugin's event, whose status goes back to its caller.
 
 All but a negative status write `crash-reports/plugin-<time>-<id>.txt`, laid out as vanilla's crash reports are. After a panic, a trap or a call stopped over its budget, a WebAssembly plugin's instance refuses every later call, which faults, until the plugin is reloaded, though its worldgen stages get a fresh instance. A native plugin's next call runs as usual. A [live instance](live-instance.md#faults) that's stopped loses its memory and starts again.
+
+When a protocol translator faults on a frame, the line in the log and the report also say what it was working on: the packet, the player and the size of the packet's body, such as `in play/minecraft:container_set_content to Steve, 214312 bytes`. A packet from an older client is given by its number in that client's protocol.
 
 After `plugin-fault-limit` faults (5 by default) within `plugin-fault-window-seconds` (60 by default), the plugin is disabled: it's called no more, its heap is freed, and the terminal, the log and the operators in chat are told. It stays disabled until the server restarts, since `/plugin reload` takes only a running plugin. A plugin with world generation in flight is disabled once that settles.
 

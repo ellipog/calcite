@@ -47,10 +47,12 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`chunk-decompression-cap.md`](chunk-decompression-cap.md) | exploit | Region chunk decompression is capped at 32 MiB to stop zip-bomb `.mca` files from exhausting memory |
 | [`chunk-generation-pipeline.md`](chunk-generation-pipeline.md) | performance | Cell-based chunk generation saves fewer intermediate and unused spawn-search chunks on disk |
 | [`chunk-sending.md`](chunk-sending.md) | feature | Chunks load and are sent to players faster than vanilla's limits let them be |
+| [`container-viewers.md`](container-viewers.md) | bug | A chest whose viewer is teleported away counts them out once, so its lid isn't left the wrong way round |
 | [`crash-guard-recovery.md`](crash-guard-recovery.md) | feature | Crashes recover players via `crash-guard` and rescue journal, quarantine broken chunks/entities, and reset wedged light engines |
 | [`deterministic-level-order-and-flat-layers.md`](deterministic-level-order-and-flat-layers.md) | platform | Dimension creation order and flat-layer adjustment timing are deterministic rather than JVM hash or worker-race order |
 | [`flat-unchanged-chunks.md`](flat-unchanged-chunks.md) | performance | Unchanged flat-world chunks are not written to region files |
 | [`game-listener-connection-cap.md`](game-listener-connection-cap.md) | exploit | Open game listener connections are capped at `max-players + 256` instead of growing without bound |
+| [`item-component-depth.md`](item-component-depth.md) | exploit | An item a client sends with components or hidden effects nested past 64 deep ends its connection |
 | [`jvm-server-properties.md`](jvm-server-properties.md) | platform | JVM-only `use-native-transport` and `enable-jmx-monitoring` flags are parsed and ignored |
 | [`lists-kept.md`](lists-kept.md) | bug | A player list that can't be read is left as it is, where vanilla writes what it read over it |
 | [`locate-biome-nearest.md`](locate-biome-nearest.md) | feature | `locate biome` finds the nearest anywhere, at the biome's edge, and in the dimension that has it |
@@ -80,3 +82,4 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`text-filter-pending-cap.md`](text-filter-pending-cap.md) | exploit | Per-player pending text-filter requests are capped at 256 and overflow messages are marked fully filtered |
 | [`text-filtering-player-safety.md`](text-filtering-player-safety.md) | platform | Microsoft Player Safety text filter (`text-filtering-version=1`) is not ported, and HTTPS handshake shares the connect timeout |
 | [`usercache-renamed-expiry.md`](usercache-renamed-expiry.md) | bug | Expiring a renamed player's old `usercache.json` entry keeps the same UUID's newer profile |
+| [`waiting-connection-unread-limit.md`](waiting-connection-unread-limit.md) | exploit | A client that sends more than 2 MiB while the server has its connection wait, or 8 MiB in play, is disconnected |

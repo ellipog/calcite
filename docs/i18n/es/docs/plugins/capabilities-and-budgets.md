@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Por defecto (`require-trusted-plugins=false`), cualquier capacidad conocida indicada en `plugin.toml` se concede salvo que aparezca en `deny` en `plugins/capabilities.toml`. Cuando un plugin recibe automáticamente capacidades elevadas (fuera de las 9 básicas y sin concesión explícita), Calcite las registra al arrancar.
 
-Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 26 capacidades se conceden solo con pedirlas, y las otras 17 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
+Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 28 capacidades se conceden solo con pedirlas, y las otras 19 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
 
 ```toml
 [plugins.notes]
@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-En modo estricto, un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` y `protect_mining`, que siguen requiriendo `grant`. Estas concesiones no aíslan el código nativo. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas.
+En modo estricto, un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` y `protect_mining`, que siguen requiriendo `grant`. Estas concesiones no aíslan el código nativo. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas.
 
 Un plugin que pide una capacidad que no se le concede se carga igualmente. La consola nombra lo que no se le concedió, `has_capability` devuelve false para ello, y cada función que lo necesita devuelve `missing_capability`. Se rechaza una [recarga](reloading.md) cuya nueva versión recibiría otras capacidades, así que el cambio requiere reiniciar.
 
@@ -46,7 +46,7 @@ Un plugin que pide una capacidad que no se le concede se carga igualmente. La co
 
 Cuando las llamadas de un plugin en un tick han gastado su presupuesto de tick, sus llamadas siguientes en ese tick se omiten, sin fallo. Los mensajes y las tareas que se ejecutan una vez no se pierden: [esperan al tick siguiente](tasks-and-messages.md#messages).
 
-El plazo del tick del servidor es independiente del presupuesto del plugin. Si el plazo interrumpe una llamada antes de que el plugin agote su presupuesto, el servidor descarta los efectos pendientes de la llamada. La interrupción no cuenta como fallo ni desactiva el plugin, y la reproducción detiene la llamada en el punto registrado.
+El plazo del tick del servidor es independiente del presupuesto del plugin. No se aplica a un comando dado en la consola o por RCON, que se ejecuta incluso en un tick retrasado. Si el plazo interrumpe una llamada antes de que el plugin agote su presupuesto, el servidor descarta los efectos pendientes de la llamada. La interrupción no cuenta como fallo ni desactiva el plugin, y la reproducción detiene la llamada en el punto registrado.
 
 El operador fija los valores por defecto con `plugin-tick-budget-ms` (de 1 a 1000) y `plugin-worldgen-budget-ms` (de 1 a 60000) en `calcite.properties`, y los de un plugin en `plugins/capabilities.toml`, donde `tick-budget-ms` llega hasta 60000 y `worldgen-budget-ms` hasta 600000:
 
@@ -84,6 +84,8 @@ Una llamada falla cuando:
 - su `on_call` devuelve un estado negativo, salvo el de un servicio o el de un manejador de un evento de otro plugin, cuyo estado vuelve a quien llamó.
 
 Todos salvo un estado negativo escriben `crash-reports/plugin-<hora>-<id>.txt`, con la estructura de los informes de fallo de vanilla. Tras un pánico, un trap o una llamada detenida por superar su presupuesto, la instancia de un plugin WebAssembly rechaza todas las llamadas siguientes, que fallan, hasta que el plugin se recarga, aunque sus etapas de generación del mundo reciben una instancia nueva. La siguiente llamada de un plugin nativo se ejecuta con normalidad.
+
+Cuando un traductor de protocolo falla con una trama, la línea del registro y el informe también dicen en qué trabajaba: el paquete, el jugador y el tamaño del cuerpo del paquete, por ejemplo `in play/minecraft:container_set_content to Steve, 214312 bytes`. Un paquete de un cliente más antiguo se indica con su número en el protocolo de ese cliente.
 
 Tras `plugin-fault-limit` fallos (5 por defecto) en `plugin-fault-window-seconds` (60 por defecto), el plugin se desactiva: ya no se le llama, se libera su heap y se avisa en la terminal, en el registro y a los operadores en el chat. Sigue desactivado hasta que el servidor se reinicia, ya que `/plugin reload` solo acepta un plugin en ejecución. Un plugin con generación del mundo en curso se desactiva cuando esta termina.
 

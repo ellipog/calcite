@@ -16,6 +16,7 @@ import type { Tab } from './config';
 import { avatarOf, displayName, isAccount } from './creators';
 import { objectPosition, type Account } from './listing';
 import { httpsUrl } from './safe';
+import { FIGURES } from '@/components/store/icons';
 
 const ICON_MAX = 2 * 1024 * 1024;
 /** The most bytes a gallery image has, as the directory's `output_bytes`. */
@@ -68,6 +69,13 @@ const crystalData = (id: string) => `data:image/png;base64,${bitsToPNG(iconBits(
 // eslint-disable-next-line @next/next/no-img-element
 const art = (src: string) => <img src={src} width={ART} height={ART} alt="" style={{ objectFit: 'cover' }} />;
 
+/** The check mark beside a verified creator's name, as on their page. */
+const verified = (
+	<svg width="52" height="52" viewBox="0 0 24 24" style={{ flexShrink: 0 }}>
+		<path fill={INK} fillRule="evenodd" d={FIGURES.verified} />
+	</svg>
+);
+
 /** The card for a browse page or the creator index, and for a page whose plugin or creator is gone. */
 export function storeCard(locale: string, page: Tab | 'creators', headers?: HeadersInit) {
 	const d = getStoreDict(openGraphLocale(locale));
@@ -99,5 +107,5 @@ export async function creatorCard(locale: string, provider: string, account: str
 	if (!publisher) return storeCard(locale, 'creators', MISSING);
 	const d = getStoreDict(openGraphLocale(locale));
 	const name = displayName(d, publisher);
-	return card({ title: name, line: publisher.profile.bio || (publisher.profile.name || publisher.login ? fill(d.byline, { name }) : d.meta.description), headers: FOUND, art: art(avatarData(a)) });
+	return card({ title: name, line: publisher.profile.bio || (publisher.profile.name || publisher.login ? fill(d.byline, { name }) : d.meta.description), headers: FOUND, art: art(avatarData(a)), mark: publisher.verified && verified });
 }

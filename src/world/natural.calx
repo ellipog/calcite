@@ -38,6 +38,8 @@ import nbt.tag.{Tag}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource}
 import resources.identifier.{Identifier}
+import world.guards.{Guards}
+import world.world_causes.{ACT_MOB_SPAWN, ACT_MONSTER_SPAWN}
 import world.chunk.{MOTION_BLOCKING_NO_LEAVES, WORLD_SURFACE}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision}
 import world.entity_facts.{AMBIENT, AXOLOTLS, COMPUTATION_LAND, CREATURE, FAR, FIRE_IMMUNE, IN_LAVA, IN_WATER, MISC, MONSTER, NO_RESTRICTIONS, ON_GROUND, PEACEFUL, SIGNAL_SOURCE, SUMMON, TypeFacts, UNDERGROUND_WATER_CREATURE, VALID_SPAWN_SHIFT, WATER_AMBIENT, WATER_CREATURE, categories, category_names, immune_tags, rules, state_spawn_facts, types}
@@ -3444,9 +3446,18 @@ pub struct SpawnPlace {
     /// The ominous banner's layers whose patterns are registered, which a patrol's leader wears
     /// (CAL-1147).
     pub ominous_layers: u8 = OMINOUS_LAYERS
+    /// What plugins refuse here, which may be mobs spawning; none without any.
+    pub guards: Shared<Guards>? = none
 }
 
 impl SpawnPlace {
+    /// Whether a plugin's guard keeps a mob of the type `mob`, a `monster` or not, from spawning at
+    /// the block.
+    pub fn guarded(self, x: i32, y: i32, z: i32, monster: bool, mob: i32) -> bool {
+        let guards = self.guards else return false
+        return guards.value.refuse(ACT_MOB_SPAWN, x, y, z, none, mob) or (monster and guards.value.refuse(ACT_MONSTER_SPAWN, x, y, z, none, mob))
+    }
+
     // `WorldBorder.isWithinBounds(x, z)`.
     fn within(self, x: f64, z: f64) -> bool {
         return x >= self.min_x and x < self.max_x and z >= self.min_z and z < self.max_z
@@ -4344,6 +4355,7 @@ fn spawn_category_choices<L: SpawnLevel + CollisionBlocks, M: MobMaker, T: Rando
         if not position_ok(n, place, level, kind, x, y, z) { continue }
         if not try spawn_rules(n, mobs, place, mut level, kind, x, y, z, mut r) { continue }
         if not state.can_spawn(mut level, mobs, kind, x, y, z) { continue }
+        if place.guarded(x, y, z, category == MONSTER, kind) { continue }
         let mob = maker.make_choice(kind, choice) else continue
         if not valid_position_for_mob(n, place, level, maker, mob, x, y, z, dist) { continue }
         maker.add(mob)
@@ -4780,6 +4792,7 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
             if not state.can_spawn(mut level, mobs, spawner.type_id, px, y, pz) {
                 continue
             }
+            if place.guarded(px, y, pz, category == MONSTER, spawner.type_id) { continue }
             var mob = maker.make(spawner.type_id, fx, fy, fz) else return
             let turn = r.next_float() * 360.0f32
             mob.living.snap_to(fx, fy, fz, turn, 0.0f32)
@@ -5035,6 +5048,7 @@ fn spawn_category_for_position_limited<L: SpawnLevel + CollisionBlocks, M: MobMa
             if not state.can_spawn(mut level, mobs, spawner.type_id, px, y, pz) {
                 continue
             }
+            if place.guarded(px, y, pz, category == MONSTER, spawner.type_id) { continue }
             var mob = maker.make(spawner.type_id, fx, fy, fz) else return
             let turn = r.next_float() * 360.0f32
             mob.living.snap_to(fx, fy, fz, turn, 0.0f32)
@@ -5724,7 +5738,7 @@ enum PackStage {
     Candidate
     Pick(i32)
     Check(i32)
-    Finish(Mob, SpawnAt)
+    Finish
 }
 
 pub struct SpawnPack {
@@ -5745,6 +5759,10 @@ pub struct SpawnPack {
     data: Spawner? = none
     group: SpawnGroup? = none
     stage: PackStage? = none
+    // The mob `PackStage.Finish` adds, and where. A `Mob` is about 10 KB, so held in the pack it
+    // would be copied each time a pack, or a turn with one, moves. It's in a list, not a box, as
+    // a value can be moved out of a list (CAL-2723).
+    made: List<(Mob, SpawnAt)> = []
     override_list: List<Spawner>? = none
     starts: List<StartAt> = []
     biome_answer: (i32, i32, i32, i32)? = none
@@ -5843,6 +5861,7 @@ impl SpawnPack {
                         continue
                     }
                     let (fx, fz) = (f64(px) + 0.5, f64(pz) + 0.5)
+                    if place.guarded(px, y, pz, category == MONSTER, spawner.type_id) { continue }
                     var mob = maker.make(spawner.type_id, fx, f64(y), fz) else return none
                     let heading = r.next_float() * 360.0f32
                     mob.living.snap_to(fx, f64(y), fz, heading, 0.0f32)
@@ -5851,7 +5870,8 @@ impl SpawnPack {
                     }
                     let at = SpawnAt { biome: level.biome(px, y, pz), moon: some(moon_at(place, level, px, y, pz)) }
                     let reads = maker.reads_structures(mob)
-                    self.stage = some(PackStage.Finish(mob, at))
+                    self.made = [(mob, at)]
+                    self.stage = some(PackStage.Finish)
                     if reads {
                         if level.spawn_structure_local(px, pz) {
                             self.starts = level.starts_at(px, y, pz)
@@ -5860,7 +5880,8 @@ impl SpawnPack {
                         }
                     }
                 },
-                PackStage.Finish(mob, at) => {
+                PackStage.Finish => {
+                    let (mob, at) = self.made.pop()!
                     var made = mob
                     var context = at
                     append_inside(mut context, self.starts)
@@ -6128,6 +6149,7 @@ pub fn spawn_phantoms<L: SpawnLevel, M: MobMaker + Making, T: RandomSource>(n: N
         var group: SpawnGroup? = none
         let count = 1 + r.next_int_below(place.difficulty.id() + 1)
         let (fx, fy, fz) = (f64(x) + 0.5, f64(y), f64(z) + 0.5)
+        if place.guarded(x, y, z, true, phantom_type) { continue }
         for _ in 0..count {
             var mob = maker.make(phantom_type, fx, fy, fz) else continue
             mob.living.snap_to(fx, fy, fz, 0.0f32, 0.0f32)
@@ -6175,6 +6197,7 @@ fn patrol_member<L: SpawnLevel, M: MobMaker + Making, T: RandomSource>(n: Natura
     if not mob_rules(n, level, n.types[usize.wrap(pillager)], x, y, z) {
         return false
     }
+    if place.guarded(x, y, z, true, pillager) { return false }
     var mob = maker.make(pillager, 0.0, 0.0, 0.0) else return false
     if leader {
         mob.patrol_leader = true
@@ -6802,7 +6825,7 @@ fn position_ok_below<L: SpawnLevel>(n: Natural, place: SpawnPlace, level: L, typ
 /// `SpawnPlacements.isSpawnPositionOk` of the type `type_id` at the block x, y, z, as
 /// `CatSpawner` asks it of a cat (CAL-201): `position_ok`'s.
 pub fn spawn_position_ok<L: SpawnLevel>(n: Natural, place: SpawnPlace, level: L, type_id: i32, x: i32, y: i32, z: i32) -> bool {
-    return position_ok(n, place, level, type_id, x, y, z)
+    return not place.guarded(x, y, z, n.types[usize.wrap(type_id)].category == MONSTER, type_id) and position_ok(n, place, level, type_id, x, y, z)
 }
 
 /// `SpawnPlacements.checkSpawnRules` of the type `type_id` at the block x, y, z for a spawner,
@@ -6816,6 +6839,7 @@ pub fn spawn_position_ok<L: SpawnLevel>(n: Natural, place: SpawnPlace, level: L,
 /// with no look at the sky, a drowned's with no water below or in it, but its draw of 15 or 40
 /// where it's too light. None for a rule whose spawner form Calcite hasn't.
 pub fn spawner_rules<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, type_id: i32, x: i32, y: i32, z: i32, r: mut T, trial: bool) -> bool? ! Thrown {
+    if place.guarded(x, y, z, n.types[usize.wrap(type_id)].category == MONSTER, type_id) { return some(false) }
     let t = n.types[usize.wrap(type_id)]
     if t.flags & PEACEFUL == 0 and place.peaceful {
         return some(false)
@@ -7217,6 +7241,7 @@ fn dark_enough<L: SpawnLevel, T: RandomSource>(place: SpawnPlace, level: L, x: i
 /// less how dark the sky is, no less than 0, `getEffectiveSkyBrightness` (CAL-1372), within `sky`,
 /// each range's least and most taken in, `isValidPosition`.
 pub fn custom_spawn_ok<L: SpawnLevel>(n: Natural, place: SpawnPlace, level: L, type_id: i32, block: (i32, i32), sky: (i32, i32), x: i32, y: i32, z: i32) -> bool {
+    if place.guarded(x, y, z, n.types[usize.wrap(type_id)].category == MONSTER, type_id) { return false }
     if not friendly(n.types[usize.wrap(type_id)].category) and place.peaceful {
         return false
     }

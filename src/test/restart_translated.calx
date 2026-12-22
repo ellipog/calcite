@@ -1,0 +1,152 @@
+/// Checks a hot restart while a player on another version of the game is on, whose connection a
+/// plugin translates. That connection can't be handed over, so they're told to join again and leave
+/// as anyone does, while everyone else is handed on. Where the restart then fails, the server runs
+/// on, and they join again with what they had.
+module test.restart_translated
+
+import chat.language.{Language}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_PACKET, HANDLE_SUBSCRIPTION, PRIORITY_NORMAL, STATUS_OK}
+import plugin.net_hooks.{NetActions, NetHooks, NetPlugins}
+import protocol.common.{ClientboundDisconnect}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import std.crypto.{RsaKey}
+import std.env.{os}
+import std.fs.{make_dir_all}
+import std.net.{Net}
+import std.time.{Instant}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, WORLDS, answer, load_vanilla_data, new_server, stopped}
+import world.pos.{BlockPos}
+
+fn check(cond: bool, msg: String) {
+    if not cond { panic("restart_translated: {msg}") }
+}
+
+// Claims every connection but the second, and passes on what each is sent as it is.
+struct AllButSecond {
+    handshakes: i32 = 0
+}
+
+impl NetPlugins for AllButSecond {
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        _ = plugin
+        _ = target
+        _ = connection
+        _ = input
+        var out = NetActions()
+        if kind == CALL_KIND_PACKET {
+            self.handshakes += 1
+            if self.handshakes != 2 { out.translate_claim = some((777, 0u32)) }
+        }
+        return out
+    }
+}
+
+fn frozen(rig: mut Rig) {
+    rig.server.freeze_for_restart(rig.now)
+    let start = unsafe { Instant.now() }
+    while not rig.server.restart_settled() {
+        check(not rig.server.restart_failed(), String("the restart's saves failed"))
+        check(unsafe { Instant.now() }.secs_since(start) < 30.0, String("the restart's saves didn't settle"))
+        rig.wait_step()
+    }
+    rig.settle()
+}
+
+// How many times the client `c` was told that a player's gone, from the packets it was sent.
+fn told_gone(rig: Rig, c: usize) -> i32 {
+    var n = 0
+    for name in rig.clients[c].heard {
+        if name == "player_info_remove" { n += 1 }
+    }
+    return n
+}
+
+// Why the client `c` was disconnected in play, from the packets kept.
+fn told_why(rig: Rig, c: usize, lang: Language) -> String? {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let kept = rig.clients[c].play_bytes else panic("the packets weren't kept")
+    for (id, bytes) in kept {
+        if names[usize.wrap(id)] == "disconnect" {
+            var r = Reader.new(bytes.copy())
+            return some(ClientboundDisconnect.read(mut r)!.reason.get_string(lang))
+        }
+    }
+    return none
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let folder = "{WORLDS}/restart-translated"
+    let net = Net.new()!
+    var server = new_server(v, net, rsa, folder.copy())
+    let files = PlayerFiles { folder: "{folder}/players/data" }
+    make_dir_all(files.folder.copy())!
+    server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    server.open_saving(files, folder.copy())
+    var hooks = NetHooks()
+    check(hooks.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL) == STATUS_OK, String("the handshake isn't intercepted"))
+    hooks.plugins = AllButSecond()
+    hooks.freeze()
+    server.set_net_hooks(hooks)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+
+    let older = rig.join(String("Older"))
+    let native = rig.join(String("Native"))
+    let younger = rig.join(String("Younger"))
+    let dropped = rig.join(String("Dropped"))
+    _ = answer(mut rig, String("give Older minecraft:diamond 3"))
+    _ = answer(mut rig, String("give Dropped minecraft:diamond 2"))
+    rig.tick()
+
+    // Only the one it can carry over is what a restart goes by, and it runs in place.
+    if let why = rig.server.hot_restart_refused() { panic("restart_translated: a translated player keeps the restart from running in place: {why}") }
+    // Windows has no sockets to hand over, and restarts by transfer, which freezes the same way.
+    let carried = if os() == "windows" { 0usize } else { 1usize }
+    let sockets = rig.server.in_world_sockets(rig.net)
+    check(sockets.len() == carried and (carried == 0 or sockets[0].1 == rig.clients[native].id), "the new process would be handed the sockets of {sockets.len()} players, not {carried}, Native's alone")
+
+    rig.clients[older].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[native].listening = true
+    rig.clients[younger].listening = true
+    // Dropped's connection closes just before the freeze, with no tick between to take them out.
+    let conn = rig.clients[dropped].conn
+    rig.net.close(conn)
+    rig.clients[dropped].closed = true
+    rig.settle()
+    check(told_gone(rig, native) == 0, String("Dropped was taken out before the freeze"))
+    frozen(mut rig)
+    let why = told_why(rig, older, v.lang.value) ?? panic("restart_translated: Older wasn't told why they're disconnected")
+    check(why == "The server is restarting. Join again in a moment.", "Older was told: {why}")
+    check(rig.clients[older].closed and rig.clients[younger].closed, String("Older's or Younger's connection is still open"))
+    check(not rig.clients[native].closed, String("Native's connection was closed"))
+    let heard = rig.clients[native].heard.copy()
+    check(heard.contains("system_chat") and told_gone(rig, native) == 3, "Native wasn't told once each that Older, Younger and Dropped left: {heard}")
+    check(rig.clients[younger].heard.contains("disconnect") and told_gone(rig, younger) == 0, "Younger was told another left as they did: {rig.clients[younger].heard}")
+    let handed = rig.server.handed(rig.net, -1, rig.port, none, 1000, rig.now)
+    check(handed.players.len() == carried and (carried == 0 or handed.players[0].profile.name == "Native"), "{handed.players.len()} players are handed over, not {carried}, Native alone")
+
+    // The new process fails: this one runs on with Native, and Older comes back with their diamonds.
+    rig.tick_n(5)
+    let there = answer(mut rig, String("execute if entity Native"))
+    check(there.contains("passed"), "Native isn't in the world after a restart that failed: {there}")
+    let gone = answer(mut rig, String("execute if entity Older"))
+    check(gone.contains("failed"), "Older is still in the world: {gone}")
+    let again = rig.join(String("Older"))
+    let kept = answer(mut rig, String("clear Older minecraft:diamond 0"))
+    check(kept.contains("3"), "Older came back without their diamonds: {kept}")
+    check(not rig.clients[again].closed, String("Older couldn't join again"))
+    _ = rig.join(String("Dropped"))
+    let also = answer(mut rig, String("clear Dropped minecraft:diamond 0"))
+    check(also.contains("2"), "Dropped came back without their diamonds: {also}")
+    let on = rig.server.in_world_sockets(rig.net)
+    check(on.len() == carried, "{on.len()} players would be handed over with Older and Dropped back, not {carried}")
+    stopped(mut rig)
+    println("ok")
+}

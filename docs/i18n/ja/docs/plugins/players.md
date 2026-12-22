@@ -82,15 +82,21 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_send(player, text, overlay)` | システムメッセージを送信します。`overlay` が true の場合はホットバーの上に 1 行表示します。`text` は NBT のテキストコンポーネントで、`Text.component` で作れます。`tell` がこれをラップしています。 | `text` が NBT でなければ `bad_layout`、テキストコンポーネントでないか 1 MiB を超える場合は `bad_argument`。退出中のプレイヤーは `stale_handle`。 |
 | `player_teleport(player, to)` | プレイヤーを `Location` に移動します。リージョン内ならすぐに移動します。それ以外の場合は、移動先のチャンクが読み込まれた後、移動先のリージョンにプレイヤーを引き渡します。`world_write` が必要です。 | 座標、yaw、pitch のいずれかが有限でない場合、X か Z が -30,000,000 以上 30,000,000 未満でない場合、または Y が -20,000,000 以上 20,000,000 未満でない場合は `bad_argument`。`to.world` がワールドでなければ `bad_handle`。読み込まれていないワールド、または死亡中、リスポーン中、退出中のプレイヤーは `stale_handle`。`"player_teleport"` ハンドラーの中では `denied` で、代わりにイベント自身の `to` を変更します。 |
 | `player_teleport_cost(player, to, levels)` | 経験値レベルを `levels` 消費するテレポートをキューに入れます。`world_write` が必要です。ゼロなら `player_teleport` と同じです。有料の場合はレベルを再確認し、到着時のみ消費します。指定したワールド内では座標を変更できます。中止、移動先ワールドの変更、移動先チャンクの未読み込み、移動時のレベル不足では消費しません。 | `player_teleport` のエラーに加え、消費量が負なら `bad_argument`、要求時にレベルが不足していれば `denied`、経験値のスナップショットがなければ `wrong_phase`。 |
+| `player_teleport_cost_points(player, to, points)` | 経験値を `points` ポイント消費するテレポートをキューに入れます。ポイントの価値はどのレベルでも同じです。`total` ではなく、現在のレベルまでのポイントとバーの分を数えます。その他は `player_teleport_cost` と同じで、到着時のみ消費し、`world_write` が必要です。 | `player_teleport_cost` のエラー。要求時にポイントが不足していれば `denied`。 |
 | `player_set_game_mode(player, mode)` | `/gamemode` と同じようにゲームモードを変更します。`player_admin` が必要です。 | 不明なモードは `bad_argument`。 |
 | `player_heal(player, amount)` | 呼び出しに成功すると、このリージョンの生存中のプレイヤーを現在の最大体力まで回復する。`world_write` が必要。変更は通常の体力パケットで通知される。`item_consumed` から呼び出せる。 | 負の値や有限でない値は `bad_argument`。死亡したプレイヤーは復活しない。 |
-| `player_give_experience(player, points)` | 呼び出しに成功すると、このリージョンの生存中のプレイヤーに経験値を与えます。`/xp add <player> <points> points` と同じく、レベル、経験値バー、合計が更新され、クライアントに再送されます。負の `points` は 0 を下限として減らします。`world_write` が必要です。 | ここにいないかエンティティを持たないプレイヤーには `stale_handle` または `not_found`。 |
+| `player_give_experience(player, points)` | 呼び出しに成功すると、このリージョンの生存中のプレイヤーに経験値を与えます。`/xp add <player> <points> points` と同じく、レベル、経験値バー、合計が更新され、クライアントに再送されます。負の `points` は 0 を下限として減らします。`world_write` が必要です。 | ここにいないかエンティティを持たないプレイヤーには `stale_handle` または `out_of_region`。 |
+| `player_give_levels(player, levels)` | 呼び出しに成功すると、`/xp add <player> <levels> levels` と同じくレベルを与えます。バーの割合は変わりません。負の `levels` はレベルを減らし、下限はレベル 0 と空のバーです。`world_write` が必要です。 | ここにいないかエンティティを持たないプレイヤーには `stale_handle` または `out_of_region`。 |
+| `player_set_experience(player, experience)` | レベル、バー、保存済みの合計値を置き換えます。以前に読んだ `ExperienceStatus` を渡すと、ミニゲームの後などにそのまま元へ戻せます。レベルアップの音は鳴りません。`world_write` が必要です。 | レベルが 0 から 238609311 の範囲外、進行度が 0 以上 1 未満でない、または合計が負なら `bad_argument`。 |
+| `player_show_experience(player, level, progress)` | カウントダウンなど、別のレベルとバーをそのプレイヤーのクライアントだけに表示します。経験値は変わりません。実際の経験値が次に送られるまで残ります。元に戻すには `player_experience` で読んだ値を表示します。 | レベルが負、または進行度が 0 から 1 の範囲外なら `bad_argument`。 |
 | `player_merchant_reset(player)` | プレイヤーが取引メニューを開いている村人の取引を新しく引き直します。バニラが職業とレベルに応じて村人の最初の取引を決めるのと同じ方法で引き、価格付きでプレイヤーに表示します。呼び出しが戻ったときに、メニューがまだ開いていれば適用されます。`world_write` が必要です。どの村人をリセットしてよいかはプラグインが決めます。先に `player_merchant` を読んでください。 | 取引メニューが開いていなければ `not_found`。行商人のものなら `bad_argument`。 |
 | `player_set_abilities(player, abilities)` | 能力を変更し、クライアントに送信します。`player_admin` が必要です。 | 15 を超えるフラグ、飛行可能でない飛行、0 から 1 の範囲外の速度は `bad_argument`。 |
 | `player_kick(player, reason)` | 理由を付けてプレイヤーを切断します。 | `unsupported`。 |
 | `player_transfer(player, server, port)` | `/transfer` と同じようにプレイヤーを別のサーバーに送ります。送信はキューに入ります。呼び出したハンドラーやコールバックが戻ると `/transfer` と同じように `"player_transfer"` が発火し、キャンセルされると送信は取りやめになります。呼び出した側は結果を自分の `"player_transfer"` ハンドラーで確認します。`player_admin` が必要です。 | `server` が空か 32767 バイトを超える場合、またはポートが 1 から 65535 の範囲外の場合は `bad_argument`。`"player_transfer"` ハンドラーの中では `denied`。退出中のプレイヤーには `stale_handle`。 |
 | `player_connection(player)` | [カスタムペイロードと生のパケット](raw-packets.md)に使う、プレイヤーの接続。`player_login` と `configuration_start` のハンドラーでは、まだオンラインでない、イベントの対象のプレイヤーにも使えます。 | オンラインでない、または離れようとしているプレイヤーは `stale_handle`。 |
 | `connection_player(connection)` | ネットワークスレッドで使う、逆の呼び出し：カスタムペイロードを送ったプレイヤーなど、現在の呼び出しの対象になっている接続のプレイヤー。 | net の呼び出しの外、または接続がプレイ中になる前は `wrong_phase`。 |
+
+計算には `calcite.experience` を使えます。`spendable(xp)` はプレイヤーが使えるポイント、`to_reach(level)` はそのレベルに達するまでのポイント、`needed(level)` は次のレベルまでのポイント、`from_points(points)` はそのポイントに当たる `ExperienceStatus` を返します。`spend(ctx, player, points)` は足りるときだけポイントを消費し、消費したかどうかを返します。保留中の変更は見えないため、一回の呼び出しでプレイヤーごとに一度だけ使ってください。`drop_points(ctx, world, at, points)` はその分のオーブを落とします。
 
 テレポートは `"player_teleport"` を発火し、`cause` にはその原因（コマンド、エンダーパール、コーラスフルーツ、ポータル、プラグイン）が入ります。
 
@@ -162,6 +168,8 @@ pub fn tempban(ctx: GlobalCtx, who: Player, minutes: i32) -> Text ! Text {
 | --- | --- | --- |
 | `player_send_title(player, title, subtitle, fade_in, stay, fade_out)` | 表示時間（ティック）、サブタイトル、タイトルの順に送信します。各行は NBT テキストコンポーネントです。空のバイト列を渡した行は変更しません。 | 負の表示時間、合計が 2,147,483,647 を超える表示時間、テキストコンポーネントでない行は `bad_argument`。 |
 | `player_clear_title(player, reset)` | 両方の行を消します。`reset` が true の場合は、表示時間もクライアント自身の値に戻します。 | `out_of_region`、`stale_handle`。 |
+| `player_set_time(player, mode, ticks)` | このプレイヤーだけの時刻を見せます。1 は `ticks` で固定し、2 はワールドの時刻より `ticks` 進め、0 はワールドの時刻に戻します。プレイヤーが退出するか、サーバーが再起動するか、プラグインが再読み込みされるまで続きます。 | ほかのモード、またはモード 1 で `ticks` が 0 未満の場合は `bad_argument`。`out_of_region`、`stale_handle`。 |
+| `player_set_weather(player, weather)` | このプレイヤーだけの天気を見せます。0 は晴れ、1 は雨、2 は雷雨、-1 はワールドの天気です。続く期間は同じです。 | それ以外は `bad_argument`。`out_of_region`、`stale_handle`。 |
 | `player_food(player)` | `FoodStatus`：満腹度 `food`（0 から 20）と隠し満腹度 `saturation`（0 から `food`）。この呼び出しでそれまでに行った変更も反映します。 | `out_of_region`、`stale_handle`。 |
 | `player_set_food(player, food, saturation)` | 両方を設定し、クライアントに知らせます。疲労度は変わりません。`world_write` が必要です。 | これらの範囲の外は `bad_argument`。 |
 | `player_open_book(player, book)` | 署名済みの本を、プレイヤーに渡さずに画面に開きます。`book` は NBT のアイテムスタックです。ページをめくったことや本を閉じたことはクライアントから通知されないので、何かを確認するには[ダイアログ](virtual-objects.md)を使います。`virtual` が必要です。 | スタックが `written_book_content` を持つ `minecraft:written_book` でない場合、または 1 MiB を超える場合は `bad_argument`。 |

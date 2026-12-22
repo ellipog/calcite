@@ -200,6 +200,10 @@ calx oracle/datagen/calx_tables.calx --check    # fail if a committed one is out
 
 They're committed, and hold only the names, IDs and facts about states the protocol and the world need, which every compatible server encodes. Don't edit one: change the script and run it again. A new game version that changes them changes Calcite's build, which is the point: `@packet` then fails to compile for a packet that was renamed or removed.
 
+## Java's Unicode tables
+
+[`names.calx`](../unicode/names.calx) and [`categories.calx`](../unicode/categories.calx) in `oracle/unicode/` write `src/java/names.calx`, the character names Java's `Character.codePointOf` reads, and `src/java/categories.calx`, what Java's regular expressions know of each code point. They ask JDK 25 through its public API and need no jar. With `--check` they fail if the committed file is out of date.
+
 ## Tests
 
 ```sh

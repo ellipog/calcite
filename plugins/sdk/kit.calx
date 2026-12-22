@@ -12,6 +12,7 @@
 // - Config (`@config`), text, senders and command input (`@command`), events (`@on`), the
 //   plugin's random stream and tick clock, tasks (`@every`, `@task`), messages (`@message`) and
 //   async I/O (HTTP, files, SQLite, sockets), whose results the host records for `--replay`.
+// - Resource packs a plugin publishes for players to download.
 module kit
 
 import abi
@@ -19,7 +20,7 @@ import calcite.{
     AbiError, AsyncOp, BlockPos, CALL_KIND_COMMAND, Chunk, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL,
     DATA_OWNER_PLAYER, DATA_OWNER_WORLD, Entity, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_ENTRIES, FILE_OP_LIST, FILE_OP_READ,
     FILE_OP_WRITE, GlobalCtx, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER,
-    NetCtx, Player, RegionCtx, SOCKET_KIND_TCP, Service, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
+    NetCtx, PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, PACK_SOURCE_ZIP, Player, RegionCtx, SOCKET_KIND_TCP, Service, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
     STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, VirtualObject,
     TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task, Uuid, Vec3, World, WorldgenCtx,
 }
@@ -268,6 +269,49 @@ pub interface Part {
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
         return none
     }
+
+    /// Handles a call as `part_call` does, which it runs unless the part has its own. `@plugin`
+    /// calls this one, with what its parts registered in `part_target`, so that's read at most once
+    /// a call however many parts look for theirs.
+    fn part_route(token: u64, kind: u32, target: u64, data: List<u8>, part_targets: mut PartTargets) -> i32? {
+        return Self.part_call(token, kind, target, data)
+    }
+}
+
+/// What a plugin's parts registered in `part_target`, for the call `token`: read from the host the
+/// first time one is asked for.
+pub struct PartTargets {
+    token: u64
+    read: bool = false
+    kept: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+}
+
+impl PartTargets {
+    pub fn of(token: u64) -> PartTargets {
+        return PartTargets { token: token }
+    }
+
+    /// The target registered under `key`, or `none`.
+    pub fn find(mut self, key: String) -> u64? {
+        if not self.read {
+            self.read = true
+            var out = List<u8>()
+            if abi.scratch_read(self.token, 0x0800000100000000, 0, 0xffffffff, mut out) > 0 {
+                if let ok(Tag.Compound(m)) = from_bytes(out) {
+                    self.kept = m
+                }
+            }
+        }
+        if let Tag.Long(v) = self.kept.find(key) {
+            return some(u64.wrap(v))
+        }
+        return none
+    }
+
+    /// Whether `target` is the one registered under `key`.
+    pub fn matches(mut self, key: String, target: u64) -> bool {
+        return self.find(key) == some(target)
+    }
 }
 
 /// Keeps a handle the host gave, such as a provider's or a service's, under `key` for the plugin's
@@ -305,19 +349,13 @@ pub fn publish_targets(ctx: GlobalCtx, targets: LinkedMap<String, u64>) -> i32 {
     return abi.invocation_output(ctx.token, to_bytes(Tag.Compound(m)))
 }
 
+/// The target a part of the plugin registered under `key`, read from the host.
 pub fn registered_target(token: u64, key: String) -> u64? {
-    var out = List<u8>()
-    if abi.scratch_read(token, 0x0800000100000000, 0, 0xffffffff, mut out) <= 0 {
-        return none
-    }
-    if let ok(Tag.Compound(m)) = from_bytes(out) {
-        if let Tag.Long(v) = m.find(key) {
-            return some(u64.wrap(v))
-        }
-    }
-    return none
+    var targets = PartTargets.of(token)
+    return targets.find(key)
 }
 
+/// Whether `target` is the one a part of the plugin registered under `key`, read from the host.
 pub fn matches_target(token: u64, key: String, target: u64) -> bool {
     return registered_target(token, key) == some(target)
 }
@@ -1508,6 +1546,30 @@ pub fn poll_breaks<C: TickCtx>(c: C, ticket: i64, offset: i32 = 0) -> BreakBatch
     return BreakBatch { origin: origin, count: count, offset: start, results: results }
 }
 
+/// A bounded slice of one live player's mining observations. Discard earlier evidence
+/// on a gap or a change of session or world. These are queue observations only.
+pub struct MiningViewPage {
+    pub session: Player
+    pub world: World
+    pub next: i64
+    pub gap: bool
+    pub rows: List<Tag>
+}
+
+/// Pass zero for the oldest retained row and the returned cursor for subsequent pages.
+pub fn read_mining_views(c: RegionCtx, player: Player, after: i64 = 0) -> MiningViewPage ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    let Tag.Compound(m) = try one_tag(try c.player_mining_views(player, after)) else fail bad
+    let Tag.Int(version) = m.find("version") else fail bad
+    let Tag.Long(session) = m.find("session") else fail bad
+    let Tag.Long(world) = m.find("world") else fail bad
+    let Tag.Long(cursor) = m.find("next") else fail bad
+    let Tag.Byte(gap) = m.find("gap") else fail bad
+    let Tag.List(rows) = m.find("rows") else fail bad
+    if version != 1 or u64.wrap(session) != player.raw or cursor < 0 or rows.len() > 32 or (gap != 0 and gap != 1) { fail bad }
+    return MiningViewPage { session: player, world: World { raw: u64.wrap(world) }, next: cursor, gap: gap != 0, rows: rows.copy() }
+}
+
 /// Whether `p` has the permission `node`, asking the permission provider if one is claimed.
 pub fn has_permission<C: LiveCtx>(c: C, p: Player, node: String) -> bool ! AbiError {
     return (try checked(abi.permission_check(c.live_token(), p.raw, node))) != 0
@@ -1555,9 +1617,9 @@ pub enum TaskOn {
     Global
     /// A player, until they log out.
     Player(Player)
-    /// An entity. Scheduling on one fails with `stale_handle` for now.
+    /// An entity, until it goes or unloads. A player's entity is the player.
     Entity(Entity)
-    /// A chunk. A run that comes while it isn't fully loaded is skipped.
+    /// A chunk, until it unloads. A run that comes while it isn't fully loaded is skipped.
     Chunk(Chunk)
 }
 
@@ -1593,14 +1655,15 @@ pub enum To {
     Global
     /// The region holding a player.
     Player(Player)
-    /// The region holding an entity. Sending to one fails with `stale_handle` for now.
+    /// The region holding an entity. Dropped if the entity is gone or unloaded by then.
     Entity(Entity)
-    /// The region holding a chunk. A message to one never arrives for now.
+    /// The region holding a chunk. Dropped if the chunk isn't loaded by then, without
+    /// `Delivery.load`.
     Chunk(Chunk)
 }
 
-/// How a message is delivered: kept for a player who's offline until they join, and whether to
-/// load a chunk's region that isn't loaded (`region_at(load: true)`).
+/// What becomes of a message whose target isn't there: with `offline_keep`, one for a player is
+/// kept until they join, and with `load`, one for a chunk is kept while the server loads it.
 pub struct Delivery {
     pub offline_keep: bool = false
     pub load: bool = false
@@ -1621,7 +1684,7 @@ impl Delivery {
 }
 
 /// Sends `payload` on `channel` to one of the plugin's own instances, delivered at the barrier in
-/// ascending sender then send order (D50).
+/// ascending sender then send order (D50). Success means it was accepted, not that it arrived.
 pub fn send<C: TickCtx>(c: C, to: To, channel: u32, payload: List<u8>, how: Delivery) ! AbiError {
     let (target, key) = match to {
         To.Global => (MESSAGE_TARGET_GLOBAL, 0u64),
@@ -1753,6 +1816,10 @@ pub struct IoResult {
     pub data: List<u8> = List<u8>()
     /// A query's rows.
     pub rows: List<List<SqlValue>> = List<List<SqlValue>>()
+    /// The pack a `publish_pack` put up.
+    pub pack: PublishedPack? = none
+    /// The name a `publish_pack` gave its pack, whether it's up or failed.
+    pub pack_name: String = String()
     /// Why it failed.
     pub error: String = String()
 }
@@ -1769,6 +1836,10 @@ impl IoResult {
         r.ok = (try field(m, ["ok"])) ?? false
         r.status = (try field(m, ["status"])) ?? 0
         r.error = (try str_field(m, ["error"])) ?? String()
+        r.pack_name = (try str_field(m, ["name"])) ?? String()
+        if let sha1 = try str_field(m, ["sha1"]) {
+            r.pack = some(PublishedPack { sha1: sha1, size: (try field(m, ["size"])) ?? 0, path: (try str_field(m, ["path"])) ?? String() })
+        }
         if let b = m.find(String("body")) {
             r.data = try bytes_of(b)
         }
@@ -1854,6 +1925,85 @@ pub fn socket<C: TickCtx>(c: C, kind: Socket, address: String, callback: u32) ->
     var out: u64 = 0
     _ = try checked(abi.async_socket(c.tick_token(), code, address, callback, mut out))
     return AsyncOp { raw: out }
+}
+
+/// What a resource pack is made of. Paths are under `plugins/<id>/files/`.
+pub enum PackSource {
+    /// A finished zip there.
+    File(String)
+    /// A folder there, which the server zips. Names that start with a dot are left out.
+    Folder(String)
+    /// A finished zip's bytes, served exactly as they are.
+    Zip(List<u8>)
+    /// Files by their path in the pack, such as `pack.mcmeta`, which the server zips.
+    Files(List<(String, List<u8>)>)
+}
+
+/// A pack that has just been put up: its SHA-1, which a client is told with its address, its size,
+/// and the path its address ends in.
+pub struct PublishedPack {
+    pub sha1: String
+    pub size: i64
+    pub path: String
+}
+
+/// A pack the plugin has up, as `packs` lists it.
+pub struct PackInfo {
+    pub name: String
+    pub sha1: String
+    pub file_name: String
+    pub size: i64
+}
+
+/// Puts a resource pack up for players to download, as `name`, in place of the one the plugin had by
+/// that name. It's read, zipped and checked off the tick, and `callback` runs once it's up or has
+/// failed, with the pack and its name in its result. `file_name` is what a browser saves it as,
+/// `<name>.zip` where it's empty. No player is offered it: `resource_pack_url` gives a player's
+/// address for it.
+pub fn publish_pack<C: TickCtx>(c: C, name: String, source: PackSource, callback: u32, file_name: String = "") -> AsyncOp ! AbiError {
+    let (code, data) = match source {
+        PackSource.File(path) => (PACK_SOURCE_FILE, path.to_bytes()),
+        PackSource.Folder(path) => (PACK_SOURCE_FOLDER, path.to_bytes()),
+        PackSource.Zip(bytes) => (PACK_SOURCE_ZIP, bytes.copy()),
+        PackSource.Files(files) => (PACK_SOURCE_ENTRIES, pack_files(files)),
+    }
+    var out: u64 = 0
+    _ = try checked(abi.resource_pack_publish(c.tick_token(), name, code, data, file_name, callback, mut out))
+    return AsyncOp { raw: out }
+}
+
+fn pack_files(files: List<(String, List<u8>)>) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    for (path, bytes) in files {
+        var raw = List<i8>()
+        raw.reserve(bytes.len())
+        for b in bytes { raw.push(i8.wrap(b)) }
+        m.insert(path.copy(), Tag.ByteArray(raw))
+    }
+    return to_bytes(Tag.Compound(m))
+}
+
+/// The packs the plugin has up, by name.
+pub fn packs<C: TickCtx>(c: C) -> List<PackInfo> ! AbiError {
+    var out = List<u8>()
+    _ = try checked(abi.resource_pack_list(c.tick_token(), mut out))
+    return match read_packs(out) {
+        ok(list) => list,
+        err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
+    }
+}
+
+fn read_packs(bytes: List<u8>) -> List<PackInfo> ! String {
+    let rows = match from_bytes(bytes) {
+        ok(Tag.List(l)) => l,
+        _ => fail "the packs aren't a list",
+    }
+    var out = List<PackInfo>()
+    for row in rows {
+        let m = try compound(row)
+        out.push(PackInfo { name: try str_required(m, ["name"]), sha1: try str_required(m, ["sha1"]), file_name: try str_required(m, ["file_name"]), size: (try field(m, ["size"])) ?? 0 })
+    }
+    return out
 }
 
 /// One message from a live UDP listener. The peer is a short-lived route

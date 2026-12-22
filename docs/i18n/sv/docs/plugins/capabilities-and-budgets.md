@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Som standard (`require-trusted-plugins=false`) beviljas varje känd behörighet som listas i `plugin.toml` om den inte står under `deny` i `plugins/capabilities.toml`. När en plugin automatiskt får utökade behörigheter (utöver de 9 grundläggande och inte redan beviljade av operatören) loggar Calcite dem vid start.
 
-Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 26 behörigheterna på begäran, och de övriga 17 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
+Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 28 behörigheterna på begäran, och de övriga 19 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
 
 ```toml
 [plugins.notes]
@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran.
+I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran.
 
 En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnger vad den inte fick, `has_capability` returnerar false för den, och varje funktion som behöver den returnerar `missing_capability`. En [omladdning](reloading.md) vars nya version skulle få andra behörigheter nekas, så ändringen kräver en omstart.
 
@@ -46,7 +46,7 @@ En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnge
 
 När en plugins anrop i en tick har förbrukat dess tickbudget hoppas dess senare anrop i den ticken över, utan krasch. Meddelanden och uppgifter som körs en gång går inte förlorade: de [väntar till nästa tick](tasks-and-messages.md#messages).
 
-Serverns tickdeadline är skild från en plugins budget. Om den stoppar ett anrop innan pluginen får slut på budget kastar värden anropets väntande effekter. Stoppet räknas inte som en krasch och inaktiverar inte pluginen, och uppspelning stoppar anropet vid den inspelade punkten.
+Serverns tickdeadline är skild från en plugins budget. Den gäller inte ett kommando som ges i konsolen eller över RCON, som körs även i en sen tick. Om den stoppar ett anrop innan pluginen får slut på budget kastar värden anropets väntande effekter. Stoppet räknas inte som en krasch och inaktiverar inte pluginen, och uppspelning stoppar anropet vid den inspelade punkten.
 
 Operatören sätter standardvärdena med `plugin-tick-budget-ms` (1 till 1000) och `plugin-worldgen-budget-ms` (1 till 60000) i `calcite.properties`, och en plugins egna i `plugins/capabilities.toml`, där `tick-budget-ms` går upp till 60000 och `worldgen-budget-ms` upp till 600000:
 
@@ -84,6 +84,8 @@ Ett anrop kraschar när:
 - dess `on_call` returnerar en negativ status, utom en tjänsts eller en hanterares för en annan plugins händelse, vars status går tillbaka till dess anropare.
 
 Alla utom en negativ status skriver `crash-reports/plugin-<time>-<id>.txt`, uppställd som vanillas kraschrapporter. Efter en panik, en trap eller ett anrop som stoppats över sin budget nekar en WebAssembly-plugins instans varje senare anrop, som kraschar, tills pluginen laddas om, men dess världsgenereringssteg får en ny instans. En native plugins nästa anrop körs som vanligt.
+
+När en protokollöversättare kraschar på en ram säger raden i loggen och rapporten också vad den höll på med: paketet, spelaren och storleken på paketets innehåll, till exempel `in play/minecraft:container_set_content to Steve, 214312 bytes`. Ett paket från en äldre klient anges med numret det har i den klientens protokoll.
 
 Efter `plugin-fault-limit` krascher (5 som standard) inom `plugin-fault-window-seconds` (60 som standard) inaktiveras pluginen: den anropas inte längre, dess heap frigörs, och terminalen, loggen och operatörerna i chatten får veta det. Den förblir inaktiverad tills servern startas om, eftersom `/plugin reload` bara tar en plugin som körs. En plugin med pågående världsgenerering inaktiveras när den har lagt sig.
 

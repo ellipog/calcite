@@ -4,7 +4,8 @@
 /// results at the same ticks with no network, disk or database.
 ///
 /// - **Off the tick.** A driver started on first use polls requests and sockets. File and SQL
-///   work, TCP hostname lookups and WebSocket close handshakes run on separate threads.
+///   work, making resource packs (`plugin.packs`), TCP hostname lookups and WebSocket close
+///   handshakes run on separate threads.
 /// - **Starting.** The global phase starts an operation at once. A region's tick queues it in its
 ///   `IoQueue`, with a handle the queue makes from the region's ID, and the barrier starts each
 ///   region's in ascending region order, so handles and order don't depend on threads.
@@ -26,12 +27,14 @@ module plugin.async_io
 
 import plugin.abi_v1.{
     AbiHandle, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_ENTRIES, FILE_OP_LIST, FILE_OP_READ, HANDLE_ASYNC_OP,
-    SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT,
-    STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE,
+    PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
+    STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING,
+    STATUS_STALE_HANDLE,
 }
 import plugin.bundle.{device_name}
 import plugin.local_sql.{Database, MAX_PARAMS, MAX_STATEMENT}
 import plugin.manifest.{id_problem}
+import plugin.packs.{MAX_PACK, Pack, PackTable, make_pack, named, plain_file_name, published, read_published, valid_pack_name}
 import server.link.{Link, PlayerFileTape}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all, metadata, read_part, remove_file, rename}
@@ -49,6 +52,9 @@ pub const MAX_IN_FLIGHT: usize = 256
 
 /// The most bytes an HTTP response's body, a file read or a socket message may be.
 pub const MAX_BYTES: usize = 16777216
+
+/// The most bytes of zips and files a plugin's packs waiting to be made may hold together.
+const MAX_PACK_WAITING: u64 = 134217728
 
 /// How long an HTTP request may take, in milliseconds.
 pub const HTTP_TIMEOUT_MS: u32 = 30000
@@ -514,6 +520,9 @@ impl UdpInbox {
 enum Command {
     Http(u64, HttpAsk)
     Work(u64, Job)
+    // To make a pack, on a thread of its own, with where its copy goes.
+    MakePack(u64, Job, String)
+    Discard(List<String>)
     PauseWorkerForTest(Receiver<bool>)
     FenceWorkerForTest(Sender<bool>)
     CloseDb(String)
@@ -538,6 +547,10 @@ enum Live {
 enum Job {
     File(u64, u32, String, String, List<u8>, Receiver<bool>)
     Sql(u64, String, String, List<Value>, Receiver<bool>)
+    // What to make the pack from, the plugin's folder, the path or bytes, and where its copy goes.
+    Pack(u64, u32, String, List<u8>, String, Receiver<bool>)
+    // Copies of packs that are no longer up.
+    Discard(List<String>)
     CloseDb(String)
     PauseForTest(Receiver<bool>)
     FenceForTest(Sender<bool>)
@@ -571,6 +584,16 @@ impl Task for Worker {
                 Job.CloseDb(file) => {
                     if let db = dbs.remove(file) {
                         db.close()
+                    }
+                },
+                Job.Pack(h, source, root, data, to, cancel) => {
+                    var signal = cancel
+                    me.back.send((h, if signal.next() == none { pack_job(source, root, data, to) } else { List<u8>() }))
+                },
+                Job.Discard(files) => {
+                    // One that's still being read may have to wait for the folder to go.
+                    for file in files {
+                        if let err(_) = remove_file(file) {}
                     }
                 },
                 Job.File(h, op, root, rel, data, cancel) => {
@@ -670,7 +693,12 @@ struct DriverState {
     done: List<(u64, List<u8>, bool)>
     jobs: Sender<Job>?
     worker: Thread? = none
-    job_results: Receiver<(u64, List<u8>)>?
+    // Packs can take seconds, so files and statements don't wait for them.
+    pack_jobs: Sender<Job>? = none
+    pack_worker: Thread? = none
+    // Where the copy of each pack goes that's being made, or is made and not yet handed over.
+    pack_files: Map<u64, String> = Map<u64, String>()
+    job_results: Receiver<(u64, List<u8>)>
     jobs_out: usize
     wanted: Set<u64> = Set<u64>()
     // The roots HTTPS requests trust in place of the system's, empty for the system's.
@@ -681,7 +709,7 @@ impl Task for Driver {
     fn run(own self) {
         thread_name("Plugin IO")
         var me = self
-        var s = DriverState { live: SortedMap<u64, Live>(), resolved: Receiver<(u64, Ip?)>(), closing: Map<u64, Thread>(), closed: Receiver<u64>(), net: none, conns: Map<u32, u64>(), done: [], jobs: none, job_results: none, jobs_out: 0, trust: me.trust.copy() }
+        var s = DriverState { live: SortedMap<u64, Live>(), resolved: Receiver<(u64, Ip?)>(), closing: Map<u64, Thread>(), closed: Receiver<u64>(), net: none, conns: Map<u32, u64>(), done: [], jobs: none, job_results: Receiver<(u64, List<u8>)>(), jobs_out: 0, trust: me.trust.copy() }
         loop {
             let busy = not s.live.is_empty() or s.jobs_out > 0 or not s.closing.is_empty() or not s.lookups.is_empty()
             let next = if busy { unsafe { me.commands.wait_for(POLL_NS) } } else { me.commands.wait() }
@@ -698,6 +726,7 @@ impl Task for Driver {
                         for inbox in mut s.listeners.values() {
                             if let payload = inbox.collect() { s.done.push((inbox.handle, success(some(payload)), false)) }
                         }
+                        for (h, _, _) in s.done { _ = s.pack_files.remove(h) }
                         var to = reply
                         to.send(s.done.copy())
                         s.done.clear()
@@ -718,15 +747,30 @@ impl DriverState {
     fn job(mut self, j: own Job, reports: bool = true) {
         if self.jobs == none {
             let jobs = Receiver<Job>()
-            let results = Receiver<(u64, List<u8>)>()
             self.jobs = some(jobs.sender())
-            self.worker = some(unsafe { Thread.spawn(Worker { jobs: jobs, back: results.sender() }) })
-            self.job_results = some(results)
+            self.worker = some(unsafe { Thread.spawn(Worker { jobs: jobs, back: self.job_results.sender() }) })
         }
         if let to = mut self.jobs {
             to.send(j)
             if reports { self.jobs_out += 1 }
         }
+    }
+
+    fn pack_job(mut self, j: own Job, reports: bool) {
+        if self.pack_jobs == none {
+            let jobs = Receiver<Job>()
+            self.pack_jobs = some(jobs.sender())
+            self.pack_worker = some(unsafe { Thread.spawn(Worker { jobs: jobs, back: self.job_results.sender() }) })
+        }
+        if let to = mut self.pack_jobs {
+            to.send(j)
+            if reports { self.jobs_out += 1 }
+        }
+    }
+
+    // Removes the copy of a pack nobody waits for any more, once it's made.
+    fn drop_pack(mut self, h: u64) {
+        if let file = self.pack_files.remove(h) { self.pack_job(Job.Discard([file]), false) }
     }
 
     fn start(mut self, c: own Command) {
@@ -744,6 +788,12 @@ impl DriverState {
                 self.wanted.insert(h)
                 self.job(job)
             },
+            Command.MakePack(h, job, file) => {
+                self.wanted.insert(h)
+                self.pack_files.insert(h, file)
+                self.pack_job(job, true)
+            },
+            Command.Discard(files) => self.pack_job(Job.Discard(files), false),
             Command.PauseWorkerForTest(resume) => self.job(Job.PauseForTest(resume), reports: false),
             Command.FenceWorkerForTest(done) => self.job(Job.FenceForTest(done), reports: false),
             Command.CloseDb(file) => {
@@ -757,8 +807,10 @@ impl DriverState {
             Command.Cancel(h) => {
                 // A response may already be queued. With no other operations
                 // the tick won't collect, so discard it here, before the tape.
+                let waiting = self.wanted.contains(h)
                 self.done.retain(|item| item.0 != h)
                 self.wanted.remove(h)
+                if not waiting { self.drop_pack(h) }
                 self.close(h)
             },
             _ => {},
@@ -932,7 +984,11 @@ impl DriverState {
             }
         }
         self.jobs = none
+        self.pack_jobs = none
         if let thread = self.worker.take() {
+            thread.join()
+        }
+        if let thread = self.pack_worker.take() {
             thread.join()
         }
         while not self.closing.is_empty() {
@@ -959,15 +1015,15 @@ impl DriverState {
         while let h = self.closed.next() {
             self.joined(h)
         }
-        if let r = mut self.job_results {
-            while let (h, bytes) = r.next() {
-                // The worker may finish between the cancel signal and its next check.
-                if self.wanted.contains(h) and not bytes.is_empty() {
-                    self.done.push((h, bytes, true))
-                }
-                self.wanted.remove(h)
-                self.jobs_out -= 1
+        while let (h, bytes) = self.job_results.next() {
+            // The worker may finish between the cancel signal and its next check.
+            if self.wanted.contains(h) and not bytes.is_empty() {
+                self.done.push((h, bytes, true))
+            } else {
+                self.drop_pack(h)
             }
+            self.wanted.remove(h)
+            self.jobs_out -= 1
         }
         var finished = List<u64>()
         for (h, l) in self.live {
@@ -1195,6 +1251,19 @@ fn entries_of(folder: String) -> List<String> ! FsError {
     return lines
 }
 
+fn pack_job(source: u32, root: String, data: List<u8>, to: String) -> List<u8> {
+    var disk = String()
+    if source == PACK_SOURCE_FILE or source == PACK_SOURCE_FOLDER {
+        let files = sandboxed(root, String("files")) else return failure(String("path outside plugin folder"))
+        let at = sandboxed(files, String.from_utf8(data.copy()) ?? String()) else return failure(String("path outside plugin folder"))
+        disk = at
+    }
+    return match make_pack(source, disk, data, to) {
+        ok((hash, size)) => published(hash, size),
+        err(why) => failure(why),
+    }
+}
+
 fn finish_write(handle: own File, temp: String, file: String, data: List<u8>) ! FsError {
     if let err(e) = handle.write_parts([(0u64, data.copy())], false) {
         if let err(_) = handle.close() {}
@@ -1237,6 +1306,10 @@ struct Op {
     player: u64? = none
     cancel: Sender<bool>? = none
     submitted: u64 = 0
+    /// The name and file name of the pack it publishes, and where its copy goes.
+    pack: (String, String)? = none
+    pack_file: String = String()
+    pack_bytes: u64 = 0
     // Whether it's ended: a one-off with its result, or a socket closed.
     ended: bool
 }
@@ -1260,6 +1333,10 @@ enum Ask {
     Socket(u64, String, u32, u32, String)
     Send(String, u64, List<u8>)
     Cancel(String, u64)
+    Pack(u64, String, u32, String, String, u32, List<u8>)
+    // One that's refused, as those that wait hold too much, without what it was to be made from.
+    BigPack(u64, String, u32, String, String)
+    Withdraw(String, String)
 }
 
 // Before takeover commits, keep only request data. Worker cancellation
@@ -1270,6 +1347,8 @@ enum Submission {
     Sql(String, List<Value>)
     Socket(u32, String)
     Send(List<u8>)
+    Pack(u32, List<u8>)
+    Withdraw(String, String)
 }
 
 /// Requests staged by a guarded call or waiting for a region's barrier.
@@ -1278,6 +1357,7 @@ pub struct IoQueue {
     global: bool = false
     prior: usize = 0
     prior_listeners: usize = 0
+    prior_pack_bytes: u64 = 0
     origins: List<(u64, u64)> = []
     slot: u32
     count: u32
@@ -1313,7 +1393,10 @@ impl IoQueue {
                 Ask.Http(h, _, _, _) => (h, other),
                 Ask.File(h, _, _, _, _, _) => (h, other),
                 Ask.Sql(h, _, _, _, _) => (h, other),
+                Ask.Pack(h, _, _, _, _, _, _) => (h, other),
+                Ask.BigPack(h, _, _, _, _) => (h, other),
                 Ask.Send(_, _, _) => continue,
+                Ask.Withdraw(_, _) => continue,
             }
             if h == handle { status = code }
         }
@@ -1342,6 +1425,7 @@ impl IoQueue {
         self.count = parent.count
         self.prior = parent.queued_of(plugin)
         self.prior_listeners = parent.queued_listeners_of(plugin)
+        self.prior_pack_bytes = parent.pack_bytes_of(plugin)
         self.player = player
     }
 
@@ -1389,6 +1473,17 @@ impl IoQueue {
         return self.prior_listeners + active.len()
     }
 
+    /// The bytes `plugin` gave to make packs from that wait here, or where the call this is for began.
+    pub fn pack_bytes_of(self, plugin: String) -> u64 {
+        var n = self.prior_pack_bytes
+        for ask in self.asks {
+            if let Ask.Pack(_, owner, _, _, _, _, data) = ask {
+                if owner == plugin { n += u64(data.len()) }
+            }
+        }
+        return n
+    }
+
     /// Forget requests and quota, but never reuse handles across a reload.
     pub fn drop_plugin(mut self, plugin: String) {
         _ = self.queued.remove(plugin.copy())
@@ -1399,6 +1494,9 @@ impl IoQueue {
             Ask.Socket(_, p, _, _, _) => p != plugin,
             Ask.Send(p, _, _) => p != plugin,
             Ask.Cancel(p, _) => p != plugin,
+            Ask.Pack(_, p, _, _, _, _, _) => p != plugin,
+            Ask.BigPack(_, p, _, _, _) => p != plugin,
+            Ask.Withdraw(p, _) => p != plugin,
         })
     }
 
@@ -1423,6 +1521,8 @@ pub struct AsyncIo {
     held: List<(u64, Submission)> = []
     // One budget per plugin, shared by guarded calls, regions and the held list.
     deferred: Map<String, (usize, usize)> = Map<String, (usize, usize)>()
+    /// The resource packs the plugins have up.
+    pub packs: PackTable = PackTable {}
     // Tests only: the roots the driver's HTTPS requests trust in place of the system's.
     trust: List<String> = []
 }
@@ -1551,6 +1651,10 @@ impl AsyncIo {
             self.held.push((h, submission))
             return
         }
+        if let Submission.Withdraw(plugin, name) = submission {
+            self.take_packs(plugin, name)
+            return
+        }
         if self.replays { return }
         match submission {
             Submission.Http(ask) => self.tell(Command.Http(h, ask)),
@@ -1568,6 +1672,15 @@ impl AsyncIo {
                 self.ops[h].cancel = some(cancel.sender())
                 self.tell(Command.Work(h, Job.Sql(h, path.join(folder, "plugin.sqlite"), statement, values, cancel)))
             },
+            Submission.Pack(source, data) => {
+                let root = self.folder(self.ops[h].plugin)
+                let file = self.packs.file_for(h)
+                let cancel = Receiver<bool>()
+                self.ops[h].cancel = some(cancel.sender())
+                self.ops[h].pack_file = file.copy()
+                self.tell(Command.MakePack(h, Job.Pack(h, source, root, data, file.copy(), cancel), file))
+            },
+            Submission.Withdraw(_, _) => {},
         }
     }
 
@@ -1717,6 +1830,67 @@ impl AsyncIo {
         let h = self.mint() else return (STATUS_DENIED, 0)
         self.start_sql(h, plugin, callback, statement, values)
         return (STATUS_OK, h)
+    }
+
+    /// `resource_pack_publish`: as `http`, for a pack made from `source` and `data`.
+    pub fn publish(mut self, queue: mut IoQueue?, plugin: String, name: String, source: u32, data: List<u8>, file_name: String, callback: u32) -> (i32, u64) {
+        if not valid_pack_name(name) or source > PACK_SOURCE_ENTRIES or u64(data.len()) > MAX_PACK {
+            return (STATUS_BAD_ARGUMENT, 0)
+        }
+        if id_problem(plugin) != none { return (STATUS_DENIED, 0) }
+        if source == PACK_SOURCE_FILE or source == PACK_SOURCE_FOLDER {
+            let rel = String.from_utf8(data.copy()) else return (STATUS_BAD_ARGUMENT, 0)
+            if not valid_relative(rel) { return (STATUS_DENIED, 0) }
+        }
+        let queued = match queue {
+            some(q) => q.queued_of(plugin),
+            none => 0,
+        }
+        if self.count_of(plugin) + queued >= MAX_IN_FLIGHT {
+            return (STATUS_DENIED, 0)
+        }
+        let shown = plain_file_name(file_name, name)
+        if let q = mut queue {
+            let h = self.reserve_handle(mut q) else return (STATUS_DENIED, 0)
+            q.note(plugin)
+            let waiting = self.pack_bytes_of(plugin) + q.pack_bytes_of(plugin) + u64(data.len())
+            q.asks.push(if waiting > MAX_PACK_WAITING { Ask.BigPack(h, plugin.copy(), callback, name.copy(), shown) } else { Ask.Pack(h, plugin.copy(), callback, name.copy(), shown, source, data.copy()) })
+            return (STATUS_OK, h)
+        }
+        let h = self.mint() else return (STATUS_DENIED, 0)
+        self.start_pack(h, plugin, callback, name, shown, source, data)
+        return (STATUS_OK, h)
+    }
+
+    /// `resource_pack_withdraw`: takes back what `plugin` has up as `name`, or all it has.
+    pub fn withdraw(mut self, queue: mut IoQueue?, plugin: String, name: String) -> i32 {
+        if not name.is_empty() and not valid_pack_name(name) { return STATUS_BAD_ARGUMENT }
+        if let q = mut queue {
+            q.asks.push(Ask.Withdraw(plugin.copy(), name.copy()))
+        } else {
+            self.submit(0, Submission.Withdraw(plugin.copy(), name.copy()))
+        }
+        return STATUS_OK
+    }
+
+    fn take_packs(mut self, plugin: String, name: String) {
+        let files = self.packs.take(plugin, name)
+        self.discard_packs(files)
+    }
+
+    fn discard_packs(mut self, files: own List<String>) {
+        var gone = files
+        gone.retain(|f| not f.is_empty())
+        if not gone.is_empty() { self.tell(Command.Discard(gone)) }
+    }
+
+    // The bytes of `plugin`'s packs that wait to be made.
+    fn pack_bytes_of(self, plugin: String) -> u64 {
+        var n: u64 = 0
+        for (_, op) in self.ops {
+            if op.plugin == plugin and not op.ended { n += op.pack_bytes }
+        }
+        return n
     }
 
     /// `async_socket`: as `http`, for a TCP, UDP or WebSocket connection to `address`.
@@ -1933,6 +2107,8 @@ impl AsyncIo {
             _ = stopped.wait()
         }
         self.to = none
+        // On probation the copies are still the old process's.
+        if not self.holding { self.packs.clear() }
     }
 
     /// The handles of `plugin`'s operations.
@@ -1969,6 +2145,10 @@ impl AsyncIo {
                 if op.plugin == plugin and not old.contains(h) { fresh.push(h) }
             }
             for h in fresh { self.end(h) }
+            self.held.retain(|entry| match entry.1 {
+                Submission.Withdraw(owner, _) => owner != plugin,
+                _ => true,
+            })
             self.release()
             return
         }
@@ -1983,10 +2163,20 @@ impl AsyncIo {
         }
     }
 
-    /// Drops every operation `plugin` has, as it unloads.
+    /// Takes back the packs of every plugin that isn't among `loaded`, after a hot restart.
+    pub fn drop_unloaded_packs(mut self, loaded: List<String>) {
+        var gone = List<String>()
+        for (plugin, _, _) in self.packs.all() {
+            if not loaded.contains(plugin) and not gone.contains(plugin) { gone.push(plugin.copy()) }
+        }
+        for plugin in gone { self.take_packs(plugin, String()) }
+    }
+
+    /// Drops every operation `plugin` has, as it unloads, and its resource packs.
     pub fn drop_plugin(mut self, plugin: String) {
         self.cancel_all(some(plugin.copy()))
         _ = self.deferred.remove(plugin.copy())
+        self.take_packs(plugin, String())
         if id_problem(plugin) != none {
             return
         }
@@ -2055,6 +2245,24 @@ impl AsyncIo {
                     }
                 },
                 Ask.Cancel(plugin, h) => _ = self.cancel(mut direct, plugin, h),
+                Ask.Pack(h, plugin, cb, name, file_name, source, data) => {
+                    if self.ops.contains(h) {
+                        continue
+                    }
+                    if self.count_of(plugin) >= MAX_IN_FLIGHT {
+                        self.fail_start(h, plugin, cb, false, String("too many operations in flight"))
+                        self.ops[h].pack = some((name.copy(), file_name.copy()))
+                    } else {
+                        self.start_pack(h, plugin, cb, name, file_name, source, data)
+                    }
+                },
+                Ask.BigPack(h, plugin, cb, name, file_name) => {
+                    if self.ops.contains(h) {
+                        continue
+                    }
+                    self.refuse_pack(h, plugin, cb, name, file_name)
+                },
+                Ask.Withdraw(plugin, name) => self.submit(0, Submission.Withdraw(plugin.copy(), name.copy())),
             }
         }
         for (h, player) in queue.origins {
@@ -2086,6 +2294,39 @@ impl AsyncIo {
     fn start_sql(mut self, h: u64, plugin: String, callback: u32, statement: String, values: List<Value>) {
         self.add(h, plugin, callback, false)
         self.submit(h, Submission.Sql(statement.copy(), values.copy()))
+    }
+
+    fn start_pack(mut self, h: u64, plugin: String, callback: u32, name: String, file_name: String, source: u32, data: List<u8>) {
+        if self.pack_bytes_of(plugin) + u64(data.len()) > MAX_PACK_WAITING {
+            self.refuse_pack(h, plugin, callback, name, file_name)
+            return
+        }
+        self.add(h, plugin, callback, false)
+        self.ops[h].pack = some((name.copy(), file_name.copy()))
+        self.ops[h].pack_bytes = u64(data.len())
+        self.submit(h, Submission.Pack(source, data.copy()))
+    }
+
+    fn refuse_pack(mut self, h: u64, plugin: String, callback: u32, name: String, file_name: String) {
+        self.fail_start(h, plugin, callback, false, "the plugin's packs waiting to be made hold over {MAX_PACK_WAITING} bytes")
+        self.ops[h].pack = some((name.copy(), file_name.copy()))
+    }
+
+    // Puts up the pack `h` made, from its result, which is the log's on a replay, and gives the
+    // result its plugin gets, with the pack's name in it: a failure where it has too many.
+    fn put_up(mut self, h: u64, result: List<u8>) -> List<u8> {
+        let (name, file_name) = self.ops[h].pack.copy() else return result.copy()
+        let (hash, size) = read_published(result) else return named(result, name)
+        let plugin = self.ops[h].plugin.copy()
+        let file = self.ops[h].pack_file.copy()
+        if let why = self.packs.over(plugin, name, size) {
+            self.discard_packs([file])
+            return named(failure(why), name)
+        }
+        if let old = self.packs.put(plugin, name, Pack { sha1: hash, size: size, file_name: file_name, file: file }) {
+            self.discard_packs([old])
+        }
+        return named(result, name)
     }
 
     fn start_socket(mut self, h: u64, plugin: String, callback: u32, kind_of: u32, address: String) {
@@ -2128,6 +2369,7 @@ impl AsyncIo {
     /// flight, so a server whose plugins use no I/O logs nothing.
     pub fn cut<T: IoTape>(mut self, tape: mut T) -> List<Completion> {
         if self.holding { return [] }
+        self.packs.keep_lock()
         for h in self.finished.copy() {
             var gone = false
             if let op = self.ops.find(h) {
@@ -2171,7 +2413,7 @@ impl AsyncIo {
                 some(Tag.Long(v)) => u64.wrap(v),
                 _ => continue,
             }
-            let result = match tag_at(m, "result") {
+            var result = match tag_at(m, "result") {
                 some(Tag.ByteArray(b)) => unsigned(b),
                 _ => continue,
             }
@@ -2180,6 +2422,7 @@ impl AsyncIo {
             if not self.ops.contains(h) {
                 continue
             }
+            result = self.put_up(h, result)
             if not seen.contains(h) {
                 seen.insert(h)
                 self.ops[h].last = some(result.copy())

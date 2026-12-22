@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | The new dimension's ID, in the plugin's namespace. |
-| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (`anvil` by default, or the name of a plugin's `storage_claim`), and optional string `source` (an Anvil template name, used only with `anvil` and when the destination does not exist). |
+| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (`anvil` by default, or the name of a plugin's `storage_claim`), and optional string `source` (an Anvil template name, used only with `anvil` and when the destination does not exist). From API 1.11, string `like` may name a loaded world in place of `dimension_type`, `generator` and `seed`. The new world is then generated as that one was, without telling the plugin its seed. |
 
 Result: [`handle:world`](README.md#handles). The pending world.
 
@@ -434,3 +434,145 @@ int32_t calcite_v1_world_restore(uint64_t ctx, uint64_t world, const uint8_t* pl
 | `plan` | `bytes` | The plan as an NBT compound. See the worlds and blocks guide. |
 
 Result: `i64`. A plugin-local request number. Only `world_restore_result` says whether anything changed.
+
+## world_changes_watch
+
+Sets what this plugin watches of a world's changes. While any plugin watches, the server keeps every change of a block, and where asked of what containers and other block entities hold and of what becomes of each dropped item, whatever made it, in the order it happened. It starts with the next tick, replaces what the plugin watched there before, goes on through a reload, and ends when the plugin unloads or is disabled. Read the changes with `world_changes_read`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 258 | 1.11 | region, global, live | `action_audit` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t kinds);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `kinds` | `u32` | 1 for blocks, add 2 for container slots and block entity data, 4 for dropped items and 8 for item frames, paintings, armor stands, boats, minecarts and end crystals, or 0 to stop. |
+
+Returns 0 on success.
+
+## world_changes_read
+
+Reads a page of the changes kept for a watched world, oldest first, without using them up for another plugin. Asking for changes from a number on says this plugin is done with those before it, which the server forgets once every plugin watching the world is. It keeps at most 262,144 changes or 32 MiB of data and drops the oldest past that, which the page counts as missed. Returns `not_found` for a world this plugin doesn't watch yet and `wrong_phase` in a call that can't read the world.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 259 | 1.11 | region, global, live | `action_audit` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `from` | `i64` | The number of the first change to read, from the last page, or 0 for the oldest kept. |
+| `most` | `i32` | The most changes to read, from 1 to 16,384. A page is at most 1 MiB, or one larger change alone. |
+
+Result: `bytes`. Little-endian: the `i64` number to read from next, the `i64` number of the first change here, the `i64` count missed, the `i64` count still waiting, and the `i32` counts of changes and causes. Each change is 56 bytes: `i64` game time, `i32` x, y and z, `u32` old and new block states, `i32` slot or -1, `i32` kind (0 a block, 1 block entity data, 2 a slot, 3 an item dropped into the world, 4 taken by a player, mob or hopper, 5 joined to another, 6 lost, 7 an item frame, painting, armor stand, boat, minecart or end crystal put up, 8 one gone), `i32` index of its cause, `i32` lengths of its data before and after, and 8 zero bytes. Each cause is the `i32` cause, `i32` flags (1 has an actor, 2 has a place), the actor's UUID as two `i64`s, `i32` x, y and z it came from, then the entity type and the plugin ID, each an `i32` length and UTF-8. Every change's data before and after follows, in order, as NBT. An item's before is instead its UUID and that of the one it joined, or zeros, each as two `i64`s, and its after the stack. Causes are those of `world_guards_set`, and 0 something else, 1 a player, 2 a plugin, 3 a command, with the player who ran it as its actor, 19 a hopper, 28 redstone, 29 a portal and 30 an item that lay too long. Kinds 7 and 8 give the entity's UUID as an item's, and its data as after.
+
+## world_guards_set
+
+Replaces the boxes of a world this plugin guards. The server refuses what a box denies by itself, without calling the plugin, on every thread that ticks the world, and goes on doing so if the plugin is disabled by a fault or its budget. The boxes hold from the next tick until they're replaced or the plugin unloads. A reload keeps them, and so does a restart: they're saved with the world and hold before its first tick. Those of a plugin that isn't there wait for it. Among a plugin's boxes the highest priority that says anything of a cause decides, and a refusal wins a tie; no plugin's box can allow what another's refuses. The causes a box may name are 2 what another plugin changes, 3 what a command changes, 4 TNT, 5 creepers, 6 fireballs, 7 the wither, 8 other explosions, 9 fire spreading, 10 fire burning blocks away, 11 lava lighting fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17 falling blocks, 18 dispensers, 20 mobs, 21 growth, by bone meal too, 22 grass, mushrooms and sculk spreading, 23 leaves, coral, grass and nylium dying, 24 snow and ice forming, 25 snow and ice melting, 26 farmland drying and 27 copper weathering. Four more aren't changes of a block: 32 a player hurting another where either is in the box, 33 mobs spawning by themselves or from a spawner, 34 a player being hurt at all, and 35 item frames, paintings, armor stands, vehicles and end crystals being hurt by a projectile, a mob or an explosion. The rest are what players do, which a box refuses all but its members: 36 breaking blocks, hanging entities, stands and vehicles, 37 placing or altering them, 38 using doors, buttons, levers, beds and workstations, 39 opening what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41 hurting animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure plates and tripwires, 45 going into the box and 46 out of it, on foot, riding, through a portal or moved by another plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or chorus fruit from there or to there. So is 53, arriving in the box by a command's teleport, joining or respawning. Someone who would join or respawn there goes to the world's spawn, even if a box refuses that too. Members are spared 2 and 3 as well, and no plugin's box stops that plugin. The last are 50 a player hurt by a fall, 51 a player hurt by a mob, 52 monsters spawning where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these for members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than players, and changing their data and items. An explosion a box refuses also leaves the item frames, paintings, stands, vehicles and dropped items in it. Returns `bad_argument` for a malformed box or any other cause.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 260 | 1.11 | region, global, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `boxes` | `bytes` | Little-endian, at most 65,536 boxes and 8 MiB, or none to guard nothing. First the `u32` counts of boxes, groups, corners and messages, the `u32` group no box refuses, and the `u32` count of mob lists. Then 80 bytes for each box: the `i32` lowest x, y and z, the `i32` highest x, y and z, both inside the box, the `i32` priority, the `u32` group of its members, the `u32` index of the first corner of a polygon it's cut down to and the `u32` count of those, 3 to 1,024, or 0 for the whole box, the `u32` message a refused player is shown, the `u32` tag `player_boxes_changed` tells of or 0, then three `u64` masks with one bit for each cause, `1 << cause`: those denied, those allowed, and those denied only where they come from outside the box, which can't be 2, 3, or 36 or more, then the `u32` list of the mobs its 33 and 52 are about, or 0 for all, and 4 zero bytes. Then each group, a `u32` count, 4 zero bytes and its players' UUIDs as two `i64`s, each corner, `i32` x and z, each message, a `u32` length and UTF-8, and each mob list, a `u32` count and entity type IDs written as messages are. Groups, messages and lists count from 1, and 0 is none. |
+
+Returns 0 on success.
+
+## world_edit
+
+Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with the next tick, changes the blocks in the order given, at most `rate` in a tick, loads the chunks it needs as it reaches them, and goes on if the plugin unloads. Blocks it replaces drop nothing, whatever they hold. A block that isn't the expected one, or that another plugin's box refuses, is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit still running when the server stops isn't finished later, and one whose undo rows find no more room stops there. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in the world, and `bad_argument` for malformed rows, an unknown block state or a height outside the world.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 261 | 1.11 | region, global, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `flags` | `u32` | `BLOCK_UPDATE_*` flags for each block, as for `block_set`. Bit 31 keeps no undo rows. |
+| `rate` | `i32` | The most blocks to change in a tick, from 1 to 65,536. A world's edits share 65,536. |
+| `actor_most` | `i64` | The most significant half of the UUID of the player it's for, or 0. |
+| `actor_least` | `i64` | The least significant half, or 0. |
+| `rows` | `bytes` | The blocks, little-endian: `i32` x, y and z, the `u32` state expected there now or 0xFFFFFFFF for any, the `u32` state to set, then the `i32` length of its block entity's data and that data as an NBT compound. A negative length is another kind of row: -1 sets a line of blocks, whose `i32` count going east follows; -2 sets a biome, the state being its registry ID, in as many 4 by 4 by 4 cells going up as the `i32` that follows; -3 adds an entity, the `i32` length of its NBT and the NBT following; and -4 removes one and all that rides it but players, its UUID following as two `i64`s. |
+
+Result: `i64`. The edit's number.
+
+## world_edit_read
+
+How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the last block changed first, or for a `world_copy` what it copied. Give those rows to `world_edit` to undo it; each expects the block the edit left, so what changed since stays. An ended edit is kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's queued.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 262 | 1.11 | region, global, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `edit` | `i64` | The edit's number. |
+| `from` | `i64` | How many undo rows to skip, from the last page, or 0. |
+| `most` | `i32` | The most undo rows to read, from 0 to 65,536. A page is at most 1 MiB, or one larger row alone. |
+
+Result: `bytes`. Little-endian: the `i32` state (0 waiting, 1 running, 2 done, 3 stopped), 4 zero bytes, then as `i64`s the blocks gone through, all its blocks, those changed, conflicts, those that failed, how many undo rows to skip next time, and how many there are in all. Undo rows as `world_edit` takes them follow.
+
+## world_edit_end
+
+Stops one of this plugin's edits where it is as the next tick starts, keeping the rows that undo what it did, or forgets one that has ended.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 263 | 1.11 | region, global, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_edit_end(uint64_t ctx, uint64_t world, int64_t edit);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `edit` | `i64` | The edit's number. |
+
+Returns 0 on success.
+
+## world_copy
+
+Queues a copy of a box anywhere in a world into rows `world_edit` takes. It starts with the next tick, reads at most `rate` blocks in a tick and loads the chunks it needs as it reaches them, one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the first copied first, and forget it with `world_edit_end`. What changes behind it while it runs isn't in it. Add the same offset to every row's place to paste them elsewhere. A copy that would hold more than 64 MiB with this plugin's edits stops there. Returns `budget_exceeded` for more than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round or outside the world.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 264 | 1.11 | region, global, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | The box, both corners in it. |
+| `kinds` | `u32` | What to copy besides blocks and block entity data: 1 for biomes, 2 for entities but players. |
+| `rate` | `i32` | The most blocks to read in a tick, from 1 to 65,536. A world's edits and copies share 65,536. |
+
+Result: `i64`. The copy's number, as an edit's.

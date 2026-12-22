@@ -1,0 +1,3221 @@
+module tools.check_docs
+
+// Checks the docs against the repository, so the pull request that makes a page wrong is the one
+// that fails (CAL-2690).
+//
+//     calx tools/check_docs.calx [--base REF] [--summary PATH]
+//
+// With --base it fails only on what the commits since REF made wrong. What was wrong at REF already,
+// as after two pull requests that were each right on their own, is printed as a warning. A path, a
+// setting or a name that isn't there counts only on a line that was the same at REF: whoever writes
+// one now may mean another program's, or the old name.
+//
+// It never fails for what may well be right: a paragraph more or less in a translation, its
+// sections in another order, a page nothing links to, a number written as a word. Nor when code or
+// a page has moved and it can't find what it reads there. Those are warnings.
+//
+// What a page names has to be there:
+//
+// - The files and headings it links to, and the pages and headings on calcitemc.com/docs that a
+//   page, the server or the website links to.
+// - The paths it writes as code, the `calx file.calx --option` commands it gives, and the names in
+//   Calcite's own style, such as `crash_guard` or `settled(...)`, which are words of the source.
+// - The decisions it cites, and the settings it gives a value.
+//
+// What's there has to be reachable: every page is linked from another, and every deliberate
+// difference is in the list of them.
+//
+// What a page states has to be what the source has: vanilla's settings and the defaults of
+// Calcite's, Calcite's commands and the levels they need, how many capabilities there are, the
+// fields of each plugin event and whether it can be cancelled, the versions in `values`, and the
+// commits the recorded benchmarks are of. The website's texts about the settings give the numbers
+// the English comments in config.calx do. The plugin store and the schema of a directory entry know
+// every capability the server does.
+//
+// A translated page has the same headings, table rows, list items, code blocks and paragraphs as
+// the English one, and its tables start their rows with the same code. check_i18n.calx sees to it
+// that they change together.
+//
+// It reads every Markdown file that isn't ignored. docs/decisions.md is only read for its rows,
+// since a row is never edited, so an old one may name what's gone.
+
+import std.cli.{cli}
+import std.env.{variable}
+import std.fs.{FsError, append_text, copy, exists, make_dir_all, read_text, remove_dir_all, rename, temp_dir, write_text}
+import std.json.{Json, parse as json_parse}
+import std.path
+import std.process.{Command, exit}
+import std.regex.{Regex}
+import std.toml.{Toml, parse as toml_parse}
+import std.url
+import tools.repo.{die, root}
+
+const DECISIONS: str = "docs/decisions.md"
+
+/// A problem on a page: where it is, and what to change.
+pub struct Problem {
+    file: String
+    line: usize
+    text: String
+    /// What the page names that isn't there, where it may be another program's or an old name.
+    names: String = ""
+    weight: Weight = Weight.Fails
+    /// What makes it the same problem as one at the base, where that's less than its text.
+    same: String = ""
+}
+
+/// What a problem does to a pull request.
+pub enum Weight {
+    Fails
+    /// It may well be right, so it's only pointed out to the one who brings it.
+    Look
+    /// The check doesn't find what it reads, so it says so until someone points it at the new place.
+    Lost
+}
+
+impl Problem {
+    fn show(self) -> String {
+        return "{self.file}:{self.line}: {self.text}"
+    }
+
+    fn key(self) -> String {
+        return if self.same.is_empty() { self.show() } else { "{self.file}: {self.same}" }
+    }
+}
+
+/// The files the docs may name: every path git tracks, and every folder one is in.
+pub struct Tree {
+    files: Set<String>
+    folders: Set<String>
+}
+
+impl Tree {
+    pub fn new(paths: List<String>) -> Tree {
+        var files = Set<String>()
+        var folders = Set<String>()
+        folders.insert(String("."))
+        for p in paths {
+            files.insert(p.copy())
+            var at: usize = 0
+            while at < p.len() {
+                if p.byte_at(at) == 47 {
+                    folders.insert(p[..at])
+                }
+                at += 1
+            }
+        }
+        return Tree { files: files, folders: folders }
+    }
+
+    fn has(self, p: String) -> bool {
+        return self.files.contains(p.copy()) or self.folders.contains(p)
+    }
+}
+
+fn regex(pattern: str) -> Regex {
+    return match Regex.new(String(pattern)) {
+        ok(re) => re,
+        err(e) => die("check_docs: invalid regex '{pattern}': {e}"),
+    }
+}
+
+/// A page's lines, each with whether it's inside a fenced block, and the fence's language.
+pub struct Line {
+    text: String
+    fenced: bool
+    lang: String
+}
+
+// The line past every `c` it starts with.
+fn past(t: String, c: u8) -> String {
+    var at: usize = 0
+    while at < t.len() and t.byte_at(at) == c {
+        at += 1
+    }
+    return t[at..]
+}
+
+// The line past the fence marks it starts with.
+fn past_marks(t: String) -> String {
+    var at: usize = 0
+    while at < t.len() and (t.byte_at(at) == 96 or t.byte_at(at) == 126) {
+        at += 1
+    }
+    return t[at..]
+}
+
+pub fn lines_of(text: String) -> List<Line> {
+    var out: List<Line> = []
+    var open: String? = none
+    var lang = String()
+    var hidden = false
+    for raw in text.lines() {
+        var t = raw.trim()
+        // A comment of its own, which nobody sees.
+        if hidden or (open == none and t.starts_with("<!--")) {
+            hidden = not t.contains("-->")
+            out.push(Line { text: String(), fenced: false, lang: String() })
+            continue
+        }
+        // A block in a quote.
+        while t.starts_with(">") {
+            t = t[1..].trim()
+        }
+        if let mark = open.copy() {
+            if t.starts_with(mark.copy()) and past_marks(t.copy()).trim().is_empty() {
+                open = none
+                out.push(Line { text: String(), fenced: true, lang: String() })
+            } else {
+                out.push(Line { text: raw.copy(), fenced: true, lang: lang.copy() })
+            }
+            continue
+        }
+        // Code in three backticks on one line isn't a block.
+        if (t.starts_with("```") and not past_marks(t.copy()).contains("`")) or t.starts_with("~~~") {
+            let rest = past_marks(t.copy())
+            open = some(t[..t.len() - rest.len()])
+            lang = rest.trim()
+            out.push(Line { text: String(), fenced: true, lang: String() })
+            continue
+        }
+        out.push(Line { text: raw.copy(), fenced: false, lang: String() })
+    }
+    return out
+}
+
+// How many backticks there are from `at` on.
+fn ticks_at(line: String, at: usize) -> usize {
+    var n: usize = 0
+    while at + n < line.len() and line.byte_at(at + n) == 96 {
+        n += 1
+    }
+    return n
+}
+
+/// A line in parts, each with whether it's inline code: as many backticks close it as open it.
+pub fn parts_of(line: String) -> List<(bool, String)> {
+    var out: List<(bool, String)> = []
+    var from: usize = 0
+    var at: usize = 0
+    while at < line.len() {
+        let ticks = ticks_at(line, at)
+        if ticks == 0 {
+            at += 1
+            continue
+        }
+        let inside = at + ticks
+        var end = inside
+        while end < line.len() and ticks_at(line, end) != ticks {
+            end += ticks_at(line, end).max(1)
+        }
+        if end >= line.len() {
+            at = inside
+            continue
+        }
+        out.push((false, line[from..at]))
+        out.push((true, line[inside..end].trim()))
+        at = end + ticks
+        from = at
+    }
+    out.push((false, line[from..]))
+    return out
+}
+
+/// The line without its inline code, so a link written as code isn't one.
+fn prose(line: String) -> String {
+    var out = String()
+    for (code, text) in parts_of(line) {
+        out.push_str(if code { String("x") } else { text.copy() })
+    }
+    return out
+}
+
+/// The inline code on a line.
+fn spans(line: String) -> List<String> {
+    var out: List<String> = []
+    for (code, text) in parts_of(line) {
+        if code {
+            out.push(text.copy())
+        }
+    }
+    return out
+}
+
+/// A heading's line without its indent, or none if the line isn't one.
+fn heading_line(text: String) -> String? {
+    let t = text.trim_start()
+    if not t.starts_with("#") or text.len() - t.len() > 3 {
+        return none
+    }
+    var n: usize = 0
+    while n < t.len() and t.byte_at(n) == 35 {
+        n += 1
+    }
+    return if n <= 6 and n < t.len() and t.byte_at(n) == 32 { some(t) } else { none }
+}
+
+/// The patterns the checks use, each compiled once.
+pub struct Patterns {
+    heading: Regex
+    html_heading: Regex
+    id: Regex
+    given: Regex
+    heading_link: Regex
+    tag: Regex
+    word: Regex
+    link: Regex
+    defined: Regex
+    attribute: Regex
+    ours: Regex
+    at_line: Regex
+    run: Regex
+    option: Regex
+    cited: Regex
+    decision: Regex
+    row: Regex
+    symbol: Regex
+    call: Regex
+    setting: Regex
+    first_word: Regex
+}
+
+pub fn patterns() -> Patterns {
+    return Patterns {
+        heading: regex(#"^[#]{1,6}\s+(.+?)\s*#*$"#),
+        html_heading: regex(#"<h[1-6][^>]*>(.+?)</h[1-6]>"#),
+        id: regex(#"(?:id|name)="([^"]+)""#),
+        given: regex(#"\s+\{#([A-Za-z0-9_-]+)\}$"#),
+        heading_link: regex(#"!?\[([^\]]*)\]\([^)]*\)"#),
+        tag: regex(#"<[^>]+>"#),
+        word: regex(#"[\w -]+"#),
+        link: regex(#"\]\((?:<([^>]+)>|((?:[^()\s]|\([^()\s]*\))+))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)"#),
+        defined: regex(#"^\s{0,3}\[[^\]^][^\]]*\]:\s+(?:<([^>]+)>|(\S+))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*$"#),
+        attribute: regex(#"(?:src|href|srcset)="([^"\s]+)""#),
+        ours: regex(#"^https://github\.com/ellipog/calcite/(?:blob|tree)/main/([^?]+)"#),
+        at_line: regex(#":\d+(?:-\d+)?$"#),
+        run: regex(#"(?:^|[\s(;&|])calx(?:\s+(run|test|build|check|fmt))?(?:\s+-[-\w=]+)*\s+([\w./-]+\.calx)([^;&|#]*)"#),
+        option: regex(#"(?:^|\s|\[)(--[a-z][a-z0-9-]*)"#),
+        cited: regex(#"\[([^\]]*)\]\([^)]*decisions\.md[^)]*\)"#),
+        decision: regex(#"\bD(\d{1,4})\b"#),
+        row: regex(#"^\|\s*(D\d+)\s*\|"#),
+        symbol: regex(#"^(?:[A-Za-z][\w.]*\.)?([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?:\(\))?$"#),
+        call: regex(#"^(?:[A-Za-z][\w.]*\.)?([a-z][a-z0-9_]{3,})\([^)]*\)$"#),
+        setting: regex(#"^([a-z][a-z0-9]*(?:[.-][a-z0-9]+)*)=[^=]*$"#),
+        first_word: regex(#"^([a-z][a-z-]*)"#),
+    }
+}
+
+/// What a heading says: its links' text, and no tags.
+fn said_in(heading: String, re: mut Patterns) -> String {
+    let text = if heading.contains("](") { re.heading_link.replace_all(heading, String("$1")) } else { heading.copy() }
+    var out = String()
+    for (code, part) in parts_of(text) {
+        out.push_str(if code or not part.contains("<") { part.copy() } else { re.tag.replace_all(part, String("")) })
+    }
+    return out.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").trim()
+}
+
+/// The anchor GitHub gives a heading: lower case, spaces as hyphens, and only letters, digits,
+/// hyphens and underscores kept.
+pub fn anchor(heading: String, re: mut Patterns) -> String {
+    var out = String()
+    let said = said_in(heading, mut re)
+    for m in re.word.find_all(said.to_lower_root()) {
+        out.push_str(m.text.replace(" ", "-"))
+    }
+    return out
+}
+
+/// The anchor the website gives a heading, as `slugify` in site/src/lib/markdown.ts makes it: what
+/// one of several spaces leaves is one hyphen, and an underscore only stays in a name of the
+/// plugin ABI's.
+pub fn site_anchor(heading: String, re: mut Patterns) -> String {
+    let said = said_in(heading, mut re)
+    if re.symbol.is_match(said) and not said.contains(".") {
+        return said
+    }
+    var kept = String()
+    for m in re.word.find_all(said.to_lower_root().replace("_", "")) {
+        kept.push_str(m.text.copy())
+    }
+    var words: List<String> = []
+    for w in kept.split(" ") {
+        if not w.is_empty() {
+            words.push(w.copy())
+        }
+    }
+    return words.join("-")
+}
+
+// The heading a line makes: its own, or the line above it where it's underlined.
+fn heading_on(line: String, above: String, re: mut Patterns) -> List<String> {
+    if let t = heading_line(line.copy()) {
+        if let caps = re.heading.captures(t) {
+            return [caps.get(1) ?? String()]
+        }
+        return []
+    }
+    let t = line.trim()
+    if t.len() > 1 and (past(t.copy(), 61).is_empty() or past(t.copy(), 45).is_empty()) and not above.is_empty() and not above.starts_with("|") {
+        return [above.copy()]
+    }
+    return []
+}
+
+/// A heading without the underscores that put a word in italics, `The _real_ reason`.
+fn without_emphasis(t: String) -> String {
+    let b = t.to_bytes()
+    var out: List<u8> = []
+    for i in 0..b.len() {
+        let inside = i > 0 and i + 1 < b.len() and (is_word(b[i - 1]) or b[i - 1] >= 128) and (is_word(b[i + 1]) or b[i + 1] >= 128)
+        if b[i] != 95 or inside {
+            out.push(b[i])
+        }
+    }
+    return String.from_utf8(out) ?? t.copy()
+}
+
+/// Every anchor on a page: its headings', a repeated one numbered as GitHub does, its ids, and the
+/// ones a translated heading is given, `## Oppdatering {#upgrading}`, which the website reads.
+pub fn anchors(lines: List<Line>, re: mut Patterns) -> Set<String> {
+    var out = Set<String>()
+    var seen = Map<String, usize>()
+    var above = String()
+    for l in lines {
+        if l.fenced {
+            above = String()
+            continue
+        }
+        for heading in heading_on(l.text.copy(), above.copy(), mut re) {
+            var said = heading.copy()
+            if let given = re.given.captures(said.copy()) {
+                out.insert(given.get(1) ?? String())
+                said = re.given.replace_all(said, String(""))
+            }
+            let base = anchor(said, mut re)
+            let n = seen.get(base.copy()) ?? 0
+            out.insert(if n == 0 { base.copy() } else { "{base}-{n}" })
+            seen.insert(base, n + 1)
+            if said.contains("_") {
+                out.insert(anchor(without_emphasis(said), mut re))
+            }
+        }
+        if l.text.contains("</h") {
+            for caps in re.html_heading.captures_all(l.text.copy()) {
+                out.insert(anchor(caps.get(1) ?? String(), mut re))
+            }
+        }
+        above = l.text.trim()
+        if l.text.contains("=\"") {
+            for caps in re.id.captures_all(l.text.copy()) {
+                if let id = caps.get(1) {
+                    out.insert(id)
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// A link's target from the page it's on: the path from the repository's root, and the anchor.
+pub fn resolve(page: String, target: String) -> (String, String) {
+    var file = target.copy()
+    var hash = String()
+    if let (a, b) = target.split_once("#") {
+        file = a
+        hash = b
+    }
+    if let (a, _) = file.copy().split_once("?") {
+        file = a
+    }
+    if file.is_empty() {
+        return (page.copy(), hash)
+    }
+    let from = path.parent_dir(page.copy()) ?? String()
+    let whole = if from.is_empty() { file } else { "{from}/{file}" }
+    return (path.normalize(whole.trim_suffix("/")), hash)
+}
+
+struct Page {
+    file: String
+    lines: List<Line>
+}
+
+fn name_of(p: String) -> String {
+    return path.file_name(p.copy()) ?? p.copy()
+}
+
+/// The map's text for `key`, or an empty one.
+fn held(m: Map<String, String>, key: String) -> String {
+    return if let v = m.find(key) { v.copy() } else { String() }
+}
+
+/// Whether an anchor is GitHub's for lines of a file, `#L10-L20`.
+fn of_lines(hash: String) -> bool {
+    return hash.len() > 1 and hash.starts_with("L") and hash.byte_at(1) >= 48 and hash.byte_at(1) <= 57
+}
+
+fn check_links(p: Page, tree: Tree, all: Map<String, Set<String>>, links: mut Set<String>, re: mut Patterns, out: mut List<Problem>) {
+    var n: usize = 0
+    for l in p.lines {
+        n += 1
+        if l.fenced {
+            continue
+        }
+        let text = prose(l.text.copy())
+        var targets: List<String> = []
+        if text.contains("](") {
+            for caps in re.link.captures_all(text.copy()) {
+                targets.push(caps.get(1) ?? caps.get(2) ?? String())
+            }
+        }
+        if let caps = re.defined.captures(text.copy()) {
+            targets.push(caps.get(1) ?? caps.get(2) ?? String())
+        }
+        if text.contains("=\"") {
+            for caps in re.attribute.captures_all(text) {
+                if let t = caps.get(1) {
+                    targets.push(t)
+                }
+            }
+        }
+        for t in targets {
+            var page = p.file.copy()
+            var target = t.copy()
+            if let caps = re.ours.captures(t.copy()) {
+                page = String("README.md")
+                target = caps.get(1) ?? String()
+            } else if t.contains(":") {
+                continue
+            } else if t.starts_with("/") {
+                // From the repository's root, or a page of the website, which has no `.md`.
+                if not t.contains(".md") {
+                    continue
+                }
+                page = String("README.md")
+                target = t.trim_prefix("/")
+            }
+            let (at, anchor_there) = resolve(page, target)
+            let (file, hash) = (url.decode(at), url.decode(anchor_there))
+            let same = "links to {t}"
+            // `../../releases` is a page of GitHub's.
+            if file.starts_with("..") and not file.ends_with(".md") {
+                continue
+            }
+            if not tree.has(file.copy()) {
+                out.push(Problem { file: p.file.copy(), line: n, text: "links to `{t}`, and `{file}` isn't in the repo. Correct the link or remove it", same: same })
+                continue
+            }
+            if file != p.file and not p.file.starts_with("docs/i18n/") {
+                links.insert("{p.file}>{file}")
+                links.insert(">{file}")
+            }
+            if hash.is_empty() or hash.to_lower_root() == "top" or not file.ends_with(".md") or of_lines(hash.copy()) {
+                continue
+            }
+            if let known = all.find(file.copy()) {
+                if not known.contains(hash.to_lower_root()) and not known.contains(hash.copy()) {
+                    out.push(Problem { file: p.file.copy(), line: n, text: "links to `{t}`, and `{file}` has no heading `#{hash}`. Link to a heading it has", same: same })
+                }
+            }
+        }
+    }
+}
+
+/// The folders whose paths are checked where a page names one in code.
+const ROOTS: [str; 17] = ["src/", "tools/", "rig/", "bench/", "oracle/", "site/", "plugins/api/", "plugins/sdk/", "plugins/samples/", "plugins/directory/", "docs/", "deploy/", "docker/", "assets/logo/", "assets/readme/", "cases/", ".github/"]
+
+/// What pages name that isn't Calcite's, a line each, so it isn't looked up.
+const NOT_OURS: str = #"
+src/try_hello.calx
+src/try_hello_wasm.calx
+src/a/b.calx
+player-info-forwarding-mode
+provider-format
+data-frame
+"#
+
+/// How a message about a name that isn't there ends.
+const OR_ELSE: str = "If the page means something else by it, add a line for it to NOT_OURS in tools/check_docs.calx"
+
+fn is_ours(name: String) -> bool {
+    for l in NOT_OURS.lines() {
+        if l == name {
+            return false
+        }
+    }
+    return true
+}
+
+/// The path a piece of code names, where it is one from the repository's root: no spaces,
+/// placeholders or patterns.
+pub fn named_path(code: String, re: mut Patterns) -> String? {
+    if not ROOTS.any(|r| code.starts_with(r)) {
+        return none
+    }
+    let t = re.at_line.replace_all(code.copy(), String("")).trim_suffix("/")
+    if not is_ours(t.copy()) {
+        return none
+    }
+    for c in t.to_bytes() {
+        let plain = (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 47 or c == 46 or c == 95 or c == 45
+        if not plain {
+            return none
+        }
+    }
+    return some(t)
+}
+
+/// Whether a page's path is there: from the repository's root, or from the page's own folder, as a
+/// folder's README writes them. A translated page's folder is the English one's.
+fn is_there(page: String, named: String, tree: Tree) -> bool {
+    if tree.has(named.copy()) {
+        return true
+    }
+    let (beside, _) = resolve(english(page), named)
+    return tree.has(beside)
+}
+
+/// The English page a translation stands for, or the page itself.
+pub fn english(page: String) -> String {
+    let rest = page.trim_prefix("docs/i18n/")
+    if rest.len() == page.len() {
+        return page.copy()
+    }
+    if let (_, after) = rest.split_once("/") {
+        return after
+    }
+    // `README.nb.md`. The glossaries beside them aren't translations.
+    return if rest.starts_with("README.") and rest.split(".").len() == 3 { "README.md" } else { page.copy() }
+}
+
+/// The paths a page names that aren't there, each with its page and line.
+fn missing_paths(p: Page, tree: Tree, re: mut Patterns, out: mut List<(String, usize, String)>) {
+    var n: usize = 0
+    for l in p.lines {
+        n += 1
+        if l.fenced {
+            continue
+        }
+        for code in spans(l.text.copy()) {
+            let named = named_path(code.copy(), mut re) else continue
+            if not is_there(p.file.copy(), named.copy(), tree) {
+                out.push((p.file.copy(), n, named))
+            }
+        }
+    }
+}
+
+/// A `calx` command that runs one of the repository's files: the file, and the long options after
+/// it.
+pub struct Run {
+    file: String
+    options: List<String>
+}
+
+pub fn runs_in(code: String, re: mut Patterns) -> List<Run> {
+    var out: List<Run> = []
+    if not code.contains(".calx") {
+        return out
+    }
+    for caps in re.run.captures_all(code) {
+        var options: List<String> = []
+        // What follows the file is the program's, or `calx test`'s and its like's own. `calx run`
+        // has a `--` before the program's.
+        let verb = caps.get(1) ?? String("run")
+        var after = if verb == "run" { caps.get(3) ?? String() } else { String() }
+        if let (_, theirs) = after.copy().split_once(" -- ") {
+            after = theirs
+        }
+        for o in re.option.captures_all(after) {
+            if let name = o.get(1) {
+                options.push(name)
+            }
+        }
+        out.push(Run { file: caps.get(2) ?? String(), options: options })
+    }
+    return out
+}
+
+/// Whether a program's source has the option: written out, or a field of its `@cli` struct.
+pub fn takes(source: String, option: String) -> bool {
+    if option == "--help" {
+        return true
+    }
+    if source.contains("{option}\"") or source.contains("{option} ") or source.contains("{option}=") or source.contains("{option}]") or source.contains("{option}\n") {
+        return true
+    }
+    let field = option[2..].replace("-", "_")
+    for raw in source.lines() {
+        if raw.trim_start().trim_prefix("pub ").starts_with("{field}: ") {
+            return true
+        }
+    }
+    return false
+}
+
+/// The repository's files a program imports.
+pub fn imported(source: String, tree: Tree) -> List<String> {
+    var out: List<String> = []
+    for line in source.lines() {
+        let rest = line.trim_prefix("import ")
+        if rest.len() == line.len() {
+            continue
+        }
+        let place = if let (m, _) = rest.split_once(".\{") { m } else { rest.trim() }
+        for at in ["", "src/"] {
+            let file = "{at}{place.replace(".", "/")}.calx"
+            if tree.has(file.copy()) {
+                out.push(file)
+            }
+        }
+    }
+    return out
+}
+
+/// Whether a file a program imports reads the option for it, as src/server/options.calx does the
+/// server's: vanilla's are listed there without their dashes. A program's `Args` may be there too.
+fn takes_through(repo: String, source: String, option: String, tree: Tree) -> bool {
+    for f in imported(source, tree) {
+        let text = read(path.join(repo.copy(), f.copy()))
+        if takes(text.copy(), option.copy()) or text.contains("(\"{option[2..]}\", ") {
+            return true
+        }
+    }
+    return false
+}
+
+fn check_commands(repo: String, p: Page, tree: Tree, sources: mut Map<String, String>, re: mut Patterns, out: mut List<Problem>) {
+    var at: usize = 0
+    // A command that goes on over the next line, and the line it starts on.
+    var begun = String()
+    var n: usize = 0
+    for l in p.lines {
+        at += 1
+        if begun.is_empty() {
+            n = at
+        }
+        var codes: List<String> = []
+        if l.fenced {
+            let whole = "{begun}{l.text.trim_end()}"
+            begun = if whole.ends_with("\\") { "{whole.trim_suffix("\\")} " } else { String() }
+            if begun.is_empty() {
+                codes.push(whole)
+            }
+        } else {
+            begun = String()
+            codes = spans(l.text.copy())
+        }
+        for code in codes {
+            for r in runs_in(code, mut re) {
+                if not r.file.contains("/") {
+                    continue
+                }
+                if not tree.has(r.file.copy()) {
+                    if ROOTS.any(|x| r.file.starts_with(x)) and is_ours(r.file.copy()) {
+                        out.push(Problem { file: p.file.copy(), line: n, text: "runs `{r.file}`, which isn't in the repo. Give the command that replaced it, or drop it. {OR_ELSE}", names: r.file.copy() })
+                    }
+                    continue
+                }
+                if r.options.is_empty() {
+                    continue
+                }
+                if not sources.contains(r.file.copy()) {
+                    sources.insert(r.file.copy(), read(path.join(repo.copy(), r.file.copy())))
+                }
+                let source = sources[r.file.copy()].copy()
+                for o in r.options {
+                    if not takes(source.copy(), o.copy()) and not takes_through(repo.copy(), source.copy(), o.copy(), tree) {
+                        out.push(Problem { file: p.file.copy(), line: n, text: "gives `{r.file}` the option `{o}`, which it doesn't take. Give one it has" })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// GitHub takes the anchor a heading is given as part of its text, so a page that's read there, as
+/// the English ones and the READMEs are, can't have one.
+fn check_marks(p: Page, re: mut Patterns, out: mut List<Problem>) {
+    let from = english(p.file.copy())
+    if from != p.file and from != "README.md" {
+        return
+    }
+    var n: usize = 0
+    for l in p.lines {
+        n += 1
+        if l.fenced {
+            continue
+        }
+        if let heading = heading_line(l.text.copy()) {
+            if let given = re.given.captures(heading.trim()) {
+                let mark = given.get(1) ?? String()
+                let bare = re.given.replace_all(heading.trim(), String(""))
+                let slug = anchor(past(bare, 35).trim(), mut re)
+                let then = if slug == mark or from == "README.md" { String() } else { ", and end the translated headings with \{#{slug}\} instead" }
+                out.push(Problem { file: p.file.copy(), line: n, text: "ends the heading with \{#{mark}\}, which GitHub shows as text. English pages and READMEs can't have those, so take it out{then}" })
+            }
+        }
+    }
+}
+
+fn check_decisions(p: Page, rows: Set<String>, re: mut Patterns, out: mut List<Problem>) {
+    var n: usize = 0
+    for l in p.lines {
+        n += 1
+        if l.fenced or not l.text.contains("decisions.md") {
+            continue
+        }
+        for caps in re.cited.captures_all(l.text.copy()) {
+            for d in re.decision.captures_all(caps.get(1) ?? String()) {
+                let id = "D{d.get(1) ?? String()}"
+                if not rows.contains(id.copy()) {
+                    out.push(Problem { file: p.file.copy(), line: n, text: "cites {id}, and {DECISIONS} has no such row. Cite one it has, or add the row" })
+                }
+            }
+        }
+    }
+}
+
+// --- names in the source -----------------------------------------------------------------------------
+
+/// Pages whose code names vanilla's own IDs, or what a design might be called.
+const NAMES_ELSEWHERE: [str; 2] = ["docs/parity/", "docs/plugins/DESIGN.md"]
+
+/// The function, field or variable a piece of code names in Calcite's own style, which is
+/// lower case with underscores, or followed by its arguments. Vanilla's names are in Java's.
+pub fn named_symbol(code: String, re: mut Patterns) -> String? {
+    if let caps = re.symbol.captures(code.copy()) {
+        return caps.get(1)
+    }
+    if let caps = re.call.captures(code) {
+        return caps.get(1)
+    }
+    return none
+}
+
+/// The endings of files whose words count as names: source, scripts and settings.
+const SOURCE: [str; 14] = [".calx", ".java", ".ts", ".tsx", ".js", ".toml", ".yml", ".yaml", ".sh", ".cmd", ".h", ".rs", ".tres", ".kts"]
+
+/// This file, whose names are the tests'.
+const ITSELF: str = "tools/check_docs.calx"
+
+fn has_names(p: String) -> bool {
+    return p != ITSELF and SOURCE.any(|x| p.ends_with(x))
+}
+
+fn is_word(c: u8) -> bool {
+    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95
+}
+
+/// Takes out of `wanted` every name that's a word of `text`.
+pub fn strike(text: String, wanted: mut Set<String>) {
+    let bytes = text.to_bytes()
+    var from: usize = 0
+    var at: usize = 0
+    while at <= bytes.len() {
+        if at < bytes.len() and is_word(bytes[at]) {
+            at += 1
+            continue
+        }
+        // A name is over three letters long, so most words of the source are passed over here.
+        if at - from > 3 {
+            let word = text[from..at]
+            if wanted.contains(word.copy()) {
+                wanted.remove(word)
+            }
+        }
+        at += 1
+        from = at
+    }
+}
+
+fn check_names(repo: String, pages: List<Page>, paths: List<String>, re: mut Patterns, out: mut List<Problem>) {
+    var wanted = Set<String>()
+    var found: List<(String, usize, String)> = []
+    for p in pages {
+        if p.file.starts_with("docs/i18n/") or NAMES_ELSEWHERE.any(|x| p.file.starts_with(x)) {
+            continue
+        }
+        var n: usize = 0
+        for l in p.lines {
+            n += 1
+            if l.fenced {
+                continue
+            }
+            for code in spans(l.text.copy()) {
+                let name = named_symbol(code.copy(), mut re) else continue
+                if not is_ours(name.copy()) {
+                    continue
+                }
+                wanted.insert(name.copy())
+                found.push((p.file.copy(), n, name))
+            }
+        }
+    }
+    // The server's own source has most of them, so the rest is seldom read, and data hardly ever.
+    for turn in 0..3 {
+        for f in paths {
+            if wanted.is_empty() {
+                return
+            }
+            let its = if not has_names(f.copy()) { 2 } else if f.starts_with("src/") { 0 } else { 1 }
+            if its == turn and f != ITSELF and not f.ends_with(".md") {
+                strike(read(path.join(repo.copy(), f.copy())), mut wanted)
+            }
+        }
+    }
+    for (file, line, name) in found {
+        if wanted.contains(name.copy()) {
+            out.push(Problem { file: file.copy(), line: line, text: "names `{name}`, which isn't in the source any more. Give its new name, or drop it. {OR_ELSE}", names: name.copy() })
+        }
+    }
+}
+
+/// Of some names, the ones the source has a function, variable, field or type of. The others are
+/// only words of it, in a comment or a text, or a test's own.
+fn defined_in(repo: String, names: Set<String>) -> Set<String> {
+    var out = Set<String>()
+    if names.is_empty() {
+        return out
+    }
+    var defines = regex(#"\b(?:fn|let|var|const|struct|enum|type|function|class)(?: +mut)? +(\w+)|^\s*(?:pub +|export +)*(\w+) *[:=]|\bname *= *"(\w+)""#)
+    for f in names_from(repo.copy(), ["ls-files", "-z"]) {
+        if not has_names(f.copy()) or f.starts_with("src/test/") {
+            continue
+        }
+        let text = read(path.join(repo.copy(), f))
+        var there = names.copy()
+        strike(text.copy(), mut there)
+        if there.len() == names.len() {
+            continue
+        }
+        for l in text.lines() {
+            for caps in defines.captures_all(l.copy()) {
+                let name = caps.get(1) ?? caps.get(2) ?? caps.get(3) ?? String()
+                if names.contains(name.copy()) {
+                    out.insert(name)
+                }
+            }
+        }
+    }
+    return out
+}
+
+// --- pages nothing links to ---------------------------------------------------------------------------
+/// Every page of the docs is linked from another, and each deliberate difference from the list of
+/// them.
+pub fn check_orphans(files: List<String>, links: Set<String>, out: mut List<Problem>) {
+    for f in files {
+        if f.ends_with("README.md") {
+            continue
+        }
+        if f.starts_with("rig/differences/") {
+            if not links.contains("rig/differences/README.md>{f}") {
+                out.push(Problem { file: f.copy(), line: 1, text: "isn't in the list in rig/differences/README.md. Add it there" })
+            }
+        } else if f.starts_with("docs/") and not f.starts_with("docs/i18n/") and not links.contains(">{f}") {
+            out.push(Problem { file: f.copy(), line: 1, text: "isn't linked from any other page. Link to it where a reader would look for it", weight: Weight.Look })
+        }
+    }
+}
+
+// --- addresses on the website -------------------------------------------------------------------------
+
+const GUIDE: str = "docs/guide/README.md"
+const HOST_API: str = "plugins/api/HOST_API.md"
+const REFERENCE: str = "docs/plugins/api/README.md"
+
+/// The page behind each address under /docs, as docs() in site/src/lib/repo.ts gives them out.
+pub fn addresses(guide: String, host: String, reference: String) -> Map<String, String> {
+    var out = Map<String, String>()
+    out.insert(String(), String(GUIDE))
+    out.insert(String("host-api"), String(HOST_API))
+    out.insert(String("plugin-api"), String(REFERENCE))
+    var listed = regex(#"^\d+\. \[[^\]]+\]\(([^)]+)\)$"#)
+    for (page, text) in [(String(GUIDE), guide.copy()), (String(HOST_API), host.copy())] {
+        let (_, after) = text.split_once("## Pages") else continue
+        for line in after.lines() {
+            if let caps = listed.captures(line.copy()) {
+                let (file, _) = resolve(page.copy(), caps.get(1) ?? String())
+                out.insert(name_of(file.copy()).trim_suffix(".md"), file)
+            }
+        }
+    }
+    var row = regex(#"^\|\s*\[[^\]]+\]\(([\w-]+)\.md\)\s*\|"#)
+    for line in reference.lines() {
+        if let caps = row.captures(line.copy()) {
+            let name = caps.get(1) ?? String()
+            out.insert("plugin-api-{name}", "docs/plugins/api/{name}.md")
+        }
+    }
+    return out
+}
+
+/// Whether a file is read for links to the docs on the website: what people see of the server, the
+/// images, GitHub's forms and the site itself.
+fn names_addresses(p: String) -> bool {
+    if p.ends_with(".test.ts") or p.starts_with("src/test/") {
+        return false
+    }
+    if p.ends_with(".md") {
+        return p != DECISIONS
+    }
+    if p.starts_with("site/src/") {
+        return p.ends_with(".ts") or p.ends_with(".tsx")
+    }
+    return p.starts_with("docker/") or p.starts_with(".github/") or (p.starts_with("src/server/") and p.ends_with(".calx"))
+}
+
+fn site_anchors(text: String, re: mut Patterns) -> Set<String> {
+    var out = Set<String>()
+    for l in lines_of(text) {
+        if not l.fenced {
+            for heading in heading_on(l.text.copy(), String(), mut re) {
+                out.insert(site_anchor(heading.copy(), mut re))
+            }
+        }
+    }
+    return out
+}
+
+fn check_addresses(repo: String, paths: List<String>, tree: Tree, re: mut Patterns, out: mut List<Problem>) {
+    for f in [GUIDE, HOST_API, REFERENCE] {
+        if not tree.has(String(f)) {
+            return
+        }
+    }
+    var anchors_there = Map<String, Set<String>>()
+    let known = addresses(read(path.join(repo.copy(), GUIDE)), read(path.join(repo.copy(), HOST_API)), read(path.join(repo.copy(), REFERENCE)))
+    var whole = regex(#"calcitemc\.com(?:/(?:zh|ja|es|pt|nb|sv))?/docs(?:/([a-z0-9_-]+))?/?(?:#([\w-]+))?"#)
+    var within = regex(#"['"`]/docs(?:/([a-z0-9_-]+))?(?:#([\w-]+))?['"`]"#)
+    for f in paths {
+        if not names_addresses(f.copy()) {
+            continue
+        }
+        let text = read(path.join(repo.copy(), f.copy()))
+        let site = f.starts_with("site/src/")
+        if not text.contains("calcitemc.com") and not site {
+            continue
+        }
+        var n: usize = 0
+        for line in text.lines() {
+            n += 1
+            if not line.contains("/docs") {
+                continue
+            }
+            var hits = whole.captures_all(line.copy())
+            if site {
+                hits.extend(within.captures_all(line.copy()))
+            }
+            for caps in hits {
+                let slug = caps.get(1) ?? String()
+                let hash = caps.get(2) ?? String()
+                let page = if let p = known.find(slug.copy()) { p.copy() } else {
+                    if tree.has("site/src/app/[locale]/docs/{slug}/page.tsx") {
+                        continue
+                    }
+                    out.push(Problem { file: f.copy(), line: n, text: "links to /docs/{slug} on the website, which has no such page. Link to one it has: they're under \"## Pages\" in {GUIDE} and {HOST_API}", names: "/docs/{slug}" })
+                    continue
+                }
+                if hash.is_empty() {
+                    continue
+                }
+                if not anchors_there.contains(page.copy()) {
+                    anchors_there.insert(page.copy(), site_anchors(read(path.join(repo.copy(), page.copy())), mut re))
+                }
+                if not anchors_there[page.copy()].contains(hash.copy()) {
+                    out.push(Problem { file: f.copy(), line: n, text: "links to /docs/{slug}#{hash}, and {page} has no such heading. Link to one it has" })
+                }
+            }
+        }
+    }
+}
+
+// --- translations -------------------------------------------------------------------------------------
+
+/// What's under one heading of a page, so a translation can be held against it.
+pub struct Section {
+    line: usize
+    title: String
+    level: usize = 0
+    rows: usize = 0
+    /// The code each table row starts with, and the row's line.
+    keys: List<(usize, String)> = []
+    items: usize = 0
+    blocks: usize = 0
+    paragraphs: usize = 0
+}
+
+/// Whether a line starts an item of a numbered list.
+fn is_step(t: String) -> bool {
+    var n: usize = 0
+    while n < t.len() and t.byte_at(n) >= 48 and t.byte_at(n) <= 57 {
+        n += 1
+    }
+    return n > 0 and t[n..].starts_with(". ")
+}
+
+pub fn sections(lines: List<Line>) -> List<Section> {
+    var out: List<Section> = [Section { line: 1, title: String("the top") }]
+    var blank = true
+    var fenced = false
+    var n: usize = 0
+    for l in lines {
+        n += 1
+        let i = out.len() - 1
+        if l.fenced {
+            if not fenced {
+                out[i].blocks += 1
+            }
+            fenced = true
+            blank = false
+            continue
+        }
+        fenced = false
+        let t = l.text.trim()
+        if let heading = heading_line(l.text.copy()) {
+            let title = past(heading.copy(), 35)
+            out.push(Section { line: n, title: title.trim(), level: heading.len() - title.len() })
+            blank = true
+            continue
+        }
+        if t.is_empty() {
+            blank = true
+            continue
+        }
+        if t.starts_with("|") {
+            out[i].rows += 1
+            out[i].keys.push((n, spans(cells_of(t)[0].copy()).join("`, `")))
+        } else if t.starts_with("- ") or t.starts_with("* ") or is_step(t.copy()) {
+            out[i].items += 1
+        } else if blank {
+            out[i].paragraphs += 1
+        }
+        blank = false
+    }
+    return out
+}
+
+/// Where a translated page isn't built as the English one is: a heading, table row, list item, code
+/// block or paragraph one has and the other doesn't. Its headings carry the English ones' anchors,
+/// `## Oppdatering {#upgrading}`, so a link to one works in every language.
+pub fn check_shape(file: String, page: List<Line>, from: String, original: List<Line>, re: mut Patterns, out: mut List<Problem>) {
+    let there = sections(page)
+    let here = sections(original)
+    // Without anchors only the order says which section is which, so one more or less is all there
+    // is to say.
+    if from == "README.md" and there.len() != here.len() {
+        out.push(Problem { file: file.copy(), line: 1, text: "has {there.len() - 1} headings, and {from} has {here.len() - 1}. Give both the same sections, in the same order" })
+        return
+    }
+    // The website doesn't number a repeated heading as GitHub does, so either form leads somewhere.
+    var ids: List<String> = []
+    var plain_ids: List<String> = []
+    var seen = Map<String, usize>()
+    for e in here {
+        let base = given_id(e, mut re)
+        let before = seen.get(base.copy()) ?? 0
+        seen.insert(base.copy(), before + 1)
+        ids.push(if before == 0 { base.copy() } else { "{base}-{before}" })
+        plain_ids.push(base)
+    }
+    // GitHub shows the mark as text, so the READMEs, which are only read there, go without, and
+    // their sections go by their order. So do every page's title and what's above it.
+    let by_order = if from == "README.md" { there.len() } else { 2 }
+    let twins = pair_up(there, ids, plain_ids, by_order, mut re)
+    var taken = Set<usize>()
+    var last: usize = 0
+    var in_order = true
+    for j in 0..there.len() {
+        let t = there[j].copy()
+        let i = twins[j] else {
+            out.push(Problem { file: file.copy(), line: t.line, text: "has the heading \"{t.title}\", which {from} doesn't. Remove the section, or end the heading with the anchor of the English one it stands for" })
+            continue
+        }
+        let e = here[i].copy()
+        taken.insert(i)
+        if i < last and in_order {
+            in_order = false
+            out.push(Problem { file: file.copy(), line: t.line, text: "has \"{t.title}\" in another place than {from}:{e.line} has \"{e.title}\". Put the sections in the English page's order", weight: Weight.Look })
+        }
+        last = i
+        let given = given_id(t, mut re)
+        if j >= by_order and given != ids[i] and given != plain_ids[i] {
+            let change = if re.given.is_match(t.title.copy()) { "Change \{#{given}\} to \{#{ids[i]}\}" } else { "End it with \{#{ids[i]}\}" }
+            out.push(Problem { file: file.copy(), line: t.line, text: "has the heading \"{t.title}\" for \"{e.title}\" at {from}:{e.line}. {change}, so links to the section work" })
+        }
+        if t.level != e.level {
+            out.push(Problem { file: file.copy(), line: t.line, text: "has \"{t.title}\" with {t.level} #, and {from}:{e.line} has {e.level}. Give it as many" })
+        }
+        for (what, a, b) in [("table rows", t.rows, e.rows), ("list items", t.items, e.items), ("code blocks", t.blocks, e.blocks), ("paragraphs", t.paragraphs, e.paragraphs)] {
+            if a != b {
+                let change = if a < b { "Add what's missing here" } else { "Take out what isn't there any more, or add it there too" }
+                // A long paragraph may be two in another language.
+                let weight = if what == "paragraphs" { Weight.Look } else { Weight.Fails }
+                out.push(Problem { file: file.copy(), line: t.line, text: "has {if a < b { "fewer" } else { "more" }} {what} under \"{t.title}\" ({a}) than the English page has at {from}:{e.line} ({b}). {change}", weight: weight })
+            }
+        }
+        if t.rows == e.rows {
+            var names = Set<String>()
+            for (_, said) in t.keys {
+                names.insert(said.copy())
+            }
+            for k in 0..t.keys.len() {
+                let ((line, said), (at, real)) = (t.keys[k].copy(), e.keys[k].copy())
+                // One that's further up or down is only in another order.
+                if said != real and not real.is_empty() and not names.contains(real.copy()) {
+                    out.push(Problem { file: file.copy(), line: line, text: "starts the row with {if said.is_empty() { String("no code") } else { "`{said}`" }}, and {from}:{at} has `{real}`. Names stay as they are in English" })
+                }
+            }
+        }
+    }
+    for i in 0..here.len() {
+        if not taken.contains(i) {
+            var line: usize = 1
+            for j in 0..there.len() {
+                if let k = twins[j] {
+                    if k < i {
+                        line = there[j].line
+                    }
+                }
+            }
+            out.push(Problem { file: file.copy(), line: line, text: "leaves out the section \"{here[i].title}\", which the English page has at {from}:{here[i].line}. Translate it" })
+        }
+    }
+}
+
+/// The anchor a heading is given, or the one it has by itself.
+fn given_id(s: Section, re: mut Patterns) -> String {
+    if let caps = re.given.captures(s.title.copy()) {
+        return caps.get(1) ?? String()
+    }
+    return anchor(s.title.copy(), mut re)
+}
+
+/// The English section each section of a translation stands for: the one whose anchor it has, or
+/// else the one after its neighbour's, where nothing else stands for that.
+fn pair_up(there: List<Section>, ids: List<String>, plain_ids: List<String>, by_order: usize, re: mut Patterns) -> List<usize?> {
+    var twins: List<usize?> = []
+    var taken = Set<usize>()
+    for j in 0..there.len() {
+        var found: usize? = none
+        if j < by_order {
+            found = if j < ids.len() { some(j) } else { none }
+        } else {
+            let given = given_id(there[j], mut re)
+            for i in by_order.min(ids.len())..ids.len() {
+                if found == none and not taken.contains(i) and (given == ids[i] or given == plain_ids[i]) {
+                    found = some(i)
+                }
+            }
+        }
+        if let i = found {
+            taken.insert(i)
+        }
+        twins.push(found)
+    }
+    for j in 1..there.len() {
+        if twins[j] != none {
+            continue
+        }
+        if let before = twins[j - 1] {
+            if before + 1 < ids.len() and not taken.contains(before + 1) {
+                taken.insert(before + 1)
+                twins[j] = some(before + 1)
+            }
+        }
+    }
+    return twins
+}
+
+// --- facts with a source -----------------------------------------------------------------------------
+
+const PROPERTIES: str = "src/server/properties.calx"
+const CONFIG: str = "src/server/config.calx"
+const COMMANDS: str = "src/server/commands.calx"
+const SETTINGS_PAGE: str = "docs/guide/configuration.md"
+const CONSOLE_PAGE: str = "docs/guide/console.md"
+const OWN_COMMANDS_PAGE: str = "rig/differences/own-commands.md"
+
+/// The body of a top-level function, from its opening line to the `}` at the start of a line, or
+/// nothing if there's no such function.
+fn body_of(source: String, opening: str) -> String {
+    let (_, after) = source.split_once(opening) else return String()
+    let (body, _) = after.split_once("\n\}") else return after
+    return body
+}
+
+/// The settings vanilla's file has, as `settled` writes them.
+pub fn vanilla_settings(source: String) -> List<String> {
+    var out: List<String> = []
+    let body = body_of(source, "pub fn settled(")
+    for pattern in [#"\("([a-z][a-z0-9.-]*)", "#, #"out\.set\(String\("([a-z][a-z0-9.-]*)"\)"#] {
+        var re = regex(pattern)
+        for caps in re.captures_all(body.copy()) {
+            if let k = caps.get(1) {
+                if not out.contains(k.copy()) {
+                    out.push(k)
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// Every setting the server's code names, whether or not a new server's file has it.
+pub fn named_settings(sources: List<String>) -> Set<String> {
+    var out = Set<String>()
+    var re = regex(#"["\\n ]([a-z][a-z0-9]*(?:[.-][a-z0-9]+)*)["=]"#)
+    for s in sources {
+        for caps in re.captures_all(s.copy()) {
+            if let k = caps.get(1) {
+                out.insert(k)
+            }
+        }
+    }
+    return out
+}
+
+/// What a string literal says: its escapes undone, and the constants it fills in put in. None if it
+/// fills in anything else.
+fn said_by(literal: String, constants: Map<String, String>) -> String? {
+    var out = literal.replace("\\\{", "\u{1}")
+    var name = regex(#"\{([^}]*)\}"#)
+    for caps in name.captures_all(out.copy()) {
+        let filled = caps.get(1) ?? String()
+        let value = constants.find(filled.copy()) else return none
+        out = out.replace("\{{filled}\}", value.replace("\\\{", "\u{1}"))
+    }
+    return some(out.replace("\u{1}", "\{").replace("\\\}", "\}").replace("\\\"", "\""))
+}
+
+/// Each of Calcite's settings and its default, as `default_text` writes them.
+pub fn calcite_defaults(source: String) -> Map<String, String> {
+    var constants = Map<String, String>()
+    var constant = regex(#"^(?:pub )?const ([A-Z][A-Z0-9_]*): (?:str = "(.*)"|\w+ = (true|false|-?\d[\d_.]*))"#)
+    for line in source.lines() {
+        if let caps = constant.captures(line.copy()) {
+            constants.insert(caps.get(1) ?? String(), caps.get(2) ?? (caps.get(3) ?? String()).replace("_", ""))
+        }
+    }
+    var out = Map<String, String>()
+    var written = regex(#"push_str\("([a-z][a-z0-9-]*)=(.*)\\n"\)"#)
+    for line in body_of(source, "pub fn default_text()").lines() {
+        if let caps = written.captures(line.copy()) {
+            // One worked out as the server runs can't be read here.
+            if let value = said_by(caps.get(2) ?? String(), constants) {
+                out.insert(caps.get(1) ?? String(), value)
+            }
+        }
+    }
+    return out
+}
+
+/// Calcite's own commands, in the tree's order, each with the permission level it needs: the
+/// literals put under the root after vanilla's.
+pub fn own_commands(source: String) -> List<(String, String)> {
+    var levels = Map<String, String>()
+    // A level, a loop over names, or a literal under the root, which may be over several lines.
+    var part = regex(#"pub const ([A-Z]+): i32 = (\d)\b|for \w+ in \[([^\]]*)\]|t\.add\(\s*0,\s*Node\.literal\(\s*(?:"([a-z][a-z-]*)"|name),\s*\w+,\s*([A-Z]+)"#)
+    var word = regex(#""([a-z][a-z-]*)""#)
+    var out: List<(String, String)> = []
+    var last: List<String> = []
+    for caps in part.captures_all(source) {
+        if let level = caps.get(1) {
+            levels.insert(level, caps.get(2) ?? String())
+            continue
+        }
+        if let names = caps.get(3) {
+            last = []
+            for w in word.captures_all(names) {
+                last.push(w.get(1) ?? String())
+            }
+            continue
+        }
+        let needs = held(levels, caps.get(5) ?? String())
+        if let one = caps.get(4) {
+            out.push((one, needs))
+        } else {
+            for w in last {
+                out.push((w.copy(), needs.copy()))
+            }
+        }
+    }
+    return out
+}
+
+/// A table on a page: the line its header is on, the header's cells, and each row's line and cells.
+pub struct Table {
+    line: usize
+    head: List<String>
+    rows: List<(usize, List<String>)>
+}
+
+fn cells_of(row: String) -> List<String> {
+    // `\|` is a bar inside a cell.
+    var out: List<String> = []
+    for c in row.trim().trim_prefix("|").trim_suffix("|").replace("\\|", "\u{1}").split("|") {
+        out.push(c.trim().replace("\u{1}", "|"))
+    }
+    return out
+}
+
+pub fn tables(lines: List<Line>) -> List<Table> {
+    var out: List<Table> = []
+    var open = false
+    var n: usize = 0
+    for l in lines {
+        n += 1
+        let t = l.text.trim()
+        if l.fenced or not t.starts_with("|") {
+            open = false
+            continue
+        }
+        if not open {
+            out.push(Table { line: n, head: cells_of(t), rows: [] })
+            open = true
+            continue
+        }
+        if t.contains("-") and t.replace("|", "").replace("-", "").replace(":", "").trim().is_empty() {
+            continue
+        }
+        let i = out.len() - 1
+        out[i].rows.push((n, cells_of(t)))
+    }
+    return out
+}
+
+/// What a list on a page and the code's list don't share. One the code still has as a text may only
+/// be written another way there, so it doesn't fail.
+fn compare(file: str, line: usize, said: List<String>, real: List<String>, what: str, source: str, code: String, out: mut List<Problem>) {
+    for r in real {
+        if not said.contains(r.copy()) {
+            out.push(Problem { file: String(file), line: line, text: "leaves out the {what} `{r}`, which {source} has. Add it" })
+        }
+    }
+    for s in said {
+        if real.contains(s.copy()) {
+            continue
+        }
+        if code.contains("\"{s}\"") {
+            out.push(Problem { file: String(file), line: line, text: "has the {what} `{s}`, which the docs check doesn't find in {source}, though the code has \"{s}\". {POINT_IT}", weight: Weight.Lost })
+        } else {
+            out.push(Problem { file: String(file), line: line, text: "has the {what} `{s}`, which {source} doesn't. Remove it, or give its new name" })
+        }
+    }
+}
+
+fn check_settings_table(p: Page, vanilla: List<String>, code: String, out: mut List<Problem>) {
+    var at: usize = 0
+    var n: usize = 0
+    for l in p.lines {
+        n += 1
+        if not l.fenced and l.text.trim() == "## server.properties" {
+            at = n
+        }
+    }
+    if at > 0 {
+        for t in tables(p.lines.copy()) {
+            if t.line < at {
+                continue
+            }
+            var said: List<String> = []
+            for (_, cells) in t.rows {
+                said.extend(spans(cells[0].copy()))
+            }
+            compare(SETTINGS_PAGE, t.line, said, vanilla, "setting", PROPERTIES, code, mut out)
+            return
+        }
+    }
+    out.push(Problem { file: String(SETTINGS_PAGE), line: 1, text: "has no table under `## server.properties` for the docs check to read. {POINT_IT}", weight: Weight.Lost })
+}
+
+/// Whether a table lists settings: its first column is headed so.
+fn of_settings(t: Table) -> bool {
+    return t.head[0].starts_with("Setting")
+}
+
+/// Every setting a page gives a value, `white-list=true`, or lists in a table of settings.
+fn check_setting_names(p: Page, known: Set<String>, re: mut Patterns, out: mut List<Problem>) {
+    var n: usize = 0
+    for l in p.lines {
+        n += 1
+        if l.fenced or not l.text.contains("=") {
+            continue
+        }
+        for code in spans(l.text.copy()) {
+            let caps = re.setting.captures(code.copy()) else continue
+            let key = caps.get(1) ?? String()
+            // One plain word is as often a selector's or a command's argument.
+            if (key.contains("-") or key.contains(".")) and not known.contains(key.copy()) and is_ours(key.copy()) {
+                out.push(Problem { file: p.file.copy(), line: n, text: "sets `{key}`, which isn't a setting Calcite reads. Give its new name, or drop it. {OR_ELSE}", names: key.copy() })
+            }
+        }
+    }
+    for t in tables(p.lines.copy()) {
+        if not of_settings(t) {
+            continue
+        }
+        var listed: usize = 0
+        var strange: List<(usize, String)> = []
+        for (at, cells) in t.rows {
+            for key in spans(cells[0].copy()) {
+                listed += 1
+                if not key.contains("*") and not known.contains(key.copy()) and is_ours(key.copy()) {
+                    strange.push((at, key.copy()))
+                }
+            }
+        }
+        // A table of mostly other names is of a plugin's settings, or another program's.
+        if strange.len() * 2 > listed {
+            continue
+        }
+        for (at, key) in strange {
+            out.push(Problem { file: p.file.copy(), line: at, text: "lists `{key}`, which isn't a setting Calcite reads. Give its new name, or drop the row. {OR_ELSE}" })
+        }
+    }
+}
+
+/// Holds the defaults in the page's tables of settings against the ones a new calcite.properties is
+/// written with. `original` is the English page, whose headers say which tables those are.
+pub fn check_defaults(file: String, lines: List<Line>, original: List<Line>, defaults: Map<String, String>, out: mut List<Problem>) {
+    let here = tables(original)
+    let there = tables(lines)
+    // Another number of tables is check_shape's to report.
+    if here.len() != there.len() {
+        return
+    }
+    for i in 0..here.len() {
+        if here[i].head.len() < 2 or not of_settings(here[i].copy()) or here[i].head[1] != "Default" {
+            continue
+        }
+        // A plugin's own settings may have the same names as some of Calcite's.
+        var ours: usize = 0
+        for (_, cells) in here[i].rows {
+            ours += if spans(cells[0].copy()).any(|k| defaults.contains(k.copy())) { 1 } else { 0 }
+        }
+        if ours * 2 <= here[i].rows.len() {
+            continue
+        }
+        for (at, cells) in there[i].rows {
+            let keys = spans(cells[0].copy())
+            if keys.len() != 1 or cells.len() < 2 {
+                continue
+            }
+            let real = if let d = defaults.find(keys[0].copy()) { d.copy() } else { continue }
+            let code = spans(cells[1].copy())
+            let said = if code.is_empty() { cells[1].replace(",", "").replace(" ", "").replace("\u{a0}", "") } else { code[0].copy() }
+            // An empty default is said in words.
+            let right = if real.is_empty() { code.is_empty() and not said.contains("0") } else { said == real }
+            if not right {
+                let what = if real.is_empty() { String("nothing") } else { "`{real}`" }
+                out.push(Problem { file: file.copy(), line: at, text: "gives `{keys[0]}` the default {cells[1]}, and {CONFIG} writes {what}. Change it" })
+            }
+        }
+    }
+}
+
+/// The first word of each command a line's code gives.
+fn command_words(line: String, re: mut Patterns) -> List<String> {
+    var out: List<String> = []
+    for code in spans(line) {
+        if let caps = re.first_word.captures(code.copy()) {
+            let w = caps.get(1) ?? String()
+            if not out.contains(w.copy()) {
+                out.push(w)
+            }
+        }
+    }
+    return out
+}
+
+fn check_command_table(p: Page, commands: List<(String, String)>, code: String, re: mut Patterns, out: mut List<Problem>) {
+    var names: List<String> = []
+    for (name, _) in commands {
+        names.push(name.copy())
+    }
+    for t in tables(p.lines.copy()) {
+        if t.head[0] != "Command" {
+            continue
+        }
+        var said: List<String> = []
+        for (_, cells) in t.rows {
+            for w in command_words(cells[0].copy(), mut re) {
+                if not said.contains(w.copy()) {
+                    said.push(w.copy())
+                }
+            }
+        }
+        compare(CONSOLE_PAGE, t.line, said, names, "command", COMMANDS, code, mut out)
+        return
+    }
+    out.push(Problem { file: String(CONSOLE_PAGE), line: 1, text: "has no table headed \"Command\" for the docs check to read. {POINT_IT}", weight: Weight.Lost })
+}
+
+/// Holds the sentence that says which level each of the commands needs against the tree: "`tps` and
+/// `mspt` need permission level 2, `profile` level 3", or "level 2 for `tps` and `mspt`".
+pub fn check_command_levels(lines: List<Line>, commands: List<(String, String)>, out: mut List<Problem>) {
+    var part = regex(#"`([a-z][a-z-]*)`|level (\d)"#)
+    var n: usize = 0
+    for l in lines {
+        n += 1
+        if l.fenced or l.text.trim().starts_with("|") {
+            continue
+        }
+        var levels = Map<String, String>()
+        var waiting: List<String> = []
+        var level = String()
+        var level_first = false
+        for caps in part.captures_all(l.text.copy()) {
+            if let name = caps.get(1) {
+                if level_first {
+                    levels.insert(name, level.copy())
+                } else {
+                    waiting.push(name)
+                }
+                continue
+            }
+            level_first = level_first or (level.is_empty() and waiting.is_empty())
+            level = caps.get(2) ?? String()
+            for w in waiting {
+                levels.insert(w.copy(), level.copy())
+            }
+            waiting = []
+        }
+        // The sentence is the one that gives most of them a level.
+        var given: usize = 0
+        for (name, _) in commands {
+            given += if levels.contains(name.copy()) { 1 } else { 0 }
+        }
+        if given * 2 < commands.len() {
+            continue
+        }
+        for (name, needs) in commands {
+            // `gmc` stands for its three neighbours.
+            if ["gms", "gma", "gmsp"].any(|x| name == x) {
+                continue
+            }
+            // The level is a constant the check didn't find.
+            if needs.is_empty() {
+                continue
+            }
+            let said = held(levels, name.copy())
+            if said.is_empty() {
+                out.push(Problem { file: String(CONSOLE_PAGE), line: n, text: "doesn't say `{name}` needs permission level {needs}. Add it" })
+            } else if said != needs {
+                out.push(Problem { file: String(CONSOLE_PAGE), line: n, text: "says `{name}` needs permission level {said}, and it's {needs} in {COMMANDS}. Change it" })
+            }
+        }
+        return
+    }
+    out.push(Problem { file: String(CONSOLE_PAGE), line: 1, text: "has no sentence giving most of Calcite's own commands a \"level 2\" and so on, for the docs check to read. {POINT_IT}", weight: Weight.Lost })
+}
+
+fn check_command_list(p: Page, commands: List<(String, String)>, code: String, re: mut Patterns, out: mut List<Problem>) {
+    var names: List<String> = []
+    for (name, _) in commands {
+        names.push(name.copy())
+    }
+    var n: usize = 0
+    for l in p.lines {
+        n += 1
+        if let (_, after) = l.text.split_once("After vanilla's come Calcite's own: ") {
+            let list = if let (a, _) = after.split_once(" ([") { a } else { after }
+            compare(OWN_COMMANDS_PAGE, n, command_words(list, mut re), names, "command", COMMANDS, code, mut out)
+            return
+        }
+    }
+    out.push(Problem { file: String(OWN_COMMANDS_PAGE), line: 1, text: "doesn't list Calcite's own commands after \"After vanilla's come Calcite's own:\" for the docs check to read. {POINT_IT}", weight: Weight.Lost })
+}
+
+const SCHEMA: str = "plugins/api/v1/calcite_v1.toml"
+const CAPABILITY_PAGES: [str; 2] = [HOST_API, "docs/plugins/capabilities-and-budgets.md"]
+
+/// How many capabilities the schema has, and how many of them strict mode grants on request.
+pub fn capability_counts(schema: String) -> (usize, usize) {
+    var all: usize = 0
+    var granted: usize = 0
+    var within = false
+    for line in schema.lines() {
+        if line.starts_with("[") {
+            within = line == "[[capability]]"
+            all += if within { 1 } else { 0 }
+        } else if within and line == "granted = true" {
+            granted += 1
+        }
+    }
+    return (all, granted)
+}
+
+/// Holds the line on strict mode that counts the capabilities, "9 of the 26 are granted on request,
+/// and the other 17 aren't", against the schema. In a translation the numbers come in any order, and
+/// one may be a word.
+pub fn check_capabilities(file: String, lines: List<Line>, counts: (usize, usize), out: mut List<Problem>) {
+    let (all, granted) = counts
+    let real: List<String> = ["{all}", "{granted}", "{all - granted}"]
+    var number = regex(#"\d+"#)
+    var found = false
+    var n: usize = 0
+    for l in lines {
+        n += 1
+        if l.fenced or not l.text.contains("`require-trusted-plugins=true`") {
+            continue
+        }
+        var said: List<String> = []
+        for m in number.find_all(l.text.copy()) {
+            said.push(m.text.copy())
+        }
+        if said.len() < 2 {
+            continue
+        }
+        found = true
+        if said.any(|x| not real.contains(x.copy())) {
+            out.push(Problem { file: file.copy(), line: n, text: "gives {said.join(", ")} as the numbers of capabilities. {SCHEMA} has {all}, of which {granted} are granted on request in strict mode and the other {all - granted} aren't. Change them" })
+        }
+    }
+    if not found {
+        out.push(Problem { file: file.copy(), line: 1, text: "has no line with `require-trusted-plugins=true` and the numbers of capabilities for the docs check to read. {POINT_IT}", weight: Weight.Lost })
+    }
+}
+
+const CAPABILITY_CODE: str = "src/plugin/capabilities.calx"
+const MEMBERS_CODE: str = "src/plugin/directory_members.calx"
+const ENTRY_SCHEMA: str = "plugins/directory/entry-v1.schema.json"
+const STORE_LIST: str = "site/src/lib/store/directory.ts"
+const STORE_TEXTS: [str; 7] = ["site/src/lib/i18n/store-en.ts", "site/src/lib/i18n/store-zh.ts", "site/src/lib/i18n/store-ja.ts", "site/src/lib/i18n/store-es.ts", "site/src/lib/i18n/store-pt.ts", "site/src/lib/i18n/store-nb.ts", "site/src/lib/i18n/store-sv.ts"]
+
+/// The names in `name == "a" or name == "b"`, or none if there's anything else in it.
+pub fn names_compared(condition: String) -> List<String> {
+    var term = regex(#"\bname == "(\w+)""#)
+    var out: List<String> = []
+    for caps in term.captures_all(condition.copy()) {
+        out.push(caps.get(1) ?? String())
+    }
+    return if term.replace_all(condition, String("")).replace("or", "").trim().is_empty() { out } else { [] }
+}
+
+/// The server's capabilities, each with who gets it in strict mode as the store puts it: a plugin
+/// that `asked`, a `trusted` one, or only one the `owner` grants it. None if they aren't written as
+/// they were.
+pub fn capability_grants(code: String, schema: String) -> List<(String, String)> {
+    let (_, after) = code.split_once("const CAPABILITY_NAMES") else return []
+    let (names, _) = after.split_once("\n]") else return []
+    let (_, from) = code.split_once("let explicit_only") else return []
+    let (_, rest) = from.split_once("= ") else return []
+    let owner = names_compared((rest.split_once("let ") ?? (rest.copy(), String())).0)
+    var asked = Map<String, bool>()
+    let ok(Toml.Table(doc)) = toml_parse(schema) else return []
+    let Toml.Array(described) = doc.find("capability") else return []
+    for one in described {
+        let Toml.Table(t) = one else continue
+        let Toml.Str(name) = t.find("name") else continue
+        asked.insert(name.copy(), is_set(t, "granted"))
+    }
+    var out: List<(String, String)> = []
+    var word = regex(#""(\w+)""#)
+    for caps in word.captures_all(names) {
+        let name = caps.get(1) ?? String()
+        let on_request = asked.get(name.copy()) else return []
+        out.push((name.copy(), String(if owner.contains(name) { "owner" } else if on_request { "asked" } else { "trusted" })))
+    }
+    return if owner.is_empty() { [] } else { out }
+}
+
+/// What's in an object in one of the website's files.
+pub struct Object {
+    /// The line that opens it, or 0 if there's no such line.
+    line: usize = 0
+    /// Its keys and their texts. A key with an empty text is left out.
+    pairs: List<(String, String)> = []
+    /// The first line in it that isn't a key and a text, or 0.
+    odd: usize = 0
+}
+
+pub fn object_in(source: String, opening: str) -> Object {
+    var key = regex(#"^['"]?(\w+)['"]?:\s*(.*)$"#)
+    var text = regex(#"^(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|`((?:[^`\\]|\\.)*)`),?\s*(?://.*)?$"#)
+    var found = Object {}
+    var waiting = String()
+    var n: usize = 0
+    for raw in source.lines() {
+        n += 1
+        if found.line == 0 {
+            found.line = if raw.trim_end() == opening { n } else { 0 }
+            continue
+        }
+        var said = raw.trim()
+        if said.starts_with("\}") {
+            return found
+        }
+        if said.is_empty() or said.starts_with("//") {
+            continue
+        }
+        if waiting.is_empty() {
+            if let caps = key.captures(said.copy()) {
+                waiting = caps.get(1) ?? String()
+                said = caps.get(2) ?? String()
+                if said.is_empty() {
+                    continue
+                }
+            }
+        }
+        let caps = text.captures(said) else {
+            found.odd = n
+            return found
+        }
+        let value = caps.get(1) ?? caps.get(2) ?? caps.get(3) ?? String()
+        if waiting.is_empty() {
+            found.odd = n
+            return found
+        }
+        if not value.is_empty() {
+            found.pairs.push((waiting.copy(), value))
+        }
+        waiting = String()
+    }
+    return found
+}
+
+/// Holds the capabilities in one of the store's files against the server's.
+pub fn check_store_capabilities(file: str, source: String, grants: List<(String, String)>, code: String, out: mut List<Problem>) {
+    let there = object_in(source, if file == STORE_LIST { "export const CAPABILITIES = \{" } else { "\tcapabilities: \{" })
+    if there.line == 0 or there.odd > 0 {
+        let line = if there.odd > 0 { there.odd } else { 1 }
+        out.push(Problem { file: String(file), line: line, text: "doesn't have the capabilities as the docs check reads them, a key and its text at a time. {POINT_IT}", weight: Weight.Lost })
+        return
+    }
+    var said: List<String> = []
+    var real: List<String> = []
+    for (name, _) in there.pairs {
+        said.push(name.copy())
+    }
+    for (name, _) in grants {
+        real.push(name.copy())
+    }
+    compare(file, there.line, said, real, "capability", CAPABILITY_CODE, code, mut out)
+    if file != STORE_LIST {
+        return
+    }
+    for (name, who) in there.pairs {
+        for (n, right) in grants {
+            if n == name and who != right {
+                out.push(Problem { file: String(file), line: there.line, text: "has `{name}` as `{who}`. {CAPABILITY_CODE} and {SCHEMA} make it `{right}`. Change it" })
+            }
+        }
+    }
+}
+
+/// Holds the two lists of capabilities a directory entry may have against the server's: `owner`,
+/// which it keeps in `owner_granted_capabilities`, and the rest.
+pub fn check_entry_schema(source: String, grants: List<(String, String)>, owner: List<String>, out: mut List<Problem>) {
+    let schema = match json_parse(source.copy()) {
+        ok(j) => j,
+        err(_) => Json.Null,
+    }
+    for list in ["capabilities", "owner_granted_capabilities"] {
+        var line: usize = 1
+        var n: usize = 0
+        for raw in source.lines() {
+            n += 1
+            if raw.trim().starts_with("\"{list}\": \{") {
+                line = n
+            }
+        }
+        let Json.Array(names) = schema.pointer("/properties/{list}/items/enum") ?? Json.Null else {
+            out.push(Problem { file: String(ENTRY_SCHEMA), line: line, text: "doesn't have the names in `{list}` where the docs check looks for them. {POINT_IT}", weight: Weight.Lost })
+            continue
+        }
+        var said: List<String> = []
+        for name in names {
+            said.push(name.as_str() ?? String())
+        }
+        var real: List<String> = []
+        for (name, _) in grants {
+            if owner.contains(name.copy()) == (list == "owner_granted_capabilities") {
+                real.push(name.copy())
+            }
+        }
+        for name in real {
+            if not said.contains(name.copy()) {
+                out.push(Problem { file: String(ENTRY_SCHEMA), line: line, text: "leaves `{name}` out of `{list}`, where the directory puts it. Add it" })
+            }
+        }
+        for name in said {
+            if not real.contains(name.copy()) {
+                out.push(Problem { file: String(ENTRY_SCHEMA), line: line, text: "has `{name}` in `{list}`, where the directory never puts it. Remove it, or give its new name" })
+            }
+        }
+    }
+}
+
+const EVENTS_PAGE: str = "docs/plugins/events.md"
+
+/// An event as its row in the guide's tables should show it.
+pub struct EventRow {
+    name: String
+    cancellable: bool
+    fields: String
+}
+
+/// The events of the schema, with their fields as the guide writes them: `` `player`, `message`*? ``.
+pub fn event_rows(schema: String) -> List<EventRow> {
+    var out: List<EventRow> = []
+    // The ABI's generator says what's wrong with a schema that isn't TOML.
+    let ok(Toml.Table(doc)) = toml_parse(schema) else return out
+    let Toml.Array(events) = doc.find("event") else return out
+    for event in events {
+        let Toml.Table(t) = event else continue
+        let Toml.Str(name) = t.find("name") else continue
+        var fields: List<String> = []
+        if let Toml.Array(items) = t.find("fields") {
+            for item in items {
+                let Toml.Table(f) = item else continue
+                let Toml.Str(field) = f.find("name") else continue
+                fields.push("`{field}`{if is_set(f, "mutable") { "*" } else { "" }}{if is_set(f, "optional") { "?" } else { "" }}")
+            }
+        }
+        out.push(EventRow { name: name.copy(), cancellable: is_set(t, "cancellable"), fields: fields.join(", ") })
+    }
+    return out
+}
+
+fn is_set(table: LinkedMap<String, Toml>, key: str) -> bool {
+    if let Toml.Bool(b) = table.find(String(key)) {
+        return b
+    }
+    return false
+}
+
+/// How a page says whether an event can be cancelled, by its language, or none for a new language.
+fn yes_no(file: String) -> (str, str)? {
+    for (language, yes, no) in [("zh-CN", "是", "否"), ("ja", "はい", "いいえ"), ("es", "sí", "no"), ("pt-BR", "sim", "não"), ("nb", "ja", "nei"), ("sv", "ja", "nej")] {
+        if file.starts_with("docs/i18n/{language}/") {
+            return some((yes, no))
+        }
+    }
+    return if file.starts_with("docs/i18n/") { none } else { some(("yes", "no")) }
+}
+
+fn or_none(fields: String) -> String {
+    return if fields.is_empty() { String("none") } else { fields.copy() }
+}
+
+fn sorted_fields(fields: String) -> List<String> {
+    var out: List<String> = []
+    for f in fields.split(",") {
+        out.push(f.trim())
+    }
+    out.sort()
+    return out
+}
+
+/// Holds the event tables on a page against the schema: a row for each event, with its fields in
+/// any order, `*` after one a handler can change and `?` after one that can be missing.
+pub fn check_event_tables(file: String, lines: List<Line>, events: List<EventRow>, out: mut List<Problem>) {
+    var quoted = regex(#"^`"([a-z0-9_]+)"`$"#)
+    let (yes, no) = yes_no(file.copy()) else return
+    var rows: List<(usize, List<String>)> = []
+    for t in tables(lines) {
+        rows.extend(t.rows.copy())
+    }
+    var seen = Set<String>()
+    for (n, cells) in rows {
+        if cells.len() != 3 {
+            continue
+        }
+        let caps = quoted.captures(cells[0].copy()) else continue
+        let said = cells[1].copy()
+        // Another table about events says something else there.
+        if not [yes, no, "yes", "no"].any(|x| said == x) {
+            continue
+        }
+        let name = caps.get(1) ?? String()
+        var event: EventRow? = none
+        for e in events {
+            if e.name == name {
+                event = some(e.copy())
+            }
+        }
+        let real = event else {
+            out.push(Problem { file: file.copy(), line: n, text: "has a row for \"{name}\", which isn't an event in {SCHEMA}. Give its new name, or take the row out" })
+            continue
+        }
+        if seen.contains(name.copy()) {
+            out.push(Problem { file: file.copy(), line: n, text: "has a second row for \"{name}\". Keep one" })
+        }
+        seen.insert(name.copy())
+        let fields = cells[2].replace("、", ", ")
+        if sorted_fields(fields.copy()) != sorted_fields(real.fields.copy()) {
+            out.push(Problem { file: file.copy(), line: n, text: "gives \"{name}\" the fields {or_none(fields)}. Change them to {or_none(real.fields)}, as {SCHEMA} has them: * is for a field that can change, ? for one that can be missing" })
+        }
+        let wanted = if real.cancellable { yes } else { no }
+        if said != wanted {
+            out.push(Problem { file: file.copy(), line: n, text: "says \"{said}\" to whether \"{name}\" can be cancelled, and it's \"{wanted}\" in {SCHEMA}. Change it" })
+        }
+    }
+    for e in events {
+        if not seen.contains(e.name.copy()) {
+            out.push(Problem { file: file.copy(), line: 1, text: "has no row for the event \"{e.name}\" in its tables. Add | `\"{e.name}\"` | {if e.cancellable { yes } else { no }} | {e.fields} |" })
+        }
+    }
+}
+
+const SETTINGS_TEXT: str = "site/src/lib/i18n/settings-docs.ts"
+
+/// A comment in `default_text`, which is the English text about the settings written after it.
+pub struct Comment {
+    keys: List<String>
+    text: String
+}
+
+pub fn setting_comments(source: String) -> List<Comment> {
+    var out: List<Comment> = []
+    var said = String()
+    var line_re = regex(#"push_str\("(.*)\\n"\)"#)
+    for raw in body_of(source, "pub fn default_text()").lines() {
+        let caps = line_re.captures(raw.copy()) else continue
+        let text = caps.get(1) ?? String()
+        if text.starts_with("#") {
+            said.push_str(text.trim_prefix("#"))
+        } else if let (key, _) = text.split_once("=") {
+            if not said.is_empty() {
+                out.push(Comment { keys: [], text: said.trim() })
+                said = String()
+            }
+            if not out.is_empty() {
+                out[out.len() - 1].keys.push(key)
+            }
+        }
+    }
+    return out
+}
+
+/// The website's text about each setting in each language, under `zh heartbeat`, and its line.
+pub fn settings_texts(source: String) -> Map<String, (usize, String)> {
+    var out = Map<String, (usize, String)>()
+    var language = String()
+    var opens = regex(#"^\t([a-z]{2}): \{$"#)
+    var entry = regex(#"^\t\t(?:'([a-z0-9-]+)'|([a-z0-9-]+)): '(.*)',$"#)
+    var n: usize = 0
+    for raw in source.lines() {
+        n += 1
+        if let caps = opens.captures(raw.copy()) {
+            language = caps.get(1) ?? String()
+        } else if raw == "\t\}," {
+            language = String()
+        } else if not language.is_empty() {
+            if let caps = entry.captures(raw.copy()) {
+                out.insert("{language} {caps.get(1) ?? caps.get(2) ?? String()}", (n, caps.get(3) ?? String()))
+            }
+        }
+    }
+    return out
+}
+
+/// The numbers in a text, without what separates their thousands, which differs by language. One
+/// below 10 is left out: some languages write it as a word.
+fn numbers_in(text: String, number: mut Regex) -> List<String> {
+    var out: List<String> = []
+    for m in number.find_all(text.replace("\u{a0}", " ")) {
+        let plain = m.text.replace(" ", "").replace(",", "").replace(".", "")
+        if m.text.len() > 1 and not out.contains(plain.copy()) {
+            out.push(plain)
+        }
+    }
+    return out
+}
+
+/// Every number a setting's English comment gives, a limit or a default, is in each translation
+/// of it too. A translation may say more, and settings that share a comment share its numbers. One
+/// that isn't there, in a text with no number the comment hasn't, may be written as a word.
+pub fn check_settings_numbers(comments: List<Comment>, texts: Map<String, (usize, String)>, out: mut List<Problem>) {
+    var number = regex(#"\d{1,3}(?:[ ,.]\d{3})+|\d+(?:[.,]\d+)?"#)
+    for c in comments {
+        let wanted = numbers_in(c.text.copy(), mut number)
+        for language in ["zh", "ja", "es", "pt", "nb", "sv"] {
+            var line: usize = 0
+            var said = String()
+            for key in c.keys {
+                if let (at, text) = texts.find("{language} {key}") {
+                    line = if line == 0 { at } else { line }
+                    said.push_str("{text}\n")
+                }
+            }
+            // One without a text is check_i18n's to report.
+            if line == 0 {
+                continue
+            }
+            let there = numbers_in(said, mut number)
+            var missing: List<String> = []
+            for w in wanted {
+                if not there.contains(w.copy()) {
+                    missing.push(w.copy())
+                }
+            }
+            if not missing.is_empty() {
+                var others: List<String> = []
+                for t in there {
+                    if not wanted.contains(t.copy()) {
+                        others.push(t.copy())
+                    }
+                }
+                let instead = if others.is_empty() { String() } else { " but {others.join(", ")}" }
+                let weight = if others.is_empty() { Weight.Look } else { Weight.Fails }
+                out.push(Problem { file: String(SETTINGS_TEXT), line: line, text: "doesn't say {missing.join(", ")}{instead} about `{c.keys.join("`, `")}` in {language}, and the English comment in {CONFIG} does. Give the same number here, in digits", weight: weight })
+            }
+        }
+    }
+}
+
+const BENCH_PAGE: str = "bench/README.md"
+
+/// Each recorded result the benchmark page links to, with the line of its first link.
+pub fn results_on(lines: List<Line>) -> List<(usize, String)> {
+    var link = regex(#"\]\((results/[\w-]+\.json)\)"#)
+    var out: List<(usize, String)> = []
+    var seen = Set<String>()
+    var n: usize = 0
+    for l in lines {
+        n += 1
+        for caps in link.captures_all(l.text.copy()) {
+            let file = "bench/{caps.get(1) ?? String()}"
+            if not seen.contains(file.copy()) {
+                seen.insert(file.copy())
+                out.push((n, file))
+            }
+        }
+    }
+    return out
+}
+
+/// The benchmark page gives the commit each result it links to was recorded at, so recording one
+/// again without the page's numbers fails.
+fn check_recorded(repo: String, p: Page, tree: Tree, out: mut List<Problem>) {
+    var commit = regex(#""commit": "([0-9a-f]{7})[0-9a-f]*""#)
+    for (at, file) in results_on(p.lines) {
+        if not tree.has(file.copy()) {
+            continue
+        }
+        let caps = commit.captures(read(path.join(repo.copy(), file.copy()))) else continue
+        let short = caps.get(1) ?? String()
+        if not p.lines.any(|l| l.text.contains(short.copy())) {
+            out.push(Problem { file: p.file.copy(), line: at, text: "links to `{file}`, recorded at commit {short}, which the page doesn't give. Bring its numbers level with the file, and give the commit" })
+        }
+    }
+}
+
+/// One value a page states and the file it comes from.
+pub struct Value {
+    /// Where it's stated, and the pattern whose group is the value. A translation has it too.
+    page: str
+    pattern: str
+    /// Where it comes from, and the pattern whose group gives it.
+    source: str
+    from: str
+    what: str
+}
+
+const IDS: str = "src/protocol/ids.calx"
+const GAME_VERSION: str = #"return "(\d+\.\d+(?:\.\d+)?)""#
+const PROTOCOL: str = #"PROTOCOL_VERSION: i32 = (\d+)"#
+
+fn values() -> List<Value> {
+    let game = "Minecraft version"
+    let protocol = "protocol version"
+    return [
+        Value { page: "README.md", pattern: #"Minecraft: Java Edition (\d[\d.]*\d)"#, source: IDS, from: GAME_VERSION, what: game },
+        Value { page: "README.md", pattern: #"Minecraft (\d[\d.]*\d) · "#, source: IDS, from: GAME_VERSION, what: game },
+        Value { page: "docs/guide/start.md", pattern: #"Minecraft (\d[\d.]*\d) · "#, source: IDS, from: GAME_VERSION, what: game },
+        Value { page: "docs/plugins/packaging.md", pattern: #"^mc_version = "([^"]+)""#, source: IDS, from: GAME_VERSION, what: game },
+        Value { page: "docs/plugins/packaging.md", pattern: #"^protocol = (\d+)$"#, source: IDS, from: PROTOCOL, what: protocol },
+        Value { page: "docs/plugins/raw-packets.md", pattern: #"^protocol = \[(\d+)\]$"#, source: IDS, from: PROTOCOL, what: protocol },
+        Value { page: ".github/ISSUE_TEMPLATE/bug.yml", pattern: #"Minecraft (\d[\d.]*\d)"#, source: IDS, from: GAME_VERSION, what: game },
+        Value { page: ".github/ISSUE_TEMPLATE/parity.yml", pattern: #"Minecraft (\d[\d.]*\d)"#, source: IDS, from: GAME_VERSION, what: game },
+        Value { page: "CONTRIBUTING.md", pattern: #"CI uses (\d[\d.]*\d)\)"#, source: ".github/workflows/pr-checks.yml", from: #"bun-version: "([^"]+)""#, what: "Bun version" },
+    ]
+}
+
+/// Holds one stated value against its source. `file` is the page or a translation of it, and `page`
+/// and `source` are the files' text.
+pub fn check_value(v: Value, file: String, page: String, source: String, out: mut List<Problem>) {
+    var from = regex(v.from)
+    let real = if let caps = from.captures(source) { caps.get(1) ?? String() } else { String() }
+    if real.is_empty() {
+        out.push(Problem { file: String(v.source), line: 1, text: "has no {v.what} where the docs check looks, `{v.from}`. {POINT_IT}", weight: Weight.Lost })
+        return
+    }
+    var re = regex(v.pattern)
+    var n: usize = 0
+    var found = false
+    for line in page.lines() {
+        n += 1
+        for caps in re.captures_all(line.copy()) {
+            found = true
+            let said = caps.get(1) ?? String()
+            if said != real {
+                out.push(Problem { file: file.copy(), line: n, text: "gives the {v.what} as {said}, and {v.source} has {real}. Change it" })
+            }
+        }
+    }
+    if not found {
+        out.push(Problem { file: file.copy(), line: 1, text: "doesn't give the {v.what} in the words the docs check looks for, `{v.pattern}`. {POINT_IT}", weight: Weight.Lost })
+    }
+}
+
+const LANGUAGES: [str; 6] = ["zh-CN", "ja", "es", "pt-BR", "nb", "sv"]
+
+/// Where a page's translation is kept.
+fn translated(page: String, language: str) -> String {
+    return if page == "README.md" { "docs/i18n/README.{language}.md" } else { "docs/i18n/{language}/{page}" }
+}
+
+/// The files whose facts are checked, and the pages that give them.
+const LOOKED_AT: [str; 18] = [CONFIG, PROPERTIES, COMMANDS, SCHEMA, SETTINGS_PAGE, CONSOLE_PAGE, OWN_COMMANDS_PAGE, EVENTS_PAGE, "docs/plugins/capabilities-and-budgets.md", BENCH_PAGE, GUIDE, HOST_API, REFERENCE, SETTINGS_TEXT, CAPABILITY_CODE, MEMBERS_CODE, ENTRY_SCHEMA, STORE_LIST]
+
+/// How a message about one of the check's own places ends.
+const POINT_IT: str = "If that's as it should be, point tools/check_docs.calx at the new place"
+
+/// Says so if a file doesn't have what's read from it where it was.
+fn expect(found: bool, file: str, what: str, tree: Tree, out: mut List<Problem>) {
+    if not found and tree.has(String(file)) {
+        out.push(Problem { file: String(file), line: 1, text: "doesn't have {what} where the docs check looks for them. {POINT_IT}", weight: Weight.Lost })
+    }
+}
+
+/// The text of a file the facts come from, or nothing if it's gone.
+fn text_of(repo: String, file: String, tree: Tree) -> String {
+    return if tree.has(file.copy()) { read(path.join(repo, file)) } else { String() }
+}
+
+fn check_facts(repo: String, pages: List<Page>, paths: List<String>, tree: Tree, re: mut Patterns, out: mut List<Problem>) {
+    var looked_at = LOOKED_AT.to_list()
+    looked_at.extend(STORE_TEXTS.to_list())
+    for f in looked_at {
+        if not tree.has(String(f)) {
+            out.push(Problem { file: String(f), line: 1, text: "is gone, and the docs check reads it. {POINT_IT}", weight: Weight.Lost })
+        }
+    }
+    let config = text_of(repo.copy(), String(CONFIG), tree)
+    let properties = text_of(repo.copy(), String(PROPERTIES), tree)
+    // A command's part of the tree may be in a file of its own. The levels are in this one.
+    var code = text_of(repo.copy(), String(COMMANDS), tree)
+    for f in paths {
+        if f.starts_with("src/server/") and f.ends_with(".calx") and f != COMMANDS {
+            code.push_str(read(path.join(repo.copy(), f.copy())))
+        }
+    }
+    let commands = own_commands(code.copy())
+    let known = named_settings([config.copy(), properties.copy()])
+    let defaults = calcite_defaults(config.copy())
+    let vanilla = vanilla_settings(properties.copy())
+    let schema = text_of(repo.copy(), String(SCHEMA), tree)
+    let counts = capability_counts(schema.copy())
+    let events = event_rows(schema.copy())
+    let capability_code = text_of(repo.copy(), String(CAPABILITY_CODE), tree)
+    let grants = capability_grants(capability_code.copy(), schema)
+    let (_, by_owner) = body_of(text_of(repo.copy(), String(MEMBERS_CODE), tree), "pub fn owner_granted_capability(").split_once("return ") ?? (String(), String())
+    let owner = names_compared(by_owner)
+    let comments = setting_comments(config.copy())
+    let texts = settings_texts(text_of(repo.copy(), String(SETTINGS_TEXT), tree))
+    expect(not commands.is_empty(), COMMANDS, "Calcite's own commands", tree, mut out)
+    expect(not defaults.is_empty(), CONFIG, "the settings' defaults", tree, mut out)
+    expect(not vanilla.is_empty(), PROPERTIES, "vanilla's settings", tree, mut out)
+    expect(not events.is_empty(), SCHEMA, "the plugin events", tree, mut out)
+    expect(not grants.is_empty(), CAPABILITY_CODE, "the capabilities and those that need an explicit grant", tree, mut out)
+    expect(not owner.is_empty(), MEMBERS_CODE, "the capabilities an entry lists apart", tree, mut out)
+    expect(not comments.is_empty(), CONFIG, "the comments on the settings", tree, mut out)
+    expect(not texts.is_empty(), SETTINGS_TEXT, "the texts about the settings", tree, mut out)
+    check_settings_numbers(comments, texts, mut out)
+    if not grants.is_empty() {
+        if tree.has(String(ENTRY_SCHEMA)) and not owner.is_empty() {
+            check_entry_schema(read(path.join(repo.copy(), ENTRY_SCHEMA)), grants, owner, mut out)
+        }
+        if tree.has(String(STORE_LIST)) {
+            check_store_capabilities(STORE_LIST, read(path.join(repo.copy(), STORE_LIST)), grants, capability_code.copy(), mut out)
+        }
+        for f in STORE_TEXTS {
+            if tree.has(String(f)) {
+                check_store_capabilities(f, read(path.join(repo.copy(), f)), grants, capability_code.copy(), mut out)
+            }
+        }
+    }
+    var at = Map<String, usize>()
+    for i in 0..pages.len() {
+        at.insert(pages[i].file.copy(), i)
+    }
+    for p in pages {
+        let from = english(p.file.copy())
+        if from == p.file {
+            if not config.is_empty() and not properties.is_empty() {
+                check_setting_names(p, known, mut re, mut out)
+            }
+            check_defaults(p.file.copy(), p.lines.copy(), p.lines.copy(), defaults, mut out)
+        } else if let i = at.get(from.copy()) {
+            check_shape(p.file.copy(), p.lines.copy(), from, pages[i].lines.copy(), mut re, mut out)
+            check_defaults(p.file.copy(), p.lines.copy(), pages[i].lines.copy(), defaults, mut out)
+        }
+        if CAPABILITY_PAGES.any(|x| from == x) and counts != (0, 0) {
+            check_capabilities(p.file.copy(), p.lines.copy(), counts, mut out)
+        } else if from == EVENTS_PAGE and not events.is_empty() {
+            check_event_tables(p.file.copy(), p.lines.copy(), events, mut out)
+        }
+        if p.file == BENCH_PAGE {
+            check_recorded(repo.copy(), p, tree, mut out)
+        } else if p.file == SETTINGS_PAGE and not vanilla.is_empty() {
+            check_settings_table(p, vanilla, properties.copy(), mut out)
+        } else if p.file == CONSOLE_PAGE and not commands.is_empty() {
+            check_command_table(p, commands, code.copy(), mut re, mut out)
+            check_command_levels(p.lines.copy(), commands, mut out)
+        } else if p.file == OWN_COMMANDS_PAGE and not commands.is_empty() {
+            check_command_list(p, commands, code.copy(), mut re, mut out)
+        }
+    }
+    for v in values() {
+        if not tree.has(String(v.page)) or not tree.has(String(v.source)) {
+            let file = if tree.has(String(v.page)) { v.source } else { v.page }
+            out.push(Problem { file: String(file), line: 1, text: "is gone, and the docs check reads the {v.what} there. {POINT_IT}", weight: Weight.Lost })
+            continue
+        }
+        let source = read(path.join(repo.copy(), v.source))
+        var files: List<String> = [String(v.page)]
+        for l in LANGUAGES {
+            let twin = translated(String(v.page), l)
+            if tree.has(twin.copy()) {
+                files.push(twin)
+            }
+        }
+        for f in files {
+            check_value(v, f.copy(), read(path.join(repo.copy(), f.copy())), source.copy(), mut out)
+        }
+    }
+}
+
+// --- the repository ----------------------------------------------------------------------------------
+
+/// A file's text, or nothing if it isn't text, as an image isn't, or a link to a file that's gone.
+fn read(p: String) -> String {
+    return match read_text(p) {
+        ok(t) => t ?? String(),
+        err(_) => String(),
+    }
+}
+
+fn git(repo: String, args: List<String>) -> String {
+    return match Command.new(String("git")).args(args.copy()).dir(repo).output() {
+        ok(o) => if o.status.success() { String.from_utf8(o.stdout) ?? String() } else { die("check_docs: git {args.join(" ")} failed") },
+        err(e) => die("check_docs: can't run git: {e}"),
+    }
+}
+
+/// The output of a git command that ends each name with a zero byte, name by name. One that isn't
+/// UTF-8 can't be named on a page, so it's passed over.
+fn names_from(repo: String, args: List<String>) -> List<String> {
+    let o = match Command.new(String("git")).args(args.copy()).dir(repo).output() {
+        ok(o) => if o.status.success() { o } else { die("check_docs: git {args.join(" ")} failed") },
+        err(e) => die("check_docs: can't run git: {e}"),
+    }
+    var out: List<String> = []
+    var name: List<u8> = []
+    for b in o.stdout {
+        if b != 0 {
+            name.push(b)
+            continue
+        }
+        if let text = String.from_utf8(name) {
+            out.push(text)
+        }
+        name = []
+    }
+    return out
+}
+
+/// The lines a git command prints, or none if it finds nothing.
+fn lines_from(repo: String, args: List<String>) -> List<String> {
+    let ok(o) = Command.new(String("git")).args(args).dir(repo).output() else return []
+    return (String.from_utf8(o.stdout) ?? String()).lines()
+}
+
+/// The commit both HEAD and `base` build on, so what's been put right on main since isn't held
+/// against a branch behind it. In CI that's `base` itself.
+fn common(repo: String, base: String) -> String {
+    let found = lines_from(repo, ["merge-base", base.copy(), "HEAD"])
+    return if found.is_empty() { base.copy() } else { found[0].copy() }
+}
+
+/// The pages and files renamed since `base`, each by its old and its new name.
+fn renamed_since(repo: String, base: String) -> List<(String, String)> {
+    let said = names_from(repo, ["diff", "--find-renames", "--diff-filter=R", "--name-status", "-z", base.copy()])
+    var out: List<(String, String)> = []
+    for i in 0..said.len() / 3 {
+        out.push((said[i * 3 + 1].copy(), said[i * 3 + 2].copy()))
+    }
+    return out
+}
+
+/// The numbers of the lines on a page that weren't on it at `base`.
+fn lines_since(repo: String, base: String, file: String, renamed: List<(String, String)>) -> Set<usize> {
+    var before = file.copy()
+    for (from, to) in renamed {
+        if to == file {
+            before = from.copy()
+        }
+    }
+    var there = Set<String>()
+    for l in lines_from(repo.copy(), ["show", "{base}:{before}"]) {
+        there.insert(l.trim())
+    }
+    var out = Set<usize>()
+    var n: usize = 0
+    for l in read(path.join(repo, file)).lines() {
+        n += 1
+        if not there.contains(l.trim()) {
+            out.insert(n)
+        }
+    }
+    return out
+}
+
+/// Of the problems a change brought, the ones that count. What a page names counts on a line the
+/// change left as it was, and one in Calcite's own style if the source defined it before.
+fn counted(repo: String, base: String, fresh: List<Problem>, renamed: List<(String, String)>, defined: Set<String>) -> List<Problem> {
+    var kept: List<Problem> = []
+    var written = Map<String, Set<usize>>()
+    for p in fresh {
+        if p.names.is_empty() {
+            kept.push(p.copy())
+            continue
+        }
+        if not written.contains(p.file.copy()) {
+            written.insert(p.file.copy(), lines_since(repo.copy(), base.copy(), p.file.copy(), renamed))
+        }
+        if written[p.file.copy()].contains(p.line) {
+            // An old address may be one that's sent on to a new one.
+            if p.names.starts_with("/docs/") {
+                var look = p.copy()
+                look.weight = Weight.Look
+                kept.push(look)
+            }
+            continue
+        }
+        if not is_symbol(p.names.copy()) or defined.contains(p.names.copy()) {
+            kept.push(p.copy())
+        }
+    }
+    return kept
+}
+
+/// Whether what a page names is a function's, field's or variable's name, not a path or a setting.
+fn is_symbol(names: String) -> bool {
+    return not names.is_empty() and not names.contains("/") and not names.contains("-") and not names.contains(".")
+}
+
+/// Of the paths pages name, the ones .gitignore leaves out, as built or fetched.
+fn ignored_among(repo: String, named: List<(String, usize, String)>) -> Set<String> {
+    var out = Set<String>()
+    if named.is_empty() {
+        return out
+    }
+    var args: List<String> = ["check-ignore"]
+    for (_, _, p) in named {
+        args.push(p.copy())
+        args.push("{p}/x")
+    }
+    // Status 1 says none is ignored.
+    if let ok(o) = Command.new(String("git")).args(args).dir(repo).output() {
+        for l in (String.from_utf8(o.stdout) ?? String()).lines() {
+            out.insert(l.trim().trim_suffix("/x"))
+        }
+    }
+    return out
+}
+
+fn is_vendored(p: String) -> bool {
+    return ["vendor/", "vendored/", "third_party/", "third-party/"].any(|x| p.starts_with(x) or p.contains("/{x}"))
+}
+
+pub fn check_repo(repo: String) -> List<Problem> {
+    var paths: List<String> = []
+    for p in names_from(repo.copy(), ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]) {
+        // A file deleted and not yet committed is still listed.
+        if exists(path.join(repo.copy(), p.copy())) {
+            paths.push(p.copy())
+        }
+    }
+    let tree = Tree.new(paths.copy())
+    var re = patterns()
+    var pages: List<Page> = []
+    var files: List<String> = []
+    var all = Map<String, Set<String>>()
+    var rows = Set<String>()
+    var out: List<Problem> = []
+    for f in paths {
+        if not f.ends_with(".md") {
+            continue
+        }
+        if let ok(none) = read_text(path.join(repo.copy(), f.copy())) {
+            out.push(Problem { file: f.copy(), line: 1, text: "isn't UTF-8, so the docs check can't read it. Save it as UTF-8", weight: Weight.Look })
+        }
+        let lines = lines_of(read(path.join(repo.copy(), f.copy())))
+        all.insert(f.copy(), anchors(lines.copy(), mut re))
+        files.push(f.copy())
+        if f == DECISIONS {
+            for l in lines {
+                if let caps = re.row.captures(l.text.copy()) {
+                    rows.insert(caps.get(1) ?? String())
+                }
+            }
+            continue
+        }
+        // Another project's page may link to what was left behind there.
+        if not is_vendored(f.copy()) {
+            pages.push(Page { file: f.copy(), lines: lines })
+        }
+    }
+    var missing: List<(String, usize, String)> = []
+    var sources = Map<String, String>()
+    var links = Set<String>()
+    for p in pages {
+        check_links(p, tree, all, mut links, mut re, mut out)
+        check_marks(p, mut re, mut out)
+        missing_paths(p, tree, mut re, mut missing)
+        check_commands(repo.copy(), p, tree, mut sources, mut re, mut out)
+        check_decisions(p, rows, mut re, mut out)
+    }
+    let ignored = ignored_among(repo.copy(), missing)
+    for (file, line, named) in missing {
+        if not ignored.contains(named.copy()) {
+            out.push(Problem { file: file.copy(), line: line, text: "names `{named}`, which isn't in the repo. Name the file that replaced it, or drop it. {OR_ELSE}", names: named.copy() })
+        }
+    }
+    check_orphans(files, links, mut out)
+
+    check_addresses(repo.copy(), paths.copy(), tree, mut re, mut out)
+    check_facts(repo.copy(), pages.copy(), paths.copy(), tree, mut re, mut out)
+    check_names(repo, pages, paths, mut re, mut out)
+    return out
+}
+
+fn copy_to(from: String, to: String) ! FsError {
+    try make_dir_all(path.parent_dir(to.copy()) ?? String("."))
+    try copy(from, to)
+}
+
+/// What was wrong with the repository at `base`, checked in a worktree of its own, and which of the
+/// names `now` misses its source defined. A source file renamed since is there by its new name too,
+/// where this version looks for it, and what's wrong on a renamed page is given by the page's new
+/// name.
+fn problems_at(repo: String, base: String, moved: List<(String, String)>, now: List<Problem>) -> (List<Problem>, Set<String>) {
+    let dir = match temp_dir() {
+        ok(d) => d,
+        err(e) => die("check_docs: can't make a temporary folder: {e}"),
+    }
+    _ = git(repo.copy(), ["worktree", "add", "--quiet", "--detach", dir.copy(), base.copy()])
+    var renamed: List<(String, String)> = []
+    for (from, to) in moved {
+        if from.ends_with(".md") {
+            renamed.push((from.copy(), to.copy()))
+            continue
+        }
+        if let err(e) = copy_to(path.join(dir.copy(), from.copy()), path.join(dir.copy(), to.copy())) {
+            eprintln("check_docs: can't copy '{from}' to '{to}' to compare: {e}")
+        }
+    }
+    var found = check_repo(dir.copy())
+    var symbols = Set<String>()
+    for p in now {
+        if is_symbol(p.names.copy()) {
+            symbols.insert(p.names.copy())
+        }
+    }
+    let defined = defined_in(dir.copy(), symbols)
+    _ = git(repo.copy(), ["worktree", "remove", "--force", dir.copy()])
+    if exists(dir.copy()) {
+        if let err(e) = remove_dir_all(dir.copy()) {
+            eprintln("check_docs: can't remove '{dir}': {e}")
+        }
+    }
+    for (from, to) in renamed {
+        for i in 0..found.len() {
+            if found[i].file == from {
+                found[i].file = to.copy()
+            }
+            found[i].text = found[i].text.replace(from.copy(), to.copy())
+        }
+    }
+    return (found, defined)
+}
+
+/// The problems that weren't there `before`, and the ones that were. A problem is the same one when
+/// lines above it come or go, or a row is added to a table that lacks another, so line numbers and
+/// the counts in parentheses aren't compared.
+pub fn split_new(now: List<Problem>, before: List<Problem>) -> (List<Problem>, List<Problem>) {
+    var number = regex(#":\d+\b|\(\d+\)"#)
+    var left = Map<String, usize>()
+    for p in before {
+        let key = number.replace_all(p.key(), String(""))
+        left.insert(key.copy(), (left.get(key) ?? 0) + 1)
+    }
+    var fresh: List<Problem> = []
+    var old: List<Problem> = []
+    for p in now {
+        let key = number.replace_all(p.key(), String(""))
+        let n = left.get(key.copy()) ?? 0
+        if n == 0 {
+            fresh.push(p.copy())
+        } else {
+            left.insert(key, n - 1)
+            old.push(p.copy())
+        }
+    }
+    return (fresh, old)
+}
+
+/// Checks that what the docs name is there, and that the facts they give are the source's.
+@cli(name: "check_docs")
+struct Args {
+    /// A commit to compare with, such as origin/main: what was wrong there already doesn't fail.
+    base: String?
+    /// Where to write a Markdown summary, such as $GITHUB_STEP_SUMMARY.
+    summary: String?
+}
+
+/// A line that GitHub Actions also shows on the file, or the plain text anywhere else.
+fn noted(kind: str, p: Problem) -> String {
+    if variable(String("GITHUB_ACTIONS")) == none {
+        return "  {if kind == "error" { "-" } else { "*" }} {p.show()}"
+    }
+    let file = p.file.replace("%", "%25").replace(",", "%2C").replace(":", "%3A")
+    return "::{kind} file={file},line={p.line}::{p.show().replace("%", "%25")}"
+}
+
+fn listed_in(title: str, problems: List<Problem>) -> String {
+    var out = String()
+    for p in problems {
+        out.push_str("- {p.show()}\n")
+    }
+    return if out.is_empty() { out } else { "\n{title}\n\n{out}" }
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let now = check_repo(root())
+    var problems = now.copy()
+    var old: List<Problem> = []
+    if let since = args.base {
+        if not now.is_empty() {
+            let base = common(root(), since)
+            let renamed = renamed_since(root(), base.copy())
+            let (before, defined) = problems_at(root(), base.copy(), renamed, now)
+            let (fresh, still) = split_new(now, before)
+            problems = counted(root(), base, fresh, renamed, defined)
+            old = still
+        }
+    }
+    var wrong: List<Problem> = []
+    var looks: List<Problem> = []
+    var wrong_before: List<Problem> = []
+    for p in problems {
+        if p.weight == Weight.Fails {
+            wrong.push(p.copy())
+        } else {
+            looks.push(p.copy())
+        }
+    }
+    for p in old {
+        if p.weight == Weight.Lost {
+            looks.push(p.copy())
+        } else if p.weight == Weight.Fails and (p.names.is_empty() or p.names.starts_with("/docs/")) {
+            wrong_before.push(p.copy())
+        }
+    }
+    let look = "Worth a look, but this doesn't fail the check:"
+    let not_yours = "Wrong before this change too, so this doesn't fail the check:"
+    if let to = args.summary {
+        let result = if wrong.is_empty() { "### Docs check passed" } else { "### Docs check failed" }
+        let text = "{result}\n{listed_in("These pages don't fit the rest of the repo any more:", wrong)}{listed_in(look, looks)}{listed_in(not_yours, wrong_before)}"
+        if let err(e) = append_text(to.copy(), text) {
+            eprintln("check_docs: can't write '{to}': {e}")
+        }
+    }
+    for (title, some_of) in [(look, looks), (not_yours, wrong_before)] {
+        if not some_of.is_empty() {
+            println(title)
+        }
+        for p in some_of {
+            println(noted("warning", p))
+        }
+    }
+    if wrong.is_empty() {
+        println("Docs check passed.")
+        return
+    }
+    println("Docs check failed ({wrong.len()} problem(s)):")
+    for p in wrong {
+        println(noted("error", p))
+    }
+    println("To run it yourself: calx tools/check_docs.calx --base origin/main")
+    exit(1)
+}
+
+// --- tests -------------------------------------------------------------------------------------------
+
+fn shown(problems: List<Problem>) -> String {
+    var out: List<String> = []
+    for p in problems {
+        out.push(p.show())
+    }
+    return out.join(" | ")
+}
+
+fn anchors_of(text: str) -> List<String> {
+    var re = patterns()
+    var out: List<String> = []
+    for a in anchors(lines_of(String(text)), mut re) {
+        out.push(a.copy())
+    }
+    out.sort()
+    return out
+}
+
+@test
+fn headings_get_githubs_anchors() {
+    assert(anchors_of("# Hot restarts\n## What's `kept`?\n## [A link](x.md) here\n") == ["a-link-here", "hot-restarts", "whats-kept"], "punctuation and links: {anchors_of("# Hot restarts\n## What's `kept`?\n## [A link](x.md) here\n").join(" ")}")
+    assert(anchors_of("## Calls\n## Calls\n## Calls\n") == ["calls", "calls-1", "calls-2"], "repeated headings")
+    assert(anchors_of("```sh\n# not a heading\n```\n<a id=\"here\"></a>\n") == ["here"], "a comment in a block and an id")
+}
+
+@test
+fn only_a_translated_heading_can_be_given_an_anchor() {
+    let marked = "# A\n## Oppdatering \{#upgrading\}\n"
+    assert(anchors_of(marked) == ["a", "oppdatering", "upgrading"], "both lead there: {anchors_of(marked).join(" ")}")
+    var re = patterns()
+    var out: List<Problem> = []
+    for file in ["docs/a.md", "docs/i18n/nb/docs/a.md", "docs/i18n/README.nb.md"] {
+        check_marks(Page { file: String(file), lines: lines_of(String(marked)) }, mut re, mut out)
+    }
+    assert(out.len() == 2 and out[0].file == "docs/a.md" and out[0].line == 2 and out[1].file == "docs/i18n/README.nb.md", "English and the READMEs: {shown(out)}")
+    assert(out[0].text.ends_with("so take it out, and end the translated headings with \{#oppdatering\} instead") and out[1].text.ends_with("so take it out"), "what to write instead: {shown(out)}")
+}
+
+// Checks the links of a page against a small repository.
+fn links_from(page: str, text: str) -> String {
+    var re = patterns()
+    let tree = Tree.new(["README.md", "docs/a.md", "docs/deep/b.md", "docs/pic.png", "docs/my notes/blå.md", "docs/foo_(bar).md"])
+    var all = Map<String, Set<String>>()
+    all.insert(String("docs/a.md"), anchors(lines_of(String("# A\n## The end\n")), mut re))
+    var links = Set<String>()
+    var out: List<Problem> = []
+    check_links(Page { file: String(page), lines: lines_of(String(text)) }, tree, all, mut links, mut re, mut out)
+    return shown(out)
+}
+
+@test
+fn anchors_are_github_s_in_other_forms_too() {
+    let page = "# T\n\n## The _real_ reason\n\n<h2 align=\"center\">Raw HTML</h2>\n\n## サーバー\n"
+    var re = patterns()
+    let there = anchors(lines_of(String(page)), mut re)
+    for want in ["the-real-reason", "raw-html", "サーバー"] {
+        assert(there.contains(String(want)), "{want}")
+    }
+    assert(links_from("README.md", "[up](#top) [n](docs/my%20notes/bl%C3%A5.md) [p](docs/foo_(bar).md)\n\n[note]: see the page\n").is_empty(), "links in other forms: {links_from("README.md", "[up](#top) [n](docs/my%20notes/bl%C3%A5.md) [p](docs/foo_(bar).md)\n\n[note]: see the page\n")}")
+}
+
+@test
+fn a_readme_with_another_number_of_sections_is_one_problem() {
+    var re = patterns()
+    var out: List<Problem> = []
+    check_shape(String("docs/i18n/README.nb.md"), lines_of(String("# T\n\n## A\n\nx\n")), String("README.md"), lines_of(String("# T\n\n## New\n\n- y\n\n## A\n\nx\n")), mut re, mut out)
+    assert(out.len() == 1 and out[0].text.starts_with("has 2 headings, and README.md has 3"), "got {shown(out)}")
+}
+
+// Runs git in a test's repository.
+fn in_repo(dir: String, args: List<String>) {
+    var all: List<String> = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"]
+    all.extend(args)
+    _ = git(dir, all)
+}
+
+fn put(dir: String, file: str, text: str) {
+    let at = path.join(dir, String(file))
+    make_dir_all(path.parent_dir(at.copy()) ?? String("."))!
+    write_text(at, String(text))!
+}
+
+// What fails after a change to a small repository, held against the commit before it.
+fn fails_after(change: fn(String)) -> String {
+    let dir = temp_dir()!
+    in_repo(dir.copy(), ["init", "-q"])
+    put(dir.copy(), "src/a.calx", "// Not blocks_motion, which is the game's.\nfn grow_tree() \{\n\}\n")
+    put(dir.copy(), "tools/run.calx", "module tools.run\n")
+    put(dir.copy(), "README.md", "# A\n\nSee [the page](docs/a.md).\n")
+    put(dir.copy(), "docs/a.md", "# B\n\n`grow_tree` grows one, not through `blocks_motion`.\n\nIt's in `src/a.calx`, and `tools/run.calx` runs it.\n")
+    in_repo(dir.copy(), ["add", "-A"])
+    in_repo(dir.copy(), ["commit", "-q", "-m", "one"])
+    let base = git(dir.copy(), ["rev-parse", "HEAD"]).trim()
+    change(dir.copy())
+    in_repo(dir.copy(), ["add", "-A"])
+    in_repo(dir.copy(), ["commit", "-q", "-m", "two"])
+    let renamed = renamed_since(dir.copy(), base.copy())
+    let now = check_repo(dir.copy())
+    let (before, defined) = problems_at(dir.copy(), base.copy(), renamed, now)
+    let (fresh, _) = split_new(now, before)
+    var out: List<Problem> = []
+    for p in counted(dir.copy(), base, fresh, renamed, defined) {
+        if p.weight == Weight.Fails {
+            out.push(p.copy())
+        }
+    }
+    remove_dir_all(dir)!
+    return shown(out)
+}
+
+@test
+fn a_name_counts_where_the_change_took_it_away() {
+    let gone = fails_after(|d| put(d, "src/a.calx", "// Not blocks_motion, which is the game's.\nfn grow_bush() \{\n\}\n"))
+    assert(gone.starts_with("docs/a.md:3: names `grow_tree`, which isn't in the source any more") and not gone.contains(" | "), "a renamed function: {gone}")
+    let comment = fails_after(|d| put(d, "src/a.calx", "fn grow_tree() \{\n\}\n"))
+    assert(comment.is_empty(), "a name that was only in a comment: {comment}")
+    let data = fails_after(|d| {
+        put(d.copy(), "src/a.calx", "// Not blocks_motion, which is the game's.\n")
+        put(d, "src/names.json", "[\"grow_tree\"]\n")
+    })
+    assert(data.is_empty(), "a name that's data now: {data}")
+    let note = fails_after(|d| {
+        put(d.copy(), "src/a.calx", "// Not blocks_motion, which is the game's.\nfn grow_bush() \{\n\}\n")
+        put(d, "docs/a.md", "# B\n\n`grow_bush` was `grow_tree` before, and `other_program` and `src/other.rs` aren't ours.\n")
+    })
+    assert(note.is_empty(), "the old name on a line written now, and another program's: {note}")
+    let moved = fails_after(|d| rename(path.join(d.copy(), "tools/run.calx"), path.join(d, "tools/go.calx"))!)
+    assert(moved.starts_with("docs/a.md:5: names `tools/run.calx`, which isn't in the repo"), "a file moved: {moved}")
+}
+
+@test
+fn only_what_a_change_made_wrong_counts() {
+    let was: List<Problem> = [Problem { file: "a.md", line: 3, text: "has fewer rows (2) than b.md:7 (3)" }]
+    let now: List<Problem> = [Problem { file: "a.md", line: 9, text: "has fewer rows (3) than b.md:12 (4)" }, Problem { file: "a.md", line: 20, text: "has fewer rows (1) than b.md:40 (3)" }, Problem { file: "a.md", line: 9, text: "names `x`" }]
+    let (fresh, old) = split_new(now, was)
+    assert(shown(old) == "a.md:9: has fewer rows (3) than b.md:12 (4)", "a row added to both, further down the page: {shown(old)}")
+    assert(shown(fresh) == "a.md:20: has fewer rows (1) than b.md:40 (3) | a.md:9: names `x`", "a second one like it, and another: {shown(fresh)}")
+}
+
+@test
+fn only_what_a_reader_sees_is_read() {
+    var said: List<String> = []
+    for l in lines_of(String("```calx version``` prints it.\n<!-- a\nb -->\n~~~sh\nc\n~~~\n> ```\n> d\n> ```\ne\n")) {
+        said.push("{l.fenced}:{l.text}")
+    }
+    assert(said.join("|") == "false:```calx version``` prints it.|false:|false:|true:|true:c|true:|true:|true:> d|true:|false:e", "got {said.join("|")}")
+    assert(spans(String("a `` `b` `` c `d` e ` f")) == ["`b`", "d"], "as many backticks close code as open it: {spans(String("a `` `b` `` c `d` e ` f")).join(" ")}")
+    assert(prose(String("`[a](b)` [c](d)")) == "x [c](d)", "a link in code isn't one")
+}
+
+@test
+fn the_website_makes_its_own_anchors() {
+    var re = patterns()
+    assert(anchor(String("Memory & cores"), mut re) == "memory--cores" and site_anchor(String("Memory & cores"), mut re) == "memory-cores", "a sign between two words")
+    assert(site_anchor(String("`player_join`"), mut re) == "player_join", "a name of the plugin ABI")
+    assert(anchor(String("`Map<K>` &amp; more"), mut re) == "mapk--more", "a tag in code is text: {anchor(String("`Map<K>` &amp; more"), mut re)}")
+    assert(anchors_of("  ## In\nUnder\n-----\n| a |\n---\n#no\n") == ["in", "under"], "indented and underlined headings: {anchors_of("  ## In\nUnder\n-----\n| a |\n---\n#no\n").join(" ")}")
+}
+
+@test
+fn links_lead_to_a_file_and_a_heading() {
+    assert(links_from("docs/deep/b.md", "[a](../a.md#the-end) ![p](../pic.png) [f](../deep/) [w](https://x.y/z.md) [m](mailto:a@b.c)\n").is_empty(), "good links: {links_from("docs/deep/b.md", "[a](../a.md#the-end) ![p](../pic.png) [f](../deep/) [w](https://x.y/z.md) [m](mailto:a@b.c)\n")}")
+    assert(links_from("docs/deep/b.md", "\n[a](a.md)\n") == "docs/deep/b.md:2: links to `a.md`, and `docs/deep/a.md` isn't in the repo. Correct the link or remove it", "a missing file: {links_from("docs/deep/b.md", "\n[a](a.md)\n")}")
+    assert(links_from("README.md", "[a](docs/a.md#the-start)\n").contains("`docs/a.md` has no heading `#the-start`"), "a missing heading")
+    assert(links_from("README.md", "<img src=\"docs/gone.png\">\n").contains("`docs/gone.png` isn't in the repo"), "an image in HTML")
+    assert(links_from("docs/a.md", "[x](https://github.com/ellipog/calcite/blob/main/docs/gone.md)\n").contains("`docs/gone.md` isn't in the repo"), "a whole address of ours")
+    assert(links_from("README.md", "Write `[a](gone.md)`.\n\n```md\n[a](gone.md)\n```\n").is_empty(), "a link shown as code isn't one")
+    assert(links_from("docs/deep/b.md", "[a](../a.md 'T') [b](</docs/a.md>) [c](../a.md?plain=1#L10) [r](../../../releases) [s](/es/download#setup) [^1]\n\n[^1]: Note.\n[d]: ../a.md\n").is_empty(), "good links written other ways: {links_from("docs/deep/b.md", "[a](../a.md 'T') [b](</docs/a.md>) [c](../a.md?plain=1#L10) [r](../../../releases) [s](/es/download#setup) [^1]\n\n[^1]: Note.\n[d]: ../a.md\n")}")
+    for bad in ["[a](gone.md 'T')", "[a](<gone b.md>)", "[a](/docs/gone.md)", "[a]: gone.md"] {
+        assert(links_from("README.md", bad).contains("isn't in the repo"), "a bad one: {bad}")
+    }
+}
+
+@test
+fn only_whole_paths_are_looked_up() {
+    var re = patterns()
+    assert(named_path(String("src/server/config.calx:42"), mut re) == some(String("src/server/config.calx")), "a line number is left off")
+    assert(named_path(String("rig/runner/"), mut re) == some(String("rig/runner")), "a folder")
+    for code in ["src/world/*.calx", "src/<name>.calx", "worlds/level.dat", "calx test src/a.calx"] {
+        assert(named_path(String(code), mut re) == none, "{code} isn't one")
+    }
+    let tree = Tree.new(["src/lib/a.ts", "site/src/lib/b.ts", "site/README.md"])
+    assert(is_there(String("site/README.md"), String("src/lib/b.ts"), tree), "from the page's own folder")
+    assert(is_there(String("docs/i18n/nb/site/README.md"), String("src/lib/b.ts"), tree), "a translation's folder is the English page's")
+    assert(not is_there(String("docs/x.md"), String("src/lib/b.ts"), tree), "from another folder")
+}
+
+@test
+fn commands_are_found_with_their_options() {
+    var re = patterns()
+    let runs = runs_in(String("cd x && calx run --release rig/a.calx -- --view 10 --keep # --not-one"), mut re)
+    assert(runs.len() == 1 and runs[0].file == "rig/a.calx" and runs[0].options == ["--view", "--keep"], "got {runs.len()}")
+    let tested = runs_in(String("calx test tools/check_docs.calx --filter names"), mut re)
+    assert(tested.len() == 1 and tested[0].options.is_empty(), "a test, with an option of Calx's")
+    assert(runs_in(String("bun run build"), mut re).is_empty(), "another program")
+    let source = String("struct Args \{\n    /// How far.\n    view_distance: i32?\n\}\nif arg == \"--keep\" \{\}\n")
+    assert(takes(source.copy(), String("--view-distance")) and takes(source.copy(), String("--keep")), "options it has")
+    assert(not takes(source, String("--view")), "an option it doesn't have")
+    let tree = Tree.new(["src/server/options.calx", "tools/repo.calx", "std/fs.md"])
+    assert(imported(String("import std.fs.\{read\}\nimport server.options.\{HELP\}\nimport tools.repo.\{die\}\n"), tree) == ["src/server/options.calx", "tools/repo.calx"], "the repository's files it imports")
+}
+
+@test
+fn names_are_words_of_the_source() {
+    var re = patterns()
+    assert(named_symbol(String("restart.keep_players"), mut re) == some(String("keep_players")), "a method")
+    assert(named_symbol(String("settled(mut out)"), mut re) == some(String("settled")), "a call")
+    for code in ["Entity.tick", "minecraft:stone", "word", "getBlockState(pos)", "a b_c"] {
+        assert(named_symbol(String(code), mut re) == none, "{code} isn't one of ours")
+    }
+    var wanted = Set<String>()
+    wanted.insert(String("keep_players"))
+    wanted.insert(String("keep_player"))
+    strike(String("fn keep_players(self) \{\}"), mut wanted)
+    assert(not wanted.contains("keep_players") and wanted.contains("keep_player"), "only whole words count")
+}
+
+@test
+fn a_page_or_difference_nothing_links_to_is_found() {
+    var links = Set<String>()
+    links.insert(String(">docs/a.md"))
+    links.insert(String(">rig/differences/x.md"))
+    var out: List<Problem> = []
+    check_orphans(["README.md", "docs/a.md", "docs/b.md", "docs/i18n/nb/docs/b.md", "rig/differences/x.md"], links, mut out)
+    assert(out.len() == 2 and out[0].file == "docs/b.md" and out[1].text.contains("isn't in the list in rig/differences/README.md") and out[0].weight == Weight.Look and out[1].weight == Weight.Fails, "got {shown(out)}")
+}
+
+@test
+fn website_addresses_come_from_the_lists_of_pages() {
+    let guide = String("# Guide\n\n## Pages\n\n1. [Start](start.md)\n2. [Hosting](../hosting.md)\n")
+    let host = String("## Pages\n\n1. [Events](../../docs/plugins/events.md)\n")
+    let known = addresses(guide, host, String("| [events](events.md) | 73 |\n"))
+    assert(held(known, String()) == GUIDE and held(known, String("hosting")) == "docs/hosting.md", "the guide's")
+    assert(held(known, String("events")) == "docs/plugins/events.md" and held(known, String("plugin-api-events")) == "docs/plugins/api/events.md", "the plugin docs'")
+}
+
+fn shape(original: str, translation: String) -> String {
+    var re = patterns()
+    var out: List<Problem> = []
+    check_shape(String("nb.md"), lines_of(translation), String("en.md"), lines_of(String(original)), mut re, mut out)
+    return shown(out)
+}
+
+@test
+fn a_translation_is_built_as_the_english_page_is() {
+    let en = "# Title\n\nIntro.\n\n## One thing\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n- x\n- y\n\n## Title\n\nText.\n\n```sh\nls\n```\n"
+    let nb = String("# Tittel\n\nIntro.\n\n## En ting \{#one-thing\}\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n- x\n- y\n\n## Tittel \{#title\}\n\nTekst.\n\n```sh\nls\n```\n")
+    assert(shape(en, nb).is_empty(), "level with it: {shape(en, nb)}")
+    let row = shape(en, nb.replace("| 1 | 2 |\n", ""))
+    assert(row == "nb.md:5: has fewer table rows under \"En ting \{#one-thing\}\" (2) than the English page has at en.md:5 (3). Add what's missing here", "a row left out: {row}")
+    let step = shape("# T\n\n1. a\n2. b\n", String("# T\n\n1. a\n"))
+    assert(step.contains("has fewer list items under \"T\" (1) than the English page has at en.md:1 (2)"), "a step left out: {step}")
+    let gone = shape(en, nb.replace("## Tittel \{#title\}\n\nTekst.\n\n```sh\nls\n```\n", ""))
+    assert(gone == "nb.md:5: leaves out the section \"Title\", which the English page has at en.md:14. Translate it", "a section left out: {gone}")
+    let extra = shape(en, "{nb}\n## Mer\n\nTekst.\n")
+    assert(extra.starts_with("nb.md:22: has the heading \"Mer\", which en.md doesn't.") and not extra.contains(" | "), "one more: {extra}")
+}
+
+@test
+fn a_translated_heading_has_the_english_ones_anchor() {
+    let en = "# T\n\n## One\n\nText.\n\n## Two\n\n- a\n\n## Three\n\nText.\n"
+    let nb = String("# T\n\n## En \{#one\}\n\nTekst.\n\n## To \{#two\}\n\n- a\n\n## Tre \{#three\}\n\nTekst.\n")
+    assert(shape(en, nb).is_empty(), "right ones: {shape(en, nb)}")
+    let bare = shape(en, nb.replace(" \{#two\}", ""))
+    assert(bare == "nb.md:7: has the heading \"To\" for \"Two\" at en.md:7. End it with \{#two\}, so links to the section work", "none: {bare}")
+    let renamed = shape("# T\n\n## One\n\nText.\n\n## Second\n\n- a\n\n## Three\n\nText.\n", nb.copy())
+    assert(renamed == "nb.md:7: has the heading \"To \{#two\}\" for \"Second\" at en.md:7. Change \{#two\} to \{#second\}, so links to the section work", "the English one renamed: {renamed}")
+    let moved = shape("# T\n\n## Two\n\n- a\n\n## One\n\nText.\n\n## Three\n\nText.\n", nb.copy())
+    assert(moved.contains("in another place than en.md:3 has \"Two\"") and not moved.contains(" | "), "only the order: {moved}")
+    let short = shape(en, nb.replace("## En \{#one\}\n\nTekst.\n\n", "").replace("- a\n", ""))
+    assert(short.contains("leaves out the section \"One\", which the English page has at en.md:3") and short.contains("has fewer list items under \"To \{#two\}\" (0)"), "a gap doesn't hide what's after it: {short}")
+}
+
+@test
+fn a_translated_table_keeps_the_names() {
+    let en = "# T\n\n| Command | What |\n| --- | --- |\n| `tps` | x |\n| `mspt`, `tps` | x |\n| Other | x |\n"
+    let nb = "# T\n\n| Kommando | Hva |\n| --- | --- |\n| `tps` | x |\n| `mspt`, `tps` | x |\n| `Annet` | x |\n"
+    assert(shape(en, String(nb)).is_empty(), "level with it: {shape(en, String(nb))}")
+    let wrong = shape(en, nb.replace("| `tps` |", "| `ticks` |"))
+    assert(wrong == "nb.md:5: starts the row with `ticks`, and en.md:5 has `tps`. Names stay as they are in English", "a translated name: {wrong}")
+    let turned = "# T\n\n| Kommando | Hva |\n| --- | --- |\n| `mspt`, `tps` | x |\n| `tps` | x |\n| `Annet` | x |\n"
+    assert(shape(en, String(turned)).is_empty(), "rows in another order: {shape(en, String(turned))}")
+}
+
+@test
+fn defaults_are_the_ones_the_server_writes() {
+    let source = String(##"
+const RESTART_START: str = "Restarting"
+pub fn default_text() -> String {
+    out.push_str("# view: how far.\n")
+    out.push_str("view-distance=1024\n")
+    out.push_str("restart-binary=\n")
+    out.push_str("restart-message-start={RESTART_START}\n")
+}
+"##)
+    let defaults = calcite_defaults(source)
+    assert(held(defaults, String("restart-message-start")) == "Restarting", "a constant is filled in: {held(defaults, String("restart-message-start"))}")
+    let en = lines_of(String("| Setting | Default | What |\n| --- | --- | --- |\n| `view-distance` | 1,024 | x |\n| `restart-binary` | Empty | x |\n"))
+    let nb = lines_of(String("| Innstilling | Standard | Hva |\n| --- | --- | --- |\n| `view-distance` | 1 024 | x |\n| `restart-binary` | Tom | x |\n"))
+    var out: List<Problem> = []
+    check_defaults(String("en.md"), en.copy(), en.copy(), defaults.copy(), mut out)
+    check_defaults(String("nb.md"), nb, en.copy(), defaults.copy(), mut out)
+    assert(out.is_empty(), "right ones: {shown(out)}")
+    let old = lines_of(String("| Innstilling | Standard | Hva |\n| --- | --- | --- |\n| `view-distance` | 512 | x |\n| `restart-binary` | `x` | x |\n"))
+    check_defaults(String("nb.md"), old, en, defaults, mut out)
+    assert(out.len() == 2 and out[0].show().starts_with("nb.md:3: gives `view-distance` the default 512") and out[1].line == 4, "old ones: {shown(out)}")
+}
+
+const TREE: str = #"
+pub const GAMEMASTERS: i32 = 2
+pub const OWNERS: i32 = 4
+    let a = t.add(0, Node.literal("tps", true, GAMEMASTERS))
+    for name in ["gmc", "gms"] {
+        t.add(0, Node.literal(name, true, GAMEMASTERS))
+    }
+    let b = t.add(
+        0,
+        Node.literal("hot-swap", true, OWNERS),
+    )
+"#
+
+@test
+fn a_default_is_read_through_its_constant() {
+    let defaults = calcite_defaults(String(##"
+pub const CAP: i32 = 1_024
+const ON: bool = true
+const BACK: str = "Back! (\{ms\} ms)"
+pub fn default_text() -> String {
+    out.push_str("cap={CAP}\n")
+    out.push_str("on={ON}\n")
+    out.push_str("back={BACK}\n")
+    out.push_str("cores={processors() / 2}\n")
+}
+"##))
+    assert(held(defaults, String("cap")) == "1024" and held(defaults, String("on")) == "true" and held(defaults, String("back")) == "Back! (\{ms\} ms)", "constants")
+    assert(not defaults.contains(String("cores")), "one worked out as the server runs")
+    let page = lines_of(String("| Setting | Default |\n| --- | --- |\n| `cap` | `5` |\n| `cooldown` | `3` |\n| `prefix` | `x` |\n"))
+    var out: List<Problem> = []
+    check_defaults(String("a.md"), page.copy(), page, defaults, mut out)
+    assert(out.is_empty(), "a plugin's own settings: {shown(out)}")
+}
+
+@test
+fn commands_and_their_levels_come_from_the_tree() {
+    let commands = own_commands(String(TREE))
+    var said: List<String> = []
+    for (name, needs) in commands {
+        said.push("{name} {needs}")
+    }
+    assert(said == ["tps 2", "gmc 2", "gms 2", "hot-swap 4"], "got {said.join(", ")}")
+    var out: List<Problem> = []
+    check_command_levels(lines_of(String("Ours: `gmc` and `tps` need permission level 2, and `hot-swap` level 4:\n")), commands.copy(), mut out)
+    check_command_levels(lines_of(String("Level 2 is a mod's.\n\nThey need level 2 for `gmc` and `tps`, and level 4 for `hot-swap`.\n")), commands.copy(), mut out)
+    assert(out.is_empty(), "right levels, either way round: {shown(out)}")
+    check_command_levels(lines_of(String("\nOurs: `gmc`, `tps` and `hot-swap` need permission level 2.\n")), commands.copy(), mut out)
+    assert(out.len() == 1 and out[0].show().contains(":2: says `hot-swap` needs permission level 2, and it's 4"), "a wrong level: {shown(out)}")
+    out = []
+    check_command_levels(lines_of(String("Ours: `gmc` needs permission level 2, `hot-swap` level 4.\n")), commands, mut out)
+    assert(out.len() == 1 and out[0].text.contains("doesn't say `tps` needs"), "one left out: {shown(out)}")
+}
+
+@test
+fn a_command_without_a_row_is_found() {
+    var re = patterns()
+    var out: List<Problem> = []
+    let page = Page { file: String(CONSOLE_PAGE), lines: lines_of(String("| Command | What |\n| --- | --- |\n| `tps`, `mspt` | x |\n| `gmc`, `gms` `[<player>]` | x |\n")) }
+    check_command_table(page, own_commands(String(TREE)), String(TREE), mut re, mut out)
+    assert(out.len() == 2 and out[0].text.contains("leaves out the command `hot-swap`") and out[1].text.contains("has the command `mspt`") and out[1].weight == Weight.Fails, "got {shown(out)}")
+    out = []
+    check_command_table(page, own_commands(String(TREE)), "{TREE}\nlet name = \"mspt\"\n", mut re, mut out)
+    assert(out.len() == 2 and out[1].weight == Weight.Lost, "the code may only be written another way: {shown(out)}")
+}
+
+@test
+fn vanillas_settings_are_read_from_the_code() {
+    let names = vanilla_settings(String(#"
+pub fn settled(p: Properties) -> Properties {
+    out.set(String("motd"), x)
+    for (k, v) in [("pvp", "true"), ("max-players", "20")] {
+    }
+}
+fn other() {
+    out.set(String("not-one"), x)
+}
+"#))
+    assert(names.contains("motd") and names.contains("pvp") and names.contains("max-players") and names.len() == 3, "got {names.join(" ")}")
+}
+
+@test
+fn a_setting_that_isnt_read_is_found() {
+    var re = patterns()
+    let known = named_settings([String("boolean(p, \"white-list\", true) \"hide-ores=\"")])
+    var out: List<Problem> = []
+    let page = Page { file: String("docs/x.md"), lines: lines_of(String("Set `white-list=false`, `hide-ores=true` or `whitelist-on=true`. `limit=5` is a selector's.\n\n| Setting | Default |\n| --- | --- |\n| `hide-ores` | x |\n| `gone-now` | x |\n\n| Setting | Default |\n| --- | --- |\n| `cooldown` | a plugin's |\n")) }
+    check_setting_names(page, known, mut re, mut out)
+    assert(out.len() == 2 and out[0].text.contains("`whitelist-on`") and out[1].line == 6, "got {shown(out)}")
+}
+
+@test
+fn capability_counts_come_from_the_schema() {
+    let counts = capability_counts(String("[[capability]]\nname = \"a\"\ngranted = true\n\n[[capability]]\nname = \"b\"\n\n[[capability]]\nname = \"c\"\n\n[[event]]\ngranted = true\n"))
+    assert(counts == (3, 1), "3 and 1")
+    var out: List<Problem> = []
+    check_capabilities(String("a.md"), lines_of(String("With `require-trusted-plugins=true`, 1 of the 3 are granted, and the other 2 aren't.\n")), counts, mut out)
+    assert(out.is_empty(), "right: {shown(out)}")
+    check_capabilities(String("a.md"), lines_of(String("Set `require-trusted-plugins=true`.\n\nWith `require-trusted-plugins=true`, 1 of the 4 are granted, and the other 3 aren't.\n")), counts, mut out)
+    assert(out.len() == 1 and out[0].line == 3 and out[0].text.starts_with("gives 1, 4, 3 as the numbers of capabilities"), "wrong: {shown(out)}")
+    out = []
+    check_capabilities(String("a.md"), lines_of(String("With `require-trusted-plugins=true`, one of the 3 are granted, and the other 2 aren't.\n")), counts, mut out)
+    assert(out.is_empty(), "one as a word: {shown(out)}")
+    check_capabilities(String("a.md"), lines_of(String("Few are granted.\n")), counts, mut out)
+    assert(out.len() == 1 and out[0].weight == Weight.Lost, "written another way: {shown(out)}")
+}
+
+@test
+fn the_store_knows_the_servers_capabilities() {
+    let code = String("pub const CAPABILITY_NAMES: [str; 3] = [\n    \"files\", \"console\",\n    \"session_op\",\n]\n\nfn decide() \{\n    let explicit_only = name == \"session_op\"\n    let strict = false\n\}\n")
+    let schema = String("[[capability]]\nname = \"files\"\nbit = 0\ngranted = true\n\n[[capability]]\nbit = 1\nname = \"console\"\n\ngranted = false\n\n[[capability]]\nname = \"session_op\"\ngranted = false\n\n[[event]]\nname = \"e\"\ngranted = true\n")
+    let grants = capability_grants(code.copy(), schema.copy())
+    assert(grants == [(String("files"), String("asked")), (String("console"), String("trusted")), (String("session_op"), String("owner"))], "who gets each: {grants}")
+    let two_lines = code.replace("= name == \"session_op\"", ": bool = name == \"console\" or\n        name == \"session_op\"")
+    assert(capability_grants(two_lines, schema.copy())[1] == (String("console"), String("owner")), "over two lines")
+    assert(capability_grants(code.replace("name == \"session_op\"", "name == \"session_op\" or RARE.contains(name)"), schema.copy()).is_empty(), "written another way")
+    assert(capability_grants(code.copy(), schema.replace("\"console\"", "\"terminal\"")).is_empty() and capability_grants(code.copy(), String()).is_empty(), "one the ABI's schema doesn't have")
+
+    let list = String("// A list.\nexport const CAPABILITIES = \{\n\tfiles: 'asked',\n\tconsole: 'trusted',\n\tsession_op: 'owner',\n\} as const;\n")
+    let texts = String("\tpage: \{\n\t\tcapabilities: 'Capabilities',\n\t\},\n\tcapabilities: \{\n\t\tfiles: 'Reads files',\n\t\t// The console.\n\t\tconsole: \"Runs the console's commands\", // all of them\n\t\t'session_op':\n\t\t\t'Makes operators, the server\\'s too',\n\t\},\n\tother: \{\n\t\tauth: 'Not one of them',\n\t\},\n")
+    let entries = String("\{\n  \"properties\": \{\n    \"capabilities\": \{\n      \"items\": \{ \"enum\": [\"files\", \"console\"] \}\n    \},\n    \"owner_granted_capabilities\": \{ \"items\": \{ \"enum\": [\"session_op\"] \} \}\n  \}\n\}\n")
+    let owner: List<String> = ["session_op"]
+    var out: List<Problem> = []
+    check_store_capabilities(STORE_LIST, list.copy(), grants, code.copy(), mut out)
+    check_store_capabilities(STORE_TEXTS[0], texts.copy(), grants, code.copy(), mut out)
+    check_entry_schema(entries.copy(), grants, owner, mut out)
+    assert(out.is_empty(), "all three level: {shown(out)}")
+
+    check_store_capabilities(STORE_LIST, list.replace("\tconsole: 'trusted',\n", ""), grants, code.copy(), mut out)
+    check_store_capabilities(STORE_TEXTS[0], texts.replace("'Reads files'", "''"), grants, code.copy(), mut out)
+    check_entry_schema(entries.replace("\"files\", ", ""), grants, owner, mut out)
+    assert(out.len() == 3 and out[0].line == 2 and out[0].text.starts_with("leaves out the capability `console`"), "one missing from each: {shown(out)}")
+    assert(out[1].line == 4 and out[1].text.contains("`files`") and out[2].line == 3 and out[2].text.starts_with("leaves `files` out"), "an empty text, and the schema: {shown(out)}")
+
+    out = []
+    check_store_capabilities(STORE_LIST, list.replace("console: 'trusted'", "console: 'owner'"), grants, code.copy(), mut out)
+    check_store_capabilities(STORE_TEXTS[0], texts.replace("\t\tfiles:", "\t\tflies: 'Buzzes',\n\t\tfiles:"), grants, code.copy(), mut out)
+    check_entry_schema(entries.replace("\"console\"]", "\"console\", \"session_op\"]"), grants, owner, mut out)
+    assert(out.len() == 3 and out.all(|p| p.weight == Weight.Fails), "all fail: {shown(out)}")
+    assert(out[0].text.contains("make it `trusted`") and out[1].text.starts_with("has the capability `flies`") and out[2].text.starts_with("has `session_op` in `capabilities`"), "a wrong grant, one the server doesn't have, and one in the other list: {shown(out)}")
+
+    out = []
+    check_store_capabilities(STORE_LIST, list.replace("CAPABILITIES", "ASKS"), grants, code.copy(), mut out)
+    check_store_capabilities(STORE_LIST, list.replace("'asked',\n", "'asked', "), grants, code.copy(), mut out)
+    check_store_capabilities(STORE_TEXTS[0], texts.replace("files:", "...shared,\n\t\tfiles:"), grants, code, mut out)
+    check_entry_schema(entries.replace("\"enum\": [\"session_op\"]", "\"$ref\": \"x\""), grants, owner, mut out)
+    assert(out.len() == 4 and out.all(|p| p.weight == Weight.Lost), "written another way: {shown(out)}")
+}
+
+fn events_on(file: str, text: String, events: List<EventRow>) -> List<Problem> {
+    var out: List<Problem> = []
+    check_event_tables(String(file), lines_of(text), events, mut out)
+    return out
+}
+
+@test
+fn event_tables_say_what_the_schema_does() {
+    let events = event_rows(String(#"
+[[event]]
+name = "player_join"
+fields = [
+    { name = "player", type = "handle:player", doc = "Who." },
+    { name = "message", type = "text", mutable = true, optional = true, doc = "The join message." },
+]
+
+[[event]]
+name = "autosave"
+fields = []
+
+[[event]]
+name = "item_drop"
+cancellable = true
+fields = [{ name = "item", type = "item", mutable = true, doc = "What." }]
+"#))
+    let good = String(#"
+| Event | Can be cancelled | Fields |
+| --- | --- | --- |
+| `"player_join"` | no | `player`, `message`*? |
+| `"autosave"` | no | |
+| `"item_drop"` | yes | `item`* |
+
+| `"item_drop"`, `"player_join"` | `events` |
+| `"item_drop"` | first | the region |
+"#).replace("`item`* |\n", "`item`* | \n")
+    let none_wrong = events_on("e.md", good.copy(), events.copy())
+    assert(none_wrong.is_empty(), "good page: {shown(none_wrong)}")
+    let ja = good.replace("| no |", "| いいえ |").replace("| yes |", "| はい |").replace("`player`, `", "`player`、`")
+    assert(events_on("docs/i18n/ja/e.md", ja, events.copy()).is_empty(), "translated page")
+    assert(events_on("docs/i18n/ja/e.md", good.copy(), events.copy()).len() == 3, "words of another language")
+
+    let fixed = events_on("e.md", good.replace("`message`*?", "`message`"), events.copy())
+    assert(fixed.len() == 1 and fixed[0].line == 3 and fixed[0].text.starts_with("gives \"player_join\" the fields"), "a missing mark: {shown(fixed)}")
+    let turned = good.replace("`player`, `message`*?", "`message`*?, `player`")
+    assert(turned != good and events_on("e.md", turned, events.copy()).is_empty(), "fields in another order")
+    let kept = events_on("e.md", good.replace("| yes |", "| no |"), events.copy())
+    assert(kept.len() == 1 and kept[0].line == 5, "a wrong answer: {shown(kept)}")
+    let padded = good.replace("| `\"autosave\"` | no | |", "|  `\"autosave\"`   |  no    |        |").replace("| --- | --- | --- |", "|  ---  | :---: | ---: |")
+    assert(events_on("e.md", padded.copy(), events.copy()).is_empty(), "lined up: {shown(events_on("e.md", padded, events.copy()))}")
+    assert(events_on("docs/i18n/de/e.md", good.copy(), events.copy()).is_empty(), "a language it doesn't know")
+    let gone = events_on("e.md", good.replace("| `\"autosave\"` | no | |\n", "| `\"save\"` | no | |\n"), events)
+    assert(gone.len() == 2 and gone[0].text.contains("isn't an event") and gone[1].text.contains("no row for the event \"autosave\""), "a renamed event: {shown(gone)}")
+}
+
+// Holds the website's two texts, the same in every language, against two comments.
+fn numbers_missing(view: str, start: str) -> List<Problem> {
+    let code = ##"
+pub fn default_text() -> String {
+    out.push_str("# view: how far, from 2 to 1,024 chunks. The\n")
+    out.push_str("# client can't ask for more than 127.\n")
+    out.push_str("view=0\n")
+    out.push_str("# messages: tell the players, for 30 seconds.\n")
+    out.push_str("messages=false\n")
+    out.push_str("message-start={START}\n")
+}
+"##
+    var site = String("export const SETTING_ABOUT = \{\n")
+    for language in ["zh", "ja", "es", "pt", "nb", "sv"] {
+        site.push_str("\t{language}: \{\n\t\tview: '{view}',\n\t\tmessages: 'x',\n\t\t'message-start': '{start}',\n\t\},\n")
+    }
+    var out: List<Problem> = []
+    check_settings_numbers(setting_comments(String(code)), settings_texts(site), mut out)
+    return out
+}
+
+@test
+fn a_translated_setting_gives_the_comments_numbers() {
+    let good = numbers_missing("fra 2 til 1 024, aldri mer enn 127, standard 32", "30 s")
+    assert(good.is_empty(), "each language writes a thousand its own way, and settings share a comment: {shown(good)}")
+    let old = numbers_missing("fra 2 til 512, 127", "30 s")
+    assert(old.len() == 6 and old[0].line == 3 and old[0].text.starts_with("doesn't say 1024 but 512 about `view` in zh") and old[0].weight == Weight.Fails, "an old limit: {shown(old)}")
+    let left_out = numbers_missing("1024 127", "x")
+    assert(left_out.len() == 6 and left_out[0].text.starts_with("doesn't say 30 about `messages`, `message-start` in zh") and left_out[0].weight == Weight.Look, "a number none of them gives may be a word: {shown(left_out)}")
+}
+
+@test
+fn recorded_results_are_found_once() {
+    let found = results_on(lines_of(String("# B\n\nat commit 1234567 in [x](results/a-linux.json)\n\n## C\n\n[y](results/b.json), [z](other/c.json) and [x](results/a-linux.json)\n")))
+    assert(found == [(3, "bench/results/a-linux.json"), (7, "bench/results/b.json")], "got {found.len()}")
+}
+
+@test
+fn stated_versions_are_the_sources() {
+    let v = Value { page: "a.md", pattern: #"Minecraft (\d[\d.]*\d) · "#, source: "ids.calx", from: GAME_VERSION, what: "Minecraft version" }
+    let ids = String("fn game_version() -> str \{\n    return \"26.4.1\"\n\}\n")
+    var out: List<Problem> = []
+    check_value(v, String("a.md"), String("Minecraft 26.4.1 · ready\n"), ids.copy(), mut out)
+    assert(out.is_empty(), "right: {shown(out)}")
+    check_value(v, String("a.md"), String("\nMinecraft 26.3 · ready\n"), ids.copy(), mut out)
+    check_value(v, String("a.md"), String("Nothing.\n"), ids, mut out)
+    check_value(v, String("a.md"), String("Minecraft 26.4.1 · ready\n"), String("moved"), mut out)
+    assert(out.len() == 3 and out[0].show().starts_with("a.md:2: gives the Minecraft version as 26.3") and out[1].weight == Weight.Lost and out[2].file == "ids.calx" and out[2].weight == Weight.Lost, "got {shown(out)}")
+}

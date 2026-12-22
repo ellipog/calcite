@@ -17,7 +17,9 @@
 ///   gate needs to carry the connection on by itself: the encryption's key where encryption
 ///   starts in the stream, the compression threshold where it starts, the state the client is in
 ///   once it's read what came before (login, configuration or play), the profile the server let it
-///   in with, what it said of itself, and that the server closes it.
+///   in with, what it said of itself, and that the server closes it. `File` has the gate send a
+///   file, a resource pack a client downloads, and close the connection after it: the server
+///   can't tell how fast the client reads, and the gate would have to hold what it doesn't.
 /// - **What the gate keeps** of each connection: the last 16 bytes of ciphertext it wrote, which
 ///   are where the outgoing cipher is, and a copy of what the client sends, decrypted, read as far
 ///   as where each packet ends, which is where the incoming cipher is and what of a packet has
@@ -29,7 +31,7 @@ module server.proxy
 import protocol.codec.{Decoder, Encoder}
 import protocol.common.{ClientInformation, ClientboundDisconnect, ClientboundKeepAlive, ServerboundKeepAlive}
 import protocol.configuration.{ServerboundFinishConfiguration}
-import protocol.frame.{FrameReader}
+import protocol.frame.{FrameReader, MAX_FRAME}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.legacy.{Legacy, classify}
 import protocol.login.{ClientboundLoginDisconnect, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
@@ -39,6 +41,7 @@ import protocol.status.{ClientboundPongResponse, ClientboundStatusResponse, Serv
 import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
 import chat.component.{Component}
 import server.config.{CRASH_LOOP_MESSAGE, CRASH_MESSAGE_HELD, CRASH_MESSAGE_REJOIN}
+import server.pack_feed.{Allowance, Body, Fed, Feed, read_file_body}
 import server.i18n.{Locale, crash_held, crash_loop, crash_rejoin, log_proxy_holding, log_proxy_holding_one, log_proxy_resumed}
 import std.bytes.{find_byte, from_hex, hex, put_u32_be, set_u32_be, u32_be}
 import std.crypto.{random_bytes}
@@ -57,6 +60,7 @@ pub const PROFILE: u8 = 5
 pub const INFO: u8 = 6
 pub const CLOSE: u8 = 7
 pub const HELLO: u8 = 8
+pub const FILE: u8 = 9
 
 /// The most a record may hold: a `Data` record is split where a frame ends once it's past
 /// `DATA_SPLIT`, and a frame is at most 2 MiB, so this is room to spare.
@@ -596,7 +600,8 @@ pub struct Inbound {
     /// `ServerboundLoginAcknowledged`.
     pending_threshold: i32 = -1
     /// Whether it's the old server list ping, which isn't framed, and whether what came didn't
-    /// read, after which nothing more is looked at.
+    /// read, or came before the key and was too much, after which nothing more is looked at or
+    /// kept.
     pub legacy: bool = false
     pub broken: bool = false
     started: bool = false
@@ -654,8 +659,22 @@ impl Inbound {
 
     // Reads the whole packets that came, up to the client's key while the gate hasn't its own.
     fn read(mut self) {
+        self.read_packets()
+        if self.broken {
+            self.decoder = Decoder.new()
+        }
+    }
+
+    fn read_packets(mut self) {
         loop {
             if self.key_sent and not self.keyed {
+                // The server gives the key as soon as it reads what the client sent, and a client
+                // sends nothing more till its login has ended. A translated client may only seem
+                // to have applied the options, as its packets' IDs are its own version's, and then
+                // no key comes (CAL-2743).
+                if self.decoder.waiting() > MOST_GIVEN {
+                    self.broken = true
+                }
                 return
             }
             let body = match self.decoder.next() {
@@ -817,6 +836,8 @@ pub enum Stage {
     Resuming
     /// Answered by the gate itself, the server list's status while no server is up.
     Answering
+    /// Sent a file, which goes on where the server dies.
+    Sending
     /// Closing: what's queued goes, then it's closed.
     Closing
 }
@@ -850,6 +871,8 @@ pub struct Gated {
     /// The keep-alive the gate sent it that it hasn't answered, and when the gate last sent one.
     pub keep_alive: i64? = none
     pub keep_alive_at: Instant? = none
+    /// The file it's sent.
+    feed: Feed? = none
     /// Whether the server said, as it closed it, to wait for the client to close.
     pub linger: bool = false
     /// How many times it was held, and offered to a server since it was last bound.
@@ -890,6 +913,10 @@ pub struct Proxy {
     /// How many it held through the last crash, and when the crash was.
     pub held_count: usize = 0
     pub crashed_at: Instant? = none
+    // The clients' connections the gate closed that are still sending, and when it did.
+    ending: List<(Conn, Instant)> = List<(Conn, Instant)>()
+    /// How long each has for that, in ms.
+    pub close_ms: u64 = CLOSE_MS
     // The next keep-alive challenge.
     challenge: i64 = 1
     // Shared scratch buffer for client socket reads and its shrink-hysteresis state.
@@ -902,6 +929,9 @@ pub struct Proxy {
     last_shrink_check: Instant? = none
     // Set when an oversized (> RECORDS_KEEP_CAP) proxy buffer was released since the last check.
     large_burst: bool = false
+    // The clock the feeds go by, and what they may send together.
+    began: Instant
+    allowance: Allowance = Allowance {}
 }
 
 /// How long a client offered to a server waits before it's offered again, in ms: a server in a
@@ -930,9 +960,17 @@ const MOST_TRIES: u32 = 3
 /// How long a closed connection the server left to its client is waited on, in ms.
 const LINGER_MS: u64 = 5000
 
+/// How long a client the gate closed has to take what's queued for it, in ms, as a server with no
+/// gate gives one it kicks (CAL-2739).
+const CLOSE_MS: u64 = 30000
+
 /// How much of what a client sent is kept for a server that hasn't taken it yet: while it waits
 /// to be bound or resumed, and to give a new server while the one it went to hasn't answered.
 const MOST_GIVEN: usize = 65536
+
+/// How much of what a client sent may wait for the server that has the client, which reads it each
+/// tick: as much as a server with no gate keeps for a client in play (CAL-2575).
+const MOST_QUEUED: usize = 4 * (MAX_FRAME + 3)
 
 fn ms_since(t: Instant) -> u64 {
     return unsafe { Instant.now() }.nanos_since(t) / 1000000
@@ -953,7 +991,7 @@ impl Proxy {
                 fail "the local socket: {e}"
             },
         }
-        return Proxy { net: net, port: bound, local: name, rejoin_message: String("The server restarted. Join again.") }
+        return Proxy { net: net, port: bound, local: name, rejoin_message: String("The server restarted. Join again."), began: unsafe { Instant.now() } }
     }
 
     /// Whether `e` was the gate's, handled.
@@ -983,6 +1021,7 @@ impl Proxy {
                 return false
             },
             Event.Closed(c) => {
+                self.ending.retain(|had| had.0 != c)
                 if self.is_client(c) {
                     self.client_closed(c)
                     return true
@@ -1094,7 +1133,7 @@ impl Proxy {
             g.waiting = List<u8>()
             g.stage = Stage.Closing
             g.since = unsafe { Instant.now() }
-            self.net.close(g.client)
+            self.end_client(g.client)
             self.gated[slot] = some(g)
             self.trim_read_buf()
             return
@@ -1104,6 +1143,15 @@ impl Proxy {
             Stage.Bound => {
                 if let s = g.server {
                     net.write(s, self.read_buf.buf)
+                    if net.queued(s) > MOST_QUEUED {
+                        net.abort(s)
+                        g.stage = Stage.Closing
+                        g.since = unsafe { Instant.now() }
+                        self.end_client(g.client)
+                        self.gated[slot] = some(g)
+                        self.trim_read_buf()
+                        return
+                    }
                 }
                 if not g.answered and g.replayable {
                     if g.given.len() + self.read_buf.buf.len() > MOST_GIVEN {
@@ -1134,7 +1182,7 @@ impl Proxy {
         var g = self.gated[slot].take() else return
         if g.stage == Stage.Answering {
             if g.inbound.legacy or g.inbound.broken {
-                self.net.close(g.client)
+                self.end_client(g.client)
                 g.stage = Stage.Closing
             } else {
                 while g.inbound.status_requests > 0 {
@@ -1142,7 +1190,7 @@ impl Proxy {
                     match self.status.copy() {
                         some(json) => self.write_packet(mut g, packet_bytes(ClientboundStatusResponse { json: json }, State.Status)),
                         none => {
-                            self.net.close(g.client)
+                            self.end_client(g.client)
                             g.stage = Stage.Closing
                         },
                     }
@@ -1150,7 +1198,7 @@ impl Proxy {
                 let pings = g.inbound.pings.copy()
                 for p in pings {
                     self.write_packet(mut g, packet_bytes(ClientboundPongResponse { time: p }, State.Status))
-                    self.net.close(g.client)
+                    self.end_client(g.client)
                     g.stage = Stage.Closing
                 }
                 g.inbound.pings.clear()
@@ -1350,12 +1398,21 @@ impl Proxy {
             g.profile = body
         } else if kind == INFO {
             g.information = body
+        } else if kind == FILE {
+            g.since = unsafe { Instant.now() }
+            if let (path, size) = read_file_body(body) { g.feed = Feed.open(Body.File(path), size, self.elapsed()) }
+            if g.feed != none {
+                g.stage = Stage.Sending
+            } else {
+                g.stage = Stage.Closing
+                self.end_client(g.client)
+            }
         } else if kind == CLOSE {
             g.linger = not body.is_empty() and body[0] == 1
             g.stage = Stage.Closing
             g.since = unsafe { Instant.now() }
             if not g.linger {
-                self.net.close(g.client)
+                self.end_client(g.client)
             }
         }
         self.gated[slot] = some(g)
@@ -1375,10 +1432,31 @@ impl Proxy {
         }
     }
 
+    // Closes a client's connection once it has taken what's queued for it, or CLOSE_MS from now.
+    fn end_client(mut self, c: Conn) {
+        self.net.close(c)
+        for (had, _) in self.ending {
+            if had == c { return }
+        }
+        self.ending.push((c, unsafe { Instant.now() }))
+    }
+
+    /// Drops the closed connections whose clients haven't taken what was queued in `close_ms`.
+    /// `tick` does it, and a parked supervisor, which doesn't call that.
+    pub fn drop_unread(mut self) {
+        let (net, most) = (self.net, self.close_ms)
+        self.ending.retain(|had| {
+            let waits = ms_since(had.1) < most
+            if not waits { net.abort(had.0) }
+            waits
+        })
+    }
+
     // The client closed: so does its server's connection.
     fn client_closed(mut self, c: Conn) {
         let slot = c.slot()
-        let g = self.gated[slot].take() else return
+        var g = self.gated[slot].take() else return
+        if let f = g.feed.take() { f.stop() }
         if let s = g.server {
             self.net.close(s)
         }
@@ -1400,7 +1478,7 @@ impl Proxy {
             g.server = none
             if g.stage == Stage.Closing {
                 if g.linger {
-                    self.net.close(g.client)
+                    self.end_client(g.client)
                 }
             } else {
                 // Closed without a word: the server's going, or it let the client go without
@@ -1428,9 +1506,8 @@ impl Proxy {
             }
         }
         for slot in 0..self.gated.len() {
-            if let g = self.gated[slot] {
-                self.net.close(g.client)
-            }
+            let client = if let g = self.gated[slot] { g.client } else { continue }
+            self.end_client(client)
         }
         self.forget_all()
     }
@@ -1463,8 +1540,9 @@ impl Proxy {
                 Stage.Held => {},
                 Stage.Acking => {},
                 Stage.Answering => {},
+                Stage.Sending => {},
                 Stage.Closing => {
-                    self.net.close(g.client)
+                    self.end_client(g.client)
                 },
                 Stage.Bound => {
                     if self.lost_server(mut g) {
@@ -1496,7 +1574,7 @@ impl Proxy {
     // configuration nothing of which was sent, is held for a server to carry on, and true; one
     // that never heard from the server is kept for the next as a new connection; the rest are
     // told to join again, or closed where the gate can't say where their stream is.
-    fn lost_server(self, g: mut Gated) -> bool {
+    fn lost_server(mut self, g: mut Gated) -> bool {
         g.server = none
         g.records.clear()
         g.asked_at = none
@@ -1513,7 +1591,7 @@ impl Proxy {
         }
         g.tries += 1
         if not g.inbound.sound() or g.tries > MOST_TRIES {
-            self.net.close(g.client)
+            self.end_client(g.client)
             g.stage = Stage.Closing
             return false
         }
@@ -1559,12 +1637,12 @@ impl Proxy {
     }
 
     // Tells a client it can't be held why, in its state's disconnect, and closes it.
-    fn send_away(self, g: mut Gated) {
+    fn send_away(mut self, g: mut Gated) {
         let text = if self.rejoin_message == CRASH_MESSAGE_REJOIN { crash_rejoin(self.client_locale(g)) } else { self.rejoin_message.copy() }
         self.send_away_text(mut g, text)
     }
 
-    fn send_away_text(self, g: mut Gated, text: String) {
+    fn send_away_text(mut self, g: mut Gated, text: String) {
         let reason = Component.literal(text)
         if g.phase == State.Login {
             self.write_packet(mut g, packet_bytes(ClientboundLoginDisconnect { reason_json: reason.to_json() }, State.Login))
@@ -1573,7 +1651,7 @@ impl Proxy {
         } else if g.phase == State.Play {
             self.write_packet(mut g, packet_bytes(ClientboundDisconnect { reason: reason }, State.Play))
         }
-        self.net.close(g.client)
+        self.end_client(g.client)
         g.stage = Stage.Closing
         g.since = unsafe { Instant.now() }
     }
@@ -1592,9 +1670,10 @@ impl Proxy {
         for slot in 0..self.gated.len() {
             var g = self.gated[slot].take() else continue
             if g.stage == Stage.Held or g.stage == Stage.Acking or g.stage == Stage.Resuming {
-                self.send_away_text(mut g, self.rejoin_message.copy())
+                let text = self.rejoin_message.copy()
+                self.send_away_text(mut g, text)
             } else {
-                self.net.close(g.client)
+                self.end_client(g.client)
                 g.stage = Stage.Closing
             }
             self.gated[slot] = some(g)
@@ -1612,16 +1691,19 @@ impl Proxy {
                 let text = if is_default { crash_loop(self.client_locale(g), count, minutes) } else { fallback.copy() }
                 self.send_away_text(mut g, text)
             } else {
-                self.net.close(g.client)
+                self.end_client(g.client)
                 g.stage = Stage.Closing
             }
             self.gated[slot] = some(g)
         }
     }
 
-    /// Run often: keep-alives to those held, resumes offered once a server's up and each is
-    /// ready, clients offered again where a server didn't take them, and the stragglers closed.
+    /// Run often: files sent on, keep-alives to those held, resumes offered once a server's up and
+    /// each is ready, clients offered again where a server didn't take them, and the stragglers
+    /// closed.
     pub fn tick(mut self) {
+        self.send_files()
+        self.drop_unread()
         for slot in 0..self.gated.len() {
             var g = self.gated[slot].take() else continue
             match g.stage {
@@ -1653,7 +1735,7 @@ impl Proxy {
                 },
                 Stage.Acking => {
                     if ms_since(g.since) >= ACK_MS {
-                        self.net.close(g.client)
+                        self.end_client(g.client)
                         g.stage = Stage.Closing
                     }
                 },
@@ -1693,7 +1775,7 @@ impl Proxy {
                 },
                 Stage.Closing => {
                     if g.linger and ms_since(g.since) >= LINGER_MS {
-                        self.net.close(g.client)
+                        self.end_client(g.client)
                         g.linger = false
                     }
                 },
@@ -1743,8 +1825,13 @@ impl Proxy {
         }
     }
 
-    // Offers a held client to the server that's up, with where its streams are.
+    // Offers a held client to the server that's up, with where its streams are, or lets it go if
+    // what it sent meanwhile didn't read.
     fn resume(mut self, g: mut Gated) {
+        if not g.inbound.sound() {
+            self.send_away(mut g)
+            return
+        }
         var protocol: i32 = 0
         var host = String()
         var port: u16 = 0
@@ -1762,6 +1849,62 @@ impl Proxy {
         g.asked_at = some(unsafe { Instant.now() })
         g.keep_alive = none
         g.keep_alive_at = none
+    }
+
+    // Nanoseconds since the gate opened.
+    fn elapsed(self) -> u64 {
+        return unsafe { Instant.now() }.nanos_since(self.began)
+    }
+
+    /// Whether it's sending any client a file, which `tick` then has to run often for.
+    pub fn sending(self) -> bool {
+        for c in self.gated {
+            if let g = c {
+                if g.feed != none { return true }
+            }
+        }
+        return false
+    }
+
+    // Sends the files on, and closes each connection as its file has gone, or its client's stuck.
+    fn send_files(mut self) {
+        var n: usize = 0
+        for c in self.gated {
+            if let g = c {
+                if g.feed != none { n += 1 }
+            }
+        }
+        if n == 0 { return }
+        let now = self.elapsed()
+        let share = self.allowance.share(n, now)
+        let first = self.allowance.turn
+        let slots = self.gated.len()
+        for k in 0..slots {
+            let i = (first + k) % slots
+            var g = self.gated[i].take() else continue
+            if let feed = g.feed.take() {
+                var f = feed
+                let room = if self.allowance.left() { share } else { 0u64 }
+                if room > 0 { self.allowance.turn = (i + 1) % slots }
+                let (fed, used) = f.step(self.net, g.client, now, room)
+                self.allowance.spend(used)
+                match fed {
+                    Fed.More => g.feed = some(f),
+                    Fed.Sent => {
+                        f.stop()
+                        g.stage = Stage.Closing
+                        self.end_client(g.client)
+                    },
+                    Fed.Stuck => {
+                        f.stop()
+                        g.stage = Stage.Closing
+                        // What waits to go would keep it open.
+                        self.net.abort(g.client)
+                    },
+                }
+            }
+            self.gated[i] = some(g)
+        }
     }
 
     /// How many clients the gate has, and how many of those it's holding.
@@ -1802,8 +1945,12 @@ impl Proxy {
     }
 
     /// Forgets every client and server connection, as a parked supervisor's loop takes their
-    /// last events.
+    /// last events. Those closed and still sending stay in `ending` till they're done.
     pub fn forget_all(mut self) {
+        for i in 0..self.gated.len() {
+            var g = self.gated[i].take() else continue
+            if let f = g.feed.take() { f.stop() }
+        }
         self.gated = List<Gated?>()
         self.locals = List<(Conn, u32?, Records)?>()
         self.read_buf = ScratchBuf.new()

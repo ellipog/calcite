@@ -30,7 +30,7 @@ Resultat: `u32`. Blokktilstandens kjøretids-ID.
 
 ## block_set
 
-Setter blokktilstanden på en posisjon slik vanillas `setBlock` gjør med `flags`, når steget som utførte kallet, er over. Bare vellykkede kall endrer blokker. Feil eller tidsavbrudd forkaster endringene. Hvert steg utfører endringene i kallrekkefølge, så verken kallet selv eller senere håndterere i samme steg kan lese dem ennå. En annen verden eller en posisjon utenfor den kallende regionen gir `out_of_region`. Posisjoner over eller under verdenen, ugyldige tilstander og ukjente flagg gir `bad_argument`. En chunk som ikke er ferdig lastet, gir `not_found`. Mer enn 32 768 blokker i ett kall, inkludert tjenestekallene, gir `budget_exceeded`. Kall fra `mob_ai`, `combat`, `block_rules` eller en tilgangsleverandør gir `wrong_phase`.
+Setter blokktilstanden på en posisjon slik vanillas `setBlock` gjør med `flags`, når steget som utførte kallet, er over. Bare vellykkede kall endrer blokker. Feil eller tidsavbrudd forkaster endringene. Hvert steg utfører endringene i kallrekkefølge, så verken kallet selv eller senere håndterere i samme steg kan lese dem ennå. En annen verden eller en posisjon utenfor den kallende regionen gir `out_of_region`. Posisjoner over eller under verdenen, ugyldige tilstander og ukjente flagg gir `bad_argument`. En chunk som ikke er ferdig lastet, gir `not_found`. Mer enn 32 768 blokker i ett kall, inkludert tjenestekallene, gir `budget_exceeded`. Kall fra `mob_ai`, `combat`, `block_rules` eller en tilgangsleverandør gir `wrong_phase`. Der en annen plugins boks avviser endringen (`world_guards_set`), blir blokken stående.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

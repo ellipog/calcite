@@ -10,6 +10,7 @@
 /// regeneration. Starving hurts, which waits for damage and is told of.
 module world.player_status
 
+import math.mth.{floor}
 import nbt.tag.{Tag}
 import world.entity_data.{ABSORPTION, AIR_SUPPLY, EntityData, HEALTH, SCORE, TICKS_FROZEN, Value}
 
@@ -48,6 +49,42 @@ impl Status {
         self.food = (food + self.food).max(0).min(20)
         self.saturation = (saturation + self.saturation).max(0.0f32).min(f32.nearest(f64(self.food)))
     }
+}
+
+/// `getXpNeededForNextLevel`: what the level after `level` needs, the sums an int's.
+pub fn xp_needed(level: i32) -> i32 {
+    if level >= 30 {
+        return 112i32.wrapping_add((level - 30).wrapping_mul(9))
+    }
+    if level >= 15 {
+        return 37i32.wrapping_add((level - 15).wrapping_mul(5))
+    }
+    return 7i32.wrapping_add(level.wrapping_mul(2))
+}
+
+/// The highest level whose next still needs an int's worth of points.
+pub const MAX_XP_LEVEL: i32 = 238609311
+
+/// The points it takes to reach `level` from nothing, as `xp_needed` adds them up.
+pub fn xp_to_reach(level: i32) -> i64 {
+    // Far past any int's worth of points, and well within a long.
+    let n = i64(level.max(0).min(1000000))
+    if n >= 30 {
+        let m = n - 30
+        return 1395 + 112 * m + 9 * m * (m - 1) / 2
+    }
+    if n >= 15 {
+        let m = n - 15
+        return 315 + 37 * m + 5 * m * (m - 1) / 2
+    }
+    return n * n + 6 * n
+}
+
+/// What a player at `level` with `progress` of the next can spend: the points up to their level and
+/// those in their bar, the nearest whole one. Not `XpTotal`, which enchanting and `/xp` leave as it is.
+pub fn xp_spendable(level: i32, progress: f32) -> i64 {
+    let full = f64(progress.max(0.0f32).min(1.0f32)) * f64(xp_needed(level.max(0).min(1000000)))
+    return xp_to_reach(level) + i64(floor(full + 0.5))
 }
 
 /// `setHealth`: the player's health, kept within 0 and their most.
@@ -117,13 +154,18 @@ pub fn write_status(s: Status, data: EntityData, d: mut JavaHashMap<String, Tag>
 /// regeneration on, every 20 ticks a heart's half back and a point of saturation, up to 20, and
 /// every 10 a point of food while they're hungry.
 pub fn tick_regeneration(s: mut Status, data: mut EntityData, tick_count: i32, peaceful: bool, regenerates: bool, max_health: f32) {
+    if regeneration_step(mut s, data.float(HEALTH), tick_count, peaceful, regenerates, max_health) {
+        heal(mut data, 1.0f32, max_health)
+    }
+}
+
+/// `tick_regeneration` but for its healing, for a player at `health`: whether they're to be healed
+/// by 1 now.
+pub fn regeneration_step(s: mut Status, health: f32, tick_count: i32, peaceful: bool, regenerates: bool, max_health: f32) -> bool {
     if not peaceful or not regenerates {
-        return
+        return false
     }
     if tick_count % 20 == 0 {
-        if data.float(HEALTH) < max_health {
-            heal(mut data, 1.0f32, max_health)
-        }
         if s.saturation < 20.0f32 {
             s.saturation = s.saturation + 1.0f32
         }
@@ -131,6 +173,7 @@ pub fn tick_regeneration(s: mut Status, data: mut EntityData, tick_count: i32, p
     if tick_count % 10 == 0 and s.food < 20 {
         s.food += 1
     }
+    return tick_count % 20 == 0 and health < max_health
 }
 
 /// `FoodData.tick`: past 4 exhaustion, a point of saturation spent, or of food where there's none
@@ -139,6 +182,15 @@ pub fn tick_regeneration(s: mut Status, data: mut EntityData, tick_count: i32, p
 /// ticks; else the timer starts again. Whether the starving one's hurt now, by 1 of `starve`,
 /// over 10 health, on hard, or over 1 on normal (D426).
 pub fn tick_food(s: mut Status, data: mut EntityData, difficulty: i32, regenerates: bool, max_health: f32) -> bool {
+    let (starves, fed) = food_step(mut s, data.float(HEALTH), difficulty, regenerates, max_health)
+    heal(mut data, fed, max_health)
+    return starves
+}
+
+/// `tick_food` but for its healing, for a player at `health`: whether starving hurts them now, and
+/// how much they're to be healed. What the healing costs is spent here whether it's done or not.
+pub fn food_step(s: mut Status, health: f32, difficulty: i32, regenerates: bool, max_health: f32) -> (bool, f32) {
+    var fed = 0.0f32
     if s.exhaustion > 4.0f32 {
         s.exhaustion = s.exhaustion - 4.0f32
         if s.saturation > 0.0f32 {
@@ -147,20 +199,19 @@ pub fn tick_food(s: mut Status, data: mut EntityData, difficulty: i32, regenerat
             s.food = (s.food - 1).max(0)
         }
     }
-    let health = data.float(HEALTH)
     let hurt = health > 0.0f32 and health < max_health
     if regenerates and s.saturation > 0.0f32 and hurt and s.food >= 20 {
         s.food_timer += 1
         if s.food_timer >= 10 {
             let spent = s.saturation.min(6.0f32)
-            heal(mut data, spent / 6.0f32, max_health)
+            fed = spent / 6.0f32
             s.exhaust(spent)
             s.food_timer = 0
         }
     } else if regenerates and s.food >= 18 and hurt {
         s.food_timer += 1
         if s.food_timer >= 80 {
-            heal(mut data, 1.0f32, max_health)
+            fed = 1.0f32
             s.exhaust(6.0f32)
             s.food_timer = 0
         }
@@ -168,12 +219,12 @@ pub fn tick_food(s: mut Status, data: mut EntityData, difficulty: i32, regenerat
         s.food_timer += 1
         if s.food_timer >= 80 {
             s.food_timer = 0
-            return health > 10.0f32 or difficulty == 3 or (health > 1.0f32 and difficulty == 2)
+            return (health > 10.0f32 or difficulty == 3 or (health > 1.0f32 and difficulty == 2), 0.0f32)
         }
     } else {
         s.food_timer = 0
     }
-    return false
+    return (false, fed)
 }
 
 // The saved number `key`, read as `getIntOr` reads any number, or `fallback`.
@@ -198,4 +249,20 @@ fn float_or(d: JavaHashMap<String, Tag>, key: str, fallback: f32) -> f32 {
         Tag.Long(v) => f32.nearest(v),
         _ => fallback,
     }
+}
+
+@test
+fn points_add_up_level_by_level() {
+    var sum = 0i64
+    for level in 0..3000 {
+        assert(xp_to_reach(level) == sum, "level {level}")
+        let need = xp_needed(level)
+        for part in [0, 1, need / 2, need - 1] {
+            assert(xp_spendable(level, f32.nearest(part) / f32.nearest(need)) == sum + i64(part), "level {level} and {part}")
+        }
+        sum += i64(need)
+    }
+    assert(xp_spendable(-3, -1.0f32) == 0)
+    // The last level whose need is an int's, past the wrap that `/xp` allows.
+    assert(xp_needed(MAX_XP_LEVEL) > 0 and xp_needed(MAX_XP_LEVEL + 1) < 0)
 }

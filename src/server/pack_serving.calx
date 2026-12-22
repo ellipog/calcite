@@ -1,0 +1,428 @@
+/// The downloads of resource packs: HTTP requests, answered on the game's own port or on
+/// `plugin-resource-pack-bind`'s.
+///
+/// - **What's asked for.** One `GET` or `HEAD` a connection, of `/<sha1>.zip` or the same under the
+///   path of `plugin-resource-pack-url`, compared as it was sent, never decoded or made into a file's
+///   path. Anything else is answered 404, or closed where it isn't a request.
+/// - **The bytes** are a `Feed`'s, which has the system send them from the file.
+/// - **The limits.** Anyone can connect, so each thing a client can hold on to has one: how long a
+///   request's head may be and take, how many wait for theirs, how many downloads run, in all and from
+///   one address, and how slowly one may go.
+/// - **Behind the gate** a server's connection isn't the client's, and has nothing to say how fast the
+///   client reads. So the gate's told which file to send (`FILE`), and sends it with a `Feed` too.
+/// - **Recordings.** A connection's bytes are read through the `Link` as any other's, and a download
+///   leaves the table only as its connection's end is reported. So a replay keeps in step, though it
+///   sends nothing.
+module server.pack_serving
+
+import plugin.packs.{Pack}
+import server.pack_feed.{Allowance, Body, Fed, Feed, file_body}
+import server.proxy.{CLOSE, DATA, FILE, record}
+import std.net.{Conn, Net}
+
+/// The most bytes a request's head may be: browsers send a few KiB of cookies and hints.
+pub const MAX_HEAD: usize = 16384
+/// How long a request's head may take to come, in ns, and how many may be on their way.
+const HEAD_NS: u64 = 5000000000
+const MAX_READING: usize = 64
+/// The most downloads that run at once, and connections kept in all, those closing among them.
+pub const MAX_SENDING: usize = 256
+pub const MAX_HELD: usize = 512
+
+// How long a closed connection's client has to read the last of it, in ms.
+const LINGER_MS: i64 = 5000
+const REFUSED_LINGER_MS: i64 = 1000
+
+/// A pack a request asked for.
+pub struct Found {
+    pub file_name: String
+    pub size: u64
+    pub body: Body
+}
+
+/// A published pack, as a request gets it.
+pub fn found(pack: Pack) -> Found {
+    return Found { file_name: pack.file_name.copy(), size: pack.size, body: Body.File(pack.file.copy()) }
+}
+
+// --- the request ---------------------------------------------------------------------------------
+
+/// Whether what a new connection sent first begins an HTTP request. No Minecraft client's first
+/// packet does: its second byte is the handshake's ID, 0, and an old client's ping starts with 0xFE.
+pub fn asks_http(first: List<u8>) -> bool {
+    return (first.len() >= 4 and first[..4] == "GET ".to_bytes()) or (first.len() >= 5 and first[..5] == "HEAD ".to_bytes())
+}
+
+/// What a request comes to.
+pub enum Asked {
+    /// Its head isn't all here.
+    More
+    /// The pack with this SHA-1, or just what a download of it would say.
+    Pack(String, bool)
+    /// Nothing it can have: the HTTP status that says why.
+    No(i32)
+}
+
+/// A request's head, as it comes.
+pub struct Request {
+    head: List<u8> = List<u8>()
+    // How much of it is known not to end it.
+    looked: usize = 0
+}
+
+impl Request {
+    /// Adds what came, and says what it asks for, where packs are served at `path` too. What comes
+    /// after the head is dropped.
+    pub fn push(mut self, bytes: List<u8>, path: String) -> Asked {
+        let room = MAX_HEAD - self.head.len()
+        self.head.extend(bytes[..bytes.len().min(room)])
+        while self.looked + 3 < self.head.len() {
+            let i = self.looked
+            if self.head[i] == 13 and self.head[i + 1] == 10 and self.head[i + 2] == 13 and self.head[i + 3] == 10 {
+                return asked(self.head, path)
+            }
+            self.looked += 1
+        }
+        return if self.head.len() == MAX_HEAD { Asked.No(431) } else { Asked.More }
+    }
+}
+
+// What a whole head asks for. Only its first line counts.
+fn asked(head: List<u8>, path: String) -> Asked {
+    var end: usize = 0
+    while head[end] != 13 { end += 1 }
+    let line = String.from_utf8(head[..end].copy()) else return Asked.No(400)
+    let fields = line.split(" ")
+    if fields.len() != 3 or (fields[2] != "HTTP/1.1" and fields[2] != "HTTP/1.0") { return Asked.No(400) }
+    let whole = fields[0] == "GET"
+    if not whole and fields[0] != "HEAD" { return Asked.No(405) }
+    let hash = hash_at(fields[1], path) ?? hash_at(fields[1], "/") else return Asked.No(404)
+    return Asked.Pack(hash, whole)
+}
+
+// The SHA-1 in `target`, where it's exactly `path`, 40 lowercase hex digits and `.zip`.
+fn hash_at(target: String, path: String) -> String? {
+    if target.len() != path.len() + 44 or not target.starts_with(path) or not target.ends_with(".zip") { return none }
+    let bytes = target.to_bytes()
+    for b in bytes[path.len()..path.len() + 40] {
+        if not ((b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f')) { return none }
+    }
+    return some(target[path.len()..path.len() + 40].copy())
+}
+
+// The answer to a request that gets `pack`, up to its bytes.
+fn answer(pack: Found) -> List<u8> {
+    return "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {pack.size}\r\nContent-Disposition: attachment; filename=\"{pack.file_name}\"\r\nConnection: close\r\n\r\n".to_bytes()
+}
+
+// The answer to one that gets nothing.
+fn refusal(status: i32) -> List<u8> {
+    let (reason, more) = match status {
+        400 => ("Bad Request", ""),
+        404 => ("Not Found", ""),
+        405 => ("Method Not Allowed", "Allow: GET, HEAD\r\n"),
+        431 => ("Request Header Fields Too Large", ""),
+        _ => ("Service Unavailable", "Retry-After: 5\r\n"),
+    }
+    return "HTTP/1.1 {status} {reason}\r\n{more}Content-Length: 0\r\nConnection: close\r\n\r\n".to_bytes()
+}
+
+// --- the connections -----------------------------------------------------------------------------
+
+enum Stage {
+    /// Its request is on its way.
+    Reading
+    /// The pack is.
+    Sending
+    /// The gate sends it.
+    Handed
+    /// It's answered, or given up, and closing.
+    Closing
+}
+
+struct Download {
+    conn: Conn
+    // Where the client connects from, `origin_key`, and whether the gate has its connection.
+    origin: i64
+    gated: bool
+    since: u64
+    stage: Stage = Stage.Reading
+    request: Request = Request {}
+    feed: Feed? = none
+    // Whether a client that wouldn't take it all may still have the system holding some.
+    cut: bool = false
+}
+
+/// The connections that asked for a pack.
+pub struct Downloads {
+    // By their connection's slot.
+    slots: List<Download?> = List<Download?>()
+    count: usize = 0
+    /// The most downloads one address may have at once, 0 for no limit.
+    pub per_address: usize = 16
+    /// Whether the gate knows `FILE`.
+    pub gate_sends: bool = false
+    allowance: Allowance = Allowance {}
+}
+
+impl Downloads {
+    pub fn is_empty(self) -> bool {
+        return self.count == 0
+    }
+
+    pub fn len(self) -> usize {
+        return self.count
+    }
+
+    /// Whether `c` is one of them.
+    pub fn has(self, c: Conn) -> bool {
+        let slot = c.slot()
+        if slot >= self.slots.len() { return false }
+        let d = self.slots[slot] else return false
+        return d.conn == c
+    }
+
+    /// Takes on the connection `c` from `origin`, through the gate or not, at `now`. What it sent
+    /// goes to `received`. False where there are too many already, and it's closed.
+    pub fn take(mut self, net: Net?, c: Conn, origin: i64, gated: bool, now: u64) -> bool {
+        if self.count >= MAX_HELD {
+            if let n = net { close(n, c, gated, 0) }
+            return false
+        }
+        var reading: usize = 0
+        var oldest: usize? = none
+        var since = now
+        for i in 0..self.slots.len() {
+            let d = self.slots[i] else continue
+            if d.stage != Stage.Reading { continue }
+            reading += 1
+            if oldest == none or d.since < since {
+                oldest = some(i)
+                since = d.since
+            }
+        }
+        if reading >= MAX_READING {
+            if let i = oldest { self.cut(net, i) }
+        }
+        let slot = c.slot()
+        while self.slots.len() <= slot { self.slots.push(none) }
+        if self.slots[slot] == none { self.count += 1 }
+        self.slots[slot] = some(Download { conn: c, origin: origin, gated: gated, since: now })
+        return true
+    }
+
+    /// Takes what `c` sent, and gives the SHA-1 it asks for once it has, and whether it wants the
+    /// pack itself, for the caller to find and `serve`. Any other request is answered here.
+    pub fn received(mut self, net: Net?, c: Conn, bytes: List<u8>, path: String) -> (String, bool)? {
+        let slot = c.slot()
+        var d = self.slots[slot].take() else return none
+        var wanted: (String, bool)? = none
+        if d.stage == Stage.Reading {
+            match d.request.push(bytes, path) {
+                Asked.More => {},
+                Asked.Pack(hash, whole) => wanted = some((hash.copy(), whole)),
+                Asked.No(status) => refuse(net, mut d, status),
+            }
+            if wanted != none or d.stage != Stage.Reading { d.request = Request {} }
+        }
+        self.slots[slot] = some(d)
+        return wanted
+    }
+
+    /// Answers `c`, which asked for `pack`, at `now`: with the pack where it wants the `whole` of
+    /// it, with what a download would say where it doesn't, and with 404 where there's none.
+    pub fn serve(mut self, net: Net?, c: Conn, pack: Found?, whole: bool, now: u64) {
+        let slot = c.slot()
+        var d = self.slots[slot].take() else return
+        let busy = whole and self.busy(d.origin)
+        if let p = pack {
+            if busy {
+                refuse(net, mut d, 503)
+            } else if not whole {
+                say(net, d, answer(p))
+                finish(net, mut d)
+            } else if d.gated {
+                self.hand(net, mut d, p)
+            } else if let feed = Feed.open(p.body, p.size, now) {
+                say(net, d, answer(p))
+                d.feed = some(feed)
+                d.stage = Stage.Sending
+                d.since = now
+            } else {
+                refuse(net, mut d, 404)
+            }
+        } else {
+            refuse(net, mut d, 404)
+        }
+        self.slots[slot] = some(d)
+    }
+
+    // Whether the server, or `origin`, has all the downloads it may.
+    fn busy(self, origin: i64) -> bool {
+        var all: usize = 0
+        var from_it: usize = 0
+        for slot in self.slots {
+            let d = slot else continue
+            if d.stage == Stage.Sending or d.stage == Stage.Handed or d.cut {
+                all += 1
+                if d.origin == origin { from_it += 1 }
+            }
+        }
+        return all >= MAX_SENDING or (self.per_address > 0 and from_it >= self.per_address)
+    }
+
+    // Has the gate send `p`, and close the connection after it.
+    fn hand(self, net: Net?, d: mut Download, p: Found) {
+        if let Body.File(path) = p.body {
+            if self.gate_sends {
+                say(net, d, answer(p))
+                if let n = net { n.write(d.conn, record(FILE, file_body(path, p.size))) }
+                d.stage = Stage.Handed
+                return
+            }
+        }
+        // A gate of an older build, till the server's started afresh.
+        refuse(net, mut d, 503)
+    }
+
+    /// `c`'s connection ended.
+    pub fn closed(mut self, c: Conn) {
+        var d = self.slots[c.slot()].take() else return
+        if let f = d.feed.take() { f.stop() }
+        self.count -= 1
+    }
+
+    /// Lets go of every download's file, as their `Net` goes.
+    pub fn stop(mut self) {
+        for i in 0..self.slots.len() {
+            var d = self.slots[i].take() else continue
+            if let f = d.feed.take() { f.stop() }
+        }
+        self.count = 0
+    }
+
+    /// Sends the downloads on, and gives up those that take too long. Run often, where there are any.
+    pub fn step(mut self, net: Net, now: u64) {
+        if self.count == 0 { return }
+        var sending: usize = 0
+        for i in 0..self.slots.len() {
+            var late = false
+            if let d = self.slots[i] {
+                if d.stage == Stage.Sending { sending += 1 }
+                late = d.stage == Stage.Reading and now.saturating_sub(d.since) > HEAD_NS
+            }
+            if late { self.cut(some(net), i) }
+        }
+        let share = self.allowance.share(sending, now)
+        let n = self.slots.len()
+        let first = self.allowance.turn
+        for k in 0..n {
+            let i = (first + k) % n
+            var d = self.slots[i].take() else continue
+            var fed = Fed.More
+            if d.stage == Stage.Sending {
+                let room = if self.allowance.left() { share } else { 0u64 }
+                if room > 0 { self.allowance.turn = (i + 1) % n }
+                if let feed = mut d.feed {
+                    let (how, used) = feed.step(net, d.conn, now, room)
+                    self.allowance.spend(used)
+                    fed = how
+                }
+                if fed == Fed.Sent { finish(some(net), mut d) }
+            }
+            self.slots[i] = some(d)
+            if fed == Fed.Stuck { self.cut(some(net), i) }
+        }
+    }
+
+    // Closes the connection in slot `i` without waiting for its client.
+    fn cut(mut self, net: Net?, i: usize) {
+        var d = self.slots[i].take() else return
+        d.cut = d.stage == Stage.Sending
+        d.stage = Stage.Closing
+        if let f = d.feed.take() { f.stop() }
+        if let n = net {
+            // What waits to go would keep it open. The gate drops its own clients (CAL-2739).
+            if d.gated { close(n, d.conn, true, 0) } else { n.abort(d.conn) }
+        }
+        self.slots[i] = some(d)
+    }
+}
+
+fn say(net: Net?, d: Download, bytes: List<u8>) {
+    if let n = net { n.write(d.conn, if d.gated { record(DATA, bytes) } else { bytes.copy() }) }
+}
+
+fn refuse(net: Net?, d: mut Download, status: i32) {
+    say(net, d, refusal(status))
+    d.stage = Stage.Closing
+    if let n = net { close(n, d.conn, d.gated, REFUSED_LINGER_MS) }
+}
+
+fn finish(net: Net?, d: mut Download) {
+    if let f = d.feed.take() { f.stop() }
+    d.stage = Stage.Closing
+    if let n = net { close(n, d.conn, d.gated, LINGER_MS) }
+}
+
+// The gate's told, or it would take it for a crash.
+fn close(net: Net, c: Conn, gated: bool, linger_ms: i64) {
+    if gated { net.write(c, record(CLOSE, [0u8])) }
+    net.close(c, linger_ms)
+}
+
+// What `text` asks for where packs are at `path` too, sent at once and a byte at a time.
+fn says(text: String, path: String) -> String {
+    var whole = Request {}
+    let at_once = shown(whole.push(text.to_bytes(), path))
+    var bit = Request {}
+    var last = String("more")
+    for b in text.to_bytes() {
+        if last == "more" { last = shown(bit.push([b], path)) }
+    }
+    assert(last == at_once, "{text}: {at_once} at once, {last} in pieces")
+    return at_once
+}
+
+@test
+fn a_request_is_read_as_it_comes() {
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    let rest = " HTTP/1.1\r\nHost: a\r\n\r\n"
+    assert(says("GET /{sha}.zip{rest}", "/") == "{sha} true")
+    assert(says("HEAD /{sha}.zip{rest}", "/") == "{sha} false")
+    assert(says("GET /{sha}.zip HTTP/1.0\r\n\r\n", "/packs/") == "{sha} true")
+    assert(says("GET /packs/{sha}.zip{rest}", "/packs/") == "{sha} true")
+    assert(says("GET /{sha}.zip HTTP/1.1\r\nHost: a\r\n", "/") == "more")
+    for target in [
+        String("/"), String("/favicon.ico"), "/{sha}", "/{sha}.zip?a", "/{sha}.zip#a", "/{sha}.ZIP", "/{sha.to_upper_root()}.zip", "//{sha}.zip", "/../{sha}.zip", "/a/{sha}.zip", "/%30{sha}.zip",
+        "/{sha[1..]}.zip", "/0{sha}.zip", "/g{sha[1..]}.zip", "http://a/{sha}.zip", "/packs/{sha}.zip/", "/{sha}.zip\u{0}", String("*"),
+    ] {
+        assert(says("GET {target}{rest}", "/packs/") == "404", target)
+    }
+    for line in ["GET /{sha}.zip", "GET /{sha}.zip HTTP/2", "GET  /{sha}.zip HTTP/1.1", "GET /{sha}.zip HTTP/1.1 a", "GET /{sha}.zip http/1.1", String()] {
+        assert(says("{line}\r\n\r\n", "/") == "400", line)
+    }
+    for method in ["POST", "PUT", "get", "OPTIONS", "CONNECT"] { assert(says("{method} /{sha}.zip{rest}", "/") == "405", method) }
+    // As long as it may be, and a byte more.
+    let head = "GET /{sha}.zip HTTP/1.1\r\nCookie: "
+    assert(says("{head}{"a".repeat(MAX_HEAD - head.len() - 4)}\r\n\r\n", "/") == "{sha} true")
+    assert(says("{head}{"a".repeat(MAX_HEAD - head.len() - 3)}\r\n\r\n", "/") == "431")
+    var bad = Request {}
+    assert(shown(bad.push([b'G', b'E', b'T', b' ', 0xffu8, b' ', 13u8, 10, 13, 10], "/")) == "400", "not text")
+}
+
+fn shown(a: Asked) -> String {
+    return match a {
+        Asked.More => String("more"),
+        Asked.Pack(hash, whole) => "{hash} {whole}",
+        Asked.No(status) => "{status}",
+    }
+}
+
+@test
+fn only_a_request_is_taken_for_one() {
+    for text in ["GET ", "GET / HTTP/1.1", "HEAD "] { assert(asks_http(text.to_bytes()), text) }
+    for text in ["", "G", "GET", "HEAD", "GETS ", "get ", "POST ", "PRI * HTTP/2.0"] { assert(not asks_http(text.to_bytes()), text) }
+    // A handshake as long as `G` says, and the old clients' pings.
+    assert(not asks_http([71u8, 0, 0x8f, 0x06, 9]) and not asks_http([0xfeu8]) and not asks_http([0xfeu8, 1, 0xfa]) and not asks_http([72u8, 0]))
+}

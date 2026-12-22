@@ -355,9 +355,9 @@ Handles stay valid while the entity is in its world. One that goes to another wo
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Their inventory, slots 0 to 40. |
 | `live_player_cooldown`, `live_player_using` | An item's cooldown, and holding down use. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Give an advancement's criterion, add to a statistic, read one. |
-| `live_may_build`, `live_may_build_as`, `live_may_use` | Whether spawn protection and the world border let them, or someone who isn't online, change a block, and whether their game mode does. |
+| `live_may_build`, `live_may_build_as`, `live_may_use` | Whether spawn protection, the world border and other plugins' guards let them, or someone who isn't online, change a block, and whether their game mode does. |
 
-A player has two handles: their own, which `live_player` takes, and that of their entity, `LivePlayer.entity`, which the entity functions take. Before the plugin changes a block for a player where vanilla wouldn't have asked already, call `live_may_build` and `live_may_use`. The server checks neither for `live_block_set`.
+A player has two handles: their own, which `live_player` takes, and that of their entity, `LivePlayer.entity`, which the entity functions take. Before the plugin changes a block for a player where vanilla wouldn't have asked already, call `live_may_build` and `live_may_use`. The server checks neither for `live_block_set`. What another plugin guards against plugins with `world_guards_set` stays as it is, though.
 
 The click calls come before the server has done anything with the click. Answering 1 means it's done: no block is used, no item is placed, and no other plugin's live instance is asked. Answer it only for clicks that are yours.
 

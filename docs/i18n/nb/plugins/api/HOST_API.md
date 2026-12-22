@@ -86,7 +86,7 @@ capabilities = ["files", "net_http"]
 
 Som standard får en plugin alle rettighetene den ber om, med mindre de står under `deny` for den i `plugins/capabilities.toml`.
 
-Med `require-trusted-plugins=true` i `calcite.properties` gis bare 9 av de 26 rettighetene på forespørsel, blant annet `files`. De 17 andre, som `providers`, `console` og `net_http`, må operatøren også gi i `plugins/capabilities.toml`:
+Med `require-trusted-plugins=true` i `calcite.properties` gis bare 9 av de 28 rettighetene på forespørsel, blant annet `files`. De 19 andre, som `providers`, `console` og `net_http`, må operatøren også gi i `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
@@ -97,11 +97,11 @@ Med denne innstillingen får en ID i `trusted-plugins` dem uten `grant`, bortset
 
 ## Versjoner {#versions}
 
-ABI-et har versjon 1.7. En plugin bygd for `calcite_v1` kan lastes inn i alle Calcite-utgaver med hovedversjon 1 av ABI-et. Serveren sjekker bare hovedversjonen i `api_version`, så `"1.0"` er riktig for alle plugins. Nye underversjoner legger bare til funksjoner, hendelser og leverandører, og referansen viser hvilken versjon hver av dem kom i. På en eldre server returnerer en nyere funksjon `unsupported`. Sjekk derfor med `has_feature` eller `abi_version` før du baserer deg på en. ID-er slås opp etter navn ved innlasting og bygges aldri inn i programmet. Dermed fortsetter pluginene å virke når Minecraft oppdateres.
+ABI-et har versjon 1.11. En plugin bygd for `calcite_v1` kan lastes inn i alle Calcite-utgaver med hovedversjon 1 av ABI-et. Serveren sjekker bare hovedversjonen i `api_version`, så `"1.0"` er riktig for alle plugins. Nye underversjoner legger bare til funksjoner, hendelser og leverandører, og referansen viser hvilken versjon hver av dem kom i. På en eldre server returnerer en nyere funksjon `unsupported`. Sjekk derfor med `has_feature` eller `abi_version` før du baserer deg på en. ID-er slås opp etter navn ved innlasting og bygges aldri inn i programmet. Dermed fortsetter pluginene å virke når Minecraft oppdateres.
 
 ## Status {#status}
 
-Sidene beskriver ABI 1.7. Hosten har ennå ikke implementert alle funksjonene eller tatt i bruk alle hendelsene. En funksjon som mangler, returnerer `unsupported`. Hver side oppgir på én linje hvilke kall, hendelser og leverandører som ennå ikke virker.
+Sidene beskriver ABI 1.11. Hosten har ennå ikke implementert alle funksjonene eller tatt i bruk alle hendelsene. En funksjon som mangler, returnerer `unsupported`. Hver side oppgir på én linje hvilke kall, hendelser og leverandører som ennå ikke virker.
 
 ## Sider {#pages}
 
@@ -122,8 +122,9 @@ Sidene beskriver ABI 1.7. Hosten har ennå ikke implementert alle funksjonene el
 15. [Verdensgenerering](../../docs/plugins/worldgen.md)
 16. [Rå pakker og klienter med mods](../../docs/plugins/raw-packets.md)
 17. [Asynkron I/O](../../docs/plugins/async-io.md)
-18. [Pakk en native plugin](../../docs/plugins/packaging.md)
-19. [Bygg en WASM-plugin](../../docs/plugins/wasm.md)
-20. [Last inn på nytt](../../docs/plugins/reloading.md)
-21. [Rettigheter og budsjetter](../../docs/plugins/capabilities-and-budgets.md)
-22. [Test en plugin](../../docs/plugins/testing.md)
+18. [Resource packs](../../docs/plugins/resource-packs.md)
+19. [Pakk en native plugin](../../docs/plugins/packaging.md)
+20. [Bygg en WASM-plugin](../../docs/plugins/wasm.md)
+21. [Last inn på nytt](../../docs/plugins/reloading.md)
+22. [Rettigheter og budsjetter](../../docs/plugins/capabilities-and-budgets.md)
+23. [Test en plugin](../../docs/plugins/testing.md)

@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 By default a plugin gets every capability it requests, unless the operator lists it under `deny` in `plugins/capabilities.toml`.
 
-With `require-trusted-plugins=true` in `calcite.properties`, only 9 of the 27 capabilities are granted on request, such as `files`. The other 18, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`:
+With `require-trusted-plugins=true` in `calcite.properties`, only 9 of the 29 capabilities are granted on request, such as `files`. The other 20, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
@@ -98,11 +98,11 @@ In that mode an ID in `trusted-plugins` gets them without a grant, except the si
 
 ## Versions
 
-The ABI is at version 1.8. A plugin built for `calcite_v1` loads on any Calcite with ABI major version 1: the server checks only the major version of `api_version`, so `"1.0"` is right for every plugin. Minor versions only add functions, events and providers, and the reference gives the version each came in. On an older server a newer function returns `unsupported`, so a plugin checks `has_feature` or `abi_version` before relying on one. IDs are resolved by name at load, never compiled in, so plugins keep working across Minecraft updates.
+The ABI is at version 1.16. A plugin built for `calcite_v1` loads on any Calcite with ABI major version 1: the server checks only the major version of `api_version`, so `"1.0"` is right for every plugin. Minor versions only add functions, events and providers, and the reference gives the version each came in. On an older server a newer function returns `unsupported`, so a plugin checks `has_feature` or `abi_version` before relying on one. IDs are resolved by name at load, never compiled in, so plugins keep working across Minecraft updates.
 
 ## Status
 
-The pages describe ABI 1.8. The host doesn't implement every function or fire every event yet. A function it doesn't implement returns `unsupported`, and each page says in one line which of its calls, events and providers don't work yet.
+The pages describe ABI 1.16. The host doesn't implement every function or fire every event yet. A function it doesn't implement returns `unsupported`, and each page says in one line which of its calls, events and providers don't work yet.
 
 ## Pages
 
@@ -124,8 +124,9 @@ The pages describe ABI 1.8. The host doesn't implement every function or fire ev
 16. [Raw packets and modded clients](../../docs/plugins/raw-packets.md)
 17. [Live instances](../../docs/plugins/live-instance.md)
 18. [Async I/O](../../docs/plugins/async-io.md)
-19. [Packaging a native plugin](../../docs/plugins/packaging.md)
-20. [Building a WASM plugin](../../docs/plugins/wasm.md)
-21. [Reloading](../../docs/plugins/reloading.md)
-22. [Capabilities and budgets](../../docs/plugins/capabilities-and-budgets.md)
-23. [Testing a plugin](../../docs/plugins/testing.md)
+19. [Resource packs](../../docs/plugins/resource-packs.md)
+20. [Packaging a native plugin](../../docs/plugins/packaging.md)
+21. [Building a WASM plugin](../../docs/plugins/wasm.md)
+22. [Reloading](../../docs/plugins/reloading.md)
+23. [Capabilities and budgets](../../docs/plugins/capabilities-and-budgets.md)
+24. [Testing a plugin](../../docs/plugins/testing.md)

@@ -7,7 +7,7 @@ description: Finn, installer, oppdater, fjern og angre plugins med /plugin.
 
 `/plugin` installerer plugins fra [pluginbutikken](https://calcitemc.com/plugins) og holder dem oppdatert. Bare servereiere (tillatelsesnivå 4) og konsollen kan bruke den. Sier serveren at `/plugin list` er en ukjent kommando, kjører du `/update` først.
 
-## Kommandoer
+## Kommandoer {#commands}
 
 | Kommando | Hva den gjør |
 | --- | --- |
@@ -26,7 +26,7 @@ I chatten åpner navnet på en plugin siden den har i butikken, og knappene ette
 
 Bruker du RCON, kommer svarene i serverloggen. RCON kan bare installere, oppdatere, fjerne eller tilbakestille plugins med `restart-into-from-rcon=true`.
 
-## Hva krever omstart?
+## Hva krever omstart? {#what-needs-a-restart}
 
 | Endring | Når den trer i kraft |
 | --- | --- |
@@ -37,15 +37,15 @@ Bruker du RCON, kommer svarene i serverloggen. RCON kan bare installere, oppdate
 
 Bare en rollback starter serveren på nytt av seg selv. Ellers bruker du `/restart` når det passer. På Linux og macOS er spillerne tilkoblet hele tiden.
 
-## Før du installerer
+## Før du installerer {#before-you-install}
 
-- **Andre plugins den trenger**, installeres sammen med den og nevnes først. Har ikke butikken en versjon som passer serveren din, installeres ingenting.
+- **Andre plugins den trenger**, installeres sammen med den, i versjoner som fungerer sammen, og nevnes først. Finnes det ingen versjoner som passer både serveren din og hverandre, installeres ingenting.
 - **Hva den ber om**, får du vite før filen legges inn. Ved en oppdatering nevnes bare det versjonen du har, ikke ba om.
 - **Med `require-trusted-plugins=true`** sier serveren fra hvis pluginen ikke lastes inn før du legger den til i `trusted-plugins`, eller hvilke rettigheter du må gi den. Se [Plugins](configuration.md#plugins).
 
 Alt kommer fra den offisielle butikken. Serveren sjekker signaturen til butikken og SHA-256 for filen før den legger inn en plugin, og sjekken kan ikke hoppes over. Har du satt opp en egen [pluginkatalog](configuration.md#the-plugin-directory), installerer ikke `/plugin` fra den. Bruk `/update --plugins` i stedet.
 
-## Fjerne en plugin
+## Fjerne en plugin {#removing-a-plugin}
 
 Du kan ikke fjerne en plugin som en annen trenger, før den andre er fjernet.
 
@@ -53,7 +53,7 @@ Du kan ikke fjerne en plugin som en annen trenger, før den andre er fjernet.
 
 `/plugin` fjerner `.calcite`-filer. Er pluginen en mappe, en lenke eller et løst bibliotek, må du fjerne den selv.
 
-## Sikkerhetskopier og rollback
+## Sikkerhetskopier og rollback {#backups-and-rollback}
 
 Før hver installasjon, oppdatering og fjerning kopierer serveren `plugins/` og `plugins-data/` til en ny mappe i `backups/` og sier hvor den er. Går det galt, endres ingenting.
 
@@ -63,6 +63,6 @@ Hvis en plugin ikke lastes inn etter en omstart, starter serveren uten den, og l
 
 Serveren sletter ikke gamle sikkerhetskopier.
 
-## Oppdatere Calcite og plugins sammen
+## Oppdatere Calcite og plugins sammen {#updating-calcite-and-plugins-together}
 
 `/update --plugins` oppdaterer Calcite og alle pluginene. Finnes det en ny versjon av Calcite, starter serveren på nytt med den. Er det bare plugins som har oppdateringer, virker kommandoen som `/plugin update all` og starter ikke serveren på nytt. Automatiske oppdateringer rører aldri plugins.

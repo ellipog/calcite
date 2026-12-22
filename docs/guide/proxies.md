@@ -34,3 +34,9 @@ Then add the server to Velocity's `[servers]` as any other. Keep Calcite's port 
 A client that comes straight to the server, past the proxy, is told `This server only lets players in through its Velocity proxy`. Data signed with another secret, or that can't be read, is turned away with a line in the log saying which.
 
 `velocity-forwarding=true` with no `velocity-secret` stops the server as it starts, with a line saying so.
+
+## Older versions
+
+A protocol translator plugin can let in players on older versions of the game. Behind Velocity they need the same proof as anyone else: Calcite itself asks the proxy for the player's data and checks its signature with the secret. The plugin only changes the shape of the packets.
+
+This needs Minecraft 1.13 or newer, as Velocity's modern forwarding does. Older games have no packet to ask with. Their players are told `This server only lets players in through its Velocity proxy, and that needs Minecraft 1.13 or newer`, and the log gets a line. Velocity's `legacy` and `bungeeguard` modes work with those games, but Calcite doesn't take them: `legacy` has no proof at all, and `bungeeguard` only sends a token along, which doesn't sign what the proxy says about the player.

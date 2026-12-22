@@ -31,6 +31,12 @@ Corazón de zombi añade un objeto comestible, hecho con tinte rojo, al botín d
 
 Suministros aéreos coloca cofres con botín cerca de jugadores conectados y retira los que caducan sin abrirse. Desde `supplydrop/`, ejecuta `calx build --plugin supplydrop.calx` o `calx build --target wasm32 supplydrop.calx`. [Empaqueta el binario](../../docs/plugins/packaging.md) con [`supplydrop.toml`](../../../../../plugins/samples/supplydrop/supplydrop.toml) como `plugin.toml`. Incluye el directorio `data/` del ejemplo en un paquete nativo, o cópialo a `plugins/supplydrop/data/` para cualquiera de las dos versiones. Con `require-trusted-plugins=true`, el `data/` propio de un paquete solo se carga si el plugin está en `trusted-plugins`. Configura `every` y `lifetime` en ticks, `min_players`, `radius` en bloques y `loot` en `plugins/supplydrop/config.toml`. Si la columna elegida no está disponible, el suministro prueba con la del jugador. Un cofre caducado espera hasta que haya un jugador en una región que pueda editarlo.
 
+## Pack links {#pack-links}
+
+Pack links publica paquetes de recursos y da a los jugadores enlaces para descargarlos. `/pack` muestra los paquetes, y al hacer clic en uno se descarga en el navegador. El comando usa `packlink.use`.
+
+Compila [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx) desde `packlink/` con `calx build --plugin packlink.calx` o `calx build --target wasm32 packlink.calx`. Instala el binario junto a [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml). Pon zips terminados, o carpetas con un `pack.mcmeta`, en `plugins/packlink/files/`, y escribe sus nombres en `plugins/packlink/config.toml`, por ejemplo `packs = ["blocks.zip", "sounds"]`. Los jugadores descargan desde el propio puerto del juego. Consulta [Paquetes de recursos](../../docs/plugins/resource-packs.md).
+
 ## Demostración para clientes con mods {#modded-client-showcase}
 
 Compila [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) desde `modded_showcase/` con `calx build --plugin modded_showcase.calx` o `calx build --target wasm32 modded_showcase.calx`. Instala el binario junto a [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml). Necesita concesiones de `registries` y `modded_clients`, en `[plugins.modded_showcase]` de `plugins/capabilities.toml`.

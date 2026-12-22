@@ -11,7 +11,7 @@ Host-owned NBT records per player, entity, chunk, world or the global instance, 
 
 ## data_read
 
-Reads a stored record. The host owns the bytes, so they move with their owner across regions and survive reloads. An entity's records don't work yet: every entity key returns `stale_handle`.
+Reads a stored record. The host owns the bytes, so they move with their owner across regions and survive reloads.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

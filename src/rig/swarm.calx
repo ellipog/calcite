@@ -1,13 +1,13 @@
 /// The bot benchmark's players (D154): `BOTS` clients that join a running server over TCP, `RATE`
-/// a second, in offline mode, as a vanilla client would, with compression if the server turns it
-/// on. Each accepts its teleport and its chunks, answers keep-alives and ends a tick every 50 ms.
-/// Once it has every chunk of its view, it walks at a player's walking speed on a heading of its
-/// own, its index times the golden angle, so the players spread out and the server keeps sending
-/// chunks, and every 10 seconds it says something in chat, which everyone is sent. It runs for
-/// `SECONDS`, then prints what happened as one line of JSON, with times in milliseconds since
-/// it started:
+/// a second, as a vanilla client would, with compression if the server turns it on and encryption
+/// if it asks for a key, as one in online mode does. Each accepts its teleport and its chunks,
+/// answers keep-alives and ends a tick every 50 ms. Once it has every chunk of its view, it walks at
+/// a player's walking speed on a heading of its own, its index times the golden angle, so the players
+/// spread out and the server keeps sending chunks, and every 10 seconds it says something in chat,
+/// which everyone is sent. It runs for `SECONDS`, then prints what happened as one line of JSON, with
+/// times in milliseconds since it started:
 ///
-///     calx run --release src/rig/swarm.calx -- PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee[=X,Y,Z]] [--roam=N] [--use-item]
+///     calx run --release src/rig/swarm.calx -- PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee[=X,Y,Z]] [--roam=N] [--use-item] [--held]
 ///
 /// `VIEW` is the server's view distance, which gives the chunks each player should have. It's
 /// the same each run, so runs can be compared, and isn't a test: bench/run.py runs it.
@@ -19,9 +19,14 @@
 /// view of 1024 chunks takes most of an hour to fill. `--wait-for-view` runs on past `SECONDS`
 /// till every bot has its view, for up to `S` seconds more, so a server slow to start on a busy
 /// machine still has its bots join; lockstep runs with it (CAL-1359). `--stop-file` ends the
-/// run early and prints the same JSON report as soon as `PATH` exists (CAL-1948).
+/// run early and prints the same JSON report as soon as `PATH` exists (CAL-1948). `--held` is for
+/// a swarm that's stopped with `SIGSTOP` while others have their turn, as
+/// bench/split_realistic.calx does: its clock stands still meanwhile, so the bots don't say at
+/// once all they'd have said by then, which gets them kicked for spam. It also prints a line as soon
+/// as every bot has its view.
 module rig.swarm
 
+import auth.session.{SessionKeys, iv_pair, x25519_public_der}
 import java.uuid.{Uuid}
 import pack.resources.{KnownPack}
 import protocol.chat.{LastSeenUpdate, ServerboundChat}
@@ -30,15 +35,17 @@ import protocol.common.{ChatVisibility, ClientInformation, ClientboundDisconnect
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
-import protocol.login.{ClientboundLoginFinished, FLAG_COMPRESSION, ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.login.{ClientboundApplyOptions, ClientboundKey, ClientboundLoginFinished, FLAG_COMPRESSION, FLAG_ENCRYPTION, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
 import protocol.play.{ClientboundAddEntity, ServerboundAcceptTeleportation, ServerboundAttack, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerLoaded, ON_GROUND}
 import protocol.play.{ServerboundUseItem}
 import protocol.state.{State, Bound}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import registry.builtin.{builtin_entries, builtin_names}
 import server.chunks.{in_view_count}
+import std.crypto.{X25519Key}
 import std.env.{args}
 import std.fs.{exists}
+import std.io.{flush}
 import std.json.{Json}
 import std.math.{cos, sin}
 import std.net.{Net, Conn, Event}
@@ -52,6 +59,37 @@ const GOLDEN: f64 = 2.399963229728653
 
 const TICK_NS: u64 = 50000000
 const SECOND: u64 = 1000000000
+
+// A loop that took longer than this was stopped, with `--held`. It's a tick at most when it wasn't,
+// and what came to handle.
+const HELD: u64 = 500000000
+
+// Nanoseconds since the swarm started, without those it was held for.
+struct Clock {
+    held: u64 = 0
+    last: u64 = 0
+}
+
+impl Clock {
+    // The time now, `since` after the start.
+    fn at(mut self, since: u64, may_hold: bool) -> u64 {
+        if may_hold and since - self.last > HELD { self.held += since - self.last }
+        self.last = since
+        return since - self.held
+    }
+}
+
+@test
+fn the_clock_stands_still_while_the_swarm_is_held() {
+    var clock = Clock()
+    assert(clock.at(50000000, true) == 50000000)
+    assert(clock.at(100000000, true) == 100000000)
+    assert(clock.at(10100000000, true) == 100000000)
+    assert(clock.at(10150000000, true) == 150000000)
+    var plain = Clock()
+    assert(plain.at(50000000, false) == 50000000)
+    assert(plain.at(10100000000, false) == 10100000000)
+}
 
 fn number(s: String) -> u64 {
     var n: u64 = 0
@@ -142,6 +180,9 @@ struct Bot {
     chats: u64 = 0
     next_chat: u64 = 0
     compression: i32 = -1
+    // The keys and IVs worked out with the server, what arrives' then what's sent's, till the
+    // server turns encryption on.
+    keys: (List<u8>, List<u8>, List<u8>, List<u8>)? = none
 }
 
 impl Bot {
@@ -168,7 +209,23 @@ impl Bot {
             let name = packet_names(self.state, Bound.Clientbound)[id].copy()
             match self.state {
                 State.Login => {
-                    if name == "setup_compression" {
+                    if name == "key" {
+                        let asked = ClientboundKey.read(mut r)!
+                        let own_key = X25519Key.generate()
+                        let keys = SessionKeys.derive(PROTOCOL_VERSION, asked.salt, asked.should_authenticate, false, own_key, "bot{self.index}", asked.server_key, asked.server_id) ?? panic("swarm: the key exchange failed")
+                        let signed = keys.integrity_digest()
+                        let ivs = iv_pair(signed)
+                        self.keys = some((keys.stream_a_to_b.copy(), ivs.server_to_client.copy(), keys.stream_b_to_a.copy(), ivs.client_to_server.copy()))
+                        self.send(net, packet(ServerboundKey { client_key: x25519_public_der(own_key.public_key()), signature: KeySignature { bytes: signed } }, State.Login))
+                    } else if name == "apply_options" {
+                        let asked = ClientboundApplyOptions.read(mut r)!
+                        self.send(net, packet(ServerboundOptionsApplied {}, State.Login))
+                        if (asked.options & FLAG_ENCRYPTION) != 0 {
+                            if let (in_key, in_iv, out_key, out_iv) = self.keys.take() {
+                                self.codec.start_encryption(in_key, in_iv, out_key, out_iv)
+                            }
+                        }
+                    } else if name == "setup_compression" {
                         self.compression = r.varint()!
                     } else if name == "login_finished" {
                         let fin = ClientboundLoginFinished.read(mut r)!
@@ -315,7 +372,7 @@ fn pig_type() -> i32 {
 pub fn main() {
     let given = args()
     if given.len() < 5 {
-        panic("usage: swarm PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee[=X,Y,Z]] [--roam=N] [--use-item]")
+        panic("usage: swarm PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee[=X,Y,Z]] [--roam=N] [--use-item] [--held]")
     }
     let port = u16.wrap(number(given[0]))
     let count = number(given[1])
@@ -329,6 +386,7 @@ pub fn main() {
     var melee_at: (f64, f64, f64, i32)? = none
     var roam = 0u64
     var use_item = false
+    var may_hold = false
     var wait_for_view: u64 = 0
     var stop_file: String? = none
     for i in 5..given.len() {
@@ -349,6 +407,8 @@ pub fn main() {
             roam = number(flag[7..])
         } else if flag == "--use-item" {
             use_item = true
+        } else if flag == "--held" {
+            may_hold = true
         } else if flag.starts_with("--wait-for-view=") {
             wait_for_view = number(flag[16..])
         } else if flag.starts_with("--stop-file=") {
@@ -365,10 +425,11 @@ pub fn main() {
     var bots = List<Bot>()
     var bytes: u64 = 0
     let start = unsafe { Instant.now() }
+    var clock = Clock()
     var next_tick: u64 = 0
     var all_loaded: u64? = none
     loop {
-        let now = unsafe { Instant.now() }.nanos_since(start)
+        let now = clock.at(unsafe { Instant.now() }.nanos_since(start), may_hold)
         // The next player joins once its turn has come.
         while u64(bots.len()) < count and u64(bots.len()) * SECOND / rate <= now {
             let i = u64(bots.len())
@@ -405,7 +466,7 @@ pub fn main() {
                 _ => {},
             }
         }
-        let after = unsafe { Instant.now() }.nanos_since(start)
+        let after = clock.at(unsafe { Instant.now() }.nanos_since(start), may_hold)
         for i in 0..bots.len() {
             bots[i].handle(net, after, view_chunks, desired)
         }
@@ -427,6 +488,10 @@ pub fn main() {
             }
             if loaded {
                 all_loaded = some(after)
+                if may_hold {
+                    println("every bot has its view")
+                    flush()
+                }
             }
         }
         if let path = stop_file {

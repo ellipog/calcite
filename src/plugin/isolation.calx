@@ -29,9 +29,11 @@
 ///   report and `/quarantine` keeps it from loading again (`server.crash.culprit_of`).
 module plugin.isolation
 
-import plugin.abi_v1.{FRAME_DIRECTION_CLOSED, STATUS_BUDGET_EXCEEDED, status_name}
+import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, FRAME_DIRECTION_CLIENTBOUND, FRAME_DIRECTION_CLOSED, STATUS_BUDGET_EXCEEDED, status_name}
 import plugin.capabilities.{Budgets}
 import plugin.host.{Effects, LogLine, NativeDeadline, arm_native_deadline, collect_effects, disarm_native_deadline, reserved_only}
+import protocol.ids.{PROTOCOL_VERSION, packet_names}
+import protocol.state.{Bound, State}
 import server.contain.{panic_exception}
 import server.crash.{CrashReport, ReportKind, file_time, push_plugin_context}
 import std.bytes.{hex}
@@ -47,6 +49,9 @@ import std.time.{Instant, Timestamp}
 /// the Calx runtime's 1024 plugin heap slots so unauthenticated connections
 /// cannot starve worldgen, storage, or plugin loads and reloads.
 pub const MAX_CONNECTION_HEAPS: usize = 256
+/// The ticks after a warning about a connection that got no heap in which more of them are only
+/// counted, a minute (CAL-2607).
+pub const REFUSAL_WINDOW: u64 = 1200
 /// How many ticks of fuel a millisecond of budget is: about what `--plugin` code counts in a
 /// millisecond of loop turns and calls. Clock checks also account for time spent in the host.
 pub const FUEL_PER_MS: i64 = 1000000
@@ -732,6 +737,10 @@ pub struct Guard {
     connections: Map<u64, ConnectionHeap> = Map<u64, ConnectionHeap>()
     /// Process-wide cap enforced for this guard's persistent connection heaps, clamped to `MAX_CONNECTION_HEAPS`.
     pub connection_heap_limit: usize = MAX_CONNECTION_HEAPS
+    // The tick of the last warning about a connection that got no heap, till its window ends, and
+    // how many more there were since.
+    refusal_told: u64? = none
+    refusals: u64 = 0
     heap: Heap? = none
     slots: Slots? = none
     worker_setter: u64 = 0
@@ -786,6 +795,8 @@ pub struct Guard {
     last_clock: Clocked = Clocked()
     /// The clock its calls are timed on.
     call_clock: CallClock = CallClock()
+    /// What the call under way is for, where it's a translator's.
+    pub about: FrameAbout? = none
 }
 
 /// The clock decided nothing of a call: it ran within its budget, or wasn't run.
@@ -825,6 +836,40 @@ pub fn native_heap(bytes: usize) -> Heap? {
     return match isolate(|| Heap.new(bytes)) {
         ok(h) => some(h),
         err(_) => none,
+    }
+}
+
+/// What a translator's call is for, which the line and the report of a fault in it say. What the
+/// plugin logs in such a call goes with it, and the packet can't be told from outside.
+pub struct FrameAbout {
+    /// The call's target, as `frame_target` packs it.
+    pub target: u64
+    /// The length of the packet's body, in bytes.
+    pub len: usize
+    /// The player, or what stands for them before they've logged in.
+    pub player: String
+    /// The client's protocol, whose IDs the packets it sends have till they're translated.
+    pub protocol: i32
+}
+
+impl FrameAbout {
+    fn text(self) -> String {
+        let direction = u32.wrap(self.target >> 8) & 0xFF
+        if direction == FRAME_DIRECTION_CLOSED { return "as {self.player}'s connection closed" }
+        if direction == FRAME_DIRECTION_ACCEPTED { return "as {self.player}'s login was accepted" }
+        let (state, word) = match self.target & 0xFF {
+            0 => (State.Handshake, "handshake"),
+            1 => (State.Status, "status"),
+            2 => (State.Login, "login"),
+            3 => (State.Configuration, "configuration"),
+            _ => (State.Play, "play"),
+        }
+        let sent = direction == FRAME_DIRECTION_CLIENTBOUND
+        let id = usize.wrap(self.target >> 16)
+        let names = packet_names(state, if sent { Bound.Clientbound } else { Bound.Serverbound })
+        let packet = if (sent or self.protocol == PROTOCOL_VERSION) and id < names.len() { "{word}/minecraft:{names[id]}" } else { "{word} packet {id} of protocol {self.protocol}" }
+        let way = if sent { "to" } else { "from" }
+        return "in {packet} {way} {self.player}, {self.len} bytes"
     }
 }
 
@@ -2208,6 +2253,35 @@ impl Guard {
         return if tick.wrapping_sub(since) < window { none } else { self.take_untold() }
     }
 
+    /// The warning to log about a connection that got no heap for `reason` at `tick`, or none in
+    /// the window of an earlier one, as anyone can open connections. `due_refusals` counts those.
+    pub fn refusal_line(mut self, tick: u64, reason: String) -> String? {
+        if self.refusal_told != none {
+            self.refusals += 1
+            return none
+        }
+        self.refusal_told = some(tick)
+        return some(reason.copy())
+    }
+
+    /// The warning about the connections `refusal_line` only counted, or none. They count as told
+    /// from here on.
+    pub fn take_refusals(mut self) -> String? {
+        let more = self.refusals
+        self.refusals = 0
+        if more == 0 { return none }
+        return some("closed {more} more connection{if more == 1 { "" } else { "s" }} that got no connection heap")
+    }
+
+    /// `take_refusals` once a warning's window is over, which starts another if there were any.
+    /// Called each `tick`.
+    pub fn due_refusals(mut self, tick: u64) -> String? {
+        let since = self.refusal_told else return none
+        if tick.wrapping_sub(since) < REFUSAL_WINDOW { return none }
+        self.refusal_told = if self.refusals == 0 { none } else { some(tick) }
+        return self.take_refusals()
+    }
+
     pub fn publish_report(self, fault: mut Fault, pending: own FaultReport?) {
         if let data = pending {
             if fault.held() { return }
@@ -2223,8 +2297,9 @@ impl Guard {
     }
 
     // Counts a fault in `handler`, disables the plugin past its limit, and queues its report.
-    fn fault(mut self, handler: String, kind: FaultKind, message: own String, micros: u64, p: Panic?) -> Fault {
+    fn fault(mut self, handler: String, kind: FaultKind, why: own String, micros: u64, p: Panic?) -> Fault {
         self.faults += 1
+        let message = if let about = self.about { "{why}, {about.text()}" } else { why }
         if kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel {
             self.budget_hits += 1
         }
@@ -2322,6 +2397,33 @@ fn make_test_frame_call(conn: u64, cell: u64, seen: u64, kind: u32, dir: u32, sw
 }
 
 @test
+fn a_translators_fault_names_its_packet() {
+    var g = Guard.new(String("translator"), Budgets {}, 0, 60)!
+    g.defer_report = true
+    let sent = packet_names(State.Play, Bound.Clientbound)
+    var content = 0usize
+    while sent[content] != "container_set_content" { content += 1 }
+    var about = FrameAbout { target: 4u64 | (1u64 << 8) | (u64(content) << 16), len: 214312, player: String("Steve"), protocol: 393 }
+    g.about = some(about.copy())
+    let slow = g.settle(String("net"), Budget.Frame, true, 20, some(0), none, 21000000).fault!
+    assert(slow.message == "21.000000 ms / 20 ms, in play/minecraft:container_set_content to Steve, 214312 bytes", slow.message)
+    // What an older client sends has its own version's IDs, which the server's names aren't for.
+    about.target = 4u64 | (14u64 << 16)
+    about.len = 12
+    assert(about.text() == "in play packet 14 of protocol 393 from Steve, 12 bytes", about.text())
+    about.protocol = PROTOCOL_VERSION
+    let named = packet_names(State.Play, Bound.Serverbound)[14].copy()
+    assert(about.text() == "in play/minecraft:{named} from Steve, 12 bytes", about.text())
+    about.target = 4u64 | (2u64 << 8)
+    assert(about.text() == "as Steve's connection closed", about.text())
+    about.target = 2u64 | (3u64 << 8)
+    assert(about.text() == "as Steve's login was accepted", about.text())
+    g.about = none
+    let other = g.settle(String("net"), Budget.Frame, true, 20, some(0), none, 21000000).fault!
+    assert(other.message == "21.000000 ms / 20 ms", other.message)
+}
+
+@test
 fn a_limit_of_zero_counts_and_never_disables() {
     let second: u64 = 1000000000
     var w = FaultWindow.new(0, 60)
@@ -2387,6 +2489,39 @@ fn unsettled_worker_faults_get_a_few_reports() {
     assert(reports == FAULTS_LOGGED, "{reports} reports")
     account.set_fault_time_for_test(60000000000)
     assert(unsettled_report(account), "the next window has reports of its own")
+}
+
+@test
+fn connection_heaps_given_back_too_often_stay_at_none() {
+    let before = connection_heap_count()
+    unsafe { calcite_connection_heap_release(u64(before) + 3) }
+    assert(connection_heap_count() == 0, "{connection_heap_count()} heaps after more given back than taken")
+    var g = Guard.new(String("translator"), Budgets {}, 5, 60)!
+    assert(g.prepare_connection(1, 1048576, FUEL_PER_MS) == PrepareConnection.Ready)
+    assert(connection_heap_count() == 1)
+    g.disable()
+    assert(connection_heap_count() == 0)
+}
+
+@test
+fn refused_connections_are_warned_of_once_a_window() {
+    var g = Guard.new(String("translator"), Budgets {}, 5, 60)!
+    let why = String("no heap")
+    assert(g.due_refusals(9) == none and g.take_refusals() == none)
+    assert(g.refusal_line(10, why) == some(why.copy()))
+    for _ in 0..3 { assert(g.refusal_line(11, why) == none) }
+    assert(g.due_refusals(9 + REFUSAL_WINDOW) == none)
+    assert(g.due_refusals(10 + REFUSAL_WINDOW) == some(String("closed 3 more connections that got no connection heap")))
+    // That line starts a window of its own.
+    assert(g.refusal_line(11 + REFUSAL_WINDOW, why) == none)
+    assert(g.due_refusals(9 + 2 * REFUSAL_WINDOW) == none)
+    assert(g.due_refusals(10 + 2 * REFUSAL_WINDOW) == some(String("closed 1 more connection that got no connection heap")))
+    // One with nothing to count ends it.
+    assert(g.due_refusals(10 + 3 * REFUSAL_WINDOW) == none)
+    assert(g.refusal_line(11 + 3 * REFUSAL_WINDOW, why) == some(why.copy()))
+    // A guard that goes tells of them before its window is over.
+    assert(g.refusal_line(12 + 3 * REFUSAL_WINDOW, why) == none)
+    assert(g.take_refusals() == some(String("closed 1 more connection that got no connection heap")) and g.take_refusals() == none)
 }
 
 @test

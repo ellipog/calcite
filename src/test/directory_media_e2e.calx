@@ -9,11 +9,13 @@ module test.directory_media_e2e
 // for an ID the uploader doesn't own, one that isn't an image, one too large, and a gallery image
 // with no alt text. A takedown removes the image everywhere and blocks it. A trailer (CAL-2108) goes
 // the same way as WebM, with its metadata voided. A service without a
-// media host has no image routes.
+// media host has no image routes. An image taken down while the WebDAV store is away is gone from
+// the media host at once, and from the WebDAV store when the service next starts (CAL-2113). So is
+// a release (CAL-2758).
 
 import directory.settings.{MediaSettings}
 import std.bytes.{hex}
-import std.fs.{exists, make_dir_all, read, remove_dir_all, temp_dir}
+import std.fs.{exists, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
 import std.hash.{sha256}
 import std.http
 import std.http.{Header}
@@ -23,7 +25,7 @@ import std.thread.{sleep}
 import std.time.{Instant}
 import test.support.directory_uploads.{upload}
 import test.support.directory_web.{ADMIN, DISK_BLOBS, h, header, json_of, refused, send, service_settings, signed_in, started, write_headers}
-import test.support.fake_dav.{Fake, finish, requests, start_with_image_gate}
+import test.support.fake_dav.{Fake, finish, requests, start, start_with_image_gate}
 import test.support.fake_github.{FakeGitHub}
 import test.support.webm_files.{trailer}
 
@@ -49,6 +51,15 @@ fn png(width: usize, height: usize, shade: u8) -> List<u8> {
         for x in 0..width {
             image.set(x, y, Color.rgb(shade, u8.wrap(x), u8.wrap(y)))
         }
+    }
+    return image.encode_png()
+}
+
+// Pixel art 32 by 18, of two colors.
+fn pixel_scene() -> List<u8> {
+    var image = Image.new(32, 18, Kind.Rgb, Color.rgb(30, 60, 200))
+    for x in 3usize..14 {
+        image.set(x, x, Color.rgb(250, 240, 90))
     }
     return image.encode_png()
 }
@@ -250,6 +261,7 @@ fn served(dir: String, tables: String, media_dir: String, remote: mut (Fake, Sen
     let photo = media_in(post_image(port, mine.copy(), "kind=gallery&alt=The%20world%20map", jpeg(640, 360, 4)), 202, "a gallery image")
     let photo_sha = str_at(photo.copy(), "/sha256")
     check(str_at(photo.copy(), "/alt") == "The world map" and str_at(photo.copy(), "/type") == "jpg", "with its alt text: {photo}")
+    check(photo.get(String("pixels")) == some(Json.Null), "no pixel art: {photo}")
     let again = media_in(post_image(port, mine.copy(), "kind=gallery&alt=The%20world%20map", jpeg(640, 360, 4)), 202, "the same image again")
     check(str_at(again, "/url") == str_at(photo.copy(), "/url"), "is the one staged")
 
@@ -354,7 +366,8 @@ fn served(dir: String, tables: String, media_dir: String, remote: mut (Fake, Sen
     // Its owner orders the gallery and removes from it.
     refused(send("PUT", port, String("/api/v1/ids/sample/media"), mine.copy(), String(#"{"gallery":["x"]}"#).to_bytes()), 400, "bad_request", "an order of no image")
     refused(send("PUT", port, String("/api/v1/ids/sample/media"), mine.copy(), "\{\"gallery\":[\"{photo_sha}\"]\}".to_bytes()), 409, "unchanged", "the order it has")
-    let second = media_in(post_image(port, mine.copy(), "kind=gallery&alt=A%20cave", jpeg(640, 360, 160)), 202, "a second gallery image")
+    let second = media_in(post_image(port, mine.copy(), "kind=gallery&alt=A%20cave", pixel_scene()), 202, "a second gallery image")
+    check(second.get(String("pixels")) == some(Json.Int(32)) and second.get(String("width")) == some(Json.Int(1920)), "pixel art, scaled up with its own width kept: {second}")
     let second_sha = str_at(second, "/sha256")
     changed(port, mine.copy(), "PUT", String("/api/v1/ids/sample/media"), "\{\"gallery\":[\"{second_sha}\",\"{photo_sha}\"]\}", "reordered")
     let crop = "/api/v1/ids/sample/media/{photo_sha}"
@@ -364,7 +377,7 @@ fn served(dir: String, tables: String, media_dir: String, remote: mut (Fake, Sen
     check(items(listing(port).get(String("gallery")))[0].get(String("focus")) == some(Json.Int(30)), "the listing's banner crop")
     refused(send("DELETE", port, "/api/v1/ids/sample/media/{second_sha}", theirs.copy(), []), 409, "unchanged", "a removal by another account")
     changed(port, mine.copy(), "DELETE", "/api/v1/ids/sample/media/{second_sha}", String(), "removed")
-    check(not exists("{media_dir}/{second_sha}.jpg"), "a pending image removed was never public")
+    check(not exists("{media_dir}/{second_sha}.png"), "a pending image removed was never public")
 
     changed(port, admin.copy(), "POST", "/api/v1/admin/media/{photo_sha}/takedown", String(#"{"reason":"not theirs to post"}"#), "the gallery image taken down")
     no_stale_media(mport, photo_url, photo_sha.copy(), "the gallery image")
@@ -425,8 +438,58 @@ fn on_remote() {
     println("ok on_remote")
 }
 
+fn taken_down_while_away() {
+    let fake = start("fail-delete", String())
+    let dir = temp_dir()!
+    let gh = FakeGitHub.start("kid-1")
+    let tables = "[blobs]\nbackend = \"remote\"\nurl = \"{fake.base}\"\ncache = \"cache\"\ncache_bytes = 1048576\n"
+    var settings = service_settings(dir.copy(), gh, false, tables)
+    settings.media = some(MediaSettings { listen_host: String("127.0.0.1"), listen_port: 0, public_url: String(MEDIA) })
+    var svc = started(settings.copy())
+    let port = svc.port
+    let (admin_session, admin_form) = signed_in(port, ADMIN)
+    let (me, my_form) = signed_in(port, PUBLISHER)
+    let admin = write_headers(admin_session, admin_form)
+    let mine = write_headers(me, my_form)
+    let release = upload("sample", "1.0.0", "media")
+    let staged = send("POST", port, String("/api/v1/uploads"), mine.copy(), release.copy())
+    check(staged.status == 202, "the release staged: {staged.status}")
+    changed(port, admin.copy(), "POST", "/api/v1/admin/reviews/{digest(release)}", String(#"{"decision":"approve"}"#), "the release approved")
+    let icon = str_at(media_in(post_image(port, mine, "kind=icon", png(320, 320, 1)), 202, "the icon"), "/sha256")
+    changed(port, admin.copy(), "POST", "/api/v1/admin/media/{icon}", String(#"{"id":"sample","decision":"approve"}"#), "the icon approved")
+    let url = "{MEDIA}media/{icon}.png"
+    check(at_media("GET", svc.media_port, url.copy(), []).status == 200, "the icon public")
+
+    let away = "{fake.root}/fail-delete"
+    let file = "{fake.root}/media/{icon}.png"
+    write(away.copy(), [1u8].to_list())!
+    changed(port, admin.copy(), "POST", "/api/v1/admin/media/{icon}/takedown", String(#"{"reason":"not theirs to post"}"#), "taken down while the WebDAV store is away")
+    no_stale_media(svc.media_port, url.copy(), icon.copy(), "the icon")
+    check(listing(port).get(String("icon")) == some(Json.Null) and exists(file.copy()), "off the listing, its file still there")
+    let bundle = "{fake.root}/blobs/{digest(release)}.calcite"
+    changed(port, admin, "POST", "/api/v1/admin/takedown/{digest(release)}", String(#"{"reason":"Malware"}"#), "the release taken down too")
+    refused(send("GET", port, "/blobs/{digest(release)}.calcite", [], []), 404, "not_found", "the release's bytes")
+    check(exists(bundle.copy()), "though they're still there")
+    svc.stop()
+
+    remove_file(away)!
+    svc = started(settings)
+    let began = unsafe { Instant.now() }
+    while (exists(file.copy()) or exists(bundle.copy())) and unsafe { Instant.now() }.nanos_since(began) < 30000000000 {
+        unsafe { sleep(10000000) }
+    }
+    check(not exists(file) and not exists(bundle), "both files go when the service starts")
+    check(at_media("GET", svc.media_port, url, []).status == 404, "and it stays gone")
+    svc.stop()
+    gh.stop()
+    _ = finish(fake)
+    remove_dir_all(dir)!
+    println("ok taken_down_while_away")
+}
+
 pub fn main() {
     on_disk()
     on_remote()
+    taken_down_while_away()
     println("ok")
 }

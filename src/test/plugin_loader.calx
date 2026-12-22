@@ -36,7 +36,7 @@ import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract
 import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_UDP_LISTEN, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
 import plugin.abi_v1.{EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, FN_EVENT_SUBSCRIBE, FN_TRY_BREAK_AS_PLAYER, PRIORITY_NORMAL, PRIORITY_OBSERVE}
-import plugin.abi_v1.{CAP_MANAGEMENT_RPC, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MODERATION, CAP_PROTECT_MINING, CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
+import plugin.abi_v1.{CAP_MANAGEMENT_RPC, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_VISIBILITY_CONTROL, CAP_MODERATION, CAP_PROTECT_MINING, CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import std.bytes.{u64_le}
@@ -52,7 +52,7 @@ import world.chunk.{BlockStates, Chunk}
 import plugin.abi_v1.{CAP_WORLD_WRITE, FN_PLAYER_TELEPORT}
 import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
 import world.modes.{GameType}
-import plugin.host.{Bindings, EFFECT_BYTES, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, MobCall, MobView, NetCall, NetSubject, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, collect_effects, route}
+import plugin.host.{Bindings, EFFECT_BYTES, Fare, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, MobCall, MobView, NetCall, NetSubject, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, collect_effects, route}
 import plugin.text.{component_bytes}
 import chat.component.{Component}
 import plugin.net_hooks.{CLIENTBOUND_PLAY_PACKETS, Declarations, MAX_PAYLOAD, packet_bytes}
@@ -204,7 +204,7 @@ fn capabilities() {
     check(capability_bit(String("events")) == some(CAP_EVENTS) and capability_bit(String("commands")) == some(CAP_COMMANDS), "the first capability bits")
     check(capability_bit(String("files")) == some(CAP_FILES) and capability_bit(String("registries")) == some(CAP_REGISTRIES), "the middle capability bits")
     check(capability_bit(String("console")) == some(CAP_CONSOLE) and capability_bit(String("net_http")) == some(CAP_NET_HTTP), "the operator's capability bits")
-    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 27, "the session and management RPC capability bits")
+    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 29, "the session and management RPC capability bits")
     check(capability_bit(String("moderation")) == some(CAP_MODERATION), "the moderation capability bit")
     let policy = Policy.parse("[plugins.staff]\ngrant = [\"session_op\", \"management_rpc\"]", ["trusted"], Budgets {}, true)!
     check(policy.decide("trusted", ["session_op"]).granted == 0, "even trusted plugins must opt in")
@@ -229,6 +229,16 @@ fn capabilities() {
     check(reach.decide("far", asked_reach).granted == extended, "reach grants no mining authority")
     check(reach.decide("both", ["mine_as_player"]).granted == normal, "a plugin must request extended reach")
     check(reach.decide("both", asked_reach).granted == (normal | extended), "both operator grants enable origin reach")
+    check(capability_bit(String("visibility_control")) == some(CAP_VISIBILITY_CONTROL), "the visibility control bit")
+    let controls = Policy.parse("[plugins.allow]\ngrant = [\"visibility_control\"]\n[plugins.block]\ngrant = [\"visibility_control\"]\ndeny = [\"visibility_control\"]", ["trusted", "block"], Budgets {}, true)!
+    check(controls.decide("trusted", ["visibility_control"]).granted == 0, "trust does not grant visibility control")
+    check(controls.decide("block", ["visibility_control"]).granted == 0, "a deny overrides the grant")
+    check(controls.decide("allow", ["mining_observer", "visibility_control"]).granted == 1u64 << u64(CAP_VISIBILITY_CONTROL), "a controller cannot read mining histories")
+    check(capability_bit(String("mining_observer")) == some(CAP_MINING_OBSERVER), "the mining observation capability bit")
+    let observe = Policy.parse("[plugins.allow]\ngrant = [\"mining_observer\"]\n[plugins.block]\ngrant = [\"mining_observer\"]\ndeny = [\"mining_observer\"]", ["trusted", "block"], Budgets {}, true)!
+    check(observe.decide("trusted", ["mining_observer"]).granted == 0, "trust alone cannot enable observations")
+    check(observe.decide("block", ["mining_observer"]).granted == 0, "observation denial takes priority")
+    check(observe.decide("allow", ["mining_observer", "mine_as_player"]).granted == 1u64 << u64(CAP_MINING_OBSERVER), "observation grants no mining authority")
     check(capability_bit(String("action_audit")) == some(CAP_ACTION_AUDIT), "the action audit capability bit")
     let audit = Policy.parse("[plugins.allow]\ngrant = [\"action_audit\"]\n[plugins.block]\ngrant = [\"action_audit\"]\ndeny = [\"action_audit\"]", ["trusted", "block"], Budgets {}, true)!
     check(audit.decide("trusted", ["action_audit"]).granted == 0, "even a trusted plugin needs an audit grant")
@@ -1278,7 +1288,7 @@ fn player_teleports() {
     let priced_state = h.attach(bindings, 7)
     let priced = h.begin(SCOPE_REGION, false, [])
     check(host.player_teleport_cost(priced, steve, spawn, 2) == STATUS_OK and host.player_teleport_cost(priced, steve, far, 2) == STATUS_OK, "paid moves accepted")
-    check(collect_effects(priced_state, true).players == [PlayerChange.TeleportCost(player, spawn, 7, 2), PlayerChange.HandoffCost(player, far, 7, 2)], "paid teleports capture reload epoch at enqueue time")
+    check(collect_effects(priced_state, true).players == [PlayerChange.TeleportCost(player, spawn, 7, Fare.Levels(2)), PlayerChange.HandoffCost(player, far, 7, Fare.Levels(2))], "paid teleports capture reload epoch at enqueue time")
     h.end()
 }
 

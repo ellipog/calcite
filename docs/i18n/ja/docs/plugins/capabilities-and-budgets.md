@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 デフォルト（`require-trusted-plugins=false`）では、`plugin.toml` に記載された既知の権限は `plugins/capabilities.toml` の `deny` に含まれない限り付与されます。基本 9 権限以外の昇格権限が自動で付与された場合、Calcite は起動時のログにそれらを記録します。
 
-厳格モードにするには `calcite.properties` で `require-trusted-plugins=true` を設定します。厳格モードでは 26 個の権限のうち 9 個が要求で付与され、残り 17 個は `plugins/capabilities.toml` で管理者が付与する必要があります。`deny` で権限を取り消せます。
+厳格モードにするには `calcite.properties` で `require-trusted-plugins=true` を設定します。厳格モードでは 28 個の権限のうち 9 個が要求で付与され、残り 19 個は `plugins/capabilities.toml` で管理者が付与する必要があります。`deny` で権限を取り消せます。
 
 ```toml
 [plugins.notes]
@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 6 つは引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。
+厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 8 つは引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。
 
 付与されない権限を要求したプラグインも読み込まれます。付与されなかった権限はコンソールに表示され、`has_capability` はそれに対して false を返し、それを必要とする関数はどれも `missing_capability` を返します。新しいバージョンに別の権限が付与されることになる[リロード](reloading.md)は拒否されるので、その変更には再起動が必要です。
 
@@ -46,7 +46,7 @@ deny = ["files"]
 
 あるティックでプラグインの呼び出しがティック予算を使い切ると、そのティックの以降の呼び出しは障害にならずに飛ばされます。メッセージと 1 回だけ実行されるタスクは失われず、[次のティックまで待ちます](tasks-and-messages.md#messages)。
 
-サーバーのティック期限はプラグインの予算とは別です。プラグインが予算を使い切る前に期限で呼び出しが中断された場合、ホストはその呼び出しの保留中の変更を破棄します。この中断は障害に数えられず、プラグインも無効になりません。リプレイでは記録された位置で呼び出しを中断します。
+サーバーのティック期限はプラグインの予算とは別です。コンソールや RCON から与えられたコマンドには適用されず、遅れたティックでも実行されます。プラグインが予算を使い切る前に期限で呼び出しが中断された場合、ホストはその呼び出しの保留中の変更を破棄します。この中断は障害に数えられず、プラグインも無効になりません。リプレイでは記録された位置で呼び出しを中断します。
 
 サーバー管理者は既定値を `calcite.properties` の `plugin-tick-budget-ms` (1〜1000) と `plugin-worldgen-budget-ms` (1〜60000) で設定し、プラグインごとの値を `plugins/capabilities.toml` で設定します。こちらでは `tick-budget-ms` は 60000 まで、`worldgen-budget-ms` は 600000 まで設定できます。
 
@@ -84,6 +84,8 @@ heap-mb = 512
 - `on_call` が負のステータスを返した場合。ただし、サービスの呼び出しと、ほかのプラグインのイベントのハンドラーは除きます。これらのステータスは呼び出し元に返ります。
 
 負のステータス以外の障害では、`crash-reports/plugin-<時刻>-<id>.txt` がバニラのクラッシュレポートと同じ形式で書き出されます。パニック、トラップ、予算超過で止められた呼び出しの後、WebAssembly プラグインのインスタンスはプラグインがリロードされるまで以降の呼び出しをすべて拒否し、それらは障害になります。ただしワールド生成の段階には新しいインスタンスが使われます。ネイティブプラグインの次の呼び出しは通常どおり実行されます。
+
+プロトコル変換プラグインがフレームの処理中に障害を起こすと、ログの行とレポートには、処理していた内容も示されます。パケット、プレイヤー、パケット本体のサイズで、たとえば `in play/minecraft:container_set_content to Steve, 214312 bytes` のようになります。古いクライアントからのパケットは、そのクライアントのプロトコルでの番号で示されます。
 
 `plugin-fault-window-seconds` (既定 60) 以内に障害が `plugin-fault-limit` 回 (既定 5) 起きると、プラグインは無効化されます。以降は呼び出されず、ヒープは解放され、ターミナル、ログ、チャットの OP に通知されます。`/plugin reload` は実行中のプラグインしか受け付けないので、サーバーが再起動するまで無効化されたままです。ワールド生成が進行中のプラグインは、それが片付いてから無効化されます。
 

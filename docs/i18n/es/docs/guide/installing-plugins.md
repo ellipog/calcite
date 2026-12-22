@@ -7,7 +7,7 @@ description: Buscar, instalar, actualizar, eliminar y revertir plugins con /plug
 
 `/plugin` instala plugins de la [tienda de plugins](https://calcitemc.com/plugins) y los mantiene al día. Solo pueden usarlo los dueños del servidor (nivel de permisos 4) y la consola. Si `/plugin list` es un comando desconocido en tu servidor, ejecuta antes `/update`.
 
-## Comandos
+## Comandos {#commands}
 
 | Comando | Qué hace |
 | --- | --- |
@@ -26,7 +26,7 @@ En el chat, el nombre de un plugin de la tienda abre su página, y los botones q
 
 Desde RCON, las respuestas van al registro del servidor. RCON solo puede instalar, actualizar, quitar o revertir plugins con `restart-into-from-rcon=true`.
 
-## Qué necesita un reinicio
+## Qué necesita un reinicio {#what-needs-a-restart}
 
 | Cambio | Cuándo surte efecto |
 | --- | --- |
@@ -37,15 +37,15 @@ Desde RCON, las respuestas van al registro del servidor. RCON solo puede instala
 
 Solo una reversión reinicia el servidor por sí misma. Para lo demás, usa `/restart` cuando te venga bien. En Linux y macOS los jugadores siguen conectados.
 
-## Antes de instalar
+## Antes de instalar {#before-you-install}
 
-- **Los otros plugins que necesita** se instalan con él y se nombran antes. Si la tienda no tiene una versión de alguno que sirva para tu servidor, no se instala nada.
+- **Los otros plugins que necesita** se instalan con él, en versiones compatibles entre sí, y se nombran antes. Si no hay versiones que sirvan para tu servidor y sean compatibles entre sí, no se instala nada.
 - **Lo que pide** se indica antes de colocar el archivo. En una actualización solo se nombra lo que tu versión no pedía.
 - **Con `require-trusted-plugins=true`**, el servidor avisa si el plugin no cargará hasta que lo añadas a `trusted-plugins`, o de qué capacidades tienes que concederle. Consulta [Plugins](configuration.md#plugins).
 
 Todo viene de la tienda oficial. El servidor comprueba la firma de la tienda y el SHA-256 del archivo antes de colocar un plugin, y no se puede omitir. Si has configurado un [directorio de plugins](configuration.md#the-plugin-directory) propio, `/plugin` no instala desde él. Usa `/update --plugins`.
 
-## Eliminar un plugin
+## Eliminar un plugin {#removing-a-plugin}
 
 Un plugin que otro necesita no se puede eliminar antes que ese otro.
 
@@ -53,7 +53,7 @@ Un plugin que otro necesita no se puede eliminar antes que ese otro.
 
 `/plugin` elimina archivos `.calcite`. Si el plugin es una carpeta, un enlace o una biblioteca suelta, elimínalo tú.
 
-## Copias de seguridad y reversión
+## Copias de seguridad y reversión {#backups-and-rollback}
 
 Antes de cada instalación, actualización y eliminación, el servidor copia `plugins/` y `plugins-data/` a una carpeta nueva en `backups/` y te dice dónde está. Si eso falla, no cambia nada.
 
@@ -63,6 +63,6 @@ Si un plugin no carga tras un reinicio, el servidor arranca sin él y el registr
 
 El servidor no borra las copias antiguas.
 
-## Actualizar Calcite y los plugins a la vez
+## Actualizar Calcite y los plugins a la vez {#updating-calcite-and-plugins-together}
 
 `/update --plugins` actualiza Calcite y todos los plugins. Si hay una compilación nueva de Calcite, el servidor se reinicia con ella. Si solo hay actualizaciones de plugins, funciona como `/plugin update all` y no reinicia. Las actualizaciones automáticas nunca tocan los plugins.

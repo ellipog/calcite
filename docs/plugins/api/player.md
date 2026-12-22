@@ -953,3 +953,206 @@ int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64
 | `rows` | `bytes` | NBT compound of up to eight minecraft effect IDs to Int amplifiers (0 to 255). Empty clears. Supports speed, haste, strength, jump_boost, resistance, fire_resistance, water_breathing, night_vision, slow_falling and dolphins_grace. |
 
 Returns 0 on success.
+
+## player_mining_views
+
+Read up to 32 recent mining observations for one online player in this region. Packet evidence describes a queued presentation, without confirming receipt, vision or intent. Unsupported or missing observations remain unknown.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 253 | 1.9 | region, live | `mining_observer` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The live player in this region. |
+| `after` | `i64` | Read after this sequence number. Start at zero. Negative values are invalid. |
+
+Result: `bytes`. An unnamed NBT compound with the session, world, cursor, gap flag and ordered entries. The events guide describes the fields.
+
+## mining_visibility_settings
+
+Read the active ore visibility settings without revealing world seeds or decoy keys.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 254 | 1.9 | global, region, live | `mining_observer` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An unnamed NBT compound of settings.
+
+## mining_visibility_stats
+
+Read aggregate ore visibility counters, without player identities or positions.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 255 | 1.9 | global, region, live | `mining_observer` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An unnamed NBT compound of counters.
+
+## player_visibility_profile
+
+Read the current visibility lease and supported restrictions for one player in this region.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 256 | 1.9 | region, live | `visibility_control` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The current player session. |
+
+Result: `bytes`. Unnamed NBT with world, revision, profile, remaining ticks, ray and decoy settings and strict-ray availability.
+
+## player_set_visibility_profile
+
+Queue a temporary stricter profile using the revision returned by player_visibility_profile. Only the owning plugin can renew or clear its lease. The operator's world settings remain the minimum. Read back the next frame to confirm.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 257 | 1.9 | region, live | `visibility_control` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The current player session. |
+| `revision` | `i64` | The profile revision in the current world. A mismatch returns conflict. |
+| `profile` | [`enum:VisibilityProfile`](types.md#visibilityprofile) | `ordinary` clears your lease. A value this server doesn't have returns `bad_argument`, and `strict_rays` without `hide-ores-raycast` returns `unsupported`. |
+| `ticks` | `i32` | Lease duration from 1 through 1200 server ticks, or zero when clearing. |
+
+Returns 0 on success.
+
+## player_set_time
+
+Shows one player their own time of day, on the default clock of whichever world they're in, after a successful call. Nothing changes for the server or anyone else. It lasts until it's set again, they leave, the server restarts or the plugin stops or reloads. Where two plugins set it, the last one counts.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 265 | 1.11 | region, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `mode` | `i32` | 0 for the world's time, 1 to hold it at `ticks`, or 2 for `ticks` ahead of the world's. |
+| `ticks` | `i32` | Clock ticks, 24,000 to a day, below zero only in mode 2. Ignored in mode 0. |
+
+Returns 0 on success.
+
+## player_set_weather
+
+Shows one player their own weather, in worlds that have weather, after a successful call. Nothing changes for the server or anyone else, and lightning still strikes where it does. It lasts as long as `player_set_time` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 266 | 1.11 | region, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `weather` | `i32` | 0 clear, 1 rain, 2 thunder, or -1 for the world's. |
+
+Returns 0 on success.
+
+## player_teleport_cost_points
+
+`player_teleport_cost` with a price in experience points, which are worth the same at every level. The player can spend the points up to their level and those in their bar, not the stored total. The points are taken only when the move succeeds. Zero uses `player_teleport`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 270 | 1.15 | region, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_teleport_cost_points(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t points);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `to` | [`layout:Location`](types.md#location) | Where to. |
+| `points` | `i32` | Points to charge. A negative cost returns `bad_argument`. |
+
+Returns 0 on success.
+
+## player_give_levels
+
+Gives a living player in this region whole levels after a successful call, as `/xp add <player> <levels> levels` does. The bar keeps how full it is.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 271 | 1.15 | region, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_give_levels(uint64_t ctx, uint64_t player, int32_t levels);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `levels` | `i32` | Levels to add. A negative amount takes levels away. Taking more than they have leaves level 0 and an empty bar. |
+
+Returns 0 on success.
+
+## player_set_experience
+
+Replaces a living player's level, bar and stored total after a successful call and sends them to the client. What `player_experience` read earlier puts that experience back exactly. Plays no level-up sound.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 272 | 1.15 | region, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_experience(uint64_t ctx, uint64_t player, const uint8_t* experience_ptr, size_t experience_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `experience` | [`layout:ExperienceStatus`](types.md#experiencestatus) | Level from 0 through 238609311, progress from 0 up to but not including 1, and a total of at least 0. |
+
+Returns 0 on success.
+
+## player_show_experience
+
+Shows a player another level and bar, such as a countdown, without changing their experience. It stays until their real experience is next sent, as when it changes or they respawn. Show what `player_experience` reads to put it back.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 273 | 1.15 | region, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t level, float progress);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `level` | `i32` | The level shown, at least 0. 0 shows no number. |
+| `progress` | `f32` | How full the bar is shown, from 0 through 1. |
+
+Returns 0 on success.

@@ -412,7 +412,7 @@ En mob døde.
 
 ## entity_heal
 
-En levende entitet er i ferd med å få tilbake helse. Serveren utløser ikke denne hendelsen ennå.
+En spiller er i ferd med å få tilbake helse. Andre entiteter utløser den ikke ennå.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -421,8 +421,8 @@ En levende entitet er i ferd med å få tilbake helse. Serveren utløser ikke de
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
-| `amount` | `f32` | ja | Helsepoeng. |
-| `reason` | `str` | nei | Årsaken, for eksempel `regen`, `eating` eller `magic`. |
+| `amount` | `f32` | ja | Helsepoeng, endelig og minst 0. |
+| `reason` | `str` | nei | Årsaken: `eating`, `peaceful`, `regen`, `magic` eller `wither`. |
 
 ## effect_apply
 
@@ -465,7 +465,7 @@ Et prosjektil traff en entitet eller blokk. Avbryter du, fortsetter det gjennom.
 
 ## explosion
 
-En eksplosjon skal ødelegge blokker og skade entiteter. Serveren utløser ikke denne hendelsen ennå.
+En eksplosjon skal ødelegge blokker og skade entiteter. Avbrytes den, stoppes alt, også lyden. En håndterer kan ta blokker ut av `blocks`; de den legger til, ignoreres. Endres `power`, regnes blokkene ut på nytt, og `blocks` ignoreres. `world_guards_set` holder eksplosjoner unna et sted uten et kall.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -478,6 +478,9 @@ En eksplosjon skal ødelegge blokker og skade entiteter. Serveren utløser ikke 
 | `power` | `f32` | ja | Styrken. |
 | `blocks` | `list:block_pos` | ja | Blokkene som ødelegges. |
 | `entities` | [`list:handle:entity`](README.md#handles) | nei | Entitetene som treffes. |
+| `cause` | `i32` | nei | Hva slags eksplosjon det er, med årsaksnumrene til `world_guards_set`: 4 for TNT, 5 for creeper, 6 for ildkule, 7 for wither og 8 for alle andre. Sendes av verter fra 1.11. Valgfritt. |
+| `source` | `str` | nei | Typen til entiteten som eksploderte, for eksempel `minecraft:tnt`, eller tom uten noen, som med en seng. Sendes av verter fra 1.11. Valgfritt. |
+| `actor` | `nbt` | nei | Den som utløste den, som et compound med `uuid` i fire heltall, når serveren vet det. Sendes av verter fra 1.11. Valgfritt. |
 
 ## entity_target
 
@@ -494,7 +497,7 @@ En mob velger et nytt mål. Serveren utløser ikke denne hendelsen ennå.
 
 ## portal_use
 
-En entitet er på vei gjennom en portal. Serveren utløser ikke denne hendelsen ennå.
+En spiller er på vei gjennom en portal, før utgangen bygges. Andre entiteter utløser den ikke ennå.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -504,7 +507,7 @@ En entitet er på vei gjennom en portal. Serveren utløser ikke denne hendelsen 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
-| `to` | [`handle:world`](README.md#handles) | ja | Verdenen den skal til. |
+| `to` | [`handle:world`](README.md#handles) | nei | Verdenen spilleren skal til. |
 
 ## chunk_load
 
@@ -1098,3 +1101,119 @@ Spillerens endelige utstyr ved synkronisering av plugins. Første observasjon, r
 | `before` | `nbt` | nei | Forrige utstyr per plass eller en tom sammensatt tagg ved nytt øyeblikksbilde. |
 | `after` | `nbt` | nei | Gjeldende stabler etter plass (mainhand, offhand, feet, legs, chest, head, body, saddle). |
 | `unavailable` | `bool` | nei | Sann når utstyret ikke får plass i hendelsen. Begge taggene er tomme. Forkast tidligere bonuser og vent på et nytt øyeblikksbilde. Valgfritt. |
+
+## player_action
+
+Fullført spillerhandling som ikke kan avbrytes. Valgfrie felt gjelder bare denne handlingen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 73 | 1.10 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som handlet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen der handlingen skjedde. |
+| `action` | `str` | nei | Handlingsnøkkel. Se hendelsesveiledningen. |
+| `tick` | `i64` | nei | Servertikk for handlingen. |
+| `x` | `f64` | nei | Spillerens x-koordinat. |
+| `y` | `f64` | nei | Spillerens y-koordinat. |
+| `z` | `f64` | nei | Spillerens z-koordinat. |
+| `target` | `i32` | nei | Midlertidig ID for enheten i denne verdenen, ikke en varig referanse. Valgfritt. |
+| `item` | `str` | nei | Registernøkkel for gjenstanden. Valgfritt. |
+| `weapon` | `str` | nei | Registernøkkelen til buen eller armbrøsten som skjøt prosjektilet, hvis kjent. Valgfritt. |
+| `slot` | `str` | nei | Utstyrsplassen til den reparerte gjenstanden. Valgfritt. |
+| `amount` | `i32` | nei | Antall gjenopprettede holdbarhetspoeng. Valgfritt. |
+| `block` | `block_pos` | nei | Målblokken, hvis handlingen har en. Valgfritt. |
+
+## block_placed
+
+Hovedblokken er plassert og oppdatert. Bruk block_place for å avbryte før plassering.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 74 | 1.10 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som handlet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen der handlingen skjedde. |
+| `pos` | `block_pos` | nei | Hovedblokkens posisjon. |
+| `state` | `u32` | nei | Tilstands-ID etter plassering. |
+| `against` | `block_pos` | nei | Blokken spilleren klikket på. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som ble brukt. |
+| `item` | `str` | nei | Registernøkkelen til den opprinnelige gjenstanden. |
+| `tick` | `i64` | nei | Servertikk for handlingen. |
+
+## piston_committed
+
+Stempelet har startet bevegelsen. Kontroller sluttilstanden før en innretning aktiveres.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 75 | 1.10 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen der handlingen skjedde. |
+| `pos` | `block_pos` | nei | Stemplets posisjon. |
+| `extending` | `bool` | nei | Om stempelet går ut. |
+| `blocks` | `list:block_pos` | nei | Startposisjoner i flytterekkefølge. |
+| `destinations` | `list:block_pos` | nei | Målposisjon for hver startposisjon. |
+| `states` | `nbt` | nei | Heltallstabell med opprinnelige tilstands-ID-er i samme rekkefølge. |
+| `destroyed` | `list:block_pos` | nei | Posisjoner som ble ødelagt. |
+
+## player_attack_entity
+
+En spiller er i ferd med å slå en entitet innen rekkevidde med egen hånd: en mob, en annen spiller, en ramme, et maleri, et rustningsstativ, et fartøy eller noe annet som kan slås. Et sveip og et stikk spør én gang for hver entitet de treffer. Avbrytes det, blir entiteten som den er, uten skade, tilbakeslag eller ild. Prosjektiler spør ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 76 | 1.11 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |
+
+## player_boxes_changed
+
+En spiller er i andre merkede bokser fra denne pluginens egen `world_guards_set` enn for en tick siden: de gikk, red, ble teleportert, byttet verden eller ble med, eller boksene selv ble endret. Bare pluginen som eier boksene, får vite det, høyst én gang per tick og etter flyttingen. At en spiller som forlater serveren går ut av bokser, fortelles ikke; det gjør `player_quit`. For å holde dem inne eller ute avviser du 45 eller 46 i boksen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 77 | 1.11 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen de er i nå, der boksene de gikk inn i er. |
+| `change` | `nbt` | nei | En compound med to heltallsmatriser av merker: `entered` og `left`. Boksene i `left` kan være i verdenen de var i før. |
+
+## player_experience_gain
+
+En spiller er i ferd med å få erfaring fra en kule eller fra en blokk høstet med `instant_xp`, etter at Reparasjon har tatt sin del. Avbrytes den, får spilleren ingenting, men kulen brukes opp likevel. Kommandoer, fremskritt og pluginer utløser den ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 78 | 1.15 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `amount` | `i32` | ja | Erfaringspoeng, minst 0. |
+| `reason` | `str` | nei | Hvor de kommer fra: `orb` eller `mining`. |
+
+## player_level_change
+
+Nivået til en spiller er ikke lenger det pluginene sist kjente til, uansett årsak: erfaring, fortrylling, en ambolt, en kommando, en plugin eller gjenoppstandelse uten det. Leveres ved neste plugin-barriere, med endringer i mellomtiden slått sammen til én. Å bli med på serveren utløser den ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 79 | 1.15 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `old_level` | `i32` | nei | Det forrige nivået. |
+| `new_level` | `i32` | nei | Nivået nå. |

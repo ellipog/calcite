@@ -149,7 +149,7 @@ Hva en lagret post tilhører og følger med (D36).
 | --- | --- | --- |
 | `global` | 0 | Pluginens globale instans. Nøkkelen er 0. |
 | `player` | 1 | En spiller, angitt med spillerhandle og lagret etter UUID. |
-| `entity` | 2 | En entitet, angitt med entitetshandle. Støttes ikke ennå. Alle nøkler gir `stale_handle`. |
+| `entity` | 2 | En entitet, angitt med entitetshandle og lagret etter UUID. Entiteten til en spiller er spilleren. De varige postene fjernes når entiteten drepes, despawner eller forkastes, og blir værende når den lastes ut. |
 | `chunk` | 3 | En chunk, angitt med chunkhandle. Posten følger chunken når regioner deles eller slås sammen. |
 | `world` | 4 | En verden, angitt med verdenshandle. |
 
@@ -160,7 +160,7 @@ Hvor lenge en lagret post beholdes.
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
 | `saved` | 0 | Lagres ved siden av verdenen ved automatisk lagring og avslutning, og i rescue-journalen. |
-| `session` | 1 | Beholdes i minnet til spilleren forlater serveren, verdenen forsvinner eller serveren stopper. Følger med ved hot restart. Poster for en chunk blir værende etter at den er lastet ut. |
+| `session` | 1 | Beholdes i minnet til spilleren forlater serveren, entiteten er borte eller lastes ut, chunken eller verdenen lastes ut eller serveren stopper. Følger med ved hot restart. |
 
 ### TaskOwner
 
@@ -170,8 +170,8 @@ Hva en planlagt oppgave følger. Den kjører i regionen der eieren er når oppga
 | --- | --- | --- |
 | `global` | 0 | Den globale instansen. Nøkkelen er 0. |
 | `player` | 1 | En spiller. Oppgaven fjernes når spilleren logger ut. |
-| `entity` | 2 | En entitet. Støttes ikke ennå. Alle nøkler gir `stale_handle`. |
-| `chunk` | 3 | En chunk. En kjøring som kommer mens chunken ikke er helt lastet inn, hoppes over. |
+| `entity` | 2 | En entitet. Oppgaven fjernes når entiteten er borte eller lastes ut. Entiteten til en spiller er spilleren. |
+| `chunk` | 3 | En chunk. Oppgaven fjernes når chunken lastes ut. En kjøring som kommer mens chunken ikke er helt lastet inn, hoppes over. |
 
 ### MessageTarget
 
@@ -181,8 +181,8 @@ Hvor en melding sendes. Meldinger leveres ved barrieren etter stigende avsender-
 | --- | --- | --- |
 | `global` | 0 | Pluginens globale instans. Nøkkelen er 0. |
 | `player` | 1 | Regionen der spilleren er. |
-| `entity` | 2 | Regionen der entiteten er. Støttes ikke ennå. Alle nøkler gir `stale_handle`. |
-| `chunk` | 3 | Regionen der chunken er. Leveres ikke ennå. Meldingen godtas, men kommer aldri fram. |
+| `entity` | 2 | Regionen der entiteten er. Meldingen forkastes hvis entiteten er borte eller lastet ut innen da. |
+| `chunk` | 3 | Regionen der chunken er. Meldingen forkastes hvis chunken ikke er lastet inn innen da, med mindre flaggene ber om å laste den inn. |
 
 ### ProviderMode
 
@@ -230,6 +230,17 @@ Hva en asynkron filoperasjon gjør i pluginens egen mappe.
 | `append` | 2 | Legger til innhold på slutten av filen. |
 | `delete` | 3 | Fjerner filen. |
 | `list` | 4 | Lister navnene i en mappe, ett per linje. |
+
+### PackSource
+
+Hva `resource_pack_publish` lager pakken av.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `file` | 0 | En ferdig zip under `plugins/<id>/files/`, som serveres akkurat som den er. |
+| `folder` | 1 | En mappe under `plugins/<id>/files/`, som Calcite zipper. Navn som starter med punktum, tas ikke med. |
+| `zip` | 2 | Bytene til en ferdig zip, som serveres akkurat som de er. |
+| `entries` | 3 | Filer Calcite zipper: en NBT-compound uten navn fra hver sti i pakken, som `assets/minecraft/lang/en_us.json`, til innholdet som en bytetabell. |
 
 ### SocketKind
 
@@ -552,6 +563,15 @@ Hva som skjedde med en virtuell meny som følges.
 | `click` | 1 | Den gjeldende menyen mottok et klikk som ikke ble avbrutt. |
 | `closed` | 2 | Visningen ble lukket og er ikke lenger gyldig. |
 | `rejected` | 3 | Den forespurte menyen ble ikke åpnet. |
+
+### VisibilityProfile
+
+Hvor mye `hide-ores-raycast` viser én spiller, for `player_set_visibility_profile`. En profil viser alltid mindre enn operatørens innstillinger, aldri mer. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `ordinary` | 0 | Operatørens innstillinger. |
+| `strict_rays` | 1 | Linjene trekkes fra der øynene til spilleren er, ikke fra der de snart vil være. |
 
 ## Minneoppsett {#layouts}
 

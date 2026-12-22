@@ -11,7 +11,7 @@ Meddelanden mellan en plugins instanser och till andra pluginer, levererade vid 
 
 ## message_send
 
-Skickar ett meddelande till en av pluginens egna instanser, levererat vid barriären. Från ett nätanrop går det ut när anropet returnerar utan fel, så att en payload-hanterare kan lämna arbete till regionen som håller dess spelare.
+Skickar ett meddelande till en av pluginens egna instanser, levererat vid barriären. Att anropet lyckas betyder att meddelandet godtogs, inte att det kom fram: målet kan fortfarande försvinna innan dess. Från ett nätanrop går det ut när anropet returnerar utan fel, så att en payload-hanterare kan lämna arbete till regionen som håller dess spelare.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -27,7 +27,7 @@ int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uin
 | `key` | `u64` | Målets handtag, eller 0 för den globala instansen. |
 | `channel` | `u32` | Kanalen som mottagarens `on_call` får. |
 | `payload` | `bytes` | Payloaden, kodad av pluginen. |
-| `flags` | `u32` | Bitar: 1 behåll det åt en spelare som inte är inloggad tills spelaren ansluter, 2 läs in målets chunk om den inte är inläst. |
+| `flags` | `u32` | Bitar: 1 behåll det åt en spelare som inte är inloggad tills spelaren ansluter, 2 behåll det åt en chunk som inte är inläst och läs in chunken. |
 
 Returnerar 0 vid framgång.
 

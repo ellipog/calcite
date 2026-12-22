@@ -62,6 +62,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `dimension_type` | ディメンションの種類の ID。`minecraft:overworld` など。 |
 | `generator` | ノイズ設定の ID。`minecraft:overworld` など。 |
 | `seed` | Long。 |
+| `like` | API 1.11 以降。上の3つの代わりに、読み込み済みのワールドの名前を指定します。新しいワールドは、シード値をプラグインに知らせずに、そのワールドと同じように生成されます。 |
 | `storage` | 任意。既定値の `anvil`、またはプラグインの[ストレージの取得](../../../../../docs/plugins/STORAGE.md)の名前。 |
 | `source` | 任意。`anvil` でのみ使えます。ワールドがまだないときにコピーするテンプレートの名前。 |
 
@@ -224,8 +225,8 @@ API 1.5 で `world_restore(world, plan)` が加わりました。壊されたチ
 
 プランは次のティックの開始時に実行されます。1 ティックに最大 16 個を作られた順に実行し、待機できるのは、そのティックに実行されるものとまだ届いていない結果も含めて、すべてのプラグインを合わせて最大 256 個です。そのときサーバーは各項目をワールドと比べます。
 
-- チャンクが完全に読み込まれていない（`unloaded`）、ステートやブロックエンティティがプランの想定と違う（`changed`）、または `entity` を持つのにその `state` にデータを受け取るブロックエンティティがない（`no_block_entity`）ブロックは競合します。
-- その UUID のドロップアイテムがそのワールドにない（`missing`）、またはスタックが `expect` でない（`changed`）アイテムは競合します。ほかのアイテムと結合した、ホッパーに入った、デスポーンしたアイテムは見つからない扱いです。
+- チャンクが完全に読み込まれていない（`unloaded`）、ステートやブロックエンティティがプランの想定と違う（`changed`）、`entity` を持つのにその `state` にデータを受け取るブロックエンティティがない（`no_block_entity`）、またはほかのプラグインの範囲が拒否する（`guarded`）ブロックは競合します。
+- その UUID のドロップアイテムがそのワールドにない（`missing`）、スタックが `expect` でない（`changed`）、またはほかのプラグインの範囲が拒否する（`guarded`）アイテムは競合します。ほかのアイテムと結合した、ホッパーに入った、デスポーンしたアイテムは見つからない扱いです。
 - プレイヤーがオンラインでない（`offline`）、またはスロットに `expect` がない（`changed`）スロットは競合します。
 
 競合があれば、サーバーは何も変更しません。競合がなければ、アイテムを回収し、スロットを設定し、それからブロックを順に、それぞれの `entity` とともに設定します。`flags` に `BLOCK_UPDATE_NEIGHBORS` があれば、すべてを設定し終えてから、同じ順で各ブロックの隣に知らせます。そのため、ヘッドの後のピストン本体のように、あるブロックがなくなってもプランが設定する別のブロックは壊れません。形状の更新は各ブロックを設定するたびに行われるので、ブロックとその上に立つものを両方取り除くプランでは、上のものを先に並べてください。どちらの場合も、プラグインの各 `"world_restore_result"` ハンドラーは次の内容の `record` を 1 回受け取ります（プラグインの予算に時間が残っていなかったハンドラーは 1 ティック後）。
@@ -237,7 +238,7 @@ API 1.5 で `world_restore(world, plan)` が加わりました。壊されたチ
 | `tick`, `time` | サーバーのティックと、ミリ秒単位の Unix 時刻。 |
 | `world` | ディメンション ID。ワールドが読み込まれていなければ省略されます。 |
 | `outcome` | `"applied"` または `"conflict"`。 |
-| `conflicts` | 競合ごとに 1 つのコンパウンド。`kind`（`"block"`、`"item"`、`"slot"`、`"world"`）、`index`（プランのリスト内での位置）、`reason`（`"unloaded"`、`"changed"`、`"missing"`、`"offline"`、`"no_block_entity"`）を持ち、`changed` のときは `found` も持ちます。`found` はテキストのステート、または見つかったブロックエンティティ、スタック、スロットで、何もなければ空のコンパウンドです。適用されたときは空です。 |
+| `conflicts` | 競合ごとに 1 つのコンパウンド。`kind`（`"block"`、`"item"`、`"slot"`、`"world"`）、`index`（プランのリスト内での位置）、`reason`（`"unloaded"`、`"changed"`、`"missing"`、`"offline"`、`"no_block_entity"`、`"guarded"`）を持ち、`changed` のときは `found` も持ちます。`found` はテキストのステート、または見つかったブロックエンティティ、スタック、スロットで、何もなければ空のコンパウンドです。適用されたときは空です。 |
 | `op` | 適用されたとき、記録の `op` と同じカウンターから取ったセッション内の操作番号。 |
 | `failed` | 適用されたとき、反映されなかった項目ごとに 1 つのコンパウンド。`kind`、`index`、値が `"failed"` の `reason` を持ちます。個数を設定できなかったアイテムや、すべてを設定し終えたときに `state` になっていなかったブロック（置いたときに着火した TNT など）、`entity` を読み込めなかった、または指定したスタックを失った（コンテナにないスロットに置いた場合など）ブロックです。すべての項目が反映されたときは省略されます。 |
 | `trimmed` | 記録が 1 MiB のイベント上限を超えるときは Byte 1 で、各競合の `found` は省略されます。 |
@@ -259,6 +260,84 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
     let Tag.String(outcome) = record.find("outcome") else return
     let request: i64? = e.get("request")
     try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0}: {outcome}")
+}
+```
+
+## ワールドの保護・記録・編集 {#protect-log-and-edit-a-world}
+
+API 1.11 には、範囲の保護、変更の記録、大規模な編集のための専用の呼び出しがあります。`calcite.world_tools` が型付きで提供します。変更を読むには `action_audit`、それ以外には `world_write` を要求してください。元の呼び出しは `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_copy` です。
+
+`set_guards` は、このプラグインがワールドで保護する範囲を置き換えます。サーバーはプラグインを呼ばずに、爆発、火、液体、ピストン、モブ、成長など [`world_guards_set`](api/world.md#world_guards_set) の原因に自ら適用します。`deny_from_outside` を使うと、内側のものには影響せず、水やピストンを境界で止められます。範囲が重なる場合は、その原因に触れている最も優先度の高いものが有効です。範囲はリロードや、プラグインを無効にするエラーの後も残るので、変わったときだけ設定し直してください。ワールドとともに保存されるので、再起動後も最初のティックから有効です。いないプラグインの範囲は、戻るまで待ちます。
+
+同じ範囲で、プレイヤーの破壊、建築、コンテナの使用、ドアの使用、動物への攻撃など、`ACT_BREAK` から `ACT_WARP` までの行動も防げます。よく使うものは `all_player_acts` にまとまっています。`members` は `set_guards` に渡したリストのうちどれに許可するかを選び、`exempt` はどの範囲にも拒否されないプレイヤー、`message` は拒否されたプレイヤーに見せる文、`corners` は範囲を多角形に切り抜く角です。
+
+範囲では、入ること（`ACT_ENTER`）と出ること（`ACT_LEAVE`）、アイテムを落とすことと拾うこと、エンダーパールとコーラスフルーツも拒否でき、`all_commanded` を使うとコマンドやほかのプラグインによる変更も拒否できます。プラグイン自身の範囲がそのプラグインを止めることはなく、メンバーのためのコマンドや編集は許可されます。これには `/summon` や `/kill` のように、エンティティを追加、変更、削除することも含まれます。`ACT_ARRIVE` は、コマンドによるテレポート、参加、リスポーンで来ることを拒否し、そこに参加またはリスポーンするはずだったプレイヤーはワールドのスポーン地点へ移ります。`ACT_HEAL` と `ACT_HUNGER` は、自然回復と空腹をメンバーも含めて止めます。`mobs` を指定すると、その範囲の出現に関する設定はそのエンティティタイプだけに適用されます。範囲に `tag` を付けると、どんな方法で出入りしても `"player_boxes_changed"` がこのプラグインに知らせます。成長を拒否する範囲の中では、誰も骨粉を使えません。個々の行動を自分で判断するには `"block_break"`、`"block_place"`、`"player_interact_block"`、`"player_interact_entity"`、[`"player_attack_entity"`](events.md) をキャンセルします。
+
+`watch_changes` は、それ以降のワールドのブロックの変更をすべて保存し、`data` が false でなければコンテナのスロットとブロックエンティティのデータの変更も保存します。各変更には原因と、サーバーが把握していればプレイヤーまたはエンティティ、プラグイン、発生元のブロックが付きます。コマンドによる変更には、実行したプレイヤーが付きます。ワールド生成は記録しません。`items` を指定すると、落ちているアイテムそれぞれの経過（落とされた、取られた、別のアイテムに合流した、失われた）も、`ItemIds.of` で読める UUID とともに保存します。ポータルを通ったアイテムは、片方のワールドで失われ、もう片方で現れた扱いになります。`entities` を指定すると、額縁、絵画、防具立て、ボート、トロッコ、エンドクリスタルの設置と消失も、元に戻すためのデータとともに保存します。
+
+`read_changes` でページを読み、それぞれを保存してから `next` の続きを読みます。続きを読むと、サーバーはそれより前を破棄できます。`missed` が 0 でなければ、読むのが遅すぎてその数の変更が失われています。
+
+`Edit` にブロックを集めて `queue` に渡すと、複数のティックに分けて変更し、必要なチャンクも読み込みます。大きな編集は分割されて並行に進むので、各ブロックは一度だけ設定してください。`read_edit` は進み具合と、終了後は取り消し用の行を返します。`queue_rows` はその行を適用し、その後に変わったブロックは残します。編集はサーバーの停止後には続きません。ほかのプラグインの範囲は編集のブロックを止めることがあり、競合として数えます。`set_line` と `fill` は東へ並ぶ1列ごとに1ブロック分の容量しか使いません。`set_biome` はバイオームを設定し、`add_entity` と `remove_entity` はエンティティを追加・削除します。どれも取り消しで元に戻ります。
+
+`copy_area` は、近くても遠くても最大 268,435,456 ブロックの範囲を、ブロックエンティティのデータと、指定があればバイオームやエンティティも含めてコピーします。終わったら `read_edit` で行を読み、各ページを `paste` で好きなだけずらして貼り付けます。先に回転や選別をするなら `rows_in` を使います。1つのプラグインのコピー、編集、取り消し用の行は、1つのワールドで合計 64 MiB までで、空きがなくなったものは `EDIT_STOPPED` でそこで止まります。範囲の確認は数がいくら多くても1マイクロ秒を大きく下回り、監視はブロックの変更ごとに少し時間がかかります。どのプラグインも監視していないワールドでは何も記録しません。
+
+ある範囲を生成されたときの状態に戻すには、上の設定の `like` を使う `world_like` で一時的なワールドを開き、同じ範囲に `copy_area` を使います。行を動かさずに元のワールドへ貼り付け、`world_delete` で一時的なワールドを削除します。`dynamic_worlds` の権限が必要です。
+
+```calx
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.world_tools.{ACT_PVP, Edit, Guard, all_explosions, all_fire, all_fluids, all_player_acts, mask_of, read_changes, set_guards, watch_changes}
+
+@plugin(id: "keeper")
+pub struct Keeper {
+    keep: Keep
+    floor: Floor
+    recent: Recent
+}
+
+@command("keep")
+pub fn keep(ctx: RegionCtx) ! Text {
+    match protect(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn protect(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    try watch_changes(ctx, world)
+    try set_guards(ctx, world, [Guard {
+        min: BlockPos { x: -64, y: -64, z: -64 },
+        max: BlockPos { x: 63, y: 319, z: 63 },
+        deny: all_player_acts() | all_explosions() | all_fire() | mask_of([ACT_PVP]),
+        deny_from_outside: all_fluids(),
+        message: "This is spawn",
+    }])
+}
+
+@command("floor")
+pub fn floor(ctx: RegionCtx) ! Text {
+    match lay(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn lay(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let stone = try ctx.block_state_resolve(String("minecraft:stone"))
+    var edit = Edit.new()
+    edit.fill(BlockPos { x: 0, y: 80, z: 0 }, BlockPos { x: 63, y: 80, z: 63 }, stone)
+    _ = try edit.queue(ctx, world, rate: 2048)
+}
+
+@command("recent")
+pub fn recent(ctx: RegionCtx) ! Text {
+    match list(ctx) { ok => {}, err(e) => fail Text.plain("failed {e.code}") }
+}
+
+fn list(ctx: RegionCtx) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let page = try read_changes(ctx, world, most: 256)
+    for change in page.changes {
+        let cause = page.causes[change.cause].copy()
+        try ctx.log(LOG_LEVEL_INFO, "{change.pos.x} {change.pos.y} {change.pos.z}: cause {cause.kind}")
+    }
 }
 ```
 
