@@ -1,0 +1,409 @@
+module jrt.commands
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bukkit_text.{red_component}
+import jrt.classes.{COMMAND_EXCEPTION, CRAFT_CONSOLE_COMMAND_SENDER, PLUGIN_COMMAND, TAB_COMPLETER, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.events.{full_name}
+import jrt.game.{COMMANDS, add_to, list_in, listed, log_thrown, need, text_array, text_list, texts_in}
+import jrt.players.{allowed, everyone, name_text, send_json, send_text}
+import jrt.vm.{CAUSE, Vm}
+
+// Commands: the ones `plugin.yml` names, and running and completing them as Paper does.
+
+const NAME: usize = 0
+const LABEL: usize = 1
+const ALIASES: usize = 2
+const USAGE: usize = 3
+const ABOUT: usize = 4
+const PERMISSION: usize = 5
+const PERMISSION_MESSAGE: usize = 6
+const EXECUTOR: usize = 7
+const COMPLETER: usize = 8
+const OWNER: usize = 9
+
+const NOT_ALLOWED: str = "I'm sorry, but you do not have permission to perform this command. Please contact the server administrators if you believe that this is in error."
+const FAILED: str = "An internal error occurred while attempting to perform this command"
+const FAILED_COMPLETING: str = "An internal error occurred while attempting to tab-complete this command"
+
+/// What `plugin.yml` says about a command.
+pub struct CommandPlan {
+    pub name: String
+    pub aliases: List<String> = []
+    pub usage: String = ""
+    pub about: String = ""
+    pub permission: String? = none
+    pub permission_message: String? = none
+}
+
+/// Makes a `PluginCommand`, which the plugin runs itself until it sets an executor.
+pub fn add_command(vm: mut Vm, plugin: Ref, plan: CommandPlan) {
+    let o = vm.new_object(PLUGIN_COMMAND)
+    put_text(mut vm, o, NAME, some(plan.name.copy()))
+    put_text(mut vm, o, LABEL, some(plan.name.copy()))
+    let aliases = text_list(mut vm, plan.aliases)
+    vm.put_r(o, ALIASES, aliases)
+    put_text(mut vm, o, USAGE, some(plan.usage.copy()))
+    put_text(mut vm, o, ABOUT, some(plan.about.copy()))
+    put_text(mut vm, o, PERMISSION, plan.permission.copy())
+    put_text(mut vm, o, PERMISSION_MESSAGE, plan.permission_message.copy())
+    vm.put_r(o, EXECUTOR, plugin)
+    vm.put_r(o, OWNER, plugin)
+    let all = list_in(mut vm, COMMANDS)
+    add_to(mut vm, all, o)
+}
+
+fn put_text(vm: mut Vm, o: Ref, at: usize, text: String?) {
+    if let t = text {
+        let held = vm.new_text(t.copy())
+        vm.put_r(o, at, held)
+    }
+}
+
+// The text in a place of a command, or `none` for null.
+fn text_in(vm: Vm, command: Ref, at: usize) -> String? ! Thrown {
+    let held = try vm.get_r(command, at)
+    return if held == NULL { none } else { some(try vm.text(held)) }
+}
+
+/// The plugin's command with this name or alias, in any case and with the plugin's name before it or
+/// not, or null.
+pub fn find_command(vm: mut Vm, label: String) -> Ref ! Thrown {
+    let given = label.to_lower_root()
+    let all = list_in(mut vm, COMMANDS)
+    // A command's own name comes before another's alias.
+    for by_alias in [false, true] {
+        for c in listed(vm, all) {
+            let owner = (try vm.text(vm.peek_r(vm.peek_r(c, OWNER), 0))).to_lower_root()
+            let wanted = given.trim_prefix("{owner}:").copy()
+            let aliases = vm.peek_r(c, ALIASES)
+            let names = if by_alias { try texts_in(mut vm, aliases) } else { [try vm.text(vm.peek_r(c, NAME))] }
+            if names.any(|n| n.to_lower_root() == wanted) {
+                return c
+            }
+        }
+    }
+    return NULL
+}
+
+// Running one.
+
+// `Command.testPermissionSilent`.
+fn may_run(vm: mut Vm, command: Ref, who: Ref) -> bool ! Thrown {
+    let needed = (try text_in(vm, command, PERMISSION)) ?? ""
+    if needed.is_empty() {
+        return true
+    }
+    for one in needed.split(";") {
+        if try allowed(mut vm, who, one) {
+            return true
+        }
+    }
+    return false
+}
+
+// `Command.testPermission`, which tells them why not.
+fn may_run_or_tell(vm: mut Vm, command: Ref, who: Ref) -> bool ! Thrown {
+    if try may_run(mut vm, command, who) {
+        return true
+    }
+    if let message = try text_in(vm, command, PERMISSION_MESSAGE) {
+        if not message.trim().is_empty() {
+            let needed = (try text_in(vm, command, PERMISSION)) ?? ""
+            try send_text(mut vm, who, message.replace("<permission>", needed))
+        }
+    } else {
+        try send_json(mut vm, who, red_component(NOT_ALLOWED))
+    }
+    return false
+}
+
+fn command_failure(vm: mut Vm, message: String, why: Thrown) -> Thrown {
+    let cause = vm.caught(why)
+    let e = vm.new_throwable(COMMAND_EXCEPTION, message)
+    vm.put_r(e, CAUSE, cause)
+    return Thrown.Ex(e)
+}
+
+fn execute(vm: mut Vm, command: Ref, who: Ref, label: String, args: Ref) -> bool ! Thrown {
+    let plugin = vm.peek_r(command, OWNER)
+    let owner = full_name(vm, plugin)
+    if vm.peek_i(plugin, 0) == 0 {
+        fail vm.raise(COMMAND_EXCEPTION, "Cannot execute command '{label}' in plugin {owner} - plugin is disabled.")
+    }
+    if not (try may_run_or_tell(mut vm, command, who)) {
+        return true
+    }
+    let executor = vm.peek_r(command, EXECUTOR)
+    let given = vm.new_text(label.copy())
+    let done = match (vm.hooks.on_command)(mut vm, executor, who, command, given, args) {
+        ok(d) => d != 0,
+        err(e) => fail command_failure(mut vm, "Unhandled exception executing command '{label}' in plugin {owner}", e),
+    }
+    let usage = (try text_in(vm, command, USAGE)) ?? ""
+    if not done and not usage.is_empty() {
+        for line in usage.replace("<command>", label).split("\n") {
+            try send_text(mut vm, who, line)
+        }
+    }
+    return done
+}
+
+/// Runs a line without its `/` if it's one of the plugin's commands, and says whether it was. An
+/// exception is told to the sender and logged.
+pub fn run_line(vm: mut Vm, who: Ref, line: String) -> bool ! Thrown {
+    var words: List<String> = []
+    for w in line.split(" ") {
+        if not w.is_empty() {
+            words.push(w.copy())
+        }
+    }
+    if words.is_empty() {
+        return false
+    }
+    let label = words[0].to_lower_root()
+    let command = try find_command(mut vm, label)
+    if command == NULL {
+        return false
+    }
+    let args = text_array(mut vm, words[1..])
+    match execute(mut vm, command, who, label, args) {
+        ok(_) => {},
+        err(e) => {
+            log_thrown(mut vm, "ERROR", "Command exception: /{line}", e)
+            try send_json(mut vm, who, red_component(FAILED))
+        },
+    }
+    return true
+}
+
+// Completing one.
+
+fn completions(vm: mut Vm, command: Ref, who: Ref, label: String, args: Ref) -> List<String> ! Thrown {
+    let given = vm.new_text(label.copy())
+    var found = NULL
+    // The executor completes too, if it can and the completer doesn't.
+    for at in [COMPLETER, EXECUTOR] {
+        let by = vm.peek_r(command, at)
+        if found == NULL and vm.is_a(by, TAB_COMPLETER) {
+            match (vm.hooks.on_tab_complete)(mut vm, by, who, command, given, args) {
+                ok(list) => found = list,
+                err(e) => {
+                    let owner = full_name(vm, vm.peek_r(command, OWNER))
+                    var typed = label.copy()
+                    for i in 0..try vm.array_length(args) {
+                        typed.push_str(" {try vm.text(try vm.load_r(args, i))}")
+                    }
+                    fail command_failure(mut vm, "Unhandled exception during tab completion for command '/{typed}' in plugin {owner}", e)
+                },
+            }
+        }
+    }
+    if found != NULL {
+        var out: List<String> = []
+        for t in try texts_in(mut vm, found) {
+            out.push(t.copy())
+        }
+        return out
+    }
+    return try player_names(mut vm, args)
+}
+
+// The players whose names start with the last word, in any case and in order.
+fn player_names(vm: mut Vm, args: Ref) -> List<String> ! Thrown {
+    let n = try vm.array_length(args)
+    if n == 0 {
+        return []
+    }
+    let start = (try vm.text(try vm.load_r(args, n - 1))).to_lower_root()
+    var out: List<String> = []
+    for p in everyone(mut vm) {
+        let name = try name_text(mut vm, p)
+        if name.to_lower_root().starts_with(start) {
+            out.push(name)
+        }
+    }
+    out.sort_by(|a, b| a.to_lower_root().cmp(b.to_lower_root()))
+    return out
+}
+
+/// What completes a line without its `/`, or nothing if it isn't one of the plugin's commands, or they
+/// may not run it.
+pub fn complete_line(vm: mut Vm, who: Ref, line: String) -> List<String> ! Thrown {
+    let words = line.split(" ")
+    let label = words[0].to_lower_root()
+    let command = try find_command(mut vm, label)
+    if command == NULL or words.len() < 2 or not (try may_run(mut vm, command, who)) {
+        return []
+    }
+    let args = text_array(mut vm, words[1..])
+    match completions(mut vm, command, who, label, args) {
+        ok(all) => return all,
+        err(e) => {
+            let name = try name_text(mut vm, who)
+            log_thrown(mut vm, "ERROR", "Exception when {name} attempted to tab complete /{line}", e)
+            try send_json(mut vm, who, red_component(FAILED_COMPLETING))
+            return []
+        },
+    }
+}
+
+/// `Bukkit.dispatchCommand`: the plugin's own command now, or another as the console once this is over.
+pub fn dispatch(vm: mut Vm, who: Ref, line: String) -> bool ! Thrown {
+    let given = line.trim_prefix("/").copy()
+    if try run_line(mut vm, who, given) {
+        return true
+    }
+    if (try vm.class_of(who)) != CRAFT_CONSOLE_COMMAND_SENDER {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't run another plugin's command as a player: /{given}")
+    }
+    return vm.host.run_console(given)
+}
+
+//@ org/bukkit/entity/Player.performCommand(Ljava/lang/String;)Z
+pub fn perform_command(vm: mut Vm, this: Ref, line: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, line, "command cannot be null")
+    let text = try vm.text(line)
+    return try dispatch(mut vm, this, text)
+}
+
+// The methods of a command.
+
+//@ org/bukkit/command/Command.execute(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Z
+pub fn execute_command(vm: mut Vm, this: Ref, who: Ref, label: Ref, args: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let given = try vm.text(label)
+    return try execute(mut vm, this, who, given, args)
+}
+
+//@ org/bukkit/command/Command.tabComplete(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Ljava/util/List;
+pub fn tab_complete(vm: mut Vm, this: Ref, who: Ref, label: Ref, args: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, who, "Sender cannot be null")
+    try need(mut vm, args, "Arguments cannot be null")
+    try need(mut vm, label, "Alias cannot be null")
+    let given = try vm.text(label)
+    let all = try completions(mut vm, this, who, given, args)
+    return text_list(mut vm, all)
+}
+
+//@ org/bukkit/command/Command.testPermission(Lorg/bukkit/command/CommandSender;)Z
+pub fn test_permission(vm: mut Vm, this: Ref, who: Ref) -> bool ! Thrown {
+    return try may_run_or_tell(mut vm, this, who)
+}
+
+//@ org/bukkit/command/Command.testPermissionSilent(Lorg/bukkit/command/CommandSender;)Z
+pub fn test_permission_silent(vm: mut Vm, this: Ref, who: Ref) -> bool ! Thrown {
+    return try may_run(mut vm, this, who)
+}
+
+//@ org/bukkit/command/Command.getName()Ljava/lang/String;
+pub fn get_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+//@ org/bukkit/command/Command.getLabel()Ljava/lang/String;
+pub fn get_label(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, LABEL)
+}
+
+//@ org/bukkit/command/Command.getAliases()Ljava/util/List;
+pub fn get_aliases(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ALIASES)
+}
+
+//@ org/bukkit/command/Command.setAliases(Ljava/util/List;)Lorg/bukkit/command/Command;
+pub fn set_aliases(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    let names = try texts_in(mut vm, to)
+    let held = text_list(mut vm, names)
+    try vm.set_r(this, ALIASES, held)
+    return this
+}
+
+//@ org/bukkit/command/Command.getUsage()Ljava/lang/String;
+pub fn get_usage(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, USAGE)
+}
+
+//@ org/bukkit/command/Command.setUsage(Ljava/lang/String;)Lorg/bukkit/command/Command;
+pub fn set_usage(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    return try put_or_empty(mut vm, this, USAGE, to)
+}
+
+fn put_or_empty(vm: mut Vm, this: Ref, at: usize, to: Ref) -> Ref ! Thrown {
+    let empty = vm.new_text("")
+    try vm.set_r(this, at, if to == NULL { empty } else { to })
+    return this
+}
+
+//@ org/bukkit/command/Command.getDescription()Ljava/lang/String;
+pub fn get_description(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ABOUT)
+}
+
+//@ org/bukkit/command/Command.setDescription(Ljava/lang/String;)Lorg/bukkit/command/Command;
+pub fn set_description(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    return try put_or_empty(mut vm, this, ABOUT, to)
+}
+
+//@ org/bukkit/command/Command.getPermission()Ljava/lang/String;
+pub fn get_permission(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PERMISSION)
+}
+
+//@ org/bukkit/command/Command.setPermission(Ljava/lang/String;)V
+pub fn set_permission(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, PERMISSION, to)
+}
+
+//@ org/bukkit/command/Command.getPermissionMessage()Ljava/lang/String;
+pub fn get_permission_message(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PERMISSION_MESSAGE)
+}
+
+//@ org/bukkit/command/Command.setPermissionMessage(Ljava/lang/String;)Lorg/bukkit/command/Command;
+pub fn set_permission_message(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    try vm.set_r(this, PERMISSION_MESSAGE, to)
+    return this
+}
+
+//@ org/bukkit/command/Command.isRegistered()Z
+pub fn is_registered(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let all = list_in(mut vm, COMMANDS)
+    return listed(vm, all).contains(this)
+}
+
+//@ org/bukkit/command/Command.toString()Ljava/lang/String;
+pub fn to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = vm.class_name(try vm.class_of(this))
+    let name = (try text_in(vm, this, NAME)) ?? "null"
+    let plugin = if vm.is_a(this, PLUGIN_COMMAND) { ", {full_name(vm, vm.peek_r(this, OWNER))}" } else { String() }
+    return vm.new_text("{class}({name}{plugin})")
+}
+
+//@ org/bukkit/command/PluginCommand.setExecutor(Lorg/bukkit/command/CommandExecutor;)V
+pub fn set_executor(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let plugin = try vm.get_r(this, OWNER)
+    vm.put_r(this, EXECUTOR, if to == NULL { plugin } else { to })
+}
+
+//@ org/bukkit/command/PluginCommand.getExecutor()Lorg/bukkit/command/CommandExecutor;
+pub fn get_executor(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, EXECUTOR)
+}
+
+//@ org/bukkit/command/PluginCommand.setTabCompleter(Lorg/bukkit/command/TabCompleter;)V
+pub fn set_tab_completer(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, COMPLETER, to)
+}
+
+//@ org/bukkit/command/PluginCommand.getTabCompleter()Lorg/bukkit/command/TabCompleter;
+pub fn get_tab_completer(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, COMPLETER)
+}
+
+//@ org/bukkit/command/PluginIdentifiableCommand.getPlugin()Lorg/bukkit/plugin/Plugin;
+pub fn get_plugin(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OWNER)
+}

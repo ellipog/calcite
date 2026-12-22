@@ -1,0 +1,1100 @@
+module jrt.players
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bukkit_text.{components, plain_component}
+import jrt.classes.{CRAFT_CONSOLE_COMMAND_SENDER, CRAFT_ENTITY, CRAFT_LIVING_ENTITY, CRAFT_OFFLINE_PLAYER, CRAFT_PLAYER, CRAFT_SERVER, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, OFFLINE_PLAYER, PERMISSION, PERMISSION_DEFAULT, PLAYER_TELEPORT_EVENT, TELEPORT_CAUSE}
+import jrt.enums_bukkit.{PLACE, default_for, entity_type_of, game_mode, game_mode_number, known, sound_key}
+import jrt.events.{CAUSE, FROM, SUBJECT, TO, fire, is_cancelled, new_event}
+import jrt.game.{PERMISSIONS, PLAYERS, add_to, component, json_of, list_in, listed, need, table_in, text_list, texts_in}
+import jrt.host.{EntityInfo, Experience, Granted, Place, TitleTimes, Uuid}
+import jrt.locations.{check_finite, clone_location, new_vector, spot}
+import jrt.vm.{Vm}
+import jrt.worlds.{category_name, id_of, location_at, new_uuid, place_at, uuid_hash}
+import std.hash.{md5}
+
+// Players, other entities, the console, and what they may do. A player is one object from joining to
+// leaving, so `==` and maps work, and a new one the next time they join, as on Paper. One a plugin
+// still holds after that stays where the player left, and what's sent to it goes nowhere.
+
+const NAME: usize = 0
+/// The place of a player's `Location` when they left.
+const LEFT_AT: usize = 1
+/// The places after a UUID's halves: whether they left, and the game mode they had then.
+const LEFT: usize = 2
+const LEFT_MODE: usize = 3
+
+/// Who runs a command.
+pub enum Who { Console, Player(Uuid) }
+
+// Finding them.
+
+pub fn uuid_of(vm: Vm, o: Ref) -> Uuid ! Thrown {
+    return Uuid { most: try vm.get_l(o, 0), least: try vm.get_l(o, 1) }
+}
+
+/// The object of a player who's online, made when it's first asked for.
+pub fn player_ref(vm: mut Vm, who: Uuid) -> Ref {
+    let all = table_in(mut vm, PLAYERS)
+    let hash = uuid_hash(who.most, who.least)
+    if let Table(t) = vm.objects[usize(all.id)].data {
+        var node = t.first(hash)
+        while node >= 0 {
+            let o = t.key(node)
+            if vm.peek_l(o, 0) == who.most and vm.peek_l(o, 1) == who.least {
+                return o
+            }
+            node = t.next_same(node)
+        }
+    }
+    let made = new_person(mut vm, CRAFT_PLAYER, who)
+    if let Table(t) = mut vm.objects[usize(all.id)].data {
+        _ = t.insert(hash, made, made, false)
+    }
+    return made
+}
+
+fn new_person(vm: mut Vm, class: i32, who: Uuid) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_l(o, 0, who.most)
+    vm.put_l(o, 1, who.least)
+    if let name = vm.host.player_name(who) {
+        let held = vm.new_text(name)
+        vm.put_r(o, NAME, held)
+    }
+    return o
+}
+
+/// The player, or null if they aren't online.
+pub fn online_or_null(vm: mut Vm, who: Uuid) -> Ref {
+    return if vm.host.is_online(who) { player_ref(mut vm, who) } else { NULL }
+}
+
+/// Everyone online, in the order they joined.
+pub fn everyone(vm: mut Vm) -> List<Ref> {
+    var out: List<Ref> = []
+    for who in vm.host.online_players() {
+        out.push(player_ref(mut vm, who))
+    }
+    return out
+}
+
+/// Notes that a player is gone, once their quit event is over. `at` is where they left.
+pub fn forget(vm: mut Vm, player: Ref, at: Place, mode: i32) {
+    let there = location_at(mut vm, at)
+    vm.put_r(player, LEFT_AT, there)
+    vm.put_i(player, LEFT, 1)
+    vm.put_i(player, LEFT_MODE, mode)
+    let hash = uuid_hash(vm.peek_l(player, 0), vm.peek_l(player, 1))
+    let all = table_in(mut vm, PLAYERS)
+    if let Table(t) = mut vm.objects[usize(all.id)].data {
+        var node = t.first(hash)
+        while node >= 0 and t.key(node) != player {
+            node = t.next_same(node)
+        }
+        if node >= 0 {
+            t.remove(node)
+        }
+    }
+}
+
+/// The console, which is one object.
+pub fn console(vm: mut Vm) -> Ref {
+    return vm.single(CRAFT_CONSOLE_COMMAND_SENDER)
+}
+
+pub fn sender(vm: mut Vm, who: Who) -> Ref {
+    return match who {
+        Console => console(mut vm),
+        Player(id) => player_ref(mut vm, id),
+    }
+}
+
+/// Any loaded entity: a player's own object, or one made for the UUID.
+pub fn entity_ref(vm: mut Vm, who: Uuid) -> Ref {
+    if vm.host.is_online(who) {
+        return player_ref(mut vm, who)
+    }
+    let living = if let e = vm.host.entity(who) { e.health > 0.0 } else { false }
+    return new_person(mut vm, if living { CRAFT_LIVING_ENTITY } else { CRAFT_ENTITY }, who)
+}
+
+/// The online player with exactly this name, in any case, or null.
+pub fn exactly_named(vm: mut Vm, name: String) -> Ref {
+    let who = vm.host.find_player(name) else return NULL
+    return online_or_null(mut vm, who)
+}
+
+/// `Bukkit.getPlayer(String)`: that player, or the one whose name starts so and is the shortest.
+pub fn best_named(vm: mut Vm, name: String) -> Ref {
+    let exact = exactly_named(mut vm, name)
+    if exact != NULL {
+        return exact
+    }
+    let start = name.to_lower_root()
+    var best = NULL
+    var shortest = u32.MAX
+    for who in vm.host.online_players() {
+        let full = vm.host.player_name(who) ?? ""
+        if full.to_lower_root().starts_with(start) and u32.wrap(full.len()) < shortest {
+            best = player_ref(mut vm, who)
+            shortest = u32.wrap(full.len())
+        }
+    }
+    return best
+}
+
+/// `Bukkit.getOfflinePlayer(String)`: a player who's online or was here before, or else the UUID an
+/// offline server gives the name. Paper first asks Mojang about a name it doesn't know.
+pub fn offline_named(vm: mut Vm, name: String) -> Ref {
+    if let who = vm.host.find_player(name) {
+        return offline_ref(mut vm, who)
+    }
+    let made = new_person(mut vm, CRAFT_OFFLINE_PLAYER, offline_uuid(name))
+    let held = vm.new_text(name.copy())
+    vm.put_r(made, NAME, held)
+    return made
+}
+
+/// `Bukkit.getOfflinePlayer(UUID)`: the player if they're online, and otherwise one who isn't.
+pub fn offline_ref(vm: mut Vm, who: Uuid) -> Ref {
+    let there = online_or_null(mut vm, who)
+    return if there != NULL { there } else { new_person(mut vm, CRAFT_OFFLINE_PLAYER, who) }
+}
+
+/// `UUID.nameUUIDFromBytes("OfflinePlayer:" + name)`.
+pub fn offline_uuid(name: String) -> Uuid {
+    var bytes = md5("OfflinePlayer:{name}".to_bytes())
+    bytes[6] = (bytes[6] & 0x0F) | 0x30
+    bytes[8] = (bytes[8] & 0x3F) | 0x80
+    var halves: List<i64> = [0, 0]
+    for (i, b) in bytes.enumerate() {
+        halves[i / 8] = (halves[i / 8] << 8) | i64(b)
+    }
+    return Uuid { most: halves[0], least: halves[1] }
+}
+
+/// Whether a player's object is for the time they're online now.
+fn is_here(vm: Vm, player: Ref) -> bool ! Thrown {
+    if not vm.is_a(player, CRAFT_PLAYER) {
+        try vm.not_null(player)
+        return false
+    }
+    return vm.peek_i(player, LEFT) == 0 and vm.host.is_online(try uuid_of(vm, player))
+}
+
+// Names and identity.
+
+//@ org/bukkit/command/CommandSender.getName()Ljava/lang/String;
+//@ org/bukkit/OfflinePlayer.getName()Ljava/lang/String;
+//@ org/bukkit/entity/AnimalTamer.getName()Ljava/lang/String;
+pub fn get_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = try vm.class_of(this)
+    if class == CRAFT_CONSOLE_COMMAND_SENDER {
+        return vm.new_text("CONSOLE")
+    }
+    let name = vm.peek_r(this, NAME)
+    if name != NULL or class == CRAFT_OFFLINE_PLAYER {
+        return name
+    }
+    if let e = vm.host.entity(try uuid_of(vm, this)) {
+        // Vanilla's English name, but for the few types whose name isn't their key's.
+        return vm.new_text(titled(e.kind))
+    }
+    return vm.new_text("Entity")
+}
+
+// `minecraft:iron_golem` as `Iron Golem`.
+fn titled(key: String) -> String {
+    var out = String()
+    for word in key[(key.find(":") ?? 0)..].trim_prefix(":").split("_") {
+        if not out.is_empty() {
+            out.push(' ')
+        }
+        out.push_str(word[..1].to_upper_root())
+        out.push_str(word[1..])
+    }
+    return out
+}
+
+/// The name of a sender or a player.
+pub fn name_text(vm: mut Vm, o: Ref) -> String ! Thrown {
+    let name = try get_name(mut vm, o)
+    return if name == NULL { "" } else { try vm.text(name) }
+}
+
+//@ org/bukkit/command/CommandSender.name()Lnet/kyori/adventure/text/Component;
+//@ org/bukkit/entity/Player.displayName()Lnet/kyori/adventure/text/Component;
+pub fn name_component(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try name_text(mut vm, this)
+    return component(mut vm, some(plain_component(name)))
+}
+
+//@ org/bukkit/entity/Player.getDisplayName()Ljava/lang/String;
+//@ org/bukkit/entity/Player.getPlayerListName()Ljava/lang/String;
+pub fn get_display_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+//@ org/bukkit/OfflinePlayer.getUniqueId()Ljava/util/UUID;
+//@ org/bukkit/entity/Entity.getUniqueId()Ljava/util/UUID;
+//@ org/bukkit/entity/AnimalTamer.getUniqueId()Ljava/util/UUID;
+pub fn get_unique_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try uuid_of(vm, this)
+    return new_uuid(mut vm, who)
+}
+
+//@ org/bukkit/OfflinePlayer.isOnline()Z
+pub fn is_online(vm: Vm, this: Ref) -> bool ! Thrown {
+    return vm.host.is_online(try uuid_of(vm, this))
+}
+
+//@ org/bukkit/OfflinePlayer.isConnected()Z
+pub fn is_connected(vm: Vm, this: Ref) -> bool ! Thrown {
+    return try is_here(vm, this)
+}
+
+//@ org/bukkit/OfflinePlayer.hasPlayedBefore()Z
+pub fn has_played_before(vm: Vm, this: Ref) -> bool ! Thrown {
+    return vm.host.has_played(try uuid_of(vm, this))
+}
+
+//@ org/bukkit/OfflinePlayer.getPlayer()Lorg/bukkit/entity/Player;
+pub fn get_player(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if vm.is_a(this, CRAFT_PLAYER) {
+        return this
+    }
+    let who = try uuid_of(vm, this)
+    return online_or_null(mut vm, who)
+}
+
+//@ org/bukkit/craftbukkit/CraftOfflinePlayer.equals(Ljava/lang/Object;)Z
+//@ org/bukkit/craftbukkit/entity/CraftPlayer.equals(Ljava/lang/Object;)Z
+//@ org/bukkit/craftbukkit/entity/CraftEntity.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let who = try uuid_of(vm, this)
+    if this == other {
+        return true
+    }
+    if vm.is_a(this, OFFLINE_PLAYER) {
+        // Someone who left and came back isn't the player they were, but is the same offline player.
+        let both = vm.is_a(this, CRAFT_PLAYER) and vm.is_a(other, CRAFT_PLAYER)
+        if both or not vm.is_a(other, OFFLINE_PLAYER) {
+            return false
+        }
+    } else if other == NULL or (try vm.class_of(other)) != (try vm.class_of(this)) {
+        return false
+    }
+    let there = try uuid_of(vm, other)
+    return who.most == there.most and who.least == there.least
+}
+
+//@ org/bukkit/craftbukkit/CraftOfflinePlayer.hashCode()I
+//@ org/bukkit/craftbukkit/entity/CraftPlayer.hashCode()I
+//@ org/bukkit/craftbukkit/entity/CraftEntity.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let who = try uuid_of(vm, this)
+    return 485 + uuid_hash(who.most, who.least)
+}
+
+//@ org/bukkit/craftbukkit/CraftOfflinePlayer.toString()Ljava/lang/String;
+//@ org/bukkit/craftbukkit/entity/CraftPlayer.toString()Ljava/lang/String;
+//@ org/bukkit/craftbukkit/entity/CraftEntity.toString()Ljava/lang/String;
+pub fn to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = try vm.class_of(this)
+    if class == CRAFT_OFFLINE_PLAYER {
+        let who = try uuid_of(vm, this)
+        return vm.new_text("CraftOfflinePlayer[UUID={who.text()}]")
+    }
+    let name = try name_text(mut vm, this)
+    return vm.new_text(if class == CRAFT_PLAYER { "CraftPlayer\{name={name}\}" } else { "CraftEntity\{name={name}\}" })
+}
+
+//@ org/bukkit/command/CommandSender.getServer()Lorg/bukkit/Server;
+//@ org/bukkit/entity/Entity.getServer()Lorg/bukkit/Server;
+pub fn get_server(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(CRAFT_SERVER)
+}
+
+// What they're told.
+
+/// Sends a component to whoever this is.
+pub fn send_json(vm: mut Vm, to: Ref, json: String) ! Thrown {
+    if (try vm.class_of(to)) == CRAFT_CONSOLE_COMMAND_SENDER {
+        vm.host.send_console(json)
+    } else if try is_here(vm, to) {
+        let who = try uuid_of(vm, to)
+        vm.host.send(who, json)
+    }
+}
+
+/// Sends text with `§` codes, a message a line.
+pub fn send_text(vm: mut Vm, to: Ref, text: String) ! Thrown {
+    for json in components(text) {
+        try send_json(mut vm, to, json)
+    }
+}
+
+//@ org/bukkit/command/CommandSender.sendMessage(Ljava/lang/String;)V
+//@ org/bukkit/command/CommandSender.sendPlainMessage(Ljava/lang/String;)V
+//@ org/bukkit/entity/Player.sendRawMessage(Ljava/lang/String;)V
+pub fn send_message(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try vm.not_null(this)
+    let shown = try vm.text(text)
+    try send_text(mut vm, this, shown)
+}
+
+//@ org/bukkit/command/CommandSender.sendMessage([Ljava/lang/String;)V
+pub fn send_messages(vm: mut Vm, this: Ref, texts: Ref) ! Thrown {
+    for i in 0..try vm.array_length(texts) {
+        let text = try vm.load_r(texts, i)
+        try send_message(mut vm, this, text)
+    }
+}
+
+//@ org/bukkit/command/CommandSender.sendMessage(Lnet/kyori/adventure/text/Component;)V
+pub fn send_component(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(message)
+    if let json = try json_of(vm, message) {
+        try send_json(mut vm, this, json)
+    }
+}
+
+//@ org/bukkit/entity/Player.sendActionBar(Lnet/kyori/adventure/text/Component;)V
+pub fn send_action_bar(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
+    try vm.not_null(message)
+    let json = (try json_of(vm, message)) ?? ""
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        vm.host.action_bar(who, json)
+    }
+}
+
+//@ org/bukkit/entity/Player.sendActionBar(Ljava/lang/String;)V
+pub fn send_action_bar_text(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
+    let here = try is_here(vm, this)
+    if message != NULL and here {
+        let text = try vm.text(message)
+        if not text.is_empty() {
+            let who = try uuid_of(vm, this)
+            vm.host.action_bar(who, components(text)[0])
+        }
+    }
+}
+
+//@ org/bukkit/entity/Player.showTitle(Lnet/kyori/adventure/title/Title;)V
+pub fn show_title(vm: mut Vm, this: Ref, title: Ref) ! Thrown {
+    let first = try json_of(vm, try vm.get_r(title, 0))
+    let second = try json_of(vm, vm.peek_r(title, 1))
+    let held = vm.peek_r(title, 2)
+    let times: TitleTimes? = if held == NULL { none } else { some(TitleTimes { fade_in: ticks(vm, held, 0), stay: ticks(vm, held, 1), fade_out: ticks(vm, held, 2) }) }
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        vm.host.show_title(who, first, second, times)
+    }
+}
+
+fn ticks(vm: Vm, times: Ref, at: usize) -> i32 {
+    return i32.wrap(vm.peek_l(times, at) / 50)
+}
+
+//@ org/bukkit/entity/Player.sendTitle(Ljava/lang/String;Ljava/lang/String;III)V
+pub fn send_title(vm: mut Vm, this: Ref, title: Ref, subtitle: Ref, fade_in: i32, stay: i32, fade_out: i32) ! Thrown {
+    let first = try title_line(vm, title)
+    let second = try title_line(vm, subtitle)
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        vm.host.show_title(who, first, second, some(TitleTimes { fade_in: fade_in, stay: stay, fade_out: fade_out }))
+    }
+}
+
+//@ org/bukkit/entity/Player.sendTitle(Ljava/lang/String;Ljava/lang/String;)V
+pub fn send_title_usual(vm: mut Vm, this: Ref, title: Ref, subtitle: Ref) ! Thrown {
+    try send_title(mut vm, this, title, subtitle, 10, 70, 20)
+}
+
+fn title_line(vm: Vm, text: Ref) -> String? ! Thrown {
+    if text == NULL {
+        return none
+    }
+    return some(components(try vm.text(text))[0].copy())
+}
+
+//@ org/bukkit/entity/Player.clearTitle()V
+pub fn clear_title(vm: mut Vm, this: Ref) ! Thrown {
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        vm.host.clear_title(who, false)
+    }
+}
+
+//@ org/bukkit/entity/Player.resetTitle()V
+pub fn reset_title(vm: mut Vm, this: Ref) ! Thrown {
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        vm.host.clear_title(who, true)
+    }
+}
+
+// Sounds. Any null does nothing, as on Paper.
+
+fn play(vm: mut Vm, this: Ref, at: Ref, key: String, category: String, volume: f32, pitch: f32) ! Thrown {
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        let to = try spot(vm, at)
+        vm.host.play_sound(who, key, category, to, volume, pitch)
+    }
+}
+
+//@ org/bukkit/entity/Player.playSound(Lorg/bukkit/Location;Lorg/bukkit/Sound;FF)V
+pub fn play_sound(vm: mut Vm, this: Ref, at: Ref, sound: Ref, volume: f32, pitch: f32) ! Thrown {
+    if at != NULL and sound != NULL {
+        let key = try sound_key(vm, sound)
+        try play(mut vm, this, at, key, "master", volume, pitch)
+    }
+}
+
+//@ org/bukkit/entity/Player.playSound(Lorg/bukkit/Location;Lorg/bukkit/Sound;Lorg/bukkit/SoundCategory;FF)V
+pub fn play_sound_as(vm: mut Vm, this: Ref, at: Ref, sound: Ref, category: Ref, volume: f32, pitch: f32) ! Thrown {
+    if at != NULL and sound != NULL and category != NULL {
+        let key = try sound_key(vm, sound)
+        let name = try category_name(vm, category)
+        try play(mut vm, this, at, key, name, volume, pitch)
+    }
+}
+
+//@ org/bukkit/entity/Player.playSound(Lorg/bukkit/Location;Ljava/lang/String;FF)V
+pub fn play_sound_key(vm: mut Vm, this: Ref, at: Ref, sound: Ref, volume: f32, pitch: f32) ! Thrown {
+    if at != NULL and sound != NULL {
+        let key = try vm.text(sound)
+        try play(mut vm, this, at, if key.contains(":") { key } else { "minecraft:{key}" }, "master", volume, pitch)
+    }
+}
+
+//@ org/bukkit/entity/Player.playSound(Lorg/bukkit/Location;Ljava/lang/String;Lorg/bukkit/SoundCategory;FF)V
+pub fn play_sound_key_as(vm: mut Vm, this: Ref, at: Ref, sound: Ref, category: Ref, volume: f32, pitch: f32) ! Thrown {
+    if at != NULL and sound != NULL and category != NULL {
+        let key = try vm.text(sound)
+        let name = try category_name(vm, category)
+        try play(mut vm, this, at, if key.contains(":") { key } else { "minecraft:{key}" }, name, volume, pitch)
+    }
+}
+
+//@ org/bukkit/entity/Player.playSound(Lorg/bukkit/entity/Entity;Lorg/bukkit/Sound;FF)V
+pub fn play_sound_from(vm: mut Vm, this: Ref, from: Ref, sound: Ref, volume: f32, pitch: f32) ! Thrown {
+    if from != NULL and sound != NULL {
+        let at = try location(mut vm, from)
+        try play_sound(mut vm, this, at, sound, volume, pitch)
+    }
+}
+
+// Where they are.
+
+/// Where a player or another entity is, as a new location.
+pub fn location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try uuid_of(vm, this)
+    if vm.is_a(this, CRAFT_PLAYER) {
+        let left_at = vm.peek_r(this, LEFT_AT)
+        if left_at != NULL {
+            return try clone_location(mut vm, left_at)
+        }
+        if let at = vm.host.place_of(who) {
+            return location_at(mut vm, at)
+        }
+    } else if let e = vm.host.entity(who) {
+        return location_at(mut vm, e.place)
+    }
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "The server doesn't have {who.text()} any more")
+}
+
+//@ org/bukkit/entity/Entity.getLocation()Lorg/bukkit/Location;
+pub fn get_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try location(mut vm, this)
+}
+
+//@ org/bukkit/entity/Entity.getLocation(Lorg/bukkit/Location;)Lorg/bukkit/Location;
+pub fn get_location_into(vm: mut Vm, this: Ref, into: Ref) -> Ref ! Thrown {
+    let at = try location(mut vm, this)
+    if into != NULL {
+        let world = vm.peek_r(at, 0)
+        try vm.set_r(into, 0, world)
+        for i in 0usize..5 {
+            let v = vm.peek_l(at, i)
+            vm.put_l(into, i, v)
+        }
+    }
+    return into
+}
+
+//@ org/bukkit/entity/LivingEntity.getEyeLocation()Lorg/bukkit/Location;
+pub fn get_eye_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try location(mut vm, this)
+    let up = try eye_height(vm, this)
+    let y = vm.peek_d(at, 1)
+    vm.put_d(at, 1, y + up)
+    return at
+}
+
+//@ org/bukkit/entity/Player.getEyeHeight()D
+pub fn eye_height(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return if try is_sneaking(vm, this) { 1.27 } else { 1.62 }
+}
+
+//@ org/bukkit/entity/Entity.getWorld()Lorg/bukkit/World;
+pub fn get_world(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try location(mut vm, this)
+    return vm.peek_r(at, 0)
+}
+
+//@ org/bukkit/entity/Entity.getX()D
+pub fn get_x(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let at = try location(mut vm, this)
+    return vm.peek_d(at, 0)
+}
+
+//@ org/bukkit/entity/Entity.getY()D
+pub fn get_y(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let at = try location(mut vm, this)
+    return vm.peek_d(at, 1)
+}
+
+//@ org/bukkit/entity/Entity.getZ()D
+pub fn get_z(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let at = try location(mut vm, this)
+    return vm.peek_d(at, 2)
+}
+
+//@ org/bukkit/entity/Entity.getYaw()F
+pub fn get_yaw(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let at = try location(mut vm, this)
+    return vm.peek_f(at, 3)
+}
+
+//@ org/bukkit/entity/Entity.getPitch()F
+pub fn get_pitch(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let at = try location(mut vm, this)
+    return vm.peek_f(at, 4)
+}
+
+//@ org/bukkit/World.getPlayers()Ljava/util/List;
+pub fn get_players(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = try id_of(vm, this)
+    var out: List<Ref> = []
+    for who in vm.host.online_players() {
+        if let at = vm.host.place_of(who) {
+            if at.world == id {
+                out.push(player_ref(mut vm, who))
+            }
+        }
+    }
+    return vm.new_list(out)
+}
+
+// Moves a player or another entity. A player's `PlayerTeleportEvent` comes first, and can change
+// where they go or stop them.
+fn move_to(vm: mut Vm, this: Ref, to: Ref, cause: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, to, "location")
+    let world = try vm.get_r(to, 0)
+    try need(mut vm, world, "location.world")
+    try check_finite(mut vm, to)
+    let who = try uuid_of(vm, this)
+    if not vm.is_a(this, CRAFT_PLAYER) {
+        let there = try place_at(mut vm, to)
+        return vm.host.teleport(who, there)
+    }
+    if not (try is_here(vm, this)) or (try health(vm, this)) <= 0.0 {
+        return false
+    }
+    let event = new_event(mut vm, PLAYER_TELEPORT_EVENT, this)
+    let from = try location(mut vm, this)
+    let aim = try clone_location(mut vm, to)
+    vm.put_r(event, FROM, from)
+    vm.put_r(event, TO, aim)
+    vm.put_r(event, CAUSE, cause)
+    try fire(mut vm, event)
+    if try is_cancelled(vm, event) {
+        return false
+    }
+    let end = vm.peek_r(event, TO)
+    let there = try place_at(mut vm, end)
+    return vm.host.teleport(who, there)
+}
+
+//@ org/bukkit/entity/Entity.teleport(Lorg/bukkit/Location;)Z
+pub fn teleport(vm: mut Vm, this: Ref, to: Ref) -> bool ! Thrown {
+    let cause = known(mut vm, TELEPORT_CAUSE, "PLUGIN")
+    return try move_to(mut vm, this, to, cause)
+}
+
+//@ org/bukkit/entity/Entity.teleport(Lorg/bukkit/Location;Lorg/bukkit/event/player/PlayerTeleportEvent$TeleportCause;)Z
+pub fn teleport_for(vm: mut Vm, this: Ref, to: Ref, cause: Ref) -> bool ! Thrown {
+    return try move_to(mut vm, this, to, cause)
+}
+
+//@ org/bukkit/entity/Entity.teleport(Lorg/bukkit/entity/Entity;)Z
+pub fn teleport_to(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let to = try location(mut vm, other)
+    return try teleport(mut vm, this, to)
+}
+
+//@ org/bukkit/entity/Entity.teleport(Lorg/bukkit/entity/Entity;Lorg/bukkit/event/player/PlayerTeleportEvent$TeleportCause;)Z
+pub fn teleport_to_for(vm: mut Vm, this: Ref, other: Ref, cause: Ref) -> bool ! Thrown {
+    let to = try location(mut vm, other)
+    return try move_to(mut vm, this, to, cause)
+}
+
+// How they are.
+
+fn state(vm: Vm, this: Ref) -> EntityInfo? ! Thrown {
+    let who = try uuid_of(vm, this)
+    if vm.is_a(this, CRAFT_PLAYER) and not (try is_here(vm, this)) {
+        return none
+    }
+    return vm.host.entity(who)
+}
+
+fn health(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return if let e = try state(vm, this) { f64(e.health) } else { 0.0 }
+}
+
+//@ org/bukkit/entity/Damageable.getHealth()D
+pub fn get_health(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return try health(vm, this)
+}
+
+//@ org/bukkit/entity/Entity.isDead()Z
+pub fn is_dead(vm: Vm, this: Ref) -> bool ! Thrown {
+    let e = (try state(vm, this)) else return true
+    // Only a living entity has health.
+    return vm.is_a(this, CRAFT_PLAYER) and e.health <= 0.0
+}
+
+//@ org/bukkit/entity/Entity.isValid()Z
+pub fn is_valid(vm: Vm, this: Ref) -> bool ! Thrown {
+    return not (try is_dead(vm, this))
+}
+
+//@ org/bukkit/entity/Entity.isOnGround()Z
+pub fn is_on_ground(vm: Vm, this: Ref) -> bool ! Thrown {
+    return if let e = try state(vm, this) { e.on_ground } else { false }
+}
+
+//@ org/bukkit/entity/Player.isSneaking()Z
+//@ org/bukkit/entity/Entity.isSneaking()Z
+pub fn is_sneaking(vm: Vm, this: Ref) -> bool ! Thrown {
+    return if let e = try state(vm, this) { e.sneaking } else { false }
+}
+
+//@ org/bukkit/entity/Player.isSprinting()Z
+pub fn is_sprinting(vm: Vm, this: Ref) -> bool ! Thrown {
+    return if let e = try state(vm, this) { e.sprinting } else { false }
+}
+
+//@ org/bukkit/entity/Entity.getVelocity()Lorg/bukkit/util/Vector;
+pub fn get_velocity(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let v = if let e = try state(vm, this) { e.velocity } else { (0.0, 0.0, 0.0) }
+    return new_vector(mut vm, v)
+}
+
+//@ org/bukkit/entity/Entity.getType()Lorg/bukkit/entity/EntityType;
+pub fn get_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if vm.is_a(this, CRAFT_PLAYER) {
+        return entity_type_of(mut vm, "minecraft:player")
+    }
+    let e = (try state(vm, this)) else return NULL
+    return entity_type_of(mut vm, e.kind)
+}
+
+//@ org/bukkit/event/entity/EntityEvent.getEntityType()Lorg/bukkit/entity/EntityType;
+pub fn event_entity_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let entity = try vm.get_r(this, SUBJECT)
+    return try get_type(mut vm, entity)
+}
+
+//@ org/bukkit/entity/HumanEntity.getGameMode()Lorg/bukkit/GameMode;
+pub fn get_game_mode(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try uuid_of(vm, this)
+    let mode = if vm.peek_i(this, LEFT) != 0 { vm.peek_i(this, LEFT_MODE) } else { vm.host.game_mode(who) }
+    return game_mode(mut vm, mode)
+}
+
+//@ org/bukkit/entity/HumanEntity.setGameMode(Lorg/bukkit/GameMode;)V
+pub fn set_game_mode(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let here = try is_here(vm, this)
+    try need(mut vm, to, "GameMode cannot be null")
+    let who = try uuid_of(vm, this)
+    let mode = try game_mode_number(vm, to)
+    if here and vm.host.game_mode(who) != mode {
+        vm.host.set_game_mode(who, mode)
+    }
+}
+
+//@ org/bukkit/entity/Player.getPing()I
+pub fn get_ping(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return vm.host.ping(try uuid_of(vm, this))
+}
+
+//@ org/bukkit/entity/Player.canSee(Lorg/bukkit/entity/Player;)Z
+pub fn can_see(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, other, "Player cannot be null")
+    // Hiding a player isn't there yet, so nobody is hidden.
+    return true
+}
+
+// Flying and walking. Bukkit's speeds are twice and five times what the game keeps.
+
+//@ org/bukkit/entity/Player.getAllowFlight()Z
+pub fn get_allow_flight(vm: Vm, this: Ref) -> bool ! Thrown {
+    return vm.host.abilities(try uuid_of(vm, this)).may_fly
+}
+
+//@ org/bukkit/entity/Player.setAllowFlight(Z)V
+pub fn set_allow_flight(vm: mut Vm, this: Ref, to: bool) ! Thrown {
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        var a = vm.host.abilities(who)
+        a.may_fly = to
+        a.flying = a.flying and to
+        vm.host.set_abilities(who, a)
+    }
+}
+
+//@ org/bukkit/entity/Player.isFlying()Z
+pub fn is_flying(vm: Vm, this: Ref) -> bool ! Thrown {
+    return vm.host.abilities(try uuid_of(vm, this)).flying
+}
+
+//@ org/bukkit/entity/Player.setFlying(Z)V
+pub fn set_flying(vm: mut Vm, this: Ref, to: bool) ! Thrown {
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        var a = vm.host.abilities(who)
+        if to and not a.may_fly {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Player is not allowed to fly (check #getAllowFlight())")
+        }
+        a.flying = to
+        vm.host.set_abilities(who, a)
+    }
+}
+
+fn speed_allowed(vm: mut Vm, speed: f32) ! Thrown {
+    if not (speed >= -1.0 and speed <= 1.0) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Speed value ({speed}) need to be between -1f and 1f")
+    }
+}
+
+//@ org/bukkit/entity/Player.getFlySpeed()F
+pub fn get_fly_speed(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return vm.host.abilities(try uuid_of(vm, this)).fly_speed * 2.0
+}
+
+//@ org/bukkit/entity/Player.setFlySpeed(F)V
+pub fn set_fly_speed(vm: mut Vm, this: Ref, speed: f32) ! Thrown {
+    try speed_allowed(mut vm, speed)
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        var a = vm.host.abilities(who)
+        a.fly_speed = speed / 2.0
+        vm.host.set_abilities(who, a)
+    }
+}
+
+//@ org/bukkit/entity/Player.getWalkSpeed()F
+pub fn get_walk_speed(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return vm.host.abilities(try uuid_of(vm, this)).walk_speed * 2.0
+}
+
+//@ org/bukkit/entity/Player.setWalkSpeed(F)V
+pub fn set_walk_speed(vm: mut Vm, this: Ref, speed: f32) ! Thrown {
+    try speed_allowed(mut vm, speed)
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        var a = vm.host.abilities(who)
+        a.walk_speed = speed / 2.0
+        vm.host.set_abilities(who, a)
+    }
+}
+
+// Food.
+
+//@ org/bukkit/entity/HumanEntity.getFoodLevel()I
+pub fn get_food(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return vm.host.food(try uuid_of(vm, this)).0
+}
+
+//@ org/bukkit/entity/HumanEntity.setFoodLevel(I)V
+pub fn set_food(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        let (_, saturation) = vm.host.food(who)
+        vm.host.set_food(who, to, saturation)
+    }
+}
+
+//@ org/bukkit/entity/HumanEntity.getSaturation()F
+pub fn get_saturation(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return vm.host.food(try uuid_of(vm, this)).1
+}
+
+//@ org/bukkit/entity/HumanEntity.setSaturation(F)V
+pub fn set_saturation(vm: mut Vm, this: Ref, to: f32) ! Thrown {
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        let (food, _) = vm.host.food(who)
+        vm.host.set_food(who, food, to)
+    }
+}
+
+// Experience.
+
+fn experience(vm: Vm, this: Ref) -> Experience ! Thrown {
+    return vm.host.experience(try uuid_of(vm, this))
+}
+
+fn put_experience(vm: mut Vm, this: Ref, to: Experience) ! Thrown {
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        vm.host.set_experience(who, to)
+    }
+}
+
+//@ org/bukkit/entity/Player.getLevel()I
+pub fn get_level(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try experience(vm, this)).level
+}
+
+//@ org/bukkit/entity/Player.setLevel(I)V
+pub fn set_level(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if to < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Experience level must not be negative ({to})")
+    }
+    var e = try experience(vm, this)
+    e.level = to
+    try put_experience(mut vm, this, e)
+}
+
+//@ org/bukkit/entity/Player.getExp()F
+pub fn get_exp(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return (try experience(vm, this)).progress
+}
+
+//@ org/bukkit/entity/Player.setExp(F)V
+pub fn set_exp(vm: mut Vm, this: Ref, to: f32) ! Thrown {
+    if not (to >= 0.0 and to <= 1.0) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Experience progress must be between 0.0 and 1.0 ({to})")
+    }
+    var e = try experience(vm, this)
+    e.progress = to
+    try put_experience(mut vm, this, e)
+}
+
+//@ org/bukkit/entity/Player.getTotalExperience()I
+pub fn get_total_experience(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try experience(vm, this)).total
+}
+
+//@ org/bukkit/entity/Player.setTotalExperience(I)V
+pub fn set_total_experience(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if to < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Total experience points must not be negative ({to})")
+    }
+    var e = try experience(vm, this)
+    e.total = to
+    try put_experience(mut vm, this, e)
+}
+
+// The points from a level to the next.
+fn points_in(level: i32) -> f32 {
+    return f32.nearest(if level >= 30 { 112 + (level - 30) * 9 } else if level >= 15 { 37 + (level - 15) * 5 } else { 7 + level * 2 })
+}
+
+//@ org/bukkit/entity/Player.giveExp(I)V
+pub fn give_exp(vm: mut Vm, this: Ref, amount: i32) ! Thrown {
+    var e = try experience(vm, this)
+    e.progress += f32.nearest(amount) / points_in(e.level)
+    e.total = i32.saturate(f64(e.total) + f64(amount)).max(0)
+    while e.progress < 0.0 {
+        let short = e.progress * points_in(e.level)
+        if e.level > 0 {
+            e.level -= 1
+            e.progress = 1.0 + short / points_in(e.level)
+        } else {
+            e.progress = 0.0
+        }
+    }
+    while e.progress >= 1.0 {
+        let over = (e.progress - 1.0) * points_in(e.level)
+        e.level += 1
+        e.progress = over / points_in(e.level)
+    }
+    try put_experience(mut vm, this, e)
+}
+
+//@ org/bukkit/entity/Player.giveExpLevels(I)V
+pub fn give_exp_levels(vm: mut Vm, this: Ref, amount: i32) ! Thrown {
+    var e = try experience(vm, this)
+    e.level = i32.saturate(f64(e.level) + f64(amount))
+    if e.level < 0 {
+        e = Experience()
+    }
+    try put_experience(mut vm, this, e)
+}
+
+// Permissions. The server has each permission of the plugin's with who has it by default, and a
+// permission plugin can say otherwise. A permission can also give others, its children.
+
+const PERMISSION_FALLBACK: usize = 2
+const CHILDREN: usize = 3
+
+//@ org/bukkit/permissions/ServerOperator.isOp()Z
+pub fn is_op(vm: Vm, this: Ref) -> bool ! Thrown {
+    if (try vm.class_of(this)) == CRAFT_CONSOLE_COMMAND_SENDER {
+        return true
+    }
+    return vm.host.is_op(try uuid_of(vm, this))
+}
+
+/// The permission the plugin has made with this name, or null.
+pub fn find_permission(vm: mut Vm, name: String) -> Ref {
+    let all = list_in(mut vm, PERMISSIONS)
+    for p in listed(vm, all) {
+        if let Text(s) = vm.objects[usize(vm.peek_r(p, 0).id)].data {
+            if s.text == name {
+                return p
+            }
+        }
+    }
+    return NULL
+}
+
+// Whether whoever this is has a permission itself.
+fn holds(vm: mut Vm, who: Ref, name: String) -> bool ! Thrown {
+    if (try vm.class_of(who)) == CRAFT_CONSOLE_COMMAND_SENDER {
+        let made = find_permission(mut vm, name)
+        return made == NULL or (try default_for(vm, vm.peek_r(made, PERMISSION_FALLBACK), true))
+    }
+    if not (try is_here(vm, who)) {
+        return false
+    }
+    return vm.host.has_permission(try uuid_of(vm, who), name)
+}
+
+fn holds_somehow(vm: mut Vm, who: Ref, name: String, depth: i32) -> bool ! Thrown {
+    if try holds(mut vm, who, name) {
+        return true
+    }
+    if depth > 8 {
+        return false
+    }
+    let all = list_in(mut vm, PERMISSIONS)
+    for p in listed(vm, all) {
+        let children = vm.peek_r(p, CHILDREN)
+        let given = try texts_in(mut vm, children)
+        if given.contains(name) {
+            let parent = try vm.text(vm.peek_r(p, 0))
+            if parent != name and (try holds_somehow(mut vm, who, parent, depth + 1)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Whether a sender has a permission.
+pub fn allowed(vm: mut Vm, who: Ref, name: String) -> bool ! Thrown {
+    return try holds_somehow(mut vm, who, name.to_lower_root(), 0)
+}
+
+//@ org/bukkit/permissions/Permissible.hasPermission(Ljava/lang/String;)Z
+pub fn has_permission(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, name, "Permission name cannot be null")
+    let node = try vm.text(name)
+    return try allowed(mut vm, this, node)
+}
+
+//@ org/bukkit/permissions/Permissible.hasPermission(Lorg/bukkit/permissions/Permission;)Z
+pub fn has_permission_object(vm: mut Vm, this: Ref, permission: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, permission, "Permission cannot be null")
+    let node = try vm.text(vm.peek_r(permission, 0))
+    if find_permission(mut vm, node) == NULL and (try vm.class_of(this)) == CRAFT_CONSOLE_COMMAND_SENDER {
+        return try default_for(vm, vm.peek_r(permission, PERMISSION_FALLBACK), true)
+    }
+    return try allowed(mut vm, this, node)
+}
+
+/// A new `Permission`. `children` are the names of the ones it gives.
+pub fn new_permission(vm: mut Vm, name: String, about: String, fallback: Ref, children: List<String>) -> Ref {
+    let o = vm.new_object(PERMISSION)
+    fill_permission(mut vm, o, name, about, fallback)
+    let given = text_list(mut vm, children)
+    vm.put_r(o, CHILDREN, given)
+    return o
+}
+
+fn fill_permission(vm: mut Vm, o: Ref, name: String, about: String, fallback: Ref) {
+    let first = vm.new_text(name.copy())
+    vm.put_r(o, 0, first)
+    let second = vm.new_text(about.copy())
+    vm.put_r(o, 1, second)
+    vm.put_r(o, PERMISSION_FALLBACK, fallback)
+    let given = vm.new_list([])
+    vm.put_r(o, CHILDREN, given)
+}
+
+/// Makes a permission known to the plugin and the server.
+pub fn add_permission(vm: mut Vm, permission: Ref) ! Thrown {
+    let name = (try vm.text(try vm.get_r(permission, 0))).to_lower_root()
+    let to = match vm.peek_i(vm.peek_r(permission, PERMISSION_FALLBACK), PLACE) {
+        0 => Granted.Everyone,
+        1 => Granted.Nobody,
+        2 => Granted.Op,
+        _ => Granted.NotOp,
+    }
+    let all = list_in(mut vm, PERMISSIONS)
+    add_to(mut vm, all, permission)
+    vm.host.add_permission(name, to)
+}
+
+//@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;)V
+pub fn init_permission(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    try init_permission_full(mut vm, this, name, NULL, NULL)
+}
+
+//@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;Lorg/bukkit/permissions/PermissionDefault;)V
+pub fn init_permission_default(vm: mut Vm, this: Ref, name: Ref, fallback: Ref) ! Thrown {
+    try init_permission_full(mut vm, this, name, NULL, fallback)
+}
+
+//@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;Ljava/lang/String;)V
+pub fn init_permission_about(vm: mut Vm, this: Ref, name: Ref, about: Ref) ! Thrown {
+    try init_permission_full(mut vm, this, name, about, NULL)
+}
+
+//@ org/bukkit/permissions/Permission.<init>(Ljava/lang/String;Ljava/lang/String;Lorg/bukkit/permissions/PermissionDefault;)V
+pub fn init_permission_full(vm: mut Vm, this: Ref, name: Ref, about: Ref, fallback: Ref) ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, name, "Name cannot be null")
+    let node = try vm.text(name)
+    let text = if about == NULL { String() } else { try vm.text(about) }
+    let usual = known(mut vm, PERMISSION_DEFAULT, "OP")
+    fill_permission(mut vm, this, node, text, if fallback == NULL { usual } else { fallback })
+}
+
+//@ org/bukkit/permissions/Permission.getName()Ljava/lang/String;
+pub fn permission_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ org/bukkit/permissions/Permission.getDescription()Ljava/lang/String;
+pub fn permission_about(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ org/bukkit/permissions/Permission.getDefault()Lorg/bukkit/permissions/PermissionDefault;
+pub fn permission_fallback(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PERMISSION_FALLBACK)
+}
