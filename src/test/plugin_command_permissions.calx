@@ -121,7 +121,7 @@ pub fn refresh(ctx: RegionCtx, _e: Event) ! AbiError {
 }
 
 @override("permissions", replace: true, priority: 10)
-pub fn check(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
+pub fn check(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
     if op != 0 or bytes.u64_le(input, 0) == 0 { return [2] }
     if input[8..] == String("ranks.warps.denied").to_bytes() {
         return [0]
@@ -129,9 +129,11 @@ pub fn check(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
     if input[8..] == String("ranks.warps.staff.granted").to_bytes() {
         return [1]
     }
-    if input[8..] == String("ranks.warps.spawn").to_bytes() {
-        return [2]
+    for node in ["ranks.warps.spawn", "ranks.warps.open", "ranks.warps.open_after"] {
+        if input[8..] == String(node).to_bytes() { return [2] }
     }
+    if input[8..] == String("ranks.warps.refused").to_bytes() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    if input[8..] == String("ranks.warps.broken").to_bytes() { panic("broken check") }
     if input[8..] == String("ranks.blocked").to_bytes() {
         if let ok(_) = ctx.permission_check(Player { raw: bytes.u64_le(input, 0) }, "ranks.blocked") { return [1] }
         return [0]
@@ -279,6 +281,12 @@ fn on_load(ctx: u64) -> i32 {
 fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     if kind == CALL_KIND_MESSAGE { return abi.permission_invalidate(ctx) }
     if kind == CALL_KIND_TASK {
+        if input_len > 1 {
+            var asked = List<u8>()
+            if abi.invocation_input(ctx, mut asked) < 0 { return -14 }
+            let node = String.from_utf8(asked) else return -15
+            return abi.permission_check(ctx, target, node)
+        }
         if input_len != 0 {
             if abi.permission_check(ctx, target, "ranks.warps.spawn") != 1 { return -11 }
             if abi.permission_check(ctx, target, "ranks.warps.denied") != 0 { return -12 }
@@ -496,6 +504,37 @@ fn build(scratch: String, dir: String, wasm: bool, id: String, code: String) {
     if not built.status.success() { panic("{built.text()}{built.error_text()}") }
 }
 
+// Every player has the `ranks.warps` nodes by default. The provider having no opinion leaves them
+// that, but one with no time left, or whose check fails, refuses them.
+fn unanswered(host: mut PluginHost, owner: usize, caller: usize, raw: u64, wasm: bool) {
+    assert(asked(mut host, caller, raw, "ranks.warps.open") == some(1), "no opinion uses the default")
+    let budget = host.plugins[owner].guard.budgets.tick_ms
+    let calls = host.plugins[owner].guard.calls
+    host.plugins[owner].guard.budgets.tick_ms = 0
+    assert(asked(mut host, caller, raw, "ranks.warps.open_late") == some(0), "a provider with no time left refuses")
+    assert(host.plugins[owner].guard.calls == calls, "it wasn't asked")
+    host.plugins[owner].guard.budgets.tick_ms = budget
+    assert(asked(mut host, caller, raw, "ranks.warps.refused") == some(0), "a check returning an error refuses")
+    assert(host.plugins[owner].enabled and host.plugins[owner].guard.calls == calls + 1, "it was asked once and stays enabled")
+    // A WASM plugin can't run again after a panic until it's reloaded.
+    if not wasm {
+        _ = host.take_notices()
+        assert(asked(mut host, caller, raw, "ranks.warps.broken") == some(0), "a check that panics refuses")
+        var faulted = false
+        for n in host.take_notices() {
+            if let Notice.Faulted(f) = n {
+                if f.handler == "permissions.check" { faulted = true }
+            }
+        }
+        assert(faulted, "the panic is reported")
+    }
+    assert(asked(mut host, caller, raw, "ranks.warps.open_after") == some(1), "the next check with no opinion uses the default")
+}
+
+fn asked(host: mut PluginHost, caller: usize, raw: u64, node: str) -> i32? {
+    return host.call(caller, "check", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, raw, String(node).to_bytes()).status
+}
+
 fn exercise(scratch: String, wasm: bool, pinned: bool) {
     var settings = Settings { dir: join(scratch.copy(), "plugins"), cache: join(scratch.copy(), "cache"), trusted: ["ranks", "policy", "events_only"] }
     settings.budgets.tick_ms = 5000
@@ -538,6 +577,7 @@ fn exercise(scratch: String, wasm: bool, pinned: bool) {
         assert(host.plugins[owner].guard.calls == before + 2, "one provider vote per node, no recursion")
         let dynamic = host.call(caller, "check", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, raw, [1])
         assert(dynamic.status == some(0) and dynamic.fault == none, "dynamic fallback and provider overrides: {dynamic.status}")
+        unanswered(mut host, owner, caller, raw, wasm)
         let version = host.bindings.permission_version
         _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, [10, 0])
         assert(host.bindings.permission_version > version, "the selected provider invalidated its answers")

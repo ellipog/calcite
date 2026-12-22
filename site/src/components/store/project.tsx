@@ -159,7 +159,7 @@ function Command({ cmd, arg }: { cmd: string; arg: string }) {
 }
 
 function Install({ project, release, onVersion }: { project: Project; release: ProjectRelease; onVersion: (v: string) => void }) {
-	const { d } = useStore();
+	const { d, href } = useStore();
 	const download = bundleUrl(release);
 	return (
 		<section className="install">
@@ -180,7 +180,12 @@ function Install({ project, release, onVersion }: { project: Project; release: P
 				</summary>
 				<Command cmd={INSTALL_COMMAND.update} arg={INSTALL_COMMAND.updateArgs} />
 			</details>
-			<p>{d.page.preview}</p>
+			<p>
+				{d.page.older}{' '}
+				<Link className="link" href={href('/docs/installing-plugins')}>
+					{d.page.guide}
+				</Link>
+			</p>
 		</section>
 	);
 }

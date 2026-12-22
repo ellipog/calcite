@@ -1,0 +1,597 @@
+module test.cal_2681
+
+// CAL-2681: once anything in a level has carried a rider, a player's move still takes the locator
+// bar's quick ways rather than a look at every pair of players. Four players walk about, in reach
+// of each other, in another chunk and far enough off to be a direction only, while mobs ride mobs,
+// a player rides a boat, a pig and a mob on the bar itself, gets on and off within a tick, is
+// killed, leaves for another dimension or loses what they ride. Every packet each client gets is
+// the same with the quick ways and with each pair looked at, and the waypoints are the same with
+// one owner and with an owner each for the players' regions, on 1 and 4 workers.
+
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import protocol.ids.{packet_names}
+import protocol.play.{ON_GROUND, PERFORM_RESPAWN, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundInteract, ServerboundMovePlayerPos, ServerboundPlayerInput}
+import protocol.state.{Bound, State}
+import test.support.hostile.{Rig, Vanilla, answer, chunks_received, hex, load_vanilla_data, one_player, packet, stopped, vehicle_move}
+
+const WEST: usize = 0
+const EAST: usize = 1
+const NEAR: usize = 2
+const FAR: usize = 3
+const NAMES: [str; 4] = ["West", "East", "Near", "Far"]
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// What the clients were sent in one part of the run, and how many times links were gone through.
+struct Part {
+    label: String
+    sent: List<String>
+    fast: u64
+    full: u64
+}
+
+struct Run {
+    rig: Rig
+    names: List<String>
+    at: List<(f64, f64)>
+    y: List<f64>
+    parts: List<Part>
+    fast0: u64 = 0
+    full0: u64 = 0
+}
+
+impl Run {
+    // `command`, which has to work: its answer.
+    fn told(mut self, command: String, want: str) {
+        let said = answer(mut self.rig, command.copy())
+        check(said.contains(want), "{command}: {said}")
+    }
+
+    fn run(mut self, command: String) {
+        self.rig.console(command)
+    }
+
+    // The client `c`'s move, in a tick of its own, which the server has when this returns and
+    // takes, in the order they came, as its next tick starts.
+    fn step_to(mut self, c: usize, x: f64, z: f64) {
+        self.at[c] = (x, z)
+        self.rig.send(c, packet(ServerboundMovePlayerPos { x: x, y: self.y[c], z: z, flags: ON_GROUND }, State.Play))
+        self.rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+    }
+
+    fn step(mut self, c: usize, dx: f64, dz: f64) {
+        let (x, z) = self.at[c]
+        self.step_to(c, x + dx, z + dz)
+    }
+
+    // A tick, with any teleport accepted.
+    fn tick(mut self) {
+        self.rig.tick()
+        for c in 0..NAMES.len() {
+            if self.rig.clients[c].closed {
+                var why = String("")
+                for (id, body) in self.rig.clients[c].play_bytes.copy() ?? List<(i32, List<u8>)>() {
+                    if self.names[usize.wrap(id)] == "disconnect" {
+                        why = String.from_utf8(body.copy()) ?? hex(body)
+                    }
+                }
+                panic("{NAMES[c]} was disconnected: {why}")
+            }
+        }
+        self.settle_places()
+    }
+
+    fn settle_places(mut self) {
+        for c in 0..NAMES.len() {
+            if self.rig.clients[c].pending {
+                self.rig.accept_pending(c)
+                let (x, y, z) = self.rig.clients[c].at
+                self.at[c] = (x, z)
+                self.y[c] = y
+            }
+        }
+    }
+
+    // Each player put where they start, and there by their own client.
+    fn home(mut self, starts: List<(f64, f64)>) {
+        for c in 0..NAMES.len() {
+            let (x, z) = starts[c]
+            self.run("tp {NAMES[c]} {x} -60 {z} 0 0")
+        }
+        for _ in 0..4 {
+            self.tick()
+        }
+    }
+
+    // Each of `who` walks 14 ticks: inside a block, a block, a few and a chunk at a time, with two
+    // moves in some ticks.
+    fn walk(mut self, who: List<usize>) {
+        let steps = [0.1, 0.1, 1.0, 1.0, 0.1, 3.0, 5.0, -1.0, -4.0, 8.0, -8.0, 0.1, -3.0, -2.4]
+        for i in 0..steps.len() {
+            let dx = steps[i]
+            for c in who {
+                self.step(c, dx, if i % 4 == 2 { 1.0 } else if i % 4 == 0 { -0.25 } else { 0.0 })
+            }
+            if i % 3 == 1 {
+                for c in who {
+                    self.step(c, -0.05, 0.0)
+                }
+            }
+            self.tick()
+        }
+    }
+
+    // Everything sent since the last part, as text, under `label`.
+    fn part(mut self, label: str) {
+        var sent = List<String>()
+        for c in 0..NAMES.len() {
+            for (id, body) in self.rig.clients[c].play_bytes.replace(List<(i32, List<u8>)>()) ?? List<(i32, List<u8>)>() {
+                let name = self.names[usize.wrap(id)].copy()
+                // Chunks come as the workers have them ready, in no fixed order.
+                if name != "keep_alive" and name != "level_chunk_with_light" {
+                    sent.push("{NAMES[c]} {name} {hex(body)}")
+                }
+            }
+        }
+        let (fast, full) = (self.rig.server.waypoint_fast_looks, self.rig.server.waypoint_full_looks)
+        self.parts.push(Part { label: String(label), sent: sent, fast: fast - self.fast0, full: full - self.full0 })
+        self.fast0 = fast
+        self.full0 = full
+    }
+}
+
+fn interact(entity_id: i32) -> List<u8> {
+    return packet(ServerboundInteract { entity_id: entity_id, hand: 0, rest: [0u8, 0u8] }, State.Play)
+}
+
+fn shift(on: bool) -> List<u8> {
+    return packet(ServerboundPlayerInput { flags: if on { 32u8 } else { 0u8 } }, State.Play)
+}
+
+// The entity of the Overworld tagged `tag`.
+fn tagged(rig: Rig, tag: str) -> i32 {
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.contains(String(tag)) {
+            return p.id
+        }
+    }
+    panic("missing {tag}")
+}
+
+fn ran(v: Vanilla, rsa: RsaKey, apart: bool, live: bool, threads: usize, quick: bool) -> List<Part> {
+    set_workers(threads)
+    var made = one_player(v, rsa, "cal2681-{apart}-{live}-{threads}-{quick}", String(NAMES[0]), true, some(100)).0
+    if live {
+        made.server.enable_live_actors()
+    }
+    made.server.waypoint_fast_enabled = quick
+    for i in 1..NAMES.len() {
+        _ = made.join(String(NAMES[i]), some(100 + i32.wrap(i) * 60))
+    }
+    let starts: List<(f64, f64)> = if apart { [(0.5, 0.5), (1024.5, 0.5), (10.5, 8.5), (200.5, 0.5)] } else { [(0.5, 0.5), (16.5, -4.5), (10.5, 8.5), (-8.5, 0.5)] }
+    var r = Run { rig: made, names: packet_names(State.Play, Bound.Clientbound), at: starts.copy(), y: [-60.0, -60.0, -60.0, -60.0], parts: List<Part>() }
+    r.run("gamerule natural_health_regeneration false")
+    r.run("gamerule random_tick_speed 0")
+    r.run("difficulty peaceful")
+    r.run("gamemode survival @a")
+    r.home(starts)
+    let west = r.rig.clients[WEST].id
+    let east = r.rig.clients[EAST].id
+    check((r.rig.server.entity_region(0, west) != r.rig.server.entity_region(0, east)) == apart, "apart={apart}: wrong owners for West and East")
+    for c in 0..NAMES.len() {
+        r.rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    }
+    let all: List<usize> = [WEST, EAST, NEAR, FAR]
+    let rest: List<usize> = [EAST, NEAR, FAR]
+    r.walk(all)
+    r.part("before anything rides")
+
+    r.run("summon minecraft:pig 4.5 -60 -20.5 \{NoAI:1b,Tags:[\"pig\"]\}")
+    r.run("summon minecraft:chicken 4.5 -60 -22.5 \{NoAI:1b,Tags:[\"chick\"]\}")
+    r.told("ride @e[tag=chick,limit=1] mount @e[tag=pig,limit=1]", "started riding")
+    r.tick()
+    r.walk(all)
+    r.part("a mob rides a mob")
+
+    // Inside a block each, where every link stays as it is.
+    for c in all {
+        let (x, z) = r.at[c]
+        r.step_to(c, x.floor() + 0.5, z.floor() + 0.5)
+    }
+    r.tick()
+    r.part("to the middle of a block")
+    for i in 0..6 {
+        for c in all {
+            r.step(c, if i % 2 == 0 { 0.2 } else { -0.2 }, 0.0)
+        }
+        r.tick()
+    }
+    r.part("inside a block")
+
+    r.run("summon minecraft:oak_boat 4.5 -60 -10.5 \{Tags:[\"boat\"]\}")
+    r.tick()
+    r.told("ride West mount @e[tag=boat,limit=1]", "started riding")
+    r.tick()
+    r.part("on a boat")
+    for i in 0..20 {
+        r.rig.send(WEST, vehicle_move(4.5 + f64(i) * 1.75, -60.0, -10.5))
+        for c in rest {
+            r.step(c, if i % 10 < 5 { 1.0 } else { -1.0 }, 0.0)
+        }
+        r.tick()
+    }
+    r.told("execute if entity @a[name=West,x=30,y=-64,z=-12,dx=12,dy=8,dz=4]", "Test passed")
+    r.part("driving a boat")
+    r.step(NEAR, 1.0, 0.0)
+    r.told("ride West dismount", "stopped riding")
+    for c in rest {
+        r.step(c, 1.0, 0.0)
+    }
+    r.tick()
+    r.walk(rest)
+    r.part("off the boat, standing")
+    r.walk(all)
+    r.part("off the boat, walking")
+
+    // What they ride takes them far away and they get off there, the others moving at once.
+    r.run("summon minecraft:pig 20.5 -60 -12.5 \{NoAI:1b,Tags:[\"mule\"]\}")
+    r.tick()
+    r.told("ride West mount @e[tag=mule,limit=1]", "started riding")
+    r.tick()
+    r.run("tp @e[tag=mule] 60.5 -60 -12.5")
+    r.step(NEAR, 1.0, 0.0)
+    r.tick()
+    r.walk(rest)
+    r.run("tp @e[tag=mule] 420.5 -60 -12.5")
+    r.told("ride West dismount", "stopped riding")
+    for c in rest {
+        r.step(c, 1.0, 0.0)
+    }
+    r.tick()
+    r.walk(rest)
+    r.walk(all)
+    r.part("carried away and off")
+    r.run("tp West 0.5 -60 0.5")
+    r.settle_places()
+    r.tick()
+
+    // On and off within a tick, by command and by their own client.
+    r.run("tp @e[tag=boat] 2.5 -60 0.5")
+    r.tick()
+    for _ in 0..3 {
+        r.step(NEAR, 1.0, 0.0)
+        r.told("ride West mount @e[tag=boat,limit=1]", "started riding")
+        for c in rest {
+            r.step(c, 1.0, 0.0)
+        }
+        r.told("ride West dismount", "stopped riding")
+        for c in rest {
+            r.step(c, 1.0, 0.0)
+        }
+        r.tick()
+    }
+    r.part("on and off in a tick")
+    r.run("tp West 0.5 -60 0.5")
+    r.settle_places()
+    r.tick()
+    let boat = tagged(r.rig, "boat")
+    for _ in 0..3 {
+        r.step(NEAR, -1.0, 0.0)
+        r.rig.send(WEST, interact(boat))
+        for c in rest {
+            r.step(c, -1.0, 0.0)
+        }
+        r.rig.send(WEST, shift(true))
+        for c in rest {
+            r.step(c, -1.0, 0.0)
+        }
+        r.tick()
+        r.rig.send(WEST, shift(false))
+        r.tick()
+    }
+    r.walk(all)
+    r.part("on and off by the client")
+
+    // A mob on the bar rides another, then nothing.
+    r.run("summon minecraft:cow 6.5 -60 -16.5 \{UUID:[I;1,2,3,4],NoAI:1b,Tags:[\"tx\"],attributes:[\{id:\"minecraft:waypoint_transmit_range\",base:6.0e7\}]\}")
+    r.run("summon minecraft:pig 8.5 -60 -16.5 \{NoAI:1b,Tags:[\"base\"]\}")
+    r.tick()
+    r.walk(all)
+    r.part("a mob on the bar")
+    r.told("ride @e[tag=tx,limit=1] mount @e[tag=base,limit=1]", "started riding")
+    r.tick()
+    r.walk(rest)
+    r.run("tp @e[tag=base] 34.5 -60 -16.5")
+    r.tick()
+    r.walk(all)
+    r.told("ride @e[tag=tx,limit=1] dismount", "stopped riding")
+    r.walk(all)
+    r.part("a mob on the bar rides a mob")
+
+    // Nothing rides a player.
+    r.told("ride @e[tag=tx,limit=1] mount West", "Players can't be ridden")
+    r.told("ride Near mount West", "Players can't be ridden")
+    r.walk(all)
+    r.part("a mob on the bar asked to ride a player")
+
+    // The one riding it hasn't it on their bar.
+    r.told("ride West mount @e[tag=tx,limit=1]", "started riding")
+    r.tick()
+    r.walk(rest)
+    r.run("tp @e[tag=tx] 30.5 -60 -16.5")
+    r.tick()
+    r.walk(rest)
+    r.part("a player rides a mob on the bar")
+    r.told("ride West dismount", "stopped riding")
+    for c in rest {
+        r.step(c, 1.0, 0.0)
+    }
+    r.tick()
+    r.walk(all)
+    r.told("ride West mount @e[tag=tx,limit=1]", "started riding")
+    r.step(NEAR, 1.0, 0.0)
+    r.told("ride West dismount", "stopped riding")
+    r.step(NEAR, 1.0, 0.0)
+    r.tick()
+    r.walk(all)
+    r.part("off the mob on the bar")
+    r.told("ride West mount @e[tag=tx,limit=1]", "started riding")
+    r.tick()
+    r.run("kill @e[tag=tx]")
+    for c in rest {
+        r.step(c, 1.0, 0.0)
+    }
+    r.tick()
+    r.walk(all)
+    r.part("the mob on the bar killed under its rider")
+    r.walk(all)
+    r.part("no mob on the bar")
+
+    // A mob riding another dies, and one goes to another dimension.
+    r.run("kill @e[tag=chick]")
+    r.step(NEAR, 1.0, 0.0)
+    r.tick()
+    r.run("summon minecraft:chicken 4.5 -60 -22.5 \{NoAI:1b,Tags:[\"chick2\"]\}")
+    r.told("ride @e[tag=chick2,limit=1] mount @e[tag=pig,limit=1]", "started riding")
+    r.tick()
+    r.run("execute in minecraft:the_end run forceload add 96 0")
+    r.run("execute in minecraft:the_end run fill 90 63 -4 115 63 4 minecraft:obsidian")
+    r.run("execute in minecraft:the_end run tp @e[tag=chick2] 100.5 64 0.5")
+    r.step(NEAR, -1.0, 0.0)
+    r.tick()
+    r.walk(all)
+    r.part("mobs riding die and leave")
+
+    // The player dies on the boat.
+    r.run("tp @e[tag=boat] 2.5 -60 0.5")
+    r.run("tp West 0.5 -60 0.5")
+    r.settle_places()
+    r.tick()
+    r.told("ride West mount @e[tag=boat,limit=1]", "started riding")
+    r.tick()
+    r.step(NEAR, 1.0, 0.0)
+    r.run("kill West")
+    for c in rest {
+        r.step(c, 1.0, 0.0)
+    }
+    r.tick()
+    r.walk(rest)
+    r.part("killed on the boat")
+    r.rig.send(WEST, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    r.step(NEAR, 1.0, 0.0)
+    r.tick()
+    r.settle_places()
+    r.rig.send(WEST, chunks_received())
+    r.tick()
+    r.walk(rest)
+    r.run("tp West 0.5 -60 0.5")
+    r.settle_places()
+    r.tick()
+    r.walk(all)
+    r.part("back from death")
+
+    // The player leaves for the End from the boat, and comes back.
+    r.told("ride West mount @e[tag=boat,limit=1]", "started riding")
+    r.tick()
+    r.step(NEAR, 1.0, 0.0)
+    r.run("execute in minecraft:the_end run tp West 100.5 64 0.5")
+    for c in rest {
+        r.step(c, 1.0, 0.0)
+    }
+    r.settle_places()
+    r.tick()
+    r.rig.send(WEST, chunks_received())
+    r.walk(rest)
+    r.part("to the End from the boat")
+    r.run("execute in minecraft:overworld run tp West 0.5 -60 0.5")
+    for c in rest {
+        r.step(c, 1.0, 0.0)
+    }
+    r.settle_places()
+    r.tick()
+    r.rig.send(WEST, chunks_received())
+    r.walk(all)
+    r.part("back from the End")
+
+    // Two on the boat, which goes from under them.
+    r.run("tp West 0.5 -60 0.5")
+    r.run("tp Near 2.5 -60 2.5")
+    r.settle_places()
+    r.tick()
+    r.told("ride West mount @e[tag=boat,limit=1]", "started riding")
+    r.told("ride Near mount @e[tag=boat,limit=1]", "started riding")
+    r.tick()
+    let far: List<usize> = [EAST, FAR]
+    for i in 0..8 {
+        r.rig.send(WEST, vehicle_move(2.5 + f64(i), -60.0, 0.5))
+        for c in far {
+            r.step(c, 1.0, 0.0)
+        }
+        r.tick()
+    }
+    r.run("kill @e[tag=boat]")
+    for c in far {
+        r.step(c, 1.0, 0.0)
+    }
+    r.tick()
+    r.settle_places()
+    r.walk(far)
+    r.walk(all)
+    r.part("two lose their boat")
+
+    // What a client was told last while someone rode still holds once nobody does: West jumps two
+    // chunks while Near rides, and back once they're off, so Far, who has West by the chunk, is
+    // told of both.
+    r.home(starts)
+    r.run("summon minecraft:pig 12.5 -60 8.5 \{NoAI:1b,Tags:[\"nag\"]\}")
+    r.walk(all)
+    r.told("ride Near mount @e[tag=nag,limit=1]", "started riding")
+    r.tick()
+    r.run("tp West 40.5 -60 0.5")
+    r.settle_places()
+    r.tick()
+    r.told("ride Near dismount", "stopped riding")
+    r.tick()
+    r.run("tp West 0.5 -60 0.5")
+    r.settle_places()
+    r.tick()
+    r.walk(rest)
+    r.part("a jump of two chunks and back")
+
+    // The same straight away from East, who has West alone by the way they're in, and who then
+    // walks across it, being told of each half degree. A late turn shows only from East's ninth step
+    // to the chunk's edge at z 16, so where they start and how far they step matter here.
+    let along: List<(f64, f64)> = [(0.5, 0.5), (1024.5, 0.5), (1012.5, 8.5), (1036.5, 0.5)]
+    r.home(along)
+    r.run("summon minecraft:pig 1014.5 -60 8.5 \{NoAI:1b,Tags:[\"hack\"]\}")
+    r.walk(all)
+    r.home(along)
+    r.told("ride Near mount @e[tag=hack,limit=1]", "started riding")
+    r.tick()
+    r.run("tp West -3000.5 -60 0.5")
+    r.settle_places()
+    r.tick()
+    r.told("ride Near dismount", "stopped riding")
+    r.tick()
+    for _ in 0..3 {
+        r.step(EAST, 0.0, 0.25)
+        r.tick()
+    }
+    r.run("tp West 0.5 -60 0.5")
+    r.settle_places()
+    r.tick()
+    for _ in 0..40 {
+        r.step(EAST, 0.0, 1.0)
+        r.tick()
+    }
+    r.part("a jump along the way and back")
+
+    // A player on a pig in a boat, and a mob on the bar that carries another.
+    r.home(starts)
+    r.run("summon minecraft:oak_boat 4.5 -60 -4.5 \{Tags:[\"raft\"]\}")
+    r.told("ride @e[tag=nag,limit=1] mount @e[tag=raft,limit=1]", "started riding")
+    r.told("ride West mount @e[tag=nag,limit=1]", "started riding")
+    r.tick()
+    r.walk(rest)
+    r.run("tp @e[tag=raft] 30.5 -60 -4.5")
+    r.tick()
+    r.walk(rest)
+    r.told("ride West dismount", "stopped riding")
+    for c in rest {
+        r.step(c, 1.0, 0.0)
+    }
+    r.tick()
+    r.walk(all)
+    r.part("a player rides what rides")
+    r.run("summon minecraft:cow 6.5 -60 -6.5 \{UUID:[I;1,2,3,5],NoAI:1b,Tags:[\"tx2\"],attributes:[\{id:\"minecraft:waypoint_transmit_range\",base:6.0e7\}]\}")
+    r.run("summon minecraft:chicken 8.5 -60 -6.5 \{NoAI:1b,Tags:[\"chick3\"]\}")
+    r.told("ride @e[tag=chick3,limit=1] mount @e[tag=tx2,limit=1]", "started riding")
+    r.tick()
+    r.walk(all)
+    r.run("tp @e[tag=tx2] 30.5 -60 -6.5")
+    r.tick()
+    r.walk(all)
+    r.run("kill @e[tag=tx2]")
+    // It's on the bar till it's done dying.
+    for _ in 0..22 {
+        r.tick()
+    }
+    r.walk(all)
+    r.part("a mob on the bar carries a mob")
+    r.home(starts)
+    r.walk(all)
+    r.part("after all of it")
+    stopped(mut r.rig)
+    return r.parts
+}
+
+// The waypoints in `parts`, or every packet, each under its part's label.
+fn lines(parts: List<Part>, waypoints: bool) -> List<String> {
+    var out = List<String>()
+    for p in parts {
+        for s in p.sent {
+            if not waypoints or s.contains(" waypoint ") {
+                out.push("{p.label}: {s}")
+            }
+        }
+    }
+    return out
+}
+
+fn same(a: List<String>, b: List<String>, what: String) {
+    for k in 0..a.len().max(b.len()) {
+        let x = if k < a.len() { a[k].copy() } else { String("nothing") }
+        let y = if k < b.len() { b[k].copy() } else { String("nothing") }
+        check(x == y, "{what}, packet {k} of {a.len()} and {b.len()}:\n{x}\n{y}")
+    }
+}
+
+// The parts in which nobody rides anything and no mob's on the bar, so no move needs a look at
+// every pair, though something in the level has carried a rider.
+const QUICK: [str; 7] = ["a mob rides a mob", "to the middle of a block", "inside a block", "off the boat, standing", "off the boat, walking", "mobs riding die and leave", "after all of it"]
+
+// And those in which somebody does ride, or a mob is on the bar.
+const FULL: [str; 8] = ["driving a boat", "carried away and off", "on and off by the client", "a mob on the bar", "a mob on the bar rides a mob", "a mob on the bar asked to ride a player", "a player rides a mob on the bar", "off the mob on the bar"]
+
+pub fn main() {
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    for apart in [true, false] {
+        var first: List<String>? = none
+        for (live, threads) in [(false, 1usize), (true, 1usize), (true, 4usize)] {
+            let what = "apart={apart} live={live} threads={threads}"
+            let quick = ran(v, rsa, apart, live, threads, true)
+            let full = ran(v, rsa, apart, live, threads, false)
+            same(lines(quick, false), lines(full, false), "{what}: the quick ways against every pair")
+            let told = lines(quick, true)
+            if let f = first {
+                same(told, f, "{what}: waypoints against one owner's")
+            } else {
+                first = some(told)
+            }
+            for p in full {
+                check(p.fast == 0 and p.full > 0, "{what}, {p.label}: {p.fast} quick looks and {p.full} full with the quick ways off")
+            }
+            for p in quick {
+                for label in QUICK {
+                    check(p.label != label or p.full == 0, "{what}, {label}: {p.full} full looks")
+                }
+                for label in FULL {
+                    check(p.label != label or p.full > 0, "{what}, {label}: no full look")
+                }
+                // With everyone in reach, a move inside a block needs no look at all.
+                if not apart and p.label == "inside a block" {
+                    check(p.fast == 0, "{what}, {p.label}: {p.fast} quick looks")
+                }
+            }
+        }
+    }
+    set_workers(original)
+    println("ok")
+}

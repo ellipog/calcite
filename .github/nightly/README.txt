@@ -25,8 +25,13 @@ To run it, start the server in the folder you want its files in:
 On Windows, point your service or panel at start.cmd (or run it with cmd.exe /c).
 It can restore calcite.exe if an update is interrupted. Keep it beside calcite.exe.
 
-The first time, it writes server.properties and eula.txt and stops, as vanilla does. Set eula=true
-in eula.txt to agree to Minecraft's EULA (https://aka.ms/MinecraftEULA), and start it again. Then
+On Windows, start.cmd asks a few questions the first time: the server's name, who may join, and
+whether you agree to Minecraft's EULA (https://aka.ms/MinecraftEULA). It shows the address to join
+with and starts the server. With arguments or no keyboard, as in a service, it asks nothing.
+To remove Calcite, open uninstall.cmd. It asks before it deletes a world.
+
+Elsewhere the first start writes server.properties and eula.txt and stops, as vanilla does. Set
+eula=true in eula.txt to agree to Minecraft's EULA, and start it again. Then
 it writes calcite.properties, and reads vanilla's data from Minecraft's client jar: from the game
 if a launcher has installed it, or else by downloading the part of the jar that holds it from
 Mojang. white-list in server.properties says whether only the players on whitelist.json may join.

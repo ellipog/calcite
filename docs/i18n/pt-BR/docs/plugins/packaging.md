@@ -104,7 +104,7 @@ O diretório de plugins só aceita arquivos na forma que `--pack-plugin` grava. 
 
 ## Instalar e verificar a confiança {#install-and-check-trust}
 
-Com o servidor parado, copie apenas `package.calcite` para `plugins/hello.calcite` na pasta do servidor. Não descompacte o arquivo. Para evitar duplicatas, deixe fora de `plugins/` as bibliotecas avulsas, as pastas de código-fonte e os pacotes antigos com o mesmo ID.
+Um plugin da loja é instalado com `/plugin install` ([Instalar plugins](../guide/installing-plugins.md)). Para testar um pacote seu, com o servidor parado, copie apenas `package.calcite` para `plugins/hello.calcite` na pasta do servidor. Não descompacte o arquivo. Para evitar duplicatas, deixe fora de `plugins/` as bibliotecas avulsas, as pastas de código-fonte e os pacotes antigos com o mesmo ID.
 
 Inicie o servidor. Por padrão, um pacote fora da lista roda o `plugin.wasm`, se houver um, ou senão a biblioteca nativa dele. Com `require-trusted-plugins=true`, adicione o ID do manifesto a `trusted-plugins` para rodar a biblioteca nativa ou selecione o build WASM dele com `wasm-plugins`. `trusted-source-plugins` só autoriza builds locais com `--safe-only` a partir do código-fonte. Veja [calcite.properties](../guide/configuration.md#plugins).
 
