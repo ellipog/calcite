@@ -8,27 +8,41 @@ export type NativeBadge = Exclude<Badge, 'WASM Sandboxed'>;
 export const TARGETS = ['linux-x64', 'linux-arm64', 'windows-x64', 'windows-arm64', 'macos-arm64', 'macos-x64', 'plugin.wasm'] as const;
 export type Target = (typeof TARGETS)[number];
 
-export type Capability =
-	| 'events'
-	| 'commands'
-	| 'world_write'
-	| 'player_admin'
-	| 'persistence'
-	| 'messaging'
-	| 'virtual'
-	| 'files'
-	| 'sqlite'
-	| 'registries'
-	| 'providers'
-	| 'dynamic_worlds'
-	| 'console'
-	| 'net_http'
-	| 'sockets'
-	| 'raw_packets'
-	| 'auth'
-	| 'modded_clients'
-	| 'session_op'
-	| 'management_rpc';
+/** Each capability a plugin may ask for, and who gets it with require-trusted-plugins on: whoever
+ *  asked, a trusted plugin, or only a plugin the server's owner grants it. tools/check_docs.calx
+ *  holds this list, the texts in every language and entry-v1.schema.json to
+ *  src/plugin/capabilities.calx. */
+export const CAPABILITIES = {
+	events: 'asked',
+	commands: 'asked',
+	world_write: 'asked',
+	player_admin: 'asked',
+	persistence: 'asked',
+	messaging: 'asked',
+	virtual: 'asked',
+	files: 'asked',
+	sqlite: 'asked',
+	registries: 'trusted',
+	providers: 'trusted',
+	dynamic_worlds: 'trusted',
+	console: 'trusted',
+	net_http: 'trusted',
+	sockets: 'trusted',
+	raw_packets: 'trusted',
+	auth: 'trusted',
+	modded_clients: 'trusted',
+	session_op: 'owner',
+	management_rpc: 'trusted',
+	moderation: 'trusted',
+	mine_as_player: 'owner',
+	protect_mining: 'owner',
+	action_audit: 'owner',
+	udp_listen: 'owner',
+	mine_from_origin: 'owner',
+	mining_observer: 'owner',
+	visibility_control: 'owner',
+} as const;
+export type Capability = keyof typeof CAPABILITIES;
 
 export interface ClientMod {
 	mod: string;
