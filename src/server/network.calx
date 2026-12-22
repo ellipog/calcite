@@ -9469,6 +9469,9 @@ pub struct Network {
     // those players only (CAL-2676).
     live_unshown: List<(usize, i32, i32)> = List<(usize, i32, i32)>()
     live_fresh: List<(usize, i32)> = List<(usize, i32)>()
+    // The plugins' entities whose plugin said this tick what's kept with them, as something read
+    // their data (CAL-2676).
+    live_read: Set<i32> = Set<i32>()
     // Vanilla's entity types live instances watch, by ID, each with those plugins and their
     // `LiveWatch` bits; and the values plugins have clients get of entities past vanilla's, by the
     // entity's ID (CAL-2676).
@@ -17583,6 +17586,7 @@ impl Network {
         self.set_path_edits()
         // The frame callbacks read is made afresh in each tick (CAL-2160).
         self.tick_callbacks = none
+        self.live_read.clear()
         self.link.tick(now)
         let has_terrain_requests = if let d = self.driver.value {
             not d.host.terrain_requests.is_empty() or not d.host.terrain_tickets.is_empty()
@@ -97934,6 +97938,16 @@ impl Network {
     // came out, `PLACE_PORTAL_TICKET`; an ender pearl's where it came, `ThrownEnderpearl.teleport`.
     // Its ID there.
     fn cross_entity(mut self, ed: usize, id: i32, c: Crossing, as_passenger: bool) -> i32? {
+        // What rides it crosses by itself, so is asked about then.
+        if not self.live_on.is_empty() {
+            var kind: i32? = none
+            if let held = self.entities[ed] {
+                if let es = held.value {
+                    if let (k, _) = es.list.live_spawn(id) { kind = some(k) }
+                }
+            }
+            if let k = kind { self.live_saving(ed, [(id, k)], true) }
+        }
         var es = self.take_entities(ed)
         let seen = es.list.picking(id)
         let p = seen else {
@@ -100896,6 +100910,11 @@ impl Network {
         }
         let fills = self.levels[d].entity_fills.copy()
         self.levels[d].entity_fills.clear()
+        for (id, bounds) in self.live_customs_placed(d) {
+            for (_, low, size) in fills {
+                if bounds.intersects(f64(low.0), f64(low.1), f64(low.2), f64(low.0 + size.0), f64(low.1 + size.1), f64(low.2 + size.2)) { self.live_data_asked(d, id) }
+            }
+        }
         let es = self.take_entities(d)
         for (id, low, size) in fills {
             let (bx, by, bz) = low
@@ -104836,6 +104855,11 @@ impl Network {
         }
         // A plugin's fake entity, spawned on this client alone, is no entity here (CAL-2075).
         if tag == none and not con.fake_entities.spawned_as(q.entity_id) {
+            if not self.live_on.is_empty() {
+                let lent = self.lend_player(con)
+                self.live_data_asked(d, q.entity_id)
+                self.take_lent(mut con, lent)
+            }
             var es = self.take_entities(d)
             if es.list.picking(q.entity_id) != none {
                 tag = es.list.saved_without_id(q.entity_id)
@@ -121128,6 +121152,7 @@ impl Network {
         match a {
             Accessor.Player(slot) => return self.player_data_tag(slot),
             Accessor.Entity(d, id) => {
+                self.live_data_asked(d, id)
                 if d < self.entities.len() and self.entities[d] != none {
                     var es = self.take_entities(d)
                     let found = if es.list.picking(id) != none { es.list.saved_without_id(id) } else { none }
@@ -131191,6 +131216,7 @@ impl Network {
                 let y = s.y ?? source.y
                 let z = s.z ?? source.z
                 if d < self.entities.len() and self.entities[d] != none {
+                    if asks_nbt(s) { self.live_data_asked(d, id) }
                     let es = self.take_entities(d)
                     // A display being read or gone entity is found though it isn't in its level (CAL-515, CAL-29).
                     if let p = es.list.picking(id) ?? self.pending_of(id) {
@@ -131238,6 +131264,7 @@ impl Network {
             if out.len() >= limit {
                 break
             }
+            if asks_nbt(s) { self.live_data_selected(d, s, x, y, z) }
             let es = self.take_entities(d)
             let boxed = s.area() != none
             let ids = match s.area() {
@@ -173430,13 +173457,77 @@ impl Network {
         return true
     }
 
+    // The plugins' entities in the level `d`, each with its box; none while no live instance is up.
+    fn live_customs_placed(self, d: usize) -> List<(i32, Aabb)> {
+        var out = List<(i32, Aabb)>()
+        if self.live_on.is_empty() { return out }
+        if let held = self.entities[d] {
+            if let es = held.value {
+                for (id, _) in es.list.customs() {
+                    if let p = es.list.picking(id) { out.push((id, p.bounds)) }
+                }
+            }
+        }
+        return out
+    }
+
+    // Asks the plugins of the entity `id` of the level `d` and of what rides it what's kept with
+    // them, as something is about to read its data: once for each in a tick, and not within a live
+    // call, which no other can be made in.
+    fn live_data_asked(mut self, d: usize, id: i32) {
+        if self.live_on.is_empty() or self.driver.value == none or d >= self.entities.len() { return }
+        var customs = List<(i32, i32)>()
+        if let held = self.entities[d] {
+            if let es = held.value {
+                var those = es.list.riders_under(id)
+                those.push(id)
+                for each in those {
+                    if self.live_read.contains(each) { continue }
+                    if let (kind, _) = es.list.live_spawn(each) { customs.push((each, kind)) }
+                }
+            }
+        }
+        if customs.is_empty() { return }
+        for (each, _) in customs { self.live_read.insert(each) }
+        self.live_saving(d, customs, true)
+    }
+
+    // `live_data_asked` for the plugins' entities in the level `d` whose data the selector `s` from
+    // `x`, `y`, `z` may come to test, as far as their type, tags and place say.
+    fn live_data_selected(mut self, d: usize, s: Selector, x: f64, y: f64, z: f64) {
+        for (id, bounds) in self.live_customs_placed(d) {
+            if self.live_read.contains(id) { continue }
+            if let (x0, y0, z0, x1, y1, z1) = s.area() {
+                if not bounds.intersects(x0 + x, y0 + y, z0 + z, x1 + x, y1 + y, z1 + z) { continue }
+            }
+            var found: Picking? = none
+            if let held = self.entities[d] {
+                if let es = held.value { found = es.list.picking(id) }
+            }
+            let p = found else continue
+            if let only = s.only {
+                if only.to_string() != p.kind { continue }
+            }
+            var may = true
+            for t in s.tests {
+                match t {
+                    Test.Type(kind, inverted) => if (kind.to_string() == p.kind) == inverted { may = false },
+                    Test.TypeTag(tag, inverted) => if self.entity_type_in(tag, p.kind.copy()) == inverted { may = false },
+                    Test.EntityTag(tag, inverted) => if not tag.is_empty() and p.tags.contains(tag) == inverted { may = false },
+                    _ => {},
+                }
+            }
+            if may { self.live_data_asked(d, id) }
+        }
+    }
+
     // Asks the plugins of `customs`, entities of the level `d` about to be saved, what's kept with
-    // them.
-    fn live_saving(mut self, d: usize, customs: List<(i32, i32)>) {
+    // them; those of types that aren't saved too where it's `all`.
+    fn live_saving(mut self, d: usize, customs: List<(i32, i32)>, all: bool = false) {
         if self.driver.value == none { return }
         for (id, kind) in customs {
             let plugin = self.custom_plugin(kind) else continue
-            if not self.live_on.contains(plugin) or not self.live_kept_type(kind) { continue }
+            if not self.live_on.contains(plugin) or not (all or self.live_kept_type(kind)) { continue }
             let input = self.live_custom_input(d, id, kind)
             let answer = self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_ENTITY_SAVE), input) else continue
             if answer.is_empty() { continue }
@@ -173497,6 +173588,14 @@ impl Network {
         self.live_saving(d, customs)
         self.take_lent(mut con, lent)
     }
+}
+
+// Whether the selector `s` tests entities' data.
+fn asks_nbt(s: Selector) -> bool {
+    for t in s.tests {
+        if let Test.Nbt(_, _) = t { return true }
+    }
+    return false
 }
 
 // The `Vec3` a live call answered, none for any other answer.
