@@ -156,11 +156,10 @@ En Legacy-version för x86-64-v2 (se [Ladda ner en nightly](start.md#download-a-
 
 Sökningen efter versioner läser `https://calcitemc.com/api/releases.json`, så att servrar på delade IP-adresser hos hostingföretag undviker GitHubs gräns för API-anrop, medan alla arkiv och kontrollsummor laddas ner direkt från GitHub Releases.
 
-Tre inställningar i `calcite.properties` sköter det automatiskt:
+Bara `upgrade` går över till en nyare Minecraft-version. `update` kan köras av sig självt, med två inställningar i `calcite.properties`:
 
 - `auto-update` är `check` som standard, vilket säger till i konsolen när det finns en nyare version. `apply` installerar den, och `off` gör ingetdera. Den söker 15 sekunder efter starten och sedan var 6:e timme. Där miljövariabeln `CI` eller `GITHUB_ACTIONS` är satt är den av.
 - `auto-update-when` är `anytime` som standard. Med `empty` väntar `apply` tills ingen är inloggad.
-- `auto-upgrade` gör ingenting ännu. Använd `upgrade` för att gå över till en nyare Minecraft-version.
 
 Från RCON kräver `update` och `upgrade` `restart-into-from-rcon=true`, men inte `update check` och `upgrade check`.
 
