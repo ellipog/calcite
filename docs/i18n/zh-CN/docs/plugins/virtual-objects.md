@@ -45,11 +45,28 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 
 ## 对话框 {#dialogs}
 
-用 `calcite.kit.Dialog.notice`、`Dialog.confirmation` 或带有最多八个按钮和八个文本字段的 `Dialog` 构建对话框。将 `dialog.spec()` 传给 `virtual_create(VIRTUAL_KIND_DIALOG, ...)`，然后调用 `virtual_show` 向一名玩家显示。要向其他玩家显示同一对象，先调用 `virtual_hide`。更新会替换整个规格。
+用 `calcite.kit.Dialog.notice`、`Dialog.confirmation` 或带有最多八个按钮的 `Dialog` 构建对话框。将 `dialog.spec()` 传给 `virtual_create(VIRTUAL_KIND_DIALOG, ...)`，然后调用 `virtual_show` 向一名玩家显示。要向其他玩家显示同一对象，先调用 `virtual_hide`。更新会替换整个规格。
 
-标题和每个标签都是 1 到 1024 字节的纯文本。`kind` 为 `notice`（一个按钮）、`confirmation`（两个按钮）或 `multi_action`。`fields` 将每个字段的名称（1 到 32 个小写字母、数字和 `_`）映射到其标签，每个字段的回答最多 32 个字符。
+标题和每个标签都是 1 到 1024 字节的纯文本。`kind` 为 `notice`（一个按钮）、`confirmation`（两个按钮）或 `multi_action`。
 
-定义 `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` 并将对应组件加入 `@plugin`。应答包含对象、玩家、从零开始的按钮索引及不可信的字段值。新对话框替换旧对话框，每次显示只接受一次应答。重载会使旧显示失效，热重启不会保留对话框。
+一个对话框最多有 16 个输入项，按添加的顺序显示：
+
+| 方法 | 输入项 | 应答中的值 |
+| --- | --- | --- |
+| `text(name, label, max_length: 32, lines: 1, initial: "")` | 文本框。 | 其文本，在 `fields` 中。 |
+| `checkbox(name, label, initial: false)` | 复选框。 | 是否勾选，在 `flags` 中。 |
+| `choice(name, label, options, initial: "")` | 在最多 64 个选项之间切换的按钮。`options` 将每个选项的 ID 映射到其标签。从 `initial` 开始，否则从第一个选项开始。 | 所选的 ID，在 `fields` 中。 |
+| `number(name, label, start, end, step: 0.0, initial: none)` | 从 `start` 到 `end` 的滑块。从 `initial` 开始，否则从 `start` 开始；有 `step` 时，只会停在从那里算起的整步上。 | 其数值，在 `numbers` 中。 |
+
+名称和选项 ID 为 1 到 32 个小写字母、数字和 `_`，两个输入项不能同名。文本框最多 64 行，同一对话框的所有文本框合计最多 8192 个字符。在多行文本框中，自动换行产生的行也计入行数，每行约 32 个字符。如果 `initial` 文本需要的行数超过文本框的行数，文本框会显示为空。`fields` 是添加最多八个 32 字符文本框的简便写法：它将每个名称映射到其标签，这些文本框排在其他输入项之前。
+
+滑块的 `start` 小于 `end`，`initial` 介于两者之间，`step` 不大于两者之差。只有当到 `end` 的距离是整数个步长时，滑块才会停在 `end`。
+
+`paragraph(text)` 和 `item(stack, description: "", tooltip: true, decorations: true)` 在消息下方添加最多 16 个文本和物品。`stack` 是 `item_make` 返回的内容，`description` 显示在物品旁边，`decorations` 是数量和耐久条。
+
+自行编写规格 NBT 的插件使用 `inputs`：一个复合标签列表，每个包含 `kind`（`text`、`checkbox`、`choice` 或 `number`）、`name`、`label` 以及上述同名参数，其中 `options` 是 `{id, label}` 的列表。`body` 是 `{text}` 和 `{item, description, tooltip, decorations}` 的列表。`max_length` 和 `lines` 为 int，滑块的值为 float，开关值为 byte。
+
+定义 `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` 并将对应组件加入 `@plugin`。应答包含对象、玩家、从零开始的按钮索引以及按输入项名称排列的值。这些值来自客户端，因此不要信任其中的文本：它可能包含在文本框中无法输入的字符，例如 `§`。对话框不可能给出的应答，例如包含不存在的选项或过长的文本，不会到达插件。新对话框替换旧对话框，每次显示只接受一次应答。重载会使旧显示失效，热重启不会保留对话框。
 
 `/nick` 询问昵称，并将其显示在玩家名称之前：
 
@@ -88,6 +105,20 @@ pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
     }
     try ctx.player_set_prefix(answer.player, if clean.is_empty() { String() } else { "[{clean}] " })
 }
+```
+
+这个表单询问颜色和数量：
+
+```calx
+var form = Dialog { title: "Order wool", buttons: ["Order", "Cancel"] }
+let wool = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:white_wool")
+try form.item(try ctx.item_make(wool, 1, []), description: "Sheared today")
+var colours = LinkedMap<String, String>()
+colours.insert("white", "White")
+colours.insert("red", "Red")
+form.choice("colour", "Colour", colours)
+form.number("count", "How many", 1.0, 64.0, step: 1.0)
+form.checkbox("gift", "Wrap it")
 ```
 
 ## 相机和边界 {#camera-and-border}

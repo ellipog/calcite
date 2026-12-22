@@ -45,11 +45,28 @@ Endringene trer i kraft når kallet returnerer, og sendes til spillerne på slut
 
 ## Dialoger {#dialogs}
 
-Lag en dialog med `calcite.kit.Dialog.notice`, `Dialog.confirmation` eller en `Dialog` med opptil åtte knapper og åtte tekstfelt. Send `dialog.spec()` til `virtual_create(VIRTUAL_KIND_DIALOG, ...)` og kall `virtual_show` for én spiller. Bruk `virtual_hide` før du viser samme objekt til en annen spiller. En oppdatering erstatter hele dialogspesifikasjonen.
+Lag en dialog med `calcite.kit.Dialog.notice`, `Dialog.confirmation` eller en `Dialog` med opptil åtte knapper. Send `dialog.spec()` til `virtual_create(VIRTUAL_KIND_DIALOG, ...)` og kall `virtual_show` for én spiller. Bruk `virtual_hide` før du viser samme objekt til en annen spiller. En oppdatering erstatter hele dialogspesifikasjonen.
 
-Tittelen og alle etikettene er ren tekst på 1 til 1 024 byte. `kind` er `notice` (én knapp), `confirmation` (to) eller `multi_action`. `fields` knytter navnet på hvert felt (1 til 32 små bokstaver, sifre og `_`) til etiketten feltet får. Et svar i et felt kan ha høyst 32 tegn.
+Tittelen og alle etikettene er ren tekst på 1 til 1 024 byte. `kind` er `notice` (én knapp), `confirmation` (to) eller `multi_action`.
 
-Legg til en håndterer med `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` og ta med delen i `@plugin`. Svaret inneholder objektet, spilleren, en knappindeks som starter på null, og feltverdier du ikke kan stole på. En ny dialog erstatter den forrige. Hver visning godtar høyst ett svar. Ny innlasting gjør den gamle visningen ugyldig, og dialoger forsvinner ved hot restart.
+En dialog kan ha opptil 16 felt, og de vises i den rekkefølgen du legger dem til:
+
+| Metode | Felt | I svaret |
+| --- | --- | --- |
+| `text(name, label, max_length: 32, lines: 1, initial: "")` | Et tekstfelt. | Teksten, i `fields`. |
+| `checkbox(name, label, initial: false)` | En avkrysningsboks. | Om den er krysset av, i `flags`. |
+| `choice(name, label, options, initial: "")` | En knapp som bytter mellom opptil 64 valg. `options` knytter ID-en til hvert valg til etiketten det får. Den starter på `initial`, eller på det første valget. | ID-en som er valgt, i `fields`. |
+| `number(name, label, start, end, step: 0.0, initial: none)` | En glidebryter fra `start` til `end`. Den starter på `initial`, eller på `start`. Med `step` stopper den bare på hele steg derfra. | Tallet, i `numbers`. |
+
+Navn og ID-er er 1 til 32 små bokstaver, sifre og `_`, og to felt kan ikke ha samme navn. Et tekstfelt har opptil 64 linjer, og tekstfeltene i én dialog har plass til 8 192 tegn til sammen. I et felt med flere linjer teller også linjer som brytes automatisk, med omtrent 32 tegn på hver, og en `initial`-tekst som trenger flere linjer enn feltet har, gjør at det står tomt. `fields` er en kortere måte å legge til opptil åtte tekstfelt på 32 tegn. Den knytter hvert navn til en etikett, og feltene kommer før de andre.
+
+`start` for en glidebryter er mindre enn `end`, `initial` ligger mellom dem, og `step` er ikke større enn avstanden mellom dem. Glidebryteren stopper bare på `end` hvis det er et helt antall steg dit.
+
+`paragraph(text)` og `item(stack, description: "", tooltip: true, decorations: true)` legger til opptil 16 tekster og items under meldingen. `stack` er det `item_make` returnerer, `description` vises ved siden av, og `decorations` er antallet og holdbarhetslinjen.
+
+En plugin som skriver NBT-en til spesifikasjonen selv, bruker `inputs`, en liste med compounds som har `kind` (`text`, `checkbox`, `choice` eller `number`), `name`, `label` og argumentene over med samme navn. Der er `options` en liste med `{id, label}`. `body` er en liste med `{text}` og `{item, description, tooltip, decorations}`. `max_length` og `lines` er int, verdiene til en glidebryter float, og det som er av eller på byte.
+
+Legg til en håndterer med `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` og ta med delen i `@plugin`. Svaret inneholder objektet, spilleren, en knappindeks som starter på null, og verdiene etter navnet på feltet. Verdiene kommer fra klienten, så ikke stol på teksten i dem: Den kan ha tegn ingen kan skrive i feltet, for eksempel `§`. Et svar dialogen ikke kan ha gitt, for eksempel med et valg den ikke har eller en tekst som er for lang, kommer aldri fram til pluginen. En ny dialog erstatter den forrige. Hver visning godtar høyst ett svar. Ny innlasting gjør den gamle visningen ugyldig, og dialoger forsvinner ved hot restart.
 
 `/nick` spør om et kallenavn og viser det foran spillernavnet:
 
@@ -88,6 +105,20 @@ pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
     }
     try ctx.player_set_prefix(answer.player, if clean.is_empty() { String() } else { "[{clean}] " })
 }
+```
+
+Dette skjemaet spør om en farge og et tall:
+
+```calx
+var form = Dialog { title: "Order wool", buttons: ["Order", "Cancel"] }
+let wool = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:white_wool")
+try form.item(try ctx.item_make(wool, 1, []), description: "Sheared today")
+var colours = LinkedMap<String, String>()
+colours.insert("white", "White")
+colours.insert("red", "Red")
+form.choice("colour", "Colour", colours)
+form.number("count", "How many", 1.0, 64.0, step: 1.0)
+form.checkbox("gift", "Wrap it")
 ```
 
 ## Kamera og grense {#camera-and-border}

@@ -45,11 +45,28 @@ Los cambios de una llamada surten efecto cuando vuelve, y se envían a los jugad
 
 ## Diálogos {#dialogs}
 
-Crea un diálogo con `calcite.kit.Dialog.notice`, `Dialog.confirmation` o un `Dialog` con hasta ocho botones y ocho campos de texto. Pasa `dialog.spec()` a `virtual_create(VIRTUAL_KIND_DIALOG, ...)` y llama a `virtual_show` para un jugador. Usa `virtual_hide` antes de mostrar el mismo objeto a otro jugador. La actualización reemplaza toda la especificación.
+Crea un diálogo con `calcite.kit.Dialog.notice`, `Dialog.confirmation` o un `Dialog` con hasta ocho botones. Pasa `dialog.spec()` a `virtual_create(VIRTUAL_KIND_DIALOG, ...)` y llama a `virtual_show` para un jugador. Usa `virtual_hide` antes de mostrar el mismo objeto a otro jugador. La actualización reemplaza toda la especificación.
 
-El título y todas las etiquetas son de 1 a 1024 bytes de texto plano. `kind` es `notice` (un botón), `confirmation` (dos) o `multi_action`. `fields` asocia el nombre de cada campo (de 1 a 32 letras minúsculas, dígitos y `_`) con su etiqueta, y la respuesta en uno tiene como mucho 32 caracteres.
+El título y todas las etiquetas son de 1 a 1024 bytes de texto plano. `kind` es `notice` (un botón), `confirmation` (dos) o `multi_action`.
 
-Añade el manejador `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` e incluye su parte en `@plugin`. La respuesta contiene el objeto, el jugador, el índice del botón desde cero y valores de campos no confiables. Un diálogo nuevo reemplaza al anterior y cada presentación admite como máximo una respuesta. La recarga invalida el diálogo anterior y los diálogos no sobreviven al reinicio en caliente.
+Un diálogo tiene hasta 16 campos, que se muestran en el orden en que los añades:
+
+| Método | Campo | En la respuesta |
+| --- | --- | --- |
+| `text(name, label, max_length: 32, lines: 1, initial: "")` | Un cuadro de texto. | Su texto, en `fields`. |
+| `checkbox(name, label, initial: false)` | Una casilla. | Si está marcada, en `flags`. |
+| `choice(name, label, options, initial: "")` | Un botón que alterna entre hasta 64 opciones. `options` asocia el ID de cada opción con su etiqueta. Empieza en `initial` o en la primera opción. | El ID elegido, en `fields`. |
+| `number(name, label, start, end, step: 0.0, initial: none)` | Un control deslizante de `start` a `end`. Empieza en `initial` o en `start`, y con `step` solo se detiene en pasos enteros desde ahí. | Su número, en `numbers`. |
+
+Los nombres y los ID son de 1 a 32 letras minúsculas, dígitos y `_`, y dos campos no pueden tener el mismo nombre. Un cuadro de texto tiene hasta 64 líneas, y los cuadros de texto de un diálogo admiten hasta 8192 caracteres en total. En un cuadro de varias líneas, el texto que pasa a la línea siguiente también cuenta, a unos 32 caracteres por línea, y un texto `initial` que necesita más líneas de las que hay lo deja vacío. `fields` es una forma más corta de añadir hasta ocho cuadros de texto de 32 caracteres: asocia cada nombre con su etiqueta, y van antes que los demás campos.
+
+El `start` de un control deslizante es menor que su `end`, `initial` está entre ambos y `step` no supera la distancia entre ellos. El control solo se detiene en `end` si está a un número entero de pasos.
+
+`paragraph(text)` e `item(stack, description: "", tooltip: true, decorations: true)` añaden hasta 16 textos y objetos debajo del mensaje. `stack` es lo que devuelve `item_make`, `description` se muestra al lado y `decorations` es la cantidad y la barra de durabilidad.
+
+Un plugin que escribe por sí mismo el NBT de la especificación usa `inputs`, una lista de compuestos con `kind` (`text`, `checkbox`, `choice` o `number`), `name`, `label` y los argumentos de arriba con los mismos nombres, donde `options` es una lista de `{id, label}`. `body` es una lista de `{text}` y `{item, description, tooltip, decorations}`. `max_length` y `lines` son int, los valores de un control deslizante float, y lo que está activado o no, byte.
+
+Añade el manejador `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` e incluye su parte en `@plugin`. La respuesta contiene el objeto, el jugador, el índice del botón desde cero y los valores por nombre de campo. Los valores vienen del cliente, así que no te fíes de su texto: puede tener caracteres que nadie puede escribir en el cuadro, como `§`. Una respuesta que el diálogo no puede haber dado, por ejemplo con una opción que no tiene o un texto demasiado largo, nunca llega al plugin. Un diálogo nuevo reemplaza al anterior y cada presentación admite como máximo una respuesta. La recarga invalida el diálogo anterior y los diálogos no sobreviven al reinicio en caliente.
 
 `/nick` pide un apodo y lo muestra delante del nombre del jugador:
 
@@ -88,6 +105,20 @@ pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
     }
     try ctx.player_set_prefix(answer.player, if clean.is_empty() { String() } else { "[{clean}] " })
 }
+```
+
+Este formulario pide un color y un número:
+
+```calx
+var form = Dialog { title: "Order wool", buttons: ["Order", "Cancel"] }
+let wool = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:white_wool")
+try form.item(try ctx.item_make(wool, 1, []), description: "Sheared today")
+var colours = LinkedMap<String, String>()
+colours.insert("white", "White")
+colours.insert("red", "Red")
+form.choice("colour", "Colour", colours)
+form.number("count", "How many", 1.0, 64.0, step: 1.0)
+form.checkbox("gift", "Wrap it")
 ```
 
 ## Cámara y borde {#camera-and-border}
