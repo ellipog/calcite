@@ -292,4 +292,10 @@ A data pack recipe with the same name wins. A changed or new recipe needs a serv
 
 It fails with `bad_argument` for a definition that doesn't read or is over 8192 bytes, or a name over 256 bytes or in another namespace, `conflict` for a name already used, `budget_exceeded` past 256 recipes for the plugin or 1024 for all plugins, and `wrong_phase` after load.
 
+## In a data pack
+
+The files in a plugin's `data/`, and in any other data pack, can name the plugin's blocks, items, components, fluids and entity types by their IDs, in recipes, tags, loot tables, advancements and enchantments.
+
+A recipe's `type` can be a `recipe_serializer` a plugin registered. The server checks only that the file is an object with a type it knows. It never makes the recipe in a crafting table, furnace or stonecutter, and no recipe book shows it, but advancements and recipe tags can name it. The plugin reads the file itself with `live_resource`.
+
 Reference: [registry](api/registry.md).
