@@ -8,6 +8,7 @@ import tools.jar2calcite.library.{Lib, LibFn}
 // A method counts once something calls it on a class the plugin makes, so a library packed into
 // the jar costs only what the plugin uses of it.
 
+const ACC_ANNOTATION: u16 = 0x2000
 // `ACC_BRIDGE` and `ACC_SYNTHETIC`: a method the Java compiler added.
 const ADDED: u16 = 0x1040
 
@@ -118,8 +119,9 @@ pub struct Reflected {
     /// What of a class file the plugin can ask for.
     pub wants_signatures: bool = false
     pub wants_annotations: bool = false
+    /// Every annotation there is, and not only those whose type the code names.
+    pub wants_all_annotations: bool = false
     pub wants_names: bool = false
-    pub wants_throws: bool = false
     /// What the owner of a server should know of: things that depend on what the plugin works out.
     pub notes: SortedMap<String, bool> = SortedMap()
 }
@@ -144,6 +146,8 @@ pub struct Program {
     /// The plugin's enums whose `Class` it names.
     pub enums: List<i32> = []
     pub reflected: Reflected = Reflected()
+    /// Every class whose `Class` the code names.
+    pub named: Set<i32> = Set()
     /// The static fields' places, by `OWNER.NAME:TYPE`.
     pub statics: Map<String, Place>
     pub fields: Map<String, Place>
@@ -892,6 +896,7 @@ impl Program {
                     IsA(name, _) => _ = self.class_id(name),
                     ClassOf(name) => {
                         let id = self.class_id(name)
+                        self.named.insert(id)
                         // The library can ask it for its constants, which are made as it's set up.
                         if self.is_plugin(name) and self.is_a(id, self.class_ids.get("java/lang/Enum") ?? 0) and not self.enums.contains(id) {
                             self.enums.push(id)
@@ -955,6 +960,9 @@ impl Program {
     }
 
     fn need_call(mut self, how: CallKind, m: Member, where_at: String) {
+        if is_polymorphic(m) {
+            return
+        }
         if m.owner.starts_with("java/net/") or m.owner.starts_with("javax/net/") {
             self.uses_network = true
         }
@@ -1050,6 +1058,60 @@ impl Program {
         return n
     }
 
+    /// The number of the call to `owner.name` on any class, if something makes it.
+    pub fn virtual_number(self, owner: String, name: String, desc: String) -> usize? {
+        return self.virtual_ids.get("{owner}.{name}{desc}")
+    }
+
+    /// The number of `java.lang.Object`.
+    pub fn object_class(self) -> i32 {
+        return self.class_ids.get("java/lang/Object") ?? 0
+    }
+
+    /// Whether it's one of the plugin's annotations.
+    pub fn is_annotation(self, class: i32) -> bool {
+        if let Plugin(k) = self.classes[usize.wrap(class)].origin {
+            return self.files[k].flags & ACC_ANNOTATION != 0
+        }
+        return false
+    }
+
+    /// Whether something calls a method on what's a `class`, by that name.
+    pub fn has_calls_to(self, class: i32) -> bool {
+        let name = self.classes[usize.wrap(class)].name.copy()
+        return self.virtuals.any(|v| v.owner == name)
+    }
+
+    /// The class one of the plugin's classes is in, by what its class file says.
+    pub fn outer_class(self, class: i32) -> i32? {
+        let Plugin(k) = self.classes[usize.wrap(class)].origin else return none
+        let name = self.files[k].name.copy()
+        if let i = self.files[k].inner.find(|x| x.name == name) {
+            if not i.outer.is_empty() {
+                return self.class_ids.get(i.outer)
+            }
+        }
+        if let (outer, _, _) = self.files[k].enclosing {
+            return self.class_ids.get(outer)
+        }
+        return none
+    }
+
+    /// The classes that are members of one of the plugin's, in the order its class file has them.
+    pub fn member_classes(self, class: i32) -> List<i32> {
+        var out: List<i32> = []
+        if let Plugin(k) = self.classes[usize.wrap(class)].origin {
+            for x in self.files[k].inner {
+                if x.outer == self.files[k].name {
+                    if let id = self.class_ids.get(x.name) {
+                        out.push(id)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     pub fn is_private(self, class: i32, name: String, desc: String) -> bool {
         if let Plugin(k) = self.classes[usize.wrap(class)].origin {
             if let m = self.files[k].find_method(name, desc) {
@@ -1123,6 +1185,16 @@ impl Program {
             self.make(made)
         }
         self.need_call(how, l.target, where_at)
+    }
+}
+
+/// Whether a call takes whatever the code gives it: a `MethodHandle`'s `invoke` and `invokeExact`, and
+/// a `VarHandle`'s methods. Its type is the one the code has for it, so the library has none like it.
+pub fn is_polymorphic(m: Member) -> bool {
+    return match m.owner {
+        "java/lang/invoke/MethodHandle" => m.name == "invoke" or m.name == "invokeExact",
+        "java/lang/invoke/VarHandle" => m.name.starts_with("get") or m.name.starts_with("set") or m.name.starts_with("compareAnd") or m.name.starts_with("weakCompareAnd"),
+        _ => false,
     }
 }
 
