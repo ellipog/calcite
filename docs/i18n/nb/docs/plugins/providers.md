@@ -90,7 +90,7 @@ Bare en autentisert lokal bro uten Java-chatøkt kan sende ikke-blank ren UTF-8-
 
 En `"permissions"`-leverandør svarer på alle `permission_check` fra både plugins og kommandoene i vanilla. Operasjon 0, `check`, mottar først spillerens handle som en `u64` i little-endian-rekkefølge og deretter noden i UTF-8. Den returnerer én byte. 1 gir tilgang, 0 gir avslag, og 2 betyr at leverandøren ikke tar stilling, slik at standardverdien for noden gjelder.
 
-Under sjekken kan leverandøren bare lese data om spilleren som sjekkes. `player_location` og `player_game_mode` svarer for denne spilleren, mens andre spilleres handles gir `stale_handle`. Regionen mellomlagrer resultatet ut ticken.
+Under sjekken kan leverandøren bare lese data om spilleren som sjekkes. `player_location` og `player_game_mode` svarer for denne spilleren, mens andre spilleres handles gir `stale_handle`. Regionen mellomlagrer resultatet ut ticken. Hvis leverandøren har brukt 90 % av tickbudsjettet sitt, eller sjekken feiler, avslås noden i stedet for å følge standardverdien.
 
 ## Mob-AI {#mob-ai}
 
