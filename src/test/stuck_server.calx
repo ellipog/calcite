@@ -1,0 +1,292 @@
+/// Servers that get stuck in a tick and never come out of it, and what says so (CAL-2903), each in
+/// a process of its own:
+/// - `console`: its thread waits to write to a console nobody reads, which keeps the watchdog from
+///   logging too. The whole report is on the disk all the same, and the server ends with status 1.
+/// - `plugin`: a native plugin's task waits for what never comes. The watchdog's report has the
+///   plugin's calls and the server's that led to them, what the server had to do and who was playing,
+///   and no address or path outside the server's folder.
+/// - `guard`: the same server, watched by a supervisor's hang guard, whose report says as much.
+module test.stuck_server
+
+import server.crash.{CrashReport, LevelPlace, ReportKind, culprit_of, frames_in}
+import server.crash_keeper.{Keep, ServerLoad, start_keeper}
+import server.log.{Log}
+import server.profile_facts.{BuildFacts, Fact, FactValue}
+import server.supervisor.{watch_played}
+import server.watchdog.{HangDiagCmd, HangResponder, Watch, Watchdog}
+import std.env.{os, variable}
+import std.fs.{exists, is_dir, list, read_text, remove_dir_all, set_current_dir}
+import std.net.{Net}
+import std.panic.{push_context_values}
+import std.path.{join}
+import std.process.{Command, Stdio, current_exe, exit}
+import std.stacks.{thread_id}
+import std.thread.{Task, sleep}
+import std.time.{Instant, Timestamp}
+import test.support.crash_child.{crash_output, with_crash_dir}
+import test.support.plugin_fixture.{fixture_dir, live_server, published}
+
+// How long a wait on another process may take before the test says what it waited for.
+const WAIT_MS: u64 = 120000
+
+// Its task never ends, from two seconds after the server starts.
+const STUCK: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_TASK, TASK_OWNER_GLOBAL}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var task = 0u64
+    return abi.task_schedule(ctx, TASK_OWNER_GLOBAL, 0, 40, 0, 1, [], mut task)
+}
+
+// Waits for a message that only it could send. A loop would run out of the call's budget, and the
+// server would go on.
+fn wait_for_ever() -> i32 {
+    var from = Receiver<i32>()
+    let to = from.sender()
+    let got = from.wait() ?? 0
+    var back = to
+    back.send(got)
+    return got
+}
+
+@export_c("calcite_v1_on_call")
+fn call(_ctx: u64, kind: u32, _target: u64, _len: u32) -> i32 {
+    if kind != CALL_KIND_TASK { return 0 }
+    return wait_for_ever()
+}
+"#
+
+fn check(good: bool, what: String) {
+    assert(good, "stuck_server: {what}")
+}
+
+fn has(report: String, parts: List<String>) {
+    for one in parts {
+        check(report.contains(one), "the report has no {one}:\n{report}")
+    }
+}
+
+// The process that plays the case `case` in the server's folder `dir`.
+fn child_of(case: str, dir: String) -> Command {
+    return Command.new(current_exe()).arg("stuck_server").env("CALCITE_STUCK_CASE", case).env("CALCITE_STUCK_DIR", dir.copy())
+}
+
+// The only crash report in the server's folder `dir`, empty while there's none.
+fn report_in(dir: String) -> String {
+    let folder = join(dir, "crash-reports")
+    if not is_dir(folder.copy()) {
+        return String()
+    }
+    let names = list(folder.copy())!
+    check(names.len() <= 1, "{names.len()} files in crash-reports: {names}")
+    return if names.is_empty() { String() } else { read_text(join(folder, names[0].copy()))! ?? String() }
+}
+
+// A part of the report by its title, down to the next.
+fn part(report: String, title: str) -> String {
+    let at = report.find("-- {title} --\n") ?? panic("the report has no part {title}:\n{report}")
+    let rest = report[at + title.len() + 7..]
+    return if let end = rest.find("\n-- ") { rest[..end].copy() } else { rest.copy() }
+}
+
+fn stuck_on_console() {
+    let start = unsafe { Instant.now() }
+    var keep = unsafe { start_keeper(Log.console(), [], [], 1, 0) }
+    keep.send(Keep.Levels([LevelPlace { name: "minecraft:overworld", min_y: -64, max_y: 319 }]))
+    keep.send(Keep.Load(ServerLoad { view_distance: 10, simulation_distance: 8, levels: [("minecraft:overworld", 12)] }))
+    let watch = Receiver<Watch>()
+    var tell = watch.sender()
+    tell.send(Watch.Next(0, 50.0f32))
+    _ = unsafe { Thread.spawn(Watchdog { max_ms: 500, start: start, watch: watch, out: Log.console(), before_players: [], after_players: [], processors: 1, server: thread_id(), notes: some(keep), report_ms: 15000 }) }
+    push_context_values("level", [0])
+    push_context_values("entity minecraft:cow", [1, 2, 3, 4])
+    fill_console()
+}
+
+fn fill_console() {
+    loop {
+        println("x".repeat(1000))
+    }
+}
+
+fn on_console() {
+    with_crash_dir(|dir| {
+        let errors = join(dir.copy(), "errors.txt")
+        // Its output is a pipe that's read only once the report's there.
+        let child = child_of("console", dir).dir(dir.copy()).own_group().stdin(Stdio.Null).stdout(Stdio.Pipe).stderr(Stdio.File(errors.copy())).spawn()!
+        let began = unsafe { Instant.now() }
+        var wrote = String()
+        while not wrote.contains("didn't end within") and unsafe { Instant.now() }.nanos_since(began) < WAIT_MS * 1000000 {
+            unsafe { sleep(50000000) }
+            if exists(errors.copy()) {
+                wrote = read_text(errors.copy())! ?? String()
+            }
+        }
+        let report = report_in(dir.copy())
+        let ended = child.wait_timeout(WAIT_MS)
+        if ended == none {
+            child.kill_tree()
+            panic("the server didn't end:\n{wrote}\n{report}")
+        }
+        check(ended!.code == some(1), "the server ended with {ended!}")
+        // It ended by the time limit, as nothing could be logged, with the calls it was in.
+        has(wrote, ["didn't end within 15000 ms", "thread main:", "+0x"])
+        has(report, [
+            "Description: Watching Server\n",
+            "java.lang.Error: Watchdog (Watching Server)\n\tat ",
+            "test.stuck_server.fill_console(src/test/stuck_server.calx:",
+            "-- Entity being ticked --",
+            "-- Affected level --\nDetails:\n\tLevel dimension: minecraft:overworld\n",
+            "\tWorking on: entity minecraft:cow 1 2 3 4 in level 0\n",
+            "\tView distance: 10\n",
+            "\tChanged chunks not handed over to be saved: minecraft:overworld 12\n",
+        ])
+        has(part(report, "Thread Dump"), ["\"main\" Id=", "\"Crash notes\" Id="])
+        check(culprit_of(frames_in(report)) == none, "the report names something to quarantine:\n{report}")
+    })
+}
+
+// A server with the plugin in `dir`, up to the tick that never ends.
+fn stuck_in_plugin(dir: String, guarded: bool) {
+    var rig = live_server(dir, ["stuck"])
+    // Crash reports go to the server's own folder.
+    set_current_dir(dir.copy())!
+    _ = rig.join("Steve")
+    // For the entity threads to have started.
+    rig.tick_n(10)
+    rig.server.keep_crashes(unsafe { start_keeper(Log.console(), [], [], 1, 0) })
+    rig.server.describe_to_profiles(BuildFacts { commit: "0123456789abcdef" }, [Fact { name: "sync-chunk-writes", value: FactValue.Flag(true) }])
+    rig.server.tell_keeper()
+    rig.server.tell_load()
+    let start = unsafe { Instant.now() }
+    // Held till the end, as the watchdog ends with the server that tells it.
+    let watch = Receiver<Watch>()
+    var tell = watch.sender()
+    if guarded {
+        unsafe { guard(HangResponder { channel: -1, cmds: Receiver<HangDiagCmd>(), server: thread_id(), notes: rig.server.crash_notes() }) }
+    } else {
+        // The ticks before it are done long before then.
+        tell.send(Watch.Next(5000000000, 50.0f32))
+        _ = unsafe { Thread.spawn(Watchdog { max_ms: 1000, start: start, watch: watch, out: Log.console(), before_players: [], after_players: [], processors: 1, server: thread_id(), notes: rig.server.crash_notes() }) }
+    }
+    rig.tick_n(200)
+    tell.send(Watch.Stop)
+    panic("the plugin's task came back")
+}
+
+// What both reports say of the plugin's server.
+fn says_plugin(report: String, dir: String) {
+    has(report, ["stuck.wait_for_ever(", "stuck.call(", "\tWorking on: plugin:stuck:", "-- Plugin", "\tPlayers: Steve in minecraft:overworld at chunk "])
+    has(part(report, "Calcite"), ["\tVersion: ", " (0123456), ", "\tBuild ID: ", "\tMemory: ", "\tThreads: ", "\tSettings: sync-chunk-writes=true, difficulty=", "\tView distance: ", "\tPlugins: stuck 1.0.0"])
+    // Its other threads, which are well, answered.
+    let queues = part(report, "Light and entities")
+    has(queues, ["\tminecraft:overworld: ", "entities=(queued=0, "])
+    check(not queues.contains("no answer"), "a thread that's well didn't answer:\n{queues}")
+    has(part(report, "Thread Dump"), ["\"main\" Id=", "\"Crash notes\" Id="])
+    check(report.contains("Network.tick("), "the calls that led to the plugin aren't there:\n{report}")
+    for secret in [String("127.0.0.1"), dir.copy()] {
+        check(not report.contains(secret), "the report has {secret}:\n{report}")
+    }
+    check(culprit_of(frames_in(report)) == none, "the report names something to quarantine:\n{report}")
+}
+
+// A supervisor's hang guard on this process, which a thread plays with a process that stands in for
+// it, as `test.hang_probe` has it. It prints what its report would say, and ends the program.
+struct Guard {
+    responder: HangResponder
+}
+
+unsafe fn guard(responder: own HangResponder) {
+    _ = unsafe { Thread.spawn(Guard { responder: responder }) }
+}
+
+// The far ends of the server's other channels, which say it ticked once, and close in the end.
+struct Channels {
+    control: i64
+    errors: i64
+    console: i64
+    pid: u32
+}
+
+impl Task for Channels {
+    fn run(own self) {
+        let net = Net.new()!
+        let control = net.adopt(self.control)!
+        _ = net.adopt(self.errors)!
+        _ = net.adopt(self.console)!
+        net.write(control, "beat {self.pid} 1\n".to_bytes())
+        net.flush()
+        // Past the guard's SIGQUIT and the SIGKILL after it.
+        unsafe { sleep(10000000000) }
+        net.free()
+    }
+}
+
+impl Task for Guard {
+    fn run(own self) {
+        let net = Net.new()!
+        let (control, their_control) = net.pair()!
+        let (errors, their_errors) = net.pair()!
+        let (console, their_console) = net.pair()!
+        let (diag, their_diag) = net.pair()!
+        let stand_in = Command.new(String("sh")).args([String("-c"), String("trap '' QUIT; exec sleep 60")]).spawn()!
+        var responder = self.responder
+        responder.channel = their_diag
+        unsafe {
+            _ = Thread.spawn(responder)
+            _ = Thread.spawn(Channels { control: their_control, errors: their_errors, console: their_console, pid: stand_in.id() })
+        }
+        let seen = watch_played(net, control, errors, console, diag, none, stand_in, 6)
+        check(seen.hung and seen.probes == 1, "the guard probed {seen.probes} times")
+        var report = CrashReport.new("Watching Server", "calx.Hang: no tick{seen.said.calls()}", 1)
+        seen.said.add_parts(mut report)
+        seen.said.add_threads(mut report, true)
+        println("probed {seen.quit_after_probe_ms} ms before\n{report.friendly(ReportKind.Crash, Timestamp { unix_ms: 1766000000000 }.date_time(0), 7)}")
+        exit(0)
+    }
+}
+
+fn in_plugin() {
+    let dir = fixture_dir("CALCITE_STUCK_FIXTURES", "stuck", STUCK, "\"events\"")
+    if published(dir.copy(), "CALCITE_BUILD_STUCK_FIXTURES", "stuck") {
+        return
+    }
+    let watched = crash_output(child_of("plugin", dir), "plugin", WAIT_MS)
+    let said = "{watched.text()}{watched.error_text()}"
+    check(watched.status.code == some(1), "the server ended with {watched.status}: {said}")
+    let report = report_in(dir.copy())
+    says_plugin(report, dir.copy())
+    has(report, ["java.lang.Error: Watchdog (Watching Server)\n\tat "])
+    has(said, ["A single server tick took ", "Considering it to be crashed, server will forcibly shutdown.", "Crash report:\n---- Minecraft Crash Report ----", "This crash report has been saved to: "])
+    check(not said.contains("didn't end within"), "the report wasn't done in its time: {said}")
+    println("plugin: ok")
+
+    if os() == "windows" {
+        println("skipped the hang guard, which isn't on Windows")
+    } else {
+        let guarded = crash_output(child_of("guard", dir), "guard", WAIT_MS)
+        let text = guarded.text()
+        check(guarded.status.success(), "the guarded server ended with {guarded.status}: {text}{guarded.error_text()}")
+        says_plugin(text, dir.copy())
+        println("guard: ok")
+    }
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    if let case = variable("CALCITE_STUCK_CASE") {
+        if case == "console" {
+            stuck_on_console()
+        }
+        stuck_in_plugin(variable("CALCITE_STUCK_DIR") ?? panic("no folder for the server"), case == "guard")
+        return
+    }
+    if variable("CALCITE_BUILD_STUCK_FIXTURES") == none {
+        on_console()
+        println("console: ok")
+    }
+    in_plugin()
+    println("ok")
+}

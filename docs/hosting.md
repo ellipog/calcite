@@ -488,7 +488,17 @@ If the server crashes `crash-loop-limit` times within `crash-loop-minutes`, 3 in
 
 ### Hangs
 
-A server that hasn't ticked for `crash-hang-seconds`, 25 by default, while players are in play, is killed: SIGQUIT first, so the system can keep a core dump, then SIGKILL 2 seconds later, or up to a minute later while the system is writing the dump. Its report is "Watching Server", as the watchdog's is, and it's started again like any crash. A second before the SIGQUIT, the supervisor asks the server what each dimension's chunk generator is working on and what its chunk reads and saves are waiting for, and the report lists the answers under "Chunk generator". If the SIGQUIT is already due when the supervisor starts watching, as when `stop` is typed to a hung server with no players in play, it asks then, and the SIGQUIT waits up to a second for the answer. Clients give up on a server after 30 seconds of silence. A hot restart tells the supervisor it may take up to 150 seconds, so a slow save isn't taken for a hang. With no players in play, or with `crash-hang-seconds=0`, hangs are left to `max-tick-time`, as in vanilla. After `stop` or `/stop` is typed on the console, a hang ends the supervisor instead, with no players in play too: see [When the server crashes](#when-the-server-crashes).
+A server that hasn't ticked for `crash-hang-seconds`, 25 by default, while players are in play, is killed: SIGQUIT first, so the system can keep a core dump, then SIGKILL 2 seconds later, or up to a minute later while the system is writing the dump. Its report is "Watching Server", as the watchdog's is, and it's started again like any crash. A second before the SIGQUIT, the supervisor asks the server what it's doing, for the report. If the SIGQUIT is already due when the supervisor starts watching, as when `stop` is typed to a hung server with no players in play, it asks then, and the SIGQUIT waits up to a second for the answer. Clients give up on a server after 30 seconds of silence. A hot restart tells the supervisor it may take up to 150 seconds, so a slow save isn't taken for a hang. With no players in play, or with `crash-hang-seconds=0`, hangs are left to `max-tick-time`, as in vanilla. After `stop` or `/stop` is typed on the console, a hang ends the supervisor instead, with no players in play too: see [When the server crashes](#when-the-server-crashes).
+
+The report says where the server was stuck, and so does the one `max-tick-time` writes:
+
+- After the exception come the calls the server's thread was in, the innermost first, each with its file and line. A plugin's calls are among them.
+- "Server thread" says what it was working on, such as an entity, a command or a plugin, and how much processor time it used while it was looked at. Next to none means it was waiting.
+- "Chunk generator" and "Light and entities" say what each dimension's threads had left to do, and what its chunk reads and saves were waiting for.
+- "Calcite" has the version and build, memory, threads, the settings that affect speed, distances, changed chunks, who was playing where, and the plugins.
+- "Thread Dump" has every thread's calls.
+
+You can post the report in public. Calcite puts no player's address in it, no path outside the server's folder, and only the name of a command somebody typed. It does have the players' names and where they were, the world's seed, as vanilla's reports have, and in the supervisor's the last lines the server or a plugin wrote to standard error. If the names of the calls don't come within the second, the report has those of the server's thread as places in Calcite's files instead, with the build ID that's needed to look them up.
 
 ### Crash settings
 
