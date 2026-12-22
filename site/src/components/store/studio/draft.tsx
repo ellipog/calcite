@@ -172,6 +172,8 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 	async function submit(e: FormEvent) {
 		e.preventDefault();
 		const next = { ...draft, tags: listOf(tags).map((t) => t.toLowerCase()), authors: listOf(authors), commands: linesOf(commands) };
+		// what was typed for a port before switching to a plugin, no longer shown
+		if (!fixedId && !next.port) Object.assign(next, { upstream: '', projectPage: '', authors: [], permission: '' });
 		const taken = fixedId ? [] : projects.map((p) => p.id);
 		const problems = draftProblems(next, CATEGORIES.map((c) => c.id), taken);
 		setWrong(new Set(problems.map((p) => p.field)));
@@ -242,7 +244,7 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 						<small className="count">
 							{[...draft.summary].length}/{SUMMARY_MAX}
 						</small>
-						<textarea name="summary" rows={2} maxLength={SUMMARY_MAX} value={draft.summary} aria-invalid={invalid('summary')} onChange={(e) => set('summary', e.target.value)} />
+						<textarea name="summary" rows={2} maxLength={SUMMARY_MAX} value={draft.summary} aria-invalid={invalid('summary')} onChange={(e) => set('summary', e.target.value.replace(/\n/g, ' '))} />
 					</label>
 					<label>
 						{f.tags} <Requirement required={false} />
@@ -265,8 +267,8 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 							</div>
 							<div className="field-pair">
 								<label>
-									{s.authors} <Requirement required={false} />
-									<input name="authors" value={authors} onChange={(e) => setAuthors(e.target.value)} />
+									{f.authors} <Requirement required />
+									<input name="authors" value={authors} aria-invalid={invalid('authors')} onChange={(e) => setAuthors(e.target.value)} />
 								</label>
 								{text('permission', true, { placeholder: 'MIT' })}
 							</div>
@@ -292,7 +294,7 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 						</label>
 						<label>
 							{f.summary} <Requirement required={false} />
-							<textarea rows={2} value={draft.translations[language]?.summary ?? ''} maxLength={SUMMARY_MAX} onChange={(e) => setTranslation('summary', e.target.value)} />
+							<textarea rows={2} value={draft.translations[language]?.summary ?? ''} maxLength={SUMMARY_MAX} onChange={(e) => setTranslation('summary', e.target.value.replace(/\n/g, ' '))} />
 						</label>
 						<label>
 							{s.description} <Requirement required={false} />

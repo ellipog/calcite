@@ -310,11 +310,10 @@ export interface StudioDict {
 	replace: string;
 	trailerProblems: Record<'type' | 'size' | 'length' | 'frame', string>;
 	fields: Record<DraftField | 'kind', string>;
-	problems: { required: string; format: string; long: string; taken: string; tags: string; commands: string };
+	problems: { required: string; format: string; long: string; taken: string; tags: string; commands: string; link: string; hidden: string };
 	chooseCategory: string;
 	translations: string;
 	tagsPlaceholder: string;
-	authors: string;
 	description: string;
 	createDraft: string;
 	saveDraft: string;
@@ -756,6 +755,8 @@ export const STORE_EN: StoreDict = {
 			permission: 'License or permission',
 			commands: 'Commands',
 			trailer: 'Video',
+			authors: 'Original authors',
+			translations: 'Translations',
 			description: 'Description',
 		},
 		problems: {
@@ -765,11 +766,12 @@ export const STORE_EN: StoreDict = {
 			taken: '{field} is already one of your projects',
 			tags: 'At most {n} tags',
 			commands: 'At most {n} commands',
+			link: '{field} must be an https:// link to a page, with no ? or #',
+			hidden: '{field} has a hidden character, such as the one in some emoji',
 		},
 		chooseCategory: 'Choose category',
 		translations: 'Translations',
 		tagsPlaceholder: 'Up to {n}, comma separated',
-		authors: 'Original authors',
 		description: 'Description',
 		createDraft: 'Create draft',
 		saveDraft: 'Save draft',
