@@ -6,6 +6,7 @@ import plugin.registries.{PluginRegistries, entry_of}
 import plugin.services.{mix}
 import plugin.worldgen_selection.{WORLDGEN_CHUNK_STAGES}
 import std.palette.{PalettedContainer}
+import world.biome_palette.{BiomeContainer}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, MAX_REGION_EDITS, RegionEdit, Section, TerrainEdits}
 import world.pos.{BlockPos}
 import nbt.tag.{Tag}
@@ -42,6 +43,14 @@ pub fn vanilla_asked(ops: List<RegionEdit>, parts: u32) -> bool {
         }
     }
     return false
+}
+
+// Whether every value is the first one, with no branch in the loop so it's done many at a time.
+fn uniform(values: List<u32>) -> bool {
+    var other = 0u32
+    let first = values[0]
+    for v in values { other |= v ^ first }
+    return other == 0
 }
 
 fn overlay(blocks: Map<i64, Map<i32, u32>>, x: i32, y: i32, z: i32, states: mut List<u32>) {
@@ -227,12 +236,8 @@ impl Generation {
             overlay(edits.blocks, self.info.chunk_x, y, self.info.chunk_z, mut out.states)
             return STATUS_OK
         }
-        let section = self.source.section(index)
-        out = ChunkSection { non_air: u32.wrap(section.non_empty()) }
-        out.states.reserve(4096)
-        for i in 0..4096 {
-            out.states.push(section.block(i & 15, i >> 8, (i >> 4) & 15))
-        }
+        out = ChunkSection { non_air: u32.wrap(self.source.section_non_empty(index)) }
+        self.source.section_states_into(index, mut out.states)
         for cell in 0..64 { out.biomes.push(self.biome(index, cell)) }
         if not self.blocks.is_empty() or not edits.blocks.is_empty() {
             overlay(self.blocks, self.info.chunk_x, y, self.info.chunk_z, mut out.states)
@@ -244,20 +249,55 @@ impl Generation {
         return STATUS_OK
     }
 
-    pub fn write(self, edits: mut SectionEdits, y: i32, data: ChunkSection) -> i32 {
+    // Whether the section at `index` was what `data` is when the call began. Most of the sections a
+    // stage writes back are, as it gives the whole chunk to change some of it.
+    fn holds(self, index: usize, y: i32, data: ChunkSection, one: bool) -> bool {
+        if not self.blocks.is_empty() and self.blocks.contains(section_key(self.info.chunk_x, y, self.info.chunk_z)) { return false }
+        if let state = self.source.section_uniform(index) {
+            if not one or data.states[0] != state { return false }
+        } else {
+            if one { return false }
+            var held = List<u32>()
+            self.source.section_states_into(index, mut held)
+            if held != data.states { return false }
+        }
+        for cell in 0..64 {
+            if data.biomes[usize.wrap(cell)] != self.biome(index, cell) { return false }
+        }
+        return true
+    }
+
+    pub fn write(self, edits: mut SectionEdits, y: i32, data: own ChunkSection) -> i32 {
         let index = self.index(y) else return STATUS_BAD_ARGUMENT
         if data.reserved != 0 or data.states.len() != 4096 or data.biomes.len() != 64 { return STATUS_BAD_LAYOUT }
+        let one = uniform(data.states)
         var count = 0u32
-        for state in data.states {
-            if state >= self.table.len() { return STATUS_BAD_ARGUMENT }
-            if not self.table.is_air(state) { count += 1 }
+        if one {
+            if data.states[0] >= self.table.len() { return STATUS_BAD_ARGUMENT }
+            if not self.table.is_air(data.states[0]) { count = 4096 }
+        } else {
+            // A run of one state looks it up once.
+            var last = u32.MAX
+            var solid = 0u32
+            for state in data.states {
+                if state != last {
+                    if state >= self.table.len() { return STATUS_BAD_ARGUMENT }
+                    last = state
+                    solid = if self.table.is_air(state) { 0 } else { 1 }
+                }
+                count += solid
+            }
         }
         for id in data.biomes {
             if id >= self.table.biome_count() { return STATUS_BAD_ARGUMENT }
         }
-        var next = data.copy()
-        next.non_air = count
-        edits.writes.insert(index, next)
+        if self.holds(index, y, data, one) {
+            _ = edits.writes.remove(index)
+        } else {
+            var next = data
+            next.non_air = count
+            edits.writes.insert(index, next)
+        }
         // A whole section takes the place of the blocks set in it before.
         let key = section_key(self.info.chunk_x, y, self.info.chunk_z)
         if edits.blocks.remove(key) != none { drop_blocks(mut edits.terrain.ops, self.info.chunk_x, y, self.info.chunk_z) }
@@ -300,16 +340,39 @@ impl Generation {
         var biomes = old.biomes()
         var noise = old.noise_biomes()
         // A quart read cannot represent finer biome boundaries. Preserve them unless edited.
+        var edited = List<i32>()
         for cell in 0..64 {
-            let id = data.biomes[usize.wrap(cell)]
-            if id == self.biome(index, cell) { continue }
-            let x = (cell & 3) * 4
-            let y = (cell >> 4) * 4
-            let z = ((cell >> 2) & 3) * 4
-            biomes.fill_region(x, y, z, x + 3, y + 3, z + 3, id)
-            if let nb = mut noise { nb.set(x >> 2, y >> 2, z >> 2, id) }
+            if data.biomes[usize.wrap(cell)] != self.biome(index, cell) { edited.push(cell) }
         }
-        let blocks = PalettedContainer.from_values(AIR_STATE, self.table.block_strategy(), data.states)
+        let single = biomes.single_biome()
+        if not edited.is_empty() and (single >= 0 or edited.len() == 64) {
+            // With no finer boundary to keep, the container is made whole from the cells' biomes.
+            var cells = List<u32>()
+            for _ in 0..64 { cells.push(u32.wrap(single)) }
+            for cell in edited { cells[usize.wrap(cell)] = data.biomes[usize.wrap(cell)] }
+            var values = List<u32>()
+            values.reserve(4096)
+            for y in 0usize..16 {
+                for z in 0usize..16 {
+                    let row = (y >> 2) * 16 + (z >> 2) * 4
+                    for x in 0usize..4 {
+                        for _ in 0..4 { values.push(cells[row + x]) }
+                    }
+                }
+            }
+            biomes = BiomeContainer.from_values(values[0], self.table.biome_count(), values)
+        } else {
+            for cell in edited {
+                let x = (cell & 3) * 4
+                let y = (cell >> 4) * 4
+                let z = ((cell >> 2) & 3) * 4
+                biomes.fill_region(x, y, z, x + 3, y + 3, z + 3, data.biomes[usize.wrap(cell)])
+            }
+        }
+        if let nb = mut noise {
+            for cell in edited { nb.set(cell & 3, cell >> 4, (cell >> 2) & 3, data.biomes[usize.wrap(cell)]) }
+        }
+        let blocks = if uniform(data.states) { PalettedContainer.new(data.states[0], self.table.block_strategy()) } else { PalettedContainer.from_values(AIR_STATE, self.table.block_strategy(), data.states) }
         var result = Section.from(self.table, blocks, biomes)
         result.set_noise_biomes(noise)
         return result

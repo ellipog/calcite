@@ -368,6 +368,9 @@ fn surface(ctx: WorldgenCtx, info: StageInfo, seed: u64) ! AbiError {
     try ctx.worldgen_sections_write(ChunkSection.encode_all(sections))
 }
 
+// Whether a noise with these values at a cell's corners is too far from 0 all through it for a cave.
+fn solid(low: f64, high: f64) -> bool { return low > 0.095 or high < -0.095 }
+
 // Winding tunnels where two noises are both near 0, worked out every 4 blocks across and 8 up.
 fn caves(ctx: WorldgenCtx, info: StageInfo, seed: u64) ! AbiError {
     let one = Simplex.new(derive(seed, "caves one"))
@@ -387,26 +390,38 @@ fn caves(ctx: WorldgenCtx, info: StageInfo, seed: u64) ! AbiError {
     let tops = try heights(ctx, seed, info.chunk_x, info.chunk_z)
     let lava = try ctx.block_state_resolve("minecraft:lava")
     var sections = try sections_of(ctx)
-    for z in 0..16 {
-        for x in 0..16 {
-            let top = tops[usize.wrap(z * 16 + x)]
-            // The sea stays above its floor.
-            let roof = if top <= SEA + 3 { top - 10 } else { top }
-            for y in info.min_y + 6..roof {
-                let up = y - info.min_y
-                let corner = usize.wrap(((up >> 3) * 5 + (z >> 2)) * 5 + (x >> 2))
-                let (fx, fy, fz) = (f64(x & 3) / 4.0, f64(up & 7) / 8.0, f64(z & 3) / 4.0)
-                var a: [f64; 2] = [0.0; 2]
-                var b: [f64; 2] = [0.0; 2]
-                for layer in 0usize..2 {
-                    let i = corner + layer * 25
-                    a[layer] = lerp(fz, lerp(fx, points[i].0, points[i + 1].0), lerp(fx, points[i + 5].0, points[i + 6].0))
-                    b[layer] = lerp(fz, lerp(fx, points[i].1, points[i + 1].1), lerp(fx, points[i + 5].1, points[i + 6].1))
-                }
-                let p = lerp(fy, a[0], a[1])
-                let q = lerp(fy, b[0], b[1])
-                if p * p + q * q < 0.009 {
-                    sections[usize.wrap(up >> 4)].states[slot(x, y, z)] = if y < info.min_y + 11 { lava } else { 0 }
+    for cell in 0..(layers - 1) * 16 {
+        let (cx, cz, cy) = (cell & 3, (cell >> 2) & 3, cell >> 4)
+        let corner = usize.wrap((cy * 5 + cz) * 5 + cx)
+        // The two noises at the cell's corners, bottom four first, and the least and most of each.
+        var p: [f64; 8] = [0.0; 8]
+        var q: [f64; 8] = [0.0; 8]
+        var (p_low, p_high, q_low, q_high) = (1.0, -1.0, 1.0, -1.0)
+        for n in 0usize..8 {
+            let (one_here, two_here) = points[corner + (n & 1) + ((n >> 1) & 1) * 5 + (n >> 2) * 25]
+            p[n] = one_here
+            q[n] = two_here
+            p_low = p_low.min(one_here)
+            p_high = p_high.max(one_here)
+            q_low = q_low.min(two_here)
+            q_high = q_high.max(two_here)
+        }
+        // Most cells have no cave in them.
+        if solid(p_low, p_high) or solid(q_low, q_high) { continue }
+        for z in cz * 4..cz * 4 + 4 {
+            for x in cx * 4..cx * 4 + 4 {
+                let top = tops[usize.wrap(z * 16 + x)]
+                // The sea stays above its floor.
+                let roof = if top <= SEA + 3 { top - 10 } else { top }
+                let (fx, fz) = (f64(x & 3) / 4.0, f64(z & 3) / 4.0)
+                let (p0, p1) = (lerp(fz, lerp(fx, p[0], p[1]), lerp(fx, p[2], p[3])), lerp(fz, lerp(fx, p[4], p[5]), lerp(fx, p[6], p[7])))
+                let (q0, q1) = (lerp(fz, lerp(fx, q[0], q[1]), lerp(fx, q[2], q[3])), lerp(fz, lerp(fx, q[4], q[5]), lerp(fx, q[6], q[7])))
+                for up in (cy * 8).max(6)..(cy * 8 + 8).min(roof - info.min_y) {
+                    let fy = f64(up & 7) / 8.0
+                    let (here_p, here_q) = (lerp(fy, p0, p1), lerp(fy, q0, q1))
+                    if here_p * here_p + here_q * here_q < 0.009 {
+                        sections[usize.wrap(up >> 4)].states[slot(x, up, z)] = if up < 11 { lava } else { 0 }
+                    }
                 }
             }
         }
@@ -456,11 +471,15 @@ fn features(ctx: WorldgenCtx, info: StageInfo, seed: u64) ! AbiError {
 
 // --- villages, spawn and lookups -----------------------------------------------------------------
 
+// The chunk in a square of 32 chunks that a village can be in.
+fn village_spot(seed: u64, gx: i32, gz: i32) -> (i32, i32) {
+    let roll = hash2(derive(seed, "villages"), gx, gz)
+    return (gx * 32 + i32.wrap(roll % 24), gz * 32 + i32.wrap((roll >> 32) % 24))
+}
+
 // The chunk and kind of the village in a square of 32 chunks, if the land there suits one.
 fn village(land: Land, seed: u64, gx: i32, gz: i32) -> (i32, i32, str)? {
-    let roll = hash2(derive(seed, "villages"), gx, gz)
-    let cx = gx * 32 + i32.wrap(roll % 24)
-    let cz = gz * 32 + i32.wrap((roll >> 32) % 24)
+    let (cx, cz) = village_spot(seed, gx, gz)
     let kind = match land.biome(f64(cx * 16 + 8), f64(cz * 16 + 8)) {
         4 => "minecraft:village_snowy",
         5 => "minecraft:village_taiga",
@@ -472,9 +491,9 @@ fn village(land: Land, seed: u64, gx: i32, gz: i32) -> (i32, i32, str)? {
 }
 
 fn structures(ctx: WorldgenCtx, info: StageInfo, seed: u64) ! AbiError {
-    let there = village(Land.new(seed), seed, info.chunk_x >> 5, info.chunk_z >> 5) else return
-    let (cx, cz, kind) = there
-    if cx != info.chunk_x or cz != info.chunk_z { return }
+    // All but one chunk in 1,024 have none, whatever the land is like.
+    if village_spot(seed, info.chunk_x >> 5, info.chunk_z >> 5) != (info.chunk_x, info.chunk_z) { return }
+    let (_, _, kind) = village(Land.new(seed), seed, info.chunk_x >> 5, info.chunk_z >> 5) else return
     try ctx.worldgen_start_structure(try ctx.id_resolve(REGISTRY_STRUCTURE, String(kind)), true)
 }
 
