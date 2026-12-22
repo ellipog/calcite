@@ -97,11 +97,11 @@ Med denne innstillingen får en ID i `trusted-plugins` dem uten `grant`, bortset
 
 ## Versjoner {#versions}
 
-ABI-et har versjon 1.10. En plugin bygd for `calcite_v1` kan lastes inn i alle Calcite-utgaver med hovedversjon 1 av ABI-et. Serveren sjekker bare hovedversjonen i `api_version`, så `"1.0"` er riktig for alle plugins. Nye underversjoner legger bare til funksjoner, hendelser og leverandører, og referansen viser hvilken versjon hver av dem kom i. På en eldre server returnerer en nyere funksjon `unsupported`. Sjekk derfor med `has_feature` eller `abi_version` før du baserer deg på en. ID-er slås opp etter navn ved innlasting og bygges aldri inn i programmet. Dermed fortsetter pluginene å virke når Minecraft oppdateres.
+ABI-et har versjon 1.11. En plugin bygd for `calcite_v1` kan lastes inn i alle Calcite-utgaver med hovedversjon 1 av ABI-et. Serveren sjekker bare hovedversjonen i `api_version`, så `"1.0"` er riktig for alle plugins. Nye underversjoner legger bare til funksjoner, hendelser og leverandører, og referansen viser hvilken versjon hver av dem kom i. På en eldre server returnerer en nyere funksjon `unsupported`. Sjekk derfor med `has_feature` eller `abi_version` før du baserer deg på en. ID-er slås opp etter navn ved innlasting og bygges aldri inn i programmet. Dermed fortsetter pluginene å virke når Minecraft oppdateres.
 
 ## Status {#status}
 
-Sidene beskriver ABI 1.10. Hosten har ennå ikke implementert alle funksjonene eller tatt i bruk alle hendelsene. En funksjon som mangler, returnerer `unsupported`. Hver side oppgir på én linje hvilke kall, hendelser og leverandører som ennå ikke virker.
+Sidene beskriver ABI 1.11. Hosten har ennå ikke implementert alle funksjonene eller tatt i bruk alle hendelsene. En funksjon som mangler, returnerer `unsupported`. Hver side oppgir på én linje hvilke kall, hendelser og leverandører som ennå ikke virker.
 
 ## Sider {#pages}
 

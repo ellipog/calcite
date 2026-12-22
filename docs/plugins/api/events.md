@@ -465,7 +465,7 @@ A projectile hit an entity or a block. Cancelling lets it pass. The server doesn
 
 ## explosion
 
-An explosion is about to break blocks and hurt entities. The server doesn't fire this event yet.
+An explosion is about to break blocks and hurt entities. Cancelling stops all of it, its sound included. A handler may take blocks out of `blocks`; any it adds are ignored. Changing `power` works out the blocks again, and `blocks` is ignored then. To keep explosions off a place, `world_guards_set` does it without a call.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -478,6 +478,9 @@ An explosion is about to break blocks and hurt entities. The server doesn't fire
 | `power` | `f32` | yes | Its power. |
 | `blocks` | `list:block_pos` | yes | The blocks it breaks. |
 | `entities` | [`list:handle:entity`](README.md#handles) | no | The entities it reaches. |
+| `cause` | `i32` | no | What kind of explosion it is, as `world_guards_set` numbers causes: 4 for TNT, 5 for a creeper, 6 for a fireball, 7 for the wither and 8 for any other. Hosts from 1.11 on send it. Optional. |
+| `source` | `str` | no | The type of the entity that exploded, such as `minecraft:tnt`, or empty for none, as with a bed. Hosts from 1.11 on send it. Optional. |
+| `actor` | `nbt` | no | Whoever set it off, as a compound with the `uuid` as four ints, where the server knows. Hosts from 1.11 on send it. Optional. |
 
 ## entity_target
 
@@ -1159,3 +1162,30 @@ A piston started moving blocks. Destinations may contain moving blocks until the
 | `destinations` | `list:block_pos` | no | The destination of each source. |
 | `states` | `nbt` | no | Int array of source runtime state IDs in the same order. |
 | `destroyed` | `list:block_pos` | no | Positions destroyed by the move. |
+
+## player_attack_entity
+
+A player is about to hit an entity in reach with their own hand: a mob, another player, an item frame, a painting, an armor stand, a vehicle or anything else that can be hit. A sweep and a stab ask once for each entity they meet. Cancelling leaves the entity as it is, with no damage, knockback or fire. Projectiles don't ask.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 76 | 1.11 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player among them. |
+
+## player_boxes_changed
+
+A player is in other tagged boxes of this plugin's own `world_guards_set` than a tick ago: they walked, rode, were teleported, changed worlds or joined, or the boxes themselves changed. Only the plugin whose boxes they are is told, once a tick at most, after the move. A player who leaves the server isn't told of as leaving boxes; `player_quit` is. To keep them in or out, refuse 45 or 46 in the box.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 77 | 1.11 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world they're in now, where the boxes they entered are. |
+| `change` | `nbt` | no | A compound of two int arrays of tags: `entered` and `left`. The boxes left may be of the world they were in before. |

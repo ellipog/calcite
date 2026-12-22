@@ -218,6 +218,8 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"command_preprocess"` | ja | `player`?, `command`* |
 | `"player_interact_block"` | ja | `player`, `pos`, `face`, `hand`, `item`? |
 | `"player_interact_entity"` | ja | `player`, `entity`, `hand` |
+| `"player_attack_entity"` | ja | `player`, `entity` |
+| `"player_boxes_changed"` | nei | `player`, `world`, `change` |
 | `"player_use_item"` | ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
 | `"player_swing"` | nei | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | ja | `player`, `old_slot`, `new_slot` |
@@ -370,6 +372,10 @@ Fra neste tick kan du kalle `poll_breaks(ctx, ticket, offset)` i en region eller
 
 `"inventory_click"` bruker klientbudsjettet. Avbryter du den, sendes menyen og markøren på nytt uten at klikket utføres. Inventaret er et skrivebeskyttet øyeblikksbilde i menyens plassrekkefølge og er bare gyldig i håndtereren. `slot` er -999 for et klikk utenfor vinduet. `carried` er stabelen på markøren og mangler når markøren er tom.
 
+`"player_attack_entity"` utløses før en spillers eget slag mot en entitet innen rekkevidde, også spillere, rammer, rustningsstativer og fartøyer. Den utløses ikke for prosjektiler.
+
+`"player_boxes_changed"` utløses når en spiller går inn i eller ut av en boks denne pluginen har merket i `set_guards`, uansett hvordan, høyst én gang per tick og etter flyttingen. `BoxesChanged.of(e)` i `calcite.world_tools` leser merkene. Bokser med samme merke er ett sted. Den kan ikke avbrytes: avvis `ACT_ENTER` eller `ACT_LEAVE` i boksen for det.
+
 Fra API 1.4 kan du endre knapper uten å åpne vinduet på nytt. Abonner på `"virtual_menu"` med `events` og `virtual`. Kall `inventory_track_virtual(inventory, key)` én gang i samme callback som `inventory_open_virtual`. Lagre `view` sammen med spillerens UUID. Flere spillere kan bruke samme `key`.
 
 Vent på `opened`. Øyeblikksbildet ved `click` er skrivebeskyttet. I en regional callback for samme spiller kan du bruke `inventory_edit_virtual(player, view)` og `inventory_set` med `world_write` for å endre de `size` øverste plassene. Serveren bruker endringene samlet og beholder vinduet og stabelen på pekeren. Hvis skriving eller callbacken feiler, forkastes endringen. Avbryter du `inventory_click`, får eieren ingen klikkmelding. En visning kan bare ha én ventende endring eller lukking. Senere håndterere får `STATUS_CONFLICT` til serveren har utført handlingen. Hvis en håndterer feiler eller endringen forkastes, kan den neste prøve igjen.
@@ -403,13 +409,15 @@ En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement h
 | `"player_equipment_changed"` | nei | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | nei | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_hit"` | ja | `projectile`, `entity`?, `pos`? |
-| `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities` |
+| `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | ja | `entity`, `target`*? |
 | `"portal_use"` | ja | `entity`, `from`, `to` |
 
-Du kan abonnere på `"entity_spawn"`, `"entity_remove"`, `"entity_damage"`, `"projectile_hit"`, `"explosion"` og `"entity_target"`, men serveren utløser dem ikke ennå. Vil du endre skade, tar du rollen som [`"combat"`-leverandør](providers.md).
+Du kan abonnere på `"entity_spawn"`, `"entity_remove"`, `"entity_damage"`, `"projectile_hit"` og `"entity_target"`, men serveren utløser dem ikke ennå. Vil du endre skade, tar du rollen som [`"combat"`-leverandør](providers.md).
 
 `"entity_death"` utløses når en mob dør. `killer` er spilleren som skadet den i løpet av de siste 100 tickene, og `weapon` er det spilleren holdt i hånden da moben døde. `source`, `attacker` og `direct` betyr det samme som i `"player_death"`. Endrer du `drops` og `xp`, endrer du hva som slippes. Når en spiller dør, utløses `"player_death"` i stedet.
+
+`"explosion"` utløses før en eksplosjon ødelegger blokker og skader entiteter. Ta blokker ut av `blocks` for å spare dem; de du legger til, ignoreres. Endrer du `power`, regnes blokkene ut på nytt, og `blocks` ignoreres. Avbryter du den, stoppes alt, også lyden. `cause` følger numrene i [`world_guards_set`](api/world.md#world_guards_set), som holder eksplosjoner unna et sted uten et kall.
 
 `"falling_block_land"` utløses når en fallende blokk legger seg, eller når den blir til et item. I det siste tilfellet er `dropped` sann. `state` er blokken som falt. Den fallende entiteten kan fortsatt leses i håndtereren. En landing som utsettes til en senere tick, eller en blokk som har falt for lenge, utløser ikke hendelsen.
 
@@ -523,4 +531,4 @@ Når en annen plugin er ferdig med å laste, får en plugin som allerede lytter,
 
 En vellykket omlasting gir `"plugin_disabled"` med `reload` i `reason`, deretter `"plugin_enabled"`. Hvis innlastingen eller utskiftingen blir avvist, sendes det ikke varsel om aktivering eller omlasting. Hvis en plugin deaktiveres, er årsaken `budget` ved overskredet tids- eller drivstoffgrense og `faults` ved panikk eller feilstatus. Hosten varsler etter at det mislykkede kallet er avsluttet, ved neste tick eller før omlasting eller avslutning. Hvis en lytter feiler, venter varslet om det til alle har fått det pågående varslet. Ved endelig avslutning lastes pluginene ut i omvendt rekkefølge, og bare gjenværende lyttere får `unload`. En overlevering som kan reverseres, sender ingen slike varsler.
 
-Utløses nå: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_death"`, `"entity_heal"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. Serveren utløser ikke de øvrige hendelsene ennå, og `"tick_start"` utløses bare i den globale instansen.
+Utløses nå: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_death"`, `"entity_heal"`, `"explosion"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. Serveren utløser ikke de øvrige hendelsene ennå, og `"tick_start"` utløses bare i den globale instansen.

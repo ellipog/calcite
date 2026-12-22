@@ -218,6 +218,8 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"command_preprocess"` | yes | `player`?, `command`* |
 | `"player_interact_block"` | yes | `player`, `pos`, `face`, `hand`, `item`? |
 | `"player_interact_entity"` | yes | `player`, `entity`, `hand` |
+| `"player_attack_entity"` | yes | `player`, `entity` |
+| `"player_boxes_changed"` | no | `player`, `world`, `change` |
 | `"player_use_item"` | yes | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
 | `"player_swing"` | no | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | yes | `player`, `old_slot`, `new_slot` |
@@ -370,6 +372,10 @@ Starting next tick, call `poll_breaks(ctx, ticket, offset)` in a region or globa
 
 `"inventory_click"` runs on the client's budget. Cancelling it resends the menu and cursor without applying the click. Its inventory is a read-only snapshot in menu slot order, valid only in that handler. `slot` is -999 for a click outside the window, and `carried` is the stack on the cursor, missing when there is none.
 
+`"player_attack_entity"` fires before a player's own hit on any entity they can reach, including players, item frames, armor stands and vehicles. It doesn't fire for projectiles.
+
+`"player_boxes_changed"` fires when a player goes into or out of a box this plugin tagged in `set_guards`, by any way, once a tick at most and after the move. `BoxesChanged.of(e)` in `calcite.world_tools` reads the tags. Boxes with the same tag are one place. It can't be cancelled: refuse `ACT_ENTER` or `ACT_LEAVE` in the box for that.
+
 API 1.4 can update buttons without reopening the screen. Subscribe to `"virtual_menu"` with `events` and `virtual`. In the callback that calls `inventory_open_virtual`, call `inventory_track_virtual(inventory, key)` once. Save the returned `view` with the player's UUID. Different players may use the same `key`.
 
 Wait for `opened`. On `click`, the snapshot stays read-only. In a region callback for the same player, use `inventory_edit_virtual(player, view)` and `inventory_set` with `world_write` to change only the top `size` slots. The server applies the edits together, keeping the window and cursor stack. A failed write or callback discards the edit. A cancelled `inventory_click` prevents the owner's click notification. Only one edit or close can be pending for a view. Later handlers get `STATUS_CONFLICT` until the server applies it. If a handler fails or its edit is discarded, the next handler can try again.
@@ -403,13 +409,15 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 | `"player_equipment_changed"` | no | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | no | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_hit"` | yes | `projectile`, `entity`?, `pos`? |
-| `"explosion"` | yes | `world`, `center`, `power`*, `blocks`*, `entities` |
+| `"explosion"` | yes | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | yes | `entity`, `target`*? |
 | `"portal_use"` | yes | `entity`, `from`, `to` |
 
-`"entity_spawn"`, `"entity_remove"`, `"entity_damage"`, `"projectile_hit"`, `"explosion"` and `"entity_target"` load but never fire yet. To change damage, claim the [`"combat"` provider](providers.md).
+`"entity_spawn"`, `"entity_remove"`, `"entity_damage"`, `"projectile_hit"` and `"entity_target"` load but never fire yet. To change damage, claim the [`"combat"` provider](providers.md).
 
 `"entity_death"` fires when a mob dies. `killer` is the player who hurt it in the last 100 ticks, and `weapon` what they held as it died. `source`, `attacker` and `direct` read as in `"player_death"`. Changing `drops` and `xp` changes what falls. A player's death fires `"player_death"` instead.
+
+`"explosion"` fires before an explosion breaks blocks and hurts entities. Take blocks out of `blocks` to spare them; any you add are ignored. Changing `power` works the blocks out again, and `blocks` is then ignored. Cancelling stops all of it, its sound included. `cause` is numbered as in [`world_guards_set`](api/world.md#world_guards_set), which keeps explosions off a place without a call.
 
 `"falling_block_land"` fires as a falling block settles, or turns into an item where `dropped` is true. `state` is the block that fell. The falling entity can still be read in the handler. A landing put off to a later tick or a block that fell for too long doesn't fire it.
 
@@ -523,4 +531,4 @@ A plugin hears `"plugin_enabled"` for other plugins that finish loading after it
 
 A committed reload sends `"plugin_disabled"` with `reason` set to `reload`, then `"plugin_enabled"`. A refused load or replacement produces no enable or reload notification. When a failure disables a plugin, observers hear `budget` for a time or fuel limit and `faults` for a panic or failed status. The host delivers these outside the failed call, at the next tick or before a reload or shutdown. A listener failure waits until the current notification finishes. Final shutdown runs in reverse order and reports `unload` only to listeners still running. A reversible handoff sends no unload notifications.
 
-Fired today: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_death"`, `"entity_heal"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
+Fired today: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_death"`, `"entity_heal"`, `"explosion"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.

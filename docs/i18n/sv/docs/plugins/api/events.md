@@ -465,7 +465,7 @@ En projektil träffade en entitet eller ett block. Att avbryta låter den passer
 
 ## explosion
 
-En explosion ska just bryta block och skada entiteter. Servern utlöser inte den här händelsen ännu.
+En explosion ska just bryta block och skada entiteter. Avbryts den stoppas allt, även ljudet. En hanterare kan ta bort block ur `blocks`; de den lägger till ignoreras. Ändras `power` räknas blocken ut på nytt, och `blocks` ignoreras. `world_guards_set` håller explosioner borta från en plats utan ett anrop.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -478,6 +478,9 @@ En explosion ska just bryta block och skada entiteter. Servern utlöser inte den
 | `power` | `f32` | ja | Dess styrka. |
 | `blocks` | `list:block_pos` | ja | Blocken den bryter. |
 | `entities` | [`list:handle:entity`](README.md#handles) | nej | Entiteterna den når. |
+| `cause` | `i32` | nej | Vilken sorts explosion det är, med orsaksnumren i `world_guards_set`: 4 för TNT, 5 för creeper, 6 för eldklot, 7 för wither och 8 för alla andra. Skickas av värdar från 1.11. Valfritt. |
+| `source` | `str` | nej | Typen på entiteten som exploderade, till exempel `minecraft:tnt`, eller tom utan någon, som med en säng. Skickas av värdar från 1.11. Valfritt. |
+| `actor` | `nbt` | nej | Den som utlöste den, som en compound med `uuid` i fyra heltal, när servern vet det. Skickas av värdar från 1.11. Valfritt. |
 
 ## entity_target
 
@@ -1159,3 +1162,30 @@ En kolv har börjat flytta block. Destinationerna kan innehålla rörliga block 
 | `destinations` | `list:block_pos` | nej | Destinationen för varje startposition. |
 | `states` | `nbt` | nej | Int-array med ursprungliga tillstånds-ID:n i samma ordning. |
 | `destroyed` | `list:block_pos` | nej | Positioner som förstördes av flytten. |
+
+## player_attack_entity
+
+En spelare är på väg att slå en entitet inom räckhåll med egen hand: en mobb, en annan spelare, en ram, en tavla, ett rustningsställ, en farkost eller något annat som kan slås. Ett svep och en stöt frågar en gång för varje entitet de träffar. Avbryts det förblir entiteten som den är, utan skada, knuff eller eld. Projektiler frågar inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 76 | 1.11 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten, som också kan vara en spelare. |
+
+## player_boxes_changed
+
+En spelare är i andra märkta boxar från denna plugins egen `world_guards_set` än för en tick sedan: de gick, red, teleporterades, bytte värld eller anslöt, eller så ändrades boxarna själva. Bara pluginen som äger boxarna får veta det, högst en gång per tick och efter förflyttningen. Att en spelare som lämnar servern går ut ur boxar berättas inte; det gör `player_quit`. För att hålla dem inne eller ute nekar du 45 eller 46 i boxen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 77 | 1.11 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen de är i nu, där boxarna de gick in i finns. |
+| `change` | `nbt` | nej | En compound med två heltalsarrayer av märken: `entered` och `left`. Boxarna i `left` kan vara i världen de var i tidigare. |

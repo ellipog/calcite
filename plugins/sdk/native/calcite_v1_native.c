@@ -2104,4 +2104,76 @@ int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, 
     return t->player_set_visibility_profile(t->host, ctx, player, revision, profile, ticks);
 }
 
+int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t kinds) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 258u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_changes_watch) + sizeof(t->world_changes_watch) || t->world_changes_watch == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_changes_watch(t->host, ctx, world, kinds);
+}
+
+int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 259u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_changes_read) + sizeof(t->world_changes_read) || t->world_changes_read == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_changes_read(t->host, ctx, world, from, most, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 260u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_guards_set) + sizeof(t->world_guards_set) || t->world_guards_set == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_guards_set(t->host, ctx, world, boxes_ptr, boxes_len);
+}
+
+int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 261u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_edit) + sizeof(t->world_edit) || t->world_edit == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_edit(t->host, ctx, world, flags, rate, actor_most, actor_least, rows_ptr, rows_len, out);
+}
+
+int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 262u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_edit_read) + sizeof(t->world_edit_read) || t->world_edit_read == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_edit_read(t->host, ctx, world, edit, from, most, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_world_edit_end(uint64_t ctx, uint64_t world, int64_t edit) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 263u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_edit_end) + sizeof(t->world_edit_end) || t->world_edit_end == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_edit_end(t->host, ctx, world, edit);
+}
+
+int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 264u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_copy) + sizeof(t->world_copy) || t->world_copy == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_copy(t->host, ctx, world, box_ptr, box_len, kinds, rate, out);
+}
+
+int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 265u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_time) + sizeof(t->player_set_time) || t->player_set_time == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_set_time(t->host, ctx, player, mode, ticks);
+}
+
+int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 266u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_weather) + sizeof(t->player_set_weather) || t->player_set_weather == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_set_weather(t->host, ctx, player, weather);
+}
+
 #endif

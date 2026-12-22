@@ -97,11 +97,11 @@ In that mode an ID in `trusted-plugins` gets them without a grant, except the si
 
 ## Versions
 
-The ABI is at version 1.10. A plugin built for `calcite_v1` loads on any Calcite with ABI major version 1: the server checks only the major version of `api_version`, so `"1.0"` is right for every plugin. Minor versions only add functions, events and providers, and the reference gives the version each came in. On an older server a newer function returns `unsupported`, so a plugin checks `has_feature` or `abi_version` before relying on one. IDs are resolved by name at load, never compiled in, so plugins keep working across Minecraft updates.
+The ABI is at version 1.11. A plugin built for `calcite_v1` loads on any Calcite with ABI major version 1: the server checks only the major version of `api_version`, so `"1.0"` is right for every plugin. Minor versions only add functions, events and providers, and the reference gives the version each came in. On an older server a newer function returns `unsupported`, so a plugin checks `has_feature` or `abi_version` before relying on one. IDs are resolved by name at load, never compiled in, so plugins keep working across Minecraft updates.
 
 ## Status
 
-The pages describe ABI 1.10. The host doesn't implement every function or fire every event yet. A function it doesn't implement returns `unsupported`, and each page says in one line which of its calls, events and providers don't work yet.
+The pages describe ABI 1.11. The host doesn't implement every function or fire every event yet. A function it doesn't implement returns `unsupported`, and each page says in one line which of its calls, events and providers don't work yet.
 
 ## Pages
 

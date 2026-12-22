@@ -465,7 +465,7 @@ Et prosjektil traff en entitet eller blokk. Avbryter du, fortsetter det gjennom.
 
 ## explosion
 
-En eksplosjon skal ødelegge blokker og skade entiteter. Serveren utløser ikke denne hendelsen ennå.
+En eksplosjon skal ødelegge blokker og skade entiteter. Avbrytes den, stoppes alt, også lyden. En håndterer kan ta blokker ut av `blocks`; de den legger til, ignoreres. Endres `power`, regnes blokkene ut på nytt, og `blocks` ignoreres. `world_guards_set` holder eksplosjoner unna et sted uten et kall.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -478,6 +478,9 @@ En eksplosjon skal ødelegge blokker og skade entiteter. Serveren utløser ikke 
 | `power` | `f32` | ja | Styrken. |
 | `blocks` | `list:block_pos` | ja | Blokkene som ødelegges. |
 | `entities` | [`list:handle:entity`](README.md#handles) | nei | Entitetene som treffes. |
+| `cause` | `i32` | nei | Hva slags eksplosjon det er, med årsaksnumrene til `world_guards_set`: 4 for TNT, 5 for creeper, 6 for ildkule, 7 for wither og 8 for alle andre. Sendes av verter fra 1.11. Valgfritt. |
+| `source` | `str` | nei | Typen til entiteten som eksploderte, for eksempel `minecraft:tnt`, eller tom uten noen, som med en seng. Sendes av verter fra 1.11. Valgfritt. |
+| `actor` | `nbt` | nei | Den som utløste den, som et compound med `uuid` i fire heltall, når serveren vet det. Sendes av verter fra 1.11. Valgfritt. |
 
 ## entity_target
 
@@ -1159,3 +1162,30 @@ Stempelet har startet bevegelsen. Kontroller sluttilstanden før en innretning a
 | `destinations` | `list:block_pos` | nei | Målposisjon for hver startposisjon. |
 | `states` | `nbt` | nei | Heltallstabell med opprinnelige tilstands-ID-er i samme rekkefølge. |
 | `destroyed` | `list:block_pos` | nei | Posisjoner som ble ødelagt. |
+
+## player_attack_entity
+
+En spiller er i ferd med å slå en entitet innen rekkevidde med egen hånd: en mob, en annen spiller, en ramme, et maleri, et rustningsstativ, et fartøy eller noe annet som kan slås. Et sveip og et stikk spør én gang for hver entitet de treffer. Avbrytes det, blir entiteten som den er, uten skade, tilbakeslag eller ild. Prosjektiler spør ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 76 | 1.11 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |
+
+## player_boxes_changed
+
+En spiller er i andre merkede bokser fra denne pluginens egen `world_guards_set` enn for en tick siden: de gikk, red, ble teleportert, byttet verden eller ble med, eller boksene selv ble endret. Bare pluginen som eier boksene, får vite det, høyst én gang per tick og etter flyttingen. At en spiller som forlater serveren går ut av bokser, fortelles ikke; det gjør `player_quit`. For å holde dem inne eller ute avviser du 45 eller 46 i boksen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 77 | 1.11 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen de er i nå, der boksene de gikk inn i er. |
+| `change` | `nbt` | nei | En compound med to heltallsmatriser av merker: `entered` og `left`. Boksene i `left` kan være i verdenen de var i før. |

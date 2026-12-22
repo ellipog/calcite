@@ -465,7 +465,7 @@ Um projétil atingiu uma entidade ou um bloco. Cancelar deixa o projétil passar
 
 ## explosion
 
-Uma explosão está prestes a quebrar blocos e ferir entidades. O servidor ainda não dispara este evento.
+Uma explosão está prestes a quebrar blocos e ferir entidades. Cancelar impede tudo, inclusive o som. Um handler pode tirar blocos de `blocks`; os que adicionar são ignorados. Mudar `power` recalcula os blocos, e então `blocks` é ignorado. Para manter explosões fora de um lugar, `world_guards_set` faz isso sem uma chamada.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -478,6 +478,9 @@ Uma explosão está prestes a quebrar blocos e ferir entidades. O servidor ainda
 | `power` | `f32` | sim | A potência da explosão. |
 | `blocks` | `list:block_pos` | sim | Os blocos que a explosão quebra. |
 | `entities` | [`list:handle:entity`](README.md#handles) | não | As entidades alcançadas pela explosão. |
+| `cause` | `i32` | não | O tipo de explosão, com os números de causa de `world_guards_set`: 4 para TNT, 5 para creeper, 6 para bola de fogo, 7 para o wither e 8 para qualquer outra. Enviado por hosts a partir da 1.11. Opcional. |
+| `source` | `str` | não | O tipo da entidade que explodiu, como `minecraft:tnt`, ou vazio se não houver, como numa cama. Enviado por hosts a partir da 1.11. Opcional. |
+| `actor` | `nbt` | não | Quem a provocou, como um composto com o `uuid` em quatro inteiros, quando o servidor sabe. Enviado por hosts a partir da 1.11. Opcional. |
 
 ## entity_target
 
@@ -1159,3 +1162,30 @@ O pistão iniciou o movimento. Confira o estado final do destino antes de ativar
 | `destinations` | `list:block_pos` | não | Destino de cada origem. |
 | `states` | `nbt` | não | Vetor de inteiros com os IDs dos estados de origem na mesma ordem. |
 | `destroyed` | `list:block_pos` | não | Posições destruídas. |
+
+## player_attack_entity
+
+Um jogador está prestes a golpear com a própria mão uma entidade ao seu alcance: uma criatura, outro jogador, uma moldura, um quadro, um suporte de armadura, um veículo ou qualquer outra que possa ser atingida. Um golpe em arco e uma estocada perguntam uma vez para cada entidade que alcançam. Cancelar deixa a entidade como está, sem dano, repulsão nem fogo. Projéteis não disparam este evento.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 76 | 1.11 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |
+
+## player_boxes_changed
+
+Um jogador está em outras caixas etiquetadas do `world_guards_set` deste plugin em relação a um tick atrás: andou, estava montado, foi teletransportado, mudou de mundo ou entrou no servidor, ou as próprias caixas mudaram. Só o plugin dono das caixas é avisado, no máximo uma vez por tick e depois do movimento. Quem deixa o servidor não é informado como saindo de caixas; `player_quit` informa. Para impedi-lo de entrar ou sair, recuse 45 ou 46 na caixa.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 77 | 1.11 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que está agora, onde ficam as caixas em que entrou. |
+| `change` | `nbt` | não | Um compound com dois arrays de inteiros de etiquetas: `entered` (em que entrou) e `left` (de que saiu). Estas podem ser do mundo em que estava antes. |

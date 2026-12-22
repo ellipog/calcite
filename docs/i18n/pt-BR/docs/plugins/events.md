@@ -218,6 +218,8 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"command_preprocess"` | sim | `player`?, `command`* |
 | `"player_interact_block"` | sim | `player`, `pos`, `face`, `hand`, `item`? |
 | `"player_interact_entity"` | sim | `player`, `entity`, `hand` |
+| `"player_attack_entity"` | sim | `player`, `entity` |
+| `"player_boxes_changed"` | não | `player`, `world`, `change` |
 | `"player_use_item"` | sim | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
 | `"player_swing"` | não | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | sim | `player`, `old_slot`, `new_slot` |
@@ -370,6 +372,10 @@ A partir do próximo tick, chame `poll_breaks(ctx, ticket, offset)` em uma regi�
 
 `"inventory_click"` usa o orçamento do cliente. Cancelá-lo reenvia o menu e o item do cursor sem aplicar o clique. Seu inventário é uma cópia somente para leitura, na ordem dos espaços do menu, válida apenas durante o manipulador. `slot` é -999 em um clique fora da janela, e `carried` é a pilha no cursor, ausente quando não há nenhuma.
 
+`"player_attack_entity"` dispara antes do golpe de um jogador com a própria mão em qualquer entidade ao alcance, incluindo jogadores, molduras, suportes de armadura e veículos. Não dispara para projéteis.
+
+`"player_boxes_changed"` dispara quando um jogador entra ou sai, de qualquer forma, de uma caixa que este plugin etiquetou em `set_guards`, no máximo uma vez por tick e depois do movimento. `BoxesChanged.of(e)` em `calcite.world_tools` lê as etiquetas. Caixas com a mesma etiqueta são um só lugar. Não pode ser cancelado: para isso, recuse `ACT_ENTER` ou `ACT_LEAVE` na caixa.
+
 A API 1.4 permite atualizar botões sem reabrir a tela. Assine `"virtual_menu"` com `events` e `virtual`. No mesmo callback que chama `inventory_open_virtual`, chame `inventory_track_virtual(inventory, key)` uma única vez. Guarde a `view` retornada com o UUID do jogador. Jogadores diferentes podem usar a mesma `key`.
 
 Aguarde `opened`. Em `click`, o instantâneo continua sendo somente leitura. Em um callback regional do mesmo jogador, use `inventory_edit_virtual(player, view)` e `inventory_set` com `world_write` para alterar apenas os `size` espaços superiores. O servidor aplica as mudanças de uma vez e mantém a janela e a pilha no cursor. Se a escrita ou o callback falhar, a edição é descartada. Cancelar `inventory_click` impede o aviso de clique ao proprietário. Só pode haver uma edição ou um fechamento pendente por visualização. Os próximos manipuladores recebem `STATUS_CONFLICT` até o servidor aplicar a operação. Se um manipulador falhar ou a edição for descartada, o próximo poderá tentar de novo.
@@ -403,13 +409,15 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"player_equipment_changed"` | não | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | não | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_hit"` | sim | `projectile`, `entity`?, `pos`? |
-| `"explosion"` | sim | `world`, `center`, `power`*, `blocks`*, `entities` |
+| `"explosion"` | sim | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | sim | `entity`, `target`*? |
 | `"portal_use"` | sim | `entity`, `from`, `to` |
 
-`"entity_spawn"`, `"entity_remove"`, `"entity_damage"`, `"projectile_hit"`, `"explosion"` e `"entity_target"` são aceitos no carregamento, mas ainda nunca disparam. Para alterar o dano, reivindique o [provedor `"combat"`](providers.md).
+`"entity_spawn"`, `"entity_remove"`, `"entity_damage"`, `"projectile_hit"` e `"entity_target"` são aceitos no carregamento, mas ainda nunca disparam. Para alterar o dano, reivindique o [provedor `"combat"`](providers.md).
 
 `"entity_death"` dispara quando um mob morre. `killer` é o jogador que o feriu nos últimos 100 ticks, e `weapon`, o que ele segurava quando o mob morreu. `source`, `attacker` e `direct` têm o mesmo sentido que em `"player_death"`. Alterar `drops` e `xp` muda o que cai. A morte de um jogador dispara `"player_death"` no lugar deste.
+
+`"explosion"` dispara antes que uma explosão quebre blocos e fira entidades. Tire blocos de `blocks` para poupá-los; os que você adicionar são ignorados. Mudar `power` recalcula os blocos, e então `blocks` é ignorado. Cancelar impede tudo, inclusive o som. `cause` usa os números de [`world_guards_set`](api/world.md#world_guards_set), que mantém explosões fora de um lugar sem chamar o plugin.
 
 `"falling_block_land"` dispara quando um bloco em queda se assenta, ou vira um item, caso em que `dropped` é verdadeiro. `state` é o bloco que caiu. A entidade em queda ainda pode ser lida no handler. Um pouso adiado para um tick posterior ou um bloco que caiu por tempo demais não o dispara.
 
@@ -523,4 +531,4 @@ Um plugin recebe `"plugin_enabled"` quando outro termina de carregar depois dele
 
 Uma recarga confirmada envia `"plugin_disabled"` com `reload` em `reason` e depois `"plugin_enabled"`. Se o carregamento ou a substituição for recusado, não haverá aviso de ativação nem de recarga. Quando uma falha desativa um plugin, `budget` indica que o tempo ou o combustível acabou e `faults` indica um pânico ou um retorno de erro. O aviso chega fora da chamada que falhou, no próximo tick ou antes de recarregar ou encerrar. Falhas nos ouvintes aguardam o fim do aviso atual. O encerramento definitivo segue a ordem inversa e só envia `unload` a ouvintes ainda ativos. Uma transferência reversível não envia avisos de descarregamento.
 
-Disparados hoje: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_death"`, `"entity_heal"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
+Disparados hoje: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_death"`, `"entity_heal"`, `"explosion"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.

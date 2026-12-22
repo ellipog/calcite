@@ -68,6 +68,8 @@ import plugin.abi_v1.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_RO
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DENSITY_FUNCTION, SCOPE_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
+import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, count_rows}
+import world.guards.{GuardSet, read_guards}
 import world.chunk.{Chunk}
 import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_SHUTDOWN, WORLDGEN_STAGE_OPS, WORLDGEN_TARGETS, valid_target}
 import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs}
@@ -111,6 +113,9 @@ pub const LOG_LINES: usize = 128
 // list capacity, an entry and allocator headers.
 pub const EFFECT_BYTES: usize = 8 * 1048576
 const EFFECT_OVERHEAD: usize = 256
+
+/// The most edits one call queues, for which the loader sets numbers aside.
+pub const MAX_CALL_EDITS: usize = 256
 
 /// A plugin's memory as a native plugin has it: the process's own, read and written in place.
 /// Nothing can check a native pointer, so only a null pointer with bytes, or a range that wraps
@@ -599,6 +604,8 @@ pub struct BlockWrite {
     pub loot: (String, i64)? = none
     pub nbt: (String, Tag)? = none
     pub biomes: List<u32>? = none
+    /// The plugin whose call it was.
+    pub plugin: String = ""
 }
 
 pub const DEFAULT_TERRAIN_TICKETS: usize = 16
@@ -651,6 +658,19 @@ pub interface LentWorlds {
     }
     fn chunk_nbt(self, dim: usize, cx: i32, cz: i32) -> List<u8>? {
         return none
+    }
+    /// A page of the changes kept of world `dim`, as `ChangeLog.page` gives it; none where nobody
+    /// watches it.
+    fn changes(self, dim: usize, from: i64, most: usize) -> List<u8>? {
+        return none
+    }
+    /// How far an edit of `plugin`'s got in world `dim`, as `Edits.page` says.
+    fn edit(self, dim: usize, plugin: String, id: i64, from: i64, most: usize) -> List<u8>? {
+        return none
+    }
+    /// How many more bytes of edits `plugin` may queue in world `dim`.
+    fn edit_room(self, dim: usize, plugin: String) -> usize {
+        return 0
     }
 }
 
@@ -733,6 +753,10 @@ pub enum PlayerChange {
     ItemLore(u64, u64, JavaHashMap<String, Tag>)
     EquipmentEffects(u64, u64, i64, List<(i32, i32)>)
     ClearTitle(u64, bool)
+    // The time and the weather only they see, with the epoch of the plugin that set it: a mode and
+    // its ticks, and a kind of weather, -1 for the world's.
+    OwnTime(u64, u64, i32, i32)
+    OwnWeather(u64, u64, i32)
     OpenBook(u64, SentStack)
     // Where to, as `/tp` takes them, into another world too.
     Teleport(u64, Location)
@@ -1004,6 +1028,8 @@ pub struct EntityOrder {
     pub owners: Shared<Owners>
     pub target: u64
     pub player: u64 = 0
+    // Whose it is, for the guards.
+    pub plugin: String = ""
     pub action: EntityAction
 }
 
@@ -1244,6 +1270,13 @@ pub struct Effects {
     pub batch_mines: List<MineRequest> = []
     /// The restores the call queued, in call order (CAL-2537).
     pub restores: List<RestoreRequest> = []
+    /// What the call set of the worlds its plugin watches and guards, and how far it has read.
+    pub watches: List<(u64, u32)> = []
+    pub changes_read: List<(u64, i64)> = []
+    pub guards: List<(u64, GuardSet)> = []
+    /// The edits it queued and ended, each with its world.
+    pub edits: List<(u64, EditJob)> = []
+    pub edits_ended: List<(u64, i64)> = []
 }
 
 fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
@@ -1628,6 +1661,12 @@ pub struct Bindings {
     // How many more restores the plugin owning this top-level call may queue, none where it may
     // queue none (CAL-2537).
     pub restoring: (String, usize)? = none
+    /// The number of the first edit this top-level call may queue; 0 where it may queue none.
+    pub edit_serial: i64 = 0
+    /// The bytes of the edits the plugin's calls before this one queued since the last tick, by world.
+    pub edits_waiting: List<(u64, usize)> = []
+    /// The worlds the plugin watches the changes of.
+    pub watching: List<u64> = []
     pub secondary_break: bool = false
     pub bans: BanFrame? = none
     pub world_borders: Shared<Map<u64, WorldBorderState>>? = none
@@ -2857,6 +2896,13 @@ impl CoreHost {
         return profiles
     }
 
+    fn reload_epoch(self) -> u64 {
+        let state = unsafe { state_at(self.state) }
+        let epoch = state.value.reload_epoch
+        unsafe { _ = state.into_ptr() }
+        return epoch
+    }
+
     fn local_player(self, player: AbiHandle, require_entity: bool = false) -> OnlinePlayer ! i32 {
         let p = self.lookup(player) else fail STATUS_STALE_HANDLE
         if require_entity and p.removed { fail STATUS_STALE_HANDLE }
@@ -3274,8 +3320,9 @@ impl CoreHost {
             return STATUS_WRONG_PHASE
         }
         if not s.value.reserve(MOB_ORDER_BYTES + extra) { return exhausted(s) }
+        let plugin = s.value.id.copy()
         var e = s.value.changes()
-        e.value.entity_orders.push(EntityOrder { world: world, region: region, owners: owners, target: entity.raw, player: player, action: action })
+        e.value.entity_orders.push(EntityOrder { world: world, region: region, owners: owners, target: entity.raw, player: player, plugin: plugin, action: action })
         return leave(s, e, STATUS_OK)
     }
 
@@ -4049,6 +4096,39 @@ fn too_many_blocks(st: mut Box<CoreState>, routed: Routed) -> bool {
     return over
 }
 
+impl CoreHost {
+    // The world a call of the plugin's own may watch, guard or edit, and what reads it.
+    fn own_world(self, world: AbiHandle) -> (dyn LentWorlds, usize, String) ! i32 {
+        let s = unsafe { state_at(self.state) }
+        let bindings = s.value.bindings.copy()
+        let id = s.value.id.copy()
+        unsafe { _ = s.into_ptr() }
+        let b = bindings else fail STATUS_UNSUPPORTED
+        // A service acts for whoever calls it, so its guards would be theirs.
+        if b.subject != none or b.mob != none or b.serving or b.lent { fail STATUS_WRONG_PHASE }
+        let worlds = b.worlds else fail STATUS_WRONG_PHASE
+        let dim = world_slot(worlds.value, world) else fail STATUS_STALE_HANDLE
+        let levels = b.levels.copy() ?? b.terrain_levels.copy() else fail STATUS_WRONG_PHASE
+        return (levels, dim, id)
+    }
+}
+
+// How many of `room` bytes of edits a call may still queue in `world`: `queued` are its own so far,
+// and `waiting` what its plugin queued since the last tick.
+fn edits_left(room: usize, waiting: List<(u64, usize)>, queued: List<(u64, EditJob)>, world: u64) -> usize {
+    var held = JOB_BYTES
+    for (at, bytes) in waiting { if at == world { held += bytes } }
+    for (at, job) in queued { if at == world { held += JOB_BYTES + job.rows.len() } }
+    return if held >= room { 0 } else { room - held }
+}
+
+@test
+fn edits_queued_before_the_next_tick_take_room() {
+    let queued: List<(u64, EditJob)> = [(1u64, EditJob { id: 2, plugin: "ward", flags: 0, rate: 1, rows: [1, 2, 3], total: 1 }), (2u64, EditJob { id: 3, plugin: "ward", flags: 0, rate: 1, rows: [1], total: 1 })]
+    assert(edits_left(4000, [(1, 1000), (2, 5000)], queued, 1) == 4000 - 1000 - 3 - 2 * JOB_BYTES)
+    assert(edits_left(4000, [(1, 1000), (2, 5000)], queued, 2) == 0 and edits_left(4000, [], [], 3) == 4000 - JOB_BYTES)
+}
+
 impl HostV1 for CoreHost {
     fn player_abilities(mut self, ctx: CtxToken, player: AbiHandle, out: mut Abilities) -> i32 {
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
@@ -4709,6 +4789,20 @@ impl HostV1 for CoreHost {
     fn player_clear_title(mut self, ctx: CtxToken, player: AbiHandle, reset: bool) -> i32 {
         if let err(e) = self.local_player(player) { return e }
         return self.queue_player(PlayerChange.ClearTitle(player.raw, reset), 0, some(player))
+    }
+
+    fn player_set_time(mut self, ctx: CtxToken, player: AbiHandle, mode: i32, ticks: i32) -> i32 {
+        if mode < 0 or mode > 2 or (mode == 1 and ticks < 0) { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player) { return e }
+        let epoch = self.reload_epoch()
+        return self.queue_player(PlayerChange.OwnTime(player.raw, epoch, mode, ticks), 0, some(player))
+    }
+
+    fn player_set_weather(mut self, ctx: CtxToken, player: AbiHandle, weather: i32) -> i32 {
+        if weather < -1 or weather > 2 { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player) { return e }
+        let epoch = self.reload_epoch()
+        return self.queue_player(PlayerChange.OwnWeather(player.raw, epoch, weather), 0, some(player))
     }
 
     fn player_food(mut self, ctx: CtxToken, player: AbiHandle, out: mut FoodStatus) -> i32 {
@@ -5421,7 +5515,7 @@ impl HostV1 for CoreHost {
         var e = s.value.changes()
         let region = s.value.bindings!.region
         let owners = s.value.bindings!.owners.copy()!
-        e.value.entity_orders.push(EntityOrder { world: world.raw, region: region, owners: owners, target: mob_handle(id),
+        e.value.entity_orders.push(EntityOrder { world: world.raw, region: region, owners: owners, target: mob_handle(id), plugin: s.value.id.copy(),
             action: EntityAction.Spawn(SpawnOrder { world: world.raw, kind: name, x: at.x, y: at.y, z: at.z, nbt: tag, id: id, seed: seed, parts: parts }) })
         e.value.draws = some(left)
         out = AbiHandle { raw: mob_handle(id) }
@@ -5679,6 +5773,125 @@ impl HostV1 for CoreHost {
         e.value.restores.push(RestoreRequest { world: world.raw, request: out, plan: parsed })
         return leave(s, e, STATUS_OK)
     }
+    fn world_changes_watch(mut self, ctx: CtxToken, world: AbiHandle, kinds: u32) -> i32 {
+        if kinds > 15 { return STATUS_BAD_ARGUMENT }
+        if let err(status) = self.own_world(world) { return status }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.watches.push((world.raw, kinds))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn world_changes_read(mut self, ctx: CtxToken, world: AbiHandle, from: i64, most: i32, out: mut List<u8>) -> i32 {
+        if from < 0 or most < 1 or most > 16384 { return STATUS_BAD_ARGUMENT }
+        let (levels, dim, _) = match self.own_world(world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        let s = unsafe { state_at(self.state) }
+        let watched = s.value.bindings!.watching.contains(world.raw)
+        unsafe { _ = s.into_ptr() }
+        if not watched { return STATUS_NOT_FOUND }
+        let page = levels.changes(dim, from, usize.wrap(most)) else return STATUS_NOT_FOUND
+        out = page
+        if from > 0 {
+            var t = unsafe { state_at(self.state) }
+            if not t.value.reserve(0) { return exhausted(t) }
+            var e = t.value.changes()
+            e.value.changes_read.push((world.raw, from))
+            return leave(t, e, STATUS_OK)
+        }
+        return STATUS_OK
+    }
+
+    fn world_guards_set(mut self, ctx: CtxToken, world: AbiHandle, boxes: List<u8>) -> i32 {
+        if let err(status) = self.own_world(world) { return status }
+        let read = read_guards(boxes) else return STATUS_BAD_ARGUMENT
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(boxes.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.guards.push((world.raw, read))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn world_edit(mut self, ctx: CtxToken, world: AbiHandle, flags: u32, rate: i32, actor_most: i64, actor_least: i64, rows: List<u8>, out: mut i64) -> i32 {
+        if rate < 1 or rate > MAX_EDIT_RATE or flags & 0x7FFFFC00 != 0 { return STATUS_BAD_ARGUMENT }
+        if rows.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let (levels, dim, id) = match self.own_world(world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        let (low, high) = levels.height(dim) else return STATUS_STALE_HANDLE
+        let total = count_rows(rows, levels.states(dim), levels.biome_count(dim), low, high) else return STATUS_BAD_ARGUMENT
+        if total == 0 { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        let serial = s.value.bindings!.edit_serial
+        if serial == 0 {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        var e = s.value.changes()
+        let left = edits_left(levels.edit_room(dim, id), s.value.bindings!.edits_waiting, e.value.edits, world.raw)
+        if e.value.edits.len() >= MAX_CALL_EDITS or rows.len() > left or not s.value.reserve(rows.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        out = serial + i64.wrap(e.value.edits.len())
+        let actor: (i64, i64)? = if actor_most == 0 and actor_least == 0 { none } else { some((actor_most, actor_least)) }
+        e.value.edits.push((world.raw, EditJob { id: out, plugin: id, actor: actor, flags: i32.wrap(flags & 0x3FF), rate: rate, rows: rows.copy(), total: total, keep: flags & 0x80000000 == 0 }))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn world_copy(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, kinds: u32, rate: i32, out: mut i64) -> i32 {
+        if rate < 1 or rate > MAX_EDIT_RATE or kinds > 3 { return STATUS_BAD_ARGUMENT }
+        let (levels, dim, id) = match self.own_world(world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        let (low, high) = levels.height(dim) else return STATUS_STALE_HANDLE
+        if box.min_x > box.max_x or box.min_y > box.max_y or box.min_z > box.max_z or box.min_y < low or box.max_y >= high { return STATUS_BAD_ARGUMENT }
+        if box.min_x < -30000000 or box.max_x >= 30000000 or box.min_z < -30000000 or box.max_z >= 30000000 { return STATUS_BAD_ARGUMENT }
+        let floor_blocks = (i64(box.max_x) - i64(box.min_x) + 1) * (i64(box.max_z) - i64(box.min_z) + 1)
+        let tall = i64(box.max_y) - i64(box.min_y) + 1
+        if floor_blocks > MAX_COPY / tall { return STATUS_BUDGET_EXCEEDED }
+        var s = unsafe { state_at(self.state) }
+        let serial = s.value.bindings!.edit_serial
+        if serial == 0 {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        var e = s.value.changes()
+        let left = edits_left(levels.edit_room(dim, id), s.value.bindings!.edits_waiting, e.value.edits, world.raw)
+        if e.value.edits.len() >= MAX_CALL_EDITS or left == 0 or not s.value.reserve(64) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        out = serial + i64.wrap(e.value.edits.len())
+        let area = Copying { min: (box.min_x, box.min_y, box.min_z), max: (box.max_x, box.max_y, box.max_z), kinds: kinds, chunk: (box.min_x >> 4, box.min_z >> 4), next: (box.min_x, box.min_y, box.min_z) }
+        e.value.edits.push((world.raw, EditJob { id: out, plugin: id, flags: 0, rate: rate, rows: [], total: floor_blocks * tall, copying: some(area) }))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn world_edit_read(mut self, ctx: CtxToken, world: AbiHandle, edit: i64, from: i64, most: i32, out: mut List<u8>) -> i32 {
+        if from < 0 or most < 0 or most > MAX_EDIT_RATE { return STATUS_BAD_ARGUMENT }
+        let (levels, dim, id) = match self.own_world(world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        let page = levels.edit(dim, id, edit, from, usize.wrap(most)) else return STATUS_NOT_FOUND
+        out = page
+        return STATUS_OK
+    }
+
+    fn world_edit_end(mut self, ctx: CtxToken, world: AbiHandle, edit: i64) -> i32 {
+        let (levels, dim, id) = match self.own_world(world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        let held: List<u8>? = levels.edit(dim, id, edit, 0, 0)
+        if held == none { return STATUS_NOT_FOUND }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.edits_ended.push((world.raw, edit))
+        return leave(s, e, STATUS_OK)
+    }
+
     // Region calls read blocks in their own region, from the level as it is while the call runs:
     // a `mob_ai` call its mob's, another its world's (CAL-1832, CAL-2200). Not what the call set,
     // which waits until it returns. A chunk that isn't full reads as `not_found`.
@@ -6187,9 +6400,16 @@ impl HostV1 for CoreHost {
                 if part.is_empty() or part == "." or part == ".." or part.ends_with(".") { return STATUS_BAD_ARGUMENT }
             }
             let fields = match generation_nbt(settings) { ok(v) => v, err(e) => return e }
-            let Tag.Str(_) = fields.find(String("dimension_type")) else return STATUS_BAD_ARGUMENT
-            let Tag.Str(_) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
-            let Tag.Long(_) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
+            if let given = fields.find(String("like")) {
+                let Tag.Str(like) = given else return STATUS_BAD_ARGUMENT
+                if fields.contains("dimension_type") or fields.contains("generator") or fields.contains("seed") { return STATUS_BAD_ARGUMENT }
+                let worlds = self.worlds() else return STATUS_WRONG_PHASE
+                if not worlds.value.any(|entry| entry.0 != 0 and entry.1 == like) { return STATUS_NOT_FOUND }
+            } else {
+                let Tag.Str(_) = fields.find(String("dimension_type")) else return STATUS_BAD_ARGUMENT
+                let Tag.Str(_) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
+                let Tag.Long(_) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
+            }
             var anvil = true
             if let given = fields.find(String("storage")) {
                 let Tag.Str(kind) = given else return STATUS_BAD_ARGUMENT
