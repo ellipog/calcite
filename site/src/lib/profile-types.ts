@@ -1,6 +1,7 @@
 // Schema, validation, diagnostics, diffing, ZIP/JSON loading, and sample data for `calcite-profile` v1.
 
 import { profileText, profileNumbers } from './i18n/profile';
+import { stepText } from './i18n/profile-steps';
 import { spacesUnits, type Locale } from './i18n/config';
 import { t as tpl } from './i18n/client-en';
 
@@ -661,6 +662,23 @@ export function fmtDuration(ms: number, locale: Locale = 'en'): string {
 	return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
 }
 
+/** What held a tick up, as its own CPU readings say. */
+export type TickCause = 'throttled' | 'short' | 'waiting';
+
+/** What took most of a tick, or null where its readings are missing or don't settle it. `processors` is the machine's. */
+export function tickCause(t: { ns: number } & ProfileTickCpu, processors?: number): TickCause | null {
+	// The thread that ticks always runs for some of it, so without that its times weren't counted.
+	if (!t.run_ns || t.wait_ns === undefined) return null;
+	if (t.wait_ns * 2 > t.ns) {
+		// The time a quota took is added up over the processors, and the wait is one thread's.
+		const held = processors ? ((t.throttled_us ?? 0) * 1000) / processors : 0;
+		return held * 2 >= t.wait_ns ? 'throttled' : 'short';
+	}
+	// The host of a virtual server can have taken some of the rest, which isn't waiting.
+	if (t.stolen_us === undefined) return null;
+	return (t.ns - t.run_ns - t.wait_ns - t.stolen_us * 1000) * 2 > t.ns ? 'waiting' : null;
+}
+
 export interface DiagnosticFinding {
 	severity: 'high' | 'medium' | 'info';
 	title: string;
@@ -749,6 +767,20 @@ export function analyzeProfile(p: CalciteProfile, locale: Locale = 'en', phases:
 			title: tpl(ui.exceeded, { count: overBudget.length, unit: overBudget.length === 1 ? 'tick' : ui.ticks, ms: fixed(budgetMs) }),
 			detail: tpl(ui.worst, { id: worst.t, ms: fixed(worst.ns / 1e6, 1), extra }),
 		});
+
+		// What held most of them up, where it wasn't the work.
+		const steps = stepText(locale);
+		for (const cause of ['throttled', 'short', 'waiting'] as const) {
+			const held = overBudget.filter((t) => tickCause(t, p.cpu?.processors) === cause);
+			if (held.length * 2 <= overBudget.length) continue;
+			const quotaOut = cause !== 'waiting' && p.cpu?.throttled_periods ? ` ${tpl(steps.quotaOut, { count: p.cpu.throttled_periods, total: p.cpu.periods ?? 0 })}` : '';
+			const time = (key: 'ns' | 'run_ns' | 'wait_ns') => `${fixed(held.reduce((a, t) => a + (t[key] ?? 0), 0) / 1e6)} ms`;
+			findings.unshift({
+				severity: 'high',
+				title: tpl(steps[`${cause}Ticks`], { count: held.length, total: overBudget.length }),
+				detail: tpl(steps.causeTime, { ran: time('run_ns'), took: time('ns'), waited: time('wait_ns') }) + quotaOut,
+			});
+		}
 	}
 
 	if (findings.length === 0) {
@@ -759,7 +791,7 @@ export function analyzeProfile(p: CalciteProfile, locale: Locale = 'en', phases:
 		});
 	}
 
-	return findings.slice(0, 5);
+	return findings.slice(0, 6);
 }
 
 export interface DiffRow {

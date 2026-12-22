@@ -8,6 +8,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import { profileCharts } from '@/lib/i18n/profile-charts';
+import { stepLabel } from '@/lib/i18n/profile-steps';
+import { type Locale } from '@/lib/i18n/config';
 import { shortId, type ProfileTreeNode } from '@/lib/profile-types';
 import { cn } from '@/lib/cn';
 import { DataTable, FloatTip, Meter, Search, Seg, TipRow } from './parts';
@@ -67,8 +69,12 @@ function resolvePath(root: ProfileTreeNode, path: number[]) {
 	return { node: cur, crumbs };
 }
 
-function displayName(name: string) {
-	return name.startsWith('level:') ? shortId(name.slice('level:'.length)) : shortId(name);
+function nodeName(locale: Locale, name: string) {
+	return name.startsWith('level:') ? shortId(name.slice('level:'.length)) : stepLabel(locale, shortId(name));
+}
+
+function finds(locale: Locale, name: string, needle: string) {
+	return name.toLowerCase().includes(needle) || nodeName(locale, name).toLowerCase().includes(needle);
 }
 
 const HeatSwatch = ({ h }: { h: Heat }) => <i aria-hidden className={cn('inline-block size-2.5 flex-none', h === 0 ? HEAT[0] : cn('border border-ink', HEAT[h]))} />;
@@ -77,6 +83,7 @@ export function FlamegraphView({ tree, ticks }: { tree: ProfileTreeNode; ticks: 
 	const { locale } = useLocale();
 	const { label, number, percent } = profileCharts(locale);
 	const callsPerTick = (v: number) => number(v, v >= 10 ? 0 : 1);
+	const displayName = (name: string) => nodeName(locale, name);
 	const [zoomPath, setZoomPath] = useState<number[]>([]);
 	const [search, setSearch] = useState('');
 	const [mode, setMode] = useState<'both' | 'flame' | 'tree'>('both');
@@ -104,7 +111,7 @@ export function FlamegraphView({ tree, ticks }: { tree: ProfileTreeNode; ticks: 
 		if (!needle) return null;
 		let sum = 0, n = 0;
 		const walk = (x: ProfileTreeNode) => {
-			if (x.name.toLowerCase().includes(needle)) {
+			if (finds(locale, x.name, needle)) {
 				sum += x.total_ns;
 				n++;
 				return;
@@ -113,7 +120,7 @@ export function FlamegraphView({ tree, ticks }: { tree: ProfileTreeNode; ticks: 
 		};
 		walk(focused);
 		return { n, msTick: sum / 1e6 / tickDiv, pct: (sum / tickTotal) * 100 };
-	}, [focused, needle, tickDiv, tickTotal]);
+	}, [focused, locale, needle, tickDiv, tickTotal]);
 
 	const toggle = (key: string) =>
 		setExpanded((prev) => {
@@ -125,7 +132,7 @@ export function FlamegraphView({ tree, ticks }: { tree: ProfileTreeNode; ticks: 
 
 	const treeRows: { key: string; cells: React.ReactNode[] }[] = [];
 	const addRows = (node: ProfileTreeNode, depth: number, key: string, parentNs: number): boolean => {
-		const hit = needle.length > 0 && node.name.toLowerCase().includes(needle);
+		const hit = needle.length > 0 && finds(locale, node.name, needle);
 		const hasKids = node.children.length > 0;
 		const open = expanded.has(key) || (needle.length > 0 && hasKids);
 		const at = treeRows.length;
@@ -222,7 +229,7 @@ export function FlamegraphView({ tree, ticks }: { tree: ProfileTreeNode; ticks: 
 				<figure className="m-0">
 					<div ref={flameRef} className="relative w-full overflow-hidden" style={{ height: (maxDepth + 1) * PITCH - (PITCH - ROW) }}>
 						{rects.map((r, i) => {
-							const hit = needle.length > 0 && r.node.name.toLowerCase().includes(needle);
+							const hit = needle.length > 0 && finds(locale, r.node.name, needle);
 							const h: Heat = needle ? (hit ? 5 : 0) : heatOf(r.node, maxSelf);
 							const px = r.w * (width || 1000);
 							const isScope = r.depth === 0;
