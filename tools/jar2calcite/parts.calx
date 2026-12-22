@@ -1,0 +1,120 @@
+module tools.jar2calcite.parts
+
+import tools.jar2calcite.ir.{Block, Stmt, Val, reads}
+
+// Cuts a very long stretch of straight code into parts that become functions of their own. An enum
+// with 1,500 constants sets all of them up in one method, as XSeries' `XMaterial` does for every
+// block and item, and clang takes hours over a function like that while a hundred small ones take it
+// a second. Only such code is cut: it runs once, so what a call costs doesn't matter.
+
+/// How many statements a method has before it's cut, and how many a part has. clang puts what most of
+/// them call in the same place, so a few hundred are much more to it.
+const LONG: usize = 300
+const LEAST: usize = 20
+const ENOUGH: usize = 80
+const MOST: usize = 400
+/// The most values a part is given.
+const MOST_GIVEN: usize = 6
+
+/// Statements `from` up to `to` of a block, and what they read that was there before them.
+pub struct Part {
+    pub from: usize
+    pub to: usize
+    pub given: List<Val>
+}
+
+// Whether a statement does the same in a function of its own: it sets no local, and what it throws
+// goes out of the method.
+fn is_free(s: Stmt) -> bool {
+    return s.landing < 0 and match s.op {
+        SetLocal(_, _) | SetSlot(_, _) | Unsupported(_) => false,
+        _ => true,
+    }
+}
+
+/// Whether a method with these blocks is cut.
+pub fn is_long(blocks: List<Block>) -> bool {
+    var count: usize = 0
+    for b in blocks {
+        count += b.stmts.len()
+    }
+    return count >= LONG
+}
+
+/// The parts to cut out of a block of a long method, in order.
+pub fn parts_of(b: Block) -> List<Part> {
+    var out: List<Part> = []
+    let count = b.stmts.len()
+    // Where each temporary is read last. One the block's end reads never goes in a part.
+    var last = Map<i32, usize>()
+    for (i, s) in b.stmts.enumerate() {
+        for v in reads(s.op) {
+            if let Temp(t, _) = v {
+                last.insert(t, i)
+            }
+        }
+    }
+    let at_end: List<Val> = match b.end {
+        If(_, x, y, _, _) => [x, y],
+        Switch(x, _, _) => [x],
+        Return(some(x)) => [x],
+        Throw(x, _) => [x],
+        _ => List<Val>(),
+    }
+    for v in at_end {
+        if let Temp(t, _) = v {
+            last.insert(t, count)
+        }
+    }
+    var from: usize = 0
+    while from < count {
+        // The furthest place where nothing made since `from` is read any more.
+        var to = from
+        var best = from
+        var open: usize = 0
+        while to < count and to - from < MOST and is_free(b.stmts[to]) {
+            if b.stmts[to].dst >= 0 {
+                open = open.max(last.get(b.stmts[to].dst) ?? to)
+            }
+            to += 1
+            if open < to {
+                best = to
+                if to - from >= ENOUGH {
+                    break
+                }
+            }
+        }
+        if best - from >= LEAST {
+            let given = given_to(b.stmts[from..best])
+            if given.len() <= MOST_GIVEN {
+                out.push(Part { from: from, to: best, given: given })
+                from = best
+                continue
+            }
+        }
+        from += 1
+    }
+    return out
+}
+
+// What the statements read that none of them makes.
+fn given_to(stmts: List<Stmt>) -> List<Val> {
+    var made = Set<i32>()
+    var out: List<Val> = []
+    for s in stmts {
+        for v in reads(s.op) {
+            let is_outside = match v {
+                Temp(t, _) => not made.contains(t),
+                Local(_, _) | Slot(_, _) => true,
+                _ => false,
+            }
+            if is_outside and not out.contains(v) {
+                out.push(v)
+            }
+        }
+        if s.dst >= 0 {
+            made.insert(s.dst)
+        }
+    }
+    return out
+}

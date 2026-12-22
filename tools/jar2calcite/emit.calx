@@ -2,6 +2,7 @@ module tools.jar2calcite.emit
 
 import tools.jar2calcite.classfile.{Member, Signature, signature}
 import tools.jar2calcite.ir.{Block, Body, CallKind, Kind, Label, Stmt, Val, kind_of}
+import tools.jar2calcite.parts.{Part, is_long, parts_of}
 import tools.jar2calcite.library.{LibFn, VmUse}
 import tools.jar2calcite.mirror.{mirror_of, mirrored}
 import tools.jar2calcite.program.{Program, Target, is_polymorphic, WHOLE_BOXES, check_lambda, given_by, is_nothing, is_unseen, lambda_trouble, number_method, plain, primitive_of, taken_by}
@@ -68,6 +69,11 @@ struct Writer {
     deep: i32 = 0
     /// The blocks its loops start at.
     starts: Set<i32> = Set()
+    /// Whether it's long enough to be cut, and the functions its stretches of code are cut into, which
+    /// go after it.
+    is_long: bool = false
+    parts: String = ""
+    part_count: usize = 0
     indent: str = "    "
 }
 
@@ -419,6 +425,16 @@ impl Writer {
     }
 
     fn function(mut self, i: usize) ! String {
+        self.part_count = 0
+        try self.whole_function(i)
+        if self.part_count > 0 {
+            let parts = self.parts.copy()
+            self.out.push_str(parts)
+            self.parts.clear()
+        }
+    }
+
+    fn whole_function(mut self, i: usize) ! String {
         let f = self.p.functions[i].copy()
         self.at = i
         self.body = f.body.copy()
@@ -442,6 +458,11 @@ impl Writer {
         let values = self.body.params.len() + self.body.locals.len() + self.body.slots.len()
         let temporaries: usize = if self.body.uses.len() > 64 { 64 } else { self.body.uses.len() }
         self.deep = if self.can_recur() { 96 + i32.wrap(values * 8 + temporaries * 4) } else { 0 }
+        // A part is one call further down.
+        self.is_long = is_long(self.body.blocks)
+        if self.deep > 0 and self.is_long {
+            self.deep += 400
+        }
         self.starts = loop_starts(self.body.blocks)
         if self.deep > 0 {
             let bytes = self.deep
@@ -522,6 +543,9 @@ impl Writer {
         self.line("\}")
         self.out.push_str("\}\n")
         // Nothing in its `try` can throw, and Calx has no variables that never change.
+        if not self.out[after..].contains("_pc = ") {
+            self.out = "{self.out[..after]}{self.out[after..].replace("var _pc: i32 = 0", "let _pc: i32 = 0")}"
+        }
         if not self.body.landings.is_empty() and not self.out[after..].contains("_ex = ") {
             let at = after - CAUGHT.len() - 1
             self.out = "{self.out[..at]}let{self.out[at + 3..]}"
@@ -551,7 +575,15 @@ impl Writer {
     }
 
     fn block(mut self, b: Block, result: String) ! String {
-        for s in b.stmts {
+        var at: usize = 0
+        for p in if self.is_long { parts_of(b) } else { List<Part>() } {
+            for s in b.stmts[at..p.from] {
+                try self.statement(s)
+            }
+            try self.part(b, p)
+            at = p.to
+        }
+        for s in b.stmts[at..] {
             try self.statement(s)
         }
         match b.end {
@@ -611,6 +643,33 @@ impl Writer {
                 }
             },
         }
+    }
+
+    // Writes some of a block's statements as a function of their own, and the call to it.
+    fn part(mut self, b: Block, p: Part) ! String {
+        self.part_count += 1
+        let name = "{self.p.functions[self.at].name}_part{self.part_count}"
+        var takes = String()
+        var given = String()
+        for v in p.given {
+            let text = self.val(v)
+            if value_kind(v) == Kind.R {
+                _ = self.from_vm("Ref")
+            }
+            takes.push_str(", {text}: {calx_type(value_kind(v))}")
+            given.push_str(", {text}")
+        }
+        let had = self.indent
+        let start = self.out.len()
+        self.indent = "    "
+        for s in b.stmts[p.from..p.to] {
+            try self.statement(s)
+        }
+        let text = "\n// A part of the one above\n@noinline\nfn {name}(_vm: mut Vm{takes}) ! Thrown \{\n{self.out[start..]}\}\n"
+        self.parts.push_str(text)
+        self.out.truncate(start)
+        self.indent = had
+        self.line("try {name}(mut _vm{given})")
     }
 
     fn statement(mut self, s: Stmt) ! String {
