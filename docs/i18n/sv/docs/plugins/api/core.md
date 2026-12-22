@@ -196,7 +196,7 @@ Hur mycket minne och stack det här pluginet får använda här, vilket operatö
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 299 | 1.19 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
+| 300 | 1.20 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

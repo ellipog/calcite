@@ -10,6 +10,7 @@ import { useToast } from '@/components/ui/overlay';
 import { t as tpl } from '@/lib/i18n/client-en';
 import { profileNumbers, profileText } from '@/lib/i18n/profile';
 import { profilePhases } from '@/lib/i18n/profile-charts';
+import { poolLabel, runText } from '@/lib/i18n/profile-run';
 import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
 import { spacesUnits } from '@/lib/i18n/config';
 import { cn } from '@/lib/cn';
@@ -838,6 +839,22 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 		[ui.workers, sv.chunk_workers > 0 ? `${sv.chunk_workers}` : 'auto'],
 		[ui.uptime, fmtDuration(sv.uptime_ms, locale)],
 	];
+	const run = runText(locale);
+	if (sv.build) {
+		const { mode, commit, branch, changed, built_at: builtAt, calx_version: calx, calx_commit: calxCommit } = sv.build;
+		const made = builtAt > 0 ? ` · ${new Date(builtAt).toLocaleString(intl, { dateStyle: 'medium', timeStyle: 'short' })}` : '';
+		env.push([run.build, `${mode === 'release' ? run.release : run.debug}${made}`]);
+		if (branch || changed) env.push([run.branch, changed ? tpl(run.localChanges, { branch: branch || commit.slice(0, 7) }) : branch]);
+		if (calx) env.push(['Calx', `${calx}${calxCommit ? ` (${calxCommit.slice(0, 7)})` : ''}`]);
+	}
+	if (sv.cpu_model) env.push([run.processor, sv.cpu_model]);
+	if (sv.container) env.push([run.container, run.yes]);
+	const packs = [...(sv.packs ?? []), ...(sv.other_packs ? [tpl(run.otherPacks, { count: fixed(sv.other_packs) })] : [])];
+	if (packs.length > 0) env.push([run.packs, packs.join(', ')]);
+	const lists = [
+		{ title: run.settings, name: run.setting, facts: Object.entries(sv.settings ?? {}) },
+		{ title: run.rules, name: run.rule, facts: Object.entries(sv.game_rules ?? {}) },
+	].filter((l) => l.facts.length > 0);
 	const cpu = profile.cpu, text = stepText(locale);
 	if (cpu) {
 		const { ticks: counted, tick_run_ns: ran, tick_wait_ns: waited, quota_cpus: quota, stolen_us: stolen } = cpu;
@@ -895,6 +912,30 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 					))}
 				</dl>
 			</section>
+
+			{sv.pools && sv.pools.length > 0 && (
+				<section>
+					<Head level={3} title={run.threads} />
+					<DataTable
+						cols={[{ label: run.pool }, { label: run.count, num: true }]}
+						rows={sv.pools.map((p) => ({ key: p.id, cells: [poolLabel(locale, p.id), p.per_dimension ? tpl(run.perDimension, { count: fixed(p.threads) }) : fixed(p.threads)] }))}
+					/>
+				</section>
+			)}
+
+			{lists.length > 0 && (
+				<div className="grid min-w-0 grid-cols-1 gap-12 lg:grid-cols-2">
+					{lists.map(({ title, name, facts }) => (
+						<section key={title} className="min-w-0">
+							<Head level={3} title={title} />
+							<DataTable
+								cols={[{ label: name }, { label: run.value, num: true }]}
+								rows={facts.map(([key, value]) => ({ key, cells: [key, typeof value === 'number' ? value.toLocaleString(intl) : `${value}`] }))}
+							/>
+						</section>
+					))}
+				</div>
+			)}
 		</div>
 	);
 }

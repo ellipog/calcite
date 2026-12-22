@@ -88,7 +88,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 プラグインの呼び出しは 1 つのリージョン内か、リージョンのないグローバルスコープで実行され、サーバーのほかの部分には[メッセージ](tasks-and-messages.md#messages)で届きます。変換した Bukkit プラグインのように、単一スレッドのサーバー向けに書かれたコードは、どの呼び出しからでも任意のプレイヤー、ブロック、エンティティに届く必要があります。その場合は `plugin.toml` で `whole_world` を要求します。
 
 ```toml
-api_version = "1.19"
+api_version = "1.20"
 capabilities = ["commands", "events", "world_write", "whole_world"]
 ```
 
@@ -99,7 +99,7 @@ import calcite.{AbiError, Location, Player, ServerCtx}
 import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text}
 
-@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.19")
+@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.20")
 pub struct VisitPlugin {
     visit: Visit
 }

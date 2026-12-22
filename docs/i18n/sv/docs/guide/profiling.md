@@ -39,6 +39,7 @@ När den stoppas:
 - Om inte `--local` anges eller `profile-upload=false` är satt i `calcite.properties` laddar Calcite upp en gzippad kopia i bakgrunden (som aldrig blockerar en tick) till `profile-url` (standard `https://calcitemc.com`) och skriver ut en klickbar länk.
 - Som standard är uppladdade profiler **tillfälliga**: vem som helst med den slumpmässiga URL:en kan läsa länken medan den är öppen (upp till 2 timmar), och den första webbläsarfliken som öppnar den äger sessionen och raderar den 15 sekunder efter att fliken stängts. En länk som ingen öppnar raderas efter 15 minuter. Klicka på **Dela i 24 timmar** i visaren (eller kör `/profile stop --share`) för att skapa en länk som alla kan läsa och som gäller i 24 timmar.
 - Profiler innehåller aldrig spelarnamn, UUID:n eller IP-adresser. De innehåller koordinater för upptagna chunkar, dimensions-id:n, id:n för funktioner från datapaket, antal för OS, CPU och RAM, och serverns commit.
+- De visar också vad servern kördes med: bygget, med commit, gren och om det hade lokala ändringar, processorns namn, om servern upptäckte att den kördes i en container, hur många trådar varje grupp har, och inställningarna och spelreglerna som påverkar hastigheten. Inställningar som innehåller fritext, en sökväg, en adress eller en port är aldrig med, och inte heller världens namn. Datapaketen från vanilla nämns vid namn, medan andra bara räknas.
 
 Andra underkommandon till `/profile`:
 

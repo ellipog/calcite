@@ -342,7 +342,7 @@ The world an entity is in. A player's entity works too.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.19 | region, server | none | `core` | version-resilient |
+| 280 | 1.20 | region, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
@@ -360,7 +360,7 @@ A loaded entity of any world, by its UUID. An online player's UUID gives their e
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.19 | server | none | `core` | version-resilient |
+| 281 | 1.20 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);

@@ -136,7 +136,7 @@ Alle innlastede verdener med byggehøyde, Overworld først. `world_name` gir nav
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.19 | region, global, server | ingen | `core` | versjonsuavhengig |
+| 278 | 1.20 | region, global, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -150,7 +150,7 @@ Om serveren sjekker spillernes kontoer hos Mojang, `online-mode`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 291 | 1.19 | region, global, server | ingen | `core` | versjonsuavhengig |
+| 292 | 1.20 | region, global, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_online_mode(uint64_t ctx);
@@ -164,7 +164,7 @@ Hvor mange spillere serveren tar imot, `max-players`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.19 | region, global, server | ingen | `core` | versjonsuavhengig |
+| 293 | 1.20 | region, global, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_max_players(uint64_t ctx);
@@ -178,7 +178,7 @@ Navnet på mappen til verdenen, `level-name`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.19 | region, global, server | ingen | `core` | versjonsuavhengig |
+| 294 | 1.20 | region, global, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

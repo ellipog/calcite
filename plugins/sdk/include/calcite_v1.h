@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 19u
-#define CALCITE_V1_ABI_VERSION 0x10013u
-#define CALCITE_V1_FN_COUNT 300u
+#define CALCITE_V1_ABI_MINOR 20u
+#define CALCITE_V1_ABI_VERSION 0x10014u
+#define CALCITE_V1_FN_COUNT 301u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1516,6 +1516,7 @@ typedef struct CalciteHostV1 {
     int32_t (*connection_resend)(void* host, uint64_t ctx, uint64_t connection);
     int32_t (*event_flags)(void* host, uint64_t ctx, uint32_t* out);
     int32_t (*particle_show)(void* host, uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
+    int32_t (*block_decay_leaves)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
     int32_t (*server_worlds)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*chunk_loaded)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
     int32_t (*entity_world)(void* host, uint64_t ctx, uint64_t entity, uint64_t* out);
@@ -2872,49 +2873,55 @@ CALCITE_V1_IMPORT("event_flags") int32_t calcite_v1_event_flags(uint64_t ctx, ui
  * (ID 276)
  */
 CALCITE_V1_IMPORT("particle_show") int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
+/* Queues a natural tick for nonpersistent leaves at distance 7. Uses the checks, write budget and
+ * ordering of `block_set`. A successful call only queues the request. At execution, a changed
+ * state, other blocks, supported or persistent leaves and guarded positions are skipped. Normal
+ * tick rules and drops apply. (ID 277)
+ */
+CALCITE_V1_IMPORT("block_decay_leaves") int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
 /* Every loaded world with its build height, the Overworld first. `world_name` gives a world's
- * name. (ID 277)
+ * name. (ID 278)
  */
 CALCITE_V1_IMPORT("server_worlds") int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* Whether a chunk of any loaded world is loaded, so its blocks can be read. It loads nothing: ask
- * for a chunk with `terrain_request`. (ID 278)
+ * for a chunk with `terrain_request`. (ID 279)
  */
 CALCITE_V1_IMPORT("chunk_loaded") int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
-/* The world an entity is in. A player's entity works too. (ID 279) */
+/* The world an entity is in. A player's entity works too. (ID 280) */
 CALCITE_V1_IMPORT("entity_world") int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
 /* A loaded entity of any world, by its UUID. An online player's UUID gives their entity. Returns
- * `not_found` where none is loaded. (ID 280)
+ * `not_found` where none is loaded. (ID 281)
  */
 CALCITE_V1_IMPORT("entity_by_uuid") int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
 /* Whether a player has been on this server before, online or not: they have saved data, or did
  * when they joined. `player_by_name` and `player_uuid` give the UUID of a player who's offline.
- * (ID 281)
+ * (ID 282)
  */
 CALCITE_V1_IMPORT("player_has_played") int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
-/* Reads a whole file. One over 16 MiB returns `io_error`. (ID 282) */
+/* Reads a whole file. One over 16 MiB returns `io_error`. (ID 283) */
 CALCITE_V1_IMPORT("data_folder_read") int32_t calcite_v1_data_folder_read(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
 /* Replaces a whole file, or makes it. It's written beside the file and renamed over it, so a crash
- * leaves the old file or the new one. The folder it's in must be there. (ID 283)
+ * leaves the old file or the new one. The folder it's in must be there. (ID 284)
  */
 CALCITE_V1_IMPORT("data_folder_write") int32_t calcite_v1_data_folder_write(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
-/* Adds to the end of a file, or makes it. The folder it's in must be there. (ID 284) */
+/* Adds to the end of a file, or makes it. The folder it's in must be there. (ID 285) */
 CALCITE_V1_IMPORT("data_folder_append") int32_t calcite_v1_data_folder_append(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
 /* Says whether a path is a file or a folder, its size and when it was last changed. Returns
- * `not_found` when nothing is there. (ID 285)
+ * `not_found` when nothing is there. (ID 286)
  */
 CALCITE_V1_IMPORT("data_folder_stat") int32_t calcite_v1_data_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
-/* Lists the names in a folder, sorted by their bytes. (ID 286) */
+/* Lists the names in a folder, sorted by their bytes. (ID 287) */
 CALCITE_V1_IMPORT("data_folder_list") int32_t calcite_v1_data_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
 /* Makes a folder and each missing one on the way to it. Returns 1 if it made the folder and 0 if
- * it was already there. A file in the way returns `io_error`. (ID 287)
+ * it was already there. A file in the way returns `io_error`. (ID 288)
  */
 CALCITE_V1_IMPORT("data_folder_make") int32_t calcite_v1_data_folder_make(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
 /* Removes a file or an empty folder. A folder with something in it returns `io_error`, and the
- * data folder itself `denied`. (ID 288)
+ * data folder itself `denied`. (ID 289)
  */
 CALCITE_V1_IMPORT("data_folder_remove") int32_t calcite_v1_data_folder_remove(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
 /* Moves a file or folder within the data folder. A file replaces a file at the new path, and a
- * folder takes only a free path, else `io_error`. The folder it moves to must be there. (ID 289)
+ * folder takes only a free path, else `io_error`. The folder it moves to must be there. (ID 290)
  */
 CALCITE_V1_IMPORT("data_folder_rename") int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
 /* Loads a chunk before it returns, making it if nothing has, so its blocks can be read. The server
@@ -2923,35 +2930,35 @@ CALCITE_V1_IMPORT("data_folder_rename") int32_t calcite_v1_data_folder_rename(ui
  * has waited 15 seconds for plugins' files and chunks, less where `crash-hang-seconds` is under
  * 25: the chunk may be there in a later tick. The chunk isn't kept: it can unload again a few
  * ticks later. Only WebAssembly plugins can wait for one: a native plugin gets `unsupported` for a
- * chunk that isn't loaded, and asks with `terrain_request`. (ID 290)
+ * chunk that isn't loaded, and asks with `terrain_request`. (ID 291)
  */
 CALCITE_V1_IMPORT("chunk_load") int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
-/* Whether the server checks players' accounts with Mojang, `online-mode`. (ID 291) */
+/* Whether the server checks players' accounts with Mojang, `online-mode`. (ID 292) */
 CALCITE_V1_IMPORT("server_online_mode") int32_t calcite_v1_server_online_mode(uint64_t ctx);
-/* How many players the server takes, `max-players`. (ID 292) */
+/* How many players the server takes, `max-players`. (ID 293) */
 CALCITE_V1_IMPORT("server_max_players") int32_t calcite_v1_server_max_players(uint64_t ctx);
-/* The name of the world's folder, `level-name`. (ID 293) */
+/* The name of the world's folder, `level-name`. (ID 294) */
 CALCITE_V1_IMPORT("server_level_name") int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* A world's own UUID, the same after a restart: the one Bukkit left in `uid.dat` in the world's
- * folder, or one made from the world's seed and dimension. (ID 294)
+ * folder, or one made from the world's seed and dimension. (ID 295)
  */
 CALCITE_V1_IMPORT("world_uuid") int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
-/* A player's operator level, online or not. (ID 295) */
+/* A player's operator level, online or not. (ID 296) */
 CALCITE_V1_IMPORT("player_op_level") int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
 /* Plays a sound to one player, named as `/playsound` names it, so one that only a resource pack
- * has works too. (ID 296)
+ * has works too. (ID 297)
  */
 CALCITE_V1_IMPORT("player_sound") int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
-/* Plays a sound to every player near enough to hear it, named as `player_sound` names it. (ID 297) */
+/* Plays a sound to every player near enough to hear it, named as `player_sound` names it. (ID 298) */
 CALCITE_V1_IMPORT("world_sound") int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
 /* Whether a player has a permission node, as `permission_check` says it, but with the caller's own
  * default for a node no plugin registered. A plugin that makes nodes as it runs, as Bukkit plugins
- * can, passes the default it gave each. (ID 298)
+ * can, passes the default it gave each. (ID 299)
  */
 CALCITE_V1_IMPORT("permission_check_default") int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
 /* How much memory and stack this plugin may use here, which its operator can change with
  * `heap-mb`. A plugin with a memory manager of its own, as one converted from Java has, asks as it
- * loads and reports running out in its own way, before the server stops it. (ID 299)
+ * loads and reports running out in its own way, before the server stops it. (ID 300)
  */
 CALCITE_V1_IMPORT("plugin_limits") int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 

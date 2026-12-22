@@ -88,7 +88,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 插件的调用在一个区域中运行，或在没有区域的全局作用域中运行，并通过[消息](tasks-and-messages.md#messages)访问服务器的其余部分。为单线程服务器编写的代码（例如转换而来的 Bukkit 插件）需要从任何调用中访问任意玩家、方块或实体。这时可在 `plugin.toml` 中请求 `whole_world`：
 
 ```toml
-api_version = "1.19"
+api_version = "1.20"
 capabilities = ["commands", "events", "world_write", "whole_world"]
 ```
 
@@ -99,7 +99,7 @@ import calcite.{AbiError, Location, Player, ServerCtx}
 import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text}
 
-@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.19")
+@plugin(id: "visit", name: "Visit", version: "0.1.0", api: "1.20")
 pub struct VisitPlugin {
     visit: Visit
 }
