@@ -517,7 +517,7 @@ Define se o servidor move o que o jogador de `connection` conduz, para um client
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 253 | 1.9 | net | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+| 258 | 1.10 | net | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
 
 ```c
 int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);

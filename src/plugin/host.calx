@@ -21,7 +21,8 @@ import std.json.{Json}
 import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import world.implicit_components.{op_only}
-import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
+import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
+import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
 import plugin.abi_v1.{EVENT_PLAYER_EQUIPMENT_CHANGED}
@@ -726,6 +727,7 @@ pub enum PlayerChange {
     Heal(u64, f32)
     // Experience points, as `/xp add <player> <points> points` gives them.
     Experience(u64, i32)
+    Visibility(u64, u64, u32, i64, i32)
     Food(u64, FoodStatus)
     Title(u64, List<u8>, List<u8>, i32, i32, i32)
     ItemLore(u64, u64, JavaHashMap<String, Tag>)
@@ -1458,6 +1460,11 @@ fn fire_answer(cancelled: bool, payload: List<u8>) -> List<u8> {
 
 pub struct OnlinePlayer {
     pub mining_origin: i64 = 0
+    pub mining_views: Shared<List<ViewRow>>? = none
+    pub visibility: VisibilitySnapshot? = none
+    // In a recording or a replay of it with anti-xray on, what a player was shown and when follows
+    // threads' timing, which no log keeps, so a plugin isn't told (D2525).
+    pub views_withheld: bool = false
     pub abilities: Abilities = Abilities()
     pub food: FoodStatus = FoodStatus { food: 20, saturation: 5.0f32 }
     // Committed progress when this directory was built. Completion indices belong
@@ -1606,6 +1613,8 @@ pub fn ordered_players(e: Effects, slot: usize) -> List<(usize, PlayerChange)> {
 }
 
 pub struct Bindings {
+    pub visibility_settings: Shared<List<u8>>? = none
+    pub visibility_stats: Shared<List<u8>>? = none
     pub menu_owner: (u32, u64)? = none
     pub menu_serial: i64 = 0
     pub pending_views: Set<i64> = Set<i64>()
@@ -1746,6 +1755,7 @@ impl Bindings {
     // change to subsequent callbacks only once the loader accepts its effects.
     pub fn project_player(mut self, change: PlayerChange) {
         let raw = match change {
+            PlayerChange.Visibility(id, _, _, _, _) => id,
             PlayerChange.Teleport(id, _) => id,
             PlayerChange.Mode(id, _) => id,
             PlayerChange.Abilities(id, _) => id,
@@ -1756,6 +1766,15 @@ impl Bindings {
         var players = directory.value.copy()
         for p in mut players {
             if p.info.player != raw { continue }
+            if let PlayerChange.Visibility(_, world, owner, revision, ticks) = change {
+                if let v = mut p.visibility {
+                    if p.info.world == world and v.lease.permits(owner, revision) {
+                        v.lease.set(owner, 0, v.tick, ticks)
+                        v.pending = true
+                    }
+                }
+                break
+            }
             if let PlayerChange.Food(_, status) = change {
                 p.food = status
                 break
@@ -4539,6 +4558,43 @@ impl HostV1 for CoreHost {
         return self.queue_player(PlayerChange.Experience(player.raw, points), 0, some(player))
     }
 
+    fn player_visibility_profile(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        if p.views_withheld { return STATUS_NOT_FOUND }
+        let v = p.visibility else return STATUS_WRONG_PHASE
+        let s = unsafe { state_at(self.state) }
+        let owner = s.value.bindings!.plugin
+        unsafe { _ = s.into_ptr() }
+        if let err(_) = v.tag(p.info.world, owner).write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
+    fn player_set_visibility_profile(mut self, ctx: CtxToken, player: AbiHandle, revision: i64, profile: u32, ticks: i32) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        if p.views_withheld { return STATUS_NOT_FOUND }
+        let v = p.visibility else return STATUS_WRONG_PHASE
+        if ticks < 0 or ticks > 1200 or (ticks == 0) != (profile == VISIBILITY_PROFILE_ORDINARY) { return STATUS_BAD_ARGUMENT }
+        if profile != VISIBILITY_PROFILE_ORDINARY and not v.supported { return STATUS_UNSUPPORTED }
+        let s = unsafe { state_at(self.state) }
+        let owner = s.value.bindings!.plugin
+        unsafe { _ = s.into_ptr() }
+        if v.pending or not v.lease.permits(owner, revision) { return STATUS_CONFLICT }
+        if ticks == 0 and v.lease.owner == none { return STATUS_NOT_FOUND }
+        return self.queue_player(PlayerChange.Visibility(player.raw, p.info.world, owner, revision, ticks), 0, some(player))
+    }
+
+    fn player_mining_views(mut self, ctx: CtxToken, player: AbiHandle, after: i64, out: mut List<u8>) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        if after < 0 { return STATUS_BAD_ARGUMENT }
+        if p.views_withheld { return STATUS_NOT_FOUND }
+        let page = view_page(player.raw, p.info.world, after, p.mining_views)
+        if let err(_) = page.write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
     fn player_experience(mut self, ctx: CtxToken, player: AbiHandle, out: mut ExperienceStatus) -> i32 {
         let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
         if p.departing { return STATUS_STALE_HANDLE }
@@ -7207,6 +7263,32 @@ impl HostV1 for CoreHost {
 
     // Data, config, permission nodes, commands, text, randoms, the clock, tasks and messages are
     // the services' (D50), for the call's token there.
+    fn mining_visibility_settings(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        var status = STATUS_NOT_FOUND
+        if let b = s.value.bindings {
+            if let data = b.visibility_settings {
+                out = data.value.copy()
+                status = STATUS_OK
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
+    fn mining_visibility_stats(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        var status = STATUS_NOT_FOUND
+        if let b = s.value.bindings {
+            if let data = b.visibility_stats {
+                out = data.value.copy()
+                status = STATUS_OK
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
     fn server_tick(mut self, ctx: CtxToken, out: mut i64) -> i32 {
         if let a = self.ahead_clock(true) {
             out = a.tick

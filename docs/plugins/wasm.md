@@ -97,7 +97,7 @@ The [configuration guide](../guide/configuration.md#plugins) explains `trusted-p
 
 ## Capabilities
 
-A WASM plugin requests capabilities in `plugin.toml` and is granted them by the same rules as a native one (see [Features and capabilities](../../plugins/api/HOST_API.md#features-and-capabilities)). By default it gets every capability it requests, except those listed under `deny` in `plugins/capabilities.toml`. With `require-trusted-plugins=true` it gets those granted on request, plus what `plugins/capabilities.toml` grants. In that mode an ID in `trusted-plugins` gets every capability it requests except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player`, and `protect_mining`, on WASM as natively.
+A WASM plugin requests capabilities in `plugin.toml` and is granted them by the same rules as a native one (see [Features and capabilities](../../plugins/api/HOST_API.md#features-and-capabilities)). By default it gets every capability it requests, except those listed under `deny` in `plugins/capabilities.toml`. With `require-trusted-plugins=true` it gets those granted on request, plus what `plugins/capabilities.toml` grants. In that mode an ID in `trusted-plugins` gets every capability it requests except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player`, and `protect_mining`, on WASM as natively.
 
 ## Wasmtime
 
