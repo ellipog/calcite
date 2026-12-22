@@ -1,7 +1,8 @@
 module plugin.gen_bukkit_enums
 
 // Writes the names Bukkit's Material, Sound and EntityType have, from Calcite's own registries, to
-// tools/jar2calcite/runtime/jrt/enums_data.calx.
+// tools/jar2calcite/runtime/jrt/enums_data.calx, and what items, blocks, effects and potions are like
+// to jrt/item_facts.calx beside it.
 //
 //     calx src/plugin/gen_bukkit_enums.calx [--check]
 //
@@ -10,12 +11,17 @@ module plugin.gen_bukkit_enums
 import registry.builtin.{builtin_entries, builtin_names}
 import std.env.{args}
 import std.fs.{read_text, write_text}
+import std.json.{Json, parse}
 import std.process.{exit}
-import world.block_facts.{IGNITED_BY_LAVA, REDSTONE_CONDUCTOR, SOLID, flammable_blocks, state_facts}
+import world.block_facts.{IGNITED_BY_LAVA, REDSTONE_CONDUCTOR, SOLID, block_classes, class_names, class_parents, destroy_speeds, explosion_resistances, flammable_blocks, state_facts, use_classes}
 import world.block_flags.{AIR, state_flags}
 import world.blocks.{default_offsets, first_states}
+import world.effects.{BENEFICIAL, HARMFUL, effect_facts, potion_effects}
+import world.item_defaults.{block_named_items, item_patches}
+import world.movement_shapes.{factor_blocks, factors}
 
 const OUT: str = "tools/jar2calcite/runtime/jrt/enums_data.calx"
+const FACTS_OUT: str = "tools/jar2calcite/runtime/jrt/item_facts.calx"
 const WIDTH: usize = 116
 
 fn main() ! Error {
@@ -25,18 +31,197 @@ fn main() ! Error {
         println("usage: calx src/plugin/gen_bukkit_enums.calx [--check]")
         exit(2)
     }
-    let text = whole(materials(), entries("sound_event"), entries("entity_type"))
-    let file = String(OUT)
+    let items = try defaults()
+    try put(OUT, whole(materials(items), entries("sound_event"), entries("entity_type")), check)
+    try put(FACTS_OUT, facts_text(items), check)
+}
+
+fn put(out: str, text: String, check: bool) ! Error {
+    let file = String(out)
     if check {
         let had = (try read_text(file).context("reading {file}")) else fail "{file} isn't UTF-8"
         if had != text {
-            fail "{OUT} is out of date: run calx src/plugin/gen_bukkit_enums.calx"
+            fail "{out} is out of date: run calx src/plugin/gen_bukkit_enums.calx"
         }
-        println("{OUT} is up to date")
+        println("{out} is up to date")
         return
     }
     try write_text(file, text)
-    println("wrote {OUT}")
+    println("wrote {out}")
+}
+
+// Each item's own default components, in the registry's order.
+fn defaults() -> List<Json> ! Error {
+    var out: List<Json> = []
+    for patch in item_patches() {
+        match parse(String(patch)) {
+            ok(j) => out.push(j),
+            err(e) => fail "an item's components: {e}",
+        }
+    }
+    return out
+}
+
+fn has(components: Json, name: str) -> bool {
+    return components.get("minecraft:{name}") != none
+}
+
+fn number(components: Json, name: str) -> i64? {
+    return components.get("minecraft:{name}")?.as_i64()
+}
+
+// Whether the block's class is `name` or below it.
+fn is_kind(block: usize, name: str) -> bool {
+    let names = class_names()
+    let parents = class_parents()
+    var at = usize(block_classes()[block])
+    for _ in 0..20 {
+        if names[at] == name {
+            return true
+        }
+        let above = parents[at]
+        if usize(above) >= names.len() or usize(above) == at {
+            return false
+        }
+        at = usize(above)
+    }
+    return false
+}
+
+// What an item adds to its material's number.
+fn item_bits(components: Json) -> u32 {
+    var bits = 1u32
+    if has(components, "food") and has(components, "consumable") {
+        bits |= 128
+    }
+    if has(components, "jukebox_playable") {
+        bits |= 256
+    }
+    if has(components, "cooking_fuel") {
+        bits |= 512
+    }
+    if has(components, "compostable") {
+        bits |= 4096
+    }
+    bits |= match number(components, "max_stack_size") ?? 64 {
+        64 => 0u32,
+        16 => 8192,
+        1 => 16384,
+        n => panic("a stack of {n}"),
+    }
+    return bits | (u32.wrap(number(components, "max_damage") ?? 0) << 16)
+}
+
+// Names by a value they share, as `value: name name` lines, each value once, in the order they come.
+struct Groups {
+    keys: List<String> = []
+    names: List<List<String>> = []
+}
+
+impl Groups {
+    fn add(mut self, key: String, name: String) {
+        if let at = self.keys.position(|k| k == key) {
+            self.names[at].push(name.copy())
+        } else {
+            self.keys.push(key.copy())
+            self.names.push([name.copy()])
+        }
+    }
+
+    fn words(self) -> List<String> {
+        var out: List<String> = []
+        for (i, key) in self.keys.enumerate() {
+            out.push("{key}:")
+            out.extend(self.names[i])
+        }
+        return out
+    }
+}
+
+fn plain(id: String) -> String {
+    return id.trim_prefix("minecraft:").copy()
+}
+
+fn facts_text(items: List<Json>) -> String {
+    let names = entries("item")
+    var rarity = Groups()
+    var slots = Groups()
+    var remains = Groups()
+    var compost = Groups()
+    for (i, name) in names.enumerate() {
+        let c = items[i].copy()
+        if let r = c.get("minecraft:rarity")?.as_str() {
+            rarity.add(r, name)
+        }
+        if let s = c.get("minecraft:equippable")?.get("slot")?.as_str() {
+            slots.add(s, name)
+        }
+        if let left = c.get("minecraft:use_remainder")?.get("id")?.as_str() {
+            remains.add(plain(left), name)
+        }
+        if let layers = c.get("minecraft:compostable")?.get("layers")?.as_str() {
+            compost.add(plain(layers).trim_prefix("compostable/").copy(), name)
+        }
+    }
+    let blocks = entries("block")
+    var hardness = Groups()
+    var resistance = Groups()
+    var friction = Groups()
+    for (i, name) in blocks.enumerate() {
+        hardness.add("{destroy_speeds()[i]}", name)
+        resistance.add("{explosion_resistances()[i]}", name)
+    }
+    let slippery = factor_blocks()
+    for (i, block) in slippery.enumerate() {
+        let f = f32.from_bits(factors()[i * 5])
+        if f != 0.6f32 {
+            friction.add("{f}", blocks[usize(block)])
+        }
+    }
+    let as_blocks = block_named_items()
+    var own_names: List<String> = []
+    for (i, name) in names.enumerate() {
+        if blocks.contains(name) and not as_blocks.contains(u32.wrap(i)) {
+            own_names.push(name.copy())
+        }
+    }
+    var effects: List<String> = []
+    for e in effect_facts() {
+        let kind = if e.category == BENEFICIAL { "good" } else if e.category == HARMFUL { "bad" } else { "neutral" }
+        effects.push("{e.name}:{e.color}:{kind}:{if e.instantaneous() { 1 } else { 0 }}")
+    }
+    let effect_ids = entries("mob_effect")
+    var potions: List<String> = []
+    for name in entries("potion") {
+        let gives = potion_effects(name).map(|e| "{effect_ids[usize.wrap(e.id)]},{e.now.duration},{e.now.amplifier}")
+        potions.push("{name}:{gives.join("/")}")
+    }
+    var out = String("module jrt.item_facts\n\n// Generated by src/plugin/gen_bukkit_enums.calx from Calcite's registries. Do not edit.\n//\n// The first ones have each value once, with a `:`, before the names that have it.\n")
+    out.push_str("\n/// How rare the items that aren't common are.\n")
+    table(mut out, "RARITIES", rarity.words())
+    out.push_str("\n/// The slot each item goes in that has one.\n")
+    table(mut out, "SLOTS", slots.words())
+    out.push_str("\n/// What's left of an item once it's used.\n")
+    table(mut out, "REMAINDERS", remains.words())
+    out.push_str("\n/// How well items compost.\n")
+    table(mut out, "COMPOST", compost.words())
+    out.push_str("\n/// How long a block takes to break, -1 for one that can't be.\n")
+    table(mut out, "HARDNESS", hardness.words())
+    out.push_str("\n/// How well a block stands explosions.\n")
+    table(mut out, "RESISTANCE", resistance.words())
+    out.push_str("\n/// The blocks more slippery than most, which have 0.6.\n")
+    table(mut out, "FRICTION", friction.words())
+    out.push_str("\n/// The items that share a block's ID and have a name of their own.\n")
+    table(mut out, "NAMED_APART", own_names)
+    out.push_str("\n/// Every effect as `name:colour:kind:instant`, in their registry's order.\n")
+    table(mut out, "EFFECTS", effects)
+    out.push_str("\n/// Every potion as `name:effect,duration,amplifier/...`, in their registry's order.\n")
+    table(mut out, "POTIONS", potions)
+    out.push_str("\n/// The keys of other registries' entries, without `minecraft:`.\n")
+    for (constant, registry) in [("MENUS", "menu"), ("COMPONENTS", "data_component_type")] {
+        table(mut out, constant, entries(registry))
+    }
+    return out
 }
 
 fn entries(registry: str) -> List<String> {
@@ -46,13 +231,14 @@ fn entries(registry: str) -> List<String> {
 
 // Each material as `name:flags`, the items in their registry's order and then the blocks without
 // one, as Bukkit has them.
-fn materials() -> List<String> {
+fn materials(items: List<Json>) -> List<String> {
     let blocks = entries("block")
     let firsts = first_states()
     let offsets = default_offsets()
     let facts = state_facts()
     let flags = state_flags()
     let burnable = flammable_blocks()
+    let uses = use_classes()
     var of_block = Map<String, u32>()
     for (i, name) in blocks.enumerate() {
         let state = usize(firsts[i] + offsets[i])
@@ -73,11 +259,18 @@ fn materials() -> List<String> {
         if burnable.contains(u32.wrap(i)) {
             bits |= 64
         }
+        if is_kind(i, "FallingBlock") {
+            bits |= 1024
+        }
+        let class = class_names()[usize(uses[i])].copy()
+        if class != "BlockBehaviour" and class != "Block" {
+            bits |= 2048
+        }
         of_block.insert(name.copy(), bits)
     }
     var out: List<String> = []
-    for name in entries("item") {
-        out.push("{name}:{1 | (of_block.get(name) ?? 0)}")
+    for (i, name) in entries("item").enumerate() {
+        out.push("{name}:{item_bits(items[i]) | (of_block.get(name) ?? 0)}")
         _ = of_block.remove(name)
     }
     for name in blocks {
@@ -90,7 +283,7 @@ fn materials() -> List<String> {
 
 fn whole(all: List<String>, sounds: List<String>, entities: List<String>) -> String {
     var out = String("module jrt.enums_data\n\n// Generated by src/plugin/gen_bukkit_enums.calx from Calcite's registries. Do not edit.\n")
-    out.push_str("\n/// Every item, then every block without one, as `name:flags`: 1 an item, 2 a block, 4 solid, 8 air,\n/// 16 occluding, 32 flammable and 64 burnable.\n")
+    out.push_str("\n/// Every item, then every block without one, as `name:number`: 1 an item, 2 a block, 4 solid, 8 air,\n/// 16 occluding, 32 flammable, 64 burnable, 128 edible, 256 a record, 512 fuel, 1024 falls, 2048 does\n/// something when it's used, 4096 composts, 8192 stacks to 16, 16384 doesn't stack, and what it lasts\n/// from bit 16 on.\n")
     table(mut out, "MATERIALS", all)
     out.push_str("\n/// Every sound's key, without `minecraft:`.\n")
     table(mut out, "SOUNDS", sounds)

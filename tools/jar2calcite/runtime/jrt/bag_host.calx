@@ -1,0 +1,208 @@
+module jrt.bag_host
+
+import jrt.bags.{Bag, MenuInfo, Station}
+import jrt.outside.{Uuid}
+import jrt.stack.{Stack}
+import std.nbt.{Tag}
+
+// The part of the host that has inventories, menus and items: the stand-in for tests, which keeps
+// them in memory. `real/bag_host.calx` has the same functions on Calcite's plugin SDK.
+
+pub struct BagHost {
+    /// What the plugin did, a line each, for tests to compare.
+    pub done: List<String> = []
+    /// What each has in its slots, by `key_of`.
+    pub held: Map<String, List<Stack?>> = Map()
+    /// The menu each player has open, by their UUID as text. One that isn't there has their own.
+    pub menus: Map<String, MenuInfo> = Map()
+    /// The hotbar slot each player holds.
+    pub hands: Map<String, i32> = Map()
+    /// The components items have of their own, by `minecraft:bread food`.
+    pub defaults: Map<String, Tag> = Map()
+    pub cooldowns: Map<String, i32> = Map()
+    /// The plugin's containers a click changed since the plugin last looked.
+    pub changed: Set<i64> = Set()
+    menus_opened: i64 = 0
+}
+
+/// What a bag goes by in `held`.
+pub fn key_of(bag: Bag) -> String {
+    return match bag {
+        Player(who) => "player {who.text()}",
+        Ender(who) => "ender {who.text()}",
+        Menu(who) => "menu {who.text()}",
+        Block(world, x, y, z) => "block {world} {x} {y} {z}",
+        Entity(who) => "entity {who.text()}",
+        Gear(who) => "gear {who.text()}",
+        Container(number) => "container {number}",
+    }
+}
+
+fn empty(size: usize) -> List<Stack?> {
+    var out: List<Stack?> = []
+    for _ in 0..size {
+        out.push(none)
+    }
+    return out
+}
+
+fn shown(stack: Stack?) -> String {
+    let s = stack.copy() ?? Stack()
+    return if s.is_empty() { "nothing" } else { "{s.written()}" }
+}
+
+impl BagHost {
+    /// Gives something `size` empty slots, for a test to set up.
+    pub fn make(mut self, bag: Bag, size: i32) {
+        self.held.insert(key_of(bag), empty(usize.wrap(size)))
+    }
+
+    // A player always has their own slots.
+    fn slots_of(self, bag: Bag) -> List<Stack?>? {
+        if let all = self.held.find(key_of(bag)) {
+            return some(all.copy())
+        }
+        return match bag {
+            Player(_) => some(empty(41)),
+            Ender(_) => some(empty(27)),
+            Gear(_) => some(empty(8)),
+            // The player's own menu: the crafting result and grid, what they wear, the rest, the
+            // hotbar, the off hand, and the cursor.
+            Menu(_) => some(empty(47)),
+            _ => none,
+        }
+    }
+
+    pub fn size(self, bag: Bag) -> i32? {
+        let all = self.slots_of(bag) else return none
+        return some(i32.wrap(all.len()))
+    }
+
+    pub fn slot(self, bag: Bag, at: i32) -> Stack? {
+        let all = self.slots_of(bag) else return none
+        return if usize.wrap(at) < all.len() { all[usize.wrap(at)].copy() } else { none }
+    }
+
+    pub fn slots(self, bag: Bag) -> List<Stack?> {
+        return self.slots_of(bag) ?? []
+    }
+
+    pub fn put(mut self, bag: Bag, at: i32, stack: Stack?) {
+        let had = self.slots_of(bag) else return
+        var all = had
+        if usize.wrap(at) >= all.len() {
+            return
+        }
+        all[usize.wrap(at)] = stack.copy()
+        self.held.insert(key_of(bag), all)
+        self.done.push("{key_of(bag)} {at} {shown(stack)}")
+    }
+
+    /// The menu a player has open, or `none` for someone who isn't there.
+    pub fn menu(self, who: Uuid) -> MenuInfo? {
+        if let m = self.menus.find(who.text()) {
+            return some(m.copy())
+        }
+        return some(MenuInfo { number: 0, menu: "inventory", size: 5 })
+    }
+
+    /// Opens a menu of the type `menu` over the slots of `bag`. A plugin's own container starts with
+    /// `slots`, unless someone has it open already.
+    pub fn open(mut self, who: Uuid, bag: Bag, menu: String, title: String, slots: List<Stack?>) -> bool {
+        self.menus_opened += 1
+        var info = MenuInfo { number: self.menus_opened, menu: menu.copy(), title: title.copy(), size: i32.wrap(slots.len()) }
+        if let Container(number) = bag {
+            info.container = number
+            if not self.held.contains(key_of(bag)) {
+                self.held.insert(key_of(bag), slots.copy())
+            }
+        }
+        self.menus.insert(who.text(), info)
+        self.done.push("open {who.text()} {menu} {title} {key_of(bag)}")
+        return true
+    }
+
+    /// Opens one of the server's own menus.
+    pub fn open_station(mut self, who: Uuid, station: Station) -> bool {
+        self.menus_opened += 1
+        self.menus.insert(who.text(), MenuInfo { number: self.menus_opened, menu: station.menu.copy(), size: 10, block: station.block.copy(), entity: station.entity })
+        self.done.push("station {who.text()} {station.menu}")
+        return true
+    }
+
+    pub fn close(mut self, who: Uuid) {
+        if self.menus.remove(who.text()) != none {
+            self.done.push("close {who.text()}")
+        }
+    }
+
+    /// The title of the menu they have open.
+    pub fn retitle(mut self, who: Uuid, title: String) {
+        if let m = mut self.menus.find(who.text()) {
+            m.title = title.copy()
+        }
+        self.done.push("title {who.text()} {title}")
+    }
+
+    /// Sends a player their menu again.
+    pub fn resend(mut self, who: Uuid) {
+        self.done.push("resend {who.text()}")
+    }
+
+    /// What a plugin's container has now, if it changed since this was last asked, or `none`.
+    pub fn changes(mut self, number: i64) -> List<Stack?>? {
+        if not self.changed.contains(number) {
+            return none
+        }
+        self.changed.remove(number)
+        return self.slots_of(Bag.Container(number))
+    }
+
+    /// Who has a bag open.
+    pub fn viewers(self, bag: Bag) -> List<Uuid> {
+        let Container(number) = bag else return []
+        var out: List<Uuid> = []
+        for (who, m) in self.menus {
+            if m.container == number {
+                if let id = read_uuid(who) {
+                    out.push(id)
+                }
+            }
+        }
+        return out
+    }
+
+    pub fn hand(self, who: Uuid) -> i32 {
+        return self.hands.get(who.text()) ?? 0
+    }
+
+    pub fn set_hand(mut self, who: Uuid, slot: i32) {
+        self.hands.insert(who.text(), slot)
+        self.done.push("hand {who.text()} {slot}")
+    }
+
+    /// A component an item has of its own.
+    pub fn default(self, id: String, component: String) -> Tag? {
+        let t = self.defaults.find("{id} {component}") else return none
+        return some(t.copy())
+    }
+
+    pub fn cooldown(self, who: Uuid, group: String) -> i32 {
+        return self.cooldowns.get("{who.text()} {group}") ?? 0
+    }
+
+    pub fn set_cooldown(mut self, who: Uuid, group: String, ticks: i32) {
+        self.cooldowns.insert("{who.text()} {group}", ticks)
+        self.done.push("cooldown {who.text()} {group} {ticks}")
+    }
+}
+
+fn read_uuid(text: String) -> Uuid? {
+    let hex = text.replace("-", "")
+    if hex.len() != 32 {
+        return none
+    }
+    let high = u64.parse_radix(hex[..16].copy(), 16) else return none
+    let low = u64.parse_radix(hex[16..].copy(), 16) else return none
+    return some(Uuid { most: i64.wrap(high), least: i64.wrap(low) })
+}
