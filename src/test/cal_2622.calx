@@ -11,13 +11,15 @@ module test.cal_2622
 
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
+import pack.data.{Data, Place}
+import pack.vanilla.{vanilla_jar}
 import protocol.ids.{DATA_VERSION}
 import server.log.{Entry, Level as LogLevel}
 import std.crypto.{RsaKey}
 import std.fs.{is_dir, make_dir_all, remove_dir_all}
 import storage.players.{PlayerFiles}
-import storage.world.{WorldFolder, write_compressed}
-import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
+import storage.world.{WorldFolder, gzipped, write_compressed}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
 
 const DIR: str = "build/test_cal_2622"
 
@@ -44,15 +46,36 @@ fn entity(x: f64, data: String, rotation: (f32, f32)) -> Tag {
     return Tag.Compound(e)
 }
 
-// The template `id` in the world's `generated` folder: a block of `palette` with `entities`.
-fn template(world: String, id: str, palette: String, nbt: String, entities: own List<Tag>) {
+// A template of one block, `palette`, with `entities`.
+fn template(palette: String, nbt: String, entities: own List<Tag>) -> Tag {
     var t = compound("\{DataVersion:{DATA_VERSION},size:[1,2,1],palette:[{palette}],blocks:[\{pos:[0,0,0],state:0{nbt}\}]\}")
     t.insert(String("entities"), Tag.List(entities))
+    return Tag.Compound(t)
+}
+
+// `t` as the template `id` in the world's `generated` folder.
+fn save(world: String, id: str, t: Tag) {
     let (space, path) = id.split_once(":") ?? panic("{id} has no namespace")
     let file = "{world}/generated/{space}/structure/{path}.nbt"
     let slash = file.find_last("/") ?? panic("{file} is in no folder")
     make_dir_all(file[0..slash].copy())!
-    write_compressed(Tag.Compound(t), file)!
+    write_compressed(t, file)!
+}
+
+// Vanilla's data with `t` as the template `id` in the pack its generators read. They look in the
+// world's folder only if it was open before they started, which this test's isn't.
+fn with_template(v: Vanilla, id: str, t: Tag) -> Vanilla {
+    let jar = vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!
+    var files = List<(String, Place)>()
+    for i in 0..jar.len() {
+        files.push((jar.name(i), Place.Archive(0, i)))
+    }
+    files.push(("data/minecraft/structure/{id}.nbt", Place.Bytes(gzipped(t))))
+    var out = v.copy()
+    var setup = out.world.dims[0].place_gen.take()!
+    setup.data = some(Shared(Data.new([jar], files)))
+    out.world.dims[0].place_gen = some(setup)
+    return out
 }
 
 fn invalid(angle: str) -> String {
@@ -112,7 +135,6 @@ fn count(rig: mut Rig, tag: str) -> i32 {
 pub fn main() {
     let nan = f32.NAN
     let inf = f32.INFINITY
-    let v = load_vanilla_data()
     let rsa = RsaKey.generate(1024)
     if is_dir(String(DIR)) {
         remove_dir_all(String(DIR))!
@@ -120,32 +142,34 @@ pub fn main() {
     var lines = List<Entry>()
     let folder = WorldFolder.open(String(DIR), String("world"), mut lines)!
     let stone = String(#"{id:"minecraft:stone"}"#)
-    template(folder.path.copy(), "rig:turned", stone.copy(), String(), [
+    save(folder.path.copy(), "rig:turned", template(stone.copy(), String(), [
         entity(0.5, String(#"{id:"minecraft:marker",Tags:["yaw"]}"#), (nan, 30.0f32)),
         entity(0.5, String(#"{id:"minecraft:marker",Tags:["pitch"]}"#), (45.0f32, inf)),
         entity(0.5, String(#"{id:"minecraft:marker",Tags:["both"]}"#), (-inf, nan)),
         entity(0.5, String(#"{id:"minecraft:armor_stand",Tags:["stand"]}"#), (nan, nan)),
         entity(0.5, String(#"{id:"minecraft:cow",NoAI:1b,Tags:["cow"]}"#), (nan, inf)),
-    ])
-    template(folder.path.copy(), "rig:refused", stone, String(), [
+    ]))
+    save(folder.path.copy(), "rig:refused", template(stone, String(), [
         entity(0.5, String(#"{id:"minecraft:nothing",Tags:["refused"]}"#), (0.0f32, 0.0f32)),
         entity(0.5, String(#"{Tags:["refused"]}"#), (0.0f32, 0.0f32)),
         entity(f64.NAN, String(#"{id:"minecraft:marker",Tags:["refused"]}"#), (0.0f32, 0.0f32)),
         entity(f64.NAN, String(#"{id:"minecraft:cow",Tags:["refused"]}"#), (0.0f32, 0.0f32)),
         entity(0.5, String(#"{id:"minecraft:zombie",NoAI:1b,Tags:["zombie"]}"#), (0.0f32, 0.0f32)),
-    ])
+    ]))
     // The camel's in a desert village, which its pool's one element finalizes.
     let jigsaw = String(#"{id:"minecraft:jigsaw",properties:{orientation:"down_north"}}"#)
     let start = String(#",nbt:{id:"minecraft:jigsaw",name:"minecraft:empty",pool:"minecraft:empty",target:"minecraft:empty",joint:"aligned",final_state:"minecraft:air"}"#)
-    template(folder.path.copy(), "minecraft:village/desert/camel_spawn", jigsaw, start, [
+    let v = with_template(load_vanilla_data(), "village/desert/camel_spawn", template(jigsaw, start, [
         entity(0.5, String(#"{id:"minecraft:camel",NoAI:1b,Tags:["camel"]}"#), (nan, inf)),
         entity(f64.NAN, String(#"{id:"minecraft:camel",Tags:["refused"]}"#), (0.0f32, 0.0f32)),
         entity(0.5, String(#"{id:"minecraft:zombie",NoAI:1b,Tags:["zombie"]}"#), (0.0f32, 0.0f32)),
-    ])
+    ]))
 
     let (made, _) = one_player(v, rsa, String("cal_2622"), String("Host"), true)
     var rig = made
     rig.server.open_saving(PlayerFiles.open(folder), folder.path.copy())
+    // A level is told of the world's folder as it ticks.
+    rig.tick_n(1)
 
     let turned = logged(mut rig, "place template rig:turned 2 -60 2", "at 2, -60, 2")
     expect(turned, [invalid("NaN"), invalid("Infinity"), invalid("-Infinity"), invalid("NaN"), invalid("NaN"), invalid("NaN"), invalid("NaN"), invalid("Infinity")], "a template's turned entities")
