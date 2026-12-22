@@ -162,6 +162,8 @@ pub fn tempban(ctx: GlobalCtx, who: Player, minutes: i32) -> Text ! Text {
 | --- | --- | --- |
 | `player_send_title(player, title, subtitle, fade_in, stay, fade_out)` | 表示時間（ティック）、サブタイトル、タイトルの順に送信します。各行は NBT テキストコンポーネントです。空のバイト列を渡した行は変更しません。 | 負の表示時間、合計が 2,147,483,647 を超える表示時間、テキストコンポーネントでない行は `bad_argument`。 |
 | `player_clear_title(player, reset)` | 両方の行を消します。`reset` が true の場合は、表示時間もクライアント自身の値に戻します。 | `out_of_region`、`stale_handle`。 |
+| `player_set_time(player, mode, ticks)` | このプレイヤーだけの時刻を見せます。1 は `ticks` で固定し、2 はワールドの時刻より `ticks` 進め、0 はワールドの時刻に戻します。プレイヤーが退出するか、サーバーが再起動するか、プラグインが再読み込みされるまで続きます。 | ほかのモード、またはモード 1 で `ticks` が 0 未満の場合は `bad_argument`。`out_of_region`、`stale_handle`。 |
+| `player_set_weather(player, weather)` | このプレイヤーだけの天気を見せます。0 は晴れ、1 は雨、2 は雷雨、-1 はワールドの天気です。続く期間は同じです。 | それ以外は `bad_argument`。`out_of_region`、`stale_handle`。 |
 | `player_food(player)` | `FoodStatus`：満腹度 `food`（0 から 20）と隠し満腹度 `saturation`（0 から `food`）。この呼び出しでそれまでに行った変更も反映します。 | `out_of_region`、`stale_handle`。 |
 | `player_set_food(player, food, saturation)` | 両方を設定し、クライアントに知らせます。疲労度は変わりません。`world_write` が必要です。 | これらの範囲の外は `bad_argument`。 |
 | `player_open_book(player, book)` | 署名済みの本を、プレイヤーに渡さずに画面に開きます。`book` は NBT のアイテムスタックです。ページをめくったことや本を閉じたことはクライアントから通知されないので、何かを確認するには[ダイアログ](virtual-objects.md)を使います。`virtual` が必要です。 | スタックが `written_book_content` を持つ `minecraft:written_book` でない場合、または 1 MiB を超える場合は `bad_argument`。 |

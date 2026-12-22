@@ -9,6 +9,7 @@ import { fill } from '@/lib/i18n/store-en';
 import type { Project } from '@/lib/store/catalogue';
 import { useStore } from './context';
 import { Icon } from './icons';
+import { SharpImage } from './sharp-image';
 import { StoreImage } from './store-image';
 
 const motion = (): ScrollBehavior => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth');
@@ -49,8 +50,7 @@ function Viewer({ project, start, onClose }: { project: Project; start: number; 
 				if (e.key === 'ArrowLeft') setI(wrap(i - 1));
 			}}
 		>
-			{/* eslint-disable-next-line @next/next/no-img-element */}
-			<img alt={shot.alt} src={shot.url} width={shot.width} height={shot.height} />
+			<SharpImage alt={shot.alt} src={shot.url} width={shot.width} height={shot.height} pixels={shot.pixels} />
 			<footer>
 				{shots.length > 1 && (
 					<>

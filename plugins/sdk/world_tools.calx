@@ -1,0 +1,627 @@
+/// Typed calls for plugins that log, protect or edit whole areas: `watch_changes` and
+/// `read_changes` over `world_changes_*`, `set_guards` over `world_guards_set`, and `Edit` and
+/// `copy_area` over `world_edit*` and `world_copy`.
+module world_tools
+
+import abi
+import calcite.{AbiError, BlockBox, BlockPos, GlobalCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, Uuid, World}
+import kit.{Event, TickCtx, checked, to_bytes}
+import std.bytes.{i32_le, i64_le, put_i32_le, put_u32_le, put_u64_le, u32_le}
+import std.nbt.{Tag, encode_any}
+
+// --- causes --------------------------------------------------------------------------------------
+
+pub const CAUSE_OTHER: i32 = 0
+pub const CAUSE_PLAYER: i32 = 1
+pub const CAUSE_PLUGIN: i32 = 2
+pub const CAUSE_COMMAND: i32 = 3
+pub const CAUSE_TNT: i32 = 4
+pub const CAUSE_CREEPER: i32 = 5
+pub const CAUSE_FIREBALL: i32 = 6
+pub const CAUSE_WITHER: i32 = 7
+pub const CAUSE_EXPLOSION: i32 = 8
+pub const CAUSE_FIRE_SPREAD: i32 = 9
+pub const CAUSE_FIRE_BURN: i32 = 10
+pub const CAUSE_LAVA_FIRE: i32 = 11
+pub const CAUSE_LIGHTNING: i32 = 12
+pub const CAUSE_WATER_FLOW: i32 = 13
+pub const CAUSE_LAVA_FLOW: i32 = 14
+pub const CAUSE_FLUID_FORM: i32 = 15
+pub const CAUSE_PISTON: i32 = 16
+pub const CAUSE_FALLING: i32 = 17
+pub const CAUSE_DISPENSER: i32 = 18
+pub const CAUSE_HOPPER: i32 = 19
+pub const CAUSE_MOB: i32 = 20
+pub const CAUSE_GROWTH: i32 = 21
+pub const CAUSE_SPREAD: i32 = 22
+pub const CAUSE_DECAY: i32 = 23
+pub const CAUSE_FREEZE: i32 = 24
+pub const CAUSE_MELT: i32 = 25
+pub const CAUSE_SOIL: i32 = 26
+pub const CAUSE_WEATHERING: i32 = 27
+pub const CAUSE_REDSTONE: i32 = 28
+pub const CAUSE_PORTAL: i32 = 29
+/// A dropped item lay too long. No block changes for it, and no guard may name it.
+pub const CAUSE_DESPAWN: i32 = 30
+
+/// For guards only, as these aren't changes of a block.
+pub const ACT_PVP: i32 = 32
+pub const ACT_MOB_SPAWN: i32 = 33
+pub const ACT_PLAYER_HURT: i32 = 34
+pub const ACT_PLACED_HURT: i32 = 35
+
+/// What a player does, which a guard refuses all but its members.
+pub const ACT_BREAK: i32 = 36
+pub const ACT_BUILD: i32 = 37
+/// Doors, buttons, levers, beds and workstations.
+pub const ACT_USE: i32 = 38
+/// Whatever holds items.
+pub const ACT_OPEN: i32 = 39
+pub const ACT_USE_ENTITY: i32 = 40
+pub const ACT_HURT_ANIMAL: i32 = 41
+pub const ACT_HURT_MONSTER: i32 = 42
+/// Farmland, turtle eggs and ice broken underfoot.
+pub const ACT_TRAMPLE: i32 = 43
+/// Pressure plates and tripwires.
+pub const ACT_STEP: i32 = 44
+/// Going in or out of the box, refused only as its edge is crossed.
+pub const ACT_ENTER: i32 = 45
+pub const ACT_LEAVE: i32 = 46
+pub const ACT_DROP: i32 = 47
+/// Picking up items, arrows and tridents.
+pub const ACT_PICK_UP: i32 = 48
+/// Ender pearls and chorus fruit, from there or to there.
+pub const ACT_WARP: i32 = 49
+
+/// Narrower than `ACT_PLAYER_HURT` and `ACT_MOB_SPAWN`.
+pub const ACT_FALL_HURT: i32 = 50
+pub const ACT_MOB_HURT: i32 = 51
+pub const ACT_MONSTER_SPAWN: i32 = 52
+/// Coming into a box by a command's teleport, or by joining or respawning in it. One who joins or
+/// respawns there goes to the world's spawn.
+pub const ACT_ARRIVE: i32 = 53
+/// Healing from food or in peaceful, and growing hungry. For members too.
+pub const ACT_HEAL: i32 = 54
+pub const ACT_HUNGER: i32 = 55
+
+/// A guard's mask of the causes `kinds`.
+pub fn mask_of(kinds: List<i32>) -> u64 {
+    var mask = 0u64
+    for cause in kinds {
+        if cause >= 0 and cause < 64 { mask |= 1u64 << u32.wrap(cause) }
+    }
+    return mask
+}
+
+/// The masks of the causes a region flag usually covers.
+pub fn all_explosions() -> u64 { return mask_of([CAUSE_TNT, CAUSE_CREEPER, CAUSE_FIREBALL, CAUSE_WITHER, CAUSE_EXPLOSION]) }
+pub fn all_fire() -> u64 { return mask_of([CAUSE_FIRE_SPREAD, CAUSE_FIRE_BURN, CAUSE_LAVA_FIRE, CAUSE_LIGHTNING]) }
+pub fn all_fluids() -> u64 { return mask_of([CAUSE_WATER_FLOW, CAUSE_LAVA_FLOW, CAUSE_FLUID_FORM]) }
+
+/// Every change of a block by a command or by another plugin, but those for the box's members. The
+/// plugin whose box it is changes what it likes.
+pub fn all_commanded() -> u64 { return mask_of([CAUSE_COMMAND, CAUSE_PLUGIN]) }
+
+/// What a claim usually keeps from everyone but its members, the plates and monsters left out.
+pub fn all_player_acts() -> u64 { return mask_of([ACT_BREAK, ACT_BUILD, ACT_USE, ACT_OPEN, ACT_USE_ENTITY, ACT_HURT_ANIMAL, ACT_TRAMPLE]) }
+
+// --- the change log ------------------------------------------------------------------------------
+
+pub const CHANGE_BLOCK: i32 = 0
+pub const CHANGE_DATA: i32 = 1
+pub const CHANGE_SLOT: i32 = 2
+/// A dropped item came into the world, was taken by a player, mob or hopper, went into another
+/// one, or was lost. `ItemIds.of` reads whose it's about, and `after` is the stack.
+pub const CHANGE_ITEM_MADE: i32 = 3
+pub const CHANGE_ITEM_TAKEN: i32 = 4
+pub const CHANGE_ITEM_JOINED: i32 = 5
+pub const CHANGE_ITEM_GONE: i32 = 6
+/// An item frame, painting, armor stand, boat, minecart or end crystal was put into the world or is
+/// gone from it. `ItemIds.of` reads which, and `after` is its data, `id` and all, as it was, which
+/// `Edit.add_entity` puts back.
+pub const CHANGE_ENTITY_PUT: i32 = 7
+pub const CHANGE_ENTITY_GONE: i32 = 8
+
+/// The dropped item or placed entity a change is about, and the item it went into for
+/// `CHANGE_ITEM_JOINED`.
+pub struct ItemIds {
+    pub item: Uuid
+    pub into: Uuid? = none
+}
+
+impl ItemIds {
+    /// None for a change of a block or what one holds.
+    pub fn of(change: Change) -> ItemIds? {
+        let b = change.before.copy()
+        if change.kind < CHANGE_ITEM_MADE or b.len() != 32 { return none }
+        let into = Uuid { most: u64.wrap(i64_le(b, 16)), least: u64.wrap(i64_le(b, 24)) }
+        return some(ItemIds { item: Uuid { most: u64.wrap(i64_le(b, 0)), least: u64.wrap(i64_le(b, 8)) }, into: if change.kind == CHANGE_ITEM_JOINED { some(into) } else { none } })
+    }
+}
+
+/// What made a run of changes.
+pub struct Cause {
+    pub kind: i32
+    /// The player or entity behind it, where the server knows.
+    pub actor: Uuid? = none
+    /// The block it came from, as a piston or a fluid's source.
+    pub source: BlockPos? = none
+    /// The type of the entity that did it, or empty.
+    pub entity: String = ""
+    /// The plugin that did it, or empty.
+    pub plugin: String = ""
+}
+
+pub struct Change {
+    pub time: i64
+    pub pos: BlockPos
+    pub old: u32
+    pub new: u32
+    /// The container slot, or -1.
+    pub slot: i32
+    /// One of the `CHANGE_` kinds.
+    pub kind: i32
+    /// Its place in the page's `causes`.
+    pub cause: usize
+    /// NBT, empty for none. `kit.one_tag` reads it.
+    pub before: List<u8>
+    pub after: List<u8>
+}
+
+pub struct ChangePage {
+    /// Where to read from next. Pass it only once this page is safely stored.
+    pub next: i64
+    pub first: i64
+    /// How many were dropped before this page because no one read them in time.
+    pub missed: i64
+    pub waiting: i64
+    pub changes: List<Change>
+    pub causes: List<Cause>
+}
+
+/// Watches `world` from the next tick: its blocks, with `data` what containers and other block
+/// entities hold too, with `items` what becomes of each dropped item, and with `entities` the item
+/// frames, paintings, armor stands, boats, minecarts and end crystals put up and lost.
+pub fn watch_changes<C: TickCtx>(c: C, world: World, data: bool = true, items: bool = false, entities: bool = false) ! AbiError {
+    _ = try checked(abi.world_changes_watch(c.tick_token(), world.raw, 1 | (if data { 2 } else { 0 }) | (if items { 4 } else { 0 }) | (if entities { 8 } else { 0 })))
+}
+
+pub fn unwatch_changes<C: TickCtx>(c: C, world: World) ! AbiError {
+    _ = try checked(abi.world_changes_watch(c.tick_token(), world.raw, 0))
+}
+
+fn slice(bytes: List<u8>, at: mut usize, size: i32) -> List<u8> ! AbiError {
+    if size < 0 or usize.wrap(size) > bytes.len() - at { fail AbiError { code: STATUS_BAD_LAYOUT } }
+    var out = List<u8>()
+    out.reserve(usize.wrap(size))
+    for i in at..at + usize.wrap(size) { out.push(bytes[i]) }
+    at += usize.wrap(size)
+    return out
+}
+
+fn text(bytes: List<u8>, at: mut usize) -> String ! AbiError {
+    if at + 4 > bytes.len() { fail AbiError { code: STATUS_BAD_LAYOUT } }
+    let size = i32_le(bytes, at)
+    at += 4
+    let s = String.from_utf8(try slice(bytes, mut at, size)) else fail AbiError { code: STATUS_BAD_UTF8 }
+    return s
+}
+
+/// The changes from number `from` on, 0 for the oldest kept. Reading on from a page's `next` lets
+/// the server forget what came before it.
+pub fn read_changes<C: TickCtx>(c: C, world: World, from: i64 = 0, most: i32 = 4096) -> ChangePage ! AbiError {
+    var b = List<u8>()
+    _ = try checked(abi.world_changes_read(c.tick_token(), world.raw, from, most, mut b))
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    if b.len() < 40 { fail bad }
+    let count = i32_le(b, 32)
+    let named = i32_le(b, 36)
+    if count < 0 or named < 0 or usize.wrap(count) > (b.len() - 40) / 56 { fail bad }
+    var at = 40 + usize.wrap(count) * 56
+    var makers = List<Cause>()
+    for _ in 0..named {
+        if at + 36 > b.len() { fail bad }
+        let flags = i32_le(b, at + 4)
+        let actor: Uuid? = if flags & 1 != 0 { some(Uuid { most: u64.wrap(i64_le(b, at + 8)), least: u64.wrap(i64_le(b, at + 16)) }) } else { none }
+        let source: BlockPos? = if flags & 2 != 0 { some(BlockPos { x: i32_le(b, at + 24), y: i32_le(b, at + 28), z: i32_le(b, at + 32) }) } else { none }
+        let kind = i32_le(b, at)
+        at += 36
+        let entity = try text(b, mut at)
+        makers.push(Cause { kind: kind, actor: actor, source: source, entity: entity, plugin: try text(b, mut at) })
+    }
+    var changes = List<Change>()
+    for i in 0..usize.wrap(count) {
+        let r = 40 + i * 56
+        let cause = i32_le(b, r + 36)
+        if cause < 0 or cause >= named { fail bad }
+        let before = try slice(b, mut at, i32_le(b, r + 40))
+        let after = try slice(b, mut at, i32_le(b, r + 44))
+        changes.push(Change {
+            time: i64_le(b, r),
+            pos: BlockPos { x: i32_le(b, r + 8), y: i32_le(b, r + 12), z: i32_le(b, r + 16) },
+            old: u32_le(b, r + 20),
+            new: u32_le(b, r + 24),
+            slot: i32_le(b, r + 28),
+            kind: i32_le(b, r + 32),
+            cause: usize.wrap(cause),
+            before: before,
+            after: after,
+        })
+    }
+    return ChangePage { next: i64_le(b, 0), first: i64_le(b, 8), missed: i64_le(b, 16), waiting: i64_le(b, 24), changes: changes, causes: makers }
+}
+
+// --- guards --------------------------------------------------------------------------------------
+
+/// A box the server guards by itself. Both corners are inside it.
+pub struct Guard {
+    pub min: BlockPos
+    pub max: BlockPos
+    pub priority: i32 = 0
+    /// Causes refused, from `mask_of`. The player's acts among them are refused all but `members`.
+    pub deny: u64 = 0
+    /// Causes let through whatever a lower priority says.
+    pub allow: u64 = 0
+    /// Causes refused only where they come from outside the box. Not a command, a plugin or what a
+    /// player does.
+    pub deny_from_outside: u64 = 0
+    /// Which of the lists `set_guards` is given its members are.
+    pub members: usize? = none
+    /// The x and z of each corner of a polygon it's cut down to, in order, or none for all of it.
+    pub corners: List<(i32, i32)> = []
+    /// What a refused player reads above their hotbar.
+    pub message: String = ""
+    /// A number `player_boxes_changed` tells this plugin as a player goes in or out, or 0 for
+    /// neither. Boxes may share one, and are then one place.
+    pub tag: u32 = 0
+    /// The entity types its `ACT_MOB_SPAWN` and `ACT_MONSTER_SPAWN` are about, as
+    /// "minecraft:phantom", or none for every mob.
+    pub mobs: List<String> = []
+}
+
+/// The tags of the boxes a player went into and out of, from a `player_boxes_changed` event.
+pub struct BoxesChanged {
+    pub entered: List<u32> = []
+    pub left: List<u32> = []
+}
+
+impl BoxesChanged {
+    /// None for any other event.
+    pub fn of(e: Event) -> BoxesChanged? {
+        let Tag.Compound(change) = e.fields.find("change") else return none
+        let Tag.IntArray(entered) = change.find("entered") else return none
+        let Tag.IntArray(left) = change.find("left") else return none
+        var out = BoxesChanged {}
+        for tag in entered { out.entered.push(u32.wrap(tag)) }
+        for tag in left { out.left.push(u32.wrap(tag)) }
+        return some(out)
+    }
+}
+
+/// Replaces all of this plugin's guards in `world`, from the next tick, and saves them with it, so
+/// they hold from the first tick after a restart. `members` are the lists of
+/// players guards name, each shared by as many as name it, and nothing is refused the players of
+/// `exempt`.
+pub fn set_guards<C: TickCtx>(c: C, world: World, guards: List<Guard>, members: List<List<Uuid>> = [], exempt: List<Uuid> = []) ! AbiError {
+    var b = List<u8>()
+    if not guards.is_empty() {
+        var corners = List<(i32, i32)>()
+        var said = List<String>()
+        var numbers = Map<String, i32>()
+        var rows = List<u8>()
+        var kinds = List<List<String>>()
+        rows.reserve(guards.len() * 80)
+        for g in guards {
+            let group = if let k = g.members { i32.wrap(k + 1) } else { 0 }
+            if g.message != "" and not numbers.contains(g.message) {
+                said.push(g.message.copy())
+                numbers.insert(g.message.copy(), i32.wrap(said.len()))
+            }
+            let message = numbers.get(g.message) ?? 0
+            for v in [g.min.x, g.min.y, g.min.z, g.max.x, g.max.y, g.max.z, g.priority, group, i32.wrap(corners.len()), i32.wrap(g.corners.len()), message, i32.wrap(g.tag)] { put_i32_le(mut rows, v) }
+            for mask in [g.deny, g.allow, g.deny_from_outside] { put_u64_le(mut rows, mask) }
+            var list = 0
+            if not g.mobs.is_empty() {
+                list = i32.wrap(kinds.len()) + 1
+                for i in 0..kinds.len() { if kinds[i] == g.mobs { list = i32.wrap(i) + 1 } }
+                if usize.wrap(list) > kinds.len() { kinds.push(g.mobs.copy()) }
+            }
+            put_i32_le(mut rows, list)
+            put_i32_le(mut rows, 0)
+            for at in g.corners { corners.push(at) }
+        }
+        let groups = members.len() + (if exempt.is_empty() { 0usize } else { 1usize })
+        for v in [guards.len(), groups, corners.len(), said.len(), if exempt.is_empty() { 0usize } else { groups }, kinds.len()] { put_i32_le(mut b, i32.wrap(v)) }
+        b.extend(rows)
+        for group in members { put_group(mut b, group) }
+        if not exempt.is_empty() { put_group(mut b, exempt) }
+        for (x, z) in corners {
+            put_i32_le(mut b, x)
+            put_i32_le(mut b, z)
+        }
+        for message in said {
+            put_i32_le(mut b, i32.wrap(message.len()))
+            b.extend(message.to_bytes())
+        }
+        for list in kinds {
+            put_i32_le(mut b, i32.wrap(list.len()))
+            for kind in list {
+                put_i32_le(mut b, i32.wrap(kind.len()))
+                b.extend(kind.to_bytes())
+            }
+        }
+    }
+    _ = try checked(abi.world_guards_set(c.tick_token(), world.raw, b))
+}
+
+fn put_group(out: mut List<u8>, players: List<Uuid>) {
+    put_i32_le(mut out, i32.wrap(players.len()))
+    put_i32_le(mut out, 0)
+    for who in players {
+        put_u64_le(mut out, who.most)
+        put_u64_le(mut out, who.least)
+    }
+}
+
+// --- edits ---------------------------------------------------------------------------------------
+
+pub const EDIT_WAITING: i32 = 0
+pub const EDIT_RUNNING: i32 = 1
+pub const EDIT_DONE: i32 = 2
+pub const EDIT_STOPPED: i32 = 3
+
+/// What a row is of, `EditRow.kind`.
+pub const ROW_BLOCK: i32 = 0
+pub const ROW_LINE: i32 = -1
+pub const ROW_BIOME: i32 = -2
+pub const ROW_ADD_ENTITY: i32 = -3
+pub const ROW_REMOVE_ENTITY: i32 = -4
+
+pub const ANY_STATE: u32 = 0xFFFFFFFF
+const NO_UNDO: u32 = 0x80000000
+const CALL_BYTES: usize = 1048576
+// The most blocks one line row sets.
+const LINE_BLOCKS: i32 = 1048576
+
+/// The blocks to change, put together over as many calls as it takes and queued with `queue`.
+pub struct Edit {
+    rows: List<u8> = []
+    // Where each part of at most `CALL_BYTES` ends.
+    ends: List<usize> = []
+    count: i64 = 0
+}
+
+impl Edit {
+    pub fn new() -> Edit { return Edit {} }
+
+    /// How many blocks it changes.
+    pub fn len(self) -> i64 { return self.count }
+
+    /// Sets a block, only if `expect` is there by then where it's given.
+    pub fn set(mut self, pos: BlockPos, state: u32, expect: u32? = none) {
+        self.push(pos, state, expect, [])
+    }
+
+    /// `set` with the data of its block entity, a compound without its place.
+    pub fn set_with(mut self, pos: BlockPos, state: u32, data: Tag, expect: u32? = none) ! AbiError {
+        var nbt = List<u8>()
+        encode_any(data, mut nbt)
+        if nbt.len() > CALL_BYTES - 24 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        self.push(pos, state, expect, nbt)
+    }
+
+    /// Sets `count` blocks going east from `pos` to the same state, in as many bytes as one.
+    pub fn set_line(mut self, pos: BlockPos, count: i32, state: u32, expect: u32? = none) {
+        var done = 0
+        while done < count {
+            let part = (count - done).min(LINE_BLOCKS)
+            self.row(EditRow { pos: BlockPos { x: pos.x + done, y: pos.y, z: pos.z }, state: state, expect: expect ?? ANY_STATE, kind: ROW_LINE, count: part })
+            done += part
+        }
+    }
+
+    /// Fills the box from `min` to `max`, both in it.
+    pub fn fill(mut self, min: BlockPos, max: BlockPos, state: u32, expect: u32? = none) {
+        for y in min.y..max.y + 1 {
+            for z in min.z..max.z + 1 { self.set_line(BlockPos { x: min.x, y: y, z: z }, max.x - min.x + 1, state, expect) }
+        }
+    }
+
+    /// Sets the biome, a registry entry's runtime ID, of the 4 by 4 by 4 cell `pos` is in and those
+    /// above it, `cells` in all.
+    pub fn set_biome(mut self, pos: BlockPos, biome: u32, cells: i32 = 1) {
+        if cells > 0 { self.row(EditRow { pos: pos, state: biome, kind: ROW_BIOME, count: cells }) }
+    }
+
+    /// Adds an entity from its data, `id` and all, as `/summon` would. It keeps where it is in its
+    /// block by the data's `Pos`, and its UUID where the data has one no other entity has.
+    pub fn add_entity(mut self, pos: BlockPos, data: Tag) ! AbiError {
+        var nbt = List<u8>()
+        encode_any(data, mut nbt)
+        if nbt.len() > CALL_BYTES - 28 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        self.row(EditRow { pos: pos, state: 0, kind: ROW_ADD_ENTITY, data: nbt })
+    }
+
+    /// Takes out the entity `who`, in the chunk `pos` is in, without its dying.
+    pub fn remove_entity(mut self, pos: BlockPos, who: Uuid) {
+        var id = List<u8>()
+        put_u64_le(mut id, who.most)
+        put_u64_le(mut id, who.least)
+        self.row(EditRow { pos: pos, state: 0, kind: ROW_REMOVE_ENTITY, data: id })
+    }
+
+    fn push(mut self, pos: BlockPos, state: u32, expect: u32?, nbt: List<u8>) {
+        self.row(EditRow { pos: pos, state: state, expect: expect ?? ANY_STATE, data: nbt.copy() })
+    }
+
+    /// Adds a row as `rows_in` gave it.
+    pub fn row(mut self, r: EditRow) {
+        let part = if self.ends.is_empty() { 0usize } else { self.ends[self.ends.len() - 1] }
+        if self.rows.len() - part + 28 + r.data.len() > CALL_BYTES { self.ends.push(self.rows.len()) }
+        for v in [r.pos.x, r.pos.y, r.pos.z] { put_i32_le(mut self.rows, v) }
+        put_u32_le(mut self.rows, r.expect)
+        put_u32_le(mut self.rows, r.state)
+        put_i32_le(mut self.rows, if r.kind == ROW_BLOCK { i32.wrap(r.data.len()) } else { r.kind })
+        if r.kind == ROW_LINE or r.kind == ROW_BIOME { put_i32_le(mut self.rows, r.count) }
+        if r.kind == ROW_ADD_ENTITY { put_i32_le(mut self.rows, i32.wrap(r.data.len())) }
+        self.rows.extend(r.data)
+        self.count += i64(r.count)
+    }
+
+    /// Queues it, as one server edit for each MiB of rows, and gives their numbers. They run side
+    /// by side, so set each block once. A call queues at most 8 MiB in all, about 340,000 blocks one
+    /// by one and far more in lines.
+    pub fn queue<C: TickCtx>(self, c: C, world: World, rate: i32 = 4096, actor: Uuid? = none, flags: u32 = 2, undo: bool = true) -> List<i64> ! AbiError {
+        let who = actor ?? Uuid {}
+        var numbers = List<i64>()
+        var start: usize = 0
+        for k in 0..self.ends.len() + 1 {
+            let end = if k < self.ends.len() { self.ends[k] } else { self.rows.len() }
+            if end == start { continue }
+            var part = List<u8>()
+            part.reserve(end - start)
+            for i in start..end { part.push(self.rows[i]) }
+            start = end
+            var number = 0i64
+            _ = try checked(abi.world_edit(c.tick_token(), world.raw, if undo { flags } else { flags | NO_UNDO }, rate, i64.wrap(who.most), i64.wrap(who.least), part, mut number))
+            numbers.push(number)
+        }
+        return numbers
+    }
+}
+
+/// One row of an edit, a copy or what undoes an edit.
+pub struct EditRow {
+    pub pos: BlockPos
+    /// The state to set, or the biome.
+    pub state: u32
+    pub expect: u32 = ANY_STATE
+    /// One of the `ROW_` kinds.
+    pub kind: i32 = ROW_BLOCK
+    /// How many blocks going east, or biome cells going up.
+    pub count: i32 = 1
+    /// A block entity's or an entity's NBT, or a removed entity's UUID.
+    pub data: List<u8> = []
+}
+
+/// The rows of a copy or an undo, to turn, change or leave out before they go into another `Edit`.
+pub fn rows_in(bytes: List<u8>) -> List<EditRow> ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    var out = List<EditRow>()
+    var at: usize = 0
+    while at < bytes.len() {
+        if at + 24 > bytes.len() { fail bad }
+        let size = i32_le(bytes, at + 20)
+        var r = EditRow { pos: BlockPos { x: i32_le(bytes, at), y: i32_le(bytes, at + 4), z: i32_le(bytes, at + 8) }, expect: u32_le(bytes, at + 12), state: u32_le(bytes, at + 16) }
+        at += 24
+        var length = size
+        if size < 0 {
+            r.kind = size
+            length = 16
+            if size != ROW_REMOVE_ENTITY {
+                if size < ROW_REMOVE_ENTITY or at + 4 > bytes.len() { fail bad }
+                let n = i32_le(bytes, at)
+                at += 4
+                if size == ROW_ADD_ENTITY {
+                    length = n
+                } else {
+                    r.count = n
+                    length = 0
+                }
+            }
+        }
+        r.data = try slice(bytes, mut at, length)
+        out.push(r)
+    }
+    return out
+}
+
+pub struct EditStatus {
+    pub phase: i32
+    pub done: i64
+    pub total: i64
+    pub changed: i64
+    /// Blocks left alone because they weren't the expected ones.
+    pub conflicts: i64
+    pub failed: i64
+    /// How many undo rows to skip in the next read, and how many there are.
+    pub next: i64
+    pub undo_total: i64
+    /// Undo rows, or a copy's, ready to store or to pass to `queue_rows`.
+    pub undo: List<u8>
+}
+
+/// How far the edit `number` is, and up to `most` undo rows once it has ended.
+pub fn read_edit<C: TickCtx>(c: C, world: World, number: i64, from: i64 = 0, most: i32 = 0) -> EditStatus ! AbiError {
+    var b = List<u8>()
+    _ = try checked(abi.world_edit_read(c.tick_token(), world.raw, number, from, most, mut b))
+    if b.len() < 64 { fail AbiError { code: STATUS_BAD_LAYOUT } }
+    var at: usize = 64
+    let undo = try slice(b, mut at, i32.wrap(b.len() - 64))
+    return EditStatus {
+        phase: i32_le(b, 0),
+        done: i64_le(b, 8),
+        total: i64_le(b, 16),
+        changed: i64_le(b, 24),
+        conflicts: i64_le(b, 32),
+        failed: i64_le(b, 40),
+        next: i64_le(b, 48),
+        undo_total: i64_le(b, 56),
+        undo: undo,
+    }
+}
+
+/// Queues rows as `read_edit` gave them, at most 1 MiB.
+pub fn queue_rows<C: TickCtx>(c: C, world: World, rows: List<u8>, rate: i32 = 4096, actor: Uuid? = none, flags: u32 = 2) -> i64 ! AbiError {
+    let who = actor ?? Uuid {}
+    var number = 0i64
+    _ = try checked(abi.world_edit(c.tick_token(), world.raw, flags, rate, i64.wrap(who.most), i64.wrap(who.least), rows, mut number))
+    return number
+}
+
+/// Opens a new world in this plugin's namespace, generated as the loaded world named `like` was,
+/// flat or not, as `world_create` opens one. Copying a box of it and pasting it back into that world
+/// regenerates the box. Delete it with `world_delete` when done.
+pub fn world_like(ctx: GlobalCtx, name: String, like: String) -> World ! AbiError {
+    var settings = LinkedMap<String, Tag>()
+    settings.insert(String("like"), Tag.String(like.copy()))
+    return try ctx.world_create(name.copy(), to_bytes(Tag.Compound(settings)))
+}
+
+/// Copies the box from `min` to `max`, both in it, over as many ticks as it takes, and gives the
+/// copy's number for `read_edit`, whose `undo` is then its rows. Paste them with `paste`.
+pub fn copy_area<C: TickCtx>(c: C, world: World, min: BlockPos, max: BlockPos, biomes: bool = false, entities: bool = false, rate: i32 = 16384) -> i64 ! AbiError {
+    var number = 0i64
+    let box = BlockBox { min_x: min.x, min_y: min.y, min_z: min.z, max_x: max.x, max_y: max.y, max_z: max.z }
+    _ = try checked(abi.world_copy(c.tick_token(), world.raw, box.encode(), (if biomes { 1u32 } else { 0u32 }) | (if entities { 2u32 } else { 0u32 }), rate, mut number))
+    return number
+}
+
+/// Queues the rows of a copy, moved by `by`, at most 1 MiB as `read_edit` gives them. Biomes fill
+/// whole 4 by 4 by 4 cells, so they line up with the blocks where `by` is a multiple of 4 each way.
+pub fn paste<C: TickCtx>(c: C, world: World, rows: List<u8>, by: BlockPos, rate: i32 = 4096, actor: Uuid? = none, flags: u32 = 2) -> i64 ! AbiError {
+    var moved = rows.copy()
+    var at: usize = 0
+    while at + 24 <= moved.len() {
+        for (k, d) in [by.x, by.y, by.z].enumerate() {
+            let v = u32.wrap(i32.wrap(i64(i32_le(moved, at + k * 4)) + i64(d)))
+            for i in 0..4usize { moved[at + k * 4 + i] = u8.wrap(v >> u32.wrap(i * 8)) }
+        }
+        let size = i32_le(moved, at + 20)
+        at += 24
+        if size >= 0 {
+            at += usize.wrap(size)
+        } else if size == ROW_REMOVE_ENTITY {
+            at += 16
+        } else {
+            if at + 4 > moved.len() { break }
+            at += if size == ROW_ADD_ENTITY { 4 + usize.wrap(i32_le(moved, at).max(0)) } else { 4usize }
+        }
+    }
+    return try queue_rows(c, world, moved, rate, actor, flags)
+}
+
+/// Stops the edit `number`, or forgets it once it has ended.
+pub fn end_edit<C: TickCtx>(c: C, world: World, number: i64) ! AbiError {
+    _ = try checked(abi.world_edit_end(c.tick_token(), world.raw, number))
+}

@@ -26,6 +26,7 @@ import nbt.tag.{Tag}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.components.{ItemCodecs}
 import registry.loot_tables.{LootCodecs}
+import registry.validation.{LootGiven, check_given, named_by}
 import world.slots.{range_slots, slot_range_names}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
@@ -142,8 +143,9 @@ pub enum ArgType {
     /// `minecraft:loot_predicate`, `minecraft:loot_modifier`, `minecraft:loot_table`,
     /// `minecraft:context_float_provider`, `minecraft:context_int_provider` and
     /// `minecraft:dialog`: an entry of the registry named, by its ID, or given inline, as SNBT,
-    /// `ResourceOrIdArgument` (D570, D963).
-    Loot(String)
+    /// `ResourceOrIdArgument` (D570, D963); and the context the command gives it, by its name in
+    /// `LootContextParamSets`, which it's checked in, empty for a dialog (CAL-2686).
+    Loot(String, String)
     /// `minecraft:template_rotation` and `minecraft:template_mirror`: a rotation's or a mirror's
     /// name, `TemplateRotationArgument` and `TemplateMirrorArgument` (CAL-362).
     TemplateRotation
@@ -154,8 +156,8 @@ pub enum ArgType {
     /// command runs, `ResourceOrIdArgument.FeatureArgument` (CAL-362).
     Feature
     /// `minecraft:slot_source`: a name `SlotRanges` has, or a slot source as `Loot` reads one,
-    /// `SlotSourceArgument` (D571).
-    SlotSource
+    /// `SlotSourceArgument` (D571), with its context.
+    SlotSource(String)
     /// `minecraft:particle`: a particle's type and options, `ParticleArgument` (CAL-165).
     Particle
     /// `minecraft:item_slot`: a name `SlotRanges` has of one slot, its ID, `SlotArgument`
@@ -638,17 +640,76 @@ impl Parse {
 }
 
 /// `CommandDispatcher.parse`: `input` read from the root, for a source whose permission level
-/// is `level`.
-pub fn parse(t: Tree, input: String, level: i32, types: Registry) -> Parse {
-    return parse_from(t, input, 0, level, types)
+/// is `level`. Each loot argument is checked in its context as it's read, as
+/// `ValidationWrapper.Provider.IMMEDIATE` has it, unless `unchecked`, `LAZY` (CAL-2686).
+pub fn parse(t: Tree, input: String, level: i32, types: Registry, unchecked: bool = false) -> Parse {
+    return parse_from(t, input, 0, level, types, unchecked)
 }
 
 /// `parse` of `input` from `at`, in UTF-16 units, such as past a `/` (CAL-165).
-pub fn parse_from(t: Tree, input: String, at: usize, level: i32, types: Registry) -> Parse {
+pub fn parse_from(t: Tree, input: String, at: usize, level: i32, types: Registry, unchecked: bool = false) -> Parse {
     var r = Reader.new(input)
     r.at = at
+    var checks = LootChecks { at_once: not unchecked, collects: false, given: List<LootGiven>() }
     let start = Context { root: 0, start: at, nodes: [], arguments: [], command: none }
-    return parse_nodes(t, 0, r, start, level, types)
+    return parse_nodes(t, 0, r, start, level, types, false, mut checks)
+}
+
+/// `parse` of a function's command, each loot argument read put in `given`, once in each context,
+/// to be checked by the caller, `ValidationWrapper.Provider.Collecting` (CAL-2686). One is there
+/// even where what follows it doesn't read.
+pub fn parse_collecting(t: Tree, input: String, level: i32, types: Registry, given: mut List<LootGiven>) -> Parse {
+    var checks = LootChecks { at_once: false, collects: true, given: List<LootGiven>() }
+    let start = Context { root: 0, start: 0, nodes: [], arguments: [], command: none }
+    let p = parse_nodes(t, 0, Reader.new(input), start, level, types, false, mut checks)
+    for g in checks.given {
+        if not given.contains(g) {
+            given.push(g.copy())
+        }
+    }
+    return p
+}
+
+// What's done with each loot argument a parse reads, `ValidationWrapper.Provider` (CAL-2686):
+// checked `at_once`, or kept in `given` where it `collects`, or neither.
+struct LootChecks {
+    at_once: bool
+    collects: bool
+    given: List<LootGiven>
+}
+
+// What a loot argument of the type `reads` read, with its context; none for any other type.
+fn given_of(reads: ArgType, value: Value) -> LootGiven? {
+    if let ArgType.Loot(registry, context) = reads {
+        if let Value.Loot(t) = value {
+            if not context.is_empty() {
+                return some(LootGiven { registry: registry.copy(), value: t.copy(), context: context.copy() })
+            }
+        }
+    }
+    if let ArgType.SlotSource(context) = reads {
+        if let Value.Slots(_, t) = value {
+            return some(LootGiven { registry: String("minecraft:slot_source"), value: t.copy(), context: context.copy() })
+        }
+    }
+    return none
+}
+
+// The loot argument read, if it's one, checked as `checks` says (CAL-2686). At once is
+// `ValidationWrapper.validateStandAlone`: with any error, `argument.resource.validation_failed`,
+// which has no place, what's wrong logged.
+fn check_loot_argument(reads: ArgType, value: Value, loot: Shared<LootCodecs>?, checks: mut LootChecks) ! SyntaxError {
+    let given = given_of(reads, value) else return
+    if checks.collects and not checks.given.contains(given) {
+        checks.given.push(given.copy())
+    }
+    if not checks.at_once {
+        return
+    }
+    let codecs = loot else return
+    let issues = check_given([given.copy()], codecs.value.registries, true) else return
+    let name = named_by(given) ?? String("[unregistered]")
+    fail SyntaxError { message: Component.translatable("argument.resource.validation_failed", []), input: String(), cursor: NOWHERE, logged: some("Failed to validate {name}: {issues.tree}") }
 }
 
 /// `Commands.finishParsing`: the context whose command runs, or why there's none.
@@ -700,7 +761,8 @@ pub fn signable(t: Tree, p: Parse) -> List<(String, String)> {
 /// without selector access could have signed literal text such as `@a[`.
 pub fn signed_spans(t: Tree, input: String, level: i32, types: Registry) -> List<(String, String)> {
     let start = Context { root: 0, start: 0, nodes: [], arguments: [], command: none }
-    return signable(t, parse_nodes(t, 0, Reader.new(input), start, level, types, literal_messages: true))
+    var checks = LootChecks { at_once: false, collects: false, given: List<LootGiven>() }
+    return signable(t, parse_nodes(t, 0, Reader.new(input), start, level, types, true, mut checks))
 }
 
 /// A suggestion, brigadier's `Suggestion`: the text that would take the place of `start` to
@@ -979,12 +1041,12 @@ pub fn suggest_node(t: Tree, at: usize, b: mut Builder, known: Known) {
                 suggest_registry(t, registry, false, mut b)
             },
             ArgType.ResourceSelector(registry) => suggest_registry(t, registry, false, mut b),
-            ArgType.Loot(registry) => suggest_registry(t, registry, false, mut b),
+            ArgType.Loot(registry, _) => suggest_registry(t, registry, false, mut b),
             ArgType.Feature => suggest_registry(t, String("minecraft:worldgen/feature"), false, mut b),
             ArgType.ResourceOrTag(registry) => suggest_registry(t, registry, true, mut b),
             // `SlotSourceArgument.listSuggestions`: the names `SlotRanges` has, then the slot
             // sources' IDs (CAL-1182).
-            ArgType.SlotSource => {
+            ArgType.SlotSource(_) => {
                 b.suggest_matching(slot_range_names())
                 suggest_registry(t, String("minecraft:slot_source"), false, mut b)
             },
@@ -997,8 +1059,7 @@ pub fn suggest_node(t: Tree, at: usize, b: mut Builder, known: Known) {
 // `SharedSuggestionProvider.listSuggestions` of the registry named, as the server's
 // `suggestRegistryElements` finds it, in its registries, then its reloadable ones, `getLookup`,
 // here those the tree was given: where `tags`, `ALL`, its tags after `#`, then its entries; else
-// `ELEMENTS`, its entries, which for `recipe` the tree was given only those that aren't special,
-// `RecipeCommand.LEARNABLE_RECIPE` (CAL-1182).
+// `ELEMENTS`, its entries (CAL-1182).
 fn suggest_registry(t: Tree, registry: String, tags: bool, b: mut Builder) {
     for n in t.resources {
         if n.registry == registry {
@@ -1650,7 +1711,7 @@ fn is_message(k: Kind) -> bool {
 //
 // A redirect, or the only child left to try, is the whole answer, so it goes round the loop
 // instead of deeper: a long `execute as @s as @s ...` would overflow the stack (D2521).
-fn parse_nodes(t: Tree, from: usize, first: Reader, begun: Context, level: i32, types: Registry, literal_messages: bool = false) -> Parse {
+fn parse_nodes(t: Tree, from: usize, first: Reader, begun: Context, level: i32, types: Registry, literal_messages: bool, checks: mut LootChecks) -> Parse {
     var node = from
     var original = first.copy()
     var so_far = begun.copy()
@@ -1670,7 +1731,7 @@ fn parse_nodes(t: Tree, from: usize, first: Reader, begun: Context, level: i32, 
             var context = so_far.copy()
             var reader = original.copy()
             let read_level = if literal_messages and is_message(t.nodes[child].kind) { 0 } else { level }
-            match read_node(t, child, mut reader, mut context, read_level, types) {
+            match read_node(t, child, mut reader, mut context, read_level, types, mut checks) {
                 ok => {},
                 err(e) => {
                     errors.push((child, e))
@@ -1692,7 +1753,7 @@ fn parse_nodes(t: Tree, from: usize, first: Reader, begun: Context, level: i32, 
                     onward = some((child, reader, context))
                     break
                 }
-                potentials.push(parse_nodes(t, child, reader, context, level, types, literal_messages))
+                potentials.push(parse_nodes(t, child, reader, context, level, types, literal_messages, mut checks))
             } else {
                 potentials.push(Parse { contexts: [context], reader: reader, errors: [] })
             }
@@ -1737,7 +1798,7 @@ fn rank(p: Parse) -> i32 {
 }
 
 // `CommandNode.parse`, then `parseNodes`' check that a space or the end comes after it.
-fn read_node(t: Tree, at: usize, r: mut Reader, context: mut Context, level: i32, types: Registry) ! SyntaxError {
+fn read_node(t: Tree, at: usize, r: mut Reader, context: mut Context, level: i32, types: Registry, checks: mut LootChecks) ! SyntaxError {
     let start = r.at
     match t.nodes[at].kind {
         Kind.Literal => {
@@ -1746,6 +1807,9 @@ fn read_node(t: Tree, at: usize, r: mut Reader, context: mut Context, level: i32
         },
         Kind.Argument(reads) => {
             let value = try read_argument(reads, mut r, level, types, t.resources, t.items, t.blocks, t.loot, t.features, t.validating)
+            if (checks.at_once or checks.collects) and not t.validating {
+                try check_loot_argument(reads, value, t.loot, mut checks)
+            }
             context.arguments.push(Argument { name: t.nodes[at].name.copy(), start: start, end: r.at, value: value })
         },
         Kind.Root => {},
@@ -2142,7 +2206,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             }
             return Value.Function(try r.read_identifier(), tag)
         },
-        ArgType.Loot(registry) => return Value.Loot(try read_loot(registry, mut r, resources, loot, validating)),
+        ArgType.Loot(registry, _) => return Value.Loot(try read_loot(registry, mut r, resources, loot, validating)),
         ArgType.Feature => return Value.Loot(try read_feature_arg(mut r, resources, features)),
         ArgType.TemplateRotation => {
             // `StringRepresentableArgument.parse`: a word naming a rotation, else
@@ -2222,7 +2286,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             }
             fail r.error_here("argument.resource.not_found", [Component.literal(id.to_string()), Component.literal(registry)])
         },
-        ArgType.SlotSource => {
+        ArgType.SlotSource(_) => {
             // `SlotSourceArgument.parse`: up to a space, a name `SlotRanges` has, a range's slots,
             // `RangeSlotSource.slotRange`; else, from where it began, a slot source as a loot
             // argument reads one, named by its ID where it's one (D571).
@@ -2819,25 +2883,25 @@ fn arg_type(name: String, properties: List<u8>) -> ArgType {
         return ArgType.BlockPredicate
     }
     if name == "loot_predicate" {
-        return ArgType.Loot(String("minecraft:predicate"))
+        return ArgType.Loot(String("minecraft:predicate"), context_named(properties))
     }
     if name == "loot_modifier" {
-        return ArgType.Loot(String("minecraft:item_modifier"))
+        return ArgType.Loot(String("minecraft:item_modifier"), context_named(properties))
     }
     if name == "context_float_provider" or name == "context_int_provider" {
-        return ArgType.Loot("minecraft:{name}")
+        return ArgType.Loot("minecraft:{name}", context_named(properties))
     }
     if name == "dialog" {
-        return ArgType.Loot(String("minecraft:dialog"))
+        return ArgType.Loot(String("minecraft:dialog"), String())
     }
     if name == "feature" {
         return ArgType.Feature
     }
     if name == "loot_table" {
-        return ArgType.Loot(String("minecraft:loot_table"))
+        return ArgType.Loot(String("minecraft:loot_table"), context_named(properties))
     }
     if name == "slot_source" {
-        return ArgType.SlotSource
+        return ArgType.SlotSource(context_named(properties))
     }
     if name == "particle" {
         return ArgType.Particle
@@ -2868,6 +2932,26 @@ fn arg_type(name: String, properties: List<u8>) -> ArgType {
         }
     }
     return ArgType.Unread(name.copy())
+}
+
+// The context a loot argument's properties give it, `ValidatableArgument`'s: its ID among the
+// built-in `context_key_set`, as `LootContextParamSets` names it (CAL-2686).
+fn context_named(properties: List<u8>) -> String {
+    var w = WireReader.new(properties.copy())
+    let id = match w.varint() {
+        ok(v) => usize.wrap(v),
+        err(_) => return String(),
+    }
+    let names = builtin_names()
+    for n in 0..names.len() {
+        if names[n] == "context_key_set" {
+            let entries = builtin_entries(n)
+            if id < entries.len() {
+                return entries[id].copy()
+            }
+        }
+    }
+    return String()
 }
 
 // `ResourceOrIdArgument.parse` of an entry of the registry `registry` (D570): its grammar's

@@ -64,14 +64,14 @@ greeting = "Welcome back"
 | `chunk` | 区块句柄 | 区块所在的世界和位置。区域拆分和合并时，记录随区块移动。 |
 | `world` | 世界句柄 | 世界的名称。 |
 
-实体记录目前还不可用：数据调用无法判断句柄指的是哪个实体，因此每个 `entity` 键都以 `stale_handle` 失败。上表说明的是它们将来的保存依据。区块键是来自 [`chunk_at`](worlds-and-blocks.md#chunks) 或区块事件的句柄。
+`entity` 键是任意世界中某个实体的句柄，也可以是同一次调用刚生成的实体的句柄。玩家的实体视为该玩家，末影龙的部位视为末影龙。实体彻底消失（被杀死、自然消失或被丢弃）时，其已保存的记录会被移除。实体随区块卸载或切换维度时，记录会保留。落在玩家肩上的鹦鹉属于被丢弃，因此其记录会被移除。区块键是来自 [`chunk_at`](worlds-and-blocks.md#chunks) 或区块事件的句柄。
 
 生命周期是一个 `Lifetime`：
 
 | 生命周期 | 持续时间 |
 | --- | --- |
 | `saved` | 直到被移除。每次自动保存和关闭服务器时随世界一起写入，并经由救援日志写入，因此崩溃不会使其与世界不同步。 |
-| `session` | 保存在内存中，直到其所有者消失（玩家退出或世界卸载）或服务器停止。热重启时会保留。区块的记录会保留到服务器停止，即使区块已经卸载。 |
+| `session` | 保存在内存中，直到其所有者消失（玩家退出、实体消失或卸载，或者区块或世界卸载）或服务器停止。热重启时会保留。如果实体或区块当时没有加载，且 30 秒后仍未加载，其记录会被移除。 |
 
 已保存的记录位于世界文件夹旁边的 `plugins-data/<id>/` 中，从不放在世界文件夹内，因此世界自己的文件与原版写入的保持一致。
 
@@ -81,7 +81,7 @@ greeting = "Welcome back"
 
 ## 用 @save 和 @session 定义记录 {#records-with-save-and-session}
 
-`@save(per: Owner.Player)` 用于结构体，使其成为已保存的记录，每个所有者一条。`@session` 使其成为会话记录。`per` 为 `Owner.Global`、`Owner.Player`、`Owner.Entity`、`Owner.Chunk` 或 `Owner.World`，不过实体记录目前还不可用。每个字段都需要默认值，因为尚不存在的记录会被读作一条空白记录。
+`@save(per: Owner.Player)` 用于结构体，使其成为已保存的记录，每个所有者一条。`@session` 使其成为会话记录。`per` 为 `Owner.Global`、`Owner.Player`、`Owner.Entity`、`Owner.Chunk` 或 `Owner.World`。每个字段都需要默认值，因为尚不存在的记录会被读作一条空白记录。
 
 该结构体会获得三个方法。对于 `Owner.Global`，省略所有者参数：
 
@@ -101,7 +101,7 @@ greeting = "Welcome back"
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `data_read(owner, key, lifetime, name)` | 以 NBT 复合标签表示的记录；没有记录时为空字节。 | 所有者未知，或 `global` 的键不为 0 时返回 `bad_argument`。键不是该所有者类型的句柄时返回 `bad_handle`。服务器不认识该玩家、区块或世界时，以及对于所有实体，返回 `stale_handle`。 |
+| `data_read(owner, key, lifetime, name)` | 以 NBT 复合标签表示的记录；没有记录时为空字节。 | 所有者未知，或 `global` 的键不为 0 时返回 `bad_argument`。键不是该所有者类型的句柄时返回 `bad_handle`。服务器不认识该玩家、实体、区块或世界时返回 `stale_handle`。 |
 | `data_write(owner, key, lifetime, name, nbt)` | 保存该记录。 | 同 `data_read`；此外，名称为空或超过 256 字节、记录超过 1 MiB 或生命周期未知时返回 `bad_argument`。`nbt` 不是单个 NBT 复合标签、重新写出后某个键或字符串超过 65535 字节或记录超过 1 MiB，或已保存的记录嵌套过深无法保存时返回 `bad_layout`。所有者的保存文件存在但无法读取时返回 `io_error`。 |
 | `data_remove(owner, key, lifetime, name)` | 移除该记录。 | 同 `data_read`；此外，生命周期未知时返回 `bad_argument`。`io_error` 同 `data_write`。在全局实例中，没有记录时返回 `not_found`。在区域中，移除不存在的记录会成功。 |
 

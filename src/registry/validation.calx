@@ -14,12 +14,18 @@
 /// One thing can't be vanilla's: where a condition uses two parameters the context hasn't, vanilla
 /// lists them in the order of a `Set.of` of keys hashed by identity, which changes from run to run,
 /// so Calcite lists them by name.
+///
+/// And what `ValidationWrapper` checks of a loot argument in a command: the entry it names, or
+/// what it gives whole, in the context the command gives it (CAL-2686).
 module registry.validation
 
 import nbt.tag.{Accounter, Tag, read_any}
 import registry.codec.{Codecs, Read}
 import registry.codecs.{environment_attributes}
+import registry.registries.{Registries}
 import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import storage.problems.{Problems, Step}
 
 /// The parameters a context of `LootContextParamSets` allows, required or optional, by the set's
 /// name; none for a name it hasn't.
@@ -99,6 +105,39 @@ pub fn allowed_in(set: String) -> List<String> {
     return List<String>()
 }
 
+// The parameters a context of `LootContextParamSets` allows but doesn't require, by the set's
+// name, which `ContextKeySet.toString` tells apart (CAL-2686).
+fn optional_in(set: String) -> List<String> {
+    if set == "chest" or set == "command_predicate" or set == "command_modifier" or set == "command_slot_source" or set == "command_compute_default" or set == "command_compute_entity" or set == "fishing" {
+        return ["this_entity"]
+    }
+    if set == "command_compute_position" {
+        return ["this_entity", "block_entity"]
+    }
+    if set == "entity" {
+        return ["attacking_entity", "direct_attacking_entity", "last_damage_player"]
+    }
+    if set == "vault" {
+        return ["this_entity", "tool"]
+    }
+    if set == "advancement_location" {
+        return ["block_entity"]
+    }
+    if set == "block" {
+        return ["this_entity", "block_entity", "explosion_radius"]
+    }
+    if set == "entity_interact" {
+        return ["interacting_entity"]
+    }
+    if set == "block_interact" {
+        return ["block_entity", "interacting_entity", "tool"]
+    }
+    if set == "enchanted_damage" {
+        return ["direct_attacking_entity", "attacking_entity"]
+    }
+    return List<String>()
+}
+
 /// `EnchantmentEffectComponents.validatedListCodec`'s check of a list of effects, each with the
 /// condition it needs, if any, in `requirements`, against the set `with` names: a `Then` check.
 pub fn check_effects(_c: Codecs, value: Tag, with: Tag) -> Read {
@@ -147,11 +186,10 @@ pub fn check_trade(_c: Codecs, value: Tag, _with: Tag) -> Read {
     if let xp = member(value, "xp") {
         k.int_provider(xp, String(".xp"))
     }
-    if let predicate = member(value, "merchant_predicate") {
-        k.condition(predicate, String(".merchant_predicate"))
-    }
-    if let modifier = member(value, "given_item_modifier") {
-        k.element(MODIFIER, modifier, String(".given_item_modifier"))
+    if k.always(value, "merchant_predicate", String()) != some(false) {
+        if let modifier = member(value, "given_item_modifier") {
+            k.element(MODIFIER, modifier, String(".given_item_modifier"))
+        }
     }
     if k.problems.is_empty() {
         return Read.ok(value.copy())
@@ -215,6 +253,62 @@ pub fn check_loot(reloadable: List<Registry>) -> LootCheck {
     return LootCheck { problems: out, overflowed: false }
 }
 
+/// A loot argument as a command read it: the registry it's of, such as `minecraft:loot_table`,
+/// the ID of the entry named, as `Tag.Str`, or what was given whole, and the context the command
+/// gives it, by its name in `LootContextParamSets` (CAL-2686).
+pub struct LootGiven {
+    pub registry: String
+    pub value: Tag
+    pub context: String
+}
+
+/// What's wrong with loot arguments: whether any of it's an error, and all of it as
+/// `getTreeReport` and as `getReport` write it (CAL-2686).
+pub struct LootIssues {
+    pub fatal: bool
+    pub tree: String
+    pub report: String
+}
+
+/// The ID of the entry a loot argument names, or none where it's given whole, as an item modifier
+/// or slot source is by a tag of them, `"#name"`, which is a sequence or a group.
+pub fn named_by(given: LootGiven) -> String? {
+    let Tag.Str(id) = given.value else return none
+    return if id.starts_with("#") { none } else { some(id.copy()) }
+}
+
+/// `ValidationWrapper.validate` of each of `given` (CAL-2686), what it names looked up in
+/// `registries`: an entry entered as its root, `RootElementPathElement`, and what's given whole
+/// checked where it is, with no path. None where there's nothing wrong, or nothing but warnings
+/// with `only_errors`.
+pub fn check_given(given: List<LootGiven>, registries: Shared<Registries>, only_errors: bool) -> LootIssues? {
+    var k = Checker { allowed: List<String>(), problems: List<(String, String, bool)>(), only_errors: only_errors, live: some(registries.copy()) }
+    for g in given {
+        for kind in 0..KIND_COUNT {
+            if g.registry != "minecraft:{kind_name(kind)}" {
+                continue
+            }
+            k.enter(g.context)
+            if let id = named_by(g) {
+                if let value = k.held(kind, id) {
+                    k.entered.push(entered_key(kind, id.copy()))
+                    k.value(kind, value, "\{{id}@{g.registry}\}")
+                }
+            } else {
+                k.value(kind, g.value, "")
+            }
+        }
+    }
+    if k.problems.is_empty() {
+        return none
+    }
+    var fatal = false
+    for (_, _, f) in k.problems {
+        fatal = fatal or f
+    }
+    return some(LootIssues { fatal: fatal, tree: k.tree_text(), report: k.report_text() })
+}
+
 // The loot data's root `i` of the registry `kind` checked in the context its type gives it.
 fn check_root(data: Shared<LootData>, kind: usize, i: usize) -> Checker {
     let name = data.value.names[kind][i].copy()
@@ -225,7 +319,8 @@ fn check_root(data: Shared<LootData>, kind: usize, i: usize) -> Checker {
             set = t.trim_prefix("minecraft:")
         }
     }
-    var k = Checker { allowed: allowed_in(set), problems: List<(String, String, bool)>(), data: some(data.copy()) }
+    var k = Checker { allowed: List<String>(), problems: List<(String, String, bool)>(), data: some(data.copy()) }
+    k.enter(set)
     k.entered = [entered_key(kind, name)]
     k.value(kind, value, "\{{name}@minecraft:{kind_name(kind)}\}")
     return k
@@ -438,19 +533,29 @@ fn entered_key(kind: usize, name: String) -> String {
 
 // A `ValidationContext` over a `ProblemReporter.Collector`: the parameters allowed, and each
 // problem reported, with its path and whether it's fatal, in the order they were; for the loot
-// data, what references are looked up in, and the elements and tags entered on the way to where
-// it is, `visitedObjects`.
+// data, what references are looked up in, `data`, or for a command's argument the registries
+// themselves, `live`, as it goes into little of them; and the elements and tags entered on the
+// way to where it is, `visitedObjects`. `set` is the context's name, for what's said of it.
 struct Checker {
+    set: String = String()
     allowed: List<String>
     problems: List<(String, String, bool)>
     only_errors: bool = false
     data: Shared<LootData>? = none
+    live: Shared<Registries>? = none
     entered: List<String> = List<String>()
     depth: usize = 0
     overflowed: bool = false
 }
 
 impl Checker {
+    // Goes to a root checked in the context `set` of `LootContextParamSets`.
+    fn enter(mut self, set: String) {
+        self.set = set.copy()
+        self.allowed = allowed_in(set)
+        self.entered.clear()
+    }
+
     // `reportProblem`.
     fn report(mut self, path: String, description: String, fatal: bool) {
         if self.only_errors and not fatal {
@@ -481,14 +586,190 @@ impl Checker {
         self.report(path, "Parameters [{listed}] are not provided in this context", true)
     }
 
+    // The context as `ContextKeySet.toString` writes it, each parameter it requires after a `!`,
+    // by name, as vanilla's order is that of a `Set.copyOf`, which changes from run to run.
+    fn context_text(self) -> String {
+        let optional = optional_in(self.set)
+        var names = self.allowed.copy()
+        names.sort()
+        var out = String("[")
+        for i in 0..names.len() {
+            if i > 0 {
+                out.push_str(", ")
+            }
+            out.push_str("{if optional.contains(names[i]) { "" } else { "!" }}minecraft:{names[i]}")
+        }
+        out.push_str("]")
+        return out
+    }
+
+    // The condition `field` of `t`, if it has one, checked at its path, then what it always comes
+    // to in this context, warned of at `path`, where `t` is: `validateIfConditionCanPass`, which
+    // leaves what's under a condition that's always false unchecked (26.4, CAL-2686). None where
+    // it has no condition, or one that's not always the same.
+    fn always(mut self, t: Tag, field: str, path: String) -> bool? {
+        let c = member(t, field) else return none
+        self.condition(c, "{path}.{field}")
+        var visited = List<String>()
+        let value = self.constant(c, mut visited)
+        if let is = value {
+            // Written only where it's kept.
+            if not self.only_errors {
+                let said = "Condition is always {is} in context {self.context_text()}"
+                self.report(path, said, false)
+            }
+        }
+        return value
+    }
+
+    // `constantValue` of the condition holder `c`: what it always comes to in this context, or
+    // none where that's up to the world. `visited` has the IDs on the way to it, as
+    // `ConstantConditionEvaluationContext` has the conditions themselves; one met again is none.
+    fn constant(self, c: Tag, visited: mut List<String>) -> bool? {
+        let Tag.Str(id) = c else return self.constant_value(c, mut visited)
+        if visited.contains(id) {
+            return none
+        }
+        let there = self.held(PREDICATE, id) else return none
+        visited.push(id.copy())
+        let value = self.constant_value(there, mut visited)
+        _ = visited.pop()
+        return value
+    }
+
+    // `constant` of a condition given whole. One that uses a parameter this context hasn't never
+    // holds, `LootItemCondition.ContextUser`; `inverted`, `all_of` and `any_of` go by their terms,
+    // `TriBool`; and nothing survives an explosion but where there may be one.
+    fn constant_value(self, c: Tag, visited: mut List<String>) -> bool? {
+        let kind = kind_of(c)
+        if kind == "minecraft:survives_explosion" {
+            return if self.allowed.contains("explosion_radius") { none } else { some(true) }
+        }
+        if kind == "minecraft:inverted" {
+            let term = member(c, "term") else return none
+            let value = self.constant(term, mut visited) else return none
+            return some(not value)
+        }
+        if kind == "minecraft:any_of" or kind == "minecraft:all_of" {
+            return self.constant_terms(member(c, "terms") ?? Tag.End, kind == "minecraft:any_of", mut visited)
+        }
+        for p in condition_uses(c, kind) {
+            if not self.allowed.contains(p) {
+                return some(false)
+            }
+        }
+        return none
+    }
+
+    // `any_of`'s value of its terms, or `all_of`'s: `decides` as soon as one is, the other where
+    // they all are, and none otherwise, as where a term is on the way here itself.
+    fn constant_terms(self, terms: Tag, decides: bool, visited: mut List<String>) -> bool? {
+        var each = List<Tag>()
+        match terms {
+            Tag.List(items) => {
+                each = items.copy()
+            },
+            Tag.Str(s) => {
+                if s.starts_with("#") {
+                    if not self.looks_up() {
+                        return none
+                    }
+                    for name in self.members(PREDICATE, s[1..].copy()) {
+                        each.push(Tag.Str(name.copy()))
+                    }
+                } else {
+                    each.push(terms.copy())
+                }
+            },
+            Tag.End => {},
+            _ => each.push(terms.copy()),
+        }
+        var out: bool? = some(not decides)
+        for t in each {
+            if let Tag.Str(id) = t {
+                if visited.contains(id) {
+                    return none
+                }
+            }
+            let value = self.constant(t, mut visited)
+            if value == some(decides) {
+                out = value
+            } else if value == none and out != some(decides) {
+                out = none
+            }
+        }
+        return out
+    }
+
+    // Whether references are looked up at all.
+    fn looks_up(self) -> bool {
+        return self.data != none or self.live != none
+    }
+
+    // The entry `id` of the registry `kind`, where it's there.
+    fn held(self, kind: usize, id: String) -> Tag? {
+        if let shared = self.data {
+            let at = shared.value.places[kind].find(id.copy()) else return none
+            return some(shared.value.values[kind][at].copy())
+        }
+        let shared = self.live else return none
+        let at = shared.value.find_reloadable(String(kind_name(kind))) else return none
+        let ok(name) = Identifier.parse(id) else return none
+        let i = shared.value.reloadable[at].id(name) else return none
+        if usize.wrap(i) >= shared.value.reloadable[at].contents.len() {
+            return none
+        }
+        var pos: usize = 0
+        var accounter = Accounter.unlimited()
+        return match read_any(shared.value.reloadable[at].contents[usize.wrap(i)], mut pos, mut accounter) {
+            ok(t) => some(t),
+            err(_) => none,
+        }
+    }
+
+    // The IDs of the entries in the tag `name` of the registry `kind`, none where it isn't there.
+    fn members(self, kind: usize, name: String) -> List<String> {
+        var out = List<String>()
+        if let shared = self.data {
+            if let m = shared.value.tags[kind].find(name.copy()) {
+                out = m.copy()
+            }
+            return out
+        }
+        let shared = self.live else return out
+        let at = shared.value.find_reloadable(String(kind_name(kind))) else return out
+        let ok(tag) = Identifier.parse(name) else return out
+        for v in shared.value.reloadable[at].tag_ids(tag) {
+            if v >= 0 and usize.wrap(v) < shared.value.reloadable[at].entries.len() {
+                out.push(shared.value.reloadable[at].entries[usize.wrap(v)].to_string())
+            }
+        }
+        return out
+    }
+
+    // `getTreeReport`: the problems under the steps of their paths, `Problems.tree` (CAL-2686).
+    fn tree_text(self) -> String {
+        var out = Problems.new(Step.Empty)
+        for (path, description, fatal) in self.problems {
+            var at: usize = 0
+            for step in steps_of(path) {
+                at = out.child(at, Step.Root(step.copy()))
+            }
+            out.report(at, description.copy(), fatal)
+        }
+        return out.tree()
+    }
+
     // `getReport`: the problems grouped by path in a `HashMultimap`, whose keys are a `HashMap`'s
-    // made for 12 of them, each group ` at ` its path and its problems, errors before warnings,
-    // each prefixed with `[Error] ` or `[Warning] ` (26.4).
+    // made for 12 of them, each group ` at ` its path and its problems, equal ones once, errors
+    // before warnings, each prefixed with `[Error] ` or `[Warning] ` (26.4).
     fn report_text(self) -> String {
         var groups = JavaHashMap<String, List<(String, bool)>>(16)
         for (path, description, fatal) in self.problems {
             if groups.contains(path) {
-                groups[path].push((description.copy(), fatal))
+                if not groups[path].contains((description.copy(), fatal)) {
+                    groups[path].push((description.copy(), fatal))
+                }
             } else {
                 groups.insert(path.copy(), [(description.copy(), fatal)])
             }
@@ -535,14 +816,15 @@ impl Checker {
             self.value(kind, t, path)
             return
         }
-        let shared = self.data.copy() else return
+        if not self.looks_up() {
+            return
+        }
         let key = entered_key(kind, id.copy())
         if self.entered.contains(key) {
             self.report(path, "{id} of type minecraft:{kind_name(kind)} is recursively called", true)
             return
         }
-        let at = shared.value.places[kind].find(id.copy()) else return
-        let value = shared.value.values[kind][at].copy()
+        let value = self.held(kind, id) else return
         self.entered.push(key)
         self.value(kind, value, "{path}->\{{id}@minecraft:{kind_name(kind)}\}")
         _ = self.entered.pop()
@@ -558,10 +840,8 @@ impl Checker {
         }
         var value = t.copy()
         if let Tag.Str(id) = t {
-            if let shared = self.data.copy() {
-                if let at = shared.value.places[kind].find(id.copy()) {
-                    value = shared.value.values[kind][at].copy()
-                }
+            if let there = self.held(kind, id) {
+                value = there
             }
         }
         self.depth += 1
@@ -571,30 +851,28 @@ impl Checker {
 
     // `Validatable.validateHolderSet(context, name, set, min)` of `t`, a holder set of the
     // registry `kind` at `path`: a `#` tag entered, `->{#tag@registry}`, unless it's been entered
-    // on the way here, which is `RecursiveTagReferenceProblem`, then each of its entries by its
-    // ID; each of a list, or the one alone, at its index; then fewer than `min`,
-    // `MinBoundsProblem`.
+    // on the way here, which is `RecursiveTagReferenceProblem`, both with the registry's key as
+    // `ResourceKey.toString` writes it, then each of its entries by its ID; each of a list, or the
+    // one alone, at its index; then fewer than `min`, `MinBoundsProblem`.
     fn holder_set(mut self, kind: usize, t: Tag, path: String, min: usize) {
+        let registry = "ResourceKey[minecraft:root / minecraft:{kind_name(kind)}]"
         var count: usize = 0
         match t {
             Tag.Str(s) => {
                 if s.starts_with("#") {
                     // Unknown with no loot data, so not too few.
                     count = min
-                    if let shared = self.data.copy() {
+                    if self.looks_up() {
                         let name = s[1..].copy()
-                        var members = List<String>()
-                        if let m = shared.value.tags[kind].find(name.copy()) {
-                            members = m.copy()
-                        }
+                        let members = self.members(kind, name)
                         count = members.len()
                         let key = entered_key(kind, "#{name}")
                         if self.entered.contains(key) {
-                            self.report(path, "#{name} of type minecraft:{kind_name(kind)} is recursively called", true)
+                            self.report(path, "#{name} of type {registry} is recursively called", true)
                         } else {
                             self.entered.push(key)
                             for i in 0..members.len() {
-                                self.element(kind, Tag.Str(members[i].copy()), "{path}->\{#{name}@minecraft:{kind_name(kind)}\}[{i}]")
+                                self.element(kind, Tag.Str(members[i].copy()), "{path}->\{#{name}@{registry}\}[{i}]")
                             }
                             _ = self.entered.pop()
                         }
@@ -649,8 +927,7 @@ impl Checker {
         let conditions = member(criterion, "conditions") ?? Tag.Compound(JavaHashMap<String, Tag>())
         for (field, set, list) in trigger_conditions(trigger) {
             let t = member(conditions, field) else continue
-            self.allowed = allowed_in(String(set))
-            self.entered.clear()
+            self.enter(String(set))
             if list {
                 // `validateHolder` of a list: each element's value where it is.
                 if let Tag.List(items) = t {
@@ -870,25 +1147,27 @@ impl Checker {
         }
     }
 
-    // `shared_provider`'s `conditional`: its condition, then each side, of `of`.
+    // `shared_provider`'s `conditional`: its condition, then each side it can come to, of `of`.
     fn provider_conditional(mut self, of: usize, p: Tag, path: String) {
-        if let test = member(p, "condition") {
-            self.condition(test, "{path}.condition")
-        }
-        for name in ["on_true", "on_false"] {
+        let always = self.always(p, "condition", path)
+        for (name, on) in [("on_true", true), ("on_false", false)] {
+            if always == some(not on) {
+                continue
+            }
             if let part = member(p, name) {
                 self.element(of, part, "{path}.{name}")
             }
         }
     }
 
-    // `shared_provider`'s `number_dispatcher`: each case's condition and value, then its default.
+    // `shared_provider`'s `number_dispatcher`: each case's condition and value, where the
+    // condition can pass, then its default.
     fn provider_dispatcher(mut self, of: usize, p: Tag, path: String) {
         match member(p, "cases") {
             some(Tag.List(cases)) => {
                 for i in 0..cases.len() {
-                    if let test = member(cases[i], "condition") {
-                        self.condition(test, "{path}.cases[{i}].condition")
+                    if self.always(cases[i], "condition", "{path}.cases[{i}]") == some(false) {
+                        continue
                     }
                     if let value = member(cases[i], "value") {
                         self.element(of, value, "{path}.cases[{i}].value")
@@ -947,10 +1226,11 @@ impl Checker {
         }
     }
 
-    // `LootPool.validate`: its condition, its modifier, each entry, its rolls and bonus rolls.
+    // `LootPool.validate`: its condition, and where that can pass, its modifier, each entry, its
+    // rolls and bonus rolls.
     fn pool(mut self, p: Tag, path: String) {
-        if let c = member(p, "condition") {
-            self.condition(c, "{path}.condition")
+        if self.always(p, "condition", path) == some(false) {
+            return
         }
         if let md = member(p, "modifier") {
             self.element(MODIFIER, md, "{path}.modifier")
@@ -970,19 +1250,20 @@ impl Checker {
         }
     }
 
-    // A pool entry's `validate`: `LootPoolEntryContainer`'s condition and modifier. A composite's
-    // children then, `Empty children list` where it has none, and an alternative but the last with
-    // no condition, `Unreachable entry!`, reported once, as the collector's set keeps one. Any
-    // other's modifier again, `UniformContainerBase.validate`, so what's wrong with it is reported
-    // twice; then a nested table's tables and a `slots` entry's slot source.
+    // A pool entry's `validate`: `LootPoolEntryContainer`'s condition, and its modifier where that
+    // can pass. A composite's children then, `Empty children list` where it has none, and an
+    // alternative but the last with no condition, `Unreachable entry!`, reported once, as the
+    // collector's set keeps one. Any other's modifier again, whatever its condition,
+    // `UniformContainerBase.validate`, so what's wrong with it is reported twice; then a nested
+    // table's tables and a `slots` entry's slot source.
     fn entry(mut self, e: Tag, path: String) {
         let kind = kind_of(e)
-        if let c = member(e, "condition") {
-            self.condition(c, "{path}.condition")
-        }
+        let passes = self.always(e, "condition", path) != some(false)
         let md = member(e, "modifier")
-        if let m = md.copy() {
-            self.element(MODIFIER, m, "{path}.modifier")
+        if passes {
+            if let m = md.copy() {
+                self.element(MODIFIER, m, "{path}.modifier")
+            }
         }
         if kind == "minecraft:alternatives" or kind == "minecraft:sequence" or kind == "minecraft:group" {
             let children = match member(e, "children") {
@@ -1024,7 +1305,7 @@ impl Checker {
 
     // An item modifier given whole: a list or a `#` tag of them, a `sequence` given inline,
     // `SequenceFunction.INLINE_CODEC`; or one by its kind, `LootItemConditionalFunction.validate`:
-    // the parameters it uses, its condition, then what it holds.
+    // its condition, and where that can pass, the parameters it uses, then what it holds.
     fn modifier(mut self, f: Tag, path: String) {
         match f {
             Tag.List(_) => {
@@ -1037,11 +1318,11 @@ impl Checker {
             },
             _ => {},
         }
+        if self.always(f, "condition", path) == some(false) {
+            return
+        }
         let kind = kind_of(f)
         self.uses(path, modifier_uses(f, kind))
-        if let c = member(f, "condition") {
-            self.condition(c, "{path}.condition")
-        }
         if kind == "minecraft:copy_custom_data" {
             if let source = member(f, "source") {
                 self.uses("{path}.source", nbt_provider_uses(source))
@@ -1129,6 +1410,10 @@ impl Checker {
             if let n = member(f, "amplifier") {
                 self.int_provider(n, "{path}.amplifier")
             }
+        } else if kind == "minecraft:set_random_dyes" {
+            if let n = member(f, "number_of_dyes") {
+                self.int_provider(n, "{path}.number_of_dyes")
+            }
         } else if kind == "minecraft:set_stew_effect" {
             match member(f, "effects") {
                 some(Tag.List(each)) => {
@@ -1175,6 +1460,84 @@ impl Checker {
             }
         }
     }
+}
+
+// The steps of a path the checker wrote, each as its `PathElement` writes it: `{id@registry}`,
+// `->{id@registry}`, `.name`, `.name[key]` or `[i]`, which is a step of its own after a tag and
+// after the name of a holder set, `validateHolderSet`'s.
+fn steps_of(path: String) -> List<String> {
+    var out = List<String>()
+    var i: usize = 0
+    while i < path.len() {
+        let start = i
+        if path[i..].starts_with("\{") or path[i..].starts_with("->\{") {
+            i = past(path, i, 125)
+        } else if path[i..].starts_with("[") {
+            i = past(path, i, 93)
+        } else {
+            i += 1
+            while i < path.len() and path.byte_at(i) != 46 and path.byte_at(i) != 91 and not path[i..].starts_with("->\{") {
+                i += 1
+            }
+            let name = path[start..i]
+            if path[i..].starts_with("[") and name != ".functions" and name != ".terms" and name != ".inputs" and name != ".value" {
+                i = past(path, i, 93)
+            }
+        }
+        out.push(path[start..i].copy())
+    }
+    return out
+}
+
+// Where `path` goes on after the first `end` from `at`, or its end.
+fn past(path: String, at: usize, end: u8) -> usize {
+    var i = at
+    while i < path.len() and path.byte_at(i) != end {
+        i += 1
+    }
+    return (i + 1).min(path.len())
+}
+
+// The parameters a condition of `kind` uses, `requiredContextParams` (26.4).
+fn condition_uses(c: Tag, kind: String) -> List<String> {
+    if kind == "minecraft:match_tool" {
+        return [String("tool")]
+    }
+    if kind == "minecraft:killed_by_player" {
+        return [String("last_damage_player")]
+    }
+    if kind == "minecraft:entity_properties" or kind == "minecraft:entity_scores" {
+        return [entity_param(target_of(c))]
+    }
+    if kind == "minecraft:damage_source_properties" {
+        return [String("origin"), String("damage_source")]
+    }
+    if kind == "minecraft:enchantment_active_check" {
+        return [String("enchantment_active")]
+    }
+    if kind == "minecraft:location_check" {
+        return [String("origin")]
+    }
+    if kind == "minecraft:environment_attribute_check" and positional(member(c, "attribute")) {
+        return [String("origin")]
+    }
+    if kind == "minecraft:match_block" {
+        // `BlockPredicate.willMatchBlockEntity`: by its NBT or by any component.
+        var out: List<String> = ["block_state"]
+        for field in ["nbt", "components", "predicates"] {
+            match member(c, field) {
+                none => {},
+                some(Tag.Compound(m)) => {
+                    if field == "nbt" or m.len() > 0 {
+                        out.push(String("block_entity"))
+                    }
+                },
+                some(_) => out.push(String("block_entity")),
+            }
+        }
+        return out
+    }
+    return List<String>()
 }
 
 // The parameters an item modifier of `kind` uses, `getReferencedContextParams`.

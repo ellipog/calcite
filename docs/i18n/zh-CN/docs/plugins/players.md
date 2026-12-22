@@ -162,6 +162,8 @@ pub fn tempban(ctx: GlobalCtx, who: Player, minutes: i32) -> Text ! Text {
 | --- | --- | --- |
 | `player_send_title(player, title, subtitle, fade_in, stay, fade_out)` | 依次发送显示时长（以刻为单位）、副标题和标题。各行是 NBT 文本组件。空字节使该行保持原样。 | 时长为负、各时长之和超过 2,147,483,647，或某一行不是文本组件时返回 `bad_argument`。 |
 | `player_clear_title(player, reset)` | 清除两行；`reset` 为 true 时，还会将时长恢复为客户端自己的值。 | `out_of_region`、`stale_handle`。 |
+| `player_set_time(player, mode, ticks)` | 向该玩家显示其专属的时间：1 将其固定在 `ticks`，2 使其比世界时间快 `ticks`，0 恢复为世界时间。持续到玩家离开、服务器重启或插件重新加载。 | 其他模式，或模式 1 中 `ticks` 小于 0 时返回 `bad_argument`。`out_of_region`、`stale_handle`。 |
+| `player_set_weather(player, weather)` | 向该玩家显示其专属的天气：0 晴天，1 下雨，2 雷暴，-1 为世界天气。持续时间相同。 | 其他值返回 `bad_argument`。`out_of_region`、`stale_handle`。 |
 | `player_food(player)` | 一个 `FoodStatus`：`food`（0 到 20）和 `saturation`（0 到 `food`），包含本次调用中此前所做的更改。 | `out_of_region`、`stale_handle`。 |
 | `player_set_food(player, food, saturation)` | 设置这两个值并通知客户端。消耗度保持不变。需要 `world_write`。 | 超出上述范围时返回 `bad_argument`。 |
 | `player_open_book(player, book)` | 在玩家的屏幕上打开一本成书，但不把书交给玩家。`book` 是一个 NBT 物品堆。客户端不会告知翻页或关闭书本，因此需要玩家确认时请使用[对话框](virtual-objects.md)。需要 `virtual`。 | 物品堆不是带有 `written_book_content` 的 `minecraft:written_book`，或超过 1 MiB 时返回 `bad_argument`。 |

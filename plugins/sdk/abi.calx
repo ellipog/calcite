@@ -21,7 +21,7 @@ const FRAME_DIRECTION_CLOSED: u64 = 2
 /// anything else and refuses another major version (D35).
 @export_c("calcite_v1_plugin_abi")
 fn plugin_abi() -> u32 {
-    return 0x10009
+    return 0x1000b
 }
 
 /// A native translator's state, owned by one claimed connection. The SDK calls the
@@ -933,6 +933,7 @@ extern "C" fn calcite_v1_block_set(ctx: u64, world: u64, pos_ptr: *const u8, pos
 /// or below the world, a state that isn't one or an unknown flag, `not_found` where its chunk isn't
 /// fully loaded, `budget_exceeded` past 32,768 blocks in one call, its services' included, and
 /// `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call.
+/// Where another plugin's box refuses the change (`world_guards_set`), the block stays as it is.
 pub fn block_set(ctx: u64, world: u64, pos: List<u8>, state: u32, flags: u32) -> i32 {
     return unsafe { calcite_v1_block_set(ctx, world, pos.as_ptr(), pos.len(), state, flags) }
 }
@@ -1302,7 +1303,7 @@ pub fn permission_check(ctx: u64, player: u64, node: String) -> i32 {
 extern "C" fn calcite_v1_data_read(ctx: u64, owner: u32, key: u64, lifetime: u32, name_ptr: *const u8, name_len: usize, out_ptr: *u8, out_cap: usize) -> i32
 
 /// Reads a stored record. The host owns the bytes, so they move with their owner across regions and
-/// survive reloads. An entity's records don't work yet: every entity key returns `stale_handle`.
+/// survive reloads.
 pub fn data_read(ctx: u64, owner: u32, key: u64, lifetime: u32, name: String, out: mut List<u8>) -> i32 {
     out.clear()
     if out.capacity() < 256 {
@@ -1391,9 +1392,10 @@ pub fn task_cancel(ctx: u64, task: u64) -> i32 {
 @import_module("calcite_v1", "message_send")
 extern "C" fn calcite_v1_message_send(ctx: u64, target: u32, key: u64, channel: u32, payload_ptr: *const u8, payload_len: usize, flags: u32) -> i32
 
-/// Sends a message to one of the plugin's own instances, delivered at the barrier. From a net call,
-/// it goes out once the call returns successfully, so a payload handler can hand work to the region
-/// holding its player.
+/// Sends a message to one of the plugin's own instances, delivered at the barrier. Success means
+/// the message was accepted, not that it arrived: its target can still go before then. From a net
+/// call, it goes out once the call returns successfully, so a payload handler can hand work to the
+/// region holding its player.
 pub fn message_send(ctx: u64, target: u32, key: u64, channel: u32, payload: List<u8>, flags: u32) -> i32 {
     return unsafe { calcite_v1_message_send(ctx, target, key, channel, payload.as_ptr(), payload.len(), flags) }
 }
@@ -3676,4 +3678,177 @@ extern "C" fn calcite_v1_player_set_visibility_profile(ctx: u64, player: u64, re
 /// minimum. Read back the next frame to confirm.
 pub fn player_set_visibility_profile(ctx: u64, player: u64, revision: i64, profile: u32, ticks: i32) -> i32 {
     return unsafe { calcite_v1_player_set_visibility_profile(ctx, player, revision, profile, ticks) }
+}
+
+/// The raw import of `world_changes_watch`.
+@import_module("calcite_v1", "world_changes_watch")
+extern "C" fn calcite_v1_world_changes_watch(ctx: u64, world: u64, kinds: u32) -> i32
+
+/// Sets what this plugin watches of a world's changes. While any plugin watches, the server keeps
+/// every change of a block, and where asked of what containers and other block entities hold and of
+/// what becomes of each dropped item, whatever made it, in the order it happened. It starts with
+/// the next tick, replaces what the plugin watched there before, goes on through a reload, and ends
+/// when the plugin unloads or is disabled. Read the changes with `world_changes_read`.
+pub fn world_changes_watch(ctx: u64, world: u64, kinds: u32) -> i32 {
+    return unsafe { calcite_v1_world_changes_watch(ctx, world, kinds) }
+}
+
+/// The raw import of `world_changes_read`.
+@import_module("calcite_v1", "world_changes_read")
+extern "C" fn calcite_v1_world_changes_read(ctx: u64, world: u64, from: i64, most: i32, out_ptr: *u8, out_cap: usize) -> i32
+
+/// Reads a page of the changes kept for a watched world, oldest first, without using them up for
+/// another plugin. Asking for changes from a number on says this plugin is done with those before
+/// it, which the server forgets once every plugin watching the world is. It keeps at most 262,144
+/// changes or 32 MiB of data and drops the oldest past that, which the page counts as missed.
+/// Returns `not_found` for a world this plugin doesn't watch yet and `wrong_phase` in a call that
+/// can't read the world.
+pub fn world_changes_read(ctx: u64, world: u64, from: i64, most: i32, out: mut List<u8>) -> i32 {
+    out.clear()
+    if out.capacity() < 256 {
+        out.reserve(256)
+    }
+    var n = unsafe { calcite_v1_world_changes_read(ctx, world, from, most, out.as_mut_ptr(), out.capacity()) }
+    if n > 0 and usize.wrap(n) > out.capacity() {
+        out.reserve(usize.wrap(n))
+        n = unsafe { calcite_v1_take_result(ctx, out.as_mut_ptr(), out.capacity()) }
+    }
+    return filled(mut out, n)
+}
+
+/// The raw import of `world_guards_set`.
+@import_module("calcite_v1", "world_guards_set")
+extern "C" fn calcite_v1_world_guards_set(ctx: u64, world: u64, boxes_ptr: *const u8, boxes_len: usize) -> i32
+
+/// Replaces the boxes of a world this plugin guards. The server refuses what a box denies by
+/// itself, without calling the plugin, on every thread that ticks the world, and goes on doing so
+/// if the plugin is disabled by a fault or its budget. The boxes hold from the next tick until
+/// they're replaced or the plugin unloads. A reload keeps them, and so does a restart: they're
+/// saved with the world and hold before its first tick. Those of a plugin that isn't there wait for
+/// it. Among a plugin's boxes the highest priority that says anything of a cause decides, and a
+/// refusal wins a tie; no plugin's box can allow what another's refuses. The causes a box may name
+/// are 2 what another plugin changes, 3 what a command changes, 4 TNT, 5 creepers, 6 fireballs, 7
+/// the wither, 8 other explosions, 9 fire spreading, 10 fire burning blocks away, 11 lava lighting
+/// fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17
+/// falling blocks, 18 dispensers, 20 mobs, 21 growth, by bone meal too, 22 grass, mushrooms and
+/// sculk spreading, 23 leaves, coral, grass and nylium dying, 24 snow and ice forming, 25 snow and
+/// ice melting, 26 farmland drying and 27 copper weathering. Four more aren't changes of a block:
+/// 32 a player hurting another where either is in the box, 33 mobs spawning by themselves or from a
+/// spawner, 34 a player being hurt at all, and 35 item frames, paintings, armor stands, vehicles
+/// and end crystals being hurt by a projectile, a mob or an explosion. The rest are what players
+/// do, which a box refuses all but its members: 36 breaking blocks, hanging entities, stands and
+/// vehicles, 37 placing or altering them, 38 using doors, buttons, levers, beds and workstations,
+/// 39 opening what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41
+/// hurting animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure
+/// plates and tripwires, 45 going into the box and 46 out of it, on foot, riding, through a portal
+/// or moved by another plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or
+/// chorus fruit from there or to there. So is 53, arriving in the box by a command's teleport,
+/// joining or respawning. Someone who would join or respawn there goes to the world's spawn, even
+/// if a box refuses that too. Members are spared 2 and 3 as well, and no plugin's box stops that
+/// plugin. The last are 50 a player hurt by a fall, 51 a player hurt by a mob, 52 monsters spawning
+/// where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these for
+/// members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than
+/// players, and changing their data and items. An explosion a box refuses also leaves the item
+/// frames, paintings, stands, vehicles and dropped items in it. Returns `bad_argument` for a
+/// malformed box or any other cause.
+pub fn world_guards_set(ctx: u64, world: u64, boxes: List<u8>) -> i32 {
+    return unsafe { calcite_v1_world_guards_set(ctx, world, boxes.as_ptr(), boxes.len()) }
+}
+
+/// The raw import of `world_edit`.
+@import_module("calcite_v1", "world_edit")
+extern "C" fn calcite_v1_world_edit(ctx: u64, world: u64, flags: u32, rate: i32, actor_most: i64, actor_least: i64, rows_ptr: *const u8, rows_len: usize, out: *i64) -> i32
+
+/// Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with
+/// the next tick, changes the blocks in the order given, at most `rate` in a tick, loads the chunks
+/// it needs as it reaches them, and goes on if the plugin unloads. Blocks it replaces drop nothing,
+/// whatever they hold. A block that isn't the expected one, or that another plugin's box refuses,
+/// is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with
+/// `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit
+/// still running when the server stops isn't finished later, and one whose undo rows find no more
+/// room stops there. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows
+/// held in the world, and `bad_argument` for malformed rows, an unknown block state or a height
+/// outside the world.
+pub fn world_edit(ctx: u64, world: u64, flags: u32, rate: i32, actor_most: i64, actor_least: i64, rows: List<u8>, out: mut i64) -> i32 {
+    var cell: [i64; 1] = [0]
+    let status = unsafe { calcite_v1_world_edit(ctx, world, flags, rate, actor_most, actor_least, rows.as_ptr(), rows.len(), cell.as_mut_ptr()) }
+    if status >= 0 {
+        out = cell[0]
+    }
+    return status
+}
+
+/// The raw import of `world_edit_read`.
+@import_module("calcite_v1", "world_edit_read")
+extern "C" fn calcite_v1_world_edit_read(ctx: u64, world: u64, edit: i64, from: i64, most: i32, out_ptr: *u8, out_cap: usize) -> i32
+
+/// How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the
+/// last block changed first, or for a `world_copy` what it copied. Give those rows to `world_edit`
+/// to undo it; each expects the block the edit left, so what changed since stays. An ended edit is
+/// kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's queued.
+pub fn world_edit_read(ctx: u64, world: u64, edit: i64, from: i64, most: i32, out: mut List<u8>) -> i32 {
+    out.clear()
+    if out.capacity() < 256 {
+        out.reserve(256)
+    }
+    var n = unsafe { calcite_v1_world_edit_read(ctx, world, edit, from, most, out.as_mut_ptr(), out.capacity()) }
+    if n > 0 and usize.wrap(n) > out.capacity() {
+        out.reserve(usize.wrap(n))
+        n = unsafe { calcite_v1_take_result(ctx, out.as_mut_ptr(), out.capacity()) }
+    }
+    return filled(mut out, n)
+}
+
+/// The raw import of `world_edit_end`.
+@import_module("calcite_v1", "world_edit_end")
+extern "C" fn calcite_v1_world_edit_end(ctx: u64, world: u64, edit: i64) -> i32
+
+/// Stops one of this plugin's edits where it is as the next tick starts, keeping the rows that undo
+/// what it did, or forgets one that has ended.
+pub fn world_edit_end(ctx: u64, world: u64, edit: i64) -> i32 {
+    return unsafe { calcite_v1_world_edit_end(ctx, world, edit) }
+}
+
+/// The raw import of `world_copy`.
+@import_module("calcite_v1", "world_copy")
+extern "C" fn calcite_v1_world_copy(ctx: u64, world: u64, box_ptr: *const u8, box_len: usize, kinds: u32, rate: i32, out: *i64) -> i32
+
+/// Queues a copy of a box anywhere in a world into rows `world_edit` takes. It starts with the next
+/// tick, reads at most `rate` blocks in a tick and loads the chunks it needs as it reaches them,
+/// one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the
+/// first copied first, and forget it with `world_edit_end`. What changes behind it while it runs
+/// isn't in it. Add the same offset to every row's place to paste them elsewhere. A copy that would
+/// hold more than 64 MiB with this plugin's edits stops there. Returns `budget_exceeded` for more
+/// than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round
+/// or outside the world.
+pub fn world_copy(ctx: u64, world: u64, box: List<u8>, kinds: u32, rate: i32, out: mut i64) -> i32 {
+    var cell: [i64; 1] = [0]
+    let status = unsafe { calcite_v1_world_copy(ctx, world, box.as_ptr(), box.len(), kinds, rate, cell.as_mut_ptr()) }
+    if status >= 0 {
+        out = cell[0]
+    }
+    return status
+}
+
+/// The raw import of `player_set_time`.
+@import_module("calcite_v1", "player_set_time")
+extern "C" fn calcite_v1_player_set_time(ctx: u64, player: u64, mode: i32, ticks: i32) -> i32
+
+/// Shows one player their own time of day, on the default clock of whichever world they're in,
+/// after a successful call. Nothing changes for the server or anyone else. It lasts until it's set
+/// again, they leave, the server restarts or the plugin stops or reloads. Where two plugins set it,
+/// the last one counts.
+pub fn player_set_time(ctx: u64, player: u64, mode: i32, ticks: i32) -> i32 {
+    return unsafe { calcite_v1_player_set_time(ctx, player, mode, ticks) }
+}
+
+/// The raw import of `player_set_weather`.
+@import_module("calcite_v1", "player_set_weather")
+extern "C" fn calcite_v1_player_set_weather(ctx: u64, player: u64, weather: i32) -> i32
+
+/// Shows one player their own weather, in worlds that have weather, after a successful call.
+/// Nothing changes for the server or anyone else, and lightning still strikes where it does. It
+/// lasts as long as `player_set_time` does.
+pub fn player_set_weather(ctx: u64, player: u64, weather: i32) -> i32 {
+    return unsafe { calcite_v1_player_set_weather(ctx, player, weather) }
 }

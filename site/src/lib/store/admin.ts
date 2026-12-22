@@ -9,12 +9,13 @@ import { isDay, optionalTitle, type Shelf, type StoreEvent, type Translations } 
 import { httpsUrl } from './safe';
 
 export type Account = { provider: 'github'; account_id: string };
-export type Named = Account & { login?: string };
+export type Named = Account & { login?: string; verified?: boolean };
 
 export interface Session {
 	account: Account;
 	form_token: string;
 	admin: boolean;
+	verified?: boolean;
 	expires: number;
 }
 
@@ -184,6 +185,10 @@ export interface PendingMedia {
 	sha256: string;
 	kind: 'icon' | 'gallery' | 'trailer';
 	alt: string;
+	width: number;
+	height: number;
+	/** How wide it is in pixels of its own when it's pixel art. */
+	pixels?: number | null;
 	url: string | null;
 }
 
