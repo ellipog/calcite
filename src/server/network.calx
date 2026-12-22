@@ -304,7 +304,7 @@ import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialCo
 import world.block_entity_updates.{be_after_pre_remove}
 import world.block_rules.{BlockRuleCalls, BlockRules, RuleAction, RuleAsk, RuleCall, RuleSkips}
 import worldgen.signals.{best_neighbour_signal, direct_signal, signal, strongly_powered, vanilla_strong_of, vanilla_weak_of}
-import world.currents.{InFluids, apply_impulses, current_impulse, fluids_seen_in, normalize}
+import world.currents.{InFluids, InOwn, apply_impulses, current_impulse, fluids_seen_in, in_own, normalize, own_impulse}
 import world.flowing.{FLUID_ROUTED, FLUID_VANILLA, FluidCell, FluidDecision, FluidRules, Liquid, VanillaFluidRules}
 import world.damage.{damage_tag_names, Aim, BYPASSES_COOLDOWN, BYPASSES_INVULNERABILITY, DAMAGES_HELMET, Damage, DamageTypes, IS_FALL, IS_FIRE, IS_FREEZING, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, ShotAim, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
@@ -3832,6 +3832,8 @@ struct Player {
     eye_in_water: bool = false
     in_swimmable: bool = false
     eye_in_swimmable: bool = false
+    // How deep they are in the plugins' fluids (CAL-2676).
+    in_own: InOwn = InOwn()
     digging: Digging = Digging()
     ack: i32 = -1
     // The blocks, by level, whose block entities are sent again just after that ack, where a
@@ -37844,6 +37846,7 @@ impl Network {
         let configuration = try self.configuration.with_registry_reload(registries.value, custom)
         var format = try ChunkFormat.new(registries.value)
         format.states = custom.value.states_codec(format.states)
+        format.fluids = custom.value.fluid_names(format.fluids)
         let table = custom.value.states_table(try block_states(registries.value), format.states)
         let items = Shared(codecs_of(registries.copy(), self.lang))
         let terrain = Shared(TerrainRegistries { vanilla: registries.copy(), items: items.copy(), states: Shared(format.states.copy()), custom: custom.copy() })
@@ -95666,7 +95669,7 @@ impl Network {
     // to show, as `addParticle` on the server shows nothing.
     fn sprint_particle(mut self, con: mut Connection) {
         let sprinting = i32(con.player.entity_data.byte(SHARED_FLAGS)) & SPRINTING_FLAG != 0
-        let lava = con.player.based and con.player.lava > 0.0
+        let lava = (con.player.based and con.player.lava > 0.0) or con.player.in_own.depth > 0.0
         let crouching = con.player.entity_data.number(POSE_ID) == CROUCHING
         if not sprinting or con.player.in_water or con.player.mode == GameType.Spectator or crouching or lava or not player_alive(con) {
             return
@@ -95749,7 +95752,7 @@ impl Network {
         if not self.levels[d].has_env() {
             return
         }
-        if con.player.on_ground and con.player.vx == 0.0 and con.player.vz == 0.0 and con.player.vy <= 0.0 and con.player.vy > -1.0 and not con.player.no_physics and not con.player.shift and con.player.vehicle == none and not con.player.abilities.flying and not con.player.in_water and not (con.player.based and con.player.lava > 0.0) and con.player.mode != GameType.Spectator and not con.player.removed and con.player.effects.list.is_empty() and con.player.fire <= 0 and not self.levels[d].place.raining and not self.levels[d].debug_views.server_on(DEBUG_ENTITY_BLOCK_INTERSECTIONS) and not self.has_boat_colliders(d) {
+        if con.player.on_ground and con.player.vx == 0.0 and con.player.vz == 0.0 and con.player.vy <= 0.0 and con.player.vy > -1.0 and not con.player.no_physics and not con.player.shift and con.player.vehicle == none and not con.player.abilities.flying and not con.player.in_water and con.player.in_own.depth == 0.0 and not (con.player.based and con.player.lava > 0.0) and con.player.mode != GameType.Spectator and not con.player.removed and con.player.effects.list.is_empty() and con.player.fire <= 0 and not self.levels[d].place.raining and not self.levels[d].debug_views.server_on(DEBUG_ENTITY_BLOCK_INTERSECTIONS) and not self.has_boat_colliders(d) {
             let sf = i32(con.player.entity_data.byte(SHARED_FLAGS))
             if (sf & (FALL_FLYING_FLAG | SWIMMING_FLAG)) == 0 and not con.player.entity_data.flag(NO_GRAVITY) and con.player.entity_data.number(TICKS_FROZEN) <= 0 {
                 let (pw, ph) = scaled_pose_size(con.player.entity_data.number(POSE_ID), con.player.scale)
@@ -95858,7 +95861,7 @@ impl Network {
     // `can_glide`, and aren't in water or lava, `isInLiquid`, they glide, `startFallFlying`, their
     // shared flags' eighth. Whether they did.
     fn try_start_gliding(mut self, con: mut Connection) -> bool {
-        let lava = con.player.based and con.player.lava > 0.0
+        let lava = (con.player.based and con.player.lava > 0.0) or con.player.in_own.depth > 0.0
         if gliding(con) or not self.can_glide(con) or con.player.in_water or lava {
             return false
         }
@@ -98021,7 +98024,7 @@ impl Network {
                 let at_eyes = self.levels[d].collision_state(i32.saturate(x.floor()), i32.saturate((y + f64(eyes)).floor()), i32.saturate(z.floor())) ?? 0
                 in_bubble = f.block(at_eyes) == t.bubble_column
             }
-            if con.player.eye_in_water and not in_bubble {
+            if (con.player.eye_in_water and not in_bubble) or (con.player.in_own.water_eyes and not con.player.eye_in_water) {
                 let tag_breathes = match lf.can_breathe_under_water {
                     some(list) => list.contains(lf.player_kind),
                     none => false,
@@ -139266,7 +139269,7 @@ impl Network {
     // (CAL-286) or spinning by riptide, `isAutoSpinAttack` (CAL-1122), `glides`, their impulse
     // forgotten where its grace is over.
     fn impulse_moved(self, con: mut Connection, ground: bool, glides: bool) {
-        let lava = con.player.based and con.player.lava > 0.0
+        let lava = (con.player.based and con.player.lava > 0.0) or con.player.in_own.depth > 0.0
         var reset = ground or (con.player.vy < f64(1.0e-5f32) and (con.player.in_water or lava))
         if not reset {
             if let lf = self.living_facts {
@@ -139899,7 +139902,7 @@ impl Network {
             self.moved_from(mut con, was)
             return
         }
-        if dy == 0.0 and con.player.on_ground and ground and not con.player.no_physics and not con.player.shift and con.player.vehicle == none and not con.player.abilities.flying and not con.player.in_water and con.player.fall == 0.0 and con.player.mode != GameType.Spectator and not con.player.removed and con.player.effects.list.is_empty() and not self.has_boat_colliders(d) {
+        if dy == 0.0 and con.player.on_ground and ground and not con.player.no_physics and not con.player.shift and con.player.vehicle == none and not con.player.abilities.flying and not con.player.in_water and con.player.in_own.depth == 0.0 and con.player.fall == 0.0 and con.player.mode != GameType.Spectator and not con.player.removed and con.player.effects.list.is_empty() and not self.has_boat_colliders(d) {
             let sf = i32(con.player.entity_data.byte(SHARED_FLAGS))
             if (sf & (FALL_FLYING_FLAG | SWIMMING_FLAG)) == 0 {
                 let (pw, ph) = scaled_pose_size(con.player.entity_data.number(POSE_ID), con.player.scale)
@@ -140827,6 +140830,7 @@ impl Network {
         con.player.eye_in_water = r.water_eyes
         con.player.in_swimmable = r.swimmable
         con.player.eye_in_swimmable = r.swimmable_eyes
+        con.player.in_own = in_own(f, r.others)
         let wet = r.water > 0.0
         if wet {
             self.reset_fall(mut con)
@@ -140862,7 +140866,13 @@ impl Network {
             iy = iy + ly
             iz = iz + lz
         }
-        if wet or r.lava > 0.0 {
+        if not r.others.is_empty() {
+            let (ox, oy, oz) = own_impulse(r.others, true)
+            ix = ix + ox
+            iy = iy + oy
+            iz = iz + oz
+        }
+        if wet or r.lava > 0.0 or con.player.in_own.depth > 0.0 {
             let (x, y, z) = apply_impulses(ix, iy, iz, con.player.vx, con.player.vy, con.player.vz)
             con.player.vx = x
             con.player.vy = y
@@ -140889,8 +140899,9 @@ impl Network {
         }
         if con.player.in_water {
             con.player.fall = 0.0
-        } else if con.player.lava > 0.0 {
-            con.player.fall = con.player.fall * 0.5
+        } else {
+            let left = if con.player.lava > 0.0 { con.player.in_own.fall_left.min(0.5) } else { con.player.in_own.fall_left }
+            if left != 1.0 { con.player.fall = con.player.fall * left }
         }
         // `ServerPlayer.checkFallDamage`: landing after a smash that's to throw up its dust, the
         // block's particles a block above its middle, 50 for each block of their fall, 200 at
@@ -144475,7 +144486,7 @@ impl Network {
             self.use_swung = true
             return
         }
-        if item == "minecraft:bucket" or item == "minecraft:water_bucket" or item == "minecraft:lava_bucket" or item == "minecraft:sulfur_cube_bucket" or fish_bucketed(item.copy()) != none {
+        if item == "minecraft:bucket" or item == "minecraft:water_bucket" or item == "minecraft:lava_bucket" or item == "minecraft:sulfur_cube_bucket" or fish_bucketed(item.copy()) != none or self.own_bucket(con.player.dim, item) != none {
             self.use_bucket(mut con, hand, held, item)
             return
         }
@@ -146267,6 +146278,13 @@ impl Network {
         }
     }
 
+    // The plugin's fluid that the item `item`'s a bucket of, in the level `d` (CAL-2676).
+    fn own_bucket(self, d: usize, item: String) -> u32? {
+        if item.starts_with("minecraft:") { return none }
+        let shared = self.levels[d].shared_env() else return none
+        return shared.value.facts.own_bucket_fluid(item)
+    }
+
     // `BucketItem.use` of the bucket `held`, the item `item`, in the player's hand `hand`
     // (CAL-214): what they look at, `getPlayerPOVHitResult`, fluid sources met for an empty one,
     // `Fluid.SOURCE_ONLY`, else none, as `use_ender_eye` looks; a miss does nothing. Where they
@@ -146284,7 +146302,7 @@ impl Network {
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
         let empty = item == "minecraft:bucket"
-        let lava = item == "minecraft:lava_bucket"
+        let fluid = if item == "minecraft:lava_bucket" { LAVA_FLUID } else { self.own_bucket(d, item) ?? WATER_FLUID }
         let fish = fish_bucketed(item.copy())
         let eyes = scaled_eye_height(con.player.entity_data.number(POSE_ID), con.player.scale)
         let from = (con.player.x, con.player.y + eyes, con.player.z)
@@ -146327,10 +146345,10 @@ impl Network {
             return
         }
         if not empty {
-            let into = not lava and f.liquid_container(f.block(clicked))
+            let into = fluid == WATER_FLUID and f.liquid_container(f.block(clicked))
             let (px, py, pz) = if into { (x, y, z) } else { (x + step_x(hit.face), y + step_y(hit.face), z + step_z(hit.face)) }
             let lent_maps = self.maps_acquire(d)
-            let poured = match empty_contents(shared.value, mut self.levels[d], lava, con.player.entity_id, con.player.shift, creative, px, py, pz, some((x, y, z, hit.face))) {
+            let poured = match empty_contents(shared.value, mut self.levels[d], fluid, con.player.entity_id, con.player.shift, creative, px, py, pz, some((x, y, z, hit.face))) {
                 ok(done) => done,
                 err(thrown) => {
                     self.levels[d].unimplemented(thrown.message)
@@ -146345,8 +146363,7 @@ impl Network {
                     // `playEmptySound`, by all but them from the block's middle: a fish bucket's
                     // its own among the neutral sounds, `MobBucketItem.playEmptySound`, a tadpole's its
                     // own (CAL-207).
-                    let content_state = if lava { f.ids.lava_state } else { f.ids.water_state }
-                    let (sound, source) = if fish == some("minecraft:tadpole") { ("item.bucket.empty_tadpole", NEUTRAL_SOURCE) } else if fish == some("minecraft:axolotl") { ("item.bucket.empty_axolotl", NEUTRAL_SOURCE) } else if fish != none { ("item.bucket.empty_fish", NEUTRAL_SOURCE) } else if f.fluid_in(content_state, "minecraft:lava") { ("item.bucket.empty_lava", BLOCKS_SOURCE) } else { ("item.bucket.empty", BLOCKS_SOURCE) }
+                    let (sound, source) = if fish == some("minecraft:tadpole") { ("item.bucket.empty_tadpole", NEUTRAL_SOURCE) } else if fish == some("minecraft:axolotl") { ("item.bucket.empty_axolotl", NEUTRAL_SOURCE) } else if fish != none { ("item.bucket.empty_fish", NEUTRAL_SOURCE) } else if f.fluid_type_in(fluid, String("minecraft:lava")) { ("item.bucket.empty_lava", BLOCKS_SOURCE) } else { ("item.bucket.empty", BLOCKS_SOURCE) }
                     self.levels[d].play_sound_except(String(sound), f64(sx) + 0.5, f64(sy) + 0.5, f64(sz) + 0.5, source, 1.0f32, 1.0f32, con.player.entity_id)
                     // Then `FLUID_PLACE` there, made by them, but for a fish bucket's own sound,
                     // which makes none (CAL-275).
@@ -157673,6 +157690,7 @@ fn fill_body_of(con: Connection, l: mut Living, lf: LivingFacts, portal: bool) {
     l.body.in_water = con.player.in_water
     l.body.water = con.player.water
     l.body.lava = con.player.lava
+    l.body.in_own = con.player.in_own
     l.body.first_tick = not con.player.based
     l.body.tick_count = con.player.own_ticks
     l.body.fire = con.player.fire

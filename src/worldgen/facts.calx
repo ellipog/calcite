@@ -625,6 +625,12 @@ struct Tables {
     // What's gone as it hits a state, and which way a fluid over one doesn't flow (CAL-2676).
     absorbs: Map<u32, List<String>> = Map<u32, List<String>>()
     no_flow: Map<u32, NoFlow> = Map<u32, NoFlow>()
+    // The plugins' fluids, from the first ID after vanilla's, with a bit of each fluid that's a
+    // liquid to what's in it, is one as water is, and turns lava to something (CAL-2676).
+    own_fluids: List<OwnFluid> = List<OwnFluid>()
+    own_liquids: u32 = 0
+    own_waters: u32 = 0
+    lava_turners: u32 = 0
     // The custom rails that do only what every rail does.
     plain_rails: Set<u32> = Set<u32>()
     // What the custom blocks that weather or wax as copper does say of it, by block (CAL-2676).
@@ -1252,6 +1258,29 @@ pub struct CopperFacts {
 pub enum NoFlow {
     Axis(bool)
     As(i32, i32, i32)
+}
+
+/// A plugin's fluid as the world has it, `FlowingFluid`'s and `Fluid.Properties`' own (CAL-2676).
+pub struct OwnFluid {
+    /// The state of its block at each level, 0 for a source, 1 to 7 less and less, 8 for falling;
+    /// empty for a fluid with no block, or one whose block has no such levels, which doesn't flow.
+    pub states: List<u32> = List<u32>()
+    /// How much less of it there is a block on, how far it looks for a way down, its tick delay,
+    /// and whether two sources make a third.
+    pub drop_off: i32 = 1
+    pub slope: i32 = 4
+    pub delay: i32 = 5
+    pub converts: bool = true
+    /// Its bucket's item.
+    pub bucket: String? = none
+    /// What it turns a source of lava and flowing lava beside it to.
+    pub turns_lava: (u32, u32)? = none
+    /// Whether what's in it swims, jumps, is pushed and falls slower, and whether it does as in
+    /// water, not lava.
+    pub liquid: bool = false
+    pub like_water: bool = false
+    /// The share of a fall that's left after each move in it.
+    pub fall_left: f64 = 1.0
 }
 
 /// One of a custom block's states: the vanilla state whose flags, facts, fluid, occlusion and
@@ -2303,6 +2332,26 @@ impl Facts {
         return out
     }
 
+    /// These facts with the plugins' fluids `fluids`, in the order of their IDs from the first
+    /// after vanilla's. These where there are none.
+    pub fn with_fluids(self, fluids: own List<OwnFluid>) -> Facts {
+        if fluids.is_empty() { return self.copy() }
+        var t = self.t.value.copy()
+        t.own_liquids = 0
+        t.own_waters = 0
+        t.lava_turners = 0
+        for i in 0..fluids.len().min(29) {
+            let bit = 1u32 << (LAVA_FLUID + 1 + u32.wrap(i))
+            if fluids[i].liquid { t.own_liquids |= bit }
+            if fluids[i].liquid and fluids[i].like_water { t.own_waters |= bit }
+            if fluids[i].turns_lava != none { t.lava_turners |= bit }
+        }
+        t.own_fluids = fluids
+        var out = self.copy()
+        out.t = Shared(t)
+        return out
+    }
+
     /// These facts with plugins' custom blocks after vanilla's (CAL-1565), `codec` these facts'
     /// codec with the same blocks added by `StateCodec.with_blocks` and `table` the heightmaps'
     /// view with their states, `BlockStates.with_states`. Each block and state gets a row in every
@@ -2944,7 +2993,84 @@ impl Facts {
                 err(_) => state,
             }
         }
-        return if self.is_lava(state) { self.ids.lava_state } else { self.ids.water_state }
+        let fluid = self.fluid(state)
+        if fluid > LAVA_FLUID {
+            let level = if self.is_source(state) { 0 } else if self.fluid_falling(state) { 8 } else { 8 - self.fluid_amount(state) }
+            return self.own_fluid_state(fluid, level) ?? self.ids.air_state
+        }
+        return if fluid == LAVA_FLUID { self.ids.lava_state } else { self.ids.water_state }
+    }
+
+    /// The block of the plugin's fluid `fluid` at `level`, 0 for a source, 8 for falling, none
+    /// where it has none.
+    pub fn own_fluid_state(self, fluid: u32, level: i32) -> u32? {
+        let i = usize(fluid - LAVA_FLUID - 1)
+        if i >= self.t.value.own_fluids.len() { return none }
+        let at = usize.wrap(level)
+        if at >= self.t.value.own_fluids[i].states.len() { return none }
+        return some(self.t.value.own_fluids[i].states[at])
+    }
+
+    /// Whether the plugin's fluid `fluid` flows, having a block to: how much less of it there is a
+    /// block on, how far it looks for a way down, its tick delay, and whether two sources make a
+    /// third.
+    pub fn own_flow(self, fluid: u32) -> (i32, i32, i32, bool)? {
+        let i = usize(fluid - LAVA_FLUID - 1)
+        if i >= self.t.value.own_fluids.len() or self.t.value.own_fluids[i].states.is_empty() { return none }
+        return some((self.t.value.own_fluids[i].drop_off, self.t.value.own_fluids[i].slope, self.t.value.own_fluids[i].delay, self.t.value.own_fluids[i].converts))
+    }
+
+    /// The tick delay of the plugin's fluid `fluid`.
+    pub fn own_fluid_delay(self, fluid: u32) -> i32 {
+        let i = usize(fluid - LAVA_FLUID - 1)
+        if i >= self.t.value.own_fluids.len() { return 5 }
+        return self.t.value.own_fluids[i].delay
+    }
+
+    /// What the plugin's fluid `fluid` turns lava to, a source and what flows.
+    pub fn own_fluid_turns_lava(self, fluid: u32) -> (u32, u32)? {
+        let i = usize(fluid - LAVA_FLUID - 1)
+        if i >= self.t.value.own_fluids.len() { return none }
+        return self.t.value.own_fluids[i].turns_lava
+    }
+
+    /// The share of a fall that's left after each move in the plugin's fluid `fluid`.
+    pub fn own_fluid_fall(self, fluid: u32) -> f64 {
+        let i = usize(fluid - LAVA_FLUID - 1)
+        if i >= self.t.value.own_fluids.len() { return 1.0 }
+        return self.t.value.own_fluids[i].fall_left
+    }
+
+    /// The bucket of the plugin's fluid `fluid`, where it has one.
+    pub fn own_fluid_bucket(self, fluid: u32) -> String? {
+        let i = usize(fluid - LAVA_FLUID - 1)
+        if i >= self.t.value.own_fluids.len() { return none }
+        return self.t.value.own_fluids[i].bucket.copy()
+    }
+
+    /// The plugin's fluid whose bucket is `item`, where its source has a block to put down.
+    pub fn own_bucket_fluid(self, item: String) -> u32? {
+        for i in 0..self.t.value.own_fluids.len() {
+            if let bucket = self.t.value.own_fluids[i].bucket {
+                if bucket == item and not self.t.value.own_fluids[i].states.is_empty() { return some(LAVA_FLUID + 1 + u32.wrap(i)) }
+            }
+        }
+        return none
+    }
+
+    /// The plugins' fluids that are liquids to what's in them, a bit each by ID: 0 with none.
+    pub fn own_liquids(self) -> u32 {
+        return self.t.value.own_liquids
+    }
+
+    /// Those of them in which it's as in water.
+    pub fn own_waters(self) -> u32 {
+        return self.t.value.own_waters
+    }
+
+    /// The plugins' fluids that turn lava to something, a bit each by ID.
+    pub fn lava_turners(self) -> u32 {
+        return self.t.value.lava_turners
     }
 
     /// The point of interest type the state is, by its ID, or -1: `PoiTypes.forState`.

@@ -37,6 +37,7 @@ import protocol.wire.{MAX_STRING, Writer}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.components.{bind_item_views}
 import registry.item_views.{CUSTOM_DATA, MARKER, has_marker}
+import registry.names.{Names}
 import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import resources.identifier.{Identifier}
 import world.attributes.{attribute_id, attribute_id_str}
@@ -49,7 +50,7 @@ import world.entity_facts.{entity_template as vanilla_entity_template}
 import world.state_shapes.{StateRow}
 import world.pos.{BlockPos}
 import world.states.{ExtraBlock, StateCodec, counts_past_i32}
-import worldgen.facts.{ExtraBlockFacts, ExtraStateFacts, Facts, IGNORE_ENTITY, IMMOVEABLE, NoFlow, POPPED, PUSH_ONLY, PUSH_PULL, extra_state_flags}
+import worldgen.facts.{ExtraBlockFacts, ExtraStateFacts, Facts, IGNORE_ENTITY, IMMOVEABLE, LAVA_FLUID, NoFlow, OwnFluid, POPPED, PUSH_ONLY, PUSH_PULL, extra_state_flags}
 
 /// How many registries `calcite_v1`'s `Registry` enum has.
 pub const REGISTRY_COUNT: u32 = 25
@@ -241,16 +242,28 @@ pub struct DataSlot {
     pub default: Tag
 }
 
-/// A custom fluid: `block`, its fluid block; `bucket`, its bucket item; `tick_rate`; `spread`,
-/// how far it flows on flat ground; `source_conversion`, whether two sources make a third; and
-/// `falling`, whether it has falling states.
+/// A custom fluid: `block`, its fluid block, whose `level` is how much of it there is, 0 for a
+/// source, 1 to 7 less and less and 8 for falling; `bucket`, its bucket item; `tick_rate`;
+/// `spread`, how far it flows on flat ground, and `slope_distance`, how far it looks for a way
+/// down; `source_conversion`, whether two sources make a third; `turns_lava`, the block states a
+/// source of lava and flowing lava beside it become; `physics`, `none` where what's in it moves as
+/// in air, else `water` or `lava`; and `fall_distance`, the share of a fall that's left after each
+/// move in it, 0 in one like water and a half in one like lava where it's not given.
 pub struct FluidDef {
     pub block: String? = none
     pub bucket: String? = none
     pub tick_rate: i32 = 5
-    pub spread: i32 = 4
+    pub spread: i32 = 7
+    pub slope_distance: i32 = 4
     pub source_conversion: bool = true
+    pub turns_lava: List<String> = List<String>()
+    pub physics: String? = none
+    pub fall_distance: f32? = none
 }
+
+/// The most custom fluids there can be: a block state keeps which fluid it has in 3 bits, with
+/// vanilla's.
+pub const MAX_FLUIDS: usize = 5
 
 /// A custom menu type, which `open_screen` opens: `slots`, how many it has, and `screen`, the
 /// vanilla menu type a client without the mod is shown, if any.
@@ -1208,6 +1221,9 @@ impl PluginRegistries {
                 return self.failed(STATUS_BAD_ARGUMENT, "{key} has no base, the vanilla item a vanilla client is shown in its place, which only a plugin with modded_clients can leave out")
             }
         }
+        if registry == REGISTRY_FLUID and self.entries[usize(registry)].len() >= MAX_FLUIDS {
+            return self.failed(STATUS_BAD_ARGUMENT, "there's room for {MAX_FLUIDS} custom fluids, all plugins' together, and {key} is one more")
+        }
         // Entry is 472 bytes on 64-bit Calx. Allow four slots (initial capacity,
         // then doubling), the name index and both copies of the qualified key.
         let retained = 2560 + 2 * text_bytes(key) + tag_bytes(tag) + typed_bytes(def)
@@ -1485,6 +1501,13 @@ impl PluginRegistries {
         return codec.with_blocks(self.extra_blocks())
     }
 
+    /// `names`, the fluids', with the custom ones after vanilla's, which every saved fluid tick is
+    /// read and written with.
+    pub fn fluid_names(self, names: Names) -> Names {
+        if self.custom_count(REGISTRY_FLUID) == 0 { return names.copy() }
+        return names.with_more(self.entries[usize(REGISTRY_FLUID)].map(|e| e.name.copy()))
+    }
+
     /// Vanilla rows for the natural spawning tables, in custom state order.
     pub fn spawn_templates(self, codec: StateCodec) -> List<u32> {
         var templates = List<u32>()
@@ -1541,7 +1564,39 @@ impl PluginRegistries {
             }
             extra.push(ExtraBlockFacts { template: block, block_entity: b.block_entity.copy(), states: states, hardness: b.hardness, resistance: b.resistance, sound: b.sound.copy(), callbacks: b.callbacks, push: b.push, analog: b.analog, loot_table: b.loot_table.copy(), waterlogged: waterlogged, bounce: b.bounce, tool: b.tool, weathers: b.weathers.copy(), age: b.age, waxed: b.waxed.copy(), plain_rail: b.plain_rail, ignite: b.ignite, burn: b.burn })
         }
-        return facts.with_blocks(codec.copy(), table.copy(), extra)
+        let all = facts.with_blocks(codec.copy(), table.copy(), extra)
+        return all.with_fluids(self.own_fluids(all))
+    }
+
+    // The custom fluids as `facts`, with the custom blocks, have them, in the order of their IDs.
+    fn own_fluids(self, facts: Facts) -> List<OwnFluid> {
+        var out = List<OwnFluid>()
+        for e in self.entries[usize(REGISTRY_FLUID)] {
+            let Def.Fluid(fl) = e.def else continue
+            // `getDropOff` 1 is 7 blocks on flat ground, 2 is 3, 3 is 2, and 4 or more 1.
+            var fluid = OwnFluid { drop_off: (8 + fl.spread) / (fl.spread + 1), slope: fl.slope_distance, delay: fl.tick_rate, converts: fl.source_conversion, bucket: fl.bucket.copy() }
+            if let name = fl.block {
+                if let state = named_state(facts, name) {
+                    for level in 0..=8 {
+                        let ok(at) = facts.with_int(state, String("level"), level) else break
+                        fluid.states.push(at)
+                    }
+                    if fluid.states.len() != 9 { fluid.states.clear() }
+                }
+            }
+            if fl.turns_lava.len() == 2 {
+                if let source = named_state(facts, fl.turns_lava[0]) {
+                    if let flowing = named_state(facts, fl.turns_lava[1]) { fluid.turns_lava = some((source, flowing)) }
+                }
+            }
+            if let physics = fl.physics {
+                fluid.liquid = physics != "none"
+                fluid.like_water = physics == "water"
+            }
+            fluid.fall_left = f64(fl.fall_distance ?? if fluid.like_water { 0.0f32 } else if fluid.liquid { 0.5f32 } else { 1.0f32 })
+            out.push(fluid)
+        }
+        return out
     }
 
     // A state's own fluid as `Facts` packs one, `state_fluids`' bits, or none for its template's.
@@ -1552,11 +1607,10 @@ impl PluginRegistries {
             "minecraft:empty" => 0u32,
             "minecraft:water" => 1,
             "minecraft:lava" => 2,
-            _ => self.by_name[usize(REGISTRY_FLUID)].get(name) ?? u32.MAX,
+            _ => if let mine = self.by_name[usize(REGISTRY_FLUID)].get(name) { LAVA_FLUID + 1 + mine } else { 0 },
         }
-        if id == 0 or (id == u32.MAX) { return some(0) }
-        let raw = if name.starts_with("minecraft:") { id } else { self.bases[usize(REGISTRY_FLUID)] + id }
-        if raw > 7 { return some(0) }
+        if id == 0 or id > 7 { return some(0) }
+        let raw = id
         let (amount, source) = if s.fluid_level == 0 { (8, 128u32) } else if s.fluid_level < 8 { (8 - s.fluid_level, 0u32) } else { (8, 0u32) }
         return some(u8.wrap(source | (raw << 4) | u32.wrap(amount)))
     }
@@ -1940,7 +1994,11 @@ fn typed_bytes(def: Def) -> usize {
             }
             return bytes
         },
-        Def.Fluid(f) => return optional_bytes(f.block) + optional_bytes(f.bucket),
+        Def.Fluid(f) => {
+            var bytes = optional_bytes(f.block) + optional_bytes(f.bucket) + optional_bytes(f.physics)
+            for state in f.turns_lava { bytes += 24 + text_bytes(state) }
+            return bytes
+        },
         Def.Menu(m) => return optional_bytes(m.screen),
         Def.Particle(p) => return codec_bytes(p.codec),
         Def.Sound(_) => return 0,
@@ -2138,6 +2196,32 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         f.source_conversion = try bool_or(m, "source_conversion", f.source_conversion)
         if f.tick_rate < 1 or f.spread < 1 or f.spread > 8 {
             fail "tick_rate is at least 1 and spread from 1 to 8"
+        }
+        f.slope_distance = try int_or(m, "slope_distance", f.slope_distance)
+        if f.slope_distance < 1 or f.slope_distance > 8 {
+            fail "slope_distance is from 1 to 8"
+        }
+        if m.contains("turns_lava") {
+            let Tag.List(states) = m["turns_lava"] else fail "turns_lava isn't a list"
+            for state in states {
+                let Tag.Str(text) = state else fail "turns_lava lists something that isn't a block state"
+                f.turns_lava.push(text.copy())
+            }
+            if f.turns_lava.len() != 2 {
+                fail "turns_lava is two block states, what a source of lava becomes and what flowing lava does"
+            }
+        }
+        let physics = try str_or(m, "physics", String("none"))
+        if physics != "none" and physics != "water" and physics != "lava" {
+            fail "physics is `none`, `water` or `lava`"
+        }
+        f.physics = some(physics)
+        if m.contains("fall_distance") {
+            let left = try float_or(m, "fall_distance", 1.0f32)
+            if not (left >= 0.0f32 and left <= 1.0f32) {
+                fail "fall_distance is from 0 to 1"
+            }
+            f.fall_distance = some(left)
         }
         return Def.Fluid(f)
     } else if registry == REGISTRY_MENU {
@@ -2935,6 +3019,26 @@ fn bool_or(m: JavaHashMap<String, Tag>, key: str, fallback: bool) -> bool ! Stri
     }
     let v = m[key].number_bool() else fail "{key} isn't a bool"
     return v
+}
+
+// The state `text` names, as `minecraft:oak_slab[type=top]` writes it, the properties it leaves
+// out at their defaults, or none where there's no such block or state.
+fn named_state(facts: Facts, text: String) -> u32? {
+    let open = text.find("[")
+    let name = if let at = open { text[..at].copy() } else { text.copy() }
+    let block = facts.block_named(name) else return none
+    var state = facts.default_state(block)
+    let at = open else return some(state)
+    if not text.ends_with("]") { return none }
+    let inner = text[at + 1..text.len() - 1].copy()
+    if inner.is_empty() { return some(state) }
+    for pair in inner.split(",") {
+        let parts = pair.split("=")
+        if parts.len() != 2 { return none }
+        let ok(set) = facts.with_name(state, parts[0].trim().copy(), parts[1].trim().copy()) else return none
+        state = set
+    }
+    return some(state)
 }
 
 fn le_u32(b: List<u8>, at: usize) -> u32 {
