@@ -429,7 +429,7 @@ Result: [`layouts:EntitySnapshot`](types.md#entitysnapshot). One snapshot per en
 
 ## entity_act
 
-Does something to an entity, a player too, at once, so the next call reads what came of it. What the call staged for entities before it is done first. It stays done if the call then fails, and sets off no plugin's events: the caller knows what it did. In an event's handler the server is in the middle of a step, so there it's done as the step ends, and the answer is empty. The acts are listed in the entities guide.
+Does something to an entity, a player too, at once, so the next call reads what came of it. What the call staged for entities before it is done first. It stays done if the call then fails, and sets off no plugin's events: the caller knows what it did. In an event's handler the server is in the middle of a step, so there it's done as the step ends, and the answer is `{later: 1b}`. An act whose name starts with `get_` only looks, so it answers there too. The acts are listed in the entities guide.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -449,7 +449,7 @@ Result: `bytes`. What came of it as an NBT compound, or nothing.
 
 ## world_act
 
-Does something in a world at once, as `entity_act` does to an entity: `explode`, and `ray`, which only looks. The entities guide lists what each needs.
+Does something in a world at once, as `entity_act` does to an entity: `explode`, and `get_ray`, which only looks. The entities guide lists what each needs.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

@@ -3,6 +3,7 @@ module jrt.host
 import calcite.{AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Entity, EntitySnapshot, ExperienceStatus, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, RegistryEntry, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_STALE_HANDLE, ServerCtx, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{IoResult, Request, arg_spec, command_spec, to_bytes}
+import jrt.bodies.{Waiting}
 import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Place, TitleTimes, Uuid, WorldInfo}
 import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult, Journal}
 import jrt.wire.{component_bytes}
@@ -39,7 +40,7 @@ pub struct Host {
     /// Where the server's folder is, to the plugin. It's a made-up place, as Calcite doesn't say where
     /// it runs, but a path in it is the same one the plugin's data folder has.
     root: String = "/server"
-    token: u64 = 0
+    pub token: u64 = 0
     /// Whether the plugin is loading, when the server takes commands and permissions but has no
     /// worlds or players to ask about.
     loading: bool = false
@@ -63,6 +64,8 @@ pub struct Host {
     titles: Map<(i64, i64), TitleTimes> = Map()
     /// What the server has refused, so it's only said once.
     refused: Set<String> = Set()
+    /// What the plugin has changed of entities in the event that's going on (CAL-2835).
+    pub waiting: Waiting = Waiting()
 }
 
 impl Host {
@@ -79,6 +82,7 @@ impl Host {
         self.answers_console = false
         self.leaving = none
         self.placing = none
+        self.waiting = Waiting()
         if let ok(now) = self.ctx().server_now_millis() {
             self.clock = now
         }
@@ -169,14 +173,26 @@ impl Host {
         return some(Uuid { most: i64.wrap(s.uuid_most), least: i64.wrap(s.uuid_least) })
     }
 
-    // The token's calls, whichever scope it has: the server checks that itself.
-    fn ctx(self) -> ServerCtx {
+    /// The token's calls, whichever scope it has: the server checks that itself.
+    pub fn ctx(self) -> ServerCtx {
         return ServerCtx { token: self.token }
     }
 
-    // Notes that something outside changed, and says so once if the server refused it. What's about
-    // a player or an entity that's gone does nothing on Paper either, without a word.
-    fn did(mut self, what: String, status: i32) -> bool {
+    /// Has the server do what this call asked of entities so far, so what's read next has it. In an
+    /// event's handler it can't yet.
+    pub fn settle(mut self) {
+        if self.worlds.is_empty() {
+            return
+        }
+        self.waiting.is_later = match self.ctx().world_act(World { raw: self.worlds[0].0 }, "settle", to_bytes(Tag.Compound(LinkedMap()))) {
+            ok(said) => not said.is_empty(),
+            err(_) => true,
+        }
+    }
+
+    /// Notes that something outside changed, and says so once if the server refused it. What's about
+    /// a player or an entity that's gone does nothing on Paper either, without a word.
+    pub fn did(mut self, what: String, status: i32) -> bool {
         if status >= 0 {
             self.made += 1
             return true
@@ -194,13 +210,13 @@ impl Host {
         return if let ok(p) = self.ctx().player_by_uuid(theirs(who)) { some(p) } else { none }
     }
 
-    // A player who's online now, or is just leaving.
-    fn here(self, who: Uuid) -> Player? {
+    /// A player who's online now, or is just leaving.
+    pub fn here(self, who: Uuid) -> Player? {
         let p = self.player(who) else return none
         return if self.leaving == some(who) or abi.player_online(self.token, p.raw) == 1 { some(p) } else { none }
     }
 
-    fn world(self, id: String) -> World? {
+    pub fn world(self, id: String) -> World? {
         let at = self.worlds.position(|w| w.1.id == id) else return none
         return some(World { raw: self.worlds[at].0 })
     }
@@ -455,7 +471,9 @@ impl Host {
         }
         let ok(e) = self.ctx().entity_by_uuid(theirs(who)) else return false
         let code = abi.entity_teleport(self.token, e.raw, at.encode())
-        return self.did("a teleport", code)
+        let is_done = self.did("a teleport", code)
+        self.settle()
+        return is_done
     }
 
     pub fn game_mode(self, who: Uuid) -> i32 {
@@ -626,7 +644,7 @@ impl Host {
             let world = self.world_of(w.raw) else return none
             place.world = world
         }
-        return some(EntityInfo { kind: kind, place: place, velocity: (s.vx, s.vy, s.vz), living: s.flags & 64 != 0, health: s.health, on_ground: s.flags & 1 != 0, sneaking: s.flags & 2 != 0, sprinting: s.flags & 4 != 0 })
+        return some(EntityInfo { kind: kind, number: if seen == none { i32.wrap(i64.wrap(e.raw & 0xFFFFFFFF)) } else { 0 }, place: place, velocity: (s.vx, s.vy, s.vz), living: s.flags & 64 != 0, health: s.health, on_ground: s.flags & 1 != 0, sneaking: s.flags & 2 != 0, sprinting: s.flags & 4 != 0 })
     }
 
     // Worlds.
@@ -770,11 +788,11 @@ impl Host {
     }
 }
 
-fn ours(id: ServerUuid) -> Uuid {
+pub fn ours(id: ServerUuid) -> Uuid {
     return Uuid { most: i64.wrap(id.most), least: i64.wrap(id.least) }
 }
 
-fn theirs(id: Uuid) -> ServerUuid {
+pub fn theirs(id: Uuid) -> ServerUuid {
     return ServerUuid { most: u64.wrap(id.most), least: u64.wrap(id.least) }
 }
 

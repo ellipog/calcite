@@ -1,0 +1,389 @@
+module jrt.entity_host
+
+import calcite.{Entity, Location, REGISTRY_ENTITY_TYPE, RegistryEntry, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, Vec3}
+import calcite.abi
+import calcite.kit.{from_bytes, to_bytes}
+import jrt.bodies.{AttributeChange, AttributeState, Body, Hurt, Modifier, RayHit, Seen, changed, merged, tag_at, tag_of, tag_uuid}
+import jrt.host.{Host, theirs}
+import jrt.outside.{Place, Uuid}
+import std.nbt.{Tag}
+
+// What's outside the machine for entities, on Calcite's plugin SDK. It has the same functions as the
+// stand-in in `jrt/entity_host.calx`, which says what each is for.
+//
+// Java's code changes an entity and reads it back in the next line. The server does that at once
+// with `entity_act`, but in an event's handler it's in the middle of something and does it as that's
+// over. `Host.waiting` keeps what's been changed until then, and what's read has it.
+
+fn handle(h: Host, who: Uuid) -> Entity? {
+    if let p = h.here(who) {
+        return if let ok(e) = h.ctx().player_entity(p) { some(e) } else { none }
+    }
+    return if let ok(e) = h.ctx().entity_by_uuid(theirs(who)) { some(e) } else { none }
+}
+
+fn long(n: u64) -> Tag {
+    return Tag.Long(i64.wrap(n))
+}
+
+fn flag(on: bool) -> Tag {
+    return Tag.Byte(if on { 1 } else { 0 })
+}
+
+fn list_of(p: (f64, f64, f64)) -> Tag {
+    return Tag.List([Tag.Double(p.0), Tag.Double(p.1), Tag.Double(p.2)])
+}
+
+fn compound(fields: List<(str, Tag)>) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    for (key, value) in fields {
+        m.insert(String(key), value.copy())
+    }
+    return Tag.Compound(m)
+}
+
+fn whole(t: Tag, key: str, other: i32) -> i32 {
+    return if let n = (t.get(key) ?? Tag.End).as_int() { i32.wrap(n) } else { other }
+}
+
+fn decimal(t: Tag, key: str, other: f64) -> f64 {
+    return (t.get(key) ?? Tag.End).as_float() ?? other
+}
+
+/// Has an entity do or be something, and gives what the server says came of it: `none` where it
+/// refused, and an empty compound where there's nothing to say or it's done later.
+pub fn act(h: mut Host, who: Uuid, what: str, fields: List<(str, Tag)>) -> Tag? {
+    let e = handle(h, who) else return none
+    match h.ctx().entity_act(e, what, to_bytes(compound(fields))) {
+        ok(bytes) => {
+            _ = h.did(what, 0)
+            return some(answer(mut h, bytes))
+        },
+        err(why) => {
+            _ = h.did("{what} of an entity", if why.code == STATUS_NOT_FOUND { STATUS_STALE_HANDLE } else { why.code })
+            return none
+        },
+    }
+}
+
+fn answer(h: mut Host, bytes: List<u8>) -> Tag {
+    let said = if let ok(t) = from_bytes(bytes) { t } else { Tag.End }
+    h.waiting.is_later = said.get("later") != none
+    return if let Tag.Compound(_) = said { said } else { Tag.Compound(LinkedMap()) }
+}
+
+/// Reads something of an entity: `none` where it isn't there or hasn't that.
+pub fn look(h: Host, who: Uuid, what: str, fields: List<(str, Tag)>) -> Tag? {
+    let e = handle(h, who) else return none
+    let ok(bytes) = h.ctx().entity_act(e, what, to_bytes(compound(fields))) else return none
+    return if let ok(t) = from_bytes(bytes) { some(t) } else { none }
+}
+
+// What they are.
+
+pub fn saved(h: Host, who: Uuid, path: String) -> Tag? {
+    let key = path[..path.find(".") ?? path.len()].copy()
+    let keys: List<Tag> = if key.is_empty() { [] } else { [Tag.String(key)] }
+    let seen = look(h, who, "get_data", [("keys", Tag.List(keys))])
+    let waits = h.waiting.saved.find(who.text())?.copy() ?? Tag.Compound(LinkedMap())
+    if seen == none and waits == Tag.Compound(LinkedMap()) {
+        return none
+    }
+    let tag = merged(seen ?? Tag.Compound(LinkedMap()), waits)
+    return if path.is_empty() { some(tag) } else { tag_at(tag, path) }
+}
+
+pub fn change_saved(h: mut Host, who: Uuid, patch: Tag) -> bool {
+    var gone: List<Tag> = []
+    var kept = LinkedMap<String, Tag>()
+    if let Compound(m) = patch {
+        for (key, value) in m {
+            if value == Tag.End {
+                gone.push(Tag.String(key.copy()))
+            } else {
+                kept.insert(key.copy(), value.copy())
+            }
+        }
+    }
+    let said = act(mut h, who, "set", [("patch", Tag.Compound(kept)), ("remove", Tag.List(gone))])
+    if said == none {
+        return false
+    }
+    if h.waiting.is_later {
+        h.waiting.save(who, patch)
+    }
+    return true
+}
+
+pub fn body(h: Host, who: Uuid) -> Body? {
+    let e = handle(h, who) else return none
+    let ok(bytes) = h.ctx().entity_body(e) else return none
+    let ok(t) = from_bytes(bytes) else return none
+    var box: List<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if let List(all) = t.get("box") ?? Tag.End {
+        if all.len() == 6 {
+            box = all.map(|n| n.as_float() ?? 0.0)
+        }
+    }
+    var out = Body { number: whole(t, "number", 0), box: (box[0], box[1], box[2], box[3], box[4], box[5]), eye_height: decimal(t, "eyes", 0.0) }
+    out.vehicle = tag_uuid(t.get("vehicle") ?? Tag.End)
+    if let List(all) = t.get("passengers") ?? Tag.End {
+        for p in all {
+            if let id = tag_uuid(p) {
+                out.passengers.push(id)
+            }
+        }
+    }
+    if let String(pose) = t.get("pose") ?? Tag.End {
+        out.pose = pose
+    }
+    out.ticks_lived = whole(t, "ticks", 0)
+    out.target = tag_uuid(t.get("target") ?? Tag.End)
+    out.killer = tag_uuid(t.get("killer") ?? Tag.End)
+    out.using_hand = whole(t, "hand", -1)
+    out.using_left = whole(t, "using", 0)
+    out.attack_ready = f32.nearest(decimal(t, "ready", 1.0))
+    out.last_damage = f32.nearest(decimal(t, "last_damage", 0.0))
+    out.no_damage_ticks = whole(t, "no_damage_ticks", 0)
+    if let List(all) = t.get("flags") ?? Tag.End {
+        for f in all {
+            if let String(name) = f {
+                out.set_flag(name, true)
+            }
+        }
+    }
+    for (name, on) in h.waiting.flags_of(who) {
+        out.set_flag(name, on)
+    }
+    return some(out)
+}
+
+pub fn set_flag(h: mut Host, who: Uuid, what: str, to: bool) -> bool {
+    let said = act(mut h, who, "state", [(what, flag(to))])
+    if said == none {
+        return false
+    }
+    if h.waiting.is_later {
+        h.waiting.flags.push((who, String(what), to))
+    }
+    return true
+}
+
+pub fn attribute(h: Host, who: Uuid, key: String) -> AttributeState? {
+    let e = handle(h, who) else return none
+    let ok(bytes) = h.ctx().entity_attribute(e, key) else return none
+    let ok(t) = from_bytes(bytes) else return none
+    var out = AttributeState { base: decimal(t, "base", 0.0), value: decimal(t, "value", 0.0), modifiers: [] }
+    if let List(all) = t.get("modifiers") ?? Tag.End {
+        for m in all {
+            let id = if let String(s) = m.get("id") ?? Tag.End { s } else { continue }
+            let operation = match whole(m, "operation", 0) {
+                1 => "add_multiplied_base",
+                2 => "add_multiplied_total",
+                _ => "add_value",
+            }
+            out.modifiers.push(Modifier { id: id, amount: decimal(m, "amount", 0.0), operation: String(operation) })
+        }
+    }
+    for (of, which, change) in h.waiting.attributes {
+        if of == who and which == key {
+            out = changed(out, change)
+        }
+    }
+    return some(out)
+}
+
+pub fn change_attribute(h: mut Host, who: Uuid, key: String, change: AttributeChange) -> bool {
+    var fields: List<(str, Tag)> = [("attribute", Tag.String(key.copy()))]
+    match change {
+        Base(v) => fields.push(("base", Tag.Double(v))),
+        Add(m, is_kept) => {
+            let operation = match m.operation {
+                "add_multiplied_base" => 1,
+                "add_multiplied_total" => 2,
+                _ => 0,
+            }
+            fields.push(("add", Tag.String(m.id.copy())))
+            fields.push(("amount", Tag.Double(m.amount)))
+            fields.push(("operation", Tag.Int(operation)))
+            fields.push(("keep", flag(is_kept)))
+        },
+        Remove(id) => fields.push(("remove", Tag.String(id.copy()))),
+    }
+    if act(mut h, who, "attribute", fields) == none {
+        return false
+    }
+    if h.waiting.is_later {
+        h.waiting.attributes.push((who, key.copy(), change.copy()))
+    }
+    return true
+}
+
+// Which there are.
+
+pub fn entities_in(h: Host, world: String, box: (f64, f64, f64, f64, f64, f64)?) -> List<Seen> {
+    let w = h.world(world) else return []
+    let ok(all) = h.ctx().world_entities(w) else return []
+    var kinds: Map<u64, String> = Map()
+    var out: List<Seen> = []
+    for s in all {
+        if let (ax, ay, az, bx, by, bz) = box {
+            if s.x < ax or s.x > bx or s.y < ay or s.y > by or s.z < az or s.z > bz {
+                continue
+            }
+        }
+        if not kinds.contains(s.kind) {
+            kinds.insert(s.kind, if let ok(name) = h.ctx().id_name(RegistryEntry { raw: s.kind }) { name } else { String() })
+        }
+        out.push(Seen { id: Uuid { most: i64.wrap(s.uuid_most), least: i64.wrap(s.uuid_least) }, kind: kinds[s.kind].copy() })
+    }
+    return out
+}
+
+// What a plugin does to them.
+
+pub fn spawn(h: mut Host, kind: String, at: Place, tag: Tag) -> Uuid? {
+    let w = h.world(at.world) else return none
+    let ok(entry) = h.ctx().id_resolve(REGISTRY_ENTITY_TYPE, kind) else return none
+    // Its place comes from the call, and where it looks from its tag.
+    let given = merged(tag_of("Rotation", Tag.List([Tag.Float(at.yaw), Tag.Float(at.pitch)])), tag)
+    match h.ctx().entity_spawn(w, entry, Vec3 { x: at.x, y: at.y, z: at.z }, to_bytes(given)) {
+        ok(e) => {
+            _ = h.did("spawning an entity", 0)
+            h.settle()
+            let ok(s) = h.ctx().entity_snapshot(e) else return none
+            let id = Uuid { most: i64.wrap(s.uuid_most), least: i64.wrap(s.uuid_least) }
+            if h.waiting.is_later {
+                h.waiting.save(id, given)
+            }
+            return some(id)
+        },
+        err(why) => {
+            _ = h.did("spawning {kind}", why.code)
+            return none
+        },
+    }
+}
+
+pub fn remove(h: mut Host, who: Uuid) -> bool {
+    let e = handle(h, who) else return false
+    let code = abi.entity_remove(h.token, e.raw)
+    let is_done = h.did("removing an entity", code)
+    h.settle()
+    return is_done
+}
+
+pub fn set_velocity(h: mut Host, who: Uuid, to: (f64, f64, f64)) -> bool {
+    let e = handle(h, who) else return false
+    let code = abi.entity_set_velocity(h.token, e.raw, Vec3 { x: to.0, y: to.1, z: to.2 }.encode())
+    let is_done = h.did("a velocity", code)
+    h.settle()
+    return is_done
+}
+
+pub fn move_to(h: mut Host, who: Uuid, to: Place) -> bool {
+    let e = handle(h, who) else return false
+    let w = h.world(to.world) else return false
+    let code = abi.entity_teleport(h.token, e.raw, Location { world: w.raw, x: to.x, y: to.y, z: to.z, yaw: to.yaw, pitch: to.pitch }.encode())
+    let is_done = h.did("a teleport", code)
+    h.settle()
+    return is_done
+}
+
+pub fn hurt(h: mut Host, who: Uuid, amount: f32, kind: String, by: Uuid?, direct: Uuid?) -> Hurt {
+    var fields: List<(str, Tag)> = [("type", Tag.String(kind.copy())), ("amount", Tag.Float(amount))]
+    if let b = by {
+        if let e = handle(h, b) {
+            fields.push(("by", long(e.raw)))
+        }
+    }
+    if let d = direct {
+        if let e = handle(h, d) {
+            fields.push(("direct", long(e.raw)))
+        }
+    }
+    let said = act(mut h, who, "hurt", fields) else return Hurt.Nothing
+    if h.waiting.is_later {
+        return Hurt.Hurt
+    }
+    if whole(said, "dead", 0) == 1 {
+        return Hurt.Died
+    }
+    return if whole(said, "hurt", 0) == 1 { Hurt.Hurt } else { Hurt.Nothing }
+}
+
+pub fn kill(h: mut Host, who: Uuid) -> bool {
+    return act(mut h, who, "kill", []) != none
+}
+
+pub fn mount(h: mut Host, who: Uuid, on: Uuid?) -> bool {
+    var fields: List<(str, Tag)> = []
+    if let v = on {
+        let e = handle(h, v) else return false
+        fields.push(("on", long(e.raw)))
+    }
+    return act(mut h, who, "ride", fields) != none
+}
+
+pub fn set_target(h: mut Host, who: Uuid, target: Uuid?) -> bool {
+    var fields: List<(str, Tag)> = []
+    if let t = target {
+        let e = handle(h, t) else return false
+        fields.push(("to", long(e.raw)))
+    }
+    return act(mut h, who, "target", fields) != none
+}
+
+pub fn walk(h: mut Host, who: Uuid, to: (f64, f64, f64)?, speed: f64) -> bool {
+    var fields: List<(str, Tag)> = [("speed", Tag.Float(f32.nearest(speed)))]
+    if let p = to {
+        fields.push(("to", list_of(p)))
+    }
+    return act(mut h, who, "walk", fields) != none
+}
+
+pub fn look_at(h: mut Host, who: Uuid, at: (f64, f64, f64)) -> bool {
+    return act(mut h, who, "look", [("at", list_of(at))]) != none
+}
+
+pub fn show_event(h: mut Host, who: Uuid, event: i32) -> bool {
+    return act(mut h, who, "event", [("event", Tag.Int(event))]) != none
+}
+
+pub fn animate(h: mut Host, who: Uuid, animation: i32) -> bool {
+    if animation == 0 or animation == 3 {
+        return act(mut h, who, "swing", [("hand", Tag.Int(if animation == 0 { 0 } else { 1 }))]) != none
+    }
+    return act(mut h, who, "animate", [("action", Tag.Int(animation))]) != none
+}
+
+pub fn ray(h: Host, world: String, from: (f64, f64, f64), toward: (f64, f64, f64), far: f64, solid: bool, fluids: i32) -> RayHit? {
+    let w = h.world(world) else return none
+    let to = (from.0 + toward.0 * far, from.1 + toward.1 * far, from.2 + toward.2 * far)
+    let fields: List<(str, Tag)> = [("from", list_of(from)), ("to", list_of(to)), ("solid", flag(solid)), ("fluids", Tag.Int(fluids))]
+    let ok(bytes) = h.ctx().world_act(w, "get_ray", to_bytes(compound(fields))) else return none
+    let ok(t) = from_bytes(bytes) else return none
+    let at = if let List(p) = t.get("at") ?? Tag.End { p } else { return none }
+    let block = if let IntArray(b) = t.get("block") ?? Tag.End { b } else { return none }
+    if at.len() != 3 or block.len() != 3 {
+        return none
+    }
+    return some(RayHit { at: (at[0].as_float() ?? 0.0, at[1].as_float() ?? 0.0, at[2].as_float() ?? 0.0), block: (block[0], block[1], block[2]), face: whole(t, "face", 0) })
+}
+
+pub fn explode(h: mut Host, world: String, at: (f64, f64, f64), power: f32, fire: bool, breaks: bool, source: Uuid?) -> bool {
+    let w = h.world(world) else return false
+    var fields: List<(str, Tag)> = [("at", list_of(at)), ("power", Tag.Float(power)), ("fire", flag(fire)), ("breaks", flag(breaks))]
+    if let s = source {
+        if let e = handle(h, s) {
+            fields.push(("source", long(e.raw)))
+        }
+    }
+    match h.ctx().world_act(w, "explode", to_bytes(compound(fields))) {
+        ok(bytes) => {
+            _ = answer(mut h, bytes)
+            return h.did("an explosion", 0)
+        },
+        err(why) => return h.did("an explosion", why.code),
+    }
+}

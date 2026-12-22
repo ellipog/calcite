@@ -429,7 +429,7 @@ Resultat: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Ett øyeblikksbil
 
 ## entity_act
 
-Gjør noe med en entitet, også en spiller, med en gang, slik at neste kall leser det som kom av det. Det kallet har satt i kø for entiteter før dette, blir gjort først. Det blir stående selv om kallet feiler etterpå, og utløser ingen hendelser hos plugins: den som kaller, vet hva den gjorde. Når en hendelse behandles, er serveren midt i et steg, så der blir det gjort når steget er ferdig, og svaret er tomt. Guiden om entiteter lister opp hva som kan gjøres.
+Gjør noe med en entitet, også en spiller, med en gang, slik at neste kall leser det som kom av det. Det kallet har satt i kø for entiteter før dette, blir gjort først. Det blir stående selv om kallet feiler etterpå, og utløser ingen hendelser hos plugins: den som kaller, vet hva den gjorde. Når en hendelse behandles, er serveren midt i et steg, så der blir det gjort når steget er ferdig, og svaret er `{later: 1b}`. En handling med et navn som begynner på `get_`, ser bare etter, så den svarer der også. Guiden om entiteter lister opp hva som kan gjøres.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -449,7 +449,7 @@ Resultat: `bytes`. Det som kom av det, som et NBT-compound, eller ingenting.
 
 ## world_act
 
-Gjør noe i en verden med en gang, slik `entity_act` gjør med en entitet: `explode`, og `ray`, som bare ser. Guiden om entiteter sier hva hver av dem trenger.
+Gjør noe i en verden med en gang, slik `entity_act` gjør med en entitet: `explode`, og `get_ray`, som bare ser. Guiden om entiteter sier hva hver av dem trenger.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

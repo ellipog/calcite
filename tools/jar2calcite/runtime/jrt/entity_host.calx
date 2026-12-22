@@ -1,6 +1,6 @@
 module jrt.entity_host
 
-import jrt.bodies.{AttributeChange, AttributeState, Body, Hurt, RayHit, Seen, merged, place_tags, tag_at, tag_of, tag_uuid, uuid_tag}
+import jrt.bodies.{AttributeChange, AttributeState, Body, Hurt, RayHit, Seen, changed, merged, place_tags, tag_at, tag_of, tag_uuid, uuid_tag}
 import jrt.fake_entities.{FakeEntity, number, place_in}
 import jrt.host.{Host}
 import jrt.outside.{Place, Uuid}
@@ -89,27 +89,15 @@ pub fn body(h: Host, who: Uuid) -> Body? {
 pub fn set_flag(h: mut Host, who: Uuid, what: str, to: bool) -> bool {
     h.done.push("flag {h.named(who)} {what} {to}")
     if let at = h.bodies.at(who) {
-        flag_in(mut h.bodies.all[at].body, what, to)
+        h.bodies.all[at].body.set_flag(what, to)
         return true
     }
     let had = body(h, who) else return false
     if not h.bodies.players.contains(who.text()) {
         h.bodies.players.insert(who.text(), FakeEntity { id: who, kind: "minecraft:player", world: "", tag: Tag.Compound(LinkedMap()), body: had })
     }
-    flag_in(mut h.bodies.players[who.text()].body, what, to)
+    h.bodies.players[who.text()].body.set_flag(what, to)
     return true
-}
-
-fn flag_in(b: mut Body, what: str, to: bool) {
-    match what {
-        "glowing" => b.glowing = to,
-        "sprinting" => b.sprinting = to,
-        "sneaking" => b.sneaking = to,
-        "gliding" => b.gliding = to,
-        "swimming" => b.swimming = to,
-        "invisible" => b.invisible = to,
-        _ => {},
-    }
 }
 
 /// An attribute by its whole key, or `none` where the entity hasn't it.
@@ -137,23 +125,13 @@ pub fn attribute(h: Host, who: Uuid, key: String) -> AttributeState? {
 }
 
 pub fn change_attribute(h: mut Host, who: Uuid, key: String, change: AttributeChange) -> bool {
-    var now = attribute(h, who, key) else return false
+    let had_it = attribute(h, who, key) else return false
+    let now = changed(had_it, change)
     match change {
-        Base(v) => {
-            now.base = v
-            h.done.push("attribute {h.named(who)} {key} base {v}")
-        },
-        Add(m, is_kept) => {
-            now.modifiers.retain(|had| had.id != m.id)
-            now.modifiers.push(m.copy())
-            h.done.push("attribute {h.named(who)} {key} add {m.id} {m.amount} {m.operation} {is_kept}")
-        },
-        Remove(id) => {
-            now.modifiers.retain(|had| had.id != id)
-            h.done.push("attribute {h.named(who)} {key} remove {id}")
-        },
+        Base(v) => h.done.push("attribute {h.named(who)} {key} base {v}"),
+        Add(m, is_kept) => h.done.push("attribute {h.named(who)} {key} add {m.id} {m.amount} {m.operation} {is_kept}"),
+        Remove(id) => h.done.push("attribute {h.named(who)} {key} remove {id}"),
     }
-    now.value = total(now)
     if let at = h.bodies.at(who) {
         h.bodies.all[at].attributes.insert(key.copy(), now)
         return true
@@ -164,28 +142,6 @@ pub fn change_attribute(h: mut Host, who: Uuid, key: String, change: AttributeCh
     }
     h.bodies.players[who.text()].attributes.insert(key.copy(), now)
     return true
-}
-
-// Minecraft's sum: what's added, then what's multiplied of that, then each multiplied over all.
-fn total(a: AttributeState) -> f64 {
-    var sum = a.base
-    for m in a.modifiers {
-        if m.operation == "add_value" {
-            sum += m.amount
-        }
-    }
-    var all = sum
-    for m in a.modifiers {
-        if m.operation == "add_multiplied_base" {
-            all += sum * m.amount
-        }
-    }
-    for m in a.modifiers {
-        if m.operation == "add_multiplied_total" {
-            all *= 1.0 + m.amount
-        }
-    }
-    return all
 }
 
 // Which there are.
@@ -255,6 +211,28 @@ pub fn hurt(h: mut Host, who: Uuid, amount: f32, kind: String, by: Uuid?, direct
     return if h.players[at].health == 0.0 { Hurt.Died } else { Hurt.Hurt }
 }
 
+/// Moves an entity that isn't a player.
+pub fn move_to(h: mut Host, who: Uuid, to: Place) -> bool {
+    h.done.push("teleport {h.named(who)} {to.text()}")
+    let at = h.bodies.at(who) else return false
+    let (pos, turn) = place_tags(to)
+    h.bodies.all[at].world = to.world.copy()
+    h.bodies.all[at].tag = merged(merged(h.bodies.all[at].tag, tag_of("Pos", pos)), tag_of("Rotation", turn))
+    return true
+}
+
+/// Kills an entity whatever protects it, as it dies with no health.
+pub fn kill(h: mut Host, who: Uuid) -> bool {
+    h.done.push("kill {h.named(who)}")
+    if let at = h.bodies.at(who) {
+        h.bodies.all[at].tag = merged(h.bodies.all[at].tag, tag_of("Health", Tag.Float(0.0)))
+        return true
+    }
+    let at = h.player_at(who) else return false
+    h.players[at].health = 0.0
+    return true
+}
+
 /// Seats an entity in or on another, or gets it off for `none`.
 pub fn mount(h: mut Host, who: Uuid, on: Uuid?) -> bool {
     h.done.push("mount {h.named(who)} {if let b = on { h.named(b) } else { String("nothing") }}")
@@ -303,36 +281,20 @@ pub fn animate(h: mut Host, who: Uuid, animation: i32) -> bool {
     return true
 }
 
-/// What a ray meets first, within `far` blocks. `fluids` is 0 for none, 1 for sources and 2 for any.
-/// Entities count if `size` isn't below 0, each box larger by it, but for `but`.
-pub fn ray(h: Host, world: String, from: (f64, f64, f64), toward: (f64, f64, f64), far: f64, blocks: bool, fluids: i32, passable: bool, size: f64, but: Uuid?) -> RayHit? {
-    _ = passable
+/// The block a ray meets first, within `far` blocks along `toward`, which is one block long. `solid`
+/// passes through what can be walked through. `fluids` is 0 for none, 1 for sources and 2 for any.
+pub fn ray(h: Host, world: String, from: (f64, f64, f64), toward: (f64, f64, f64), far: f64, solid: bool, fluids: i32) -> RayHit? {
+    _ = solid
     _ = fluids
-    let long = (toward.0 * toward.0 + toward.1 * toward.1 + toward.2 * toward.2).sqrt()
-    if long == 0.0 {
-        return none
-    }
+    // The stand-in's blocks are all whole ones, met to the nearest hundredth.
     var step = 0.0
     while step <= far {
-        let at = (from.0 + toward.0 / long * step, from.1 + toward.1 / long * step, from.2 + toward.2 / long * step)
-        if blocks {
-            let b = (i32.saturate(at.0.floor()), i32.saturate(at.1.floor()), i32.saturate(at.2.floor()))
-            if (h.block(world, b.0, b.1, b.2) ?? "minecraft:air") != "minecraft:air" {
-                return some(RayHit { at: at, block: some(b), face: 1 })
-            }
+        let at = (from.0 + toward.0 * step, from.1 + toward.1 * step, from.2 + toward.2 * step)
+        let b = (i32.saturate(at.0.floor()), i32.saturate(at.1.floor()), i32.saturate(at.2.floor()))
+        if (h.block(world, b.0, b.1, b.2) ?? "minecraft:air") != "minecraft:air" {
+            return some(RayHit { at: at, block: b, face: if toward.1 < 0.0 { 1 } else { 0 } })
         }
-        if size >= 0.0 {
-            for e in entities_in(h, world, none) {
-                if but == some(e.id) {
-                    continue
-                }
-                let b = body(h, e.id) else continue
-                if in_box(at, some((b.box.0 - size, b.box.1 - size, b.box.2 - size, b.box.3 + size, b.box.4 + size, b.box.5 + size))) {
-                    return some(RayHit { at: at, entity: some(e.id) })
-                }
-            }
-        }
-        step += 0.05
+        step += 0.01
     }
     return none
 }
