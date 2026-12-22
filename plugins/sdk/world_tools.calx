@@ -4,8 +4,8 @@
 module world_tools
 
 import abi
-import calcite.{AbiError, BlockBox, BlockPos, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, Uuid, World}
-import kit.{TickCtx, checked}
+import calcite.{AbiError, BlockBox, BlockPos, GlobalCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, Uuid, World}
+import kit.{Event, TickCtx, checked, to_bytes}
 import std.bytes.{i32_le, i64_le, put_i32_le, put_u32_le, put_u64_le, u32_le}
 import std.nbt.{Tag, encode_any}
 
@@ -64,6 +64,25 @@ pub const ACT_HURT_MONSTER: i32 = 42
 pub const ACT_TRAMPLE: i32 = 43
 /// Pressure plates and tripwires.
 pub const ACT_STEP: i32 = 44
+/// Going in or out of the box, refused only as its edge is crossed.
+pub const ACT_ENTER: i32 = 45
+pub const ACT_LEAVE: i32 = 46
+pub const ACT_DROP: i32 = 47
+/// Picking up items, arrows and tridents.
+pub const ACT_PICK_UP: i32 = 48
+/// Ender pearls and chorus fruit, from there or to there.
+pub const ACT_WARP: i32 = 49
+
+/// Narrower than `ACT_PLAYER_HURT` and `ACT_MOB_SPAWN`.
+pub const ACT_FALL_HURT: i32 = 50
+pub const ACT_MOB_HURT: i32 = 51
+pub const ACT_MONSTER_SPAWN: i32 = 52
+/// Coming into a box by a command's teleport, or by joining or respawning in it. One who joins or
+/// respawns there goes to the world's spawn.
+pub const ACT_ARRIVE: i32 = 53
+/// Healing from food or in peaceful, and growing hungry. For members too.
+pub const ACT_HEAL: i32 = 54
+pub const ACT_HUNGER: i32 = 55
 
 /// A guard's mask of the causes `kinds`.
 pub fn mask_of(kinds: List<i32>) -> u64 {
@@ -79,6 +98,10 @@ pub fn all_explosions() -> u64 { return mask_of([CAUSE_TNT, CAUSE_CREEPER, CAUSE
 pub fn all_fire() -> u64 { return mask_of([CAUSE_FIRE_SPREAD, CAUSE_FIRE_BURN, CAUSE_LAVA_FIRE, CAUSE_LIGHTNING]) }
 pub fn all_fluids() -> u64 { return mask_of([CAUSE_WATER_FLOW, CAUSE_LAVA_FLOW, CAUSE_FLUID_FORM]) }
 
+/// Every change of a block by a command or by another plugin, but those for the box's members. The
+/// plugin whose box it is changes what it likes.
+pub fn all_commanded() -> u64 { return mask_of([CAUSE_COMMAND, CAUSE_PLUGIN]) }
+
 /// What a claim usually keeps from everyone but its members, the plates and monsters left out.
 pub fn all_player_acts() -> u64 { return mask_of([ACT_BREAK, ACT_BUILD, ACT_USE, ACT_OPEN, ACT_USE_ENTITY, ACT_HURT_ANIMAL, ACT_TRAMPLE]) }
 
@@ -93,15 +116,21 @@ pub const CHANGE_ITEM_MADE: i32 = 3
 pub const CHANGE_ITEM_TAKEN: i32 = 4
 pub const CHANGE_ITEM_JOINED: i32 = 5
 pub const CHANGE_ITEM_GONE: i32 = 6
+/// An item frame, painting, armor stand, boat, minecart or end crystal was put into the world or is
+/// gone from it. `ItemIds.of` reads which, and `after` is its data, `id` and all, as it was, which
+/// `Edit.add_entity` puts back.
+pub const CHANGE_ENTITY_PUT: i32 = 7
+pub const CHANGE_ENTITY_GONE: i32 = 8
 
-/// The dropped item an item change is about, and the one it went into for `CHANGE_ITEM_JOINED`.
+/// The dropped item or placed entity a change is about, and the item it went into for
+/// `CHANGE_ITEM_JOINED`.
 pub struct ItemIds {
     pub item: Uuid
     pub into: Uuid? = none
 }
 
 impl ItemIds {
-    /// None for a change of anything but an item.
+    /// None for a change of a block or what one holds.
     pub fn of(change: Change) -> ItemIds? {
         let b = change.before.copy()
         if change.kind < CHANGE_ITEM_MADE or b.len() != 32 { return none }
@@ -151,9 +180,10 @@ pub struct ChangePage {
 }
 
 /// Watches `world` from the next tick: its blocks, with `data` what containers and other block
-/// entities hold too, and with `items` what becomes of each dropped item.
-pub fn watch_changes<C: TickCtx>(c: C, world: World, data: bool = true, items: bool = false) ! AbiError {
-    _ = try checked(abi.world_changes_watch(c.tick_token(), world.raw, 1 | (if data { 2 } else { 0 }) | (if items { 4 } else { 0 })))
+/// entities hold too, with `items` what becomes of each dropped item, and with `entities` the item
+/// frames, paintings, armor stands, boats, minecarts and end crystals put up and lost.
+pub fn watch_changes<C: TickCtx>(c: C, world: World, data: bool = true, items: bool = false, entities: bool = false) ! AbiError {
+    _ = try checked(abi.world_changes_watch(c.tick_token(), world.raw, 1 | (if data { 2 } else { 0 }) | (if items { 4 } else { 0 }) | (if entities { 8 } else { 0 })))
 }
 
 pub fn unwatch_changes<C: TickCtx>(c: C, world: World) ! AbiError {
@@ -240,9 +270,35 @@ pub struct Guard {
     pub corners: List<(i32, i32)> = []
     /// What a refused player reads above their hotbar.
     pub message: String = ""
+    /// A number `player_boxes_changed` tells this plugin as a player goes in or out, or 0 for
+    /// neither. Boxes may share one, and are then one place.
+    pub tag: u32 = 0
+    /// The entity types its `ACT_MOB_SPAWN` and `ACT_MONSTER_SPAWN` are about, as
+    /// "minecraft:phantom", or none for every mob.
+    pub mobs: List<String> = []
 }
 
-/// Replaces all of this plugin's guards in `world`, from the next tick. `members` are the lists of
+/// The tags of the boxes a player went into and out of, from a `player_boxes_changed` event.
+pub struct BoxesChanged {
+    pub entered: List<u32> = []
+    pub left: List<u32> = []
+}
+
+impl BoxesChanged {
+    /// None for any other event.
+    pub fn of(e: Event) -> BoxesChanged? {
+        let Tag.Compound(change) = e.fields.find("change") else return none
+        let Tag.IntArray(entered) = change.find("entered") else return none
+        let Tag.IntArray(left) = change.find("left") else return none
+        var out = BoxesChanged {}
+        for tag in entered { out.entered.push(u32.wrap(tag)) }
+        for tag in left { out.left.push(u32.wrap(tag)) }
+        return some(out)
+    }
+}
+
+/// Replaces all of this plugin's guards in `world`, from the next tick, and saves them with it, so
+/// they hold from the first tick after a restart. `members` are the lists of
 /// players guards name, each shared by as many as name it, and nothing is refused the players of
 /// `exempt`.
 pub fn set_guards<C: TickCtx>(c: C, world: World, guards: List<Guard>, members: List<List<Uuid>> = [], exempt: List<Uuid> = []) ! AbiError {
@@ -252,7 +308,8 @@ pub fn set_guards<C: TickCtx>(c: C, world: World, guards: List<Guard>, members: 
         var said = List<String>()
         var numbers = Map<String, i32>()
         var rows = List<u8>()
-        rows.reserve(guards.len() * 72)
+        var kinds = List<List<String>>()
+        rows.reserve(guards.len() * 80)
         for g in guards {
             let group = if let k = g.members { i32.wrap(k + 1) } else { 0 }
             if g.message != "" and not numbers.contains(g.message) {
@@ -260,12 +317,20 @@ pub fn set_guards<C: TickCtx>(c: C, world: World, guards: List<Guard>, members: 
                 numbers.insert(g.message.copy(), i32.wrap(said.len()))
             }
             let message = numbers.get(g.message) ?? 0
-            for v in [g.min.x, g.min.y, g.min.z, g.max.x, g.max.y, g.max.z, g.priority, group, i32.wrap(corners.len()), i32.wrap(g.corners.len()), message, 0] { put_i32_le(mut rows, v) }
+            for v in [g.min.x, g.min.y, g.min.z, g.max.x, g.max.y, g.max.z, g.priority, group, i32.wrap(corners.len()), i32.wrap(g.corners.len()), message, i32.wrap(g.tag)] { put_i32_le(mut rows, v) }
             for mask in [g.deny, g.allow, g.deny_from_outside] { put_u64_le(mut rows, mask) }
+            var list = 0
+            if not g.mobs.is_empty() {
+                list = i32.wrap(kinds.len()) + 1
+                for i in 0..kinds.len() { if kinds[i] == g.mobs { list = i32.wrap(i) + 1 } }
+                if usize.wrap(list) > kinds.len() { kinds.push(g.mobs.copy()) }
+            }
+            put_i32_le(mut rows, list)
+            put_i32_le(mut rows, 0)
             for at in g.corners { corners.push(at) }
         }
         let groups = members.len() + (if exempt.is_empty() { 0usize } else { 1usize })
-        for v in [guards.len(), groups, corners.len(), said.len(), if exempt.is_empty() { 0usize } else { groups }, 0usize] { put_i32_le(mut b, i32.wrap(v)) }
+        for v in [guards.len(), groups, corners.len(), said.len(), if exempt.is_empty() { 0usize } else { groups }, kinds.len()] { put_i32_le(mut b, i32.wrap(v)) }
         b.extend(rows)
         for group in members { put_group(mut b, group) }
         if not exempt.is_empty() { put_group(mut b, exempt) }
@@ -276,6 +341,13 @@ pub fn set_guards<C: TickCtx>(c: C, world: World, guards: List<Guard>, members: 
         for message in said {
             put_i32_le(mut b, i32.wrap(message.len()))
             b.extend(message.to_bytes())
+        }
+        for list in kinds {
+            put_i32_le(mut b, i32.wrap(list.len()))
+            for kind in list {
+                put_i32_le(mut b, i32.wrap(kind.len()))
+                b.extend(kind.to_bytes())
+            }
         }
     }
     _ = try checked(abi.world_guards_set(c.tick_token(), world.raw, b))
@@ -504,6 +576,15 @@ pub fn queue_rows<C: TickCtx>(c: C, world: World, rows: List<u8>, rate: i32 = 40
     var number = 0i64
     _ = try checked(abi.world_edit(c.tick_token(), world.raw, flags, rate, i64.wrap(who.most), i64.wrap(who.least), rows, mut number))
     return number
+}
+
+/// Opens a new world in this plugin's namespace, generated as the loaded world named `like` was,
+/// flat or not, as `world_create` opens one. Copying a box of it and pasting it back into that world
+/// regenerates the box. Delete it with `world_delete` when done.
+pub fn world_like(ctx: GlobalCtx, name: String, like: String) -> World ! AbiError {
+    var settings = LinkedMap<String, Tag>()
+    settings.insert(String("like"), Tag.String(like.copy()))
+    return try ctx.world_create(name.copy(), to_bytes(Tag.Compound(settings)))
 }
 
 /// Copies the box from `min` to `max`, both in it, over as many ticks as it takes, and gives the

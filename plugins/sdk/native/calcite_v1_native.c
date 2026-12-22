@@ -2088,4 +2088,20 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
     return t->world_copy(t->host, ctx, world, box_ptr, box_len, kinds, rate, out);
 }
 
+int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 256u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_time) + sizeof(t->player_set_time) || t->player_set_time == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_set_time(t->host, ctx, player, mode, ticks);
+}
+
+int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 257u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_weather) + sizeof(t->player_set_weather) || t->player_set_weather == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_set_weather(t->host, ctx, player, weather);
+}
+
 #endif

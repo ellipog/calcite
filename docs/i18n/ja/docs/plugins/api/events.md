@@ -1114,3 +1114,17 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。プレイヤーの場合もあります。 |
+
+## player_boxes_changed
+
+プレイヤーのいる範囲が、このプラグインの `world_guards_set` でタグを付けたもののうち、1ティック前と変わりました。歩いた、乗り物で移動した、テレポートした、ワールドを移った、参加した、または範囲自体が変わった場合です。範囲を持つプラグインだけに、移動の後、1ティック最大1回知らせます。サーバーを離れたプレイヤーが範囲を出たことは知らせず、`player_quit` が知らせます。出入りを止めるには、範囲で 45 か 46 を拒否します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 74 | 1.8 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 今いるワールド。入った範囲はここにあります。 |
+| `change` | `nbt` | いいえ | タグの整数配列2つの複合タグ。`entered` は入った範囲、`left` は出た範囲です。出た範囲は、前にいたワールドのものである場合があります。 |

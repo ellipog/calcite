@@ -1114,3 +1114,17 @@ Um jogador está prestes a golpear com a própria mão uma entidade ao seu alcan
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |
+
+## player_boxes_changed
+
+Um jogador está em outras caixas etiquetadas do `world_guards_set` deste plugin em relação a um tick atrás: andou, estava montado, foi teletransportado, mudou de mundo ou entrou no servidor, ou as próprias caixas mudaram. Só o plugin dono das caixas é avisado, no máximo uma vez por tick e depois do movimento. Quem deixa o servidor não é informado como saindo de caixas; `player_quit` informa. Para impedi-lo de entrar ou sair, recuse 45 ou 46 na caixa.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 74 | 1.8 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que está agora, onde ficam as caixas em que entrou. |
+| `change` | `nbt` | não | Um compound com dois arrays de inteiros de etiquetas: `entered` (em que entrou) e `left` (de que saiu). Estas podem ser do mundo em que estava antes. |

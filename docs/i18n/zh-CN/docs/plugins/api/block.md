@@ -30,7 +30,7 @@ int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 ## block_set
 
-像原版的 `setBlock` 一样，用 `flags` 设置指定位置的方块状态。写入在发起调用的步骤结束时生效，且调用必须成功；若返回错误、异常终止或超时，不会设置任何方块。同一步骤按调用顺序写入，因此调用本身及该步骤中后续处理程序都读不到改动。其他世界或调用区域外的位置返回 `out_of_region`；超出世界高度、无效状态或未知标志返回 `bad_argument`；区块未完全加载返回 `not_found`；一次调用（含其服务）超过 32,768 个方块返回 `budget_exceeded`；在 `mob_ai`、`combat`、`block_rules` 或权限提供程序调用中返回 `wrong_phase`。
+像原版的 `setBlock` 一样，用 `flags` 设置指定位置的方块状态。写入在发起调用的步骤结束时生效，且调用必须成功；若返回错误、异常终止或超时，不会设置任何方块。同一步骤按调用顺序写入，因此调用本身及该步骤中后续处理程序都读不到改动。其他世界或调用区域外的位置返回 `out_of_region`；超出世界高度、无效状态或未知标志返回 `bad_argument`；区块未完全加载返回 `not_found`；一次调用（含其服务）超过 32,768 个方块返回 `budget_exceeded`；在 `mob_ai`、`combat`、`block_rules` 或权限提供程序调用中返回 `wrong_phase`。如果其他插件的区域框（`world_guards_set`）拒绝该更改，方块保持原样。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

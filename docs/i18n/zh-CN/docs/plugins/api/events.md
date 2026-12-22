@@ -1114,3 +1114,17 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体，也可能是玩家。 |
+
+## player_boxes_changed
+
+玩家所在的、由本插件 `world_guards_set` 设置了标签的区域框与上一刻不同：玩家步行、骑乘、被传送、更换世界或加入服务器，或者区域框本身发生了变化。只告知拥有这些区域框的插件，每刻最多一次，在移动之后。玩家离开服务器时不会告知其离开区域框，而是由 `player_quit` 告知。要阻止进出，请在区域框中拒绝 45 或 46。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 74 | 1.8 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 该玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 玩家现在所在的世界，进入的区域框就在其中。 |
+| `change` | `nbt` | 否 | 包含两个标签整数数组的复合标签：`entered` 为进入的，`left` 为离开的。离开的区域框可能属于之前所在的世界。 |

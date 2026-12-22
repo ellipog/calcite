@@ -953,3 +953,42 @@ int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64
 | `rows` | `bytes` | 最大 8 個の minecraft 効果 ID を 0～255 の Int 増幅値に対応付ける NBT 複合タグ。空の複合タグで解除します。対応する効果（speed, haste, strength, jump_boost, resistance, fire_resistance, water_breathing, night_vision, slow_falling, dolphins_grace）。 |
 
 成功時は 0 を返します。
+
+## player_set_time
+
+呼び出しが成功すると、1人のプレイヤーに、今いるワールドの既定の時計でそのプレイヤーだけの時刻を見せます。サーバーやほかのプレイヤーには何も変わりません。もう一度設定するか、プレイヤーが退出するか、サーバーが再起動するか、プラグインが停止または再読み込みされるまで続きます。2つのプラグインが設定した場合は、後のものが有効です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 256 | 1.8 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `mode` | `i32` | 0 はワールドの時刻、1 は `ticks` で固定、2 はワールドの時刻より `ticks` 進めます。 |
+| `ticks` | `i32` | 時計のティック。1日は 24,000 です。0 未満はモード 2 でのみ使えます。モード 0 では無視されます。 |
+
+成功時は 0 を返します。
+
+## player_set_weather
+
+呼び出しが成功すると、天気のあるワールドで、1人のプレイヤーにそのプレイヤーだけの天気を見せます。サーバーやほかのプレイヤーには何も変わらず、雷は落ちるところに落ちます。`player_set_time` と同じだけ続きます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 257 | 1.8 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `weather` | `i32` | 0 は晴れ、1 は雨、2 は雷雨、-1 はワールドの天気です。 |
+
+成功時は 0 を返します。

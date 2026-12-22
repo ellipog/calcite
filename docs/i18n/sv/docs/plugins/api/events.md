@@ -1114,3 +1114,17 @@ En spelare är på väg att slå en entitet inom räckhåll med egen hand: en mo
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten, som också kan vara en spelare. |
+
+## player_boxes_changed
+
+En spelare är i andra märkta boxar från denna plugins egen `world_guards_set` än för en tick sedan: de gick, red, teleporterades, bytte värld eller anslöt, eller så ändrades boxarna själva. Bara pluginen som äger boxarna får veta det, högst en gång per tick och efter förflyttningen. Att en spelare som lämnar servern går ut ur boxar berättas inte; det gör `player_quit`. För att hålla dem inne eller ute nekar du 45 eller 46 i boxen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 74 | 1.8 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen de är i nu, där boxarna de gick in i finns. |
+| `change` | `nbt` | nej | En compound med två heltalsarrayer av märken: `entered` och `left`. Boxarna i `left` kan vara i världen de var i tidigare. |

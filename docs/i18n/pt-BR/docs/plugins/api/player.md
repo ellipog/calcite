@@ -953,3 +953,42 @@ int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64
 | `rows` | `bytes` | Composto NBT com até oito IDs de efeitos do minecraft e amplificadores Int de 0 a 255. Um composto vazio remove os bônus. Efeitos aceitos (speed, haste, strength, jump_boost, resistance, fire_resistance, water_breathing, night_vision, slow_falling, dolphins_grace). |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_set_time
+
+Mostra a um jogador uma hora do dia própria, no relógio padrão do mundo em que ele estiver, após uma chamada bem-sucedida. Nada muda para o servidor nem para os outros. Dura até ser definida de novo, o jogador sair, o servidor reiniciar ou o plugin parar ou ser recarregado. Se dois plugins a definirem, vale a última.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 256 | 1.8 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `mode` | `i32` | 0 para a hora do mundo, 1 para mantê-la em `ticks` ou 2 para ficar `ticks` à frente da do mundo. |
+| `ticks` | `i32` | Ticks do relógio, 24.000 por dia, abaixo de zero só no modo 2. Ignorado no modo 0. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_set_weather
+
+Mostra a um jogador um clima próprio, em mundos que têm clima, após uma chamada bem-sucedida. Nada muda para o servidor nem para os outros, e os raios continuam caindo onde caem. Dura o mesmo que `player_set_time`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 257 | 1.8 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `weather` | `i32` | 0 limpo, 1 chuva, 2 trovoada ou -1 para o do mundo. |
+
+Retorna 0 se a operação for bem-sucedida.
