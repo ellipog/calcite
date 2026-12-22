@@ -309,7 +309,7 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `chunk_load` | 5 | A chunk with block entities of the plugin's is fully loaded. Input: the world's handle as a little-endian `u64`, the chunk's X and Z as little-endian `i32`s, then for each of those block entities its X, Y and Z as little-endian `i32`s and its block state as a little-endian `u32`. |
 | `save` | 6 | The server is about to save everything and runs on: write what changed. No input. |
 | `chunk_unload` | 7 | A chunk with block entities of the plugin's is no longer fully loaded: write what changed in it. Input as for `chunk_load`. |
-| `use_block` | 8 | A player uses a block, any block with anything in hand, before the block and what they hold do anything. Input `BlockUseCall`. Answer 1 if it's handled, or 0. |
+| `use_block` | 8 | A player uses a block, any block with anything in hand, before the block and what they hold do anything. Input `BlockUseCall`. Answer 1 if it's handled, 2 where the block is used although they sneak with something in a hand, which else only has what they hold used, or 0. |
 | `item_use_on` | 9 | A player uses one of the plugin's items on a block that didn't handle it. Input `BlockUseCall`. Answer 1 if it's handled, or 0. |
 | `item_use` | 10 | A player uses what they hold in the air. Input `EntityInteractCall`, with no entity. Answer 1 if it's handled, or 0. |
 | `use_entity` | 11 | A player uses an entity, any with anything in hand, before the entity does anything. Input `EntityInteractCall`. Answer 1 if it's handled, or 0. |

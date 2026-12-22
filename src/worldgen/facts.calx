@@ -4,6 +4,7 @@
 /// registries.
 module worldgen.facts
 
+import nbt.tag.{Tag}
 import random.source.{position_seed}
 import world.callbacks.{BLOCK_HOLDS, BLOCK_NEIGHBOR, BLOCK_SHAPE}
 import registry.registry.{Registry}
@@ -627,6 +628,15 @@ struct Tables {
     no_flow: Map<u32, NoFlow> = Map<u32, NoFlow>()
     // The custom rails that do only what every rail does.
     plain_rails: Set<u32> = Set<u32>()
+    // Where in its block entity's data a custom block that counts as another has that one's state,
+    // by block (CAL-2676).
+    counted: Map<u32, String> = Map<u32, String>()
+    // The shapes a custom state's collision has for a player, an item and a minecart, where they
+    // aren't all its own; the states whose collision is only for what's above them, as
+    // scaffolding's, and the blocks that have any (CAL-2676).
+    shapes_for: Map<u32, (u32, u32, u32)> = Map<u32, (u32, u32, u32)>()
+    scaffolds: Set<u32> = Set<u32>()
+    scaffold_blocks: Set<u32> = Set<u32>()
     // What the custom blocks that weather or wax as copper does say of it, by block (CAL-2676).
     copper: Map<u32, CopperFacts> = Map<u32, CopperFacts>()
     // The states whose suffocation is their block's own, and whether they suffocate (D425).
@@ -1232,6 +1242,8 @@ pub struct ExtraBlockFacts {
     pub waxed: String? = none
     /// Whether it's a rail that does only what every rail does, whatever its template's does more.
     pub plain_rail: bool = false
+    /// The key in its block entity's data of the state it counts as, `Facts.counted_as`.
+    pub counts_as: String? = none
     /// How likely fire beside it catches it and burns it away, where it's not its template's.
     pub ignite: i32? = none
     pub burn: i32? = none
@@ -1303,6 +1315,12 @@ pub struct ExtraStateFacts {
     pub absorbs: List<String> = List<String>()
     /// The axis a fluid over it doesn't flow along, or where the block is whose axis it takes.
     pub no_flow: NoFlow? = none
+    /// Its collision shape for a player, an item and a minecart, where it's another.
+    pub for_player: List<List<f64>>? = none
+    pub for_item: List<List<f64>>? = none
+    pub for_minecart: List<List<f64>>? = none
+    /// Whether its collision is only for what's above it and isn't going down.
+    pub scaffold: bool = false
 }
 
 // What a custom state says of itself that vanilla's rows have no place for.
@@ -2337,6 +2355,7 @@ impl Facts {
                 t.all_callbacks = t.all_callbacks | b.callbacks
             }
             if b.plain_rail { t.plain_rails.insert(count) }
+            if let key = b.counts_as { t.counted.insert(count, key.copy()) }
             let hardness = b.hardness ?? t.hardness[from]
             t.hardness.push(hardness)
             if hardness == -1.0f32 {
@@ -2429,6 +2448,17 @@ impl Facts {
                     t.own_suffocation.insert(state, own_rule)
                 }
                 t.movement.append(s.template, s.collision, mut shape_ids)
+                if s.for_player != none or s.for_item != none or s.for_minecart != none {
+                    let own_shape = t.movement.shapes[usize(state)]
+                    let p = if let boxes = s.for_player { t.movement.intern(boxes, mut shape_ids) } else { own_shape }
+                    let i = if let boxes = s.for_item { t.movement.intern(boxes, mut shape_ids) } else { own_shape }
+                    let c = if let boxes = s.for_minecart { t.movement.intern(boxes, mut shape_ids) } else { own_shape }
+                    t.shapes_for.insert(state, (p, i, c))
+                }
+                if s.scaffold {
+                    t.scaffolds.insert(state)
+                    t.scaffold_blocks.insert(count)
+                }
                 if let boxes = s.collision {
                     let shape = t.movement.shapes[usize(state)]
                     if not coverage.contains(shape) {
@@ -2552,6 +2582,51 @@ impl Facts {
             return (i32.wrap(block), some(needs))
         }
         return (i32.wrap(self.template(block)), none)
+    }
+
+    /// The shapes, as `movement_shapes` numbers them, `state`'s collision has for a player, an item
+    /// and a minecart, or none where it's the same for all (CAL-2676).
+    pub fn shapes_for(self, state: u32) -> (u32, u32, u32)? {
+        return self.t.value.shapes_for.get(state)
+    }
+
+    /// Whether the custom state `state`'s collision is only for what's above it and isn't going
+    /// down, as scaffolding's is.
+    pub fn scaffolds(self, state: u32) -> bool {
+        if self.t.value.scaffolds.is_empty() { return false }
+        return self.t.value.scaffolds.contains(state)
+    }
+
+    /// Whether the custom block `block` is one to climb down in by sneaking, as scaffolding.
+    pub fn is_scaffold(self, block: u32) -> bool {
+        if self.t.value.scaffold_blocks.is_empty() { return false }
+        return self.t.value.scaffold_blocks.contains(block)
+    }
+
+    /// Whether `state`'s collision goes by what meets it.
+    pub fn collides_by_who(self, state: u32) -> bool {
+        return self.scaffolds(state) or (not self.t.value.shapes_for.is_empty() and self.t.value.shapes_for.contains(state))
+    }
+
+    /// Whether `state` is of a custom block that may count as another, which its block entity says,
+    /// for `counted_as` to read (CAL-2676).
+    pub fn may_count_as(self, state: u32) -> bool {
+        if self.t.value.counted.is_empty() { return false }
+        return self.t.value.counted.contains(self.block(state))
+    }
+
+    /// The state the block `state` counts as, with the block entity `saved`, for how slippery,
+    /// hard, loud and blast resistant it is, what digs it, what bosses break and whether it powers
+    /// enchanting tables: the one its data has where its definition's `counts_as` says, or itself.
+    pub fn counted_as(self, state: u32, saved: Tag?) -> u32 {
+        let key = self.t.value.counted.find(self.block(state)) else return state
+        let tag = saved else return state
+        let Tag.Compound(m) = tag else return state
+        let kept = m.find(key) else return state
+        return match self.codec.decode(kept) {
+            ok(other) => other,
+            err(_) => state,
+        }
     }
 
     /// How much of a fall a custom block with a bounce of its own gives back.

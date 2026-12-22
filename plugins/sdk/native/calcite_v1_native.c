@@ -2848,4 +2848,12 @@ int32_t calcite_v1_live_tree(uint64_t ctx, uint64_t world, int32_t x, int32_t y,
     return t->live_tree(t->host, ctx, world, x, y, z, state, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 351u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_entity_through) + sizeof(t->live_entity_through) || t->live_entity_through == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_entity_through(t->host, ctx, entity, x, y, z, on);
+}
+
 #endif

@@ -2090,3 +2090,25 @@ int32_t calcite_v1_live_tree(uint64_t ctx, uint64_t world, int32_t x, int32_t y,
 | `state` | `u32` | Its block state's runtime ID. |
 
 Result: `bytes`. Each block the tree set, as it was left: its X, Y and Z from the sapling, each a little-endian `i32`, and its state, a little-endian `u32`. Air where the saplings it grew from were. Nothing where none grew.
+
+## live_entity_through
+
+Lets an entity through a block, which it then doesn't collide with. It's one block at a time, and isn't saved.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 351 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, a player's too. |
+| `x` | `i32` | The block's X. |
+| `y` | `i32` | Its Y. |
+| `z` | `i32` | Its Z. |
+| `on` | `bool` | False for no block, wherever the one before was. |
+
+Returns 0 on success.

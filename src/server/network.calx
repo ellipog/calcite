@@ -296,7 +296,7 @@ import protocol.play.{ClientboundInitializeBorder, ClockUpdate, ServerboundChunk
 import world.clocks.{Clocks, saved_id as clocks_id}
 import world.chunk.{BlockStates, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE}
 import world.brain.{BrainTable, MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
-import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
+import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, counted_ground, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
 import world.entities.{AreaEffect, AreaPlayer, AreaTargets, Blasted, Blow, BOATS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, bool_or, death_loot_table_problem, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of}
@@ -361,7 +361,7 @@ import world.variants.{MobFacts, SpawnAt}
 import world.loot.{Attacked, context_float_exact, context_int_exact, provider_storages, provider_attributes, contents_can_grow, Burst, Located, LocatedEntry, Loot, LootEntity, LootParams, PostAttack, condition_holds, disk_blocks, disk_holds, distance_holds, doubles_match, doubles_match_sqr, enchanted_amount, equipment_drop_chance, item_entity_value, mob_experience as enchanted_experience, float_sample, ints_hold, inventory_may_hold, item_holds, item_may_hold, item_test_holds, place_holds, location_entries, located_entries_of, location_holds, piercing_entries, post_attack_until, hit_block_until, EffectCursor, random_sequence, state_holds, tick_entries, tick_holds, trade_sequence, weapon_effects, looted_entity, texts_to_resolve, spawned_until}
 import world.item_tracker.{PathStep, TNT_TRACKING_RANGE, Tracker, Sent, cart_steps_bytes, delta_bytes, delta_rot_bytes, lp_vec3, lp_vec3_bytes, path_sync_bytes, section_of, steps_properties}
 import world.clip.{border_shape}
-import world.movement.{AXIS_Y, MovementStates, Mover, collide_along, collide_with, lit_campfire, meets, swept as swept_box}
+import world.movement.{AXIS_Y, MovementStates, Mover, WHO_PLAYER, collide_along, collide_with, lit_campfire, meets, swept as swept_box}
 import world.path_ahead.{PathAhead, PathAsk, find_ahead, parse_paths_ahead}
 import world.paths.{PathTable, PathTypeCache}
 import math.mth.{RAD_TO_DEG, floor as mth_floor, round_double, round_float, table_atan2, table_cos, table_sin}
@@ -4037,6 +4037,8 @@ struct Player {
     // their last own tick began, `Player.tick`, so a move their client makes after their game
     // mode changes and before their next tick goes as their mode was (CAL-804).
     no_physics: bool = false
+    // The block a plugin lets them through (CAL-2676).
+    through: (i32, i32, i32)? = none
     body: Box<Living>? = none
     damage_cooldown: i32 = 0
     // `hurtTime`, 10 as a hurt takes its whole damage and counted down in `baseTick`; and
@@ -9490,6 +9492,9 @@ pub struct Network {
     live_acting: bool = false
     live_stack_only: bool = false
     live_block_only: bool = false
+    // Whether the player's use of a block goes to the block although they sneak with something in
+    // hand, as a live instance answered (CAL-2676).
+    live_sneak_uses: bool = false
     /// How many entries a level's queue still had as the tick ended, which a test checks never
     /// happens: each step drains its own (CAL-2160).
     pub queue_left: u64 = 0
@@ -43423,7 +43428,7 @@ impl Network {
             self.movement = some(MovementStates.new(f))
         }
         let m = self.movement.take() else return out
-        let mover = Mover { y: con.player.y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
+        let mover = Mover { y: con.player.y, fall: con.player.fall, who: WHO_PLAYER, skip_b: con.player.through, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
         let seen = line_of_sight(m, f, self.levels[d], mover, fx, fy, fz, ex, ey, ez)
         self.movement = some(m)
         if not seen {
@@ -51242,7 +51247,7 @@ impl Network {
         var from = off
         from.left = con.information.main_hand == HumanoidArm.Left
         from.rider_yaw = con.player.y_rot
-        let mover = Mover { y: con.player.y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
+        let mover = Mover { y: con.player.y, fall: con.player.fall, who: WHO_PLAYER, skip_b: con.player.through, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
         let at = (con.player.x, con.player.y, con.player.z)
         // Their sizes as their scale has them, `getBbWidth` of their pose now and each dismount
         // pose's height, `getDimensions`' `EntityDimensions.scale` (CAL-953).
@@ -73130,7 +73135,7 @@ impl Network {
 
     fn player_reach(self, c: Connection, resistance: u32) -> Reached {
         let bounds = box_of(c.player, c.player.x, c.player.y, c.player.z)
-        let mover = Mover { y: c.player.y, fall: c.player.fall, descending: c.player.shift, walks_on_snow: self.player_walks_on_snow(c) }
+        let mover = Mover { y: c.player.y, fall: c.player.fall, who: WHO_PLAYER, skip_b: c.player.through, descending: c.player.shift, walks_on_snow: self.player_walks_on_snow(c) }
         let flying = c.player.mode == GameType.Creative and c.player.abilities.flying
         return Reached { id: c.player.entity_id, bounds: bounds, x: c.player.x, y: c.player.y, z: c.player.z, eyes: eyes_of(c.player), mover: mover, kind: 0, invisible: false, resistance: c.player.attributes.value(resistance), flying: flying }
     }
@@ -99143,7 +99148,7 @@ impl Network {
             self.movement = some(MovementStates.new(f))
         }
         let m = self.movement.take() else return true
-        let mover = Mover { y: con.player.y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
+        let mover = Mover { y: con.player.y, fall: con.player.fall, who: WHO_PLAYER, skip_b: con.player.through, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
         let clear = m.colliders(f, self.levels[d], b, mover).is_empty()
         self.movement = some(m)
         return clear
@@ -99267,7 +99272,17 @@ impl Network {
             self.any_use_replaced = false
             self.any_use_stack = none
             // A demo that's over uses nothing, `PASS`, `DemoMode.useItemOn` (CAL-507).
-            let consumed = if self.demo_over(mut con) { false } else if self.live_use_block(mut con, LIVE_CALL_USE_BLOCK, hand, face, x, y, z, (at_x, at_y, at_z)) { true } else { self.use_on_block(mut con, hand, x, y, z, face, at_x, at_y, at_z, u.inside) }
+            var consumed = false
+            if not self.demo_over(mut con) {
+                let answer = self.live_answers_use(mut con, LIVE_CALL_USE_BLOCK, hand, face, x, y, z, (at_x, at_y, at_z))
+                if answer == 1 {
+                    consumed = true
+                } else {
+                    self.live_sneak_uses = answer == 2
+                    consumed = self.use_on_block(mut con, hand, x, y, z, face, at_x, at_y, at_z, u.inside)
+                    self.live_sneak_uses = false
+                }
+            }
             // What it dropped, a full composter's bone meal, is made as it's dropped, before its
             // sound (CAL-160); what the use was heard to do is sent as it's done, before what
             // follows (CAL-142).
@@ -99506,7 +99521,7 @@ impl Network {
         let main = con.player.inventory.selected(con.player.selected)
         let off = con.player.inventory.menu_slot(45)
         let held = if hand == 0 { main.copy() } else { off.copy() }
-        let suppressed = self.live_stack_only or (not self.live_block_only and con.player.shift and (main != none or off != none))
+        let suppressed = self.live_stack_only or (not self.live_block_only and not self.live_sneak_uses and con.player.shift and (main != none or off != none))
         let item = stack_item(held)
         let item_id = self.item_number(item.copy())
         var placement = self.placement_for(con, x, y, z, face, at_x, at_y, at_z, inside, held, item_id)
@@ -102683,7 +102698,7 @@ impl Network {
             self.movement = some(MovementStates.new(f))
         }
         let m = self.movement.take() else return none
-        let mover = Mover { y: con.player.y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
+        let mover = Mover { y: con.player.y, fall: con.player.fall, who: WHO_PLAYER, skip_b: con.player.through, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
         let hit = clip_including_border(f, m, self.levels[d], mover, from, to, self.border_of(d))
         self.movement = some(m)
         if not hit.missed {
@@ -105735,7 +105750,8 @@ impl Network {
                 self.hit_block(mut con, f, state, x, y, z)
                 self.make_drops_for(mut con)
                 self.send_level_events_with(d, mut con)
-                progress = self.dig_progress(mut con, f, state)
+                let seen = self.levels[d].counted_at(f, state, x, y, z)
+                progress = self.dig_progress(mut con, f, seen)
             }
             if not f.is_air(state) and progress >= 1.0f32 {
                 self.destroy_and_ack(mut con, x, y, z)
@@ -105765,7 +105781,8 @@ impl Network {
             if f.is_air(state) {
                 return
             }
-            if self.dig_progress(mut con, f, state) * f32.nearest(spent + 1) >= 0.7f32 {
+            let seen = self.levels[d].counted_at(f, state, x, y, z)
+            if self.dig_progress(mut con, f, seen) * f32.nearest(spent + 1) >= 0.7f32 {
                 con.player.digging.destroying = false
                 self.destruction(d, con.player.entity_id, x, y, z, -1)
                 self.destroy_and_ack(mut con, x, y, z)
@@ -106307,11 +106324,12 @@ impl Network {
         let state = self.levels[d].state_here(x, y, z) else return String("unloaded")
         if state != req.expected { return String("stale") }
         let block = f.block(state)
-        if f.is_air(state) or f.is_liquid(state) or game_master(f, block) or not (self.dig_progress(mut con, f, state) > 0.0f32) {
+        let dug_like = self.levels[d].counted_at(f, state, x, y, z)
+        if f.is_air(state) or f.is_liquid(state) or game_master(f, block) or not (self.dig_progress(mut con, f, dug_like) > 0.0f32) {
             return String("not_harvestable")
         }
         if let items = self.items {
-            let (dug, needs) = f.dug_as(block)
+            let (dug, needs) = f.dug_as(f.block(dug_like))
             if items.component(held.copy(), String("minecraft:tool")) == none or not has_correct_tool(some(held.copy()), dug, items, needs) {
                 return String("not_harvestable")
             }
@@ -106614,7 +106632,8 @@ impl Network {
     // `incrementDestroyProgress` (D376): how far the block `state` is dug, `spent` ticks and one
     // on, its stage sent the others as it changes.
     fn increment_destroy(mut self, con: mut Connection, f: Facts, state: u32, x: i32, y: i32, z: i32, spent: i32) -> f32 {
-        let progress = self.dig_progress(mut con, f, state) * f32.nearest(spent + 1)
+        let seen = self.levels[con.player.dim].counted_at(f, state, x, y, z)
+        let progress = self.dig_progress(mut con, f, seen) * f32.nearest(spent + 1)
         let stage = java_int(progress * 10.0f32)
         if stage != con.player.digging.last_sent {
             self.destruction(con.player.dim, con.player.entity_id, x, y, z, stage)
@@ -107156,7 +107175,7 @@ impl Network {
             if not can_destroy(held, items, instabuild) {
                 return false
             }
-            let (dug, needs) = f.dug_as(block)
+            let (dug, needs) = f.dug_as(f.block(self.levels[d].counted_at(f, state, x, y, z)))
             correct = has_correct_tool(held, dug, items, needs)
         }
         if game_master(f, block) and not (instabuild and con.player.level >= GAMEMASTERS) {
@@ -130934,7 +130953,7 @@ impl Network {
             self.movement = some(MovementStates.new(f))
         }
         let m = self.movement else return false
-        let mover = Mover { y: con.player.y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
+        let mover = Mover { y: con.player.y, fall: con.player.fall, who: WHO_PLAYER, skip_b: con.player.through, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
         if not m.colliders(f, self.levels[d], body, mover).is_empty() or not boats_in.is_empty() {
             return false
         }
@@ -139426,7 +139445,7 @@ impl Network {
         let shared = self.levels[d].shared_env() else return true
         let Env { facts: f, .. } = shared.value
         if let m = self.movement {
-            let mover = Mover { y: con.player.y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
+            let mover = Mover { y: con.player.y, fall: con.player.fall, who: WHO_PLAYER, skip_b: con.player.through, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
             return m.colliders(f, self.levels[d], b, mover).is_empty() and self.entity_collisions(con, b).is_empty()
         }
         return true
@@ -139491,7 +139510,7 @@ impl Network {
             }
             let shared = self.levels[d].shared_env() else return false
             let Env { facts: f, .. } = shared.value
-            let mover = Mover { y: old.min_y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con), placement: true }
+            let mover = Mover { y: old.min_y, fall: con.player.fall, who: WHO_PLAYER, skip_b: con.player.through, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con), placement: true }
             let c = m.colliders(f, self.levels[d], deflated, mover)
             var start = 0usize
             for end in c.ends {
@@ -139983,7 +140002,7 @@ impl Network {
             }
             first_find = false
             prev_no_blocks = con.player.no_blocks
-            let mover = Mover { y: y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
+            let mover = Mover { y: y, fall: con.player.fall, who: WHO_PLAYER, skip_b: con.player.through, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
             let found = support_of(f, m, self.levels[d], b, x, y, z, mover, ground, dx, dz, con.player.no_blocks)
             con.player.support = found
             con.player.no_blocks = ground and found == none
@@ -141061,7 +141080,10 @@ impl Network {
         if ground {
             let fell = con.player.fall
             if fell > 0.0 {
-                self.land_on(mut con, f, m, lf, state, (px, py, pz), fell)
+                if not f.calls_back(state, BLOCK_FALL_ON) or not self.block_fall_callback(mut con, d, state, (px, py, pz), fell) {
+                    let seen = self.levels[d].counted_at(f, state, px, py, pz)
+                    self.land_on(mut con, f, m, lf, seen, (px, py, pz), fell)
+                }
                 // Their `HIT_GROUND`, of the block they're on, `mainSupportingBlockPos`, or else
                 // the one below them (CAL-275).
                 var landed_on = state
@@ -141087,7 +141109,6 @@ impl Network {
     // `player_trample` (CAL-172); and a turtle egg whether they break it, 1 in 3, `player_egg`.
     fn land_on(mut self, con: mut Connection, f: Facts, m: MovementStates, lf: LivingFacts, state: u32, at: (i32, i32, i32), fell: f64) {
         let d = con.player.dim
-        if f.calls_back(state, BLOCK_FALL_ON) and self.block_fall_callback(mut con, d, state, at, fell) { return }
         let block = f.block(state)
         if f.is_a(block, String("HayBlock")) {
             _ = self.player_fall(mut con, f, lf, fell, 0.2f32, "fall")
@@ -143513,7 +143534,7 @@ impl Network {
         // The block's, `playBlockFallSound`, not for one who's `Silent`, though their own sound,
         // `Player.playSound`, is heard all the same (CAL-1398).
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
-        let below = self.levels[d].collision_state(i32.saturate(x.floor()), i32.saturate((y - f64(0.2f32)).floor()), i32.saturate(z.floor())) ?? 0
+        let below = counted_ground(f, self.levels[d], i32.saturate(x.floor()), i32.saturate((y - f64(0.2f32)).floor()), i32.saturate(z.floor()))
         if not con.player.entity_data.flag(SILENT) and not f.is_air(below) {
             let (name, volume, pitch) = lf.fall_sound(below)
             if not name.is_empty() {
@@ -149728,7 +149749,7 @@ impl Network {
             }
         }
         self.living_facts = some(lf)
-        let me = Stabber { id: con.player.entity_id, vehicle: con.player.vehicle, mover: Mover { y: y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }, factor: 1.0, whole: kept }
+        let me = Stabber { id: con.player.entity_id, vehicle: con.player.vehicle, mover: Mover { y: y, fall: con.player.fall, who: WHO_PLAYER, skip_b: con.player.through, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }, factor: 1.0, whole: kept }
         let es = self.take_entities(d)
         var none_kept: List<(i32, i64)>? = none
         var unliving = List<i32>()
@@ -168751,6 +168772,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_entity_through(mut self, ctx: CtxToken, entity: AbiHandle, x: i32, y: i32, z: i32, on: bool) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_through(entity, x, y, z, on)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_entity_watch(mut self, ctx: CtxToken, kind: AbiHandle, what: u32) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_entity_watch(kind, what)
@@ -169478,32 +169506,43 @@ impl Network {
     // answers that it handled it, with them lent back among the others so the calls find them as
     // they are now; only plugin `only`'s where that's given.
     fn live_asks(mut self, con: mut Connection, call: u32, input: List<u8>, only: u32? = none) -> bool {
+        return self.live_answers(mut con, call, input, only) == 1
+    }
+
+    // `live_asks`, with the answer: 1 where one handled it, else the last of one byte that isn't 0,
+    // as `LIVE_CALL_USE_BLOCK`'s 2, or 0.
+    fn live_answers(mut self, con: mut Connection, call: u32, input: List<u8>, only: u32?) -> u8 {
         let plugins = self.live_plugins()
         let lent = self.lend_player(con)
         self.tick_callbacks = none
-        var handled = false
+        var said = 0u8
         for p in plugins {
-            if handled or (only != none and only != some(p)) or not self.live_ready(p) { continue }
+            if said == 1 or (only != none and only != some(p)) or not self.live_ready(p) { continue }
             let answer = self.live_call(p, CALL_KIND_LIVE, u64(call), input) else continue
-            handled = answered_handled(answer)
+            if answer.len() == 1 and answer[0] != 0 { said = answer[0] }
         }
         self.tick_callbacks = none
         self.take_lent(mut con, lent)
-        return handled
+        return said
     }
 
     // Whether a live instance handled the use, or for `LIVE_CALL_ATTACK_BLOCK` the first hit, of
     // the block at x, y, z by the player of `con`, on its `face` at `at`, with what their hand
     // `hand` holds.
     fn live_use_block(mut self, con: mut Connection, call: u32, hand: i32, face: i32, x: i32, y: i32, z: i32, at: (f64, f64, f64), only: u32? = none) -> bool {
-        if not self.has_live() { return false }
+        return self.live_answers_use(mut con, call, hand, face, x, y, z, at, only) == 1
+    }
+
+    // `live_use_block`, with what `live_answers` gives of it.
+    fn live_answers_use(mut self, con: mut Connection, call: u32, hand: i32, face: i32, x: i32, y: i32, z: i32, at: (f64, f64, f64), only: u32? = none) -> u8 {
+        if not self.has_live() { return 0 }
         let d = con.player.dim
-        let state = self.levels[d].read_block(x, y, z) else return false
+        let state = self.levels[d].read_block(x, y, z) else return 0
         var flags: u32 = 0
         if con.player.shift { flags |= 1 }
         if held_in(con, hand) != none { flags |= 2 }
         let input = BlockUseCall { world: self.plugin_world_handle(d), x: x, y: y, z: z, state: state, player: plugin_player(con), hand: u32.wrap(hand), face: u32.wrap(face), flags: flags, hit_x: at.0, hit_y: at.1, hit_z: at.2 }.encode()
-        return self.live_asks(mut con, call, input, only)
+        return self.live_answers(mut con, call, input, only)
     }
 
     // Whether a live instance handled the player of `con`'s use of what their hand `hand` holds
@@ -171072,6 +171111,23 @@ impl Network {
         return status
     }
 
+    fn on_live_entity_through(mut self, entity: AbiHandle, x: i32, y: i32, z: i32, on: bool) -> i32 {
+        let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
+        let at = if on { some((x, y, z)) } else { none }
+        match found {
+            LiveFound.Mob(d, id) => return self.live_touched(d, id, LiveTouch.Through(at)),
+            LiveFound.Player(slot) => {
+                if let held = mut self.connections[slot] {
+                    if let c = mut held.value {
+                        c.player.through = at
+                        return STATUS_OK
+                    }
+                }
+                return STATUS_STALE_HANDLE
+            },
+        }
+    }
+
     // The stack `given` as the live functions carry one, added to `out`.
     fn live_put_stack(mut self, given: Tag?, out: mut List<u8>) -> i32 {
         if not self.items_ready() { return STATUS_UNSUPPORTED }
@@ -171372,7 +171428,7 @@ impl Network {
         }
         if let slot = self.slot_of_entity(id) {
             if let held = self.connections[slot] {
-                if let c = held.value { mover = Mover { y: c.player.y, fall: c.player.fall, descending: c.player.shift } }
+                if let c = held.value { mover = Mover { y: c.player.y, fall: c.player.fall, who: WHO_PLAYER, skip_b: c.player.through, descending: c.player.shift } }
             }
         }
         self.prepare_moving(shared.value.facts)
