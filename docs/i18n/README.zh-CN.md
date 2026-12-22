@@ -26,7 +26,7 @@ Calcite 是一个 Minecraft: Java Edition 26.4.1 服务端，使用 [Calx](https
 
 - **目前还没有稳定版**，只有每晚构建的版本。用它打开世界之前，请先备份。
 - **整个世界的 tick 由一个线程执行**，与原版相同。区块的生成、光照计算、加载和保存，以及数据包的编码和压缩，都在其他线程上进行。并行执行世界中多个区域的功能仍在开发中，默认关闭。
-- **为其他服务端编写的插件和模组无法在 Calcite 上运行。** 这包括 Bukkit、Spigot 和 Paper 插件，以及 Fabric、Forge 和 NeoForge 模组。
+- **为其他服务端编写的插件和模组无法直接在 Calcite 上运行。** 这包括 Bukkit、Spigot 和 Paper 插件，以及 Fabric、Forge 和 NeoForge 模组。针对 Bukkit 和 Paper 插件的[转换工具](../../tools/jar2calcite.calx)正在开发中。目前能用的插件还很少，加上 `--inspect` 可以查看某个插件还缺少什么。
 - **插件 API 尚未完成。** 有少数事件和函数[还不能使用](https://calcitemc.com/zh/docs/host-api#status)，首个正式版发布前还可能增加新的内容。
 - **在 Windows 上**，重启后所有玩家都需要重新连接；服务端崩溃后会保持停止状态，直到你重新启动它。
 
