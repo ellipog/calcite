@@ -219,3 +219,82 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 ```
 
 Result: `i64`. The signed 64-bit world seed.
+
+## worldgen_random_next
+
+The next bits of the random a feature is placed with, `BitRandomSource.next`. What places features after it goes on from where it stops. Only in a call of the `feature` provider: `wrong_phase` in any other. `bad_argument` for a number of bits other than 1 to 32.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 362 | 1.8 | worldgen | none | `feature_types` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `bits` | `u32` | How many bits, 1 to 32. |
+
+Result: `i32`. The bits, as a number from 0, or with 32 of them any `i32`.
+
+## worldgen_height
+
+`getHeight` where a feature is being placed: one above the highest block a heightmap counts in a column, or the world's lowest Y where it counts none. Only in a call of the `feature` provider: `wrong_phase` in any other. `bad_argument` for a heightmap there isn't, and `out_of_region` past the chunks the feature may write in, 3 by 3 around the one decorated.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 363 | 1.8 | worldgen | none | `feature_types` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `heightmap` | `u32` | The heightmap's number in `Heightmap.Types`: 0 `WORLD_SURFACE_WG`, 1 `WORLD_SURFACE`, 2 `OCEAN_FLOOR_WG`, 3 `OCEAN_FLOOR`, 4 `MOTION_BLOCKING`, 5 `MOTION_BLOCKING_NO_LEAVES`. The two `_WG` ones are as the terrain left them. |
+| `x` | `i32` | X. |
+| `z` | `i32` | Z. |
+
+Result: `i32`. The height.
+
+## worldgen_blocks_read
+
+The block states of a box where a feature is being placed, what the feature wrote in it too. Only in a call of the `feature` provider: `wrong_phase` in any other. `bad_argument` for a box whose second corner is below its first, or with more than 33 blocks a side.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 364 | 1.8 | worldgen | none | `feature_types` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `x0` | `i32` | X of its lowest corner. |
+| `y0` | `i32` | Its Y. |
+| `z0` | `i32` | Its Z. |
+| `x1` | `i32` | X of its highest corner, which is in the box. |
+| `y1` | `i32` | Its Y. |
+| `z1` | `i32` | Its Z. |
+
+Result: `bytes`. A little-endian `u32` state a block, by Y, then Z, then X. The largest `u32` where the feature may not write, `ensureCanWrite`, or outside the world.
+
+## worldgen_blocks_write
+
+Puts block states down where a feature is being placed, in their sections as ores are, `BulkSectionAccess`: no heightmap changes, no block next to one takes another shape, and no block entity is made. Only in a call of the `feature` provider: `wrong_phase` in any other. `bad_argument` for a state there isn't, `bad_layout` for a row that isn't whole, and `out_of_region` where the feature may not write or outside the world. Then none of them is put down.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 365 | 1.8 | worldgen | none | `feature_types` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `blocks` | `bytes` | A row a block: X, Y and Z as little-endian `i32`s, then the state as a `u32`. |
+
+Returns 0 on success.

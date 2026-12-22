@@ -2322,3 +2322,45 @@ int32_t calcite_v1_live_map_mark_data(uint64_t ctx, int32_t map, const uint8_t* 
 | `key` | `str` | The mark's key. |
 
 Result: `bytes`. What `live_map_mark` was given last.
+
+## live_data_fix
+
+Brings one value from an older version of the game up to this one's, as the server does with its own saves. `kind` is `structure` for a whole structure template, `DataFixTypes.STRUCTURE`, `text_component` for one text, or `block_state` for one block state, `Name` and `Properties`. A value as new as this version comes back as it was, and so does what only a mod knows. `not_found` for another kind, `bad_layout` where the bytes aren't NBT, and `bad_argument` where the value can't be read as its kind.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 366 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_data_fix(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* nbt_ptr, size_t nbt_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `kind` | `str` | `structure`, `text_component` or `block_state`. |
+| `nbt` | `bytes` | The value, unnamed NBT. |
+| `version` | `i32` | The data version it was saved at, `DataVersion`. |
+
+Result: `bytes`. The value as this version has it, unnamed NBT.
+
+## live_block_placed
+
+Does what the block at a position does once it's been placed, `Block.setPlacedBy` with nobody who placed it: a bed's and a door's other half, the wither of a finished pattern, a tripwire's line, a command block's power. Call it after `live_block_set`. A block with nothing to do then does nothing.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 367 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `stack` | `bytes` | The stack it's placed from, or nothing. |
+
+Returns 0 on success.

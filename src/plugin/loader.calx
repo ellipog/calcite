@@ -63,7 +63,7 @@ import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_WORLD_WRITE, EVENT_WORLD_RESTORE_RES
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
-import std.bytes.{put_u32_le, put_u64_le, u64_le}
+import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
 import std.net.{Net}
 import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
@@ -85,9 +85,10 @@ import plugin.act_service.{MAX_ACT_JOURNAL, decode as decode_act_journal, encode
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, run_name}
 import plugin.rpc_methods.{RpcMethod}
-import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_FEATURE_TYPES, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_INIT, PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, PROVIDER_WORLDGEN_OP_SHUTDOWN, PROVIDER_WORLDGEN_OP_SPAWN_POSITION}
 import plugin.abi_v1.{WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_SURFACE_AND_CARVERS}
+import worldgen.custom_features.{FeatureHook, FeatureProvider}
 import worldgen.density.{DensitySource}
 import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
 import worldgen.worker_cache
@@ -456,6 +457,8 @@ pub struct Plugin {
     permission_priority: i32? = none
     storage: Map<String, StorageClaim> = Map<String, StorageClaim>()
     worldgen: bool = false
+    // The feature types it adds (CAL-2676).
+    features: Map<String, Claim> = Map<String, Claim>()
     // Whether it claimed a mob type's AI (CAL-1568).
     mob_ai: bool = false
     // Whether it claimed combat for a type (CAL-2186).
@@ -1288,6 +1291,53 @@ impl TerrainChain {
     }
 }
 
+// The feature types plugins add, for one dimension: the plugins that claimed each, the one that
+// places it first (CAL-2676).
+struct FeatureChain {
+    types: Map<String, List<TerrainChoice>>
+    scratch: TerrainScratch
+    // Whether it's a replay's, whose calls aren't counted, as the log has what they came to.
+    quiet: bool
+}
+
+impl FeatureProvider for FeatureChain {
+    fn has(self, kind: String) -> bool {
+        return self.types.contains(kind)
+    }
+
+    fn place(self, kind: String, input: List<u8>, site: u64) -> bool {
+        let choices = self.types.find(kind) else return false
+        for choice in choices {
+            if choice.pool.account.disabled() { continue }
+            var permits = choice.pool.permits.value.share()
+            var back = permits.sender()
+            let active = permits.wait()!
+            if not active or choice.pool.account.disabled() {
+                back.send(active)
+                continue
+            }
+            // As `TerrainChain.run` gives back what it holds before a panic goes on.
+            let native = choice.slot.value.native()
+            let placed = match isolate(|| choice.slot.value.place_feature(self.scratch, input, site, self.quiet)) {
+                ok(p) => p,
+                err(p) => {
+                    if native { self.scratch.release() }
+                    back.send(true)
+                    panic(p.message)
+                },
+            }
+            if placed == none {
+                choice.pool.account.heap_unavailable()
+            } else if native {
+                self.scratch.release()
+            }
+            back.send(true)
+            return placed ?? false
+        }
+        return false
+    }
+}
+
 // What `settle_terrain` writes first, its format.
 const SETTLED_FORMAT: u8 = 3
 // What a log's settled terrain calls are read within: plugins, the reports a stage account keeps,
@@ -1526,8 +1576,6 @@ impl Plugin {
     fn terrain_plan(mut self, settings: Settings, b: own Bindings, info: StageInfo, seed: i64, claim: AbiHandle) -> TerrainSlot? {
         let (runner, features, targets) = match self.backend {
             Backend.Native(lib) => {
-                // A trusted library runs outside the sandbox, with no worker table.
-                if self.trusted { return none }
                 let setter = lib.worker_setter()
                 if setter == 0 { return none }
                 let slots = self.guard.registrations() else return none
@@ -1688,6 +1736,32 @@ impl TerrainSlot {
         return some((if out.fault != none { STATUS_SERVICE_FAILED } else { out.code() }, candidate, out.output.copy()))
     }
 
+    // Has the plugin place a feature, given `input`, in the site at `site`: whether it placed
+    // anything, none where there's no heap or store for the call. `quiet`, it's stopped by its fuel
+    // alone and counted nowhere.
+    fn place_feature(self, scratch: TerrainScratch, input: List<u8>, site: u64, quiet: bool) -> bool? {
+        let acquired = if self.native() { scratch.acquire(self) } else { Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds, native: false) }
+        let guard = acquired else return none
+        var worker = self.worker(guard, none, none)
+        if quiet {
+            worker.guard.force_clock(some(Clocked { ms: i64(self.budgets.worldgen_ms) }))
+        } else {
+            worker.guard.stages = some(self.account.copy())
+            if self.terrain_inputs { worker.guard.input_time(0) }
+        }
+        let (out, logs) = match worker.place_feature(input, site) {
+            ok(result) => result,
+            err(code) => return if code == STORE_UNAVAILABLE { none } else { some(false) },
+        }
+        let answer = worker.host.output()
+        let placed = not answer.is_empty() and answer[0] == 1
+        if not quiet {
+            let at = if input.len() >= 16 { (i32.wrap(u32_le(input, 4)) >> 4, i32.wrap(u32_le(input, 12)) >> 4) } else { (0, 0) }
+            self.account.publish(out, StageReport { world: self.info.world, x: at.0, z: at.1, logs: logs, fault: out.fault.copy() }, heap: worker.guard.heap_peak())
+        }
+        return some(placed and out.fault == none and out.code() >= 0)
+    }
+
     fn worker(self, given: own Guard, registries: TerrainRegistries?, density: DensitySource?) -> TerrainWorker {
         var guard = given
         guard.reports = self.reports.copy()
@@ -1809,6 +1883,35 @@ impl TerrainWorker {
 
     pub fn kept_wasm_stores_for_test(self) -> usize {
         return if let stores = self.stores() { stores.kept() } else { 0 }
+    }
+
+    fn place_feature(mut self, input: List<u8>, site: u64) -> (Outcome, List<LogLine>) ! i32 {
+        if self.stopped() { fail STATUS_STALE_HANDLE }
+        let handler = "feature.place"
+        var bindings = self.bindings.copy()
+        bindings.feature_site = site
+        let state = self.host.attach(bindings)
+        let len = u32.wrap(input.len())
+        let token = self.host.begin_worker(SCOPE_WORLDGEN, input, self.account.next_invocation()).raw
+        let out = if let stores = self.stores() {
+            match stores.take() {
+                ok(some(inst)) => {
+                    var ready = inst
+                    let called = wasm_worker_call(mut self.guard, self.host.wasm_host(), mut ready, state, token, self.claim.raw, len, String(handler))
+                    stores.give(ready)
+                    called
+                },
+                ok(none) => {
+                    self.host.end()
+                    fail STORE_UNAVAILABLE
+                },
+                err(e) => unmade_store(mut self.guard, e),
+            }
+        } else {
+            self.run_native(handler, state, token, len)
+        }
+        self.host.end()
+        return (out, self.host.take_logs())
     }
 
     fn run(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> (Outcome, List<LogLine>) ! i32 {
@@ -4209,7 +4312,7 @@ impl PluginHost {
         var native: NativeLib? = none
         var features = if c.manifest.protocol.is_empty() { self.settings.features & ~(1u64 << FEATURE_RAW_PACKETS) } else { self.settings.features }
         if let mapped = c.mapped.take() {
-            if self.settings.live_terrain and mapped.supports_terrain() { features |= 1u64 << FEATURE_WORLDGEN }
+            if self.settings.live_terrain { features |= mapped.worker_features() }
             let start = unsafe { Instant.now() }
             match mapped.start(c.granted, features) {
                 ok(lib) => native = some(lib),
@@ -4262,7 +4365,7 @@ impl PluginHost {
                 runtime = String("wasm")
                 // Every WASM plugin runs metered in a store of its own, so each may provide
                 // terrain on the chunk workers (CAL-1736).
-                if self.settings.live_terrain { features |= 1u64 << FEATURE_WORLDGEN }
+                if self.settings.live_terrain { features |= (1u64 << FEATURE_WORLDGEN) | (1u64 << FEATURE_FEATURE_TYPES) }
                 match self.open_compiled_or_wasm(c.artifact, id, precompiled, c.granted, budgets) {
                     ok(instance) => {
                         backend = Backend.Wasm(instance, HostBox.new(id.copy(), c.granted, features))
@@ -4338,7 +4441,8 @@ impl PluginHost {
             if let registration = out.effects.load.take() {
                 p.permission_priority = registration.permission_priority
                 p.storage = registration.storage.copy()
-                p.worldgen = not registration.worldgen.is_empty() or not registration.worldgen_stages.is_empty()
+                p.features = registration.features.copy()
+                p.worldgen = not registration.worldgen.is_empty() or not registration.worldgen_stages.is_empty() or not p.features.is_empty()
                 if not registration.worldgen.is_empty() {
                     self.generation_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.worldgen.copy() })
                 }
@@ -5242,6 +5346,44 @@ impl PluginHost {
         if accounts.is_empty() { return none }
         if self.terrain_scratch == none { self.terrain_scratch = some(TerrainScratch.new()) }
         return some(TerrainHook.new(TerrainChain { choices: choices, starts: starts, biomes: biomes, terrain: terrain, surface: surface, features: features, initial_mobs: initial_mobs, accounts: accounts, scratch: self.terrain_scratch!.copy() }))
+    }
+
+    /// What places the feature types plugins add in the dimension, none where they add none
+    /// (CAL-2676). A replay places them again, as it makes the rest of its chunks again.
+    pub fn feature_hook(mut self, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> Shared<FeatureHook>? {
+        if world >= worlds or world >= self.dimensions.len() or type_id < 0 or self.unload_prepared { return none }
+        var selection = Selection()
+        var kinds = List<String>()
+        for (i, p) in self.plugins.enumerate() {
+            if not p.enabled or p.features.is_empty() { continue }
+            selection.claims.push(Claimant { index: i, id: p.manifest.id.copy(), targets: p.features.copy() })
+            for (kind, _) in p.features {
+                if not kinds.contains(kind.copy()) { kinds.push(kind.copy()) }
+            }
+        }
+        if kinds.is_empty() { return none }
+        let info = StageInfo {
+            world: self.dimensions[world].0,
+            dimension: entry_handle(REGISTRY_DIMENSION_TYPE, u32.wrap(type_id)).raw,
+            min_y: min_y, height: height, stage: WORLDGEN_STAGE_FEATURES,
+        }
+        var types = Map<String, List<TerrainChoice>>()
+        for kind in kinds {
+            var enabled = Set<usize>()
+            for c in selection.claims { enabled.insert(c.index) }
+            var choices = List<TerrainChoice>()
+            // Each plugin that has the type, in the order one takes over from another.
+            loop {
+                let chain = selection.op_chain(kind.copy(), 0, enabled)
+                if chain.is_empty() { break }
+                let (i, claim) = chain[0]
+                if let choice = self.terrain_choice(i, claim, info, seed) { choices.push(choice) }
+                enabled.remove(i)
+            }
+            types.insert(kind.copy(), choices)
+        }
+        if self.terrain_scratch == none { self.terrain_scratch = some(TerrainScratch.new()) }
+        return some(FeatureHook.new(FeatureChain { types: types, scratch: self.terrain_scratch!.copy(), quiet: self.settings.replays }))
     }
 
     /// Replaying, the IDs of the providers `terrain_hook` selects for the dimension, in order,
@@ -8869,7 +9011,7 @@ impl PluginHost {
                 ok(lib) => lib,
                 err(e) => return self.refused(r, from, open_problem(e)),
             }
-            if self.settings.live_terrain and mapped.supports_terrain() { features |= 1u64 << FEATURE_WORLDGEN }
+            if self.settings.live_terrain { features |= mapped.worker_features() }
             match mapped.start(r.granted, features) {
                 ok(lib) => backend = Backend.Native(lib),
                 err(e) => return self.not_reloaded(id, from, open_problem(e)),
@@ -8978,7 +9120,7 @@ impl PluginHost {
             if let reg = registration {
                 if not reg.custom.reload_matches(owner) or not reg.hooks.reload_matches(owner) {
                     problem = some(Problem.ReloadRegistries)
-                } else if not reg.worldgen.is_empty() or not reg.worldgen_stages.is_empty() {
+                } else if not reg.worldgen.is_empty() or not reg.worldgen_stages.is_empty() or not reg.features.is_empty() {
                     problem = some(Problem.ReloadWorldgen)
                 }
             } else if self.bindings.custom.value.owns(owner) or self.bindings.hooks.value.owns(owner) {

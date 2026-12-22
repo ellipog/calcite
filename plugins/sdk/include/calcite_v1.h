@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 8u
 #define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 362u
+#define CALCITE_V1_FN_COUNT 368u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -121,6 +121,7 @@ extern "C" {
 #define CALCITE_V1_FEATURE_PLUGIN_EVENTS 10u
 #define CALCITE_V1_FEATURE_MANAGEMENT_RPC 11u
 #define CALCITE_V1_FEATURE_LIVE 12u
+#define CALCITE_V1_FEATURE_FEATURE_TYPES 13u
 
 #define CALCITE_V1_CAP_EVENTS 0u
 #define CALCITE_V1_CAP_COMMANDS 1u
@@ -272,6 +273,7 @@ extern "C" {
 #define CALCITE_V1_FILE_OP_APPEND 2u
 #define CALCITE_V1_FILE_OP_DELETE 3u
 #define CALCITE_V1_FILE_OP_LIST 4u
+#define CALCITE_V1_FILE_OP_ENTRIES 5u
 #define CALCITE_V1_SOCKET_KIND_TCP 0u
 #define CALCITE_V1_SOCKET_KIND_UDP 1u
 #define CALCITE_V1_SOCKET_KIND_WEBSOCKET 2u
@@ -726,6 +728,8 @@ extern "C" {
 #define CALCITE_V1_PROVIDER_FLUID_RULES 14u
 #define CALCITE_V1_PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK 0u
 #define CALCITE_V1_PROVIDER_FLUID_RULES_OP_SPREAD 1u
+#define CALCITE_V1_PROVIDER_FEATURE 15u
+#define CALCITE_V1_PROVIDER_FEATURE_OP_PLACE 0u
 
 /* A UUID as its two halves, as Java's `UUID` holds it. */
 typedef struct CalciteV1Uuid {
@@ -2103,6 +2107,12 @@ typedef struct CalciteHostV1 {
     int32_t (*live_map_mark)(void* host, uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint64_t kind, double x, double z, const uint8_t* label_ptr, size_t label_len, const uint8_t* data_ptr, size_t data_len);
     int32_t (*live_map_unmark)(void* host, uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len);
     int32_t (*live_map_mark_data)(void* host, uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*worldgen_random_next)(void* host, uint64_t ctx, uint32_t bits, int32_t* out);
+    int32_t (*worldgen_height)(void* host, uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
+    int32_t (*worldgen_blocks_read)(void* host, uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*worldgen_blocks_write)(void* host, uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);
+    int32_t (*live_data_fix)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* nbt_ptr, size_t nbt_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_block_placed)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3608,6 +3618,44 @@ CALCITE_V1_IMPORT("live_map_unmark") int32_t calcite_v1_live_map_unmark(uint64_t
  * data. (ID 361)
  */
 CALCITE_V1_IMPORT("live_map_mark_data") int32_t calcite_v1_live_map_mark_data(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+/* The next bits of the random a feature is placed with, `BitRandomSource.next`. What places
+ * features after it goes on from where it stops. Only in a call of the `feature` provider:
+ * `wrong_phase` in any other. `bad_argument` for a number of bits other than 1 to 32. (ID 362)
+ */
+CALCITE_V1_IMPORT("worldgen_random_next") int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
+/* `getHeight` where a feature is being placed: one above the highest block a heightmap counts in a
+ * column, or the world's lowest Y where it counts none. Only in a call of the `feature` provider:
+ * `wrong_phase` in any other. `bad_argument` for a heightmap there isn't, and `out_of_region` past
+ * the chunks the feature may write in, 3 by 3 around the one decorated. (ID 363)
+ */
+CALCITE_V1_IMPORT("worldgen_height") int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
+/* The block states of a box where a feature is being placed, what the feature wrote in it too.
+ * Only in a call of the `feature` provider: `wrong_phase` in any other. `bad_argument` for a box
+ * whose second corner is below its first, or with more than 33 blocks a side. (ID 364)
+ */
+CALCITE_V1_IMPORT("worldgen_blocks_read") int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
+/* Puts block states down where a feature is being placed, in their sections as ores are,
+ * `BulkSectionAccess`: no heightmap changes, no block next to one takes another shape, and no
+ * block entity is made. Only in a call of the `feature` provider: `wrong_phase` in any other.
+ * `bad_argument` for a state there isn't, `bad_layout` for a row that isn't whole, and
+ * `out_of_region` where the feature may not write or outside the world. Then none of them is put
+ * down. (ID 365)
+ */
+CALCITE_V1_IMPORT("worldgen_blocks_write") int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);
+/* Brings one value from an older version of the game up to this one's, as the server does with its
+ * own saves. `kind` is `structure` for a whole structure template, `DataFixTypes.STRUCTURE`,
+ * `text_component` for one text, or `block_state` for one block state, `Name` and `Properties`. A
+ * value as new as this version comes back as it was, and so does what only a mod knows.
+ * `not_found` for another kind, `bad_layout` where the bytes aren't NBT, and `bad_argument` where
+ * the value can't be read as its kind. (ID 366)
+ */
+CALCITE_V1_IMPORT("live_data_fix") int32_t calcite_v1_live_data_fix(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* nbt_ptr, size_t nbt_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+/* Does what the block at a position does once it's been placed, `Block.setPlacedBy` with nobody
+ * who placed it: a bed's and a door's other half, the wither of a finished pattern, a tripwire's
+ * line, a command block's power. Call it after `live_block_set`. A block with nothing to do then
+ * does nothing. (ID 367)
+ */
+CALCITE_V1_IMPORT("live_block_placed") int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -240,6 +240,7 @@ What an async file operation does, inside the plugin's own folder.
 | `append` | 2 | Appends to the file. |
 | `delete` | 3 | Removes the file. |
 | `list` | 4 | Lists a folder's names, one per line. |
+| `entries` | 5 | Lists what's in a folder by name, one per line: its size in bytes, -1 for a folder, when it last changed in milliseconds since 1970, and its name, with a space between them. Links are left out. Since 1.8. |
 
 ### SocketKind
 
