@@ -2222,3 +2222,23 @@ int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_
 | `breaks` | `bool` | Whether it's to break the block, else to use the stack on it. |
 
 Returns the count. 1 if they may, else 0.
+
+## live_entity_swing
+
+Swings a player's, a mob's or an armor stand's arm for those who see them, `swing` with `SwingAnimation.DEFAULT`. As in vanilla, nothing is sent while an earlier swing is in its first half, nor for a player whose item in that hand has `swings` false. The player's attack strength stays as it is. `bad_argument` for what isn't living.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 357 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t to_self);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Whose arm. |
+| `hand` | `u32` | The hand: 0 main, 1 off. |
+| `to_self` | `bool` | Whether the player's own client is told too, for a swing it didn't start by itself. Not read for others. |
+
+Returns 0 on success.

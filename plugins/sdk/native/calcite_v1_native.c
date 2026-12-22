@@ -2896,4 +2896,12 @@ int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_
     return t->live_may_use(t->host, ctx, player, x, y, z, stack_ptr, stack_len, breaks);
 }
 
+int32_t calcite_v1_live_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t to_self) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 357u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_entity_swing) + sizeof(t->live_entity_swing) || t->live_entity_swing == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_entity_swing(t->host, ctx, entity, hand, to_self);
+}
+
 #endif
