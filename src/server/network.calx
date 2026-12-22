@@ -124,6 +124,7 @@ import plugin.abi_v1.{Aabb as AbiAabb, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, 
 import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_EXHAUSTION, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING, LIVE_FIELD_STEP_HEIGHT}
 import world.entities.{Bearing, CustomLeft, CustomTold, LiveSeen, LiveTouch, Watched}
 import world.synced_slots.{synced_slots}
+import plugin.abi_v1.{LIVE_CALL_MAP_MARK_CHECK, LiveMap, REGISTRY_MAP_DECORATION_TYPE}
 import plugin.abi_v1.{LIVE_CALL_CONTAINER_FITS, LIVE_CALL_CRAFT, LIVE_CALL_ENTITY_TICK, LIVE_CALL_ITEM_COME, LIVE_WATCH_COME, LIVE_WATCH_ITEMS, LIVE_WATCH_TICK}
 import plugin.abi_v1.{LIVE_EXPLOSION_TRIGGER, LIVE_MOVER_SHULKER}
 import plugin.abi_v1.{LIVE_ACT_KIND_EAT, LIVE_ACT_KIND_USE_BLOCK}
@@ -455,7 +456,7 @@ import world.natural.{SpawnChooser, SpawnReadResult, max_per_chunk, spawn_for_ch
 import world.random_sequences.{SequenceRandom, saved_id as sequences_id}
 import world.command_storage.{CommandStorage, storage_id}
 import world.lodestone.{TrackerTick, lodestone_tick, with_component}
-import world.maps.{Carrier, MapData, MapLoan, collect_map_ids, decoration_name, filled_map, index_id, is_filled_map, map_id, map_of, next_map_id}
+import world.maps.{Carrier, DECORATION_TYPES, MapData, MapLoan, collect_map_ids, decoration_type, tracks as decoration_counts, decoration_name, filled_map, index_id, is_filled_map, map_id, map_of, next_map_id}
 import world.boss_bars.{BossBar, BossSent, Viewer as BarViewer, color_named, overlay_named, same_text, saved_id as boss_bars_id}
 import world.scheduled.{ScheduledEvents, Scheduled as ScheduledRun, saved_id as scheduled_id}
 import world.game_rule_map.{game_rules_id, rule_enabled, rule_is_number, rule_range}
@@ -30728,6 +30729,11 @@ impl Network {
     /// as a plugin's `registry_remap` gives one as the client configures (CAL-1592): its status,
     /// or -1 where no player has the name.
     pub fn remap_entity_types(mut self, name: String, mapping: List<u8>) -> i32 {
+        return self.remap_for(name, REGISTRY_ENTITY_TYPE, mapping)
+    }
+
+    /// The same for any `registry`.
+    pub fn remap_for(mut self, name: String, registry: u32, mapping: List<u8>) -> i32 {
         for slot in 0..self.connections.len() {
             let named = match self.connections[slot] {
                 some(cx_cb_23442) => { let c = cx_cb_23442.value else panic("empty conn"); match c.profile {
@@ -30739,7 +30745,7 @@ impl Network {
             if not named { continue }
             if let cx_cb_23449 = mut self.connections[slot] {
                 if let c = mut cx_cb_23449.value {
-                    return c.hooks.remap.set(REGISTRY_ENTITY_TYPE, mapping)
+                    return c.hooks.remap.set(registry, mapping)
                 }
             }
         }
@@ -92002,6 +92008,7 @@ impl Network {
             var con = self.take_conn(slot) else continue
             if let lent = self.world.maps.lend(id) {
                 var data = lent
+                self.marks_follow(mut data)
                 let me = self.map_carrier(con)
                 let players = self.map_carriers(con)
                 data.tick_carried_by(me, stack.copy(), id, players, time, some(frame))
@@ -104111,6 +104118,7 @@ impl Network {
         let id = map_of(stack) else return
         self.ready_map(id)
         var data = self.world.maps.lend(id) else return
+        self.marks_follow(mut data)
         let me = self.map_carrier(con)
         let players = self.map_carriers(con)
         let d = con.player.dim
@@ -104145,8 +104153,47 @@ impl Network {
                     break
                 }
             }
+            // With no live instance on there's no call after which they'd be asked.
+            let on = not self.live_on.is_empty()
+            for (of, key) in data.take_asked() {
+                if on { self.live_late.push(LiveLate.Mark(d, id, of.copy(), key.copy())) }
+            }
         }
         self.world.maps.give_back(id, data)
+    }
+
+    // Shows the plugins' marks on `data` where their plugin is loaded, and only then: those whose
+    // plugin came or went since (CAL-2676). In a live call only plugin `only`'s, whose call it is.
+    fn marks_follow(self, data: mut MapData, only: String? = none) {
+        if not data.has_marks() { return }
+        var loaded = List<String>()
+        if let p = only {
+            loaded.push(p.copy())
+        } else {
+            let dr = self.driver.value else return
+            for p in dr.host.live_plugins() { loaded.push(dr.host.plugins[usize(p)].manifest.id.copy()) }
+        }
+        for (i, here, kind) in data.marks_due(loaded, only) {
+            data.mark_follows(i, here, if here { self.decoration_named(kind) } else { none })
+        }
+    }
+
+    // The map decoration type `name`, vanilla's or a plugin's: its ID and whether it counts toward a
+    // map's limit.
+    fn decoration_named(self, name: String) -> (i32, bool)? {
+        if let kind = decoration_type(name) { return some((kind, decoration_counts(kind))) }
+        let e = self.custom_named(REGISTRY_MAP_DECORATION_TYPE, name) else return none
+        let PluginDef.Decoration(def) = e.def else return none
+        return some((i32.wrap(e.id), def.track_count))
+    }
+
+    // Whether the client of `con` has the map decoration type `kind`: any of vanilla's, and one of a
+    // plugin's where its connection's map of them or, without one, the server's gives it an ID.
+    fn reads_decoration(self, con: Connection, kind: i32) -> bool {
+        if kind < DECORATION_TYPES { return true }
+        let id = u32.wrap(kind)
+        if con.hooks.remap.has(REGISTRY_MAP_DECORATION_TYPE) { return con.hooks.remap.gives(REGISTRY_MAP_DECORATION_TYPE, id) }
+        return self.net_hooks.server_remap.gives(REGISTRY_MAP_DECORATION_TYPE, id)
     }
 
     // The player `con` as a map sees them (CAL-167): their name, level, place and yaw, the filled
@@ -104253,6 +104300,7 @@ impl Network {
         if let shown = m.decorations {
             var out = List<MapDecorationShown>()
             for dec in shown {
+                if not self.reads_decoration(con, dec.kind) { continue }
                 out.push(MapDecorationShown { kind: dec.kind, x: dec.x, y: dec.y, rot: dec.rot, name: decoration_name(dec.name.copy()) })
             }
             decorations = MapDecorationsShown { shown: some(out) }
@@ -169199,6 +169247,34 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_map(mut self, ctx: CtxToken, map: i32, out: mut LiveMap) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_map(map, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_map_mark(mut self, ctx: CtxToken, map: i32, key: String, kind: AbiHandle, x: f64, z: f64, label: List<u8>, data: List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_map_mark(map, key, kind, x, z, label, data)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_map_mark_data(mut self, ctx: CtxToken, map: i32, key: String, out: mut List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_map_mark_data(map, key, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_map_unmark(mut self, ctx: CtxToken, map: i32, key: String) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_map_unmark(map, key)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_may_build(mut self, ctx: CtxToken, player: AbiHandle, x: i32, y: i32, z: i32) -> i32 {
         let n = unsafe { network_at(self.at) }
         let status = n.value.on_live_may_build(player, x, y, z)
@@ -169605,6 +169681,7 @@ impl Network {
                         let to = live_spot(answer) else continue
                         if moves { self.live_put_off(d, rider, to) }
                     },
+                    LiveLate.Mark(d, map, of, key) => self.live_mark_asked(d, map, of, key),
                     LiveLate.Drops(d, at, head, stacks, star) => {
                         var left = stacks.copy()
                         var starred = star
@@ -169622,6 +169699,30 @@ impl Network {
             }
         }
         self.live_following = false
+    }
+
+    // Asks the plugin `of` about its mark `key` on the map `map`, which the level `d` drew, where
+    // it's still there: an earlier call may have taken it off.
+    fn live_mark_asked(mut self, d: usize, map: i32, of: String, key: String) {
+        var found: u32? = none
+        if let dr = self.driver.value {
+            for p in dr.host.live_plugins() {
+                if dr.host.plugins[usize(p)].manifest.id == of { found = some(p) }
+            }
+        }
+        let plugin = found else return
+        if not self.live_on.contains(plugin) { return }
+        let held = self.suspend_map_loans()
+        let kept = self.world.maps.mark_data(map, of, key)
+        self.resume_map_loans(held)
+        let data = kept else return
+        var input = List<u8>()
+        put_u64_le(mut input, self.plugin_world_handle(d))
+        put_u32_le(mut input, u32.wrap(map))
+        put_u32_le(mut input, u32.wrap(key.len()))
+        input.extend(key.to_bytes())
+        input.extend(data)
+        _ = self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_MAP_MARK_CHECK), input)
     }
 
     // Notes the calls about the plugins' entities that came into a level and left it since.
@@ -174025,6 +174126,8 @@ enum LiveLate {
     // `entity_dismount` of a plugin's with its input: the level, the rider, and whether the answer
     // may put it elsewhere.
     Left(u32, List<u8>, usize, i32, bool)
+    // `map_mark_check`: the level that drew the map, its ID, and the mark's plugin and key.
+    Mark(usize, i32, String, String)
 }
 
 // What plugins have clients get of an entity past what its class syncs in vanilla: each value's slot,
@@ -174340,6 +174443,85 @@ impl Network {
         return STATUS_OK
     }
 
+    // The map `map` for a live function, out of the server's till it's given back with the loans it
+    // was taken from, with the calling plugin's marks shown; none where it has no data.
+    fn live_map_lent(mut self, map: i32) -> (MapData?, List<usize>) {
+        let held = self.suspend_map_loans()
+        self.ready_map(map)
+        let lent = self.world.maps.lend(map) else return (none, held)
+        var data = lent
+        self.marks_follow(mut data, some(self.live_name.copy()))
+        return (some(data), held)
+    }
+
+    fn live_map_back(mut self, map: i32, data: own MapData?, held: List<usize>) {
+        if let d = data { self.world.maps.give_back(map, d) }
+        self.resume_map_loans(held)
+    }
+
+    fn on_live_map(mut self, map: i32, out: mut LiveMap) -> i32 {
+        let (lent, held) = self.live_map_lent(map)
+        var status = STATUS_NOT_FOUND
+        if let data = lent {
+            status = STATUS_OK
+            out.world = 0
+            for d in 0..self.world.dims.len() {
+                if not self.world.dims[d].inactive and self.world.dims[d].id.to_string() == data.dimension { out.world = self.plugin_world_handle(d) }
+            }
+            out.center_x = data.center_x
+            out.center_z = data.center_z
+            out.scale = u32.wrap(data.scale)
+            out.counted = data.counted()
+            var flags = 0u32
+            if data.locked { flags |= 1 }
+            if data.tracking { flags |= 2 }
+            if data.unlimited { flags |= 4 }
+            out.flags = flags
+        }
+        self.live_map_back(map, lent, held)
+        return status
+    }
+
+    fn on_live_map_mark(mut self, map: i32, key: String, kind: AbiHandle, x: f64, z: f64, label: List<u8>, data: List<u8>) -> i32 {
+        if key.is_empty() or key.len() > LIVE_MARK_KEY_MAX or data.len() > LIVE_MARK_DATA_MAX or not x.is_finite() or not z.is_finite() { return STATUS_BAD_ARGUMENT }
+        if not self.items_ready() { return STATUS_INTERNAL }
+        let name = self.live_named(kind.raw, REGISTRY_MAP_DECORATION_TYPE, "map_decoration_type") else return STATUS_BAD_HANDLE
+        let shows = self.decoration_named(name) else return STATUS_BAD_HANDLE
+        var under: Tag? = none
+        if not label.is_empty() {
+            let tag = live_tag_of(label) else return STATUS_BAD_ARGUMENT
+            if let err(_) = Component.from_nbt(tag.copy()) { return STATUS_BAD_ARGUMENT }
+            under = some(tag)
+        }
+        let me = self.live_name.copy()
+        let (lent, held) = self.live_map_lent(map)
+        var there = lent
+        var status = STATUS_NOT_FOUND
+        if let m = mut there { status = if m.set_mark(me, key, name, shows, x, z, under, data) { 1 } else { 0 } }
+        self.live_map_back(map, there, held)
+        return status
+    }
+
+    fn on_live_map_unmark(mut self, map: i32, key: String) -> i32 {
+        let me = self.live_name.copy()
+        let (lent, held) = self.live_map_lent(map)
+        var there = lent
+        var status = STATUS_NOT_FOUND
+        if let m = mut there { status = if m.remove_mark(me, key) { 1 } else { 0 } }
+        self.live_map_back(map, there, held)
+        return status
+    }
+
+    fn on_live_map_mark_data(mut self, map: i32, key: String, out: mut List<u8>) -> i32 {
+        let held = self.suspend_map_loans()
+        self.ready_map(map)
+        let found = self.world.maps.mark_data(map, self.live_name, key)
+        self.resume_map_loans(held)
+        let data = found else return STATUS_NOT_FOUND
+        out.extend(data)
+        return STATUS_OK
+    }
+
     fn on_live_objective_add(mut self, name: String, criterion: String, title: List<u8>) -> i32 {
         if name.is_empty() or not self.items_ready() { return STATUS_BAD_ARGUMENT }
         if self.world.scoreboard.objectives.contains(name) { return 0 }
@@ -174392,6 +174574,10 @@ impl Network {
 // The most bytes a payload `live_entity_client` keeps has, vanilla's most in a payload the server
 // sends.
 const LIVE_PAYLOAD_MAX: usize = 1048576
+
+// The most bytes a mark's key on a map has, and the plugin's own in it.
+const LIVE_MARK_KEY_MAX: usize = 256
+const LIVE_MARK_DATA_MAX: usize = 32768
 
 // The entity type `id`, vanilla's `name`, as `Watched` has it; none for one that's neither a mob nor
 // a minecart nor a boat.

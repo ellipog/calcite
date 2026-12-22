@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 8u
 #define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 358u
+#define CALCITE_V1_FN_COUNT 362u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -202,6 +202,7 @@ extern "C" {
 #define CALCITE_V1_REGISTRY_LOOT_TABLE 22u
 #define CALCITE_V1_REGISTRY_DIMENSION 23u
 #define CALCITE_V1_REGISTRY_VILLAGER_PROFESSION 24u
+#define CALCITE_V1_REGISTRY_MAP_DECORATION_TYPE 25u
 #define CALCITE_V1_HEIGHTMAP_WORLD_SURFACE_WG 0u
 #define CALCITE_V1_HEIGHTMAP_WORLD_SURFACE 1u
 #define CALCITE_V1_HEIGHTMAP_OCEAN_FLOOR_WG 2u
@@ -340,6 +341,7 @@ extern "C" {
 #define CALCITE_V1_LIVE_CALL_ENTITY_TICK 43u
 #define CALCITE_V1_LIVE_CALL_ITEM_COME 44u
 #define CALCITE_V1_LIVE_CALL_CRAFT 45u
+#define CALCITE_V1_LIVE_CALL_MAP_MARK_CHECK 46u
 #define CALCITE_V1_LIVE_CALL_CONTAINER_FITS 60u
 #define CALCITE_V1_LIVE_WATCH_COME 1u
 #define CALCITE_V1_LIVE_WATCH_TICK 2u
@@ -1467,6 +1469,25 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveWorld, flags) == 52, "CalciteV1Li
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveWorld, tick_rate) == 56, "CalciteV1LiveWorld.tick_rate is at 56");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveWorld, max_entity_cramming) == 60, "CalciteV1LiveWorld.max_entity_cramming is at 60");
 
+/* What a map has. */
+typedef struct CalciteV1LiveMap {
+    uint64_t world;
+    int32_t center_x;
+    int32_t center_z;
+    uint32_t scale;
+    int32_t counted;
+    uint32_t flags;
+    uint32_t reserved;
+} CalciteV1LiveMap;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveMap) == 32, "CalciteV1LiveMap is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveMap, world) == 0, "CalciteV1LiveMap.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveMap, center_x) == 8, "CalciteV1LiveMap.center_x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveMap, center_z) == 12, "CalciteV1LiveMap.center_z is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveMap, scale) == 16, "CalciteV1LiveMap.scale is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveMap, counted) == 20, "CalciteV1LiveMap.counted is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveMap, flags) == 24, "CalciteV1LiveMap.flags is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveMap, reserved) == 28, "CalciteV1LiveMap.reserved is at 28");
+
 /* Where a portal leads. */
 typedef struct CalciteV1LivePortalExit {
     uint64_t world;
@@ -2078,6 +2099,10 @@ typedef struct CalciteHostV1 {
     int32_t (*live_block_boxes)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
     int32_t (*live_may_use)(void* host, uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len, uint32_t breaks);
     int32_t (*live_entity_swing)(void* host, uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t to_self);
+    int32_t (*live_map)(void* host, uint64_t ctx, int32_t map, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_map_mark)(void* host, uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint64_t kind, double x, double z, const uint8_t* label_ptr, size_t label_len, const uint8_t* data_ptr, size_t data_len);
+    int32_t (*live_map_unmark)(void* host, uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len);
+    int32_t (*live_map_mark_data)(void* host, uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3566,6 +3591,23 @@ CALCITE_V1_IMPORT("live_may_use") int32_t calcite_v1_live_may_use(uint64_t ctx, 
  * stays as it is. `bad_argument` for what isn't living. (ID 357)
  */
 CALCITE_V1_IMPORT("live_entity_swing") int32_t calcite_v1_live_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t to_self);
+/* What a map has. `not_found` for one with no data. (ID 358) */
+CALCITE_V1_IMPORT("live_map") int32_t calcite_v1_live_map(uint64_t ctx, int32_t map, uint8_t* out_ptr, size_t out_cap);
+/* Puts a mark on a map, or changes the plugin's one with that key: whether it's shown, as it is
+ * within 63 pixels of the map's middle. One further out is kept too. It's saved with the map, for
+ * as long as the plugin is away too, and shown while the plugin is loaded. A copy a cartography
+ * table locks has it as well, one it zooms out hasn't. A client with no entry for the plugin's
+ * type isn't sent it. `not_found` for a map with no data. (ID 359)
+ */
+CALCITE_V1_IMPORT("live_map_mark") int32_t calcite_v1_live_map_mark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint64_t kind, double x, double z, const uint8_t* label_ptr, size_t label_len, const uint8_t* data_ptr, size_t data_len);
+/* Takes one of the plugin's marks off a map: whether there was one with that key. `not_found` for
+ * a map with no data. (ID 360)
+ */
+CALCITE_V1_IMPORT("live_map_unmark") int32_t calcite_v1_live_map_unmark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len);
+/* The plugin's own bytes of one of its marks. `not_found` where the map has no such mark, or no
+ * data. (ID 361)
+ */
+CALCITE_V1_IMPORT("live_map_mark_data") int32_t calcite_v1_live_map_mark_data(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

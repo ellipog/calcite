@@ -2904,4 +2904,36 @@ int32_t calcite_v1_live_entity_swing(uint64_t ctx, uint64_t entity, uint32_t han
     return t->live_entity_swing(t->host, ctx, entity, hand, to_self);
 }
 
+int32_t calcite_v1_live_map(uint64_t ctx, int32_t map, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 358u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_map) + sizeof(t->live_map) || t->live_map == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_map(t->host, ctx, map, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_live_map_mark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint64_t kind, double x, double z, const uint8_t* label_ptr, size_t label_len, const uint8_t* data_ptr, size_t data_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 359u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_map_mark) + sizeof(t->live_map_mark) || t->live_map_mark == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_map_mark(t->host, ctx, map, key_ptr, key_len, kind, x, z, label_ptr, label_len, data_ptr, data_len);
+}
+
+int32_t calcite_v1_live_map_unmark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 360u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_map_unmark) + sizeof(t->live_map_unmark) || t->live_map_unmark == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_map_unmark(t->host, ctx, map, key_ptr, key_len);
+}
+
+int32_t calcite_v1_live_map_mark_data(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 361u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_map_mark_data) + sizeof(t->live_map_mark_data) || t->live_map_mark_data == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_map_mark_data(t->host, ctx, map, key_ptr, key_len, out_ptr, out_cap);
+}
+
 #endif

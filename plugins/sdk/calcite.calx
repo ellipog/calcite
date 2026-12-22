@@ -20,7 +20,7 @@ pub const ABI_VERSION: u32 = 0x10008
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 358
+pub const FN_COUNT: u32 = 362
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 73
 /// How many providers the ABI defines.
@@ -334,6 +334,8 @@ pub const REGISTRY_LOOT_TABLE: u32 = 22
 pub const REGISTRY_DIMENSION: u32 = 23
 /// `Registry.villager_profession`: Villager professions.
 pub const REGISTRY_VILLAGER_PROFESSION: u32 = 24
+/// `Registry.map_decoration_type`: What marks on maps look like, `live_map_mark`'s.
+pub const REGISTRY_MAP_DECORATION_TYPE: u32 = 25
 /// `Heightmap.world_surface_wg`: The highest non-air block, during generation.
 pub const HEIGHTMAP_WORLD_SURFACE_WG: u32 = 0
 /// `Heightmap.world_surface`: The highest non-air block.
@@ -776,6 +778,14 @@ pub const LIVE_CALL_ITEM_COME: u32 = 44
 /// makes, or nothing where it doesn't match. The answer is kept for the same grid until the recipes
 /// are read again or the instance starts anew, so it can depend on nothing else.
 pub const LIVE_CALL_CRAFT: u32 = 45
+/// `LiveCall.map_mark_check`: A map someone carries in a hand was drawn anew where one of the
+/// plugin's marks is, `checkBanners`: the plugin may change it with `live_map_mark` or take it off
+/// with `live_map_unmark` where what it stood for isn't there any more. It comes by the column of
+/// blocks the mark was put at, soon after that's drawn, for a map that isn't locked and in a
+/// dimension without a ceiling. Input: the world's handle as a little-endian `u64`, the map's ID as
+/// a little-endian `i32`, the mark's key with its length before it as a little-endian `u32`, then
+/// its data. No answer.
+pub const LIVE_CALL_MAP_MARK_CHECK: u32 = 46
 /// `LiveCall.container_fits`: `container_may` for a stack to put, asked once for every slot: which
 /// of those `container_read` gives the stack may go into, by `canPlaceItem` and
 /// `canPlaceItemThroughFace`. Input as for `container_read`, then the stack. Answer the byte 1,
@@ -5134,6 +5144,86 @@ impl LiveWorld {
     }
 }
 
+/// The size of a `LiveMap` record, in bytes.
+pub const LIVE_MAP_SIZE: usize = 32
+
+/// What a map has.
+pub struct LiveMap {
+    /// The handle of the world it's of, or 0 where that isn't open.
+    pub world: u64 = 0
+    /// The X of its middle.
+    pub center_x: i32 = 0
+    /// The Z of its middle.
+    pub center_z: i32 = 0
+    /// Its scale, 0 to 4: each pixel is 1 shifted left by it blocks across.
+    pub scale: u32 = 0
+    /// How many of its decorations count toward its limit, `trackCount`. Vanilla adds no banner
+    /// over 256, `isTrackedCountOverLimit`.
+    pub counted: i32 = 0
+    /// Bits: 1 it's locked, 2 it shows who carries it and its frames, 4 it shows them however far
+    /// they are.
+    pub flags: u32 = 0
+    /// Zero.
+    pub reserved: u32 = 0
+}
+
+impl LiveMap {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_u64_le(mut out, self.world)
+        bytes.put_i32_le(mut out, self.center_x)
+        bytes.put_i32_le(mut out, self.center_z)
+        bytes.put_u32_le(mut out, self.scale)
+        bytes.put_i32_le(mut out, self.counted)
+        bytes.put_u32_le(mut out, self.flags)
+        bytes.put_u32_le(mut out, self.reserved)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 32 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> LiveMap {
+        return LiveMap { world: bytes.u64_le(b, at + 0), center_x: bytes.i32_le(b, at + 8), center_z: bytes.i32_le(b, at + 12), scale: bytes.u32_le(b, at + 16), counted: bytes.i32_le(b, at + 20), flags: bytes.u32_le(b, at + 24), reserved: bytes.u32_le(b, at + 28) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> LiveMap? {
+        if b.len() != LIVE_MAP_SIZE {
+            return none
+        }
+        return some(LiveMap.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<LiveMap>? {
+        if b.len() % LIVE_MAP_SIZE != 0 {
+            return none
+        }
+        var out: List<LiveMap> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(LiveMap.read(b, at))
+            at += LIVE_MAP_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<LiveMap>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * LIVE_MAP_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
 /// The size of a `LivePortalExit` record, in bytes.
 pub const LIVE_PORTAL_EXIT_SIZE: usize = 40
 
@@ -8922,6 +9012,43 @@ fn do_live_entity_swing(token: u64, entity: Entity, hand: u32, to_self: bool) ! 
     if status < 0 {
         fail AbiError { code: status }
     }
+}
+
+fn do_live_map(token: u64, map: i32) -> LiveMap ! AbiError {
+    var out: List<u8> = []
+    let status = abi.live_map(token, map, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    let decoded = LiveMap.decode(out) else {
+        fail AbiError { code: STATUS_BAD_LAYOUT }
+    }
+    return decoded
+}
+
+fn do_live_map_mark(token: u64, map: i32, key: String, kind: RegistryEntry, x: f64, z: f64, label: List<u8>, data: List<u8>) -> bool ! AbiError {
+    let status = abi.live_map_mark(token, map, key, kind.raw, x, z, label, data)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return status != 0
+}
+
+fn do_live_map_unmark(token: u64, map: i32, key: String) -> bool ! AbiError {
+    let status = abi.live_map_unmark(token, map, key)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return status != 0
+}
+
+fn do_live_map_mark_data(token: u64, map: i32, key: String) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.live_map_mark_data(token, map, key, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
 }
 
 impl RegionCtx {
@@ -13735,5 +13862,31 @@ impl LiveCtx {
     /// strength stays as it is. `bad_argument` for what isn't living.
     pub fn live_entity_swing(self, entity: Entity, hand: u32, to_self: bool) ! AbiError {
         try do_live_entity_swing(self.token, entity, hand, to_self)
+    }
+
+    /// What a map has. `not_found` for one with no data.
+    pub fn live_map(self, map: i32) -> LiveMap ! AbiError {
+        return try do_live_map(self.token, map)
+    }
+
+    /// Puts a mark on a map, or changes the plugin's one with that key: whether it's shown, as it
+    /// is within 63 pixels of the map's middle. One further out is kept too. It's saved with the
+    /// map, for as long as the plugin is away too, and shown while the plugin is loaded. A copy a
+    /// cartography table locks has it as well, one it zooms out hasn't. A client with no entry for
+    /// the plugin's type isn't sent it. `not_found` for a map with no data.
+    pub fn live_map_mark(self, map: i32, key: String, kind: RegistryEntry, x: f64, z: f64, label: List<u8>, data: List<u8>) -> bool ! AbiError {
+        return try do_live_map_mark(self.token, map, key, kind, x, z, label, data)
+    }
+
+    /// Takes one of the plugin's marks off a map: whether there was one with that key. `not_found`
+    /// for a map with no data.
+    pub fn live_map_unmark(self, map: i32, key: String) -> bool ! AbiError {
+        return try do_live_map_unmark(self.token, map, key)
+    }
+
+    /// The plugin's own bytes of one of its marks. `not_found` where the map has no such mark, or
+    /// no data.
+    pub fn live_map_mark_data(self, map: i32, key: String) -> List<u8> ! AbiError {
+        return try do_live_map_mark_data(self.token, map, key)
     }
 }
