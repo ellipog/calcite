@@ -335,6 +335,21 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `block_entity_read` | 31 | The server is about to read one of the plugin's block entities: `/data`, `/clone`, `/loot`, `/execute if`, a player who saves a structure block, picks the block with its data or copies it with F3+I. `live_block_entity_write` what changed in it. A structure block that redstone has save finds what was written last. Input as for `block_fit`. No answer. |
 | `block_mined` | 32 | A player broke a block, right after `mineBlock` wore what they hold and before the block drops anything. Input: the player's and the world's handles as little-endian `u64`s, X, Y and Z as little-endian `i32`s, the state the block had as a little-endian `u32`, 1 as a little-endian `u32` where `mineBlock` was called or 0 in creative, then the stack in their main hand now. No answer. |
 | `entity_hit` | 33 | A player's attack hit a living entity, or a spear's stab did, right before the weapon's `hurtEnemy`: the damage is done, the weapon isn't worn yet. The hand is the weapon's. An armor stand can't be read or changed during the call. Input `EntityInteractCall`. No answer. |
+| `entity_seen` | 40 | A player starts to see an entity whose `live_entity_spawn_data` asked for it. Input `LiveEntityCall`, then the player's handle as a little-endian `u64`. Answer the payload they get with it, or nothing for one who gets no more than any entity's packets. |
+| `entity_dismount` | 41 | A rider left an entity of one of the plugin's types: by itself, by the plugin, or as either was removed. Input `LiveEntityCall` for the vehicle, the rider's handle as a little-endian `u64`, then where the server puts it as a `Vec3`. Answer nothing, or a `Vec3` to put it there instead, a player too. The answer isn't used where the vehicle or the rider is gone by then. One that a live call of the plugin's brought about is `live_event`'s to take before that call ends, and is called after it otherwise. |
+| `entity_save` | 42 | An entity of one of the plugin's types is about to be saved, with its chunk, the world or the player who rides it. Input `LiveEntityCall`. Answer what's kept with it from now on, as `live_entity_keep` takes it, or nothing to leave that as it is. |
+| `entity_tick` | 43 | An entity of a type `live_entity_watch` asked for is about to tick, riding or not. Input `LiveEntityCall`. No answer. |
+| `item_come` | 44 | An item entity with one of the plugin's items came into a world, new or with its chunk, where `live_entity_watch` asked for it, and no client has it yet: the plugin may take it out with `live_entity_remove` and put an entity of its own there. Input `LiveEntityCall`. No answer. |
+
+### LiveWatch
+
+What `live_entity_watch` asks for, bits to combine.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `come` | 1 | `entity_load` and `entity_unload` for them, as for the plugin's own. |
+| `tick` | 2 | `entity_tick` before each of their ticks. |
+| `items` | 4 | For `minecraft:item`, and alone: `item_come` for each with one of the plugin's items. |
 
 ### LiveUpdate
 
@@ -774,11 +789,23 @@ A number of an entity's that `live_entity_set` sets.
 | `exhaustion` | 15 | What's added to a player's food exhaustion. |
 | `no_physics` | 16 | Whether it goes through blocks. |
 | `sneaking` | 17 | Whether it sneaks. |
-| `fire_immune` | 18 | Whether fire doesn't hurt an item entity. |
-| `gliding` | 64 | Whether a living entity glides, `setSharedFlag(7)`. A player glides on as long as they may. |
-| `float_ticks` | 65 | For how many ticks a player has been in the air without a reason of the game's: at 80 they're kicked for flying. What they ride counts too. |
-| `no_action_ticks` | 66 | `setNoActionTime`: for how many ticks a mob has done nothing. |
-| `step_height` | 67 | The base value of a living entity's step height. |
+| `fire_immune` | 18 | Whether fire doesn't hurt an item entity or a player. A player's isn't saved. |
+| `gliding` | 64 | Whether a living entity glides, with an elytra or not. The server stops a player who can't glide on their next tick. |
+| `closed` | 65 | Whether nothing gets on it but by `live_entity_ride` with `force` or `/ride`. The plugin's own entities are always so. It isn't saved. |
+| `shaken` | 66 | A boat or a minecart shakes as one that's hit does, with this damage on it, which goes down by 1 a tick: it breaks as the next hit takes it past 40. |
+| `sitting` | 67 | Whether a wolf, a cat, a parrot or a nautilus is in its sitting pose. |
+| `float_ticks` | 68 | For how many ticks a player has floated in the air, by themselves and on what they steer: the server kicks one who floats for longer than 80. Set 0 each tick for one who's held up. |
+| `furnace_fuel` | 69 | A furnace minecart's fuel, in ticks. |
+| `step_height` | 70 | The base value of a living entity's step height attribute. It's saved. |
+| `xxa` | 71 | How a mob walks to its left by itself, till it decides on its next move. |
+| `zza` | 72 | How a mob walks ahead by itself, till it decides on its next move. |
+| `no_action_time` | 73 | How many ticks a living entity has done nothing for: a mob past 100 doesn't stroll, and nothing comes of it for the others. |
+| `breathes` | 74 | How a player breathes: 0 as in vanilla, 1 under water too, as with water breathing, 2 not at all, as with their eyes under water, wherever they are. It isn't saved. |
+| `unseen` | 75 | Whether mobs see a player from no more than 2 blocks away, `getVisibilityPercent` 0, and those that go after them or are angry at them let go of them on every 16th of their ticks. It isn't saved. |
+| `box_width` | 76 | The width of a player's box in place of their pose's, or 0 for that again. It isn't saved. |
+| `box_height` | 77 | The height of a player's box in place of their pose's, or 0 for that again. It isn't saved. |
+| `box_eyes` | 78 | How far a player's eyes are above their feet in place of their pose's, or 0 for that again. It isn't saved. |
+| `damage_cooldown` | 80 | For how many more ticks a living entity takes only the damage past what last hurt it, `damageCooldownTime`: it counts while it's over 10. |
 
 ### LiveSlot
 
@@ -794,7 +821,7 @@ Where an entity has a stack.
 | `head` | 5 | Its head. |
 | `body` | 6 | Its body, such as a horse's armor. |
 | `saddle` | 7 | Its saddle. |
-| `item` | 8 | The stack an item entity is. |
+| `item` | 8 | The stack an item entity is, or the first `item` in the `data` of one of the plugin's types. |
 
 ### LiveActKind
 
@@ -809,6 +836,8 @@ What `live_act` does.
 | `hit_block` | 4 | Starts to break the block, as a left click does, without breaking it. |
 | `break_block` | 5 | Breaks the block with the stack, `ServerPlayerGameMode.destroyBlock`. |
 | `place_only` | 6 | Uses the stack on the block without using the block first. |
+| `use_block` | 7 | Uses the block with the stack, `useItemOn` and then `useWithoutItem`, and nothing after it, whether they sneak or not. |
+| `eat` | 8 | Has the player `entity` eat or drink one of the stack at once, `finishUsingItem`. It does nothing with food they can't eat, or with a stack that's neither. Only `entity` and the kind are read, and what's left over that doesn't fit the stack is the player's. |
 
 ### LiveMenuInput
 
@@ -1393,7 +1422,7 @@ Where a line met a block. 48 bytes, aligned to 8.
 
 ### LiveEntity
 
-An entity as it is now. 208 bytes, aligned to 8.
+An entity as it is now. 248 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
@@ -1402,7 +1431,7 @@ An entity as it is now. 208 bytes, aligned to 8.
 | `uuid_most` | `u64` | 16 | The most significant half of its UUID. |
 | `uuid_least` | `u64` | 24 | The least significant half of its UUID. |
 | `world` | `u64` | 32 | The world it's in. |
-| `vehicle` | `u64` | 40 | What it rides, or 0. |
+| `vehicle` | `u64` | 40 | What it rides, the ender dragon a part is of, or 0. |
 | `x` | `f64` | 48 | X. |
 | `y` | `f64` | 56 | Y, of its feet. |
 | `z` | `f64` | 64 | Z. |
@@ -1424,12 +1453,18 @@ An entity as it is now. 208 bytes, aligned to 8.
 | `step_height` | `f32` | 172 | How high it steps, `maxUpStep`. |
 | `age` | `i32` | 176 | How many ticks it has lived, or an item entity's age. |
 | `id` | `i32` | 180 | Its network ID. |
-| `flags` | `u32` | 184 | Bits: 1 on ground, 2 sneaking, 4 sprinting, 8 on fire, 16 invisible, 32 glowing, 64 living, 128 a player, 256 dead or gone, 512 an item entity, 1024 in water, 2048 a baby, 4096 without gravity, 8192 it has riders, 16384 others collide with it, 32768 others push it, 65536 a spectator, 131072 fire doesn't hurt it, 262144 pistons ignore it. |
+| `flags` | `u32` | 184 | Bits: 1 on ground, 2 sneaking, 4 sprinting, 8 on fire, 16 invisible, 32 glowing, 64 living, 128 a player, 256 dead or gone, 512 an item entity, 1024 in water, 2048 a baby, 4096 without gravity, 8192 it has riders, 16384 others collide with it, 32768 others push it, 65536 a spectator, 131072 fire doesn't hurt it, 262144 pistons ignore it (`PushReaction.IGNORE_ENTITY`; they push every other), 524288 it goes through blocks (`noPhysics`), 1048576 it glides, 2097152 its eyes are in water, 4194304 it's in lava, 8388608 a part of an ender dragon. One that sneaks suppresses bounces too. |
 | `item` | `u32` | 188 | An item entity's item, its runtime ID, else 0. |
-| `step_base` | `f32` | 192 | The base value of a living entity's step height, without its modifiers. |
-| `sideways` | `f32` | 196 | How much a living entity walks to its left by itself, `xxa`, 0 for a player. |
-| `forward` | `f32` | 200 | How much it walks forward by itself, `zza`. |
-| `no_action_ticks` | `i32` | 204 | For how many ticks a mob has done nothing, `getNoActionTime`. |
+| `xo` | `f64` | 192 | X as its last tick began. |
+| `yo` | `f64` | 200 | Y as its last tick began. |
+| `zo` | `f64` | 208 | Z as its last tick began. |
+| `leash_holder` | `u64` | 216 | The entity that holds its lead, or 0. |
+| `xxa` | `f32` | 224 | How it walks to its left by itself, `xxa`: 0 for one that doesn't, and for players, whose clients move them. |
+| `zza` | `f32` | 228 | How it walks ahead by itself, `zza`, like `xxa`. |
+| `step_base` | `f32` | 232 | The base value of its step height attribute, which `live_entity_set` sets, or `step_height` for one without attributes. |
+| `air` | `i32` | 236 | Its air, in ticks. |
+| `no_action_time` | `i32` | 240 | How many ticks a mob has done nothing for, `getNoActionTime`. |
+| `category` | `u32` | 244 | Its type's mob category: 0 monster, 1 creature, 2 ambient, 3 axolotls, 4 underground water creature, 5 water creature, 6 water ambient, 7 misc. All but the first are friendly. |
 
 ### LivePlayer
 

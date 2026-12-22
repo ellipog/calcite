@@ -11,7 +11,7 @@ What a plugin's live instance calls. Each function acts at once and sees what th
 
 ## live_event
 
-Takes the oldest callback the plugin's blocks are owed, which its own changes brought about: the target as a little-endian `u64`, then the input. Gives 0 bytes when none waits. Those not taken are called as the call ends.
+Takes the oldest callback the plugin's blocks are owed, which its own changes brought about: the target as a little-endian `u64`, then the input. Gives 0 bytes when none waits. Those not taken are called as the call ends. A rider that left one of the plugin's entities comes first, with 0 for the target, then the `LiveCall` `entity_dismount` as a little-endian `u32` and its input: `live_entity_place` puts it elsewhere.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -596,7 +596,7 @@ Returns 1 for yes and 0 for no.
 
 ## live_entities
 
-The entities whose boxes touch a box, as `Level.getEntities` finds them, without spectators.
+The entities whose boxes touch a box, as `Level.getEntities` finds them, without spectators. An ender dragon's parts come after the rest, with the `others`: `live_entity`, `live_entity_hurt`, `live_entity_attacked` and `live_explode` take them, and to all other functions they're gone.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -968,7 +968,7 @@ Result: `bytes`. Their handles, each a little-endian `u64`.
 
 ## live_entity_stack
 
-What an entity holds or wears, or the stack of an item entity.
+What an entity holds or wears, or the stack it is or shows.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -987,7 +987,7 @@ Result: `bytes`. The stack, or nothing.
 
 ## live_entity_stack_set
 
-Sets what an entity holds or wears, or the stack of an item entity.
+Sets what an entity holds or wears, or the stack it is or shows. Those who see it get it at once.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1504,7 +1504,7 @@ Returns the count. The ticks.
 
 ## live_act
 
-Does what a player would do with a stack in hand, without a player: it uses it, or breaks a block or hits an entity with it. Other plugins aren't asked, and no statistic or advancement comes of it. A use that takes time, as eating or drawing a bow does, only starts: it answers 1 and the stack as it was. What a block broken or a mob killed drops lies in the world; `living_drops` comes after the call.
+Does what a player would do with a stack in hand, without a player: it uses it, or breaks a block or hits an entity with it. Other plugins aren't asked, no statistic or advancement comes of it, what it kills gives no experience, and it doesn't stand in the way of a block it places. A use that takes time, as eating or drawing a bow does, only starts: it answers 1 and the stack as it was. What a block broken or a mob killed drops lies in the world; `living_drops` comes after the call.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1704,7 +1704,7 @@ Result: [`layout:LivePortalExit`](types.md#liveportalexit). Where it comes out.
 
 ## live_entity_effect
 
-Gives a living entity an effect at once, a player too, `addEffect`.
+Gives a living entity an effect at once, a player too, `addEffect`, or takes one or all away, `removeEffect` and `removeAllEffects`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1717,8 +1717,8 @@ int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | The entity. |
-| `effect` | `str` | The effect's ID. |
-| `ticks` | `i32` | How long it lasts, or -1 for always. |
+| `effect` | `str` | The effect's ID, or nothing for all of them where `ticks` is 0. |
+| `ticks` | `i32` | How long it lasts, -1 for always, or 0 to take it away. |
 | `amplifier` | `i32` | Its level less one, 0 to 255. |
 | `flags` | `u32` | Bits: 1 ambient, as a beacon's, 2 particles, 4 an icon. |
 
@@ -1866,13 +1866,238 @@ int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t wor
 
 Result: [`handle:entity`](README.md#handles). The entity there. Don't use the handle it had any more: it's stale but where it's a player's.
 
+## live_entity_box
+
+Sets the box of an entity of the plugin's type, `setBoundingBox`. It moves along with the entity, staying as it is relative to its position, until it's set again. What looks for entities in a box finds it only where its position is within 2 blocks of the 16-block sections the box touches, as in vanilla. It isn't saved.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 340 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_box(uint64_t ctx, uint64_t entity, const uint8_t* box_ptr, size_t box_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `box` | [`layout:Aabb`](types.md#aabb) | The box, in the world. |
+
+Returns 0 on success.
+
+## live_entity_seat
+
+Sets where a rider's feet are on an entity of the plugin's type, in place of its seat. One that rides it already is there at once, and each tick from then on, until it's set again or the rider is off. Set it before `live_entity_ride` for one that's about to ride it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 341 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_seat(uint64_t ctx, uint64_t vehicle, uint64_t rider, const uint8_t* offset_ptr, size_t offset_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `vehicle` | [`handle:entity`](README.md#handles) | What it rides, or is about to. |
+| `rider` | [`handle:entity`](README.md#handles) | The rider, a player's too. |
+| `offset` | [`layout:Vec3`](types.md#vec3) | From the vehicle's position to the rider's feet, not turned with the vehicle and with nothing taken off for how the rider is held. |
+
+Returns 0 on success.
+
+## live_entity_held
+
+How far above its feet an entity is held by what it rides, `getVehicleAttachmentPoint`, turned as it is: a seat less this is where its feet are.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 342 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_held(uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `rider` | [`handle:entity`](README.md#handles) | The rider, a player's too. |
+| `vehicle` | [`handle:entity`](README.md#handles) | What it rides, or is to. |
+
+Result: [`layout:Vec3`](types.md#vec3). How far.
+
+## live_entity_spawn_data
+
+What clients that know the type get in place of `add_entity` as they start to see an entity of the plugin's type: a custom payload whose body is `add_entity`'s, the entity's ID first, then the payload given here. It isn't saved. Players near an entity that `live_entity_spawn` adds get its packets as the live call ends, before any payload that call sends, so set it right after that. Nothing is sent to those who see it already.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 343 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_spawn_data(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `channel` | `str` | The custom payload channel, or nothing for `add_entity` again. |
+| `payload` | `bytes` | What follows the body of `add_entity`. |
+| `when_seen` | `bool` | Whether the live call `entity_seen` is asked for the payload each time a player starts to see it. The one given here is then only for those who do before this live call ends, and may be nothing. |
+
+Returns 0 on success.
+
+## live_entity_numbered
+
+The entity with a network ID in a world, a player's too, `Level.getEntity`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 344 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `id` | `i32` | The network ID. |
+
+Result: [`handle:entity`](README.md#handles). The entity.
+
+## live_entity_extra
+
+Gives an entity that isn't the plugin's a synced value past those its class has in vanilla, as a mod's own `defineId` does, or sets it again. It goes out in a packet of its own as the tick ends, where the value changed, to those who see the entity, a player it's on too, and to those who come to see it later. Only clients that have the plugin's entity types, items or blocks get it. It isn't saved, and an entity that goes to another world is another one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 345 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, a player's too. |
+| `place` | `u32` | Which one: 0 is the first after the last one its class has in vanilla. |
+| `serializer` | `u32` | Its serializer's network ID, as clients number them. |
+| `value` | `bytes` | The value as its serializer writes it, or nothing to send it no more. Those who got one keep it. |
+
+Returns 0 on success.
+
+## live_entity_watch
+
+Asks for more live calls about vanilla's entities of a type: a mob's, a minecart's or a boat's, or of items. It holds till the instance ends. `entity_load` comes for those there already too, once this call ends.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 346 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `kind` | [`handle:registry_entry`](README.md#handles) | The entity type, one of vanilla's. |
+| `what` | `u32` | Bits of `LiveWatch`, or 0 for none. |
+
+Returns 0 on success.
+
+## live_block_projectile
+
+Has a vanilla block do what it does of a projectile that hits it, `onProjectileHit`, as a bell rings and a chorus flower breaks. How fast the projectile is, whether it burns and what type it is are read of it. No plugin is told, neither with `projectile_hit` nor with a callback.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 347 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_block_projectile(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, const uint8_t* at_ptr, size_t at_len, uint64_t projectile, uint64_t owner);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | The block's X. |
+| `y` | `i32` | Its Y. |
+| `z` | `i32` | Its Z. |
+| `side` | `u32` | The side it hit: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where it hit. |
+| `projectile` | [`handle:entity`](README.md#handles) | The projectile, in that world. |
+| `owner` | [`handle:entity`](README.md#handles) | Whose it is, `getOwner`, or 0. May be the null handle. |
+
+Returns the count. 1 if the block is one that does something of a projectile, else 0.
+
+## live_entity_attacked
+
+Does what comes after a living entity hurt another besides the damage: the attacker has hurt it last, `setLastHurtMob`, so their tamed wolves go for it, and what the victim wears and what the attacker holds do what their enchantments do then, `EnchantmentHelper.doPostAttackEffects`, as thorns hurt back. Call it after `live_entity_hurt` where that answered 1.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 348 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_attacked(uint64_t ctx, uint64_t victim, uint64_t attacker, uint64_t direct, const uint8_t* damage_ptr, size_t damage_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `victim` | [`handle:entity`](README.md#handles) | What was hurt. |
+| `attacker` | [`handle:entity`](README.md#handles) | Who's behind it, or 0. May be the null handle. |
+| `direct` | [`handle:entity`](README.md#handles) | What dealt it, as a projectile, in the victim's world, or 0 where that's the attacker. May be the null handle. |
+| `damage` | `str` | The damage type's ID. |
+
+Returns 0 on success.
+
+## live_entity_event
+
+Sends an entity's event to those who see it, a player it's of too, `broadcastEntityEvent`: 46 for the particles of a teleport, for example. Only clients do something of it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 349 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_event(uint64_t ctx, uint64_t entity, uint32_t event);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `event` | `u32` | The event's number, 0 to 127. |
+
+Returns 0 on success.
+
+## live_tree
+
+What a sapling would grow to there, without growing it: its tree is grown in a world of its own, with the block below the sapling (dirt for any of `#minecraft:dirt`) everywhere below it, those of its kind among the 8 around it beside it, and air elsewhere, from the world's random, which goes on as if it had grown. Podzol isn't put anywhere. The first call in a world takes longer, as it makes what grows trees.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 350 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_tree(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | The sapling's X. |
+| `y` | `i32` | Its Y. |
+| `z` | `i32` | Its Z. |
+| `state` | `u32` | Its block state's runtime ID. |
+
+Result: `bytes`. Each block the tree set, as it was left: its X, Y and Z from the sapling, each a little-endian `i32`, and its state, a little-endian `u32`. Air where the saplings it grew from were. Nothing where none grew.
+
 ## live_entity_through
 
 Lets an entity through a block, which it then doesn't collide with. It's one block at a time, and isn't saved.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 340 | 1.8 | live | `live` | `live` | version-resilient |
+| 351 | 1.8 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
