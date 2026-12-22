@@ -1,0 +1,280 @@
+module test.cal_2768
+
+// CAL-2768: a split tick leaves its hot rows as its turns made them, so the barrier after it places
+// each entity by them, and natural spawning counts the mobs, finds what blocks building and finds
+// the entities with no owner by them, rather than by each entity where it is.
+// Two players far apart, each with mobs that count and one that's kept, a tame one, a named one, a
+// baby and a led one, armor stands with and without a marker, a crystal, TNT, a falling block, a
+// boat with a rider and a led one, a minecart, an item, an orb, an arrow and a display. The walks
+// find the same by the hot rows a tick left as by the entities, by default and with live split
+// ticks, after commands move, change, mount, kill and add entities between ticks, and as the players
+// come together in one region and part again, with CALCITE_CHECK_ENTITIES checking every hot row.
+// Then natural spawning at midnight in a split world sends the same raw play bytes on one worker, on
+// four, and with every hot row taken away after each tick, by default and with live split ticks,
+// checked so in the first ticks and the last; and a `/reload` makes the mob facts its workers share
+// again.
+
+import pack.repository.{Setup as PackSetup}
+import std.crypto.{RsaKey}
+import std.fs.{remove_dir_all, temp_dir}
+import std.pool.{set_workers, workers}
+import storage.level.{DataPacks, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.cal_1580.{split_players}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// The walks find the same by the hot rows there are, and by one for every row, as by the entities
+// themselves. Every row has one after. Gives how many mobs count, boxes block and rows there are.
+fn check_walks(rig: mut Rig, what: str) -> (usize, usize, usize) {
+    let left = rig.server.spawn_walks(0)
+    check(rig.server.hot_rows(0, some(false)) == 0, "{what}: hot rows left")
+    let (mobs, boxes, ids, placed) = rig.server.spawn_walks(0)
+    let made = rig.server.hot_rows(0, some(true))
+    check(made == ids.len(), "{what}: {made} of {ids.len()} rows have hot rows")
+    for (by, (hot_mobs, hot_boxes, hot_ids, hot_placed)) in [("the hot rows left", left), ("a hot row for each", rig.server.spawn_walks(0))] {
+        check(mobs == hot_mobs, "{what}: {hot_mobs.len()} mobs count by {by}, {mobs.len()} by themselves")
+        check(boxes == hot_boxes, "{what}: {hot_boxes.len()} boxes block by {by}, {boxes.len()} by themselves")
+        check(ids == hot_ids, "{what}: {hot_ids.len()} IDs by {by}, {ids.len()} by themselves")
+        check(placed.len() == ids.len() and placed == hot_placed, "{what}: placed by {by} at {hot_placed}, by themselves at {placed}")
+    }
+    return (mobs.len(), boxes.len(), ids.len())
+}
+
+// Each entity is the owner's whose player it's by, as the last barrier placed it. Gives how many
+// ride or are led, and how many are by the player in the west.
+fn check_owners(rig: Rig, what: str) -> (usize, usize) {
+    let (_, _, _, placed) = rig.server.spawn_walks(0)
+    let first = placed[0].1
+    var (links, west) = (0usize, 0usize)
+    for (id, owner, (x, z), link) in placed {
+        let by_west = x < 32
+        check(owner != 0 and (owner == first) == by_west, "{what}: entity {id} in chunk {x}, {z} is owner {owner}'s, and the first, in the west, {first}'s")
+        if link != none {
+            links += 1
+        }
+        if by_west {
+            west += 1
+        }
+    }
+    return (links, west)
+}
+
+fn walks(v: Vanilla, rsa: RsaKey, live: bool) {
+    set_workers(4)
+    let (made, players) = split_players(v, rsa, "cal2768-walks-{live}")
+    var rig = made
+    if live {
+        rig.server.enable_live_actors()
+    }
+    rig.console("gamerule spawn_mobs false")
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(25)
+    let (_, _, none_left) = check_walks(mut rig, "an empty level")
+    check(none_left == 0, "{none_left} entities left")
+    for x in [6, 1030] {
+        rig.console("setblock {x + 2} -60 40 oak_fence")
+        for c in [
+            "summon pig {x} -60 3 \{NoAI:1b,Tags:[\"moved\"]\}",
+            "summon zombie {x} -60 5 \{NoAI:1b,IsBaby:1b,Tags:[\"changed\"]\}",
+            "summon cow {x} -60 7 \{NoAI:1b,Tags:[\"killed\"]\}",
+            "summon sheep {x} -60 9 \{NoAI:1b,PersistenceRequired:1b\}",
+            "summon wolf {x} -60 11 \{NoAI:1b,Owner:[I;0,1,0,1]\}",
+            "summon chicken {x} -60 13 \{NoAI:1b,CustomName:\"Kept\"\}",
+            "summon armor_stand {x} -60 15",
+            "summon armor_stand {x} -60 17 \{Marker:1b\}",
+            "summon armor_stand {x} -60 19 \{Small:1b\}",
+            "summon end_crystal {x} -60 21",
+            "summon tnt {x} -60 23 \{fuse:400\}",
+            "summon falling_block {x} 200 25 \{BlockState:\"minecraft:sand\",Time:1\}",
+            "summon oak_boat {x} -60 27 \{Passengers:[\{id:\"minecraft:pig\",NoAI:1b\}]\}",
+            "summon minecart {x} -60 30",
+            "summon item {x} -60 32 \{Item:\{id:\"minecraft:stone\",count:1\}\}",
+            "summon experience_orb {x} -60 34 \{Value:3\}",
+            "summon arrow {x} -60 36",
+            "summon item_display {x} -60 38",
+            "summon goat {x} -60 40 \{NoAI:1b,leash:[I;{x + 2},-60,40]\}",
+            "summon oak_boat {x} -60 43 \{leash:[I;{x + 2},-60,40]\}",
+        ] {
+            rig.console(c)
+        }
+    }
+    let fresh = check_walks(mut rig, "just summoned")
+    // On each side the pig, zombie, cow, wolf, chicken and goat count, as the sheep's kept and the
+    // boat's pig rides; every mob, two stands, the crystal, the TNT, the falling block, both boats
+    // and the minecart block.
+    check(fresh == (12usize, 32usize, 42usize), "just summoned: {fresh} counted, blocking and in all")
+    rig.tick_n(2)
+    // The leashes' knots are here now, and the goats, tied to them, count no more.
+    let left = rig.server.hot_rows(0)
+    let few = check_walks(mut rig, "after two ticks")
+    check(few == (10usize, 32usize, 44usize), "after two ticks: {few} counted, blocking and in all")
+    // The turns of the eight mobs on each side leave their hot rows as they end.
+    check(left >= 16, "after two ticks only {left} of {few.2} rows have a hot row (live {live})")
+    let (links, west) = check_owners(rig, "few")
+    check(links == 6 and west == 22, "{links} entities ride or are led, not 6, and {west} are the west's, not 22")
+
+    // Between ticks, each change leaves its hot row as its entity is, or none. Every row has one
+    // before each command, so none hides what the next forgets, and from here on every field of each
+    // is checked at each walk and tick.
+    check(rig.server.hot_rows(0) == few.2, "not every row has a hot row before the commands")
+    rig.server.check_entities(true)
+    var after = few
+    for c in [
+        "tp @e[tag=moved] 12.5 -58 3.5",
+        "execute as @e[tag=changed] run data merge entity @s \{IsBaby:0b,PersistenceRequired:1b\}",
+        "kill @e[tag=killed]",
+        "summon creeper 9 -60 5 \{NoAI:1b\}",
+        "ride @e[tag=moved,limit=1] mount @e[type=minecart,limit=1]",
+        "ride @e[tag=moved,limit=1] dismount",
+        "ride @e[tag=moved,limit=1] mount @e[type=minecart,limit=1]",
+        "effect give @e[type=sheep] slowness 10",
+    ] {
+        rig.console(String(c))
+        after = check_walks(mut rig, c)
+    }
+    rig.tick_n(1)
+    let ticked = check_walks(mut rig, "a tick after commands")
+    // Two zombies are kept, a pig rides and a creeper came; the cows are still dying, and what they
+    // dropped is here.
+    check((after.0, after.1) == (8usize, 33usize) and after.2 >= 45 and ticked == after, "commands left {after} counted, blocking and in all, then {ticked}")
+    // The pigs moved over the border are their new side's since that tick's barrier.
+    let (led, _) = check_owners(rig, "after commands")
+    check(led == 7, "{led} entities ride or are led, not 7")
+
+    // The players come together, so one region ticks everything, then part again.
+    for (x, apart, what) in [(24, false, "players in one region"), (1024, true, "players parted again")] {
+        rig.console("tp East {x} -60 0")
+        rig.accept_pending(1)
+        for _ in 0..2 {
+            rig.tick_n(3)
+            check((rig.server.entity_region(0, players[0]) != rig.server.entity_region(0, players[1])) == apart, "not so: {what}")
+            _ = check_walks(mut rig, what)
+        }
+    }
+    stopped(mut rig)
+}
+
+const TICKS: i32 = 60
+// Of them, how many at the start and at the end run with CALCITE_CHECK_ENTITIES, which saves every
+// entity over and over.
+const CHECKED: i32 = 3
+
+// `n` ticks, every hot row taken away after each where they're to be `thrown`.
+fn ticks(rig: mut Rig, n: i32, thrown: bool) {
+    for _ in 0..n {
+        rig.tick_step()
+        if thrown {
+            _ = rig.server.hot_rows(0, some(false))
+        }
+    }
+    rig.settle()
+}
+
+// Two players far apart at midnight, with natural spawning, the hot rows of each tick kept for the
+// next or `thrown` away: what each was sent, and where every mob is at the end with how many there
+// are.
+fn spawning(v: Vanilla, rsa: RsaKey, threads: usize, live: bool, thrown: bool) -> (List<List<(i32, List<u8>)>>, String, usize) {
+    set_workers(threads)
+    let (made, west) = one_player(v, rsa, "cal2768-spawning-{threads}-{live}-{thrown}", "West", true, some(100))
+    var rig = made
+    if live {
+        rig.server.enable_live_actors()
+    } else {
+        rig.server.split_entities_for_test()
+    }
+    let east = rig.join("East", some(200))
+    rig.server.seed_entities(27680)
+    rig.server.reseed_levels(0, 2768)
+    rig.console("tp East 1024 -60 0")
+    rig.accept_pending(east)
+    rig.console("gamemode creative @a")
+    rig.console("time set midnight")
+    rig.tick_n(3)
+    check(rig.server.entity_region(0, rig.clients[west].id) != rig.server.entity_region(0, rig.clients[east].id), "players did not split")
+    for c in [west, east] {
+        rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    }
+    // Animals ridden and not, and what stands in the way of what spawns.
+    for x in [8, 1032] {
+        rig.console("summon oak_boat {x} -60 4 \{Passengers:[\{id:\"minecraft:pig\"\}]\}")
+        rig.console("summon chicken {x} -60 9")
+        rig.console("summon armor_stand {x} -60 12")
+    }
+    rig.console("gamerule spawn_mobs true")
+    rig.server.check_entities(true)
+    ticks(mut rig, CHECKED, thrown)
+    rig.server.check_entities(false)
+    ticks(mut rig, TICKS - 2 * CHECKED, thrown)
+    rig.server.check_entities(true)
+    ticks(mut rig, CHECKED, thrown)
+    // The commands below, each reading an entity's data, take its hot row away.
+    let hot = rig.server.hot_rows(0)
+    let (_, _, ids, _) = rig.server.spawn_walks(0)
+    check(if thrown { hot == 0 } else { hot * 2 > ids.len() }, "after {TICKS} ticks only {hot} of {ids.len()} rows have a hot row (live {live})")
+    var state = String()
+    var spawned = 0usize
+    for (p, owner, _, _, _) in rig.server.entity_turns(0) {
+        state.push_str("{p.id} {p.kind} {owner} {answer(mut rig, "execute as @e[type={p.kind}] run data get entity @s Pos")}\n")
+        if p.kind == "minecraft:zombie" or p.kind == "minecraft:skeleton" or p.kind == "minecraft:creeper" or p.kind == "minecraft:spider" or p.kind == "minecraft:slime" {
+            spawned += 1
+        }
+    }
+    var bytes = List<List<(i32, List<u8>)>>()
+    for c in [west, east] {
+        bytes.push(rig.clients[c].play_bytes.take() ?? List<(i32, List<u8>)>())
+    }
+    // Only live split ticks spawn on workers, which share the mob facts till a reload.
+    check(rig.server.shares_mob_facts() == live, "mob facts shared by workers: {not live} with live split {live}")
+    if live and not thrown {
+        rig.console("gamerule spawn_mobs false")
+        rig.console("reload")
+        rig.tick_n(3)
+        check(not rig.server.shares_mob_facts(), "a reload kept the mob facts made before it")
+    }
+    stopped(mut rig)
+    return (bytes, state, spawned)
+}
+
+// `base` with its data packs in `packs`, which a `/reload` needs to load anything.
+fn with_packs(base: Vanilla, packs: own String) -> Vanilla {
+    var v = base.copy()
+    v.world.packs_setup = some(PackSetup {
+        datapacks: packs,
+        make: false,
+        safe: false,
+        init: true,
+        features: VANILLA_FEATURES,
+        config: DataPacks { enabled: [String("vanilla")], disabled: [] },
+    })
+    v.world.allow = some(AllowList.nothing())
+    return v
+}
+
+pub fn main() {
+    let packs = temp_dir()!
+    let v = with_packs(load_vanilla_data(), packs.copy())
+    let original = unsafe { workers() }
+    let rsa = RsaKey.generate(1024)
+    for live in [false, true] {
+        walks(v, rsa, live)
+        let (bytes, state, spawned) = spawning(v, rsa, 1, live, false)
+        check(spawned > 0, "nothing spawned in {TICKS} ticks (live {live})")
+        for (thrown, what) in [(false, "on 4 workers"), (true, "with no hot row kept")] {
+            let (other_bytes, other_state, _) = spawning(v, rsa, 4, live, thrown)
+            for p in 0usize..2 {
+                check(not bytes[p].is_empty() and bytes[p] == other_bytes[p], "player {p}'s raw play bytes differ {what} (live {live}): {bytes[p].len()} vs {other_bytes[p].len()} packets")
+            }
+            check(state == other_state, "entities differ {what} (live {live}):\n{state}\n----\n{other_state}")
+        }
+        println("cal_2768: {spawned} mobs spawned in {TICKS} split ticks (live {live}), the same raw play bytes on 1 worker and 4, and with no hot row kept")
+    }
+    set_workers(original)
+    remove_dir_all(packs)!
+    println("ok")
+}

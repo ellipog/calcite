@@ -3,7 +3,7 @@ module test.directory_webhooks
 // The directory's webhooks (CAL-1955): which destinations are taken, the secret shown once and
 // rotated, signed attempts, the retry schedule and Retry, pausing and deleting, and pruning.
 
-import directory.webhooks.{ATTEMPTS_MAX, Attempt, Delivery, EventKind, HOOKS_MAX, HookProblem, KEPT_SECONDS, NAME_MAX, Saved, URL_MAX, WebhookDb, event_kinds, project_data, review_data, signature, url_ok}
+import directory.webhooks.{ANSWER_MAX, ATTEMPTS_MAX, Attempt, Delivery, EventKind, HOOKS_MAX, HookProblem, KEPT_SECONDS, NAME_MAX, Saved, URL_MAX, WebhookDb, answer_status, event_kinds, project_data, review_data, signature, url_ok}
 import plugin.directory_canonical.{parse_strict}
 import plugin.directory_handover.{Owner}
 import plugin.directory_review.{Decision, Review}
@@ -12,7 +12,9 @@ import std.bytes.{from_hex}
 import std.env.{os}
 import std.fs.{metadata, remove_dir_all, set_mode, temp_dir}
 import std.hash.{hmac_sha256}
+import std.http.server.{Response, Server}
 import std.json.{Json}
+import std.sqlite.{Database}
 
 const NOW: i64 = 1797206400
 
@@ -196,7 +198,7 @@ fn verify(a: Attempt, secret: String) {
 // schedule until an answer delivers them or the attempts run out.
 fn delivering() {
     let dir = temp_dir()!
-    let db = WebhookDb.open("{dir}/webhooks.sqlite")!
+    var db = WebhookDb.open("{dir}/webhooks.sqlite")!
     let (reviews, secret) = added(db, "reviews", [EventKind.ReviewRequested, EventKind.ReviewApproved].to_list())
     let (projects, _) = added(db, "projects", [EventKind.ProjectCreated].to_list())
     check(db.next_due()! == none and db.take_due(NOW, 10)!.is_empty(), "nothing to send")
@@ -276,9 +278,70 @@ fn delivering() {
     remove_dir_all(dir)!
 }
 
+// Sends the attempt due at `now` to `path` on this machine, and records its answer.
+fn sent_to(db: mut WebhookDb, server: mut Server, path: str, now: i64) -> List<String> {
+    let due = db.take_due(now, 1)!
+    check(due.len() == 1, "one attempt due at {now}, not {due.len()}")
+    var attempt = due[0].copy()
+    attempt.url = "http://127.0.0.1:{server.port}{path}"
+    let call = attempt.send(public_only: false)
+    let target = "http://127.0.0.1:{server.port}/target"
+    var asked = List<String>()
+    while not call.done() {
+        let req = server.next(5) else continue
+        asked.push("{req.method} {req.path}")
+        let answer = match req.path {
+            "/moved" => Response.redirect(target),
+            "/most" => Response.new(200, String("text/plain"), "a".repeat(ANSWER_MAX).to_bytes()),
+            "/over" => Response.new(200, String("text/plain"), "a".repeat(ANSWER_MAX + 1).to_bytes()),
+            _ => Response.new(200, String("text/plain"), List<u8>()),
+        }
+        server.respond(req, answer)
+    }
+    db.finish(attempt.hook, attempt.event.copy(), answer_status(call), now)!
+    return asked
+}
+
+// What the sender takes as delivered: a 2xx answer from the destination itself, short enough to
+// read. A redirect isn't followed, so nothing is sent where it points.
+fn answers() {
+    let dir = temp_dir()!
+    var db = WebhookDb.open("{dir}/webhooks.sqlite")!
+    let (hook, _) = added(db, "answers", [EventKind.ProjectCreated].to_list())
+    var server = Server.listen(0)!
+    server.log = false
+
+    let moved = db.emit(EventKind.ProjectCreated, project_data(String("sample"), alice(), none), NOW)!
+    check(sent_to(mut db, mut server, "/moved", NOW) == ["POST /moved"], "only the destination is asked")
+    let redirected = delivery(db, hook, moved.copy())
+    check(redirected.status == some(302) and redirected.due == some(NOW + 60), "a redirect isn't followed, and is tried again")
+
+    check(sent_to(mut db, mut server, "/over", NOW + 60) == ["POST /over"], "asked again")
+    let long = delivery(db, hook, moved.copy())
+    check(long.status == some(0) and long.due == some(NOW + 360), "an answer over the limit counts as none: {long.status}")
+
+    check(sent_to(mut db, mut server, "/most", NOW + 360) == ["POST /most"], "and again")
+    let done = delivery(db, hook, moved)
+    check(done.status == some(200) and done.due == none and done.attempts == 3, "one at the limit delivers it")
+
+    // Only a test can send to this machine.
+    if os() != "windows" {
+        _ = db.emit(EventKind.ProjectCreated, project_data(String("sample"), alice(), none), NOW + 400)!
+        var private = db.take_due(NOW + 400, 1)![0].copy()
+        private.url = "http://127.0.0.1:{server.port}/most"
+        check(answer_status(private.send()) == none, "the service sends to public addresses only")
+        if let req = server.next(50) {
+            panic("the service sent {req.method} {req.path} to this machine")
+        }
+    }
+    server.shutdown(1000)
+    db.close()!
+    remove_dir_all(dir)!
+}
+
 fn response_queue() {
     let dir = temp_dir()!
-    let db = WebhookDb.open("{dir}/webhooks.sqlite")!
+    var db = WebhookDb.open("{dir}/webhooks.sqlite")!
     let (paused, _) = added(db, "paused", [EventKind.ProjectCreated].to_list())
     let (redirect, _) = added(db, "redirect", [EventKind.ProjectCreated].to_list())
     let (no_answer, _) = added(db, "no-answer", [EventKind.ProjectCreated].to_list())
@@ -313,9 +376,31 @@ fn response_queue() {
 }
 
 // Events and finished deliveries go after 30 days; ones still due stay.
+// Attempts that can't all be recorded are all still due, and none is counted (CAL-2104).
+fn all_or_none() {
+    let dir = temp_dir()!
+    let path = "{dir}/webhooks.sqlite"
+    var db = WebhookDb.open(path.copy())!
+    let (one, _) = added(db, "one", [EventKind.ProjectCreated].to_list())
+    let (two, _) = added(db, "two", [EventKind.ProjectCreated].to_list())
+    let event = db.emit(EventKind.ProjectCreated, project_data(String("sample"), alice(), none), NOW)!
+    let other = Database.open(path)!
+    other.execute_script("CREATE TRIGGER halt BEFORE UPDATE ON deliveries WHEN old.hook = {two} BEGIN SELECT RAISE(ABORT, 'halted'); END;")!
+    check(match db.take_due(NOW, 2) { ok(_) => false, err(e) => e.message.contains("halted") }, "the second can't be recorded")
+    for hook in [one, two] {
+        let d = delivery(db, hook, event.copy())
+        check(d.attempts == 0 and d.due == some(NOW), "{hook} is due and not counted")
+    }
+    other.execute_script("DROP TRIGGER halt;")!
+    other.close()!
+    check(db.take_due(NOW, 2)!.len() == 2, "both go once they can be recorded")
+    db.close()!
+    remove_dir_all(dir)!
+}
+
 fn pruning() {
     let dir = temp_dir()!
-    let db = WebhookDb.open("{dir}/webhooks.sqlite")!
+    var db = WebhookDb.open("{dir}/webhooks.sqlite")!
     let (hook, _) = added(db, "projects", [EventKind.ProjectCreated].to_list())
     let sent = db.emit(EventKind.ProjectCreated, project_data(String("a"), alice(), none), NOW)!
     _ = db.take_due(NOW, 10)!
@@ -337,7 +422,7 @@ fn pruning() {
 
 fn pruning_paused() {
     let dir = temp_dir()!
-    let db = WebhookDb.open("{dir}/webhooks.sqlite")!
+    var db = WebhookDb.open("{dir}/webhooks.sqlite")!
     let (paused, _) = added(db, "paused", [EventKind.ReviewRequested, EventKind.ProjectCreated].to_list())
     let (active, _) = added(db, "active", [EventKind.ProjectCreated].to_list())
     check(db.set_paused(paused, true)!, "pause")
@@ -361,7 +446,9 @@ pub fn main() {
     destinations()
     saving()
     delivering()
+    answers()
     response_queue()
+    all_or_none()
     pruning()
     pruning_paused()
     println("ok")

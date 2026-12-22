@@ -98,6 +98,8 @@ Times are in ms/tick, the median of the rounds (lowest to highest). [`results/sp
 | Split 8 | 72.8 (65.4 to 76.2) | 66.9 (63.4 to 71.8) | 120.9 (93.8 to 144.0) | 207.9 (174.1 to 213.8) | -29.2% (-34.3 to -24.1) | -34.9 to -25.5 |
 | Split 16 | 70.8 (66.4 to 73.3) | 66.8 (62.9 to 70.0) | 108.8 (93.4 to 122.1) | 177.4 (169.9 to 219.7) | -32.6% (-36.0 to -29.2) | -35.7 to -29.8 |
 
+WHOLE still split entity turns by region in this run, as every server did then. It has ticked them in one pass since ([D2568](../docs/decisions/D2568.md)), so its times here, and split's against them, are out of date. With 40 bots, that took WHOLE from 82.7 to 35.4 ms/tick (95% range -61.4 to -53.1%) and its entities from 59.0 to 16.3, on a Ryzen 9 9950X3D, measured with `windows` by a copy of the driver changed to run on Windows.
+
 Split was faster from 2 threads up, but no mode reached the 50 ms tick budget. The ranges for 4, 8 and 16 threads overlap, so this doesn't say which is fastest. Read the gains on 8 and 16 threads as at least this much: other work took part of the cores, and the eight sites make eight regions, so 16 threads are more than there are regions.
 
 In 20-second profiles of the same server, the tick thread was outside every parallel loop for 74% of the tick on 4 threads and 79% on 8. More threads can't shorten that part.

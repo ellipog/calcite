@@ -70,3 +70,50 @@ test('reads the anti-xray section, its summary and the part a spike names', () =
 	assert.equal(parsed.spikes[0].xray_part_ns, 30_000_000);
 	assert.equal('hide_ores' in validateProfile(sample)!, false);
 });
+
+test('keeps the steps and the CPU readings, and adds none to an older profile', () => {
+	const sample = makeSampleProfile();
+	const steps = [{ id: 'settle', phase: 'between', total_ns: 4_000_000, max_ns: 3_000_000, ticks: 12 }];
+	const cpu = {
+		process_ns: 9_000_000_000, ticks: 60, tick_run_ns: 700_000_000, tick_wait_ns: 90_000_000,
+		quota_cpus: 1.5, quota_period_us: 100_000, periods: 30, throttled_periods: 4, throttled_us: 120_000, processors: 8, stolen_us: 40_000,
+	};
+	const tickCpu = { run_ns: 11_000_000, wait_ns: 2_000_000, throttled_us: 1500, stolen_us: 0 };
+	const parsed = validateProfile({
+		...sample,
+		revision: 2,
+		steps: [...steps, 'odd'],
+		cpu: { ...cpu, cgroup: '/user.slice' },
+		ticks: [{ ...sample.ticks[0], ...tickCpu }, sample.ticks[1]],
+		spikes: [{ ...sample.spikes[0], ...tickCpu, steps: [{ id: 'settle', ns: 3_000_000, extra: 1 }] }],
+	});
+	assert.ok(parsed);
+	assert.equal(parsed.revision, 2);
+	assert.deepEqual(parsed.steps, steps);
+	assert.deepEqual(parsed.cpu, cpu);
+	assert.deepEqual(parsed.ticks[0], { ...sample.ticks[0], ...tickCpu });
+	assert.equal('run_ns' in parsed.ticks[1], false);
+	assert.deepEqual(parsed.spikes[0], { ...sample.spikes[0], ...tickCpu, steps: [{ id: 'settle', ns: 3_000_000 }] });
+	assert.deepEqual(validateProfile({ ...sample, cpu: { process_ns: 5, quota_cpus: 'odd' } })?.cpu, { process_ns: 5 });
+	const older = validateProfile(sample);
+	assert.ok(older);
+	for (const key of ['revision', 'steps', 'cpu']) assert.equal(key in older, false);
+});
+
+test('opens a profile with steps from a system without the CPU readings', () => {
+	const sample = makeSampleProfile();
+	const steps = [{ id: 'services', phase: 'other', total_ns: 9_000_000, max_ns: 4_000_000, ticks: 60 }];
+	const parsed = validateProfile({
+		...sample,
+		revision: 2,
+		steps,
+		spikes: [{ ...sample.spikes[0], steps: [{ id: 'services', ns: 4_000_000 }] }],
+	});
+	assert.ok(parsed);
+	assert.deepEqual(parsed.steps, steps);
+	assert.equal('cpu' in parsed, false);
+	assert.deepEqual(parsed.ticks, sample.ticks);
+	for (const row of [...parsed.ticks, ...parsed.spikes]) {
+		for (const key of ['run_ns', 'wait_ns', 'throttled_us', 'stolen_us']) assert.equal(key in row, false);
+	}
+});

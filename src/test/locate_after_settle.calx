@@ -1,0 +1,116 @@
+/// Regression test for a structure search asked of a generator that had settled. With nothing to do
+/// for a few seconds it lets go of its workers, and a search got none back, so an eye of ender or a
+/// chest's treasure map held the server's tick for good.
+module test.locate_after_settle
+
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT}
+import server.play.{block_states}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.time.{Instant}
+import storage.chunk.{ChunkFormat}
+import world.pos.{ChunkPos}
+import worldgen.generator.{GenSetup}
+import worldgen.locate.{LevelStarts, Reach, Saved, Wanted}
+import worldgen.references.{StartsCame}
+
+const DEADLINE_NS: u64 = 30000000000
+// The generator settles after two seconds with nothing to do, then makes again what it needs about
+// the chunk held, and only two seconds after that do the workers go for good.
+const IDLE_NS: u64 = 6000000000
+
+fn since(start: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(start)
+}
+
+// Takes in what comes from the jobs till `ns` pass.
+fn idle(net: Net, jobs: mut ChunkJobs, ns: u64) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    while since(start) < ns {
+        _ = jobs.take_done()
+        net.poll(20, mut events)
+    }
+}
+
+fn wait_for_chunk(net: Net, jobs: mut ChunkJobs, wanted: ChunkPos) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    loop {
+        var done = jobs.take_done()
+        while let d = done.pop_first() {
+            if let Done.Chunk(pos, _, _, _, _) = d {
+                if pos == wanted { return }
+            }
+        }
+        assert(since(start) < DEADLINE_NS, "the chunk didn't come back")
+        net.poll(20, mut events)
+    }
+}
+
+// Searches for the nearest stronghold to the origin, as an eye of ender does.
+fn find_stronghold(jobs: mut ChunkJobs) {
+    let known = LevelStarts { chunks: Map<i64, Saved>(), came: StartsCame(), structures: none }
+    var back = jobs.locate_later(Wanted.Tag(String("minecraft:eye_of_ender_located")), 0, 64, 0, Reach.Sectors(100), known) ?? panic("no generator")
+    let found = unsafe { back.wait_for(DEADLINE_NS) } ?? panic("the search got no answer")
+    assert(found.at != none, "no stronghold was found")
+}
+
+fn close_jobs(net: Net, jobs: mut ChunkJobs) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    var drained = false
+    jobs.close()
+    loop {
+        var done = jobs.take_done()
+        while let d = done.pop_first() {
+            match d {
+                Done.Drained => {
+                    drained = true
+                    jobs.close_io()
+                },
+                Done.Closed(_, _) => return,
+                _ => {},
+            }
+        }
+        assert(since(start) < DEADLINE_NS, "the jobs didn't close, drained: {drained}")
+        net.poll(20, mut events)
+    }
+}
+
+pub fn main() {
+    let net = Net.new()!
+    let regs = load_vanilla()!.registries
+    let table = block_states(regs)!
+    let blocks = regs.builtin[regs.find_builtin("block")!].copy()
+    let setup = GenSetup {
+        settings: "minecraft:overworld", seed: 1751, structures: true,
+        data: some(Shared(Data.of_zip(vanilla_jar("oracle/jars/server-26.4.1.jar")!))),
+        uncarvable: blocks.tag_values("uncarvable"), blocks: blocks, table: table.copy(),
+        fluids: regs.builtin[regs.find_builtin("fluid")!].copy(),
+        biomes: regs.synced[regs.find("worldgen/biome")!].copy(),
+    }
+    let ctx = ChunkContext { format: ChunkFormat.new(regs)!, table: table, min_section: -4, sections: 24, sky_light: true }
+    let root = join(temp_dir()!, "calcite-test-locate-after-settle")
+    if is_dir(root.copy()) { remove_dir_all(root.copy())! }
+    make_dir_all(root.copy())!
+    var jobs = ChunkJobs.new(root.copy(), ctx, some(setup), net.waker()!, 2, false)
+    jobs.close_permanently_on_stop()
+
+    // Held decorated and no further, as one at the edge of what a player's view loads, so the
+    // generator keeps its scheduler as it settles and only its workers go.
+    let pos = ChunkPos { x: 0, z: 0 }
+    jobs.init_only(pos, INIT_WANT)
+    jobs.ask_chunk(pos)
+    wait_for_chunk(net, mut jobs, pos)
+    idle(net, mut jobs, IDLE_NS)
+    find_stronghold(mut jobs)
+
+    close_jobs(net, mut jobs)
+    remove_dir_all(root)!
+    println("ok")
+}

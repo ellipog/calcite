@@ -15,7 +15,7 @@ Lee un archivo entero. Uno de más de 16 MiB devuelve `io_error`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 282 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_data_folder_read(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -33,7 +33,7 @@ Reemplaza un archivo entero o lo crea. Se escribe junto al archivo y luego se re
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 283 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_data_folder_write(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
@@ -52,7 +52,7 @@ Añade datos al final de un archivo o lo crea. La carpeta que lo contiene debe e
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 284 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_data_folder_append(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
@@ -71,7 +71,7 @@ Indica si una ruta es un archivo o una carpeta, su tamaño y cuándo cambió por
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 285 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_data_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -89,7 +89,7 @@ Enumera los nombres de una carpeta, ordenados por sus bytes.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 286 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_data_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -107,7 +107,7 @@ Crea una carpeta y todas las que falten en el camino. Devuelve 1 si la creó y 0
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 287 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_data_folder_make(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
@@ -125,7 +125,7 @@ Elimina un archivo o una carpeta vacía. Una carpeta con contenido devuelve `io_
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 288 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_data_folder_remove(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
@@ -143,7 +143,7 @@ Mueve un archivo o una carpeta dentro de la carpeta de datos. Un archivo reempla
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.16 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 289 | 1.19 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

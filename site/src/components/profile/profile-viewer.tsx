@@ -4,13 +4,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ChunkHeatmap } from '@/components/profile/chunk-heatmap';
 import { FlamegraphView } from '@/components/profile/flamegraph';
-import { Compare, EntitiesPanel, Findings, Landing, Lifecycle, Overview, PluginsPanel, ProfileHeader, SpikesPanel, SystemPanel, XrayPanel } from '@/components/profile/panels';
+import { Compare, EntitiesPanel, Findings, Landing, Lifecycle, Overview, PluginsPanel, ProfileHeader, SpikesPanel, StepsPanel, SystemPanel, XrayPanel } from '@/components/profile/panels';
 import { Head, phaseFills } from '@/components/profile/parts';
 import { TickTimeline } from '@/components/profile/tick-timeline';
 import { useLocale } from '@/components/locale-provider';
 import { profileError, profileText } from '@/lib/i18n/profile';
 import { spacesUnits, type Locale } from '@/lib/i18n/config';
 import { profilePhases } from '@/lib/i18n/profile-charts';
+import { stepText } from '@/lib/i18n/profile-steps';
 import { t as tpl } from '@/lib/i18n/client-en';
 import { Button } from '@/components/ui/button';
 import { Callout, Skeleton } from '@/components/ui/feedback';
@@ -359,6 +360,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 		{ title: `${ui.entities} (${profile.entities.length + profile.block_entities.length})`, content: <EntitiesPanel profile={profile} ticks={ticksDiv} /> },
 		{ title: `${ui.map} (${profile.chunks.length})`, content: <ChunkHeatmap chunks={profile.chunks} ticks={ticksDiv} /> },
 		{ title: `${ui.spikeTab} (${profile.spikes.length})`, content: <SpikesPanel profile={profile} fills={fills} onShow={showTick} /> },
+		...(profile.steps?.length ? [{ title: `${stepText(locale).title} (${profile.steps.length})`, content: <StepsPanel profile={profile} ticks={ticksDiv} /> }] : []),
 		...(profile.plugins?.length ? [{ title: dict.nav.plugins, content: <PluginsPanel profile={profile} /> }] : []),
 		...(profile.hide_ores ? [{ title: dict.profileXray.tab, content: <XrayPanel profile={profile} /> }] : []),
 		{ title: ui.system, content: <SystemPanel profile={profile} /> },

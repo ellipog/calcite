@@ -136,7 +136,7 @@ Every loaded world with its build height, the Overworld first. `world_name` give
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 274 | 1.16 | region, global, server | none | `core` | version-resilient |
+| 277 | 1.19 | region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -150,7 +150,7 @@ Whether the server checks players' accounts with Mojang, `online-mode`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 288 | 1.16 | region, global, server | none | `core` | version-resilient |
+| 291 | 1.19 | region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_online_mode(uint64_t ctx);
@@ -164,7 +164,7 @@ How many players the server takes, `max-players`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 289 | 1.16 | region, global, server | none | `core` | version-resilient |
+| 292 | 1.19 | region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_max_players(uint64_t ctx);
@@ -178,7 +178,7 @@ The name of the world's folder, `level-name`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 290 | 1.16 | region, global, server | none | `core` | version-resilient |
+| 293 | 1.19 | region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

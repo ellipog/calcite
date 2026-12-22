@@ -189,3 +189,17 @@ int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 Resultat: `bytes`. De lagrede resultatbytene.
+
+## plugin_limits
+
+Hvor mye minne og stack denne pluginen kan bruke her, som operatøren kan endre med `heap-mb`. En plugin som styrer minnet sitt selv, slik en som er konvertert fra Java gjør, spør når den lastes og sier fra på sin egen måte når det tar slutt, før serveren stopper den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 299 | 1.19 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: [`layout:PluginLimits`](types.md#pluginlimits). Grensene.

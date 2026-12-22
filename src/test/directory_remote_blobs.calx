@@ -63,6 +63,14 @@ fn is_there<B: BlobBackend>(b: B, d: String, size: u64) -> String {
     }
 }
 
+fn has_file<B: BlobBackend>(b: B, d: String) -> String {
+    return match b.has_file(d) {
+        ok(some(there)) => "{there}",
+        ok(none) => String("read it"),
+        err(e) => "error {e.describe()}",
+    }
+}
+
 fn status(code: u32) -> String {
     return "error {BlobError.Status(code).describe()}"
 }
@@ -136,8 +144,12 @@ fn round_trip() {
     let asked = "HEAD /dav/blobs/{d}.calcite signed"
     check(is_there(store, d, 500) == "true" and requests(mut fake) == [asked.copy()], "stored")
     check(is_there(store, d, 499) == "error {BlobError.TooLarge.describe()}" and is_there(store, d, 501) == "true", "another length")
-    check(requests(mut fake) == [asked.copy(), "GET /dav/blobs/{d}.calcite signed", asked, "GET /dav/blobs/{d}.calcite signed"], "is read to tell")
+    check(requests(mut fake) == [asked.copy(), "GET /dav/blobs/{d}.calcite signed", asked.copy(), "GET /dav/blobs/{d}.calcite signed"], "is read to tell")
     check(is_there(store, digest(blob(10, 9)), 10) == "false" and is_there(store, String("../x"), 10) == "error {BlobError.BadDigest.describe()}", "not stored")
+    // For a file alone, one of any length will do.
+    _ = requests(mut fake)
+    check(has_file(store, d) == "true" and requests(mut fake) == [asked.copy()], "a file is there")
+    check(has_file(store, digest(blob(10, 9))) == "false" and has_file(store, String("../x")) == "error {BlobError.BadDigest.describe()}", "no file")
 
     // The same blob again counts as stored; other bytes under its name are never replaced.
     let again = source(dir, String("again.part"), a)
@@ -209,15 +221,15 @@ fn misbehaving() {
     _ = finish(wrong)
 
     let failing = start("fail", String())
-    check(got(remote(failing), d, 1000) == status(500) and is_there(remote(failing), d, 400) == status(500), "server error")
+    check(got(remote(failing), d, 1000) == status(500) and is_there(remote(failing), d, 400) == status(500) and has_file(remote(failing), d) == "read it", "server error")
     _ = finish(failing)
 
     // A store that takes no HEAD is read instead.
     let headless = start("no-head", String())
-    check(is_there(remote(headless), d, 400) == "false", "not stored without a HEAD")
+    check(is_there(remote(headless), d, 400) == "false" and has_file(remote(headless), d) == "read it", "not stored without a HEAD")
     make_dir("{headless.root}/blobs")!
     write("{headless.root}/blobs/{d}.calcite", a.copy())!
-    check(is_there(remote(headless), d, 400) == "true", "stored without a HEAD")
+    check(is_there(remote(headless), d, 400) == "true" and has_file(remote(headless), d) == "read it", "stored without a HEAD")
     write("{headless.root}/blobs/{d}.calcite", blob(400, 4))!
     check(is_there(remote(headless), d, 400) == mismatch(), "other bytes without a HEAD")
     _ = finish(headless)
@@ -323,6 +335,19 @@ fn store_over_remote() {
     for line in finish(fake) {
         check(line.ends_with(" signed"), "unsigned request: {line}")
     }
+
+    // A HEAD where the store takes none reads the blob, once, as that fills the cache (CAL-2098).
+    var headless = start("no-head", signed_auth())
+    make_dir("{headless.root}/blobs")!
+    write("{headless.root}/blobs/{sha}.calcite", bytes.copy())!
+    let last = DirectoryStore.open_with("{dir}/store", PublicBlobs.Remote(CachedBlobs.open("{dir}/other", 1 << 20, remote(headless))!))!
+    _ = requests(mut headless)
+    let info = some((i64.wrap(u64(bytes.len())), String("sample"), String("1.0.0")))
+    check(last.blob_head(sha.copy())! == info and requests(mut headless) == ["HEAD /dav/blobs/{sha}.calcite signed", "GET /dav/blobs/{sha}.calcite signed"], "read to tell")
+    check(last.blob_head(sha.copy())! == info and requests(mut headless).is_empty(), "and only once")
+    check(last.blob_head(third.sha256.copy())! == none, "none when its file is gone")
+    last.close()!
+    _ = finish(headless)
     remove_dir_all(dir)!
 }
 

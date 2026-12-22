@@ -451,7 +451,7 @@ Innan en effekt från en brygd eller ett förbrukningsföremål når ett mål. A
 
 ## projectile_hit
 
-En projektil träffade en entitet eller ett block. Att avbryta låter den passera. Servern utlöser inte den här händelsen ännu.
+En projektil är på väg att träffa en entitet eller ett block. Om du avbryter en träff på en entitet flyger den vidare förbi den. Om du avbryter en träff på ett block lämnas blocket som det är, och projektilen gör inte det den annars skulle ha gjort där.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -497,7 +497,7 @@ En mobb väljer ett nytt mål. Servern utlöser inte den här händelsen ännu.
 
 ## portal_use
 
-En spelare ska just gå genom en portal, innan utgången byggs. Andra entiteter utlöser den inte ännu.
+En spelare eller en annan entitet ska just gå genom en portal, innan utgången byggs.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -507,7 +507,7 @@ En spelare ska just gå genom en portal, innan utgången byggs. Andra entiteter 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nej | Världen den lämnar. |
-| `to` | [`handle:world`](README.md#handles) | nej | Världen spelaren går till. |
+| `to` | [`handle:world`](README.md#handles) | nej | Världen den går till. |
 
 ## chunk_load
 

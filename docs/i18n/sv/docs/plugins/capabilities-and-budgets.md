@@ -79,7 +79,7 @@ En budget räknar processortiden som pluginens tråd lägger på anropet, värdf
 
 ## Minne {#memory}
 
-`plugin-heap-mb` i `calcite.properties` (256 MiB som standard, 1 till 1024) eller en plugins egen `heap-mb` begränsar dess minne.
+`plugin-heap-mb` i `calcite.properties` (256 MiB som standard, 1 till 1024) eller en plugins egen `heap-mb` begränsar dess minne. Så länge `plugin-heap-mb` är 256 har en plugin med `hold_tick` och utan egen `heap-mb` 512.
 
 - **Native.** Varje anrop körs i en egen heap för pluginen som rymmer upp till taket och nollställs när anropet returnerar. Ett anrop som fyller den får panik, vilket är en krasch. Det som en plugin behåller mellan anrop finns i värden, som dess [data och konfiguration](data-and-config.md), och i registreringshandtagen som den sätter i `on_load`.
 - **WebAssembly.** Taket gäller varje instans linjära minne, som finns kvar mellan anrop och aldrig krymper. Pluginens anrop delar en instans, och en terrängplugin har upp till 16 till för sina världsgenereringssteg. Modulen kan inte växa sitt minne förbi taket: en Calx-plugin får panik, vilket är en krasch.
@@ -96,7 +96,7 @@ Alla utom en negativ status skriver `crash-reports/plugin-<time>-<id>.txt`, upps
 
 När en protokollöversättare kraschar på en ram säger raden i loggen och rapporten också vad den höll på med: paketet, spelaren och storleken på paketets innehåll, till exempel `in play/minecraft:container_set_content to Steve, 214312 bytes`. Ett paket från en äldre klient anges med numret det har i den klientens protokoll.
 
-Efter `plugin-fault-limit` krascher (5 som standard) inom `plugin-fault-window-seconds` (60 som standard) inaktiveras pluginen: den anropas inte längre, dess heap frigörs, och terminalen, loggen och operatörerna i chatten får veta det. Den förblir inaktiverad tills servern startas om, eftersom `/plugin reload` bara tar en plugin som körs. En plugin med pågående världsgenerering inaktiveras när den har lagt sig.
+Efter `plugin-fault-limit` krascher (5 som standard) inom `plugin-fault-window-seconds` (60 som standard) inaktiveras pluginen: den anropas inte längre, dess heap frigörs, och terminalen, loggen och operatörerna i chatten får veta det. Den förblir inaktiverad tills servern startas om, eftersom `/plugin reload` bara tar en plugin som körs. En plugin med pågående världsgenerering inaktiveras när den har lagt sig. Medan pluginen som styr behörigheterna är inaktiverad har bara operatörer på nivå 4 pluginernas behörigheter, om inte `plugin-permission-fallback=true` är satt.
 
 Sätt `plugin-fault-limit=0` för att aldrig inaktivera en plugin för dess krascher, till exempel en översättare som alla spelare på en äldre version är beroende av. För en enda plugin sätter du `fault-limit` (0 till 1000) under `[plugins.<id>]` i `plugins/capabilities.toml`. Den gäller då i stället för serverns gräns.
 

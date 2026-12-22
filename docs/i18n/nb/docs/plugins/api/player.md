@@ -516,7 +516,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_particles
 
-Sender partikler bare til denne spilleren i den kallende regionen. Serveren sjekker ikke avstanden. Partikkeltyper som krever tilleggsvalg, gir `unsupported`.
+Sender partikler bare til denne spilleren i den kallende regionen. Serveren sjekker ikke avstanden. Partikkeltyper med tilleggsvalg gir `unsupported`: vis dem med `particle_show`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1163,7 +1163,7 @@ Om en spiller har vært på denne serveren før, pålogget eller ikke: Spilleren
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.16 | server | ingen | `core` | versjonsuavhengig |
+| 281 | 1.19 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ Operatørnivået til en spiller, pålogget eller ikke.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.16 | region, global, server | ingen | `core` | versjonsuavhengig |
+| 295 | 1.19 | region, global, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1199,7 +1199,7 @@ Spiller en lyd for én spiller, med samme navn som i `/playsound`, så en lyd so
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.16 | region, server | ingen | `core` | versjonsuavhengig |
+| 296 | 1.19 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);

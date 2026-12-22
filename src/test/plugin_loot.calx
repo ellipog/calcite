@@ -1,0 +1,640 @@
+/// The `loot` provider: which tables a claim may name, what a call is told of a roll, and that a
+/// roll handed on, failed or answered with what isn't loot leaves vanilla's stacks and draws alone.
+/// The scene runs without plugins, then with them on native code and on Wasmtime, and is replayed.
+module test.plugin_loot
+
+import nbt.snbt.{parse}
+import nbt.tag.{Accounter, Tag, read_any}
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.loot.{LootFallback, loot_answer, loot_bytes, loot_target}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{ServerboundAttack}
+import protocol.state.{State}
+import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe, which}
+import std.time.{Instant}
+import storage.level.{VANILLA_FEATURES}
+import test.plugin_mob_ai.{build, mob_server, same_lines}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, packet, stopped}
+import test.support.plugin_compiler.{has_wasm_ld}
+
+// `loot_wrap` wraps, and any other ID replaces. Both name the tables they claim, and what each
+// does with one goes by its table.
+pub const LOOT_FIXTURE: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, CALL_KIND_RELOAD, LOG_LEVEL_INFO, PROVIDER_LOOT, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_OK, STATUS_SERVICE_FAILED, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+import std.bytes.{u32_le}
+
+fn wrapping(ctx: u64) -> bool {
+    var bytes = List<u8>()
+    if abi.plugin_id(ctx, mut bytes) < 0 { return false }
+    return String.from_utf8(bytes) == some(String("loot_wrap"))
+}
+
+fn claimed(wrap: bool) -> List<str> {
+    if wrap {
+        return ["entities/cow", "entities/spider", "entities/horse", "entities/strider", "entities/blaze", "gameplay/piglin_bartering", "gameplay/fishing", "gameplay/fishing/fish"]
+    }
+    return ["entities/cow", "entities/spider", "entities/horse", "entities/sheep", "entities/chicken", "entities/rabbit"]
+}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    let wrap = wrapping(ctx)
+    let mode = if wrap { PROVIDER_MODE_WRAP } else { PROVIDER_MODE_REPLACE }
+    for target in ["*", "minecraft:blocks/stone", "minecraft:chests/simple_dungeon", "minecraft:pots/trial_chambers/corridor"] {
+        if abi.provider_claim(ctx, PROVIDER_LOOT, String(target), mode, 0, mut claim) != STATUS_UNSUPPORTED { return -50 }
+    }
+    if abi.provider_claim(ctx, PROVIDER_LOOT, String("Not an ID"), mode, 0, mut claim) != STATUS_BAD_ARGUMENT { return -51 }
+    for table in claimed(wrap) {
+        let s = abi.provider_claim(ctx, PROVIDER_LOOT, "minecraft:{table}", mode, 0, mut claim)
+        if s != STATUS_OK { return s }
+        let mask = abi.provider_claim_ops(ctx, claim, 1)
+        if mask != STATUS_OK { return mask }
+    }
+    if abi.provider_claim(ctx, PROVIDER_LOOT, String("minecraft:entities/cow"), mode, 0, mut claim) != STATUS_CONFLICT { return -52 }
+    return STATUS_OK
+}
+
+// Whether `text` is in `bytes`.
+fn holds(bytes: List<u8>, text: String) -> bool {
+    let want = text.to_bytes()
+    if bytes.len() < want.len() { return false }
+    for at in 0..bytes.len() - want.len() + 1 {
+        var i = 0usize
+        while i < want.len() and bytes[at + i] == want[i] { i += 1 }
+        if i == want.len() { return true }
+    }
+    return false
+}
+
+fn table_of(input: List<u8>, wrap: bool) -> str {
+    // The longest name that's there, as one may begin another.
+    var found = ""
+    for table in claimed(wrap) {
+        if table.len() > found.len() and holds(input, "minecraft:{table}") { found = table }
+    }
+    return found
+}
+
+fn one(item: str, count: i32) -> List<u8> {
+    var out: List<u8> = [9, 10, 0, 0, 0, 1, 8, 0, 2]
+    out.extend(String("id").to_bytes())
+    out.extend([0, u8.wrap(item.len())])
+    out.extend(String(item).to_bytes())
+    out.extend([3, 0, 5])
+    out.extend(String("count").to_bytes())
+    out.extend([0, 0, u8.wrap(count >> 8), u8.wrap(count), 0])
+    return out
+}
+
+fn say(ctx: u64, text: String) -> bool {
+    return abi.log(ctx, LOG_LEVEL_INFO, text) == STATUS_OK
+}
+
+// The long `name` in `input`.
+fn long(input: List<u8>, name: str) -> u64 {
+    var want: List<u8> = [4, 0, u8.wrap(name.len())]
+    want.extend(String(name).to_bytes())
+    for at in 0..input.len() - want.len() - 8 {
+        var i = 0usize
+        while i < want.len() and input[at + i] == want[i] { i += 1 }
+        if i < want.len() { continue }
+        var out = 0u64
+        for b in input[at + i..at + i + 8] { out = out * 256 + u64(b) }
+        return out
+    }
+    return 0
+}
+
+// `stacks` and three diamonds after them.
+fn more(stacks: List<u8>) -> List<u8> {
+    let extra = one("minecraft:diamond", 3)
+    if stacks[0] != 9 or stacks[1] != 10 { return extra }
+    var out = stacks.copy()
+    var i = 6usize
+    while i > 2 {
+        i -= 1
+        if out[i] < 255 {
+            out[i] += 1
+            break
+        }
+        out[i] = 0
+    }
+    out.extend(extra[6..].copy())
+    return out
+}
+
+fn wrap_roll(ctx: u64, claim: u64, table: str, input: List<u8>) -> i32 {
+    var shown = String()
+    let digits = String("0123456789abcdef").to_bytes()
+    var hex = List<u8>()
+    for b in input[4..] { hex.extend([digits[usize(b / 16)], digits[usize(b % 16)]]) }
+    if let text = String.from_utf8(hex) { shown = text }
+    if not say(ctx, "roll {table} {shown}") { return -60 }
+    var output = List<u8>()
+    if table == "entities/strider" {
+        var other = input.copy()
+        other.push(0)
+        if abi.provider_call_vanilla(ctx, claim, other, mut output) != STATUS_BAD_LAYOUT { return -61 }
+        if not say(ctx, String("other input refused")) { return -62 }
+        return -63
+    }
+    let s = abi.provider_call_next(ctx, claim, input, mut output)
+    if s == STATUS_SERVICE_FAILED {
+        if not say(ctx, "next failed {table}") { return -64 }
+        return s
+    }
+    if s < 0 { return s }
+    var second = List<u8>()
+    if abi.provider_call_vanilla(ctx, claim, input, mut second) != STATUS_WRONG_PHASE { return -65 }
+    if table.starts_with("gameplay/") { output = more(output) }
+    if table == "entities/cow" {
+        // A call changes nothing in the world.
+        if abi.block_set(ctx, long(input, "world"), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1, 3) != STATUS_WRONG_PHASE { return -67 }
+        if abi.entity_remove(ctx, long(input, "entity")) != STATUS_WRONG_PHASE { return -68 }
+    }
+    if table == "entities/blaze" and holds(input, String("Runner")) {
+        // A blaze a runner killed drops one rod 69.2% of the time.
+        var roll = 0u64
+        if abi.random_u64(ctx, mut roll) != STATUS_OK { return -66 }
+        if roll % 1000 < 692 and not say(ctx, String("a rod")) { return -69 }
+        output = if roll % 1000 < 692 { one("minecraft:blaze_rod", 1) } else { [9, 0, 0, 0, 0, 0] }
+    }
+    return abi.invocation_output(ctx, output)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, claim: u64, len: u32) -> i32 {
+    if kind == CALL_KIND_RELOAD { return STATUS_OK }
+    var input = List<u8>()
+    if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or len < 6 or u32_le(input, 0) != 0 or input[4] != 10 { return -70 }
+    let wrap = wrapping(ctx)
+    let table = table_of(input, wrap)
+    if wrap { return wrap_roll(ctx, claim, table, input) }
+    if not say(ctx, "replace {table}") { return -71 }
+    if table == "entities/chicken" { return -72 }
+    var output = one("minecraft:diamond", 3)
+    if table == "entities/spider" { output = one("minecraft:diamond", 65) }
+    if table == "entities/sheep" { output.push(0) }
+    if table == "entities/rabbit" { output = [9, 0, 0, 0, 0, 0] }
+    if table == "entities/horse" {
+        let s = abi.provider_call_vanilla(ctx, claim, input, mut output)
+        if s < 0 { return s }
+    }
+    return abi.invocation_output(ctx, output)
+}
+"#
+
+fn fixtures(dir: String, calx: String, wasm: bool) {
+    let mode = if wasm { "wasm" } else { "native" }
+    let dest = join(dir.copy(), String(mode))
+    build(dir, calx, if wasm { "wasm-src" } else { "native-src" }, "loot_test", String(LOOT_FIXTURE), dest.copy(), wasm: wasm)
+    let ext = if wasm { "wasm" } else { native_ext() }
+    copy(join(dest.copy(), "loot_test.{ext}"), join(dest.copy(), "loot_wrap.{ext}"))!
+    write_text(join(dest, "loot_wrap.toml"), "id = \"loot_wrap\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\", \"world_write\"]\n")!
+}
+
+fn host(v: Vanilla, dir: String, name: str, mode: str, replaying: bool) -> PluginHost {
+    let folder = join(dir.copy(), "plugins-{name}")
+    copy_dir_all(join(dir.copy(), String(mode)), folder.copy())!
+    var s = Settings {
+        dir: folder, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"),
+        universe: join(dir, "universe-{name}"), trusted: ["loot_test", "loot_wrap"], replays: replaying,
+    }
+    s.budgets.tick_ms = 5000
+    // The scene fails twenty calls of one plugin and ten of the other on purpose.
+    s.fault_limit = 30
+    s.fault_window_seconds = 3600
+    if mode == "wasm" { s.wasm = some(WasmConfig { allow_download: true }) }
+    var h = PluginHost.start(s, [])
+    let notices = h.take_notices()
+    assert(h.plugins.len() == 2, "expected two {mode} loot plugins: {notices}")
+    for p in h.plugins { assert(p.enabled and p.runtime == mode, "expected {mode}, got {p.runtime}: {notices}") }
+    h.bind_registries(v.registries.copy())
+    return h
+}
+
+fn traces(notices: List<Notice>) -> List<String> {
+    var lines = List<String>()
+    for n in notices {
+        if let Notice.Log(id, _, said) = n { lines.push("{id} {said}") }
+        if let Notice.Faulted(f) = n { lines.push("{f.plugin} {f.handler} {f.message} {f.disabled}") }
+    }
+    return lines
+}
+
+struct Scene {
+    // What each step gave, by its name.
+    gave: List<(String, String)> = []
+    logs: List<String> = []
+    log: List<u8> = []
+}
+
+impl Scene {
+    fn of(self, step: String) -> String {
+        for (name, what) in self.gave {
+            if name == step { return what.copy() }
+        }
+        panic("no step {step}")
+    }
+}
+
+const MOBS: [str; 8] = ["cow", "spider", "horse", "sheep", "chicken", "rabbit", "strider", "pig"]
+
+fn scene(v: Vanilla, dir: String, name: str, mode: str?, record: bool) -> Scene {
+    let net = Net.new()!
+    let link = if record { Link.record(net) } else { Link.live(net) }
+    var server = mob_server(v, link, join(dir.copy(), "world-{name}"))
+    let port = server.listen("127.0.0.1", 0)!
+    if let m = mode { server.install_plugins(host(v, dir, name, m, false)) }
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let a = rig.join(String("Runner"))
+    var out = Scene()
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("tp Runner 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    // Each mob's table by `/loot`, ten times over, then the next number of the table's sequence.
+    for kind in MOBS {
+        rig.console("summon minecraft:{kind} 4.5 -60 4.5 \{Tags:[\"looted\"],NoAI:1b,Age:0\}")
+        rig.console(String("clear Runner"))
+        for _ in 0..10 { rig.console(String("loot give Runner kill @e[tag=looted,limit=1]")) }
+        out.gave.push((String(kind), answer(mut rig, String("data get entity Runner Inventory"))))
+        out.gave.push(("{kind} next", answer(mut rig, "random value 1..1000000 minecraft:entities/{kind}")))
+        rig.console(String("kill @e[tag=looted]"))
+        rig.console(String("kill @e[type=item]"))
+        rig.tick()
+    }
+    for table in ["piglin_bartering", "fishing"] {
+        rig.console(String("clear Runner"))
+        for _ in 0..60 { rig.console("loot give Runner loot gameplay/{table}") }
+        out.gave.push((String(table), answer(mut rig, String("data get entity Runner Inventory"))))
+        out.gave.push(("{table} next", answer(mut rig, "random value 1..1000000 minecraft:gameplay/{table}")))
+    }
+    // A blaze the player kills by hand, and forty at once by their arrows' damage.
+    rig.console(String("summon minecraft:blaze 0.5 -60 2.5 \{Tags:[\"hit\"],NoAI:1b,Health:0.5f\}"))
+    rig.tick_n(20)
+    let seen = rig.clients[a].seen.len()
+    let blaze = rig.clients[a].seen[seen - 1]
+    rig.send(a, packet(ServerboundAttack { entity_id: blaze }, State.Play))
+    rig.tick_n(3)
+    let hit = answer(mut rig, String("execute if entity @e[tag=hit,nbt=\{DeathTime:0s\}]"))
+    assert(hit.contains("failed"), "the blaze outlived the hit: {hit}")
+    rig.console(String("kill @e[type=item]"))
+    rig.tick()
+    for _ in 0..40 { rig.console(String("summon minecraft:blaze 4.5 -60 4.5 \{Tags:[\"shot\"],NoAI:1b\}")) }
+    rig.console(String("execute as @e[tag=shot] run damage @s 100 minecraft:arrow by Runner"))
+    rig.tick()
+    out.gave.push((String("rods"), answer(mut rig, String("execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:blaze_rod\"\}\}]"))))
+    rig.console(String("kill @e[type=item]"))
+    // A piglin that takes up a gold ingot gives its barter.
+    rig.console(String("gamemode creative Runner"))
+    rig.console(String("summon minecraft:piglin 8.5 -60 8.5 \{IsImmuneToZombification:1b,PersistenceRequired:1b\}"))
+    rig.console(String("summon minecraft:item 8.5 -60 8.5 \{Item:\{id:\"minecraft:gold_ingot\",count:1\}\}"))
+    rig.tick_n(180)
+    if mode != none {
+        assert(chain_of(rig, "cow") == 2 and chain_of(rig, "sheep") == 1 and chain_of(rig, "pig") == 0, "the chains")
+        // Past its fault limit the replacement is disabled, and its tables are vanilla's again.
+        rig.console(String("summon minecraft:chicken 4.5 -60 4.5 \{Tags:[\"looted\"],NoAI:1b,Age:0\}"))
+        for _ in 0..25 { rig.console(String("loot give Runner kill @e[tag=looted,limit=1]")) }
+        rig.tick()
+        assert(chain_of(rig, "cow") == 1 and chain_of(rig, "sheep") == 0, "the chains without the replacement")
+        let cow = ten_cows(mut rig)
+        assert(cow.contains("beef") and not cow.contains("diamond"), "a cow's loot without the replacement: {cow}")
+        let d = mut rig.server.driver.value else panic("missing loot host")
+        out.logs = traces(d.host.take_notices())
+    }
+    if record {
+        _ = rig.server.take_logs()
+        out.log = rig.server.take_log()
+    }
+    stopped(mut rig)
+    return out
+}
+
+// What the player holds after ten rolls of a cow's table by `/loot`.
+fn ten_cows(rig: mut Rig) -> String {
+    rig.console(String("summon minecraft:cow 4.5 -60 4.5 \{Tags:[\"milked\"],NoAI:1b,Age:0\}"))
+    rig.console(String("clear Runner"))
+    for _ in 0..10 { rig.console(String("loot give Runner kill @e[tag=milked,limit=1]")) }
+    let held = answer(mut rig, String("data get entity Runner Inventory"))
+    rig.console(String("kill @e[tag=milked]"))
+    rig.console(String("kill @e[type=item]"))
+    rig.tick()
+    return held
+}
+
+// Two plugins that replace the same tables: one runs and a notice says which, before and after
+// that one is reloaded, and once it's disabled the other one runs.
+fn rivals(v: Vanilla, dir: String) {
+    let made = join(dir.copy(), "rivals")
+    make_dir_all(made.copy())!
+    for id in ["loot_test", "loot_rival"] {
+        copy(join(join(dir.copy(), "native"), "loot_test.{native_ext()}"), join(made.copy(), "{id}.{native_ext()}"))!
+        write_text(join(made.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\", \"world_write\"]\n")!
+    }
+    var s = Settings {
+        dir: made, cache: join(dir.copy(), "cache-rivals"), reports: join(dir.copy(), "reports-rivals"),
+        universe: join(dir.copy(), "universe-rivals"), trusted: ["loot_test", "loot_rival"],
+    }
+    s.budgets.tick_ms = 5000
+    s.fault_limit = 3
+    s.fault_window_seconds = 3600
+    var h = PluginHost.start(s, [])
+    let (winner, loser) = conflict(h.take_notices())
+    h.bind_registries(v.registries.copy())
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir, "world-rivals"))
+    let port = server.listen("127.0.0.1", 0)!
+    server.install_plugins(h)
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let a = rig.join(String("Runner"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("tp Runner 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    assert(ten_cows(mut rig).contains("diamond"), "a cow's loot with two replacements")
+    assert(callers(mut rig) == [winner.copy()], "the plugin the notice names runs")
+
+    let reply = answer(mut rig, "plugin reload {winner}")
+    assert(reply.contains("ready to reload"), reply)
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the reload of {winner} timed out")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick()
+    assert(chain_of(rig, "cow") == 1 and chain_of(rig, "sheep") == 1, "the chains after a reload")
+    assert(ten_cows(mut rig).contains("diamond"), "a cow's loot after a reload")
+    assert(callers(mut rig) == [winner.copy()], "the reloaded plugin keeps its place")
+
+    // It fails each roll of a chicken's table until it's disabled.
+    rig.console(String("summon minecraft:chicken 4.5 -60 4.5 \{Tags:[\"looted\"],NoAI:1b,Age:0\}"))
+    var fails = 0
+    while enabled(rig, winner) and fails < 10 {
+        rig.console(String("loot give Runner kill @e[tag=looted,limit=1]"))
+        fails += 1
+    }
+    rig.tick()
+    assert(fails == 3 and callers(mut rig) == [winner.copy()], "{winner} was disabled after {fails} faults")
+    assert(chain_of(rig, "cow") == 1, "the chain with {winner} disabled")
+    assert(ten_cows(mut rig).contains("diamond"), "a cow's loot from the other plugin")
+    assert(callers(mut rig) == [loser], "the other plugin runs once {winner} is disabled")
+    stopped(mut rig)
+    println("ok two replacements, a reload and a disabled one")
+}
+
+// The plugin that runs for a cow's table and the one that doesn't, as the only notice on it says.
+fn conflict(notices: List<Notice>) -> (String, String) {
+    var found: (String, String)? = none
+    for n in notices {
+        if let Notice.LootConflict(table, winner, others) = n {
+            if table != "minecraft:entities/cow" { continue }
+            assert(found == none and others.len() == 1, "one notice on a cow's table: {notices}")
+            found = some((winner.copy(), others[0].copy()))
+        }
+    }
+    return found ?? panic("no notice on a cow's table: {notices}")
+}
+
+fn enabled(rig: Rig, id: String) -> bool {
+    let d = rig.server.driver.value else panic("missing loot host")
+    for p in d.host.plugins {
+        if p.manifest.id == id { return p.enabled }
+    }
+    panic("no plugin {id}")
+}
+
+// The plugins that answered rolls since the last look, each once.
+fn callers(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("missing loot host")
+    var ids = List<String>()
+    for n in d.host.take_notices() {
+        if let Notice.NotReloaded(_, _, _) = n { panic("{n}") }
+        if let Notice.Log(id, _, _) = n {
+            if not ids.contains(id.copy()) { ids.push(id.copy()) }
+        }
+    }
+    return ids
+}
+
+// How many claims run for the table of the mob `kind`.
+fn chain_of(rig: Rig, kind: str) -> usize {
+    let d = rig.server.driver.value else panic("missing loot host")
+    let chain = d.host.loot_chain("minecraft:entities/{kind}") else return 0
+    return chain.len()
+}
+
+// The stacks of the inventory `shown`, without their slots and in order, its diamonds only counted.
+fn items_in(shown: String) -> (List<String>, i32) {
+    let at = shown.find("[") else panic("no inventory in {shown}")
+    let Tag.Compound(m) = parse("\{a:{shown[at..]}\}")! else panic("not an inventory")
+    let Tag.List(held) = field(m, "a") else panic("not a list")
+    var stacks = List<String>()
+    var diamonds = 0
+    for t in held {
+        let Tag.Compound(stack) = t else panic("not a stack")
+        var bare = stack.copy()
+        _ = bare.remove("Slot")
+        if text(bare, "id") == "minecraft:diamond" {
+            let Tag.Int(n) = field(bare, "count") else panic("no count")
+            diamonds += n
+        } else {
+            stacks.push(Tag.Compound(bare).to_snbt())
+        }
+    }
+    stacks.sort()
+    return (stacks, diamonds)
+}
+
+fn check_scene(plain: Scene, got: Scene) {
+    // Handed on, failed or answered badly: vanilla's stacks.
+    for step in ["spider", "horse", "sheep", "chicken", "strider", "pig"] {
+        assert(plain.of(String(step)).contains("minecraft:"), "vanilla gave nothing for {step}: {plain.of(String(step))}")
+        assert(got.of(String(step)) == plain.of(String(step)), "{step}: {got.of(String(step))}, vanilla {plain.of(String(step))}")
+    }
+    // Vanilla's stacks with three diamonds after each roll.
+    for step in ["piglin_bartering", "fishing"] {
+        let (mine, theirs) = (items_in(got.of(String(step))), items_in(plain.of(String(step))))
+        assert(mine.0 == theirs.0 and theirs.0.len() > 2 and mine.1 == 180 and theirs.1 == 0, "{step}: {got.of(String(step))}, vanilla {plain.of(String(step))}")
+    }
+    let bartered = plain.of(String("piglin_bartering"))
+    assert(bartered.contains("minecraft:enchantments"), "no enchanted boots among sixty barters: {bartered}")
+    // Whatever they answer, vanilla drew what it draws.
+    for kind in MOBS { assert(got.of("{kind} next") == plain.of("{kind} next"), "the draws after {kind} differ") }
+    for table in ["piglin_bartering", "fishing"] { assert(got.of("{table} next") == plain.of("{table} next"), "the draws after {table} differ") }
+    let cow = got.of(String("cow"))
+    assert(cow.contains("minecraft:diamond") and cow.contains("30") and not cow.contains("beef"), "a cow's replaced loot: {cow}")
+    let rabbit = got.of(String("rabbit"))
+    assert(not rabbit.contains("minecraft:") and plain.of(String("rabbit")).contains("minecraft:"), "an empty answer: {rabbit}")
+    // The rods on the ground are those the wrap gave the forty, its first call being the blaze hit.
+    var given = 0
+    var asked = 0
+    for line in got.logs {
+        if line.starts_with("loot_wrap roll entities/blaze ") { asked += 1 }
+        if line == "loot_wrap a rod" and asked > 1 { given += 1 }
+    }
+    let rods = got.of(String("rods"))
+    assert(asked == 41 and given > 20 and given < 36 and rods.contains("Count: {given}"), "forty blazes' rods: {rods}, given {given}")
+}
+
+fn unhex(digits: String) -> List<u8> {
+    let bytes = digits.to_bytes()
+    var out = List<u8>()
+    var i = 0usize
+    while i + 1 < bytes.len() {
+        var b = 0u8
+        for c in [bytes[i], bytes[i + 1]] { b = b * 16 + (if c >= 97 { c - 87 } else { c - 48 }) }
+        out.push(b)
+        i += 2
+    }
+    return out
+}
+
+// The inputs `loot_wrap` logged of the rolls of `table`.
+fn inputs(logs: List<String>, table: str) -> List<JavaHashMap<String, Tag>> {
+    let start = "loot_wrap roll {table} "
+    var out = List<JavaHashMap<String, Tag>>()
+    for line in logs {
+        if not line.starts_with(start) { continue }
+        let bytes = unhex(line[start.len()..])
+        var at = 0usize
+        var quota = Accounter.new(1048576, 64)
+        let Tag.Compound(m) = read_any(bytes, mut at, mut quota)! else panic("a roll's input isn't a compound")
+        assert(at == bytes.len(), "a roll's input runs on")
+        out.push(m)
+    }
+    return out
+}
+
+fn field(m: JavaHashMap<String, Tag>, key: str) -> Tag {
+    let found = m.find(String(key)) else panic("no {key} in {Tag.Compound(m.copy()).to_snbt()}")
+    return found.copy()
+}
+
+fn text(m: JavaHashMap<String, Tag>, key: str) -> String {
+    let Tag.Str(s) = field(m, key) else panic("{key} isn't a string")
+    return s.copy()
+}
+
+fn long(m: JavaHashMap<String, Tag>, key: str) -> i64 {
+    let Tag.Long(n) = field(m, key) else panic("{key} isn't a long")
+    return n
+}
+
+fn party(m: JavaHashMap<String, Tag>, key: str) -> JavaHashMap<String, Tag> {
+    let Tag.Compound(e) = field(m, key) else panic("{key} isn't a compound")
+    return e.copy()
+}
+
+fn check_inputs(logs: List<String>) {
+    let blazes = inputs(logs, "entities/blaze")
+    assert(blazes.len() == 41, "{blazes.len()} blazes rolled")
+    for (i, m) in blazes.enumerate() {
+        assert(text(m, "table") == "minecraft:entities/blaze" and long(m, "world") != 0, "a blaze's roll")
+        assert(text(m, "damage_type") == (if i == 0 { "minecraft:player_attack" } else { "minecraft:arrow" }), "its damage: {text(m, "damage_type")}")
+        assert(m.contains("origin") and m.contains("seed") and m.contains("luck"), "its place, seed and luck")
+        let this = party(m, "this")
+        assert(text(this, "type") == "minecraft:blaze" and long(this, "entity") != 0 and this.contains("pos"), "the blaze")
+        for key in ["attacker", "attacking_player"] {
+            let who = party(m, key)
+            assert(text(who, "type") == "minecraft:player" and text(who, "name") == "Runner" and text(who, "uuid").len() == 36 and long(who, "player") != 0 and who.contains("pos"), "{key}: {Tag.Compound(who.copy()).to_snbt()}")
+        }
+    }
+    let barters = inputs(logs, "gameplay/piglin_bartering")
+    assert(barters.len() == 61, "sixty rolls by command and one by a piglin, not {barters.len()}")
+    assert(text(party(barters[60], "this"), "type") == "minecraft:piglin", "the piglin that bartered")
+    assert(not barters[60].contains("attacking_player"), "a barter has no killer")
+    assert(inputs(logs, "gameplay/fishing").len() == 60 and inputs(logs, "gameplay/fishing/fish").is_empty(), "a table rolled inside another isn't asked about")
+    // Ten rolls by command, then one as the mob is killed.
+    for (line, times) in [("loot_test replace entities/cow", 11usize), ("loot_test replace entities/spider", 11), ("loot_wrap next failed entities/spider", 11), ("loot_test replace entities/horse", 11), ("loot_test replace entities/sheep", 11), ("loot_test replace entities/chicken", 30), ("loot_test replace entities/rabbit", 11), ("loot_wrap other input refused", 11)] {
+        var n = 0usize
+        for l in logs {
+            if l == line { n += 1 }
+        }
+        assert(n == times, "{line}: {n} times")
+    }
+}
+
+fn exercise(dir: String) {
+    let original = unsafe { workers() }
+    set_workers(1)
+    let v = load_vanilla_data()
+    let plain = scene(v, dir.copy(), "plain", none, false)
+    let first = scene(v, dir.copy(), "native", some("native"), true)
+    check_inputs(first.logs)
+    check_scene(plain, first)
+    rivals(v, dir.copy())
+    set_workers(4)
+    var server = mob_server(v, Link.replay(first.log.copy())!, join(dir.copy(), "world-replay"))
+    server.install_plugins(host(v, dir.copy(), "replay", "native", true))
+    let result = server.replay_all()
+    assert(result.same(), "loot replay differs: {result.to_string()}")
+    let d = mut server.driver.value else panic("no host after replay")
+    same_lines(first.logs, traces(d.host.take_notices()), String("loot replayed on four workers"))
+    if is_dir(join(dir.copy(), "wasm")) {
+        let wasm = scene(v, dir, "wasm", some("wasm"), false)
+        check_scene(plain, wasm)
+        same_lines(first.logs, wasm.logs, String("loot on Wasmtime"))
+        println("ok loot on native and Wasmtime, replay 1 to 4 workers")
+    } else {
+        assert(variable("CI") == none, "loot Wasmtime fixtures are required on CI")
+    }
+    set_workers(original)
+}
+
+fn answers() {
+    let items = ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    let base = LootFallback { bytes: [], items: items, features: VANILLA_FEATURES, depth: ENTITY_ITEM_DEPTH }
+    for (snbt, count) in [
+        ("[]", 0), ("[\{id:\"minecraft:potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:fire_resistance\"\}\}\}]", 1), ("[\{id:\"minecraft:stone\",count:64\}]", 1), ("[\{id:\"minecraft:stone\"\},\{id:\"minecraft:bow\",count:1,components:\{\"minecraft:damage\":3\}\}]", 2),
+        ("[\{id:\"minecraft:stone\",count:65\}]", -1), ("[\{id:\"minecraft:stone\",count:0\}]", -1), ("[\{id:\"minecraft:bow\",count:2\}]", -1), ("[\{id:\"minecraft:no_such_item\",count:1\}]", -1),
+        ("[\{id:\"minecraft:air\",count:1\}]", -1), ("[\{count:1\}]", -1), ("[\{\}]", -1), ("[1,2]", -1), ("[\{id:\"minecraft:stone\",count:1\},\{id:\"minecraft:no_such_item\",count:1\}]", -1),
+        ("[\{id:\"minecraft:stone\",count:1,components:\{\"minecraft:damage\":\"x\"\}\}]", -1), ("\{id:\"minecraft:stone\",count:1\}", -1),
+    ] {
+        var bytes = List<u8>()
+        parse(String(snbt))!.write_any(mut bytes)!
+        let got = if let stacks = loot_answer(bytes, base) { i32.wrap(stacks.len()) } else { -1 }
+        assert(got == count, "{snbt}: {got} stacks, not {count}")
+        bytes.push(0)
+        assert(loot_answer(bytes, base) == none, "{snbt} with a byte after it")
+    }
+    let stone = parse(String("\{id:\"minecraft:stone\",count:1\}"))!
+    var most = List<Tag?>()
+    for _ in 0..1024 { most.push(some(stone.copy())) }
+    assert(loot_answer(loot_bytes(most)!, base)!.len() == 1024, "the most stacks")
+    most.push(some(stone))
+    assert(loot_answer(loot_bytes(most)!, base) == none, "a stack too many")
+    assert(loot_answer([], base) == none and loot_answer([9], base) == none, "no whole tag")
+    for (table, may) in [("*", false), ("minecraft:blocks/stone", false), ("minecraft:chests/simple_dungeon", false), ("minecraft:chests/trial_chambers/reward", true), ("minecraft:chests/trial_chambers/reward_common", false), ("minecraft:entities/blaze", true), ("minecraft:gameplay/piglin_bartering", true), ("minecraft:till/rooted_dirt", true), ("manhunt:blocks/ore", true)] {
+        assert(loot_target(String(table)) == may, "a claim on {table}")
+    }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LOOT_FIXTURES") {
+        exercise(dir)
+        return
+    }
+    answers()
+    let dir = temp_dir()!
+    let calx = variable("CALX") ?? which("calx") else panic("loot fixtures need calx")
+    make_dir_all(dir.copy())!
+    copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+    fixtures(dir.copy(), calx.copy(), false)
+    if has_wasm_ld() { fixtures(dir.copy(), calx, true) }
+    let child = Command.new(current_exe()).arg("plugin_loot").env("CALCITE_LOOT_FIXTURES", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    print("{child.text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -11,10 +11,13 @@
 /// - Handed back fresh after its holder went, full or decorated, the level saves it with that
 ///   light.
 /// - A read with no light saved gives none.
+/// - The entities a read gave their UUIDs are known by their places (CAL-2837).
 module test.cal_2643
 
 import json.tree.{parse}
+import nbt.tag.{Tag}
 import pack.data.{Data, Place}
+import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
@@ -29,7 +32,7 @@ import std.path.{join}
 import std.time.{Instant}
 import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
 import storage.region.{Compression, encode}
-import storage.regions.{ChunkRead}
+import storage.regions.{ChunkRead, read_root}
 import world.chunk.{Chunk, Section}
 import world.pos.{ChunkPos}
 import worldgen.flat_gen.{FlatGen}
@@ -377,6 +380,39 @@ fn test_unlit(ctx: ChunkContext) {
     println("ok unlit")
 }
 
+/// A chunk with an entity knows the one its read gave a UUID, whatever version saved it, and one
+/// with none looks for none. One whose read panics is given back without them (CAL-2837).
+fn test_named(ctx: ChunkContext) {
+    let pos = ChunkPos { x: 4, z: 9 }
+    var crystal = JavaHashMap<String, Tag>()
+    crystal.insert("id", Tag.Str("minecraft:end_crystal"))
+    crystal.insert("Pos", Tag.List([Tag.Double(66.5), Tag.Double(80.0), Tag.Double(148.5)]))
+    crystal.insert("UUID", Tag.IntArray([1, 2, 3, 4]))
+    var rest = ChunkRest.empty(usize.wrap(SECTIONS))
+    rest.entities.push(Tag.Compound(crystal))
+    let packed = PackedRest.of(rest)
+    var made = plain(ctx)
+    made.rest = some(packed.copy())
+    let nbt = Whole { chunk: made.chunk.copy(), rest: packed, light_on: false, init_only: true }.plugin_nbt(ctx, pos, none) else panic("the save didn't encode")
+    for version in [DATA_VERSION, DATA_VERSION - 1] {
+        let Tag.Compound(saved) = read_root(nbt)! else panic("the save isn't a compound")
+        var root = saved.copy()
+        root.insert("DataVersion", Tag.Int(version))
+        var bytes = List<u8>()
+        Tag.Compound(root).write_unnamed(mut bytes)
+        let read = ChunkRead.Stored(pending_read(encode(bytes, Compression.Stored)))
+        let back = with_read_light(pos, made.copy(), read, ctx)
+        check(back.named == rest.entities.map(|e| some(e.copy())), "version {version}: read as given UUIDs: {back.named.len()} entities")
+        check(with_read_light(pos, plain(ctx), read, ctx).named.is_empty(), "version {version}: a chunk with no entities has some")
+        check(with_read_light(pos, back, ChunkRead.Absent, ctx).named.is_empty(), "version {version}: kept from an older read")
+        var panics = ctx.copy()
+        panics.contain_test.decode = some((pos.x, pos.z))
+        let lost = with_read_light(pos, made.copy(), read, panics)
+        check(lost.named.is_empty() and lost.rest != none, "version {version}: a read that panics gave entities, or took the chunk's own")
+    }
+    println("ok named")
+}
+
 /// Finished and not yet written, it's handed back with the light its new read found.
 fn test_finished_kept(ctx: ChunkContext) {
     let label = String("finished_kept")
@@ -455,6 +491,7 @@ pub fn main() {
     test_dropped(root.copy(), ctx.copy(), true, false)
     test_dropped(root.copy(), ctx.copy(), true, true)
     test_unlit(ctx.copy())
+    test_named(ctx.copy())
     test_finished_kept(ctx.copy())
     test_let_go(root.copy(), ctx.copy(), setup.copy(), false)
     test_let_go(root.copy(), ctx.copy(), setup.copy(), true)

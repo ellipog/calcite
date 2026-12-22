@@ -196,7 +196,7 @@ pub fn arrive(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## Sonidos y partículas para un solo jugador {#sounds-and-particles-for-one-player}
 
-`player_play_sound(player, sound, at, volume, pitch)` y `player_particles(player, particle, at, spread, count, speed)` se envían solo a ese jugador, en un punto de su mundo, por lejos que esté. `world_play_sound` y `world_particles`, en [Mundos y bloques](worlds-and-blocks.md#sounds-and-particles), se envían a todos los que están cerca de un punto, y allí se enumeran los errores.
+`player_play_sound(player, sound, at, volume, pitch)` y `player_particles(player, particle, at, spread, count, speed)` se envían solo a ese jugador, en un punto de su mundo, por lejos que esté. `world_play_sound` y `world_particles`, en [Mundos y bloques](worlds-and-blocks.md#sounds-and-particles), se envían a todos los que están cerca de un punto, y allí se enumeran los errores. Para una partícula con opciones, como el polvo de color, pasa el jugador a `particle_show`.
 
 ## Bonificaciones de equipo {#gear-bonuses}
 

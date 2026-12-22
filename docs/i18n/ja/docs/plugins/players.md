@@ -196,7 +196,7 @@ pub fn arrive(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 1 人のプレイヤーだけへのサウンドとパーティクル {#sounds-and-particles-for-one-player}
 
-`player_play_sound(player, sound, at, volume, pitch)` と `player_particles(player, particle, at, spread, count, speed)` は、プレイヤーがいるワールドの 1 点に、どれだけ離れていても、そのプレイヤーだけに向けて送ります。[ワールドとブロック](worlds-and-blocks.md#sounds-and-particles)の `world_play_sound` と `world_particles` は、ある点の近くにいる全員に送ります。失敗するステータスもそこに載っています。
+`player_play_sound(player, sound, at, volume, pitch)` と `player_particles(player, particle, at, spread, count, speed)` は、プレイヤーがいるワールドの 1 点に、どれだけ離れていても、そのプレイヤーだけに向けて送ります。[ワールドとブロック](worlds-and-blocks.md#sounds-and-particles)の `world_play_sound` と `world_particles` は、ある点の近くにいる全員に送ります。失敗するステータスもそこに載っています。色付きの粉のようなオプションのあるパーティクルは、`particle_show` にプレイヤーを渡して送ります。
 
 ## 装備ボーナス {#gear-bonuses}
 
