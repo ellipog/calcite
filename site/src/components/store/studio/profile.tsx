@@ -27,7 +27,7 @@ export function Profile() {
 
 	async function submit(e: FormEvent) {
 		e.preventDefault();
-		const next = { ...value, name: value.name.trim(), bio: value.bio.trim(), x: value.x.trim().replace(/^@/, '') };
+		const next = { ...value, name: value.name.trim(), bio: value.bio.trim(), website: value.website.trim(), discord: value.discord.trim(), x: value.x.trim().replace(/^@/, '') };
 		const problems = profileProblems(next);
 		setWrong(new Set(problems.map((p) => p.field)));
 		await run(async () => {

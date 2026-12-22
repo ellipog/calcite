@@ -65,10 +65,7 @@ pub fn loaded(ctx: GlobalCtx, r: IoResult) ! AbiError {
 | `async_result(op)` | 输入日志录制的结果。`@io` 会替你读取。一次性操作的结果保留到下次收集，套接字的结果保留到其下一条消息。`kit.result` 对其进行了封装。 | 完成之前返回 `pending`。操作已不存在时返回 `stale_handle`。操作属于其他插件时返回 `not_found`。 |
 | `async_cancel(op)` | 取消一个操作或关闭一个套接字。之后到达的结果会被丢弃。`kit.cancel_io` 对其进行了封装。 | 操作已不存在时返回 `stale_handle`。操作属于其他插件时返回 `not_found`。 |
 
-在全局实例中，`async_send`、`async_result` 和 `async_cancel` 会立即返回这些错误。在区域中，宿主要到同步屏障才知道本游戏刻发起的操作，因此会稍后再检查：
-
-- `async_send` 和 `async_cancel` 只在句柄不是操作时立即以 `bad_handle` 失败，在操作属于其他插件时立即以 `not_found` 失败，其他情况下都会成功。到同步屏障时，如果该操作属于本插件，且对于发送而言是已打开的套接字，宿主就发送这些字节或执行取消。否则宿主会丢弃该请求，不产生结果。
-- 对于本游戏刻在该区域中发起的操作，`async_result` 在同步屏障之前返回 `stale_handle`，而不是 `pending`。
+`async_send`、`async_result` 和 `async_cancel` 会立即返回这些错误，在区域中也是如此；如果句柄不是操作的句柄，三者都返回 `bad_handle`。区域请求的内容在同步屏障处执行，但插件的调用在那之前就能看到：提出请求的调用自己马上能看到，之后的所有调用在它成功后也能看到。本游戏刻发起的操作处于 `pending`，本游戏刻打开的套接字可以接收发送请求，已取消的操作返回 `stale_handle`。如果到同步屏障时套接字已经关闭，等待它的发送会被丢弃，服务器会记录一条警告。
 
 ## 录制与回放 {#recording-and-replay}
 

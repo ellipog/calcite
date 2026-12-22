@@ -4,10 +4,11 @@
 // draft listing stays a draft until its table goes into a bundle. Everything a publisher or the
 // server wrote stays text.
 
+import { LOCALES, type Locale } from '@/lib/i18n/config';
 import { api, type ReviewState, type Route } from './admin';
 import type { Entry } from './directory';
 import { COMMAND_MAX, COMMANDS_MAX, DESCRIPTION_MAX, FOCUS_MAX, SUMMARY_MAX, TAG, TAGS_MAX, translationsOf, type Translations } from './listing';
-import { directoryText, httpsUrl, imageSrc } from './safe';
+import { directoryText, hasHidden, imageSrc } from './safe';
 
 /** One of the signed-in publisher's uploads, as GET /api/v1/uploads sends it. */
 export interface Upload {
@@ -371,16 +372,18 @@ export function isLink(s: string): boolean {
 	return LINK_PATH.test(slash < 0 ? '' : rest.slice(slash));
 }
 
-/** A link to a page, as the directory's `page_link_problem` takes a trailer: a link with a path,
- *  and not a download. */
+/** A link to a page, as the directory's `page_link_problem` takes a trailer or a port's project
+ *  page: a link with a path, and not a download. */
 export const isPageLink = (s: string) => isLink(s) && s.slice(8).includes('/') && !/\.(jar|zip)$/i.test(s);
 
-export type DraftField = 'id' | 'name' | 'category' | 'summary' | 'tags' | 'source' | 'homepage' | 'issues' | 'license' | 'calcite' | 'upstream' | 'projectPage' | 'permission' | 'description' | 'commands' | 'trailer';
-export type DraftProblem = { field: DraftField; kind: 'required' | 'format' | 'long' | 'taken' | 'tags' | 'commands'; max?: number };
+export type DraftField = 'id' | 'name' | 'category' | 'summary' | 'tags' | 'source' | 'homepage' | 'issues' | 'license' | 'calcite' | 'upstream' | 'projectPage' | 'permission' | 'description' | 'commands' | 'trailer' | 'authors';
+/** What's wrong with a field, or with its translation into `locale`. */
+export type DraftProblem = { field: DraftField; kind: 'required' | 'format' | 'long' | 'taken' | 'tags' | 'commands' | 'link' | 'hidden'; max?: number; locale?: Locale };
 
 const chars = (s: string) => [...s].length;
 
-/** What stops a draft becoming a [directory] table, field by field. `taken` are IDs already in use. */
+/** What stops the directory keeping a draft or a bundle using its [directory] table, field by field.
+ *  `taken` are IDs already in use. */
 export function draftProblems(d: Draft, categories: string[], taken: string[] = []): DraftProblem[] {
 	const out: DraftProblem[] = [];
 	if (!d.id) out.push({ field: 'id', kind: 'required' });
@@ -394,19 +397,36 @@ export function draftProblems(d: Draft, categories: string[], taken: string[] = 
 	if (d.tags.length > TAGS_MAX) out.push({ field: 'tags', kind: 'tags', max: TAGS_MAX });
 	else if (d.tags.some((t) => !TAG.test(t))) out.push({ field: 'tags', kind: 'format' });
 	for (const field of ['source', 'homepage', 'issues'] as const) {
-		if (d[field] && (!httpsUrl(d[field]) || d[field].length > TEXT_MAX)) out.push({ field, kind: 'format' });
+		if (d[field].trim() && !isLink(d[field].trim())) out.push({ field, kind: 'link' });
 	}
 	if (chars(d.license) > TEXT_MAX) out.push({ field: 'license', kind: 'long', max: TEXT_MAX });
 	if (chars(d.description) > DESCRIPTION_MAX) out.push({ field: 'description', kind: 'long', max: DESCRIPTION_MAX });
 	if (d.commands.length > COMMANDS_MAX) out.push({ field: 'commands', kind: 'commands', max: COMMANDS_MAX });
 	else if (d.commands.some((c) => !c.startsWith('/') || c.startsWith('/ ') || chars(c) > COMMAND_MAX)) out.push({ field: 'commands', kind: 'format' });
-	if (d.trailer && !isPageLink(d.trailer)) out.push({ field: 'trailer', kind: 'format' });
+	if (d.trailer.trim() && !isPageLink(d.trailer.trim())) out.push({ field: 'trailer', kind: 'link' });
 	if (!/^\d+\.\d+\.\d+$/.test(d.calcite)) out.push({ field: 'calcite', kind: d.calcite ? 'format' : 'required' });
 	if (d.port) {
+		if (!d.authors.length) out.push({ field: 'authors', kind: 'required' });
 		if (!d.upstream.trim()) out.push({ field: 'upstream', kind: 'required' });
-		if (!d.projectPage) out.push({ field: 'projectPage', kind: 'required' });
-		else if (!httpsUrl(d.projectPage)) out.push({ field: 'projectPage', kind: 'format' });
+		if (!d.projectPage.trim()) out.push({ field: 'projectPage', kind: 'required' });
+		else if (!isPageLink(d.projectPage.trim())) out.push({ field: 'projectPage', kind: 'link' });
 		if (!d.permission.trim()) out.push({ field: 'permission', kind: 'required' });
+	}
+	const authors = d.authors.join(', ');
+	for (const [field, value] of [['authors', authors], ['upstream', d.upstream], ['permission', d.permission]] as const) {
+		if (chars(value) > TEXT_MAX) out.push({ field, kind: 'long', max: TEXT_MAX });
+	}
+	for (const field of ['name', 'summary', 'license', 'upstream', 'permission'] as const) {
+		if (hasHidden(d[field].trim())) out.push({ field, kind: 'hidden' });
+	}
+	if (hasHidden(authors)) out.push({ field: 'authors', kind: 'hidden' });
+	if (hasHidden(d.description, true)) out.push({ field: 'description', kind: 'hidden' });
+	if (d.commands.some((c) => hasHidden(c))) out.push({ field: 'commands', kind: 'hidden' });
+	const translated = translationsOf(d.translations);
+	for (const locale of LOCALES) {
+		for (const field of ['name', 'summary', 'description'] as const) {
+			if (hasHidden(translated[locale]?.[field] ?? '', field === 'description')) out.push({ field, kind: 'hidden', locale });
+		}
 	}
 	return out;
 }
@@ -439,7 +459,7 @@ export function directoryToml(d: Draft): string {
 	if (d.commands.length) lines.push(`commands = ${tomlList(d.commands)}`);
 	if (d.trailer.trim()) lines.push(`trailer = ${tomlString(d.trailer.trim())}`);
 	if (d.port) {
-		lines.push('', '[directory.port]', `upstream = ${tomlString(d.upstream.trim())}`, `project_page = ${tomlString(d.projectPage)}`);
+		lines.push('', '[directory.port]', `upstream = ${tomlString(d.upstream.trim())}`, `project_page = ${tomlString(d.projectPage.trim())}`);
 		lines.push(`authors = ${tomlList(d.authors)}`, `maintainers = []`, `license_or_permission = ${tomlString(d.permission.trim())}`);
 	}
 	lines.push('', '[[directory.compatibility]]', `mc_version = ${tomlString(MINECRAFT.version)}`, `protocol = ${MINECRAFT.protocol}`);
@@ -540,15 +560,17 @@ export const emptyProfile = (): Profile => ({ name: '', bio: '', website: '', di
 export const X_HANDLE = /^@?[A-Za-z0-9_]{1,15}$/;
 
 export type ProfileField = keyof Profile;
-export type ProfileProblem = { field: ProfileField; kind: 'long' | 'format'; max?: number };
+export type ProfileProblem = { field: ProfileField; kind: 'long' | 'format' | 'link' | 'hidden'; max?: number };
 
 export function profileProblems(p: Profile): ProfileProblem[] {
 	const out: ProfileProblem[] = [];
 	if (chars(p.name) > NAME_MAX) out.push({ field: 'name', kind: 'long', max: NAME_MAX });
 	if (chars(p.bio) > BIO_MAX) out.push({ field: 'bio', kind: 'long', max: BIO_MAX });
 	for (const field of ['website', 'discord'] as const) {
-		if (p[field] && !httpsUrl(p[field])) out.push({ field, kind: 'format' });
+		if (p[field] && !isLink(p[field])) out.push({ field, kind: 'link' });
 	}
+	if (hasHidden(p.name)) out.push({ field: 'name', kind: 'hidden' });
+	if (hasHidden(p.bio, true)) out.push({ field: 'bio', kind: 'hidden' });
 	if (p.x && !X_HANDLE.test(p.x)) out.push({ field: 'x', kind: 'format' });
 	return out;
 }
