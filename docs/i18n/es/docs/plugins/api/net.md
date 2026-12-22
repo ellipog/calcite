@@ -567,3 +567,21 @@ int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32
 | `on` | `bool` | Si se omiten los usos que siguen a uno aceptado, hasta que termine el clic. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## connection_resend_chunks
+
+Vuelve a enviar a un cliente traducido los chunks que ya tiene, para uno al que se le muestran de otra forma a partir de ahora, por ejemplo cuando ha aceptado un paquete de recursos. Tras una llamada correcta salen del más cercano al más lejano, al ritmo al que el cliente acepta chunks, en el espacio que dejan los que aún le faltan. Cada uno es un `level_chunk_with_light` con lo que el chunk contiene al enviarse, y llega al plugin como un frame igual que cualquier otro. Mientras tanto el cliente conserva sus chunks, así que lo que cambia y se mueve en ellos se envía como antes. Los chunks a más de 33 del jugador en cualquiera de los dos ejes no se vuelven a enviar. Una llamada mientras aún quedan algunos empieza de nuevo. Devuelve `denied` en `PRIORITY_OBSERVE` o si este plugin no reclamó la conexión con `connection_translate`, `wrong_phase` fuera de play y en llamadas `closed`, `accepted` o de proveedor de autenticación, y `stale_handle` para otra conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 274 | 1.16 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_resend_chunks(uint64_t ctx, uint64_t connection);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual, reclamada por este plugin. |
+
+Devuelve 0 si la operación se completa correctamente.
