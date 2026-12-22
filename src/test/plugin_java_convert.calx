@@ -4,7 +4,8 @@
 /// `onDisable` as the server stops, commands with Paper's replies and permissions, completing one
 /// word of a line, a config in the plugin's old folder read and kept over a restart, a teleport to a
 /// player in another world whose event the plugin hears once, a chunk loaded where the plugin asks
-/// about its block, a join message it changes, and a panic that says what it was.
+/// about its block, a join message it changes, a task that waits for an answer from the web while the
+/// server ticks on, and a panic that says what it was.
 module test.plugin_java_convert
 
 import plugin.loader.{Notice, PluginHost, Settings}
@@ -18,9 +19,11 @@ import server.i18n.{Locale}
 import std.crypto.{RsaKey}
 import std.env.{variable}
 import std.fs.{copy, is_file, list, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.http.server.{Response, Server as WebServer}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, which}
+import std.thread.{sleep}
 import std.zip.{Zip}
 import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
 import test.support.java_class.{JavaClass, Op, jar_of}
@@ -37,6 +40,7 @@ commands:
   jgo:
     aliases: [jvisit]
   jblock: {}
+  jweb: {}
   jsecret:
     permission: javaprobe.secret
 permissions:
@@ -58,7 +62,7 @@ const CONFIG_TYPE: str = "()Lorg/bukkit/configuration/file/FileConfiguration;"
 
 // The plugin's one class. A line of its Java is above what it compiles to.
 fn main_class() -> JavaClass {
-    var c = JavaClass.new("probe/Main", "org/bukkit/plugin/java/JavaPlugin", ["org/bukkit/event/Listener"])
+    var c = JavaClass.new("probe/Main", "org/bukkit/plugin/java/JavaPlugin", ["org/bukkit/event/Listener", "java/lang/Runnable"])
     c.method("<init>", "()V", [Op.Load(0), Op.Special("org/bukkit/plugin/java/JavaPlugin.<init>", "()V"), Op.Return])
     c.method("onEnable", "()V", [
         // saveDefaultConfig();
@@ -125,12 +129,33 @@ fn main_class() -> JavaClass {
         Op.Virtual(CONCAT, JOIN), Op.Interface(SEND, TEXT, 2),
     ])
     run.extend(done(4))
+    run.extend(named("jweb", 5))
+    run.extend([
+        // Bukkit.getScheduler().runTaskAsynchronously(this, this);
+        Op.Static("org/bukkit/Bukkit.getScheduler", "()Lorg/bukkit/scheduler/BukkitScheduler;"), Op.Load(0), Op.Load(0),
+        Op.Interface("org/bukkit/scheduler/BukkitScheduler.runTaskAsynchronously", "(Lorg/bukkit/plugin/Plugin;Ljava/lang/Runnable;)Lorg/bukkit/scheduler/BukkitTask;", 3), Op.Pop,
+    ])
+    run.extend(done(5))
     // jsecret, whose cast fails for the console.
     run.extend([
         Op.Load(1), Op.Text("secret of "), Op.Load(1), Op.Cast("org/bukkit/entity/Player"), Op.Interface("org/bukkit/entity/Player.getName", "()Ljava/lang/String;", 1),
         Op.Virtual(CONCAT, JOIN), Op.Interface(SEND, TEXT, 2), Op.Number(1), Op.ReturnNumber,
     ])
     c.method("onCommand", "(Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z", run)
+    c.method("run", "()V", [
+        // HttpRequest ask = HttpRequest.newBuilder(URI.create(getConfig().getString("web"))).build();
+        // getLogger().info("the web says ".concat((String) HttpClient.newHttpClient().send(ask, BodyHandlers.ofString()).body()));
+        Op.Load(0), Op.Virtual("probe/Main.getLogger", "()Ljava/util/logging/Logger;"), Op.Text("the web says "),
+        Op.Static("java/net/http/HttpClient.newHttpClient", "()Ljava/net/http/HttpClient;"),
+        Op.Load(0), Op.Virtual(CONFIG_OF, CONFIG_TYPE), Op.Text("web"), Op.Virtual("org/bukkit/configuration/file/FileConfiguration.getString", JOIN),
+        Op.Static("java/net/URI.create", "(Ljava/lang/String;)Ljava/net/URI;"),
+        Op.Static("java/net/http/HttpRequest.newBuilder", "(Ljava/net/URI;)Ljava/net/http/HttpRequest$Builder;"),
+        Op.Interface("java/net/http/HttpRequest$Builder.build", "()Ljava/net/http/HttpRequest;", 1),
+        Op.Static("java/net/http/HttpResponse$BodyHandlers.ofString", "()Ljava/net/http/HttpResponse$BodyHandler;"),
+        Op.Virtual("java/net/http/HttpClient.send", "(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;"),
+        Op.Interface("java/net/http/HttpResponse.body", "()Ljava/lang/Object;", 1), Op.Cast("java/lang/String"),
+        Op.Virtual(CONCAT, JOIN), Op.Virtual("java/util/logging/Logger.info", TEXT), Op.Return,
+    ])
     // @EventHandler event.setJoinMessage("hello ".concat(event.getPlayer().getName()));
     c.method("onJoin", "(Lorg/bukkit/event/player/PlayerJoinEvent;)V", [
         Op.Load(1), Op.Text("hello "), Op.Load(1), Op.Virtual("org/bukkit/event/player/PlayerJoinEvent.getPlayer", "()Lorg/bukkit/entity/Player;"),
@@ -158,8 +183,8 @@ fn converted(dir: String) -> String {
     assert(out.status.success(), text)
     assert(text.contains("JavaProbe 2025-03 as the plugin javaprobe 2025.0.0+03") and not text.contains("aren't there"), text)
     let manifest = String.from_utf8(Zip.open(read(bundle)!)!.read_named("plugin.toml")!)!
-    // What it can do and no more: it asks nothing of the web, the console or the players' modes.
-    assert(manifest.contains("capabilities = [\"events\", \"commands\", \"world_write\", \"whole_world\", \"hold_tick\", \"data_folder\"]\ndata_folder = \"JavaProbe\""), manifest)
+    // What it can do and no more: it asks nothing of the console or the players' modes.
+    assert(manifest.contains("capabilities = [\"events\", \"commands\", \"world_write\", \"net_http\", \"whole_world\", \"hold_tick\", \"data_folder\"]\ndata_folder = \"JavaProbe\""), manifest)
     assert(list(join(dir.copy(), "made"))! == ["probe.calcite"], "only the bundle is left")
 
     // A jar it can't convert leaves nothing.
@@ -256,7 +281,9 @@ pub fn main() {
     make_dir_all(join(plugins.copy(), "JavaProbe"))!
     // What the plugin left on Paper.
     let kept = join(plugins.copy(), "JavaProbe/config.yml")
-    write_text(kept, "# Mine.\nmark: paper # still mine\nother: [1, 2]\n")!
+    var web = WebServer.listen(0)!
+    web.log = false
+    write_text(kept, "# Mine.\nmark: paper # still mine\nweb: {web.url()}greeting\nother: [1, 2]\n")!
     copy(converted(dir), join(plugins, "probe.calcite"))!
 
     var s = Server.start(dir.copy())
@@ -271,7 +298,7 @@ pub fn main() {
     must(s.run(ann, "jread"), "mark is paper")
     must(s.run(ann, "jmark"), "Usage: /jmark <word>")
     must(s.run(ann, "jmark calcite"), "marked")
-    assert(read_text(kept)!! == "# Mine.\nmark: calcite # still mine\nother:\n- 1\n- 2\n", "the config on disk: {read_text(kept)!!}")
+    assert(read_text(kept)!! == "# Mine.\nmark: calcite # still mine\nweb: {web.url()}greeting\nother:\n- 1\n- 2\n", "the config on disk: {read_text(kept)!!}")
 
     // Bob in the Nether, a region of its own.
     s.rig.console("execute in minecraft:the_nether run tp Bob 4.5 120 4.5")
@@ -289,6 +316,20 @@ pub fn main() {
 
     // A block nobody's near.
     must(s.run(ann, "jblock"), "block GRASS_BLOCK")
+
+    // Its task waits for the web, and nobody else does.
+    _ = s.run(ann, "jweb")
+    let asked = web.next(5000) ?? panic("nobody asked the web: {s.log}, {s.faults}")
+    assert(asked.method == "GET" and asked.path == "/greeting", "asked for {asked.method} {asked.path}")
+    must(s.run(ann, "jread"), "mark is calcite")
+    web.respond(asked, Response.new(200, String("text/plain"), "hello from here".to_bytes()))
+    for _ in 0..1000 {
+        s.rig.tick_n(1)
+        s.listen()
+        if s.log.any(|l| l.contains("the web says")) { break }
+        unsafe { sleep(2000000) }
+    }
+    s.logged("the web says hello from here")
 
     // The last word is completed with who's here, as Bukkit does for a command that says nothing.
     s.rig.send(ann, packet(ServerboundCommandSuggestion { request: 3, command: "/jgo x b" }, State.Play))
@@ -321,6 +362,18 @@ pub fn main() {
     let cid = again.rig.join("Cid")
     again.rig.clients[cid].command_packets = some(List<(String, List<u8>)>())
     must(again.run(cid, "jread"), "mark is calcite")
+
+    // A live restart has it save first. If the new server then doesn't come up, this one goes on.
+    write_text(kept, "gone: true\n")!
+    again.log.clear()
+    if let d = mut again.rig.server.driver.value { d.host.prepare_unload() }
+    again.logged("Disabling JavaProbe v2025-03")
+    let saved = read_text(kept)!!
+    assert(saved.contains("mark: calcite") and saved.contains("stopped: "), "onDisable saved before the handoff: {saved}")
+    if let d = mut again.rig.server.driver.value { d.host.resume_services() }
+    must(again.run(cid, "jmark on"), "marked")
+    again.logged("ready in world")
+    assert(read_text(kept)!!.contains("mark: on"), "it goes on: {read_text(kept)!!}")
     again.stop()
     assert(again.faults.is_empty(), "faults: {again.faults}")
     assert(is_file(kept), "its folder stays")
