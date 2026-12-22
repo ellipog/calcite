@@ -3,15 +3,16 @@
 import code.{start}
 import jrt.addresses
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ASYNC_TURN, CRAFT_PLAYER, CRAFT_TASK, EVENT_PRIORITY, FUTURE_TASK, ILLEGAL_STATE_EXCEPTION, JAVA_PLUGIN, OBJECT, PLAYER_ANIMATION_EVENT, PLAYER_CHANGED_WORLD_EVENT, PLAYER_RESOURCE_PACK_STATUS_EVENT, REGION_TASK, REMOTE_SERVER_COMMAND_EVENT, SERVER_COMMAND_EVENT}
+import jrt.classes.{ASYNC_TURN, BUKKIT_COMMAND, CRAFT_PLAYER, CRAFT_TASK, EVENT_PRIORITY, FUTURE_TASK, ILLEGAL_STATE_EXCEPTION, JAVA_PLUGIN, OBJECT, PLAYER_ANIMATION_EVENT, PLAYER_CHANGED_WORLD_EVENT, PLAYER_RESOURCE_PACK_STATUS_EVENT, REGION_TASK, REMOTE_SERVER_COMMAND_EVENT, SERVER_COMMAND_EVENT}
+import jrt.command_map
+import jrt.commands
 import jrt.enums_bukkit.{known}
 import jrt.events
-import jrt.game.{listed}
+import jrt.game.{listed, text_list}
 import jrt.happenings.{Happening, Reply}
-import jrt.object.{text_of}
-
+import jrt.object.{table_remove, text_of}
 import jrt.player_events
-import jrt.players.{player_ref}
+import jrt.players.{Who, player_ref}
 import jrt.plugins
 import jrt.region_schedulers
 import jrt.scheduler
@@ -31,6 +32,7 @@ fn main() {
     network_addresses()
     region_tasks()
     bukkit_tasks()
+    own_commands()
     players_events()
     server_commands()
     println("server: all passed")
@@ -263,6 +265,95 @@ fn bukkit_tasks() {
     _ = ticks(mut vm, 1)
     let answer = threads.task_get(mut vm, future)!
     assert(shown(mut vm, answer) == "called", "what the server's thread computed")
+}
+
+// A command of the plugin's own class: one called `throws` does, and any other says how it was run.
+fn on_own_command(vm: mut Vm, this: Ref, who: Ref, label: Ref, args: Ref) -> i32 ! Thrown {
+    let name = vm.text(vm.peek_r(this, 0))!
+    if name == "throws" {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "no luck")
+    }
+    vm.host.done.push("{name} as {vm.text(label)!} by {shown(mut vm, who)} with {vm.array_length(args)!}")
+    return 1
+}
+
+fn own_command(vm: mut Vm, name: str, aliases: List<String>) -> Ref {
+    let o = vm.new_object(BUKKIT_COMMAND)
+    let text = vm.new_text(String(name))
+    commands.init_named(mut vm, o, text)!
+    let names = text_list(mut vm, aliases)
+    _ = commands.set_aliases(mut vm, o, names)!
+    return o
+}
+
+fn add(vm: mut Vm, prefix: str, command: Ref) -> bool {
+    let map = command_map.server_map(mut vm, NULL)
+    let before = vm.new_text(String(prefix))
+    return command_map.register_command(mut vm, map, before, command)!
+}
+
+fn as_ann(vm: mut Vm, line: str) -> List<String> {
+    let who = vm.host.find_player("Ann")!
+    let ran = plugins.run_command(mut vm, Who.Player(who), String(line))
+    vm.host.done.push("{ran}")
+    return done(mut vm)
+}
+
+fn own_commands() {
+    var vm = server()
+    vm.hooks.run_command = on_own_command
+    vm.hooks.complete_command = commands.tab_complete
+    vm.hooks.complete_command_at = commands.tab_complete_at
+    let first = own_command(mut vm, "Fly", ["wings", "soar"])
+    let second = own_command(mut vm, "soar", ["fly", "glide"])
+    // The first has its name and its aliases, and the second takes its name from the first's alias.
+    assert(add(mut vm, "Server", first) and add(mut vm, "other", second), "both have their names")
+    let aliases = commands.get_aliases(vm, second)!
+    assert(shown(mut vm, aliases) == "[glide]" and commands.is_registered(vm, first)!, "the aliases it has: {shown(mut vm, aliases)}")
+    plugins.tick(mut vm)
+    same_lines(done(mut vm), ["command fly [wings, soar] ", "command other:soar [fly, glide] "], "what the server's told")
+    same_lines(as_ann(mut vm, "FLY a b"), ["Fly as fly by CraftPlayer\{name=Ann\} with 2", "true"], "by its name")
+    same_lines(as_ann(mut vm, "soar"), ["soar as soar by CraftPlayer\{name=Ann\} with 0", "true"], "the second's")
+    same_lines(as_ann(mut vm, "server:soar"), ["Fly as server:soar by CraftPlayer\{name=Ann\} with 0", "true"], "the first's alias")
+    same_lines(as_ann(mut vm, "nothing"), ["false"], "one that isn't there")
+    let who = vm.host.find_player("Ann")!
+    let options = plugins.complete_command(mut vm, Who.Player(who), "fly b")
+    assert(options == [String("Bob")], "what it completes: {options}")
+
+    // One whose name is taken has it after the plugin's, and says so.
+    let third = own_command(mut vm, "fly", [])
+    assert(not add(mut vm, "other", third), "a name that's taken")
+    let label = commands.get_label(vm, third)!
+    assert(shown(mut vm, label) == "other:fly", "its label: {shown(mut vm, label)}")
+
+    // An exception shows as the plugin.yml commands' do.
+    let throws = own_command(mut vm, "throws", [])
+    _ = add(mut vm, "Server", throws)
+    plugins.tick(mut vm)
+    _ = done(mut vm)
+    let said = as_ann(mut vm, "throws")
+    assert(said[0].starts_with("log ERROR Command exception: /throws\norg.bukkit.command.CommandException: Unhandled exception executing 'throws' in org.bukkit.command.defaults.BukkitCommand(throws)\nCaused by: java.lang.IllegalStateException: no luck"), "one that throws: {said}")
+
+    // Taken out of the map, it's gone from the server too.
+    let map = command_map.server_map(mut vm, NULL)
+    let names = command_map.get_known(vm, map)!
+    for name in ["fly", "server:fly", "wings", "server:wings", "server:soar"] {
+        let key = vm.new_text(String(name))
+        _ = table_remove(mut vm, names, key)!
+    }
+    assert(commands.unregister_with(mut vm, first, map)! and not commands.is_registered(vm, first)!, "it's given up")
+    plugins.tick(mut vm)
+    same_lines(done(mut vm), ["no command fly"], "what's taken back")
+    let text = vm.new_text("server.fly")
+    commands.set_permission(mut vm, second, text)!
+    plugins.tick(mut vm)
+    same_lines(done(mut vm), ["no command other:soar", "command other:soar [glide] server.fly"], "one that takes a permission now")
+
+    // Others' commands, for who asks.
+    let ann = player_ref(mut vm, who)
+    let line = vm.new_text("/menu open")
+    assert(commands.perform_command(mut vm, ann, line)!, "another plugin's command")
+    same_lines(done(mut vm), ["run as Ann menu open"], "another plugin's command")
 }
 
 fn network_addresses() {

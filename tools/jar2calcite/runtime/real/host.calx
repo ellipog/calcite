@@ -56,6 +56,10 @@ pub struct Host {
     /// Who has the plugin's own permissions.
     nodes: Map<String, u32> = Map()
     going: List<Going> = []
+    /// The commands the server has of the plugin's, each with its handles.
+    offered: List<(CommandSpec, List<u64>)> = []
+    /// The console's commands it asked for, until they run.
+    own_lines: List<String> = []
     /// What came of each request, by its number. One that never started has a number below zero.
     answers: Map<i64, HttpResult> = Map()
     never_started: i64 = 0
@@ -718,7 +722,29 @@ impl Host {
 
     // Commands.
 
-    pub fn add_command(mut self, spec: CommandSpec) {
+    /// Gives the server the commands it hasn't got, and takes back those the plugin hasn't any more.
+    pub fn offer_commands(mut self, all: List<CommandSpec>) {
+        var kept: List<(CommandSpec, List<u64>)> = []
+        while let (spec, handles) = self.offered.pop() {
+            if all.contains(spec) {
+                kept.push((spec, handles))
+                continue
+            }
+            for h in handles {
+                let code = abi.command_remove(self.token, h)
+                _ = self.did("taking back the command /{spec.name}", code)
+            }
+        }
+        for spec in all {
+            if not kept.any(|k| k.0 == spec) {
+                let handles = self.add_command(spec)
+                kept.push((spec.copy(), handles))
+            }
+        }
+        self.offered = kept
+    }
+
+    fn add_command(mut self, spec: CommandSpec) -> List<u64> {
         // The server hides a command from a player without its one permission, as Paper does. One with
         // several to choose from is checked as it runs. A name vanilla has is the plugin's then.
         var needed = String()
@@ -741,16 +767,28 @@ impl Host {
         }
         var names: List<String> = [spec.name.copy()]
         names.extend(spec.aliases)
+        var handles: List<u64> = []
         for name in names {
             let args: List<Tag> = [arg_spec("args", "greedy_string", LinkedMap<String, Tag>(), true)]
             var handle: u64 = 0
-            var made = abi.command_register(self.token, command_spec([name.copy()], args, 0, needed, "global", replace: true, namespace: owner), mut handle)
+            var made = self.register(command_spec([name.copy()], args, 0, needed, "global", replace: true, namespace: owner), mut handle)
             if made < 0 and not needed.is_empty() {
                 // A permission whose name Calcite can't take.
-                made = abi.command_register(self.token, command_spec([name.copy()], args, 0, "", "global", replace: true, namespace: owner), mut handle)
+                made = self.register(command_spec([name.copy()], args, 0, "", "global", replace: true, namespace: owner), mut handle)
             }
-            _ = self.did("the command /{name}", made)
+            if made < 0 and not owner.is_empty() {
+                // A name before it that isn't the plugin's own, which only its own ID can stand in for.
+                made = self.register(command_spec([name.copy()], args, 0, needed, "global", replace: true), mut handle)
+            }
+            if self.did("the command /{name}", made) {
+                handles.push(handle)
+            }
         }
+        return handles
+    }
+
+    fn register(self, spec: List<u8>, handle: mut u64) -> i32 {
+        return if self.loading { abi.command_register(self.token, spec, mut handle) } else { abi.command_add(self.token, spec, mut handle) }
     }
 
     /// A command's name as it was typed, with what Bukkit has before it: the plugin's name, where the
@@ -766,7 +804,25 @@ impl Host {
 
     pub fn run_console(mut self, line: String) -> bool {
         let code = abi.command_run_console(self.token, line)
-        return self.did("a console command", code)
+        if not self.did("a console command", code) {
+            return false
+        }
+        self.own_lines.push(line.copy())
+        return true
+    }
+
+    /// Whether the console's command `line` is one the plugin asked for itself, which Bukkit tells
+    /// nobody of.
+    pub fn is_own_line(mut self, line: String) -> bool {
+        let at = self.own_lines.position(|l| l == line) else return false
+        _ = self.own_lines.remove(at)
+        return true
+    }
+
+    pub fn run_as(mut self, who: Uuid, line: String) -> bool {
+        let p = self.here(who) else return false
+        let code = abi.player_run_command(self.token, p.raw, line)
+        return self.did("a player's command", code)
     }
 }
 
