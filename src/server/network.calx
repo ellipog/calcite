@@ -236,7 +236,7 @@ import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_rep
 import server.i18n.{anti_xray_layers, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
 import server.i18n.{log_plugin_asset_conflict, log_plugin_resource_pack, plugin_invalid_provider_starts}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
-import plugin.abi_v1.{CALL_KIND_LIVE, CtxToken, HostV1, Invocation, LIVE_CALL_ATTACK_BLOCK, LIVE_CALL_ATTACK_ENTITY, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, LIVE_CALL_ITEM_USE, LIVE_CALL_ITEM_USE_ON, LIVE_CALL_LEVEL_TICK, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_CALL_TICK_END, LIVE_CALL_USE_BLOCK, LIVE_CALL_USE_ENTITY, LIVE_SIGNAL_ANALOG, LIVE_SIGNAL_BEST, LIVE_SIGNAL_DIRECT_FROM, LIVE_SIGNAL_DIRECT_TO, LIVE_SIGNAL_FROM, LIVE_UPDATE_CLIENTS, LIVE_UPDATE_COMPARATORS, LIVE_UPDATE_INDIRECT, LIVE_UPDATE_NEIGHBORS, LIVE_UPDATE_NEIGHBORS_EXCEPT, LIVE_UPDATE_ONE, LIVE_UPDATE_SHAPES, LivePortalExit, REGISTRY_ITEM, SCOPE_LIVE, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_NOT_FOUND}
+import plugin.abi_v1.{CALL_KIND_LIVE, CtxToken, HostV1, Invocation, LIVE_CALL_ATTACK_BLOCK, LIVE_CALL_ATTACK_ENTITY, LIVE_CALL_BLOCK_FIT, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, LIVE_CALL_CHUNK_WATCH, LIVE_CALL_ITEM_USE, LIVE_CALL_ITEM_USE_ON, LIVE_CALL_LEVEL_TICK, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_CALL_TICK_END, LIVE_CALL_USE_BLOCK, LIVE_CALL_USE_ENTITY, LIVE_SIGNAL_ANALOG, LIVE_SIGNAL_BEST, LIVE_SIGNAL_DIRECT_FROM, LIVE_SIGNAL_DIRECT_TO, LIVE_SIGNAL_FROM, LIVE_UPDATE_CLIENTS, LIVE_UPDATE_COMPARATORS, LIVE_UPDATE_INDIRECT, LIVE_UPDATE_NEIGHBORS, LIVE_UPDATE_NEIGHBORS_EXCEPT, LIVE_UPDATE_ONE, LIVE_UPDATE_SHAPES, LivePortalExit, REGISTRY_ITEM, SCOPE_LIVE, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_NOT_FOUND}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
 import world.callbacks.{BLOCK_DATA, HolderAsk, HolderUse}
@@ -405,6 +405,7 @@ import world.sculk_spread.{add_cursors}
 import world.event_source.{EventSource, Landing}
 import world.warden_tracker.{MOST_WARNINGS, WardenTracker, try_warn}
 import world.digging.{ABORT_DESTROY_BLOCK, ACTIONS, AdventureKept, AdventurePlace, CANCEL_USE_ITEM, CAN_PLACE_ON, CAN_BREAK, CHANGE_DESTROY_DIRECTION, DESTROY_PROGRESS, DESTROY_PROGRESS_SOUND, DROP_ALL_ITEMS, DROP_ITEM, Digging, RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, SWAP_ITEM_WITH_OFFHAND, attack, can_destroy, destroy_progress, durability_change, entity_in_reach, finish_break_block, game_master, has_correct_tool, in_reach, java_int, within_range, kept_id, kept_for, may_use_at, projectile_kept, wants_mark, will_destroy_body, mining_damage, player_destroy, shrunk, emptied, with_damage, enchanted_value, is_damaged, item_damage_applied, mends_in, value_effect}
+import world.blocks.{STATE_COUNT}
 import world.block_level.{BeaconPulse, Breaker, DispenseSuccess, PistonPush, Released, SOUND_BLOCKS, brush_stage, destroy_block as level_destroy_block, remove_block, update_output_signal}
 import world.block_entity_ticks.{BEEHIVE_TICKER, HeartState, heart_signal, EMERGENCY, empty_hive, occupants_staying, trigger_cooldown, CREAKING_HEART_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BELL_TICKER, CONDUIT_TICKER, POTENT_SULFUR_TICKER, jukebox_playlist_pos}
 import world.beds.{BedRule}
@@ -107786,6 +107787,7 @@ impl Network {
         if batch.is_empty() {
             return
         }
+        if not self.live_on.is_empty() { self.live_chunks_watched(mut con, d, batch) }
         self.note_alloc_activity()
         let parts = con.player.sender.batches()
         let private_chunks = mapped_chunks(con.hooks, self.net_hooks)
@@ -133856,6 +133858,7 @@ impl Network {
                     input.state
                 },
             }
+            state = self.live_fit(d, x, y, z, state)
         }
         if f.is_air(state) {
             state = input.state
@@ -135779,6 +135782,12 @@ impl Network {
                                     orig_state
                                 },
                             }
+                        }
+                        if self.live_fits(state) {
+                            state = self.live_fit(d, x, y, z, state)
+                            row.valid = false
+                            nav_spheres = self.nav_spheres(d)
+                            scanned_to = self.nav_sent_seen(d)
                         }
                     }
                     if f.is_air(state) {
@@ -168960,6 +168969,45 @@ impl Network {
             let input = self.live_chunk(d, pos, p) else continue
             _ = self.live_call(p, CALL_KIND_LIVE, u64(if loaded { LIVE_CALL_CHUNK_LOAD } else { LIVE_CALL_CHUNK_UNLOAD }), input)
         }
+    }
+
+    // Has the live instances with block entities in the chunks of `batch`, which the player of
+    // `con` is about to be sent, bring those up to date.
+    fn live_chunks_watched(mut self, con: mut Connection, d: usize, batch: List<ChunkPos>) {
+        for pos in batch {
+            for (p, _) in self.live_on.copy() {
+                let held = self.live_chunk(d, pos, p) else continue
+                var input = List<u8>()
+                put_u64_le(mut input, plugin_player(con))
+                input.extend(held)
+                _ = self.live_asks(mut con, LIVE_CALL_CHUNK_WATCH, input, some(p))
+            }
+        }
+    }
+
+    // Whether the state `state` is a block's whose plugin fits it to those around it.
+    fn live_fits(self, state: u32) -> bool {
+        if state < STATE_COUNT or self.live_on.is_empty() { return false }
+        let dr = self.driver.value else return false
+        let (owner, _, bits) = dr.host.bindings.custom.value.caller(REGISTRY_BLOCK, state) else return false
+        return bits & BLOCK_SHAPE != 0 and self.live_on.contains(owner)
+    }
+
+    // The state its plugin's live instance gives the block `state`, which a command puts at x, y,
+    // z, among those around it.
+    fn live_fit(mut self, d: usize, x: i32, y: i32, z: i32, state: u32) -> u32 {
+        if not self.live_fits(state) { return state }
+        let plugin = self.block_plugin(state) else return state
+        var input = List<u8>()
+        put_u64_le(mut input, self.plugin_world_handle(d))
+        put_u32_le(mut input, u32.wrap(x))
+        put_u32_le(mut input, u32.wrap(y))
+        put_u32_le(mut input, u32.wrap(z))
+        put_u32_le(mut input, state)
+        let answer = self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_BLOCK_FIT), input) else return state
+        if answer.len() < 4 { return state }
+        let fitted = u32_le(answer, 0)
+        return if fitted < self.levels[d].state_total() { fitted } else { state }
     }
 
     // The live instances' turn in the level `d`, as its block entities have ticked, and what they
