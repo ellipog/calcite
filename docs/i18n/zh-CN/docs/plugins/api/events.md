@@ -1189,3 +1189,31 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 该玩家。 |
 | `world` | [`handle:world`](README.md#handles) | 否 | 玩家现在所在的世界，进入的区域框就在其中。 |
 | `change` | `nbt` | 否 | 包含两个标签整数数组的复合标签：`entered` 为进入的，`left` 为离开的。离开的区域框可能属于之前所在的世界。 |
+
+## player_experience_gain
+
+玩家即将从经验球或通过 `instant_xp` 收取的采掘中获得经验，此时经验修补已取走其份额。取消后玩家得不到经验，但经验球仍会消耗。命令、进度和插件给予的经验不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 78 | 1.15 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `amount` | `i32` | 是 | 经验值点数，不小于 0。 |
+| `reason` | `str` | 否 | 来源：`orb` 或 `mining`。 |
+
+## player_level_change
+
+玩家的等级与插件上次得知的不同，无论原因是经验、附魔、铁砧、命令、插件还是重生时失去等级。在下一次插件屏障处送达，期间的多次变化合并为一次。加入服务器不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 79 | 1.15 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `old_level` | `i32` | 否 | 之前的等级。 |
+| `new_level` | `i32` | 否 | 现在的等级。 |

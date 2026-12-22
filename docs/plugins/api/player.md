@@ -1078,3 +1078,81 @@ int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t wea
 | `weather` | `i32` | 0 clear, 1 rain, 2 thunder, or -1 for the world's. |
 
 Returns 0 on success.
+
+## player_teleport_cost_points
+
+`player_teleport_cost` with a price in experience points, which are worth the same at every level. The player can spend the points up to their level and those in their bar, not the stored total. The points are taken only when the move succeeds. Zero uses `player_teleport`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 270 | 1.15 | region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_teleport_cost_points(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t points);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `to` | [`layout:Location`](types.md#location) | Where to. |
+| `points` | `i32` | Points to charge. A negative cost returns `bad_argument`. |
+
+Returns 0 on success.
+
+## player_give_levels
+
+Gives a living player in this region whole levels after a successful call, as `/xp add <player> <levels> levels` does. The bar keeps how full it is.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 271 | 1.15 | region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_give_levels(uint64_t ctx, uint64_t player, int32_t levels);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `levels` | `i32` | Levels to add. A negative amount takes levels away. Taking more than they have leaves level 0 and an empty bar. |
+
+Returns 0 on success.
+
+## player_set_experience
+
+Replaces a living player's level, bar and stored total after a successful call and sends them to the client. What `player_experience` read earlier puts that experience back exactly. Plays no level-up sound.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 272 | 1.15 | region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_experience(uint64_t ctx, uint64_t player, const uint8_t* experience_ptr, size_t experience_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `experience` | [`layout:ExperienceStatus`](types.md#experiencestatus) | Level from 0 through 238609311, progress from 0 up to but not including 1, and a total of at least 0. |
+
+Returns 0 on success.
+
+## player_show_experience
+
+Shows a player another level and bar, such as a countdown, without changing their experience. It stays until their real experience is next sent, as when it changes or they respawn. Show what `player_experience` reads to put it back.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 273 | 1.15 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t level, float progress);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `level` | `i32` | The level shown, at least 0. 0 shows no number. |
+| `progress` | `f32` | How full the bar is shown, from 0 through 1. |
+
+Returns 0 on success.

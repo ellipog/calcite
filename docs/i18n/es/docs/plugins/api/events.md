@@ -1189,3 +1189,31 @@ Un jugador está en otras cajas etiquetadas del `world_guards_set` de este plugi
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `world` | [`handle:world`](README.md#handles) | no | El mundo en el que está ahora, donde están las cajas en las que entró. |
 | `change` | `nbt` | no | Un compuesto con dos arrays de enteros de etiquetas: `entered` (en las que entró) y `left` (de las que salió). Estas últimas pueden ser del mundo en el que estaba antes. |
+
+## player_experience_gain
+
+Un jugador está a punto de ganar experiencia de un orbe o de una cosecha recogida con `instant_xp`, una vez que Reparación tomó su parte. Si se cancela no gana nada y el orbe se consume igualmente. Los comandos, los avances y los plugins no lo disparan.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 78 | 1.15 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `amount` | `i32` | sí | Puntos de experiencia, como mínimo 0. |
+| `reason` | `str` | no | De dónde vienen: `orb` o `mining`. |
+
+## player_level_change
+
+El nivel de un jugador ya no es el último que conocían los plugins, sea cual sea la causa: experiencia, encantamientos, un yunque, un comando, un plugin o reaparecer sin él. Llega en la siguiente barrera de plugins y une en uno solo los cambios intermedios. Entrar al servidor no lo dispara.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 79 | 1.15 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `old_level` | `i32` | no | El nivel anterior. |
+| `new_level` | `i32` | no | El nivel actual. |

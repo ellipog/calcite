@@ -57,6 +57,7 @@ import pack.repository.{Found, Repository, Setup as PackSetup, Source as PackSou
 import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
+import plugin.abi_v1.{EVENT_PLAYER_EXPERIENCE_GAIN, EVENT_PLAYER_LEVEL_CHANGE}
 import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN}
 import plugin.net_hooks.{ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
@@ -94,7 +95,7 @@ import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_L
 import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, parse_login_profile}
 import plugin.host.{BanAction, BanFrame, WorldChange}
 import plugin.abi_v1.{WorldBorderState}
-import plugin.host.{PacketFx}
+import plugin.host.{Fare, PacketFx}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, player_slot_id}
 import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, mob_handle}
@@ -378,7 +379,7 @@ import world.anti_xray.{columns_near, look_ahead}
 import world.attributes.{AttributeAction, AttributeOutcome, Attributes, LUCK_ATTR_ID, Modifier, WAYPOINT_RECEIVE_RANGE_ID, WAYPOINT_TRANSMIT_RANGE_ID, attribute_command, Snapshot, attribute_id, attribute_id_str, broken, equip, operation_names, slot_names, sprint, stack_modifiers, unworn, update_player}
 import world.hopper_reach.{Shearable, Wearer}
 import world.entity_data.{ABSORPTION, BLOCK_POS, BYTE, FALLING_START, HANGING_DIRECTION, PARROT_LEFT, PARROT_RIGHT, AIR_SUPPLY, FALL_FLYING, CUSTOM_NAME, ARROW_COUNT, STINGER_COUNT, ITEM_STACK, THROWN_ITEM, LIVING_FLAGS, FALL_FLYING_FLAG, ON_FIRE_FLAG, TICKS_FROZEN, CROUCHING, CROUCHING_FLAG, EntityData, HEALTH, INVISIBLE_FLAG, MAIN_HAND, MODE_CUSTOMISATION, NO_GRAVITY, POSE_ID, EMERGING, SCORE, SHARED_FLAGS, SILENT, SLEEPING, SLEEPING_POS, SPIN_ATTACK, SPRINTING_FLAG, STANDING, SWIMMING, SWIMMING_FLAG, Value, player_data}
-import world.player_status.{Status, food_step, heal, read_status, regeneration_step, set_health, write_status}
+import world.player_status.{Status, food_step, heal, read_status, regeneration_step, set_health, write_status, xp_needed}
 import world.bone_meal.{BONE_MEAL_USE, Meal, grow_crop, grow_water_plant}
 import world.copper.{waxed_state}
 import world.game_events.{force_step, post, vibration_data_changed}
@@ -4245,6 +4246,8 @@ struct Player {
     rode: bool = false
     boxes_as: u64 = 0
     in_boxes: List<(String, List<u32>)> = []
+    // The level the plugins last knew them at, -1 before any did.
+    told_level: i32 = -1
     extra_fall_particles: bool = false
     // Where their bad omen was taken in, `raidOmenPosition`, saved as `raid_omen_position`, the
     // raid omen's raid to start there (CAL-167).
@@ -6830,17 +6833,6 @@ fn crafter_data(tags: Tag?) -> List<i32> {
     return out
 }
 
-// `getXpNeededForNextLevel`: what the level after `level` needs, the sums an int's.
-fn xp_needed(level: i32) -> i32 {
-    if level >= 30 {
-        return 112i32.wrapping_add((level - 30).wrapping_mul(9))
-    }
-    if level >= 15 {
-        return 37i32.wrapping_add((level - 15).wrapping_mul(5))
-    }
-    return 7i32.wrapping_add(level.wrapping_mul(2))
-}
-
 // Where a kept entity was saved, its `Pos`, as `Entity.load` reads it, or the origin, which places
 // it in its section as `addEntity` does.
 fn kept_place(tag: Tag) -> (f64, f64, f64) {
@@ -9369,6 +9361,8 @@ pub struct Network {
     own_skies: bool = false
     applying_menus: bool = false
     effect_removals: List<(usize, u64, i32)> = []
+    // Whether a plugin hears of level changes, so `told_level` is kept.
+    levels_heard: bool = false
     last_break_op: i64 = 0
     local_requests: List<LocalRequest> = []
     // Order committed break and pickup receipts in this server session.
@@ -38725,6 +38719,37 @@ impl Network {
         }
     }
 
+    // Tells the plugins of each player whose level isn't what they last knew, however it changed.
+    // Those already here as the first plugin listens, or who have just joined, start from the
+    // level they have.
+    fn notify_level_changes(mut self) {
+        if not self.plugins_listen(EVENT_PLAYER_LEVEL_CHANGE) {
+            self.levels_heard = false
+            return
+        }
+        let fresh = not self.levels_heard
+        self.levels_heard = true
+        for slot in 0..self.connections.len() {
+            var told: (u64, i32, i32)? = none
+            if let entry = mut self.connections[slot] {
+                if let c = mut entry.value {
+                    // The dead as well, whose level then is from before anyone stopped listening.
+                    if fresh { c.player.told_level = -1 }
+                    if c.closing or c.gone or c.player.removed or not in_world(c) { continue }
+                    let (old, now) = (c.player.told_level, c.player.status.xp_level)
+                    c.player.told_level = now
+                    if old >= 0 and old != now { told = some((plugin_player(c), old, now)) }
+                }
+            }
+            let (player, old, now) = told else continue
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("player"), Tag.Long(i64.wrap(player)))
+            fields.insert(String("old_level"), Tag.Int(old))
+            fields.insert(String("new_level"), Tag.Int(now))
+            _ = self.slot_event(slot, EVENT_PLAYER_LEVEL_CHANGE, fields)
+        }
+    }
+
     fn finish_plugin_reloads(mut self) {
         // A version made ready after a stop or restart was asked for isn't put in place.
         let stopping = self.stop_due or self.halted or self.restart_in_progress()
@@ -38931,6 +38956,7 @@ impl Network {
     fn plugin_barrier(mut self, finish_reloads: bool = false) {
         self.flush_effect_writes()
         self.notify_effect_removals()
+        self.notify_level_changes()
         if finish_reloads { self.finish_plugin_reloads() }
         // Whatever a step left queued is drained before the barrier's work (CAL-2200).
         self.queue_plugin_writes()
@@ -40065,17 +40091,17 @@ impl Network {
             let slot = self.plugin_teleport_slot(raw) else continue
             if self.connections[slot]!.value!.player.plugin_entity == target { self.plugin_handoff(raw, to, plugin: plugin) }
         }
-        var pending = List<(usize, u64, PluginLocation, u64, i32)>()
+        var pending = List<(usize, u64, PluginLocation, u64, Fare?)>()
         if let driver = mut self.driver.value {
             if driver.handoffs.is_empty() { return }
             pending = driver.handoffs.copy()
             driver.handoffs.clear()
         }
-        for (owner, raw, to, epoch, levels) in pending {
+        for (owner, raw, to, epoch, fare) in pending {
             if not self.plugin_enabled(owner) { continue }
-            if levels > 0 and not self.travel_authorized(owner, epoch) { continue }
+            if fare != none and not self.travel_authorized(owner, epoch) { continue }
             let name = self.plugin_named(owner)
-            self.plugin_handoff(raw, to, if levels > 0 { some((owner, epoch, levels)) } else { none }, name)
+            self.plugin_handoff(raw, to, if let f = fare { some((owner, epoch, f)) } else { none }, name)
         }
     }
 
@@ -40084,7 +40110,7 @@ impl Network {
         return driver.host.can_charge_travel(owner, epoch)
     }
 
-    fn plugin_handoff(mut self, raw: u64, to: PluginLocation, charge: (usize, u64, i32)? = none, plugin: String = "") {
+    fn plugin_handoff(mut self, raw: u64, to: PluginLocation, charge: (usize, u64, Fare)? = none, plugin: String = "") {
         let d = self.plugin_world_slot(to.world) else return
         let slot = self.plugin_teleport_slot(raw) else return
         let bounds = if let cx_cb_29251 = self.connections[slot] {
@@ -40111,7 +40137,7 @@ impl Network {
         self.plugin_teleport(raw, to, charge, plugin)
     }
 
-    fn plugin_teleport(mut self, raw: u64, to: PluginLocation, charge: (usize, u64, i32)? = none, plugin: String = "") {
+    fn plugin_teleport(mut self, raw: u64, to: PluginLocation, charge: (usize, u64, Fare)? = none, plugin: String = "") {
         let slot = self.plugin_teleport_slot(raw) else return
         if self.connections[slot]!.value!.player.waiting_for_respawn { return }
         let d = self.plugin_world_slot(to.world) else return
@@ -40255,17 +40281,17 @@ impl Network {
                 let name = self.plugin_named(owner)
                 self.plugin_teleport(raw, to, plugin: name)
             },
-            PlayerChange.TeleportCost(raw, to, epoch, levels) => {
+            PlayerChange.TeleportCost(raw, to, epoch, fare) => {
                 if not self.travel_authorized(owner, epoch) { return }
                 let name = self.plugin_named(owner)
-                self.plugin_teleport(raw, to, some((owner, epoch, levels)), name)
+                self.plugin_teleport(raw, to, some((owner, epoch, fare)), name)
             },
             PlayerChange.Handoff(raw, to) => {
-                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, 0, 0)) }
+                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, 0, none)) }
             },
-            PlayerChange.HandoffCost(raw, to, epoch, levels) => {
+            PlayerChange.HandoffCost(raw, to, epoch, fare) => {
                 if not self.travel_authorized(owner, epoch) { return }
-                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, epoch, levels)) }
+                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, epoch, some(fare))) }
             },
             // As `/gamemode` changes it, without the command's feedback.
             PlayerChange.Mode(raw, mode) => {
@@ -40310,6 +40336,34 @@ impl Network {
                 let d = c.player.dim
                 self.put_conn(slot, c)
                 self.send_level_events(d)
+            },
+            // `/xp add <player> <levels> levels`.
+            PlayerChange.ExperienceLevels(raw, levels) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.take_conn(slot) else return
+                self.give_levels(mut c, levels)
+                let d = c.player.dim
+                self.put_conn(slot, c)
+                self.send_level_events(d)
+            },
+            // No level-up is heard, as `/xp set` plays none.
+            PlayerChange.SetExperience(raw, status) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.take_conn(slot) else return
+                c.player.status.xp_level = status.level
+                c.player.status.xp_progress = status.progress
+                c.player.status.xp_total = status.total
+                c.player.status.sent_xp = -1
+                self.put_conn(slot, c)
+            },
+            PlayerChange.ShowExperience(raw, status) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.take_conn(slot) else return
+                let total = c.player.status.xp_total
+                // It takes the place of a real one still to be sent, as after `SetExperience`.
+                c.player.status.sent_xp = total
+                self.send(mut c, ClientboundSetExperience { progress: status.progress, level: status.level, total: total }, State.Play)
+                self.put_conn(slot, c)
             },
             PlayerChange.Food(raw, status) => {
                 let slot = self.plugin_teleport_slot(raw) else return
@@ -96293,7 +96347,7 @@ impl Network {
         self.broadcast_menu(mut con)
         let left = self.repair_with_xp(mut con, value)
         if left > 0 {
-            self.give_experience(mut con, left)
+            self.gain_experience(mut con, left, "orb")
         }
         self.send_level_events_with(d, mut con)
         var after = self.take_entities(d)
@@ -96408,6 +96462,23 @@ impl Network {
             }
         }
         return 0
+    }
+
+    // `points` the player earned, `reason` how, first offered to the plugins'
+    // `player_experience_gain`. What a command, an advancement or a plugin gives isn't offered.
+    fn gain_experience(mut self, con: mut Connection, points: i32, reason: str) {
+        var gained = points
+        if self.dry == none and self.plugins_listen(EVENT_PLAYER_EXPERIENCE_GAIN) and self.lend_player(con) {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+            fields.insert(String("amount"), Tag.Int(points))
+            fields.insert(String("reason"), Tag.Str(String(reason)))
+            let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_EXPERIENCE_GAIN, fields)
+            self.take_lent(mut con, true)
+            if outcome.cancelled { return }
+            if let Tag.Int(changed) = outcome.field("amount") ?? Tag.End { gained = changed }
+        }
+        self.give_experience(mut con, gained)
     }
 
     // `Player.giveExperiencePoints`, as `ServerPlayer` has it (CAL-154): their score up by
@@ -107479,7 +107550,7 @@ impl Network {
         if values.is_empty() { return false }
         for value in values {
             let left = self.repair_with_xp(mut con, value)
-            if left > 0 { self.give_experience(mut con, left) }
+            if left > 0 { self.gain_experience(mut con, left, "mining") }
         }
         self.broadcast_menu(mut con)
         self.send_level_events_with(d, mut con)
@@ -139288,7 +139359,7 @@ impl Network {
     // anchored; then, not gliding, their motion up and down none and on the ground. Not where
     // `settle` isn't, as `teleportTo` alone, for `spreadplayers`, leaves them. One who's
     // been removed isn't moved.
-    fn perform_teleport(mut self, slot: usize, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool, settle: bool, client: u64 = 0, cause: u32 = TELEPORT_CAUSE_COMMAND, charge: (usize, u64, i32)? = none, plugin: String = "") -> bool ! Failure {
+    fn perform_teleport(mut self, slot: usize, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool, settle: bool, client: u64 = 0, cause: u32 = TELEPORT_CAUSE_COMMAND, charge: (usize, u64, Fare)? = none, plugin: String = "") -> bool ! Failure {
         let (bx, by, bz) = (mth_floor(x), mth_floor(y), mth_floor(z))
         if by < -20000000 or by >= 20000000 or bx < -30000000 or bz < -30000000 or bx >= 30000000 or bz >= 30000000 {
             fail Failure.alone(Component.translatable("commands.teleport.invalidPosition", []))
@@ -139321,10 +139392,10 @@ impl Network {
             return false
         }
         con.player.let_at = none
-        // A previous move or a teleport listener may have spent the same levels.
+        // A previous move or a teleport listener may have spent the same experience.
         // Commit after cancellation and redirects, before arrival events or rewards.
-        if let (owner, epoch, cost) = charge {
-            if cost <= 0 or dest != d or con.player.status.xp_level < cost or con.player.removed or con.player.waiting_for_respawn or con.closing or con.gone or not self.travel_authorized(owner, epoch) {
+        if let (owner, epoch, fare) = charge {
+            if dest != d or not fare.covered(con.player.status.xp_level, con.player.status.xp_progress) or con.player.removed or con.player.waiting_for_respawn or con.closing or con.gone or not self.travel_authorized(owner, epoch) {
                 self.put_conn(slot, con)
                 return false
             }
@@ -139339,7 +139410,10 @@ impl Network {
                     }
                 }
             }
-            self.give_levels(mut con, -cost)
+            match fare {
+                Fare.Levels(n) => self.give_levels(mut con, -n),
+                Fare.Points(n) => self.give_experience(mut con, -n),
+            }
         }
         // A plugin teleport interrupts the fall only once the move is committed. Reset at the
         // source so the teleport itself never counts towards a fall-from-height advancement.
@@ -161797,7 +161871,7 @@ fn respawned_player(old: Player, information: ClientInformation, random: own Leg
     status.sent_xp = -1
     let inventory = if keeps { old.inventory.copy() } else { Inventory.empty() }
     let selected = if keeps { old.selected } else { 0 }
-    return Player { entity_id: old.entity_id, tick_count: old.tick_count, teleport_id: old.teleport_id, awaiting: old.awaiting, awaiting_time: old.awaiting_time, position_this_tick: old.position_this_tick, moved_this_tick: old.moved_this_tick, center_x: old.center_x, center_z: old.center_z, view: old.view, sender: old.sender.copy(), asked: old.asked, last_seen: old.last_seen.copy(), next_chat_index: old.next_chat_index, chat_spam: old.chat_spam, command_spam: old.command_spam, drop_spam: old.drop_spam, session: old.session.copy(), chain: old.chain, signatures: old.signatures.copy(), data: respawn_kept(old.data.copy()), mode: old.mode, previous_mode: old.previous_mode, abilities: abilities, level: old.level, joined: old.joined, dim: dim, selected: selected, inventory: inventory, ender: old.ender.copy(), attributes: attributes, worn: unworn(), ack: old.ack, entity_data: data, status: status, random: some(random), last_death: old.last_death.copy(), advancements: old.advancements.copy(), recipe_book: old.recipe_book.copy(), stats: old.stats.copy(), first_good: old.first_good, last_good: old.last_good, move_packets: old.move_packets, known_packets: old.known_packets, floating: old.floating, floating_ticks: old.floating_ticks, entered_nether: old.entered_nether, blast_at: old.blast_at, blast_cause: old.blast_cause.copy(), portal: if keep_all { old.portal } else { none }, seen_credits: old.seen_credits, warden_tracker: old.warden_tracker, shoulder_left: old.shoulder_left.copy(), shoulder_right: old.shoulder_right.copy(), debug_subscriptions: old.debug_subscriptions.copy(), post_effects: old.post_effects.copy() }
+    return Player { entity_id: old.entity_id, tick_count: old.tick_count, teleport_id: old.teleport_id, awaiting: old.awaiting, awaiting_time: old.awaiting_time, position_this_tick: old.position_this_tick, moved_this_tick: old.moved_this_tick, center_x: old.center_x, center_z: old.center_z, view: old.view, sender: old.sender.copy(), asked: old.asked, last_seen: old.last_seen.copy(), next_chat_index: old.next_chat_index, chat_spam: old.chat_spam, command_spam: old.command_spam, drop_spam: old.drop_spam, session: old.session.copy(), chain: old.chain, signatures: old.signatures.copy(), data: respawn_kept(old.data.copy()), mode: old.mode, previous_mode: old.previous_mode, abilities: abilities, level: old.level, joined: old.joined, dim: dim, selected: selected, inventory: inventory, ender: old.ender.copy(), attributes: attributes, worn: unworn(), ack: old.ack, entity_data: data, status: status, random: some(random), last_death: old.last_death.copy(), told_level: old.told_level, advancements: old.advancements.copy(), recipe_book: old.recipe_book.copy(), stats: old.stats.copy(), first_good: old.first_good, last_good: old.last_good, move_packets: old.move_packets, known_packets: old.known_packets, floating: old.floating, floating_ticks: old.floating_ticks, entered_nether: old.entered_nether, blast_at: old.blast_at, blast_cause: old.blast_cause.copy(), portal: if keep_all { old.portal } else { none }, seen_credits: old.seen_credits, warden_tracker: old.warden_tracker, shoulder_left: old.shoulder_left.copy(), shoulder_right: old.shoulder_right.copy(), debug_subscriptions: old.debug_subscriptions.copy(), post_effects: old.post_effects.copy() }
 }
 
 // What a respawned player keeps of the data `data` read as they joined (CAL-1135): their tags,
@@ -161858,10 +161932,10 @@ fn update_options(data: mut EntityData, information: ClientInformation) {
 
 // A handler must have the chance to veto the transfer. If an item is too
 // large to frame, leave it with its owner or on the ground.
-// A dose or a heal can arrive inside an entity's step or with its player taken out of their
+// A dose, a heal or an orb can arrive inside an entity's step or with its player taken out of their
 // slot, so what its handlers ask for waits until that step ends.
 fn defers_writes(event: u32) -> bool {
-    return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_HEAL
+    return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_HEAL or event == EVENT_PLAYER_EXPERIENCE_GAIN
 }
 
 fn missed_player_event(event: u32) -> EventOutcome {
@@ -169737,7 +169811,7 @@ fn plugin_teleport_interrupts_fall() {
     server.put_conn(slot, c)
     let to = PluginLocation { world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw, x: 9.0, y: 64.0, z: 8.0 }
     // A refused paid teleport must not break a fall.
-    server.plugin_teleport(raw, to, some((0usize, 0u64, 1)))
+    server.plugin_teleport(raw, to, some((0usize, 0u64, Fare.Levels(1))))
     assert(server.connections[slot]!.value!.player.fall == 42.0)
     assert(server.connections[slot]!.value!.player.fall_start != none)
     server.plugin_teleport(raw, to)
