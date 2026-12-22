@@ -1,5 +1,5 @@
 // The nightly builds' release lines, five Standard targets and two Legacy x86-64-v2 ones, archive
-// metadata, requirements, start commands and browser platform detection. Shared between the
+// metadata, start commands and browser platform detection. Shared between the
 // download page, its archive proxy routes, and the interactive setup builder. Detection only ever
 // picks a Standard target: a browser can't tell whether the processor has AVX2.
 
@@ -306,19 +306,6 @@ export function targetFor(os: Os, arch: Arch): TargetId {
 }
 
 export const mb = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MB`;
-
-const CPU_NOTE = {
-	standard: ' Needs AVX2 (x86-64-v3).',
-	legacy: ' For processors without AVX2 (x86-64-v2).',
-} as const;
-
-export function requirements(target: BuildTarget, n: Nightly | null): string {
-	const cpu = target.cpu ? CPU_NOTE[target.cpu] : '';
-	if (target.os === 'windows') return target.arch === 'x64' ? `Windows 10 or 11, on x86-64.${cpu}` : 'Windows 11, on ARM64.';
-	if (target.id === 'macos-arm64') return 'macOS 11 or later, on Apple Silicon.';
-	const glibc = n?.glibc_by_arch?.[target.arch] ?? n?.glibc;
-	return `Linux on ${target.archLabel}, with ${glibc ? `glibc ${glibc} or later, ` : ''}libcurl and CA certificates.${cpu}`;
-}
 
 export function startCommand(target: BuildTarget, archive = target.file, folder = 'calcite'): string {
 	if (target.os === 'windows') {

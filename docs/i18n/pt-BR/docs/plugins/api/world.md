@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `name` | `str` | O ID da nova dimensão no namespace do plugin. |
-| `settings` | `bytes` | Um composto NBT: strings `dimension_type` e `generator` (ID de configurações de ruído do jogo base), inteiro longo `seed`, string opcional `storage` (padrão `anvil`) e string opcional `source` (nome do modelo Anvil, usado somente se o destino não existir). |
+| `settings` | `bytes` | Um composto NBT: strings `dimension_type` e `generator` (ID de configurações de ruído do jogo base), inteiro longo `seed`, string opcional `storage` (`anvil` por padrão, ou o nome da `storage_claim` de um plugin) e string opcional `source` (nome do modelo Anvil, usado somente com `anvil` e se o destino não existir). |
 
 Resultado: [`handle:world`](README.md#handles). O mundo pendente.
 
@@ -323,7 +323,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## world_snapshot
 
-Descarrega um mundo Anvil dinâmico vazio com uma gravação durável e substitui seu único snapshot fora do tick. Repita a chamada após `pending`. Reabra o mundo pelo nome após a conclusão.
+Descarrega um mundo Anvil dinâmico vazio com uma gravação durável e substitui seu único snapshot fora do tick. Repita a chamada após `pending`. Reabra o mundo pelo nome após a conclusão. Retorna `unsupported` enquanto `rescue-journal` estiver ativado, que é o padrão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## world_rollback
 
-Descarrega um mundo Anvil dinâmico vazio e restaura seu snapshot fora do tick. Repita a chamada após `pending`. Reabra o mundo pelo nome após a conclusão.
+Descarrega um mundo Anvil dinâmico vazio e restaura seu snapshot fora do tick. Repita a chamada após `pending`. Reabra o mundo pelo nome após a conclusão. Retorna `unsupported` enquanto `rescue-journal` estiver ativado, que é o padrão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## world_delete
 
-Descarrega e exclui um mundo Anvil dinâmico vazio e seu snapshot fora do tick. Repita a chamada após `pending`. O modelo não é alterado.
+Descarrega e exclui um mundo Anvil dinâmico vazio e seu snapshot fora do tick. Repita a chamada após `pending`. O modelo não é alterado. Retorna `unsupported` enquanto `rescue-journal` estiver ativado, que é o padrão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

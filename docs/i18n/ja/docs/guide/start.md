@@ -24,7 +24,7 @@ Calcite の正式リリースはまだありません。ナイトリービルド
 
 Linux では、AVX2 のないプロセッサーで `grep -c avx2 /proc/cpuinfo` が `0` を出力します。Legacy のサーバーの `update` と `upgrade` は Legacy ビルドだけをインストールします。
 
-ナイトリービルドは Calcite のテストを通過しているのみなので、既存のワールドを開く前に必ずバックアップを取ってください。各アーカイブを展開すると `calcite` フォルダができ、サーバー本体、`LICENSE`、`NOTICE`、短い readme が入っています。そのフォルダでサーバーを起動するか、サーバーのファイルを置きたいフォルダにコピーして、[起動する](#start-it)へ進んでください。
+ナイトリービルドは Calcite のテストを通過しているのみなので、既存のワールドを開く前に必ずバックアップを取ってください。各アーカイブを展開すると `calcite` フォルダができ、サーバー本体、WASM プラグインの実行に使う Wasmtime ライブラリ（`libwasmtime.so`、`wasmtime.dll`、`libwasmtime.dylib` のいずれか）、`LICENSE`、`NOTICE`、`THIRD_PARTY.txt`、短い readme が入っています。Windows ではさらに `start.cmd` も入っています。Wasmtime ライブラリはサーバー本体と同じ場所に置いたままにしてください。26.3 のビルドは WASM プラグインを実行できず、このライブラリは付属しません。そのフォルダでサーバーを起動するか、サーバーのファイルを置きたいフォルダにコピーして、[起動する](#start-it)へ進んでください。
 
 ダウンロードページでは[事前にサーバーをセットアップ](/ja/download#setup)することもできます。フレンドとのサバイバルやフラットなクリエイティブワールドなどのプリセットを選び、好みに合わせて設定を変更して参加を許可するプレイヤーを指定すると、`server.properties`、`whitelist.json`、`ops.json`、`calcite.properties`、`server-icon.png` を同梱し、サーバー名のフォルダに展開されるアーカイブを作成できます。アーカイブはブラウザ内で生成されます。
 
@@ -79,6 +79,8 @@ calx build --release src/calcite.calx -o server/calcite
 
 Windows では出力先を `server/calcite.exe` にしてください。実行には必ずリリースビルドを使ってください。デバッグビルドは何倍も遅くなります。
 
+ビルドの内容を確認するには、clang とリンカーのコマンドを表示する `--verbose` や、各ステップの所要時間を表示する `--timings` を付けてください。
+
 ## 起動する {#start-it}
 
 Calcite はバニラと同様に、起動されたフォルダ内でファイルの読み書きを行います。
@@ -90,7 +92,7 @@ cd server
 
 Windows では、`calcite.exe` を直接実行せず、アーカイブに含まれる `.\start.cmd` を実行してください。更新が中断されたときに実行ファイルを復元できるよう、両方のファイルを同じフォルダに置いてください。サービスやパネルが実行ファイルを必要とする場合は、`cmd.exe /c` でスクリプトを実行します。既存の環境では、新しい Windows アーカイブからスクリプトをコピーしてください。サーバー内のアップデーターはスクリプトをインストールしません。
 
-初回起動時はバニラと同様に、バニラの全設定をデフォルト値で書き込んだ `server.properties` と `eula.txt` を生成して終了します。[Minecraft の EULA](https://aka.ms/MinecraftEULA) に同意する場合は `eula.txt` に `eula=true` を設定して再度起動してください。その後、以下を行います。
+初回起動時はバニラと同様に、バニラの全設定をバニラのデフォルト値（`white-list` だけは無効）で書き込んだ `server.properties` と `eula.txt` を生成して終了します。[Minecraft の EULA](https://aka.ms/MinecraftEULA) に同意する場合は `eula.txt` に `eula=true` を設定して再度起動してください。その後、以下を行います。
 
 - Calcite 独自の設定を記した `calcite.properties` を生成する（[設定](configuration.md)）
 - Minecraft のクライアント jar からバニラデータを読み込む（Mojang のランチャー、Prism Launcher、Modrinth App でインストール済みのゲームがあればそこから読み込み、なければ jar 内の該当する 5.6 MB のみを Mojang からダウンロードし、固定ハッシュを検証した上で `cache/` に保存します）
@@ -100,12 +102,12 @@ Windows では、`calcite.exe` を直接実行せず、アーカイブに含ま�
 準備が完了すると、端末では以下のようにカードが表示されます（2 回目以降の起動例）。
 
 ```text
-   calcite   Minecraft 26.4.1 · ready in 4.8 ms
+   calcite   Minecraft 26.4.1 · 起動時間 4.8 ms
 
-  ›  Address    localhost:25565
-  ›  Accounts   checked with Mojang
-  ›  World      Default, 10 chunks in view, 10 simulated
-  ›  Players    up to 20
+  ›  アドレス    localhost:25565
+  ›  アカウント  Mojang で認証
+  ›  ワールド    Default、描画距離 10 チャンク、シミュレーション距離 10 チャンク
+  ›  プレイヤー  最大 20 人
 ```
 
 ファイルやパイプへの出力（ホスティングパネルがサーバーを実行する形態）では、代わりにバニラと完全に同じ行が出力されます（[コンソール](console.md)）。初回起動時には起動キャッシュ `cache/boot.bin` を作成するため、追加で約 50 ms（ダウンロードを含む場合は約 0.5 秒）かかります。2 回目以降はこれを読み込み、起動から数ミリ秒で待ち受けを開始します。

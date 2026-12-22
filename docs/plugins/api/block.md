@@ -110,7 +110,7 @@ Result: `bytes`. The NBT compound.
 
 ## block_entity_nbt_merge
 
-Merges NBT into a block entity, as `/data merge block` does, and syncs it to clients.
+Merges NBT into a block entity, as `/data merge block` does, and syncs it to clients. Without `console`, returns `denied` for command blocks, lecterns, signs, hanging signs, spawners and trial spawners, whose data vanilla lets only operators set. Returns `budget_exceeded` over 1 MiB.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

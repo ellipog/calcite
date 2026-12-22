@@ -27,13 +27,15 @@ Starta en inspelning i chatten eller konsolen:
 /profile stop --local
 ```
 
+`start` tar en valfri längd, som `30s` eller `2m`, och då stoppar inspelningen av sig själv när tiden är ute. Den tar också `--share` eller `--local`, som `stop` kan åsidosätta. Utan en längd pågår inspelningen till `/profile stop`. `/profile stop --private` laddar upp utan att dela, vad `start` än sa.
+
 Medan den körs mäter Calcite varje tickfas per dimension (mellan tickar, schemalagda uppgifter, funktioner från datapaket, block- och vätsketick, delfaser av chunktick, blockhändelser, entiteter, blockentiteter, nätverk och sparande), varje entitetstyp som tickas, varje typ av tickande blockentitet, heta punkter per chunk, funktioner från datapaket, varje plugins tid per hanterare och anti-xrays tid per del.
 
 När den stoppas:
 
 - Hela rapporten sparas lokalt under `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
 - Om inte `--local` anges eller `profile-upload=false` är satt i `calcite.properties` laddar Calcite upp en gzippad kopia i bakgrunden (som aldrig blockerar en tick) till `profile-url` (standard `https://calcitemc.com`) och skriver ut en klickbar länk.
-- Som standard är uppladdade profiler **tillfälliga**: vem som helst med den slumpmässiga URL:en kan läsa länken medan den är öppen (upp till 2 timmar), och den första webbläsarfliken som öppnar den äger sessionen och raderar den 15 sekunder efter att fliken stängts. Klicka på **Dela i 24 timmar** i visaren (eller kör `/profile stop --share`) för att skapa en länk som alla kan läsa och som gäller i 24 timmar.
+- Som standard är uppladdade profiler **tillfälliga**: vem som helst med den slumpmässiga URL:en kan läsa länken medan den är öppen (upp till 2 timmar), och den första webbläsarfliken som öppnar den äger sessionen och raderar den 15 sekunder efter att fliken stängts. En länk som ingen öppnar raderas efter 15 minuter. Klicka på **Dela i 24 timmar** i visaren (eller kör `/profile stop --share`) för att skapa en länk som alla kan läsa och som gäller i 24 timmar.
 - Profiler innehåller aldrig spelarnamn, UUID:n eller IP-adresser. De innehåller koordinater för upptagna chunkar, dimensions-id:n, id:n för funktioner från datapaket, antal för OS, CPU och RAM, och serverns commit.
 
 Andra underkommandon till `/profile`:
@@ -73,13 +75,13 @@ När anti-xray är på mäts dess tid alltid, oavsett om en profil körs eller i
 | Var | Delar | Kan det göra tickarna långsammare? |
 | --- | --- | --- |
 | Ticktråden | `rays` (resultaten från siktlinjen hämtas tillbaka och får veta vad som ändrats), `sight` (dolda block visas när spelare kan se dem), `far` (avlägsna sektioner visas), `keep` (paket som avslöjar block sparas), `block_changes` (siktlinjen får veta om blockändringar), `repair` (dolda block som en ändring blottat skickas, och falska malmer som den gjort slut på) | Ja. Den här tiden ligger inuti ticken, mest i nätverks- och chunkfaserna |
-| Strålträdar | `watch` (siktlinjens strålar), `reach` (dess avlägsna sektioner) | Nej, de körs bredvid ticken |
+| Stråltrådar | `watch` (siktlinjens strålar), `reach` (dess avlägsna sektioner) | Nej, de körs bredvid ticken |
 | Chunkskrivare | `writer` (block som döljs när chunkpaket skrivs), `decoys` (de falska malmerna i dem) | Nej, de körs bredvid ticken, på samma trådar som skriver varje chunkpaket |
 
-- `/mspt` visar anti-xrays andel av ticktrådens arbete över 10 s, 1 min och 5 min, och dess tid per tick på strålträdarna och chunkskrivarna.
+- `/mspt` visar anti-xrays andel av ticktrådens arbete över 10 s, 1 min och 5 min, och dess tid per tick på stråltrådarna och chunkskrivarna.
 - `/health` visar dess lager, dess tid per tick under den senaste minuten på vart och ett, och minnet den håller nu, med en knapp för `/profile xray`.
 - En lagspik eller en rad från `/profile monitor` nämner anti-xray och dess långsammaste del när den tog en tiondel av den ticken eller mer.
-- En profils rapport har en sektion `hide_ores`: läge och lager, tid på ticktråden totalt, per tick, som andel av tickarnas arbete och i dess långsammaste tick, tid på strålträdarna och chunkskrivarna, varje dels tid, tickar och längsta, vad den räknat under inspelningen, och dess minne nu och som mest sedan servern startade. Sammanfattningen har `xray_ns`, `xray_share` och `xray_off_tick_ns`, varje tick sin `xray_ns`, och varje topp sina `xray_ns`, `xray_part` och `xray_part_ns`. Trädet lägger de delar som körs i nätverksfasen under den, som `hide_ores`.
+- En profils rapport har en sektion `hide_ores`: läge och lager, tid på ticktråden totalt, per tick, som andel av tickarnas arbete och i dess långsammaste tick, tid på stråltrådarna och chunkskrivarna, varje dels tid, tickar och längsta, vad den räknat under inspelningen, och dess minne nu och som mest sedan servern startade. Sammanfattningen har `xray_ns`, `xray_share` och `xray_off_tick_ns`, varje tick sin `xray_ns`, och varje topp sina `xray_ns`, `xray_part` och `xray_part_ns`. Trädet lägger de delar som körs i nätverksfasen under den, som `hide_ores`.
 - Vad den räknar: chunkarna som skickats med dolda block, blocken de skickade som ett annat block, och de falska malmer de skickades med; siktlinjens steg, linjerna den provade, stegen som kortades av dess tidsbudget, och genomgångar av dess avlägsna sektioner; blocken den visade och dolde igen, sektionerna den visade på en gång, blockentiteterna den skickade och deras byte; ändringarna den visade en tick för sent; och hur ofta den svarade en klient som frågade efter ett block som var dolt för den, och hur ofta det begränsades.
 - Dess minne: siktlinjens bevakningar och avlägsna sektioner, terrängen som dess strålar läser, nivåernas cachar för avslöjanden och de chunkpaket de behåller, med det mesta var och en höll, och hur många block spelarna har visats som deras chunk dolde.
 - Med anti-xray av mäts eller visas inget av detta, och en profil har ingen sektion `hide_ores`.

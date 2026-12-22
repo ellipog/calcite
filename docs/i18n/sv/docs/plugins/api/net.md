@@ -15,7 +15,7 @@ Fångar upp en pakettyp som en klient skickar eller får. Dess paket kommer fram
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 122 | 1.0 | global, bara inläsningsfasen | `raw_packets` | `raw_packets` | protokollbunden |
+| 122 | 1.0 | global, bara laddningsfasen | `raw_packets` | `raw_packets` | protokollbunden |
 
 ```c
 int32_t calcite_v1_packet_intercept(uint64_t ctx, uint32_t state, uint32_t direction, uint32_t packet, uint32_t priority, uint64_t* out);
@@ -135,7 +135,7 @@ Registrerar en egen payload-kanal, som tillkännages i `minecraft:register`. Pay
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 129 | 1.0 | global, bara inläsningsfasen | `modded_clients` | `modded_clients` | versionstålig |
+| 129 | 1.0 | global, bara laddningsfasen | `modded_clients` | `modded_clients` | versionstålig |
 
 ```c
 int32_t calcite_v1_channel_register(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t states);
@@ -174,7 +174,7 @@ Registrerar en konfigurationsuppgift, som varje anslutning kör innan konfigurat
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 131 | 1.0 | global, bara inläsningsfasen | `modded_clients` | `modded_clients` | versionstålig |
+| 131 | 1.0 | global, bara laddningsfasen | `modded_clients` | `modded_clients` | versionstålig |
 
 ```c
 int32_t calcite_v1_config_task_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -188,7 +188,7 @@ Resultat: [`handle:config_task`](README.md#handles). Uppgiften.
 
 ## config_task_finish
 
-Avslutar en konfigurationsuppgift för en anslutning, och låter konfigurationen fortsätta eller kopplar bort klienten.
+Avslutar en konfigurationsuppgift för en anslutning, och låter konfigurationen fortsätta eller kopplar från klienten.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,7 +249,7 @@ Returnerar 0 vid framgång.
 
 ## packet_intercept_for
 
-Slår på eller av en av pluginens uppfångningar av paket till klienten för en anslutning, eller för varje anslutning, även de som ansluter senare, vilket också rensar det som satts för enskilda anslutningar. En uppfångning av paket till klienten börjar påslagen för varje anslutning. Anropat under inläsningen, bara för varje anslutning, anger det hur uppfångningen börjar. I ett nätanrop gäller det paketen som skickas efter att anropet returnerat, och på andra ställen från början av nästa tick. Returnerar `bad_handle` för en prenumeration som inte är en av pluginens uppfångningar av paket till klienten eller en nyckel som inte är ett anslutningshandtag, och `stale_handle` för en anslutning som har försvunnit.
+Slår på eller av en av pluginens uppfångningar av paket till klienten för en anslutning, eller för varje anslutning, även de som ansluter senare, vilket också rensar det som satts för enskilda anslutningar. En uppfångning av paket till klienten börjar påslagen för varje anslutning. Anropat under laddningen, bara för varje anslutning, anger det hur uppfångningen börjar. I ett nätanrop gäller det paketen som skickas efter att anropet returnerat, och på andra ställen från början av nästa tick. Returnerar `bad_handle` för en prenumeration som inte är en av pluginens uppfångningar av paket till klienten eller en nyckel som inte är ett anslutningshandtag, och `stale_handle` för en anslutning som har försvunnit.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -347,7 +347,7 @@ Resultat: `bytes`. De sparade bytena, eller tomt om inget är satt.
 
 ## connection_state_write
 
-Sparar den här pluginens privata bytebuffert per anslutning på `connection` (upp till 256 KiB; tom rensar den). Syns direkt för senare läsningar i samma anrop och finns kvar mellan anrop på den anslutningen tills den kopplas bort. Returnerar `wrong_phase` vid `closed` eller i anrop till autentiseringsleverantören.
+Sparar den här pluginens privata bytebuffert per anslutning på `connection` (upp till 256 KiB; tom rensar den). Syns direkt för senare läsningar i samma anrop och finns kvar mellan anrop på den anslutningen tills den kopplas från. Returnerar `wrong_phase` vid `closed` eller i anrop till autentiseringsleverantören.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -403,7 +403,7 @@ Resultat: `bytes`. En namnlös binär NBT-compound med metadata om anslutningen 
 
 ## connection_disconnect
 
-Kopplar bort `connection` rent med `reason`, och skickar lämpligt frånkopplingspaket för tillståndet (`login_disconnect` i handskakningens inloggning/överföring eller i inloggningen, `disconnect` i konfiguration eller spel, eller stänger rent i status eller innan en handskakning kommit fram). Låter pluginer ersätta Calcites standardavvisning av inkompatibla versioner. Returnerar `denied` i `PRIORITY_OBSERVE` och `wrong_phase` vid `closed`, i anrop till autentiseringsleverantören, eller medan ett frånkopplingspaket redan översätts.
+Kopplar från `connection` rent med `reason`, och skickar lämpligt frånkopplingspaket för tillståndet (`login_disconnect` i handskakningens inloggning/överföring eller i inloggningen, `disconnect` i konfiguration eller spel, eller stänger rent i status eller innan en handskakning kommit fram). Låter pluginer ersätta Calcites standardavvisning av inkompatibla versioner. Returnerar `denied` i `PRIORITY_OBSERVE` och `wrong_phase` vid `closed`, i anrop till autentiseringsleverantören, eller medan ett frånkopplingspaket redan översätts.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -415,7 +415,7 @@ int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, cons
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | Anslutningen som ska kopplas bort. |
+| `connection` | [`handle:connection`](README.md#handles) | Anslutningen som ska kopplas från. |
 | `reason` | `bytes` | Orsaken till frånkopplingen som en NBT-textkomponent, eller tom för standardmeddelandet. |
 
 Returnerar 0 vid framgång.

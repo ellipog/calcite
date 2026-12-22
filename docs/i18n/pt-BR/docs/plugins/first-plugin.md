@@ -5,17 +5,22 @@ description: Compile um plugin a partir do código-fonte e confira a mensagem de
 
 # Seu primeiro plugin nativo em Calx
 
-No Linux, use uma versão nightly do Calx que aceite `--plugin` e esteja no `PATH`. Na raiz do repositório do Calcite, copie o código do carregador e o SDK da mesma revisão para um diretório temporário. Crie os quatro arquivos a seguir nesse diretório, não na pasta `plugins` de um servidor em uso.
+No Linux, use uma versão nightly do Calx que aceite `--plugin` e esteja no `PATH`. Na raiz do repositório do Calcite, copie o código do carregador, o `calx.toml` do repositório, o pacote de que ele depende e o SDK da mesma revisão para um diretório temporário. Crie os quatro arquivos a seguir nesse diretório, não na pasta `plugins` de um servidor em uso.
 
 ```sh
 work=$(mktemp -d) &&
-  mkdir -p "$work/plugins/hello" &&
+  mkdir -p "$work/bench" "$work/plugins/hello" &&
+  cp calx.toml "$work/" &&
   cp -R src "$work/src" &&
+  cp -R bench/properties "$work/bench/properties" &&
   cp -R plugins/sdk "$work/plugins/sdk" &&
   cd "$work"
 ```
 
 ```text
+calx.toml
+bench/
+  properties/
 src/try_hello.calx
 plugins/
   sdk/
@@ -25,7 +30,7 @@ plugins/
     hello.calx
 ```
 
-## Escreva o plugin
+## Escreva o plugin {#write-the-plugin}
 
 `plugins/hello/plugin.toml`
 
@@ -64,7 +69,7 @@ fn on_call(_ctx: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
 }
 ```
 
-## Execute o carregador
+## Execute o carregador {#run-the-loader}
 
 O programa define diretamente o equivalente a `compile-source-plugins=true` e `trusted-source-plugins=hello`. Isso permite compilar localmente com `--safe-only`, mas não carregar uma biblioteca pré-compilada. Deixe `trusted-plugins` vazio. O código nativo roda no processo hospedeiro, sem isolamento. Confie apenas no código que você revisou.
 

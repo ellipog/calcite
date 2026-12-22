@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `name` | `str` | El ID de la nueva dimensión en el espacio de nombres del plugin. |
-| `settings` | `bytes` | Un compuesto NBT: las cadenas `dimension_type` y `generator` (ID de ajustes de ruido de vanilla), el entero largo `seed`, la cadena opcional `storage` (`anvil` por defecto) y la cadena opcional `source` (nombre de la plantilla Anvil, solo si el destino no existe). |
+| `settings` | `bytes` | Un compuesto NBT: las cadenas `dimension_type` y `generator` (ID de ajustes de ruido de vanilla), el entero largo `seed`, la cadena opcional `storage` (`anvil` por defecto, o el nombre del `storage_claim` de un plugin) y la cadena opcional `source` (nombre de la plantilla Anvil, solo con `anvil` y si el destino no existe). |
 
 Resultado: [`handle:world`](README.md#handles). El mundo pendiente.
 
@@ -323,7 +323,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_snapshot
 
-Descarga y guarda de forma duradera un mundo Anvil dinámico vacío, y reemplaza su única instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar.
+Descarga y guarda de forma duradera un mundo Anvil dinámico vacío, y reemplaza su única instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar. Devuelve `unsupported` mientras `rescue-journal` está activado, que es el valor predeterminado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_rollback
 
-Descarga un mundo Anvil dinámico vacío y restaura su instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar.
+Descarga un mundo Anvil dinámico vacío y restaura su instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar. Devuelve `unsupported` mientras `rescue-journal` está activado, que es el valor predeterminado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_delete
 
-Descarga y elimina un mundo Anvil dinámico vacío y su instantánea fuera del tick. Repite la llamada tras `pending`. La plantilla no cambia.
+Descarga y elimina un mundo Anvil dinámico vacío y su instantánea fuera del tick. Repite la llamada tras `pending`. La plantilla no cambia. Devuelve `unsupported` mientras `rescue-journal` está activado, que es el valor predeterminado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

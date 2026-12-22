@@ -60,7 +60,7 @@ fn announced(data: List<u8>, channel: str) -> bool {
 }
 ```
 
-プラグインは `plugin.toml` で `modded_clients` を要求し、サーバー管理者が `plugins/capabilities.toml` でそれを付与します。Mod を持つクライアントはサーバー側の Mod のバージョンを表す 1 バイトを受け取り、すべてのクライアントがそのままゲームに入ります。SDK にはまだ net の呼び出し用の属性がないため、部品は `Part` を手で実装しています。
+プラグインは `plugin.toml` で `modded_clients` を要求します。`require-trusted-plugins=true` では、サーバー管理者が `plugins/capabilities.toml` でそれを付与する必要もあります。Mod を持つクライアントはサーバー側の Mod のバージョンを表す 1 バイトを受け取り、すべてのクライアントがそのままゲームに入ります。SDK にはまだ net の呼び出し用の属性がないため、部品は `Part` を手で実装しています。
 
 ## net スコープ {#the-net-scope}
 
@@ -77,9 +77,11 @@ net の呼び出しは、クライアントが送るパケットごとに実行�
 | 呼び出し | 権限 | 機能 |
 | --- | --- | --- |
 | `packet_intercept`、`packet_intercept_for`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`、`custom_payload_channel`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap` | `modded_clients` | `modded_clients` |
 
-どちらの権限も要求しただけでは付与されません。権限のない呼び出しは `missing_capability` で失敗します。ホストは、`plugin.toml` に対応するプロトコルを列挙したプラグインにだけ `raw_packets` 機能を提供するため、その一覧がなければ生のパケットの呼び出しは `unsupported` で失敗します。
+`connection_player` に権限は必要ありません。プロトコル変換プラグインが使う接続とフレームの各呼び出しに必要な権限は、[リファレンス](../../../../../docs/plugins/api/net.md)（英語）にあります。
+
+`require-trusted-plugins=true` では、どちらの権限も要求しただけでは付与されません。権限のない呼び出しは `missing_capability` で失敗します。ホストは、`plugin.toml` に対応するプロトコルを列挙したプラグインにだけ `raw_packets` 機能を提供するため、その一覧がなければ生のパケットの呼び出しは `unsupported` で失敗します。
 
 ## パケット ID とプロトコルバージョン {#packet-ids-and-protocol-versions}
 

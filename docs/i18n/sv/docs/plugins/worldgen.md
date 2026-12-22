@@ -32,19 +32,19 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 }
 ```
 
-Anspråket fungerar som under [Leverantörer](providers.md): det kräver behörigheten `providers`, `replace: true` och ett mål som är ett dimensions-id som `minecraft:overworld`, eller `*` för varje dimension. Den högsta prioriteten vinner en dimension, och operatören kan låsa en i `plugins/overrides.toml`.
+Anspråket fungerar som under [Leverantörer](providers.md): det kräver behörigheten `providers` och ett mål som är ett dimensions-id som `minecraft:overworld`, eller `*` för varje dimension. Det kräver också `replace: true`, om det inte omsluter steg. Den högsta prioriteten vinner en dimension, och operatören kan låsa en i `plugins/overrides.toml`. Utan `stages:` täcker anspråket bara steget `terrain`, som fyller blocktillstånden, och kan inte omsluta.
+
+`stages:` väljer vad anspråket täcker, som en mask: `1 << stage` för varje [`WorldgenStage`](api/types.md#worldgenstage), 128 för spawnpositionen och 256 för strukturuppslag. `stages: 36` täcker `terrain` och `features`. Utelämna `replace: true` för att omsluta chunkstegen. Med `stages:` registrerar `@override` med `worldgen_claim` i stället för `provider_claim`. `worldgen_claim` misslyckas med `bad_argument` för en tom mask, en okänd bit eller ett mål som inte är `*` eller ett id med namnrymd, med `conflict` när pluginen redan gör anspråk på ett av stegen för målet, och med `wrong_phase` efter laddningen.
 
 ## När den körs {#when-it-runs}
 
-Native leverantörer måste byggas från källkod med SDK:ns arbetartabell och stå i `trusted-source-plugins`, inte `trusted-plugins`. WASM-leverantörer kan köras när Wasmtime och live-terräng är aktiverade. Inspelningar behåller bekräftade terrängresultat; uppspelning läser de resultaten utan att anropa leverantören.
+Native leverantörer måste byggas från källkod av servern, med `compile-source-plugins=true` och id:t i `trusted-source-plugins`, inte `trusted-plugins`. Ett färdigbyggt native bibliotek kan inte generera terräng. En WASM-leverantör behöver ingen av inställningarna. Inspelningar behåller bekräftade terrängresultat; uppspelning läser de resultaten utan att anropa leverantören.
 
 Utan featuren misslyckas `provider_claim` med `unsupported` och pluginen laddas inte. `@override` gör sitt anspråk medan pluginen laddas, oavsett om featuren finns eller inte, så en leverantör som ska vara valfri behöver en egen registrering. Ett sätt är en egen plugin för leverantören. Ett annat behåller en plugin: implementera `Part` för hand, låt dess `part_target` anropa den genererade leverantörens `part_target` bara när `has_feature(FEATURE_WORLDGEN)` är sant, och skicka vidare `part_call` till den.
 
-Ett äldre dimensionsanspråk ersätter bara vanillas `terrain`-steg, som fyller blocktillstånden.
-
 En omslutning av `initial_mobs` kan behålla eller undertrycka vanillas spawning och lägga till entiteter med `worldgen_add_entity`, men kan inte granska eller skriva om vanillas mobbar. Vanillas spawning körs fortfarande efter ljussättningen; leverantörens entiteter använder de vanliga entitets-id:na och seeds. Uppspelning använder det inspelade spawnbeslutet och entiteterna.
 
-Den uttryckliga registreringen `worldgen_claim` använder en stegmask. I den masken utgör ytregler och utgrävning ett steg, `surface_and_carvers`. Vanilla varvar dem, så de kan inte göras anspråk på separat. En omslutning som bara skickar vidare till vanilla måste lämna chunken oförändrad jämfört med vanilla.
+I stegmasken utgör ytregler och utgrävning ett steg, `surface_and_carvers`. Vanilla varvar dem, så de kan inte göras anspråk på separat. En omslutning som bara skickar vidare till vanilla måste lämna chunken oförändrad jämfört med vanilla.
 
 Spawnposition och strukturuppslag går bara att ersätta än så länge. En omslutningsmask som innehåller någon av de åtgärderna returnerar `bad_argument`.
 
@@ -60,9 +60,9 @@ Bygg samma bytes från samma indata. Behåll inte tillstånd i native globaler e
 
 ## Anrop {#calls}
 
-Bara en `WorldgenCtx` har dessa. Anropade genom ABI:t från ett annat omfång misslyckas de med `wrong_scope`. I ett världsgenereringsanrop som inte är ett chunksteg, som åtgärden `spawn_position` eller en chunklagringsåtgärd när värden gör de anropen, misslyckas chunkstegsanropen med `wrong_phase`.
+Bara en `WorldgenCtx` har dessa. Anropade genom ABI:t från ett annat omfång misslyckas de med `wrong_scope`. I ett världsgenereringsanrop som inte är ett chunksteg, som åtgärden `spawn_position`, misslyckas chunkstegsanropen med `wrong_phase`.
 
-| Anrop | Returnerar | Misslyckas med |
+| Anrop | Returnerar | Regler och fel |
 | --- | --- | --- |
 | `worldgen_stage()` | En `StageInfo`: världens handtag, dimensionstypen, `chunk_x`, `chunk_z`, världens `min_y` och `height`, och `stage`. | |
 | `worldgen_seed()` | En `u64`-seed gjord av världens seed, pluginens id, chunken och steget, densamma varje gång chunken genereras. | |

@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `spec` | `bytes` | リテラルのパス、Brigadier パーサー付きの引数、権限ノード、コンソールでの実行可否を含む NBT コンパウンド。 |
+| `spec` | `bytes` | NBT コンパウンド: リテラルの語 `path`、Brigadier パーサー付きの引数 `args`、最初の省略可能な引数のインデックス `optional_from`、ノード `permission`、そして `scope`（プレイヤー用なら `region`、コンソールでも使うなら `global`）。 |
 
 結果: [`handle:command`](README.md#handles). コマンド。
 

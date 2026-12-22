@@ -62,9 +62,9 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | 自世界创建以来的游戏刻数，即原版的游戏时间。 | 在世界生成工作线程上返回 `unsupported`。 |
 | `server_now_millis` | 自 Unix 纪元以来的毫秒数，在游戏刻开始时读取一次并录制，因此同一游戏刻内的所有调用方看到相同的时间。世界生成中不可用。 | |
 | `server_players` | 游戏刻开始时每名在线玩家的 `PlayerInfo`，顺序固定。世界生成中不可用。 | 在宿主没有玩家目录的地方（如加载期间）返回 `wrong_phase`。 |
-| `server_broadcast` | 向控制台和所有在线玩家发送系统消息，也可只向拥有指定权限的玩家发送。仅在 region 和 global 作用域中可用。 | |
+| `server_broadcast` | 向控制台和所有在线玩家发送系统消息，也可只向拥有指定权限的玩家发送。仅在 region 和 global 作用域中可用。 | 字节不是文本组件，或权限不是有效节点时返回 `bad_argument`。 |
 | `server_protocol` | 服务器使用的协议版本。 | |
-| `server_game_version` | Minecraft 版本，如 `26.4`。 | |
+| `server_game_version` | Minecraft 版本，如 `26.4.1`。 | |
 | `random_u64` | 来自插件在本区域、全局实例或本区块阶段中自己的随机数流的 64 位数据。net 作用域中不可用。 | |
 | `random_bytes` | 从同一随机数流中取出 `len` 个字节。net 作用域中不可用。 | 超过 65,536 字节时返回 `bad_argument`。 |
 
@@ -80,7 +80,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `block_state_resolve` | 以命令写法表示的方块状态（如 `minecraft:oak_stairs[facing=east]`）的运行时 ID。省略的属性取默认值。 | 方块不存在时返回 `not_found`。文本无法读取时返回 `bad_argument`。加载期间，状态尚未给出的自定义方块返回 `wrong_phase`。 |
 | `block_state_name` | 写出所有属性的方块状态（如 `minecraft:chest[facing=north,type=single,waterlogged=false]`）。 | 超出最后一个状态时返回 `bad_argument`。 |
 | `text_parse` | 由标记（如 `<green>Hi <bold>{name}`）生成的文本组件，格式为 NBT。`kit.Text.parse` 对其进行了封装。 | 在世界生成工作线程上返回 `unsupported`。 |
-| `text_plain` | 组件的纯文本。 | 字节不是文本组件时返回 `bad_argument`。在世界生成工作线程上返回 `unsupported`。 |
+| `text_plain` | 组件的纯文本，其中的翻译使用英文，与服务器日志中的写法相同。对于原版没有的键，返回组件的后备文本，没有后备文本则返回键本身。服务器启动加载插件时尚未读取原版的文本，因此翻译总是返回其后备文本或键。 | 字节不是文本组件时返回 `bad_argument`。在世界生成工作线程上返回 `unsupported`。 |
 
 宿主尚未实现：`server_protocol`、`server_game_version`、`id_in_tag`。它们返回 `unsupported`。
 

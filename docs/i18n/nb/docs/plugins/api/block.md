@@ -110,7 +110,7 @@ Resultat: `bytes`. NBT-compounden.
 
 ## block_entity_nbt_merge
 
-Fletter NBT inn i en blokkentitet slik `/data merge block` gjør, og synkroniserer den med klientene.
+Fletter NBT inn i en blokkentitet slik `/data merge block` gjør, og synkroniserer den med klientene. Uten `console` får du `denied` for kommandoblokker, lesepulter, skilt, hengende skilt, spawnere og trial spawnere, siden bare operatører kan sette dataene deres i vanilla. Gir `budget_exceeded` over 1 MiB.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -233,7 +233,7 @@ Returnerer 0 når kallet lykkes.
 
 ## try_break_as_player
 
-Legger én blokk i kø til et senere tick. Abonner først på `player_mined` og `player_break_result`. Den siste blokken spilleren selv utvant i overlevelsesmodus, gir adgang til å sende forespørsler i opptil 200 tick. Før blokken utvinnes, kontrollerer serveren spilleren, verdenen, regionen, rekkevidden, blokken og verktøyet på nytt. En avvist forespørsel kan ikke ødelegge blokken. Med `mine_from_origin` godtas også mål utenfor vanlig rekkevidde inntil 16 blokker fra den opprinnelige blokken målt i tre dimensjoner. Flere brudd flytter ikke sentrum eller forlenger fristen.
+Legger én blokk i kø til en senere tick. Abonner først på `player_mined` og `player_break_result`. Den siste blokken spilleren selv utvant i survival, gir adgang til å sende forespørsler i opptil 200 tick. Før blokken utvinnes, kontrollerer serveren spilleren, verdenen, regionen, rekkevidden, blokken og verktøyet på nytt. En avvist forespørsel kan ikke ødelegge blokken. Med `mine_from_origin` godtas også mål utenfor vanlig rekkevidde inntil 16 blokker fra den opprinnelige blokken målt i tre dimensjoner. Flere brudd flytter ikke sentrum eller forlenger fristen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -274,7 +274,7 @@ Resultat: `u32`. Blokktilstandens ID ved kjøring.
 
 ## blocks_transform
 
-Speilvender et område med blokktilstander og roterer det deretter. Posisjoner og tilstander følger reglene for plassering av strukturer i vanilla. Egendefinerte tilstander beholder ID-ene sine. Ingen blokker leses eller skrives. Bufferen inneholder verken data om blokkenheter eller enheter. Gir `wrong_phase` hvis regionens aktive register er utilgjengelig og `bad_argument` ved ugyldig område, bufferlengde, tilstands-ID, speilvending eller rotasjon.
+Speilvender et område med blokktilstander og roterer det deretter. Posisjoner og tilstander følger reglene for plassering av strukturer i vanilla. Egendefinerte tilstander beholder ID-ene sine. Ingen blokker leses eller skrives. Bufferen inneholder verken data om blokkentiteter eller entiteter. Gir `wrong_phase` hvis regionens aktive register er utilgjengelig og `bad_argument` ved ugyldig område, bufferlengde, tilstands-ID, speilvending eller rotasjon.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -295,7 +295,7 @@ Resultat: `bytes`. Samme format for `blocks_write`, fra det nye hjørnet med lav
 
 ## break_blocks_as_player
 
-Legg 1 til 1024 ulike blokker i kø i angitt rekkefølge etter at spilleren selv har utvunnet en blokk i overlevelsesmodus. Abonner på `player_mined`. Serveren sjekker hele listen før den godtas, og kontrollerer hver blokk på nytt underveis. Hvis en overordnet blokk mislykkes, blokkeres alle som avhenger av den. Les `break_batch_result` i stedet for å vente på `player_break_result`.
+Legg 1 til 1024 ulike blokker i kø i angitt rekkefølge etter at spilleren selv har utvunnet en blokk i survival. Abonner på `player_mined`. Serveren sjekker hele listen før den godtas, og kontrollerer hver blokk på nytt underveis. Hvis en overordnet blokk mislykkes, blokkeres alle som avhenger av den. Les `break_batch_result` i stedet for å vente på `player_break_result`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

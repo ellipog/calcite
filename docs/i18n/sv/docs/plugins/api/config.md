@@ -29,7 +29,7 @@ Skriver pluginens fullständiga standardkonfiguration vid första körningen, el
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 89 | 1.0 | global, bara inläsningsfasen | ingen | `core` | versionstålig |
+| 89 | 1.0 | global, bara laddningsfasen | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_config_write_default(uint64_t ctx, const uint8_t* toml_ptr, size_t toml_len);

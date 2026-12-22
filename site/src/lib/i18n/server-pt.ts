@@ -14,7 +14,7 @@ export const SERVER_PT: ServerDict = {
 	pages: {
 		benchmarks: {
 			title: 'Benchmarks',
-			description: 'Benchmarks de geração de mundo, iluminação e voo de cliente contra Pumpkin, vanilla, Paper e C2ME.',
+			description: 'Geração de mundo ao lado de Pumpkin, vanilla, Paper e C2ME, luz ao lado do vanilla, e um cliente real entrando e voando.',
 		},
 		plugins: {
 			title: 'Plugins',
@@ -69,6 +69,7 @@ export const SERVER_PT: ServerDict = {
 		kindLabels: {
 			bug: 'um bug do vanilla, corrigido',
 			exploit: 'um exploit, fechado',
+			feature: 'o Calcite faz mais que o vanilla',
 			identity: 'o Calcite diz o que ele é',
 			performance: 'um atalho que ninguém percebe',
 			platform: 'onde o vanilla depende do sistema',
@@ -92,7 +93,7 @@ export const SERVER_PT: ServerDict = {
 		warning: 'Só há versões de desenvolvimento. Faça um backup do mundo antes de abri-lo.',
 		worlds: { title: 'Migrar um mundo vanilla', text: 'Use uma cópia da pasta do mundo. Os pacotes de dados, a lista de permissões e o server.properties não precisam de conversão.' },
 		cores: { title: 'Uso de vários núcleos', text: 'A geração, a iluminação e o salvamento usam várias threads. A simulação ainda roda em uma só.' },
-		plugins: { title: 'Plugins', text: 'O Calcite carrega plugins nativos em Calx, não plugins do Bukkit. Teste um comando e suas permissões na prévia do SDK.' },
+		plugins: { title: 'Plugins', text: 'O Calcite carrega plugins nativos em Calx e plugins WebAssembly, não plugins do Bukkit. Teste um comando de jogador com verificação de permissão.' },
 		uptime: {
 			lead: 'No Linux e no macOS, os jogadores continuam conectados durante reinícios e falhas. O Windows reconecta os jogadores após um reinício, mas uma falha para o servidor.',
 			title: 'Reinícios e crashes',
@@ -170,7 +171,7 @@ export const SERVER_PT: ServerDict = {
 			fig25Title: 'A 25×, {blocks} blocos por segundo',
 			fig100Title: 'A 100×, {blocks} blocos por segundo',
 			figNote: '% da visão · quanto maior, melhor',
-			prose: 'A 25 vezes a velocidade de voo do vanilla, o cliente tem quase toda a visão o tempo todo, e o que falta está na borda: o chunk mais próximo que ele não tem fica a {nearest} chunks, na mediana. A 100 vezes, ele voa {chunksPerSec} chunks por segundo. O círculo à frente passa a pedir mais chunks novos por segundo do que {threads} threads conseguem gerar, e em segundos o jogador ultrapassa os chunks gerados, enquanto o servidor continua enviando {sent} chunks por segundo.',
+			prose: 'A 25 vezes a velocidade de voo do vanilla, o cliente tem quase toda a visão o tempo todo, e o que falta está na borda: o chunk mais próximo que ele não tem fica a {nearest} chunks, na mediana. A 100 vezes, ele voa {chunksPerSec} chunks por segundo. O círculo à frente passa a pedir mais chunks novos por segundo do que o servidor consegue gerar e enviar nesta máquina de {threads} threads, e em segundos o jogador ultrapassa o servidor, que continua enviando {sent} chunks por segundo.',
 			wholeTable: 'A tabela completa',
 			rows: [
 				'Entrada, 95% dos chunks',
@@ -247,7 +248,7 @@ export const SERVER_PT: ServerDict = {
 		},
 		run: {
 			title: 'Como executar',
-			lead: 'A partir do repositório, com o Calx. Todos compilam primeiro o servidor de release. O benchmark do cliente precisa de um desktop com o Minecraft: Java Edition instalado.',
+			lead: 'A partir do repositório, com o Calx. Os benchmarks do cliente e de geração de mundo compilam primeiro o servidor de release. O benchmark do cliente precisa de um desktop com o Minecraft: Java Edition instalado.',
 			comments: [
 				'# um cliente real, entrando e voando',
 				'# Calcite e Pumpkin na geração vanilla (3 passadas alternadas)',
@@ -259,33 +260,33 @@ export const SERVER_PT: ServerDict = {
 	},
 	plugins: {
 		title: 'Plugins',
-		lead: 'O Calcite carrega plugins nativos em Calx de pacotes .calcite. A mesma API também prevê plugins WebAssembly isolados.',
-		notBuiltTitle: 'Prévia do SDK',
-		notBuiltBody: 'A API ainda pode mudar. Os cinco exemplos de design usam uma sintaxe anterior à do teste do SDK.',
+		lead: 'O Calcite carrega plugins nativos em Calx e plugins WebAssembly em sandbox. Os dois usam a mesma API.',
+		notBuiltTitle: 'A API 1.0 ainda não é definitiva',
+		notBuiltBody: 'Ela ainda pode receber adições antes de ser lançada. Cada página do guia diz quais das suas chamadas, eventos e provedores ainda não funcionam.',
 		nativeTitle: 'Plugins nativos em Calx',
 		nativePoints: [
-			'Cada um é compilado em uma biblioteca compartilhada contra a API do host, e todos carregam em paralelo quando o servidor inicia.',
+			'Cada um é compilado em uma biblioteca compartilhada contra a API do host. O servidor os prepara em paralelo ao iniciar e depois os carrega em ordem.',
 			'O compilador confere onde o código pode rodar, então um handler não consegue mexer na parte do mundo que pertence a outra região.',
-			'O compilador coloca verificações baratas de orçamento nos loops, então um plugin preso em um deles é parado mesmo sem sandbox. Um panic derruba só o plugin que entrou em panic.',
-			'Uma build nova pode ser trocada entre ticks, com um hook para levar o estado da antiga.',
+			'O compilador coloca verificações baratas de orçamento nos loops, então uma chamada presa em um deles é parada mesmo sem sandbox. Um panic encerra só aquela chamada do plugin.',
+			'Uma build nova pode ser trocada entre ticks. Os registros salvos continuam lá, e um hook converte os que uma versão mais antiga guardou.',
 		],
 		wasmTitle: 'Plugins WASM',
 		wasmPoints: [
-			'A mesma API, como imports, no Wasmtime. Cada plugin recebe suas capacidades uma a uma.',
+			'A mesma API, como imports, no Wasmtime. Um plugin recebe as capacidades que pede, a menos que o dono do servidor as negue. Com require-trusted-plugins ligado, o dono precisa conceder a maioria delas.',
 			'O runtime impõe os orçamentos, então o plugin de um desconhecido não consegue travar o tick.',
-			'Qualquer linguagem que compile para WASM serve. Os SDKs são gerados a partir da API, começando pelo Rust.',
+			'O SDK é para Calx. Um módulo compilado a partir de outra linguagem precisa importar as funções calcite_v1 por conta própria.',
 			'Um plugin em Calx que respeite a API compila das duas formas a partir do mesmo código-fonte.',
 		],
 		coversTitle: 'O que a API cobre',
-		coversLead: 'A API foi esboçada com uma regra: tudo o que plugins costumam precisar deve levar poucas linhas e funcionar igual nos dois tipos.',
+		coversLead: 'Cada parte da API tem uma página no guia. Os plugins nativos e os WASM chamam as mesmas funções.',
 		whereTitle: 'Onde o código roda',
 		whereLead: 'A API separa o trabalho de cada região das tarefas globais do servidor. A simulação ainda roda em uma única thread.',
 		samplesTitle: 'Os cinco exemplos',
-		samplesLead: 'Eles foram escritos antes de o Calx e a API existirem, para descobrir do que os dois precisariam. A Fase 7 os porta para a sintaxe real e usa os exemplos para testar o host de plugins, e a Fase 9 os transforma em tutoriais.',
+		samplesLead: 'Eles foram esboçados antes de o Calx e a API existirem, para descobrir do que os dois precisariam. Hoje os cinco compilam com o SDK, como bibliotecas nativas ou como WebAssembly, e o Calcite testa as duas builds em um servidor de teste.',
 		samplesTabLabel: 'Plugins de exemplo',
 		stressesLabel: 'Testa:',
 		settledTitle: 'O que os exemplos definiram',
-		settledLead: 'Escrevê-los definiu como a API precisa funcionar. Os pontos que viraram decisões estão no registro de decisões.',
+		settledLead: 'Esboçá-los definiu como a API precisa funcionar. Os pontos que viraram decisões estão no registro de decisões.',
 		hostApiLink: 'A API do host, chamada por chamada',
 		samplesGithubLink: 'Os exemplos no GitHub',
 	},

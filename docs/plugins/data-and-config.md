@@ -64,14 +64,14 @@ A record is found by its owner, its lifetime and its name. The owner is a `DataO
 | `chunk` | A chunk handle | The chunk's world and position. It moves with the chunk when regions split and merge. |
 | `world` | A world handle | The world's name. |
 
-Entities and chunks aren't named to the data calls yet, so an `entity` or `chunk` key fails with `stale_handle`. Only `global`, `player` and `world` records work today. The table says how entity and chunk records will be kept.
+Entity records don't work yet: the data calls can't tell which entity a handle names, so every `entity` key fails with `stale_handle`. The table says how they will be kept. A chunk key is a handle from [`chunk_at`](worlds-and-blocks.md#chunks) or a chunk event.
 
 The lifetime is a `Lifetime`:
 
 | Lifetime | Lasts |
 | --- | --- |
 | `saved` | Until removed. Written beside the world with each autosave and at shutdown, and through the rescue journal, so a crash never leaves it out of step with the world. |
-| `session` | In memory until its owner goes away (a player logs out, an entity is removed, a chunk unloads) or the server stops. A hot restart carries it over. |
+| `session` | In memory until its owner goes away (a player logs out or a world unloads) or the server stops. A hot restart carries it over. A chunk's stays until the server stops, even after the chunk unloads. |
 
 Saved records are in `plugins-data/<id>/` beside the world's folder, never inside it, so the world's own files stay as vanilla writes them.
 
@@ -81,7 +81,7 @@ A call's own reads see its writes at once. In a region, later calls in that regi
 
 ## Records with @save and @session
 
-`@save(per: Owner.Player)` goes on a struct and makes it a saved record, one per owner. `@session` makes a session record. `per` is `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` or `Owner.World`, though entity and chunk records don't work yet. Every field needs a default, since a record that isn't there yet is read as a blank one.
+`@save(per: Owner.Player)` goes on a struct and makes it a saved record, one per owner. `@session` makes a session record. `per` is `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` or `Owner.World`, though entity records don't work yet. Every field needs a default, since a record that isn't there yet is read as a blank one.
 
 The struct gets three methods. The owner parameter is left out for `Owner.Global`:
 
@@ -101,11 +101,11 @@ These work in a region and the global instance, and need `persistence`.
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `data_read(owner, key, lifetime, name)` | The record as an NBT compound, or empty bytes if there's none. | `bad_argument` for an unknown owner, or a `global` key other than 0. `bad_handle` for a key that isn't the owner's kind of handle. `stale_handle` for a player or world the server doesn't know, and for every entity and chunk. |
+| `data_read(owner, key, lifetime, name)` | The record as an NBT compound, or empty bytes if there's none. | `bad_argument` for an unknown owner, or a `global` key other than 0. `bad_handle` for a key that isn't the owner's kind of handle. `stale_handle` for a player, chunk or world the server doesn't know, and for every entity. |
 | `data_write(owner, key, lifetime, name, nbt)` | Stores the record. | As `data_read`, and `bad_argument` for a name that's empty or over 256 bytes, a record over 1 MiB or an unknown lifetime. `bad_layout` if `nbt` isn't one NBT compound, if writing it out again would make a key or string over 65535 bytes or the record over 1 MiB, or if a saved one nests too deep to save. `io_error` if the owner's saved file is there but can't be read. |
 | `data_remove(owner, key, lifetime, name)` | Removes the record. | As `data_read`, and `bad_argument` for an unknown lifetime. `io_error` as for `data_write`. From the global instance, `not_found` if there's no record. In a region, removing a missing record succeeds. |
 
-In a global context with `persistence`, `player_data_read(uuid, name)` and `player_data_write(uuid, name, nbt)` access your plugin's saved records by UUID, even while the player is offline. An absent record reads as empty bytes. Writing for a player who has never joined does not create a profile or session.
+`player_data_read(uuid, name)` and `player_data_write(uuid, name, nbt)` reach a player's saved records by UUID, even while they're offline, from the global instance only. They're the same records `Owner.Player` with `saved` gives, and fail as `data_read` and `data_write` do. An absent record reads as empty bytes. Writing for a player who has never joined does not create a profile or session. Session records need the player online.
 
 ## Config
 
@@ -120,6 +120,6 @@ The host reads the file when the plugin loads, and again when a [live reload](re
 | `config_read()` | The text of `config.toml` as of this tick. Region or global instance. | |
 | `config_write_default(toml)` | Writes `toml` as the config if there's no file yet, or adds the keys from it that the file lacks. The file is written when the load succeeds. `@config` calls it. Global instance, load phase only. | `bad_argument` if `toml` isn't TOML. `io_error` if the existing file can't be read. A file that can't be written is logged. `wrong_phase` after load. |
 
-Plugin data is separate from where the world's chunks are kept. A plugin that wanted to store chunks itself would be a chunk storage provider, which is designed in the [world storage provider contract](STORAGE.md) but not built.
+Plugin data is separate from where the world's chunks are kept. A plugin can also store the chunks of worlds made with `world_create`: see [creating worlds](worlds-and-blocks.md#storage) and the [world storage provider contract](STORAGE.md).
 
 Reference: [data](api/data.md), [config](api/config.md).

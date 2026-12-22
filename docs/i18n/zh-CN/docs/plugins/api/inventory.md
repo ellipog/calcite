@@ -48,7 +48,7 @@ int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_set
 
-将物品堆放入槽位。
+将物品堆放入槽位。对只读快照（例如 `inventory_click` 的快照）返回 `denied`；同一次调用中已调用过 `player_grant_items` 时，对玩家的物品栏返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -68,7 +68,7 @@ int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_open_virtual
 
-将不关联方块的箱子、铁砧或漏斗界面加入待打开队列。点击会触发 `inventory_click`，但不会移动物品。
+将不关联方块的箱子、铁砧或漏斗界面加入待打开队列。点击会触发 `inventory_click`，但不会移动物品。其他菜单类型返回 `unsupported`，在 `container_open` 或 `container_close` 处理程序中返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

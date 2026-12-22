@@ -11,7 +11,7 @@ Objekter som bare finnes som pakker og vises til utvalgte spillere.
 
 ## virtual_create
 
-Oppretter et objekt som bare finnes som pakker. Ingen ser det ennå.
+Oppretter et objekt som bare finnes som pakker. Ingen ser det ennå. Gir `not_found` for en verden serveren ikke har, `wrong_phase` i et `mob_ai`-kall, og `denied` når pluginen har brukt opp sine 4096 objekter eller alle plugins til sammen har brukt opp de 128 MiB de deler.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ Resultat: [`handle:virtual_object`](README.md#handles). Objektet.
 
 ## virtual_update
 
-Endrer et objekt som bare finnes som pakker, og sender det på nytt til spillerne som ser det.
+Endrer et objekt som bare finnes som pakker, og sender det på nytt til spillerne som ser det. Felt du utelater, beholder verdien sin. Unntaket er dialoger, der hele spesifikasjonen erstattes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -49,7 +49,7 @@ Returnerer 0 når kallet lykkes.
 
 ## virtual_show
 
-Viser en spiller et objekt som bare finnes som pakker.
+Viser en spiller et objekt som bare finnes som pakker. Å vise det på nytt har ingen virkning. Gir `denied` når grensen for hva én spiller kan se, er nådd, eller for en dialog en annen spiller ser på.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

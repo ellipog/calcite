@@ -101,6 +101,51 @@ Un tipo propio del plugin implementa `Argument`: `READS` (`"word"`, `"phrase"` o
 
 Las funciones `arg_` devuelven `none` para un argumento que no se dio, y fallan con un `Text` para uno que no se puede leer como el tipo.
 
+### La especificación {#the-spec}
+
+Una especificación da a los comandos más de lo que permite `@command`, como una ruta de varias palabras o un número con límites. Es un compuesto NBT:
+
+| Clave | Contiene |
+| --- | --- |
+| `path` | Una lista con las palabras literales del comando, de 1 a 8. |
+| `args` | Una lista con sus argumentos, hasta 16. |
+| `optional_from` | El índice del primer argumento que se puede omitir, o el número de argumentos si no hay ninguno. |
+| `permission` | El nodo que necesita, o una cadena vacía. |
+| `scope` | `"region"` solo para jugadores, en su región, o `"global"` para la instancia global, también desde la consola y RCON. |
+
+Cada argumento tiene un `name`, un `parser`, `props` opcionales y, con `suggest: "ask_server"`, completados del plugin. Los parsers son los de vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` y `word`.
+
+`props` depende del parser:
+
+- `integer`, `long`, `float` y `double` aceptan `min` y `max`, del mismo tipo que el parser. Ambos deben ser finitos, y `min` no puede ser mayor que `max`. El cliente rechaza un número fuera de ellos antes de enviarlo.
+- `entity` acepta los bytes `single` (una sola coincidencia) y `players` (solo jugadores).
+- `resource` acepta `registry`, el registro en el que debe estar el ID.
+
+Este componente registra `/kit give <player> <count>`, con una cantidad de 1 a 64:
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.kit.{Part, arg_spec, command_spec}
+import std.nbt.{Tag}
+
+pub struct KitCommand {}
+
+impl Part for KitCommand {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        var who = LinkedMap<String, Tag>()
+        who.insert(String("single"), Tag.Byte(1))
+        who.insert(String("players"), Tag.Byte(1))
+        var limits = LinkedMap<String, Tag>()
+        limits.insert(String("min"), Tag.Int(1))
+        limits.insert(String("max"), Tag.Int(64))
+        let args: List<Tag> = [arg_spec("player", String("entity"), who, false), arg_spec("count", String("integer"), limits, false)]
+        _ = try ctx.command_register(command_spec(["kit", "give"], args, 2, String("kits.give"), "region"))
+    }
+}
+```
+
+Después, su `part_call` procesa la llamada, como en el ejemplo Homes.
+
 ## Nodos de permiso {#permission-nodes}
 
 `@permission("node")` se pone en una struct vacía y registra el nodo al cargar. La struct obtiene `node()` y `check(ctx, player)`, que llama a `permission_check`. Un nodo tiene de 1 a 128 bytes de letras minúsculas, dígitos, `_` y `-`, en partes separadas por puntos, como `homes.use` o `homes.admin.reload`.
@@ -123,12 +168,13 @@ Las respuestas se guardan en caché en cada región durante el resto del tick, a
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
-| `command_register(spec)` | Registra un comando a partir de una especificación NBT: su ruta literal, sus argumentos con sus parsers, el primer argumento opcional, su nodo de permiso y su ámbito. Devuelve el handle del comando. `@command` la llama. Instancia global, solo durante la carga. Requiere `commands`. | `bad_layout` para una especificación que no se puede leer, con el motivo en el log del servidor: una ruta de más de 8 palabras, una palabra que no tenga de 1 a 64 letras minúsculas, dígitos, `_`, `-` o `.`, más de 16 argumentos, dos argumentos con el mismo nombre, o un parser que el comando de un plugin no puede usar. `conflict` para una ruta que el plugin ya registró, o un literal y un argumento con el mismo nombre en el mismo lugar. `bad_argument` para un ID de plugin con un `.`, que no puede servir de prefijo de un comando. `wrong_phase` después de la carga. |
+| `command_register(spec)` | Registra un comando a partir de una especificación NBT: su ruta literal, sus argumentos con sus parsers, el primer argumento opcional, su nodo de permiso y su ámbito. Devuelve el handle del comando. `@command` la llama. Instancia global, solo durante la carga. Requiere `commands`. | `bad_layout` para una especificación que no se puede leer, con el motivo en el log del servidor: una ruta de más de 8 palabras, una palabra que no tenga de 1 a 64 letras minúsculas, dígitos, `_`, `-` o `.`, más de 16 argumentos, dos argumentos con el mismo nombre, un argumento `message` cuyo nombre pasa de 16 caracteres, límites que no encajan con el parser, o un parser que el comando de un plugin no puede usar. `conflict` para una ruta que el plugin ya registró, o un literal y un argumento con el mismo nombre en el mismo lugar. `bad_argument` para un ID de plugin con un `.`, que no puede servir de prefijo de un comando. `wrong_phase` después de la carga. |
 | `command_reply(text, failure)` | Responde a quien ejecutó el comando actual, en rojo cuando `failure` es true. `text` es un componente de texto NBT. Las respuestas se envían en orden cuando la llamada termina, y se descartan si falla. En una región o en la instancia global. | `bad_argument` si `text` no es un componente de texto o pasa de 1 MiB. `budget_exceeded` cuando los cambios en cola de la llamada pasan de 8 MiB. |
-| `command_run_console(line)` | Encola un comando sin la `/` para ejecutarlo como la consola en la barrera. Se descartan los comandos de una llamada fallida. Instancia global. Requiere `console`, que solo concede el operador. | `bad_argument` si la línea está vacía o contiene un salto de línea; `budget_exceeded` si la llamada agota su presupuesto de efectos. |
+| `command_run_console(line)` | Encola un comando sin la `/` para ejecutarlo como la consola en la barrera. Se descartan los comandos de una llamada fallida. Instancia global. Requiere `console`, que ejecuta cualquier comando que exista, así que con `require-trusted-plugins=true` un operador tiene que [concederla](capabilities-and-budgets.md#capabilities) o confiar en el plugin. | `bad_argument` si la línea está vacía o contiene un salto de línea; `budget_exceeded` si la llamada agota su presupuesto de efectos. |
 | `permission_register(node, granted_to)` | Registra un nodo con su `PermissionDefault`. Registrarlo otra vez cambia su valor predeterminado. `@permission` la llama. Instancia global, solo durante la carga. | `bad_argument` para un nodo no válido o un valor predeterminado mayor que 5. `conflict` para un nodo que registró otro plugin. `wrong_phase` después de la carga. |
+| `permission_register_namespace(prefix, granted_to)` | Fija el valor predeterminado de todos los nodos que están bajo `prefix`, incluidos los que se usan por primera vez más tarde, como `homes.warp.spawn` bajo `homes.warp`. El prefijo en sí no queda cubierto. Dura hasta que se descarga el plugin. Instancia global, solo durante la carga. | `bad_argument` para un prefijo que no es el ID del plugin ni está bajo él, uno de más de 126 bytes o un valor predeterminado mayor que 5. `wrong_phase` después de la carga. |
 | `permission_check(player, node)` | Si el jugador tiene el nodo: 1 para sí, 0 para no. Pregunta al proveedor de permisos, si hay uno reclamado, y si no se guía por el valor predeterminado y el nivel de operador del jugador. En una región, en la instancia global y en el ámbito net. | `bad_handle` para un handle que no es de un jugador. `stale_handle` para un jugador que el servidor no conoce. `denied` dentro de la propia comprobación de un proveedor de permisos. |
 
-Durante la carga, llama a `permission_register_namespace("homes.warp", granted_to)` para dar un valor predeterminado a los nodos de destinos que se creen después, como `homes.warp.spawn`. Usa el ID de tu plugin o un nodo dentro de él, separado por puntos. El prefijo en sí no se concede. Tiene prioridad una respuesta explícita del proveedor, después un registro exacto y, por último, el espacio de nombres coincidente más largo.
+Cuando se aplican varios, tiene prioridad la respuesta del proveedor de permisos, después el registro del propio nodo y, por último, el prefijo más largo.
 
 Referencia (en inglés): [comando](../../../../../docs/plugins/api/command.md), [permiso](../../../../../docs/plugins/api/permission.md).

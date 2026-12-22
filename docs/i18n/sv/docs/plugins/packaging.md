@@ -108,7 +108,7 @@ Med servern stoppad, kopiera bara `package.calcite` till `plugins/hello.calcite`
 
 Starta servern. Som standard kör ett paket som inte står i listan `plugin.wasm` om den finns, annars sitt native bibliotek. Med `require-trusted-plugins=true`, lägg till dess manifest-id i `trusted-plugins` för att tillåta det native biblioteket, eller välj dess WASM-bygge med `wasm-plugins`. `trusted-source-plugins` godkänner bara lokala källkodsbyggen med `--safe-only`. Se [calcite.properties](../guide/configuration.md#plugins).
 
-Native kod körs utan sandlåda och kan köras så fort biblioteket öppnas. `trusted-plugins` beviljar varje begärd behörighet utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` och `protect_mining` och litar på id:t, inte en viss fil. Verifiera varje native binär innan du installerar den, även ersättningar.
+Native kod körs utan sandlåda och kan köras så fort biblioteket öppnas. Som standard får varje plugin de behörigheter den begär, oavsett om den står i listan. Med `require-trusted-plugins=true` beviljar `trusted-plugins` varje begärd behörighet utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` och `protect_mining`. Inställningen litar på id:t, inte en viss fil. Verifiera varje native binär innan du installerar den, även ersättningar.
 
 ## Spelarrangen {#player-ranks}
 
@@ -116,7 +116,7 @@ Native- och WASM-pluginer kan använda `player_join` eller global `tick_start`. 
 
 - Begär `virtual` för `player_set_prefix(player, "[Mod] ")`. Det dekorerar avsändaren av signerad chatt och tab-namnet och visar en separat etikett ovanför namnet. Det ändrar varken den signerade texten eller lagreglerna. Skicka `""` för att rensa.
 - Begär `world_write` för beständiga lag: `team_create("blue")`, `team_format("blue", 9, "[B] ", "!")`, `player_set_team(player, "blue")`. Detta ersätter medlemskapet. Skicka `""` för att lämna. `team_remove("blue")` tar bort laget. Färger är 0 till 15 eller -1 för att återställa.
-- Begär `session_op` och sätt `grant = ["session_op"]` under `[plugins.ranks]` i `plugins/capabilities.toml` för en plugin som heter `ranks`. `player_admin` räcker inte. `player_set_op_level(player, 0)` undertrycker operatörsåtkomst. Nivå 1 till 4 ger verklig kommandobehörighet, inklusive kommandon som kan göra beständiga ändringar. `player_clear_op_level(player)`, frånkoppling eller urladdning återställer den nuvarande nivån från `ops.json`. Själva åsidosättningen sparas aldrig.
+- Begär `session_op` för `player_set_op_level`. `player_admin` räcker inte. Med `require-trusted-plugins=true` behöver en plugin som heter `ranks` också `grant = ["session_op"]` under `[plugins.ranks]` i `plugins/capabilities.toml`. `player_set_op_level(player, 0)` undertrycker operatörsåtkomst. Nivå 1 till 4 ger verklig kommandobehörighet, inklusive kommandon som kan göra beständiga ändringar. `player_clear_op_level(player)`, frånkoppling eller urladdning återställer den nuvarande nivån från `ops.json`. Själva åsidosättningen sparas aldrig.
 
 ## Publicera via MCP {#publish-through-mcp}
 

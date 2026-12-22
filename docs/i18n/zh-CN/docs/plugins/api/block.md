@@ -110,7 +110,7 @@ int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uin
 
 ## block_entity_nbt_merge
 
-像 `/data merge block` 一样将 NBT 合并到方块实体，并同步到客户端。
+像 `/data merge block` 一样将 NBT 合并到方块实体，并同步到客户端。没有 `console` 时，对命令方块、讲台、告示牌、悬挂式告示牌、刷怪笼和试炼刷怪笼返回 `denied`，因为原版只允许管理员设置它们的数据。超过 1 MiB 时返回 `budget_exceeded`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

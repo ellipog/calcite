@@ -1,6 +1,6 @@
 ---
 title: Mundos y bloques
-description: Cómo encontrar mundos, leer y fijar bloques y entidades de bloque, secciones de chunk enteras, sonidos y partículas.
+description: Cómo encontrar y crear mundos, cambiar sus bordes y reglas, leer y fijar bloques, secciones de chunk enteras, sonidos y partículas.
 ---
 
 # Mundos y bloques
@@ -39,29 +39,141 @@ El host busca mundos, lee bloques y mapas de altura en las llamadas de región, 
 | `world_by_name(name)` | El mundo cargado de un ID de dimensión, como `minecraft:the_nether`. | `not_found`. `wrong_phase` donde el host no tiene lista de mundos. |
 | `world_name(world)` | El ID de dimensión del mundo. También funciona en llamadas de worldgen. | `stale_handle` para un mundo que no está cargado. |
 | `world_top_y(world, x, z, heightmap)` | La Y por encima del bloque más alto de una columna según uno de los mapas de altura de vanilla, `HEIGHTMAP_WORLD_SURFACE` y los demás, a partir de los mismos bloques que lee `block_get`. | `bad_argument` para `HEIGHTMAP_WORLD_SURFACE_WG` y `HEIGHTMAP_OCEAN_FLOOR_WG`, que solo guarda un chunk mientras se genera. `out_of_region` para otro mundo o una columna fuera de la región que llama. `not_found` donde el chunk de la columna no está cargado del todo. `stale_handle` para un mundo que no está cargado. `wrong_phase` en la llamada de un proveedor de permisos. |
-| `world_play_sound(world, sound, at, volume, pitch)` | Reproduce un evento de sonido para los jugadores que están al alcance. El volumen y el tono normales son 1. | |
-| `world_particles(world, particle, at, spread, count, speed)` | Muestra partículas a los jugadores que están al alcance, como hace `/particle`. | |
-| `world_create(name, settings)` | Crea o carga un mundo en el espacio de nombres del plugin, listo a partir del siguiente tick. `settings` es un compuesto NBT: `dimension_type`, `generator`, `storage` y `seed`. Solo en la instancia global. Requiere la característica y la capacidad `dynamic_worlds`. Consulta el identificador devuelto con `world_name`: `pending`, el nombre del mundo listo o `io_error`. | `conflict` si el nombre ya está cargado o pendiente. |
-| `world_open_state(world)` | Devuelve `pending`, `ready` o `failed`. El mundo se publica en el primer límite de tick tras una apertura correcta; antes no se encuentra por nombre. El identificador puede seguir pendiente después del siguiente tick mientras se prepara la apertura. | `stale_handle` |
-| `world_unload(world, save)` | Descarga un mundo que creó el plugin. Se rechaza si hay algún jugador dentro, sin moverlo. Teletransporta a los jugadores fuera y vuelve a intentarlo. Solo informa de éxito cuando las escrituras se han guardado de forma duradera. Requiere `dynamic_worlds`. Pasa `true` en `save` y repite la llamada para consultar el resultado tras `pending`. | `conflict` si está ocupado o tiene trabajo pendiente. |
 
-Un plugin que no es de confianza solo recibe la capacidad `dynamic_worlds` si el operador se la concede en `plugins/capabilities.toml`. Uno de confianza la recibe al pedirla. El registro de entradas guarda los resultados de apertura y descarga. La reproducción usa esos resultados sin abrir el almacenamiento ni guardar cambios. Con `rescue-journal=true` (el valor predeterminado), el servidor registra los mundos dinámicos de Anvil en el diario de rescate y recupera su almacenamiento antes de que los plugins puedan volver a abrirlos.
+## Crear mundos {#creating-worlds}
 
-`storage_claim(target, format)` registra al cargar una oferta de almacenamiento con nombre y una versión de formato distinta de cero. `anvil` y `memory` son nombres reservados. La selección negociada de proveedores sigue desactivada; registrar una oferta no abre el almacenamiento.
+Un plugin puede crear mundos mientras funciona el servidor, clonarlos de una plantilla, y guardarlos, restablecerlos o eliminarlos. Estas llamadas se ejecutan en la instancia global y requieren la capacidad `dynamic_worlds`, que se concede cuando el manifiesto la pide salvo que el operador la deniegue. Con `require-trusted-plugins=true` necesita un `grant`, o el plugin en `trusted-plugins` ([capacidades](capabilities-and-budgets.md#capabilities)).
 
-En un callback de un proveedor fijado, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove` y `storage_file_sync` usan el identificador opaco de la solicitud de apertura. Solo funcionan en el worker de almacenamiento con el identificador activo de la instancia. Los nombres son relativos al directorio del almacén y siguen las reglas del entorno aislado de archivos del plugin.
+Cada llamada solo pone en cola el trabajo, que se hace fuera del tick. Conserva el handle `World` y vuelve a preguntar en un tick posterior.
+
+| Llamada | Hace | Falla con |
+| --- | --- | --- |
+| `world_create(name, settings)` | Crea un mundo en el espacio de nombres del plugin, o abre el que ya está guardado con ese nombre. Devuelve un handle que empieza pendiente. | `denied` para el espacio de nombres de otro plugin. `bad_argument` para un nombre de más de 255 bytes o que no puede ser una carpeta, o para unos ajustes a los que les falta una clave o que tienen una del tipo equivocado. `conflict` para un mundo que está cargado o en camino. `unsupported` para un `source` con otro `storage`. `wrong_phase` durante la carga o en una llamada de servicio. |
+| `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` o `WORLD_OPEN_STATE_FAILED`, según el último límite de tick. El motivo de un fallo está en el registro del servidor. Un mundo que no está listo no se encuentra por nombre. | `stale_handle` para un handle que no es de estos o un mundo que ya no existe. |
+| `world_unload(world, save)` | Guarda y descarga un mundo que creó el plugin. `save` debe ser true. Falla con `pending` hasta que termina: vuelve a llamarla en ticks posteriores. | `conflict` mientras hay un jugador en el mundo o el mundo sigue cargando o guardando chunks. No se mueve a nadie, así que teletransporta a los jugadores fuera y vuelve a llamarla. `bad_argument` cuando `save` es false. `denied` para el mundo de otro plugin. `io_error` cuando no se pudo guardar. |
+| `world_snapshot(world)` | Guarda y descarga el mundo, y luego conserva una copia de él en lugar de la anterior. | Como `world_unload`, y consulta más abajo. |
+| `world_rollback(world)` | Descarga el mundo y restaura la instantánea. | Lo mismo. |
+| `world_delete(world)` | Descarga el mundo y lo elimina junto con su instantánea. La plantilla se conserva. | Lo mismo. |
+
+`settings` es un compuesto NBT:
+
+| Clave | Contiene |
+| --- | --- |
+| `dimension_type` | El ID de un tipo de dimensión, como `minecraft:overworld`. |
+| `generator` | El ID de unos ajustes de ruido, como `minecraft:overworld`. |
+| `seed` | Un long. |
+| `storage` | Opcional. `anvil`, el valor por defecto, o el nombre de la [reclamación de almacenamiento](../../../../../docs/plugins/STORAGE.md) de un plugin. |
+| `source` | Opcional, solo con `anvil`. El nombre de una plantilla que copiar cuando el mundo aún no existe. |
+
+Un mundo que ya está guardado solo se abre con los `dimension_type`, `generator`, `seed` y `storage` con los que se creó. Los jugadores y el terreno de un mundo creado funcionan como en cualquier otro. Tras un reinicio, el mundo desaparece de la lista hasta que el plugin lo crea otra vez, con sus chunks guardados.
+
+`/duel` abre una copia de la plantilla `duel`, y cuando está lista el plugin le da un borde pequeño:
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_READY, World}
+import calcite.attrs.{Access, Owner, command, every, permission, plugin, session}
+import calcite.kit.{Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "arenas", name: "Arenas", version: "0.1.0")
+pub struct Arenas {
+    open_arena: OpenArena
+    opening: Opening
+    duel: Duel
+    watch: Watch
+}
+
+@permission("arenas.open", default: Access.Op, level: 2)
+pub struct OpenArena {}
+
+// The world on its way, or 0.
+@session(per: Owner.Global)
+pub struct Opening {
+    pub world: u64 = 0
+}
+
+@command("duel", requires: "arenas.open")
+pub fn duel(ctx: GlobalCtx) -> Text ! Text {
+    var settings = LinkedMap<String, Tag>()
+    settings.insert(String("dimension_type"), Tag.String(String("minecraft:overworld")))
+    settings.insert(String("generator"), Tag.String(String("minecraft:overworld")))
+    settings.insert(String("seed"), Tag.Long(0))
+    settings.insert(String("source"), Tag.String(String("duel")))
+    let world = try ctx.world_create(String("arenas:duel"), to_bytes(Tag.Compound(settings)))
+    try (Opening { world: world.raw }).put(ctx)
+    return Text.plain("Opening the arena.")
+}
+
+@every(ticks: 10)
+pub fn watch(ctx: GlobalCtx) ! AbiError {
+    let opening = try Opening.of(ctx)
+    if opening.world == 0 { return }
+    let world = World { raw: opening.world }
+    let state = try ctx.world_open_state(world)
+    if state == WORLD_OPEN_STATE_READY {
+        try ctx.world_set_border_size(world, 60.0, 0)
+        try ctx.log(LOG_LEVEL_INFO, String("The arena is ready."))
+        try Opening.clear(ctx)
+    } else if state == WORLD_OPEN_STATE_FAILED {
+        try ctx.log(LOG_LEVEL_WARN, String("The arena didn't open."))
+        try Opening.clear(ctx)
+    }
+}
+```
+
+Solicita `commands`, `dynamic_worlds`, `persistence` y `world_write`.
+
+### Plantillas {#templates}
 
 Para clonar una plantilla, configura `world-templates` en `calcite.properties` con un directorio absoluto o relativo al universo del servidor. Coloca un mundo Anvil sin abrir en una subcarpeta y pasa su nombre como cadena NBT opcional `source` a `world_create`. Usa letras ASCII minúsculas, dígitos, `_` y `-`. Calcite copia `region`, `entities`, `poi` y `data` fuera del tick y publica el mundo en una barrera. Si el destino ya existe, lo abre sin sobrescribirlo. No copia `level.dat` ni los archivos de jugadores; la configuración de creación determina la dimensión y el generador.
 
-`world_snapshot(world)` guarda y descarga un mundo vacío y reemplaza su única instantánea. `world_rollback(world)` descarga el mundo y restaura la instantánea. `world_delete(world)` descarga y elimina la instancia y la instantánea, no la plantilla. Estas operaciones requieren un mundo Anvil dinámico y `rescue-journal=false`. Solo se pueden realizar en mundos que el servidor haya creado desde cero o clonado a partir de una plantilla. Repite la llamada tras `pending`. Una carpeta preexistente sin la marca de propiedad del servidor devuelve `conflict`. También se devuelve `conflict` si el mundo está ocupado o tiene trabajo pendiente; no se mueve a nadie. Una vez cerrado, vuelve a abrirlo por nombre con `world_create` para obtener un identificador nuevo. La reproducción usa los resultados registrados sin efectuar operaciones de archivos.
+### Instantáneas, restauración y eliminación {#snapshots-rollback-and-deletion}
+
+`world_snapshot`, `world_rollback` y `world_delete` solo funcionan con `rescue-journal=false` en `calcite.properties`. Por defecto es `true`, y entonces fallan con `unsupported`, igual que para un mundo en el almacenamiento de un plugin. El mundo tiene que ser uno que haya creado el servidor, desde cero o a partir de una plantilla: una carpeta que ya estaba ahí falla con `conflict`. También falla así un mundo con jugadores o con trabajo en curso, o uno que tiene en espera otra de estas operaciones o una descarga.
+
+Cada una falla con `pending` hasta que termina, así que vuelve a llamar a la misma en ticks posteriores. Después, el handle ya no sirve. Abre otra vez el mundo por nombre con `world_create` para obtener uno nuevo.
+
+### Almacenamiento {#storage}
+
+Con `rescue-journal=true`, el servidor registra los mundos dinámicos de Anvil en el diario de rescate y, tras un cierre inesperado, recupera sus archivos antes de que un plugin pueda volver a abrirlos. Un mundo en el almacenamiento de un plugin necesita el diario y no se abre sin él. El registro de entradas guarda lo que dio cada apertura, descarga y operación de archivos, y una reproducción usa esos resultados sin tocar los archivos.
+
+Un plugin que guarda mundos por su cuenta llama a `storage_claim(target, format)` mientras se carga, con un nombre y una versión de formato mayor que 0. `anvil` y `memory` ya están ocupados. Un `world_create` cuyo `storage` es ese nombre lo usa. Mientras el servidor ejecuta una de las llamadas de almacenamiento del plugin, `storage_current_handle` da el almacén abierto, y `storage_file_read`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_size` y `storage_file_sync` trabajan con archivos de su carpeta y de ningún otro sitio. [Proveedores de almacenamiento de mundos](../../../../../docs/plugins/STORAGE.md) tiene el contrato.
 
 ## Bordes reales del mundo {#real-world-borders}
 
-Desde un contexto global, usa `world_border(world)` para leer el centro, los diámetros actual y objetivo y los ticks restantes del borde real. Con `world_write`, usa `world_set_border_center(world, x, z)` y `world_set_border_size(world, diameter, ticks)`. Para reducirlo a 40 bloques en 30 segundos, pasa `40.0, 600`; usa cero ticks para cambiar el tamaño de inmediato. Ninguna llamada necesita `console`. Las funciones validan y encolan el cambio; se aplica en la barrera del tick tras una llamada exitosa y se descarta si la llamada falla. Solo cambia ese mundo. A diferencia del borde virtual, el real afecta al juego.
+Estas llamadas se ejecutan en la instancia global sobre cualquier mundo cargado, y solo cambian ese mundo. Los cambios requieren `world_write`. Se comprueban al momento, se aplican en la barrera del tick después de que la llamada termine con éxito, y se descartan si falla.
 
-Con `world_write`, un plugin global también puede cambiar el combate entre jugadores (`world_set_pvp`), la regla de aparición de criaturas (`world_set_spawning`), la dificultad (`world_set_difficulty`), el reloj predeterminado (`world_set_time`) y el clima (`world_set_weather`) del mundo seleccionado. Los cambios también se aplican en la barrera del tick tras una llamada exitosa.
+| Llamada | Hace | Falla con |
+| --- | --- | --- |
+| `world_border(world)` | Un `WorldBorderState`: el centro, el diámetro actual, el `target` hacia el que se mueve y los `remaining_ticks`. Incluye los cambios que la llamada puso en cola antes. | `stale_handle` para un mundo que no está cargado. |
+| `world_set_border_center(world, x, z)` | Mueve el centro. | `bad_argument` más allá de 29.999.984 en cualquier sentido. |
+| `world_set_border_size(world, diameter, ticks)` | Cambia el tamaño del borde a lo largo de `ticks`, o de inmediato con 0. `40.0, 600` lo reduce a 40 bloques en 30 segundos. | `bad_argument` para un diámetro fuera de 1 a 59.999.968 o unos ticks negativos. |
 
-`terrain_block_get` y `terrain_top_y` pueden consultar un destino fuera de la región de la llamada. Devuelven `pending` hasta que el chunk esté completo, sin cargarlo. Con `world_write`, `terrain_request` encola un ticket temporal sin mover al jugador. Vuelve a consultar en un tick posterior.
+A diferencia del [borde virtual](virtual-objects.md#camera-and-border), el real detiene a los jugadores y les hace daño.
+
+## Reglas, hora y clima {#rules-time-and-weather}
+
+Estas también se ejecutan en la instancia global sobre cualquier mundo cargado, requieren `world_write` y se aplican en la barrera del tick después de que la llamada termine con éxito:
+
+| Llamada | Hace | Falla con |
+| --- | --- | --- |
+| `world_set_pvp(world, enabled)` | Si los jugadores pueden hacerse daño entre sí allí. | `stale_handle`. |
+| `world_set_spawning(world, enabled)` | Si aparecen mobs allí. | `stale_handle`. |
+| `world_set_difficulty(world, difficulty)` | 0 pacífico, 1 fácil, 2 normal o 3 difícil. | `bad_argument` para otro número. |
+| `world_set_time(world, ticks)` | Fija el reloj predeterminado del mundo. | `bad_argument` para unos ticks negativos. `unsupported` para un mundo sin reloj. |
+| `world_set_weather(world, weather, ticks)` | 0 despejado, 1 lluvia o 2 tormenta, durante ese tiempo. Dispara `"weather_change"`. | `bad_argument` para otro número o una duración menor que 1. `unsupported` para un mundo sin clima. |
+
+## Mirar un lugar antes de teletransportar {#looking-at-a-place-before-a-teleport}
+
+`block_get` solo ve la región que llama. Estas ven cualquier mundo cargado, desde una región o desde la instancia global, así que un plugin puede encontrar un sitio seguro antes de teletransportar a alguien:
+
+| Llamada | Hace | Falla con |
+| --- | --- | --- |
+| `terrain_request(world, x, z)` | Pide al servidor que cargue el chunk con el bloque `x`, `z`, cuando la llamada termine con éxito. No se mueve a nadie. Pedir otra vez el mismo chunk no cuesta nada. Requiere `world_write`. | `budget_exceeded` cuando los plugins ya retienen entre todos `plugin-terrain-tickets` chunks (16 por defecto). `wrong_phase` durante la carga o en una llamada de servicio. |
+| `terrain_top_y(world, x, z, heightmap)` | La Y por encima del bloque más alto de la columna. | `pending` hasta que el chunk está cargado del todo. `bad_argument` para los dos mapas de altura que solo tiene un chunk mientras se genera. |
+| `terrain_block_get(world, pos)` | El estado de bloque que hay allí. | `pending` hasta que el chunk está cargado del todo. `bad_argument` por encima o por debajo del mundo. |
+
+Pide en un tick y lee en uno posterior. Nunca esperes dentro de una llamada. El servidor suelta un chunk `plugin-terrain-ready-ticks` ticks después de cargarlo (100 por defecto). Ambos ajustes están en `calcite.properties`. X y Z van de -30.000.000 a 30.000.000, sin incluir 30.000.000.
 
 ## Bloques {#blocks}
 
@@ -74,7 +186,7 @@ Las escrituras reciben flags [`BlockUpdate`](../../../../../docs/plugins/api/typ
 | `blocks_read(world, box)` | Todos los estados de un `BlockBox`, con las dos esquinas incluidas, como `u32` en little-endian en orden Y, luego Z, luego X, de modo que X cambia más rápido. Como mucho 4.096 bloques, por ejemplo un cubo de 16 por 16 por 16. Cada bloque como lo lee `block_get`. | `bad_argument` para más de 4.096 bloques o un lado al revés. `out_of_region` para otro mundo o una caja que llega a un chunk fuera de la región que llama. `not_found`, sin leer nada, donde un chunk de la caja no está cargado del todo. `stale_handle` para un mundo que no está cargado. `wrong_phase` en la llamada de un proveedor de permisos. |
 | `blocks_write(world, box, states, flags)` | Fija todos los estados de una caja, en el mismo orden, cada uno como lo fija `block_set`. Como mucho 4.096 bloques. | `bad_argument` para más de 4.096 bloques, un lado al revés o estados que no ocupan 4 bytes por bloque. Cualquier rechazo que `block_set` daría a uno de los bloques rechaza la caja entera, y no se fija nada. |
 | `block_entity_nbt_read(world, pos)` | El NBT de una entidad de bloque, tal como lo muestra `/data get block`. | `out_of_region`, `not_found`. |
-| `block_entity_nbt_merge(world, pos, nbt)` | Combina NBT con el de una entidad de bloque, como hace `/data merge block`, y la envía a los clientes. | `out_of_region`, `not_found`. |
+| `block_entity_nbt_merge(world, pos, nbt)` | Combina NBT con el de una entidad de bloque, como hace `/data merge block`, y la envía a los clientes. | `out_of_region`. `not_found` donde no hay ninguna entidad de bloque. `bad_layout` para unos bytes que no son una sola etiqueta NBT, `bad_argument` para una que no es un compuesto. `denied` sin `console` para los bloques cuyos datos vanilla solo deja cambiar a los operadores: bloques de comandos, atriles, carteles, carteles colgantes, spawners y spawners de desafío. `budget_exceeded` al pasar de 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Establece la tabla de botín aún sin generar y la semilla de un contenedor cargado de esta región, como `/data merge block`. Requiere `world_write`. Llámala después de `block_set` para preparar un contenedor recién colocado en la misma llamada. Cero usa la fuente aleatoria normal. | `bad_argument` si el ID no es válido o el bloque no admite una tabla de botín. |
 
 ## Cuándo se fijan los bloques {#when-blocks-are-set}
@@ -91,7 +203,7 @@ Así que ni la llamada ni los manejadores que vienen después en el mismo paso l
 
 La API 1.5 añade `world_restore(world, plan)`, que deshace un grupo de cambios relacionados, como un cofre roto, los objetos que soltó y lo que los jugadores recogieron de ellos. Solo los cambia si los bloques, los objetos y las ranuras siguen teniendo lo que el plan espera. Si no, informa de un conflicto y no cambia nada.
 
-La llamada requiere `world_write` y `action_audit`, que el operador concede en `plugins/capabilities.toml`, y un manejador de `"world_restore_result"`, el único lugar al que llega el resultado. Hazla desde una llamada de región, como un comando o una tarea. Los manejadores de los [eventos de registro de acciones](events.md#blocks-items-and-inventories) no pueden hacerla, así que guarda sus registros con `data_write` y construye el plan a partir de ellos más tarde.
+La llamada requiere `world_write` y `action_audit`, que con `require-trusted-plugins=true` necesita una [concesión](events.md#events-that-need-another-capability) del operador, y un manejador de `"world_restore_result"`, el único lugar al que llega el resultado. Hazla desde una llamada de región, como un comando o una tarea. Los manejadores de los [eventos de registro de acciones](events.md#blocks-items-and-inventories) no pueden hacerla, así que guarda sus registros con `data_write` y construye el plan a partir de ellos más tarde.
 
 El plan es un compuesto NBT:
 
@@ -105,16 +217,16 @@ El plan es un compuesto NBT:
 
 Un plan nombra como mucho 4.096 entradas, y ninguna dos veces. El host comprueba el plan al hacerse la llamada:
 
-* `bad_argument` para un plan vacío o mal formado, un estado que no se puede interpretar, una pila que no lo es, un `take` fuera de rango, una ranura cuyo `set` es su `expect` o unos `flags` sin `BLOCK_UPDATE_SUPPRESS_DROPS` y `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`. También para un `entity` cuyos `Items` no son cada uno una pila con un `Slot` propio y una cantidad de 1 o más, o que se llenaría solo: uno con `LootTable` o `ejecting_loot_table`, o con un componente `container` o `container_loot`, con o sin `minecraft:`.
-* `conflict` para un plan que dejaría más de algún objeto de lo que encuentra. Para cada tipo de objeto (su ID y sus componentes), lo que las etiquetas `entity` del plan tienen por encima de su `expect_entity`, más lo que sus pilas `set` tienen por encima de su `expect`, no puede pasar de lo que recuperan sus `items`. Un `entity` tiene las pilas de sus `Items`, `Book`, `RecordItem` e `item`, y las del `server_data.items_to_eject` de un `minecraft:vault`; un bloque sin él no cuenta, ni el `server_data` de un `expect_entity` si el `entity` no trae uno, porque el `minecraft:vault` lo conserva. Los bloques en sí no cuentan, ni aquello de lo que están hechos, como los `sherds` de una vasija decorada, ni los objetos dentro de otros objetos, como el contenido de una caja de shulker. Así que recupera también el objeto que suelta el propio contenedor roto, además de su contenido. La comprobación evita que deshacer copie objetos; no limita lo que `world_write` puede crear de otro modo.
-* `out_of_region` para un bloque fuera de la región que llama, y `wrong_phase` y `stale_handle` donde `block_set` los daría. Los objetos pueden estar en cualquier parte del mundo, y las ranuras pueden ser de cualquier jugador conectado. Un plugin sin suscripción a `"world_restore_result"`, o una llamada que no puede hacerla, también recibe `wrong_phase`.
-* `budget_exceeded` para un plan de más de 4.096 entradas o 1 MiB, o cuando ya esperan 256 restauraciones.
+- `bad_argument` para un plan vacío o mal formado, un estado que no se puede interpretar, una pila que no lo es, un `take` fuera de rango, una ranura cuyo `set` es su `expect` o unos `flags` sin `BLOCK_UPDATE_SUPPRESS_DROPS` y `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`. También para un `entity` cuyos `Items` no son cada uno una pila con un `Slot` propio y una cantidad de 1 o más, o que se llenaría solo: uno con `LootTable` o `ejecting_loot_table`, o con un componente `container` o `container_loot`, con o sin `minecraft:`.
+- `conflict` para un plan que dejaría más de algún objeto de lo que encuentra. Para cada tipo de objeto (su ID y sus componentes), lo que las etiquetas `entity` del plan tienen por encima de su `expect_entity`, más lo que sus pilas `set` tienen por encima de su `expect`, no puede pasar de lo que recuperan sus `items`. Un `entity` tiene las pilas de sus `Items`, `Book`, `RecordItem` e `item`, y las del `server_data.items_to_eject` de un `minecraft:vault`; un bloque sin él no cuenta, ni el `server_data` de un `expect_entity` si el `entity` no trae uno, porque el `minecraft:vault` lo conserva. Los bloques en sí no cuentan, ni aquello de lo que están hechos, como los `sherds` de una vasija decorada, ni los objetos dentro de otros objetos, como el contenido de una caja de shulker. Así que recupera también el objeto que suelta el propio contenedor roto, además de su contenido. La comprobación evita que deshacer copie objetos; no limita lo que `world_write` puede crear de otro modo.
+- `out_of_region` para un bloque fuera de la región que llama, y `wrong_phase` y `stale_handle` donde `block_set` los daría. Los objetos pueden estar en cualquier parte del mundo, y las ranuras pueden ser de cualquier jugador conectado. Un plugin sin suscripción a `"world_restore_result"`, o una llamada que no puede hacerla, también recibe `wrong_phase`.
+- `budget_exceeded` para un plan de más de 4.096 entradas o 1 MiB, o cuando ya esperan 256 restauraciones.
 
 El plan se ejecuta al empezar el siguiente tick, como mucho 16 por tick en el orden en que se hicieron, y como mucho 256 esperan entre todos los plugins, contando los que tocan en este tick y los resultados aún no entregados. Entonces el servidor compara cada entrada con el mundo:
 
-* Un bloque entra en conflicto si su chunk no está cargado del todo (`unloaded`), si su estado o su entidad de bloque no son los que el plan espera (`changed`), si tiene un `entity` y su `state` no tiene una entidad de bloque que lo reciba (`no_block_entity`), o si lo rechaza la caja de otro plugin (`guarded`).
-* Un objeto entra en conflicto si no hay ningún objeto soltado con su UUID en ese mundo (`missing`), o si su pila no es `expect` (`changed`). Un objeto que se fusionó con otro, entró en una tolva o desapareció falta.
-* Una ranura entra en conflicto si su jugador no está conectado (`offline`), o si la ranura no tiene `expect` (`changed`).
+- Un bloque entra en conflicto si su chunk no está cargado del todo (`unloaded`), si su estado o su entidad de bloque no son los que el plan espera (`changed`), si tiene un `entity` y su `state` no tiene una entidad de bloque que lo reciba (`no_block_entity`), o si lo rechaza la caja de otro plugin (`guarded`).
+- Un objeto entra en conflicto si no hay ningún objeto soltado con su UUID en ese mundo (`missing`), o si su pila no es `expect` (`changed`). Un objeto que se fusionó con otro, entró en una tolva o desapareció falta.
+- Una ranura entra en conflicto si su jugador no está conectado (`offline`), o si la ranura no tiene `expect` (`changed`).
 
 Si algo entra en conflicto, el servidor no cambia nada. Si no, recupera los objetos, fija las ranuras y después fija los bloques en orden, cada uno con su `entity`. Solo cuando todos están fijados, y si los `flags` tienen `BLOCK_UPDATE_NEIGHBORS`, se avisa a sus vecinos, en el mismo orden, para que la desaparición de un bloque no rompa otro que el plan fija, como la base de un pistón después de su cabeza. Las actualizaciones de forma siguen ocurriendo al fijar cada bloque, así que un plan que quita un bloque y lo que se apoya en él debe enumerar primero lo que se apoya. En ambos casos cada manejador de `"world_restore_result"` del plugin recibe un `record` una vez, un tick después el manejador para el que al presupuesto del plugin no le quedaba tiempo, con:
 
@@ -131,11 +243,22 @@ Si algo entra en conflicto, el servidor no cambia nada. Si no, recupera los obje
 | `trimmed` | Byte 1 cuando el registro pasaría del límite de 1 MiB de los eventos, así que falta el `found` de cada conflicto. |
 
 ```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "undo", name: "Undo", version: "0.1.0")
+pub struct Undo {
+    restored: Restored
+}
+
 @on("world_restore_result")
 pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
-    let Tag.Compound(record) = e.fields["record"] else fail AbiError { code: -1 }
-    let Tag.String(outcome) = record["outcome"] else fail AbiError { code: -1 }
-    try ctx.log(LOG_LEVEL_INFO, "restore {outcome}")
+    let Tag.Compound(record) = e.fields.find("record") else return
+    let Tag.String(outcome) = record.find("outcome") else return
+    let request: i64? = e.get("request")
+    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0}: {outcome}")
 }
 ```
 
@@ -221,15 +344,58 @@ fn list(ctx: RegionCtx) ! AbiError {
 | --- | --- | --- |
 | `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Los estados y biomas de una sección entera, como una `ChunkSection`. | `out_of_region`, `not_found`. |
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Reemplaza una sección entera, recalcula su iluminación y la envía a los clientes. Requiere `world_write`. | `out_of_region`, `not_found`. |
-| `chunk_at(world, chunk_x, chunk_z)` | El chunk en unas coordenadas de chunk, para leer su NBT. | `out_of_region`, `not_found`. |
-| `chunk_nbt_read(chunk)` | El NBT del chunk tal como lo guarda Anvil, en un búfer temporal para `scratch_read`. | `out_of_region`, `not_found`. |
-
-`player_play_sound` y `player_particles` envían solo al jugador elegido sin comprobar la distancia en el servidor. Ambas funciones de partículas solo aceptan tipos sin opciones.
+| `chunk_at(world, chunk_x, chunk_z)` | El chunk en unas coordenadas de chunk, para su NBT, sus [registros](data-and-config.md#owners-and-lifetimes) y sus tareas. | `out_of_region`, `not_found`. `budget_exceeded` cuando al servidor no le quedan handles de chunk. |
+| `chunk_nbt_read(chunk)` | El NBT del chunk tal como lo guarda Anvil, en un búfer temporal para `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` para un handle de chunk que ya no sirve. `budget_exceeded` con demasiados búferes temporales. |
 
 Las llamadas de datos de entidades de bloque y chunks requieren una llamada normal de región y un chunk completo en ella. Las escrituras se aplican si la llamada termina bien; las lecturas ven los datos confirmados. El identificador devuelto por `chunk_at` se puede conservar entre llamadas. El de un evento de chunk solo es válido durante su callback. Cada lectura comprueba que el chunk siga completamente cargado en la región de quien llama. Lee el NBT de Anvil sin comprimir con `scratch_read` y libéralo con `scratch_free`.
 
-## Reflejar y girar una selección
+## Reflejar y girar una selección {#mirror-and-rotate-a-selection}
 
-Usa `blocks_transform` para reflejar un volumen de estados de bloque y luego girarlo. Revisa el búfer resultante antes de escribirlo en el mundo. Procesa los datos de las entidades de bloque por separado.
+`blocks_transform(box, states, mirror, rotation)` toma los bytes que dio `blocks_read` para una caja, los refleja, luego los gira y devuelve bytes para `blocks_write`. Las escaleras, las puertas y similares giran con la caja, como en las estructuras de vanilla. No cambia ningún bloque. Las entidades de bloque y las entidades no están en los bytes, así que un cofre sale vacío.
+
+- `mirror` es `BLOCK_MIRROR_NONE`, `BLOCK_MIRROR_LEFT_RIGHT` o `BLOCK_MIRROR_FRONT_BACK`, y `rotation` es `BLOCK_ROTATION_NONE`, `BLOCK_ROTATION_CLOCKWISE_90`, `BLOCK_ROTATION_CLOCKWISE_180` o `BLOCK_ROTATION_COUNTERCLOCKWISE_90`.
+- Solo cuenta el tamaño de `box`, de 4.096 bloques como mucho. Un cuarto de vuelta intercambia sus tamaños en X y Z, así que la caja que escribas también debe tenerlos intercambiados.
+- Falla con `bad_argument` para una caja, un número de bytes, un estado, un reflejo o un giro que no es correcto, y con `wrong_phase` fuera de una región.
+
+`/turned` copia los bloques de alrededor del jugador, 5 por 5 por 5, a un sitio 8 bloques al este, girados un cuarto de vuelta:
+
+```calx
+import calcite.{BLOCK_MIRROR_NONE, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockBox, RegionCtx, World}
+import calcite.attrs.{Access, command, permission, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "turner", name: "Turner", version: "0.1.0")
+pub struct Turner {
+    use_turned: UseTurned
+    turned: Turned
+}
+
+@permission("turner.use", default: Access.Op, level: 2)
+pub struct UseTurned {}
+
+@command("turned", requires: "turner.use")
+pub fn turned(ctx: RegionCtx, src: Source) -> Text ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let at = try ctx.player_location(player)
+    let world = World { raw: at.world }
+    let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()))
+    let from = BlockBox { min_x: x - 2, min_y: y, min_z: z - 2, max_x: x + 2, max_y: y + 4, max_z: z + 2 }
+    let to = BlockBox { min_x: x + 6, min_y: y, min_z: z - 2, max_x: x + 10, max_y: y + 4, max_z: z + 2 }
+    let states = try ctx.blocks_transform(from, try ctx.blocks_read(world, from), BLOCK_MIRROR_NONE, BLOCK_ROTATION_CLOCKWISE_90)
+    try ctx.blocks_write(world, to, states, BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS)
+    return Text.plain("Copied.")
+}
+```
+
+## Sonidos y partículas {#sounds-and-particles}
+
+| Llamada | Hace | Falla con |
+| --- | --- | --- |
+| `world_play_sound(world, sound, at, volume, pitch)` | Reproduce un evento de sonido para los jugadores que están dentro del alcance que le da vanilla. El volumen y el tono normales son 1. | `bad_argument` para un volumen o un tono negativo o no finito, o una posición fuera del mundo. `bad_handle` para algo que no es un evento de sonido. `out_of_region`. |
+| `world_particles(world, particle, at, spread, count, speed)` | Muestra partículas a los jugadores que están a 32 bloques o menos. | `bad_argument` para una cantidad o una velocidad negativa, o una posición fuera del mundo. `bad_handle` para algo que no es un tipo de partícula. `out_of_region`. `unsupported` para una partícula que necesita opciones. |
+
+`player_play_sound(player, sound, at, volume, pitch)` y `player_particles(player, particle, at, spread, count, speed)` envían a un solo jugador, por lejos que esté el punto, y fallan igual. La posición está en el mundo del jugador.
+
+Las partículas que necesitan opciones, que ninguna de estas llamadas puede dar, son `block`, `block_marker`, `falling_dust`, `dust_pillar`, `block_crumble`, `dust`, `dust_color_transition`, `effect`, `instant_effect`, `entity_effect`, `tinted_leaves`, `flash`, `item`, `vibration`, `trail`, `shriek`, `sculk_charge`, `dragon_breath`, `current_down`, `bubble_column_up` y las cuatro `geyser`.
 
 Referencia (en inglés): [mundo](../../../../../docs/plugins/api/world.md), [bloque](../../../../../docs/plugins/api/block.md).

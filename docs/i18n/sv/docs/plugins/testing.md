@@ -19,7 +19,6 @@ För ett uppspelningstest, starta värden med `PluginHost.before_packs_with_inpu
 
 Kör klockans uppspelningstest från roten av den utcheckade Calcite. Körprogrammet bygger native- och WASM-fixturerna separat och använder en barnprocess per körmiljö, så att Windows kan släppa det native biblioteket före städningen.
 
-
 Hämta först den låsta vanilla-serverns jar.
 
 ```sh

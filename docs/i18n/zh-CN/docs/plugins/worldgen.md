@@ -32,19 +32,19 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 }
 ```
 
-声明方式与[提供者](providers.md)中相同：需要 `providers` 能力和 `replace: true`，目标是维度 ID（如 `minecraft:overworld`），或表示所有维度的 `*`。优先级最高者赢得某个维度，管理员可以在 `plugins/overrides.toml` 中指定。
+声明方式与[提供者](providers.md)中相同：需要 `providers` 能力，目标是维度 ID（如 `minecraft:overworld`），或表示所有维度的 `*`。除非声明用于包装某些阶段，否则还需要 `replace: true`。优先级最高者赢得某个维度，管理员可以在 `plugins/overrides.toml` 中指定。不带 `stages:` 时，声明只覆盖负责填充方块状态的 `terrain` 阶段，且不能包装。
+
+`stages:` 用掩码选择声明覆盖的内容：每个 [`WorldgenStage`](../../../../../docs/plugins/api/types.md#worldgenstage) 为 `1 << stage`，出生点为 128，结构查找为 256。`stages: 36` 覆盖 `terrain` 和 `features`。省略 `replace: true` 即可包装区块阶段。使用 `stages:` 时，`@override` 用 `worldgen_claim` 而不是 `provider_claim` 注册。掩码为空、含有未知位，或目标既不是 `*` 也不是命名空间 ID 时，`worldgen_claim` 返回 `bad_argument`；插件已为该目标声明其中某个阶段时返回 `conflict`；加载之后调用返回 `wrong_phase`。
 
 ## 何时运行 {#when-it-runs}
 
-原生提供者必须使用 SDK 的工作线程表从源码构建，并列在 `trusted-source-plugins` 而非 `trusted-plugins` 中。启用 Wasmtime 和地形生成时，也可以运行 WASM 提供者。录制会保存已提交的地形结果；回放读取这些结果，不调用提供者。
+原生提供者必须由服务器从源码构建，需要设置 `compile-source-plugins=true`，并将 ID 列在 `trusted-source-plugins` 而非 `trusted-plugins` 中。预编译的原生库不能生成地形。WASM 提供者不需要这两项设置。录制会保存已提交的地形结果；回放读取这些结果，不调用提供者。
 
 没有该功能时，`provider_claim` 以 `unsupported` 失败，插件无法加载。无论有没有该功能，`@override` 都会在插件加载时声明，因此可选的提供者需要自己注册。一种做法是把提供者放进单独的插件。另一种做法保留一个插件：手写一个 `Part`，让它的 `part_target` 只在 `has_feature(FEATURE_WORLDGEN)` 为真时调用生成的提供者的 `part_target`，并把 `part_call` 转发给它。
 
-旧式维度声明只替换原版负责填充方块状态的 `terrain` 阶段。
-
 `initial_mobs` 包装器可以保留或抑制原版生物生成，并用 `worldgen_add_entity` 添加实体，但不能查看或改写原版生成的生物。原版仍在光照计算完成后生成生物，提供者添加的实体使用常规 ID 和种子。回放使用已录制的生成决定和实体。
 
-显式注册函数 `worldgen_claim` 使用阶段位掩码。地表规则和雕刻在掩码中合为一个阶段 `surface_and_carvers`。原版交错执行这两项操作，因此不能分别声明。仅转发给原版的包装器必须生成与原版完全相同的区块。
+在阶段掩码中，地表规则和雕刻合为一个阶段 `surface_and_carvers`。原版交错执行这两项操作，因此不能分别声明。仅转发给原版的包装器必须生成与原版完全相同的区块。
 
 目前，出生点选择和结构查找仅支持替换。包装掩码包含任一操作时会返回 `bad_argument`。
 
@@ -54,15 +54,15 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 ## 工作线程缓存 {#worker-cache}
 
-加载时用 `provider_claim_ops(claim, 9)` 启用 `init` (3)，或用掩码 `25` 同时启用 `init` 和 `shutdown` (4)。这仅适用于区块声明。`init` 接收原始种子、最低 Y、高度和世界 ID。通过 `invocation_output` 返回最多 64 KiB。区块阶段从 `invocation_input` 的操作 ID 后读取这些字节。宿主为每个声明和工作线程副本保留不可变缓存。
+加载时用 `provider_claim_ops(claim, 9)` 启用 `init` (3)，或用掩码 `25` 同时启用 `init` 和 `shutdown` (4)。这仅适用于区块声明，出生点和结构查找不变。`init` 接收原始种子、最低 Y、高度和世界 ID。通过 `invocation_output` 返回最多 64 KiB。区块阶段从 `invocation_input` 的操作 ID 后读取这些字节。宿主为每个声明和工作线程副本保留不可变缓存。
 
 相同输入应生成相同字节。不要把状态保存在原生全局变量或 WASM 内存中。钩子没有区块、阶段随机数流或服务器时钟。空闲后缓存可能重建。副本正常退出时，`shutdown` 接收缓存字节。回放读取录制的地形，不运行钩子。
 
 ## 调用 {#calls}
 
-只有 `WorldgenCtx` 有这些调用。从其他作用域通过 ABI 调用时，它们以 `wrong_scope` 失败。在不是区块阶段的世界生成调用中，例如宿主日后调用的 `spawn_position` 操作或区块存储操作，区块阶段调用以 `wrong_phase` 失败。
+只有 `WorldgenCtx` 有这些调用。从其他作用域通过 ABI 调用时，它们以 `wrong_scope` 失败。在不是区块阶段的世界生成调用中，例如 `spawn_position` 操作，区块阶段调用以 `wrong_phase` 失败。
 
-| 调用 | 返回 | 失败情况 |
+| 调用 | 返回 | 规则和错误 |
 | --- | --- | --- |
 | `worldgen_stage()` | 一个 `StageInfo`：世界的句柄、维度类型、`chunk_x`、`chunk_z`、世界的 `min_y` 和 `height`，以及 `stage`。 | |
 | `worldgen_seed()` | 一个 `u64` 种子，由世界种子、插件 ID、区块和阶段生成，每次生成该区块时都相同。 | |

@@ -11,7 +11,7 @@ Prenumerera en gång per händelse och prioritet med `event_subscribe`. För `Ca
 
 Hanteraren läser fälten med `invocation_input`, en NBT-compound med fältnamn som nycklar, ändrar ändringsbara fält med `event_set_field`, och avbryter en händelse som kan avbrytas med `event_cancel`. Ett avbrott stoppar inte utskicket. Senare hanterare kan ångra det fram till `observe`, som är skrivskyddad.
 
-Fälttyper motsvarar NBT-taggar: heltal, flyttal och bools motsvarar sina taggar (en bool som en byte), handtag motsvarar longs, `str` en sträng, `text` en textkomponent, `item` en compound för en föremålsstapel, `nbt` en compound, `block_pos` en int-array med 3, `vec3` en lista med 3 doubles, och `list:` en lista. Ett valfritt fält utelämnas när det saknar värde.
+Fälttyper motsvarar NBT-taggar: heltal, flyttal och bools motsvarar sina taggar (en bool som en byte), handtag motsvarar longs, `str` en sträng, `text` en textkomponent, `item` en compound för en föremålsstack, `nbt` en compound, `block_pos` en int-array med 3, `vec3` en lista med 3 doubles, och `list:` en lista. Ett valfritt fält utelämnas när det saknar värde.
 
 ## status_ping
 
@@ -144,7 +144,7 @@ En spelare kom fram till en annan värld.
 
 ## player_respawn
 
-En spelare återupplivas.
+En spelare återuppstår.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -153,8 +153,8 @@ En spelare återupplivas.
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
-| `world` | [`handle:world`](README.md#handles) | ja | Världen spelaren återupplivas i. |
-| `at` | `vec3` | ja | Var spelaren återupplivas. |
+| `world` | [`handle:world`](README.md#handles) | ja | Världen spelaren återuppstår i. |
+| `at` | `vec3` | ja | Var spelaren återuppstår. |
 
 ## player_chat
 
@@ -173,7 +173,7 @@ En spelare skickade ett signerat chattmeddelande. Det kan avbrytas eller maskera
 
 ## command_preprocess
 
-Ett kommando ska just köras, från en spelare i spelarens region eller från konsolen vid barriären.
+Ett kommando ska just köras, från en spelare i spelarens region eller från konsolen vid barriären. Att ändra konsolens `command` kräver `console`, och returnerar `missing_capability` utan den.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -216,7 +216,7 @@ En spelare använde ett föremål på en entitet, eller klickade på den med tom
 
 ## block_break
 
-En spelare bröt ett block. Att avbryta återställer det. Ett brytande kan inte avbrytas när de framstegsbelöningar det utlöser kör något som servern inte kan ta tillbaka, som ett pluginkommando eller en ändring av en annan spelare eller entitet: då är blocket redan borta och belöningsfunktionen har körts, så `event_cancel` returnerar `denied`. Dess `drops` och `xp` kan fortfarande ändras, utom en sort som delvis redan har spawnat, som en kistas innehåll eller en ugns XP: `event_set_field` returnerar `denied` för den.
+En spelare bröt ett block. Att avbryta behåller blocket. Ett brytande som uppdaterar ett block som en plugin gör anspråk på med `block_rules` kan inte avbrytas. Ett brytande kan inte heller avbrytas när de framstegsbelöningar det utlöser kör något som servern inte kan ta tillbaka, som ett pluginkommando eller en ändring av en annan spelare eller entitet: då är blocket redan borta och belöningsfunktionen har körts, så `event_cancel` returnerar `denied`. Dess `drops` och `xp` kan fortfarande ändras, utom en sort som delvis redan har spawnat, som en kistas innehåll eller en ugns XP: `event_set_field` returnerar `denied` för den.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -233,7 +233,7 @@ En spelare bröt ett block. Att avbryta återställer det. Ett brytande kan inte
 
 ## block_place
 
-En spelare placerade ett block. Att avbryta tar bort det och ger tillbaka föremålet.
+En spelare håller på att placera ett block. Händelsen utlöses innan servern skriver blocket eller använder föremålet, så att avbryta lämnar världen och den hållna stacken oförändrade.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -248,7 +248,7 @@ En spelare placerade ett block. Att avbryta tar bort det och ger tillbaka förem
 
 ## item_drop
 
-En spelare släppte ett föremål. Att avbryta behåller det i spelarens inventarium.
+En spelare håller på att släppa ett föremål. Att avbryta behåller det där det var. När en spelare i kreativt läge släpper något skapas ett nytt föremål, så att avbryta det lägger inte till något i spelarens inventarium.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -257,7 +257,7 @@ En spelare släppte ett föremål. Att avbryta behåller det i spelarens inventa
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
-| `item` | `item` | ja | Stapeln som släpptes. |
+| `item` | `item` | ja | Stacken som släpptes. |
 
 ## item_pickup
 
@@ -271,7 +271,7 @@ En spelare ska just plocka upp en föremålsentitet.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Föremålsentiteten. |
-| `item` | `item` | nej | Dess stapel. |
+| `item` | `item` | nej | Dess stack. |
 
 ## item_consumed
 
@@ -284,7 +284,7 @@ En spelare har ätit eller druckit upp ett föremål. Att avbryta behåller för
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
-| `item` | `item` | nej | Stapeln. |
+| `item` | `item` | nej | Stacken. |
 
 ## inventory_click
 
@@ -301,7 +301,7 @@ En spelare klickade i en öppen behållare eller sitt inventarium, även i en vi
 | `slot` | `i32` | nej | Platsen, eller -999 för utanför fönstret. |
 | `button` | `i32` | nej | Musknappen eller snabbfältstangenten. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
-| `carried` | `item` | nej | Stapeln på muspekaren, utelämnad om den är tom. Valfritt. |
+| `carried` | `item` | nej | Stacken på markören, utelämnad om den är tom. Valfritt. |
 
 ## container_open
 
@@ -351,7 +351,7 @@ En spelare tar ett tillverkningsresultat.
 
 ## entity_spawn
 
-En entitet ska just spawna. Att avbryta stoppar den.
+En entitet ska just spawna. Att avbryta stoppar den. Servern utlöser inte den här händelsen ännu.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ En entitet ska just spawna. Att avbryta stoppar den.
 
 ## entity_remove
 
-En entitet togs bort: dödad, kasserad eller despawnad.
+En entitet togs bort: dödad, kasserad eller despawnad. Servern utlöser inte den här händelsen ännu.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -377,7 +377,7 @@ En entitet togs bort: dödad, kasserad eller despawnad.
 
 ## entity_damage
 
-En entitet ska just ta skada.
+En entitet ska just ta skada. Servern utlöser inte den här händelsen ännu.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -403,16 +403,16 @@ En mobb dog.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `killer` | [`handle:player`](README.md#handles) | nej | Spelaren som skadade den under de senaste 100 tickarna, om någon. Valfritt. |
-| `weapon` | `item` | nej | Mördarens vapen vid dödsögonblicket, som en ögonblicksbild. Valfritt. |
+| `weapon` | `item` | nej | Dödarens vapen vid dödsögonblicket, som en ögonblicksbild. Valfritt. |
 | `drops` | `list:item` | ja | Vad den släpper. |
 | `xp` | `i32` | ja | Erfarenheten den släpper. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen som dödade offret, när den är känd. Valfritt. |
-| `attacker` | [`handle:player`](README.md#handles) | nej | Ansluten spelare som orsakade den dödliga skadan, om känd. Vem som får dråpet kan skilja sig. Valfritt. |
+| `attacker` | [`handle:player`](README.md#handles) | nej | Ansluten spelare som orsakade den dödliga skadan, om känd. Vem som tillskrivs dödandet kan skilja sig. Valfritt. |
 | `direct` | `bool` | nej | Om entiteten som orsakade skadan delade ut den själv, när båda entiteterna är kända. Valfritt. |
 
 ## entity_heal
 
-En levande entitet ska just läka.
+En levande entitet ska just läka. Servern utlöser inte den här händelsen ännu.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -451,7 +451,7 @@ Innan en effekt från en brygd eller ett förbrukningsföremål når ett mål. A
 
 ## projectile_hit
 
-En projektil träffade en entitet eller ett block. Att avbryta låter den passera.
+En projektil träffade en entitet eller ett block. Att avbryta låter den passera. Servern utlöser inte den här händelsen ännu.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -465,7 +465,7 @@ En projektil träffade en entitet eller ett block. Att avbryta låter den passer
 
 ## explosion
 
-En explosion ska just bryta block och skada entiteter.
+En explosion ska just bryta block och skada entiteter. Servern utlöser inte den här händelsen ännu.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -484,7 +484,7 @@ En explosion ska just bryta block och skada entiteter.
 
 ## entity_target
 
-En mobb väljer ett nytt mål.
+En mobb väljer ett nytt mål. Servern utlöser inte den här händelsen ännu.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -497,7 +497,7 @@ En mobb väljer ett nytt mål.
 
 ## portal_use
 
-En entitet ska just gå genom en portal.
+En entitet ska just gå genom en portal. Servern utlöser inte den här händelsen ännu.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -553,7 +553,7 @@ Ett block ska just reagera på en grannes ändring. Att avbryta hoppar över upp
 
 ## redstone_change
 
-En redstonekomponents ström ändras.
+Strömmen i redstonestoft ändras. Andra komponenter utlöser inte den här händelsen. Ett ändrat `new_power` begränsas till intervallet 0 till 15.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -599,7 +599,7 @@ En världs väder ändras.
 
 ## tick_start
 
-En tick börjar, i varje region och i den globala fasen.
+En tick börjar. En regionhanterare kan prenumerera, men servern utlöser den bara i den globala fasen i dag.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -623,7 +623,7 @@ En ticks världsfas är klar, i varje region och i den globala fasen.
 
 ## datapack_reload
 
-Datapaketen lästes in igen med `/reload`. Uppslagna taggar kan ha ändrats.
+Datapaketen lästes in igen, med `/reload` eller genom att ändra vilka paket som är valda. Uppslagna taggar kan ha ändrats.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -651,7 +651,7 @@ Servern stoppas, innan den sparar.
 
 ## autosave
 
-Ett automatiskt sparande börjar. Plugindata sparas med det.
+En autosparning börjar. Plugindata sparas med den.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -659,7 +659,7 @@ Ett automatiskt sparande börjar. Plugindata sparas med det.
 
 ## plugin_enabled
 
-En annan plugin har lästs in färdigt.
+En annan plugin har laddats färdigt.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -776,7 +776,7 @@ En spelare attackerade eller använde en spawnad falsk entitet. Bara pluginen so
 
 ## player_death
 
-En spelare dog, efter att föremål med Försvinnandets förbannelse är borta och innan något släpps. Med `keepInventory` på (eller för en åskådare) är `drops` tom och `xp` 0. Separata loottabeller finns inte i `drops`.
+En spelare dog, efter att föremål med Curse of Vanishing är borta och innan något släpps. Med `keepInventory` på (eller för en åskådare) är `drops` tom och `xp` 0. Separata loot-tabeller finns inte i `drops`.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -789,9 +789,9 @@ En spelare dog, efter att föremål med Försvinnandets förbannelse är borta o
 | `drops` | `list:item` | ja | Staplarna från inventariet och utrustningen som spelaren släpper, i platsordning. |
 | `xp` | `i32` | ja | Erfarenheten spelaren släpper. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen som dödade offret, när den är känd. Valfritt. |
-| `attacker` | [`handle:player`](README.md#handles) | nej | Ansluten spelare som orsakade den dödliga skadan, om känd. Vem som får dråpet kan skilja sig. Valfritt. |
+| `attacker` | [`handle:player`](README.md#handles) | nej | Ansluten spelare som orsakade den dödliga skadan, om känd. Vem som tillskrivs dödandet kan skilja sig. Valfritt. |
 | `direct` | `bool` | nej | Om entiteten som orsakade skadan delade ut den själv, när båda entiteterna är kända. Valfritt. |
-| `killer` | [`handle:player`](README.md#handles) | nej | Ansluten spelare som får dråpet tillgodoräknat, om det finns någon. Valfritt. |
+| `killer` | [`handle:player`](README.md#handles) | nej | Ansluten spelare som får dödandet tillgodoräknat, om det finns någon. Valfritt. |
 | `weapon` | `item` | nej | Den tillgodoräknade spelarens vapen vid dödsfallet, som en ögonblicksbild. Valfritt. |
 
 ## player_swing
@@ -806,7 +806,7 @@ En klient begärde ett svep, innan servern hanterar det. Paketet anger ingen han
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Huvudhanden. |
-| `item` | `item` | nej | Stapeln i huvudhanden, utelämnad när den är tom. Valfritt. |
+| `item` | `item` | nej | Stacken i huvudhanden, utelämnad när den är tom. Valfritt. |
 | `sneaking` | `bool` | nej | Om servern ser spelaren smyga. |
 
 ## player_slot_change
@@ -906,7 +906,7 @@ Resultatet av `try_break_as_player`, levererat bara till den plugin som begärde
 | --- | --- | --- | --- |
 | `request` | `i64` | nej | Förfrågans nummer. |
 | `origin` | `i64` | nej | Den ursprungliga direkta brytningens åtgärdsnummer. |
-| `op` | `i64` | nej | Det försökta brytandets åtgärdsnummer, eller noll om det avvisades före brytningskontrollen. |
+| `op` | `i64` | nej | Det försökta brytandets åtgärdsnummer, eller noll om det avvisades före brytkontrollen. |
 | `pos` | `block_pos` | nej | Det begärda blocket. |
 | `reason` | `str` | nej | `mined` vid framgång. Annars `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` eller `not_harvestable`. |
 | `check_failed` | `bool` | nej | Sant bara om en obligatorisk brytkontroll misslyckades eller inte kunde köras. Orsaken förblir `denied`. Ett veto ensamt sätter inte det här fältet. Valfritt. |
@@ -930,7 +930,7 @@ Ett skrivskyddat besked till ägaren av en meny som följs. De vanliga hanterarn
 | `slot` | `i32` | nej | Platsen, eller -999 för utanför fönstret. Valfritt. |
 | `button` | `i32` | nej | Musknappen eller snabbfältstangenten. Valfritt. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. Valfritt. |
-| `carried` | `item` | nej | Stapeln på muspekaren, utelämnad om den är tom. Valfritt. |
+| `carried` | `item` | nej | Stacken på markören, utelämnad om den är tom. Valfritt. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nej | En skrivskyddad ögonblicksbild i menyns platsordning, giltig bara under det här återanropet. Valfritt. |
 
 ## block_break_check
@@ -961,7 +961,7 @@ Efter att en spelare tagit bort ett block. Kräver `action_audit`. Posten beskri
 
 ## item_pickup_committed
 
-Efter att ett släppt föremål ändrat en spelares inventarium, även vid en delvis upplockning. Kräver `action_audit`. Ett matchande föremåls-UUID ensamt bevisar inte att en stapel aldrig slogs ihop.
+Efter att ett släppt föremål ändrat en spelares inventarium, även vid en delvis upplockning. Kräver `action_audit`. Ett matchande föremåls-UUID ensamt bevisar inte att en stack aldrig slogs ihop.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

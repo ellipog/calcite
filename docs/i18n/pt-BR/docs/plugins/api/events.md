@@ -173,7 +173,7 @@ Um jogador enviou uma mensagem de chat assinada. É possível cancelá-la ou ocu
 
 ## command_preprocess
 
-Um comando está prestes a ser executado: o de um jogador em sua região, ou o do console na barreira de sincronização.
+Um comando está prestes a ser executado: o de um jogador em sua região, ou o do console na barreira de sincronização. Alterar o `command` do console exige `console` e, sem ela, retorna `missing_capability`.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -216,7 +216,7 @@ Um jogador usou um item em uma entidade ou clicou nela com a mão vazia.
 
 ## block_break
 
-Um jogador quebrou um bloco. Cancelar o restaura. Não é possível cancelar se as recompensas de progresso acionadas fizerem algo que o servidor não pode desfazer, como executar um comando de plugin ou alterar outro jogador ou outra entidade. Nesse ponto o bloco já sumiu, a função de recompensa já rodou e `event_cancel` retorna `denied`. Ainda é possível mudar `drops` e `xp`, exceto se algo daquele tipo já tiver aparecido, como o conteúdo de um baú ou a experiência de uma fornalha: `event_set_field` retorna `denied` nesse caso.
+Um jogador quebrou um bloco. Cancelar mantém o bloco. Não é possível cancelar uma quebra que atualiza um bloco que um plugin reivindica com `block_rules`. Também não é possível se as recompensas de progresso acionadas fizerem algo que o servidor não pode desfazer, como executar um comando de plugin ou alterar outro jogador ou outra entidade. Nesse ponto o bloco já sumiu, a função de recompensa já rodou e `event_cancel` retorna `denied`. Ainda é possível mudar `drops` e `xp`, exceto se algo daquele tipo já tiver aparecido, como o conteúdo de um baú ou a experiência de uma fornalha: `event_set_field` retorna `denied` nesse caso.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -233,7 +233,7 @@ Um jogador quebrou um bloco. Cancelar o restaura. Não é possível cancelar se 
 
 ## block_place
 
-Um jogador colocou um bloco. Cancelar remove o bloco e devolve o item.
+Um jogador está colocando um bloco. Dispara antes de o servidor gravar o bloco ou usar o item, então cancelar deixa o mundo e a pilha na mão como estavam.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -248,7 +248,7 @@ Um jogador colocou um bloco. Cancelar remove o bloco e devolve o item.
 
 ## item_drop
 
-Um jogador largou um item. Cancelar mantém o item no inventário.
+Um jogador está largando um item. Cancelar mantém o item onde estava. O que um jogador no modo criativo larga é um item novo, então cancelar isso não adiciona nada ao inventário.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -351,7 +351,7 @@ Um jogador está retirando o resultado de uma fabricação.
 
 ## entity_spawn
 
-Uma entidade está prestes a surgir. Cancelar impede que ela apareça.
+Uma entidade está prestes a surgir. Cancelar impede que ela apareça. O servidor ainda não dispara este evento.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ Uma entidade está prestes a surgir. Cancelar impede que ela apareça.
 
 ## entity_remove
 
-Uma entidade foi removida por morte, descarte ou desaparecimento.
+Uma entidade foi removida por morte, descarte ou desaparecimento. O servidor ainda não dispara este evento.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -377,7 +377,7 @@ Uma entidade foi removida por morte, descarte ou desaparecimento.
 
 ## entity_damage
 
-Uma entidade está prestes a sofrer dano.
+Uma entidade está prestes a sofrer dano. O servidor ainda não dispara este evento.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -412,7 +412,7 @@ Uma criatura morreu.
 
 ## entity_heal
 
-Uma entidade viva está prestes a recuperar vida.
+Uma entidade viva está prestes a recuperar vida. O servidor ainda não dispara este evento.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -451,7 +451,7 @@ Antes de aplicar um efeito de poção ou consumível a um alvo. Cancelar ignora 
 
 ## projectile_hit
 
-Um projétil atingiu uma entidade ou um bloco. Cancelar deixa o projétil passar.
+Um projétil atingiu uma entidade ou um bloco. Cancelar deixa o projétil passar. O servidor ainda não dispara este evento.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -465,7 +465,7 @@ Um projétil atingiu uma entidade ou um bloco. Cancelar deixa o projétil passar
 
 ## explosion
 
-Uma explosão está prestes a quebrar blocos e ferir entidades.
+Uma explosão está prestes a quebrar blocos e ferir entidades. O servidor ainda não dispara este evento.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -484,7 +484,7 @@ Uma explosão está prestes a quebrar blocos e ferir entidades.
 
 ## entity_target
 
-Uma criatura está escolhendo um novo alvo.
+Uma criatura está escolhendo um novo alvo. O servidor ainda não dispara este evento.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -497,7 +497,7 @@ Uma criatura está escolhendo um novo alvo.
 
 ## portal_use
 
-Uma entidade vai atravessar um portal.
+Uma entidade vai atravessar um portal. O servidor ainda não dispara este evento.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -553,7 +553,7 @@ Um bloco vai reagir à mudança de um vizinho. Cancelar pula a atualização.
 
 ## redstone_change
 
-A potência de um componente de redstone está mudando.
+A potência do pó de redstone está mudando. Outros componentes não disparam este evento. Um `new_power` alterado é limitado ao intervalo de 0 a 15.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -599,7 +599,7 @@ O clima de um mundo está mudando.
 
 ## tick_start
 
-Um tick está começando, em cada região e na fase global.
+Um tick está começando. Um manipulador de região pode se inscrever, mas hoje o servidor só o dispara na fase global.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -623,7 +623,7 @@ A fase de processamento do mundo de um tick terminou, em cada região e na fase 
 
 ## datapack_reload
 
-Os pacotes de dados foram recarregados com `/reload`. As tags resolvidas podem ter mudado.
+Os pacotes de dados foram recarregados, com `/reload` ou pela mudança de quais pacotes estão selecionados. As tags resolvidas podem ter mudado.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

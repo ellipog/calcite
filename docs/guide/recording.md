@@ -17,7 +17,7 @@ record-inputs=true
 
 Each start then writes a new input log in `recordings/`, named for the day: `2026-10-28-1.inputs`, then `-2` and on. It holds what the network handed the server and when, each tick, the clock, the random bytes it drew, Mojang's answers, each line typed into the console, and what the server read of the world's files, in the order the server asked for them, with a hash of each packet it sent and each line it logged.
 
-With plugins loaded, it also holds what the clock decided of their calls on the tick: which ran out of time, which were skipped because their plugin had used up its time for the tick, and when each fault came. A replay goes by these, not by its own clock, so it stops, skips and disables plugins at the same calls on a faster or slower machine. What the clock decides while a plugin loads isn't recorded yet.
+With plugins loaded, it also holds what the clock decided of their calls, on the tick and as they load and unload: which ran out of time, which were skipped because their plugin had used up its time for the tick, and when each fault came. A replay goes by these, not by its own clock, so it stops, skips and disables plugins at the same calls on a faster or slower machine. Plugins can't be reloaded live while the server records.
 
 A thread of its own writes the log after each turn of the loop, so the tick never waits for the disk. Recording costs about a microsecond for each 7 KB chunk sent, to hash it; with it off, it costs nothing.
 

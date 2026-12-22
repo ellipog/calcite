@@ -27,13 +27,15 @@ Start et opptak i chatten eller i konsollen:
 /profile stop --local
 ```
 
+Du kan gi `start` en lengde, for eksempel `30s` eller `2m`, og da stopper opptaket av seg selv når tiden er ute. `start` tar også `--share` eller `--local`, som `stop` kan overstyre. Uten lengde går opptaket til du kjører `/profile stop`. `/profile stop --private` laster opp uten å dele, uansett hva du valgte med `start`.
+
 Mens profileringen kjører, måler Calcite alle fasene i en tick per dimensjon (tiden mellom tick, planlagte oppgaver, datapack-funksjoner, tick for blokker og væsker, delfaser i chunkbehandlingen, blokkhendelser, entiteter, blokkentiteter, nettverk og lagring). Calcite måler også hver type entitet og blokkentitet som oppdateres, hvilke chunker som krever mest tid, datapack-funksjoner, tiden hver plugin bruker per behandler og tiden hver del av anti-xray bruker.
 
 Når du stopper den:
 
 - Hele rapporten blir lagret lokalt i `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
 - Med mindre du bruker `--local` eller har satt `profile-upload=false` i `calcite.properties`, laster Calcite opp en gzip-komprimert kopi i bakgrunnen (uten at det noen gang holder igjen en tick) til `profile-url` (standard er `https://calcitemc.com`), og skriver ut en lenke du kan klikke på.
-- Som standard er profileringer som lastes opp, **midlertidige**. Alle som har den tilfeldige URL-en, kan lese den mens lenken er åpen (opptil 2 timer). Den første nettleserfanen som åpner den, eier økten og sletter den 15 sekunder etter at fanen lukkes. Klikk **Share for 24h** i visningen (eller kjør `/profile stop --share`) for å lage en lenke som alle kan lese, og som varer i 24 timer.
+- Som standard er profileringer som lastes opp, **midlertidige**. Alle som har den tilfeldige URL-en, kan lese den mens lenken er åpen (opptil 2 timer). Den første nettleserfanen som åpner den, eier økten og sletter den 15 sekunder etter at fanen lukkes. En lenke som ingen åpner, slettes etter 15 minutter. Klikk **Del i 24 timer** i visningen (eller kjør `/profile stop --share`) for å lage en lenke som alle kan lese, og som varer i 24 timer.
 - Profileringene inneholder aldri spillernavn, UUID-er eller IP-adresser. De inneholder koordinatene til travle chunker, ID-er for dimensjoner og datapack-funksjoner, OS, antall CPU-kjerner og mengde RAM, og hvilken commit serveren er bygd fra.
 
 Andre underkommandoer til `/profile`:
@@ -93,7 +95,7 @@ Den deterministiske avspillingsmodusen i Calcite kan kjøre med den innebygde pr
 ./calcite --replay recordings/2026-12-10-1.inputs --profile before.calcite-profile.json
 ```
 
-Slipp `before.calcite-profile.json` på `calcitemc.com/profile`, og klikk **Compare file** med `after.calcite-profile.json` for å se nøyaktig hvor mye hver fase og hver entitet har endret seg med helt like inndata.
+Slipp `before.calcite-profile.json` på `calcitemc.com/profile`, klikk **Sammenlign med fil** og velg `after.calcite-profile.json` for å se nøyaktig hvor mye hver fase og hver entitet har endret seg med helt like inndata.
 
 ## Varsler om overbelastning {#overload-warnings}
 

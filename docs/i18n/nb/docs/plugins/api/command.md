@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `spec` | `bytes` | En NBT-compound med den bokstavelige stien, argumentene med tilhørende Brigadier-parsere, tillatelsesnoden og om konsollen kan kjøre kommandoen. |
+| `spec` | `bytes` | En NBT-compound med `path` (de faste ordene), `args` (argumentene med tilhørende Brigadier-parsere), `optional_from` (indeksen til det første valgfrie argumentet), `permission` (noden) og `scope` (`region` for spillere, eller `global` hvis konsollen også skal kunne kjøre kommandoen). |
 
 Resultat: [`handle:command`](README.md#handles). Kommandoen.
 

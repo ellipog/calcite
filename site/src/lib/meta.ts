@@ -14,9 +14,6 @@ export function snippet(text: string, n = 160) {
 	return `${(space > n * 0.5 ? cut.slice(0, space) : cut).replace(/[,;:，；：]$/, '')}…`;
 }
 
-/** What follows each page's title: the name, and what it is, which is what people search for. */
-export const SUFFIX = ' · calcite Minecraft server';
-
 /** A public page's metadata: its localized title and description, canonical URL, hreflang alternates
  *  for all locales, and OpenGraph/Twitter tags. */
 export function meta({

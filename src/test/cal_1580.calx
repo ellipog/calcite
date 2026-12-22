@@ -1,9 +1,11 @@
 module test.cal_1580
 
+import auth.profile.{GameProfile}
 import java.uuid.{Uuid}
 import nbt.tag.{Accounter, Tag}
 import nbt.snbt.{parse as snbt}
-import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerCommand, ServerboundPlayerLoaded, ServerboundSetCarriedItem, ServerboundUseItem}
+import protocol.ids.{DATA_VERSION}
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAction, ServerboundPlayerCommand, ServerboundPlayerLoaded, ServerboundSetCarriedItem, ServerboundUseItem}
 import protocol.state.{State}
 import random.legacy.{LegacyRandom}
 import random.taped.{RecordedRandom, TapedRandom}
@@ -22,7 +24,7 @@ import std.net.{Net}
 import std.pool.{set_workers, workers}
 import std.path.{file_name, parent_dir}
 import std.time.{Instant}
-import storage.level.{DataPacks, LevelData}
+import storage.level.{DataPacks, LevelData, Spawn}
 import storage.players.{PlayerFiles}
 import storage.regions.{RegionStorage}
 import storage.world.{WorldFolder, read_compressed}
@@ -34,6 +36,7 @@ import world.body.{BodyFacts, EntitySound, HOSTILE_SOURCE}
 import world.brain.{Told}
 import world.chunk.{BlockStates}
 import world.collision.{Aabb, CollisionBlocks}
+import world.digging.{RELEASE_USE_ITEM}
 import world.display.{MARKER, Prop}
 import world.entities.{AreaPlayer, Entities, EntityMail, EntityTicking, Picking, Reached, Stabber}
 import world.entity_facts.{MONSTER, WATER_CREATURE}
@@ -1121,32 +1124,80 @@ fn remote_attack_sound(v: Vanilla, rsa: RsaKey, threads: usize, player_silent: b
     stopped(mut rig)
 }
 
-fn remote_smash_origin(v: Vanilla, rsa: RsaKey, threads: usize) {
+fn player_item_sounds(v: Vanilla, rsa: RsaKey, silent: bool) {
+    let folder = "cal1580-items-{silent}"
+    let (made, listener) = one_player(v, rsa, folder.copy(), "Listener", true)
+    var rig = made
+    var lines = List<Entry>()
+    let world = WorldFolder.open(String(WORLDS), folder, mut lines)!
+    let files = PlayerFiles.open(world)
+    let flag = if silent { 1 } else { 0 }
+    let data = snbt("\{DataVersion:{DATA_VERSION},Silent:{flag}b,Dimension:\"minecraft:overworld\",Pos:[0.5d,-60.0d,3.5d]\}")!
+    check(files.save_checked(GameProfile.offline("Smasher").id, "Smasher", data, mut lines), "player save")
+    rig.server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files))
+    let a = rig.join("Smasher")
+    rig.console("gamemode survival Smasher")
+    rig.console("item replace entity Smasher weapon.mainhand with minecraft:spyglass")
+    rig.tick()
+    rig.clients[listener].listening = true
+    rig.send(a, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    rig.tick()
+    rig.send(a, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    rig.tick()
+    rig.console("item replace entity Smasher weapon.mainhand with minecraft:mace")
+    rig.console("tp Smasher 0.5 -55 3.5 0 90")
+    rig.accept_pending(a)
+    rig.console(#"summon cow 0.5 -60 3.5 {NoAI:1b,OnGround:1b,Tags:["target"]}"#)
+    rig.tick_n(25)
+    let cow = tagged(rig, "target").id
+    rig.send(a, packet(ServerboundMovePlayerPos { x: 0.5, y: -57.5, z: 3.5, flags: 0u8 }, State.Play))
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.send(a, packet(ServerboundAttack { entity_id: cow }, State.Play))
+    rig.tick_n(2)
+    check(rig.clients[listener].heard.contains("level_event"), "missing mace impact")
+    let sounds = v.registries.value.find_builtin("sound_event")!
+    for name in ["item.spyglass.use", "item.spyglass.stop_using", "item.mace.smash_ground"] {
+        let id = v.registries.value.builtin[sounds].id_named(String(name))!
+        check(rig.clients[listener].sound_ids.contains(id) != silent, "{name} silent={silent}")
+    }
+    stopped(mut rig)
+    world.close(mut lines)
+}
+
+fn remote_smash_origin(v: Vanilla, rsa: RsaKey, threads: usize, silent: bool, player: bool) {
     set_workers(threads)
-    let (made, players) = split_players(v, rsa, "cal1580-smash-origin-{threads}")
+    let (made, players) = split_players(v, rsa, "cal1580-smash-origin-{threads}-{silent}-{player}")
     var rig = made
     rig.console(#"summon zombie 1024.5 -58 1.5 {Tags:["striker"],NoAI:1b,NoGravity:1b,equipment:{mainhand:{id:"minecraft:mace",count:1}}}"#)
+    if not player {
+        rig.console(#"summon cow 0.5 -60 2.5 {Tags:["victim"],NoAI:1b}"#)
+    }
     rig.tick()
+    let target = if player { players[0] } else { tagged(rig, "victim").id }
     let id = tagged(rig, "striker").id
     rig.console("tp @e[tag=striker] 0.5 -58 1.5")
-    rig.console("data merge entity @e[tag=striker,limit=1] \{fall_distance:3.0d\}")
+    let flag = if silent { 1 } else { 0 }
+    rig.console("data merge entity @e[tag=striker,limit=1] \{fall_distance:3.0d,Silent:{flag}b\}")
     rig.clients[0].listening = true
-    rig.server.stage_mob_callback(0, id, Shown.Attack((players[0], 0.5, -58.0, 1.5)))
+    rig.server.stage_mob_callback(0, id, Shown.Attack((target, 0.5, -58.0, 1.5)))
     before_delivery(mut rig)
-    check(rig.server.living_turn(0, players[0])!.1 == 20.0f32, "early player smash")
+    check(rig.server.living_turn(0, target)!.1 == (if player { 20.0f32 } else { 10.0f32 }), "early smash")
     rig.console("tp @e[tag=striker] 0.5 -50 1.5")
+    // Delivery must use the silence flag at the time of the hit.
+    rig.console("data merge entity @e[tag=striker,limit=1] \{Silent:{1 - flag}b\}")
     rig.server.barrier()
     let impact = answer(mut rig, "data get entity @e[tag=striker,limit=1] current_explosion_impact_pos")
     rig.tick()
     let sounds = v.registries.value.find_builtin("sound_event")!
-    let smash = v.registries.value.builtin[sounds].id_named("item.mace.smash_ground")! + 1
+    let smash = v.registries.value.builtin[sounds].id_named(if player { "item.mace.smash_ground" } else { "item.mace.smash_air" })! + 1
     var at = List<(i32, i32, i32)>()
     for s in rig.clients[0].sounds {
         if s.sound.id == smash {
             at.push((s.x, s.y, s.z))
         }
     }
-    check(impact.ends_with(": [0.5d, -58.0d, 1.5d]") and at == [(4, -464, 12)], "{threads} smash: {impact}, sounds {at}")
+    check(impact.ends_with(": [0.5d, -58.0d, 1.5d]") and (if silent { at.is_empty() } else { at == [(4, -464, 12)] }), "{threads} smash player={player} silent={silent}: {impact}, sounds {at}")
     stopped(mut rig)
 }
 
@@ -3056,7 +3107,11 @@ pub fn species_cases(v: Vanilla, wearing: Vanilla, rsa: RsaKey, threads: usize) 
 }
 
 pub fn melee_cases(v: Vanilla, wearing: Vanilla, rsa: RsaKey, threads: usize) {
-    remote_smash_origin(v, rsa, threads)
+    for silent in [false, true] {
+        player_item_sounds(v, rsa, silent)
+        remote_smash_origin(v, rsa, threads, silent, true)
+        remote_smash_origin(v, rsa, threads, silent, false)
+    }
     for mode in ["mob", "player", "stale"] {
         split_smash(v, rsa, threads, mode)
     }
