@@ -54,7 +54,7 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 ## 完整的生成器 {#a-whole-generator}
 
-`@generator` 让插件成为某个维度的生成器。在它列出的阶段中，原版不生成任何内容。如果某个阶段失败，该区块就不会生成，也不会改由原版生成。
+`@generator` 让插件成为某个维度的生成器。在它列出的阶段中，原版不生成任何内容。如果某个阶段失败，该区块就不会生成，也不会改由原版生成。它在插件加载时通过 `worldgen_generator` 注册。
 
 ```calx
 import calcite.{AbiError, BlockPos, GlobalCtx, PROVIDER_WORLDGEN_OP_STAGE, VANILLA_PART_FEATURES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_TERRAIN, WorldgenCtx}

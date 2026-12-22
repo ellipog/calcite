@@ -54,7 +54,7 @@ Calls run on several worker threads at once, so the provider must not keep state
 
 ## A whole generator
 
-`@generator` makes the plugin the generator of a dimension. Vanilla makes nothing in the stages it names, and a stage that fails leaves the chunk ungenerated instead of falling back to vanilla.
+`@generator` makes the plugin the generator of a dimension. Vanilla makes nothing in the stages it names, and a stage that fails leaves the chunk ungenerated instead of falling back to vanilla. It registers with `worldgen_generator` while the plugin loads.
 
 ```calx
 import calcite.{AbiError, BlockPos, GlobalCtx, PROVIDER_WORLDGEN_OP_STAGE, VANILLA_PART_FEATURES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_TERRAIN, WorldgenCtx}

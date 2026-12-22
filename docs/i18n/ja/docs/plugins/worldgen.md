@@ -54,7 +54,7 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 ## ジェネレーター全体 {#a-whole-generator}
 
-`@generator` は、プラグインをディメンションのジェネレーターにします。指定したステージでは、バニラは何も生成しません。ステージが失敗するとそのチャンクは生成されず、バニラが代わりに生成することもありません。
+`@generator` は、プラグインをディメンションのジェネレーターにします。指定したステージでは、バニラは何も生成しません。ステージが失敗するとそのチャンクは生成されず、バニラが代わりに生成することもありません。登録は、プラグインの読み込み中に `worldgen_generator` で行われます。
 
 ```calx
 import calcite.{AbiError, BlockPos, GlobalCtx, PROVIDER_WORLDGEN_OP_STAGE, VANILLA_PART_FEATURES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_TERRAIN, WorldgenCtx}

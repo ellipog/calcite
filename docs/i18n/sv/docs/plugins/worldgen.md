@@ -54,7 +54,7 @@ Anrop körs på flera arbetartrådar samtidigt, så leverantören får inte beh�
 
 ## En hel generator {#a-whole-generator}
 
-`@generator` gör pluginen till generatorn för en dimension. Vanilla gör inget i stegen den anger. Om ett steg misslyckas genereras chunken inte, och vanilla tar inte över.
+`@generator` gör pluginen till generatorn för en dimension. Vanilla gör inget i stegen den anger. Om ett steg misslyckas genereras chunken inte, och vanilla tar inte över. Den registreras med `worldgen_generator` medan pluginen laddas.
 
 ```calx
 import calcite.{AbiError, BlockPos, GlobalCtx, PROVIDER_WORLDGEN_OP_STAGE, VANILLA_PART_FEATURES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_TERRAIN, WorldgenCtx}

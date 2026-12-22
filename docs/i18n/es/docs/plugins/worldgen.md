@@ -54,7 +54,7 @@ Las llamadas se ejecutan en varios hilos de trabajo a la vez, así que el provee
 
 ## Un generador completo {#a-whole-generator}
 
-`@generator` convierte el plugin en el generador de una dimensión. Vanilla no hace nada en las etapas que indica. Si una etapa falla, el chunk no se genera y vanilla no la sustituye.
+`@generator` convierte el plugin en el generador de una dimensión. Vanilla no hace nada en las etapas que indica. Si una etapa falla, el chunk no se genera y vanilla no la sustituye. Se registra con `worldgen_generator` mientras se carga el plugin.
 
 ```calx
 import calcite.{AbiError, BlockPos, GlobalCtx, PROVIDER_WORLDGEN_OP_STAGE, VANILLA_PART_FEATURES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_TERRAIN, WorldgenCtx}

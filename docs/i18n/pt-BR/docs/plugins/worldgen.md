@@ -54,7 +54,7 @@ As chamadas rodam em várias threads de trabalho ao mesmo tempo, então o proved
 
 ## Um gerador completo {#a-whole-generator}
 
-`@generator` faz do plugin o gerador de uma dimensão. O vanilla não faz nada nos estágios que ele indica. Se um estágio falha, o chunk não é gerado, e o vanilla não assume o lugar dele.
+`@generator` faz do plugin o gerador de uma dimensão. O vanilla não faz nada nos estágios que ele indica. Se um estágio falha, o chunk não é gerado, e o vanilla não assume o lugar dele. Ele se registra com `worldgen_generator` enquanto o plugin carrega.
 
 ```calx
 import calcite.{AbiError, BlockPos, GlobalCtx, PROVIDER_WORLDGEN_OP_STAGE, VANILLA_PART_FEATURES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_TERRAIN, WorldgenCtx}

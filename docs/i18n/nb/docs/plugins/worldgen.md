@@ -54,7 +54,7 @@ Flere arbeidstråder kjører kall samtidig, så leverandøren må ikke beholde t
 
 ## En hel generator {#a-whole-generator}
 
-`@generator` gjør pluginen til generatoren for en dimensjon. Vanilla lager ingenting i trinnene den nevner. Hvis et trinn mislykkes, blir chunken ikke generert, og vanilla tar ikke over.
+`@generator` gjør pluginen til generatoren for en dimensjon. Vanilla lager ingenting i trinnene den nevner. Hvis et trinn mislykkes, blir chunken ikke generert, og vanilla tar ikke over. Registreringen skjer med `worldgen_generator` mens pluginen lastes.
 
 ```calx
 import calcite.{AbiError, BlockPos, GlobalCtx, PROVIDER_WORLDGEN_OP_STAGE, VANILLA_PART_FEATURES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_TERRAIN, WorldgenCtx}
