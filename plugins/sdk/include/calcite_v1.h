@@ -2728,12 +2728,12 @@ CALCITE_V1_IMPORT("connection_clicks_by_item") int32_t calcite_v1_connection_cli
  * do nothing: their sequence is acknowledged, and the inventory and the clicked blocks are sent
  * again. Where a use passes, the next has its turn. They count as the same click in the same tick
  * or the next, with nothing between but swings, answers to keep-alives and pings, chunk batch
- * receipts and, before a `use_item`, one `move_player_pos_rot` to where the player is, with its
- * `client_tick_end`. A use a plugin cancelled doesn't count as taken. Off until set, and kept
- * until set again or the connection closes. Returns `denied` in `PRIORITY_OBSERVE` or if this
- * plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and
- * on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection. (ID
- * 269)
+ * receipts and, before a `use_item`, one `move_player_pos_rot` to where the player is, or to
+ * anywhere while they ride something, with its `client_tick_end`. A use a plugin cancelled doesn't
+ * count as taken. Off until set, and kept until set again or the connection closes. Returns
+ * `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with
+ * `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider
+ * calls, and `stale_handle` for another connection. (ID 269)
  */
 CALCITE_V1_IMPORT("connection_use_once") int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32_t on);
 /* `player_teleport_cost` with a price in experience points, which are worth the same at every
