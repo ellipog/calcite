@@ -809,7 +809,7 @@ Input `{"type": kind, "snbt": text, "version": v, "dimension": d, "generator": g
 | `player` | `PlayerDataStorage.load` runs `DataFixTypes.PLAYER.updateToCurrentVersion`, its `DataVersion` kept | -1 |
 | `level` | `FileFixerUpper.fix` runs `DataFixTypes.LEVEL.updateToCurrentVersion` on level.dat's `Data`, its `DataVersion` kept; the file fixes aren't run | -1 |
 | `world_gen_settings` | `DataFixTypes.WORLD_GEN_SETTINGS.updateToCurrentVersion`, as `LevelDatToSavedDataFileFix` runs it on level.dat's `WorldGenSettings` to 4772, here to the game's version | 1343 |
-| `saved_data_*`, such as `saved_data_raids` | `SavedDataStorage.readTagFromDisk` runs the type's `DataFixTypes` on the file's compound, its `data` and `DataVersion` | 1343 |
+| `saved_data_*`, such as `saved_data_scoreboard` | `SavedDataStorage.readTagFromDisk` runs the type's `DataFixTypes` on the file's compound, its `data` and `DataVersion` | 1343 |
 | `stats` | `ServerStatsCounter.parse` runs `DataFixTypes.STATS` on the file's JSON, its `DataVersion` kept | 1343 |
 | `advancements` | `PlayerAdvancements`' codec, `DataFixTypes.wrapCodec`, runs `DataFixTypes.ADVANCEMENTS` on the file's JSON without its `DataVersion` | 1343 |
 

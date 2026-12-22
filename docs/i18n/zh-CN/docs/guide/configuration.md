@@ -189,7 +189,7 @@ Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)�
 
 若要改用插件的 `plugin.wasm`，把它的 ID 加入 `wasm-plugins`（以逗号分隔）。这样即使它有原生构建或不在 `trusted-plugins` 中，也会以 WASM 运行；列出的插件若没有 `plugin.wasm`，则不会加载。`wasm-plugins=*` 对所有带 `plugin.wasm` 的插件生效。没有它的插件按没有此设置时的方式加载，控制台会提及一次（“以原生方式运行：它没有可供 wasm-plugins=* 使用的 WASM 构建”）。`*` 和 ID 可以同时使用：列出但没有 `plugin.wasm` 的 ID 仍会被拒绝。
 
-强制以 WASM 运行的插件保留其权限：在 `require-trusted-plugins=true` 下，与原生方式相同，受信任的插件仍获得它请求的除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mine_as_player` 和 `protect_mining` 外的全部权限，且每项权限在 WASM 下都可用。它的 `data/` 包不会加载，因为只有原生插件才会加载包内的 `data/` 包。它的运行方式还有以下不同：
+强制以 WASM 运行的插件保留其权限：在 `require-trusted-plugins=true` 下，与原生方式相同，受信任的插件仍获得它请求的除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 外的全部权限，且每项权限在 WASM 下都可用。它的 `data/` 包不会加载，因为只有原生插件才会加载包内的 `data/` 包。它的运行方式还有以下不同：
 
 - `usize` 和 `isize` 是 32 位，而不是 64 位。
 - `plugin-heap-mb` 限制的是它每个实例的内存，而不是单次调用占用的内存。这部分内存在调用之间保留，且不会缩小。它的调用共用一个实例，地形插件另有最多 16 个实例用于世界生成阶段。
@@ -220,7 +220,7 @@ heap-mb = 512
 
 导出服务的插件在其他插件的调用中运行，任何插件都可以调用它。对服务的每次调用都在上限处被停止，上限是该服务的 tick 预算与调用方剩余量减去 1 ms 两者中较小的那个，调用方最多为此付出这么多。CPU 时间超过上限 2 ms 以上（Windows 上的 WebAssembly 服务为 18 ms）才结束的服务算服务出错，而不是调用方出错；实际耗时超过上限四倍（且不少于 50 ms）的服务也是如此。这个实际耗时（包括该服务自己调用的服务的实际耗时）的上限不会超过调用方自身预算四倍中剩余的部分（调用方此前调用的服务的实际耗时也计入其中），也不会少于超过上限 2 ms；这部分用完后，调用方的服务调用会被拒绝。不过 tick 会等到服务停止：WebAssembly 服务在超过上限约 1 ms 内被停止，在系统计时器以 15.6 ms 为步长的 Windows 上为 16 ms 内；原生服务在燃料耗尽时被停止，其代码相对燃料运行得越慢，停止得越晚。像休眠的原生服务那样超过上限更多而出错的服务，每次都会让 tick 停顿更久，直到它的出错次数使其插件被禁用：按默认设置，一分钟内 5 次即被禁用。
 
-打开预编译原生库时，代码可能在 Calcite 检查之前就已执行。未列入信任列表的原生插件也在没有沙箱的情况下运行，Calcite 会在加载未列入的原生库时记录警告，并在 `require-trusted-plugins=false` 自动授予高权限能力时在启动日志中列出它们。无论原生库是单独提供还是包含在 `.calcite` 包中，都只应在信任该二进制文件时将插件 ID 加入 `trusted-plugins`。在严格模式（`require-trusted-plugins=true`）下，未列入的插件只获得 9 项基础权限或 `plugins/capabilities.toml` 中显式授予的权限，受信任的插件则获得除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mine_as_player` 和 `protect_mining` 外的所有请求权限，这 6 项必须在 `plugins/capabilities.toml` 中显式授予。
+打开预编译原生库时，代码可能在 Calcite 检查之前就已执行。未列入信任列表的原生插件也在没有沙箱的情况下运行，Calcite 会在加载未列入的原生库时记录警告，并在 `require-trusted-plugins=false` 自动授予高权限能力时在启动日志中列出它们。无论原生库是单独提供还是包含在 `.calcite` 包中，都只应在信任该二进制文件时将插件 ID 加入 `trusted-plugins`。在严格模式（`require-trusted-plugins=true`）下，未列入的插件只获得 9 项基础权限或 `plugins/capabilities.toml` 中显式授予的权限，受信任的插件则获得除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 外的所有请求权限，这 8 项必须在 `plugins/capabilities.toml` 中显式授予。
 
 开发时，只将源码可信的插件 ID 加入 `trusted-source-plugins`，用逗号分隔。这允许使用 `--safe-only` 构建，不会授予额外的宿主权限，也不允许加载预编译库。它不是沙箱：即使是辅助模块也能写入文件或停止服务端。使用 `unsafe`、`extern`、C（`[c]`）或额外依赖的插件需要改用 `trusted-plugins`。
 
@@ -230,7 +230,22 @@ heap-mb = 512
 
 ### 插件资源包 {#plugin-resource-packs}
 
-在 `calcite.properties` 中同时设置 `plugin-resource-pack-bind`（例如 `127.0.0.1:8660`）和 `plugin-resource-pack-url`（例如 `https://packs.example.org/`），即可提供插件资源。两项默认为空。监听地址是服务端本地地址，URL 必须可供玩家访问。使用反向代理时，请原样转发 URL 路径。
+插件可以通过两种方式向玩家提供资源包。
+
+**插件发布的资源包**在服务端运行期间直接从游戏端口下载，无需任何设置。Calcite 在 `cache/plugins/packs/` 中为每个资源包保留一份副本，并在插件撤回资源包或停止运行时将其删除，因此移除插件后不会留下副本。插件作者请参阅[资源包](../plugins/resource-packs.md)。`calcite.properties` 中有两项设置与之相关：
+
+| 设置 | 默认值 | 作用 |
+| --- | --- | --- |
+| `plugin-resource-pack-url` | 空 | 所有已发布资源包地址的开头部分，用于玩家无法从加入服务器时所用的地址下载的情况。游戏端口会响应该 URL 下的请求；如果设置了 `plugin-resource-pack-bind`，该监听地址也会响应 |
+| `plugin-resource-pack-downloads-per-address` | `16` | 同一 IP 地址可同时从游戏端口下载的已发布资源包数量。`0` 表示不限制 |
+
+- **Velocity：**客户端连接的是代理，而代理无法分发资源包，因此在设置 `plugin-resource-pack-url` 之前，插件得不到地址。请填写能直接访问此服务端的地址，例如 `http://203.0.113.5:25566/`，或填写会将请求转发到此服务端的 Web 服务器。
+- **隧道和其他 TCP 代理：**如果它们原样转发连接，则无需设置。如果它们使所有玩家看起来都来自同一 IP 地址，请调高 `plugin-resource-pack-downloads-per-address`，或将其设为 `0`。
+- **带宽：**下载与游戏共用服务端的网络连接。所有下载合计每秒最多 80 MiB，同时最多 256 个。真正保护服务端的是这一限制。按地址的限制只是防止单个客户端占满所有名额。
+- **重启：**启用 `crash-keep-players` 时，下载会在热重启期间继续。否则下载会中断，玩家需要重新开始。
+- **访问：**游戏端口通过未加密的 HTTP 发送资源包，任何拥有地址的人都能下载。
+
+**由插件的 `assets/` 目录生成的资源包**需要单独的监听地址。在 `calcite.properties` 中同时设置 `plugin-resource-pack-bind`（例如 `127.0.0.1:8660`）和 `plugin-resource-pack-url`（例如 `https://packs.example.org/`），即可提供插件资源。两项默认为空。监听地址是服务端本地地址，URL 必须可供玩家访问。使用反向代理时，请原样转发 URL 路径。
 
 Calcite 会合并已启用插件的包或源码目录中的 `assets/`。如果多个插件提供相同路径，最后加载的插件优先，冲突会记入日志。玩家加入时会收到生成的资源包，它与 `resource-pack` 分开。插件重载成功且内容变化时，只替换生成的资源包。`data/` 的改动仍需重启才能应用到插件；原版 `/reload` 不会重新生成此资源包。
 

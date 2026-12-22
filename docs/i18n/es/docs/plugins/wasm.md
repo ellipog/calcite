@@ -97,7 +97,7 @@ La [guía de configuración](../guide/configuration.md#plugins) explica `trusted
 
 ## Capacidades {#capabilities}
 
-Un plugin WASM pide capacidades en `plugin.toml` y las recibe con las mismas reglas que uno nativo (consulta [Características y capacidades](../../plugins/api/HOST_API.md#features-and-capabilities)). Por defecto recibe todas las capacidades que pide, salvo las que figuran en `deny` en `plugins/capabilities.toml`. Con `require-trusted-plugins=true` recibe las que se conceden al pedirlas, más lo que concede `plugins/capabilities.toml`. En ese modo, un ID en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` y `protect_mining`, en WASM igual que de forma nativa.
+Un plugin WASM pide capacidades en `plugin.toml` y las recibe con las mismas reglas que uno nativo (consulta [Características y capacidades](../../plugins/api/HOST_API.md#features-and-capabilities)). Por defecto recibe todas las capacidades que pide, salvo las que figuran en `deny` en `plugins/capabilities.toml`. Con `require-trusted-plugins=true` recibe las que se conceden al pedirlas, más lo que concede `plugins/capabilities.toml`. En ese modo, un ID en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` y `protect_mining`, en WASM igual que de forma nativa.
 
 ## Wasmtime {#wasmtime}
 

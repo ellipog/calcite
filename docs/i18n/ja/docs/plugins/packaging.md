@@ -108,7 +108,7 @@ Calcite は、すべてのパスが次の規則に従うパッケージだけを
 
 サーバーを起動します。デフォルトでは、信頼リストにないバンドルは、`plugin.wasm` があればそれを、なければネイティブライブラリを実行します。`require-trusted-plugins=true` の場合は、マニフェスト ID を `trusted-plugins` に追加してネイティブライブラリを許可するか、`wasm-plugins` で WASM ビルドを選びます。`trusted-source-plugins` が許可するのは、ローカルでの `--safe-only` のソースビルドだけです。[calcite.properties](../guide/configuration.md#plugins) を参照してください。
 
-ネイティブコードはサンドボックスなしで動き、ライブラリを開いた時点で実行されることがあります。デフォルトでは、リストにあるかどうかにかかわらず、どのプラグインにも要求した権限が付与されます。`require-trusted-plugins=true` の場合、`trusted-plugins` は `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mine_as_player` と `protect_mining` 以外の要求されたすべての権限を付与します。信頼するのは ID で、特定のファイルではありません。ネイティブバイナリは、差し替えるものも含めて、インストールする前に必ず検証してください。
+ネイティブコードはサンドボックスなしで動き、ライブラリを開いた時点で実行されることがあります。デフォルトでは、リストにあるかどうかにかかわらず、どのプラグインにも要求した権限が付与されます。`require-trusted-plugins=true` の場合、`trusted-plugins` は `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` と `protect_mining` 以外の要求されたすべての権限を付与します。信頼するのは ID で、特定のファイルではありません。ネイティブバイナリは、差し替えるものも含めて、インストールする前に必ず検証してください。
 
 ## プレイヤーのランク {#player-ranks}
 

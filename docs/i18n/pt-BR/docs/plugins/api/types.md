@@ -231,6 +231,17 @@ O que uma operação assíncrona de arquivo faz dentro da pasta do próprio plug
 | `delete` | 3 | Remove o arquivo. |
 | `list` | 4 | Lista os nomes em uma pasta, um por linha. |
 
+### PackSource
+
+A partir do que `resource_pack_publish` cria o pacote.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `file` | 0 | Um zip pronto em `plugins/<id>/files/`, servido exatamente como está. |
+| `folder` | 1 | Uma pasta em `plugins/<id>/files/`, que o Calcite compacta. Nomes que começam com ponto ficam de fora. |
+| `zip` | 2 | Os bytes de um zip pronto, servidos exatamente como estão. |
+| `entries` | 3 | Arquivos que o Calcite compacta: um composto NBT sem nome de cada caminho no pacote, como `assets/minecraft/lang/en_us.json`, para seus bytes em um array de bytes. |
+
 ### SocketKind
 
 Os tipos de sockets assíncronos.
@@ -552,6 +563,15 @@ O que aconteceu com um menu virtual monitorado.
 | `click` | 1 | O menu atual recebeu um clique que não foi cancelado. |
 | `closed` | 2 | A visualização foi fechada e não é mais válida. |
 | `rejected` | 3 | O menu solicitado não foi aberto. |
+
+### VisibilityProfile
+
+Quanto `hide-ores-raycast` mostra a um jogador, para `player_set_visibility_profile`. Um perfil sempre mostra menos que as configurações do operador, nunca mais. Versões futuras podem acrescentar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `ordinary` | 0 | As configurações do operador. |
+| `strict_rays` | 1 | As linhas partem de onde estão os olhos do jogador, e não de onde estarão em breve. |
 
 ## Layouts {#layouts}
 

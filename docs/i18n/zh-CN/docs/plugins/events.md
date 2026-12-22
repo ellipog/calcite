@@ -170,7 +170,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_mined"`、`"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-默认情况下，服务器会授予清单申请的能力，除非管理员拒绝。设为 `require-trusted-plugins=true` 时，`action_audit`、`protect_mining`、`mine_as_player` 和 `mine_from_origin` 各自都需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
+默认情况下，服务器会授予清单申请的能力，除非管理员拒绝。设为 `require-trusted-plugins=true` 时，`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `mine_from_origin` 各自都需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
 
 ## 事件 {#events}
 
@@ -347,6 +347,14 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 请从直接挖掘事件、区域命令或为该玩家安排的任务中发送请求。如果工具损坏、起始操作过期或目标方块发生变化，调用可能立即返回 `STATUS_CONFLICT`。若目标在入队后发生变化，结果为 `stale`。服务器最多允许 256 个请求排队，每刻最多处理 16 个。
 
 请保留返回的请求编号。只有提出请求的插件会收到结果。仅当 `reason` 为 `mined` 时才计为成功。请求触发的破坏有自己的 `op`，并沿用原来的 `origin`。开始新一轮请求时，请忽略 `secondary = true` 的事件。重新加载或禁用插件时，请清除尚未收到结果的请求编号。回调预算耗尽时可能收不到结果。没有收到结果并不代表方块还在原处。
+
+**采矿观察（API 1.9）。** 在清单中请求 `mining_observer`。在 `require-trusted-plugins=true` 下，即使是受信任的插件，管理员也必须明确授权；否则除非 `deny` 中列出，都会授予。此权限仅允许读取。只有在拥有此权限的插件运行时，服务器才会保存历史，没有这样的插件时就会清除。在玩家所在区域调用 `player_mining_views(player, after)`，首次传零，之后传入同一会话和世界的 `next`。每页 NBT 最多返回最近 128 条记录中的 32 条。遇到空页即停止。记录缺失、失效或会话、世界变更时，请丢弃之前的判断。
+
+每条记录表示采矿操作或附近已排队发送的显示更新，即距玩家上次挖掘位置每个轴不超过 6 格、且在其后 3 刻之内的更新。被插件转换、拦截或叠加了假方块的数据包不会被读取，而会产生一条 `invalidated` 记录。数据包无法证明玩家已收到、看见或有何意图。未知数据应保持未知。假矿石可能覆盖真实矿石。只有稀疏矿脉才有本地分组编号。请忽略全覆盖模式、分组不明确的情况以及原因不明的更正。可在全局或区域中读取 `mining_visibility_settings()` 和 `mining_visibility_stats()`。样本每 20 刻更新一次。录制或回放时无法获取统计数据。启用反矿透时，`player_mining_views` 和两个配置调用此时也返回 `not_found`，因为玩家看到了什么取决于录制不会保存的时序。更改设置需要重启。
+
+记录的字段有 `tick`, `type`, `pos`, `actor`, `op`, `prior`, `current`, `cause`, `cause_pos`，只有服务器知道的才会出现。`prior` 和 `current` 把显示内容描述为 `real`, `concealed`, `fake`或 `unknown`。`cause` 是 `direct`, `other_player`, `secondary`, `explosion`, `piston`, `ray`, `proximity`, `refresh`, `unknown` 之一。诱饵被撤回后，`prior` 会给出诱饵的 `state`、所属矿脉的 `group`、下方没有贵重方块时的 `underlay = "ground_only"`，以及区块进入发送队列的 `tick`。`kit.read_mining_views` 可解码一页。`type` 是 `start`, `stop`, `abort`, `mined`, `update`, `invalidated` 之一。记录还包含 `seq`、`gamemode`、`secondary`、`origin` 和 `restored`，其中 `restored` 为 1 表示原本隐藏的内容已按真实样子显示。显示内容还有 `packet`、`tick` 和 `source`（`single`、`section`、`chunk` 或 `chunk_repair`），如果记录了所在区块的数据包，还有 `chunk_packet`。假的显示内容有 `mode`（`veins` 或 `full`）和 `underlay`，后者不是 `ground_only` 时为 `mixed_or_unknown`。失效之后，`kind` 和该记录的 `cause` 都为 `invalidated`。
+
+**严格射线配置（API 1.9）。** 获得单独的 `visibility_control` 能力（授予方式相同）后，可以在玩家区域内调用 `player_visibility_profile(player)` 和 `player_set_visibility_profile(player, revision, profile, ticks)`。使用刚读取的修订号。`strict_supported` 有效时，`strict_rays` 可禁用预测 1 到 1200 刻。下一次计算后再次读取确认。所有者可用 `ordinary` 和 0 刻清除。玩家切换世界或进入旁观模式、插件被禁用或失去该能力，以及插件重新加载时，此配置也会结束。共享诱饵编码不变。变更重叠或证据不完整时，`cause` 为未知。请勿根据时间推测操作者。
 
 **有序批量挖掘（API 1.6）。** 声明 `events` 和 `mine_as_player`。在区域内订阅 `player_mined`。批量挖掘不会发送 `player_break_result`。玩家直接挖掘成功后，调用 `queue_breaks(ctx, player, world, origin, targets, reserve)`（来自 `calcite.kit`），或直接调用 `break_blocks_as_player`。请保存返回的票据。
 
