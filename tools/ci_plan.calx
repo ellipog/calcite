@@ -647,8 +647,17 @@ struct Plan {
     release_shards: List<String>
 }
 
-fn plan_release_shards(run_tests: bool, mode: String, test_scope: String, test_count: usize) -> List<String> {
-    if run_tests and mode == "full" and (test_scope == "all" or test_count >= 40) {
+/// The test time from which a smart plan's release tests get jobs of their own (CAL-2854): with four
+/// tests at once, about eight minutes in the Windows build job. Splitting it in two then saves more
+/// than the two minutes the extra jobs spend on setup and on waiting for a runner.
+const RELEASE_SPLIT_MS: u64 = 1500000
+
+/// The shards of `Release tests` for a smart plan. With only one, `Build release` runs the tests
+/// itself (see plan_inline_release).
+fn plan_release_shards(run_tests: bool, test_scope: String, tests: List<String>, weights: Map<String, TestWeight>) -> List<String> {
+    var ms = 0u64
+    for stem in tests { ms += test_ms(weights, stem.copy(), true) }
+    if run_tests and (test_scope == "all" or ms >= RELEASE_SPLIT_MS) {
         return [String("1/2"), String("2/2")]
     }
     return [String("1/1")]
@@ -1418,7 +1427,7 @@ fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: St
     let run_debug = run_tests or run_docs or run_rig_tests or run_oracle_tests or run_bot_build
     let need_plugin_fixtures = plan_need_plugin_fixtures(g, run_tests, test_scope.copy(), selected_tests.copy())
     let need_compiler_tests = plan_need_compiler_tests(run_tests, test_scope.copy(), selected_tests.copy())
-    let release_shards = plan_release_shards(run_tests, String("smart"), test_scope.copy(), selected_tests.len())
+    let release_shards = plan_release_shards(run_tests, test_scope.copy(), selected_tests.copy(), test_weights())
 
     let tests_desc = if test_scope == "all" { String("all tests") } else { "{selected_tests.len()} tests" }
     let inline_desc = if not run_inline_tests { String("") } else if inline_test_scope == "all" { String(", all inline") } else { ", {selected_inline_tests.len()} inline" }
@@ -4838,14 +4847,13 @@ fn pr_policy_defers_debug_and_stack_by_default_and_main_push_runs_full() {
     let main_code = compute_main_push_plan([String("src/world/anvil.calx")])
     assert(main_code.run_ci and main_code.mode == "full" and main_code.run_debug and main_code.run_stack and main_code.test_scope == "all" and main_code.score_scope == "all", "code main push runs full matrix")
 
-    // All smart PR runs execute inline (1 job per OS, 1 shard) regardless of subset size,
-    // while full/main runs keep 2-shard parallelism unless --inline-all is requested (folded PR gate).
-    assert(anvil.release_shards == [String("1/1")], "smart PR runs inline in 1 shard even with large subsets")
-    assert(plan_inline_release(anvil.run_ci, anvil.mode.copy(), anvil.release_shards.copy(), false), "smart PR runs inline")
+    // A smart plan's tests run in the build jobs while they're few, and in two shards of their own
+    // when they take long. Full and main runs always have the two shards. --inline-all, for the jobs
+    // of an ordinary PR, has none.
     assert(plan_inline_release(anvil_test.run_ci, anvil_test.mode.copy(), anvil_test.release_shards.copy(), false), "1-shard smart PR runs inline")
-    assert(plan_release_shards(true, String("smart"), String("subset"), 200) == [String("1/1")], "large smart subset stays 1 shard inline")
-    assert(plan_release_shards(true, String("smart"), String("all"), 0) == [String("1/1")], "smart mode stays 1 shard inline")
-    assert(plan_release_shards(true, String("full"), String("all"), 0) == [String("1/2"), String("2/2")], "full mode keeps 2 shards")
+    assert(anvil.mode == "smart" and anvil.release_shards == [String("1/2"), String("2/2")], "a smart PR with most of the suite uses 2 shards: {anvil.tests.len()} tests")
+    assert(not plan_inline_release(anvil.run_ci, anvil.mode.copy(), anvil.release_shards.copy(), false), "a smart PR with 2 shards doesn't run them inline")
+    assert(plan_inline_release(anvil.run_ci, anvil.mode.copy(), anvil.release_shards.copy(), true), "--inline-all keeps a long smart plan inline")
     assert(not plan_inline_release(wf.run_ci, wf.mode.copy(), wf.release_shards.copy(), false), "full PR keeps separate shards when not forced inline")
     assert(plan_inline_release(wf.run_ci, wf.mode.copy(), wf.release_shards.copy(), true), "folded PR gate forces full PR inline so Rig gate waits for all tests")
     assert(not plan_inline_release(main_code.run_ci, main_code.mode.copy(), main_code.release_shards.copy(), false), "main push keeps separate shards")
