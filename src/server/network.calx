@@ -8458,6 +8458,15 @@ fn book_title(content: Tag?) -> String? {
     return some(raw)
 }
 
+// Whether `b` and the box with the edges `e` share any room.
+fn meets_edges(b: Aabb, e: List<f64>) -> bool {
+    return b.min_x < e[3] and b.max_x > e[0] and b.min_y < e[4] and b.max_y > e[1] and b.min_z < e[5] and b.max_z > e[2]
+}
+
+fn push_box(out: mut List<Tag>, b: Aabb) {
+    for v in [b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z] { out.push(Tag.Double(v)) }
+}
+
 // What the player `con` has to protect them (CAL-2835).
 fn player_worn(con: Connection) -> Worn {
     var gear = List<Tag?>()
@@ -8534,6 +8543,7 @@ fn attribute_state(attributes: Attributes, a: u32) -> Tag? {
 // What a plugin does to the attribute `a`, and the status it gets.
 fn attribute_act(attributes: mut Attributes, a: u32, m: JavaHashMap<String, Tag>) -> i32 {
     if not attributes.has(a) { return STATUS_NOT_FOUND }
+    if m.contains("reset") { _ = attribute_command(mut attributes, a, AttributeAction.BaseReset) }
     if m.contains("base") { attributes.set_base(a, m["base"].number_double() ?? 0.0) }
     if let name = text_field(m, "remove") {
         let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
@@ -41678,7 +41688,7 @@ impl Network {
                         "Invulnerable" => con.player.invulnerable = n != 0,
                         "PortalCooldown" => con.player.portal_cooldown = n,
                         "HurtTime" => con.player.hurt_time = n,
-                        "invulnerable_time" => con.player.damage_cooldown = n,
+                        "invulnerable_time" => con.player.invulnerable_time = n,
                         "ShoulderEntityLeft" => con.player.shoulder_left = some(value.copy()),
                         "ShoulderEntityRight" => con.player.shoulder_right = some(value.copy()),
                         "SelectedItemSlot" => {
@@ -41845,6 +41855,8 @@ impl Network {
                 var con = self.take_conn(slot) else return
                 if m.contains("sneaking") { self.set_sneaking(mut con, int_or(m, "sneaking", 0) != 0) }
                 if m.contains("sprinting") { self.set_sprinting(mut con, int_or(m, "sprinting", 0) != 0) }
+                if m.contains("no_damage_ticks") { con.player.damage_cooldown = int_or(m, "no_damage_ticks", 0).max(0) }
+                if m.contains("last_damage") { con.player.last_hurt = float_field(m, "last_damage", 0.0f32) }
                 for (key, flag) in STATE_FLAGS {
                     if m.contains(key) { con.player.entity_data.set_flag(SHARED_FLAGS, flag, int_or(m, key, 0) != 0) }
                 }
@@ -41855,6 +41867,8 @@ impl Network {
                 if let lent = if all.list.is_mob(id) { all.list.lend_mob(id) } else { none } {
                     var mob = lent
                     if m.contains("jumping") { mob.living.jumping = int_or(m, "jumping", 0) != 0 }
+                    if m.contains("no_damage_ticks") { mob.living.damage_cooldown = int_or(m, "no_damage_ticks", 0).max(0) }
+                    if m.contains("last_damage") { mob.living.last_hurt = float_field(m, "last_damage", 0.0f32) }
                     for (key, flag) in STATE_FLAGS {
                         if m.contains(key) { mob.living.data.set_flag(SHARED_FLAGS, flag, int_or(m, key, 0) != 0) }
                     }
@@ -41864,6 +41878,13 @@ impl Network {
                         mob.living.data.set_flag(SHARED_FLAGS, CROUCHING_FLAG, mob.living.crouching)
                     }
                     all.list.give_back_mob(mob)
+                }
+                if m.contains("visual_only") {
+                    if let lent = all.list.lend_bolt(id) {
+                        var bolt = lent
+                        bolt.visual_only = int_or(m, "visual_only", 0) != 0
+                        all.list.give_back_bolt(bolt)
+                    }
                 }
                 self.put_entities(d, all)
             },
@@ -42025,9 +42046,10 @@ impl Network {
 
     // What a plugin's call reads of the world as it is.
     fn plugin_look(mut self, entity: u64, what: String, with: Tag) -> LiveAnswer {
-        if what == "get_ray" {
+        if what == "get_ray" or what == "get_near" {
             let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
-            return self.plugin_ray(usize.wrap(entity), m)
+            if usize.wrap(entity) >= self.levels.len() { return LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such world") }
+            return if what == "get_ray" { self.plugin_ray(usize.wrap(entity), m) } else { self.plugin_near(usize.wrap(entity), m) }
         }
         let who = self.handled(entity) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such entity")
         match what {
@@ -42130,6 +42152,8 @@ impl Network {
                 if let used = c.player.use_item {
                     out.insert(String("hand"), Tag.Int(if i32(c.player.entity_data.byte(LIVING_FLAGS)) & 2 != 0 { 1 } else { 0 }))
                     out.insert(String("using"), Tag.Int(c.player.use_remaining))
+                    out.insert(String("used"), Tag.Int(c.player.use_duration - c.player.use_remaining))
+                    out.insert(String("item"), used.copy())
                     if c.player.use_duration - c.player.use_remaining >= 5 and self.stack_component(used.copy(), "minecraft:blocks_attacks") != none { flags.push(Tag.Str("blocking")) }
                 }
                 if c.player.hurt_by_player_memory > 0 { if let (most, least) = c.player.hurt_by_player { out.insert(String("killer"), Tag.IntArray(Uuid.new(most, least).ints())) } }
@@ -42164,6 +42188,7 @@ impl Network {
                     if let used = mob.living.use_item {
                         out.insert(String("hand"), Tag.Int(if i32(mob.living.data.byte(LIVING_FLAGS)) & 2 != 0 { 1 } else { 0 }))
                         out.insert(String("using"), Tag.Int(mob.living.use_remaining))
+                        out.insert(String("item"), used.copy())
                         if self.stack_component(used.copy(), "minecraft:blocks_attacks") != none { flags.push(Tag.Str("blocking")) }
                     }
                     if mob.living.jumping { flags.push(Tag.Str("jumping")) }
@@ -42208,6 +42233,45 @@ impl Network {
         let es = bx.value else return none
         let (most, least) = es.list.uuid_of(id) else return none
         return some(Uuid.new(most, least))
+    }
+
+    // `get_near`: who's in a box of the level `d`, players first, by their handles, and the box around
+    // each, six numbers after the last's.
+    fn plugin_near(self, d: usize, m: JavaHashMap<String, Tag>) -> LiveAnswer {
+        if not m.contains("box") { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no box") }
+        let Tag.List(edges) = m["box"] else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no box")
+        if edges.len() != 6 { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no box") }
+        let e = edges.map(|t| t.number_double() ?? 0.0)
+        var handles = List<i64>()
+        var boxes = List<Tag>()
+        for slot in 0..self.connections.len() {
+            let bx = self.connections[slot] else continue
+            let c = bx.value else continue
+            if c.player.dim != d or c.player.removed or c.player.plugin_entity == 0 { continue }
+            let (width, height) = scaled_pose_size(c.player.entity_data.number(POSE_ID), c.player.scale)
+            let half = f64(width) / 2.0
+            let b = Aabb { min_x: c.player.x - half, min_y: c.player.y, min_z: c.player.z - half, max_x: c.player.x + half, max_y: c.player.y + f64(height), max_z: c.player.z + half }
+            if meets_edges(b, e) {
+                handles.push(i64.wrap(c.player.plugin_entity))
+                push_box(mut boxes, b)
+            }
+        }
+        if let bx = self.entities[d] {
+            if let es = bx.value {
+                // The widest entities reach 8 blocks from where they are.
+                for id in es.list.box_ids(mth_floor(e[0] - 8.0), mth_floor(e[1] - 16.0), mth_floor(e[2] - 8.0), mth_floor(e[3] + 8.0), mth_floor(e[4] + 8.0), mth_floor(e[5] + 8.0)) {
+                    let p = es.list.picking(id) else continue
+                    if meets_edges(p.bounds, e) {
+                        handles.push(i64.wrap(mob_handle(id)))
+                        push_box(mut boxes, p.bounds)
+                    }
+                }
+            }
+        }
+        var out = JavaHashMap<String, Tag>()
+        out.insert(String("entities"), Tag.LongArray(handles))
+        out.insert(String("boxes"), Tag.List(boxes))
+        return LiveAnswer.Done(Tag.Compound(out))
     }
 
     // `get_ray`: the block a line meets first, its outline or, where `solid`, what's in the way of

@@ -1,6 +1,6 @@
 module jrt.entity_host
 
-import calcite.{Entity, Location, REGISTRY_ENTITY_TYPE, RegistryEntry, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, Vec3}
+import calcite.{Entity, EntitySnapshot, Location, REGISTRY_ENTITY_TYPE, RegistryEntry, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, Vec3}
 import calcite.abi
 import calcite.kit.{from_bytes, to_bytes}
 import jrt.bodies.{AttributeChange, AttributeState, Blow, Body, Hurt, Modifier, RayHit, Seen, changed, merged, tag_at, tag_of, tag_uuid}
@@ -228,21 +228,39 @@ pub fn change_attribute(h: mut Host, who: Uuid, key: String, change: AttributeCh
 
 pub fn entities_in(h: Host, world: String, box: (f64, f64, f64, f64, f64, f64)?) -> List<Seen> {
     let w = h.world(world) else return []
-    let ok(all) = h.ctx().world_entities(w) else return []
+    // The names of the types that come, each asked for once.
     var kinds: Map<u64, String> = Map()
     var out: List<Seen> = []
-    for s in all {
-        if let (ax, ay, az, bx, by, bz) = box {
-            if s.x < ax or s.x > bx or s.y < ay or s.y > by or s.z < az or s.z > bz {
-                continue
-            }
+    let edges = box else {
+        let ok(all) = h.ctx().world_entities(w) else return []
+        for s in all {
+            out.push(seen(h, s, world, mut kinds))
         }
-        if not kinds.contains(s.kind) {
-            kinds.insert(s.kind, if let ok(name) = h.ctx().id_name(RegistryEntry { raw: s.kind }) { name } else { String() })
-        }
-        out.push(Seen { id: Uuid { most: i64.wrap(s.uuid_most), least: i64.wrap(s.uuid_least) }, kind: kinds[s.kind].copy() })
+        return out
+    }
+    let asked = Tag.List([edges.0, edges.1, edges.2, edges.3, edges.4, edges.5].to_list().map(|v| Tag.Double(v)))
+    let ok(bytes) = h.ctx().world_act(w, "get_near", to_bytes(compound([("box", asked)]))) else return []
+    let ok(t) = from_bytes(bytes) else return []
+    let handles = if let LongArray(l) = t.get("entities") ?? Tag.End { l } else { return [] }
+    let boxes = if let List(l) = t.get("boxes") ?? Tag.End { l } else { return [] }
+    if boxes.len() != handles.len() * 6 {
+        return []
+    }
+    for (i, raw) in handles.enumerate() {
+        let ok(s) = h.ctx().entity_snapshot(Entity { raw: u64.wrap(raw) }) else continue
+        var one = seen(h, s, world, mut kinds)
+        let n = |k: usize| boxes[i * 6 + k].as_float() ?? 0.0
+        one.box = (n(0), n(1), n(2), n(3), n(4), n(5))
+        out.push(one)
     }
     return out
+}
+
+fn seen(h: Host, s: EntitySnapshot, world: String, kinds: mut Map<u64, String>) -> Seen {
+    if not kinds.contains(s.kind) {
+        kinds.insert(s.kind, if let ok(name) = h.ctx().id_name(RegistryEntry { raw: s.kind }) { name } else { String() })
+    }
+    return Seen { id: Uuid { most: i64.wrap(s.uuid_most), least: i64.wrap(s.uuid_least) }, info: h.info_of(s, kinds[s.kind].copy(), world) }
 }
 
 // What a plugin does to them.
@@ -250,11 +268,16 @@ pub fn entities_in(h: Host, world: String, box: (f64, f64, f64, f64, f64, f64)?)
 pub fn spawn(h: mut Host, kind: String, at: Place, tag: Tag) -> Uuid? {
     let w = h.world(at.world) else return none
     let ok(entry) = h.ctx().id_resolve(REGISTRY_ENTITY_TYPE, kind) else return none
-    // Its place comes from the call, and where it looks from its tag.
+    // Its place comes from the call, and where it looks from its tag. One without any is made as the
+    // game spawns it, and turned after.
+    let is_plain = tag == Tag.Compound(LinkedMap())
     let given = merged(tag_of("Rotation", Tag.List([Tag.Float(at.yaw), Tag.Float(at.pitch)])), tag)
-    match h.ctx().entity_spawn(w, entry, Vec3 { x: at.x, y: at.y, z: at.z }, to_bytes(given)) {
+    match h.ctx().entity_spawn(w, entry, Vec3 { x: at.x, y: at.y, z: at.z }, if is_plain { [] } else { to_bytes(given) }) {
         ok(e) => {
             _ = h.did("spawning an entity", 0)
+            if is_plain and (at.yaw != 0.0 or at.pitch != 0.0) {
+                _ = abi.entity_teleport(h.token, e.raw, Location { world: w.raw, x: at.x, y: at.y, z: at.z, yaw: at.yaw, pitch: at.pitch }.encode())
+            }
             h.settle()
             let ok(s) = h.ctx().entity_snapshot(e) else return none
             let id = Uuid { most: i64.wrap(s.uuid_most), least: i64.wrap(s.uuid_least) }
