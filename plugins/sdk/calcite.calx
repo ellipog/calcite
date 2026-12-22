@@ -20,7 +20,7 @@ pub const ABI_VERSION: u32 = 0x10008
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 347
+pub const FN_COUNT: u32 = 351
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 73
 /// How many providers the ABI defines.
@@ -1284,6 +1284,9 @@ pub const LIVE_FIELD_BOX_HEIGHT: u32 = 77
 /// `LiveField.box_eyes`: How far a player's eyes are above their feet in place of their pose's, or
 /// 0 for that again. It isn't saved.
 pub const LIVE_FIELD_BOX_EYES: u32 = 78
+/// `LiveField.damage_cooldown`: For how many more ticks a living entity takes only the damage past
+/// what last hurt it, `damageCooldownTime`: it counts while it's over 10.
+pub const LIVE_FIELD_DAMAGE_COOLDOWN: u32 = 80
 /// `LiveSlot.main_hand`: Its main hand.
 pub const LIVE_SLOT_MAIN_HAND: u32 = 0
 /// `LiveSlot.off_hand`: Its offhand.
@@ -1318,6 +1321,14 @@ pub const LIVE_ACT_KIND_HIT_BLOCK: u32 = 4
 pub const LIVE_ACT_KIND_BREAK_BLOCK: u32 = 5
 /// `LiveActKind.place_only`: Uses the stack on the block without using the block first.
 pub const LIVE_ACT_KIND_PLACE_ONLY: u32 = 6
+/// `LiveActKind.use_block`: Uses the block with the stack, `useItemOn` and then `useWithoutItem`,
+/// and nothing after it, whether they sneak or not.
+pub const LIVE_ACT_KIND_USE_BLOCK: u32 = 7
+/// `LiveActKind.eat`: Has the player `entity` eat or drink one of the stack at once,
+/// `finishUsingItem`. It does nothing with food they can't eat, or with a stack that's neither.
+/// Only `entity` and the kind are read, and what's left over that doesn't fit the stack is the
+/// player's.
+pub const LIVE_ACT_KIND_EAT: u32 = 8
 /// `LiveMenuInput.pickup`: Clicked a slot.
 pub const LIVE_MENU_INPUT_PICKUP: u32 = 0
 /// `LiveMenuInput.quick_move`: Clicked a slot with shift.
@@ -5233,7 +5244,7 @@ pub struct LiveEntity {
     pub uuid_least: u64 = 0
     /// The world it's in.
     pub world: u64 = 0
-    /// What it rides, or 0.
+    /// What it rides, the ender dragon a part is of, or 0.
     pub vehicle: u64 = 0
     /// X.
     pub x: f64 = 0.0
@@ -5282,8 +5293,8 @@ pub struct LiveEntity {
     /// gravity, 8192 it has riders, 16384 others collide with it, 32768 others push it, 65536 a
     /// spectator, 131072 fire doesn't hurt it, 262144 pistons ignore it
     /// (`PushReaction.IGNORE_ENTITY`; they push every other), 524288 it goes through blocks
-    /// (`noPhysics`), 1048576 it glides, 2097152 its eyes are in water, 4194304 it's in lava. One
-    /// that sneaks suppresses bounces too.
+    /// (`noPhysics`), 1048576 it glides, 2097152 its eyes are in water, 4194304 it's in lava,
+    /// 8388608 a part of an ender dragon. One that sneaks suppresses bounces too.
     pub flags: u32 = 0
     /// An item entity's item, its runtime ID, else 0.
     pub item: u32 = 0
@@ -8758,6 +8769,40 @@ fn do_live_entity_watch(token: u64, kind: RegistryEntry, what: u32) ! AbiError {
     if status < 0 {
         fail AbiError { code: status }
     }
+}
+
+fn do_live_block_projectile(token: u64, world: World, x: i32, y: i32, z: i32, side: u32, at: Vec3, projectile: Entity, owner: Entity?) -> i32 ! AbiError {
+    let owner_raw: u64 = if let h = owner { h.raw } else { 0 }
+    let status = abi.live_block_projectile(token, world.raw, x, y, z, side, at.encode(), projectile.raw, owner_raw)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return status
+}
+
+fn do_live_entity_attacked(token: u64, victim: Entity, attacker: Entity?, direct: Entity?, damage: String) ! AbiError {
+    let attacker_raw: u64 = if let h = attacker { h.raw } else { 0 }
+    let direct_raw: u64 = if let h = direct { h.raw } else { 0 }
+    let status = abi.live_entity_attacked(token, victim.raw, attacker_raw, direct_raw, damage)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_live_entity_event(token: u64, entity: Entity, event: u32) ! AbiError {
+    let status = abi.live_entity_event(token, entity.raw, event)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_live_tree(token: u64, world: World, x: i32, y: i32, z: i32, state: u32) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.live_tree(token, world.raw, x, y, z, state, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
 }
 
 impl RegionCtx {
@@ -13065,6 +13110,9 @@ impl LiveCtx {
     }
 
     /// The entities whose boxes touch a box, as `Level.getEntities` finds them, without spectators.
+    /// An ender dragon's parts come after the rest, with the `others`: `live_entity`,
+    /// `live_entity_hurt`, `live_entity_attacked` and `live_explode` take them, and to all other
+    /// functions they're gone.
     pub fn live_entities(self, world: World, box: Aabb, what: u32) -> List<LiveEntity> ! AbiError {
         return try do_live_entities(self.token, world, box, what)
     }
@@ -13305,9 +13353,10 @@ impl LiveCtx {
     }
 
     /// Does what a player would do with a stack in hand, without a player: it uses it, or breaks a
-    /// block or hits an entity with it. Other plugins aren't asked, and no statistic or advancement
-    /// comes of it. A use that takes time, as eating or drawing a bow does, only starts: it answers
-    /// 1 and the stack as it was. What a block broken or a mob killed drops lies in the world;
+    /// block or hits an entity with it. Other plugins aren't asked, no statistic or advancement
+    /// comes of it, what it kills gives no experience, and it doesn't stand in the way of a block
+    /// it places. A use that takes time, as eating or drawing a bow does, only starts: it answers 1
+    /// and the stack as it was. What a block broken or a mob killed drops lies in the world;
     /// `living_drops` comes after the call.
     pub fn live_act(self, world: World, act: LiveAct, stack: List<u8>) -> List<u8> ! AbiError {
         return try do_live_act(self.token, world, act, stack)
@@ -13370,7 +13419,8 @@ impl LiveCtx {
         return try do_live_portal_exit(self.token, world, x, y, z, side)
     }
 
-    /// Gives a living entity an effect at once, a player too, `addEffect`.
+    /// Gives a living entity an effect at once, a player too, `addEffect`, or takes one or all
+    /// away, `removeEffect` and `removeAllEffects`.
     pub fn live_entity_effect(self, entity: Entity, effect: String, ticks: i32, amplifier: i32, flags: u32) -> i32 ! AbiError {
         return try do_live_entity_effect(self.token, entity, effect, ticks, amplifier, flags)
     }
@@ -13466,5 +13516,37 @@ impl LiveCtx {
     /// already too, once this call ends.
     pub fn live_entity_watch(self, kind: RegistryEntry, what: u32) ! AbiError {
         try do_live_entity_watch(self.token, kind, what)
+    }
+
+    /// Has a vanilla block do what it does of a projectile that hits it, `onProjectileHit`, as a
+    /// bell rings and a chorus flower breaks. How fast the projectile is, whether it burns and what
+    /// type it is are read of it. No plugin is told, neither with `projectile_hit` nor with a
+    /// callback.
+    pub fn live_block_projectile(self, world: World, x: i32, y: i32, z: i32, side: u32, at: Vec3, projectile: Entity, owner: Entity?) -> i32 ! AbiError {
+        return try do_live_block_projectile(self.token, world, x, y, z, side, at, projectile, owner)
+    }
+
+    /// Does what comes after a living entity hurt another besides the damage: the attacker has hurt
+    /// it last, `setLastHurtMob`, so their tamed wolves go for it, and what the victim wears and
+    /// what the attacker holds do what their enchantments do then,
+    /// `EnchantmentHelper.doPostAttackEffects`, as thorns hurt back. Call it after
+    /// `live_entity_hurt` where that answered 1.
+    pub fn live_entity_attacked(self, victim: Entity, attacker: Entity?, direct: Entity?, damage: String) ! AbiError {
+        try do_live_entity_attacked(self.token, victim, attacker, direct, damage)
+    }
+
+    /// Sends an entity's event to those who see it, a player it's of too, `broadcastEntityEvent`:
+    /// 46 for the particles of a teleport, for example. Only clients do something of it.
+    pub fn live_entity_event(self, entity: Entity, event: u32) ! AbiError {
+        try do_live_entity_event(self.token, entity, event)
+    }
+
+    /// What a sapling would grow to there, without growing it: its tree is grown in a world of its
+    /// own, with the block below the sapling (dirt for any of `#minecraft:dirt`) everywhere below
+    /// it, those of its kind among the 8 around it beside it, and air elsewhere, from the world's
+    /// random, which goes on as if it had grown. Podzol isn't put anywhere. The first call in a
+    /// world takes longer, as it makes what grows trees.
+    pub fn live_tree(self, world: World, x: i32, y: i32, z: i32, state: u32) -> List<u8> ! AbiError {
+        return try do_live_tree(self.token, world, x, y, z, state)
     }
 }

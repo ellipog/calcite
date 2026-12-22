@@ -126,7 +126,8 @@ import world.entities.{CustomLeft, CustomTold, LiveSeen, LiveTouch, Watched}
 import world.synced_slots.{synced_slots}
 import plugin.abi_v1.{LIVE_CALL_ENTITY_TICK, LIVE_CALL_ITEM_COME, LIVE_WATCH_COME, LIVE_WATCH_ITEMS, LIVE_WATCH_TICK}
 import plugin.abi_v1.{LIVE_EXPLOSION_TRIGGER, LIVE_MOVER_SHULKER}
-import plugin.abi_v1.{LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_UNSEEN}
+import plugin.abi_v1.{LIVE_ACT_KIND_EAT, LIVE_ACT_KIND_USE_BLOCK}
+import plugin.abi_v1.{LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_UNSEEN}
 
 import plugin.registries.{Def as PluginDef, Entry as CustomEntry, PluginRegistries, entry_handle, entry_of}
 import plugin.abi_v1.{LIVE_CLIP_FALL_DAMAGE, LIVE_CLIP_FLUID_WATER, LIVE_LIGHT_BLOCK, LIVE_LIGHT_BOTH, LIVE_LIGHT_SKY, LiveHit, LiveWorld, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
@@ -9482,10 +9483,13 @@ pub struct Network {
     live_marks: Map<u32, (u32, u32)> = Map<u32, (u32, u32)>()
     live_following: bool = false
     live_leaving: u64 = 0
-    // The slot of whoever `live_act` has act, kept free for the next, and whether what's used is
-    // only the stack they hold, not the block first (CAL-2676).
+    // The slot of whoever `live_act` has act, kept free for the next, whether one acts now, and
+    // whether what's used is only the stack they hold, not the block first, or only the block
+    // (CAL-2676).
     live_actor_slot: usize? = none
+    live_acting: bool = false
     live_stack_only: bool = false
+    live_block_only: bool = false
     /// How many entries a level's queue still had as the tick ended, which a test checks never
     /// happens: each step drains its own (CAL-2160).
     pub queue_left: u64 = 0
@@ -69451,10 +69455,9 @@ impl Network {
     // What the block a projectile struck does of it, `block_struck`'s first part, `onProjectileHit`
     // (CAL-159), of any projectile, `id` (CAL-491, CAL-755).
     fn block_reacts(mut self, es: own LevelEntities, d: usize, id: i32, s: BlockStruck) -> LevelEntities {
-        var all = es
+        let all = es
         let env = self.levels[d].shared_env() else return all
         let Env { facts: f, .. } = env.value
-        let block = f.block(s.state)
         let (x, y, z) = (s.x, s.y, s.z)
         if f.any_callbacks(BLOCK_PROJECTILE) {
             var by: u64 = 0
@@ -69474,6 +69477,16 @@ impl Network {
                 return all
             }
         }
+        return self.block_reacts_as(all, d, id, s)
+    }
+
+    // `block_reacts` of the block's own class alone, no plugin told, where `block_reacts_itself`.
+    fn block_reacts_as(mut self, es: own LevelEntities, d: usize, id: i32, s: BlockStruck) -> LevelEntities {
+        var all = es
+        let env = self.levels[d].shared_env() else return all
+        let Env { facts: f, .. } = env.value
+        let block = f.block(s.state)
+        let (x, y, z) = (s.x, s.y, s.z)
         if f.is_a(block, String("TargetBlock")) {
             var out = all
             self.refresh_entity_place_from(d, mut out.list)
@@ -71183,47 +71196,11 @@ impl Network {
                     hurt = self.hurt_player_with_direct(mut con, lf, source, 1.0f32, blame, me.copy())
                     self.living_facts = some(lf)
                 }
-                let shooter: i32? = match by {
-                    some(o) => if o.mob and not o.remote { some(o.id) } else { none },
-                    none => none,
-                }
                 let from_player: usize? = match by {
                     some(o) => if o.player != none { o.slot } else { none },
                     none => none,
                 }
-                var against_player = false
-                if hurt and self.any_enchanted(worn_by(con)) {
-                    if let m = shooter {
-                        // What the player wears does to the mob that owns the charge, in this or
-                        // another loaded dimension, as against its arrows, `doPostAttackEffects`
-                        // (CAL-259, CAL-1467).
-                        if let ad = self.mob_dim_from(d, m) {
-                            var back = self.take_entities(ad)
-                            if let lent = back.list.lend_mob(m) {
-                                let cause = attacker ?? me.copy()
-                                var params = LootParams { damage_source: true, attacker: some(cause), direct_attacker: some(me), direct: false, damage_tags: tags, damage_kind: kind }
-                                params.this_entity = true
-                                params.this = some(self.brief_of(con))
-                                params.origin = some((con.player.x, con.player.y, con.player.z))
-                                self.put_entities(ad, back)
-                                let done = self.victim_post_attack_in(mut con, d, ad, lent, params, some(s.id))
-                                back = self.take_entities(ad)
-                                back.list.give_back_mob(done)
-                            }
-                            self.put_entities(ad, back)
-                        }
-                    } else if by == none {
-                        // No one owns it now: what the player wears still tests its effects'
-                        // requirements, `doPostAttackEffects`, against no attacker (CAL-259).
-                        var params = LootParams { damage_source: true, direct_attacker: some(me.copy()), direct: false, damage_tags: tags, damage_kind: kind }
-                        params.this_entity = true
-                        params.this = some(self.brief_of(con))
-                        params.origin = some((con.player.x, con.player.y, con.player.z))
-                        self.victim_post_attack_alone(mut con, d, params, some(s.id))
-                    } else {
-                        against_player = true
-                    }
-                }
+                let against_player = hurt and self.worn_against_owner(d, mut con, by, s.id, context)
                 self.put_conn(slot, con)
                 self.grants_due_slots()
                 // What they wear against the player who owns the charge, thorns hurting them
@@ -71242,31 +71219,68 @@ impl Network {
         return self.take_entities(d)
     }
 
-    // `EnchantmentHelper.doPostAttackEffects` of the wind charge `s`'s hurt of the mob `target` of
+    // What the player of `con`, whom `direct`, `by`'s, hurt in the level `d`, wears does to the mob
+    // `by` is, in the hit's context `context`, or by itself where it's no one's. Whether it's a
+    // player's or an armor stand's, against whom it's `projectile_worn_against`'s to do.
+    fn worn_against_owner(mut self, d: usize, con: mut Connection, by: Shooter?, direct: i32, context: LootParams) -> bool {
+        if not self.any_enchanted(worn_by(con)) { return false }
+        var params = context.copy()
+        params.this_entity = true
+        params.this = some(self.brief_of(con))
+        params.origin = some((con.player.x, con.player.y, con.player.z))
+        let o = by else {
+            // No one owns it now: what the player wears still tests its effects' requirements,
+            // `doPostAttackEffects`, against no attacker (CAL-259).
+            self.victim_post_attack_alone(mut con, d, params, some(direct))
+            return false
+        }
+        if not o.mob or o.remote { return true }
+        // What the player wears does to the mob that owns it, in this or another loaded dimension,
+        // as against its arrows, `doPostAttackEffects` (CAL-259, CAL-1467).
+        if params.attacker == none { params.attacker = params.direct_attacker.copy() }
+        let ad = self.mob_dim_from(d, o.id) else return false
+        var back = self.take_entities(ad)
+        if let lent = back.list.lend_mob(o.id) {
+            self.put_entities(ad, back)
+            let done = self.victim_post_attack_in(mut con, d, ad, lent, params, some(direct))
+            back = self.take_entities(ad)
+            back.list.give_back_mob(done)
+        }
+        self.put_entities(ad, back)
+        return false
+    }
+
+    // `EnchantmentHelper.doPostAttackEffects` of the wind charge `s`'s hurt of the mob `target`,
+    // `mob_post_attack`.
+    fn wind_post_attack(mut self, es: own LevelEntities, d: usize, s: FireballHit, target: i32, by: Shooter?, context: LootParams) -> LevelEntities {
+        return self.mob_post_attack(es, d, s.id, (s.x, s.y, s.z), target, by, context)
+    }
+
+    // `EnchantmentHelper.doPostAttackEffects` of the hurt `direct` at `at` did the mob `target` of
     // the level `d`, of `es`, `by` its owner, in the hit's context `context` (CAL-547): what the
     // mob wears, against a player who owns it, `mob_worn_against_arrow`, a mob that does,
     // `mob_worn_on_mob_with`, or, owned by no one, no attacker; then its owner's weapon's,
     // `owner_weapon_post_attack`.
-    fn wind_post_attack(mut self, es: own LevelEntities, d: usize, s: FireballHit, target: i32, by: Shooter?, context: LootParams) -> LevelEntities {
+    fn mob_post_attack(mut self, es: own LevelEntities, d: usize, direct: i32, at: (f64, f64, f64), target: i32, by: Shooter?, context: LootParams) -> LevelEntities {
         var all = es
         if self.any_enchanted(all.list.mob(target).living.equipment.copy()) {
             match by {
                 some(o) => {
                     if let (id, uuid) = remote_shooter(by) {
-                        all = self.mob_worn_on_mob_with(all, d, id, target, some(context.copy()), some(s.id), -1, some(uuid))
+                        all = self.mob_worn_on_mob_with(all, d, id, target, some(context.copy()), some(direct), -1, some(uuid))
                     } else if o.player != none {
                         if let slot = o.slot {
-                            all = self.mob_worn_against_arrow(all, d, target, slot, some(s.id), context.copy())
+                            all = self.mob_worn_against_arrow(all, d, target, slot, some(direct), context.copy())
                         }
                     } else if o.mob {
-                        all = self.mob_worn_on_mob_with(all, d, o.id, target, some(context.copy()), some(s.id), -1)
+                        all = self.mob_worn_on_mob_with(all, d, o.id, target, some(context.copy()), some(direct), -1)
                     }
                 },
-                none => all = self.mob_worn_against_itself(all, d, target, none, some(s.id), context.copy()),
+                none => all = self.mob_worn_against_itself(all, d, target, none, some(direct), context.copy()),
             }
         }
         all = self.bursts_now(all, d)
-        return self.owner_weapon_post_attack(all, d, s, target, false, by, context)
+        return self.owner_weapon_post_attack_at(all, d, direct, at, target, false, by, context)
     }
 
     // `doPostAttackEffects`' pass of the attacker's weapon, `getWeaponItem`, for a direct entity
@@ -99492,7 +99506,7 @@ impl Network {
         let main = con.player.inventory.selected(con.player.selected)
         let off = con.player.inventory.menu_slot(45)
         let held = if hand == 0 { main.copy() } else { off.copy() }
-        let suppressed = self.live_stack_only or (con.player.shift and (main != none or off != none))
+        let suppressed = self.live_stack_only or (not self.live_block_only and con.player.shift and (main != none or off != none))
         let item = stack_item(held)
         let item_id = self.item_number(item.copy())
         var placement = self.placement_for(con, x, y, z, face, at_x, at_y, at_z, inside, held, item_id)
@@ -99589,6 +99603,7 @@ impl Network {
             self.location_trigger(mut con, "minecraft:default_block_use", x, y, z, false, none)
             return true
         }
+        if self.live_block_only { return false }
         let stack = held else return false
         // Not where it's on cooldown, `isOnCooldown` (D579).
         if self.held_cooling(con, stack.copy()) {
@@ -105378,7 +105393,8 @@ impl Network {
             self.collisions = some(CollisionStates.with_table(some(f.table.copy())))
         }
         let states = self.collisions.copy() else return false
-        if not con.player.removed and con.player.mode != GameType.Spectator and states.meets_offset(f, state, x, y, z, scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)) {
+        // One a plugin has act stands nowhere (CAL-2676).
+        if not self.live_acting and not con.player.removed and con.player.mode != GameType.Spectator and states.meets_offset(f, state, x, y, z, scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)) {
             return true
         }
         let es = self.take_entities(d)
@@ -114460,7 +114476,7 @@ impl Network {
             late = waits
             es = back
         }
-        let earns_xp = not caught and killed_by_player and mob.experience_drops() and mob.mob_drops and not mob.xp_consumed
+        let earns_xp = not caught and killed_by_player and mob.experience_drops() and mob.mob_drops and not mob.xp_consumed and not self.live_acting
         let listens = self.plugins_listen(EVENT_ENTITY_DEATH)
         if not listens and not late { self.emit_death_items(d, (x, y, z), stacks, star, EventOutcome()) }
         var reward = 0
@@ -143259,7 +143275,7 @@ impl Network {
                 blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
             }
         }
-        if not con.player.removed and con.player.mode != GameType.Spectator {
+        if not self.live_acting and not con.player.removed and con.player.mode != GameType.Spectator {
             blocking.push(scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z))
         }
         return blocking
@@ -168434,6 +168450,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_block_projectile(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, side: u32, at: AbiVec3, projectile: AbiHandle, owner: AbiHandle) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_block_projectile(world, x, y, z, side, at, projectile, owner)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_block_shape(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, state: u32, side: u32) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_block_shape(world, x, y, z, state, side)
@@ -168539,6 +168562,20 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_entity_attacked(mut self, ctx: CtxToken, victim: AbiHandle, attacker: AbiHandle, direct: AbiHandle, damage: String) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_attacked(victim, attacker, direct, damage)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_entity_box(mut self, ctx: CtxToken, entity: AbiHandle, box: AbiAabb) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_box(entity, box)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_entity_client(mut self, ctx: CtxToken, entity: AbiHandle, channel: String, payload: List<u8>) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_entity_client(entity, channel, payload)
@@ -168549,6 +168586,27 @@ impl HostV1 for LentServer {
     fn live_entity_effect(mut self, ctx: CtxToken, entity: AbiHandle, effect: String, ticks: i32, amplifier: i32, flags: u32) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_entity_effect(entity, effect, ticks, amplifier, flags)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_entity_event(mut self, ctx: CtxToken, entity: AbiHandle, event: u32) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_event(entity, event)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_entity_extra(mut self, ctx: CtxToken, entity: AbiHandle, place: u32, serializer: u32, value: List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_extra(entity, place, serializer, value)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_entity_held(mut self, ctx: CtxToken, rider: AbiHandle, vehicle: AbiHandle, out: mut AbiVec3) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_held(rider, vehicle, mut out)
         unsafe { _ = n.into_ptr() }
         return status
     }
@@ -168602,6 +168660,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_entity_numbered(mut self, ctx: CtxToken, world: AbiHandle, id: i32, out: mut AbiHandle) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_numbered(world, id, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_entity_place(mut self, ctx: CtxToken, entity: AbiHandle, at: PluginLocation, how: u32) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_entity_place(entity, at, how)
@@ -168637,6 +168702,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_entity_seat(mut self, ctx: CtxToken, vehicle: AbiHandle, rider: AbiHandle, offset: AbiVec3) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_seat(vehicle, rider, offset)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_entity_set(mut self, ctx: CtxToken, entity: AbiHandle, what: u32, value: f64) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_entity_set(entity, what, value)
@@ -168658,6 +168730,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_entity_spawn_data(mut self, ctx: CtxToken, entity: AbiHandle, channel: String, payload: List<u8>, when_seen: bool) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_spawn_data(entity, channel, payload, when_seen)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_entity_stack(mut self, ctx: CtxToken, entity: AbiHandle, slot: u32, out: mut List<u8>) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_entity_stack(entity, slot, mut out)
@@ -168668,6 +168747,13 @@ impl HostV1 for LentServer {
     fn live_entity_stack_set(mut self, ctx: CtxToken, entity: AbiHandle, slot: u32, stack: List<u8>) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_entity_stack_set(entity, slot, stack)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_entity_watch(mut self, ctx: CtxToken, kind: AbiHandle, what: u32) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_watch(kind, what)
         unsafe { _ = n.into_ptr() }
         return status
     }
@@ -168938,58 +169024,16 @@ impl HostV1 for LentServer {
         return status
     }
 
-    fn live_entity_box(mut self, ctx: CtxToken, entity: AbiHandle, box: AbiAabb) -> i32 {
-        var n = unsafe { network_at(self.at) }
-        let status = n.value.on_live_entity_box(entity, box)
-        unsafe { _ = n.into_ptr() }
-        return status
-    }
-
-    fn live_entity_seat(mut self, ctx: CtxToken, vehicle: AbiHandle, rider: AbiHandle, offset: AbiVec3) -> i32 {
-        var n = unsafe { network_at(self.at) }
-        let status = n.value.on_live_entity_seat(vehicle, rider, offset)
-        unsafe { _ = n.into_ptr() }
-        return status
-    }
-
-    fn live_entity_held(mut self, ctx: CtxToken, rider: AbiHandle, vehicle: AbiHandle, out: mut AbiVec3) -> i32 {
-        let n = unsafe { network_at(self.at) }
-        let status = n.value.on_live_entity_held(rider, vehicle, mut out)
-        unsafe { _ = n.into_ptr() }
-        return status
-    }
-
-    fn live_entity_spawn_data(mut self, ctx: CtxToken, entity: AbiHandle, channel: String, payload: List<u8>, when_seen: bool) -> i32 {
-        var n = unsafe { network_at(self.at) }
-        let status = n.value.on_live_entity_spawn_data(entity, channel, payload, when_seen)
-        unsafe { _ = n.into_ptr() }
-        return status
-    }
-
-    fn live_entity_numbered(mut self, ctx: CtxToken, world: AbiHandle, id: i32, out: mut AbiHandle) -> i32 {
-        var n = unsafe { network_at(self.at) }
-        let status = n.value.on_live_entity_numbered(world, id, mut out)
-        unsafe { _ = n.into_ptr() }
-        return status
-    }
-
-    fn live_entity_extra(mut self, ctx: CtxToken, entity: AbiHandle, place: u32, serializer: u32, value: List<u8>) -> i32 {
-        var n = unsafe { network_at(self.at) }
-        let status = n.value.on_live_entity_extra(entity, place, serializer, value)
-        unsafe { _ = n.into_ptr() }
-        return status
-    }
-
-    fn live_entity_watch(mut self, ctx: CtxToken, kind: AbiHandle, what: u32) -> i32 {
-        var n = unsafe { network_at(self.at) }
-        let status = n.value.on_live_entity_watch(kind, what)
-        unsafe { _ = n.into_ptr() }
-        return status
-    }
-
     fn live_text_resolve(mut self, ctx: CtxToken, world: AbiHandle, text: List<u8>, x: i32, y: i32, z: i32, out: mut List<u8>) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_text_resolve(world, text, x, y, z, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_tree(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, state: u32, out: mut List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_tree(world, x, y, z, state, mut out)
         unsafe { _ = n.into_ptr() }
         return status
     }
@@ -169080,6 +169124,20 @@ impl Network {
         return none
     }
 
+    // `live_find`, or the part of an ender dragon the handle `raw` names.
+    fn live_find_part(self, raw: u64) -> LiveFound? {
+        if let found = self.live_find(raw) { return some(found) }
+        let handle = AbiHandle { raw: raw }
+        if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
+        let id = i32.wrap(handle.index())
+        for d in 0..self.entities.len() {
+            let held = self.entities[d] else continue
+            let es = held.value else continue
+            if es.list.part_of(id) != none { return some(LiveFound.Mob(d, id)) }
+        }
+        return none
+    }
+
     // One call of plugin `plugin`'s live instance with the server lent to it: what it answered, or
     // none where it failed, its calls don't run, or a live call is running already. Everything
     // else a call of it reads is bound as a callback's is, with no region of its own.
@@ -169100,7 +169158,12 @@ impl Network {
         self.live_plugin = plugin
         self.live_name = dr.host.plugins[usize(plugin)].manifest.id.copy()
         dr.host.bindings.live = some(LentServer { at: at, plugin: plugin, custom: dr.host.bindings.custom.copy() })
+        for i in 0..self.levels.len() { self.levels[i].in_call = true }
         let out = dr.host.call(usize(plugin), String("live"), SCOPE_LIVE, PluginBudget.Live, kind, target, input, slot: SLOT_CALLBACK)
+        for i in 0..self.levels.len() { self.levels[i].in_call = false }
+        self.live_acting = false
+        self.live_stack_only = false
+        self.live_block_only = false
         dr.host.bindings.live = none
         self.live_data = none
         self.live_custom = none
@@ -170688,7 +170751,14 @@ impl Network {
         var out = LiveEntity {}
         var found: LiveSeen? = none
         if let held = self.entities[d] {
-            if let es = held.value { found = es.list.live_look(id, self.living_facts, shared.value.facts, self.levels[d], mut out) }
+            if let es = held.value {
+                found = es.list.live_look(id, self.living_facts, shared.value.facts, self.levels[d], mut out)
+                if found == none {
+                    let dragon = es.list.live_part(id, mut out) else return none
+                    out.vehicle = mob_handle(dragon)
+                    found = some(LiveSeen { kind: String("minecraft:ender_dragon") })
+                }
+            }
         }
         let seen = found else return none
         out.entity = mob_handle(id)
@@ -170736,7 +170806,12 @@ impl Network {
         if what & LIVE_ENTITIES_OTHERS != 0 { self.ensure_falling_materialized(d, true) }
         var ids = List<i32>()
         if let held = self.entities[d] {
-            if let es = held.value { ids = es.list.live_ids(b, what) }
+            if let es = held.value {
+                ids = es.list.live_ids(b, what)
+                if what & LIVE_ENTITIES_OTHERS != 0 {
+                    for part in es.list.parts_reached(b, -1) { ids.push(part.id) }
+                }
+            }
         }
         for id in ids {
             let (seen, custom) = self.live_seen(d, id) else continue
@@ -170750,7 +170825,7 @@ impl Network {
     }
 
     fn on_live_entity(mut self, entity: AbiHandle, out: mut LiveEntity) -> i32 {
-        let found = self.live_find(entity.raw) else return STATUS_NOT_FOUND
+        let found = self.live_find_part(entity.raw) else return STATUS_NOT_FOUND
         match found {
             LiveFound.Player(slot) => {
                 let seen = self.live_player_seen(slot) else return STATUS_NOT_FOUND
@@ -170924,7 +170999,7 @@ impl Network {
 
     fn on_live_entity_set(mut self, entity: AbiHandle, what: u32, value: f64) -> i32 {
         let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
-        if (what > LIVE_FIELD_FIRE_IMMUNE and what < LIVE_FIELD_GLIDING) or what > LIVE_FIELD_BOX_EYES or not value.is_finite() { return STATUS_BAD_ARGUMENT }
+        if (what > LIVE_FIELD_FIRE_IMMUNE and what < LIVE_FIELD_GLIDING) or (what > LIVE_FIELD_BOX_EYES and what != LIVE_FIELD_DAMAGE_COOLDOWN) or not value.is_finite() { return STATUS_BAD_ARGUMENT }
         let slot = match found {
             LiveFound.Mob(d, id) => return self.live_touched(d, id, LiveTouch.Field(what, value)),
             LiveFound.Player(s) => s,
@@ -170976,6 +171051,7 @@ impl Network {
             },
             // `setNoActionTime`, which nothing of a player's reads.
             LIVE_FIELD_NO_ACTION_TIME => {},
+            LIVE_FIELD_DAMAGE_COOLDOWN => con.player.damage_cooldown = i32.saturate(value).max(0),
             LIVE_FIELD_FIRE_IMMUNE => con.player.unburnt = on,
             LIVE_FIELD_UNSEEN => con.player.unseen = on,
             LIVE_FIELD_BREATHES => {
@@ -171252,7 +171328,7 @@ impl Network {
 impl Network {
     // The entity an entity handle names as commands pick one; none for one that's gone.
     fn live_picked(self, raw: u64) -> Picked? {
-        let found = self.live_find(raw) else return none
+        let found = self.live_find_part(raw) else return none
         return some(match found {
             LiveFound.Player(slot) => Picked.Player(slot),
             LiveFound.Mob(d, id) => Picked.Entity(d, id),
@@ -171443,6 +171519,199 @@ impl Network {
             Picked.Entity(d, _) => d,
         }
         return if self.damage_dealt(here, victim, kind, amount, hit ?? by, by ?? hit, none) { 1 } else { 0 }
+    }
+
+    // The UUID of the entity the handle `raw` names, a player's their own; none for one that's gone.
+    fn live_uuid(self, raw: u64) -> (i64, i64)? {
+        let found = self.live_find(raw) else return none
+        match found {
+            LiveFound.Player(slot) => {
+                let id = player_id(self.connections[slot]!.value!)
+                return some((id.most, id.least))
+            },
+            LiveFound.Mob(d, id) => return self.entities[d]!.value!.list.uuid_of(id),
+        }
+    }
+
+    fn on_live_block_projectile(mut self, world: AbiHandle, x: i32, y: i32, z: i32, side: u32, at: AbiVec3, projectile: AbiHandle, owner: AbiHandle) -> i32 {
+        let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
+        let found = self.live_find(projectile.raw) else return STATUS_STALE_HANDLE
+        let LiveFound.Mob(there, id) = found else return STATUS_BAD_ARGUMENT
+        if there != d or side > 5 or not (at.x.is_finite() and at.y.is_finite() and at.z.is_finite()) { return STATUS_BAD_ARGUMENT }
+        var by: (i64, i64)? = none
+        if owner.raw != 0 {
+            let u = self.live_uuid(owner.raw) else return STATUS_STALE_HANDLE
+            by = some(u)
+        }
+        if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return STATUS_NOT_FOUND }
+        let shared = self.levels[d].shared_env() else return STATUS_UNSUPPORTED
+        let Env { facts: f, .. } = shared.value
+        let state = self.levels[d].read_block(x, y, z) ?? f.ids.air_state
+        let (kind, uuid, burning, speed, name) = self.entities[d]!.value!.list.live_struck(id) else return STATUS_STALE_HANDLE
+        if not block_reacts_itself(f, state, burning, kind == "minecraft:trident") { return 0 }
+        let lent = self.live_change(d)
+        let es = self.take_entities(d)
+        let me = self.freeze_listed(d, es.list, id)
+        let hit = BlockStruck { x: x, y: y, z: z, state: state, face: i32.wrap(side), at: (at.x, at.y, at.z), burning: burning, owner: by, kind: kind, by: EventSource { id: id, uuid: some(uuid), owner: by }, name: name, speed: speed, loot: some(me) }
+        let done = self.block_reacts_as(es, d, id, hit)
+        self.put_entities(d, done)
+        self.live_changed(d, lent)
+        return 1
+    }
+
+    fn on_live_entity_attacked(mut self, victim: AbiHandle, attacker: AbiHandle, direct: AbiHandle, damage: String) -> i32 {
+        let hurt = self.live_find_part(victim.raw) else return STATUS_STALE_HANDLE
+        let (d, target) = match hurt {
+            LiveFound.Player(slot) => self.live_player_at(slot),
+            LiveFound.Mob(at, id) => (at, id),
+        }
+        var owner: (i64, i64)? = none
+        if attacker.raw != 0 {
+            let u = self.live_uuid(attacker.raw) else return STATUS_STALE_HANDLE
+            owner = some(u)
+        }
+        let dealt = if direct.raw != 0 { direct.raw } else { attacker.raw }
+        var by_what: LiveFound? = none
+        if dealt != 0 {
+            let what = self.live_find(dealt) else return STATUS_STALE_HANDLE
+            by_what = some(what)
+        }
+        let kind = self.live_damage(whole_id(damage)) else return STATUS_NOT_FOUND
+        var tags: u32? = none
+        if let lf = self.living_facts { tags = some(lf.damage.tags_of(kind)) }
+        // What dealt it, as the loot conditions of the enchantments read it, and where it is.
+        var me: LootEntity? = none
+        var id = -1
+        var at = (0.0, 0.0, 0.0)
+        if let what = by_what {
+            match what {
+                LiveFound.Player(slot) => {
+                    let (_, mine) = self.live_player_at(slot)
+                    id = mine
+                    if let held = self.connections[slot] {
+                        if let c = held.value {
+                            at = (c.player.x, c.player.y, c.player.z)
+                            me = some(self.brief(c))
+                        }
+                    }
+                },
+                LiveFound.Mob(there, n) => {
+                    if there != d and direct.raw != 0 { return STATUS_BAD_ARGUMENT }
+                    id = n
+                    let es = self.take_entities(there)
+                    at = es.list.place(n) ?? at
+                    me = some(self.freeze_listed(there, es.list, n))
+                    self.put_entities(there, es)
+                },
+            }
+        }
+        let lent = self.live_change(d)
+        var all = self.take_entities(d)
+        let by = self.shooter_of(d, all.list, owner)
+        let slot = self.slot_of_entity(target)
+        let living = slot != none or all.list.is_mob(target) or all.list.is_stand(target)
+        self.owner_hurt_mob(mut all.list, d, by.copy(), target, living)
+        let context = LootParams { damage_source: true, attacker: if let o = by { o.loot.copy() } else { none }, direct_attacker: me, direct: direct.raw == 0 or direct.raw == attacker.raw, damage_tags: tags, damage_kind: kind }
+        if all.list.is_mob(target) {
+            all = self.mob_post_attack(all, d, id, at, target, by, context)
+        } else if all.list.is_stand(target) {
+            var params = context.copy()
+            params.this_entity = true
+            params.this = some(self.listed_brief(d, all, target))
+            params.origin = all.list.place(target)
+            let cause: i32? = if let o = by { some(o.id) } else { none }
+            all = self.stand_worn_against(all, d, target, cause, some(id), params, none)
+        } else if let s = slot {
+            self.put_entities(d, all)
+            if let held = self.take_conn(s) {
+                var con = held
+                let against = self.worn_against_owner(d, mut con, by, id, context)
+                self.put_conn(s, con)
+                if against {
+                    let from: usize? = if let o = by { if o.player != none { o.slot } else { none } } else { none }
+                    self.projectile_worn_against(d, s, by, from, none, id, context, "a plugin's attack")
+                }
+                all = self.take_entities(d)
+                all = self.owner_weapon_post_attack_at(all, d, id, at, target, true, by, context)
+                self.put_entities(d, all)
+                self.run_bursts(d)
+            }
+            all = self.take_entities(d)
+        }
+        self.put_entities(d, all)
+        self.live_changed(d, lent)
+        return STATUS_OK
+    }
+
+    fn on_live_entity_event(mut self, entity: AbiHandle, event: u32) -> i32 {
+        let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
+        if event > 127 { return STATUS_BAD_ARGUMENT }
+        match found {
+            LiveFound.Player(slot) => {
+                var con = self.take_conn(slot) else return STATUS_STALE_HANDLE
+                let me = con.player.entity_id
+                self.send_seen_and_self(mut con, encode_play(ClientboundEntityEvent { entity_id: me, event: i8.wrap(event) }))
+                self.put_conn(slot, con)
+            },
+            LiveFound.Mob(d, id) => {
+                let es = self.take_entities(d)
+                let seen = if es.trackers.contains(id) { es.trackers[id].seen_by.copy() } else { List<i32>() }
+                self.put_entities(d, es)
+                self.send_to_seen(seen, encode_play(ClientboundEntityEvent { entity_id: id, event: i8.wrap(event) }))
+            },
+        }
+        return STATUS_OK
+    }
+
+    fn on_live_tree(mut self, world: AbiHandle, x: i32, y: i32, z: i32, state: u32, out: mut List<u8>) -> i32 {
+        let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
+        if state >= self.levels[d].state_total() { return STATUS_BAD_ARGUMENT }
+        for (cx, cz) in [(x - 1, z - 1), (x + 1, z - 1), (x - 1, z + 1), (x + 1, z + 1)] {
+            if not self.levels[d].full(ChunkPos { x: cx >> 4, z: cz >> 4 }) { return STATUS_NOT_FOUND }
+        }
+        self.give_env(d)
+        for (bx, by, bz, now) in self.levels[d].grown_tree(x, y, z, state) {
+            put_u32_le(mut out, u32.wrap(bx))
+            put_u32_le(mut out, u32.wrap(by))
+            put_u32_le(mut out, u32.wrap(bz))
+            put_u32_le(mut out, now)
+        }
+        return STATUS_OK
+    }
+
+    // Has the player in `slot` eat or drink one of `held` at once, `ItemStack.finishUsingItem`,
+    // where they can: what `live_act` answers of it.
+    fn live_eaten(mut self, slot: usize, held: Tag?, out: mut List<u8>) -> i32 {
+        if not self.items_ready() { return STATUS_UNSUPPORTED }
+        var left = held.copy()
+        var did = false
+        var con = self.take_conn(slot) else return STATUS_STALE_HANDLE
+        if let stack = held {
+            var may = true
+            if let tag = self.stack_component(stack.copy(), String("minecraft:food")) {
+                if let food = read_food(tag) { may = con.player.abilities.invulnerable or food.always or con.player.status.food < 20 }
+            }
+            var how: Consumable? = none
+            if let tag = self.stack_component(stack.copy(), String("minecraft:consumable")) { how = read_consumable(tag) }
+            if let c = how {
+                if may {
+                    if let lf = self.living_facts.take() {
+                        // In their hand meanwhile, so nothing it leaves goes there.
+                        let before = held_in(con, 0)
+                        set_held(mut con, 0, held.copy())
+                        left = self.consume_held(mut con, lf, stack, c, true)
+                        self.living_facts = some(lf)
+                        set_held(mut con, 0, before)
+                        did = true
+                    }
+                }
+            }
+        }
+        self.put_conn(slot, con)
+        put_u32_le(mut out, if did { 1 } else { 0 })
+        let items = self.items else return STATUS_INTERNAL
+        put_sized_stack(items, left, mut out)
+        return STATUS_OK
     }
 
     fn on_live_entity_ride(mut self, entity: AbiHandle, vehicle: AbiHandle, force: bool) -> i32 {
@@ -172049,8 +172318,16 @@ impl Network {
 impl Network {
     fn on_live_act(mut self, world: AbiHandle, act: LiveAct, stack: List<u8>, out: mut List<u8>) -> i32 {
         let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
+        if act.kind == LIVE_ACT_KIND_EAT {
+            let found = self.live_find(act.entity) else return STATUS_STALE_HANDLE
+            let LiveFound.Player(who) = found else return STATUS_BAD_ARGUMENT
+            return match self.live_stack(stack) {
+                ok(s) => self.live_eaten(who, s, mut out),
+                err(status) => status,
+            }
+        }
         let near = act.x.abs() <= 30000000.0 and act.y.abs() <= 20000000.0 and act.z.abs() <= 30000000.0
-        if act.kind > LIVE_ACT_KIND_PLACE_ONLY or act.side > 5 or act.flags > 3 or not near or not act.yaw.is_finite() or not act.pitch.is_finite() { return STATUS_BAD_ARGUMENT }
+        if act.kind > LIVE_ACT_KIND_USE_BLOCK or act.side > 5 or act.flags > 3 or not near or not act.yaw.is_finite() or not act.pitch.is_finite() { return STATUS_BAD_ARGUMENT }
         if not (act.hit_x.is_finite() and act.hit_y.is_finite() and act.hit_z.is_finite()) { return STATUS_BAD_ARGUMENT }
         if not self.levels[d].full(ChunkPos.containing(act.x, act.z)) { return STATUS_NOT_FOUND }
         let (x, y, z) = (act.block_x, act.block_y, act.block_z)
@@ -172080,11 +172357,14 @@ impl Network {
         let Env { facts: f, .. } = shared.value
         let face = i32.wrap(act.side)
         var did = false
+        self.live_acting = true
         match act.kind {
-            LIVE_ACT_KIND_USE_ITEM_ON | LIVE_ACT_KIND_PLACE_ONLY => {
+            LIVE_ACT_KIND_USE_ITEM_ON | LIVE_ACT_KIND_PLACE_ONLY | LIVE_ACT_KIND_USE_BLOCK => {
                 self.live_stack_only = act.kind == LIVE_ACT_KIND_PLACE_ONLY
+                self.live_block_only = act.kind == LIVE_ACT_KIND_USE_BLOCK
                 did = self.use_on_block(mut con, 0, x, y, z, face, act.hit_x, act.hit_y, act.hit_z, false)
                 self.live_stack_only = false
+                self.live_block_only = false
             },
             LIVE_ACT_KIND_USE_ITEM => {
                 let (yaw, pitch) = (con.player.y_rot, con.player.x_rot)
@@ -172128,6 +172408,7 @@ impl Network {
         did = did or con.player.attack_ticker == 0 or held_in(con, 0) != held
         self.attacking = waiting
         self.live_actor_done(d, mut con)
+        self.live_acting = false
         put_u32_le(mut out, if did { 1 } else { 0 })
         let items = self.items else return STATUS_INTERNAL
         put_sized_stack(items, held_in(con, 0), mut out)
@@ -173100,7 +173381,32 @@ impl Network {
 
     fn on_live_entity_effect(mut self, entity: AbiHandle, effect: String, ticks: i32, amplifier: i32, flags: u32) -> i32 {
         let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
-        if (ticks < 1 and ticks != -1) or amplifier < 0 or amplifier > 255 or flags > 7 { return STATUS_BAD_ARGUMENT }
+        if ticks < -1 or amplifier < 0 or amplifier > 255 or flags > 7 { return STATUS_BAD_ARGUMENT }
+        if ticks == 0 {
+            var one: i32? = none
+            if not effect.is_empty() {
+                let known = effect_id(whole_id(effect)) else return STATUS_NOT_FOUND
+                one = some(known)
+            }
+            let facts = self.living_facts.take() else return STATUS_UNSUPPORTED
+            var had = false
+            match found {
+                LiveFound.Player(slot) => {
+                    if let taken = self.take_conn(slot) {
+                        var con = taken
+                        had = match one {
+                            some(k) => con.player.effects.remove(facts, k, mut con.player.attributes, mut con.player.entity_data),
+                            none => con.player.effects.remove_all(facts, mut con.player.attributes, mut con.player.entity_data),
+                        }
+                        self.tell_effects(mut con)
+                        self.put_conn(slot, con)
+                    }
+                },
+                LiveFound.Mob(d, id) => had = self.clear_entity_effects(d, id, facts, one),
+            }
+            self.living_facts = some(facts)
+            return if had { 1 } else { 0 }
+        }
         let kind = effect_id(whole_id(effect)) else return STATUS_NOT_FOUND
         var e = ActiveEffect.new(kind, ticks, amplifier)
         e.now.ambient = flags & 1 != 0
