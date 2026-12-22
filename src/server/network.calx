@@ -142,7 +142,9 @@ import plugin.stats.{SLOT_PHYSICS_MOVE}
 import plugin.stats.{SLOT_SPAWNING_RAID_WAVE}
 import world.collision.{PathCalls, PathSubject, TravelCalls}
 import world.living_view.{LivingView}
-import plugin.stats.{SLOT_TRADE_OFFERS}
+import plugin.stats.{SLOT_LOOT_ROLL, SLOT_TRADE_OFFERS}
+import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_LOOT_OP_ROLL}
+import plugin.loot.{LootFallback, LootParty, loot_answer, loot_bytes, loot_input, loot_parties}
 import plugin.abi_v1.{PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
 import plugin.trades.{TRADE_TARGETS, trade_answer, trade_input}
 import plugin.abi_v1.{FluidSpreadCall, FluidTickAnswer, FluidTickCall, PROVIDER_FLUID_RULES, PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK, PROVIDER_FLUID_RULES_OP_SPREAD}
@@ -3806,6 +3808,28 @@ fn plugin_trade_offers(host: mut PluginHost, chain: List<(usize, u64)>, vanilla:
     if answer == bytes { return vanilla }
     return trade_answer(answer, items) ?? vanilla
 }
+// What the claims `chain` on a loot table make of a roll of it, whose vanilla stacks are `base`:
+// none where they keep those, or the first call fails or answers with what isn't loot. `key` names
+// the roll, for the calls' seeds.
+fn plugin_loot_roll(host: mut PluginHost, chain: List<(usize, u64)>, input: own List<u8>, base: own LootFallback, seed: u64, key: String) -> List<Tag?>? {
+    let (i, claim) = chain[0]
+    let (first, layers) = rule_layers(host, chain, seed, key, "loot.roll")
+    let held = host.bindings.mob.take()
+    let shared = Shared(base)
+    host.bindings.mob = some(MobCall {
+        provider: PROVIDER_LOOT, op: PROVIDER_LOOT_OP_ROLL, entity: 0, acting: false, seed: first,
+        mobs: Shared(List<MobView>()), index: Shared(Map<u64, usize>()), claim: claim, chain: layers,
+        loot_fallback: some(shared.copy()),
+    })
+    let out = host.call(i, String("loot.roll"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input, slot: SLOT_LOOT_ROLL)
+    _ = host.take_clock(i)
+    host.bindings.mob = held
+    if out.fault != none or out.status == none or out.code() < 0 { return none }
+    let answer = host.output(i)
+    if answer == shared.value.bytes { return none }
+    return loot_answer(answer, shared.value)
+}
+
 fn player_event(key: own String, value: i64) -> List<u8> {
     var fields = JavaHashMap<String, Tag>()
     fields.insert(key, Tag.Long(value))
@@ -9683,6 +9707,8 @@ pub struct Network {
     no_feature_check: bool = false
     // The dry run under way, where one is (CAL-1685).
     dry: DryRun? = none
+    // The game time of the last roll plugins were asked about, and how many there were at it.
+    loot_calls: (i64, u64) = (-1, 0)
     // The command queue, vanilla's `ExecutionContext` (D567): whether one runs, and whether it's
     // held too many entries; its entries, the front last; those the entry running queues, put in
     // front once it's run; its frames; the depth of the entry running; how many more commands it
@@ -117268,12 +117294,68 @@ impl Network {
     fn checked_entity_loot(mut self, d: usize, table: String, given_params: LootParams, seed: i64, depth: i32) -> List<Tag?>? {
         // Tables inside a staged action share its map loan and commit boundary.
         if not self.cancellable_loot() or self.levels[d].staging_maps() {
-            return self.entity_loot_batch(d, table, given_params, seed, depth)
+            let batch = self.entity_loot_batch(d, table, given_params, seed, depth) else return none
+            return some(self.plugin_loot(d, table, given_params, seed, depth, batch))
         }
         self.levels[d].stage_map_claims()
         let batch = self.entity_loot_batch(d, table, given_params, seed, depth)
         self.finish_roll_maps(d, batch != none)
-        return batch
+        let rolled = batch else return none
+        return some(self.plugin_loot(d, table, given_params, seed, depth, rolled))
+    }
+
+    // What plugins make of `rolled`, what the table `table` gave with `params` and the seed `seed`
+    // in the level `d`: `rolled` itself where none claims the table or what they answer won't do.
+    // Vanilla's roll is over by now, so what it drew is the same whatever they answer.
+    fn plugin_loot(mut self, d: usize, table: String, params: LootParams, seed: i64, depth: i32, rolled: own List<Tag?>) -> List<Tag?> {
+        var claimed: List<(usize, u64)>? = none
+        if let dr = self.driver.value {
+            if dr.host.bindings.service_ctx == 0 { claimed = dr.host.loot_chain(table) }
+        }
+        let chain = claimed else return rolled
+        // A dry run can't undo a call, so it stops, and what it's for happens as it comes.
+        if self.dry_stop(DryStop.GuestCall) { return rolled }
+        let loot = self.levels[d].world_loot() else return rolled
+        let bytes = loot_bytes(rolled) else return rolled
+        var parties = loot_parties(params)
+        for p in mut parties { self.name_loot_party(mut p) }
+        var damage: String? = none
+        let kind = params.damage_kind
+        if kind >= 0 {
+            if let types = self.damage_types() {
+                if usize.wrap(kind) < types.names.len() {
+                    // Vanilla's own are kept without their namespace.
+                    let name = types.names[usize.wrap(kind)].copy()
+                    damage = some(if name.contains(":") { name } else { "minecraft:{name}" })
+                }
+            }
+        }
+        let input = loot_input(table, seed, self.plugin_world_handle(d), params, parties, damage) else return rolled
+        let base = LootFallback { bytes: bytes, items: loot.value.items.copy(), features: self.levels[d].enabled_features(), depth: depth }
+        let time = self.world.game_time
+        let (last, before) = self.loot_calls
+        let calls = if last == time { before } else { 0 }
+        self.loot_calls = (time, calls + 1)
+        let key = "{d} {table} {time} {calls}"
+        let world_seed = u64.wrap(self.world.seed)
+        if let dr = mut self.driver.value {
+            if let answer = plugin_loot_roll(mut dr.host, chain, input, base, world_seed, key) { return answer }
+        }
+        return rolled
+    }
+
+    // Gives `p`, an entity of a roll, the handles plugins know it by.
+    fn name_loot_party(self, p: mut LootParty) {
+        let id = p.who.id else return
+        if p.who.kind != "minecraft:player" {
+            if p.who.living { p.entity = mob_handle(id) }
+            return
+        }
+        let slot = self.slot_of_entity(id) else return
+        let held = self.connections[slot] else return
+        let con = held.value else return
+        p.entity = con.player.plugin_entity
+        if let profile = con.profile { p.player = some((plugin_player(con), profile.id.to_string(), profile.name.copy())) }
     }
 
     fn entity_loot_batch(mut self, d: usize, table: String, given_params: LootParams, seed: i64, depth: i32) -> List<Tag?>? {
@@ -132156,6 +132238,7 @@ impl Network {
         if let e = thrown {
             fail thrown_failure(e)
         }
+        if let n = name { return self.plugin_loot(d, n, given_params, 0, CONTAINER_STACK_DEPTH, out) }
         return out
     }
 
