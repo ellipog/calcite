@@ -62,6 +62,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `dimension_type` | 维度类型的 ID，例如 `minecraft:overworld`。 |
 | `generator` | 噪声设置的 ID，例如 `minecraft:overworld`。 |
 | `seed` | 一个 long。 |
+| `like` | 自 API 1.8 起，可代替上面三项。一个已加载世界的名称。新世界会按它的方式生成，但不会把种子告诉插件。 |
 | `storage` | 可选。默认的 `anvil`，或某个插件的[存储声明](../../../../../docs/plugins/STORAGE.md)的名称。 |
 | `source` | 可选，仅适用于 `anvil`。世界尚不存在时要复制的模板名称。 |
 
@@ -270,7 +271,7 @@ API 1.8 为区域保护、更改记录和大规模编辑提供了专门的调用
 
 同样的区域框也能阻止玩家破坏、建造、打开容器、使用门、伤害动物等行为，即 `ACT_BREAK` 到 `ACT_WARP`；`all_player_acts` 汇集了常用的几项。`members` 指定传给 `set_guards` 的哪个名单可以做这些事，`exempt` 列出任何区域框都不拒绝的玩家，`message` 会显示给被拒绝的玩家，`corners` 将区域框裁剪为多边形。
 
-区域框还可以拒绝进入（`ACT_ENTER`）和离开（`ACT_LEAVE`）、丢弃和拾取物品、末影珍珠和紫颂果；使用 `all_commanded` 还可拒绝命令和其他插件所做的更改。插件自己的区域框从不阻止它自己，为成员执行的命令或编辑也会放行。命令传送、加入服务器和重生始终可以让玩家进入，`/summon` 和 `/kill` 不会被拒绝。设置 `mobs` 后，区域框关于生成的规则只针对这些实体类型。给区域框设置 `tag` 后，无论玩家以何种方式进出，`"player_boxes_changed"` 都会告知本插件。要自行决定某个行为，请取消 `"block_break"`、`"block_place"`、`"player_interact_block"`、`"player_interact_entity"` 或 [`"player_attack_entity"`](events.md)。
+区域框还可以拒绝进入（`ACT_ENTER`）和离开（`ACT_LEAVE`）、丢弃和拾取物品、末影珍珠和紫颂果；使用 `all_commanded` 还可拒绝命令和其他插件所做的更改。插件自己的区域框从不阻止它自己，为成员执行的命令或编辑也会放行。这包括它们添加、更改或移除的实体，例如 `/summon` 和 `/kill`。`ACT_ARRIVE` 拒绝通过命令传送、加入服务器或重生到达，本应在该处加入或重生的玩家会前往世界出生点。`ACT_HEAL` 和 `ACT_HUNGER` 会停止自然恢复和饥饿，对成员同样有效。设置 `mobs` 后，区域框关于生成的规则只针对这些实体类型。给区域框设置 `tag` 后，无论玩家以何种方式进出，`"player_boxes_changed"` 都会告知本插件。要自行决定某个行为，请取消 `"block_break"`、`"block_place"`、`"player_interact_block"`、`"player_interact_entity"` 或 [`"player_attack_entity"`](events.md)。
 
 `watch_changes` 保存此后世界中的每个方块更改；除非 `data` 为 false，还会保存容器槽位和方块实体数据的更改。每个更改都注明原因，并在服务器知道时注明玩家或实体、插件以及来源方块。世界生成不会被记录。设置 `items` 后，还会保存每个掉落物的去向：掉落、被取走、并入另一个或丢失，其 UUID 可由 `ItemIds.of` 读取。穿过传送门的掉落物会记为在一个世界中丢失，在另一个世界中出现。设置 `entities` 后，还会保存物品展示框、画、盔甲架、船、矿车和末影水晶的放置与消失，并附上可将其放回的数据。
 
@@ -279,6 +280,8 @@ API 1.8 为区域保护、更改记录和大规模编辑提供了专门的调用
 `Edit` 收集方块并交给 `queue`，由它分摊到多个刻中，并加载所需区块。大型编辑的各部分并行进行，因此每个方块只设置一次。`read_edit` 返回进度，并在结束后返回撤销所需的行。`queue_rows` 应用这些行，并保留之后又变动的方块。编辑不会在服务器停止后继续。其他插件的区域框可能阻止编辑中的方块，这些方块计为冲突。`set_line` 和 `fill` 中每一行向东的方块只占一个方块的空间，`set_biome` 设置生物群系，`add_entity` 和 `remove_entity` 添加和移除实体；撤销时这些都会恢复。
 
 `copy_area` 可复制最多 268,435,456 个方块的框，无论远近，包括方块实体数据，并可按要求包括生物群系和实体。完成后用 `read_edit` 读取各行，再用 `paste` 将每一页移动任意距离后粘贴，或先通过 `rows_in` 旋转或筛选。一个插件的复制、编辑和撤销行在一个世界中最多占用 64 MiB。无论有多少区域框，查询一次都远不到一微秒；监视会让每次方块更改多花一点时间；没有插件监视的世界不会记录任何内容。
+
+要将某个区域恢复为最初生成时的样子，请用 `world_like` 打开一个临时世界（它会在上面的设置中使用 `like`），并对其中相同的框使用 `copy_area`。将各行原位粘贴到真实世界，然后用 `world_delete` 删除临时世界。这需要 `dynamic_worlds` 能力。
 
 ```calx
 import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, RegionCtx}

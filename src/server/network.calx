@@ -349,7 +349,7 @@ import math.mth.{RAD_TO_DEG, floor as mth_floor, round_double, round_float, tabl
 import std.java.math.{acos as strict_acos, cos as strict_cos, sin as strict_sin}
 import random.xoroshiro.{mix_stafford13}
 import world.tickets.{Ticket, TicketStorage, TicketType, saved_id as tickets_id}
-import world.weather.{RAIN_DELAY_MAX, RAIN_DELAY_MIN, RAIN_DURATION_MAX, RAIN_DURATION_MIN, THUNDER_DURATION_MAX, THUNDER_DURATION_MIN, Weather, WeatherEvent, WeatherLevels, advance as advance_weather, between as weather_between, joining as weather_joining, saved_id as weather_id}
+import world.weather.{RAIN_DELAY_MAX, RAIN_DELAY_MIN, RAIN_DURATION_MAX, RAIN_DURATION_MIN, THUNDER_DURATION_MAX, THUNDER_DURATION_MIN, Weather, WeatherEvent, WeatherLevels, advance as advance_weather, between as weather_between, joining as weather_joining, shown as weather_shown, saved_id as weather_id}
 import world.flat.{SURFACE_Y}
 import world.brewing.{BrewDecision, BrewOffer, brewing_data, potions_match}
 import world.furnace.{furnace_data, furnace_slots, input_set}
@@ -429,7 +429,7 @@ import world.pos.{BlockPos, ChunkPos}
 import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, ItemNote}
 import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, ROW_ADD, ROW_BIOME, ROW_REMOVE, row_at}
 import world.guards.{Guards, guards_id, load_guards}
-import world.world_causes.{ACT_BREAK, ACT_BUILD, ACT_HURT_ANIMAL, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_WARP, ACT_USE, ACT_USE_ENTITY, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
+import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_WARP, ACT_USE, ACT_USE_ENTITY, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
 import plugin.abi_v1.{EVENT_EXPLOSION}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
@@ -968,6 +968,10 @@ struct Connection {
     profile: GameProfile?
     skins: Box<SkinLayers>? = none
     item_lore: Box<ViewerLore>? = none
+    // The time and the weather only they see, and the plugin and its epoch that set each: a mode,
+    // 1 held or 2 shifted, and its ticks; and 0 clear, 1 rain or 2 thunder.
+    own_time: (usize, u64, i32, i32)? = none
+    own_weather: (usize, u64, i32)? = none
     equipment_revision: i64 = 0
     equipment_bonuses: List<EquipmentBonus> = []
     // The profile a Velocity proxy forwarded, while the login waits for its turn at `pre_auth`.
@@ -1074,6 +1078,8 @@ struct Prepare {
     portal: bool = false
     keep_block: bool = false
     keep_all: bool = false
+    // Whether a guard refused them the place they'd have gone to, so it's the world's spawn.
+    rerouted: bool = false
 }
 
 impl Prepare {
@@ -9069,6 +9075,8 @@ fn local_request_name(name: String) -> bool {
 
 pub struct Network {
     has_equipment_bonuses: bool = false
+    // Whether a player may see a time or a weather of their own.
+    own_skies: bool = false
     applying_menus: bool = false
     effect_removals: List<(usize, u64, i32)> = []
     last_break_op: i64 = 0
@@ -10410,6 +10418,8 @@ struct AnvilOpen {
     templates: String?
     locale: Locale
     journal: bool
+    // One made like another world, copied from it already.
+    twin: Dimension?
     deferred: String?
     gate: Receiver<bool>?
     copy_gate: Receiver<bool>?
@@ -11041,6 +11051,12 @@ impl Network {
             }
             var con = self.take_conn(slot) else continue
             let d = con.player.dim
+            // The new process has no time or weather of theirs, unless a plugin sets it again.
+            con.own_time = none
+            if con.own_weather != none {
+                con.own_weather = none
+                self.tell_weather(mut con)
+            }
             let packet = if self.world.dims[d].clocks_override != none {
                 encode_play(ClientboundSetTime { game_time: self.world.game_time, clocks: self.clock_updates(d) })
             } else { time.copy() }
@@ -20179,13 +20195,13 @@ impl Network {
             for e in self.advance_dimension_weather(d, local) {
                 let packet = encode_play(ClientboundGameEvent { event: e.event, param: e.param })
                 if e.everyone and not local and not self.has_local_weather() {
-                    self.broadcast(packet)
+                    self.broadcast_sky(packet, weather: true)
                 } else if e.everyone and not local {
                     for to in 0..self.world.dims.len() {
-                        if self.world.dims[to].weather_override == none { self.broadcast_in(to, packet) }
+                        if self.world.dims[to].weather_override == none { self.broadcast_sky(packet, some(to), true) }
                     }
                 } else {
-                    self.broadcast_in(d, packet)
+                    self.broadcast_sky(packet, some(d), true)
                 }
             }
         }
@@ -33082,6 +33098,13 @@ impl Network {
             if not con.prepare.found {
                 self.search_spawn(mut con)
             }
+            if con.prepare.found and not con.prepare.ticketed and not self.spawn_pending and not con.rejoin.carried and self.sent_to_spawn(mut con) {
+                con.prepare.y_rot = self.respawn.yaw
+                con.prepare.x_rot = self.respawn.pitch
+                let d = self.find_respawn_dimension()
+                let origin = self.respawn.pos
+                self.search_new_spawn(mut con, d, origin)
+            }
             if con.prepare.found {
                 let chunk = con.prepare.chunk()
                 let d = con.prepare.dim
@@ -37309,6 +37332,14 @@ impl Network {
                             self.link.world_open_mismatch(open.sequence)
                             return
                         }
+                        let ok(copied) = self.twin_asked(open) else {
+                            self.link.world_open_mismatch(open.sequence)
+                            return
+                        }
+                        if let twin = copied {
+                            self.settle_world_open(record, none, some(twin))
+                            return
+                        }
                         let ok(template) = Network.anvil_template(open, inputs) else {
                             self.link.world_open_mismatch(open.sequence)
                             return
@@ -37427,11 +37458,27 @@ impl Network {
             ok(inputs) => AnvilSource.Available(inputs),
             err(why) => AnvilSource.Failed(why),
         }
+        var twins = List<Dimension?>()
+        var refusals = List<String?>()
+        for open in requests {
+            match self.twin_asked(open) {
+                ok(made) => {
+                    twins.push(made)
+                    refusals.push(none)
+                },
+                err(why) => {
+                    twins.push(none)
+                    refusals.push(some(why))
+                },
+            }
+        }
         if let worker = mut self.anvil_worker {
-            for open in requests {
-                let deferred = if let why = self.deferred_worlds.find(open.name.to_string()) { some(why.copy()) } else { none }
+            for i in 0..requests.len() {
+                let open = requests[i].copy()
+                var deferred = if let why = self.deferred_worlds.find(open.name.to_string()) { some(why.copy()) } else { none }
+                if deferred == none { deferred = refusals[i].copy() }
                 worker.requests.send(AnvilJob.Prepare(AnvilOpen { request: open.copy(), source: source.copy(), root: self.dynamic_root.copy(), templates: self.world_templates.copy(),
-                    locale: self.locale, journal: self.dynamic_journal != none, deferred: deferred,
+                    locale: self.locale, journal: self.dynamic_journal != none, twin: twins[i].take(), deferred: deferred,
                     gate: self.anvil_gate_for_test.take(), copy_gate: self.anvil_copy_gate_for_test.take(), registry: self.anvil_registry }))
             }
         }
@@ -37958,8 +38005,9 @@ impl Network {
             self.finish_registry_reload()
         }
         for slot in self.by_joining() {
-            if self.connections[slot]!.value!.player.rank == none and self.connections[slot]!.value!.skins == none and self.connections[slot]!.value!.item_lore == none { continue }
+            if self.connections[slot]!.value!.player.rank == none and self.connections[slot]!.value!.skins == none and self.connections[slot]!.value!.item_lore == none and self.connections[slot]!.value!.own_time == none and self.connections[slot]!.value!.own_weather == none { continue }
             var con = self.take_conn(slot)!
+            self.expire_own_sky(mut con)
             self.refresh_item_lore(mut con)
             self.expire_skin_layers(mut con)
             self.expire_prefix_layers(mut con)
@@ -38256,7 +38304,7 @@ impl Network {
         self.world.dims[d].environment.invalidate()
         self.share_clocks()
         let packet = encode_play(ClientboundSetTime { game_time: self.world.game_time, clocks: [update] })
-        self.broadcast_in(d, packet)
+        self.broadcast_sky(packet, some(d))
     }
 
     fn plugin_broadcasts(mut self) {
@@ -38297,6 +38345,20 @@ impl Network {
         return some((subject, c.player.level))
     }
 
+    // The dimension `open` asks for by the name of one to be like, none where it doesn't.
+    fn twin_asked(self, open: OpenRequest) -> Dimension? ! String {
+        let like = Network.like_named(open.settings) else return none
+        return some(try self.world.twin(open.name, like))
+    }
+
+    fn like_named(settings: List<u8>) -> String? {
+        var at: usize = 0
+        var limit = Accounter.new(2097152, 510)
+        let ok(Tag.Compound(fields)) = read_any(settings, mut at, mut limit) else return none
+        let Tag.Str(like) = fields.find(String("like")) else return none
+        return some(like.copy())
+    }
+
     fn anvil_template(open: OpenRequest, source: DynamicDimensions) -> Dimension ! String {
         var at: usize = 0
         var limit = Accounter.new(2097152, 510)
@@ -38325,8 +38387,8 @@ impl Network {
 
     fn prepare_anvil_world(job: AnvilOpen, source: DynamicDimensions, copy_gate: own Receiver<bool>?) -> (Dimension, String, String?) ! String {
         let open = job.request.copy()
-        let dim = try Network.anvil_template(open, source)
         if let why = job.deferred { fail why.copy() }
+        let dim = if let twin = job.twin { twin.copy() } else { try Network.anvil_template(open, source) }
         let root = job.root else fail String("the server has no world folder")
         let world = open.name.copy()
         let gen = dim.gen.copy()!
@@ -38343,12 +38405,16 @@ impl Network {
         let storage = if let Tag.Str(target) = fields.find(String("storage")) { target.copy() } else { String("anvil") }
         let provider = storage != "anvil" and storage != "minecraft:anvil"
         if provider and not job.journal { fail String("provider worlds require the rescue journal") }
-        let Tag.Str(dimension_type) = fields.find(String("dimension_type")) else fail String("missing dimension type")
-        let Tag.Str(generator) = fields.find(String("generator")) else fail String("missing generator")
         var settings = JavaHashMap<String, Tag>()
-        settings.insert("dimension_type", Tag.Str(dimension_type.copy()))
-        settings.insert("generator", Tag.Str(generator.copy()))
-        settings.insert("seed", Tag.Long(gen.seed))
+        if let like = fields.find(String("like")) {
+            settings.insert("like", like.copy())
+        } else {
+            let Tag.Str(dimension_type) = fields.find(String("dimension_type")) else fail String("missing dimension type")
+            let Tag.Str(generator) = fields.find(String("generator")) else fail String("missing generator")
+            settings.insert("dimension_type", Tag.Str(dimension_type.copy()))
+            settings.insert("generator", Tag.Str(generator.copy()))
+            settings.insert("seed", Tag.Long(gen.seed))
+        }
         if provider { settings.insert("storage", Tag.Str(storage.copy())) }
         let expected = Tag.Compound(settings)
         if let given = fields.find(String("source")) {
@@ -38717,10 +38783,32 @@ impl Network {
         }
     }
 
+    // Those of `picked` no guard keeps the command running now from changing. Players always are.
+    fn unguarded(self, picked: List<Picked>) -> List<Picked> {
+        if not self.levels.any(|level| level.guards != none) { return picked.copy() }
+        var open = List<Picked>()
+        for p in picked {
+            if let Picked.Entity(d, id) = p { if self.entity_guarded(d, id) { continue } }
+            open.push(p)
+        }
+        return open
+    }
+
+    // Whether a guard refuses the command or plugin the level `d` is changed by now the entity `id`.
+    fn entity_guarded(self, d: usize, id: i32) -> bool {
+        if d >= self.levels.len() or self.levels[d].guards == none or d >= self.entities.len() { return false }
+        let held = self.entities[d] else return false
+        let es = held.value else return false
+        let (x, y, z) = es.list.place(if let (owner, _) = es.list.part_of(id) { owner } else { id }) else return false
+        return self.levels[d].change_guarded(mth_floor(x), mth_floor(y), mth_floor(z))
+    }
+
     fn plugin_entity_order(mut self, d: usize, order: EntityOrder) {
         if self.plugin_world_handle(d) != order.world { return }
         if let EntityAction.Spawn(spawn) = order.action {
+            let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
             self.spawned([spawn.copy()])
+            self.levels[d].end_cause(was)
             return
         }
         if order.player != 0 {
@@ -38748,6 +38836,16 @@ impl Network {
         }
         let id = i32.wrap(AbiHandle { raw: order.target }.index())
         if not self.plugin_entity_is_local(d, id, order) { return }
+        let alters = match order.action {
+            EntityAction.Remove | EntityAction.MergeNbt(_) => true,
+            _ => false,
+        }
+        if alters and not self.levels[d].guards_idle(CAUSE_PLUGIN) {
+            let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
+            let kept = self.entity_guarded(d, id)
+            self.levels[d].end_cause(was)
+            if kept { return }
+        }
         match order.action {
             EntityAction.Teleport(to) => {
                 let dest = self.plugin_world_slot(to.world) else return
@@ -39279,6 +39377,30 @@ impl Network {
                 }
                 self.put_conn(slot, c)
             },
+            PlayerChange.OwnTime(raw, epoch, mode, ticks) => {
+                if self.plugin_epoch(owner) != some(epoch) { return }
+                let slot = self.plugin_slot(raw) else return
+                var c = self.take_conn(slot) else return
+                let next: (usize, u64, i32, i32)? = if mode == 0 { none } else { some((owner, epoch, mode, ticks)) }
+                if c.own_time != next {
+                    c.own_time = next
+                    if next != none { self.own_skies = true }
+                    self.tell_time(mut c)
+                }
+                self.put_conn(slot, c)
+            },
+            PlayerChange.OwnWeather(raw, epoch, weather) => {
+                if self.plugin_epoch(owner) != some(epoch) { return }
+                let slot = self.plugin_slot(raw) else return
+                var c = self.take_conn(slot) else return
+                let next: (usize, u64, i32)? = if weather < 0 { none } else { some((owner, epoch, weather)) }
+                if c.own_weather != next {
+                    c.own_weather = next
+                    if next != none { self.own_skies = true }
+                    self.tell_weather(mut c)
+                }
+                self.put_conn(slot, c)
+            },
             PlayerChange.ClearTitle(raw, reset) => {
                 let slot = self.plugin_slot(raw) else return
                 var c = self.take_conn(slot) else return
@@ -39418,6 +39540,7 @@ impl Network {
 
     fn expire_player_change(mut self, c: mut Connection) {
         if c.item_lore != none { self.refresh_item_lore(mut c) }
+        self.expire_own_sky(mut c)
         let expired = if let origin = c.mining_origin {
             self.driver.value == none or self.driver.value!.host.permission_tick.wrapping_sub(origin.tick) > 200
         } else { false }
@@ -39435,6 +39558,22 @@ impl Network {
         if self.permission_cleanup_pending { return }
         self.expire_skin_layers(mut c)
         self.expire_prefix_layers(mut c, true)
+    }
+
+    // A time or weather of theirs goes with the plugin, or the version of it, that set it.
+    fn expire_own_sky(mut self, c: mut Connection) {
+        if let (owner, epoch, _, _) = c.own_time {
+            if self.plugin_epoch(owner) != some(epoch) {
+                c.own_time = none
+                self.tell_time(mut c)
+            }
+        }
+        if let (owner, epoch, _) = c.own_weather {
+            if self.plugin_epoch(owner) != some(epoch) {
+                c.own_weather = none
+                self.tell_weather(mut c)
+            }
+        }
     }
 
     fn plugin_epoch(self, owner: usize) -> u64? {
@@ -41230,6 +41369,8 @@ impl Network {
                 self.add_read(d, e.copy())
             }
         }
+        // One a guard sent to the world's spawn left it where it was.
+        if con.prepare.rerouted { return }
         let attach = uuid_of(root, "Attach")
         let es = self.take_entities(d)
         var seat: i32? = none
@@ -41330,16 +41471,14 @@ impl Network {
         let d = con.player.dim
         let border = visible_border(con.virtual_borders) ?? self.world.dims[d].border.packet()
         self.send(mut con, border, State.Play, virtual_view: true)
-        let time = ClientboundSetTime { game_time: self.world.game_time, clocks: self.clock_updates(d) }
+        let time = ClientboundSetTime { game_time: self.world.game_time, clocks: self.clocks_seen(con) }
         self.send(mut con, time, State.Play)
         // The spawn moved inside the border, `getRespawnData` (CAL-705).
         let respawn = ClientboundSetDefaultSpawnPosition { pos: GlobalPos { dimension: self.effective_respawn.dimension.copy(), pos: self.effective_respawn.pos }, yaw: self.effective_respawn.yaw, pitch: self.effective_respawn.pitch }
         self.send(mut con, respawn, State.Play)
         // If it's raining there, that it is, and how hard, as `sendLevelInfo` says (CAL-105).
-        if self.world.dims[d].weathered {
-            for e in weather_joining(self.world.dims[d].weather) {
-                self.send(mut con, ClientboundGameEvent { event: e.event, param: e.param }, State.Play)
-            }
+        for e in self.weather_seen(con) {
+            self.send(mut con, ClientboundGameEvent { event: e.event, param: e.param }, State.Play)
         }
         self.send(mut con, ClientboundGameEvent { event: LEVEL_CHUNKS_LOAD_START, param: 0.0 }, State.Play)
         let (rate, frozen, steps) = (self.tick_rate.rate, self.tick_rate.frozen, self.tick_rate.to_run)
@@ -95456,7 +95595,8 @@ impl Network {
         }
         let (max_health, _) = player_maxes(con.player.attributes)
         let peaceful = self.difficulty_in(con.player.dim) == Difficulty.Peaceful
-        let regenerates = self.world.natural_regeneration
+        var regenerates = self.world.natural_regeneration
+        if regenerates and not self.levels[con.player.dim].guards_idle(ACT_HEAL) and con.player.entity_data.float(HEALTH) < max_health { regenerates = not self.act_guarded(con, ACT_HEAL) }
         if not con.player.removed {
             let ticks = con.player.own_ticks
             tick_regeneration(mut con.player.status, mut con.player.entity_data, ticks, peaceful, regenerates, max_health)
@@ -95580,6 +95720,7 @@ impl Network {
         // Their food, `FoodData.tick`, a spectator's too, as `doTick` gates it only by their chunks
         // (CAL-1111).
         let difficulty = self.difficulty_in(con.player.dim).id()
+        if con.player.status.exhaustion > 4.0f32 and self.act_guarded(con, ACT_HUNGER) { con.player.status.exhaustion = 0.0f32 }
         if tick_food(mut con.player.status, mut con.player.entity_data, difficulty, regenerates, max_health) {
             self.player_hurt_by(mut con, "starve", 1.0f32)
         }
@@ -108460,6 +108601,9 @@ impl Network {
         let who = CLOSING_WAITS - i32.wrap(d)
         self.light_waits_from_log(d, who)
         self.levels[d].close_chunks(drains)
+        // One world unloaded by itself was saved first, which waited for light where a replay, that
+        // saves nothing, doesn't. Nobody sees its light again, so those waits aren't kept.
+        if self.unloading_world == some(d) and self.levels[d].light_to_wait.is_empty() and self.levels[d].forget_light_waited() { return }
         self.light_waits_taken(d, who, "as the server stopped")
     }
 
@@ -115530,6 +115674,12 @@ impl Network {
         return self.levels[con.player.dim].refuse_player(act, x, y, z, some((who.most, who.least)))
     }
 
+    // Whether a guard refuses the act `act` where the player `con` is, a member or not.
+    fn act_guarded(self, con: Connection, act: i32) -> bool {
+        let guards = self.levels[con.player.dim].guards else return false
+        return guards.value.refuse(act, mth_floor(con.player.x), mth_floor(con.player.y), mth_floor(con.player.z), none)
+    }
+
     // Whether a guard keeps the player `con`, told why, from going from `from`, in the level they're
     // in, to `to` in the level `d`: out of a box they may not leave, or into one they may not enter.
     // The guards of `plugin`, which moves them, don't. With `warp`, by a pearl or a chorus fruit,
@@ -115554,6 +115704,34 @@ impl Network {
         if not why.is_empty() {
             self.send(mut con, ClientboundSystemChat { content: Component.literal(why), overlay: true }, State.Play)
         }
+        return true
+    }
+
+    // The same of a command's teleport, which goes out of any box, but not into one that refuses
+    // arriving.
+    fn kept_from_arriving(mut self, con: mut Connection, from: (f64, f64, f64), d: usize, to: (f64, f64, f64)) -> bool {
+        if self.levels[d].guards_idle(ACT_ARRIVE) { return false }
+        let who = player_id(con)
+        let at = (mth_floor(from.0), mth_floor(from.1), mth_floor(from.2))
+        let why = self.levels[d].refuse_player(ACT_ARRIVE, mth_floor(to.0), mth_floor(to.1), mth_floor(to.2), some((who.most, who.least)), if con.player.dim == d { some(at) } else { none }) else return false
+        if not why.is_empty() {
+            self.send(mut con, ClientboundSystemChat { content: Component.literal(why), overlay: true }, State.Play)
+        }
+        return true
+    }
+
+    // Whether a guard refuses the player `con` the place found for them to join or respawn at, so
+    // that they're to go to the world's spawn. That one is taken as it's found, as they must be
+    // somewhere.
+    fn sent_to_spawn(self, con: mut Connection) -> bool {
+        let d = con.prepare.dim
+        if con.prepare.rerouted or self.levels[d].guards_idle(ACT_ARRIVE) { return false }
+        if con.profile == none { return false }
+        let id = player_id(con)
+        if self.levels[d].refuse_player(ACT_ARRIVE, mth_floor(con.prepare.x), mth_floor(con.prepare.y), mth_floor(con.prepare.z), some((id.most, id.least))) == none { return false }
+        con.prepare.rerouted = true
+        con.prepare.found = false
+        con.prepare.block = false
         return true
     }
 
@@ -121635,7 +121813,10 @@ impl Network {
     fn data_write(mut self, a: Accessor, data: own Tag) ! Failure {
         match a {
             Accessor.Player(_) => fail Failure.alone(Component.translatable("commands.data.entity.invalid", [])),
-            Accessor.Entity(d, id) => try self.entity_data_set(d, id, data),
+            Accessor.Entity(d, id) => {
+                if self.entity_guarded(d, id) { fail Failure.alone(Component.translatable("commands.data.merge.failed", [])) }
+                try self.entity_data_set(d, id, data)
+            },
             Accessor.Block(d, x, y, z) => {
                 let Tag.Compound(tag) = data else fail Failure.alone(Component.translatable("commands.data.block.invalid", []))
                 if self.levels[d].change_guarded(x, y, z) { fail Failure.alone(Component.translatable("commands.data.merge.failed", [])) }
@@ -124213,7 +124394,8 @@ impl Network {
     // `setItems` (D571): for each player, the stacks started again and put in their slots in
     // turn, each slot picked counted; where none was, `target.no_such_slot`; then what it did
     // said, `getReplaceSuccess`, the item named where it's an item argument's.
-    fn set_items(mut self, s: Source, owners: List<Owner>, slots: SlotsGiven, items: own Provider, known: Tag?) -> i32 ! Failure {
+    fn set_items(mut self, s: Source, found: List<Owner>, slots: SlotsGiven, items: own Provider, known: Tag?) -> i32 ! Failure {
+        let owners = try self.unguarded_owners(found)
         var provider = items
         var picked = 0
         var told = Tracked()
@@ -124243,7 +124425,8 @@ impl Network {
     // `modifyItems` (D571): for each player, each slot with something in it changed by the
     // modifier `md`, each slot picked counted; where none was, `target.no_such_slot`; then what it
     // did said, `getModifySuccess`.
-    fn modify_items(mut self, s: Source, owners: List<Owner>, slots: SlotsGiven, md: Tag) -> i32 ! Failure {
+    fn modify_items(mut self, s: Source, found: List<Owner>, slots: SlotsGiven, md: Tag) -> i32 ! Failure {
+        let owners = try self.unguarded_owners(found)
         var picked = 0
         var updated = 0
         var told = Tracked()
@@ -124269,6 +124452,17 @@ impl Network {
             fail Failure.alone(no_such_slot("target", slots.name))
         }
         return try self.item_feedback(s, told, "modify", none, block)
+    }
+
+    // Those of `found` no guard keeps this command from changing, which must be some.
+    fn unguarded_owners(self, found: List<Owner>) -> List<Owner> ! Failure {
+        var open = List<Owner>()
+        for p in found {
+            if let Owner.Of(one) = p { if let Picked.Entity(d, id) = one { if self.entity_guarded(d, id) { continue } } }
+            open.push(p)
+        }
+        if open.is_empty() and not found.is_empty() { fail Failure.alone(Component.translatable("commands.item.target.failed", [])) }
+        return open
     }
 
     // `EntityItemAccessor.setItems`' end for a player whose `n` slots took what they were given
@@ -128347,7 +128541,7 @@ impl Network {
                 // given its drop in turn, else nothing, where it takes it, `setSlots`; a player's
                 // menu's changes sent after, `broadcastChanges`. Past the drops and any slot an
                 // entity has, none takes anything, so it ends there.
-                let found = try self.entities_picked(source, who)
+                let found = self.unguarded(try self.entities_picked(source, who))
                 if found.is_empty() {
                     fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
                 }
@@ -132525,11 +132719,11 @@ impl Network {
             if self.world.dims.any(|dim| dim.clocks_override != none and not dim.inactive) {
                 for d in 0..self.world.dims.len() {
                     let time = encode_play(ClientboundSetTime { game_time: self.world.game_time, clocks: self.clock_updates(d) })
-                    self.broadcast_in(d, time)
+                    self.broadcast_sky(time, some(d))
                 }
             } else {
                 let sync = encode_play(ClientboundSetTime { game_time: self.world.game_time, clocks: self.world.clocks.updates(self.world.advance_time) })
-                self.broadcast(sync)
+                self.broadcast_sky(sync)
             }
         }
     }
@@ -132549,7 +132743,7 @@ impl Network {
         } else if name == "locator_bar" and on {
             self.waypoints_seek(mut con)
         } else if name == "advance_time" {
-            let sync = ClientboundSetTime { game_time: self.world.game_time, clocks: self.clock_updates(con.player.dim) }
+            let sync = ClientboundSetTime { game_time: self.world.game_time, clocks: self.clocks_seen(con) }
             self.send(mut con, sync, State.Play)
         }
     }
@@ -132576,6 +132770,8 @@ impl Network {
             let slot = source.entity else fail Failure.alone(Component.translatable("permissions.requires.entity", []))
             victims.push(Picked.Player(slot))
         }
+        victims = self.unguarded(victims)
+        if victims.is_empty() { fail Failure.alone(Component.translatable("argument.entity.notfound.entity", [])) }
         // The one's name with no team, for where the kill removes it, as Calcite's no longer finds
         // what's gone.
         let bare = match victims[0] {
@@ -133103,6 +133299,9 @@ impl Network {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
         let victim = found[0]
+        if let Picked.Entity(d, id) = victim {
+            if self.entity_guarded(d, id) { fail Failure.alone(Component.translatable("commands.damage.invulnerable", [])) }
+        }
         let lf = self.living_facts.take() else fail Failure.alone(Component.translatable("commands.damage.invulnerable", []))
         let type_id = match kind {
             some(named) => lf.damage.id_named(named.to_string()),
@@ -135382,6 +135581,7 @@ impl Network {
         if by < -20000000 or by >= 20000000 or bx < -30000000 or bz < -30000000 or bx >= 30000000 or bz >= 30000000 {
             fail Failure.alone(Component.translatable("commands.summon.invalidPosition", []))
         }
+        if self.levels[d].change_guarded(bx, by, bz) { fail Failure.alone(Component.translatable("commands.summon.failed", [])) }
         if self.difficulty_in(d) == Difficulty.Peaceful and flags & PEACEFUL == 0 {
             fail Failure.alone(Component.translatable("commands.summon.failed.peaceful", []))
         }
@@ -137013,6 +137213,8 @@ impl Network {
             let slot = source.entity else fail Failure.alone(Component.translatable("permissions.requires.entity", []))
             victims.push(Picked.Player(slot))
         }
+        victims = self.unguarded(victims)
+        if victims.is_empty() { fail Failure.alone(Component.translatable("argument.entity.notfound.entity", [])) }
         var message = Component.empty()
         var cancelled = 0usize
         match to {
@@ -137169,9 +137371,10 @@ impl Network {
             }
             to!
         } else { (d, x, y, z) }
-        // A command goes anywhere, a plugin where another's guards let it.
+        // A plugin's goes where another's guards let it go, a command's where they let it arrive.
         let here = (con.player.x, con.player.y, con.player.z)
-        if cause == TELEPORT_CAUSE_PLUGIN and player_alive(con) and self.kept_in_place(mut con, here, dest, (tx, ty, tz), plugin) {
+        let kept = if cause == TELEPORT_CAUSE_PLUGIN { self.kept_in_place(mut con, here, dest, (tx, ty, tz), plugin) } else { self.kept_from_arriving(mut con, here, dest, (tx, ty, tz)) }
+        if kept {
             self.put_conn(slot, con)
             return false
         }
@@ -137732,10 +137935,10 @@ impl Network {
         let packet = encode_play(ClientboundSetTime { game_time: self.world.game_time, clocks: [update] })
         if self.world.dims.any(|dim| dim.clocks_override != none and not dim.inactive) {
             for d in 0..self.world.dims.len() {
-                if self.world.dims[d].clocks_override == none { self.broadcast_in(d, packet) }
+                if self.world.dims[d].clocks_override == none { self.broadcast_sky(packet, some(d)) }
             }
         } else {
-            self.broadcast(packet)
+            self.broadcast_sky(packet)
         }
         self.world.clocks.dirty = true
         for d in 0..self.world.dims.len() {
@@ -137778,6 +137981,79 @@ impl Network {
             out.push((c.name.to_string(), c.total_ticks))
         }
         return out
+    }
+
+    // The clocks as the player `con` sees them, their world's default one held or shifted where a
+    // plugin says so.
+    fn clocks_seen(self, con: Connection) -> List<ClockUpdate> {
+        let d = con.player.dim
+        var clocks = self.clock_updates(d)
+        let (_, _, mode, ticks) = con.own_time else return clocks
+        for i in 0..clocks.len() {
+            if some(clocks[i].clock) != self.world.dims[d].default_clock { continue }
+            if mode == 1 {
+                clocks[i].total_ticks = i64(ticks)
+                clocks[i].partial_tick = 0.0f32
+                clocks[i].rate = 0.0f32
+            } else {
+                clocks[i].total_ticks = clocks[i].total_ticks.wrapping_add(i64(ticks))
+                // The moon's phases go round in 8 days.
+                if clocks[i].total_ticks < 0 { clocks[i].total_ticks = clocks[i].total_ticks % 192000 + 192000 }
+            }
+        }
+        return clocks
+    }
+
+    fn tell_time(mut self, con: mut Connection) {
+        if con.phase != Phase.Play or con.registry_configuring or con.closing or con.gone { return }
+        let time = ClientboundSetTime { game_time: self.world.game_time, clocks: self.clocks_seen(con) }
+        self.send(mut con, time, State.Play)
+    }
+
+    // The weather events that show the player `con` the weather they see.
+    fn weather_seen(self, con: Connection) -> List<WeatherEvent> {
+        let d = con.player.dim
+        if not self.world.dims[d].weathered { return [] }
+        let (_, _, kind) = con.own_weather else return weather_joining(self.world.dims[d].weather)
+        return weather_shown(kind != 0, if kind == 0 { 0.0f32 } else { 1.0f32 }, if kind == 2 { 1.0f32 } else { 0.0f32 })
+    }
+
+    fn tell_weather(mut self, con: mut Connection) {
+        if con.phase != Phase.Play or con.registry_configuring or con.closing or con.gone { return }
+        let d = con.player.dim
+        if not self.world.dims[d].weathered { return }
+        var events = self.weather_seen(con)
+        if con.own_weather == none {
+            let now = self.world.dims[d].weather
+            events = weather_shown(now.raining(), now.rain_level(), now.thunder_level())
+        }
+        for e in events { self.send(mut con, ClientboundGameEvent { event: e.event, param: e.param }, State.Play) }
+    }
+
+    // `packet`, a time or with `weather` a weather event, to every player, or those in the level
+    // `only`, but those who see their own.
+    fn broadcast_sky(mut self, packet: List<u8>, only: usize? = none, weather: bool = false) {
+        if not self.own_skies {
+            if let d = only { self.broadcast_in(d, packet) } else { self.broadcast(packet) }
+            return
+        }
+        var any = false
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) { continue }
+            var con = self.take_conn(slot) else continue
+            if con.own_time != none or con.own_weather != none { any = true }
+            if only == none or only == some(con.player.dim) {
+                if weather {
+                    if con.own_weather == none { self.send_bytes(mut con, packet.copy()) }
+                } else if con.own_time == none {
+                    self.send_bytes(mut con, packet.copy())
+                } else {
+                    self.tell_time(mut con)
+                }
+            }
+            self.put_conn(slot, con)
+        }
+        self.own_skies = any
     }
 
     fn clock_updates(self, d: usize) -> List<ClockUpdate> {
@@ -154571,6 +154847,12 @@ impl Network {
     fn respawned(mut self, con: mut Connection) {
         // Where an end portal's to take them, the place is kept for it (D586).
         if con.prepare.portal {
+            return
+        }
+        if self.sent_to_spawn(mut con) {
+            con.prepare.y_rot = self.effective_respawn.yaw
+            con.prepare.x_rot = self.effective_respawn.pitch
+            self.world_respawn(mut con)
             return
         }
         let from = con.player.dim

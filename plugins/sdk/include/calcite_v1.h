@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 8u
 #define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 256u
+#define CALCITE_V1_FN_COUNT 258u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1423,6 +1423,8 @@ typedef struct CalciteHostV1 {
     int32_t (*world_edit_read)(void* host, uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_edit_end)(void* host, uint64_t ctx, uint64_t world, int64_t edit);
     int32_t (*world_copy)(void* host, uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
+    int32_t (*player_set_time)(void* host, uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
+    int32_t (*player_set_weather)(void* host, uint64_t ctx, uint64_t player, int32_t weather);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2567,11 +2569,14 @@ CALCITE_V1_IMPORT("world_changes_read") int32_t calcite_v1_world_changes_read(ui
  * animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure plates and
  * tripwires, 45 going into the box and 46 out of it, on foot, riding, through a portal or moved by
  * another plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or chorus fruit
- * from there or to there. A command's teleport, joining and respawning may always take a player
- * in. Members are spared 2 and 3 as well, and no plugin's box stops that plugin. The last three
- * are 50 a player hurt by a fall, 51 a player hurt by a mob, and 52 monsters spawning where other
- * mobs may. An explosion a box refuses also leaves the item frames, paintings, stands, vehicles
- * and dropped items in it. Returns `bad_argument` for a malformed box or any other cause. (ID 251)
+ * from there or to there. So is 53, arriving in the box by a command's teleport, joining or
+ * respawning. Someone who would join or respawn there goes to the world's spawn, even if a box
+ * refuses that too. Members are spared 2 and 3 as well, and no plugin's box stops that plugin. The
+ * last are 50 a player hurt by a fall, 51 a player hurt by a mob, 52 monsters spawning where other
+ * mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these for members too.
+ * Both 2 and 3 cover adding, changing and removing entities other than players. An explosion a box
+ * refuses also leaves the item frames, paintings, stands, vehicles and dropped items in it.
+ * Returns `bad_argument` for a malformed box or any other cause. (ID 251)
  */
 CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
 /* Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with
@@ -2606,6 +2611,17 @@ CALCITE_V1_IMPORT("world_edit_end") int32_t calcite_v1_world_edit_end(uint64_t c
  * or outside the world. (ID 255)
  */
 CALCITE_V1_IMPORT("world_copy") int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
+/* Shows one player their own time of day, on the default clock of whichever world they're in,
+ * after a successful call. Nothing changes for the server or anyone else. It lasts until it's set
+ * again, they leave, the server restarts or the plugin stops or reloads. Where two plugins set it,
+ * the last one counts. (ID 256)
+ */
+CALCITE_V1_IMPORT("player_set_time") int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
+/* Shows one player their own weather, in worlds that have weather, after a successful call.
+ * Nothing changes for the server or anyone else, and lightning still strikes where it does. It
+ * lasts as long as `player_set_time` does. (ID 257)
+ */
+CALCITE_V1_IMPORT("player_set_weather") int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
