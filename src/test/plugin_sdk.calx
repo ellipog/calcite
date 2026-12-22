@@ -625,7 +625,7 @@ size_t test_host_output(uint8_t* out, size_t cap) { size_t n = output_len < cap 
 fn runner_source() -> String {
     return String(#"
 import calcite.{CALL_KIND_COMMAND, CALL_KIND_EVENT, CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_SERVICE, CALL_KIND_TASK, EVENT_PLAYER_MOVE_BLOCK, GOAL_PHASE_CAN_CONTINUE, GOAL_PHASE_START}
-import calcite.kit.{Configured, Nbt, Part, decode_record, encode_record, publish_targets}
+import calcite.kit.{Configured, Nbt, Part, Request, SqlValue, bytes_of, decode_record, encode_record, from_bytes, publish_targets, signed}
 import std.nbt.{decode_any}
 
 extern "C" fn test_host_bind()
@@ -714,7 +714,87 @@ fn deliver(expected: Tag) -> i32 {
     return call(GLOBAL, CALL_KIND_MESSAGE, u64(unsafe { test_host_channel() }), bytes)
 }
 
+// What an operation came to in `m`, whose `key` holds `want`: read as the kit reads it, and byte
+// by byte out of its tag.
+fn same_bytes(m: LinkedMap<String, Tag>, key: str, want: List<u8>) -> IoResult {
+    let raw = to_bytes(Tag.Compound(m.copy()))
+    let Tag.Compound(back) = from_bytes(raw)! else panic("a result that isn't a compound")
+    let Tag.ByteArray(a) = back[String(key)] else panic("{key} isn't a byte array")
+    var slow = List<u8>()
+    for x in a { slow.push(u8.wrap(x)) }
+    let r = IoResult.read(raw)!
+    assert(slow == want and r.data == want, "{want.len()} bytes of {key} came out as {r.data.len()}")
+    return r
+}
+
+fn refused(bytes: List<u8>, why: str) {
+    match IoResult.read(bytes) {
+        ok(_) => panic("{bytes} was read"),
+        err(e) => assert(e == why, "{bytes}: {e}"),
+    }
+}
+
+fn result_bytes() {
+    let worked = (String("ok"), Tag.Byte(1))
+    for n in [0usize, 1, 3, 255, 256, 257, 70000, 1048579] {
+        var bytes = List<u8>()
+        for i in 0..n { bytes.push(u8.wrap(i * 7 + i / 256)) }
+        assert(bytes_of(Tag.ByteArray(signed(bytes)))! == bytes, "{n} bytes through a tag")
+        // A file's, with its fields either way round.
+        let data = (String("data"), Tag.ByteArray(signed(bytes)))
+        for pairs in [[worked.copy(), data.copy()], [data.copy(), worked.copy()]] {
+            var file = LinkedMap<String, Tag>()
+            for (k, v) in pairs { file.insert(k.copy(), v.copy()) }
+            let r = same_bytes(file, "data", bytes)
+            assert(r.ok and r.error.is_empty() and r.headers.is_empty() and r.pack == none)
+        }
+        // An HTTP response's, between other fields, one of which has a `data` of its own.
+        var header = LinkedMap<String, Tag>()
+        header.insert(String("name"), Tag.String(String("body")))
+        header.insert(String("value"), Tag.String(String("data")))
+        var inner = LinkedMap<String, Tag>()
+        inner.insert(String("data"), Tag.ByteArray([1i8]))
+        var http = LinkedMap<String, Tag>()
+        http.insert(String("ok"), Tag.Byte(1))
+        http.insert(String("status"), Tag.Int(404))
+        http.insert(String("inner"), Tag.Compound(inner))
+        http.insert(String("headers"), Tag.List([Tag.Compound(header)]))
+        http.insert(String("body"), Tag.ByteArray(signed(bytes)))
+        http.insert(String("name"), Tag.String(String("last")))
+        let r = same_bytes(http, "body", bytes)
+        assert(r.ok and r.status == 404 and r.pack_name == "last" and r.headers == [(String("body"), String("data"))])
+        // A query's blob, and what a request sends.
+        let blob = SqlValue.Blob(bytes.copy())
+        let SqlValue.Blob(cell) = SqlValue.from_nbt(blob.to_nbt())! else panic("the blob is something else")
+        assert(cell == bytes, "{n} bytes of a blob")
+        let Tag.Compound(sent) = Request.post(String("u"), bytes.copy()).to_nbt() else panic("the request isn't a compound")
+        assert(bytes_of(sent[String("body")])! == bytes, "{n} bytes of a request")
+    }
+    // A failed operation, and one that worked and has no bytes.
+    var failed = LinkedMap<String, Tag>()
+    failed.insert(String("ok"), Tag.Byte(0))
+    failed.insert(String("error"), Tag.String(String("no such file")))
+    let f = IoResult.read(to_bytes(Tag.Compound(failed)))!
+    assert(not f.ok and f.error == "no such file" and f.data.is_empty())
+    let bare = IoResult.read([10u8, 1, 0, 2, 111, 107, 1, 0])!
+    assert(bare.ok and bare.data.is_empty())
+    // What isn't a result, whole or cut short anywhere in its bytes, is refused as before.
+    let whole: List<u8> = [10u8, 7, 0, 4, 100, 97, 116, 97, 0, 0, 0, 2, 5, 250, 0]
+    assert(IoResult.read(whole)!.data == [5u8, 250])
+    for n in 0..whole.len() {
+        let err(_) = IoResult.read(whole[..n].copy()) else panic("the first {n} bytes of a result were read")
+    }
+    let broken = "the result isn't NBT (bad_layout)"
+    refused([10, 7, 0, 4, 100, 97, 116, 97, 255, 255, 255, 255, 0], broken)
+    refused([10, 99, 0, 0, 0], broken)
+    refused([99], broken)
+    refused([1, 1], "BYTE where a compound was expected")
+    refused([10, 1, 0, 4, 100, 97, 116, 97, 1, 0], "BYTE where a byte array was expected")
+    println("result bytes match")
+}
+
 fn main() {
+    result_bytes()
     unsafe { test_host_bind() }
     println("load {calcite_v1_on_load(LOAD)}")
     println(grab(0))
@@ -1153,6 +1233,7 @@ fn runs(calx: String, sdk: String, scratch: String) {
     for want in [
         // The load: every part registered, in field order.
         "datagram round trip",
+        "result bytes match",
         "load 0",
         "config ",
         "permission homes.use 0",
