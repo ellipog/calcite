@@ -1,7 +1,7 @@
 module jrt.scheduler
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ASYNC_TURN, CRAFT_SCHEDULER, CRAFT_TASK, ILLEGAL_PLUGIN_ACCESS_EXCEPTION, ILLEGAL_STATE_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{ASYNC_TURN, CRAFT_ASYNC_TASK, CRAFT_SCHEDULER, CRAFT_TASK, FUTURE_TASK, ILLEGAL_PLUGIN_ACCESS_EXCEPTION, ILLEGAL_STATE_EXCEPTION, MAIN_THREAD_EXECUTOR, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.events.{full_name}
 import jrt.game.{ASYNC_THREAD, LAST_TASK, TASKS, add_to, all_plugins, game_number, keep_in, kept_in, list_in, listed, log_thrown, need, set_game_number, set_listed}
 import jrt.object.{same}
@@ -127,7 +127,17 @@ fn run_now(vm: mut Vm, task: Ref) ! Thrown {
     if vm.peek_l(task, PERIOD) == ONCE {
         take_out(mut vm, task)
     }
+    let worker = if is_async { start_worker(mut vm, task) } else { NULL }
+    var thrown: Thrown? = none
     if let err(e) = run(mut vm, task) {
+        thrown = some(e)
+    }
+    if worker != NULL {
+        let all = workers(mut vm)
+        let kept = listed(vm, all).filter(|w| w != worker)
+        set_listed(mut vm, all, kept)
+    }
+    if let e = thrown {
         if e == Thrown.Waiting {
             fail e
         }
@@ -138,6 +148,26 @@ fn run_now(vm: mut Vm, task: Ref) ! Thrown {
         let what = if is_async { "Plugin {owner} generated an exception while executing task {number}" } else { "Task #{number} for {owner} generated an exception" }
         log_thrown(mut vm, "WARN", "[{name}] {what}", e)
     }
+}
+
+// The asynchronous tasks that run now.
+fn workers(vm: mut Vm) -> Ref {
+    let own_scheduler = scheduler(mut vm)
+    if vm.peek_r(own_scheduler, 0) == NULL {
+        let made = vm.new_list([])
+        vm.put_r(own_scheduler, 0, made)
+    }
+    return vm.peek_r(own_scheduler, 0)
+}
+
+fn start_worker(vm: mut Vm, task: Ref) -> Ref {
+    let worker = vm.new_object(CRAFT_ASYNC_TASK)
+    vm.put_r(worker, 0, task)
+    let thread = threads.current_thread(mut vm)
+    vm.put_r(worker, 1, thread)
+    let all = workers(mut vm)
+    add_to(mut vm, all, worker)
+    return worker
 }
 
 fn run(vm: mut Vm, task: Ref) ! Thrown {
@@ -280,6 +310,90 @@ pub fn schedule_later(vm: mut Vm, _this: Ref, plugin: Ref, work: Ref, delay: i64
 pub fn schedule_repeating(vm: mut Vm, _this: Ref, plugin: Ref, work: Ref, delay: i64, period: i64) -> i32 ! Thrown {
     let task = try schedule(mut vm, plugin, work, Plan { delay: delay, period: period })
     return vm.peek_i(task, NUMBER)
+}
+
+//@ org/bukkit/scheduler/BukkitScheduler.scheduleAsyncDelayedTask(Lorg/bukkit/plugin/Plugin;Ljava/lang/Runnable;)I
+pub fn schedule_soon_async(vm: mut Vm, this: Ref, plugin: Ref, work: Ref) -> i32 ! Thrown {
+    return try schedule_later_async(mut vm, this, plugin, work, 0)
+}
+
+//@ org/bukkit/scheduler/BukkitScheduler.scheduleAsyncDelayedTask(Lorg/bukkit/plugin/Plugin;Ljava/lang/Runnable;J)I
+pub fn schedule_later_async(vm: mut Vm, _this: Ref, plugin: Ref, work: Ref, delay: i64) -> i32 ! Thrown {
+    let task = try schedule(mut vm, plugin, work, Plan { delay: delay, is_async: true })
+    return vm.peek_i(task, NUMBER)
+}
+
+//@ org/bukkit/scheduler/BukkitScheduler.scheduleAsyncRepeatingTask(Lorg/bukkit/plugin/Plugin;Ljava/lang/Runnable;JJ)I
+pub fn schedule_repeating_async(vm: mut Vm, _this: Ref, plugin: Ref, work: Ref, delay: i64, period: i64) -> i32 ! Thrown {
+    let task = try schedule(mut vm, plugin, work, Plan { delay: delay, period: period, is_async: true })
+    return vm.peek_i(task, NUMBER)
+}
+
+//@ org/bukkit/scheduler/BukkitScheduler.scheduleSyncDelayedTask(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/scheduler/BukkitRunnable;)I
+pub fn schedule_runnable(vm: mut Vm, _this: Ref, _plugin: Ref, _work: Ref) -> i32 ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Use BukkitRunnable#runTask(Plugin)")
+}
+
+//@ org/bukkit/scheduler/BukkitScheduler.scheduleSyncDelayedTask(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/scheduler/BukkitRunnable;J)I
+pub fn schedule_runnable_later(vm: mut Vm, _this: Ref, _plugin: Ref, _work: Ref, _delay: i64) -> i32 ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Use BukkitRunnable#runTaskLater(Plugin, long)")
+}
+
+//@ org/bukkit/scheduler/BukkitScheduler.scheduleSyncRepeatingTask(Lorg/bukkit/plugin/Plugin;Lorg/bukkit/scheduler/BukkitRunnable;JJ)I
+pub fn schedule_runnable_repeating(vm: mut Vm, _this: Ref, _plugin: Ref, _work: Ref, _delay: i64, _period: i64) -> i32 ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Use BukkitRunnable#runTaskTimer(Plugin, long, long)")
+}
+
+/// What the plugin computes on the server's thread, for another of its threads to wait for.
+//@ org/bukkit/scheduler/BukkitScheduler.callSyncMethod(Lorg/bukkit/plugin/Plugin;Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;
+pub fn call_sync(vm: mut Vm, _this: Ref, plugin: Ref, work: Ref) -> Ref ! Thrown {
+    try need(mut vm, work, "Task cannot be null")
+    let future = vm.new_object(FUTURE_TASK)
+    try threads.task_init_call(mut vm, future, work)
+    _ = try schedule(mut vm, plugin, future, Plan { delay: 0 })
+    return future
+}
+
+//@ org/bukkit/scheduler/BukkitScheduler.getMainThreadExecutor(Lorg/bukkit/plugin/Plugin;)Ljava/util/concurrent/Executor;
+pub fn main_executor(vm: mut Vm, _this: Ref, plugin: Ref) -> Ref ! Thrown {
+    try need(mut vm, plugin, "Plugin cannot be null")
+    let o = vm.new_object(MAIN_THREAD_EXECUTOR)
+    vm.put_r(o, 0, plugin)
+    return o
+}
+
+//@ calcite/MainThreadExecutor.execute(Ljava/lang/Runnable;)V
+pub fn execute_on_main(vm: mut Vm, this: Ref, work: Ref) ! Thrown {
+    let plugin = try vm.get_r(this, 0)
+    _ = try schedule(mut vm, plugin, work, Plan { delay: 0 })
+}
+
+//@ org/bukkit/scheduler/BukkitScheduler.isCurrentlyRunning(I)Z
+pub fn is_currently_running(vm: mut Vm, _this: Ref, number: i32) -> bool {
+    let all = workers(mut vm)
+    return listed(vm, all).any(|w| vm.peek_i(vm.peek_r(w, 0), NUMBER) == number)
+}
+
+//@ org/bukkit/scheduler/BukkitScheduler.getActiveWorkers()Ljava/util/List;
+pub fn active_workers(vm: mut Vm, _this: Ref) -> Ref {
+    let all = workers(mut vm)
+    let each = listed(vm, all)
+    return vm.new_list(each)
+}
+
+//@ org/bukkit/scheduler/BukkitWorker.getTaskId()I
+pub fn worker_number(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return vm.peek_i(try vm.get_r(this, 0), NUMBER)
+}
+
+//@ org/bukkit/scheduler/BukkitWorker.getOwner()Lorg/bukkit/plugin/Plugin;
+pub fn worker_owner(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return vm.peek_r(try vm.get_r(this, 0), OWNER)
+}
+
+//@ org/bukkit/scheduler/BukkitWorker.getThread()Ljava/lang/Thread;
+pub fn worker_thread(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
 }
 
 //@ org/bukkit/scheduler/BukkitScheduler.cancelTask(I)V

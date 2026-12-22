@@ -3,15 +3,21 @@
 import code.{start}
 import jrt.addresses
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{EVENT_PRIORITY, JAVA_PLUGIN, OBJECT, PLAYER_ANIMATION_EVENT, PLAYER_CHANGED_WORLD_EVENT, PLAYER_RESOURCE_PACK_STATUS_EVENT, REMOTE_SERVER_COMMAND_EVENT, SERVER_COMMAND_EVENT}
+import jrt.classes.{ASYNC_TURN, CRAFT_PLAYER, CRAFT_TASK, EVENT_PRIORITY, FUTURE_TASK, ILLEGAL_STATE_EXCEPTION, JAVA_PLUGIN, OBJECT, PLAYER_ANIMATION_EVENT, PLAYER_CHANGED_WORLD_EVENT, PLAYER_RESOURCE_PACK_STATUS_EVENT, REGION_TASK, REMOTE_SERVER_COMMAND_EVENT, SERVER_COMMAND_EVENT}
 import jrt.enums_bukkit.{known}
 import jrt.events
+import jrt.game.{listed}
 import jrt.happenings.{Happening, Reply}
 import jrt.object.{text_of}
 
 import jrt.player_events
+import jrt.players.{player_ref}
 import jrt.plugins
+import jrt.region_schedulers
+import jrt.scheduler
 import jrt.server_events
+import jrt.threads
+import jrt.times.{time_unit}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
 
@@ -23,6 +29,8 @@ const PLUGIN_YML: str = ##"
 
 fn main() {
     network_addresses()
+    region_tasks()
+    bukkit_tasks()
     players_events()
     server_commands()
     println("server: all passed")
@@ -110,6 +118,151 @@ fn same_lines(got: List<String>, want: List<str>, about: str) {
 
 fn shown(vm: mut Vm, o: Ref) -> String {
     return if o == NULL { "null" } else { text_of(mut vm, o)! }
+}
+
+// What a scheduled `Runnable` or `Consumer` does: its first field is its name, and one called `stops`
+// cancels its task the second time.
+fn on_run(vm: mut Vm, this: Ref) ! Thrown {
+    let class = vm.class_of(this)!
+    if class != CRAFT_PLAYER {
+        match class {
+            REGION_TASK => try region_schedulers.take_turn(mut vm, this),
+            CRAFT_TASK => try scheduler.take_turn(mut vm, this),
+            ASYNC_TURN => try scheduler.take_async_turn(mut vm, this),
+            FUTURE_TASK => try threads.task_run(mut vm, this),
+            _ => panic("nothing runs a {vm.class_name(class)}"),
+        }
+        return
+    }
+    let name = vm.text(vm.peek_r(this, 0))!
+    vm.host.done.push("{name} on {if threads.is_server_thread(mut vm) { "the server's" } else { "another" }}")
+    if name == "throws" {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "no luck")
+    }
+}
+
+fn on_accept(vm: mut Vm, this: Ref, task: Ref) ! Thrown {
+    let state = region_schedulers.execution_state(mut vm, task)!
+    vm.host.done.push("{vm.text(vm.peek_r(this, 0))!} {shown(mut vm, state)}")
+    let runs = vm.peek_i(this, 0) + 1
+    vm.put_i(this, 0, runs)
+    if vm.text(vm.peek_r(this, 0))! == "stops" and runs == 2 {
+        let first = region_schedulers.cancel(mut vm, task)!
+        let second = region_schedulers.cancel(mut vm, task)!
+        vm.host.done.push("{shown(mut vm, first)} {shown(mut vm, second)}")
+    }
+}
+
+fn work(vm: mut Vm, name: str) -> Ref {
+    let o = vm.new_object(CRAFT_PLAYER)
+    let text = vm.new_text(String(name))
+    vm.put_r(o, 0, text)
+    vm.keep(o)
+    return o
+}
+
+fn ticks(vm: mut Vm, n: i32) -> List<String> {
+    for _ in 0..n {
+        plugins.tick(mut vm)
+        vm.host.clock += 50
+        vm.host.done.push("|")
+    }
+    return done(mut vm)
+}
+
+fn region_tasks() {
+    var vm = server()
+    vm.hooks.run = on_run
+    vm.hooks.accept = on_accept
+    let plugin = the_plugin(mut vm)
+    let once = work(mut vm, "once")
+    let stops = work(mut vm, "stops")
+    let throws = work(mut vm, "throws")
+    let global = region_schedulers.global_scheduler(mut vm, NULL)
+    region_schedulers.execute(mut vm, global, plugin, throws)!
+    let task = region_schedulers.run_delayed(mut vm, global, plugin, once, 2)!
+    _ = region_schedulers.run_repeating(mut vm, global, plugin, stops, 1, 2)!
+    let ran = ticks(mut vm, 5)
+    same_lines(ran, [
+        "throws on the server's", "log WARN [Server] Global task for Server v1.0 generated an exception\njava.lang.IllegalStateException: no luck", "stops RUNNING", "|",
+        "once RUNNING", "|", "stops RUNNING", "NEXT_RUNS_CANCELLED NEXT_RUNS_CANCELLED_ALREADY", "|", "|", "|",
+    ], "global tasks")
+    let late = region_schedulers.cancel(mut vm, task)!
+    assert(shown(mut vm, late) == "ALREADY_EXECUTED", "one that's over")
+    for (delay, why) in [(0i64, "Delay ticks may not be <= 0"), (-1, "Delay ticks may not be <= 0")] {
+        match region_schedulers.run_delayed(mut vm, global, plugin, once, delay) {
+            ok(_) => panic("a delay of {delay}"),
+            err(e) => {
+                let o = vm.caught(e)
+                assert(shown(mut vm, o) == "java.lang.IllegalArgumentException: {why}", "a delay of {delay}: {shown(mut vm, o)}")
+            },
+        }
+    }
+
+    // An entity's runs while it's there, and what's for after that once it isn't.
+    let who = vm.host.find_player("Bob")!
+    let bob = player_ref(mut vm, who)
+    let bobs = region_schedulers.entity_scheduler(mut vm, bob)!
+    let gone = work(mut vm, "gone")
+    _ = region_schedulers.run_repeating_for(mut vm, bobs, plugin, once, gone, 1, 1)!
+    same_lines(ticks(mut vm, 2), ["once RUNNING", "|", "once RUNNING", "|"], "an entity's task")
+    vm.host.players[1].online = false
+    same_lines(ticks(mut vm, 2), ["gone on the server's", "|", "|"], "one whose entity left")
+    assert(region_schedulers.run_for(mut vm, bobs, plugin, once, gone)! == NULL and not region_schedulers.execute_for(mut vm, bobs, plugin, once, gone, 1)!, "an entity that isn't there")
+
+    // An asynchronous one goes by time.
+    let by_time = region_schedulers.async_scheduler(mut vm, NULL)
+    let unit = time_unit(mut vm, "MILLISECONDS")!
+    let later = work(mut vm, "later")
+    _ = region_schedulers.run_delayed_async(mut vm, by_time, plugin, later, 100, unit)!
+    same_lines(ticks(mut vm, 4), ["|", "|", "later RUNNING", "|", "|"], "an asynchronous task")
+    _ = region_schedulers.run_repeating_async(mut vm, by_time, plugin, later, 0, 50, unit)!
+    region_schedulers.cancel_global(mut vm, global, plugin)!
+    same_lines(ticks(mut vm, 1), ["later RUNNING", "|"], "one the global scheduler doesn't cancel")
+    region_schedulers.cancel_async(mut vm, by_time, plugin)!
+    same_lines(ticks(mut vm, 1), ["|"], "one that's cancelled")
+    // They go with the plugin.
+    _ = region_schedulers.run(mut vm, global, plugin, once)!
+    plugins.disable(mut vm, plugin)
+    vm.host.done.clear()
+    same_lines(ticks(mut vm, 2), ["|", "|"], "a disabled plugin's")
+}
+
+// The number of tasks that run while one does.
+fn on_worker(vm: mut Vm, this: Ref) ! Thrown {
+    if vm.class_of(this)! != CRAFT_PLAYER {
+        try on_run(mut vm, this)
+        return
+    }
+    let all = scheduler.active_workers(mut vm, NULL)
+    for w in listed(vm, all) {
+        let thread = scheduler.worker_thread(vm, w)!
+        let name = threads.thread_name(vm, thread)!
+        let number = scheduler.worker_number(vm, w)!
+        let runs = scheduler.is_currently_running(mut vm, NULL, number)
+        vm.host.done.push("{number} on {shown(mut vm, name)} {runs}")
+    }
+}
+
+fn on_call(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    return vm.new_text("called")
+}
+
+fn bukkit_tasks() {
+    var vm = server()
+    vm.hooks.run = on_worker
+    vm.hooks.callable = on_call
+    let plugin = the_plugin(mut vm)
+    let any = work(mut vm, "any")
+    let number = scheduler.schedule_soon_async(mut vm, NULL, plugin, any)!
+    same_lines(ticks(mut vm, 2), ["1 on Craft Scheduler Thread - 1 - Server true", "|", "|"], "a worker")
+    assert(number == 1 and not scheduler.is_currently_running(mut vm, NULL, 1), "one that's over")
+    let future = scheduler.call_sync(mut vm, NULL, plugin, any)!
+    vm.keep(future)
+    assert(not threads.task_is_done(vm, future)!, "a future before its tick")
+    _ = ticks(mut vm, 1)
+    let answer = threads.task_get(mut vm, future)!
+    assert(shown(mut vm, answer) == "called", "what the server's thread computed")
 }
 
 fn network_addresses() {
