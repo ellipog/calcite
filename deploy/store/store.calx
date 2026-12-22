@@ -1,7 +1,7 @@
 module deploy.store.store
 
 import std.bytes.{from_hex, hex}
-import std.env.{args, is_elevated}
+import std.env.{args, is_elevated, variable}
 import std.fs.{FileLock, Kind, disk_usage, is_dir, is_file, kind, list, make_dir, make_dir_all, read_text, real_path, remove_dir_all, remove_file, rename, set_mode, try_lock, write_text}
 import std.hash.{sha256}
 import std.json.{Json}
@@ -20,6 +20,7 @@ const UID_SITE: str = "1000:1000"
 const BACKUP_PREFIX: str = "calcite-store-"
 const UPDATE_GAP: i64 = 600
 const UPDATE_STALE: i64 = 10800
+const ALERT_GAP: i64 = 86400
 const CATALOG_SOURCE: str = "src/plugin/directory_store.calx"
 
 struct Store {
@@ -37,6 +38,7 @@ struct Store {
     site_port: i64
     directory_port: i64
     media_port: i64
+    heartbeat: String
     tls: String
     build: String
     private: bool
@@ -50,6 +52,7 @@ struct Store {
     keep_days: i64
     disk_mib: i64
     backup_hours: i64
+
     audience: String
     workflow_ref: String
     workflow_sha: String
@@ -140,6 +143,24 @@ fn hostname(env: Map<String, String>, key: str) -> String ! String {
     return host
 }
 
+// HOST:PORT, or empty.
+fn upstream(env: Map<String, String>, key: str) -> String ! String {
+    let value = get(env, key)
+    if value.is_empty() { return value }
+    let colon = value.find(":") else fail "{key} must be HOST:PORT"
+    let host = try checked(value[..colon].copy(), ".-", key)
+    let port = i64.parse(value[colon + 1..].copy()) ?? 0
+    if port < 1 or port > 65535 { fail "{key} must be HOST:PORT" }
+    return "{host}:{port}"
+}
+
+// A program's absolute path, or empty.
+fn alert_command(env: Map<String, String>) -> String ! String {
+    let value = get(env, "STORE_ALERT_COMMAND")
+    if not value.is_empty() and (not value.starts_with("/") or not safe(value.copy(), "/_.-")) { fail "STORE_ALERT_COMMAND must be a program's absolute path" }
+    return value
+}
+
 fn settings(repo: String, state: String) -> Store ! String {
     let e = try env_file("{state}/.env")
     let site = try hostname(e, "STORE_SITE_HOST")
@@ -177,6 +198,7 @@ fn settings(repo: String, state: String) -> Store ! String {
     if site_port == directory_port or site_port == media_port or directory_port == media_port { fail "use distinct Store upstream ports" }
     let target = get(e, "STORE_BACKUP_TARGET")
     if target.starts_with("-") or not safe(target.copy(), "_-/:.") { fail "invalid STORE_BACKUP_TARGET" }
+    _ = try alert_command(e)
     let branch = get(e, "STORE_DEPLOY_BRANCH")
     if branch.starts_with("-") or branch.starts_with("/") or branch.ends_with("/") or branch.contains("..") or not safe(branch.copy(), "_-/.") {
         fail "invalid STORE_DEPLOY_BRANCH"
@@ -187,6 +209,7 @@ fn settings(repo: String, state: String) -> Store ! String {
         http: "{try integer(e, "STORE_HTTP_PORT", "80", 1, 65535)}",
         https: "{try integer(e, "STORE_HTTPS_PORT", "443", 1, 65535)}",
         shared: shared, site_port: site_port, directory_port: directory_port, media_port: media_port,
+        heartbeat: try upstream(e, "STORE_HEARTBEAT_UPSTREAM"),
         tls: tls, build: build, private: private_flag == "1", indexable: indexable_flag == "1",
         id: try checked(get(e, "STORE_DIRECTORY_ID", "dev"), "_-", "STORE_DIRECTORY_ID"),
         online: try checked(get(e, "STORE_ONLINE_KEY_ID", "dev-online"), "_-", "STORE_ONLINE_KEY_ID"),
@@ -196,6 +219,7 @@ fn settings(repo: String, state: String) -> Store ! String {
         keep_days: try integer(e, "STORE_BACKUP_KEEP_DAYS", "14", 1, 3650),
         disk_mib: try integer(e, "STORE_MIN_DISK_MIB", "10240", 1, 10000000),
         backup_hours: try integer(e, "STORE_BACKUP_MAX_HOURS", "27", 1, 720),
+
         audience: get(e, "STORE_CI_AUDIENCE"),
         workflow_ref: get(e, "STORE_CI_WORKFLOW_REF"),
         workflow_sha: get(e, "STORE_CI_WORKFLOW_SHA"),
@@ -214,6 +238,12 @@ fn put(file: String, data: String, mode: u32) ! String {
     if let err(e) = write_text(tmp.copy(), data) { fail "write {tmp}: {e}" }
     if let err(e) = set_mode(tmp.copy(), mode) { fail "set configuration mode: {e}" }
     try move_file(tmp, file)
+}
+
+fn forget(file: String) ! String {
+    if is_file(file.copy()) {
+        if let err(e) = remove_file(file.copy()) { fail "remove {file}: {e}" }
+    }
 }
 
 fn move_file(from: String, to: String) ! String {
@@ -271,6 +301,16 @@ fn ci(s: Store) -> String ! String {
     return "\n[ci]\naudience = \"{audience}\"\nworkflow = \"ellipog/calcite/.github/workflows/publish-plugin.yml\"\nworkflow_refs = [\"{ref}\"]\nworkflow_shas = [\"{sha}\"]\nrunners = [\"github-hosted\"]\n{test_keys}"
 }
 
+// The requests the staging gate asks a password for when the main site shares the hostname: the
+// Store's pages and API in upper or lower case, Next's data addresses, which serve any page, and
+// any address with an encoded slash or backslash, since Caddy cleans /plugins/..%2Fdocs to /docs
+// but Next serves the Store for it.
+fn gate_paths() -> String {
+    let store = #"path_regexp('(?i)^/(((en|zh|ja|es|pt|nb|sv)/)?(plugins|store)|api/v1|auth|_next/data)(/|$)')"#
+    let encoded = #"{http.request.uri}.matches('(?i)^[^?]*%(2f|5c)')"#
+    return "expression `{store} || {encoded}`"
+}
+
 fn render(s: Store) ! String {
     let base = "{s.repo}/deploy/store"
     let site_url = url(s.site.copy(), s.https.copy())
@@ -290,7 +330,7 @@ fn render(s: Store) ! String {
         if words.len() != 2 or not safe(words[0].copy(), "_-") or not words[1].starts_with("$2") or not safe(words[1].copy(), "$./") {
             fail "staging-auth must contain a username, a space, and the Caddy bcrypt hash"
         }
-        let paths = if main_site { String("path_regexp ^/(((en|zh|ja|es|pt|nb|sv)/)?(plugins|store)|api/v1|auth)(/|$)") } else { String() }
+        let paths = if main_site { gate_paths() } else { String() }
         let token = hex(sha256("calcite-staging-cookie:{raw}".to_bytes()))
         (try read("{base}/Caddy-staging.template")).trim().copy().replace("@GATE_PATHS@", paths).replace("@GATE_TOKEN@", token).replace("@GATE_CREDENTIAL@", raw)
     } else { String() }
@@ -300,7 +340,10 @@ fn render(s: Store) ! String {
     let legacy = if main_site {
         (try read("{base}/Caddy-legacy-site.template")).replace("@LEGACY_SITE@", "{s.legacy_site}{port}")
     } else { String() }
-    caddy = caddy.replace("@LEGACY_SITE_BLOCK@", legacy)
+    let heartbeat = if s.heartbeat.is_empty() { String() } else {
+        (try read("{base}/Caddy-heartbeat.template")).trim().copy().replace("@HEARTBEAT_UPSTREAM@", s.heartbeat.copy())
+    }
+    caddy = caddy.replace("@LEGACY_SITE_BLOCK@", legacy).replace("@HEARTBEAT@", heartbeat)
     caddy = caddy.replace("@SITE@", "{s.site}{port}").replace("@DOWNLOAD@", "{s.downloads}{port}").replace("@MEDIA@", "{s.media}{port}")
     let tls = if s.tls == "internal" { String("tls internal") } else if s.shared { String("tls \{\n\t\ton_demand\n\t\}") } else { String() }
     caddy = caddy.replace("@TLS@", tls)
@@ -516,10 +559,7 @@ fn deploy(s: Store, backup_first: bool = true) ! String {
     }
     try put(path(s.copy(), "active-revision"), "{tag}\n", 0o600)
     try put(path(s.copy(), "deployed-env"), "{env_sum}\n", 0o600)
-    let failed = path(s.copy(), "update-failed")
-    if is_file(failed.copy()) {
-        if let err(e) = remove_file(failed.copy()) { fail "remove {failed}: {e}" }
-    }
+    try forget(path(s.copy(), "update-failed"))
     try stamp_now(s.copy(), "update-checked")
     if not is_file(path(s.copy(), "last-backup")) { try backup(s.copy(), tag) }
     println("Store deployed: {tag}")
@@ -555,10 +595,12 @@ fn space(s: Store) ! String {
 }
 
 // A shared host's gateway is installed by hand, so its staging gate can be older than the
-// addresses a revision serves.
+// addresses a revision serves. The second address is one the gate didn't always cover.
 fn gated(s: Store) ! String {
-    let status = try output(curl(s.copy(), s.site.copy(), "/plugins").args(["--no-fail", "--output", "/dev/null", "--write-out", #"%{http_code}"#]), "probe the staging gate")
-    if status != "401" { fail "/plugins answers HTTP {status} without the staging password; install the rendered Caddy configuration and reload Caddy" }
+    for address in ["/plugins", "/plugins/..%2Fdocs"] {
+        let status = try output(curl(s.copy(), s.site.copy(), address).args(["--no-fail", "--output", "/dev/null", "--write-out", #"%{http_code}"#]), "probe the staging gate")
+        if status != "401" { fail "{address} answers HTTP {status} without the staging password; install the rendered Caddy configuration and reload Caddy" }
+    }
 }
 
 fn serving(s: Store) ! String {
@@ -589,7 +631,46 @@ fn health(s: Store) ! String {
     }
     try serving(s.copy())
     for host in [s.site.copy(), s.downloads.copy(), s.media.copy()] { try tls_health(s.copy(), host.copy()) }
+    try forget(path(s, "alerted"))
     println("Store healthy: Next, signed index, TLS, disk, backup and updates")
+}
+
+// Tells two problems apart by the last line health printed, less its numbers, as free space and
+// times differ each run.
+fn problem_id(result: String, why: String) -> String {
+    let lines = why.trim().split("\n")
+    var kept = result.copy()
+    for c in lines[lines.len() - 1].runes() {
+        if c < '0' or c > '9' { kept.push(c) }
+    }
+    return hex(sha256(kept.to_bytes()))
+}
+
+// Gives STORE_ALERT_COMMAND what the failed run of calcite-store-health.service printed: each new
+// problem at once, and one that lasts again after a day. systemd starts it and names the run.
+fn send_alert(state: String) ! String {
+    // Not through settings, so a mistake in another setting is told too.
+    let env = try env_file("{state}/.env")
+    let command = try alert_command(env)
+    if command.is_empty() { return }
+    var why = String()
+    if let id = variable(String("MONITOR_INVOCATION_ID")) {
+        match output(cmd("journalctl", [String("--output"), String("cat"), String("--no-pager"), "_SYSTEMD_INVOCATION_ID={id}"]), "read the health check's log") {
+            ok(found) => { why = found },
+            err(e) => { why = e },
+        }
+    }
+    let result = variable(String("MONITOR_SERVICE_RESULT")) ?? String("unknown")
+    let problem = problem_id(result.copy(), why.copy())
+    let told = try optional("{state}/alerted")
+    let t = now()
+    if let cut = told.find(" ") {
+        let last = i64.parse(told[..cut].copy()) ?? 0
+        if told[cut + 1..] == problem and last <= t and t - last < ALERT_GAP { return }
+    }
+    let text = "{get(env, "STORE_SITE_HOST")}: the Store's health check failed ({result})\n{why}"
+    try run(Command.new(command).input_text(text).timeout(60000), "send the alert")
+    try put("{state}/alerted", "{t} {problem}\n", 0o600)
 }
 
 fn git(s: Store, argv: List<String>) -> Command {
@@ -650,10 +731,10 @@ fn directory_from(file: String) -> bool {
 }
 
 // Whether the Store is built from the file: the site, what it reads of the rest of the repo, and
-// the directory. Not docs/decisions.md, which nearly every commit adds to, or the rest of src/:
-// those go out with the next change that counts.
+// the directory. Not the decisions, which nearly every commit adds to, or the rest of src/: those
+// go out with the next change that counts.
 fn built_from(file: String) -> bool {
-    if file == "docs/decisions.md" { return false }
+    if file == "docs/decisions.md" or file.starts_with("docs/decisions/") { return false }
     if directory_from(file.copy()) { return true }
     for dir in ["site/", "docs/", "plugins/", "bench/", "cases/", "rig/differences/"] {
         if file.starts_with(dir) { return true }
@@ -661,14 +742,15 @@ fn built_from(file: String) -> bool {
     return file == "README.md" or file == "src/server/config.calx"
 }
 
-// Whether the server uses the file in deploy/store/: everything there but the update test, the
-// smoke test and the secrets notes. These are the operator tool, units, templates and build files,
-// which wait for a deploy by hand.
+// Whether the server uses the file in deploy/store/: everything there but the tests and the secrets
+// notes. These are the operator tool, units, templates and build files, which wait for a deploy by
+// hand.
 fn host_file(file: String) -> bool {
     let base = "deploy/store/"
     if not file.starts_with(base) { return false }
     let name = file[base.len()..].copy()
-    return name != "update_check.calx" and name != "update_fake.calx" and name != "smoke.calx" and name != "secret-files.md"
+    let unused: List<String> = ["bootstrap_check.calx", "update_check.calx", "update_fake.calx", "smoke.calx", "secret-files.md"]
+    return not unused.contains(name)
 }
 
 // Back to the live commit and its images. Nothing in deploy/store/, .env or the catalog format
@@ -775,7 +857,10 @@ fn provision(s: Store) ! String {
     try run(calx([String("build"), String("--release"), String("--cpu"), String("x86-64-v2"), "{s.repo}/src/directory/probe_store.calx", String("-o"), String(PROBE)]), "build the signed index probe")
     // The update command waits for a bootstrap when deploy/store/ moves past this.
     try put(path(s.copy(), "tool-revision"), "{rev}\n", 0o600)
-    for unit in ["calcite-store.service", "calcite-store-backup.service", "calcite-store-backup.timer", "calcite-store-update.service", "calcite-store-update.timer"] {
+    for unit in [
+        "calcite-store.service", "calcite-store-backup.service", "calcite-store-backup.timer", "calcite-store-update.service",
+        "calcite-store-update.timer", "calcite-store-health.service", "calcite-store-health.timer", "calcite-store-alert.service",
+    ] {
         var contents = try read("{base}/{unit}")
         if s.shared {
             contents = contents.replace("{DEFAULT_REPO} {DEFAULT_STATE} ", "{repo} {state} ").replace("[Service]\n", "[Service]\nSlice=calcite.slice\n")
@@ -801,7 +886,7 @@ fn take_lock(file: String, seconds: i64) -> FileLock? ! String {
 }
 
 fn execute(argv: List<String>) ! String {
-    if argv.len() < 3 { fail "usage: store.calx REPO STATE init [shared]|dev-keys|render|deploy|up|stop|backup|restore ARCHIVE IDENTITY|health|update|provision [shared]" }
+    if argv.len() < 3 { fail "usage: store.calx REPO STATE init [shared]|dev-keys|render|deploy|up|stop|backup|restore ARCHIVE IDENTITY|health|alert|update|provision [shared]" }
     if not is_elevated() { fail "run as root (the directory and site containers use separate non-root users)" }
     let repo_arg = argv[0].copy()
     let state = argv[1].copy()
@@ -815,8 +900,11 @@ fn execute(argv: List<String>) ! String {
         try ensure_dir(state.copy(), 0o700)
         try own_by(state.copy(), "0:0")
     }
-    // The daily backup and health wait for an update's deploy to finish.
-    let wait: i64 = if argv[2] == "backup" { 7200 } else if argv[2] == "health" { 600 } else { 0 }
+    // Goes out even while another operation is stuck.
+    if argv[2] == "alert" { try send_alert(state); return }
+    // The daily backup and health wait for an update's deploy to finish, and the rest for a health
+    // check.
+    let wait: i64 = match argv[2] { "backup" => 7200, "health" => 600, "update" => 0, _ => 60 }
     let held = try take_lock("{state}/operations.lock", wait)
     let lock = held else {
         // The timer tries again in 10 minutes.
@@ -827,7 +915,7 @@ fn execute(argv: List<String>) ! String {
     if let err(e) = lock.release() { fail "release Store operations lock: {e}" }
     if let why = problem { fail why }
     if argv[2] == "provision" {
-        try run(cmd("systemctl", [String("enable"), String("--now"), String("calcite-store.service"), String("calcite-store-backup.timer"), String("calcite-store-update.timer")]), "enable Store units")
+        try run(cmd("systemctl", ["enable", "--now", "calcite-store.service", "calcite-store-backup.timer", "calcite-store-update.timer", "calcite-store-health.timer"]), "enable Store units")
     }
 }
 

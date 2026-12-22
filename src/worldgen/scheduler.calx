@@ -708,6 +708,10 @@ pub struct Scheduler {
     /// it of a lower rank, so a chunk is a pure function of where it is (D214).
     pub by_asking: bool = false
     pub report_decorations: bool = false
+    /// Whether the chunks each decoration changed, its own among them, go into `changed_chunks` as
+    /// it's taken in, for the generator's thread, which knows what the server has of them (CAL-2884).
+    pub report_changes: bool = false
+    pub changed_chunks: List<i64> = List<i64>()
     // Unsequenced wants (such as spawn) follow the sequenced wants admitted so far.
     last_ask_seq: u64 = 0
     made_nodes: u64 = 0
@@ -1192,18 +1196,36 @@ impl Scheduler {
         self.snapshots_set.remove(k)
     }
 
-    /// Re-queues any suppressed `init_finishing` chunks still wanted decorated, for clean shutdown.
-    pub fn flush_finishing(mut self) {
+    /// Hands back each chunk of `changed` it holds decorated as it is now, one being finished too,
+    /// whose changes wait for its finishing (`mark_finishing`), as the scheduler starts again or
+    /// the server stops, and none is finished any more.
+    pub fn flush_finishing(mut self, changed: Set<i64>) {
+        self.init_finishing = Set<i64>()
         var keys = List<i64>()
-        for k in self.init_finishing {
+        for k in changed {
             keys.push(k)
         }
-        self.init_finishing = Set<i64>()
+        keys.sort()
         for k in keys {
-            if self.init_wanted.contains(k) and not self.snapshots_set.contains(k) {
-                self.snapshots_set.insert(k)
-                self.snapshots_due.push_last(k)
+            if self.init_wanted.contains(k) {
+                _ = self.init_quiet.remove(k)
+                self.snapshot_due(k)
             }
+        }
+    }
+
+    /// The chunk at `x`, `z`, which the server holds decorated and no further, isn't to be finished
+    /// after all, as nothing wants it so: it's handed back again as decorations beside it change it,
+    /// and as it is now where one has `changed` it since it was handed over (CAL-2860).
+    pub fn hold_decorated(mut self, x: i32, z: i32, changed: bool) {
+        let k = chunk_key(x, z)
+        self.init_finishing.remove(k)
+        if not self.init_wanted.contains(k) {
+            self.want_decorated(x, z, false)
+        }
+        if changed {
+            _ = self.init_quiet.remove(k)
+            self.snapshot_due(k)
         }
     }
 
@@ -1256,12 +1278,16 @@ impl Scheduler {
     /// its terrain or biomes aren't here (CAL-901).
     pub fn snapshot_of(self, x: i32, z: i32) -> Parked? {
         let k = chunk_key(x, z)
-        if not self.protos.contains(k) or not self.biomes.contains(k) {
-            return none
-        }
+        let made = if let m = self.protos.find(k) { m.copy() } else if let m = self.held_protos.find(k) { m.copy() } else { return none }
+        let biomes = if let b = self.biomes.find(k) { b.value.copy() } else if let b = self.held_biomes.find(k) { b.value.copy() } else { return none }
         let refs = if self.refs.contains(k) { self.refs[k].copy() } else { self.made_refs(x, z) }
         let tag = if let sh = self.starts.chunks.find(k) { structures_tag(self.structures, refs, sh.value, x, z) } else { structures_tag(self.structures, refs, List<Start>(), x, z) }
-        return some(Parked { x: x, z: z, made: self.protos[k].copy(), biomes: self.biomes[k].value.copy(), structures: tag, decorated: true, blending: self.blending_kept(x, z) })
+        return some(Parked { x: x, z: z, made: made, biomes: biomes, structures: tag, decorated: true, blending: self.blending_kept(x, z) })
+    }
+
+    /// Whether the chunk at `x`, `z` was found saved decorated and short of full.
+    pub fn saved_decorated(self, x: i32, z: i32) -> bool {
+        return self.seeds.get(chunk_key(x, z)) == some(SAVED_DECORATED)
     }
 
     /// Whether the chunk at `x`, `z` is decorated.
@@ -1666,6 +1692,12 @@ impl Scheduler {
     /// How many jobs are ready to go out, excluding queue tombstones.
     pub fn ready(self) -> usize {
         return self.ready_live
+    }
+
+    /// Whether something waits for a worker: a job that's ready, or a ring search some starts wait
+    /// for, which `ready` doesn't count (CAL-2920).
+    pub fn needs_worker(self) -> bool {
+        return self.ready_live > 0 or not self.urgent.is_empty()
     }
 
     /// How many chunks' terrain is kept, to be decorated around and finished.
@@ -2326,7 +2358,7 @@ impl Scheduler {
     /// in the order they would have, `carried` (CAL-1322). The maps' claims still waiting for their
     /// starts are claimed on it again, in their order (CAL-2620).
     pub fn renewed(own self) -> Scheduler {
-        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, parked_start_keys: parked_start_keys, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, by_asking: by_asking, report_decorations: report_decorations, made_nodes: made_nodes, carried: carried, refs_read: refs_read, refs_saved_read: refs_saved_read, center_trace: center_trace, late_out: late_out, claims: claims, .. } = self
+        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, parked_start_keys: parked_start_keys, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, by_asking: by_asking, report_decorations: report_decorations, report_changes: report_changes, made_nodes: made_nodes, carried: carried, refs_read: refs_read, refs_saved_read: refs_saved_read, center_trace: center_trace, late_out: late_out, claims: claims, .. } = self
         var fresh = Scheduler.new(structures, all)
         var kept = old_starts
         for (k, watch) in changed {
@@ -2362,6 +2394,7 @@ impl Scheduler {
         fresh.decorated = decorated
         fresh.by_asking = by_asking
         fresh.report_decorations = report_decorations
+        fresh.report_changes = report_changes
         fresh.center_trace = center_trace
         fresh.trace_center(CenterEvent.Reset)
         fresh.made_nodes = made_nodes
@@ -3070,7 +3103,7 @@ impl Scheduler {
                 self.done(node(DECORATE, x, z))
                 // Each wanted decorated that it changed, or that it decorated, is handed back as
                 // it is now (CAL-901).
-                if not self.init_wanted.is_empty() {
+                if self.report_changes or not self.init_wanted.is_empty() {
                     for dz in -1..2 {
                         for dx in -1..2 {
                             let bit = u16.wrap(1u32 << u32.wrap((dz + 1) * 3 + (dx + 1)))
@@ -3078,6 +3111,7 @@ impl Scheduler {
                                 continue
                             }
                             let k = chunk_key(x + dx, z + dz)
+                            if self.report_changes { self.changed_chunks.push(k) }
                             let d = node(DECORATE, x + dx, z + dz)
                             if self.init_wanted.contains(k) and self.nodes.contains(d) and self.nodes[d].state == DONE {
                                 _ = self.init_quiet.remove(k)

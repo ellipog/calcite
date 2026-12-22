@@ -333,3 +333,23 @@ int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offs
 | `offset` | `i32` | Startindeks regnet fra null. Negative verdier eller verdier over `count` gir `bad_argument`. Siden er tom ved eller forbi slutten av de ferdige resultatene. |
 
 Resultat: `bytes`. En navnløs NBT-forbindelse med `origin:Long`, `count:Int`, `offset:Int` og `results:List<Compound>`. Hver post har `pos:IntArray`, `op:Long` og `reason:String`. I tillegg til årsakene fra `player_break_result` brukes `blocked` når en overordnet blokk mislyktes, og `tool_reserve` for å bevare minste holdbarhet.
+
+## block_decay_leaves
+
+Ber om et naturlig tikk for løv med persistent=false og avstand 7. Samme sjekker, budsjett og rekkefølge som block_set. En vellykket forespørsel legges i kø. Endret tilstand, andre blokker, støttet eller permanent løv og beskyttede posisjoner hoppes over ved utføring. Vanlige tikkregler og gjenstandsslipp gjelder.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 277 | 1.19 | region | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i denne regionen. |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+
+Returnerer 0 når kallet lykkes.

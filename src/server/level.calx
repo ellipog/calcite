@@ -64,7 +64,7 @@ import random.taped.{TapedRandom}
 import registry.names.{Names}
 import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
-import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, VibrationPatch, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_late_rest, with_read_light, with_structures}
+import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, INIT_FINISH, INIT_GONE, INIT_LEFT, INIT_WANT, Loaded, Proto, SavedChunk, VibrationPatch, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_late_rest, with_read_light, with_structures}
 import server.chunks.{Chunks, Next}
 import server.layout.{Layout, Placed as PlacedPlayer, TicketAnchor}
 import server.light_service.{LIGHT_ASKS, LightAsk, LightBlock, LightBody, LightDone, LightRegistryFence, LightRouter, LightService, LightSetup, LightThread, RESET_STEP, SavedLight, ShardDone, bulk_light_shards, light_halo_shards, light_shard_of, reset_done, saves_in}
@@ -5736,6 +5736,11 @@ impl Level {
         var in_fresh = Box(Level.new(0, 0))
         self.mob_view(mut in_fresh, fresh)
         return (was_stale, was_kept, in_kept.value.has_catalyst_near(x, y, z), in_fresh.value.has_catalyst_near(x, y, z))
+    }
+
+    /// How many block entities wait to be promoted in the chunk at `pos`, for tests (CAL-2916).
+    pub fn waiting_for_test(self, pos: ChunkPos) -> usize {
+        return self.waiting_places(pos.pack()).len()
     }
 
     /// For tests: makes a mob terrain before reading the block entity at `(bx, by, bz)` (which
@@ -11865,6 +11870,15 @@ impl Level {
         return self.state_here(x, y, z) ?? AIR_STATE
     }
 
+    /// The random tick a plugin asked of the leaves `expected` at `x`, `y`, `z`, if they're still
+    /// there, unsupported, and no guard keeps them. Its rules and drops are any random tick's.
+    pub fn decay_leaves(mut self, ticks: RandomTicks, x: i32, y: i32, z: i32, expected: u32) {
+        let chunk = ChunkPos { x: x >> 4, z: z >> 4 }
+        if not ticks.decaying_leaves(expected) or not self.full(chunk) or self.change_guarded(x, y, z) { return }
+        if self.random_tick_state(chunk.pack(), x, y, z) != expected { return }
+        self.random_tick(ticks, x, y, z)
+    }
+
     /// The random tick of the block at `x`, `y`, `z`, then of its fluid, as `tickChunk` gives
     /// them, `ticks`' own, with what the level's `place` says of it this tick (D338). A level
     /// without the block facts gives none. The block is read of its section, as `tickChunk`
@@ -12898,6 +12912,16 @@ impl Level {
 
     pub fn has_block_ticks_running(self) -> bool {
         return not self.running.is_empty()
+    }
+
+    /// The block ticks `start_block_ticks` took, and the fluid ticks `start_fluid_ticks` did, for the
+    /// audit to count by region (CAL-1605).
+    pub fn due_block_ticks(self) -> List<ScheduledTick> {
+        return self.running.copy()
+    }
+
+    pub fn due_fluid_ticks(self) -> List<ScheduledTick> {
+        return self.fluid_running.copy()
     }
 
     /// Whether a tick of one of the blocks `blocks` is among the block ticks taken, as a dropper's
@@ -22920,6 +22944,14 @@ impl Level {
                 keys.push(k)
             }
         }
+        var held = List<(i64, u64)>()
+        for k in self.init_bodies {
+            if not self.columns.slots.contains(k) { continue }
+            if let Body.Saved(s) = self.columns.slots[k] {
+                if s.init_only { held.push((k, s.handed)) }
+            }
+        }
+        held.sort()
         for k in keys {
             self.close_chunk(k)
         }
@@ -22927,6 +22959,11 @@ impl Level {
         self.post_lit.clear()
         self.finish_light()
         var jobs = self.jobs.take() else return
+        // The generator writes what it kept of any other it handed over, which never came to be
+        // held (CAL-2884).
+        for (k, handed) in held {
+            jobs.init_only(unpacked(k), INIT_LEFT, handed)
+        }
         jobs.close_io()
         self.jobs = some(jobs)
     }
@@ -22957,7 +22994,7 @@ impl Level {
             if not self.unsaved.contains(k) {
                 continue
             }
-            let whole = self.snapshot(k) else continue
+            let whole = self.promoted_snapshot(k) else continue
             self.unsaved.remove(k)
             self.touched_tick = -1
             self.eager.remove(k)
@@ -23015,7 +23052,7 @@ impl Level {
                 keys.push(k)
             }
             for k in keys {
-                let whole = self.snapshot(k) else continue
+                let whole = self.promoted_snapshot(k) else continue
                 self.unsaved.remove(k)
                 self.touched_tick = -1
                 self.eager.remove(k)
@@ -23066,10 +23103,7 @@ impl Level {
                     continue
                 }
                 self.flush_pois(k)
-                self.promote_for_save(k, true)
-                let snapped = self.snapshot(k)
-                _ = self.columns.save_orders.remove(k)
-                let whole = snapped else continue
+                let whole = self.promoted_snapshot(k) else continue
                 self.unsaved.remove(k)
                 self.touched_tick = -1
                 self.eager.remove(k)
@@ -23136,6 +23170,11 @@ impl Level {
     }
 
     /// Toggles bulk idle pregeneration mode on the chunk generator and light service (CAL-1512).
+    /// Whether its chunks are being pregenerated in bulk now.
+    pub fn in_gen_bulk(self) -> bool {
+        return self.gen_bulk
+    }
+
     pub fn set_gen_bulk(mut self, on: bool) {
         let changed = self.gen_bulk != on
         self.gen_bulk = on
@@ -23573,6 +23612,23 @@ impl Level {
         return if let j = self.jobs { j.away() } else { 0 }
     }
 
+    /// Has its generator's thread rest for a hot restart, on till it's woken or not: whether it
+    /// has, `rest_gen` (CAL-2884).
+    pub fn rest_generator(mut self, on: bool) -> bool {
+        let jobs = mut self.jobs else return true
+        return jobs.rest_gen(on)
+    }
+
+    /// Has the next `rest_generator` ask it to rest once more, `rest_gen_again` (CAL-2884).
+    pub fn rest_generator_again(mut self) {
+        if let jobs = mut self.jobs { jobs.rest_gen_again() }
+    }
+
+    /// Has its generator's thread go on, where it was to rest (CAL-2884).
+    pub fn wake_generator(mut self) {
+        if let jobs = mut self.jobs { jobs.wake_gen() }
+    }
+
     /// Asks the IO threads to write every chunk and point of interest they've been handed, without
     /// waiting: what says each has, to wait on with the other levels', for a hot restart (CAL-909).
     pub fn flush_saves_asked(mut self) -> List<Receiver<bool>> {
@@ -23621,7 +23677,7 @@ impl Level {
         var asked = List<(String, Receiver<bool>)>()
         if let held = self.jobs.take() {
             var jobs = held
-            let probe = if synced { jobs.sync_probe() } else { jobs.flush_probe() }
+            let probe = if synced { jobs.sync_probe() } else { jobs.flush_probe_late() }
             if let r = probe {
                 asked.push((String("region"), r))
             }
@@ -25521,14 +25577,14 @@ impl Level {
                     // With the light its read found saved, its light not on, as the engine never
                     // lit it: vanilla's `copyOf` saves what light its engine holds (CAL-2643).
                     let light = s.held_light()
-                    let SavedChunk { chunk: chunk, rest: rest, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, .. } = s
+                    let SavedChunk { chunk: chunk, rest: rest, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, handed: handed, .. } = s
                     let r = rest else return
                     var jobs = self.jobs.take() else return
                     let part = part_way != none or init_only
-                    jobs.save_chunk(unpacked(k), Whole { chunk: chunk, rest: r, spawn_due: due, upgrade: upgrade_left, light_on: false, part_way: part_way, init_only: init_only }, light)
+                    jobs.save_chunk(unpacked(k), Whole { chunk: chunk, rest: r, spawn_due: due, upgrade: upgrade_left, light_on: false, part_way: part_way, init_only: init_only, handed: handed }, light)
                     // Decorated and no further, its save is what's saved of it (CAL-901).
                     if part {
-                        jobs.init_only(unpacked(k), INIT_GONE)
+                        jobs.init_only(unpacked(k), INIT_GONE, handed)
                     }
                     self.jobs = some(jobs)
                 }
@@ -25839,7 +25895,10 @@ impl Level {
             if was_full or not self.to_tick.is_empty() {
                 self.drop_to_tick(k)
             }
-            if was_full or not self.send_ready.is_empty() {
+            // Noted only where it was ready: a player walking takes hundreds past here that never
+            // were, more than the ring holds, and every player's next move would look at every
+            // entity again (CAL-2881).
+            if self.send_ready.contains(k) {
                 self.send_ready.remove(k)
                 self.bump_track_vis(k)
             }
@@ -26220,6 +26279,16 @@ impl Level {
         return self.full_told.contains(k) or self.full_hidden.contains(k) or self.full_ranks.contains(k)
     }
 
+    // Tells the generator the chunk at `k`, `held`, is let go of saved as it is, where it's held
+    // decorated and no further (CAL-2884).
+    fn left(mut self, k: i64, held: Body) {
+        let Body.Saved(s) = held else return
+        if not s.init_only { return }
+        if let jobs = mut self.jobs {
+            jobs.init_only(unpacked(k), INIT_LEFT, s.handed)
+        }
+    }
+
     fn clock_tick(mut self) -> u64 {
         let at = self.clock
         self.clock += 1
@@ -26315,6 +26384,11 @@ impl Level {
         self.flush_and_drop_chunk_vibrations(k)
         if let gone = self.take_column_body(k) {
             self.stale(k)
+            // Decorated and no further, and saved as it is, the generator's told it's let go of
+            // now; one still to be saved, as it's saved, `save_now` (CAL-2884).
+            if self.opened and not unsaved and not self.saves_waiting.contains(k) {
+                self.left(k, gone)
+            }
             if self.opened {
                 // `ChunkMap.save` flushes its points of interest first (CAL-960).
                 self.flush_pois(k)
@@ -26454,7 +26528,7 @@ impl Level {
     fn body_to_whole(self, k: i64, gone: own Body, ticks: own (List<SavedTick>, List<SavedTick>)?) -> Whole? {
         match gone {
             Body.Saved(s) => {
-                let SavedChunk { chunk: chunk, whole: whole, rest: rest, old: old, upgrade: upgrade_left, part_way: part_way, init_only: init_only, .. } = s
+                let SavedChunk { chunk: chunk, whole: whole, rest: rest, old: old, upgrade: upgrade_left, part_way: part_way, init_only: init_only, handed: handed, .. } = s
                 if whole {
                     let kept = rest else return none
                     let r = if old { self.with_blending(k, kept) } else { kept }
@@ -26462,9 +26536,9 @@ impl Level {
                     let due = self.spawn_due.contains(k)
                     if let t = ticks {
                         let (block, fluid) = t
-                        return some(Whole { chunk: chunk, rest: r.with_ticks(block, fluid), last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only })
+                        return some(Whole { chunk: chunk, rest: r.with_ticks(block, fluid), last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, handed: handed })
                     }
-                    return some(Whole { chunk: chunk, rest: r, last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only })
+                    return some(Whole { chunk: chunk, rest: r, last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, handed: handed })
                 }
             },
             _ => {},
@@ -26502,20 +26576,22 @@ impl Level {
                 self.journal_unloaded.insert(k, whole.copy())
             }
         }
+        let left = self.saves_waiting.get(k) ?? 0
         if let held = self.jobs.take() {
             var jobs = held
             var w = whole
             w.light_on = on
             // One held decorated and no further, let go of: its save is what's saved of it, which
-            // the generator's told after it's handed over (CAL-901).
-            let gone = (w.part_way != none or w.init_only) and not self.init_bodies.contains(k)
+            // the generator's told after it's handed over (CAL-901), once the last of its saves
+            // is (CAL-2884).
+            let gone = (w.part_way != none or w.init_only) and not self.init_bodies.contains(k) and left <= 1
+            let handed = w.handed
             if not self.chunks_checkpointed { jobs.save_chunk(unpacked(k), w, light) }
             if gone {
-                jobs.init_only(unpacked(k), INIT_GONE)
+                jobs.init_only(unpacked(k), INIT_GONE, handed)
             }
             self.jobs = some(jobs)
         }
-        let left = self.saves_waiting.get(k) ?? 0
         if left > 1 {
             self.saves_waiting.insert(k, left - 1)
             return
@@ -27324,10 +27400,7 @@ impl Level {
                 continue
             }
             // What waits in it promoted, as its save reads each place (CAL-913).
-            self.promote_for_save(k, true)
-            let snapped = self.snapshot(k)
-            _ = self.columns.save_orders.remove(k)
-            let whole = snapped else continue
+            let whole = self.promoted_snapshot(k) else continue
             self.unsaved.remove(k)
             self.touched_tick = -1
             _ = self.settled.remove(k)
@@ -27385,6 +27458,7 @@ impl Level {
     pub fn checkpoint_chunks(mut self) {
         self.journaling = true
         self.chunks_checkpointed = true
+        if let jobs = mut self.jobs { jobs.leave_late() }
     }
 
     pub fn chunk_save_point(mut self) {
@@ -27461,10 +27535,12 @@ impl Level {
     /// Clears chunks from the rescue journal's dirty queue that were pre-flushed to disk and not
     /// modified since, returning their positions so the journal can mark them left to their saves
     /// without re-encoding them during hot-restart freeze. Chunks saved outside pre-flush (whose
-    /// region writes may still be in flight) are kept in the journal queue (CAL-1553).
+    /// region writes may still be in flight) are kept in the journal queue (CAL-1553), and so is
+    /// every chunk a storage provider keeps: nothing but the journal's next batch takes it there
+    /// (CAL-2901).
     pub fn journal_clear_saved(mut self) -> List<ChunkPos> {
         var cleared = List<ChunkPos>()
-        if not self.journaling or self.journal_order.is_empty() or self.preflushed.is_empty() {
+        if self.chunks_checkpointed or not self.journaling or self.journal_order.is_empty() or self.preflushed.is_empty() {
             self.preflushed.clear()
             self.preflush_unloaded.clear()
             return cleared
@@ -27554,6 +27630,16 @@ impl Level {
         self.light_stalled = stalled
     }
 
+    // `snapshot` of the chunk at `k`, which stays loaded, for a save: what waits in it promoted
+    // first, as its save reads each place (CAL-913). A snapshot has none of what still waits, so a
+    // chest there would be saved as gone (CAL-2916).
+    fn promoted_snapshot(mut self, k: i64) -> Whole? {
+        self.promote_for_save(k, true)
+        let whole = self.snapshot(k)
+        _ = self.columns.save_orders.remove(k)
+        return whole
+    }
+
     // The chunk at `k` as it's saved now it's held whole, with its rest as it is: its block
     // entities, and its ticks if it's full; none if it isn't (CAL-145).
     fn snapshot(mut self, k: i64) -> Whole? {
@@ -27594,6 +27680,7 @@ impl Level {
         var upgrade_left: Upgrade? = none
         var part_way: Shared<ChunkData>? = none
         var init_only = false
+        var handed = 0u64
         match self.columns.slots[k] {
             Body.Saved(s) => {
                 if not s.whole {
@@ -27605,6 +27692,7 @@ impl Level {
                 upgrade_left = s.upgrade.copy()
                 part_way = s.part_way.copy()
                 init_only = s.init_only
+                handed = s.handed
             },
             Body.Flat => {
                 if include_flat and chunk == none {
@@ -27673,7 +27761,7 @@ impl Level {
         if self.old_chunk(k) {
             r = self.with_blending(k, r)
         }
-        return some(Whole { chunk: c, rest: r, last_update: self.game_time, inhabited: self.inhabited_get_k(k), spawn_due: self.spawn_due.contains(k), upgrade: upgrade_left, part_way: part_way, init_only: init_only, be_base: be_base, be_vib_patches: be_vib_patches, be_hopper_cd: be_hopper_cd, be_order: be_order })
+        return some(Whole { chunk: c, rest: r, last_update: self.game_time, inhabited: self.inhabited_get_k(k), spawn_due: self.spawn_due.contains(k), upgrade: upgrade_left, part_way: part_way, init_only: init_only, handed: handed, be_base: be_base, be_vib_patches: be_vib_patches, be_hopper_cd: be_hopper_cd, be_order: be_order })
     }
 
     fn inhabited_grid_slot(k: i64) -> usize {

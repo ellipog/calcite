@@ -9,9 +9,10 @@ import std.path
 import std.process.{Child, Command, Stdio}
 import std.time.{Instant, Timestamp}
 import bench.kit.{mean_f64, percentile_f64}
-import bench.split_realistic_stats.{Change, Profile, TICK_TIMES, Tick, Turn, against, change_of, read_profile, ticks_in, turn_means, window_pairs}
+import bench.split_realistic_stats.{Change, Profile, TICK_TIMES, Tick, Turn, against, change_of, in_turn, read_profile, ticks_in, turn_means, window_pairs}
 
 const BOTS: usize = 100
+const MOST_SITES: usize = 64
 const VIEW: usize = 10
 const FLAT_TICK_SPEED: i32 = 48
 const PORT: usize = 25687
@@ -77,7 +78,7 @@ fn view() -> usize {
 
 fn bot_count() -> usize {
     let count = if let value = variable("CALCITE_REALISTIC_BOTS") { usize.parse(value)! } else { BOTS }
-    assert(count >= 8 and count <= BOTS, "CALCITE_REALISTIC_BOTS must be between 8 and {BOTS}")
+    assert(count >= sites() and count <= BOTS, "CALCITE_REALISTIC_BOTS must be between {sites()}, one for each site, and {BOTS}")
     return count
 }
 
@@ -100,9 +101,16 @@ fn center(owner: usize) -> usize {
     return 512 + owner * 1024
 }
 
+// How many sites there are, `CALCITE_REALISTIC_SITES` or 8.
+fn sites() -> usize {
+    let count = if let value = variable("CALCITE_REALISTIC_SITES") { usize.parse(value)! } else { 8usize }
+    assert(count >= 8 and count <= MOST_SITES, "CALCITE_REALISTIC_SITES must be between 8 and {MOST_SITES}")
+    return count
+}
+
 // With `CALCITE_REALISTIC_HUB` set to a spacing in blocks, every bot stands at the first site, on a
-// square grid that far apart, so they're all one crowded region; else they're spread over the eight
-// sites, a region each.
+// square grid that far apart, so they're all one crowded region; else they're spread over the sites, a
+// region each.
 fn hub_spacing() -> usize? {
     let value = variable("CALCITE_REALISTIC_HUB") else return none
     let spacing = usize.parse(value)!
@@ -111,12 +119,12 @@ fn hub_spacing() -> usize? {
 }
 
 fn regions() -> usize {
-    return if hub_spacing() != none { 1 } else { 8 }
+    return if hub_spacing() != none { 1 } else { sites() }
 }
 
 // Where the bot `i` of `count` stands. In a hub each stands on its own pad (`hub_pads`).
 fn place(i: usize, count: usize) -> (i64, i64, i64) {
-    let spacing = hub_spacing() else return (i64.wrap(center(i % 8)), 128, 128)
+    let spacing = hub_spacing() else return (i64.wrap(center(i % sites())), 128, 128)
     var side = 1usize
     while side * side < count {
         side += 1
@@ -252,7 +260,7 @@ fn prepare(dir: String, binary: String, radius: usize, flat: bool) {
     _ = log_until(server, file.copy(), "Done (")
     let width = radius / 8usize
     let chunks = width * width
-    for owner in 0usize..8 {
+    for owner in 0..sites() {
         let x = center(owner)
         send(server, "pregen center {x} 128\npregen radius {radius}\npregen start")
         _ = log_until(server, file.copy(), "Pregenerating {chunks} chunks")
@@ -260,6 +268,10 @@ fn prepare(dir: String, binary: String, radius: usize, flat: bool) {
         send(server, "forceload add {x - 32} 96 {x + 32} 160")
         _ = log_until(server, file.copy(), "force loaded")
         pause(server, file.copy(), 2.0)
+        // Where the ground is higher than the platform, a bot would stand in it and suffocate.
+        if variable("CALCITE_REALISTIC_SITES") != none {
+            for y in [128, 136] { command(server, file.copy(), "fill {x - 31} {y} 97 {x + 31} {y + 7} 159 air", "filled") }
+        }
         command(server, file.copy(), "fill {x - 31} 127 97 {x + 31} 127 159 stone", "Successfully filled")
         command(server, file.copy(), "fill {x - 18} 128 109 {x + 18} 128 109 oak_fence", "Successfully filled")
         for lane in 0..3 {
@@ -271,6 +283,12 @@ fn prepare(dir: String, binary: String, radius: usize, flat: bool) {
         for mob in 0usize..8 {
             let kind = if mob % 2 == 0 { "sheep" } else { "pig" }
             command(server, file.copy(), "summon {kind} {x - 15 + 4 * mob} 128 105 \{PersistenceRequired:1b\}", "Summoned new")
+        }
+        // `loads` adds more mobs, which the fence keeps on the platform.
+        if variable("CALCITE_REALISTIC_SITES") != none {
+            for (x0, z0, x1, z1) in [(x - 31, 97, x + 31, 97), (x - 31, 159, x + 31, 159), (x - 31, 98, x - 31, 158), (x + 31, 98, x + 31, 158)] {
+                command(server, file.copy(), "fill {x0} 128 {z0} {x1} 128 {z1} oak_fence", "Successfully filled")
+            }
         }
         send(server, "forceload remove all")
     }
@@ -407,11 +425,13 @@ fn sample(server: Child, file: String, shared: bool, ticks: i64) -> Noise {
     }
 }
 
-fn validate_swarm(report: String, count: usize) {
+// With `all_live`, that none has died either: a lone player's region goes with them.
+fn validate_swarm(report: String, count: usize, all_live: bool) {
     let lines = report.trim().lines()
     let json_line = lines[lines.len() - 1].copy()
     let data = json.parse(json_line)!
     assert(data.get("joined") == some(Json.Int(i64.wrap(count))) and data.get("closed") == some(Json.Int(0)), report)
+    assert(not all_live or data.get("died") == some(Json.Int(0)), report)
 }
 
 // Sends each bot to its place as soon as it joins, since the swarm walks from the first tick and
@@ -440,12 +460,13 @@ fn place_bots(server: Child, file: String, count: usize, teleported: mut usize, 
     return true
 }
 
-// Fills a leg's folder: its own copy of the fixture, and the server's settings.
-fn set_up(dir: String, fixture: String, port: usize, record: bool) {
+// Fills a leg's folder: its own copy of the fixture, and what the server needs for `load`.
+fn set_up(dir: String, fixture: String, port: usize, record: bool, load: str?) {
     make_dir_all(dir.copy())!
     copy_dir_all("{fixture}/world", "{dir}/world")!
     if exists("{fixture}/cache") { copy_dir_all("{fixture}/cache", "{dir}/cache")! }
-    properties(dir, record, port: port)
+    properties(dir.copy(), record, port: port)
+    if load == some("spikes") { write_spikes(dir) }
 }
 
 // Pins what runs of the server so far, when `CALCITE_REALISTIC_OTHER_CPUS` is set.
@@ -470,15 +491,16 @@ fn check_pins(server: Child, mode: usize) {
     }
 }
 
-fn start_bots(dir: String, swarm: String, mode: usize, port: usize, seconds: usize) -> Child {
-    return Command.new("/usr/bin/taskset").args(["-c", cpu_list(MODES[mode].2, false), swarm.copy(), "{port}", "{bot_count()}", "40", "{seconds}", "{view()}", "--walk-at-once", "--roam={ROAM}", "--use-item", "--held", "--stop-file={dir}/swarm.stop"]).dir(dir.copy()).stdout(Stdio.File("{dir}/swarm.txt")).stderr(Stdio.Stdout).ends_with_this().spawn()!
+fn start_bots(dir: String, swarm: String, mode: usize, port: usize, seconds: usize, load: str?) -> Child {
+    let timed: List<String> = if load != none { ["--use-every={USE_EVERY}", "--answers={dir}/{ANSWERS}"] } else { [] }
+    return Command.new("/usr/bin/taskset").args(["-c", cpu_list(MODES[mode].2, false), swarm.copy(), "{port}", "{bot_count()}", "40", "{seconds}", "{view()}", "--walk-at-once", "--roam={ROAM}", "--use-item", "--held", "--stop-file={dir}/swarm.stop"]).args(timed).dir(dir.copy()).stdout(Stdio.File("{dir}/swarm.txt")).stderr(Stdio.Stdout).ends_with_this().spawn()!
 }
 
-// Ends a leg's bots, and checks that every one joined and none was kicked.
-fn stop_bots(dir: String, bots: mut Child) {
+// Ends a leg's bots, and checks that every one joined and none was kicked, or died under a load.
+fn stop_bots(dir: String, bots: mut Child, load: str?) {
     write_text("{dir}/swarm.stop", "")!
     assert(bots.wait().status.success(), "{dir}/swarm.txt: swarm failed")
-    validate_swarm(read_text("{dir}/swarm.txt")!!, bot_count())
+    validate_swarm(read_text("{dir}/swarm.txt")!!, bot_count(), load != none)
 }
 
 fn remove_worlds(dir: String) {
@@ -489,13 +511,16 @@ fn remove_worlds(dir: String) {
 
 fn leg(dir: String, fixture: String, binary: String, swarm: String, mode: usize, ticks: i64, profile: bool, record: bool) -> Leg {
     let (name, _, shared) = MODES[mode]
-    set_up(dir.copy(), fixture, PORT, record)
+    let load = wanted_load()
+    set_up(dir.copy(), fixture, PORT, record, load)
     let file = "{dir}/console.txt"
     var server = start(binary, dir.copy(), mode, record)
     _ = log_until(server, file.copy(), "Done (")
-    var bots = start_bots(dir.copy(), swarm, mode, PORT, 600)
+    if load != none { stop_spawning(server, file.copy()) }
+    var bots = start_bots(dir.copy(), swarm, mode, PORT, 600, load)
     var teleported = 0usize
     assert(place_bots(server, file.copy(), bot_count(), mut teleported, 300.0), "{file}: only {teleported} bots are at their place")
+    if let extras = load { put_load(server, file.copy(), extras) }
     pin_server(server, mode)
     pause(server, file.copy(), WARMUP)
     if profile {
@@ -509,7 +534,7 @@ fn leg(dir: String, fixture: String, binary: String, swarm: String, mode: usize,
     if profile {
         command(server, file.copy(), "profile stop --local", ".calcite-profile.json")
     }
-    stop_bots(dir.copy(), mut bots)
+    stop_bots(dir.copy(), mut bots, load)
     stop(mut server, file, name != "whole")
     if not record { remove_worlds(dir.copy()) }
     let read = if profile { some(read_profile(dir)) } else { none }
@@ -558,11 +583,122 @@ fn phase_means(profile: Profile) -> List<(String, f64)> {
     return rows
 }
 
-// One of the servers a comparison times.
+// How uneven the sites are (`loads`, CAL-1605). `even` is the fixture as it is. `heavy` adds the extra
+// mobs and clocks at one site, `spread` adds as many over all of them, and `spikes` sets off TNT in
+// the air over that one site, all in one tick of every `SPIKE_EVERY`.
+const LOADS: [str; 4] = ["even", "heavy", "spread", "spikes"]
+const SPIKE_EVERY: i64 = 100
+// How often each bot uses an item to time the answer, in ms, and the file with the answers.
+const USE_EVERY: i64 = 470
+const ANSWERS: str = "answers.csv"
+
+fn load_at(wanted: String) -> str {
+    for load in LOADS {
+        if wanted == load { return load }
+    }
+    panic("unknown load: {wanted}")
+}
+
+// The load `CALCITE_REALISTIC_LOAD` asks for, if any.
+fn wanted_load() -> str? {
+    let wanted = variable("CALCITE_REALISTIC_LOAD") else return none
+    return some(load_at(wanted))
+}
+
+// The heavy site.
+fn heavy_site() -> usize {
+    return sites() / 2
+}
+
+// The extra mobs, clocks and TNT, `CALCITE_REALISTIC_EXTRA` as three numbers with commas between.
+fn extra() -> (usize, usize, usize) {
+    let numbers = (variable("CALCITE_REALISTIC_EXTRA") ?? String("2000,225,500")).split(",").map(|n| usize.parse(n.trim())!)
+    assert(numbers.len() == 3, "CALCITE_REALISTIC_EXTRA takes mobs, clocks and TNT")
+    return (numbers[0], numbers[1], numbers[2])
+}
+
+// Every lone player soon has some 75 mobs around them, which would hide what a load adds.
+fn stop_spawning(server: Child, file: String) {
+    command(server, file, "gamerule spawn_mobs false", "spawn_mobs")
+}
+
+// Puts the load `load` on a server that has its bots, so that the chunks are there.
+fn put_load(server: Child, file: String, load: str) {
+    let (mobs, clocks, _) = extra()
+    if load == "even" { return }
+    if load == "spikes" {
+        command(server, file, "function bench:spike", "bench:spike")
+        return
+    }
+    // Every other block of the platform, clear of the fixture's own clocks and mobs.
+    for i in 0..mobs {
+        let (site, k) = extra_place(load, i)
+        let kind = if i % 2 == 0 { "sheep" } else { "pig" }
+        send(server, "summon {kind} {center(site) + k % 30 * 2 - 29} 128 {111 + k / 30 % 24 * 2} \{PersistenceRequired:1b\}")
+    }
+    _ = log_until(server, file.copy(), "Summoned new", mobs)
+    // Over the platform, each as the fixture's own.
+    for i in 0..clocks {
+        let (site, k) = extra_place(load, i)
+        let (x, z) = (center(site) + k % 15 * 4 - 28, 99 + k / 15 % 15 * 4)
+        send(server, "setblock {x} 140 {z} observer[facing=east]\nsetblock {x + 1} 140 {z} observer[facing=west]\nsetblock {x - 1} 140 {z} redstone_lamp")
+    }
+    if clocks > 0 { _ = log_until(server, file, "Changed the block", clocks * 3) }
+}
+
+// The site of the extra mob or clock `i`, and its place there.
+fn extra_place(load: str, i: usize) -> (usize, usize) {
+    return if load == "heavy" { (heavy_site(), i) } else { (i % sites(), i / sites()) }
+}
+
+// The datapack the spikes run from, so that they come at fixed ticks: it summons the TNT with a fuse
+// of 40 ticks, 90 blocks and more over the platform in layers of 100, and runs itself again.
+fn write_spikes(dir: String) {
+    let pack = "{dir}/world/datapacks/spikes"
+    let (_, _, tnt) = extra()
+    var lines = String()
+    for i in 0..tnt {
+        lines.push_str("summon tnt {center(heavy_site()) + i % 10 * 6 - 30} {250 + i / 100 % 10 * 6} {98 + i / 10 % 10 * 6} \{fuse:40s\}\n")
+    }
+    lines.push_str("schedule function bench:spike {SPIKE_EVERY}t\n")
+    make_dir_all("{pack}/data/bench/function")!
+    write_text("{pack}/pack.mcmeta", #"{"pack":{"description":"","min_format":129,"max_format":129}}"#)!
+    write_text("{pack}/data/bench/function/spike.mcfunction", lines)!
+}
+
+// How long the server took to answer the item uses sent and answered within `turns`, in ms: at the
+// light sites, then at the heavy one.
+fn answers_in(file: String, turns: List<Turn>) -> (List<f64>, List<f64>) {
+    var light = List<f64>()
+    var heavy = List<f64>()
+    for (i, line) in read_text(file)!!.lines().enumerate() {
+        if i == 0 { continue }
+        let cells = line.split(",")
+        let sent = i64.parse(cells[0])!
+        let ms = f64.parse(cells[2])!
+        if not turns.any(|turn| in_turn(sent, ms, turn)) { continue }
+        if usize.parse(cells[1])! % sites() == heavy_site() { heavy.push(ms) } else { light.push(ms) }
+    }
+    return (light, heavy)
+}
+
+// Adds a server's answers to `answers.csv`, and how many of its ticks took over 50 ms to `late.csv`.
+fn write_answers(out: String, key: String, dir: String, turns: List<Turn>, ticks: List<Tick>) {
+    let (light, heavy) = answers_in("{dir}/{ANSWERS}", turns)
+    for (site, times) in [("light", light), ("heavy", heavy)] {
+        let row = "{key},{site},{times.len()},{mean_f64(times):.3},{percentile_f64(times, 0.5):.3},{percentile_f64(times, 0.95):.3},{percentile_f64(times, 0.99):.3}"
+        append_text("{out}/answers.csv", "{row}\n")!
+        println("{row} | answers")
+    }
+    append_text("{out}/late.csv", "{key},{ticks.len()},{ticks.filter(|t| t.ms > 50.0).len()}\n")!
+}
+
+// One of the servers a comparison times, with its load for `loads`.
 struct Entry {
     name: String
     binary: String
     mode: usize
+    load: str? = none
 }
 
 // A server of a round with its bots. It runs only in its own turns: the rest of the time both are
@@ -571,6 +707,7 @@ struct Entry {
 struct Sharer {
     dir: String
     mode: usize
+    load: str?
     server: Child
     // None yet while the servers start, then one swarm.
     bots: List<Child>
@@ -631,7 +768,7 @@ impl Sharer {
 fn join_bots(sharers: mut List<Sharer>, swarm: String, seconds: usize) {
     for i in 0..sharers.len() {
         sharers[i].signal("CONT")
-        sharers[i].bots.push(start_bots(sharers[i].dir.copy(), swarm, sharers[i].mode, PORT + i, seconds))
+        sharers[i].bots.push(start_bots(sharers[i].dir.copy(), swarm, sharers[i].mode, PORT + i, seconds, sharers[i].load))
     }
     let began = unsafe { Instant.now() }
     var teleported: List<usize> = [0; sharers.len()]
@@ -654,6 +791,7 @@ fn join_bots(sharers: mut List<Sharer>, swarm: String, seconds: usize) {
         assert(unsafe { Instant.now() }.secs_since(began) < 600.0, "only {ready} servers have all of their bots after 10 minutes, with {teleported} at their place")
     }
     for sharer in sharers {
+        if let load = sharer.load { put_load(sharer.server, sharer.console(), load) }
         sharer.signal("STOP")
         pin_server(sharer.server, sharer.mode)
     }
@@ -673,7 +811,7 @@ fn take_turns(out: String, fixture: String, swarm: String, entries: List<Entry>,
     var dirs = List<String>()
     for i in 0..n {
         dirs.push("{out}/round-{number}-{entries[(number - 1 + i) % n].name}")
-        set_up(dirs[i].copy(), fixture, PORT + i, false)
+        set_up(dirs[i].copy(), fixture, PORT + i, false, entries[(number - 1 + i) % n].load)
     }
     var sharers = List<Sharer>()
     for i in 0..n {
@@ -681,7 +819,8 @@ fn take_turns(out: String, fixture: String, swarm: String, entries: List<Entry>,
         let dir = dirs[i].copy()
         let server = start(entry.binary.copy(), dir.copy(), entry.mode, false)
         _ = log_until(server, "{dir}/console.txt", "Done (")
-        let sharer = Sharer { dir: dir, mode: entry.mode, server: server, bots: [], turns: [], speeds: [], ran: 0.0, waited: 0.0 }
+        if entry.load != none { stop_spawning(server, "{dir}/console.txt") }
+        let sharer = Sharer { dir: dir, mode: entry.mode, load: entry.load, server: server, bots: [], turns: [], speeds: [], ran: 0.0, waited: 0.0 }
         sharer.signal("STOP")
         sharers.push(sharer)
     }
@@ -702,7 +841,7 @@ fn take_turns(out: String, fixture: String, swarm: String, entries: List<Entry>,
     for sharer in sharers { sharer.told("profile stop --local", ".calcite-profile.json") }
     // No server is held while another stops, which can take longer than a player may be silent for.
     for sharer in sharers { sharer.signal("CONT") }
-    for i in 0..n { stop_bots(dirs[i].copy(), mut sharers[i].bots[0]) }
+    for i in 0..n { stop_bots(dirs[i].copy(), mut sharers[i].bots[0], sharers[i].load) }
     for i in 0..n {
         stop(mut sharers[i].server, "{dirs[i]}/console.txt", MODES[sharers[i].mode].0 != "whole")
         remove_worlds(dirs[i].copy())
@@ -722,6 +861,7 @@ fn take_turns(out: String, fixture: String, swarm: String, entries: List<Entry>,
         for k in 0..profile.phases.len() { means.push(turn_means(profile.ticks, sharers[at].turns, |t| t.phases[k])) }
         round.places.push(at)
         round.means.push(means)
+        if entry.load != none { write_answers(out, "{number},{entry.name}", sharers[at].dir.copy(), sharers[at].turns, kept) }
         let noise = Noise { load: load, waited: sharers[at].waited / sharers[at].ran, ghz: mean_f64(sharers[at].speeds) }
         write_leg(out, "{number},{entry.name}", Profile { phases: profile.phases.copy(), ticks: kept, parts: [], on_wall_clock: true }, noise)
     }
@@ -750,13 +890,17 @@ fn compare(out: String, fixture: String, swarm: String, entries: List<Entry>, ro
     assert(entries.len() >= 2 and entries.len() <= MOST_SERVERS, "a comparison takes from 2 to {MOST_SERVERS} servers")
     let n = f64.nearest(entries.len())
     start_tables(out, "round,mode", ("turns", i64.wrap(timed_turns())))
+    if entries.any(|entry| entry.load != none) {
+        write_text("{out}/answers.csv", "round,mode,site,answers,mean,p50,p95,p99\n")!
+        write_text("{out}/late.csv", "round,mode,ticks,over_50_ms\n")!
+    }
     write_text("{out}/turns.csv", "round,mode,turn,ms,{entries[0].name}_ms\n")!
     var labels = List<String>()
     var taken = List<Round>()
     for number in first..first + rounds {
         taken.push(take_turns(out, fixture, swarm, entries, number, mut labels))
     }
-    let layout = if let spacing = hub_spacing() { "hub={spacing}" } else { String("sites=8") }
+    let layout = if let spacing = hub_spacing() { "hub={spacing}" } else { "sites={sites()}" }
     var summary = "bots={bot_count()} view={view()} {layout} rounds={rounds} turns={timed_turns()}\nms/tick, and the change with its 95% range\n"
     for e in 1..entries.len() {
         summary.push_str("\n{entries[e].name} against {entries[0].name}\n")
@@ -788,14 +932,25 @@ fn compare(out: String, fixture: String, swarm: String, entries: List<Entry>, ro
 // One server in every mode of `timed_modes`. Rounds count from `first`, so a long comparison can be
 // several runs.
 fn timing(out: String, fixture: String, binary: String, swarm: String, rounds: usize, first: usize) {
-    compare(out, fixture, swarm, timed_modes().map(|mode| Entry { name: String(MODES[mode].0), binary: binary.copy(), mode: mode }), rounds, first)
+    compare(out, fixture, swarm, timed_modes().map(|mode| Entry { name: String(MODES[mode].0), binary: binary.copy(), mode: mode, load: wanted_load() }), rounds, first)
+}
+
+// One server in one mode, under each of the loads `loads`, with commas between.
+fn uneven(out: String, fixture: String, binary: String, swarm: String, loads: String, rounds: usize, mode: String) {
+    assert(hub_spacing() == none, "loads are for bots spread over the sites")
+    let at = mode_at(mode)
+    var entries = List<Entry>()
+    for name in loads.split(",") {
+        entries.push(Entry { name: name.copy(), binary: binary.copy(), mode: at, load: some(load_at(name.copy())) })
+    }
+    compare(out, fixture, swarm, entries, rounds, 1)
 }
 
 // Two servers in one mode. With the same server as both, the change is what the method can't tell
 // from nothing.
 fn ab(out: String, fixture: String, base: String, head: String, swarm: String, rounds: usize, mode: String) {
     let at = mode_at(mode)
-    compare(out, fixture, swarm, [Entry { name: "base", binary: base.copy(), mode: at }, Entry { name: "head", binary: head.copy(), mode: at }], rounds, 1)
+    compare(out, fixture, swarm, [Entry { name: "base", binary: base.copy(), mode: at, load: wanted_load() }, Entry { name: "head", binary: head.copy(), mode: at, load: wanted_load() }], rounds, 1)
 }
 
 // One server in one mode, whose change is on only in every other `WINDOW` ticks, by its own check of
@@ -878,7 +1033,7 @@ fn compare_packets(dir: String) -> String? {
 
 pub fn main() {
     let argv = args()
-    assert(argv.len() >= 3, "usage: split_realistic prepare FIXTURE SERVER [RADIUS] [flat] | run OUT FIXTURE BENCH_SERVER SWARM [ROUNDS] [FIRST_ROUND] | windows OUT FIXTURE BENCH_SERVER SWARM [LEGS] [MODE] | smoke OUT FIXTURE BENCH_SERVER SWARM MODE | parity OUT FIXTURE BENCH_SERVER SWARM SERVER | ab OUT FIXTURE BASE_SERVER HEAD_SERVER SWARM [ROUNDS] [MODE]")
+    assert(argv.len() >= 3, "usage: split_realistic prepare FIXTURE SERVER [RADIUS] [flat] | run OUT FIXTURE BENCH_SERVER SWARM [ROUNDS] [FIRST_ROUND] | loads OUT FIXTURE BENCH_SERVER SWARM LOADS [ROUNDS] [MODE] | windows OUT FIXTURE BENCH_SERVER SWARM [LEGS] [MODE] | smoke OUT FIXTURE BENCH_SERVER SWARM MODE | parity OUT FIXTURE BENCH_SERVER SWARM SERVER | ab OUT FIXTURE BASE_SERVER HEAD_SERVER SWARM [ROUNDS] [MODE]")
     let out = absolute(argv[1])!
     assert(not exists(out.copy()), "{out} already exists")
     if argv[0] == "prepare" {
@@ -903,6 +1058,10 @@ pub fn main() {
     let swarm = absolute(argv[4])!
     if argv[0] == "run" {
         timing(out, fixture, binary, swarm, if argv.len() >= 6 { usize.parse(argv[5])! } else { 3 }, if argv.len() == 7 { usize.parse(argv[6])! } else { 1 })
+    } else if argv[0] == "loads" {
+        assert(argv.len() >= 6 and argv.len() <= 8, "loads OUT FIXTURE BENCH_SERVER SWARM LOADS [ROUNDS] [MODE]")
+        let rounds = if argv.len() >= 7 { usize.parse(argv[6])! } else { 3usize }
+        uneven(out, fixture, binary, swarm, argv[5].copy(), rounds, if argv.len() == 8 { argv[7].copy() } else { String("split-8") })
     } else if argv[0] == "windows" {
         assert(argv.len() <= 7, "windows OUT FIXTURE BENCH_SERVER SWARM [LEGS] [MODE]")
         let legs = if argv.len() >= 6 { usize.parse(argv[5])! } else { 3usize }
@@ -935,6 +1094,23 @@ fn cpu_lists_match_in_any_order() {
     assert(same_cpus("3", "3"))
     assert(not same_cpus("16-19", "16-18"))
     assert(cpus_in("0,2,1") == [0, 2, 1])
+}
+
+@test
+fn a_heavy_load_is_at_one_site_and_a_spread_one_at_all() {
+    assert(extra_place("heavy", 0) == (heavy_site(), 0) and extra_place("heavy", 511) == (heavy_site(), 511))
+    assert(extra_place("spread", 0) == (0, 0) and extra_place("spread", sites() + 1) == (1, 1))
+}
+
+// Bot `heavy_site()` is alone at the heavy site. The uses held over a turn's end aren't counted.
+@test
+fn answers_are_told_apart_by_site() {
+    let dir = temp_dir()!
+    let file = "{dir}/{ANSWERS}"
+    write_text(file.copy(), "sent,bot,ms\n1000,0,30.500\n1100,{heavy_site()},40.000\n2700,1,20.000\n5000,1,20.000\n")!
+    let (light, heavy) = answers_in(file, [Turn { from: 1000, to: 3000 }])
+    assert(light == [30.5] and heavy == [40.0])
+    remove_dir_all(dir)!
 }
 
 // As the server does while it writes a large packet stream out at stop, the stand-in says nothing for
