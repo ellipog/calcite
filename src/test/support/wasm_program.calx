@@ -1,0 +1,159 @@
+/// Runs a Calx program built with `--target wasm32` in Wasmtime, and keeps what it prints (CAL-2839).
+/// It's for programs that call nothing of the server's, such as the tests of the Java library in
+/// `tools/jar2calcite/runtime`: `test.plugin_wasm` covers plugins. A program's text only gets out if
+/// it declares Calx's hooks, so `HOOKS` goes at its end.
+module test.support.wasm_program
+
+import plugin.wasm_capi.{Api, EXTERN_WORDS, INSTANCE_WORDS, Raw, Trapped, Wasmtime, null, words}
+import plugin.wasm_sidecar.{locate}
+import std.text.utf8
+
+/// What a program needs so that what it prints, and why it panics, can be read from outside.
+pub const HOOKS: str = "\nextern \"C\" fn calx_panic(msg: *const u8, msg_len: usize, loc: *const u8, loc_len: usize)\nextern \"C\" fn calx_write(stream: u32, ptr: *const u8, len: usize)\n"
+
+/// The memory a program may have: a plugin's most.
+const MEMORY: u64 = 268435456
+/// Far more than any test takes, so one that never ends still stops.
+const FUEL: u64 = 200000000000
+
+/// What came of a run.
+pub struct Ran {
+    pub ok: bool
+    /// What it printed, with why it stopped after it if it didn't end by itself.
+    pub text: String
+}
+
+struct Hook {
+    api: Api
+    is_panic: bool
+}
+
+struct Said {
+    text: String
+}
+
+pub struct Runner {
+    wasmtime: Wasmtime
+    engine: Raw
+}
+
+impl Runner {
+    /// Opens the Wasmtime a server would, downloading the pinned one into `cache` if there's none.
+    pub fn open() -> Runner {
+        var notes: List<String> = []
+        let path = match locate(none, true, "cache", mut notes) {
+            ok(p) => p,
+            err(Missing(looked)) => panic("no Wasmtime at {looked.join(", ")}"),
+            err(Download(from, why)) => panic("couldn't download {from}: {why}"),
+            err(_) => panic("no usable Wasmtime"),
+        }
+        let opened = match unsafe { Wasmtime.open(path) } {
+            ok(w) => w,
+            err(why) => panic(why),
+        }
+        let engine = unsafe { opened.api.engine_new() }
+        return Runner { wasmtime: opened, engine: engine }
+    }
+
+    /// Runs the function each of `exports` names, each in a machine of its own, from one compile.
+    pub fn run(self, bytes: List<u8>, exports: List<String>) -> List<Ran> {
+        let api = self.wasmtime.api
+        let compiled = match unsafe { api.compile(self.engine, bytes) } {
+            ok(m) => m,
+            err(why) => panic("Wasmtime can't compile the program: {why}"),
+        }
+        let linker = unsafe { api.new_linker(self.engine) }
+        for it in unsafe { api.imports_of(compiled) } {
+            assert(it.from == "env" and (it.name == "calx_panic" or it.name == "calx_write"), "the program imports {it.from}.{it.name}, which only a server has")
+            let hook = unsafe { Raw { p: Box(Hook { api: api, is_panic: it.name == "calx_panic" }).into_ptr().cast<u8>() } }
+            if let err(why) = unsafe { api.define(linker, it.from.copy(), it.name.copy(), it.params.copy(), it.results.copy(), said_callback, hook, free_hook) } {
+                panic(why)
+            }
+        }
+        var out: List<Ran> = []
+        for name in exports {
+            out.push(run_one(api, self.engine, linker, compiled, name))
+        }
+        unsafe {
+            api.delete_linker(linker)
+            api.delete_module(compiled)
+        }
+        return out
+    }
+
+    pub fn close(own self) {
+        unsafe { self.wasmtime.api.delete_engine(self.engine) }
+    }
+}
+
+fn run_one(api: Api, engine: Raw, linker: Raw, compiled: Raw, name: String) -> Ran {
+    unsafe {
+        let said = Raw { p: Box(Said { text: "" }).into_ptr().cast<u8>() }
+        let store = api.new_store(engine, said, keep_said, MEMORY)
+        let ctx = api.context_of(store)
+        api.arm(ctx, FUEL, 1 << 40)
+        let why = match call(api, linker, ctx, compiled, name) {
+            ok => String(),
+            err(t) => t.message,
+        }
+        api.delete_store(store)
+        let kept = said.p.cast<Said>().to_box()
+        let text = kept.value.text.copy()
+        return Ran { ok: why.is_empty(), text: if why.is_empty() { text } else { "{text}{why}" } }
+    }
+}
+
+unsafe fn call(api: Api, linker: Raw, ctx: Raw, compiled: Raw, name: String) ! Trapped {
+    var instance = words(INSTANCE_WORDS)
+    var ext = words(EXTERN_WORDS)
+    // One place for a result, as `main` gives one.
+    var raw = words(2)
+    unsafe {
+        try api.instantiate(linker, ctx, compiled, mut instance)
+        if not api.export_func(ctx, mut instance, name, mut ext) {
+            fail Trapped { code: none, message: "the program exports no function {name}" }
+        }
+        try api.call(ctx, mut ext, mut raw)
+    }
+}
+
+// Both hooks: a text's place and length come after the stream, and a panic has two texts.
+@export_c("calcite_test_wasm_said")
+fn said_callback(env: *u8, caller: *u8, raw: *u8, _count: usize) -> *u8 {
+    unsafe {
+        let hook = env.cast<Hook>().read()
+        let api = hook.api
+        let from = Raw { p: caller }
+        let ctx = api.context_of_caller(from)
+        var ext = words(EXTERN_WORDS)
+        let found = api.caller_memory(from, mut ext)
+        assert(found, "the program has no memory")
+        let size = api.memory_size(ctx, ext)
+        var said = api.get_data(ctx).p.cast<Said>().to_box()
+        let first: usize = if hook.is_panic { 0 } else { 1 }
+        for k in 0..(if hook.is_panic { 2usize } else { 1usize }) {
+            let at = u64(raw.add((first + k * 2) * 16).cast<u32>().read())
+            let len = u64(raw.add((first + k * 2 + 1) * 16).cast<u32>().read())
+            if at + len <= size {
+                let bytes = api.memory_read(ctx, ext, usize.wrap(at), usize.wrap(len))
+                said.value.text.push_str(if hook.is_panic and k == 0 { "panic: " } else if hook.is_panic { ", at " } else { "" })
+                said.value.text.push_str(utf8.decode_lossy(bytes, 0, bytes.len()))
+            }
+        }
+        if hook.is_panic {
+            said.value.text.push('\n')
+        }
+        _ = said.into_ptr()
+    }
+    // No trap.
+    unsafe { return null().p }
+}
+
+@export_c("calcite_test_wasm_free_hook")
+fn free_hook(data: *u8) {
+    unsafe { _ = data.cast<Hook>().to_box() }
+}
+
+// What was said is read after the store is gone, and freed then.
+@export_c("calcite_test_wasm_keep_said")
+fn keep_said(_data: *u8) {}

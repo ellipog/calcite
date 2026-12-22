@@ -5,6 +5,15 @@ import tools.jar2calcite.classfile.{ClassFile, Code, Member, Method, Signature, 
 
 // Turns a method's stack instructions into blocks of statements over named values. It only reads
 // the method and its class: which method a call reaches is worked out later, from the names here.
+//
+// A jump writes down what's on the stack, so a short method can make any number of statements. These
+// limits stop one that's made to, and are far from what the largest plugins have: 4.3 statements for
+// each byte of code, and 81 places on the stack.
+
+/// The statements a method may make for each byte of its code, after the first thousand.
+const MOST_EACH: usize = 8
+/// How deep a method's stack may be.
+const MOST_STACK: usize = 1000
 
 /// What Java's virtual machine keeps in one local or stack place. A `boolean`, `byte`, `char` and
 /// `short` are an `I`.
@@ -157,8 +166,21 @@ struct Builder {
     class: ClassFile
     code: List<Ins>
     handlers: List<(i32, i32, i32, String?)>
-    /// The block that starts at each offset that starts one.
+    /// Where the handlers around an instruction change, in order, each with the ones from there on.
+    /// The landing they make is worked out once, as a method can have thousands of both.
+    around: List<(i32, List<usize>)> = []
+    known_around: Map<usize, i32> = Map()
+    landing_ids: Map<String, i32> = Map()
+    text_ids: Map<String, i32> = Map()
+    /// The block that starts at each offset that starts one, and each block's first instruction.
     starts: Map<i32, i32>
+    firsts: List<usize> = []
+    /// Where the handlers are.
+    targets: Set<i32> = Set()
+    /// How many locals it says it has, how many statements it may make, and how many it has made.
+    max_locals: usize
+    most: usize
+    made: usize = 0
     /// Each block's stack as it starts, once something goes to it.
     entry: List<List<Kind>?>
     pending: List<i32>
@@ -181,8 +203,10 @@ pub fn translate(class: ClassFile, m: Method) -> Body ! String {
 fn translate_code(class: ClassFile, m: Method, code: Code) -> Body ! String {
     let params = params_of(try signature(m.desc), m)
     var b = Builder {
-        class: class.copy(),
+        class: class.for_code(),
         code: try decode(code.bytes),
+        max_locals: code.max_locals,
+        most: 1000 + code.bytes.len() * MOST_EACH,
         handlers: [],
         starts: Map(),
         entry: [],
@@ -193,8 +217,10 @@ fn translate_code(class: ClassFile, m: Method, code: Code) -> Body ! String {
     }
     for h in code.handlers {
         b.handlers.push((h.start, h.end, h.target, h.catches.copy()))
+        b.targets.insert(h.target)
     }
     try b.find_blocks()
+    b.find_around()
     b.reach(0, [])
     while let next = b.pending.pop() {
         try b.translate_block(next)
@@ -208,9 +234,9 @@ impl Builder {
     fn find_blocks(mut self) ! String {
         var leaders = SortedMap<i32, bool>()
         leaders.insert(0, true)
-        var offsets = Set<i32>()
-        for i in self.code {
-            offsets.insert(i.at)
+        var offsets = Map<i32, usize>()
+        for (n, i) in self.code.enumerate() {
+            offsets.insert(i.at, n)
             if jumps(i.op) {
                 leaders.insert(i.a, true)
                 for c in i.cases {
@@ -225,7 +251,8 @@ impl Builder {
             leaders.insert(h.2, true)
         }
         for (at, _) in leaders {
-            if offsets.contains(at) {
+            if let first = offsets.get(at) {
+                self.firsts.push(first)
                 self.starts.insert(at, i32.wrap(self.entry.len()))
                 self.entry.push(none)
                 self.body.blocks.push(Block { stmts: [], end: End.Goto(-1) })
@@ -234,6 +261,48 @@ impl Builder {
         if self.entry.is_empty() {
             fail "it has no instructions"
         }
+    }
+
+    // Goes along the method once, adding each handler where it starts and taking it off where it ends.
+    fn find_around(mut self) {
+        var changes: List<(i32, usize, bool)> = []
+        for (k, h) in self.handlers.enumerate() {
+            if h.0 < h.1 {
+                changes.push((h.0, k, true))
+                changes.push((h.1, k, false))
+            }
+        }
+        changes.sort_by(|a, b| a.0.cmp(b.0))
+        var now = SortedMap<usize, bool>()
+        for (n, change) in changes.enumerate() {
+            if change.2 {
+                now.insert(change.1, true)
+            } else {
+                _ = now.remove(change.1)
+            }
+            if n + 1 == changes.len() or changes[n + 1].0 != change.0 {
+                var here: List<usize> = []
+                for (k, _) in now {
+                    here.push(k)
+                }
+                self.around.push((change.0, here))
+            }
+        }
+    }
+
+    // The place in `around` that has the handlers of the instruction at `at`.
+    fn around_at(self, at: i32) -> usize? {
+        var low: usize = 0
+        var high = self.around.len()
+        while low < high {
+            let middle = (low + high) / 2
+            if self.around[middle].0 <= at {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+        return if low == 0 { none } else { some(low - 1) }
     }
 
     fn block_at(self, at: i32) -> i32 ! String {
@@ -310,35 +379,47 @@ impl Builder {
     }
 
     fn text(mut self, s: String) -> Val {
-        let i = self.body.texts.position(|t| t == s) ?? self.body.texts.len()
-        if i == self.body.texts.len() {
-            self.body.texts.push(s.copy())
+        if let known = self.text_ids.get(s) {
+            return Val.Text(known)
         }
-        return Val.Text(i32.wrap(i))
+        let i = i32.wrap(self.body.texts.len())
+        self.body.texts.push(s.copy())
+        self.text_ids.insert(s.copy(), i)
+        return Val.Text(i)
     }
 
     fn landing_at(mut self, at: i32) -> i32 ! String {
+        let place = self.around_at(at) else return -1
+        if let known = self.known_around.get(place) {
+            return known
+        }
         var tries: List<(String?, i32)> = []
-        for h in self.handlers {
-            if at >= h.0 and at < h.1 {
-                tries.push((h.3.copy(), try self.block_at(h.2)))
-                if h.3 == none {
-                    break
-                }
+        var key = String()
+        for k in self.around[place].1.copy() {
+            let h = self.handlers[k].copy()
+            let to = try self.block_at(h.2)
+            let last = h.3 == none
+            key.push_str("{to} {h.3.copy() ?? ""}\n")
+            tries.push((h.3, to))
+            if last {
+                break
             }
         }
-        if tries.is_empty() {
-            return -1
+        var found = -1
+        if not tries.is_empty() {
+            for t in tries {
+                self.reach(t.1, [Kind.R])
+            }
+            if let same = self.landing_ids.get(key) {
+                found = same
+            } else {
+                found = i32.wrap(self.body.landings.len())
+                self.body.landings.push(Landing { tries: tries })
+                self.landing_ids.insert(key, found)
+            }
         }
-        for t in tries {
-            self.reach(t.1, [Kind.R])
-        }
-        let known = self.body.landings.position(|l| l.tries == tries)
-        if let i = known {
-            return i32.wrap(i)
-        }
-        self.body.landings.push(Landing { tries: tries })
-        return i32.wrap(self.body.landings.len()) - 1
+        self.known_around.insert(place, found)
+        return found
     }
 
     // Leaves the stack where the next block looks for it.
@@ -359,8 +440,8 @@ impl Builder {
 
     fn translate_block(mut self, block: i32) ! String {
         let kinds: List<Kind> = self.entry[usize.wrap(block)].copy() ?? []
-        let from = self.first_instruction(block)
-        let handler = self.handlers.any(|h| h.2 == self.code[from].at)
+        let from = self.firsts[usize.wrap(block)]
+        let handler = self.targets.contains(self.code[from].at)
         self.stack.clear()
         self.stmts.clear()
         if handler and kinds.len() == 1 {
@@ -377,7 +458,17 @@ impl Builder {
             }
             let ins = self.code[i].copy()
             self.landing = try self.landing_at(ins.at)
-            if let done = try self.step(ins) {
+            if usize.wrap(ins.a) >= self.max_locals and ((ins.op >= ILOAD and ins.op <= ALOAD) or (ins.op >= ISTORE and ins.op <= ASTORE) or ins.op == IINC) {
+                fail "it uses local {ins.a}, and says it has {self.max_locals}"
+            }
+            let ends = try self.step(ins)
+            if self.stack.len() > MOST_STACK {
+                fail "its stack is over {MOST_STACK} deep, which is the most there may be"
+            }
+            if self.made + self.stmts.len() > self.most {
+                fail "its jumps carry so much on the stack that it makes over {self.most} statements, which is the most for a method of its size"
+            }
+            if let done = ends {
                 break done
             }
             i += 1
@@ -388,11 +479,8 @@ impl Builder {
                 break End.Goto(next)
             }
         }
+        self.made += self.stmts.len()
         self.body.blocks[usize.wrap(block)] = Block { stmts: self.stmts.copy(), end: end }
-    }
-
-    fn first_instruction(self, block: i32) -> usize {
-        return self.code.position(|c| self.starts.get(c.at) == some(block)) ?? 0
     }
 
     // One instruction. Gives how the block ends if it ends here.
@@ -660,11 +748,11 @@ impl Builder {
         let (name, desc) = try self.class.name_and_type(pair)
         let sig = try signature(desc)
         let args = try self.pop_many(sig.params.len())
-        if which >= self.class.bootstraps.len() {
+        if which >= self.class.bootstraps.value.len() {
             fail "there's no bootstrap method {which}"
         }
-        let given = self.class.bootstraps[which].args.copy()
-        let (_, maker) = try self.handle(self.class.bootstraps[which].handle)
+        let given = self.class.bootstraps.value[which].args.copy()
+        let (_, maker) = try self.handle(self.class.bootstraps.value[which].handle)
         let made_by = "{maker.owner}.{maker.name}"
         if made_by == "java/lang/invoke/StringConcatFactory.makeConcatWithConstants" and not given.is_empty() {
             var parts: List<String> = []

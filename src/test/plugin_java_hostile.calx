@@ -1,0 +1,265 @@
+/// Jars made to cost far more than their size, or to get something of their own into the program a
+/// plugin is built from (CAL-2839). `tools/jar2calcite.calx` turns somebody else's jar into a plugin,
+/// so a few hundred bytes must never cost it seconds or gigabytes, and what it can't take it refuses
+/// with a message that names the limit. Each jar here goes through the converter in a process of its
+/// own, all the way to the program's text or as far as it gets, on a budget of processor time and
+/// memory that work growing with the square of a jar's size is far over.
+module test.plugin_java_hostile
+
+import std.bytes.{put_u16_le, put_u32_le, u16_le, u32_le}
+import std.fs.{read_text, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.process.{Command, output_all, processors}
+import std.zip.{Writer}
+import test.support.java_class.{files_of, jar_of}
+import test.support.plugin_compiler.{test_calx}
+
+/// The processor time one jar may take in a debug build of the converter, in seconds, and the memory
+/// it may hold, in bytes.
+const MOST_SECONDS: f64 = 6.0
+const MOST_MEMORY: u64 = 1000000000
+
+const YML: str = "file plugin.yml\nname: Probe\nversion: 1.0\nmain: probe.Main\napi-version: '1.21'\nendfile\n"
+const MAIN: str = "class probe/Main extends org/bukkit/plugin/java/JavaPlugin"
+const INIT: str = "method <init> ()V public\naload_0\ninvokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V\nreturn\nend\n"
+
+/// A jar whose plugin has `code` in `onEnable`, and `members` beside it.
+fn plugin(code: String, members: String = "") -> List<u8> {
+    return jar_of("{YML}class probe/Main extends org/bukkit/plugin/java/JavaPlugin\n{INIT}method onEnable ()V public\n{code}\nend\n{members}\nendclass\n")
+}
+
+fn lines(n: usize, line: Fn(usize) -> String) -> String {
+    var out = String()
+    for i in 0..n {
+        out.push_str(line(i))
+        out.push('\n')
+    }
+    return out
+}
+
+/// A jar and what has to come of it: a message with `wants`, or a program if that's empty.
+struct Case {
+    what: String
+    size: usize
+    file: String
+    wants: String
+    /// What it has to say of a jar that is converted.
+    tells: String = ""
+    /// Text the program mustn't have at the start of a line.
+    never: String = ""
+    /// The part of the review whose fix it waits for.
+    waits: String = ""
+}
+
+struct Trial {
+    dir: String
+    cases: List<Case> = []
+}
+
+impl Trial {
+    fn try_jar(mut self, what: str, jar: List<u8>, wants: str, tells: str = "") {
+        let file = join(self.dir.copy(), "{self.cases.len()}.jar")
+        write(file, jar)!
+        self.cases.push(Case { what: String(what), size: jar.len(), file: file, wants: String(wants), tells: String(tells) })
+    }
+
+    // One that a change in the translator puts right. Until then it's known to fail, and once it's right
+    // the test says to take the mark off, so that none stays by mistake.
+    fn try_later(mut self, what: str, jar: List<u8>, tells: str, waits: str) {
+        self.try_jar(what, jar, "", tells)
+        let last = self.cases.len() - 1
+        self.cases[last].waits = String(waits)
+    }
+
+    // The same, for a name that would be read as code.
+    fn try_code(mut self, what: str, jar: List<u8>, never: str, waits: str) {
+        self.try_later(what, jar, "", waits)
+        let last = self.cases.len() - 1
+        self.cases[last].never = String(never)
+    }
+
+    // Converts them all, some at a time, and gives what's wrong.
+    fn run(self, converter: String) -> List<String> {
+        var commands: List<Command> = []
+        for c in self.cases {
+            commands.push(Command.new(converter.copy()).args(["--calx", c.file.copy(), "{c.file}.out"]).measured().timeout(120000))
+        }
+        var wrong: List<String> = []
+        for (i, out) in output_all(commands, usize(unsafe { processors() }).max(2).min(6))!.enumerate() {
+            let c = self.cases[i].copy()
+            let used = unsafe { out.status.usage() }
+            let took = f64.nearest(used.cpu_ns) / 1000000000.0
+            let said = "{out.text()}{out.error_text()}"
+            let short = if said.len() > 400 { "{said[..400]}..." } else { said.trim() }
+            println("{c.what}: {c.size} bytes, {took:.2} s, {used.peak_memory / 1048576} MiB: {short}")
+            var bad = String()
+            if c.wants.is_empty() and not out.status.success() {
+                bad = "it wasn't converted: {short}"
+            } else if not c.wants.is_empty() and (out.status.success() or not said.contains(c.wants)) {
+                bad = "expected `{c.wants}`, got `{short}`"
+            } else if not said.contains(c.tells) or said.contains("\u{1b}") {
+                bad = "expected it to tell `{c.tells}`, got `{short}`"
+            } else if took > MOST_SECONDS or used.peak_memory > MOST_MEMORY {
+                bad = "{c.size} bytes took {took:.1} s of processor time and {used.peak_memory / 1048576} MiB"
+            } else if said.len() > 2000 {
+                // It goes on somebody's screen.
+                bad = "a message of {said.len()} bytes"
+            } else if not c.never.is_empty() {
+                let code = (read_text(join("{c.file}.out", "code.calx"))!)!
+                if code.lines().any(|l| l.trim_start().starts_with(c.never)) {
+                    bad = "the program has a line of the jar's own, `{c.never}`"
+                }
+            }
+            if c.waits.is_empty() and not bad.is_empty() {
+                wrong.push("{c.what}: {bad}")
+            } else if not c.waits.is_empty() and bad.is_empty() {
+                wrong.push("{c.what} is right now: take `{c.waits}` off it")
+            }
+        }
+        return wrong
+    }
+}
+
+/// An archive whose list has each of its files `times` over, all in the same place.
+fn overlapping(jar: List<u8>, times: usize) -> List<u8> {
+    let end = jar.len() - 22
+    let count = u16_le(jar, end + 10)
+    let size = usize(u32_le(jar, end + 12))
+    let from = usize(u32_le(jar, end + 16))
+    var out = jar[..from]
+    for _ in 0..times {
+        out.extend(jar[from..from + size])
+    }
+    out.extend(jar[end..end + 8])
+    put_u16_le(mut out, count * u16.wrap(times))
+    put_u16_le(mut out, count * u16.wrap(times))
+    put_u32_le(mut out, u32.wrap(size * times))
+    put_u32_le(mut out, u32.wrap(from))
+    put_u16_le(mut out, 0)
+    return out
+}
+
+fn archives(t: mut Trial) {
+    let zeros: List<u8> = [0; 60000000]
+    var one = Writer.new()
+    one.add("data.bin", [0; 80000000])
+    t.try_jar("one huge file", one.finish(), "its file data.bin unpacks to 76 MiB, and the most is 64 MiB")
+    var many = Writer.new()
+    for i in 0..9 {
+        many.add("data{i}.bin", zeros, level: 1)
+    }
+    t.try_jar("many large files", many.finish(), "it unpacks to over 512 MiB, which is the most")
+    var kept = Writer.new()
+    kept.add("plugin.yml", "name: Big\nversion: 1\nmain: a.B\napi-version: 1.21\n".to_bytes())
+    for i in 0..2 {
+        kept.add("data{i}.bin", zeros, level: 1)
+    }
+    for (name, bytes) in files_of("class a/B extends org/bukkit/plugin/java/JavaPlugin\n{INIT}endclass\n") {
+        kept.add(name, bytes)
+    }
+    t.try_jar("files a plugin can't hold", kept.finish(), "has room for 64 MiB")
+    var small = Writer.new()
+    small.add("data.bin", [0; 10000000])
+    t.try_jar("files that lie over each other", overlapping(small.finish(), 40), "its files lie over each other")
+    var crowd = Writer.new()
+    for i in 0..100001 {
+        crowd.add("{i}", [])
+    }
+    t.try_jar("too many files", crowd.finish(), "it has 100001 files, and the most is 100000")
+    var yml = Writer.new()
+    yml.add("plugin.yml", "name: Big\nversion: 1\nmain: a.B\n# {"x".repeat(1100000)}\n".to_bytes())
+    t.try_jar("a huge plugin.yml", yml.finish(), "plugin.yml is 1074 KiB, and the most is 1024 KiB")
+    var bomb = String("name: Big\nversion: 1\nmain: a.B\na0: &a0 [x, x, x, x, x, x, x, x, x]\n")
+    for i in 1..9 {
+        bomb.push_str("a{i}: &a{i} [{"*a{i - 1}, ".repeat(9)}x]\n")
+    }
+    t.try_jar("aliases of aliases", jar_of("file plugin.yml\n{bomb}endfile"), "aliases that copy more than")
+    t.try_jar("a deep plugin.yml", jar_of("file plugin.yml\nname: {"[".repeat(50000)}\nendfile"), "nested more than 512 deep")
+    // A file that says it's shorter than it is.
+    var liar = jar_of("{YML}")
+    let list = usize(u32_le(liar, liar.len() - 6))
+    liar[list + 24] = 9
+    t.try_jar("a file longer than it says", liar, "plugin.yml can't be unpacked: invalid entry size")
+}
+
+fn names_many_times(t: mut Trial) {
+    let long = "a".repeat(65000)
+    // C1: 8,000 times one interface's name came to 2 GB.
+    t.try_jar("one long interface many times", jar_of("{YML}{MAIN} implements {"{long} ".repeat(8000)}\nendclass\n"), "it has 8000 interfaces, and the most is 250")
+    t.try_jar("a long interface", jar_of("{YML}{MAIN} implements {long}\nendclass\n"), "it names a class whose name is 65000 bytes, and the most is 1024")
+    t.try_jar("one interface twice", jar_of("{YML}{MAIN} implements a/B a/B\nendclass\n"), "it has the interface a/B twice")
+    t.try_jar("a class with a long name", jar_of("{YML}{MAIN}\n{INIT}method onEnable ()V public\nreturn\nend\nendclass\nclass {long}\n{lines(3000, |i| "field f{i} I")}endclass\n"), "", "it names a class whose name is 65000 bytes")
+    t.try_jar("fields of one long type", jar_of("{YML}{MAIN}\n{lines(3000, |i| "field f{i} L{long};")}endclass\n"), "its names and types come to over 16 MiB")
+    t.try_jar("methods of one long type", jar_of("{YML}{MAIN}\n{lines(3000, |i| "method m{i} (L{long};)V abstract\nend")}endclass\n"), "its names and types come to over 16 MiB")
+    t.try_jar("calls of one long name", plugin("invokestatic a/B.{long} ()V\nagain 15000\nreturn"), "its names and types come to over 16 MiB")
+    t.try_jar("casts to one long name", plugin("aload_0\ncheckcast {long}\nagain 15000\npop\nreturn"), "its names and types come to over 16 MiB")
+    t.try_jar("a call site with many parts", plugin("invokedynamic a ()V static a/B.c ()V {"text:b ".repeat(20000)}\nagain 10000\nreturn"), "its names and types come to over 16 MiB")
+    t.try_jar("an annotation of long words", jar_of("{YML}{MAIN}\nmethod m ()V\nannotation La; {lines(1000, |i| "v{i}=s:{long} ").replace("\n", "")}\nreturn\nend\nendclass\n"), "its names and types come to over 16 MiB")
+}
+
+fn many_of_a_kind(t: mut Trial) {
+    t.try_jar("many methods", plugin("return", lines(20001, |i| "method m{i} ()V\nreturn\nend")), "it has 20003 methods, and the most is 20000")
+    t.try_jar("as many methods as there may be", plugin("{lines(15000, |i| "invokestatic probe/Main.m{i} ()V")}return", lines(15000, |i| "method m{i} ()V static\nreturn\nend")), "")
+    t.try_jar("many fields", plugin("{lines(10000, |i| "iconst_0\nputstatic probe/Main.f{i} I")}return", lines(30000, |i| "field f{i} I static")), "")
+    t.try_jar("one method twice", plugin("return", "method onEnable ()V\nreturn\nend"), "it has the method onEnable()V twice")
+    t.try_jar("too much code", plugin("nop\nagain 65534\nreturn"), "its method onEnable: it has 65536 bytes of code, and Java's most is 65535")
+    t.try_jar("many locals", plugin("stack 10 60000\nreturn"), "it has 60000 locals, and the most is 4000")
+    t.try_later("a local it hasn't got", plugin("stack 10 5\niconst_0\nistore 9\nreturn"), "it uses local 9, and says it has 5", "A3")
+    t.try_jar("a deep annotation", jar_of("{YML}{MAIN}\nmethod m ()V\nattribute RuntimeVisibleAnnotations 0 1 0 1 0 1 0 1 {"91 0 1 ".repeat(20000)}\nreturn\nend\nendclass\n"), "values more than 8 deep")
+}
+
+fn handlers(t: mut Trial) {
+    // C3: the work was their product.
+    let ops = lines(2000, |i| "label a{i}\niconst_0\npop")
+    t.try_jar("many handlers around everything", plugin("{ops}label b\nreturn\nlabel c\npop\nreturn\n{lines(8000, |_| "catch a0 b c java/lang/RuntimeException")}"), "it has over 64 exception handlers around the instruction at 0")
+    t.try_jar("too many handlers", plugin("{ops}label b\nreturn\nlabel c\npop\nreturn\n{lines(10001, |_| "catch a0 b c java/lang/RuntimeException")}"), "it has 10001 exception handlers, and the most is 10000")
+    let calls = lines(9000, |i| "label a{i}\ninvokestatic probe/Main.m ()V")
+    let spread = lines(9000, |i| "catch a{i} a{if i + 60 < 9000 { i + 60 } else { 8999 }} c java/lang/RuntimeException")
+    t.try_jar("many handlers in steps", plugin("{calls}return\nlabel c\npop\nreturn\n{spread}", "method m ()V static\nreturn\nend"), "")
+}
+
+fn long_methods(t: mut Trial) {
+    // Blocks, each found by where it starts.
+    t.try_jar("a jump after each jump", plugin("{lines(20000, |i| "goto l{i}\nlabel l{i}")}return"), "")
+    let deep = lines(900, |_| "iconst_0")
+    t.try_later("jumps with much on the stack", plugin("stack 1000 5\n{deep}{lines(15000, |i| "aload_0\nifnull l{i}\nlabel l{i}")}return"), "its jumps carry so much on the stack", "A3")
+    t.try_later("a stack too deep", plugin("stack 65535 5\niconst_0\nagain 60000\nreturn"), "its stack is over 1000 deep", "A3")
+    t.try_jar("a store for each load", plugin("stack 1000 5\n{lines(900, |_| "iload_1")}{lines(20000, |_| "iconst_1\nistore_1")}return"), "")
+    t.try_jar("calls on this", plugin("{lines(12000, |_| "aload_0\ninvokespecial probe/Main.m ()V")}return", "method m ()V private\nreturn\nend"), "")
+    t.try_jar("many lambdas", plugin("{lines(9000, |_| "lambda java/lang/Runnable.run () ()V static probe/Main.m ()V ()V\npop")}return", "method m ()V static\nreturn\nend"), "")
+    t.try_jar("many texts", plugin("{lines(10000, |i| "ldc_w text \"{i}\ninvokestatic probe/Main.m (Ljava/lang/String;)V")}return", "method m (Ljava/lang/String;)V static\nreturn\nend"), "")
+    t.try_jar("a large switch", plugin("iconst_0\nlookupswitch d {lines(8000, |i| "{i}:l ").replace("\n", "")}\nlabel l\nreturn\nlabel d\nreturn"), "")
+    t.try_jar("many blocks and locals", plugin("stack 10 3999\n{lines(3900, |i| "iconst_0\nwide istore {i + 50}\naload_0\nifnull l{i}\nlabel l{i}")}return"), "")
+}
+
+/// A class that calls itself something Calx would read as code.
+fn names_as_code(t: mut Trial) {
+    // The newline ended the comment above the method, and an import of the server's console followed.
+    let evil = "x%0A@import_module(\"calcite_v1\",%20\"command_run_console\")%0Aextern%20\"C\"%20fn%20run_console(ctx:%20u64)%20->%20i32%0A//"
+    t.try_code("a method's name as code", plugin("invokestatic probe/Main.{evil} ()V\nreturn", "method {evil} ()V public static\nreturn\nend"), "@import_module", "A2")
+    t.try_jar("a name a terminal acts on", plugin("invokestatic a/B.%1B[2J%1B]0;%0Afine ()V\nreturn"), "", "a/B.\\u\{1b\}[2J\\u\{1b\}]0;")
+    let quote = "p/%22#%0Aconst%20X"
+    t.try_code("a class's name as code", plugin("new {quote}\npop\nreturn", "endclass\nclass {quote}"), "const X", "A2")
+}
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let converter = join(dir.copy(), "jar2calcite")
+    let built = Command.new(calx).args(["build", "tools/jar2calcite.calx", "-o", converter.copy()]).output()!
+    assert(built.status.success(), "the converter doesn't build:\n{built.error_text()}")
+    var t = Trial { dir: dir.copy() }
+    archives(mut t)
+    names_many_times(mut t)
+    many_of_a_kind(mut t)
+    handlers(mut t)
+    long_methods(mut t)
+    names_as_code(mut t)
+    let wrong = t.run(converter)
+    assert(wrong.is_empty(), "{wrong.len()} wrong:\n{wrong.join("\n")}")
+    remove_dir_all(dir)!
+    println("ok")
+}

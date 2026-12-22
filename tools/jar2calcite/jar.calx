@@ -2,10 +2,27 @@ module tools.jar2calcite.jar
 
 import std.yaml.{Yaml, parse}
 import std.zip.{Zip}
-import tools.jar2calcite.classfile.{ClassFile, read_class}
+import tools.jar2calcite.classfile.{ACC_ABSTRACT, ClassFile, read_class}
 
 // Reads a jar: what it's for, its classes, and the other files in it. A jar is somebody else's
 // data, so nothing in it runs and every broken part is an error or a note.
+//
+// A jar can be made to unpack to far more than its own size, so what may come out of one has the
+// limits below. Behind each is the most there is in the 62 plugins that `classfile.calx` tells of.
+
+/// A jar's own bytes. The most: 51 MiB, Geyser.
+pub const MOST_JAR: usize = 268435456
+/// The files in it. The most: 20,984, Geyser.
+const MOST_FILES: usize = 100000
+/// What it all unpacks to. The most: 120 MiB, Geyser.
+const MOST_UNPACKED: usize = 536870912
+/// One file. The most: 9.7 MiB, a library in Simple Voice Chat's Discord bridge.
+const MOST_FILE: usize = 67108864
+/// The files a plugin can ask for as it runs, all together. A converted plugin holds them in its
+/// memory, which is 256 MiB. The most: 57 MiB, Typewriter.
+const MOST_KEPT: usize = 67108864
+/// `plugin.yml` or `paper-plugin.yml`. The most: 66 KiB, EssentialsX.
+const MOST_DESCRIPTION: usize = 1048576
 
 pub enum Platform { Bukkit, Paper, Folia, Bungee, Velocity, Sponge, Fabric, Quilt, Forge, NeoForge }
 
@@ -16,6 +33,8 @@ pub struct CommandInfo {
 
 /// What `plugin.yml` or `paper-plugin.yml` says.
 pub struct PluginInfo {
+    /// Which of the two it is.
+    pub file: String
     pub name: String
     pub version: String
     pub main: String
@@ -27,14 +46,20 @@ pub struct PluginInfo {
     pub likes: List<String>
     /// Libraries Paper would download.
     pub libraries: List<String>
+    /// What Paper does for the plugin that Calcite doesn't, a sentence each.
+    pub differences: List<String>
+    /// Why the plugin can't work on Calcite at all, or nothing.
+    pub refused: String
 }
 
 pub struct Jar {
     pub platforms: List<Platform>
     pub info: PluginInfo?
     pub classes: List<ClassFile>
-    /// Every file that isn't a class, by its path.
-    pub resources: List<(String, List<u8>)>
+    /// Every file that isn't a class, by its path, with its place in the archive and its size. They
+    /// stay packed until they're asked for.
+    files: List<(String, usize, usize)>
+    archive: Zip
     /// Jars inside it.
     pub inner: List<String>
     /// The oldest Java that runs it.
@@ -73,10 +98,59 @@ pub fn platform_name(p: Platform) -> str {
     }
 }
 
+// A name from the jar, as a message shows it.
+fn short(name: String) -> String {
+    var out = String()
+    for r in name.runes() {
+        if out.len() >= 100 {
+            return "{out}..."
+        }
+        out.push(r)
+    }
+    return out
+}
+
+fn mib(bytes: usize) -> String {
+    return "{bytes / 1048576} MiB"
+}
+
+// Whether the archive's own list of its files keeps to the limits. Nothing is unpacked before this,
+// and no file unpacks to more than the list says.
+fn check_sizes(z: Zip, jar_size: usize) ! String {
+    if z.len() > MOST_FILES {
+        fail "it has {z.len()} files, and the most is {MOST_FILES}"
+    }
+    var whole: usize = 0
+    var packed: usize = 0
+    for e in z.entries() {
+        if e.size > MOST_FILE {
+            fail "its file {short(e.name)} unpacks to {mib(e.size)}, and the most is {mib(MOST_FILE)}"
+        }
+        whole += e.size
+        packed += e.compressed
+        if whole > MOST_UNPACKED {
+            fail "it unpacks to over {mib(MOST_UNPACKED)}, which is the most"
+        }
+        // Two files can't be in the same place, or a small jar could unpack to any size.
+        if packed > jar_size {
+            fail "its files lie over each other"
+        }
+    }
+}
+
 /// The jar in `bytes`.
 pub fn read_jar(bytes: own List<u8>) -> Jar ! String {
+    let size = bytes.len()
+    if size > MOST_JAR {
+        fail "it's {mib(size)}, and the most is {mib(MOST_JAR)}"
+    }
     let z = try Zip.open(bytes)
-    var jar = Jar { platforms: [], info: none, classes: [], resources: [], inner: [], java: 0, notes: [] }
+    try check_sizes(z, size)
+    var classes: List<ClassFile> = []
+    var files: List<(String, usize, usize)> = []
+    var inner: List<String> = []
+    var notes: List<String> = []
+    var java = 0
     var seen = Set<String>()
     for (i, e) in z.entries().enumerate() {
         if e.is_dir() {
@@ -86,36 +160,37 @@ pub fn read_jar(bytes: own List<u8>) -> Jar ! String {
         if e.name.starts_with("META-INF/versions/") or e.name.ends_with("module-info.class") or e.name.ends_with("package-info.class") {
             continue
         }
+        if not e.name.ends_with(".class") {
+            if e.name.ends_with(".jar") or e.name.ends_with(".jarinjar") {
+                inner.push(e.name.copy())
+            }
+            files.push((e.name.copy(), i, e.size))
+            continue
+        }
         let data = match z.read(i) {
             ok(d) => d,
             err(why) => {
-                jar.notes.push("{e.name}: {why}")
+                notes.push("{short(e.name)}: {why}")
                 continue
             },
         }
-        if e.name.ends_with(".class") {
-            match read_class(data) {
-                ok(c) => {
-                    if seen.contains(c.name) {
-                        continue
-                    }
-                    seen.insert(c.name.copy())
-                    if i32(c.major) - 44 > jar.java {
-                        jar.java = i32(c.major) - 44
-                    }
-                    jar.classes.push(c)
-                },
-                err(why) => jar.notes.push("{e.name}: {why}"),
-            }
-            continue
+        match read_class(data) {
+            ok(c) => {
+                if seen.contains(c.name) {
+                    continue
+                }
+                seen.insert(c.name.copy())
+                if i32(c.major) - 44 > java {
+                    java = i32(c.major) - 44
+                }
+                classes.push(c)
+            },
+            err(why) => notes.push("{short(e.name)}: {why}"),
         }
-        if e.name.ends_with(".jar") or e.name.ends_with(".jarinjar") {
-            jar.inner.push(e.name.copy())
-        }
-        jar.resources.push((e.name.copy(), data))
     }
+    var jar = Jar { platforms: [], info: none, classes: classes, files: files, archive: z, inner: inner, java: java, notes: notes }
     for (file, platform) in markers() {
-        if jar.resources.any(|r| r.0 == file) {
+        if jar.files.any(|f| f.0 == file) {
             jar.platforms.push(platform)
         }
     }
@@ -124,48 +199,298 @@ pub fn read_jar(bytes: own List<u8>) -> Jar ! String {
 }
 
 impl Jar {
-    pub fn resource(self, name: str) -> String? {
-        let i = self.resources.position(|r| r.0 == name) else return none
-        return String.from_utf8(self.resources[i].1.copy())
+    /// The files a plugin can ask for as it runs. What's under `META-INF` is about the jar itself, and
+    /// a jar inside it is Java's.
+    pub fn kept_files(self) -> List<(String, List<u8>)> ! String {
+        let kept = self.files.filter(|f| not f.0.starts_with("META-INF/") and not self.inner.contains(f.0))
+        var size: usize = 0
+        for f in kept {
+            size += f.2
+        }
+        if size > MOST_KEPT {
+            fail "the files in it that aren't classes come to {mib(size)}, and a converted plugin, which holds them in its memory, has room for {mib(MOST_KEPT)}"
+        }
+        var out: List<(String, List<u8>)> = []
+        for f in kept {
+            match self.archive.read(f.1) {
+                ok(bytes) => out.push((f.0.copy(), bytes)),
+                err(why) => fail "its file {short(f.0)} can't be unpacked: {why}",
+            }
+        }
+        return out
+    }
+
+    fn class(self, name: String) -> usize? {
+        return self.classes.position(|c| c.name == name)
     }
 
     fn read_info(mut self) ! String {
-        var file = "plugin.yml"
-        if self.platforms.contains(Platform.Paper) {
-            file = "paper-plugin.yml"
-        } else if not self.platforms.contains(Platform.Bukkit) {
+        // Paper takes `paper-plugin.yml` where a jar has both, and nothing from the other.
+        let is_paper = self.platforms.contains(Platform.Paper)
+        if not is_paper and not self.platforms.contains(Platform.Bukkit) {
             return
         }
-        let text = self.resource(file) else fail "{file} isn't UTF-8"
+        let file = if is_paper { "paper-plugin.yml" } else { "plugin.yml" }
+        let place = self.files.position(|f| f.0 == file) else return
+        if self.files[place].2 > MOST_DESCRIPTION {
+            fail "{file} is {self.files[place].2 / 1024} KiB, and the most is {MOST_DESCRIPTION / 1024} KiB"
+        }
+        let bytes = match self.archive.read(self.files[place].1) {
+            ok(b) => b,
+            err(why) => fail "{file} can't be unpacked: {why}",
+        }
+        let text = String.from_utf8(bytes) else fail "{file} isn't UTF-8"
         let doc = match parse(text) {
             ok(d) => d,
             err(why) => fail "{file}: {why}",
         }
-        var commands: List<CommandInfo> = []
-        if let Map(m) = doc.get("commands") ?? Yaml.Null {
-            for (k, v) in m {
-                commands.push(CommandInfo { name: shown(k), aliases: texts(v.get("aliases")) })
-            }
-        }
-        let info = PluginInfo {
+        var info = PluginInfo {
+            file: String(file),
             name: field(doc, "name"),
             version: field(doc, "version"),
             main: field(doc, "main").replace(".", "/"),
             api_version: field(doc, "api-version"),
             description: field(doc, "description"),
-            commands: commands,
-            needs: texts(doc.get("depend")),
-            likes: texts(doc.get("softdepend")),
-            libraries: texts(doc.get("libraries")),
+            commands: [],
+            needs: [],
+            likes: [],
+            libraries: [],
+            differences: [],
+            refused: "",
         }
-        if info.name.is_empty() or info.main.is_empty() {
-            fail "{file} has no name or no main class"
+        for (key, value) in [("name", info.name.copy()), ("version", info.version.copy()), ("main", info.main.copy())] {
+            if value.is_empty() {
+                fail "{file} has no `{key}`, which Paper needs too"
+            }
         }
-        if (doc.get("folia-supported") ?? Yaml.Null).as_bool() ?? false {
+        if is_true(doc, "folia-supported") {
             self.platforms.push(Platform.Folia)
         }
+        try start_order(doc, mut info)
+        if is_paper {
+            paper_keys(doc, mut info)
+        } else {
+            bukkit_keys(doc, mut info)
+        }
+        try self.check_loader(doc, mut info, if is_paper { "loader" } else { "paper-plugin-loader" })
+        if is_paper {
+            try self.check_bootstrapper(doc, mut info)
+        }
+        self.check_main(mut info)
         self.info = some(info)
     }
+
+    // A bootstrapper runs before a server is there, with what Paper gives it then. None of that runs
+    // on Calcite, so a plugin has to do without what it sets up.
+    fn check_bootstrapper(self, doc: Yaml, info: mut PluginInfo) ! String {
+        let name = field(doc, "bootstrapper")
+        if name.is_empty() {
+            return
+        }
+        let k = self.class(name.replace(".", "/")) else fail "paper-plugin.yml names the bootstrapper {name}, which isn't in the jar"
+        for m in self.classes[k].methods {
+            if m.name == "createPlugin" {
+                info.refused = "its bootstrapper {name} makes the plugin itself (`createPlugin`), with things only Paper has before a server starts"
+                return
+            }
+        }
+        if not self.does_nothing(k, "bootstrap") {
+            info.differences.push("its bootstrapper {name} doesn't run, so what it registers before the server starts, such as commands, enchantments or a datapack, isn't there")
+        }
+    }
+
+    // A loader only finds libraries for the plugin, and they aren't in the jar.
+    fn check_loader(self, doc: Yaml, info: mut PluginInfo, key: str) ! String {
+        let name = field(doc, key)
+        if name.is_empty() {
+            return
+        }
+        let k = self.class(name.replace(".", "/")) else fail "{info.file} names the loader {name}, which isn't in the jar"
+        if not self.does_nothing(k, "classloader") {
+            info.differences.push("its loader {name} doesn't run, so the libraries it fetches as Paper starts aren't there. What the plugin calls in them is listed as missing")
+        }
+    }
+
+    // Whether each method called `name` in the class returns at once.
+    fn does_nothing(self, class: usize, name: str) -> bool {
+        for m in self.classes[class].methods {
+            // `return`
+            if m.name == name and m.code != none and (m.code!).bytes != [177] {
+                return false
+            }
+        }
+        return true
+    }
+
+    // The main class has to be one Paper could make: a `JavaPlugin` with a constructor that takes
+    // nothing.
+    fn check_main(self, info: mut PluginInfo) {
+        if not info.refused.is_empty() {
+            return
+        }
+        let main = info.main.replace("/", ".")
+        if info.main.starts_with("org/bukkit/") {
+            info.refused = "its main class {main} is in Bukkit's own package, which Paper refuses too"
+            return
+        }
+        let k = self.class(info.main) else {
+            let path = "{short("{info.main}.class")}: "
+            for note in self.notes {
+                if note.starts_with(path) {
+                    info.refused = "its main class {main} can't be read: {note[path.len()..]}"
+                    return
+                }
+            }
+            info.refused = "{info.file} names the main class {main}, which isn't in the jar"
+            return
+        }
+        if self.classes[k].flags & ACC_ABSTRACT != 0 {
+            info.refused = "its main class {main} is abstract, so there's no making one"
+            return
+        }
+        if self.classes[k].find_method("<init>", "()V") == none {
+            info.refused = "its main class {main} has no constructor that takes nothing, so Paper itself could only make one through a bootstrapper"
+            return
+        }
+        var at = info.main.copy()
+        var seen = Set<String>()
+        while at != "org/bukkit/plugin/java/JavaPlugin" {
+            let up = self.class(at) else {
+                info.refused = if at == "java/lang/Object" { "its main class {main} doesn't extend JavaPlugin" } else { "its main class {main} extends {at.replace("/", ".")}, which isn't in the jar" }
+                return
+            }
+            if seen.contains(at) {
+                info.refused = "its main class {main} extends itself"
+                return
+            }
+            seen.insert(at.copy())
+            at = self.classes[up].super_name.copy()
+        }
+    }
+}
+
+// `load`, `provides` and `api-version`, which both files have.
+fn start_order(doc: Yaml, info: mut PluginInfo) ! String {
+    let load = field(doc, "load")
+    match load.to_upper_root() {
+        "" | "POSTWORLD" => {},
+        "STARTUP" => info.differences.push("Paper enables it before the worlds are there (`load: STARTUP`). Calcite enables every plugin once they are, so a world is made without what it would change, such as a generator"),
+        _ => fail "{info.file} says `load: {short(load)}`, and Paper only takes STARTUP and POSTWORLD",
+    }
+    let provides = texts(doc.get("provides"))
+    if not provides.is_empty() {
+        info.differences.push("on Paper it also goes by {names(provides)} (`provides`). Calcite knows a plugin by one name, so a plugin that needs {names(provides)} doesn't find this one")
+    }
+    if info.api_version.is_empty() and info.file == "plugin.yml" {
+        info.differences.push("it doesn't say which Minecraft it was made for (`api-version`), so Paper translates names from before 1.13 for it, such as old materials. Calcite only has today's")
+    }
+}
+
+fn bukkit_keys(doc: Yaml, info: mut PluginInfo) {
+    if let Map(m) = doc.get("commands") ?? Yaml.Null {
+        for (k, v) in m {
+            info.commands.push(CommandInfo { name: shown(k), aliases: texts(v.get("aliases")) })
+        }
+    }
+    info.needs = texts(doc.get("depend"))
+    info.likes = texts(doc.get("softdepend"))
+    starts_before(mut info, "loadbefore", texts(doc.get("loadbefore")))
+    let libraries = texts(doc.get("libraries"))
+    // Paper leaves them to the plugin's loader then.
+    if is_true(doc, "paper-skip-libraries") {
+        return
+    }
+    if not libraries.is_empty() {
+        info.differences.push("Paper downloads {names(libraries)} for it (`libraries`). They aren't in the jar, so they aren't converted, and what the plugin calls in them is listed as missing")
+    }
+    info.libraries = libraries
+}
+
+fn starts_before(info: mut PluginInfo, key: str, others: List<String>) {
+    if not others.is_empty() {
+        info.differences.push("Paper starts it before {names(others)} (`{key}`). Calcite starts a plugin after those it depends on and otherwise by their IDs, so a plugin that wants this one first has to depend on it")
+    }
+}
+
+// How Paper's own file says it. Its first version had a list of plugins in place of the two maps, and
+// lists of the plugins to load before and after, which Paper still reads.
+fn paper_keys(doc: Yaml, info: mut PluginInfo) {
+    var later: List<String> = []
+    match doc.get("dependencies") ?? Yaml.Null {
+        Map(sections) => {
+            for (_, section) in sections {
+                if let Map(plugins) = section {
+                    for (k, about) in plugins {
+                        let name = shown(k)
+                        let required = is_not_false(about, "required")
+                        let after = field(about, "load").to_upper_root() == "AFTER"
+                        if after {
+                            add(mut later, name)
+                        }
+                        // One that's only wanted, and only after, would be put first for nothing.
+                        if required {
+                            add(mut info.needs, name)
+                        } else if not after {
+                            add(mut info.likes, name)
+                        }
+                    }
+                }
+            }
+        },
+        Seq(plugins) => {
+            for about in plugins {
+                let name = field(about, "name")
+                if is_not_false(about, "required") {
+                    add(mut info.needs, name)
+                } else {
+                    add(mut info.likes, name)
+                }
+            }
+        },
+        _ => {},
+    }
+    if let Seq(plugins) = doc.get("load-before") ?? Yaml.Null {
+        for about in plugins {
+            add(mut later, field(about, "name"))
+        }
+    }
+    if let Seq(plugins) = doc.get("load-after") ?? Yaml.Null {
+        for about in plugins {
+            add(mut info.likes, field(about, "name"))
+        }
+    }
+    let needs = info.needs.copy()
+    info.likes = info.likes.filter(|n| not needs.contains(n))
+    starts_before(mut info, "load: AFTER", later)
+    if not (doc.get("commands") ?? Yaml.Null).is_null() {
+        info.differences.push("Paper takes no `commands` from paper-plugin.yml, so they aren't there on Calcite either")
+    }
+    let ignored = ["depend", "softdepend", "loadbefore", "libraries"].filter(|k| not (doc.get(k) ?? Yaml.Null).is_null())
+    if not ignored.is_empty() {
+        info.differences.push("Paper reads {ignored.map(|k| "`{k}`").join(", ")} from plugin.yml only, not from paper-plugin.yml, and so does this")
+    }
+}
+
+fn add(all: mut List<String>, name: String) {
+    if not name.is_empty() and not all.contains(name) {
+        all.push(name.copy())
+    }
+}
+
+// `A`, `A and B` or `A, B and C`.
+fn names(all: List<String>) -> String {
+    if all.len() < 2 {
+        return all.join("")
+    }
+    return "{all[..all.len() - 1].join(", ")} and {all[all.len() - 1]}"
+}
+
+fn is_true(doc: Yaml, key: str) -> bool {
+    return (doc.get(key) ?? Yaml.Null).as_bool() ?? false
+}
+
+fn is_not_false(doc: Yaml, key: str) -> bool {
+    return (doc.get(key) ?? Yaml.Null).as_bool() ?? true
 }
 
 // A scalar as Bukkit reads it, whatever type YAML gives it.
@@ -177,7 +502,7 @@ fn shown(v: Yaml) -> String {
     }
 }
 
-fn field(doc: Yaml, key: String) -> String {
+fn field(doc: Yaml, key: str) -> String {
     return shown(doc.get(key) ?? Yaml.Null)
 }
 
