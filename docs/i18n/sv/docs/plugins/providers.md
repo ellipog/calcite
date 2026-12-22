@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:, ops:, stages:)` sätts på `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, som också kan misslyckas med `AbiError`. `op` är åtgärdens id från tabellen nedan och `input` är resten av dess indata. `target` är vad anspråket täcker, som `minecraft:overworld`, och har standardvärdet `*`, allt. `replace: true` ersätter systemet. Utan det är anspråket en omslutning, som körs före systemet och skickar vidare varje åtgärd med `provider_call_next`. `"permissions"` och `"auth"` tar inga omslutningar, och `"worldgen"` tar dem bara för chunkstegen som namnges i `stages:`, som [Världsgenerering](worldgen.md) säger. En omslutning som inte är tillåten misslyckas, så pluginen laddas inte. `ops:` begränsar ett `"combat"`-, `"block_rules"`-, `"fluid_rules"`-, `"pathfinding"`-, `"spawning"`- eller `"trades"`-anspråk till vissa åtgärder, som [Strid](#combat) säger.
+`@override("name", target:, replace:, priority:, ops:, stages:)` sätts på `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, som också kan misslyckas med `AbiError`. `op` är åtgärdens id från tabellen nedan och `input` är resten av dess indata. `target` är vad anspråket täcker, som `minecraft:overworld`, och har standardvärdet `*`, allt. `replace: true` ersätter systemet. Utan det är anspråket en omslutning, som körs före systemet och skickar vidare varje åtgärd med `provider_call_next`. `"permissions"` och `"auth"` tar inga omslutningar, och `"worldgen"` tar dem bara för chunkstegen som namnges i `stages:`, som [Världsgenerering](worldgen.md) säger. En omslutning som inte är tillåten misslyckas, så pluginen laddas inte. `ops:` begränsar ett `"combat"`-, `"block_rules"`-, `"fluid_rules"`-, `"loot"`-, `"pathfinding"`-, `"spawning"`- eller `"trades"`-anspråk till vissa åtgärder, som [Strid](#combat) säger.
 
 Att göra anspråk på en leverantör kräver behörigheten `providers`. Med `require-trusted-plugins=true` måste operatören lita på pluginen eller bevilja behörigheten:
 
@@ -56,11 +56,11 @@ En låsning för en dimension slår `*`-låsningen. En låsning som namnger en p
 
 | Anrop | Returnerar | Misslyckas med |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | Anspråket. `@override` gör det åt dig, medan pluginen laddas. | `missing_capability` utan `providers`. `unsupported` för en leverantör som värden inte dirigerar, `"worldgen"` utan featuren `worldgen`, ett `"mob_ai"`-anspråk på `*` eller på en typ utan målväljare eller Brain, ett `"pathfinding"`- eller `"physics"`-anspråk på `*` eller på en typ som inte är en mobb, ett `"combat"`-anspråk på ett annat mål än `*`, `minecraft:player` eller en mobbtyp, ett `"block_rules"`-anspråk på `*`, eller ett `"spawning"`-, `"fluid_rules"`- eller `"trades"`-anspråk på ett mål som dess avsnitt inte namnger. `denied` för `"auth"` utan behörigheten `auth`, eller för `local:identity` från en plugin som operatören inte har ställt in för det. `bad_argument` för en omslutning av `"permissions"`, `"auth"` eller `"worldgen"`, ett `"permissions"`-mål som inte är allt, ett `"auth"`-mål som inte är allt eller `local:identity`, ett `"worldgen"`- eller `"combat"`-mål som inte är `*` eller ett id med namnrymd, eller ett `"mob_ai"`-, `"pathfinding"`-, `"physics"`- eller `"block_rules"`-mål som inte är ett id med namnrymd. `conflict` för ett andra anspråk på samma mål, eller för `"auth"` när en plugin redan har det. `wrong_phase` efter laddningen. |
+| `provider_claim(provider, target, mode, priority)` | Anspråket. `@override` gör det åt dig, medan pluginen laddas. | `missing_capability` utan `providers`. `unsupported` för en leverantör som värden inte dirigerar, `"worldgen"` utan featuren `worldgen`, ett `"mob_ai"`-anspråk på `*` eller på en typ utan målväljare eller Brain, ett `"pathfinding"`- eller `"physics"`-anspråk på `*` eller på en typ som inte är en mobb, ett `"combat"`-anspråk på ett annat mål än `*`, `minecraft:player` eller en mobbtyp, ett `"block_rules"`-anspråk på `*`, ett `"loot"`-anspråk på `*` eller på en tabell som servern aldrig frågar om, eller ett `"spawning"`-, `"fluid_rules"`- eller `"trades"`-anspråk på ett mål som dess avsnitt inte namnger. `denied` för `"auth"` utan behörigheten `auth`, eller för `local:identity` från en plugin som operatören inte har ställt in för det. `bad_argument` för en omslutning av `"permissions"`, `"auth"` eller `"worldgen"`, ett `"permissions"`-mål som inte är allt, ett `"auth"`-mål som inte är allt eller `local:identity`, ett `"worldgen"`- eller `"combat"`-mål som inte är `*` eller ett id med namnrymd, eller ett `"mob_ai"`-, `"pathfinding"`-, `"physics"`-, `"block_rules"`- eller `"loot"`-mål som inte är ett id med namnrymd. `conflict` för ett andra anspråk på samma mål, eller för `"auth"` när en plugin redan har det. `wrong_phase` efter laddningen. |
 | `worldgen_claim(target, mode, priority, stages)` | Anspråket. Omsluter eller ersätter världsgenereringsstegen i masken `stages`. `stages:` på `@override` gör det åt dig. | Se [Världsgenerering](worldgen.md#when-it-runs). |
-| `provider_call_next(provider, input)` | Nästa lagers utdata för den aktuella åtgärden, körd med `input`. `provider` är anspråket som anropet kom för. Se [Omslutningar](#wraps). | `wrong_phase` utanför anspråkets egna anrop, i ett `goal`-anrop för `"mob_ai"`, eller för ett andra anrop i en åtgärd. I åtgärder för `"mob_ai"` och `"block_rules"` körs `provider_call_next` och `provider_call_vanilla` en gång var. I de andra leverantörernas åtgärder körs bara en av de två, en gång. `stale_handle` i ett anrop för något annat anspråk än dess eget, eller för ett nästa lager vars plugin inaktiverats. `unsupported` för ett `"permissions"`-, `"auth"`- eller lagringsanspråk. `bad_layout` för en indata som inte är en hel indata för åtgärden. `"pathfinding"`, `"spawning"`, `"trades"` och `"worldgen"` tar bara åtgärdens egen indata, oförändrad. `denied` efter djupgränsen. `budget_exceeded` eller `service_failed` som [Omslutningar](#wraps) säger, och nästa lagers eget fel. |
+| `provider_call_next(provider, input)` | Nästa lagers utdata för den aktuella åtgärden, körd med `input`. `provider` är anspråket som anropet kom för. Se [Omslutningar](#wraps). | `wrong_phase` utanför anspråkets egna anrop, i ett `goal`-anrop för `"mob_ai"`, eller för ett andra anrop i en åtgärd. I åtgärder för `"mob_ai"` och `"block_rules"` körs `provider_call_next` och `provider_call_vanilla` en gång var. I de andra leverantörernas åtgärder körs bara en av de två, en gång. `stale_handle` i ett anrop för något annat anspråk än dess eget, eller för ett nästa lager vars plugin inaktiverats. `unsupported` för ett `"permissions"`-, `"auth"`- eller lagringsanspråk. `bad_layout` för en indata som inte är en hel indata för åtgärden. `"loot"`, `"pathfinding"`, `"spawning"`, `"trades"` och `"worldgen"` tar bara åtgärdens egen indata, oförändrad. `denied` efter djupgränsen. `budget_exceeded` eller `service_failed` som [Omslutningar](#wraps) säger, och nästa lagers eget fel. |
 | `provider_call_vanilla(provider, input)` | Vanillas utdata för den aktuella åtgärden, och hoppar över resten av kedjan. | Som `provider_call_next`, utan felen från ett nästa lager. |
-| `provider_claim_ops(provider, ops)` | Ingenting. Begränsar ett `"combat"`-, `"block_rules"`-, `"fluid_rules"`-, `"pathfinding"`-, `"spawning"`-, `"trades"`- eller `"worldgen"`-anspråk till åtgärderna som `ops` namnger, `1 << op` för var och en, som [Strid](#combat) säger. `ops:` på `@override` gör anropet åt dig, utom för `"worldgen"`, där du gör det själv. | `unsupported` för en annan leverantörs anspråk. `bad_handle` för ett handtag som inte är ett anspråk. `bad_argument` för 0 eller en bit för en åtgärd som leverantören inte har. `stale_handle` för en annan plugins anspråk. `wrong_phase` efter laddningen. |
+| `provider_claim_ops(provider, ops)` | Ingenting. Begränsar ett `"combat"`-, `"block_rules"`-, `"fluid_rules"`-, `"loot"`-, `"pathfinding"`-, `"spawning"`-, `"trades"`- eller `"worldgen"`-anspråk till åtgärderna som `ops` namnger, `1 << op` för var och en, som [Strid](#combat) säger. `ops:` på `@override` gör anropet åt dig, utom för `"worldgen"`, där du gör det själv. | `unsupported` för en annan leverantörs anspråk. `bad_handle` för ett handtag som inte är ett anspråk. `bad_argument` för 0 eller en bit för en åtgärd som leverantören inte har. `stale_handle` för en annan plugins anspråk. `wrong_phase` efter laddningen. |
 | `permission_invalidate()` | Ingenting. Varje cachat behörighetssvar går ut och inloggade spelare får nya kommandoträd. Anropa det efter att en spelares rang ändrats. | `denied` om inte den här pluginen är behörighetsleverantören som används, eller när det anropas under en behörighetskontroll. |
 | `goal_remove(target, selector, goal, priority)` | Ingenting. Tar bort ett mål ur en mobbtyps mål, som [Mobbmål](#mob-goals) säger. | `missing_capability` utan `providers`. `not_found` för ett namn som inget vanilla-mål har. `unsupported` för en typ som inte är en måldriven mobb, som en bybo. `bad_argument` för en väljare som inte är 0 eller 1, `*` eller ett mål som inte är ett id med namnrymd, eller en prioritet under -1. `conflict` för ett mål som en tidigare ändring täcker. `wrong_phase` efter laddningen. |
 | `goal_move(target, selector, goal, priority, to)` | Ingenting. Ger målet prioriteten `to`. | Som `goal_remove`, och `bad_argument` för en `to` under 0. |
@@ -427,7 +427,7 @@ Varje leverantör namnger featuren som den behöver. En plugin kan kontrollera e
 | `"physics"` | `providers` | 0 `move` | Förflyttning före kollision för serverstyrda mobbar med anspråk. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Blockbeteende, för egna och vanilla-block. Se [Blockregler](#block-rules). |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | Schemalagd spridning av vatten och lava. Se [Vätskeregler](#fluid-rules). |
-| `"loot"` | `providers` | 0 `roll` | Slag i loot-tabeller. |
+| `"loot"` | `providers` | 0 `roll` | Slag i loot-tabeller. Se [Loot](#loot). |
 | `"recipes"` | `providers` | 0 `match` | Receptmatchning och resultat. |
 | `"trades"` | `providers` | 0 `offers` | Erbjudanden från bybor och vandrande handlare. |
 | `"auth"` | `providers`, `auth` | 0 `login` | [Direkta offline-inloggningar och betrodda lokala identiteter](#authentication). |
@@ -436,7 +436,7 @@ Varje leverantör namnger featuren som den behöver. En plugin kan kontrollera e
 
 [Leverantörsreferensen](api/providers.md) ger varje åtgärds indata- och utdatabytes.
 
-Routas i dag: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Att göra anspråk på någon annan leverantör misslyckas med `unsupported`, så en plugin med en `@override` för den laddas inte. Varje åtgärd för de här leverantörerna anropas. Ett `"worldgen"`-anspråk som görs utan `stages:` täcker bara steget `terrain`.
+Routas i dag: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Att göra anspråk på någon annan leverantör misslyckas med `unsupported`, så en plugin med en `@override` för den laddas inte. Varje åtgärd för de här leverantörerna anropas. Ett `"worldgen"`-anspråk som görs utan `stages:` täcker bara steget `terrain`.
 
 Gör anspråk på `spawning` på en mobbkategori med namnrymd som `minecraft:monster` för `natural`, eller på `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` eller `minecraft:wandering_trader` för `special`. Båda åtgärderna returnerar en binär NBT-lista (tom för att undertrycka) eller byte `0` för vanilla. Använd `provider_claim_ops` för att aktivera `caps` på en kategori och åsidosätta dess globala, regionala eller lokala gräns. Gör anspråk på `minecraft:spawner` eller `minecraft:trial_spawner` för att delegera, hoppa över eller ersätta SpawnData för en förfallen cykel eller ett förfallet försök. Gruvvagnar och spawning under chunkgenerering dirigeras inte.
 
@@ -445,6 +445,42 @@ Gör anspråk på `minecraft:raid` för `raid_wave`. Servern anropar den en gån
 För en ersättning av en patrull leder den första godtagna pillagern patrullen; servern tillämpar vanillas patrulluppsättning på pillagerna. För varje godtagen vandrande handlare i en ersättning av handlare sätter servern dess hem, letar efter platser för dess två kopplade lamor och återställer chansen att handlare spawnar.
 
 `"physics"` kör `move` före kollision under en serverstyrd mobbs egen förflyttning när det finns anspråk på den. Gör anspråk på en konkret vanilla-mobbtyp; omslutningar körs efter prioritet, sedan laddningsordning, följt av den vinnande ersättningen. Det skrivskyddade anropet får subjektets aktuella ögonblicksbild och den önskade förflyttningen. Returnera en ändlig vektor upp till 10 block på varje axel eller skicka vidare den ursprungliga rörelsen oförändrad. Ogiltiga svar använder vanilla. Kollision, fallskada, blockeffekter och rörelsen för spelare, fordon och projektiler förblir vanillas.
+
+## Loot {#loot}
+
+Leverantör 8, åtgärd 0 (`roll`), körs efter att servern har slagit i en loot-tabell som en plugin gör anspråk på. Gör anspråk på en tabell med dess hela id, till exempel `minecraft:gameplay/piglin_bartering` eller `minecraft:entities/blaze`. Omslutningar körs efter fallande prioritet, sedan laddningsordning, följt av den vinnande ersättningen.
+
+Servern slår innan den frågar, så ett anspråk ändrar aldrig vad vanilla drar. Delegera en gång med den ursprungliga indatan. `provider_call_next` går till nästa lager eller till vanilla, och `provider_call_vanilla` returnerar stackarna som redan har dragits.
+
+Indatan är åtgärdens id som en little-endian `u32`, sedan ett namnlöst NBT-compound. Fält som slaget inte har utelämnas.
+
+| Fält | Typ | Vad det är |
+| --- | --- | --- |
+| `table` | sträng | Tabellens id. |
+| `seed` | long | Slagets eget frö, eller 0 om det drar från tabellens slumpsekvens eller världens slump. |
+| `world` | long | Världens handtag. |
+| `luck` | float | Turen som slaget använde. |
+| `origin` | lista med tre doubles | Var slaget sker. |
+| `tool` | compound | Verktyget, som en sparad föremålsstack. |
+| `state` | int | Blocktillståndets id, som `block_get` ger det. |
+| `damage_type` | sträng | Vad som dödade entiteten, till exempel `minecraft:player_attack`. |
+| `this`, `attacker`, `direct_attacker`, `attacking_player`, `interacting_entity`, `target_entity` | compound | Entiteterna, med de namn vanilla ger dem. |
+
+Varje entitet har strängen `type` och, när de är kända, `pos` (tre doubles) och `entity`, dess handtag som en long. En spelare har också `player`, sitt handtag som en long, och strängarna `uuid` och `name`. När en mobb dör är `this` mobben och `attacking_player` spelaren som får äran för dödandet.
+
+Returnera en namnlös NBT-lista med sparade föremålsstackar (`id`, `count`, `components`). En tom lista släpper ingenting. Servern använder vanillas stackar om anropet misslyckas, om en stack inte går att läsa eller är större än föremålet tillåter, eller om listan har över 1024 stackar. Anrop kan inte ändra världen, och indatan är allt de får läsa om slaget. Använd handtagen för att känna igen entiteter och spelare från händelser, eller spara dem till ett senare anrop. `random_u64` drar från pluginens egen ström.
+
+Servern frågar när mobbar, spelare och rustningsställ dör, och vid byteshandel med pigliner, fiske, klippning, borstning, bärplockning, pumpasnidning, jordbearbetning med hacka, gåvor och föremål som mobbar lämnar efter sig, mobbars utrustning, trial spawners, valv, belöningar för framsteg och `/loot` med en namngiven tabell.
+
+Den frågar inte om dessa slag:
+
+- Det som block släpper, även med `/loot mine`. Ändra det med `drops` i händelsen `block_break`.
+- Kistor, andra behållare och fordon med kista.
+- Det som en utmatare får när den använder ett föremål på ett block, till exempel när den klipper en bikupa.
+- En tabell inuti en annan tabell. Gör anspråk på den yttre.
+- En tabell som skrivs direkt på plats, och föremålet som ett valv visar upp.
+
+Ett anspråk på en vanilla-tabell under `blocks/`, `chests/`, `barrels/`, `dispensers/` eller `pots/` misslyckas med `unsupported`, utom valvbelöningarna `minecraft:chests/trial_chambers/reward` och `minecraft:chests/trial_chambers/reward_ominous`. Servern kan inte veta var ett datapaket slår i sina egna tabeller, så ett anspråk på en av dem laddas även om servern aldrig frågar om den.
 
 ## Handel {#trades}
 

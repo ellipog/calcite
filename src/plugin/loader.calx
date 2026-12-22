@@ -109,13 +109,14 @@ import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDG
 import plugin.block_rules.{RULE_OPS, RULE_RUNS, power_answer, rule_handler}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
-import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_FLUID_RULES, PROVIDER_PHYSICS, PROVIDER_PHYSICS_OP_MOVE, PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
+import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_FLUID_RULES, PROVIDER_LOOT, PROVIDER_LOOT_OP_ROLL, PROVIDER_PHYSICS, PROVIDER_PHYSICS_OP_MOVE, PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
 import plugin.abi_v1.{PROVIDER_PATHFINDING, PROVIDER_PATHFINDING_OP_FIND_PATH, PROVIDER_PATHFINDING_OP_NODE_COST}
 import plugin.pathfinding.{path_handler}
-import plugin.stats.{SLOT_BLOCK_POWER, SLOT_PHYSICS_MOVE, SLOT_SPAWNING_RAID_WAVE, SLOT_SUGGEST, SLOT_TRADE_OFFERS}
+import plugin.stats.{SLOT_BLOCK_POWER, SLOT_LOOT_ROLL, SLOT_PHYSICS_MOVE, SLOT_SPAWNING_RAID_WAVE, SLOT_SUGGEST, SLOT_TRADE_OFFERS}
 import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_RAID_WAVE}
 import plugin.spawning.{RAID_CHAIN, SPAWNING_OPS, spawning_handler, spawning_routes}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS}
+import plugin.loot.{LOOT_OPS}
 import world.living.{WORKER_COMBAT_OPS}
 import plugin.hooks.{ActiveHooks}
 import std.toml.{Toml}
@@ -386,6 +387,7 @@ pub enum Notice {
     SpawningConflict(String, String, List<String>)
     FluidRulesConflict(String, String, List<String>)
     TradesConflict(String, String, List<String>)
+    LootConflict(String, String, List<String>)
     /// `[block_rules]` in `plugins/overrides.toml` is invalid or names a plugin without that
     /// claim.
     InvalidBlockRulesOverride
@@ -473,6 +475,8 @@ pub struct Plugin {
     spawning: Shared<Map<String, Claim>>? = none
     fluid_rules: Shared<Map<String, Claim>>? = none
     trades: bool = false
+    // Whether it claimed a loot table.
+    loot: bool = false
     terrain_stops: List<TerrainLease> = []
     terrain_worlds: List<u64> = []
     pool: TerrainPool? = none
@@ -2466,6 +2470,9 @@ impl ServiceRouter for Router {
         } else if call.provider == PROVIDER_TRADES {
             handler = String("trades.offers")
             stat = SLOT_TRADE_OFFERS
+        } else if call.provider == PROVIDER_LOOT {
+            handler = String("loot.roll")
+            stat = SLOT_LOOT_ROLL
         }
         let lending = Lending { handler: handler, budget: Budget.Tick, kind: CALL_KIND_PROVIDER, subject: next.claim, stat: stat, mob: some(inner) }
         return self.run_lent(frame, next.slot, scope, lending, input, parent, owner)
@@ -3740,6 +3747,10 @@ pub struct PluginHost {
     trade_policy: Selection = Selection()
     trade_chains: Shared<List<List<(usize, u64)>>>? = none
     trade_conflicts: List<Notice> = []
+    loot_policy: Selection = Selection()
+    // The chain of claims of each loot table one names, none where none does.
+    loot_chains: Shared<Map<String, List<(usize, u64)>>>? = none
+    loot_conflicts: List<Notice> = []
     /// How many times the enabled plugins' goal edits have changed, as a plugin with some loads
     /// or is disabled, which the server reads between ticks to edit its mobs' goals again
     /// (CAL-1853).
@@ -4153,6 +4164,7 @@ impl PluginHost {
         host.select_combat()
         host.select_block_rules()
         host.resolve_trades()
+        host.resolve_loot()
         host.deferred.push(Work.PruneCache)
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         host.notices.push(Notice.Summary(host.load_order.len(), refused, took))
@@ -4481,6 +4493,10 @@ impl PluginHost {
                 p.trades = not registration.trades.is_empty()
                 if p.trades {
                     self.trade_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.trades.copy() })
+                }
+                p.loot = not registration.loot.is_empty()
+                if p.loot {
+                    self.loot_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.loot.copy() })
                 }
                 for (event, mask) in registration.events {
                     let slot = self.plugins.len()
@@ -4882,6 +4898,49 @@ impl PluginHost {
         if chains.value[target].is_empty() { return none }
         return some(chains.value[target].copy())
     }
+
+    fn resolve_loot(mut self) {
+        if self.loot_policy.claims.is_empty() {
+            self.loot_chains = none
+            self.loot_conflicts = []
+            return
+        }
+        var enabled = Set<usize>()
+        var named = Set<String>()
+        for c in self.loot_policy.claims {
+            if not self.plugins[c.index].enabled { continue }
+            enabled.insert(c.index)
+            for (key, _) in c.targets { named.insert(key.copy()) }
+        }
+        var keys = List<String>()
+        for key in named { keys.push(key.copy()) }
+        keys.sort()
+        var current = List<Notice>()
+        for c in self.loot_policy.op_conflicts(keys.copy(), LOOT_OPS, enabled) {
+            let notice = Notice.LootConflict(c.target.copy(), c.winner.copy(), c.others.copy())
+            if not self.loot_conflicts.contains(notice.copy()) { self.notices.push(notice.copy()) }
+            current.push(notice)
+        }
+        self.loot_conflicts = current
+        var chains = Map<String, List<(usize, u64)>>()
+        for key in keys {
+            var chain = List<(usize, u64)>()
+            for (slot, claim) in self.loot_policy.op_chain(key.copy(), PROVIDER_LOOT_OP_ROLL, enabled) {
+                chain.push((slot, claim.raw))
+            }
+            if not chain.is_empty() { chains.insert(key.copy(), chain) }
+        }
+        self.loot_chains = if chains.is_empty() { none } else { some(Shared(chains)) }
+    }
+
+    /// The claims that run for a roll of the loot table `table`, each with its plugin's index: the
+    /// wraps, then the replacement. None where no enabled plugin claims it.
+    pub fn loot_chain(self, table: String) -> List<(usize, u64)>? {
+        let chains = self.loot_chains else return none
+        let chain = chains.value.find(table) else return none
+        return some(chain.copy())
+    }
+
     /// Each block enabled plugins' `block_rules` claims name, by ID in name order, with each op's
     /// chain by its ID (CAL-2203): the claims that run for that block, each with its plugin's
     /// index, empty for an op none covers or this server doesn't run. Whether an ID is a block is
@@ -6087,6 +6146,11 @@ impl PluginHost {
             self.trade_policy.remove(i)
             self.resolve_trades()
         }
+        // Its tables' rolls fall to the next claim, or back to vanilla's.
+        if self.plugins[i].loot {
+            self.loot_policy.remove(i)
+            self.resolve_loot()
+        }
         // Its goal edits end, which the server undoes in its mobs between ticks, never under a
         // goal selector's pass (CAL-1853).
         if self.bindings.drop_goal_edits(u32.wrap(i)) { self.goal_version += 1 }
@@ -6211,7 +6275,7 @@ impl PluginHost {
     /// their plugin is enabled or not; no custom item's defaults may widen a mob's reach past
     /// what the cut reads, `items_reach_far` (CAL-2588), as its stacks keep them whether their
     /// plugin is enabled or not; no plugin runs in another's runtime; no enabled plugin claims
-    /// mob AI, combat, physics, pathfinding, block rules, trades, spawning or fluid rules; and no
+    /// mob AI, combat, physics, pathfinding, block rules, trades, loot, spawning or fluid rules; and no
     /// plugin hears a built-in event `seal_safe_event` doesn't list, enabled or guarding mining
     /// as `rebuild_hooks` keeps it. A plugin's own events fire in the call that fires them. A
     /// plugin can't be enabled or claim anything until the tick's barrier. When `teleport_guarded`
@@ -6225,7 +6289,7 @@ impl PluginHost {
             // A runtime's plugins call the host through it.
             if let Backend.Foreign(_, _) = p.backend { return true }
             if not p.enabled { continue }
-            if p.mob_ai or p.combat or p.block_rules or p.trades or not p.physics.is_empty() or not p.pathfinding.is_empty() or p.spawning != none or p.fluid_rules != none {
+            if p.mob_ai or p.combat or p.block_rules or p.trades or p.loot or not p.physics.is_empty() or not p.pathfinding.is_empty() or p.spawning != none or p.fluid_rules != none {
                 return true
             }
         }
@@ -9424,12 +9488,14 @@ impl PluginHost {
         let had_spawning = old.spawning != none
         let had_fluid_rules = old.fluid_rules != none
         let was_trades = old.trades
+        let was_loot = old.loot
         let was_provider = self.bindings.permissions == some(u32.wrap(i))
         let claimed = old.permission_priority != none
         if was_mob { self.mob_policy.remove(i) }
         if was_combat { self.combat_policy.remove(i) }
         if was_rules { self.rules_policy.remove(i) }
         if was_trades { self.trade_policy.remove(i) }
+        if was_loot { self.loot_policy.remove(i) }
         if let reg = registration {
             fresh.permission_priority = reg.permission_priority
             fresh.storage = reg.storage.copy()
@@ -9470,6 +9536,14 @@ impl PluginHost {
                 }
                 self.trade_policy.claims.insert(place, Claimant { index: i, id: id.copy(), targets: reg.trades.copy() })
             }
+            fresh.loot = not reg.loot.is_empty()
+            if fresh.loot {
+                var place = 0usize
+                while place < self.loot_policy.claims.len() and self.loot_policy.claims[place].index < i {
+                    place += 1
+                }
+                self.loot_policy.claims.insert(place, Claimant { index: i, id: id.copy(), targets: reg.loot.copy() })
+            }
             for (event, mask) in reg.events {
                 self.subscribe_at(i, event, mask)
             }
@@ -9492,6 +9566,7 @@ impl PluginHost {
         if not old.physics.is_empty() or not fresh.physics.is_empty() { self.physics_version += 1 }
         if not old.pathfinding.is_empty() or not fresh.pathfinding.is_empty() { self.pathfinding_version += 1 }
         let is_trades = fresh.trades
+        let is_loot = fresh.loot
         let claims_now = fresh.permission_priority != none
         old.enabled = false
         if old.assets != fresh.assets { self.assets_changed = true }
@@ -9512,6 +9587,7 @@ impl PluginHost {
         if had_spawning or self.plugins[i].spawning != none { self.spawning_dirty = true }
         if had_fluid_rules or self.plugins[i].fluid_rules != none { self.fluid_dirty = true }
         if was_trades or is_trades { self.resolve_trades() }
+        if was_loot or is_loot { self.resolve_loot() }
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         self.notices.push(Notice.Reloaded(id.copy(), from.copy(), to, runtime, took))
         // The old version is only gone now, after the replacement committed.
