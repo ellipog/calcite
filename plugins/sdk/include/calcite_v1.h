@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 18u
-#define CALCITE_V1_ABI_VERSION 0x10012u
-#define CALCITE_V1_FN_COUNT 277u
+#define CALCITE_V1_ABI_MINOR 19u
+#define CALCITE_V1_ABI_VERSION 0x10013u
+#define CALCITE_V1_FN_COUNT 278u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1462,6 +1462,7 @@ typedef struct CalciteHostV1 {
     int32_t (*connection_resend)(void* host, uint64_t ctx, uint64_t connection);
     int32_t (*event_flags)(void* host, uint64_t ctx, uint32_t* out);
     int32_t (*particle_show)(void* host, uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
+    int32_t (*block_decay_leaves)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2795,6 +2796,12 @@ CALCITE_V1_IMPORT("event_flags") int32_t calcite_v1_event_flags(uint64_t ctx, ui
  * (ID 276)
  */
 CALCITE_V1_IMPORT("particle_show") int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
+/* Queues a natural tick for nonpersistent leaves at distance 7. Uses the checks, write budget and
+ * ordering of `block_set`. A successful call only queues the request. At execution, a changed
+ * state, other blocks, supported or persistent leaves and guarded positions are skipped. Normal
+ * tick rules and drops apply. (ID 277)
+ */
+CALCITE_V1_IMPORT("block_decay_leaves") int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

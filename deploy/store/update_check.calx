@@ -86,18 +86,24 @@ fn env_file(branch: str) -> String {
     return "STORE_MODE=shared\nSTORE_SITE_HOST=calcite.example.invalid\nSTORE_DOWNLOAD_HOST=plugins.example.invalid\nSTORE_MEDIA_HOST=media.example.net\nSTORE_TLS=public\nSTORE_BUILD=public\nSTORE_PRIVATE=0\nSTORE_BACKUP_RECIPIENT=age1test\nSTORE_BACKUP_TARGET=backup:calcite-store/test\nSTORE_MIN_DISK_MIB=1\nSTORE_DEPLOY_BRANCH={branch}\n"
 }
 
-fn op(l: Lab, name: str, status: str, tags: String, docker_root: String, gate: str = "200") -> Run {
+fn op(l: Lab, name: str, status: str, tags: String, docker_root: String, gate: str = "200", journal: str = "") -> Run {
     let log = "{l.root}/calls.log"
     put(log.copy(), String())
     var c = Command.new(String("unshare")).args([String("-r"), "{l.root}/calcite-store", "{l.root}/src", state(l.copy()), String(name)])
     c = c.env(String("PATH"), "{l.root}/fakebin:/usr/bin:/bin").env(String("FAKE_LOG"), log.copy()).env(String("FAKE_STATUS"), String(status))
     c = c.env(String("FAKE_TAGS"), tags).env(String("FAKE_DOCKER_ROOT"), docker_root).env(String("FAKE_GATE"), String(gate))
+    // What systemd gives a unit it starts because another failed.
+    c = c.env(String("MONITOR_INVOCATION_ID"), String("a1b2")).env(String("MONITOR_SERVICE_RESULT"), String("exit-code")).env(String("FAKE_JOURNAL"), String(journal))
     let out = match c.output() { ok(o) => o, err(e) => panic("run {name}: {e}") }
     return Run { code: out.status.code ?? -1, text: "{out.text()}{out.error_text()}".trim().copy(), log: text_of(log) }
 }
 
 fn update(l: Lab, status: str, tags: String) -> Run {
     return op(l, "update", status, tags, String("/"))
+}
+
+fn alert(l: Lab, says: str) -> Run {
+    return op(l, "alert", "200", String(), String("/"), journal: says)
 }
 
 fn check(t: mut Tally, passed: bool, label: str, r: Run) {
@@ -134,7 +140,7 @@ pub fn main() {
         _ = line_of(Command.new(String("calx")).args([String("build"), "{repo}/deploy/store/store.calx", String("-o"), "{root}/calcite-store"]), "build store.calx")
     }
     _ = line_of(Command.new(String("calx")).args([String("build"), "{repo}/deploy/store/update_fake.calx", String("-o"), "{root}/fakebin/fake"]), "build update_fake.calx")
-    for name in ["docker", "chown", "tar", "age", "rclone", "curl", "openssl", "calx"] {
+    for name in ["docker", "chown", "tar", "age", "rclone", "curl", "openssl", "calx", "journalctl", "send"] {
         if let err(e) = make_link(String("fake"), "{root}/fakebin/{name}") { panic("{e}") }
     }
     let live = line_of(git(repo.copy(), ["rev-parse", "HEAD"]), "live commit")
@@ -142,6 +148,8 @@ pub fn main() {
     _ = line_of(Command.new(String("git")).args([String("clone"), String("--quiet"), String("--bare"), String("--shared"), repo.copy(), origin(l.copy())]), "clone origin")
 
     let decided = commit(l.copy(), live.copy(), "docs/decisions.md", "{show(l.copy(), live.copy(), "docs/decisions.md")}\nrow\n", "decisions only")
+    let decision_file = commit(l.copy(), live.copy(), "docs/decisions/D9999.md", String("# D9999\n"), "a decision's file only")
+    let test_only = commit(l.copy(), live.copy(), "deploy/store/bootstrap_check.calx", String("// x\n"), "bootstrap test only")
     let rig_only = touch(l.copy(), live.copy(), "src/rig/session.calx", "rig only")
     let smoke_only = touch(l.copy(), live.copy(), "deploy/store/smoke.calx", "smoke test only")
     let site = touch(l.copy(), live.copy(), "site/README.md", "site 1")
@@ -181,7 +189,11 @@ pub fn main() {
     let recorded = r.code == 0 and is_file("{s}/deployed-env") and r.log.contains("age -r age1test") and (i64.parse(text_of(checked.copy())) ?? 0) >= start
     check(mut t, recorded, "a deploy by hand backs up first and records .env and update-checked", r)
     let caddy = "{s}/caddy/calcite-store.caddy"
-    check(mut t, r.code == 0 and r.log.contains("build STORE_INDEXABLE=0") and not text_of(caddy).contains("basic_auth"), "a public deploy defaults to no gate and no indexing", r)
+    check(mut t, r.code == 0 and r.log.contains("build STORE_INDEXABLE=0") and not text_of(caddy.copy()).contains("basic_auth"), "a public deploy defaults to no gate and no indexing", r)
+    check(mut t, r.code == 0 and not text_of(caddy.copy()).contains("heartbeat"), "without STORE_HEARTBEAT_UPSTREAM there's no heartbeat route", r)
+
+    r = alert(l.copy(), "Store: only 5 MiB free")
+    check(mut t, quiet(r) and not is_file("{s}/alerted"), "without STORE_ALERT_COMMAND a failed health check tells nobody", r)
 
     set_main(l.copy(), site.copy())
     put(checked.copy(), String("5\n"))
@@ -193,7 +205,11 @@ pub fn main() {
     r = update(l.copy(), "200", String())
     check(mut t, quiet(r) and (i64.parse(text_of(checked.copy())) ?? 0) >= start, "nothing when main is live; stamps update-checked", r)
 
-    for (rev, label) in [(decided.copy(), "docs/decisions.md alone deploys nothing"), (rig_only.copy(), "src/rig alone deploys nothing"), (smoke_only.copy(), "deploy/store/smoke.calx alone neither deploys nor waits")] {
+    for (rev, label) in [
+        (decided.copy(), "docs/decisions.md alone deploys nothing"), (decision_file.copy(), "docs/decisions/ alone deploys nothing"),
+        (rig_only.copy(), "src/rig alone deploys nothing"), (smoke_only.copy(), "deploy/store/smoke.calx alone neither deploys nor waits"),
+        (test_only.copy(), "deploy/store/bootstrap_check.calx alone neither deploys nor waits"),
+    ] {
         set_main(l.copy(), rev)
         r = update(l.copy(), "200", String())
         check(mut t, quiet(r) and head(l.copy()) == live, label, r)
@@ -286,11 +302,25 @@ pub fn main() {
     check(mut t, backed, "a directory change backs up first; a stamp from the future doesn't block", r)
 
     pause()
-    put("{s}/.env", "{env_file("main").replace("STORE_PRIVATE=0", "STORE_PRIVATE=1")}STORE_LEGACY_SITE_HOST=old.example.invalid\n")
+    let private = "{env_file("main").replace("STORE_PRIVATE=0", "STORE_PRIVATE=1")}STORE_LEGACY_SITE_HOST=old.example.invalid\n"
+    for (bad, says) in [
+        ("STORE_HEARTBEAT_UPSTREAM=127.0.0.1", "STORE_HEARTBEAT_UPSTREAM must be HOST:PORT"), ("STORE_HEARTBEAT_UPSTREAM=127.0.0.1:0", "STORE_HEARTBEAT_UPSTREAM must be HOST:PORT"),
+        ("STORE_HEARTBEAT_UPSTREAM=a b:80", "invalid STORE_HEARTBEAT_UPSTREAM"), ("STORE_ALERT_COMMAND=send", "STORE_ALERT_COMMAND must be a program's absolute path"),
+        ("STORE_ALERT_COMMAND=/bin/send now", "STORE_ALERT_COMMAND must be a program's absolute path"),
+    ] {
+        put("{s}/.env", "{private}{bad}\n")
+        r = op(l.copy(), "health", "200", String(), String("/"))
+        check(mut t, held(r, String(says)), "a bad STORE_HEARTBEAT_UPSTREAM or STORE_ALERT_COMMAND is refused", r)
+    }
+    put("{s}/.env", "{private}STORE_HEARTBEAT_UPSTREAM=127.0.0.1:8290\nSTORE_ALERT_COMMAND={root}/fakebin/send\n")
     put("{s}/directory/config/secrets/staging-auth", String("staging $2a$04$abc\n"))
     r = op(l.copy(), "deploy", "200", String(), String("/"), gate: "308")
     let refused = r.code == 1 and r.text.contains("/plugins answers HTTP 308 without the staging password") and not r.log.contains(" up -d")
-    check(mut t, refused and text_of(caddy.copy()).contains("(plugins|store)"), "a private deploy renders the gate, then stops before the new pages start without it", r)
+    let rendered = text_of(caddy.copy())
+    let gate = rendered.contains("(?i)^/(((en|") and rendered.contains("(plugins|store)|api/v1|auth|_next/data)") and rendered.contains("%(2f|5c)")
+    check(mut t, refused and gate, "a private deploy renders the gate, then stops before the new pages start without it", r)
+    let route = "\troute \{\n\t\thandle /api/heartbeat \{\n\t\t\tlog_skip\n\t\t\treverse_proxy 127.0.0.1:8290 \{\n"
+    check(mut t, rendered.contains(route) and not rendered.contains("@HEARTBEAT"), "STORE_HEARTBEAT_UPSTREAM puts the heartbeat route first on the site", r)
 
     pause()
     r = op(l.copy(), "deploy", "200", String(), String("/"), gate: "401")
@@ -300,6 +330,34 @@ pub fn main() {
     let private_health = r.code == 0 and r.text.contains("Store healthy")
     r = op(l.copy(), "health", "200", String(), String("/"), gate: "200")
     check(mut t, private_health and r.code == 1 and r.text.contains("without the staging password"), "health fails when a private Store is served without the password", r)
+
+    r = alert(l.copy(), "TLS: one\nStore: only 5 MiB free")
+    let told = r.code == 0 and r.log.contains("journalctl --output cat --no-pager _SYSTEMD_INVOCATION_ID=a1b2") and r.log.contains("send\ncalcite.example.invalid: the Store's health check failed (exit-code)\nTLS: one\nStore: only 5 MiB free")
+    let first = text_of("{s}/alerted")
+    check(mut t, told and not first.is_empty(), "a failed health check gives STORE_ALERT_COMMAND what it printed", r)
+    r = alert(l.copy(), "TLS: two\nStore: only 4 MiB free")
+    check(mut t, r.code == 0 and not r.log.contains("send") and text_of("{s}/alerted") == first, "the same problem tells nobody again that day", r)
+    r = alert(l.copy(), "Store: the Next site returned HTTP 502")
+    check(mut t, r.code == 0 and r.log.contains("\nsend\n"), "another problem is told at once", r)
+    let second = text_of("{s}/alerted")
+    let told_at = second[..second.find(" ") ?? 0].copy()
+    put("{s}/alerted", "{second.replace(told_at, "{now() - 86400}")}\n")
+    r = alert(l.copy(), "Store: the Next site returned HTTP 502")
+    check(mut t, r.code == 0 and r.log.contains("\nsend\n"), "one that lasts a day is told again", r)
+    r = op(l.copy(), "health", "200", String(), String("/"), gate: "401")
+    let passed = r.code == 0 and not is_file("{s}/alerted")
+    let busy = match try_lock("{s}/operations.lock", []) { ok(some(found)) => found, ok(none) => panic("lock busy"), err(e) => panic("lock: {e}") }
+    r = alert(l.copy(), "Store: the Next site returned HTTP 502")
+    check(mut t, passed and r.code == 0 and r.log.contains("\nsend\n"), "a pass starts over, and an alert doesn't wait for a stuck operation", r)
+    if let err(e) = busy.release() { panic("{e}") }
+    drop("{s}/alerted")
+    put("{s}/.env", "{private}STORE_BACKUP_MAX_HOURS=ten\nSTORE_ALERT_COMMAND={root}/fakebin/send\n")
+    r = alert(l.copy(), "Store: STORE_BACKUP_MAX_HOURS must be an integer")
+    check(mut t, r.code == 0 and r.log.contains("\nsend\n"), "a mistake in another setting is told too", r)
+    drop("{s}/alerted")
+    put("{s}/.env", "{private}STORE_ALERT_COMMAND={root}/fakebin/missing\n")
+    r = alert(l.copy(), "Store: only 5 MiB free")
+    check(mut t, r.code == 1 and r.text.contains("send the alert") and not is_file("{s}/alerted"), "an alert that can't be sent is tried again", r)
 
     if t.failures != 0 {
         println("{t.failures} failed, {t.passes} passed; kept {root}")

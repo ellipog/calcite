@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { LocaleProvider } from '@/components/locale-provider';
 import { getClientDict } from '@/lib/i18n/client';
 import { profilePhases } from '@/lib/i18n/profile-charts';
+import { poolLabel, runText } from '@/lib/i18n/profile-run';
 import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
 import { analyzeProfile, diffProfiles, makeSampleProfile, parseUploadedFile, tickCause, type CalciteProfile } from '@/lib/profile-types';
 import { Compare, EntitiesPanel, Findings, Overview, SpikesPanel, StepsPanel, SystemPanel } from './panels';
@@ -116,4 +117,38 @@ test('a profile without the CPU readings, or older than the steps, says nothing 
 		);
 		for (const word of [text.throttled, text.short, text.waiting, text.quota, text.ran, text.stolen.replace("'", '&#x27;'), 'Slow ticks']) assert.ok(!html.includes(word), word);
 	}
+});
+
+test('the system panel shows what the server ran with, in every language', () => {
+	for (const locale of LOCALES) {
+		const text = runText(locale);
+		const p = makeSampleProfile();
+		Object.assign(p.server, {
+			build: { mode: 'release', commit: '0123456789abcdef', branch: 'my-branch', changed: true, built_at: 1_766_000_000_000, calx_version: '0.1.0', calx_commit: 'fedcba9876' },
+			cpu_model: 'AMD EPYC 7763',
+			container: true,
+			pools: [{ id: 'generators', threads: 7, per_dimension: true }, { id: 'packets', threads: 6, per_dimension: false }, { id: 'made_later', threads: 5, per_dimension: false }],
+			settings: { 'max-tick-time': 60_000, 'sync-chunk-writes': true, 'region-file-compression': 'lz4' },
+			game_rules: { random_tick_speed: 3 },
+			packs: ['vanilla', 'trade_rebalance'],
+			other_packs: 2,
+		});
+		const html = renderToStaticMarkup(
+			<LocaleProvider locale={locale} dict={getClientDict(locale)}>
+				<SystemPanel profile={p} />
+			</LocaleProvider>,
+		);
+		const packs = `vanilla, trade_rebalance, ${text.otherPacks.replace('{count}', '2')}`;
+		for (const shown of [text.build, `${text.release} · `, text.localChanges.replace('{branch}', 'my-branch'), '0.1.0 (fedcba9)', 'AMD EPYC 7763', `>${text.yes}<`, packs, text.threads, poolLabel(locale, 'generators'), text.perDimension.replace('{count}', '7'), 'made_later', 'max-tick-time', 'lz4', '>true<', text.rules, 'random_tick_speed']) {
+			assert.ok(html.includes(shown), `${locale} ${shown}`);
+		}
+		assert.doesNotMatch(html, /\{\w+\}/);
+	}
+	const older = renderToStaticMarkup(
+		<LocaleProvider locale="en" dict={getClientDict('en')}>
+			<SystemPanel profile={makeSampleProfile()} />
+		</LocaleProvider>,
+	);
+	const text = runText('en');
+	for (const word of [text.build, text.processor, text.container, text.threads, text.settings, text.rules, text.packs]) assert.ok(!older.includes(`>${word}<`), word);
 });
