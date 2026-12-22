@@ -66,7 +66,7 @@ The server refuses a reload, and the old version runs on, where:
 - crashes have put the plugin in quarantine, or a native plugin has been reloaded 32 times in this run;
 - the new version fails the checks a start makes: its API or protocol version, its trust, or its build;
 - the plugin generates terrain, changes network hooks, removes or replaces custom registry entries, or adds entries while the default registry policy is in use;
-- the new version is granted other capabilities or is trusted differently, or ships other data or resource packs;
+- the new version is granted other capabilities or is trusted differently, names another data folder, or ships other data or resource packs;
 - a plugin that depends on it needs a version the new one isn't, and isn't reloaded after it with a new version that takes it, or the new one needs a plugin that isn't running at the version it asks for;
 - the new version breaks a plugin that calls one of its services, and that plugin isn't reloaded after it;
 - the new version drops a field of an event the plugin defines, or changes a field's type or whether it's mutable;

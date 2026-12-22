@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Por defecto (`require-trusted-plugins=false`), cualquier capacidad conocida indicada en `plugin.toml` se concede salvo que aparezca en `deny` en `plugins/capabilities.toml`. Cuando un plugin recibe automáticamente capacidades elevadas (fuera de las 9 básicas y sin concesión explícita), Calcite las registra al arrancar.
 
-Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 28 capacidades se conceden solo con pedirlas, y las otras 19 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
+Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 29 capacidades se conceden solo con pedirlas, y las otras 20 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
 
 ```toml
 [plugins.notes]
@@ -61,7 +61,7 @@ En un traductor de protocolos, `frame-budget-ms` limita cada trama entrante o sa
 
 ### Qué mide un presupuesto {#what-a-budget-measures}
 
-Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamada, incluidas las funciones del host a las que llama. El tiempo que el hilo pasa esperando para ejecutarse, como cuando la máquina está sobrecargada o usando swap, no cuenta. Una llamada que tarda más del cuádruple de su presupuesto en tiempo real, y al menos 50 ms, supera su presupuesto sea cual sea su tiempo de CPU, así que una que duerme o espera un bloqueo o E/S tampoco puede retener el tick. Una trama de un traductor tiene al menos 1 segundo de tiempo real, porque cada una que supera su presupuesto desconecta a un jugador.
+Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamada, incluidas las funciones del host a las que llama. El tiempo que el hilo pasa esperando para ejecutarse, como cuando la máquina está sobrecargada o usando swap, no cuenta. Una llamada que tarda más del cuádruple de su presupuesto en tiempo real, y al menos 50 ms, supera su presupuesto sea cual sea su tiempo de CPU, así que una que duerme o espera un bloqueo o E/S tampoco puede retener el tick. Una trama de un traductor tiene al menos 1 segundo de tiempo real, porque cada una que supera su presupuesto desconecta a un jugador. El tiempo de las llamadas de la [carpeta de datos](data-and-config.md#the-data-folder) no cuenta para ninguno de los dos límites.
 
 ### Cómo se detiene una llamada {#how-a-call-is-stopped}
 

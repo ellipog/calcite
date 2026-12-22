@@ -66,7 +66,7 @@ El servidor se niega a recargar, y la versión antigua sigue funcionando, cuando
 - los fallos del servidor han puesto el plugin en cuarentena, o un plugin nativo ya se ha recargado 32 veces en esta ejecución;
 - la nueva versión no pasa las comprobaciones de un arranque: su versión de API o de protocolo, su confianza o su compilación;
 - el plugin genera terreno, cambia hooks de red, elimina o sustituye entradas de registros personalizados, o añade entradas con la política predeterminada;
-- a la nueva versión se le conceden otras capacidades o no tiene la misma confianza, o trae otros paquetes de datos o de recursos;
+- a la nueva versión se le conceden otras capacidades o no tiene la misma confianza, indica otra carpeta de datos, o trae otros paquetes de datos o de recursos;
 - un plugin que depende de él necesita una versión que la nueva no es, y no se recarga después con una nueva versión que la acepte, o la nueva necesita un plugin que no está en marcha en la versión que pide;
 - la nueva versión rompe a un plugin que llama a uno de sus servicios, y ese plugin no se recarga después;
 - la nueva versión quita un campo de un evento que define el plugin, o cambia el tipo de un campo o si es modificable;
