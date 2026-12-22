@@ -7,7 +7,9 @@ import std.json
 import std.json.{Json}
 import std.path
 import std.process.{Child, Command, Stdio}
-import std.time.{Instant}
+import std.time.{Instant, Timestamp}
+import bench.kit.{mean_f64, percentile_f64}
+import bench.split_realistic_stats.{Change, Profile, TICK_TIMES, Tick, Turn, against, change_of, read_profile, ticks_in, turn_means, window_pairs}
 
 const BOTS: usize = 100
 const VIEW: usize = 10
@@ -16,16 +18,53 @@ const PORT: usize = 25687
 const SEED: i64 = 84756
 const WARMUP: f64 = 20.0
 const SAMPLE_TICKS: i64 = 200
+// How long a server runs before the next one's turn, in seconds. With six servers each is then held
+// for some 11 s at a time: past 15 s, a player whose keep-alive answer is still on its way when the
+// hold begins would be kicked for it.
+const TURN_SECONDS: f64 = 2.0
+const MOST_SERVERS: usize = 6
+// How long the servers go on together once every bot has its view, for the chunks still on their way.
+const SETTLE_SECONDS: f64 = 10.0
+// The turns each server warms up for once its threads are pinned, with all of its bots in. They
+// aren't timed.
+const WARMUP_TURNS: usize = 10
 // How far each bot walks from where it stands, the swarm's `--roam`.
 const ROAM: i64 = 16
 // How long a server may take to stop, saving its world and writing out a recording's packet stream.
 const STOP_SECONDS: f64 = 600.0
-const MODES: [(str, usize); 6] = [("whole", 4), ("split-1", 1), ("split-2", 2), ("split-4", 4), ("split-8-shared", 8), ("split-16", 16)]
+// Each mode's name and workers, and whether its server and bots share the CPUs.
+const MODES: [(str, usize, bool); 7] = [("whole", 4, false), ("split-1", 1, false), ("split-2", 2, false), ("split-4", 4, false), ("split-8-shared", 8, true), ("split-8", 8, false), ("split-16", 16, false)]
 
-fn cpu_list(pool: usize, server: bool) -> String {
-    if pool == 8 { return variable("CALCITE_REALISTIC_SHARED_CPUS") ?? String("0-7") }
+fn mode_at(wanted: String) -> usize {
+    for (i, mode) in MODES.enumerate() {
+        if wanted == mode.0 { return i }
+    }
+    panic("unknown timing mode: {wanted}")
+}
+
+// The modes `run` times: `CALCITE_REALISTIC_MODES`, with commas between, or WHOLE and split 1, 2, 4
+// and 8, split 8 on shared CPUs.
+fn timed_modes() -> List<usize> {
+    let names = variable("CALCITE_REALISTIC_MODES") ?? String("whole,split-1,split-2,split-4,split-8-shared")
+    var modes = List<usize>()
+    for name in names.split(",") {
+        let at = mode_at(name.copy())
+        assert(not modes.contains(at), "{name} is in CALCITE_REALISTIC_MODES twice")
+        modes.push(at)
+    }
+    return modes
+}
+
+fn cpu_list(shared: bool, server: bool) -> String {
+    if shared { return variable("CALCITE_REALISTIC_SHARED_CPUS") ?? String("0-7") }
     return if server { variable("CALCITE_REALISTIC_SERVER_CPUS") ?? String("0-3") }
     else { variable("CALCITE_REALISTIC_BOT_CPUS") ?? String("4-7") }
+}
+
+// The CPUs for the server's threads that aren't the tick thread or a region worker, when those get
+// one each (`pin_threads`).
+fn other_cpus(shared: bool) -> String? {
+    return if shared { none } else { variable("CALCITE_REALISTIC_OTHER_CPUS") }
 }
 
 // The view and simulation distance, `CALCITE_REALISTIC_VIEW` or 10. A smaller one puts more of each
@@ -40,6 +79,21 @@ fn bot_count() -> usize {
     let count = if let value = variable("CALCITE_REALISTIC_BOTS") { usize.parse(value)! } else { BOTS }
     assert(count >= 8 and count <= BOTS, "CALCITE_REALISTIC_BOTS must be between 8 and {BOTS}")
     return count
+}
+
+// How many ticks a leg is sampled for: `CALCITE_REALISTIC_TICKS`, or `usual`.
+fn sample_ticks(usual: i64) -> i64 {
+    let ticks = if let value = variable("CALCITE_REALISTIC_TICKS") { i64.parse(value)! } else { usual }
+    // The profiler keeps 6,000 ticks.
+    assert(ticks >= SAMPLE_TICKS and ticks <= 5000, "CALCITE_REALISTIC_TICKS must be between {SAMPLE_TICKS} and 5000")
+    return ticks
+}
+
+// How many turns each server is timed for in a round: `CALCITE_REALISTIC_TURNS`, or 20.
+fn timed_turns() -> usize {
+    let turns = if let value = variable("CALCITE_REALISTIC_TURNS") { usize.parse(value)! } else { 20 }
+    assert(turns >= 6 and turns <= 100, "CALCITE_REALISTIC_TURNS must be between 6 and 100")
+    return turns
 }
 
 fn center(owner: usize) -> usize {
@@ -157,7 +211,7 @@ fn read_to_end(server: Child, file: String, seconds: f64) -> bool {
     return false
 }
 
-fn stop(server: own Child, file: String, split: bool) {
+fn stop(server: mut Child, file: String, split: bool) {
     send(server, "stop")
     if split {
         // The server writes the packet stream out before this line too.
@@ -170,17 +224,21 @@ fn stop(server: own Child, file: String, split: bool) {
     assert(server.wait().status.success(), "{file}: server failed")
 }
 
-fn properties(dir: String, recording: bool, fixture: bool = false, flat: bool = false) {
+fn properties(dir: String, recording: bool, fixture: bool = false, flat: bool = false, port: usize = PORT) {
     write_text("{dir}/eula.txt", "eula=true\n")!
     let seed = if fixture { "level-random-seed={SEED}\n" } else { String() }
     let level_type = if flat { "flat" } else { "normal" }
-    write_text("{dir}/calcite.properties", "heartbeat=false\nhot-restart=false\nauto-update=off\nconsole-dashboard=off\nprofile-upload=false\nchunk-workers=3\nrecord-inputs={recording}\n{seed}")!
-    write_text("{dir}/server.properties", "server-ip=127.0.0.1\nserver-port={PORT}\nonline-mode=false\nspawn-protection=0\nlevel-type=minecraft:{level_type}\nlevel-seed={SEED}\nview-distance={view()}\nsimulation-distance={view()}\nmax-players={BOTS}\ndifficulty=normal\npause-when-empty-seconds=-1\nmax-tick-time=-1\n")!
+    // Without the crash guard, the process started is the one that ticks (D1781). With it, killing
+    // that one would leave the server running, and every packet would pass through it.
+    write_text("{dir}/calcite.properties", "heartbeat=false\nhot-restart=false\ncrash-guard=false\nauto-update=off\nconsole-dashboard=off\nprofile-upload=false\nchunk-workers=3\nrecord-inputs={recording}\n{seed}")!
+    write_text("{dir}/server.properties", "server-ip=127.0.0.1\nserver-port={port}\nonline-mode=false\nspawn-protection=0\nlevel-type=minecraft:{level_type}\nlevel-seed={SEED}\nview-distance={view()}\nsimulation-distance={view()}\nmax-players={BOTS}\ndifficulty=normal\npause-when-empty-seconds=-1\nmax-tick-time=-1\n")!
 }
 
-fn start(binary: String, dir: String, pool: usize, split: bool, recording: bool) -> Child {
-    var cmd = Command.new("/usr/bin/taskset").args(["-c", cpu_list(pool, true), binary.copy(), "--nogui"]).env("CALCITE_BENCH_POOL", "{pool}")
-    if split { cmd = cmd.args(["--live-region-actors"]) }
+fn start(binary: String, dir: String, mode: usize, recording: bool) -> Child {
+    let (name, pool, shared) = MODES[mode]
+    let cpus = if let others = other_cpus(shared) { "{cpu_list(shared, true)},{others}" } else { cpu_list(shared, true) }
+    var cmd = Command.new("/usr/bin/taskset").args(["-c", cpus, binary.copy(), "--nogui", "--tick-times", String(TICK_TIMES)]).env("CALCITE_BENCH_POOL", "{pool}")
+    if name != "whole" { cmd = cmd.args(["--live-region-actors"]) }
     if recording { cmd = cmd.env("CALCITE_LOCKSTEP_PACKETS", "recorded.packets").env("CALCITE_LOCKSTEP_POOL", "{pool}") }
     return cmd.dir(dir).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).ends_with_this().spawn()!
 }
@@ -190,7 +248,7 @@ fn prepare(dir: String, binary: String, radius: usize, flat: bool) {
     make_dir_all(dir.copy())!
     properties(dir.copy(), false, fixture: true, flat: flat)
     let file = "{dir}/console.txt"
-    let server = start(binary, dir, 4, false, false)
+    var server = start(binary, dir, mode_at(String("whole")), false)
     _ = log_until(server, file.copy(), "Done (")
     let width = radius / 8usize
     let chunks = width * width
@@ -224,15 +282,7 @@ fn prepare(dir: String, binary: String, radius: usize, flat: bool) {
     if flat {
         command(server, file.copy(), "gamerule random_tick_speed {FLAT_TICK_SPEED}", "random_tick_speed")
     }
-    stop(server, file, false)
-}
-
-fn metric(line: String, name: str) -> f64 {
-    let words = line.split_whitespace()
-    for (i, word) in words.enumerate() {
-        if word == name { return f64.parse(words[i + 1])! }
-    }
-    panic("missing {name}: {line}")
+    stop(mut server, file, false)
 }
 
 fn game_tick(server: Child, file: String) -> i64 {
@@ -243,17 +293,107 @@ fn game_tick(server: Child, file: String) -> i64 {
     return i64.parse(line[offset..].split_whitespace()[0])!
 }
 
-fn sample(server: Child, file: String) {
-    let first = game_tick(server, file.copy())
-    let started = unsafe { Instant.now() }
-    loop {
-        pause(server, file.copy(), 4.0)
-        let current = game_tick(server, file.copy())
-        if current - first >= SAMPLE_TICKS {
-            append_text(file, "sample: {current - first} ticks since warmup\n")!
-            return
+// How much the rest of the machine got in a leg's way while it was sampled.
+struct Noise {
+    // The 1-minute load average at the end.
+    load: f64
+    // The share of the time the server's tick thread was ready to run and had no CPU.
+    waited: f64
+    // The mean clock speed of the server's CPUs, in GHz.
+    ghz: f64
+}
+
+struct Leg {
+    // The server's answer to `/mspt`, for its last 200 ticks.
+    mspt: String
+    profile: Profile?
+    noise: Noise
+}
+
+// How long a server's first thread, which ticks it, has waited for a CPU, in seconds.
+fn tick_thread_wait(server: Child) -> f64 {
+    let pid = server.id()
+    let line = read_text("/proc/{pid}/task/{pid}/schedstat")!!
+    return f64.parse(line.split_whitespace()[1])! / 1000000000.0
+}
+
+// Gives the tick thread and each region worker one of `cpus`, in their order, and the server's other
+// threads `others`. Without this, a thread that wakes when no CPU is idle often goes to the one the
+// tick thread runs on, and the two take turns however much weight the server has.
+fn pin_threads(server: Child, cpus: List<usize>, others: String) {
+    let (_, astray) = pins(server, cpus, others)
+    for (tid, wanted) in astray { _ = Command.new("/usr/bin/taskset").args(["-p", "-c", wanted.copy(), tid.copy()]).output()! }
+}
+
+// How many region workers the server runs besides its tick thread, and each of its threads that isn't
+// on the CPUs `pin_threads` gives it, with those.
+fn pins(server: Child, cpus: List<usize>, others: String) -> (usize, List<(String, String)>) {
+    let ticking = "{server.id()}"
+    var workers = 0usize
+    var astray = List<(String, String)>()
+    for dir in glob("/proc/{ticking}/task/*")! {
+        let tid = path.file_name(dir)!
+        // A thread can end while this looks at it.
+        let status = (match read_text("{dir}/status") { ok(text) => text, err(_) => none }) else continue
+        var name = String()
+        var allowed = String()
+        for line in status.lines() {
+            if line.starts_with("Name:") { name = line[5..].trim() }
+            if line.starts_with("Cpus_allowed_list:") { allowed = line[18..].trim() }
         }
-        assert(unsafe { Instant.now() }.secs_since(started) < 180.0, "could not collect {SAMPLE_TICKS} ticks")
+        let worker = name.starts_with("worker ")
+        if worker { workers += 1 }
+        let wanted = if tid == ticking { "{cpus[0]}" } else if worker { "{cpus[usize.parse(name[7..])!]}" } else { others.copy() }
+        if cpus_in(allowed) != cpus_in(wanted.copy()) { astray.push((tid, wanted)) }
+    }
+    return (workers, astray)
+}
+
+// The CPUs a `taskset -c` list names.
+fn cpus_in(list: String) -> List<usize> {
+    var cpus = List<usize>()
+    for part in list.split(",") {
+        if let (first, last) = part.split_once("-") {
+            for cpu in usize.parse(first)!..=usize.parse(last)! { cpus.push(cpu) }
+        } else {
+            cpus.push(usize.parse(part)!)
+        }
+    }
+    return cpus
+}
+
+// The mean clock speed of `cpus` now, in GHz, or 0 where the system doesn't say.
+fn clock_speed(cpus: List<usize>) -> f64 {
+    var sum = 0.0
+    for cpu in cpus {
+        let at = "/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq"
+        if not exists(at.copy()) { return 0.0 }
+        sum += f64.parse(read_text(at)!!.trim())! / 1000000.0
+    }
+    return sum / f64.nearest(cpus.len())
+}
+
+fn sample(server: Child, file: String, shared: bool, ticks: i64) -> Noise {
+    let cpus = cpus_in(cpu_list(shared, true))
+    let first = game_tick(server, file.copy())
+    let waited = tick_thread_wait(server)
+    let started = unsafe { Instant.now() }
+    var speeds = List<f64>()
+    loop {
+        for _ in 0..8 {
+            pause(server, file.copy(), 0.5)
+            speeds.push(clock_speed(cpus))
+            // A thread starts on the CPUs of the one that started it.
+            if let others = other_cpus(shared) { pin_threads(server, cpus, others) }
+        }
+        let current = game_tick(server, file.copy())
+        let took = unsafe { Instant.now() }.secs_since(started)
+        if current - first >= ticks {
+            append_text(file, "sample: {current - first} ticks since warmup\n")!
+            let load = f64.parse(read_text("/proc/loadavg")!!.split_whitespace()[0])!
+            return Noise { load: load, waited: (tick_thread_wait(server) - waited) / took, ghz: mean_f64(speeds) }
+        }
+        assert(took < 180.0 + f64.nearest(ticks) * 0.5, "could not collect {ticks} ticks")
     }
 }
 
@@ -266,16 +406,12 @@ fn validate_swarm(report: String, count: usize) {
 
 // Sends each bot to its place as soon as it joins, since the swarm walks from the first tick and
 // doesn't fall: one left at the spawn while the rest join can walk off a ledge and be kicked for
-// flying. Returns once every bot has been teleported.
-fn place_bots(server: Child, file: String, count: usize) {
+// flying. `teleported` counts those that are there. Returns once all are, or after `seconds`, and says
+// whether all are.
+fn place_bots(server: Child, file: String, count: usize, teleported: mut usize, seconds: f64) -> bool {
     let began = unsafe { Instant.now() }
-    var joined = 0usize
-    var teleported = 0usize
     while teleported < count {
-        if unsafe { Instant.now() }.secs_since(began) >= 300.0 {
-            server.kill()
-            panic("{file}: {joined} bots joined, {teleported} teleported")
-        }
+        if unsafe { Instant.now() }.secs_since(began) >= seconds { return false }
         if let line = server.read_line(250) {
             append_text(file.copy(), "{line}\n")!
             if let at = line.find(" logged in with entity id") {
@@ -284,7 +420,6 @@ fn place_bots(server: Child, file: String, count: usize) {
                 let name = word[..word.find("[")!].copy()
                 let (x, y, z) = place(usize.parse(name[3..])!, count)
                 send(server, "tp {name} {x}.5 {y} {z}.5")
-                joined += 1
             } else if line.contains("Teleported bot") {
                 teleported += 1
             }
@@ -292,25 +427,71 @@ fn place_bots(server: Child, file: String, count: usize) {
             assert(server.try_wait() == none, "{file}: server ended early")
         }
     }
+    return true
 }
 
-fn leg(dir: String, fixture: String, binary: String, swarm: String, pool: usize, split: bool, profile: bool, record: bool) -> String {
+// Fills a leg's folder: its own copy of the fixture, and the server's settings.
+fn set_up(dir: String, fixture: String, port: usize, record: bool) {
     make_dir_all(dir.copy())!
     copy_dir_all("{fixture}/world", "{dir}/world")!
     if exists("{fixture}/cache") { copy_dir_all("{fixture}/cache", "{dir}/cache")! }
-    properties(dir.copy(), record)
+    properties(dir, record, port: port)
+}
+
+// Pins what runs of the server so far, when `CALCITE_REALISTIC_OTHER_CPUS` is set.
+fn pin_server(server: Child, mode: usize) {
+    let (name, pool, shared) = MODES[mode]
+    if let others = other_cpus(shared) {
+        let cpus = cpus_in(cpu_list(shared, true))
+        assert(cpus.len() >= pool, "{name} needs {pool} server CPUs to give each worker one")
+        pin_threads(server, cpus, others)
+    }
+}
+
+// Pins the threads a held server has started since it was last pinned, and panics unless each of its
+// threads is then where it belongs. A held server starts no more of them.
+fn check_pins(server: Child, mode: usize) {
+    let (name, pool, shared) = MODES[mode]
+    pin_server(server, mode)
+    if let others = other_cpus(shared) {
+        let (workers, astray) = pins(server, cpus_in(cpu_list(shared, true)), others)
+        assert(astray.is_empty(), "{name}: these threads aren't on their CPUs: {astray}")
+        assert(workers == pool - 1, "{name}: {workers} region workers are pinned, not {pool - 1}")
+    }
+}
+
+fn start_bots(dir: String, swarm: String, mode: usize, port: usize, seconds: usize) -> Child {
+    return Command.new("/usr/bin/taskset").args(["-c", cpu_list(MODES[mode].2, false), swarm.copy(), "{port}", "{bot_count()}", "40", "{seconds}", "{view()}", "--walk-at-once", "--roam={ROAM}", "--use-item", "--held", "--stop-file={dir}/swarm.stop"]).dir(dir.copy()).stdout(Stdio.File("{dir}/swarm.txt")).stderr(Stdio.Stdout).ends_with_this().spawn()!
+}
+
+// Ends a leg's bots, and checks that every one joined and none was kicked.
+fn stop_bots(dir: String, bots: mut Child) {
+    write_text("{dir}/swarm.stop", "")!
+    assert(bots.wait().status.success(), "{dir}/swarm.txt: swarm failed")
+    validate_swarm(read_text("{dir}/swarm.txt")!!, bot_count())
+}
+
+fn remove_worlds(dir: String) {
+    for copied in ["world", "cache"] {
+        if exists("{dir}/{copied}") { remove_dir_all("{dir}/{copied}")! }
+    }
+}
+
+fn leg(dir: String, fixture: String, binary: String, swarm: String, mode: usize, ticks: i64, profile: bool, record: bool) -> Leg {
+    let (name, _, shared) = MODES[mode]
+    set_up(dir.copy(), fixture, PORT, record)
     let file = "{dir}/console.txt"
-    let server = start(binary, dir.copy(), pool, split, record)
+    var server = start(binary, dir.copy(), mode, record)
     _ = log_until(server, file.copy(), "Done (")
-    let swarm_log = "{dir}/swarm.txt"
-    let count = bot_count()
-    var bots = Command.new("/usr/bin/taskset").args(["-c", cpu_list(pool, false), swarm.copy(), "{PORT}", "{count}", "40", "600", "{view()}", "--walk-at-once", "--roam={ROAM}", "--use-item", "--stop-file={dir}/swarm.stop"]).dir(dir.copy()).stdout(Stdio.File(swarm_log.copy())).stderr(Stdio.Stdout).ends_with_this().spawn()!
-    place_bots(server, file.copy(), count)
+    var bots = start_bots(dir.copy(), swarm, mode, PORT, 600)
+    var teleported = 0usize
+    assert(place_bots(server, file.copy(), bot_count(), mut teleported, 300.0), "{file}: only {teleported} bots are at their place")
+    pin_server(server, mode)
     pause(server, file.copy(), WARMUP)
     if profile {
         command(server, file.copy(), "profile start --local", "Profiler started")
     }
-    sample(server, file.copy())
+    let noise = sample(server, file.copy(), shared, ticks)
     let mspt = if record { String() } else {
         send(server, "mspt")
         log_until(server, file.copy(), "10s avg ")
@@ -318,86 +499,328 @@ fn leg(dir: String, fixture: String, binary: String, swarm: String, pool: usize,
     if profile {
         command(server, file.copy(), "profile stop --local", ".calcite-profile.json")
     }
-    write_text("{dir}/swarm.stop", "")!
-    assert(bots.wait().status.success(), "{swarm_log}: swarm failed")
-    validate_swarm(read_text(swarm_log)!!, count)
-    stop(server, file, split)
-    return mspt
+    stop_bots(dir.copy(), mut bots)
+    stop(mut server, file, name != "whole")
+    if not record { remove_worlds(dir.copy()) }
+    let read = if profile { some(read_profile(dir)) } else { none }
+    return Leg { mspt: mspt, profile: read, noise: noise }
 }
 
-fn timing(out: String, fixture: String, binary: String, swarm: String, rounds: usize) {
-    assert(rounds >= 5, "at least five rounds are required")
+// Starts the files `write_leg` adds each leg to, and `scenario.json`, which says what every leg ran.
+// `keys` is what tells one leg from another, and `length` how long each was sampled for, by its name.
+fn start_tables(out: String, keys: str, length: (str, i64)) {
     make_dir_all(out.copy())!
-    let csv = "{out}/timings.csv"
-    write_text(csv.copy(), "round,mode,mean,p50,p95,p99\n")!
-    let mode_count = if variable("CALCITE_REALISTIC_SPLIT_16") == some(String("1")) { MODES.len() } else { MODES.len() - 1 }
-    for round in 0..rounds {
-        for i in 0..mode_count {
-            let (mode, pool) = MODES[(round + i) % mode_count]
-            let dir = "{out}/round-{round + 1}-{mode}"
-            println("round={round + 1} mode={mode}")
-            flush()
-            let line = leg(dir, fixture, binary, swarm, pool, mode != "whole", false, false)
-            let row = "{round + 1},{mode},{metric(line, "avg")},{metric(line, "p50")},{metric(line, "p95")},{metric(line, "p99")}"
-            println(row)
-            append_text(csv.copy(), "{row}\n")!
+    var scenario = LinkedMap<String, Json>()
+    scenario.insert(String("bots"), Json.Int(i64.wrap(bot_count())))
+    scenario.insert(String("hub_spacing"), if let spacing = hub_spacing() { Json.Int(i64.wrap(spacing)) } else { Json.Null })
+    scenario.insert(String("view"), Json.Int(i64.wrap(view())))
+    scenario.insert(String(length.0), Json.Int(length.1))
+    scenario.insert(String("server_cpus"), Json.Str(cpu_list(false, true)))
+    scenario.insert(String("other_cpus"), if let others = other_cpus(false) { Json.Str(others) } else { Json.Null })
+    scenario.insert(String("bot_cpus"), Json.Str(cpu_list(false, false)))
+    write_text("{out}/scenario.json", "{json.pretty(Json.Object(scenario), 2)}\n")!
+    write_text("{out}/timings.csv", "{keys},mean,p50,p95,p99\n")!
+    write_text("{out}/phases.csv", "{keys},phase,ms\n")!
+    write_text("{out}/noise.csv", "{keys},load,waited,ghz\n")!
+}
+
+// Adds a leg's tick times to `timings.csv`, its phases to `phases.csv` and how busy the machine was
+// to `noise.csv`. Gives the mean, p50, p95 and p99. The parts of chunk ticking are named `chunks/…`,
+// and are in `chunks` as well.
+fn write_leg(out: String, key: String, profile: Profile, noise: Noise) {
+    let times = profile.ticks.map(|t| t.ms)
+    let row = "{key},{mean_f64(times):.3},{percentile_f64(times, 0.5):.3},{percentile_f64(times, 0.95):.3},{percentile_f64(times, 0.99):.3}"
+    append_text("{out}/timings.csv", "{row}\n")!
+    for (phase, ms) in phase_means(profile) {
+        append_text("{out}/phases.csv", "{key},{phase},{ms:.4}\n")!
+    }
+    append_text("{out}/noise.csv", "{key},{noise.load},{noise.waited:.4},{noise.ghz:.3}\n")!
+    println("{row} | {times.len()} ticks, load {noise.load}, tick thread waited {noise.waited * 100.0:.2}%, {noise.ghz:.2} GHz")
+    flush()
+}
+
+fn phase_means(profile: Profile) -> List<(String, f64)> {
+    var rows = List<(String, f64)>()
+    for (i, phase) in profile.phases.enumerate() {
+        rows.push((phase.copy(), mean_f64(profile.ticks.map(|t| t.phases[i]))))
+    }
+    for (part, ms) in profile.parts { rows.push(("chunks/{part}", ms)) }
+    return rows
+}
+
+// One of the servers a comparison times.
+struct Entry {
+    name: String
+    binary: String
+    mode: usize
+}
+
+// A server of a round with its bots. It runs only in its own turns: the rest of the time both are
+// stopped where they are, so each server has the same CPUs to itself, and what else the machine does
+// falls on all of them alike.
+struct Sharer {
+    dir: String
+    mode: usize
+    server: Child
+    // None yet while the servers start, then one swarm.
+    bots: List<Child>
+    turns: List<Turn>
+    // Over its timed turns: the clock speeds seen, and how long it ran and its tick thread waited.
+    speeds: List<f64>
+    ran: f64
+    waited: f64
+}
+
+impl Sharer {
+    fn console(self) -> String {
+        return "{self.dir}/console.txt"
+    }
+
+    fn signal(self, name: str) {
+        var given: List<String> = ["-{name}", "{self.server.id()}"]
+        for bots in self.bots { given.push("{bots.id()}") }
+        assert(Command.new("/usr/bin/kill").args(given).status()!.success(), "{self.dir}: could not send {name}")
+    }
+
+    fn turn(mut self, seconds: f64, timed: bool) {
+        let shared = MODES[self.mode].2
+        let cpus = cpus_in(cpu_list(shared, true))
+        let waited = tick_thread_wait(self.server)
+        self.signal("CONT")
+        let from = unsafe { Timestamp.now() }.unix_ms
+        let began = unsafe { Instant.now() }
+        var ran = 0.0
+        while ran < seconds {
+            pause(self.server, self.console(), (seconds - ran).min(0.5))
+            if timed { self.speeds.push(clock_speed(cpus)) }
+            // A thread starts on the CPUs of the one that started it.
+            if let others = other_cpus(shared) { pin_threads(self.server, cpus, others) }
+            ran = unsafe { Instant.now() }.secs_since(began)
         }
+        let to = unsafe { Timestamp.now() }.unix_ms
+        self.signal("STOP")
+        if timed {
+            self.turns.push(Turn { from: from, to: to })
+            self.ran += ran
+            self.waited += tick_thread_wait(self.server) - waited
+        }
+    }
+
+    // Runs a command between turns.
+    fn told(self, text: str, reply: str) {
+        self.signal("CONT")
+        command(self.server, self.console(), String(text), reply)
+        self.signal("STOP")
     }
 }
 
-fn median(samples: own List<f64>) -> f64 {
-    var values = samples
-    values.sort_by(|a, b| a.total_cmp(b))
-    let n = values.len()
-    return (values[(n - 1) / 2] + values[n / 2]) / 2.0
+// Starts every server's bots, and holds the servers again once all have their view. They run side by
+// side until then: a bot with chunks waiting to be read can take longer to answer a keep-alive than a
+// server that's held most of the time gives it. Their threads are only pinned after, since the tick
+// threads would all share one CPU.
+fn join_bots(sharers: mut List<Sharer>, swarm: String, seconds: usize) {
+    for i in 0..sharers.len() {
+        sharers[i].signal("CONT")
+        sharers[i].bots.push(start_bots(sharers[i].dir.copy(), swarm, sharers[i].mode, PORT + i, seconds))
+    }
+    let began = unsafe { Instant.now() }
+    var teleported: List<usize> = [0; sharers.len()]
+    var settled: Instant? = none
+    loop {
+        var ready = 0usize
+        for i in 0..sharers.len() {
+            let console = sharers[i].console()
+            if not place_bots(sharers[i].server, console.copy(), bot_count(), mut teleported[i], 0.05) { continue }
+            pause(sharers[i].server, console, 0.05)
+            if read_text("{sharers[i].dir}/swarm.txt")!!.contains("every bot has its view") { ready += 1 }
+        }
+        if ready == sharers.len() {
+            if let since = settled {
+                if unsafe { Instant.now() }.secs_since(since) >= SETTLE_SECONDS { break }
+            } else {
+                settled = some(unsafe { Instant.now() })
+            }
+        }
+        assert(unsafe { Instant.now() }.secs_since(began) < 600.0, "only {ready} servers have all of their bots after 10 minutes, with {teleported} at their place")
+    }
+    for sharer in sharers {
+        sharer.signal("STOP")
+        pin_server(sharer.server, sharer.mode)
+    }
 }
 
-// Two servers in one mode, in blocks of four legs: base, head, head, base. Each block's delta is
-// the head legs' average less the base legs'. A leg's world copy is removed once it has run.
-fn ab(out: String, fixture: String, base: String, head: String, swarm: String, blocks: usize, mode: String) {
-    assert(blocks >= 3, "at least three blocks are required")
-    var pool = 0usize
-    for (name, width) in MODES {
-        if mode == name { pool = width }
+// What a round's turns took: by server, then the whole tick and each phase, then turn, in ms per tick.
+struct Round {
+    // The place of each server in the order they took their turns.
+    places: List<usize>
+    means: List<List<List<f64?>>>
+}
+
+// Starts every server, each a place later than the round before, and has them take turns.
+fn take_turns(out: String, fixture: String, swarm: String, entries: List<Entry>, number: usize, labels: mut List<String>) -> Round {
+    let n = entries.len()
+    let timed = timed_turns()
+    var dirs = List<String>()
+    for i in 0..n {
+        dirs.push("{out}/round-{number}-{entries[(number - 1 + i) % n].name}")
+        set_up(dirs[i].copy(), fixture, PORT + i, false)
     }
-    assert(pool > 0, "unknown timing mode: {mode}")
-    make_dir_all(out.copy())!
-    let csv = "{out}/timings.csv"
-    write_text(csv.copy(), "block,leg,binary,mode,mean,p50,p95,p99\n")!
-    // Per binary, then per block: the legs' mean, p50 and p95.
-    var legs: List<List<List<f64>>> = [[[], [], []], [[], [], []]]
-    var deltas: List<List<f64>> = [[], [], []]
-    for block in 0..blocks {
-        var sums = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
-        for (index, is_head) in [false, true, true, false].enumerate() {
-            let name = if is_head { "head" } else { "base" }
-            let dir = "{out}/block-{block + 1}-{index + 1}-{name}"
-            println("block={block + 1} leg={index + 1} binary={name} mode={mode}")
-            flush()
-            let line = leg(dir.copy(), fixture, if is_head { head.copy() } else { base.copy() }, swarm, pool, mode != "whole", false, false)
-            let values = [metric(line.copy(), "avg"), metric(line.copy(), "p50"), metric(line.copy(), "p95")]
-            let row = "{block + 1},{index + 1},{name},{mode},{values[0]},{values[1]},{values[2]},{metric(line, "p99")}"
-            println(row)
-            append_text(csv.copy(), "{row}\n")!
-            let side = if is_head { 1usize } else { 0usize }
-            for k in 0usize..3 {
-                sums[side][k] += values[k]
-                legs[side][k].push(values[k])
-            }
-            for copied in ["world", "cache"] {
-                if exists("{dir}/{copied}") { remove_dir_all("{dir}/{copied}")! }
-            }
+    var sharers = List<Sharer>()
+    for i in 0..n {
+        let entry = entries[(number - 1 + i) % n].copy()
+        let dir = dirs[i].copy()
+        let server = start(entry.binary.copy(), dir.copy(), entry.mode, false)
+        _ = log_until(server, "{dir}/console.txt", "Done (")
+        let sharer = Sharer { dir: dir, mode: entry.mode, server: server, bots: [], turns: [], speeds: [], ran: 0.0, waited: 0.0 }
+        sharer.signal("STOP")
+        sharers.push(sharer)
+    }
+    // What a swarm may run for, its holds and all.
+    let seconds = (WARMUP_TURNS + timed) * n * 5 + 600 * n
+    join_bots(mut sharers, swarm, seconds)
+    for _ in 0..WARMUP_TURNS {
+        for i in 0..n { sharers[i].turn(TURN_SECONDS, false) }
+    }
+    for sharer in sharers {
+        sharer.told("profile start --local", "Profiler started")
+        check_pins(sharer.server, sharer.mode)
+    }
+    for _ in 0..timed {
+        for i in 0..n { sharers[i].turn(TURN_SECONDS, true) }
+    }
+    let load = f64.parse(read_text("/proc/loadavg")!!.split_whitespace()[0])!
+    for sharer in sharers { sharer.told("profile stop --local", ".calcite-profile.json") }
+    // No server is held while another stops, which can take longer than a player may be silent for.
+    for sharer in sharers { sharer.signal("CONT") }
+    for i in 0..n { stop_bots(dirs[i].copy(), mut sharers[i].bots[0]) }
+    for i in 0..n {
+        stop(mut sharers[i].server, "{dirs[i]}/console.txt", MODES[sharers[i].mode].0 != "whole")
+        remove_worlds(dirs[i].copy())
+    }
+    var round = Round { places: [], means: [] }
+    for (e, entry) in entries.enumerate() {
+        let at = (e + n - (number - 1) % n) % n
+        let profile = read_profile(sharers[at].dir.copy())
+        assert(profile.on_wall_clock, "{sharers[at].dir}: no tick was over 50 ms, so nothing says which turn the ticks were in")
+        if labels.is_empty() {
+            labels.push(String("tick"))
+            labels.extend(profile.phases.copy())
         }
-        for k in 0usize..3 {
-            deltas[k].push((sums[1][k] - sums[0][k]) / 2.0)
-        }
+        var kept = List<Tick>()
+        for turn in sharers[at].turns { kept.extend(ticks_in(profile.ticks, turn)) }
+        var means: List<List<f64?>> = [turn_means(profile.ticks, sharers[at].turns, |t| t.ms)]
+        for k in 0..profile.phases.len() { means.push(turn_means(profile.ticks, sharers[at].turns, |t| t.phases[k])) }
+        round.places.push(at)
+        round.means.push(means)
+        let noise = Noise { load: load, waited: sharers[at].waited / sharers[at].ran, ghz: mean_f64(sharers[at].speeds) }
+        write_leg(out, "{number},{entry.name}", Profile { phases: profile.phases.copy(), ticks: kept, parts: [], on_wall_clock: true }, noise)
+    }
+    return round
+}
+
+// The tick's change and then the phases', those that got slower first, a line each. `changes` has the
+// tick first. The part after the tick's own line comes from `more`.
+fn change_lines(labels: List<String>, changes: List<Change>, more: String) -> String {
+    var order = List<usize>()
+    for k in 1..changes.len() { order.push(k) }
+    order.sort_by(|a, b| changes[b].by.total_cmp(changes[a].by))
+    let (percent, low, high) = changes[0].percent()
+    var text = "{change_line(labels[0], changes[0])}, {percent:.1}% ({low:.1} to {high:.1}), {more}\n"
+    for k in order { text.push_str("{change_line(labels[k], changes[k])}\n") }
+    return text
+}
+
+fn change_line(label: String, change: Change) -> String {
+    return "{label}: {change.was:.3} to {change.now:.3}, {change.by:.3} ({change.low:.3} to {change.high:.3})"
+}
+
+// Times `entries` side by side, and says how each differs from the first.
+fn compare(out: String, fixture: String, swarm: String, entries: List<Entry>, rounds: usize, first: usize) {
+    assert(rounds >= 1 and first >= 1, "ROUNDS and FIRST_ROUND count from 1")
+    assert(entries.len() >= 2 and entries.len() <= MOST_SERVERS, "a comparison takes from 2 to {MOST_SERVERS} servers")
+    let n = f64.nearest(entries.len())
+    start_tables(out, "round,mode", ("turns", i64.wrap(timed_turns())))
+    write_text("{out}/turns.csv", "round,mode,turn,ms,{entries[0].name}_ms\n")!
+    var labels = List<String>()
+    var taken = List<Round>()
+    for number in first..first + rounds {
+        taken.push(take_turns(out, fixture, swarm, entries, number, mut labels))
     }
     let layout = if let spacing = hub_spacing() { "hub={spacing}" } else { String("sites=8") }
-    var summary = "mode={mode} blocks={blocks} bots={bot_count()} view={view()} {layout}\n"
-    for (k, label) in ["mean", "p50", "p95"].enumerate() {
-        let improved = deltas[k].filter(|d| d < 0.0).len()
-        summary.push_str("{label}: base {median(legs[0][k].copy())} head {median(legs[1][k].copy())} median delta {median(deltas[k].copy())} ms/tick, head faster in {improved}/{blocks} blocks\n")
+    var summary = "bots={bot_count()} view={view()} {layout} rounds={rounds} turns={timed_turns()}\nms/tick, and the change with its 95% range\n"
+    for e in 1..entries.len() {
+        summary.push_str("\n{entries[e].name} against {entries[0].name}\n")
+        var changes = List<Change>()
+        var by_round = List<String>()
+        for k in 0..labels.len() {
+            var pairs = List<List<(f64, f64)>>()
+            for (r, round) in taken.enumerate() {
+                let ahead = (f64.nearest(round.places[e]) - f64.nearest(round.places[0])) / n
+                var of_round = List<(f64, f64)>()
+                for (turn, base, ms) in against(round.means[0][k], round.means[e][k], ahead) {
+                    of_round.push((base, ms))
+                    if k == 0 { append_text("{out}/turns.csv", "{first + r},{entries[e].name},{turn + 1},{ms:.3},{base:.3}\n")! }
+                }
+                if k == 0 {
+                    let (percent, _, _) = change_of([of_round.copy()]).percent()
+                    by_round.push("{percent:.1}%")
+                }
+                pairs.push(of_round)
+            }
+            changes.push(change_of(pairs))
+        }
+        summary.push_str(change_lines(labels, changes, "by round {by_round.join(", ")}"))
     }
+    print(summary)
+    write_text("{out}/summary.txt", summary)!
+}
+
+// One server in every mode of `timed_modes`. Rounds count from `first`, so a long comparison can be
+// several runs.
+fn timing(out: String, fixture: String, binary: String, swarm: String, rounds: usize, first: usize) {
+    compare(out, fixture, swarm, timed_modes().map(|mode| Entry { name: String(MODES[mode].0), binary: binary.copy(), mode: mode }), rounds, first)
+}
+
+// Two servers in one mode. With the same server as both, the change is what the method can't tell
+// from nothing.
+fn ab(out: String, fixture: String, base: String, head: String, swarm: String, rounds: usize, mode: String) {
+    let at = mode_at(mode)
+    compare(out, fixture, swarm, [Entry { name: "base", binary: base.copy(), mode: at }, Entry { name: "head", binary: head.copy(), mode: at }], rounds, 1)
+}
+
+// One server in one mode, whose change is on only in every other `WINDOW` ticks, by its own check of
+// `ticks / WINDOW % 2 == 1`. Both sides come from the same run, so what the rest of the machine does
+// falls on both, and the bots, mobs and terrain are the same.
+fn windows(out: String, fixture: String, binary: String, swarm: String, legs: usize, mode: String) {
+    assert(legs >= 1, "at least one leg is required")
+    let ticks = sample_ticks(1200)
+    start_tables(out, "leg,mode", ("ticks", ticks))
+    var labels = List<String>()
+    // By what was measured, then leg.
+    var pairs = List<List<List<(f64, f64)>>>()
+    for i in 0..legs {
+        let got = leg("{out}/leg-{i + 1}", fixture, binary, swarm, mode_at(mode.copy()), ticks, true, false)
+        let profile = got.profile.copy()!
+        write_leg(out, "{i + 1},{mode}", profile, got.noise)
+        if labels.is_empty() {
+            labels.push(String("tick"))
+            labels.extend(profile.phases.copy())
+            for _ in labels { pairs.push([]) }
+        }
+        for k in 0..labels.len() {
+            pairs[k].push(window_pairs(profile.ticks, |t| if k == 0 { t.ms } else { t.phases[k - 1] }))
+        }
+    }
+    var count = 0usize
+    var faster = 0usize
+    for leg_pairs in pairs[0] {
+        for (off, on) in leg_pairs {
+            count += 1
+            if on < off { faster += 1 }
+        }
+    }
+    let changes = pairs.map(|legs_of| change_of(legs_of))
+    let summary = "mode={mode} legs={legs} bots={bot_count()} view={view()} ticks={ticks}\nms/tick with the change off and on, and the change with its 95% range\n{change_lines(labels, changes, "faster in {faster} of {count} windows")}"
     print(summary)
     write_text("{out}/summary.txt", summary)!
 }
@@ -445,7 +868,7 @@ fn compare_packets(dir: String) -> String? {
 
 pub fn main() {
     let argv = args()
-    assert(argv.len() >= 3, "usage: split_realistic prepare FIXTURE SERVER [RADIUS] [flat] | run OUT FIXTURE BENCH_SERVER SWARM [ROUNDS] | smoke OUT FIXTURE BENCH_SERVER SWARM MODE | profile OUT FIXTURE BENCH_SERVER SWARM | parity OUT FIXTURE BENCH_SERVER SWARM SERVER | ab OUT FIXTURE BASE_SERVER HEAD_SERVER SWARM [BLOCKS] [MODE]")
+    assert(argv.len() >= 3, "usage: split_realistic prepare FIXTURE SERVER [RADIUS] [flat] | run OUT FIXTURE BENCH_SERVER SWARM [ROUNDS] [FIRST_ROUND] | windows OUT FIXTURE BENCH_SERVER SWARM [LEGS] [MODE] | smoke OUT FIXTURE BENCH_SERVER SWARM MODE | parity OUT FIXTURE BENCH_SERVER SWARM SERVER | ab OUT FIXTURE BASE_SERVER HEAD_SERVER SWARM [ROUNDS] [MODE]")
     let out = absolute(argv[1])!
     assert(not exists(out.copy()), "{out} already exists")
     if argv[0] == "prepare" {
@@ -458,10 +881,10 @@ pub fn main() {
         return
     }
     if argv[0] == "ab" {
-        assert(argv.len() >= 6 and argv.len() <= 8, "ab OUT FIXTURE BASE_SERVER HEAD_SERVER SWARM [BLOCKS] [MODE]")
-        let blocks = if argv.len() >= 7 { usize.parse(argv[6])! } else { 5usize }
+        assert(argv.len() >= 6 and argv.len() <= 8, "ab OUT FIXTURE BASE_SERVER HEAD_SERVER SWARM [ROUNDS] [MODE]")
+        let rounds = if argv.len() >= 7 { usize.parse(argv[6])! } else { 3usize }
         let mode = if argv.len() == 8 { argv[7].copy() } else { String("split-4") }
-        ab(out, absolute(argv[2])!, absolute(argv[3])!, absolute(argv[4])!, absolute(argv[5])!, blocks, mode)
+        ab(out, absolute(argv[2])!, absolute(argv[3])!, absolute(argv[4])!, absolute(argv[5])!, rounds, mode)
         return
     }
     assert(argv.len() >= 5, "OUT FIXTURE BENCH_SERVER SWARM required")
@@ -469,26 +892,20 @@ pub fn main() {
     let binary = absolute(argv[3])!
     let swarm = absolute(argv[4])!
     if argv[0] == "run" {
-        timing(out, fixture, binary, swarm, if argv.len() == 6 { usize.parse(argv[5])! } else { 5 })
+        timing(out, fixture, binary, swarm, if argv.len() >= 6 { usize.parse(argv[5])! } else { 3 }, if argv.len() == 7 { usize.parse(argv[6])! } else { 1 })
+    } else if argv[0] == "windows" {
+        assert(argv.len() <= 7, "windows OUT FIXTURE BENCH_SERVER SWARM [LEGS] [MODE]")
+        let legs = if argv.len() >= 6 { usize.parse(argv[5])! } else { 3usize }
+        windows(out, fixture, binary, swarm, legs, if argv.len() == 7 { argv[6].copy() } else { String("split-4") })
     } else if argv[0] == "smoke" {
         assert(argv.len() == 6, "smoke requires one timing mode as its last argument")
-        for (mode, pool) in MODES {
-            if argv[5] == mode {
-                println(leg(out, fixture, binary, swarm, pool, mode != "whole", false, false))
-                return
-            }
-        }
-        panic("unknown timing mode: {argv[5]}")
-    } else if argv[0] == "profile" {
-        for (mode, split) in [("whole", false), ("split-4", true)] {
-            _ = leg("{out}/{mode}", fixture, binary, swarm, 4, split, true, false)
-        }
+        println(leg(out, fixture, binary, swarm, mode_at(argv[5].copy()), sample_ticks(SAMPLE_TICKS), false, false).mspt)
     } else if argv[0] == "parity" {
         assert(argv.len() == 6, "parity requires the unwrapped server as its last argument")
         let normal = absolute(argv[5])!
         for (mode, split) in [("whole", false), ("split", true)] {
             let dir = "{out}/{mode}"
-            _ = leg(dir.copy(), fixture, binary, swarm, 4, split, false, true)
+            _ = leg(dir.copy(), fixture, binary, swarm, mode_at(String(if split { "split-4" } else { "whole" })), SAMPLE_TICKS, false, true)
             replay(dir, if split { binary.copy() } else { normal.copy() }, if split { 1 } else { 4 }, split)
         }
     } else {
@@ -508,7 +925,8 @@ fn fake_server(script: str) -> Child {
 fn stop_reads_past_a_quiet_flush() {
     let dir = temp_dir()!
     let file = "{dir}/console.txt"
-    stop(fake_server("read command; echo saving; sleep 2; echo 'lockstep topology: pool=4, peak-logical-owners=1, peak-world-actors=1'"), file.copy(), false)
+    var server = fake_server("read command; echo saving; sleep 2; echo 'lockstep topology: pool=4, peak-logical-owners=1, peak-world-actors=1'")
+    stop(mut server, file.copy(), false)
     check_topology(file.copy(), read_text(file)!!, 4, false)
     remove_dir_all(dir)!
 }
