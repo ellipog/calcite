@@ -28,6 +28,7 @@ The rig runs the same inputs through vanilla and through Calcite and compares th
 | The lockstep check | [`lockstep.calx`](lockstep.calx) | A session Calcite records on many threads, replayed on one to the same packets and lines (`G5.3`, [D283](../docs/decisions.md)) |
 | The stop signals | [`signals.calx`](signals.calx) | SIGTERM and SIGINT save the world and end the server with status 0 (CAL-571) |
 | The parity checklist | [`runner/checklist.calx`](runner/checklist.calx) | Writes [`docs/parity/checklist.md`](../docs/parity/checklist.md): every entry of vanilla's registries, data and mob AI, and the sessions that name it (CAL-529) |
+| Two plugins | [`plugin_record/`](plugin_record/README.md) | What Paper does with SetHome and JustTPA, to compare with the same plugins converted for Calcite (CAL-2839) |
 
 The runner needs only calx, which builds it as it runs it. Run it from anywhere. Paths are relative to the repo.
 
