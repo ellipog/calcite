@@ -470,10 +470,13 @@ These don't work, and have a live function instead:
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` and other calls on a region's entities | `wrong_phase` or `unsupported` | `live_entity_spawn` and the others |
+| `entity_by_uuid` | `wrong_phase` | `live_entity_by_uuid` |
 
 A command that `command_run_console` runs comes after the call as well, so its effect can't be read in the same call.
 
 What's registered at load, such as `registry_register`, `command_register` and `event_subscribe`, has no method on `LiveCtx`.
+
+A plugin can have [`whole_world`](calling-the-host.md#the-whole-world) as well. Its events, commands and tasks then reach the whole world through the ordinary functions, with the instance's memory. Its live calls stay as they are, and `chunk_load` and `player_has_played` give `wrong_phase` in them. When another plugin's `chunk_load` makes chunks load or unload, the instance is told once that plugin's call has ended.
 
 ## Later
 
@@ -506,7 +509,7 @@ impl Notes {
 
 | Limit | |
 | --- | --- |
-| Time | 60 seconds for each call, apart from the plugin's tick budget. That only stops a call that hangs. A tick has 50 ms for everything, so aim for a few. This goes for all calls that have the instance's memory, events and tasks too. |
+| Time | 60 seconds for each call, apart from the plugin's tick budget. That only stops a call that hangs. A tick has 50 ms for everything, so aim for a few. This goes for all calls that have the instance's memory, events and tasks too. `hold_tick` changes nothing about it, and live calls don't count against plugins that have it. |
 | Memory | `plugin-heap-mb`, 256 MiB by default, or the plugin's own `heap-mb` in `plugins/capabilities.toml`, up to 1024. It holds everything the instance keeps, for as long as it runs. |
 | Log | 128 lines or 64 KiB in one call. |
 | `live_blocks_read` | 4,096 blocks. |

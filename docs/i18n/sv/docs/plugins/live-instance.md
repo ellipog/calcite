@@ -470,10 +470,13 @@ De här fungerar inte, och har en livefunktion i stället:
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` och andra anrop på en regions entiteter | `wrong_phase` eller `unsupported` | `live_entity_spawn` och de andra |
+| `entity_by_uuid` | `wrong_phase` | `live_entity_by_uuid` |
 
 Ett kommando som `command_run_console` kör kommer också efter anropet, så dess effekt kan inte läsas i samma anrop.
 
 Det som registreras vid laddningen, som `registry_register`, `command_register` och `event_subscribe`, har ingen metod på `LiveCtx`.
+
+En plugin kan ha [`whole_world`](calling-the-host.md#the-whole-world) också. Dess händelser, kommandon och uppgifter når då hela världen med de vanliga funktionerna, och har instansens minne. Liveanropen är som förut, och `chunk_load` och `player_has_played` ger `wrong_phase` i dem. När en annan plugins `chunk_load` gör att chunkar laddas in eller ur får instansen veta det när den pluginens anrop är klart.
 
 ## Senare {#later}
 
@@ -506,7 +509,7 @@ impl Notes {
 
 | Gräns | |
 | --- | --- |
-| Tid | 60 sekunder för varje anrop, skilt från pluginens tickbudget. Det stoppar bara ett anrop som hänger sig. En tick har 50 ms för allt, så sikta på några få. Det gäller alla anrop som har instansens minne, även händelser och uppgifter. |
+| Tid | 60 sekunder för varje anrop, skilt från pluginens tickbudget. Det stoppar bara ett anrop som hänger sig. En tick har 50 ms för allt, så sikta på några få. Det gäller alla anrop som har instansens minne, även händelser och uppgifter. `hold_tick` ändrar inget av det, och liveanrop räknas inte in för plugins som har det. |
 | Minne | `plugin-heap-mb`, 256 MiB som standard, eller pluginens egen `heap-mb` i `plugins/capabilities.toml`, upp till 1024. Det rymmer allt som instansen håller, så länge den kör. |
 | Logg | 128 rader eller 64 KiB i ett anrop. |
 | `live_blocks_read` | 4 096 block. |

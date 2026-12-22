@@ -470,10 +470,13 @@ Disse virker ikke, og har en live-funksjon i stedet:
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` og andre kall på entitetene i en region | `wrong_phase` eller `unsupported` | `live_entity_spawn` og de andre |
+| `entity_by_uuid` | `wrong_phase` | `live_entity_by_uuid` |
 
 En kommando som `command_run_console` kjører, kommer også etter kallet, så virkningen kan ikke leses i samme kall.
 
 Det som registreres ved innlasting, som `registry_register`, `command_register` og `event_subscribe`, har ingen metode på `LiveCtx`.
+
+En plugin kan ha [`whole_world`](calling-the-host.md#the-whole-world) i tillegg. Hendelsene, kommandoene og oppgavene når da hele verdenen med de vanlige funksjonene, og har minnet til instansen. Live-kallene er som før, og `chunk_load` og `player_has_played` gir `wrong_phase` i dem. Når `chunk_load` fra en annen plugin gjør at chunker lastes inn eller ut, får instansen vite det når kallet til den pluginen er ferdig.
 
 ## Senere {#later}
 
@@ -506,7 +509,7 @@ impl Notes {
 
 | Grense | |
 | --- | --- |
-| Tid | 60 sekunder for hvert kall, uavhengig av pluginens tick-budsjett. Det stopper bare et kall som henger. En tick har 50 ms til alt, så sikt på noen få. Dette gjelder alle kall som har minnet til instansen, også hendelser og oppgaver. |
+| Tid | 60 sekunder for hvert kall, uavhengig av pluginens tick-budsjett. Det stopper bare et kall som henger. En tick har 50 ms til alt, så sikt på noen få. Dette gjelder alle kall som har minnet til instansen, også hendelser og oppgaver. `hold_tick` endrer ikke på det, og live-kall teller ikke med for plugins som har det. |
 | Minne | `plugin-heap-mb`, 256 MiB som standard, eller pluginens egen `heap-mb` i `plugins/capabilities.toml`, opptil 1024. Det rommer alt instansen beholder så lenge den kjører. |
 | Logg | 128 linjer eller 64 KiB i ett kall. |
 | `live_blocks_read` | 4 096 blokker. |

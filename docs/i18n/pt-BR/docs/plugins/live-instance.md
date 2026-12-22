@@ -470,10 +470,13 @@ Estas não funcionam, e têm uma função live no lugar:
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` e outras chamadas sobre as entidades de uma região | `wrong_phase` ou `unsupported` | `live_entity_spawn` e as outras |
+| `entity_by_uuid` | `wrong_phase` | `live_entity_by_uuid` |
 
 Um comando que `command_run_console` executa também vem depois da chamada, então o efeito dele não pode ser lido na mesma chamada.
 
 O que é registrado no carregamento, como `registry_register`, `command_register` e `event_subscribe`, não tem método em `LiveCtx`.
+
+Um plugin também pode ter [`whole_world`](calling-the-host.md#the-whole-world). Seus eventos, comandos e tarefas então alcançam o mundo inteiro com as funções comuns, com a memória da instância. Suas chamadas live continuam iguais, e nelas `chunk_load` e `player_has_played` dão `wrong_phase`. Quando o `chunk_load` de outro plugin faz chunks carregarem ou descarregarem, a instância fica sabendo assim que a chamada desse plugin termina.
 
 ## Mais tarde {#later}
 
@@ -506,7 +509,7 @@ Para isso, `part_call` precisa passar `CALL_KIND_ASYNC` adiante, e um plugin que
 
 | Limite | |
 | --- | --- |
-| Tempo | 60 segundos para cada chamada, à parte do orçamento de tick do plugin. Isso só para uma chamada que trava. Um tick tem 50 ms para tudo, então mire em poucos. Isso vale para todas as chamadas que têm a memória da instância, eventos e tarefas também. |
+| Tempo | 60 segundos para cada chamada, à parte do orçamento de tick do plugin. Isso só para uma chamada que trava. Um tick tem 50 ms para tudo, então mire em poucos. Isso vale para todas as chamadas que têm a memória da instância, eventos e tarefas também. `hold_tick` não muda nada nisso, e as chamadas live não contam para os plugins que o têm. |
 | Memória | `plugin-heap-mb`, 256 MiB por padrão, ou o `heap-mb` do próprio plugin em `plugins/capabilities.toml`, até 1024. Ela contém tudo o que a instância guarda, enquanto ela roda. |
 | Log | 128 linhas ou 64 KiB em uma chamada. |
 | `live_blocks_read` | 4.096 blocos. |
