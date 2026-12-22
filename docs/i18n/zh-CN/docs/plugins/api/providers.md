@@ -80,7 +80,7 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 | `special` | 1 | 运行一种特殊生成逻辑。 | 操作 ID，后跟 NBT 复合标签：`world`（long）、`spawner`（带命名空间的字符串）和可选的 `origin`（XYZ double 列表）。 | 字节 `0` 委托给原版，或包含最多 16 个复合标签的 NBT 列表，每项含 `type`（字符串）、`pos`（XYZ double 列表）和 `nbt`（复合标签）。空列表阻止此次生成。 |
 | `spawner_block` | 2 | 刷怪笼方块每个到期周期调用一次，不包括矿车。服务器保留延时、附近实体上限与效果。跳过计为尝试失败。 | 小端序操作 ID 和一个无名 NBT 复合标签：`world`（long）、`pos`（XYZ int 数组）及 `spawn_data`（复合标签）。 | 字节 `0` 表示原版，`1` 表示跳过，也可返回不超过 16384 字节的无名 SpawnData 复合标签，仅用于本周期。 |
 | `trial_spawner` | 3 | 试炼刷怪笼每次到期尝试调用一次。服务器保留效果、延时与 UUID 跟踪。跳过计为尝试失败。 | 同 `spawner_block`，另含 `ominous`（byte）。 | 字节 `0` 表示原版，`1` 表示跳过，也可返回不超过 16384 字节的无名 SpawnData 复合标签，仅用于本次尝试。 |
-| `caps` | 4 | 每个维度每 tick 在筛选区块前设定所声明类别的上限。区域上限仅适用于已拆分的维度。需用 `provider_claim_ops` 显式选择此操作。 | 小端序操作 ID 和一个无名 NBT 复合标签：`world`（long）、`category`（带命名空间的字符串）、`count`、`global`、`region`、`local`（int）及 `regional`（byte）。 | 字节 `0` 表示原版，也可返回无名 NBT 复合标签，包含可选的 `global`、`region`、`local` int 上限（0 至 1024）。省略的上限维持原版。 |
+| `caps` | 4 | 每个维度每 tick 在筛选区块前设定所声明类别的上限。区域上限仅适用于由 `--live-region-actors` 拆分的维度。需用 `provider_claim_ops` 显式选择此操作。 | 小端序操作 ID 和一个无名 NBT 复合标签：`world`（long）、`category`（带命名空间的字符串）、`count`、`global`、`region`、`local`（int）及 `regional`（byte）。 | 字节 `0` 表示原版，也可返回无名 NBT 复合标签，包含可选的 `global`、`region`、`local` int 上限（0 至 1024）。省略的上限维持原版。 |
 | `raid_wave` | 5 | 认领 `minecraft:raid`。每波在抽取组成前调用一次。委托返回原版标记。跳过计作一波，并保留正常倒计时。服务器验证整个列表（含它添加的骑手），并保留袭击状态和队长。 | 小端操作 ID 后跟无名 NBT 复合标签：`world`（long）、`raid`、从 1 开始的 `wave`、`difficulty`、`omen`（int）、`bonus`（byte）、`pos`（XYZ int 数组）及 `limits`（按卫道士、唤魔者、掠夺者、女巫、劫掠兽排序的 int 数组，包含骑手）。 | 字节 `0` 表示原版，`1` 表示跳过，`2` 后跟九字节记录：类型下标和相对方块的小端 f32 X、Z 偏移，范围为 [0, 1)。高度保持不变。 |
 
 ## combat

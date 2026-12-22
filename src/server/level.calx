@@ -2817,6 +2817,14 @@ struct TickerBinding {
     ticker: i32
 }
 
+// The ticker `id` of a trial spawner or a vault with nothing to do from the game time `from`, its
+// last tick, to before `until` (CAL-2772).
+struct RestingTicker {
+    id: u64
+    from: i64
+    until: i64
+}
+
 // A group of independent transfers in lockstep has one live clock. The
 // tags hold the starting counts; roles give each stack's signed change
 // per transfer. Never batch across a slot change or a comparator callback.
@@ -4351,6 +4359,14 @@ pub struct Level {
     // mutated (`own_block_entity`, `put_block_entity_tag`, `add_ticker`, `remove_block_entity`,
     // `drop_tickers`, or `set_block_limited`).
     idle_tickers: OpenHashSet<i64> = OpenHashSet<i64>()
+    // Trial spawners and vaults, by packed position, whose last tick changed nothing and whose
+    // next ones can't before a game time, `rest_ticker` (CAL-2772). Woken as `idle_tickers` are.
+    resting: OpenHashMap<i64, RestingTicker> = OpenHashMap<i64, RestingTicker>()
+    // Whether that's done, and hives tick in place, `tick_bees_inside`. Off only to compare with.
+    quick_tickers: bool = true
+    /// Whether the server has something of its own to do where the block entities' tick next
+    /// stops for it, whichever block entity that is, so none rests till then (CAL-2772).
+    pub stop_owed: bool = false
     hopper_sleep: OpenHashSet<i64> = OpenHashSet<i64>()
     hopper_sleep_idx: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     hopper_deps: OpenHashMap<i64, List<i64>> = OpenHashMap<i64, List<i64>>()
@@ -16558,6 +16574,9 @@ impl Level {
     }
 
     fn wake_idle_ticker(mut self, p: i64) {
+        if not self.resting.is_empty() {
+            _ = self.resting.remove(p)
+        }
         if self.idle_tickers.is_empty() or not self.idle_tickers.contains(p) {
             return
         }
@@ -17514,6 +17533,67 @@ impl Level {
         return not self.shrieks.is_empty() or not self.entity_hearings.is_empty() or not self.queue.is_empty()
     }
 
+    /// The trial spawner or vault at x, y, z, which its server just ticked, not stopped for again
+    /// before the game time `until`, as its ticks till then would change, draw and send nothing
+    /// (CAL-2772). It's ticked before that where its block or its block entity is written, however
+    /// that's done, `note_pos_mutated`, or where its ticker is another, as once its chunk loads
+    /// again.
+    pub fn rest_ticker(mut self, x: i32, y: i32, z: i32, until: i64) {
+        let p = BlockPos { x: x, y: y, z: z }.pack()
+        let binding = self.bindings.get(p) else return
+        if self.quick_tickers and until > self.game_time + 1 {
+            self.resting.insert(p, RestingTicker { id: binding.id, from: self.game_time, until: until })
+        } else {
+            _ = self.resting.remove(p)
+        }
+    }
+
+    // Whether the hive at `pos` of the chunk at `k` keeps all its bees this tick, each saved with its
+    // ticks in it: none's been in for longer than it's to stay, or they stay in whatever that is.
+    fn each_bee_stays(self, k: i64, pos: BlockPos) -> bool {
+        let chunk = self.columns.block_entities.find(k) else return false
+        let Tag.Compound(tags) = chunk.find(pos) else return false
+        let Tag.List(bees) = tags.find("bees") else return false
+        var kept_in = false
+        for bee in bees {
+            let Tag.Compound(occupant) = bee else return false
+            let Tag.Int(ticks) = occupant.find("ticks_in_hive") else return false
+            var least = 0
+            if let Tag.Int(n) = occupant.find("min_ticks_in_hive") { least = n }
+            if ticks > least and not kept_in {
+                kept_in = BlockLevel.bees_stay_in_hive(self, pos.x, pos.y, pos.z)
+                if not kept_in { return false }
+            }
+        }
+        return true
+    }
+
+    /// Whether trial spawners and vaults rest, `rest_ticker`, and hives tick in place,
+    /// `tick_bees_inside`, or each is ticked in full each tick, only to compare with (CAL-2772).
+    pub fn set_quick_tickers(mut self, on: bool) {
+        self.quick_tickers = on
+        if not on { self.resting.clear() }
+    }
+
+    /// How many trial spawners and vaults rest.
+    pub fn resting_tickers(self) -> usize {
+        return self.resting.len()
+    }
+
+    // Whether the ticker `id` of the place `p`, packed, rests this tick.
+    fn is_resting(self, p: i64, id: u64) -> bool {
+        let r = self.resting.get(p) else return false
+        return r.id == id and self.game_time > r.from and self.game_time < r.until
+    }
+
+    // Whether stopping for the server now would have it do nothing but tick what it's stopped for
+    // (CAL-2772). It makes what's been dropped, sends what's been heard, tells listeners, calls
+    // plugins back and puts back what hoppers and searches did at each stop, which has to come
+    // before the next block entity ticks, so none is passed by while any of that waits.
+    fn stop_is_empty(self) -> bool {
+        return not self.stop_owed and self.dropped.is_empty() and self.events.is_empty() and not self.hearing_waits() and self.structure_reads.is_empty() and self.data_order.is_empty() and not self.hopper_world_dirty()
+    }
+
     // Whether a conduit or potent sulfur pulsed among what's been heard since `had` was,
     // `beacon_pulse` (CAL-1246).
     fn pulsed_since(self, had: usize) -> bool {
@@ -18013,6 +18093,8 @@ impl Level {
         var last_be_k: i64 = i64.MIN
         var last_tick_k: i64 = i64.MIN
         var last_tick_ok = false
+        // Whether a stop is known to be empty, `stop_is_empty`, as nothing's ticked since.
+        var stop_empty = false
         while i < self.tickers.len() {
             if use_active_skip and self.active_tickers_valid {
                 while active_pos < self.active_tickers.len() and self.active_tickers[active_pos] < i {
@@ -18026,6 +18108,7 @@ impl Level {
             }
             let at_batch = if let batch = self.columns.hopper_batch { i == batch.start } else { false }
             if at_batch {
+                stop_empty = false
                 var pass = self.columns.hopper_batch.take()!
                 if not runs or self.replay_hoppers(mut pass) {
                     if runs {
@@ -18084,6 +18167,15 @@ impl Level {
                 self.tickers[cur_idx].logged_invalid = false
                 continue
             }
+            if not self.resting.is_empty() and self.is_resting(p, t.id) {
+                stop_empty = stop_empty or self.stop_is_empty()
+                if stop_empty {
+                    self.tickers[cur_idx].first = false
+                    self.tickers[cur_idx].logged_invalid = false
+                    continue
+                }
+            }
+            stop_empty = false
             if chunk_k != last_be_k {
                 last_be_k = chunk_k
                 self.cache_chunk_for_reads(chunk_k)
@@ -18789,6 +18881,7 @@ impl Level {
     fn remove_binding(mut self, p: i64) {
         self.flush_hoppers()
         let old = self.bindings.remove(p) else return
+        _ = self.resting.remove(p)
         if old.ticker == HOPPER_TICKER {
             self.hopper_pos_set.remove(p)
             self.hopper_pos_cache_dirty = true
@@ -26064,7 +26157,10 @@ impl Level {
             if was_full or not self.to_tick.is_empty() {
                 self.drop_to_tick(k)
             }
-            if was_full or not self.send_ready.is_empty() {
+            // Noted only where it was ready: a player walking takes hundreds past here that never
+            // were, more than the ring holds, and every player's next move would look at every
+            // entity again (CAL-2881).
+            if self.send_ready.contains(k) {
                 self.send_ready.remove(k)
                 self.bump_track_vis(k)
             }
@@ -27096,17 +27192,17 @@ impl Level {
     /// The block entity at x, y, z made again with `first` leading, each key with its value or
     /// left out where it has none, then the rest of what it held in its order (CAL-458): as
     /// `saveWithFullMetadata` writes a fresh tag each time, a key that came and went doesn't leave
-    /// it ordered otherwise than vanilla's.
-    pub fn lead_block_entity_values(mut self, x: i32, y: i32, z: i32, first: List<(str, Tag?)>) {
+    /// it ordered otherwise than vanilla's. Whether it's the same to the bit, in the same order.
+    pub fn lead_block_entity_values(mut self, x: i32, y: i32, z: i32, first: List<(str, Tag?)>) -> bool {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
         self.own_block_entity(k, pos)
         if not self.columns.block_entities[k].contains(pos) {
-            return
+            return false
         }
         let old = match self.columns.block_entities[k][pos] {
             Tag.Compound(m) => m.copy(),
-            _ => return,
+            _ => return false,
         }
         var out = JavaHashMap<String, Tag>()
         var named = List<String>()
@@ -27131,6 +27227,7 @@ impl Level {
         }
         self.columns.block_entities[k].insert(pos, compound)
         if not same { self.mark_terrain_dirty(k) }
+        return same
     }
 
     pub fn block_entity_changed(mut self, x: i32, _y: i32, z: i32) {
@@ -31057,56 +31154,56 @@ fn mob_terrain_keeps_block_entity_led_as_it_was() {
     let pos = BlockPos { x: 1, y: 2, z: 3 }
 
     // Its order moves: "a" goes before "q" in their bin, though nothing else does.
-    level.lead_block_entity_values(1, 2, 3, [("a", some(Tag.Int(1)))])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("a", some(Tag.Int(1)))]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
 
     // Led again as it now is: kept, nothing marked.
     let revision = level.terrain_revision
-    level.lead_block_entity_values(1, 2, 3, [("a", some(Tag.Int(1))), ("total_mobs_spawned", some(Tag.Int(0))), ("range", some(Tag.Float(0.0f32)))])
+    assert(level.lead_block_entity_values(1, 2, 3, [("a", some(Tag.Int(1))), ("total_mobs_spawned", some(Tag.Int(0))), ("range", some(Tag.Float(0.0f32)))]))
     assert(level.terrain_revision == revision and level.columns.terrain_dirty.is_empty())
     terrain = level.mob_terrain(some(terrain))
 
     // Its value moves.
-    level.lead_block_entity_values(1, 2, 3, [("total_mobs_spawned", some(Tag.Int(1)))])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("total_mobs_spawned", some(Tag.Int(1)))]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
     assert(led_value(terrain, k, pos, "total_mobs_spawned") == some(Tag.Int(1)))
 
     // A float equal to the one there, though not to the bit.
-    level.lead_block_entity_values(1, 2, 3, [("range", some(Tag.Float(-0.0f32)))])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("range", some(Tag.Float(-0.0f32)))]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
 
     // Keys of one hash in another order: "Aa" goes before "BB".
-    level.lead_block_entity_values(1, 2, 3, [("Aa", some(Tag.Int(1)))])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("Aa", some(Tag.Int(1)))]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
 
     // A compound, a double and a list in it, led as they are, made again key by key: kept.
-    level.lead_block_entity_values(1, 2, 3, [("data", some(led_data("q", "a", 0.0f32))), ("x", some(Tag.Double(0.0))), ("pos", some(Tag.List([Tag.Double(0.0)])))])
+    assert(level.lead_block_entity_values(1, 2, 3, [("data", some(led_data("q", "a", 0.0f32))), ("x", some(Tag.Double(0.0))), ("pos", some(Tag.List([Tag.Double(0.0)])))]))
     assert(level.columns.terrain_dirty.is_empty())
     terrain = level.mob_terrain(some(terrain))
 
     // The compound's keys in another order: "a" goes before "q" in their bin.
-    level.lead_block_entity_values(1, 2, 3, [("data", some(led_data("a", "q", 0.0f32)))])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("data", some(led_data("a", "q", 0.0f32)))]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
 
     // A float in the compound, a double and a double in the list, each equal to the one there
     // though not to the bit.
-    level.lead_block_entity_values(1, 2, 3, [("data", some(led_data("a", "q", -0.0f32)))])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("data", some(led_data("a", "q", -0.0f32)))]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
-    level.lead_block_entity_values(1, 2, 3, [("x", some(Tag.Double(-0.0)))])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("x", some(Tag.Double(-0.0)))]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
-    level.lead_block_entity_values(1, 2, 3, [("pos", some(Tag.List([Tag.Double(-0.0)])))])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("pos", some(Tag.List([Tag.Double(-0.0)])))]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
 
     // A key it led with as gone goes.
-    level.lead_block_entity_values(1, 2, 3, [("q", none)])
+    assert(not level.lead_block_entity_values(1, 2, 3, [("q", none)]))
     assert(level.columns.terrain_dirty.contains(k))
     terrain = level.mob_terrain(some(terrain))
     assert(led_value(terrain, k, pos, "q") == none)
@@ -36130,6 +36227,22 @@ impl BlockLevel for Level {
         }
     }
 
+    fn tick_bees_inside(mut self, x: i32, y: i32, z: i32) -> bool {
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let pos = BlockPos { x: x, y: y, z: z }
+        if not self.quick_tickers or not self.each_bee_stays(k, pos) { return false }
+        self.mark_terrain_dirty(k)
+        self.own_block_entity(k, pos)
+        let Tag.Compound(tags) = mut self.columns.block_entities[k][pos] else panic("no hive")
+        let Tag.List(bees) = mut tags["bees"] else panic("no bees")
+        for bee in mut bees {
+            let Tag.Compound(occupant) = mut bee else panic("no bee")
+            let Tag.Int(ticks) = mut occupant["ticks_in_hive"] else panic("no ticks")
+            ticks += 1
+        }
+        return true
+    }
+
     fn get_block_entity(mut self, x: i32, y: i32, z: i32) {
         let some_env = self.env.copy()
         let shared = some_env else return
@@ -37590,7 +37703,7 @@ fn mask_set(bits: mut List<u8>, i: i32) {
 
 impl Level {
     fn set_plain_falling_block_fast(mut self, f: Facts, x: i32, y: i32, z: i32, li: usize, k: i64, state: u32, self_delay: i32) -> bool {
-        if not self.idle_tickers.is_empty() or not self.furnace_cooking_valid.is_empty() or not self.hopper_cool_until.is_empty() {
+        if not self.idle_tickers.is_empty() or not self.resting.is_empty() or not self.furnace_cooking_valid.is_empty() or not self.hopper_cool_until.is_empty() {
             self.note_pos_mutated(BlockPos { x: x, y: y, z: z }.pack())
         }
         let t = self.table.take() else return false
