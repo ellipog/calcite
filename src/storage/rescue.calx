@@ -125,7 +125,7 @@ import std.thread.{sleep}
 import std.time.{Timestamp}
 import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
 import storage.pin.{pin_read}
-import storage.region.{External, Stored, file_name as region_file, index_of, region_of, stored_in, unpack}
+import storage.region.{External, Stored, file_name as region_file, unpack}
 import storage.regions.{ChunkRead, unpack_root}
 import storage.section_delta.{SectionEntry, decode_section_entry, wire_section_revision}
 import storage.store.{JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, RevisionWrite, StoreId, WorldId, keep_late, revision_start, revision_step}
@@ -1290,11 +1290,11 @@ pub fn spatial(key: String) -> bool {
     }
 }
 
-/// A chunk's NBT from `payload`, its bytes as a region file stores them, at `pos`.
+/// A chunk's NBT from `payload`, its bytes as a region file stores them, at `pos`: all of them, also where
+/// there are more than a region file's header can say, 255 sectors, and it would keep them in a file of the
+/// chunk's own (CAL-2940).
 pub fn chunk_root(pos: ChunkPos, payload: List<u8>) -> JavaHashMap<String, Tag> ! String {
-    let index = index_of(pos)
-    let image = region_of([(index, payload.copy())])
-    let stored = stored_in(image, index) else fail String("isn't a chunk")
+    let stored = Stored { sectors: payload.copy(), length: i64.wrap(payload.len()), external: External.None }
     var lines = List<Entry>()
     let root = match unpack_root(pos, stored, mut lines) {
         ok(r) => r,
@@ -2959,7 +2959,8 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
             _ => done.progress += 1,
         }
     }
-    // The chunks, each region file they're in copied first, then written by the region writer.
+    // The chunks, each region file they're in copied first, with the file of its own a chunk of over 255
+    // sectors has, which the write replaces or removes, then written by the region writer.
     var regions_written = List<(String, RegionKind)>()
     if failed == none {
         for folder in folders {
@@ -2968,34 +2969,20 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
             var seen = Set<String>()
             for (pos, _) in list_of {
                 let rel = "{folder}/{region_file(pos)}"
-                if seen.contains(rel) {
-                    continue
-                }
-                seen.insert(rel.copy())
-                let file = join(world.copy(), rel.copy())
-                var old: List<u8>? = none
-                if is_file(file.copy()) {
-                    match read(file.copy()) {
-                        ok(b) => old = some(b),
-                        err(e) => {
-                            failed = some("{rel} can't be read: {e}")
-                            break
-                        },
+                failed = keep_old(world, replaced, "{folder}/c.{pos.x}.{pos.z}.mcc", mut before)
+                if failed == none and not seen.contains(rel) {
+                    seen.insert(rel.copy())
+                    failed = keep_old(world, replaced, rel, mut before)
+                    let region = match kind {
+                        RecordKind.Entities => RegionKind.Entities,
+                        RecordKind.Poi => RegionKind.Poi,
+                        RecordKind.Chunk => RegionKind.Blocks,
                     }
+                    regions_written.push((rel.copy(), region))
                 }
-                if let o = old {
-                    if let e = keep_copy(replaced, rel, o) {
-                        failed = some(e)
-                        break
-                    }
+                if failed != none {
+                    break
                 }
-                before.push((rel.copy(), old))
-                let region = match kind {
-                    RecordKind.Entities => RegionKind.Entities,
-                    RecordKind.Poi => RegionKind.Poi,
-                    RecordKind.Chunk => RegionKind.Blocks,
-                }
-                regions_written.push((rel.copy(), region))
             }
             if failed != none {
                 break
@@ -3916,6 +3903,24 @@ fn add_chunk(folders: mut List<String>, chunks: mut Map<String, List<(ChunkPos, 
         chunks.insert(folder.copy(), List<(ChunkPos, List<u8>?)>())
     }
     chunks[folder].push((pos, bytes))
+}
+
+// Copies the world's file `rel` to `replaced`, where it's there, and adds what it held to `before`, to put
+// back if the recovery fails. Why not, where it can't.
+fn keep_old(world: String, replaced: String, rel: String, before: mut List<(String, List<u8>?)>) -> String? {
+    let file = join(world.copy(), rel.copy())
+    var old: List<u8>? = none
+    if is_file(file.copy()) {
+        match read(file) {
+            ok(b) => old = some(b),
+            err(e) => return some("{rel} can't be read: {e}"),
+        }
+    }
+    if let o = old {
+        if let e = keep_copy(replaced, rel, o) { return some(e) }
+    }
+    before.push((rel.copy(), old))
+    return none
 }
 
 // The file `key` held, `bytes`, copied to `key` in the folder `replaced`; why not if it can't be.
