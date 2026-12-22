@@ -1155,6 +1155,13 @@ fn velocity_start(net: Net, s: mut Network, port: u16, clients: mut List<Client>
     return a
 }
 
+// Answers the query for Velocity's player data, which must be the next packet, with `payload`.
+fn answer_query(net: Net, s: mut Network, clients: mut List<Client>, at: usize, payload: List<u8>) {
+    let id = clients[at].query()
+    clients[at].send(net, packet(ServerboundCustomQueryAnswer { transaction_id: id, payload: payload.copy() }, State.Login))
+    settle(net, mut s, mut clients)
+}
+
 fn velocity(net: Net) {
     let secret = String("hunter2")
     var s = velocity_server(net, secret)
@@ -1223,6 +1230,101 @@ fn velocity(net: Net) {
     check(clients[d].next(), "closed")
     _ = logs(mut s)
     replays(mut s, velocity_settings(secret), Services.offline())
+}
+
+// Behind Velocity, a native client (`none`) and one a translator claims from an older release are
+// let in on the same proof, the proxy's signature with the shared secret, and refused alike
+// without it.
+fn velocity_translated(net: Net, protocol: i32?) {
+    let secret = String("hunter2")
+    let wire = protocol ?? PROTOCOL_VERSION
+    var s = velocity_server(net, secret)
+    if protocol != none { s.set_net_hooks(legacy_hooks(wire)) }
+    let port = s.listen("127.0.0.1", 0)!
+    var clients = List<Client>()
+
+    // Signed with the secret, the player joins as the one the proxy names, not as the name the
+    // hello gave, with their UUID, address and signed skin.
+    let a = legacy_start(net, mut s, port, mut clients, wire, "Steve")
+    answer_query(net, mut s, mut clients, a, forwarded(secret, 4, "203.0.113.7", "Notch"))
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    check(clients[a].next(), "3:8002")
+    if protocol == none {
+        let (profile, _) = clients[a].finished_with(FLAG_COMPRESSION)
+        check(profile, "069a79f4-44e9-4726-a5be-fca90e38aaf5 Notch 1 textures=abc/c2ln")
+    } else {
+        clients[a].codec.start_compression(256)
+        var r = Reader.new(clients[a].codec.next()!!)
+        check("{r.varint()!}", "2")
+        let profile = GameProfile.read(mut r)!
+        check("{profile.id.to_string()} {profile.name} {profile.properties.len()}", "069a79f4-44e9-4726-a5be-fca90e38aaf5 Notch 1")
+        check("{profile.properties[0].name} {profile.properties[0].value} {profile.properties[0].signature.copy() ?? String("-")}", "textures abc c2ln")
+    }
+    let local = clients[a].address[clients[a].address.find(":")! + 1..]
+    net.close(clients[a].conn)
+    settle(net, mut s, mut clients)
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    assert(logs(mut s).starts_with("UUID of player Notch is 069a79f4-44e9-4726-a5be-fca90e38aaf5|Notch (/203.0.113.7:{local}) lost connection: "))
+
+    // A client that came straight to the server answers that it doesn't know the question. Data
+    // signed with another secret, data changed after it was signed, and data with no signature
+    // name a player just as well, and let no one in.
+    let direct = "This server only lets players in through its Velocity proxy"
+    let unsigned = "The server couldn't verify the player data Velocity sent: its velocity-secret isn't Velocity's forwarding secret"
+    var changed = forwarded(secret, 4, "203.0.113.7", "Notch")
+    let last = changed.len() - 1
+    changed[last] ^= 1u8
+    var bare: List<u8> = [1]
+    let whole = forwarded(secret, 4, "203.0.113.7", "Notch")
+    for i in 33..whole.len() { bare.push(whole[i]) }
+    let answers: List<(List<u8>, str)> = [
+        ([0], direct),
+        ([], direct),
+        (forwarded("hunter3", 4, "203.0.113.7", "Notch"), unsigned),
+        (forwarded("", 4, "203.0.113.7", "Notch"), unsigned),
+        (changed, unsigned),
+        (bare, unsigned),
+    ]
+    for (answer, message) in answers {
+        let c = legacy_start(net, mut s, port, mut clients, wire, "Steve")
+        answer_query(net, mut s, mut clients, c, answer)
+        check(clients[c].reason(), "\"{message}\"")
+        check(clients[c].next(), "closed")
+        s.tick(0)
+        let user = "Steve ({clients[c].address})"
+        check(logs(mut s), "Disconnecting {user}: {message}|{user} lost connection: {message}|")
+    }
+
+    // A login that goes on without an answer isn't let in either.
+    let silent = legacy_start(net, mut s, port, mut clients, wire, "Steve")
+    _ = clients[silent].query()
+    clients[silent].send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+    settle(net, mut s, mut clients)
+    assert(clients[silent].reason().contains("Unexpected login acknowledgement packet"))
+    check(clients[silent].next(), "closed")
+
+    _ = s.take_logs()
+    var replay = with_link(Link.replay(s.take_log())!, velocity_settings(secret), Services.offline())
+    if protocol != none { replay.set_net_hooks(legacy_hooks(wire)) }
+    let report = replay.replay_all()
+    assert(report.same(), "forwarded login replay differs: {report.to_string()}")
+}
+
+// Before 1.13 a client can't be asked, so it's told as it says hello, with one line in the log,
+// and never gets as far as a name.
+fn velocity_old(net: Net, protocol: i32) {
+    var s = velocity_server(net, String("hunter2"))
+    s.set_net_hooks(legacy_hooks(protocol))
+    let port = s.listen("127.0.0.1", 0)!
+    var clients = List<Client>()
+    let message = "This server only lets players in through its Velocity proxy, and that needs Minecraft 1.13 or newer"
+    let a = legacy_start(net, mut s, port, mut clients, protocol, "Steve")
+    check(clients[a].reason(), "\"{message}\"")
+    check(clients[a].next(), "closed")
+    s.tick(0)
+    check(logs(mut s), "Disconnecting {clients[a].address}: {message}|")
 }
 
 // With `rig-gate`, the next tick waits while a connection not yet in play owes the server an
@@ -1538,6 +1640,10 @@ pub fn main() {
     online_subprocess(net)
     unreachable(net)
     velocity(net)
+    velocity_translated(net, none)
+    for protocol in [47, 107, 108, 109, 110, 210, 315, 316, 335, 338, 340, 393, 401, 404, 477, 480, 485, 490, 498, 573, 575, 578, 735, 736, 751, 753, 754, 755, 756, 757, 758, 759, 760, 761, 762, 763, 764, 765, 766, 767, 768, 769, 770, 771, 772, 773, 774, 775, 776, 777] {
+        if protocol < 393 { velocity_old(net, protocol) } else { velocity_translated(net, some(protocol)) }
+    }
     gate(net)
     allowed_ids(net)
     println("ok")

@@ -1689,6 +1689,7 @@ impl TerrainSlot {
         guard.reports = self.reports.copy()
         guard.reports_out = self.reports_out.copy()
         guard.deadline_watch = self.deadline_watch.copy()
+        if self.terrain_inputs and self.limit == 0 { guard.unsettled = some(self.account.copy()) }
         match self.runner {
             StageRunner.Native(scope, _) => guard.use_worker(scope.copy()),
             StageRunner.Wasm(_) => guard.as_worker(),
@@ -5356,6 +5357,7 @@ impl PluginHost {
                 self.notices.push(Notice.Log(self.plugins[i].manifest.id.copy(), line.level, line.text.copy()))
             }
             if let fault = report.fault {
+                self.plugins[i].guard.count_told(fault)
                 self.notices.push(Notice.Faulted(fault.copy()))
             }
         }
@@ -6486,13 +6488,7 @@ impl PluginHost {
         let window = u64.wrap(self.settings.fault_window_seconds) * 20
         for p in mut self.plugins {
             p.guard.new_tick(cutoff_ns)
-            if let since = p.guard.held_since {
-                if self.permission_tick.wrapping_sub(since) >= window {
-                    self.notices.push(Notice.MoreFaults(p.manifest.id.copy(), p.guard.faults.saturating_sub(p.guard.told)))
-                    p.guard.told = p.guard.faults
-                    p.guard.held_since = none
-                }
-            }
+            if let more = p.guard.due_untold(self.permission_tick, window) { self.notices.push(Notice.MoreFaults(p.manifest.id.copy(), more)) }
         }
         if self.late.is_empty() { self.late_full = false }
         // They go ahead of what was sent since, so each sender's messages stay in order.
@@ -6739,6 +6735,7 @@ impl PluginHost {
             let i = self.find(self.load_order[at].copy()) else continue
             self.plugins[i].stop_terrain()
             if let pool = self.plugins[i].pool.take() { pool.release(false) }
+            self.tell_untold(i)
             if self.plugins[i].enabled {
                 var p = self.plugins.remove(i)
                 self.drop_services(p.manifest.id)
@@ -7777,24 +7774,23 @@ impl PluginHost {
         return not self.notices.is_empty()
     }
 
-    /// The notices since this was last asked, oldest first.
+    /// The notices since this was last asked, oldest first, without the faults that are only counted.
     pub fn take_notices(mut self) -> List<Notice> {
         self.collect_terrain()
         var out = List<Notice>()
         for n in self.notices {
             if let Notice.Faulted(f) = n {
-                if let i = self.find(f.plugin.copy()) {
-                    if f.held() {
-                        if self.plugins[i].guard.held_since == none { self.plugins[i].guard.held_since = some(self.permission_tick) }
-                        continue
-                    }
-                    self.plugins[i].guard.told += 1
-                }
+                if f.held() { continue }
             }
             out.push(n.copy())
         }
         self.notices.clear()
         return out
+    }
+
+    // Says how many faults plugin `i` had that the log hasn't told of, before its guard goes.
+    fn tell_untold(mut self, i: usize) {
+        if let more = self.plugins[i].guard.take_untold() { self.notices.push(Notice.MoreFaults(self.plugins[i].manifest.id.copy(), more)) }
     }
 
     // Each line `p` logged, as a notice.
@@ -9239,6 +9235,7 @@ impl PluginHost {
         if let f = out.fault {
             if not f.deferred { self.notices.push(Notice.Faulted(f.copy())) }
         }
+        self.tell_untold(i)
         var p = self.plugins.remove(i)
         self.drain_logs(mut p)
         self.plugins.insert(i, p)

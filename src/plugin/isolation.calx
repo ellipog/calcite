@@ -359,6 +359,9 @@ struct StageState {
     disabled: bool = false
     invocation: u64 = 0
     window: FaultWindow
+    // The faults of workers that count only once their batch settles, recording or replaying, so
+    // that a plugin that's never disabled gets no more than a few reports a window for them.
+    unsettled: FaultWindow
     fault_time_ns: u64? = none
     tripped: bool = false
     totals: StageTotals = StageTotals {}
@@ -431,6 +434,16 @@ impl StageAccount {
         let defer_notice = trip and not worker and state.batches != 0
         self.put(state)
         return (count, trip, defer_notice)
+    }
+
+    // Whether a worker's fault that has no count until its batch settles gets a report
+    // (`Guard.unsettled`): the first few in the window do.
+    fn reports_unsettled(self) -> bool {
+        var state = self.take()
+        let now = state.fault_time_ns ?? unsafe { Instant.now() }.nanos_since(self.epoch)
+        let count = state.unsettled.record(now)
+        self.put(state)
+        return count <= FAULTS_LOGGED
     }
 
     fn latch_trip(self) {
@@ -693,10 +706,13 @@ pub struct Guard {
     pub reports: String = REPORTS_DIR
     pub reports_out: Shared<ReportQueue>? = none
     pub defer_report: bool = false
-    /// Of its faults, how many the log has told of, one by one or as a number.
-    pub told: u64 = 0
-    /// The tick since which faults have only been counted (`Fault.held`), none where all were told.
-    pub held_since: u64? = none
+    /// What says which of its faults get a report, for a chunk worker's guard whose faults have no
+    /// count until their batch settles, of a plugin that's never disabled.
+    pub unsettled: StageAccount? = none
+    // Of its faults, how many have a line of their own or were in a number `take_untold` gave.
+    told: u64 = 0
+    // The tick since which it has had faults the log hasn't told of, none where it has told of all.
+    untold_since: u64? = none
     pending_report: FaultReport? = none
     pub deadline_watch: Shared<DeadlineWatch>? = none
     pub native_timing: NativeTiming? = none
@@ -1206,7 +1222,7 @@ impl Guard {
     pub fn share_stages(mut self) -> StageAccount {
         if let stages = self.stages { return stages.copy() }
         let account = StageAccount { state: Shared(Receiver<StageState>()), epoch: self.epoch }
-        account.put(StageState { window: self.window.copy() })
+        account.put(StageState { window: self.window.copy(), unsettled: FaultWindow { limit: self.window.limit, window_ns: self.window.window_ns } })
         self.stages = some(account.copy())
         return account
     }
@@ -1329,7 +1345,8 @@ impl Guard {
         self.stages_ran.value.add(settled.calls, settled.nanos, settled.hits, settled.faults)
         if settled.records != 0 {
             let now = self.input_ns ?? 0
-            for _ in 0usize..settled.records {
+            // They're all at one time, so past what the window holds they change nothing.
+            for _ in 0usize..settled.records.min(self.window.most()) {
                 _ = self.window.record(now)
             }
         }
@@ -2146,6 +2163,31 @@ impl Guard {
         return self.pending_report.take()
     }
 
+    /// Counts `f`, a fault of its own or of a worker's settled on it, as told where it gets a line.
+    pub fn count_told(mut self, f: Fault) {
+        if not f.held() { self.told += 1 }
+    }
+
+    /// How many faults the log hasn't told of, of a plugin that's never disabled, or none. They
+    /// count as told from here on.
+    pub fn take_untold(mut self) -> u64? {
+        self.untold_since = none
+        if self.window.limit != 0 or self.faults <= self.told { return none }
+        let untold = self.faults - self.told
+        self.told = self.faults
+        return some(untold)
+    }
+
+    /// `take_untold` once `window` ticks have gone by since there were any. Called each `tick`.
+    pub fn due_untold(mut self, tick: u64, window: u64) -> u64? {
+        if self.window.limit != 0 or self.faults <= self.told { return none }
+        let since = self.untold_since else {
+            self.untold_since = some(tick)
+            return none
+        }
+        return if tick.wrapping_sub(since) < window { none } else { self.take_untold() }
+    }
+
     pub fn publish_report(self, fault: mut Fault, pending: own FaultReport?) {
         if let data = pending {
             if fault.held() { return }
@@ -2194,7 +2236,8 @@ impl Guard {
         }
         var report: String? = none
         var fault = Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message.copy(), micros: micros, report: none, count: count, limit: self.window.limit, disabled: disabled, deferred: deferred }
-        if kind != FaultKind.Failed and not fault.held() {
+        self.count_told(fault)
+        if kind != FaultKind.Failed and not fault.held() and (self.unsettled == none or self.unsettled!.reports_unsettled()) {
             let data = FaultReport { id: self.id.copy(), handler: handler.copy(), kind: kind, message: message.copy(), micros: micros, count: count, disabled: trip, panic: p.copy(), now: unsafe { Timestamp.now() } }
             if self.defer_report {
                 self.pending_report = some(data)
@@ -2278,6 +2321,52 @@ fn a_limit_of_zero_counts_and_never_disables() {
     var limited = Guard.new(String("translator"), Budgets {}, 1000, 60)!
     for _ in 0..999 { assert(not limited.bad_answer(String("event:test"), String("odd")).held()) }
     assert(not limited.disabled and limited.bad_answer(String("event:test"), String("odd")).disabled and limited.disabled)
+}
+
+fn odd(g: mut Guard) -> Fault {
+    return g.bad_answer(String("event:test"), String("odd"))
+}
+
+@test
+fn untold_faults_are_counted_once() {
+    let second: u64 = 1000000000
+    var g = Guard.new(String("translator"), Budgets {}, 0, 60)!
+    g.defer_report = true
+    g.input_time(0)
+    for _ in 0..8 { _ = odd(mut g) }
+    assert(g.due_untold(1, 1200) == none and g.due_untold(1200, 1200) == none)
+    // The window is over, so this one has a line of its own and isn't one of the others.
+    g.input_time(100 * second)
+    assert(not odd(mut g).held())
+    assert(g.due_untold(1201, 1200) == some(3u64))
+    assert(g.due_untold(5000, 1200) == none and g.take_untold() == none)
+    // One that goes before the window is over has them told of too.
+    for _ in 0..6 { _ = odd(mut g) }
+    assert(g.due_untold(5001, 1200) == none and g.take_untold() == some(2u64) and g.take_untold() == none)
+}
+
+// Whether a chunk's call that faults gets a report, on a guard of its own that gives the fault no
+// count yet.
+fn unsettled_report(account: StageAccount) -> bool {
+    var worker = Guard.new(String("terrain"), Budgets {}, 0, 60, native: false)!
+    worker.as_worker()
+    worker.unsettled = some(account.copy())
+    worker.input_time(0)
+    worker.defer_report = true
+    assert(worker.fault(String("worldgen.stage"), FaultKind.Panicked, String("boom"), 1, none).count == 0)
+    return worker.take_report() != none
+}
+
+@test
+fn unsettled_worker_faults_get_a_few_reports() {
+    var owner = Guard.new(String("terrain"), Budgets {}, 0, 60, native: false)!
+    let account = owner.share_stages()
+    account.set_fault_time_for_test(0)
+    var reports = 0usize
+    for _ in 0..12 { if unsettled_report(account) { reports += 1 } }
+    assert(reports == FAULTS_LOGGED, "{reports} reports")
+    account.set_fault_time_for_test(60000000000)
+    assert(unsettled_report(account), "the next window has reports of its own")
 }
 
 @test
