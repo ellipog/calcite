@@ -1,0 +1,301 @@
+/// Checks what a plugin's definitions say of a block, state by state, and of an entity type, as
+/// Java's methods of the same meaning do (CAL-2676): a conductor that passes no power on,
+/// `shouldCheckWeakPower`; the sides redstone wire connects to a block from; whether mobs path
+/// through it, `isPathfindable`; its friction and explosion resistance; the item it's picked as,
+/// `getCloneItemStack`, from its definition or its plugin; states without the block's block
+/// entity; and an entity type whose motion isn't sent, `trackDeltas`, that has no gravity, and
+/// that what it rides holds above its feet, `getVehicleAttachmentPoint`.
+module test.plugin_definitions
+
+import nbt.snbt.{parse}
+import plugin.abi_v1.{REGISTRY_BLOCK, STATUS_BAD_ARGUMENT, STATUS_OK}
+import plugin.registries.{Def, PluginRegistries}
+import protocol.play.{ClientboundSetEntityMotion, ServerboundPickItemFromBlock}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import std.env.{variable}
+import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.plugin_fixture.{fixture_dir, live_server, published, run_child}
+import world.blocks.{STATE_COUNT}
+import world.chunk.{BlockStates}
+import world.entity_facts.{COMPUTATION_AIR, COMPUTATION_LAND, COMPUTATION_WATER, PATH_BLOCKED, PATH_OPEN}
+import world.explosion.{Calculator, resistance}
+import world.movement.{MovementStates}
+import world.paths.{PathStates}
+import world.pos.{BlockPos}
+import worldgen.facts.{Facts}
+
+const ID: str = "defs"
+
+const DEFS: str = #"
+import calcite.{AbiError, BLOCK_CALLBACK_PICK, BlockEntityCall, CALL_KIND_CALLBACK, GlobalCtx, LiveCtx, Player, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM}
+import calcite.abi
+import std.bytes.{put_u32_le, u32_le}
+import std.nbt.{encode_any, parse_snbt}
+
+fn nbt(text: String) -> List<u8> {
+    var out = List<u8>()
+    encode_any(parse_snbt(text)!, mut out)
+    return out
+}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    return match register(GlobalCtx { token: token }) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "casing", nbt("\{template:'minecraft:stone',passes_power:0b\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "stone", nbt("\{template:'minecraft:stone'\}"))
+    // From the west alone, where the wire's block is to its east.
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "contact", nbt("\{template:'minecraft:stone',wire:32\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "pipe", nbt("\{template:'minecraft:stone',picked:'minecraft:stick',callbacks:[]\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "wheel", nbt("\{template:'minecraft:stone',callbacks:['pick']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "tank", nbt("\{blocks:['defs:tank']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "tank", nbt("\{template:'minecraft:stone',block_entity:'defs:tank',properties:\{full:['false','true']\},default:\{full:'false'\},states:[\{when:\{full:'false'\},has_block_entity:0b\}]\}"))
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "glue", nbt("\{width:0.5f,height:0.5f,update_interval:1,sync_velocity:0b,no_gravity:1b,no_physics:1b,held:[0.0d,0.19d,0.0d]\}"))
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{width:0.5f,height:0.5f,update_interval:1\}"))
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    return abi.live_call(token, kind, target, input_len, create)
+}
+
+fn create() -> dyn abi.LiveInstance {
+    return Defs {}
+}
+
+struct Defs {}
+
+impl abi.LiveInstance for Defs {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        _ = target
+        if kind != CALL_KIND_CALLBACK { return 0 }
+        var input = List<u8>()
+        let n = abi.invocation_input(ctx, mut input)
+        if n < 0 { return n }
+        assert(usize(input_len) == input.len() and u32_le(input, 0) == BLOCK_CALLBACK_PICK)
+        return match picked(LiveCtx { token: ctx }, BlockEntityCall.read(input, 4)) {
+            ok(out) => {
+                if not out.is_empty() { _ = abi.invocation_output(ctx, out) }
+                0
+            },
+            err(e) => e.code,
+        }
+    }
+}
+
+// Three diamonds, or two with its data, by whoever's there, and nothing for the one at x 12.
+fn picked(ctx: LiveCtx, c: BlockEntityCall) -> List<u8> ! AbiError {
+    let who = try ctx.live_player(Player { raw: c.entity })
+    var out = List<u8>()
+    if c.x == 12 or who.player != c.entity { return out }
+    put_u32_le(mut out, 8)
+    put_u32_le(mut out, u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond")).raw))
+    put_u32_le(mut out, if c.amount == 1.0 { 2 } else { 3 })
+    return out
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay {
+        panic(reason)
+    }
+}
+
+fn builtin(r: Registries, name: str) -> Registry {
+    let at = r.find_builtin(String(name)) else panic("no {name} registry")
+    return r.builtin[at].copy()
+}
+
+fn def(snbt: str) -> List<u8> {
+    var out = List<u8>()
+    parse(String(snbt))!.write_any(mut out)!
+    return out
+}
+
+@test
+fn states_say_what_they_are() {
+    let regs = Registries { synced: [], builtin: builtin_registries() }
+    var r = PluginRegistries.of(regs, STATE_COUNT)
+    for (name, snbt) in [
+        ("link", "\{template: \"minecraft:stone\", resistance: 6.0f, properties: \{open: [\"false\", \"true\"]\}, states: [\{when: \{open: \"true\"\}, friction: 0.98f, resistance: 1200.0f, pathfindable: 1b, wire: 65, picked: \"minecraft:stick\", passes_power: 0b, has_block_entity: 0b\}]\}"),
+        ("lamp", "\{template: \"minecraft:torch\", pathfindable: 0b\}"),
+        ("pipe", "\{template: \"minecraft:stone\", friction: 0.8f, pathfindable: 1b, fluid: \"minecraft:water\", block_entity: \"t:pipe\", properties: \{end: [\"false\", \"true\"]\}, states: [\{when: \{end: \"true\"\}, has_block_entity: 0b, friction: 0.6f\}]\}"),
+    ] {
+        let (status, _) = r.register(7, "t", REGISTRY_BLOCK, String(name), def(snbt))
+        check(status == STATUS_OK, "{name}: {status} {r.last_error}")
+    }
+    for (snbt, said) in [("\{wire: 128\}", "wire 128"), ("\{friction: 2.0f\}", "friction 2"), ("\{states: [\{wire: -1\}]\}", "wire -1")] {
+        let (status, _) = r.register(7, "t", REGISTRY_BLOCK, String("bad"), def(snbt))
+        check(status == STATUS_BAD_ARGUMENT and r.last_error.contains(said), "{snbt}: {status} {r.last_error}")
+    }
+    r.freeze()
+    let base = BlockStates.new([1], [1], 2)
+    let vanilla = Facts.new(builtin(regs, "block"), builtin(regs, "fluid"), base.copy())!
+    let codec = r.states_codec(vanilla.codec)
+    let table = r.states_table(base, codec)
+    let f = r.world_facts(vanilla, codec, table)
+    let m = MovementStates.new(f)
+    let paths = PathStates.new(f)
+    let (shut, open, lamp, pipe, end) = (STATE_COUNT, STATE_COUNT + 1, STATE_COUNT + 2, STATE_COUNT + 3, STATE_COUNT + 4)
+
+    check(m.friction_of(f, shut) == 0.6f32 and m.friction_of(f, open) == 0.98f32, "friction by state: {m.friction_of(f, shut)} {m.friction_of(f, open)}")
+    check(m.friction_of(f, pipe) == 0.8f32 and m.friction_of(f, end) == 0.6f32, String("friction of a block and of a state of it"))
+    let ice = f.default_state(f.block_named("minecraft:ice")!)
+    check(m.friction_of(f, ice) == m.friction(f.block(ice)) and m.friction_of(f, ice) == 0.98f32, String("ice's friction"))
+    check(resistance(f, Calculator.Plain, 0, 0, 0, shut) == some(6.0f32) and resistance(f, Calculator.Plain, 0, 0, 0, open) == some(1200.0f32), String("resistance by state"))
+
+    check(f.passes_power(shut) and not f.passes_power(open) and f.redstone_conductor(open) and f.passes_power(1), String("power passed on"))
+    check(f.wire_sides(shut) == none and f.wire_sides(open) == some(65) and f.wire_sides(1) == none, String("wire's sides"))
+    check(f.picked_item(shut) == none and f.picked_item(open) == some(String("minecraft:stick")) and f.picked_item(1) == none, String("picked items"))
+    check(f.has_block_entity(pipe) and not f.has_block_entity(end), String("a state without its block entity"))
+
+    // Stone's a whole block, so no mob paths through it; one that says so is open, in water where
+    // it holds that; and one that says it isn't is blocked, as a full block.
+    for c in [COMPUTATION_LAND, COMPUTATION_WATER, COMPUTATION_AIR] {
+        check(not paths.pathfindable(shut, c) and not paths.pathfindable(lamp, c), "pathfindable {c}")
+        check(paths.pathfindable(open, c) == (c != COMPUTATION_WATER) and paths.pathfindable(pipe, c), "one that says it's pathfindable, {c}")
+    }
+    check(paths.of(shut) == PATH_BLOCKED and paths.of(open) == PATH_OPEN and paths.of(lamp) == PATH_BLOCKED, "path types {paths.of(shut)} {paths.of(open)} {paths.of(lamp)}")
+    let (types, computations) = paths.tables_for_test()
+    let (own_types, own_computations) = PathStates.new(vanilla).tables_for_test()
+    check(types[..usize(STATE_COUNT)] == own_types and computations[..usize(STATE_COUNT)] == own_computations, String("a vanilla state's path type changed"))
+}
+
+fn state_of(rig: Rig, name: str) -> u32 {
+    let d = rig.server.driver.value else panic("no plugins")
+    let e = d.host.bindings.custom.value.named(REGISTRY_BLOCK, String(name)) else panic("no {name}")
+    let Def.Block(b) = e.def else panic("{name} isn't a block")
+    return b.first_state + b.default_offset
+}
+
+fn put(rig: mut Rig, x: i32, name: str, y: i32 = -60, further: u32 = 0) {
+    let state = state_of(rig, name) + further
+    check(rig.server.set_block_for_test(0, x, y, 0, state), "{name} wasn't set at {x}")
+}
+
+fn is(rig: mut Rig, x: i32, block: str) -> bool {
+    return answer(mut rig, "execute if block {x} -60 0 {block}").contains("passed")
+}
+
+// What Steve holds once they've picked the block at x, 0.
+fn pick(rig: mut Rig, steve: usize, x: i32, data: bool) -> String {
+    rig.console(String("clear Steve"))
+    rig.console("tp Steve {x}.5 -60 -1.5")
+    rig.tick_n(2)
+    rig.send(steve, packet(ServerboundPickItemFromBlock { pos: BlockPos { x: x, y: -60, z: 0 }, include_data: data }, State.Play))
+    rig.tick_n(2)
+    return answer(mut rig, String("data get entity Steve SelectedItem"))
+}
+
+fn number(rig: mut Rig, of: str) -> f64 {
+    let told = answer(mut rig, "data get entity @e[type={of},limit=1] Pos[1]")
+    let at = told.find_last(": ") else panic(told)
+    return f64.parse(told[at + 2..].replace("d", "")) ?? panic(told)
+}
+
+// How many times the client was sent the motion of the entity whose `Motion` a command set.
+fn motions(rig: mut Rig, steve: usize, kind: str) -> usize {
+    rig.console("summon {kind} 20.5 -60 20.5")
+    rig.tick_n(3)
+    let id = rig.clients[steve].seen[rig.clients[steve].seen.len() - 1]
+    rig.clients[steve].play_bytes = some([])
+    rig.console("data merge entity @e[type={kind},limit=1] \{Motion:[0.25d,0.0d,0.0d]\}")
+    rig.tick_n(4)
+    var n = 0usize
+    for (packet_id, body) in rig.clients[steve].play_bytes.take()! {
+        if packet_id != ClientboundSetEntityMotion.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        if r.varint()! == id { n += 1 }
+    }
+    rig.console("kill @e[type={kind}]")
+    rig.tick_n(2)
+    return n
+}
+
+@test
+fn a_world_goes_by_them() {
+    if variable("CALCITE_DEFINITIONS") == none {
+        let built = fixture_dir("CALCITE_PLUGIN_FIXTURES", ID, DEFS, "\"live\"")
+        if published(built.copy(), "CALCITE_PUBLISH_FIXTURES", ID) { return }
+        run_child("test.plugin_definitions.a_world_goes_by_them", "CALCITE_DEFINITIONS", built)
+        return
+    }
+    let dir = variable("CALCITE_DEFINITIONS")!
+    var rig = live_server(dir, [String(ID)], 5)
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.server.server_started()
+    let steve = rig.join(String("Steve"))
+    rig.console(String("op Steve"))
+    rig.console(String("gamemode creative Steve"))
+    rig.console(String("tp Steve 20.5 -60 24.5"))
+    rig.tick_n(5)
+
+    // A torch below powers what's over it, which lights a lamp beside it, but not through a casing.
+    for (x, name) in [(30, "defs:stone"), (34, "defs:casing")] {
+        rig.console("setblock {x} -61 0 minecraft:stone")
+        rig.console("setblock {x} -60 0 minecraft:redstone_torch")
+        put(mut rig, x, name, -59)
+        rig.console("setblock {x + 1} -59 0 minecraft:redstone_lamp")
+        rig.tick_n(4)
+        let lit = answer(mut rig, "execute if block {x + 1} -59 0 minecraft:redstone_lamp[lit=true]").contains("passed")
+        check(lit == (name == "defs:stone"), "a lamp beside {name}: {lit}")
+    }
+
+    // Wire to the west of a contact turns to it; wire to its east doesn't.
+    put(mut rig, 40, "defs:contact")
+    rig.console(String("setblock 39 -60 0 minecraft:redstone_wire"))
+    rig.console(String("setblock 41 -60 0 minecraft:redstone_wire"))
+    check(is(mut rig, 39, "minecraft:redstone_wire[east=side,north=none]"), String("wire to the west"))
+    check(is(mut rig, 41, "minecraft:redstone_wire[west=none,east=none]"), String("wire to the east"))
+
+    // What each is picked as.
+    put(mut rig, 0, "defs:pipe")
+    let stick = pick(mut rig, steve, 0, false)
+    check(stick.contains("minecraft:stick"), "the pipe is picked as {stick}")
+    for x in [10, 12] { put(mut rig, x, "defs:wheel") }
+    let three = pick(mut rig, steve, 10, false)
+    check(three.contains("minecraft:diamond") and three.contains("count: 3"), "the wheel is picked as {three}")
+    let two = pick(mut rig, steve, 10, true)
+    check(two.contains("minecraft:diamond") and two.contains("count: 2"), "the wheel is picked with its data as {two}")
+    let nothing = pick(mut rig, steve, 12, false)
+    check(not nothing.contains("minecraft:"), "a wheel picked as nothing is {nothing}")
+
+    // A tank's block entity comes and goes with its state.
+    let entity = "data get block 50 -60 0"
+    put(mut rig, 50, "defs:tank")
+    check(not answer(mut rig, String(entity)).contains("defs:tank"), String("an empty tank has a block entity"))
+    put(mut rig, 50, "defs:tank", -60, 1)
+    check(answer(mut rig, String(entity)).contains("defs:tank"), String("a full tank has no block entity"))
+    put(mut rig, 50, "defs:tank")
+    check(not answer(mut rig, String(entity)).contains("defs:tank"), String("an emptied tank has a block entity"))
+
+    // A crate's motion is sent as it changes, and glue's isn't.
+    rig.console(String("tp Steve 20.5 -60 24.5"))
+    rig.tick_n(5)
+    check(motions(mut rig, steve, "defs:crate") > 0, String("a crate's motion wasn't sent"))
+    check(motions(mut rig, steve, "defs:glue") == 0, String("glue's motion was sent"))
+    rig.console(String("summon defs:glue 20.5 -60 20.5"))
+    check(answer(mut rig, String("data get entity @e[type=defs:glue,limit=1] NoGravity")).contains("1b"), String("glue has gravity"))
+    rig.console(String("summon defs:crate 22.5 -60 20.5"))
+    rig.console(String("summon minecraft:minecart 20.5 -60 20.5"))
+    rig.tick_n(1)
+    for kind in ["defs:crate", "defs:glue"] {
+        rig.console("ride @e[type={kind},limit=1] mount @e[type=minecart,limit=1]")
+        rig.tick_n(3)
+        let up = number(mut rig, kind) - number(mut rig, "minecart")
+        let want = if kind == "defs:glue" { 0.1875 - 0.19 } else { 0.1875 }
+        check((up - want).abs() < 1.0e-6, "{kind} rides {up} over the minecart, not {want}")
+        rig.console("kill @e[type={kind}]")
+        rig.tick_n(1)
+    }
+    stopped(mut rig)
+    println("ok")
+}
