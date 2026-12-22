@@ -1,0 +1,524 @@
+// Threads, pools, futures, locks and atomics on a plugin's one thread.
+//
+// The tests have no plugin, so a function of the plugin's is a `Package` whose name says what it
+// does, and the hooks below do it. Each `Runnable` notes the thread it runs on and its name.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ATOMIC_BOOLEAN, ATOMIC_INTEGER, ATOMIC_LONG, COMPLETION, COUNT_DOWN_LATCH, FUTURE_TASK, JOBS, OBJECT_ARRAY, PACKAGE, REENTRANT_LOCK, REENTRANT_READ_WRITE_LOCK, RUNTIME_EXCEPTION, SCHEDULED_THREAD_POOL_EXECUTOR, THREAD, THREAD_LOCAL}
+import jrt.object.{box_int, text_of}
+import jrt.threads
+import jrt.times.{time_unit}
+import jrt.vm.{Vm}
+
+fn main() {
+    var vm = start()
+    vm.hooks.run = run
+    vm.hooks.callable = callable
+    vm.hooks.supply = callable
+    vm.hooks.apply = apply
+    vm.hooks.apply_two = apply_two
+    vm.hooks.accept = accept
+    vm.hooks.accept_two = accept_two
+    vm.hooks.new_thread = new_thread
+    vm.hooks.uncaught = uncaught
+    vm.hooks.execute = execute
+    vm.hooks.int_to_int = triple
+    ticks(mut vm)
+    new_jobs_wait(mut vm)
+    thread_objects(mut vm)
+    uncaught_exceptions(mut vm)
+    pools(mut vm)
+    bstats(mut vm)
+    repeated(mut vm)
+    futures(mut vm)
+    waiting(mut vm)
+    completable(mut vm)
+    failures(mut vm)
+    many(mut vm)
+    timeouts(mut vm)
+    locks(mut vm)
+    atomics(mut vm)
+    garbage(mut vm)
+    println("threads: all passed")
+}
+
+fn work(vm: mut Vm, name: str) -> Ref {
+    let o = vm.new_object(PACKAGE)
+    let text = vm.new_text(String(name))
+    vm.put_r(o, 0, text)
+    return o
+}
+
+fn note(vm: mut Vm, text: String) {
+    let t = threads.current_thread(mut vm)
+    let on = vm.text(vm.peek_r(t, 1))!
+    vm.host.done.push("{on}: {text}")
+}
+
+fn run(vm: mut Vm, o: Ref) ! Thrown {
+    if vm.is_a(o, THREAD) {
+        try threads.thread_run(mut vm, o)
+        return
+    }
+    if vm.is_a(o, FUTURE_TASK) {
+        try threads.task_run(mut vm, o)
+        return
+    }
+    if vm.is_a(o, COMPLETION) {
+        try threads.completion_run(mut vm, o)
+        return
+    }
+    _ = try callable(mut vm, o)
+}
+
+fn callable(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    let name = try vm.text(vm.peek_r(o, 0))
+    note(mut vm, name)
+    if name.starts_with("throw") {
+        fail vm.raise(RUNTIME_EXCEPTION, name)
+    }
+    if name == "again" {
+        _ = threads.after_nanos(mut vm, o, NULL, NULL, 0, 0, false)
+    }
+    return box_int(mut vm, 21)
+}
+
+fn apply(vm: mut Vm, f: Ref, v: Ref) -> Ref ! Thrown {
+    let name = try vm.text(vm.peek_r(f, 0))
+    let shown = try text_of(mut vm, v)
+    note(mut vm, "{name} {shown}")
+    if name == "throw" {
+        fail vm.raise(RUNTIME_EXCEPTION, "from apply")
+    }
+    if name == "future" {
+        return threads.completed_future(mut vm, v)
+    }
+    let result = if name == "double" { vm.peek_i(v, 0) * 2 } else { -1 }
+    return box_int(mut vm, result)
+}
+
+fn apply_two(vm: mut Vm, f: Ref, a: Ref, b: Ref) -> Ref ! Thrown {
+    let name = try vm.text(vm.peek_r(f, 0))
+    let shown = "{name} {try text_of(mut vm, a)} {try text_of(mut vm, b)}"
+    note(mut vm, shown)
+    return a
+}
+
+fn accept(vm: mut Vm, f: Ref, v: Ref) ! Thrown {
+    _ = try apply(mut vm, f, v)
+}
+
+fn accept_two(vm: mut Vm, f: Ref, a: Ref, b: Ref) ! Thrown {
+    _ = try apply_two(mut vm, f, a, b)
+}
+
+// bStats' own factory.
+fn new_thread(vm: mut Vm, _factory: Ref, worker: Ref) -> Ref ! Thrown {
+    let t = vm.new_object(THREAD)
+    let name = vm.new_text("bStats-Metrics")
+    try threads.thread_init_both(mut vm, t, worker, name)
+    try threads.thread_set_daemon(mut vm, t, true)
+    return t
+}
+
+fn uncaught(vm: mut Vm, _handler: Ref, _thread: Ref, e: Ref) ! Thrown {
+    let shown = try text_of(mut vm, e)
+    note(mut vm, "handled {shown}")
+}
+
+// `Executor` as plugins write it for the server's thread: `r -> scheduler.runTask(plugin, r)`.
+fn execute(vm: mut Vm, _executor: Ref, r: Ref) ! Thrown {
+    _ = threads.after_ticks(mut vm, r, NULL, 0, 0)
+}
+
+fn triple(vm: mut Vm, _f: Ref, v: i32) -> i32 ! Thrown {
+    vm.touch()
+    return v * 3
+}
+
+// Runs the next tick, 50 ms later, and gives what it did.
+fn tick(vm: mut Vm) -> String {
+    vm.host.clock += 50
+    let now = vm.host.now_millis()
+    threads.run_due(mut vm, now)
+    return done(mut vm)
+}
+
+fn done(vm: mut Vm) -> String {
+    let all = vm.host.done.join("|")
+    vm.host.done.clear()
+    return all
+}
+
+fn is(got: String, want: str) {
+    assert(got == want, "got `{got}`, not `{want}`")
+}
+
+fn threw(vm: mut Vm, e: Thrown, want: str) {
+    let o = vm.caught(e)
+    is(text_of(mut vm, o)!, want)
+}
+
+fn ticks(vm: mut Vm) {
+    let (a, b, c) = (work(mut vm, "a"), work(mut vm, "b"), work(mut vm, "c"))
+    _ = threads.after_ticks(mut vm, a, NULL, 2, 0)
+    let repeating = threads.after_ticks(mut vm, b, NULL, 1, 2)
+    _ = threads.after_ticks(mut vm, c, NULL, 0, 0)
+    is(tick(mut vm), "Server thread: c|Server thread: b")
+    is(tick(mut vm), "Server thread: a")
+    is(tick(mut vm), "Server thread: b")
+    assert(threads.is_waiting(vm, repeating) and threads.cancel(mut vm, repeating), "a repeating job can be cancelled")
+    assert(not threads.is_waiting(vm, repeating) and not threads.cancel(mut vm, repeating), "once")
+    is(tick(mut vm), "")
+    is(tick(mut vm), "")
+}
+
+fn new_jobs_wait(vm: mut Vm) {
+    let again = work(mut vm, "again")
+    let first = threads.after_nanos(mut vm, again, NULL, NULL, 0, 0, false)
+    assert(threads.is_waiting(vm, first), "nothing runs before the tick")
+    is(tick(mut vm), "Server thread: again")
+    is(tick(mut vm), "Server thread: again")
+    for job in vm.items(vm.single(JOBS))! {
+        _ = threads.cancel(mut vm, job)
+    }
+    is(tick(mut vm), "")
+}
+
+fn thread_objects(vm: mut Vm) {
+    let a = work(mut vm, "a")
+    let t = vm.new_object(THREAD)
+    threads.thread_init_work(mut vm, t, a)
+    assert(vm.text(threads.thread_name(vm, t)!)! == "Thread-0", "a thread without a name gets a number")
+    assert(not threads.thread_is_alive(vm, t)!, "it isn't alive before it starts")
+    threads.thread_start(mut vm, t)!
+    assert(threads.thread_is_alive(vm, t)! and done(mut vm) == "", "nor done as soon as it has")
+    if let err(e) = threads.thread_start(mut vm, t) {
+        threw(mut vm, e, "java.lang.IllegalThreadStateException")
+    } else {
+        panic("it started twice")
+    }
+    threads.thread_join(mut vm, t)!
+    is(done(mut vm), "Thread-0: a")
+    assert(not threads.thread_is_alive(vm, t)! and threads.is_server_thread(mut vm), "join runs it to its end")
+    is(tick(mut vm), "")
+}
+
+fn uncaught_exceptions(vm: mut Vm) {
+    let bad = work(mut vm, "throw this")
+    let name = vm.new_text("Loader")
+    let good = work(mut vm, "good")
+    for handler in [NULL, good] {
+        let t = vm.new_object(THREAD)
+        threads.thread_init_both(mut vm, t, bad, name)!
+        threads.thread_set_handler(mut vm, t, handler)!
+        threads.thread_start(mut vm, t)!
+    }
+    _ = threads.after_ticks(mut vm, good, NULL, 0, 0)
+    let last = threads.after_nanos(mut vm, good, NULL, NULL, 0, 0, false)
+    is(tick(mut vm), "Server thread: good|Loader: throw this|log WARN Exception in thread \"Loader\" java.lang.RuntimeException: throw this|Loader: throw this|Loader: handled java.lang.RuntimeException: throw this|Server thread: good")
+    assert(not threads.is_waiting(vm, last), "an exception doesn't stop the rest")
+}
+
+fn pools(vm: mut Vm) {
+    let (a, b, c, bad) = (work(mut vm, "a"), work(mut vm, "b"), work(mut vm, "c"), work(mut vm, "throw x"))
+    let fixed = threads.pool_fixed(mut vm, 2)!
+    for w in [a, b, c] {
+        threads.execute(mut vm, fixed, w)!
+    }
+    is(tick(mut vm), "pool-1-thread-1: a|pool-1-thread-2: b|pool-1-thread-1: c")
+    threads.execute(mut vm, fixed, bad)!
+    _ = threads.submit(mut vm, fixed, bad)!
+    is(tick(mut vm), "pool-1-thread-1: throw x|log WARN Exception in thread \"pool-1-thread-1\" java.lang.RuntimeException: throw x|pool-1-thread-2: throw x")
+    threads.execute(mut vm, fixed, a)!
+    threads.shutdown(mut vm, fixed)!
+    assert(threads.is_shutdown(vm, fixed)! and not threads.is_terminated(mut vm, fixed)!, "it still has work")
+    if let err(e) = threads.execute(mut vm, fixed, b) {
+        let o = vm.caught(e)
+        let text = text_of(mut vm, o)!
+        assert(text.starts_with("java.util.concurrent.RejectedExecutionException: Task package b rejected from java.util.concurrent.ThreadPoolExecutor@") and text.ends_with("[Shutting down, pool size = 2, active threads = 0, queued tasks = 1, completed tasks = 5]"), text)
+    } else {
+        panic("a pool that's shut took work")
+    }
+    let seconds = time_unit(mut vm, "SECONDS")!
+    assert(threads.await_termination(mut vm, fixed, 5, seconds)!, "awaitTermination runs it")
+    is(done(mut vm), "pool-1-thread-1: a")
+    let cached = threads.pool_cached(mut vm)
+    threads.execute(mut vm, cached, a)!
+    threads.execute(mut vm, cached, b)!
+    is(tick(mut vm), "pool-2-thread-1: a|pool-2-thread-2: b")
+    threads.execute(mut vm, cached, c)!
+    is(tick(mut vm), "pool-2-thread-1: c")
+    threads.execute(mut vm, cached, c)!
+    let left = threads.shutdown_now(mut vm, cached)!
+    assert(vm.items(left)! == [c] and tick(mut vm) == "", "shutdownNow gives back what never ran")
+}
+
+// What bStats does: it sends once within minutes, then every half hour, and stops with the plugin.
+fn bstats(vm: mut Vm) {
+    let factory = work(mut vm, "factory")
+    let submit = work(mut vm, "submit")
+    let send = work(mut vm, "send")
+    let pool = vm.new_object(SCHEDULED_THREAD_POOL_EXECUTOR)
+    threads.scheduled_init_with(mut vm, pool, 1, factory)!
+    threads.scheduled_keep_delayed(mut vm, pool, false)!
+    let millis = time_unit(mut vm, "MILLISECONDS")!
+    _ = threads.schedule(mut vm, pool, submit, 200000, millis)!
+    _ = threads.schedule_rate(mut vm, pool, submit, 210000, 1800000, millis)!
+    is(tick(mut vm), "")
+    vm.host.clock += 200000
+    is(tick(mut vm), "bStats-Metrics: submit")
+    vm.host.clock += 10000
+    is(tick(mut vm), "bStats-Metrics: submit")
+    vm.host.clock += 1800000
+    is(tick(mut vm), "bStats-Metrics: submit")
+    threads.execute(mut vm, pool, send)!
+    let later = threads.schedule(mut vm, pool, submit, 1000, millis)!
+    threads.shutdown(mut vm, pool)!
+    assert(threads.task_is_cancelled(vm, later)!, "shutdown cancels what's due later")
+    is(tick(mut vm), "bStats-Metrics: send")
+    vm.host.clock += 3600000
+    is(tick(mut vm), "")
+    assert(threads.is_terminated(mut vm, pool)!, "and then it's over")
+}
+
+fn repeated(vm: mut Vm) {
+    let (a, b, bad) = (work(mut vm, "a"), work(mut vm, "b"), work(mut vm, "throw"))
+    let pool = threads.pool_scheduled_single(mut vm)
+    let millis = time_unit(mut vm, "MILLISECONDS")!
+    let rate = threads.schedule_rate(mut vm, pool, a, 20, 20, millis)!
+    is(tick(mut vm), "pool-4-thread-1: a|pool-4-thread-1: a")
+    is(tick(mut vm), "pool-4-thread-1: a|pool-4-thread-1: a|pool-4-thread-1: a")
+    assert(threads.task_cancel(mut vm, rate, false)! and threads.task_is_done(vm, rate)!, "cancel")
+    let spaced = threads.schedule_delay(mut vm, pool, b, 0, 20, millis)!
+    is(tick(mut vm), "pool-4-thread-1: b")
+    is(tick(mut vm), "pool-4-thread-1: b")
+    _ = threads.task_cancel(mut vm, spaced, false)!
+    // One that throws says nothing and doesn't come again.
+    let failing = threads.schedule_rate(mut vm, pool, bad, 0, 50, millis)!
+    is(tick(mut vm), "pool-4-thread-1: throw")
+    is(tick(mut vm), "")
+    if let err(e) = threads.task_get(mut vm, failing) {
+        threw(mut vm, e, "java.util.concurrent.ExecutionException: java.lang.RuntimeException: throw")
+    } else {
+        panic("it has a result")
+    }
+    if let err(e) = threads.schedule_rate(mut vm, pool, a, 0, 0, millis) {
+        threw(mut vm, e, "java.lang.IllegalArgumentException")
+    } else {
+        panic("a rate of 0 was taken")
+    }
+}
+
+fn futures(vm: mut Vm) {
+    let (a, bad) = (work(mut vm, "a"), work(mut vm, "throw x"))
+    let pool = threads.pool_single(mut vm)
+    let f = threads.submit_call(mut vm, pool, a)!
+    let g = threads.submit_call(mut vm, pool, bad)!
+    assert(not threads.task_is_done(vm, f)!, "submit doesn't run it")
+    let result = threads.task_get(mut vm, f)!
+    assert(vm.peek_i(result, 0) == 21 and threads.task_is_done(vm, f)!, "get does")
+    is(done(mut vm), "pool-5-thread-1: a")
+    if let err(e) = threads.task_get(mut vm, g) {
+        threw(mut vm, e, "java.util.concurrent.ExecutionException: java.lang.RuntimeException: throw x")
+    } else {
+        panic("a failure has a result")
+    }
+    let h = threads.submit(mut vm, pool, a)!
+    assert(threads.task_cancel(mut vm, h, true)! and not threads.task_cancel(mut vm, h, true)!, "it's cancelled once")
+    if let err(e) = threads.task_get(mut vm, h) {
+        threw(mut vm, e, "java.util.concurrent.CancellationException")
+    }
+    _ = done(mut vm)
+    is(tick(mut vm), "")
+}
+
+fn waiting(vm: mut Vm) {
+    let a = work(mut vm, "a")
+    let pool = threads.pool_scheduled(mut vm, 1)!
+    let seconds = time_unit(mut vm, "SECONDS")!
+    let later = threads.schedule(mut vm, pool, a, 10, seconds)!
+    assert(threads.task_delay(mut vm, later, seconds)! == 10, "getDelay")
+    if let err(e) = threads.task_get_for(mut vm, later, 1, seconds) {
+        threw(mut vm, e, "java.util.concurrent.TimeoutException")
+    } else {
+        panic("it was done early")
+    }
+    if let err(e) = threads.task_get(mut vm, later) {
+        let o = vm.caught(e)
+        assert(text_of(mut vm, o)!.starts_with("java.lang.IllegalStateException: Future.get would wait for ever"), "a wait that can't end throws")
+    } else {
+        panic("it was done early")
+    }
+    // While the server's thread waits, its own jobs don't run.
+    _ = threads.after_ticks(mut vm, a, NULL, 0, 0)
+    let latch = vm.new_object(COUNT_DOWN_LATCH)
+    threads.latch_init(mut vm, latch, 1)!
+    assert(not threads.latch_await_for(mut vm, latch, 1, seconds)! and done(mut vm) == "", "await gives up")
+    threads.latch_count_down(mut vm, latch)!
+    threads.latch_await(mut vm, latch)!
+    is(tick(mut vm), "Server thread: a")
+    _ = threads.task_cancel(mut vm, later, false)!
+}
+
+fn completable(vm: mut Vm) {
+    let (a, b, c, double, future) = (work(mut vm, "a"), work(mut vm, "b"), work(mut vm, "c"), work(mut vm, "double"), work(mut vm, "future"))
+    let f = threads.supply_async(mut vm, a)!
+    let g = threads.then_apply(mut vm, f, double)!
+    let main_thread = work(mut vm, "main thread")
+    _ = threads.then_accept_async_on(mut vm, g, b, main_thread)!
+    // A job for the server's thread that another adds runs in the same tick.
+    is(tick(mut vm), "ForkJoinPool.commonPool-worker-1: a|ForkJoinPool.commonPool-worker-1: double 21|Server thread: b 42")
+    assert(vm.peek_i(threads.future_join(mut vm, g)!, 0) == 42, "join gives the result")
+    // What was added last runs first.
+    let h = threads.new_future(mut vm)
+    for w in [a, b, c] {
+        _ = threads.then_run(mut vm, h, w)!
+    }
+    let one = box_int(mut vm, 1)
+    assert(threads.complete(mut vm, h, one)! and not threads.complete(mut vm, h, one)!, "it completes once")
+    is(done(mut vm), "Server thread: c|Server thread: b|Server thread: a")
+    // Two that wait for a later one run in the order they were added, as they move to the first's list.
+    let i = threads.new_future(mut vm)
+    let j = threads.then_apply(mut vm, i, double)!
+    for w in [a, b, c] {
+        _ = threads.then_run(mut vm, j, w)!
+    }
+    _ = threads.complete(mut vm, i, one)!
+    is(done(mut vm), "Server thread: double 1|Server thread: a|Server thread: b|Server thread: c")
+    let k = threads.then_compose(mut vm, j, future)!
+    let both = work(mut vm, "both")
+    let l = threads.then_combine(mut vm, k, j, both)!
+    is(done(mut vm), "Server thread: future 2|Server thread: both 2 2")
+    let shown = threads.describe_future(mut vm, l)!
+    assert(vm.text(shown)!.ends_with("[Completed normally]"), "toString")
+    let waits = threads.new_future(mut vm)
+    _ = threads.then_run(mut vm, waits, a)!
+    assert(vm.text(threads.describe_future(mut vm, waits)!)!.ends_with("[Not completed, 1 dependents]"), "of one that waits")
+}
+
+fn failures(vm: mut Vm) {
+    let (bad, double, rescue, handle) = (work(mut vm, "throw x"), work(mut vm, "double"), work(mut vm, "rescue"), work(mut vm, "handle"))
+    let f = threads.run_async(mut vm, bad)!
+    let g = threads.then_apply_async(mut vm, f, double)!
+    let h = threads.exceptionally(mut vm, g, rescue)!
+    _ = threads.handle(mut vm, g, handle)!
+    is(tick(mut vm), "ForkJoinPool.commonPool-worker-1: throw x|ForkJoinPool.commonPool-worker-1: rescue java.util.concurrent.CompletionException: java.lang.RuntimeException: throw x|ForkJoinPool.commonPool-worker-1: handle null java.util.concurrent.CompletionException: java.lang.RuntimeException: throw x")
+    assert(vm.peek_i(threads.future_join(mut vm, h)!, 0) == -1, "exceptionally gives a value")
+    if let err(e) = threads.future_join(mut vm, g) {
+        threw(mut vm, e, "java.util.concurrent.CompletionException: java.lang.RuntimeException: throw x")
+    } else {
+        panic("join gave a value")
+    }
+    if let err(e) = threads.future_get(mut vm, g) {
+        threw(mut vm, e, "java.util.concurrent.ExecutionException: java.lang.RuntimeException: throw x")
+    } else {
+        panic("get gave a value")
+    }
+    // One completed by hand gives its own exception to what waits for it, and that a wrapped one.
+    let raw = threads.new_future(mut vm)
+    let after = threads.when_complete(mut vm, raw, handle)!
+    _ = threads.exceptionally(mut vm, after, rescue)!
+    let e = vm.new_throwable(RUNTIME_EXCEPTION, "raw")
+    _ = threads.complete_with_error(mut vm, raw, e)!
+    is(done(mut vm), "Server thread: handle null java.lang.RuntimeException: raw|Server thread: rescue java.util.concurrent.CompletionException: java.lang.RuntimeException: raw")
+    let stopped = threads.new_future(mut vm)
+    assert(threads.future_cancel(mut vm, stopped, true)! and threads.future_is_cancelled(vm, stopped)! and threads.future_has_failed(vm, stopped)!, "cancel")
+    if let err(c) = threads.future_get(mut vm, stopped) {
+        threw(mut vm, c, "java.util.concurrent.CancellationException")
+    }
+    let never = threads.new_future(mut vm)
+    if let err(w) = threads.future_join(mut vm, never) {
+        let o = vm.caught(w)
+        assert(text_of(mut vm, o)!.starts_with("java.lang.IllegalStateException: CompletableFuture.join would wait for ever"), "nothing completes it")
+    } else {
+        panic("it completed by itself")
+    }
+}
+
+fn many(vm: mut Vm) {
+    let a = work(mut vm, "a")
+    let first = threads.new_future(mut vm)
+    let second = threads.supply_async(mut vm, a)!
+    let given = vm.new_array_of(OBJECT_ARRAY, [first, second])
+    let all = threads.future_all_of(mut vm, given)!
+    let any = threads.future_any_of(mut vm, given)!
+    _ = tick(mut vm)
+    assert(threads.future_is_done(vm, any)! and not threads.future_is_done(vm, all)!, "anyOf has one")
+    let one = box_int(mut vm, 1)
+    _ = threads.complete(mut vm, first, one)!
+    assert(threads.future_join(mut vm, all)! == NULL and vm.peek_i(threads.future_join(mut vm, any)!, 0) == 21, "allOf has them all")
+    let none_given = vm.new_array_of(OBJECT_ARRAY, [])
+    assert(threads.future_is_done(vm, threads.future_all_of(mut vm, none_given)!)!, "allOf of none is done")
+}
+
+fn timeouts(vm: mut Vm) {
+    let millis = time_unit(mut vm, "MILLISECONDS")!
+    let one = box_int(mut vm, 1)
+    let late = threads.new_future(mut vm)
+    _ = threads.future_or_timeout(mut vm, late, 100, millis)!
+    let filled = threads.new_future(mut vm)
+    _ = threads.future_complete_on_timeout(mut vm, filled, one, 40, millis)!
+    _ = tick(mut vm)
+    assert(threads.future_join(mut vm, filled)! == one and not threads.future_is_done(vm, late)!, "completeOnTimeout")
+    _ = tick(mut vm)
+    if let err(e) = threads.future_get(mut vm, late) {
+        threw(mut vm, e, "java.util.concurrent.ExecutionException: java.util.concurrent.TimeoutException")
+    } else {
+        panic("it never timed out")
+    }
+}
+
+fn locks(vm: mut Vm) {
+    let lock = vm.new_object(REENTRANT_LOCK)
+    threads.lock_take(mut vm, lock)!
+    threads.lock_take(mut vm, lock)!
+    assert(threads.lock_holds(mut vm, lock)! == 2 and threads.lock_is_mine(mut vm, lock)!, "a lock can be taken twice")
+    threads.lock_release(mut vm, lock)!
+    threads.lock_release(mut vm, lock)!
+    if let err(e) = threads.lock_release(mut vm, lock) {
+        threw(mut vm, e, "java.lang.IllegalMonitorStateException")
+    } else {
+        panic("a lock nobody has was let go")
+    }
+    let pair = vm.new_object(REENTRANT_READ_WRITE_LOCK)
+    threads.read_write_init(mut vm, pair)
+    let reader = threads.read_lock(vm, pair)!
+    let writer = threads.write_lock(vm, pair)!
+    threads.lock_take(mut vm, reader)!
+    assert(not threads.lock_try(mut vm, writer)!, "a writer waits for readers")
+    threads.lock_release(mut vm, reader)!
+    assert(threads.lock_try(mut vm, writer)! and threads.lock_try(mut vm, reader)!, "and can read too")
+}
+
+fn atomics(vm: mut Vm) {
+    let n = vm.new_object(ATOMIC_INTEGER)
+    threads.atomic_int_init(mut vm, n, 5)
+    assert(threads.atomic_int_increment(mut vm, n)! == 6 and threads.atomic_int_then_increment(mut vm, n)! == 6 and threads.atomic_int_get(vm, n)! == 7, "before and after")
+    assert(threads.atomic_int_change(mut vm, n, 7, 9)! and not threads.atomic_int_change(mut vm, n, 7, 1)!, "compareAndSet")
+    let f = work(mut vm, "triple")
+    assert(threads.atomic_int_update(mut vm, n, f)! == 27 and threads.atomic_int_then_update(mut vm, n, f)! == 27, "updateAndGet")
+    let big = vm.new_object(ATOMIC_LONG)
+    assert(threads.atomic_long_add(mut vm, big, 5000000000)! == 5000000000 and threads.atomic_long_swap(mut vm, big, 1)! == 5000000000, "a long one")
+    let b = vm.new_object(ATOMIC_BOOLEAN)
+    assert(threads.atomic_bool_change(mut vm, b, false, true)! and threads.atomic_bool_swap(mut vm, b, false)!, "a boolean one")
+    let a = work(mut vm, "a")
+    let local = threads.thread_local_with(mut vm, a)!
+    let first = threads.thread_local_get(mut vm, local)!
+    assert(vm.is_a(local, THREAD_LOCAL) and threads.thread_local_get(mut vm, local)! == first and done(mut vm) == "Server thread: a", "a ThreadLocal starts once")
+    threads.thread_local_remove(mut vm, local)!
+    _ = threads.thread_local_get(mut vm, local)!
+    is(done(mut vm), "Server thread: a")
+}
+
+// The queue keeps its jobs and what they hold.
+fn garbage(vm: mut Vm) {
+    vm.collect()
+    let before = vm.live_count()
+    let a = work(mut vm, "kept")
+    _ = threads.after_ticks(mut vm, a, NULL, 1, 0)
+    vm.collect()
+    is(tick(mut vm), "Server thread: kept")
+    vm.collect()
+    assert(vm.live_count() == before, "and lets them go once they've run")
+}

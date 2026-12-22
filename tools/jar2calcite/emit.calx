@@ -46,7 +46,7 @@ struct Writer {
 }
 
 /// `p` as Calx, starting from its `main_class`.
-pub fn write(p: own Program, main_class: String) -> Written ! String {
+pub fn write(p: own Program, main_class: String, resources: List<(String, List<u8>)>) -> Written ! String {
     let empty = Body { blocks: [], landings: [], texts: [], uses: [], locals: [], slots: [], params: [] }
     var w = Writer { p: p, body: empty }
     for i in 0..w.p.functions.len() {
@@ -64,6 +64,7 @@ pub fn write(p: own Program, main_class: String) -> Written ! String {
         try w.dispatcher(v)
         done += 1
     }
+    w.handler_lists()
     var set_up: usize = 0
     while set_up < w.ready.len() {
         let c = w.ready[set_up]
@@ -72,7 +73,30 @@ pub fn write(p: own Program, main_class: String) -> Written ! String {
     }
     try w.start(main_class)
     let functions = w.p.functions.len()
-    return Written { files: [("jrt/classes.calx", class_constants(w.p)), ("code.calx", w.whole())], functions: functions }
+    return Written { files: [("jrt/classes.calx", class_constants(w.p)), ("resources.calx", resource_module(resources)), ("code.calx", w.whole())], functions: functions }
+}
+
+// The jar's own files, which the plugin reads with `getResource`.
+fn resource_module(resources: List<(String, List<u8>)>) -> String {
+    var out = String("module resources\n\nimport jrt.vm.\{Vm\}\n\n/// Puts the files from the plugin's jar in the machine.\npub fn add_resources(_vm: mut Vm) \{\n    _vm.touch()\n")
+    var has_bytes = false
+    for (name, bytes) in resources {
+        if let text = String.from_utf8(bytes.copy()) {
+            out.push_str("    _vm.resources.insert({quoted(name)}, String({quoted(text)}).to_bytes())\n")
+        } else {
+            has_bytes = true
+            var hex = String()
+            for b in bytes {
+                hex.push_str("{b:02x}")
+            }
+            out.push_str("    _vm.resources.insert({quoted(name)}, from_hex(\"{hex}\"))\n")
+        }
+    }
+    out.push_str("\}\n")
+    if has_bytes {
+        out.push_str("\nfn from_hex(text: str) -> List<u8> \{\n    var out: List<u8> = []\n    var i: usize = 0\n    while i < text.len() \{\n        out.push(digit(text.byte_at(i)) * 16 + digit(text.byte_at(i + 1)))\n        i += 2\n    \}\n    return out\n\}\n\nfn digit(c: u8) -> u8 \{\n    return if c <= b'9' \{ c - b'0' \} else \{ c - b'a' + 10 \}\n\}\n")
+    }
+    return out
 }
 
 // The library classes' numbers, by their names in the runtime.
@@ -268,11 +292,11 @@ impl Writer {
 
     // A call that gives nothing.
     fn run(mut self, c: Call, landing: i32) {
+        // A method the runtime doesn't have gives a number even where Java's gives nothing.
+        let unused = if c.text.starts_with("absent<") { "_ = " } else { "" }
         if not c.fails {
             self.line(c.text)
         } else if landing < 0 {
-            // `absent` stands for a method of any type, so it gives something even here.
-            let unused = if c.text.starts_with("absent<") { "_ = " } else { "" }
             self.line("{unused}try {c.text}")
         } else {
             let to = self.landing_block(landing)
@@ -1057,6 +1081,38 @@ impl Writer {
         return widened(v, from, to)
     }
 
+    // A function for each event the plugin listens to, that gives the list of its listeners. The class
+    // that has the list sets up its static fields first.
+    fn handler_lists(mut self) {
+        var written: List<i32> = []
+        for h in self.p.handlers.copy() {
+            if written.contains(h.event) {
+                continue
+            }
+            written.push(h.event)
+            let name = self.p.classes[usize.wrap(h.event)].name.copy()
+            _ = self.from_vm("Ref")
+            self.out.push_str("\n// {name}.getHandlerList()\nfn list_{h.event}(_vm: mut Vm) -> Ref ! Thrown \{\n    _vm.touch()\n")
+            if let Function(_) = h.list {
+                var c = h.event
+                while c >= 0 {
+                    if self.p.setup_of(c) != none {
+                        if not self.ready.contains(c) {
+                            self.ready.push(c)
+                        }
+                        self.line("try ready_{c}(mut _vm)")
+                        break
+                    }
+                    c = self.p.classes[usize.wrap(c)].parent
+                }
+            }
+            let sig = Signature { params: [], result: "Lorg/bukkit/event/HandlerList;" }
+            let c = self.target_call(h.list, sig, [], "{name}.getHandlerList()")
+            self.line("return {if c.fails { "try " } else { "" }}{c.text}")
+            self.out.push_str("\}\n")
+        }
+    }
+
     // Everything the machine needs before the plugin runs.
     fn start(mut self, main_class: String) ! String {
         var constants = String()
@@ -1086,7 +1142,17 @@ impl Writer {
         let main_id = if main_class.is_empty() { 0 } else { self.p.class_id(main_class) }
         self.out.push_str("\nconst CLASSES: str = #\"\n")
         for c in self.p.classes {
-            self.out.push_str("    {c.name} {c.refs} {c.prims} {c.above.map(|a| "{a}").join(",")}\n")
+            let mark = match c.origin {
+                Unknown => " unknown",
+                _ => if c.is_interface { " interface" } else { "" },
+            }
+            self.out.push_str("    {c.name} {c.refs} {c.prims} {c.above.map(|a| "{a}").join(",")}{mark}\n")
+        }
+        var rows = String()
+        for h in self.p.handlers.copy() {
+            _ = self.from_vm("Handler")
+            let run = self.p.functions[h.function].name.copy()
+            rows.push_str("    vm.handlers.push(Handler \{ listener: {h.class}, event: {h.event}, priority: {h.priority}, ignore_cancelled: {h.ignore_cancelled}, list: list_{h.event}, run: {run} \})\n")
         }
         // A Calx array holds at least one.
         if self.texts.is_empty() {
@@ -1103,7 +1169,7 @@ impl Writer {
         for (i, h) in self.p.lib.hooks.enumerate() {
             self.out.push_str("        {h.field}: call_{i}_{plain(h.name)},\n")
         }
-        self.out.push_str("    \})\n    for t in TEXTS \{\n        vm.add_text(t)\n    \}\n{constants}    return vm\n\}\n")
+        self.out.push_str("    \})\n    for t in TEXTS \{\n        vm.add_text(t)\n    \}\n    add_resources(mut vm)\n{constants}{rows}    return vm\n\}\n")
         // The library on its own, for its tests, has no plugin to make.
         if main_class.is_empty() {
             return
@@ -1142,6 +1208,7 @@ impl Writer {
             }
             out.push_str("import jrt.{m}\n")
         }
+        out.push_str("import resources.\{add_resources\}\n")
         out.push_str(self.out)
         return out
     }

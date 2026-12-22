@@ -1,0 +1,197 @@
+module tools.jar2calcite.jar
+
+import std.yaml.{Yaml, parse}
+import std.zip.{Zip}
+import tools.jar2calcite.classfile.{ClassFile, read_class}
+
+// Reads a jar: what it's for, its classes, and the other files in it. A jar is somebody else's
+// data, so nothing in it runs and every broken part is an error or a note.
+
+pub enum Platform { Bukkit, Paper, Folia, Bungee, Velocity, Sponge, Fabric, Quilt, Forge, NeoForge }
+
+pub struct CommandInfo {
+    pub name: String
+    pub aliases: List<String>
+}
+
+/// What `plugin.yml` or `paper-plugin.yml` says.
+pub struct PluginInfo {
+    pub name: String
+    pub version: String
+    pub main: String
+    /// The Minecraft version it was written for, or nothing for one before 1.13.
+    pub api_version: String
+    pub description: String
+    pub commands: List<CommandInfo>
+    pub needs: List<String>
+    pub likes: List<String>
+    /// Libraries Paper would download.
+    pub libraries: List<String>
+}
+
+pub struct Jar {
+    pub platforms: List<Platform>
+    pub info: PluginInfo?
+    pub classes: List<ClassFile>
+    /// Every file that isn't a class, by its path.
+    pub resources: List<(String, List<u8>)>
+    /// Jars inside it.
+    pub inner: List<String>
+    /// The oldest Java that runs it.
+    pub java: i32
+    /// What couldn't be read, which only matters if the plugin gets to it.
+    pub notes: List<String>
+}
+
+// The file each platform finds its plugins or mods by.
+fn markers() -> List<(str, Platform)> {
+    return [
+        ("paper-plugin.yml", Platform.Paper),
+        ("plugin.yml", Platform.Bukkit),
+        ("bungee.yml", Platform.Bungee),
+        ("velocity-plugin.json", Platform.Velocity),
+        ("META-INF/sponge_plugins.json", Platform.Sponge),
+        ("fabric.mod.json", Platform.Fabric),
+        ("quilt.mod.json", Platform.Quilt),
+        ("META-INF/mods.toml", Platform.Forge),
+        ("META-INF/neoforge.mods.toml", Platform.NeoForge),
+    ]
+}
+
+pub fn platform_name(p: Platform) -> str {
+    return match p {
+        Bukkit => "Bukkit",
+        Paper => "Paper",
+        Folia => "Folia",
+        Bungee => "BungeeCord",
+        Velocity => "Velocity",
+        Sponge => "Sponge",
+        Fabric => "Fabric",
+        Quilt => "Quilt",
+        Forge => "Forge",
+        NeoForge => "NeoForge",
+    }
+}
+
+/// The jar in `bytes`.
+pub fn read_jar(bytes: own List<u8>) -> Jar ! String {
+    let z = try Zip.open(bytes)
+    var jar = Jar { platforms: [], info: none, classes: [], resources: [], inner: [], java: 0, notes: [] }
+    var seen = Set<String>()
+    for (i, e) in z.entries().enumerate() {
+        if e.is_dir() {
+            continue
+        }
+        // Java loads a newer Java's own copy of a class from here. The plain copy does the same.
+        if e.name.starts_with("META-INF/versions/") or e.name.ends_with("module-info.class") or e.name.ends_with("package-info.class") {
+            continue
+        }
+        let data = match z.read(i) {
+            ok(d) => d,
+            err(why) => {
+                jar.notes.push("{e.name}: {why}")
+                continue
+            },
+        }
+        if e.name.ends_with(".class") {
+            match read_class(data) {
+                ok(c) => {
+                    if seen.contains(c.name) {
+                        continue
+                    }
+                    seen.insert(c.name.copy())
+                    if i32(c.major) - 44 > jar.java {
+                        jar.java = i32(c.major) - 44
+                    }
+                    jar.classes.push(c)
+                },
+                err(why) => jar.notes.push("{e.name}: {why}"),
+            }
+            continue
+        }
+        if e.name.ends_with(".jar") or e.name.ends_with(".jarinjar") {
+            jar.inner.push(e.name.copy())
+        }
+        jar.resources.push((e.name.copy(), data))
+    }
+    for (file, platform) in markers() {
+        if jar.resources.any(|r| r.0 == file) {
+            jar.platforms.push(platform)
+        }
+    }
+    try jar.read_info()
+    return jar
+}
+
+impl Jar {
+    pub fn resource(self, name: str) -> String? {
+        let i = self.resources.position(|r| r.0 == name) else return none
+        return String.from_utf8(self.resources[i].1.copy())
+    }
+
+    fn read_info(mut self) ! String {
+        var file = "plugin.yml"
+        if self.platforms.contains(Platform.Paper) {
+            file = "paper-plugin.yml"
+        } else if not self.platforms.contains(Platform.Bukkit) {
+            return
+        }
+        let text = self.resource(file) else fail "{file} isn't UTF-8"
+        let doc = match parse(text) {
+            ok(d) => d,
+            err(why) => fail "{file}: {why}",
+        }
+        var commands: List<CommandInfo> = []
+        if let Map(m) = doc.get("commands") ?? Yaml.Null {
+            for (k, v) in m {
+                commands.push(CommandInfo { name: shown(k), aliases: texts(v.get("aliases")) })
+            }
+        }
+        let info = PluginInfo {
+            name: field(doc, "name"),
+            version: field(doc, "version"),
+            main: field(doc, "main").replace(".", "/"),
+            api_version: field(doc, "api-version"),
+            description: field(doc, "description"),
+            commands: commands,
+            needs: texts(doc.get("depend")),
+            likes: texts(doc.get("softdepend")),
+            libraries: texts(doc.get("libraries")),
+        }
+        if info.name.is_empty() or info.main.is_empty() {
+            fail "{file} has no name or no main class"
+        }
+        if (doc.get("folia-supported") ?? Yaml.Null).as_bool() ?? false {
+            self.platforms.push(Platform.Folia)
+        }
+        self.info = some(info)
+    }
+}
+
+// A scalar as Bukkit reads it, whatever type YAML gives it.
+fn shown(v: Yaml) -> String {
+    return match v {
+        Str(s) => s.copy(),
+        Null => String(),
+        _ => "{v}",
+    }
+}
+
+fn field(doc: Yaml, key: String) -> String {
+    return shown(doc.get(key) ?? Yaml.Null)
+}
+
+// A list of texts, or one text on its own.
+fn texts(v: own Yaml?) -> List<String> {
+    var out: List<String> = []
+    match v ?? Yaml.Null {
+        Seq(xs) => {
+            for x in xs {
+                out.push(shown(x))
+            }
+        },
+        Null => {},
+        other => out.push(shown(other)),
+    }
+    return out
+}
