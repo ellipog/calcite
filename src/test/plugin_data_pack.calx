@@ -1,17 +1,25 @@
 /// Checks that a plugin's data pack, its `data/`, loads with what names the plugin's own blocks,
 /// items and components (CAL-2676): recipes, one of them of the plugin's own type, tags, a loot
 /// table, advancements, a damage type, an enchantment, a trim pattern and a block transformer; that they do what they
-/// say on a server; and that they still do after a `/reload`.
+/// say on a server; and that they still do after a `/reload`. And the item predicate one of its
+/// components brings, in an advancement and a command. And that a client whose IDs a configuration
+/// task gave is sent the tags with the plugin's blocks and items by those, again after `/reload`,
+/// and one without has the blocks left out.
 module test.plugin_data_pack
 
 import chat.chat_type.{load_chat_types}
 import pack.repository.{Setup, discover}
+import pack.resources.{KnownPack}
 import pack.vanilla.{vanilla_jar}
 import plugin.datapacks.{find_packs}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
+import protocol.common.{ClientInformation, ServerboundClientInformation, ServerboundCustomPayload}
+import protocol.configuration.{ServerboundSelectKnownPacks}
+import protocol.state.{State}
 import registry.load.{load_with_plugins}
 import registry.streams.{Streams}
+import resources.identifier.{Identifier}
 import server.configuration.{Configuration}
 import server.i18n.{Locale}
 import server.link.{Link}
@@ -22,7 +30,7 @@ import std.net.{Net}
 import std.path.{join}
 import storage.level.{DataPacks, LevelData, VANILLA_FEATURES, feature_ids}
 import storage.symlinks.{AllowList}
-import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, open_server_on, stopped, use_on, with_plugin_blocks_from}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, open_server_on, packet, stopped, use_on, with_plugin_blocks_from}
 import test.support.plugin_fixture.{fixture_dir, published, run_child}
 import world.advancements.{Advancements}
 import world.modes.{Difficulty, GameType}
@@ -32,7 +40,8 @@ import world.recipes.{Recipes}
 const ID: str = "pottery"
 
 const POTTERY: str = #"
-import calcite.{AbiError, GlobalCtx, REGISTRY_BLOCK, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, REGISTRY_RECIPE_SERIALIZER}
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, REGISTRY_BLOCK, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, REGISTRY_RECIPE_SERIALIZER}
+import std.bytes.{put_u32_le}
 import std.nbt.{encode_any, parse_snbt}
 
 fn nbt(text: String) -> List<u8> {
@@ -51,21 +60,49 @@ fn load(token: u64) -> i32 {
 
 fn register(ctx: GlobalCtx) ! AbiError {
     _ = try ctx.registry_register(REGISTRY_DATA_COMPONENT_TYPE, "glaze", nbt("\{codec:'string'\}"))
+    _ = try ctx.registry_register(REGISTRY_DATA_COMPONENT_TYPE, "note", nbt("\{codec:\{type:'record',fields:[\{name:'kind',type:\{type:'enum',values:['empty','written']\}\},\{name:'pages',type:'int'\}]\},predicate:\{id:'pottery:note_kind',field:'kind',default:'empty'\}\}"))
     _ = try ctx.registry_register(REGISTRY_BLOCK, "kiln", nbt("\{template:'minecraft:stone',item:'pottery:kiln',properties:\{lit:['false','true']\}\}"))
     _ = try ctx.registry_register(REGISTRY_RECIPE_SERIALIZER, "throwing", nbt("\{\}"))
     _ = try ctx.registry_register(REGISTRY_BLOCK, "cracked_kiln", nbt("\{template:'minecraft:stone',properties:\{lit:['true','false']\}\}"))
     _ = try ctx.registry_register(REGISTRY_ITEM, "kiln", nbt("\{block:'pottery:kiln',base:'minecraft:stone'\}"))
     _ = try ctx.registry_register(REGISTRY_ITEM, "pot", nbt("\{base:'minecraft:clay_ball'\}"))
     _ = try ctx.registry_register(REGISTRY_ITEM, "shard", nbt("\{base:'minecraft:brick'\}"))
+    _ = try ctx.registry_register(REGISTRY_ITEM, "jar", nbt("\{\}"))
+    _ = try ctx.config_task_register(String("ids"))
 }
 
 @export_c("calcite_v1_on_call")
-fn call(_token: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
-    return 0
+fn call(token: u64, kind: u32, target: u64, _input_len: u32) -> i32 {
+    if kind != CALL_KIND_CONFIG_TASK { return 0 }
+    return match number(NetCtx { token: token }, ConfigTask { raw: target }) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+// A client that says it has the pottery numbers its two kilns the other way round, and knows its jar
+// as item 6000.
+fn number(ctx: NetCtx, task: ConfigTask) ! AbiError {
+    let current = Connection { raw: 0x0900000000000000 }
+    if try ctx.invocation_input() == "pottery:client".to_bytes() {
+        let kiln = u32.wrap((try ctx.id_resolve(REGISTRY_BLOCK, String("pottery:kiln"))).raw)
+        let cracked = u32.wrap((try ctx.id_resolve(REGISTRY_BLOCK, String("pottery:cracked_kiln"))).raw)
+        var blocks = List<u8>()
+        for id in [kiln, cracked, cracked, kiln] { put_u32_le(mut blocks, id) }
+        try ctx.registry_remap(current, REGISTRY_BLOCK, blocks)
+        var items = List<u8>()
+        put_u32_le(mut items, u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, String("pottery:jar"))).raw))
+        put_u32_le(mut items, 6000)
+        try ctx.registry_remap(current, REGISTRY_ITEM, items)
+    }
+    try ctx.config_task_finish(current, task, true, [])
 }
 "#
 
-const FILES: [(str, str); 20] = [
+const FILES: [(str, str); 23] = [
+    ("pottery/tags/block/cracked.json", ##"{"values":["pottery:cracked_kiln"]}"##),
+    ("pottery/tags/item/jars.json", ##"{"values":["minecraft:glass_bottle","pottery:jar"]}"##),
+    ("pottery/advancement/noted.json", ##"{"criteria":{"0":{"conditions":{"items":[{"items":"pottery:pot","predicates":{"pottery:note_kind":"written"}}]},"trigger":"minecraft:inventory_changed"}},"requirements":[["0"]]}"##),
     ("pottery/block_transformer/fire.json", ##"[{"block_state_provider":{"type":"minecraft:rule_based","rules":[{"if_true":{"type":"minecraft:matching_blocks","blocks":"pottery:cracked_kiln"},"then":{"type":"minecraft:copy_properties","source":{"id":"pottery:kiln"}}}]},"item_damage_per_use":0}]"##),
     ("pottery/recipe/bowl.json", ##"{"type":"pottery:throwing","turns":3,"clay":[{"item":"minecraft:clay_ball","count":2}],"category":7,"ingredient":"nobody's"}"##),
     ("pottery/tags/recipe/thrown.json", ##"{"values":["pottery:bowl"]}"##),
@@ -224,9 +261,41 @@ fn goes(rig: mut Rig, steve: usize, x: i32) {
     says(mut rig, "damage Steve 1 pottery:burst", "1")
 }
 
+// The IDs in the tag `tag` of `registry` in a client's `n`th `update_tags`.
+fn tagged(rig: Rig, at: usize, n: usize, registry: str, tag: str) -> List<i32> {
+    let kept = rig.clients[at].tag_packets.copy()!
+    check(kept.len() > n, "{rig.clients[at].name} was sent the tags {kept.len()} times")
+    for each in kept[n].registries {
+        if each.registry.to_string() != "minecraft:{registry}" { continue }
+        for t in each.tags {
+            if t.name.to_string() == tag { return t.ids.copy() }
+        }
+    }
+    panic("{tag} isn't among the {registry} tags")
+}
+
+// The client `name`, in the world, which said in configuration it knows the channels `knows`.
+fn joins(rig: mut Rig, name: str, knows: str) -> usize {
+    let at = rig.begin_configuration(String(name))
+    rig.clients[at].tag_packets = some([])
+    rig.send(at, packet(ServerboundClientInformation { information: ClientInformation.default() }, State.Configuration))
+    if knows != "" {
+        rig.send(at, packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:register")!, payload: knows.to_bytes() }, State.Configuration))
+    }
+    rig.send(at, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.4.1" }] }, State.Configuration))
+    rig.until_finished(at)
+    rig.finish_join(at)
+    rig.tick_n(2)
+    return at
+}
+
+fn sent_tags(rig: Rig, at: usize) -> usize {
+    return rig.clients[at].tag_packets!.len()
+}
+
 fn a_pack_names_its_plugin() {
     if variable("CALCITE_DATA_PACK") == none {
-        let built = fixture_dir("CALCITE_DEFINITIONS_FIXTURES", ID, POTTERY, "\"registries\"")
+        let built = fixture_dir("CALCITE_DEFINITIONS_FIXTURES", ID, POTTERY, "\"modded_clients\", \"registries\"")
         if published(built.copy(), "CALCITE_BUILD_DEFINITIONS_FIXTURES", ID) { return }
         run_child("plugin_data_pack", "CALCITE_DATA_PACK", built)
         return
@@ -264,7 +333,25 @@ fn a_pack_names_its_plugin() {
     says(mut rig, "recipe give Steve pottery:bowl", "Can't find element 'pottery:bowl'")
     rig.console(String("give Steve pottery:pot[pottery:glaze=\"blue\"]"))
     rig.tick_n(2)
-    passes(mut rig, "entity @a[name=Steve,advancements=\{pottery:glazed=true\}]")
+    passes(mut rig, "entity @a[name=Steve,advancements=\{pottery:glazed=true,pottery:noted=false\}]")
+
+    // A pot without a note counts as an empty one's.
+    passes(mut rig, "items entity Steve container.* pottery:pot[pottery:note_kind~empty]")
+    check(answer(mut rig, "execute if items entity Steve container.* pottery:pot[pottery:note_kind~written]").contains("failed"), "no pot is written on")
+    rig.console(String("give Steve pottery:pot[pottery:note=\{kind:written,pages:3\}]"))
+    rig.tick_n(2)
+    passes(mut rig, "entity @a[name=Steve,advancements=\{pottery:noted=true\}]")
+    passes(mut rig, "items entity Steve container.* pottery:pot[pottery:note_kind~written]")
+    check(answer(mut rig, "execute if items entity Steve container.* pottery:pot[pottery:note_kind~torn]").contains("Malformed"), "torn isn't a kind")
+
+    // The mod's client is sent the tags again once the plugin's task gave it its IDs, with the
+    // plugin's own by them; another only once, without the blocks it doesn't know.
+    let plain = joins(mut rig, "Plain", "")
+    let modded = joins(mut rig, "Modded", "pottery:client")
+    check(sent_tags(rig, plain) == 1 and sent_tags(rig, modded) == 2, "the tags were sent {sent_tags(rig, plain)} and {sent_tags(rig, modded)} times")
+    check(tagged(rig, plain, 0, "block", "pottery:kilns").is_empty(), String("a client was told of a kiln"))
+    check(tagged(rig, modded, 0, "block", "pottery:kilns").is_empty(), String("the mod's client was told of a kiln before its task"))
+    let bottle = tagged(rig, plain, 0, "item", "pottery:jars")[0]
 
     goes(mut rig, steve, 0)
     _ = rig.server.take_logs()
@@ -272,6 +359,14 @@ fn a_pack_names_its_plugin() {
     rig.tick_n(5)
     for e in rig.server.take_logs() {
         check(e.level == Level.Info, "/reload said: {e.message}")
+    }
+    check(sent_tags(rig, plain) == 2 and sent_tags(rig, modded) == 3, String("/reload didn't send everyone the tags"))
+    check(tagged(rig, plain, 1, "block", "pottery:kilns").is_empty(), String("/reload told a client of a kiln"))
+    for n in 1usize..3 {
+        let (kilns, cracked) = (tagged(rig, modded, n, "block", "pottery:kilns"), tagged(rig, modded, n, "block", "pottery:cracked"))
+        check(kilns.len() == 1 and cracked == [kilns[0] - 1], "kilns: {kilns}, cracked ones: {cracked}")
+        check(tagged(rig, modded, n, "block", "minecraft:mineable/pickaxe").contains(kilns[0]), String("the kiln isn't mined with a pickaxe"))
+        check(tagged(rig, modded, n, "item", "pottery:jars") == [bottle, 6000], "jars: {tagged(rig, modded, n, "item", "pottery:jars")}")
     }
     goes(mut rig, steve, 6)
     stopped(mut rig)

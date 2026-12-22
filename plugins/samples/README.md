@@ -37,6 +37,12 @@ Build [`modded_showcase.calx`](modded_showcase/modded_showcase.calx) from `modde
 
 Use a test server: clients that do not announce `modded_showcase:version` in `minecraft:register` before answering Select Known Packs cannot join. The server syncs the `modded_showcase:resonance` damage type and sends a one-byte version challenge (`1`) on `modded_showcase:version`. A client checks the registry entry and replies on the same channel with its supported version as one byte. Only version `1` lets configuration finish. The TCP test simulates this client; no Fabric or NeoForge client mod is included.
 
+## Live showcase
+
+[`live_showcase.calx`](live_showcase/live_showcase.calx) adds a gauge with a [live instance](../../docs/plugins/live-instance.md) behind it. Using one turns it and every gauge joined to it by one, up to 15 and then back to 0. They light up, count down by one each second, and a comparator reads them. What they show is saved in their block entities. Get one with `/give @s live_showcase:gauge`.
+
+Build from `live_showcase/` with `calx build --plugin --release live_showcase.calx`. It's native only. Install the library beside [`live_showcase.toml`](live_showcase/live_showcase.toml), and copy `data/` to `plugins/live_showcase/data/` for its loot table. With `require-trusted-plugins=true` it needs grants for `live` and `registries`.
+
 ## World generation and mob AI/combat showcases
 
 - [World generation](worldgen_showcase/README.md): Replace Overworld terrain with granite ridges and seeded diorite seams.

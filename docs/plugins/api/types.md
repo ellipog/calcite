@@ -302,32 +302,32 @@ What the server calls a live instance for, beside the calls every plugin gets.
 
 | Value | Number | Means |
 | --- | --- | --- |
-| `start` | 1 | The worlds are open. It's the first call of the instance, and of a new one after a fault or a reload. No input. |
-| `stop` | 2 | The server is stopping, before its last save: write what changed. No input. |
+| `start` | 1 | The worlds are open. It's the first call of the instance, and comes again after a fault or a reload, before anything else. After a call that panicked or ran out of time or memory it's a new instance, as the old one's memory is freed. After one that returned a negative status it's the same instance with its memory, which starts over: `chunk_load`, `entity_load` and `player_join` come again for all there is. What a failed call changed with the `live_*` functions stays, and what it asked of the others, `data_write` too, is dropped. No input. |
+| `stop` | 2 | The instance's last call, after `save`: the server is stopping, before its last save, or the plugin is being reloaded. Where the new version is refused after that, the old one goes on and the same instance gets `start` again. No input. |
 | `level_tick` | 3 | A world's block entities have ticked. Input: the world's handle as a little-endian `u64`. |
 | `tick_end` | 4 | Every world has ticked. No input. |
 | `chunk_load` | 5 | A chunk with block entities of the plugin's is fully loaded. Input: the world's handle as a little-endian `u64`, the chunk's X and Z as little-endian `i32`s, then for each of those block entities its X, Y and Z as little-endian `i32`s and its block state as a little-endian `u32`. |
-| `save` | 6 | The server is about to save everything and runs on: write what changed. No input. |
+| `save` | 6 | The server is about to save everything, or `stop` comes next: write what changed. No input. |
 | `chunk_unload` | 7 | A chunk with block entities of the plugin's is no longer fully loaded: write what changed in it. Input as for `chunk_load`. |
-| `use_block` | 8 | A player uses a block, any block with anything in hand, before the block and what they hold do anything. Input `BlockUseCall`. Answer 1 if it's handled, 2 where the block is used although they sneak with something in a hand, which else only has what they hold used, or 0. |
-| `item_use_on` | 9 | A player uses one of the plugin's items on a block that didn't handle it. Input `BlockUseCall`. Answer 1 if it's handled, or 0. |
-| `item_use` | 10 | A player uses what they hold in the air. Input `EntityInteractCall`, with no entity. Answer 1 if it's handled, or 0. |
-| `use_entity` | 11 | A player uses an entity, any with anything in hand, before the entity does anything. Input `EntityInteractCall`. Answer 1 if it's handled, or 0. |
-| `attack_block` | 12 | A player starts to break a block. Input `BlockUseCall`. Answer 1 if it's handled and the block stays, or 0. |
-| `attack_entity` | 13 | A player attacks an entity. Input `EntityInteractCall`. Answer 1 if it's handled and the entity isn't hurt, or 0. |
+| `use_block` | 8 | A player uses a block, any block with anything in hand, before the block and what they hold do anything. Input `BlockUseCall`. Answer the byte 1 if it's handled, 2 where the block is used although they sneak with something in a hand, which else only has what they hold used, or 0. |
+| `item_use_on` | 9 | A player uses one of the plugin's items on a block that didn't handle it. Input `BlockUseCall`. Answer the byte 1 if it's handled, or 0. |
+| `item_use` | 10 | A player uses what they hold in the air. Input `EntityInteractCall`, with no entity. Answer the byte 1 if it's handled, or 0. |
+| `use_entity` | 11 | A player uses an entity, any with anything in hand, before the entity does anything. Input `EntityInteractCall`. Answer the byte 1 if it's handled, or 0. |
+| `attack_block` | 12 | A player starts to break a block. Input `BlockUseCall`. Answer the byte 1 if it's handled and the block stays, or 0. |
+| `attack_entity` | 13 | A player attacks an entity. Input `EntityInteractCall`. Answer the byte 1 if it's handled and the entity isn't hurt, or 0. |
 | `menu_click` | 14 | A player clicked in a menu `live_menu_open` opened. Input `LiveMenuCall`. The plugin moves the stacks and sends the menu again. |
 | `menu_button` | 15 | A player pressed a button of a menu `live_menu_open` opened. Input `LiveMenuCall`. |
 | `menu_close` | 16 | A player closed a menu `live_menu_open` opened, left, died or had another opened in its place. Input `LiveMenuCall`. It comes after the call that did so ends. |
-| `entity_load` | 17 | An entity of one of the plugin's types came into a world, new or with its chunk, or was there as the instance started. Input `LiveEntityCall`. For one a live call spawned it comes after that call. |
+| `entity_load` | 17 | An entity of one of the plugin's types came into a world, new or with its chunk, or was there as the instance started; or its data was written while it was there, by `/data` or anything else but the plugin's own live calls, so read what's kept with it again. Input `LiveEntityCall`, then a little-endian `u32`: 1 where it was there already and its data was written, else 0. For one a live call spawned it comes after that call. |
 | `entity_unload` | 18 | An entity of one of the plugin's types left a world: its chunk was saved, it went to another world, or it's gone for good. Input `LiveEntityCall`, then 1 as a little-endian `u32` where it's gone for good, else 0. It's too late to keep anything with it then: `live_entity_keep` what must last as it changes. |
-| `living_drops` | 19 | A mob died, before what it drops is there; where a live call killed it, after that call. Players and armor stands aren't asked about. Input `LiveEntityCall`, the damage type's ID with its length before it as a little-endian `u32`, then in the same way each stack. Answer nothing to leave the drops as they are, or 1 as a little-endian `u32` and then in the same way each stack it drops in their place. |
+| `living_drops` | 19 | A mob died, before what it drops is there; where a live call killed it, after that call. Players and armor stands aren't asked about. Input `LiveEntityCall`, the damage type's ID with its length before it as a little-endian `u32`, then in the same way each stack. Answer nothing to leave the drops as they are, or the byte 1, then in the same way each stack it drops in their place. |
 | `reload` | 20 | The data packs were read again: tags, recipes and the rest may differ. No input. |
 | `player_join` | 21 | A player joined and is in the world, or was there as the instance started. Input: their handle as a little-endian `u64`. |
 | `player_leave` | 22 | A player is about to leave, before they're saved: they can still be read and changed. Input: their handle as a little-endian `u64`. |
 | `payload` | 23 | A player's client sent a custom payload on a channel whose namespace is the plugin's ID, registered or not. Input: the player's handle as a little-endian `u64`, the channel with its length before it as a little-endian `u32`, then the payload's data. |
 | `block_entity_data` | 24 | The server put NBT into one of the plugin's block entities: `/data`, `/setblock`, `/fill` and `/clone`, a structure, or the item it was placed from; or it came into the world without its block's `place`, as `strict` of `/setblock`, `/fill`, `/clone` and `/place template` leaves that out, with NBT or without. It comes after the block's `place` where there's one, as the step that did it ends. What a structure put there has `calcite:placed`, a byte of 1, in a chunk that's generated too, until `live_block_entity_write` puts something else there. What `live_block_entity_write` puts there isn't told. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s and the block state as a little-endian `u32`, then what it holds now as `live_block_entity_read` gives it. |
-| `container_read` | 25 | A hopper, hopper minecart, dropper or crafter wants to put a stack into one of the plugin's blocks whose definition has `container`, or take one out. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s, the block state as a little-endian `u32` and the side it's reached from as a little-endian `u32`. Answer nothing where there's no container now, else 1 as a little-endian `u32`, then for each slot that side reaches, in order, its number and its stack's length as little-endian `u32`s and the stack. |
-| `container_may` | 26 | Whether a stack may go into a slot `container_read` gave, `canPlaceItem` and `canPlaceItemThroughFace`, or be taken from it, `canTakeItem` and `canTakeItemThroughFace`. Input as for `container_read`, then the slot and 1 to take or 0 to put as little-endian `u32`s, and the stack: one that's put, or all of the slot's. Answer 1 if it may, or 0. A plugin that answers `container_fits` is asked this only for a stack to take. |
+| `container_read` | 25 | A hopper, hopper minecart, dropper or crafter wants to put a stack into one of the plugin's blocks whose definition has `container`, or take one out. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s, the block state as a little-endian `u32` and the side it's reached from as a little-endian `u32`. Answer nothing where there's no container now, else the byte 1, then for each slot that side reaches, in order, its number and its stack's length as little-endian `u32`s and the stack. |
+| `container_may` | 26 | Whether a stack may go into a slot `container_read` gave, `canPlaceItem` and `canPlaceItemThroughFace`, or be taken from it, `canTakeItem` and `canTakeItemThroughFace`. Input as for `container_read`, then the slot and 1 to take or 0 to put as little-endian `u32`s, and the stack: one that's put, or all of the slot's. Answer the byte 1 if it may, or 0. A plugin that answers `container_fits` is asked this only for a stack to take. |
 | `container_set` | 27 | A slot `container_read` gave holds another stack now. Input as for `container_read`, then the slot as a little-endian `u32` and the stack. |
 | `chunk_watch` | 28 | A player's client is about to get a chunk with block entities of the plugin's: `live_block_entity_write` what changed in them since, and the client gets that. Input: the player's handle as a little-endian `u64`, then as for `chunk_load`. |
 | `block_fit` | 29 | `/setblock` or `/fill` is about to put down one of the plugin's blocks whose definition has the `shape` callback, or a structure just did, `updateFromNeighbourShapes`. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s and the block state as a little-endian `u32`. Answer the state it has among the blocks around it as a little-endian `u32`, or nothing to leave it. Properties the command names keep their values. |
@@ -337,11 +337,11 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `entity_hit` | 33 | A player's attack hit a living entity, or a spear's stab did, right before the weapon's `hurtEnemy`: the damage is done, the weapon isn't worn yet. The hand is the weapon's. An armor stand can't be read or changed during the call. Input `EntityInteractCall`. No answer. |
 | `entity_seen` | 40 | A player starts to see an entity whose `live_entity_spawn_data` asked for it. Input `LiveEntityCall`, then the player's handle as a little-endian `u64`. Answer the payload they get with it, or nothing for one who gets no more than any entity's packets. |
 | `entity_dismount` | 41 | A rider left an entity of one of the plugin's types: by itself, by the plugin, or as either was removed. Input `LiveEntityCall` for the vehicle, the rider's handle as a little-endian `u64`, then where the server puts it as a `Vec3`. Answer nothing, or a `Vec3` to put it there instead, a player too. The answer isn't used where the vehicle or the rider is gone by then. One that a live call of the plugin's brought about is `live_event`'s to take before that call ends, and is called after it otherwise. |
-| `entity_save` | 42 | An entity of one of the plugin's types is about to be saved, with its chunk, the world or the player who rides it. Input `LiveEntityCall`. Answer what's kept with it from now on, as `live_entity_keep` takes it, or nothing to leave that as it is. |
+| `entity_save` | 42 | An entity of one of the plugin's types is about to be saved, with its chunk, the world, the player who rides it or in a structure, or to be taken to another dimension; or its data is about to be read, by `/data`, `nbt=` in a selector and the like, which asks at most once a tick. A live call can't be made within another, so what a live call reads or runs is what was kept last. Input `LiveEntityCall`. Answer what's kept with it from now on, as `live_entity_keep` takes it, or nothing to leave that as it is. |
 | `entity_tick` | 43 | An entity of a type `live_entity_watch` asked for is about to tick, riding or not. Input `LiveEntityCall`. No answer. |
 | `item_come` | 44 | An item entity with one of the plugin's items came into a world, new or with its chunk, where `live_entity_watch` asked for it, and no client has it yet: the plugin may take it out with `live_entity_remove` and put an entity of its own there. Input `LiveEntityCall`. No answer. |
 | `craft` | 45 | What a crafting grid makes by a recipe of one of the plugin's `recipe_serializer`s whose definition has `crafting`, `CustomRecipe`'s `matches` and `assemble`: in a crafting table, a player's own grid or a crafter, before the recipes after it in the recipe manager's order. Input: the grid's width and height as little-endian `u32`s, trimmed to what's in it as `CraftingInput` is, the recipe's ID with its length before it as a little-endian `u32`, then in the same way each slot's stack, row by row, with a count of 1. Answer the stack it makes, or nothing where it doesn't match. The answer is kept for the same grid until the recipes are read again or the instance starts anew, so it can depend on nothing else. |
-| `container_fits` | 60 | `container_may` for a stack to put, asked once for every slot: which of those `container_read` gave the stack may go into, by `canPlaceItem` and `canPlaceItemThroughFace` alone, whatever they hold. Input as for `container_read`, then the stack. Answer 1 as a little-endian `u32`, then the numbers of those slots as little-endian `u32`s in any order, none where it goes into none. A plugin that answers nothing, or 0, is asked `container_may` for each slot instead from then on, till its instance starts anew, so answer it for all of the plugin's containers or for none. |
+| `container_fits` | 60 | `container_may` for a stack to put, asked once for every slot: which of those `container_read` gave the stack may go into, by `canPlaceItem` and `canPlaceItemThroughFace` alone, whatever they hold. Input as for `container_read`, then the stack. Answer the byte 1, then the numbers of those slots as little-endian `u32`s in any order, none where it goes into none. A plugin that answers nothing, or 0, is asked `container_may` for each slot instead from then on, till its instance starts anew, so answer it for all of the plugin's containers or for none. |
 
 ### LiveWatch
 
@@ -807,6 +807,7 @@ A number of an entity's that `live_entity_set` sets.
 | `box_width` | 76 | The width of a player's box in place of their pose's, or 0 for that again. It isn't saved. |
 | `box_height` | 77 | The height of a player's box in place of their pose's, or 0 for that again. It isn't saved. |
 | `box_eyes` | 78 | How far a player's eyes are above their feet in place of their pose's, or 0 for that again. It isn't saved. |
+| `heavy` | 79 | Whether a player under water counts as not under it, `isUnderWater`, so that they walk there and don't start to swim. Their breath and how fast they dig don't go by it. It isn't saved. |
 | `damage_cooldown` | 80 | For how many more ticks a living entity takes only the damage past what last hurt it, `damageCooldownTime`: it counts while it's over 10. |
 | `needs_sync` | 81 | Whether its place and motion are sent at its next update, `needsSync`, though it may not be due one. |
 
@@ -1184,7 +1185,7 @@ A custom entity's `collide` callback, after the 4-byte callback bit. Reports ove
 
 ### EntityHurtCall
 
-A custom entity's `hurt` callback, after the 4-byte callback bit. Runs after the combat chain; 1 accepts the hit, and 0 or no answer ignores it. 40 bytes, aligned to 8.
+A custom entity's `hurt` callback, after the 4-byte callback bit. Runs after the combat chain; 1 accepts the hit, and 0 or no answer ignores it. 48 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
@@ -1194,6 +1195,7 @@ A custom entity's `hurt` callback, after the 4-byte callback bit. Runs after the
 | `attacker` | `u64` | 24 | The attacker's handle, or 0 for none. |
 | `amount` | `f32` | 32 | The damage. |
 | `reserved` | `u32` | 36 | Zero. |
+| `direct` | `u64` | 40 | The handle of the entity that dealt it, `getDirectEntity`, such as the attacker's arrow, or 0 for none. |
 
 ### WorldBorderState
 
@@ -1390,7 +1392,7 @@ A world's time, weather and height. 64 bytes, aligned to 8.
 | `sea_level` | `i32` | 40 | Its sea level. |
 | `sky_darken` | `i32` | 44 | How much darker than at noon its sky is, `getSkyDarken`. |
 | `difficulty` | `u32` | 48 | Its difficulty: 0 peaceful, 1 easy, 2 normal, 3 hard. |
-| `flags` | `u32` | 52 | Bits: 1 raining, 2 thundering, 4 it has a sky, 8 it has a ceiling, 16 water evaporates in it, 32 its time runs, 64 the server's ticks are frozen, and the game rules 128 `block_drops`, 256 `water_source_conversion`, 512 `lava_source_conversion`, 1024 `entity_drops` and 2048 `mob_griefing`. |
+| `flags` | `u32` | 52 | Bits: 1 raining, 2 thundering, 4 it has a sky, 8 it has a ceiling, 16 water evaporates in it, 32 its time runs, 64 the server's ticks are frozen, and the game rules 128 `block_drops`, 256 `water_source_conversion`, 512 `lava_source_conversion`, 1024 `entity_drops` and 2048 `mob_griefing`, and 4096 the experiment `minecart_improvements`, `useExperimentalMovement`. |
 | `tick_rate` | `f32` | 56 | Ticks a second, 20 for normal. |
 | `max_entity_cramming` | `i32` | 60 | The game rule `max_entity_cramming`. |
 

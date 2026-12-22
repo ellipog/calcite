@@ -8415,6 +8415,8 @@ pub enum ReloadAsked {
 // Live reloads: the new versions being made ready off the tick, and what this run mapped.
 struct Reloads {
     ready: Receiver<List<Readied>>? = none
+    // Those of the last reload that are made ready, once `reloads_due` has looked at them.
+    arrived: List<Readied>? = none
     // This run's folder of library copies, named at the first reload, and its lock, held until
     // the server stops so another server's start keeps the folder (CAL-1980).
     run: String = String()
@@ -8625,7 +8627,7 @@ impl PluginHost {
     /// depend on them or looked up their services are made ready too, after them (CAL-2045).
     /// `finish_reloads` puts them in place at a barrier, in this order.
     pub fn ask_reload(mut self, ids: List<String>?, cascade: bool) -> ReloadAsked {
-        if self.reloads.ready != none {
+        if self.reloading() {
             return ReloadAsked.Busy
         }
         var chosen = List<String>()
@@ -8698,7 +8700,35 @@ impl PluginHost {
 
     /// Whether a live reload is being made ready.
     pub fn reloading(self) -> bool {
-        return self.reloads.ready != none
+        return self.reloads.ready != none or self.reloads.arrived != none
+    }
+
+    // The new versions made ready since, none while they aren't.
+    fn take_readied(mut self) -> List<Readied>? {
+        if let arrived = self.reloads.arrived.take() { return some(arrived) }
+        var queue = self.reloads.ready.take() else return none
+        let readied = queue.next() else {
+            self.reloads.ready = some(queue)
+            return none
+        }
+        return some(readied)
+    }
+
+    /// The plugins with a live instance that `finish_reloads` would now put a new version in place
+    /// of, by their place, so the server can have the instances save and stop first (CAL-2676).
+    pub fn reloads_due(mut self) -> List<u32> {
+        var rest = self.take_readied() else return []
+        var seen = List<Readied>()
+        var out = List<u32>()
+        while not rest.is_empty() {
+            let r = rest.remove(0)
+            if let i = self.find(r.id.copy()) {
+                if self.plugins[i].enabled and self.holds_live(u32.wrap(i)) and r.problem == none and self.reload_problem(i, r, rest) == none { out.push(u32.wrap(i)) }
+            }
+            seen.push(r)
+        }
+        self.reloads.arrived = some(seen)
+        return out
     }
 
     /// The name of this run's folder of native library copies, empty before its first reload.
@@ -8714,22 +8744,14 @@ impl PluginHost {
     }
 
     pub fn finish_reloads_with<R: ReloadRegistries>(mut self, registries: mut R) -> bool {
-        var queue = self.reloads.ready.take() else return false
-        let readied = queue.next() else {
-            self.reloads.ready = some(queue)
-            return false
-        }
+        let readied = self.take_readied() else return false
         return self.swap_all(readied, mut registries)
     }
 
     /// At a barrier while the server stops or restarts: tells of each new version made ready
     /// since that it wasn't put in place.
     pub fn refuse_reloads(mut self) {
-        var queue = self.reloads.ready.take() else return
-        var readied = queue.next() else {
-            self.reloads.ready = some(queue)
-            return
-        }
+        var readied = self.take_readied() else return
         while not readied.is_empty() {
             let r = readied.remove(0)
             var from = String()

@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 By default (`require-trusted-plugins=false`), any known capability listed in `plugin.toml` is granted unless listed under `deny` in `plugins/capabilities.toml`. When a plugin is automatically granted elevated capabilities (outside the 9 basic ones and not already granted by the operator), Calcite logs them at startup.
 
-Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 26 capabilities are granted on request, and the other 17 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
+Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 27 capabilities are granted on request, and the other 18 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
 
 ```toml
 [plugins.notes]
@@ -42,6 +42,7 @@ A plugin that asks for a capability it isn't granted still loads. The console na
 | A raw network hook's call for a packet the server sends | The tick budget, shared by the plugin's calls for packets the server sends in the tick, apart from its other calls ([raw packets](raw-packets.md#budget)) |
 | Another plugin's call of one of its [services](services.md#time) | The tick budget for each call, apart from its own calls in the tick, and no more than its caller has left less 1 ms |
 | A `"mob_ai"` [layer](providers.md#wraps) that the layer before it hands a call on to | What the plugin's tick budget has left, as for its other calls in the tick, and no more than its caller has left less 1 ms. Its time isn't charged to its caller. |
+| Every call of a plugin with a [live instance](live-instance.md#limits), but for worldgen, raw packet frames, `on_load` and `on_unload` | 60 s for each call, apart from the tick budget |
 | `on_load` and `on_unload` | 5 s |
 
 Once a plugin's calls in a tick have spent its tick budget, its later calls in that tick are skipped, with no fault. Messages and tasks that run once aren't lost: they [wait for the next tick](tasks-and-messages.md#messages).
@@ -72,7 +73,7 @@ A budget counts the CPU time the plugin's thread spends on the call, the host fu
 
 `plugin-heap-mb` in `calcite.properties` (256 MiB by default, 1 to 1024) or a plugin's own `heap-mb` caps its memory.
 
-- **Native.** Each call runs in a heap of the plugin's own that holds up to the cap and is reset when the call returns. A call that fills it panics, which is a fault. What a plugin keeps between calls lives in the host, such as its [data and config](data-and-config.md), and in the registration handles it sets in `on_load`.
+- **Native.** Each call runs in a heap of the plugin's own that holds up to the cap and is reset when the call returns. A call that fills it panics, which is a fault. What a plugin keeps between calls lives in the host, such as its [data and config](data-and-config.md), and in the registration handles it sets in `on_load`. A plugin with the `live` capability has a [live instance](live-instance.md) too, whose memory isn't reset.
 - **WebAssembly.** The cap is on each instance's linear memory, which lasts between calls and never shrinks. The plugin's calls share one instance, and a terrain plugin has up to 16 more for its worldgen stages. The module can't grow its memory past the cap: a Calx plugin panics, which is a fault.
 
 ## Faults
@@ -83,7 +84,7 @@ A call faults when:
 - it runs out of fuel or past its budget,
 - its `on_call` returns a negative status, except a service's or a handler's for another plugin's event, whose status goes back to its caller.
 
-All but a negative status write `crash-reports/plugin-<time>-<id>.txt`, laid out as vanilla's crash reports are. After a panic, a trap or a call stopped over its budget, a WebAssembly plugin's instance refuses every later call, which faults, until the plugin is reloaded, though its worldgen stages get a fresh instance. A native plugin's next call runs as usual.
+All but a negative status write `crash-reports/plugin-<time>-<id>.txt`, laid out as vanilla's crash reports are. After a panic, a trap or a call stopped over its budget, a WebAssembly plugin's instance refuses every later call, which faults, until the plugin is reloaded, though its worldgen stages get a fresh instance. A native plugin's next call runs as usual. A [live instance](live-instance.md#faults) that's stopped loses its memory and starts again.
 
 After `plugin-fault-limit` faults (5 by default) within `plugin-fault-window-seconds` (60 by default), the plugin is disabled: it's called no more, its heap is freed, and the terminal, the log and the operators in chat are told. It stays disabled until the server restarts, since `/plugin reload` takes only a running plugin. A plugin with world generation in flight is disabled once that settles.
 

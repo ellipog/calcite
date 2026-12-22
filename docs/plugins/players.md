@@ -212,4 +212,6 @@ The account doesn't change, and a layer goes when the player disconnects or the 
 
 `kit.player_head(ctx, player)` returns a player head with the skin others see, as an item stack's NBT.
 
+In a [live instance](live-instance.md#players) these calls work for every player, and `live_player` and others act at once.
+
 Reference: [player](api/player.md).
