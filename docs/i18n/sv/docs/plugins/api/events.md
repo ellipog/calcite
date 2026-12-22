@@ -183,6 +183,7 @@ Ett kommando ska just köras, från en spelare i spelarens region eller från ko
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren som skickade det, utelämnad för konsolen. Valfritt. |
 | `command` | `str` | ja | Kommandot, utan `/`. |
+| `rcon` | `bool` | nej | Om det kom över RCON. Utelämnas annars. Valfritt. |
 
 ## player_interact_block
 

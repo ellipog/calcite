@@ -183,6 +183,7 @@ Un comando está por ejecutarse: el de un jugador en su región, o el de la cons
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador que envió el comando. Se omite cuando viene de la consola. Opcional. |
 | `command` | `str` | sí | El comando, sin la `/`. |
+| `rcon` | `bool` | no | Si llegó por RCON. Se omite en los demás casos. Opcional. |
 
 ## player_interact_block
 
