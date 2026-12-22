@@ -1,7 +1,7 @@
 module tools.jar2calcite.reflect
 
 import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_ENUM, ACC_INTERFACE, ACC_STATIC, ClassFile, signature}
-import tools.jar2calcite.flow.{Flow, Names, Site, follow, names_in}
+import tools.jar2calcite.flow.{Flow, Names, Site, TOKEN, Value, follow, has_variable, names_in}
 import tools.jar2calcite.library.{Lib}
 import tools.jar2calcite.program.{Program, Reflected, begin, is_library}
 
@@ -21,8 +21,19 @@ import tools.jar2calcite.program.{Program, Reflected, begin, is_library}
 // one without its code says so when it's called. What depends on more than this can tell is in
 // `Reflected.notes`, which `--inspect` shows.
 
-/// `ACC_SYNTHETIC`.
+/// `ACC_SYNTHETIC` and `ACC_TRANSIENT`.
 const ACC_SYNTHETIC: u16 = 0x1000
+const ACC_TRANSIENT: u16 = 0x80
+
+/// Where Gson's annotations are.
+pub const GSON_NOTES: str = "Lcom/google/gson/annotations/"
+
+/// The library's classes `jrt.gson_objects` can read and write, with those that are one of them.
+const GSON_KNOWS: [str; 17] = ["java/lang/String", "java/lang/Number", "java/lang/Boolean", "java/lang/Character", "java/lang/Enum", "java/lang/Class", "java/lang/StringBuilder", "java/lang/StringBuffer", "java/lang/Iterable", "java/util/Map", "java/util/UUID", "java/util/concurrent/atomic/AtomicInteger", "java/util/concurrent/atomic/AtomicLong", "java/util/concurrent/atomic/AtomicBoolean", "java/net/URI", "java/net/URL", "com/google/gson/JsonElement"]
+
+/// What's done with a class that Gson gets.
+const WRITTEN: i32 = 1
+const READ: i32 = 2
 
 /// The bits `jrt.meta` has for which of a class's members are written down.
 pub const FIELDS: i32 = 1
@@ -118,6 +129,11 @@ struct Keeper {
     can_make: bool = false
     /// `kin_of`'s answers, by its class.
     kin: Map<i32, List<i32>> = Map()
+    /// The classes Gson gets, and what for, and those of the library's that it can't do.
+    bound: Map<i32, i32> = Map()
+    not_bound: SortedMap<String, bool> = SortedMap()
+    /// Whether what's bound now is only there as nothing says what is.
+    is_guess: bool = false
 }
 
 fn plugin_file(p: Program, class: i32) -> usize? {
@@ -153,6 +169,7 @@ impl Keeper {
     }
 
     fn decide(mut self, p: mut Program) {
+        keep_tokens(mut p)
         if self.flow.calls.is_empty() and self.flow.sites.is_empty() and self.flow.by_unknown_name.is_empty() {
             return
         }
@@ -167,6 +184,14 @@ impl Keeper {
         }
         for s in self.flow.sites.copy() {
             self.keep(mut p, s)
+        }
+        var names: List<String> = []
+        for (name, _) in self.not_bound {
+            names.push(dotted(name))
+        }
+        if not names.is_empty() {
+            let more = if names.len() > 12 { " and {names.len() - 12} more" } else { String() }
+            note(mut p, "Gson can get to the fields of {names[..names.len().min(12)].join(", ")}{more}, which it can't read or write here without an adapter")
         }
         if p.reflected.wants_annotations {
             keep_annotations(mut p)
@@ -184,9 +209,14 @@ impl Keeper {
     }
 
     fn who(mut self, p: Program, node: usize) -> Who {
+        let all = self.flow.expanded(node)
+        return self.who_of(p, all)
+    }
+
+    fn who_of(mut self, p: Program, values: List<Value>) -> Who {
         var seen = Set<i32>()
         var out = Who {}
-        for v in self.flow.expanded(node) {
+        for v in values {
             var all: List<i32> = []
             match v {
                 Class(c) => all.push(c),
@@ -291,6 +321,181 @@ impl Keeper {
                 }
             },
             Service => self.keep_providers(mut p, who),
+            Reads => self.keep_bound(mut p, who, READ, s.where_at),
+            Writes => self.keep_bound(mut p, who, WRITTEN, s.where_at),
+            Constants => keep_constants(mut p, who, "values", s.where_at),
+            Constant => keep_constants(mut p, who, "valueOf", s.where_at),
+        }
+    }
+
+    // Gson.
+
+    // What Gson reads into or writes, with everything the fields of it say they hold.
+    fn keep_bound(mut self, p: mut Program, who: Who, how: i32, where_at: String) {
+        p.reflected.wants_signatures = true
+        // Anything the library has can get there, and most of it never does.
+        if who.is_many {
+            note(mut p, "{dotted(where_at)} gives Gson an object that can be of any of {who.plugins.len()} classes, whose fields are kept for it")
+            self.is_guess = true
+        }
+        for c in who.plugins {
+            self.bind(mut p, c, how, where_at)
+        }
+        for c in who.others {
+            // A list or a map, or anything at all, whose own type isn't known here.
+            if how == WRITTEN and holds_others(p, c) {
+                self.bind_lists(mut p, where_at)
+            } else if not who.is_many {
+                self.bind(mut p, c, how, where_at)
+            }
+        }
+        self.is_guess = false
+    }
+
+    // What any list or map can have in it, for one that Gson is given.
+    fn bind_lists(mut self, p: mut Program, where_at: String) {
+        if self.bound.contains(-1) {
+            return
+        }
+        self.bound.insert(-1, WRITTEN)
+        let all = self.flow.in_lists()
+        let who = self.who_of(p, all)
+        let had = self.is_guess
+        if who.is_many {
+            note(mut p, "{dotted(where_at)} gives Gson a list or a map, and what's in it isn't known, so the fields of {who.plugins.len()} classes are kept for it")
+            self.is_guess = true
+        }
+        for c in who.plugins {
+            self.bind(mut p, c, WRITTEN, where_at)
+        }
+        self.is_guess = had
+    }
+
+    // The same for one that's in a field of something Gson is given. Where that can be of many classes,
+    // they aren't kept, as a library's own fields say as little.
+    fn bind_inner_lists(mut self, p: mut Program, field: String) {
+        if self.bound.contains(-1) {
+            return
+        }
+        let all = self.flow.in_lists()
+        let who = self.who_of(p, all)
+        if who.is_many {
+            if not self.is_guess {
+                note(mut p, "Gson gets to {dotted(field)}, whose type doesn't say what's in it, so it can only write what's a list, a map, a text or a number there, and the classes it gets some other way")
+            }
+            return
+        }
+        for c in who.plugins {
+            self.bind(mut p, c, WRITTEN, field)
+        }
+    }
+
+    fn bind(mut self, p: mut Program, class: i32, how: i32, where_at: String) {
+        let had = self.bound.get(class) ?? 0
+        if had & how != 0 {
+            return
+        }
+        self.bound.insert(class, had | how)
+        let k = plugin_file(p, class) else {
+            self.bind_librarys(mut p, class, how, where_at)
+            return
+        }
+        let signature_text = p.files[k].signature.copy()
+        if p.is_a(class, p.class_ids.get(TOKEN) ?? -1) {
+            self.bind_named(mut p, signature_text, how, where_at)
+            return
+        }
+        p.reflected.heads.insert(class, true)
+        if p.is_a(class, p.class_ids.get("java/lang/Enum") ?? -1) {
+            need_enum(mut p, class)
+            if p.files[k].fields.any(|x| x.annotations.any(|a| a.desc.starts_with(GSON_NOTES))) {
+                keep_bits(mut p, class, FIELDS)
+            }
+            return
+        }
+        // One of the plugin's own lists or maps is gone over as any other.
+        if ["java/util/Collection", "java/util/Map"].any(|n| p.is_a(class, p.class_ids.get(n) ?? -1)) {
+            if how == READ {
+                self.not_bound.insert(p.files[k].name.copy(), true)
+            }
+            return
+        }
+        for up in above(p, class) {
+            let file = plugin_file(p, up) else continue
+            self.keep_own_fields(mut p, up, none)
+            for x in p.files[file].fields.copy() {
+                if x.flags & (ACC_STATIC | ACC_TRANSIENT | ACC_SYNTHETIC) != 0 {
+                    continue
+                }
+                let said = if x.signature.is_empty() { x.desc.copy() } else { x.signature.copy() }
+                self.bind_named(mut p, said, how, where_at)
+                if how != WRITTEN {
+                    continue
+                }
+                if x.desc == "Ljava/lang/Object;" {
+                    let values = self.flow.in_field(p.files[file].name, x.name)
+                    let given = self.who_of(p, values)
+                    for c in given.plugins {
+                        self.bind(mut p, c, how, where_at)
+                    }
+                    continue
+                }
+                // A plain `List` or a `List<T>` can hold anything that's in a list.
+                let id = p.class_ids.get(x.desc.trim_prefix("L").trim_suffix(";").copy()) ?? -1
+                if id >= 0 and holds_others(p, id) and (has_variable(said) or not said.contains("<")) {
+                    let field = "{p.files[file].name}.{x.name}"
+                    self.bind_inner_lists(mut p, field)
+                }
+            }
+            // `class Homes extends Store<Home>`.
+            for name in names_in(p.files[file].signature) {
+                let id = p.class_ids.get(name) else continue
+                if not p.is_a(class, id) {
+                    self.bind(mut p, id, how, where_at)
+                }
+            }
+        }
+        if how == WRITTEN {
+            for c in self.kin_of(p, class) {
+                self.bind(mut p, c, how, where_at)
+            }
+            return
+        }
+        if not can_be_made(p, class) {
+            return
+        }
+        keep_bits(mut p, class, CONSTRUCTORS)
+        set_up(mut p, class)
+        p.make(class)
+        let takes = if let all = p.files[k].components { all.map(|c| c.desc.copy()).join("") } else { String() }
+        if p.files[k].find_method("<init>", "({takes})V") != none {
+            _ = p.need_callable(class, "<init>", "({takes})V", false)
+        }
+    }
+
+    fn bind_named(mut self, p: mut Program, said: String, how: i32, where_at: String) {
+        for name in names_in(said) {
+            if name != TOKEN {
+                let id = p.class_id(name)
+                self.bind(mut p, id, how, where_at)
+            }
+        }
+    }
+
+    fn bind_librarys(mut self, p: mut Program, class: i32, how: i32, where_at: String) {
+        let name = name_of(p, class)
+        if name.starts_with("[") {
+            self.bind_named(mut p, name, how, where_at)
+            return
+        }
+        if p.is_a(class, p.class_ids.get("java/lang/Enum") ?? -1) {
+            if how == READ {
+                keep_constants(mut p, Who { others: [class] }, "valueOf", where_at)
+            }
+            return
+        }
+        if not self.is_guess and class != p.object_class() and not GSON_KNOWS.any(|n| p.is_a(class, p.class_ids.get(n) ?? -1)) {
+            self.not_bound.insert(name, true)
         }
     }
 
@@ -561,6 +766,50 @@ fn note_wants(p: mut Program, calls: Set<String>) {
         if c.starts_with("Parameter.") {
             p.reflected.wants_names = true
         }
+    }
+}
+
+// Whether an object of one of the library's classes holds others, or can be any object.
+fn holds_others(p: Program, class: i32) -> bool {
+    return class == p.object_class() or ["java/lang/Iterable", "java/util/Map", "java/util/Map$Entry"].any(|n| p.is_a(class, p.class_ids.get(n) ?? -1))
+}
+
+// `new TypeToken<List<Home>>() {}` reads its own signature.
+fn keep_tokens(p: mut Program) {
+    let token = p.class_ids.get(TOKEN) else return
+    for i in 0..p.classes.len() {
+        let c = i32.wrap(i)
+        if p.classes[i].made and p.is_a(c, token) and plugin_file(p, c) != none {
+            p.reflected.heads.insert(c, true)
+            p.reflected.wants_signatures = true
+        }
+    }
+}
+
+// The constants of enums that are asked for by their class. The library's makes them as they're used,
+// and gives them by its own `values` and `valueOf`.
+fn keep_constants(p: mut Program, who: Who, name: str, where_at: String) {
+    for c in who.plugins {
+        need_enum(mut p, c)
+    }
+    // The class of any enum there is.
+    if not who.kin.is_empty() {
+        return
+    }
+    let java_enum = p.class_ids.get("java/lang/Enum") ?? -1
+    let all = who.others.filter(|c| p.classes[usize.wrap(c)].parent == java_enum)
+    for c in all {
+        let owner = name_of(p, c)
+        let desc = if name == "values" { "()[L{owner};" } else { "(Ljava/lang/String;)L{owner};" }
+        if p.lib.functions.contains("{owner}.{name}{desc}") {
+            keep_bits(mut p, c, METHODS)
+            _ = p.need_callable(c, String(name), desc, true)
+        } else if all.len() <= 3 {
+            p.miss("{owner}.{name}{desc}, by the enum's class", where_at)
+        }
+    }
+    if all.len() > 3 {
+        note(mut p, "{dotted(where_at)} looks for the constants of any of {all.len()} of the library's enums, of which some may not have them here")
     }
 }
 

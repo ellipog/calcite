@@ -56,7 +56,17 @@ const MOST_BYTES: usize = 400
 const MOST_BETWEEN: usize = 40
 
 /// What the plugin asks of a class.
-pub enum Asks { Fields, Field, Methods, Method, Constructors, Constructor, New, Components, Proxy, Allocate, Service }
+pub enum Asks {
+    Fields, Field, Methods, Method, Constructors, Constructor, New, Components, Proxy, Allocate, Service
+    /// Gson makes an object of the class from a text, or writes one.
+    Reads, Writes
+    /// All of an enum's constants, and one by its name.
+    Constants, Constant
+}
+
+/// The calls of `Gson` and what goes with it.
+const GSON: str = "com/google/gson/Gson"
+pub const TOKEN: str = "com/google/gson/reflect/TypeToken"
 
 /// A call that reflects: the places of the class, of a member's name, and of an array of what it takes.
 pub struct Site {
@@ -169,6 +179,10 @@ pub struct Flow {
     types: usize = 0
     owners: usize = 0
     noted: usize = 0
+    /// What the library's lists and maps were given, and the classes in Gson's `TypeToken`s with the
+    /// plugin's own classes of them.
+    held: usize = 0
+    tokens: usize = 0
     pub sites: List<Site> = []
     /// Every text in the code.
     pub texts: Set<String> = Set()
@@ -217,6 +231,49 @@ impl Names {
     pub fn has(self, name: String) -> bool {
         return self.names.contains(name) or (self.under.any(|u| name.starts_with(u)) and not self.not_there.any(|n| name.starts_with(n)))
     }
+}
+
+/// Whether a signature has a type variable in it.
+pub fn has_variable(desc: String) -> bool {
+    var inside = false
+    for i in 0..desc.len() {
+        let c = desc.byte_at(i)
+        if inside {
+            inside = c != b';' and c != b'<'
+        } else if c == b'T' {
+            return true
+        } else {
+            inside = c == b'L'
+        }
+    }
+    return false
+}
+
+// The types in a signature one after the other, such as those between its brackets.
+fn types_in(text: String) -> List<String> {
+    var out: List<String> = []
+    var from: usize = 0
+    var at: usize = 0
+    while at < text.len() {
+        while at < text.len() and text.byte_at(at) == b'[' {
+            at += 1
+        }
+        if at < text.len() and (text.byte_at(at) == b'L' or text.byte_at(at) == b'T') {
+            var depth = 0
+            while at < text.len() and (text.byte_at(at) != b';' or depth > 0) {
+                if text.byte_at(at) == b'<' {
+                    depth += 1
+                } else if text.byte_at(at) == b'>' {
+                    depth -= 1
+                }
+                at += 1
+            }
+        }
+        at = (at + 1).min(text.len())
+        out.push(text[from..at].copy())
+        from = at
+    }
+    return out
 }
 
 /// The classes a type or a signature names, by their names in bytecode.
@@ -278,7 +335,10 @@ pub fn follow(p: mut Program, server: Names) -> Flow {
     f.types = f.node()
     f.owners = f.node()
     f.noted = f.node()
+    f.held = f.node()
+    f.tokens = f.node()
     f.read_kept(p)
+    f.read_tokens(p)
     for i in 0..p.functions.len() {
         f.add_function(p, i)
     }
@@ -443,11 +503,26 @@ impl Flow {
         }
     }
 
+    /// The classes of the objects that a field for any object is given.
+    pub fn in_field(self, owner: String, name: String) -> List<Value> {
+        let node = self.fields.get("{owner}.{name}:Ljava/lang/Object;") else return []
+        return self.expanded_as(node, Taken.Objects)
+    }
+
+    /// The classes of the objects in the library's lists and maps.
+    pub fn in_lists(self) -> List<Value> {
+        return self.expanded_as(self.held, Taken.Objects)
+    }
+
     /// What can be at a place, with what's shared as the classes it stands for.
     pub fn expanded(self, node: usize) -> List<Value> {
+        return self.expanded_as(node, Taken.Same)
+    }
+
+    fn expanded_as(self, node: usize, taken: Taken) -> List<Value> {
         var out: List<Value> = []
         var seen = Set<(usize, u8)>()
-        var waiting: List<(usize, Taken)> = [(node, Taken.Same)]
+        var waiting: List<(usize, Taken)> = [(node, taken)]
         while let (n, how) = waiting.pop() {
             if seen.contains((n, u8(how))) {
                 continue
@@ -525,6 +600,19 @@ impl Flow {
         for (c, _) in p.reflected.heads {
             if let Plugin(k) = p.classes[usize.wrap(c)].origin {
                 self.add_noted(p, p.files[k].annotations)
+            }
+        }
+    }
+
+    // The plugin's classes of `TypeToken`, each made to say a type.
+    fn read_tokens(mut self, p: Program) {
+        let token = p.class_ids.get(TOKEN) else return
+        let tokens = self.tokens
+        for (i, c) in p.classes.enumerate() {
+            let Plugin(k) = c.origin else continue
+            if c.made and p.is_a(i32.wrap(i), token) {
+                self.add(tokens, Value.Class(i32.wrap(i)))
+                self.add_types(p, p.files[k].signature)
             }
         }
     }
@@ -956,11 +1044,12 @@ impl Flow {
             }
             given.push(at)
         }
-        if self.read_known(p, m, given, to, where_at) or not self.link_call(p, how, m, given, to) {
+        if self.read_gson(p, i, m, args, given, to, where_at) or self.read_known(p, m, given, to, where_at) or not self.link_call(p, how, m, given, to) {
             return
         }
         // The library has it now, and can give it back.
         let library = self.library
+        let in_list = m.owner.starts_with("java/util/")
         for (n, v) in args.enumerate() {
             if n < extra or val_kind(v) != Kind.R {
                 continue
@@ -969,6 +1058,10 @@ impl Flow {
                 Any | Classes => {
                     if let at = given[n] {
                         self.edge_for(at, library, Lets.NoTexts)
+                        if in_list {
+                            let held = self.held
+                            self.edge_for(at, held, Lets.NoTexts)
+                        }
                     }
                 },
                 Nothing => {
@@ -993,6 +1086,191 @@ impl Flow {
         if let Plugin(_) = p.classes[usize.wrap(c)].origin {
             self.add(library, v.copy())
         }
+    }
+
+    // An object that a method of the plugin's gives the library, by the type the method says.
+    fn give_result(mut self, p: Program, desc: String) {
+        let name = class_in(desc)
+        if not desc.starts_with("L") or holds(desc) != Holds.Nothing {
+            return
+        }
+        if let id = p.class_ids.get(name) {
+            self.give_library(p, Value.Kin(id))
+            if let Plugin(_) = p.classes[usize.wrap(id)].origin {
+                let held = self.held
+                self.add(held, Value.Kin(id))
+            }
+        }
+    }
+
+    // Gson, which goes over the fields of the classes it's given and of what's in them. What isn't
+    // known here is left to `read_known`.
+    fn read_gson(mut self, p: Program, i: usize, m: Member, args: List<Val>, given: List<usize?>, to: usize, where_at: String) -> bool {
+        let token = p.class_ids.get(TOKEN) else return false
+        if p.class_ids.contains(m.owner) and p.is_a(p.class_ids[m.owner], token) {
+            match m.name {
+                "getType" | "getRawType" => {
+                    self.token_at(p, i, args[0], to)
+                    return true
+                },
+                "get" | "getParameterized" | "getArray" => {
+                    let tokens = self.tokens
+                    for from in given {
+                        if let at = from {
+                            self.edge_for(at, tokens, Lets.Classes)
+                        }
+                    }
+                    return true
+                },
+                _ => return false,
+            }
+        }
+        if m.owner == GSON and m.name == "fromJson" and m.desc.contains("L{TOKEN};") {
+            let made = self.node()
+            self.token_at(p, i, args[2], made)
+            self.site(Asks.Reads, some(made), none, none, where_at)
+        } else if (m.owner == GSON and m.name.starts_with("toJson") and not m.desc.starts_with("(Lcom/google/gson/JsonElement;")) or (m.owner == "com/google/gson/JsonSerializationContext" and m.name == "serialize") {
+            let made = self.node()
+            let said = self.generic_of(p, i, args[1], 0)
+            if said.contains("<") or said.starts_with("[") {
+                // What a field or a method says it has is closer than anything a list was given.
+                for name in names_in(said) {
+                    let id = p.class_ids.get(name) else continue
+                    if p.is_plugin(name) {
+                        self.add(made, Value.Class(id))
+                    }
+                }
+                if has_variable(said) {
+                    let held = self.held
+                    self.add(made, Value.From(held, Taken.Objects))
+                }
+            } else if let all = self.put_in(p, i, args[1]) {
+                for v in all {
+                    let one = self.node()
+                    self.goes_as(p, i, v, "Ljava/lang/Object;", one)
+                    self.step(Does.ObjectClass, [one], made)
+                }
+            } else {
+                self.step_from(Does.ObjectClass, given[1], made)
+            }
+            self.site(Asks.Writes, some(made), none, none, where_at)
+            if m.desc.contains("Ljava/lang/reflect/Type;") {
+                self.site(Asks.Writes, given[2], none, none, where_at)
+            }
+            // What it gives is a text, or an element.
+            return true
+        }
+        return false
+    }
+
+    // What the function puts in a list or a map that it made itself, or none for another object.
+    fn put_in(self, p: Program, i: usize, v: Val) -> List<Val>? {
+        var same: List<Val> = [v]
+        var at = v
+        for _ in 0..8 {
+            if let Local(_, _) = at {
+                let from = only_value(p, i, at) else return none
+                at = from
+            } else if let Temp(t, _) = at {
+                let op = self.defs[usize.wrap(t)].copy() else return none
+                match op {
+                    Copy(x) => at = x,
+                    New(name) => {
+                        if not name.starts_with("java/util/") {
+                            return none
+                        }
+                        break
+                    },
+                    _ => return none,
+                }
+            } else {
+                return none
+            }
+            same.push(at)
+        }
+        var out: List<Val> = []
+        for b in p.functions[i].body.blocks {
+            for s in b.stmts {
+                let Call(_, m, args) = s.op else continue
+                if not m.owner.starts_with("java/util/") or args.is_empty() or not self.is_one_of(args[0], same) {
+                    continue
+                }
+                for x in args[1..] {
+                    if val_kind(x) == Kind.R {
+                        out.push(x)
+                    }
+                }
+            }
+        }
+        return some(out)
+    }
+
+    fn is_one_of(self, v: Val, all: List<Val>) -> bool {
+        var at = v
+        for _ in 0..8 {
+            if all.contains(at) {
+                return true
+            }
+            let Temp(t, _) = at else return false
+            let Copy(x) = self.defs[usize.wrap(t)].copy() ?? Op.Copy(Val.Null) else return false
+            at = x
+        }
+        return false
+    }
+
+    // The class of a `TypeToken`, whose signature has what it stands for, or any of them.
+    fn token_at(mut self, p: Program, i: usize, v: Val, to: usize) {
+        if let one = self.object_value(p, i, v) {
+            if let Exact(c) = one {
+                self.add(to, Value.Class(c))
+                return
+            }
+        }
+        let tokens = self.tokens
+        self.add(to, Value.From(tokens, Taken.Same))
+    }
+
+    // The signature of what a value comes from, a field, a method or a parameter, or its type if it's an
+    // array, or nothing.
+    fn generic_of(self, p: Program, i: usize, v: Val, depth: i32) -> String {
+        if depth > 8 {
+            return ""
+        }
+        match v {
+            Temp(t, _) => {
+                let op = self.defs[usize.wrap(t)].copy() else return ""
+                match op {
+                    Copy(x) => return self.generic_of(p, i, x, depth + 1),
+                    GetField(m, _) => return field_signature(p, m),
+                    GetStatic(m) => return field_signature(p, m),
+                    Call(_, m, args) => {
+                        // What comes out of a list or a map is one of those its own type names.
+                        if m.owner.starts_with("java/util/") and not p.is_plugin(m.owner) and not args.is_empty() {
+                            return self.generic_of(p, i, args[0], depth + 1)
+                        }
+                        return result_signature(p, m)
+                    },
+                    _ => {},
+                }
+            },
+            Local(n, _) => {
+                if let x = only_value(p, i, v) {
+                    return self.generic_of(p, i, x, depth + 1)
+                }
+                let method = p.files[p.functions[i].class].methods[p.functions[i].method].copy()
+                let is_set = p.functions[i].body.blocks.any(|b| b.stmts.any(|s| if let SetLocal(at, x) = s.op { at == n and val_kind(x) == Kind.R } else { false }))
+                if let place = p.functions[i].body.params.position(|x| x.0 == n and x.1 == Kind.R) {
+                    let own_place: usize = if method.is_static() { 0 } else { 1 }
+                    let all = types_in(between_brackets(method.signature))
+                    if not is_set and place >= own_place and place - own_place < all.len() {
+                        return all[place - own_place].copy()
+                    }
+                }
+            },
+            _ => {},
+        }
+        let name = self.type_of(p, i, v, 0)
+        return if name.starts_with("[") { name } else { String() }
     }
 
     // What the library gives where a `desc` is wanted.
@@ -1072,6 +1350,7 @@ impl Flow {
             let result = self.results[function]
             self.edge_for(result, library, Lets.NoTexts)
         }
+        self.give_result(p, sig.result)
     }
 
     fn link_virtuals(mut self, p: Program) {
@@ -1132,7 +1411,10 @@ impl Flow {
             }
             let where_at = p.classes[usize.wrap(p.lambdas[k].maker)].name.copy()
             let to = self.node()
+            let held = self.held
             self.edge_for(to, library, Lets.NoTexts)
+            self.edge_for(to, held, Lets.NoTexts)
+            self.give_result(p, if l.handle == 8 { "L{l.target.owner};" } else { result_of(l.target.desc) })
             if l.target.name == "getClass" and l.target.desc == "()Ljava/lang/Class;" {
                 self.step_from(Does.ObjectClass, given[0], to)
                 continue
@@ -1208,6 +1490,27 @@ impl Flow {
                     self.site(if is_field { Asks.Field } else { Asks.Method }, second, third, some(takes), where_at)
                 }
             },
+            "com/google/gson/Gson" | "com/google/gson/JsonSerializationContext" => {
+                // Those `read_gson` hasn't seen: a method that's passed on as a lambda.
+                if m.name == "fromJson" and not m.desc.contains("L{TOKEN};") {
+                    self.site(Asks.Reads, third, none, none, where_at)
+                } else if m.name.starts_with("toJson") or m.name == "serialize" {
+                    let made = self.node()
+                    self.step_from(Does.ObjectClass, second, made)
+                    self.site(Asks.Writes, some(made), none, none, where_at)
+                }
+            },
+            "com/google/gson/JsonDeserializationContext" => self.site(Asks.Reads, third, none, none, where_at),
+            "java/lang/Enum" => {
+                if m.name == "valueOf" and given.len() == 2 {
+                    self.site(Asks.Constant, first, none, none, where_at)
+                }
+            },
+            "java/util/EnumSet" => {
+                if m.name == "allOf" {
+                    self.site(Asks.Constants, first, none, none, where_at)
+                }
+            },
             "java/util/concurrent/atomic/AtomicReferenceFieldUpdater" => {
                 if m.name == "newUpdater" {
                     self.site(Asks.Field, first, third, none, where_at)
@@ -1275,6 +1578,7 @@ impl Flow {
             "getDeclaredConstructor" | "getConstructor" => self.site(Asks.Constructor, first, none, second, where_at),
             "newInstance" => self.site(Asks.New, first, none, none, where_at),
             "getRecordComponents" => self.site(Asks.Components, first, none, none, where_at),
+            "getEnumConstants" => self.site(Asks.Constants, first, none, none, where_at),
             "asSubclass" => self.passes(first, to),
             "cast" => self.passes(second, to),
             "getName" | "getTypeName" | "getCanonicalName" => self.step_from(Does.ToName, first, to),
@@ -1391,7 +1695,7 @@ impl Flow {
             steps_to[s.to].push(i)
         }
         // What's shared is always needed, and its size is no matter.
-        var waiting: List<(usize, u8)> = [(self.library, FOR_CLASSES), (self.types, FOR_CLASSES), (self.owners, FOR_CLASSES)]
+        var waiting: List<(usize, u8)> = [(self.library, FOR_CLASSES), (self.types, FOR_CLASSES), (self.owners, FOR_CLASSES), (self.held, FOR_CLASSES), (self.tokens, FOR_CLASSES)]
         for s in self.sites {
             waiting.push((s.class, FOR_CLASSES))
             if let n = s.name {
@@ -1399,6 +1703,14 @@ impl Flow {
             }
             if let n = s.takes {
                 waiting.push((n, FOR_CLASSES))
+            }
+        }
+        // `in_field` is asked of those Gson gets to.
+        if self.sites.any(|s| s.asks == Asks.Writes) {
+            for (key, n) in self.fields {
+                if key.ends_with(":Ljava/lang/Object;") {
+                    waiting.push((n, FOR_CLASSES))
+                }
             }
         }
         // Finding a class sets it up, whatever's done with it.
@@ -1876,9 +2188,60 @@ impl Flow {
     }
 }
 
+// What's between the brackets of a method's signature.
+fn between_brackets(text: String) -> String {
+    let from = text.find("(") else return ""
+    return text[from + 1..text.find_last(")") ?? text.len()].copy()
+}
+
+fn field_signature(p: Program, m: Member) -> String {
+    let id = p.class_ids.get(m.owner) else return ""
+    for up in p.classes[usize.wrap(id)].above {
+        let Plugin(k) = p.classes[usize.wrap(up)].origin else continue
+        let at = p.files[k].fields.position(|x| x.name == m.name and x.desc == m.desc) else continue
+        let x = p.files[k].fields[at].copy()
+        return if x.signature.is_empty() { x.desc.copy() } else { x.signature.copy() }
+    }
+    return ""
+}
+
+fn result_signature(p: Program, m: Member) -> String {
+    let id = p.class_ids.get(m.owner) else return ""
+    for up in p.classes[usize.wrap(id)].above {
+        let Plugin(k) = p.classes[usize.wrap(up)].origin else continue
+        let at = p.files[k].find_method(m.name, m.desc) else continue
+        let x = p.files[k].methods[at].copy()
+        let all = types_in(result_of(if x.signature.is_empty() { x.desc.copy() } else { x.signature.copy() }))
+        return if all.is_empty() { String() } else { all[0].copy() }
+    }
+    return ""
+}
+
 fn class_in(desc: String) -> String {
     if desc.starts_with("L") {
         return desc[1..desc.len() - 1].copy()
     }
     return if kind_of(desc) == Kind.R { desc.copy() } else { "java/lang/Object" }
+}
+
+// The one value a local is given, or none if it's a parameter or has more than one.
+fn only_value(p: Program, i: usize, v: Val) -> Val? {
+    let Local(n, _) = v else return none
+    if p.functions[i].body.params.any(|x| x.0 == n and x.1 == Kind.R) {
+        return none
+    }
+    var found: Val? = none
+    for b in p.functions[i].body.blocks {
+        for s in b.stmts {
+            if let SetLocal(at, x) = s.op {
+                if at == n and val_kind(x) == Kind.R and x != Val.Null {
+                    if found != none {
+                        return none
+                    }
+                    found = some(x)
+                }
+            }
+        }
+    }
+    return found
 }
