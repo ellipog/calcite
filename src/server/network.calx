@@ -122,7 +122,9 @@ import plugin.abi_v1.{LIVE_CALL_ENTITY_DISMOUNT, LIVE_CALL_ENTITY_LOAD, LIVE_CAL
 import plugin.live_stack.{put_sized_stack, put_stack, read_live_stack, read_sized_stacks}
 import plugin.abi_v1.{Aabb as AbiAabb, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_ENTITIES_PLAYERS, LIVE_PLACE_TELEPORT, LIVE_REMOVE_DISCARD, LIVE_REMOVE_KILL, LIVE_SLOT_ITEM, LiveEntity, LivePlayer}
 import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_EXHAUSTION, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING}
-import world.entities.{CustomLeft, CustomTold, LiveSeen, LiveTouch}
+import world.entities.{CustomLeft, CustomTold, LiveSeen, LiveTouch, Watched}
+import world.synced_slots.{synced_slots}
+import plugin.abi_v1.{LIVE_CALL_ENTITY_TICK, LIVE_CALL_ITEM_COME, LIVE_CALL_PROJECTILE_HIT, LIVE_WATCH_COME, LIVE_WATCH_ITEMS, LIVE_WATCH_TICK, ProjectileHitCall}
 import plugin.abi_v1.{LIVE_EXPLOSION_TRIGGER, LIVE_MOVER_SHULKER}
 import plugin.abi_v1.{LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_STEP_HEIGHT, LIVE_FIELD_UNSEEN}
 
@@ -9462,6 +9464,20 @@ pub struct Network {
     // those players only (CAL-2676).
     live_unshown: List<(usize, i32, i32)> = List<(usize, i32, i32)>()
     live_fresh: List<(usize, i32)> = List<(usize, i32)>()
+    // Vanilla's entity types live instances watch, by ID, each with those plugins and their
+    // `LiveWatch` bits; and the values plugins have clients get of entities past vanilla's, by the
+    // entity's ID (CAL-2676).
+    live_watches: Map<u32, List<(u32, u32)>> = Map<u32, List<(u32, u32)>>()
+    live_extras: Map<i32, LiveExtras> = Map<i32, LiveExtras>()
+    // The plugins told of item entities with their items as they come; those that came and whose
+    // plugin wasn't told yet, each by its level, its ID and the plugin, which no client gets till
+    // then; and what was thrown that a plugin's block used up, whose hit is still to come (CAL-2676).
+    live_item_plugins: List<u32> = List<u32>()
+    live_items_due: List<(usize, i32, u32)> = List<(usize, i32, u32)>()
+    live_spent: i32 = -1
+    // An entry of each plugin's that clients which have its content give an ID, by its number: its
+    // registry and its ID.
+    live_marks: Map<u32, (u32, u32)> = Map<u32, (u32, u32)>()
     live_following: bool = false
     live_leaving: u64 = 0
     // The slot of whoever `live_act` has act, kept free for the next, and whether what's used is
@@ -17609,6 +17625,7 @@ impl Network {
         self.park_light(true)
         if self.driver.value != none or self.physics_types != none { self.refresh_physics() }
         if self.driver.value != none or self.pathfinding_types != none { self.refresh_pathfinding() }
+        if not self.live_watches.is_empty() { self.live_watch_all(false) }
         // What plugins' `combat` calls read this tick, as it starts, before its packets (CAL-2186),
         // and the blocks plugins' `block_rules` claim (CAL-2203).
         self.frame_combat()
@@ -17794,6 +17811,7 @@ impl Network {
             self.live_portals_looked()
             self.live_calls(LIVE_CALL_TICK_END, [])
         }
+        if not self.live_extras.is_empty() { self.live_extras_sent() }
         // Every step drains what it queued; any calls left as the tick ends are counted, which a
         // test checks never happens, and made (CAL-2160, D2371).
         for d in 0..self.levels.len() {
@@ -50121,6 +50139,7 @@ impl Network {
             return false
         }
         con.player.changing_dimension = true
+        if not self.live_extras.is_empty() { self.live_extras_forget(con.player.entity_id) }
         let spawn = self.spawn_info(to, con.player.mode, con.player.previous_mode, con.player.last_death.copy(), con.player.portal_cooldown)
         self.skin_before_respawn(mut con)
         self.send(mut con, ClientboundRespawn { spawn: spawn, data_to_keep: KEEP_ALL_DATA }, State.Play)
@@ -54003,8 +54022,10 @@ impl Network {
             let combat_here = not self.combat_frames.is_empty() and self.combat_frames.contains(d)
             let physics_here = self.physics_types != none
             let paths_here = self.pathfinding_types != none
+            let watched_here = fast_es.list.watched_ticks != none
+            let watched_mobs = if let w = fast_es.list.watched_ticks { not w.value.mobs.is_empty() } else { false }
             let want_iso_wave = if before == u64.MAX { not fast_es.list.iso_late_ran } else { not fast_es.list.iso_early_ran }
-            if want_iso_wave and not goals_here and not combat_here and not physics_here and not paths_here and not self.link.recording() and not self.link.replaying() and not self.world.settings.rig_gate and not self.levels[d].has_moving() {
+            if want_iso_wave and not goals_here and not combat_here and not physics_here and not paths_here and not watched_mobs and not self.link.recording() and not self.link.replaying() and not self.world.settings.rig_gate and not self.levels[d].has_moving() {
                 let max_lanes = self.ensure_tick_pool()
                 if max_lanes > 1usize {
                     var max_p_entered: u64 = 0u64
@@ -54177,7 +54198,7 @@ impl Network {
                 var p_ent_info: (i32, i32, i32)? = none
                 var p_ent_t0: u64 = 0
                 if let (id, slow, ekind, ecx, ecz, row_idx) = fast_es.list.skip_and_peek_fast(before, self.levels[d], players, self.profiler.active, codecs) {
-                    if slow {
+                    if slow or (watched_here and fast_es.list.watched(id)) {
                         yielded_for_slow = true
                         break
                     }
@@ -54425,6 +54446,38 @@ impl Network {
             self.send_level_events(d)
             pre_dirty = true
         }
+        // A live instance that watches its type is called first, with the level's entities in. It may
+        // take it away or have it ride, and what's next then gets its own turn (CAL-2676).
+        var watched: (i32, i32)? = none
+        if not self.live_watches.is_empty() and resuming == none {
+            if let coming = coming_bx.value {
+                if coming.list.yielded_id() == none {
+                    if let id = riding_next ?? ticking {
+                        if let kind = coming.list.tick_watched(id, riding_next != none, self.levels[d]) { watched = some((id, kind)) }
+                    }
+                }
+            }
+        }
+        if let (wid, kind) = watched {
+            self.clear_tick_followers()
+            self.put_entities_box(d, coming_bx)
+            self.live_ticks(d, wid, kind)
+            pre_dirty = true
+            coming_bx = self.take_entities_box(d)
+            var still = false
+            if let coming = coming_bx.value {
+                if riding_next != none {
+                    still = true
+                } else {
+                    still = coming.list.next_up(before) == some(wid)
+                    need_pre_read = coming.list.may_enter_portal(wid) or coming.list.is_species(wid, CREAKING)
+                }
+            }
+            if not still {
+                self.put_entities_box(d, coming_bx)
+                return (true, none, List<EntitySound>(), List<GhastSync>(), pre_dirty)
+            }
+        }
         // Its way through a portal read before its step, on the server's thread there and then,
         // with the level's entities in, so a main-thread pass may wait for what it reads
         // (CAL-527, CAL-686): an end gateway's, an exit made where it has none in the End (D595);
@@ -54480,7 +54533,7 @@ impl Network {
         var going = false
         var ghast_syncs = List<GhastSync>()
         if let es = mut es_bx.value {
-            if need_pre_read and es.list.has_compact_falling() {
+            if (need_pre_read or watched != none) and es.list.has_compact_falling() {
                 self.materialize_compact_falling(d, mut es)
             }
             es.list.tracing = self.tracing
@@ -55515,6 +55568,16 @@ impl Network {
 
     // What `show` does of `what`, before the bursts it queued go off.
     fn show_one(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        // What a plugin's block used up as it hit it does nothing more (CAL-2676).
+        if self.live_spent >= 0 and self.live_spent == id {
+            match what {
+                Shown.Splashed(_) | Shown.Pearled(_) | Shown.Snowballed(_) | Shown.Egged(_) | Shown.Bottled(_) => {
+                    self.live_spent = -1
+                    return es
+                },
+                _ => {},
+            }
+        }
         match what {
             Shown.Shrieked(shown) => return self.shown_shrieked(es, d, shown),
             Shown.SensorStep(shown) => return self.shown_sensor_step(es, d, shown),
@@ -56499,6 +56562,14 @@ impl Network {
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
     fn shown_struck(mut self, es: own LevelEntities, d: usize, id: i32, struck: BlockStruck) -> LevelEntities {
         self.send_level_events(d)
+        if struck.state >= STATE_COUNT and not self.live_on.is_empty() {
+            let (all, spent) = self.live_struck(d, es, struck)
+            if spent {
+                self.live_spent = id
+                return all
+            }
+            return self.block_struck(all, d, id, struck)
+        }
         return self.block_struck(es, d, id, struck)
     }
 
@@ -81506,6 +81577,11 @@ impl Network {
     // `getNonDefaultValues` leaves out, and with nothing else set no data is sent, as for the empty
     // item a piglin throws (CAL-752).
     fn pair_item(mut self, con: mut Connection, tr: Tracker, e: ItemEntity) {
+        // Not before its plugin was told of it, which may put another entity in its place (CAL-2676).
+        if not self.live_items_due.is_empty() and self.live_items_due.any(|i| i.1 == e.body.id) {
+            self.live_unshown.push((con.player.dim, e.body.id, con.player.entity_id))
+            return
+        }
         let item_type = self.item_type()
         let body = tr.add_entity_body(e.body, item_type)
         let flags: i8? = if tr.flags != 0i8 { some(tr.flags) } else { none }
@@ -88373,6 +88449,9 @@ impl Network {
         var item = e
         item.body.entered = self.entries
         let id = item.body.id
+        if not self.live_item_plugins.is_empty() {
+            if let plugin = self.live_item_plugin(item.stack) { self.live_items_due.push((d, id, plugin)) }
+        }
         var tr = Tracker.new(item.body, item.stack.copy())
         tr.flags = item.flags
         tr.frozen = item.body.frozen()
@@ -153817,6 +153896,7 @@ impl Network {
         if con.prepare.portal {
             return
         }
+        if not self.live_extras.is_empty() { self.live_extras_forget(con.player.entity_id) }
         let from = con.player.dim
         let original = con.prepare.dim
         let (d, x, y, z) = self.respawn_destination(mut con)
@@ -168786,6 +168866,20 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_entity_extra(mut self, ctx: CtxToken, entity: AbiHandle, place: u32, serializer: u32, value: List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_extra(entity, place, serializer, value)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_entity_watch(mut self, ctx: CtxToken, kind: AbiHandle, what: u32) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_watch(kind, what)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_watchers(mut self, ctx: CtxToken, entity: AbiHandle, out: mut List<u8>) -> i32 {
         let n = unsafe { network_at(self.at) }
         let status = n.value.on_live_watchers(entity, mut out)
@@ -168916,6 +169010,7 @@ impl Network {
         for _ in 0..64 {
             self.live_customs_told()
             if self.live_late.is_empty() {
+                if not self.live_items_due.is_empty() and self.live_items_came() { continue }
                 if self.live_unshown.is_empty() or not self.live_show() { break }
                 continue
             }
@@ -168973,11 +169068,20 @@ impl Network {
                 }
                 if i == told.len() { break }
                 let t = told[i]
-                let plugin = self.custom_plugin(t.kind) else continue
-                if not self.live_on.contains(plugin) { continue }
-                var input = self.live_custom_input(d, t.id, t.kind)
-                if not t.came { put_u32_le(mut input, if t.for_good { 1 } else { 0 }) }
-                self.live_late.push(LiveLate.Call(plugin, if t.came { LIVE_CALL_ENTITY_LOAD } else { LIVE_CALL_ENTITY_UNLOAD }, input))
+                var plugins = List<u32>()
+                if let plugin = self.custom_plugin(t.kind) {
+                    plugins.push(plugin)
+                } else if let watching = self.live_watches.find(u32.wrap(t.kind)) {
+                    for (plugin, what) in watching {
+                        if what & LIVE_WATCH_COME != 0 { plugins.push(plugin) }
+                    }
+                }
+                for plugin in plugins {
+                    if not self.live_on.contains(plugin) { continue }
+                    var input = self.live_custom_input(d, t.id, t.kind)
+                    if not t.came { put_u32_le(mut input, if t.for_good { 1 } else { 0 }) }
+                    self.live_late.push(LiveLate.Call(plugin, if t.came { LIVE_CALL_ENTITY_LOAD } else { LIVE_CALL_ENTITY_UNLOAD }, input))
+                }
             }
         }
     }
@@ -169160,6 +169264,7 @@ impl Network {
                 if self.custom_plugin(kind) == some(plugin) { there.push((d, id, kind)) }
             }
         }
+        self.live_unwatch(plugin)
         // On already as it starts, so what the start sets off finds it so.
         self.live_on.insert(plugin, epoch)
         if self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_START), []) == none {
@@ -171862,6 +171967,254 @@ impl Network {
         return STATUS_OK
     }
 
+    fn on_live_entity_extra(mut self, entity: AbiHandle, place: u32, serializer: u32, value: List<u8>) -> i32 {
+        let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
+        if value.len() > LIVE_PAYLOAD_MAX { return STATUS_BAD_ARGUMENT }
+        var id = 0
+        var kind = 0u32
+        match found {
+            LiveFound.Player(slot) => {
+                id = self.live_player_at(slot).1
+                kind = u32.wrap(self.entity_type("minecraft:player"))
+            },
+            LiveFound.Mob(d, e) => {
+                let (seen, _) = self.live_seen(d, e) else return STATUS_STALE_HANDLE
+                id = e
+                kind = u32.wrap(seen.kind)
+            },
+        }
+        let after = synced_slots(kind) else return STATUS_BAD_ARGUMENT
+        if place >= 255 - u32.wrap(after) or i32.wrap(serializer) < 0 { return STATUS_BAD_ARGUMENT }
+        let plugin = self.live_plugin
+        if self.live_mark(plugin) == none { return STATUS_UNSUPPORTED }
+        let slot = u8.wrap(u32.wrap(after) + place)
+        var w = Writer.new()
+        w.u8(slot)
+        w.varint(i32.wrap(serializer))
+        w.raw(value)
+        let whole = w.into_bytes()
+        var has = self.live_extras.remove(id) ?? LiveExtras()
+        var at: usize? = none
+        for i in 0..has.values.len() {
+            if has.values[i].0 == slot { at = some(i) }
+        }
+        if value.is_empty() {
+            if let i = at { _ = has.values.remove(i) }
+            has.changed = has.changed.filter(|s| s != slot)
+        } else if let i = at {
+            if has.values[i].2 != whole or has.values[i].1 != plugin {
+                has.values[i] = (slot, plugin, whole)
+                if not has.changed.contains(slot) { has.changed.push(slot) }
+            }
+        } else {
+            has.values.push((slot, plugin, whole))
+            has.changed.push(slot)
+        }
+        if not has.values.is_empty() { self.live_extras.insert(id, has) }
+        return STATUS_OK
+    }
+
+    // An entity type, item or block of the plugin's, by which a client that has the plugin's content is
+    // told from one that doesn't.
+    fn live_mark(mut self, plugin: u32) -> (u32, u32)? {
+        if let known = self.live_marks.get(plugin) { return some(known) }
+        for registry in [REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_BLOCK] {
+            var all = List<CustomEntry>()
+            if let dr = self.driver.value {
+                all = dr.host.bindings.custom.value.custom(registry)
+            } else if let custom = self.live_custom {
+                all = custom.value.custom(registry)
+            }
+            for e in all {
+                if e.plugin == plugin {
+                    self.live_marks.insert(plugin, (registry, e.id))
+                    return some((registry, e.id))
+                }
+            }
+        }
+        return none
+    }
+
+    // Sends the values past vanilla's that changed in the tick to those who see their entities, and all
+    // of them to those who came to. Nothing's looked at but the entities that have some.
+    fn live_extras_sent(mut self) {
+        var extra_ids = List<i32>()
+        for (id, _) in self.live_extras { extra_ids.push(id) }
+        for id in extra_ids {
+            var viewers = List<i32>()
+            if let slot = self.slot_of_entity(id) {
+                let (d, _) = self.live_player_at(slot)
+                viewers = self.live_viewers(d, id)
+                if not viewers.contains(id) { viewers.push(id) }
+            } else {
+                var there: usize? = none
+                for d in 0..self.entities.len() {
+                    if let held = self.entities[d] {
+                        if let es = held.value {
+                            if es.list.contains(id) { there = some(d) }
+                        }
+                    }
+                }
+                let d = there else {
+                    _ = self.live_extras.remove(id)
+                    continue
+                }
+                viewers = self.live_viewers(d, id)
+            }
+            if self.live_extras[id].changed.is_empty() and self.live_extras[id].told == viewers { continue }
+            var has = self.live_extras.remove(id)!
+            for v in viewers {
+                let slot = self.slot_of_entity(v) else continue
+                let knew = has.told.contains(v)
+                if knew and has.changed.is_empty() { continue }
+                var con = self.take_conn(slot) else continue
+                var w = Writer.new()
+                var any = false
+                for (at, plugin, bytes) in has.values {
+                    if knew and not has.changed.contains(at) { continue }
+                    let (registry, entry) = self.live_mark(plugin) else continue
+                    if not self.reads_entry(con, registry, entry) { continue }
+                    w.raw(bytes)
+                    any = true
+                }
+                if any {
+                    w.u8(255u8)
+                    self.send(mut con, ClientboundSetEntityData { entity_id: id, items: w.into_bytes() }, State.Play)
+                }
+                self.put_conn(slot, con)
+            }
+            has.changed.clear()
+            has.told = viewers
+            self.live_extras.insert(id, has)
+        }
+    }
+
+    // The players who see the entity `id` of the level `d`.
+    fn live_viewers(self, d: usize, id: i32) -> List<i32> {
+        if let held = self.entities[d] {
+            if let es = held.value {
+                if es.trackers.contains(id) { return es.trackers[id].seen_by.copy() }
+            }
+        }
+        return List<i32>()
+    }
+
+    // The client of the player `pid` starts anew, with none of the values it had.
+    fn live_extras_forget(mut self, pid: i32) {
+        var extra_ids = List<i32>()
+        for (id, _) in self.live_extras { extra_ids.push(id) }
+        for id in extra_ids {
+            var has = self.live_extras.remove(id)!
+            has.told = has.told.filter(|v| v != pid)
+            self.live_extras.insert(id, has)
+        }
+    }
+
+    fn on_live_entity_watch(mut self, kind: AbiHandle, what: u32) -> i32 {
+        let name = self.live_named(kind.raw, REGISTRY_ENTITY_TYPE, "entity_type") else return STATUS_BAD_HANDLE
+        let plugin = self.live_plugin
+        if name == "minecraft:item" {
+            if what != 0 and what != LIVE_WATCH_ITEMS { return STATUS_BAD_ARGUMENT }
+            self.live_item_plugins = self.live_item_plugins.filter(|p| p != plugin)
+            if what != 0 { self.live_item_plugins.push(plugin) }
+            return STATUS_OK
+        }
+        if what & ~(LIVE_WATCH_COME | LIVE_WATCH_TICK) != 0 { return STATUS_BAD_ARGUMENT }
+        let (_, id) = entry_of(kind) else return STATUS_BAD_HANDLE
+        if synced_slots(id) == none { return STATUS_BAD_ARGUMENT }
+        let one = watched_type(id, name) else return STATUS_UNSUPPORTED
+        var had = 0u32
+        var rest = List<(u32, u32)>()
+        if let watching = self.live_watches.find(id) {
+            for (p, bits) in watching {
+                if p == plugin { had = bits } else { rest.push((p, bits)) }
+            }
+        }
+        if had == what { return STATUS_OK }
+        if what & LIVE_WATCH_COME != 0 and had & LIVE_WATCH_COME == 0 {
+            // Those there already.
+            for d in 0..self.entities.len() {
+                var there = List<(i32, i32)>()
+                if let held = self.entities[d] {
+                    if let es = held.value { there = es.list.of_watched(one) }
+                }
+                for (e, k) in there { self.live_late.push(LiveLate.Call(plugin, LIVE_CALL_ENTITY_LOAD, self.live_custom_input(d, e, k))) }
+            }
+        }
+        if what != 0 { rest.push((plugin, what)) }
+        if rest.is_empty() { _ = self.live_watches.remove(id) } else { self.live_watches.insert(id, rest) }
+        self.live_watch_all(true)
+        return STATUS_OK
+    }
+
+    // The name of vanilla's entity type `id`.
+    fn live_type_name(self, id: u32) -> String? {
+        let items = self.items else return none
+        return items.builtin_name("entity_type", i32.wrap(id))
+    }
+
+    // What the plugin `plugin`'s last instance watched is over.
+    fn live_unwatch(mut self, plugin: u32) {
+        self.live_item_plugins = self.live_item_plugins.filter(|p| p != plugin)
+        if self.live_watches.is_empty() { return }
+        var watched_ids = List<u32>()
+        for (id, _) in self.live_watches { watched_ids.push(id) }
+        for id in watched_ids {
+            let rest = self.live_watches[id].filter(|w| w.0 != plugin)
+            if rest.is_empty() { _ = self.live_watches.remove(id) } else { self.live_watches.insert(id, rest) }
+        }
+        self.live_watch_all(true)
+    }
+
+    // Gives each level's entities the types that are watched: all of them again where that `changed`,
+    // else a level that's new since.
+    fn live_watch_all(mut self, changed: bool) {
+        if not changed {
+            var due = false
+            for held in self.entities {
+                if let bx = held {
+                    if let es = bx.value {
+                        if es.list.watched_ticks == none and es.list.watched_coming == none { due = true }
+                    }
+                }
+            }
+            if not due { return }
+        }
+        var coming = Watched()
+        var ticks = Watched()
+        var watched_ids = List<u32>()
+        for (id, _) in self.live_watches { watched_ids.push(id) }
+        for id in watched_ids {
+            var bits = 0u32
+            for (_, what) in self.live_watches[id] { bits |= what }
+            let name = self.live_type_name(id) else continue
+            let one = watched_type(id, name) else continue
+            if bits & LIVE_WATCH_COME != 0 { join_watched(mut coming, one) }
+            if bits & LIVE_WATCH_TICK != 0 { join_watched(mut ticks, one) }
+        }
+        let all_coming: Shared<Watched>? = if coming.is_empty() { none } else { some(Shared(coming)) }
+        let all_ticks: Shared<Watched>? = if ticks.is_empty() { none } else { some(Shared(ticks)) }
+        for d in 0..self.entities.len() {
+            let held = mut self.entities[d] else continue
+            let es = mut held.value else continue
+            es.list.watched_coming = all_coming.copy()
+            es.list.watched_ticks = all_ticks.copy()
+        }
+    }
+
+    // Calls the live instances that watch the entity `id` of the level `d`, of the type `kind`, before
+    // it ticks.
+    fn live_ticks(mut self, d: usize, id: i32, kind: i32) {
+        let watching = if let w = self.live_watches.find(u32.wrap(kind)) { w.copy() } else { return }
+        let input = self.live_custom_input(d, id, kind)
+        self.tick_callbacks = none
+        for (plugin, what) in watching {
+            if what & LIVE_WATCH_TICK == 0 or not self.live_on.contains(plugin) { continue }
+            _ = self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_ENTITY_TICK), input)
+        }
+        self.tick_callbacks = none
+    }
+
     // Whether a live instance is asked what a client gets as it comes to see `c`.
     fn live_asked_for(self, c: CustomEntity) -> bool {
         let s = c.spawn else return false
@@ -171886,7 +172239,16 @@ impl Network {
                 self.live_unshown.push(due[i])
                 continue
             }
+            // One whose plugin wasn't told yet waits for that.
+            if self.live_items_due.any(|c| c.1 == id) {
+                self.live_unshown.push(due[i])
+                continue
+            }
             any = true
+            if self.entities[d]!.value!.list.is_item(id) {
+                self.live_pair_item(d, id, pid)
+                continue
+            }
             let (kind, spawn) = self.entities[d]!.value!.list.live_spawn(id) else continue
             let knows = self.reads_entity_type(self.connections[slot]!.value!, kind)
             var given: List<u8>? = none
@@ -171916,6 +172278,94 @@ impl Network {
             if s.when_seen { _ = es.list.live_touch(id, self.living_facts, LiveTouch.Spawn(some(CustomSpawn { channel: s.channel.copy(), payload: Shared(List<u8>()), when_seen: true }))) }
         }
         return any
+    }
+
+    // The plugin told of the item entities with the item of `stack`, where one is.
+    fn live_item_plugin(self, stack: Tag) -> u32? {
+        let Tag.Compound(m) = stack else return none
+        let Tag.Str(name) = m.find("id") else return none
+        if name.starts_with("minecraft:") { return none }
+        let entry = self.custom_named(REGISTRY_ITEM, name.copy()) else return none
+        return if self.live_item_plugins.contains(entry.plugin) and self.live_on.contains(entry.plugin) { some(entry.plugin) } else { none }
+    }
+
+    // Tells the plugins of the item entities with their items that came, each before a client gets it.
+    // Whether any was told: one whose level is taken out waits.
+    fn live_items_came(mut self) -> bool {
+        let due = self.live_items_due.copy()
+        var any = false
+        for (d, id, plugin) in due {
+            if d >= self.entities.len() or self.entities[d] == none { continue }
+            any = true
+            let there = self.entities[d]!.value!.list.is_item(id)
+            if there and self.live_on.contains(plugin) {
+                let input = self.live_custom_input(d, id, self.item_type())
+                _ = self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_ITEM_COME), input)
+            }
+            self.live_items_due = self.live_items_due.filter(|c| c.1 != id)
+        }
+        return any
+    }
+
+    // Has the player `pid` get the item entity `id` of the level `d`, where they still see it.
+    fn live_pair_item(mut self, d: usize, id: i32, pid: i32) {
+        let slot = self.slot_of_entity(pid) else return
+        var es = self.take_entities_keep_compact(d)
+        let item = es.list.item(id)
+        let kept = es.trackers.remove(id)
+        self.put_entities(d, es)
+        let tr = kept else return
+        if tr.seen_set.contains(pid) {
+            if let held = self.take_conn(slot) {
+                var con = held
+                self.pair_item(mut con, tr, item)
+                self.put_conn(slot, con)
+            }
+        }
+        var after = self.take_entities_keep_compact(d)
+        after.trackers.insert(id, tr)
+        self.put_entities(d, after)
+    }
+
+    // The plugin of the block `state` whose definition has the `projectile` callback, where its live
+    // instance is up.
+    fn live_struck_plugin(self, state: u32) -> u32? {
+        let dr = self.driver.value else return none
+        let (plugin, _, bits) = dr.host.bindings.custom.value.caller(REGISTRY_BLOCK, state) else return none
+        return if bits & BLOCK_PROJECTILE != 0 and self.live_on.contains(plugin) { some(plugin) } else { none }
+    }
+
+    // Whether the plugin's block that what was thrown struck, `s`, uses it up, its live instance asked
+    // with the level's entities `es` back in.
+    fn live_struck(mut self, d: usize, es: own LevelEntities, s: BlockStruck) -> (LevelEntities, bool) {
+        let stack = s.thrown.copy() else return (es, false)
+        var asked = false
+        for kind in ["minecraft:egg", "minecraft:snowball", "minecraft:ice_ball", "minecraft:ender_pearl", "minecraft:experience_bottle", "minecraft:splash_potion", "minecraft:lingering_potion"] {
+            if s.kind == kind { asked = true }
+        }
+        let lent = match es.list.level_random {
+            some(_) => true,
+            none => false,
+        }
+        if not asked or lent { return (es, false) }
+        let plugin = self.live_struck_plugin(s.state) else return (es, false)
+        self.put_entities(d, es)
+        var owner: u64 = 0
+        if let who = s.owner {
+            if let slot = self.slot_of_uuid_anywhere(who) {
+                owner = self.live_player_entity(slot) ?? 0
+            } else if let id = self.entities[d]!.value!.list.id_with_uuid(who) {
+                owner = mob_handle(id)
+            }
+        }
+        let (hx, hy, hz) = s.at
+        let kind = entry_handle(REGISTRY_ENTITY_TYPE, u32.wrap(self.entity_type_of(s.kind.copy()))).raw
+        var input = ProjectileHitCall { world: self.plugin_world_handle(d), kind: kind, owner: owner, x: s.x, y: s.y, z: s.z, state: s.state, face: u32.wrap(s.face), flags: if s.burning { 1 } else { 0 }, hit_x: hx, hit_y: hy, hit_z: hz, speed: s.speed }.encode()
+        if let items = self.items { put_stack(items, some(stack), mut input) }
+        self.tick_callbacks = none
+        let answer = self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_PROJECTILE_HIT), input)
+        self.tick_callbacks = none
+        return (self.take_entities(d), answered_handled(answer ?? List<u8>()))
     }
 
     // Has the player `pid` get the plugin's entity `id` of the level `d`, where they still see it.
@@ -172119,6 +172569,15 @@ enum LiveLate {
     // `entity_dismount` of a plugin's with its input: the level, the rider, and whether the answer
     // may put it elsewhere.
     Left(u32, List<u8>, usize, i32, bool)
+}
+
+// What plugins have clients get of an entity past what its class syncs in vanilla: each value's slot,
+// its plugin and the value as it's sent, the slot and its serializer first; which of them changed
+// since they were sent; and the players who have the rest (CAL-2676).
+struct LiveExtras {
+    values: List<(u8, u32, List<u8>)> = List<(u8, u32, List<u8>)>()
+    changed: List<u8> = List<u8>()
+    told: List<i32> = List<i32>()
 }
 
 // A nether portal a live instance asked about: its level and block, the way what goes in looks, the
@@ -172346,6 +172805,25 @@ impl Network {
 // The most bytes a payload `live_entity_client` keeps has, vanilla's most in a payload the server
 // sends.
 const LIVE_PAYLOAD_MAX: usize = 1048576
+
+// The entity type `id`, vanilla's `name`, as `Watched` has it; none for one that's neither a mob nor
+// a minecart nor a boat.
+fn watched_type(id: u32, name: String) -> Watched? {
+    var out = Watched()
+    if name.ends_with("minecart") or name.ends_with("_boat") or name.ends_with("_raft") {
+        out.vehicles.insert(name.copy(), i32.wrap(id))
+    } else if living_types().contains(id) and name != "minecraft:player" and name != "minecraft:mannequin" and name != "minecraft:armor_stand" {
+        out.mobs.insert(id)
+    } else {
+        return none
+    }
+    return some(out)
+}
+
+fn join_watched(into: mut Watched, more: Watched) {
+    for id in more.mobs { into.mobs.insert(id) }
+    for (name, id) in more.vehicles { into.vehicles.insert(name.copy(), id) }
+}
 
 // The nameless binary NBT tag in `bytes`, none where they aren't one and nothing more.
 fn live_tag_of(bytes: List<u8>) -> Tag? {

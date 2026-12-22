@@ -2378,6 +2378,10 @@ pub struct Entities {
     customs_told: List<CustomTold> = List<CustomTold>()
     /// Those that got off the plugins' entities since `take_customs_left`, in order.
     customs_left: List<CustomLeft> = List<CustomLeft>()
+    /// Vanilla's types whose entities live instances are told of as they come and go, as
+    /// `customs_told` has those, and called for before each tick; none where no plugin asked.
+    pub watched_coming: Shared<Watched>? = none
+    pub watched_ticks: Shared<Watched>? = none
     /// How many `shown` entries had been queued when each entity in `gone` was removed, so `shown`
     /// items emitted after `Entity.setRemoved` at the same sound index (such as `ENTITY_DIE` and
     /// vehicle drops) run after `ClientboundRemoveEntities` (CAL-1463).
@@ -3963,6 +3967,9 @@ impl Entities {
         let row = self.stores[self.source(i)].rows[self.offset[i]] else return (2u8, id)
         let Entity.Mob(__mb_ih) = row.value else return (2u8, id)
         let a = __mb_ih.value else panic("empty mob")
+        if let w = self.watched_ticks {
+            if w.value.mobs.contains(a.living.kind) { return (2u8, id) }
+        }
         if paths and blocks.serial_paths(a.living.kind) {
             return (2u8, id)
         }
@@ -8768,6 +8775,8 @@ impl Entities {
         if is_shooter_hint and not self.shooter_hint_ids.contains(id) {
             self.shooter_hint_ids.push(id)
         }
+        let watched_kind = if let w = self.watched_coming { w.value.kind_of(e) } else { none }
+        if let kind = watched_kind { self.customs_told.push(CustomTold { id: id, kind: kind, came: true }) }
         let new_body = body_of(e)
         if not new_body.passengers.is_empty() {
             self.any_riders = true
@@ -8915,6 +8924,8 @@ impl Entities {
         if let e = self.stores[self.source(i)].rows[self.offset[i]] {
             if let Entity.Custom(c) = e.value! {
                 custom = some(CustomTold { id: id, kind: c.kind, for_good: not self.unloading and not c.body.moved_away })
+            } else if let w = self.watched_coming {
+                if let kind = w.value.kind_of(e.value!) { custom = some(CustomTold { id: id, kind: kind, for_good: not self.unloading and not body_of(e.value!).moved_away }) }
             }
             if let Entity.Mob(__mb97) = e.value {
                 let m = __mb97.value else panic("empty mob")
@@ -35967,8 +35978,74 @@ fn hard_box_to(e: Entity, ghast: bool) -> bool {
     }
 }
 
-/// A plugin's entity of the type `kind` that came into its level, or left it: for good, or as its
-/// chunk was unloaded or it went to another level (CAL-2676).
+/// Types of vanilla's entities by their IDs, mobs' and those of what's ridden, by name too: a
+/// minecart's and a boat's (CAL-2676).
+pub struct Watched {
+    pub mobs: Set<u32> = Set<u32>()
+    pub vehicles: Map<String, i32> = Map<String, i32>()
+}
+
+impl Watched {
+    pub fn is_empty(self) -> bool {
+        return self.mobs.is_empty() and self.vehicles.is_empty()
+    }
+
+    /// The type of `e`, where it's one of them.
+    fn kind_of(self, e: Entity) -> i32? {
+        match e {
+            Entity.Mob(held) => {
+                if self.mobs.is_empty() { return none }
+                let m = held.value else panic("empty mob")
+                return if self.mobs.contains(m.living.kind) { some(i32.wrap(m.living.kind)) } else { none }
+            },
+            Entity.Cart(c) => return self.vehicles.get(c.kind),
+            Entity.Boat(b) => return self.vehicles.get(b.kind),
+            _ => return none,
+        }
+    }
+}
+
+// What a live instance watches of vanilla's entities (CAL-2676).
+impl Entities {
+    /// Whether the entity `id` ticks next with a call for it: of a type watched for it and in range
+    /// to tick, neither frozen nor riding what ticks it, or as it does, `rides`. Its type.
+    pub fn tick_watched<B: EntityTicking>(self, id: i32, rides: bool, blocks: B) -> i32? {
+        let w = self.watched_ticks else return none
+        let i = self.at.get(id) else return none
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let kind = w.value.kind_of(e.value!) else return none
+        if removed_of(e.value!) or (not rides and body_of(e.value!).vehicle != none) { return none }
+        if self.frozen and not self.carries_a_player(id) { return none }
+        let (x, _, z) = place_of(e.value!)
+        return if blocks.ticks_entities(i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4) { some(kind) } else { none }
+    }
+
+    /// Whether a live instance is called before the entity `id`'s ticks.
+    pub fn watched(self, id: i32) -> bool {
+        let w = self.watched_ticks else return false
+        let i = self.at.get(id) else return false
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return false
+        return w.value.kind_of(e.value!) != none
+    }
+
+    /// The entities here of the types `w`, each with its type, in the tick list's order, without
+    /// those `customs_told` has yet to tell of.
+    pub fn of_watched(self, w: Watched) -> List<(i32, i32)> {
+        var out = List<(i32, i32)>()
+        for slot in self.tick_list {
+            let id = slot else continue
+            let i = self.at.get(id) else continue
+            let e = self.stores[self.source(i)].rows[self.offset[i]] else continue
+            let kind = w.kind_of(e.value!) else continue
+            if removed_of(e.value!) or self.customs_told.any(|t| t.id == id) { continue }
+            out.push((id, kind))
+        }
+        return out
+    }
+}
+
+/// A plugin's entity of the type `kind`, or one a live instance watches, that came into its level, or
+/// left it: for good, or as its chunk was unloaded or it went to another level (CAL-2676).
 pub struct CustomTold {
     pub id: i32
     pub kind: i32

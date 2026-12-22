@@ -334,6 +334,19 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `entity_seen` | 40 | A player starts to see an entity whose `live_entity_spawn_data` asked for it. Input `LiveEntityCall`, then the player's handle as a little-endian `u64`. Answer the payload they get with it, or nothing for one who gets no more than any entity's packets. |
 | `entity_dismount` | 41 | A rider left an entity of one of the plugin's types: by itself, by the plugin, or as either was removed. Input `LiveEntityCall` for the vehicle, the rider's handle as a little-endian `u64`, then where the server puts it as a `Vec3`. Answer nothing, or a `Vec3` to put it there instead, a player too. One that a live call of the plugin's brought about is `live_event`'s to take before that call ends, and is called after it otherwise. |
 | `entity_save` | 42 | An entity of one of the plugin's types is about to be saved, with its chunk, the world or the player who rides it. Input `LiveEntityCall`. Answer what's kept with it from now on, as `live_entity_keep` takes it, or nothing to leave that as it is. |
+| `entity_tick` | 43 | An entity of a type `live_entity_watch` asked for is about to tick, riding or not. Input `LiveEntityCall`. No answer. |
+| `item_come` | 44 | An item entity with one of the plugin's items came into a world, new or with its chunk, where `live_entity_watch` asked for it, and no client has it yet: the plugin may take it out with `live_entity_remove` and put an entity of its own there. Input `LiveEntityCall`. No answer. |
+| `projectile_hit` | 45 | What was thrown, an egg, a snowball, an ice ball, an ender pearl, a bottle o' enchanting or a potion, hit one of the plugin's blocks whose definition has the `projectile` callback, before anything comes of it, `hitTargetOrDeflectSelf`. Input `ProjectileHitCall`, then its stack as the live functions carry one. Answer 1 if it's used up by that, and nothing more comes of it, the callback neither, or 0. |
+
+### LiveWatch
+
+What `live_entity_watch` asks for, bits to combine.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `come` | 1 | `entity_load` and `entity_unload` for them, as for the plugin's own. |
+| `tick` | 2 | `entity_tick` before each of their ticks. |
+| `items` | 4 | For `minecraft:item`, and alone: `item_come` for each with one of the plugin's items. |
 
 ### LiveUpdate
 
@@ -1502,6 +1515,26 @@ The start of the input of the live calls about one entity. 32 bytes, aligned to 
 | `world` | `u64` | 8 | The world's handle. |
 | `kind` | `u64` | 16 | The entity type's `registry_entry` handle. |
 | `source` | `u64` | 24 | Who's behind it, for `living_drops`, or 0. |
+
+### ProjectileHitCall
+
+The start of the input of the live call `projectile_hit`. 80 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `kind` | `u64` | 8 | The projectile's entity type, a `registry_entry` handle. The projectile itself is gone. |
+| `owner` | `u64` | 16 | Who threw it, an entity's handle, or 0 where they aren't in its world. |
+| `x` | `i32` | 24 | The block's X. |
+| `y` | `i32` | 28 | The block's Y. |
+| `z` | `i32` | 32 | The block's Z. |
+| `state` | `u32` | 36 | The block's state ID. |
+| `face` | `u32` | 40 | The face it hit: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
+| `flags` | `u32` | 44 | Bits: 1 it was on fire. |
+| `hit_x` | `f64` | 48 | Where it hit, X. |
+| `hit_y` | `f64` | 56 | Where it hit, Y. |
+| `hit_z` | `f64` | 64 | Where it hit, Z. |
+| `speed` | `f64` | 72 | How fast it went, in blocks a tick. |
 
 ### ExperienceStatus
 

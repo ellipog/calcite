@@ -2752,4 +2752,20 @@ int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id
     return t->live_entity_numbered(t->host, ctx, world, id, out);
 }
 
+int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 339u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_entity_extra) + sizeof(t->live_entity_extra) || t->live_entity_extra == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_entity_extra(t->host, ctx, entity, place, serializer, value_ptr, value_len);
+}
+
+int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 340u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_entity_watch) + sizeof(t->live_entity_watch) || t->live_entity_watch == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_entity_watch(t->host, ctx, kind, what);
+}
+
 #endif

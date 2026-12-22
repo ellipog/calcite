@@ -1843,3 +1843,43 @@ int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id
 | `id` | `i32` | The network ID. |
 
 Result: [`handle:entity`](README.md#handles). The entity.
+
+## live_entity_extra
+
+Gives an entity that isn't the plugin's a synced value past those its class has in vanilla, as a mod's own `defineId` does, or sets it again. It goes out in a packet of its own as the tick ends, where the value changed, to those who see the entity, a player it's on too, and to those who come to see it later. Only clients that have the plugin's entity types, items or blocks get it. It isn't saved, and an entity that goes to another world is another one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 339 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, a player's too. |
+| `place` | `u32` | Which one: 0 is the first after the last one its class has in vanilla. |
+| `serializer` | `u32` | Its serializer's network ID, as clients number them. |
+| `value` | `bytes` | The value as its serializer writes it, or nothing to send it no more. Those who got one keep it. |
+
+Returns 0 on success.
+
+## live_entity_watch
+
+Asks for more live calls about vanilla's entities of a type: a mob's, a minecart's or a boat's, or of items. It holds till the instance ends. `entity_load` comes for those there already too, once this call ends.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 340 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `kind` | [`handle:registry_entry`](README.md#handles) | The entity type, one of vanilla's. |
+| `what` | `u32` | Bits of `LiveWatch`, or 0 for none. |
+
+Returns 0 on success.

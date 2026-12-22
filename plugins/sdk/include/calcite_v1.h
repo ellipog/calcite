@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 8u
 #define CALCITE_V1_ABI_VERSION 0x10008u
-#define CALCITE_V1_FN_COUNT 339u
+#define CALCITE_V1_FN_COUNT 341u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -331,6 +331,12 @@ extern "C" {
 #define CALCITE_V1_LIVE_CALL_ENTITY_SEEN 40u
 #define CALCITE_V1_LIVE_CALL_ENTITY_DISMOUNT 41u
 #define CALCITE_V1_LIVE_CALL_ENTITY_SAVE 42u
+#define CALCITE_V1_LIVE_CALL_ENTITY_TICK 43u
+#define CALCITE_V1_LIVE_CALL_ITEM_COME 44u
+#define CALCITE_V1_LIVE_CALL_PROJECTILE_HIT 45u
+#define CALCITE_V1_LIVE_WATCH_COME 1u
+#define CALCITE_V1_LIVE_WATCH_TICK 2u
+#define CALCITE_V1_LIVE_WATCH_ITEMS 4u
 #define CALCITE_V1_LIVE_UPDATE_NEIGHBORS 0u
 #define CALCITE_V1_LIVE_UPDATE_NEIGHBORS_EXCEPT 1u
 #define CALCITE_V1_LIVE_UPDATE_COMPARATORS 2u
@@ -1655,6 +1661,37 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntityCall, world) == 8, "Calcite
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntityCall, kind) == 16, "CalciteV1LiveEntityCall.kind is at 16");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveEntityCall, source) == 24, "CalciteV1LiveEntityCall.source is at 24");
 
+/* The start of the input of the live call `projectile_hit`. */
+typedef struct CalciteV1ProjectileHitCall {
+    uint64_t world;
+    uint64_t kind;
+    uint64_t owner;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t state;
+    uint32_t face;
+    uint32_t flags;
+    double hit_x;
+    double hit_y;
+    double hit_z;
+    double speed;
+} CalciteV1ProjectileHitCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1ProjectileHitCall) == 80, "CalciteV1ProjectileHitCall is 80 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, world) == 0, "CalciteV1ProjectileHitCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, kind) == 8, "CalciteV1ProjectileHitCall.kind is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, owner) == 16, "CalciteV1ProjectileHitCall.owner is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, x) == 24, "CalciteV1ProjectileHitCall.x is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, y) == 28, "CalciteV1ProjectileHitCall.y is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, z) == 32, "CalciteV1ProjectileHitCall.z is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, state) == 36, "CalciteV1ProjectileHitCall.state is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, face) == 40, "CalciteV1ProjectileHitCall.face is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, flags) == 44, "CalciteV1ProjectileHitCall.flags is at 44");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, hit_x) == 48, "CalciteV1ProjectileHitCall.hit_x is at 48");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, hit_y) == 56, "CalciteV1ProjectileHitCall.hit_y is at 56");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, hit_z) == 64, "CalciteV1ProjectileHitCall.hit_z is at 64");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ProjectileHitCall, speed) == 72, "CalciteV1ProjectileHitCall.speed is at 72");
+
 /* A player's experience at the start of the callback. */
 typedef struct CalciteV1ExperienceStatus {
     int32_t level;
@@ -2016,6 +2053,8 @@ typedef struct CalciteHostV1 {
     int32_t (*live_entity_held)(void* host, uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_entity_spawn_data)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
     int32_t (*live_entity_numbered)(void* host, uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
+    int32_t (*live_entity_extra)(void* host, uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
+    int32_t (*live_entity_watch)(void* host, uint64_t ctx, uint64_t kind, uint32_t what);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3381,6 +3420,18 @@ CALCITE_V1_IMPORT("live_entity_held") int32_t calcite_v1_live_entity_held(uint64
 CALCITE_V1_IMPORT("live_entity_spawn_data") int32_t calcite_v1_live_entity_spawn_data(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
 /* The entity with a network ID in a world, a player's too, `Level.getEntity`. (ID 338) */
 CALCITE_V1_IMPORT("live_entity_numbered") int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
+/* Gives an entity that isn't the plugin's a synced value past those its class has in vanilla, as a
+ * mod's own `defineId` does, or sets it again. It goes out in a packet of its own as the tick
+ * ends, where the value changed, to those who see the entity, a player it's on too, and to those
+ * who come to see it later. Only clients that have the plugin's entity types, items or blocks get
+ * it. It isn't saved, and an entity that goes to another world is another one. (ID 339)
+ */
+CALCITE_V1_IMPORT("live_entity_extra") int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
+/* Asks for more live calls about vanilla's entities of a type: a mob's, a minecart's or a boat's,
+ * or of items. It holds till the instance ends. `entity_load` comes for those there already too,
+ * once this call ends. (ID 340)
+ */
+CALCITE_V1_IMPORT("live_entity_watch") int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
