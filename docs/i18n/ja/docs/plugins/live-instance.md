@@ -7,7 +7,7 @@ description: ネイティブプラグインのメモリを開始からアンロ�
 
 `live` 権限を持つプラグインには、live インスタンスが 1 つあります。これは、呼び出しと呼び出しの間もメモリに残る、プラグイン自身の値です。サーバーはこれをサーバースレッドで呼び出し、`live_*` 関数で変えたものはその場で変わるので、次の行ではもう新しいブロック、エンティティ、スタックを読み取れます。1 つの変更が同じティックの中で次の変更につながるような、独自の機械、ネットワーク、乗り物を持つ MOD のためのものです。
 
-持てるのは、SDK 1.16 以降でビルドしたネイティブプラグインだけです。`abi.live_call` には SDK のネイティブ部分が必要です。それ以外のプラグインに `live` が許可されていると、サーバーはそのプラグインを読み込みません。
+持てるのは、SDK 1.18 以降でビルドしたネイティブプラグインだけです。`abi.live_call` には SDK のネイティブ部分が必要です。それ以外のプラグインに `live` が許可されていると、サーバーはそのプラグインを読み込みません。
 
 ## 使いどころ {#when-to-use-one}
 
@@ -39,7 +39,7 @@ import calcite.attrs.{plugin}
 import calcite.kit.{Part, to_bytes}
 import std.nbt.{parse_snbt}
 
-@plugin(id: "crystals", name: "Crystals", version: "0.1.0", api: "1.16")
+@plugin(id: "crystals", name: "Crystals", version: "0.1.0", api: "1.18")
 pub struct Crystals {
     crystal: Crystal
 }
@@ -120,13 +120,13 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 ```toml
 id = "crystals"
 version = "0.1.0"
-api_version = "1.16"
+api_version = "1.18"
 capabilities = ["live", "registries"]
 ```
 
 `live` は、すべての `live_*` 関数を対象とします。ほかの関数には、いつもどおりそれぞれの権限が必要です。ブロックとアイテムの登録には `registries`、独自の MOD を入れたクライアントだけが知るブロックやメニューと、そのクライアントへのペイロードには `modded_clients`、`async_file` には `files` が必要です。
 
-`require-trusted-plugins=true` のときは、運営者がプラグインを `trusted-plugins` に載せるか、`live` を許可する必要があります（[権限](capabilities-and-budgets.md#capabilities)）。権限がなくてもプラグインは読み込まれますが、サーバーは live インスタンスを呼び出しません。運営者に知らせるには、`part_load` で `has_capability(CAP_LIVE)` を確認します。`has_feature(FEATURE_LIVE)` は、サーバーが live インスタンスに対応しているかどうかを返します。これは ABI 1.16 で加わりました。
+`require-trusted-plugins=true` のときは、運営者がプラグインを `trusted-plugins` に載せるか、`live` を許可する必要があります（[権限](capabilities-and-budgets.md#capabilities)）。権限がなくてもプラグインは読み込まれますが、サーバーは live インスタンスを呼び出しません。運営者に知らせるには、`part_load` で `has_capability(CAP_LIVE)` を確認します。`has_feature(FEATURE_LIVE)` は、サーバーが live インスタンスに対応しているかどうかを返します。これは ABI 1.18 で加わりました。
 
 `calx.toml` では、`LiveInstance` と `live_call` を含む `calcite.abi` モジュールの使用をパッケージに許可します。
 
