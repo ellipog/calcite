@@ -170496,6 +170496,7 @@ impl Network {
         var plugin: u32 = 0
         var slots: List<(u32, Tag?)>? = none
         var head = List<u8>()
+        head.reserve(28)
         if let p = self.block_plugin(ask.state) {
             if here and self.live_ready(p) {
                 plugin = p
@@ -170505,6 +170506,9 @@ impl Network {
                 put_u32_le(mut head, u32.wrap(ask.z))
                 put_u32_le(mut head, ask.state)
                 put_u32_le(mut head, u32.wrap(ask.side))
+                if let HolderUse.Push = ask.by {
+                    if not self.live_no_fits.contains(p) and self.holder_pushed_by_fit(d, ask.from, p, head) { return }
+                }
                 slots = self.holder_read(p, head)
             }
         }
@@ -170525,7 +170529,7 @@ impl Network {
             HolderUse.Drop(slot) => self.holder_dropped(d, ask.from, slot, plugin, head, slots),
             HolderUse.Craft(made, recipe, grid) => {
                 var left: Tag? = some(made.copy())
-                if let there = slots { left = self.holder_puts(plugin, head, there, made) }
+                if let there = slots { left = self.holder_puts(plugin, head, there, made, none) }
                 if let rest = left {
                     self.levels[d].crafter_drops(ask.from, rest.copy(), recipe, grid)
                     self.heard_now(d)
@@ -170595,14 +170599,17 @@ impl Network {
     }
 
     // Which slots `stack` may go into, all asked about at once, or none where the plugin answers
-    // only `holder_may`: it isn't asked again then till its instance starts anew.
-    fn holder_fits(mut self, plugin: u32, head: List<u8>, stack: Tag) -> List<u32>? {
+    // only `holder_may`: it isn't asked again then till its instance starts anew, where the block is
+    // `sure` to be a container of its.
+    fn holder_fits(mut self, plugin: u32, head: List<u8>, stack: Tag, sure: bool = true) -> List<u32>? {
         if self.live_no_fits.contains(plugin) { return none }
-        var input = head.copy()
+        var input = List<u8>()
+        input.reserve(head.len() + 8)
+        input.extend(head)
         if let items = self.items { put_stack(items, some(stack.copy()), mut input) }
         let answer = self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_CONTAINER_FITS), input) else return some([])
         if answer.is_empty() or answer[0] != 1 {
-            self.live_no_fits.insert(plugin)
+            if sure { self.live_no_fits.insert(plugin) }
             return none
         }
         var out = List<u32>()
@@ -170624,12 +170631,12 @@ impl Network {
     }
 
     // `HopperBlockEntity.addItem` of `stack` into those slots of the container: what's left.
-    fn holder_puts(mut self, plugin: u32, head: List<u8>, slots: List<(u32, Tag?)>, stack: Tag) -> Tag? {
+    fn holder_puts(mut self, plugin: u32, head: List<u8>, slots: List<(u32, Tag?)>, stack: Tag, known: List<u32>?) -> Tag? {
         var left: Tag? = some(stack.copy())
-        // The slots it may go into, asked for once there's room in one and again after each it went
-        // into, as the plugin's answer goes by what the container holds.
-        var asked = false
-        var open_to: List<u32>? = none
+        // The slots it may go into, `known` or asked for once there's room in one, and again after
+        // each it went into, as the plugin's answer goes by what the container holds.
+        var asked = known != none
+        var open_to = known.copy()
         for (slot, here) in slots {
             let given = left.copy() else break
             let had = count_of(given)
@@ -170646,6 +170653,44 @@ impl Network {
             asked = false
         }
         return left
+    }
+
+    // `holder_pushed` where the plugin says at once which slots a stack fits, which is asked first:
+    // the container is read only where there's one, so a hopper over a full one makes one call for
+    // each stack it holds that's unlike the last. A full container takes nothing either way. False
+    // where the plugin doesn't answer.
+    fn holder_pushed_by_fit(mut self, d: usize, from: BlockPos, plugin: u32, head: List<u8>) -> bool {
+        let mine = self.levels[d].reached_slots_at(from.x, from.y, from.z) else return true
+        var slots: List<(u32, Tag?)>? = none
+        var refused: Tag? = none
+        for (k, held) in mine.enumerate() {
+            let stack = held else continue
+            if let other = refused {
+                if same_held_components(other, stack) { continue }
+            }
+            let one = with_count(stack, 1) else continue
+            let open_to = self.holder_fits(plugin, head, one, slots != none) else {
+                // Not this plugin's way, or no container of its.
+                if slots != none { return true }
+                let there = self.holder_read(plugin, head) else return true
+                self.live_no_fits.insert(plugin)
+                self.holder_pushed(d, from, plugin, head, there)
+                return true
+            }
+            if not open_to.is_empty() {
+                if slots == none {
+                    slots = self.holder_read(plugin, head)
+                    if slots == none { return true }
+                }
+                if self.holder_puts(plugin, head, slots!, one, some(open_to)) == none {
+                    _ = self.levels[d].set_reached_slot_at(from.x, from.y, from.z, k, with_count(stack, count_of(stack) - 1))
+                    self.levels[d].hopper_moved(from)
+                    return true
+                }
+            }
+            refused = some(one)
+        }
+        return true
     }
 
     // `ejectItems` of the hopper at `from`: one of the first of its stacks that goes in, unless
@@ -170668,9 +170713,11 @@ impl Network {
         var refused: Tag? = none
         for (k, held) in mine.enumerate() {
             let stack = held else continue
+            if let other = refused {
+                if same_held_components(other, stack) { continue }
+            }
             let one = with_count(stack, 1) else continue
-            if refused == some(one.copy()) { continue }
-            if self.holder_puts(plugin, head, slots, one) != none {
+            if self.holder_puts(plugin, head, slots, one, none) != none {
                 refused = some(one)
                 continue
             }
@@ -170737,7 +170784,7 @@ impl Network {
         var left = with_count(stack, count_of(stack) - 1)
         if let there = slots {
             let one = with_count(stack, 1) else return
-            if self.holder_puts(plugin, head, there, one) != none { return }
+            if self.holder_puts(plugin, head, there, one, none) != none { return }
         } else {
             left = self.levels[d].dropper_drops(from, stack)
         }
