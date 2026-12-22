@@ -238,9 +238,9 @@ import server.i18n.{log_plugin_asset_conflict, log_plugin_resource_pack, plugin_
 import plugin.abi_v1.{CALL_KIND_LIVE, CtxToken, HostV1, Invocation, LIVE_CALL_ATTACK_BLOCK, LIVE_CALL_ATTACK_ENTITY, LIVE_CALL_BLOCK_FIT, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, LIVE_CALL_CHUNK_WATCH, LIVE_CALL_ITEM_USE, LIVE_CALL_ITEM_USE_ON, LIVE_CALL_LEVEL_TICK, LIVE_CALL_PROJECTILE_HIT, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_CALL_TICK_END, LIVE_CALL_USE_BLOCK, LIVE_CALL_USE_ENTITY, LIVE_SIGNAL_ANALOG, LIVE_SIGNAL_BEST, LIVE_SIGNAL_DIRECT_FROM, LIVE_SIGNAL_DIRECT_TO, LIVE_SIGNAL_FROM, LIVE_UPDATE_CLIENTS, LIVE_UPDATE_COMPARATORS, LIVE_UPDATE_INDIRECT, LIVE_UPDATE_NEIGHBORS, LIVE_UPDATE_NEIGHBORS_EXCEPT, LIVE_UPDATE_ONE, LIVE_UPDATE_SHAPES, LivePortalExit, REGISTRY_ITEM, SCOPE_LIVE, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_NOT_FOUND}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
-import world.callbacks.{BLOCK_DATA, BLOCK_FIT, HolderAsk, HolderUse}
+import world.callbacks.{BLOCK_DATA, BLOCK_FIT, HolderAsk, HolderUse, ITEM_DISPENSE, ITEM_DISPENSED}
 import world.menu.{count_of as held_count, same_held_components}
-import plugin.abi_v1.{BlockBreakCall, BlockEntityCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, ItemClickCall, ItemUseCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
+import plugin.abi_v1.{BlockBreakCall, BlockEntityCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, ItemClickCall, ItemDispenseCall, ItemUseCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import world.callbacks.{BLOCK_BEFORE_BREAK, BLOCK_BREAK, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_FALL_ON, BLOCK_NEIGHBOR, BLOCK_PICK, BLOCK_PLACE, BLOCK_PROJECTILE, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BLOCK_RANDOM_TICK, BLOCK_USE, BODY_CALLBACKS, BlockAsk, BodyAsk, DropAsk, ENTITY_COLLIDE, ENTITY_HURT, ENTITY_INTERACT, ENTITY_PHYSICS, ENTITY_TICK, EntityAsk, ITEM_FINISH, ITEM_RELEASE, ITEM_STACKED_ON, ITEM_STACKED_ON_ME, ITEM_USE_TICK}
 import world.level_queue.{MAX_GENERATION, PluginBlock, QueueEntry as LevelEntry}
 import server.suppressed.{Suppressed}
@@ -320,7 +320,7 @@ import world.display.{BLOCK_DISPLAY, DISPLAY_UPDATE_INTERVAL, INTERACTION, INTER
 import world.custom_entity.{CustomEntity, CustomFacts}
 import world.dispenser.{finish_tool, shot_of}
 import world.leash.{Held, LeashStep, center as box_middle, lead_stack, leash_area}
-import world.arrow.{ALLOWED, Arrow, ArrowAttack, ArrowHit, BlockStruck, CREATIVE_ONLY, DISALLOWED, trident_item}
+import world.arrow.{ALLOWED, Arrow, ArrowAttack, ArrowHit, BlockStruck, CREATIVE_ONLY, DISALLOWED, block_reacts_itself, trident_item}
 import math.joml.{Quatf, Vec3f}
 import world.cloud.{Dose, EffectCloud}
 import world.crystal.{EndCrystal}
@@ -35027,6 +35027,13 @@ impl Network {
             self.levels[d].queue.generation = outer
             return
         }
+        if ask.bit == ITEM_DISPENSED {
+            let outer = self.levels[d].queue.generation
+            self.levels[d].queue.generation = generation + 1
+            self.item_dispensed(d, ask, generation)
+            self.levels[d].queue.generation = outer
+            return
+        }
         let caller = self.callback_caller(REGISTRY_BLOCK, ask.state) else return
         if caller.2 & ask.bit == 0 { return }
         if ask.bit == BLOCK_DROPS {
@@ -35044,6 +35051,28 @@ impl Network {
         let shared = self.levels[d].shared_env() else return
         let block = shared.value.facts.block(ask.state)
         self.levels[d].schedule_block_tick(block, ask.x, ask.y, ask.z, i32.wrap(delay), 0)
+    }
+
+    // Has the dispenser of `ask` let go of the custom item it picked: as the item's plugin does, or
+    // else as its own behaviors do (CAL-2676).
+    fn item_dispensed(mut self, d: usize, ask: BlockAsk, generation: u32) {
+        if self.levels[d].read_block(ask.x, ask.y, ask.z) != some(ask.state) { return }
+        let slots = self.levels[d].reached_slots_at(ask.x, ask.y, ask.z) else return
+        let slot = usize(ask.other)
+        if slot >= slots.len() { return }
+        let stack = slots[slot].copy() else return
+        var used = false
+        if let caller = self.item_caller(some(stack.copy()), ITEM_DISPENSE) {
+            if self.items_ready() {
+                let side = if let shared = self.levels[d].shared_env() { shared.value.facts.state_facing(ask.state) } else { 0 }
+                var rest = ItemDispenseCall { world: self.plugin_world_handle(d), x: ask.x, y: ask.y, z: ask.z, side: u32.wrap(side), slot: ask.other }.encode()
+                if let items = self.items { put_stack(items, some(stack.copy()), mut rest) }
+                if let answer = self.call_back(d, caller, ITEM_DISPENSE, rest, ask.x >> 4, ask.z >> 4, generation) { used = answered_handled(answer) }
+            }
+        }
+        let lent = self.live_change(d)
+        self.levels[d].dispense_goes_on(ask.x, ask.y, ask.z, slot, used)
+        self.live_changed(d, lent)
     }
 
     // What the custom block of `ask`, broken in the step that ends by anything but a player's own
@@ -69373,6 +69402,10 @@ impl Network {
                 self.levels[d].queue.push(LevelEntry.Callback(BlockAsk { bit: BLOCK_PROJECTILE, x: x, y: y, z: z, state: s.state, other: u32.wrap(s.face), entity: mob_handle(id), by: by, at: s.at }))
             }
             self.live_projectile(d, id, by, s)
+            // Every hit comes here where a plugin handles them, and most blocks do nothing of one.
+            if not block_reacts_itself(f, s.state, s.burning, s.kind == "minecraft:trident") {
+                return all
+            }
         }
         if f.is_a(block, String("TargetBlock")) {
             var out = all
@@ -99174,6 +99207,10 @@ impl Network {
     // `sendToTrackingPlayersAndSelf`; a dead player's to no one, not even them, as they're out of
     // their level and have no tracker to send it through (D576). Whether it started.
     fn swing_hand(mut self, con: mut Connection, hand: i32, kind: i32, duration: i32, to_self: bool) -> bool {
+        // One of the plugin's that keeps its arm still, which counts as swung (CAL-2676).
+        if let (still, _) = self.item_restrains(held_in(con, hand)) {
+            if still { return true }
+        }
         if not start_swing(mut con.player, duration) {
             return false
         }
@@ -106976,6 +107013,9 @@ impl Network {
                 self.debug_select(mut con, stick, state)
             }
             return false
+        }
+        if let (_, breaks_nothing) = self.item_restrains(held) {
+            if breaks_nothing { return false }
         }
         var correct = false
         if let items = self.items {
@@ -169238,6 +169278,16 @@ impl Network {
         let id = dr.host.bindings.custom.value.resolve(REGISTRY_ITEM, stack_item(stack)) else return none
         let caller = dr.host.bindings.custom.value.caller(REGISTRY_ITEM, id) else return none
         return if caller.2 & bits == 0 { none } else { some(caller) }
+    }
+
+    // Whether the arm that holds the custom item of `stack` doesn't swing, and whether nothing
+    // breaks with it in hand; none for vanilla's.
+    fn item_restrains(self, stack: Tag?) -> (bool, bool)? {
+        let dr = self.driver.value else return none
+        if stack == none { return none }
+        let entry = dr.host.bindings.custom.value.named(REGISTRY_ITEM, stack_item(stack)) else return none
+        let PluginDef.Item(i) = entry.def else return none
+        return some((not i.swings, not i.breaks_blocks))
     }
 
     // How many ticks a use of the custom item of `stack` lasts where its definition says, its

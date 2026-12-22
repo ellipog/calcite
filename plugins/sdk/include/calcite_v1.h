@@ -376,6 +376,7 @@ extern "C" {
 #define CALCITE_V1_ITEM_CALLBACK_RELEASE 4u
 #define CALCITE_V1_ITEM_CALLBACK_STACKED_ON 8u
 #define CALCITE_V1_ITEM_CALLBACK_STACKED_ON_ME 16u
+#define CALCITE_V1_ITEM_CALLBACK_DISPENSE 32u
 #define CALCITE_V1_GOAL_SELECTOR_GOALS 0u
 #define CALCITE_V1_GOAL_SELECTOR_TARGETS 1u
 #define CALCITE_V1_GOAL_PHASE_CAN_USE 0u
@@ -978,6 +979,27 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemClickCall, slot) == 16, "CalciteV
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemClickCall, button) == 20, "CalciteV1ItemClickCall.button is at 20");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemClickCall, changeable) == 24, "CalciteV1ItemClickCall.changeable is at 24");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemClickCall, reserved) == 28, "CalciteV1ItemClickCall.reserved is at 28");
+
+/* A dispenser about to let go of a custom item, after the 4-byte callback bit. The whole stack in
+ * its slot comes after it.
+ */
+typedef struct CalciteV1ItemDispenseCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t side;
+    uint32_t slot;
+    uint32_t reserved;
+} CalciteV1ItemDispenseCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1ItemDispenseCall) == 32, "CalciteV1ItemDispenseCall is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemDispenseCall, world) == 0, "CalciteV1ItemDispenseCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemDispenseCall, x) == 8, "CalciteV1ItemDispenseCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemDispenseCall, y) == 12, "CalciteV1ItemDispenseCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemDispenseCall, z) == 16, "CalciteV1ItemDispenseCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemDispenseCall, side) == 20, "CalciteV1ItemDispenseCall.side is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemDispenseCall, slot) == 24, "CalciteV1ItemDispenseCall.slot is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemDispenseCall, reserved) == 28, "CalciteV1ItemDispenseCall.reserved is at 28");
 
 /* A custom block's `use` callback, after the 4-byte callback bit. */
 typedef struct CalciteV1BlockUseCall {
