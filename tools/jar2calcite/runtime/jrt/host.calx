@@ -1,5 +1,7 @@
 module jrt.host
 
+import jrt.waits.{HttpAsk, HttpResult, Journal}
+
 // Everything outside the machine, with plain Calx types. This one is a stand-in for tests: it keeps
 // files in memory and notes what the plugin did. `tools/jar2calcite/runtime/real/host.calx` has the
 // same functions on Calcite's plugin SDK.
@@ -7,6 +9,7 @@ module jrt.host
 pub enum FileError {
     Missing
     Denied(String)
+    /// Why, in the system's words, such as `Is a directory`.
     Failed(String)
 }
 
@@ -25,6 +28,13 @@ pub struct Host {
     pub folders: SortedMap<String, bool> = SortedMap()
     pub clock: i64 = 1700000000000
     pub random_state: u64 = 1
+    pub folder: String = "/server"
+    pub journal: Journal = Journal()
+    file_changes: usize = 0
+    /// What the web answers, by URL. A test puts it there, before or after the plugin asks.
+    pub web: SortedMap<String, HttpResult> = SortedMap()
+    /// Every request the plugin has made.
+    pub asked: List<HttpAsk> = []
 }
 
 impl Host {
@@ -34,7 +44,16 @@ impl Host {
 
     /// Writes to the server's log. `level` is `INFO`, `WARN` or `ERROR`.
     pub fn log(mut self, level: str, text: String) {
-        self.done.push("log {level} {text}")
+        let line = "log {level} {text}"
+        if not self.journal.again(line) {
+            self.done.push(line)
+        }
+    }
+
+    /// How many changes the plugin has made outside that would happen twice if a task that waits
+    /// started again. One that asks `journal.again` first isn't counted.
+    pub fn changes(self) -> usize {
+        return self.done.len() + self.file_changes - self.journal.count
     }
 
     pub fn now_millis(self) -> i64 {
@@ -46,6 +65,11 @@ impl Host {
         return self.random_state ^ (self.random_state >> 29)
     }
 
+    /// The server's folder as an absolute path, which is Java's `user.dir`.
+    pub fn server_folder(self) -> String {
+        return self.folder.copy()
+    }
+
     pub fn read_file(self, path: String) -> List<u8> ! FileError {
         let bytes = self.files.find(path) else fail FileError.Missing
         return bytes.copy()
@@ -53,10 +77,9 @@ impl Host {
 
     pub fn write_file(mut self, path: String, bytes: List<u8>, append: bool) ! FileError {
         if self.folders.contains(path) {
-            fail FileError.Failed("{path} (Is a directory)")
+            fail FileError.Failed("Is a directory")
         }
-        let folder = path[..path.find_last("/") ?? 0].copy()
-        if not folder.is_empty() and not self.folders.contains(folder) {
+        if not self.is_folder(parent_of(path)) {
             fail FileError.Missing
         }
         var all: List<u8> = []
@@ -67,10 +90,16 @@ impl Host {
         }
         all.extend(bytes)
         self.files.insert(path.copy(), all)
+        self.file_changes += 1
+    }
+
+    // The server's own folder is always there.
+    fn is_folder(self, path: String) -> bool {
+        return path.is_empty() or self.folders.contains(path)
     }
 
     pub fn file_info(self, path: String) -> FileInfo? {
-        if self.folders.contains(path) {
+        if self.is_folder(path) {
             return some(FileInfo { is_folder: true, size: 0, modified: self.clock })
         }
         let bytes = self.files.find(path) else return none
@@ -79,10 +108,10 @@ impl Host {
 
     /// The names in a folder, sorted, or `none` if it isn't one.
     pub fn list_folder(self, path: String) -> List<String>? {
-        if not self.folders.contains(path) {
+        if not self.is_folder(path) {
             return none
         }
-        let inside = "{path}/"
+        let inside = if path.is_empty() { String() } else { "{path}/" }
         var names: List<String> = []
         for (p, _) in self.files {
             if p.starts_with(inside) and not p[inside.len()..].contains("/") {
@@ -100,11 +129,11 @@ impl Host {
 
     /// Makes one folder. False if it's there already or its parent isn't.
     pub fn make_folder(mut self, path: String) -> bool {
-        let parent = path[..path.find_last("/") ?? 0].copy()
-        if self.folders.contains(path) or self.files.contains(path) or (not parent.is_empty() and not self.folders.contains(parent)) {
+        if self.is_folder(path) or self.files.contains(path) or not self.is_folder(parent_of(path)) {
             return false
         }
         self.folders.insert(path.copy(), true)
+        self.file_changes += 1
         return true
     }
 
@@ -112,6 +141,7 @@ impl Host {
     pub fn delete_file(mut self, path: String) -> bool {
         if self.files.contains(path) {
             _ = self.files.remove(path)
+            self.file_changes += 1
             return true
         }
         let inside = self.list_folder(path) else return false
@@ -119,12 +149,56 @@ impl Host {
             return false
         }
         _ = self.folders.remove(path)
+        self.file_changes += 1
         return true
     }
 
+    /// Moves a file, over one that's there, or a folder with what's in it.
     pub fn rename_file(mut self, from: String, to: String) -> bool {
-        let bytes = self.files.remove(from) else return false
-        self.files.insert(to.copy(), bytes)
+        if from == to {
+            return self.files.contains(from) or self.folders.contains(from)
+        }
+        if self.is_folder(to) or not self.is_folder(parent_of(to)) {
+            return false
+        }
+        if let bytes = self.files.remove(from) {
+            self.files.insert(to.copy(), bytes)
+            self.file_changes += 1
+            return true
+        }
+        let inside = "{from}/"
+        if not self.folders.contains(from) or self.files.contains(to) or to.starts_with(inside) {
+            return false
+        }
+        var files: SortedMap<String, List<u8>> = SortedMap()
+        for (p, bytes) in self.files {
+            files.insert(if p.starts_with(inside) { "{to}/{p[inside.len()..]}" } else { p.copy() }, bytes.copy())
+        }
+        var folders: SortedMap<String, bool> = SortedMap()
+        for (p, _) in self.folders {
+            folders.insert(if p == from { to.copy() } else if p.starts_with(inside) { "{to}/{p[inside.len()..]}" } else { p.copy() }, true)
+        }
+        self.files = files
+        self.folders = folders
+        self.file_changes += 1
         return true
     }
+
+    /// Starts a request and gives its number. The answer comes in a later tick.
+    pub fn http_start(mut self, ask: HttpAsk) -> i64 {
+        self.asked.push(ask.copy())
+        return i64.wrap(self.asked.len()) - 1
+    }
+
+    /// What came of a request. Once it isn't `Waiting`, nothing asks for it again.
+    pub fn http_result(self, id: i64) -> HttpResult {
+        if let result = self.web.find(self.asked[usize.wrap(id)].url) {
+            return result.copy()
+        }
+        return HttpResult.Waiting
+    }
+}
+
+fn parent_of(path: String) -> String {
+    return path[..path.find_last("/") ?? 0].copy()
 }
