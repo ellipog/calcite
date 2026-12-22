@@ -1030,8 +1030,8 @@ What an entity did to a custom block, after the 4-byte callback bit. 80 bytes, a
 | `y` | `i32` | 12 | Y. |
 | `z` | `i32` | 16 | Z. |
 | `state` | `u32` | 20 | The block's runtime block-state ID. |
-| `entity` | `u64` | 24 | The entity's handle. |
-| `by` | `u64` | 32 | The player behind it, or 0. |
+| `entity` | `u64` | 24 | The entity's handle, a player's entity too. |
+| `by` | `u64` | 32 | The handle of the player the entity is, or who's behind it, or 0. |
 | `side` | `u32` | 40 | The side it met: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
 | `reserved` | `u32` | 44 | Zero. |
 | `amount` | `f64` | 48 | How much of it, as the callback says. |
