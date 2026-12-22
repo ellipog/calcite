@@ -10189,8 +10189,8 @@ pub struct Network {
     // (CAL-2839).
     loading_for_plugin: bool = false
     late_loads: List<(usize, ChunkPos, bool)> = []
-    // What plugins play and show players they've just moved, for when they've arrived.
-    late_fx: List<(u64, u64, AbiVec3, PacketFx)> = []
+    // What plugins play, show and tell players they've just moved, for when they've arrived.
+    late_shows: List<(usize, PlayerChange)> = []
     // Each world's own UUID, by its ID, once a plugin could ask (CAL-2839).
     world_uuids: Map<String, Uuid> = Map<String, Uuid>()
     deferred_effect_writes: DeferredEffectWrites = DeferredEffectWrites()
@@ -19834,7 +19834,7 @@ impl WholeTick for Network {
         self.console_inputs()
         self.travel()
         self.plugin_handoffs()
-        self.send_late_fx()
+        self.show_late()
         self.apply_world_requests()
         self.tick_player_list()
         self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
@@ -37181,6 +37181,10 @@ impl Network {
                 sends.push((owner, change.copy()))
                 continue
             }
+            if self.waits_for_move(owner, change) {
+                self.late_shows.push((owner, change.copy()))
+                continue
+            }
             // Later callbacks already saw these accepted changes before any disabling fault.
             let projected = match change {
                 PlayerChange.Teleport(_, _) => true,
@@ -40885,10 +40889,6 @@ impl Network {
         let slot = if let raw = target {
             let i = self.plugin_slot(raw) else return
             if not self.playing(i) { return }
-            if self.moving_to(raw, world) {
-                self.late_fx.push((raw, world, at, effect.copy()))
-                return
-            }
             if self.connections[i]!.value!.player.dim != dim { return }
             some(i)
         } else { none }
@@ -40920,21 +40920,33 @@ impl Network {
         }
     }
 
-    // Whether a plugin has sent the player `raw` to `world`, where they'll be once the tick's moves
-    // are made.
-    fn moving_to(self, raw: u64, world: u64) -> bool {
-        if self.entity_player_handoffs.any(|h| h.0 == raw and h.2.world == world) { return true }
+    // Whether `change`, plugin `owner`'s, shows something to a player a plugin has just moved, who
+    // gets there once the tick's moves are made. A sound or particles wait for that, as they're
+    // for where the player will be. So do the messages and titles of a plugin written for a server
+    // that moves a player at once, whose player sees the move before what's said of it (CAL-2839).
+    fn waits_for_move(self, owner: usize, change: PlayerChange) -> bool {
         let driver = self.driver.value else return false
-        return driver.handoffs.any(|h| h.1 == raw and h.2.world == world)
+        if driver.handoffs.is_empty() and self.entity_player_handoffs.is_empty() { return false }
+        let (player, said) = match change {
+            PlayerChange.Fx(some(raw), _, _, _) => (raw, false),
+            PlayerChange.Send(raw, _, _) => (raw, true),
+            PlayerChange.Title(raw, _, _, _, _, _) => (raw, true),
+            PlayerChange.ClearTitle(raw, _) => (raw, true),
+            _ => return false,
+        }
+        if said and (owner >= driver.host.plugins.len() or not driver.host.plugins[owner].whole()) { return false }
+        return driver.handoffs.any(|h| h.1 == player) or self.entity_player_handoffs.any(|h| h.0 == player)
     }
 
-    // The sounds and particles plugins had for players they had just moved, now that those are there
-    // (CAL-2839). One who was to go to another world, and didn't, doesn't get them.
-    fn send_late_fx(mut self) {
-        if self.late_fx.is_empty() { return }
-        let late = self.late_fx.copy()
-        self.late_fx.clear()
-        for (raw, world, at, effect) in late { self.plugin_fx(some(raw), world, at, effect) }
+    // What waited for the tick's moves, now that they're made. One who was to go to another world,
+    // and didn't, doesn't hear or see what was meant for there.
+    fn show_late(mut self) {
+        if self.late_shows.is_empty() { return }
+        let late = self.late_shows.copy()
+        self.late_shows.clear()
+        for (owner, change) in late {
+            if self.plugin_enabled(owner) { self.player_change(owner, change) }
+        }
     }
 
     fn effective_level(self, c: Connection, id: Uuid) -> i32 {
