@@ -11,11 +11,17 @@
 ///
 /// A zombie whose spear meets a husk whose thorns hurt it takes the husk up as its goals next start,
 /// in the same tick where they do then, also where its level splits its tick.
+///
+/// A falling warden hears each event from where it is as the event comes: before its turn, after it,
+/// or once the tick is done.
 module test.cal_2684
 
 import std.crypto.{RsaKey}
+import test.cal_1580.{tagged}
 import test.support.hostile.{Rig, Vanilla, answer, answer_fast, load_vanilla_data, one_player, stopped}
+import world.event_source.{EventSource}
 import world.goals.{Goal}
+import world.living.{Shown}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -81,14 +87,29 @@ fn kinds(who: String) -> List<(str, String, i32)> {
 // A few kinds alone, for what they seldom do in a crowd: evokers that count their vexes before they
 // summon more, evokers with no target who turn blue sheep red, iron golems who stroll to villagers
 // who slept and see no golem yet, 38 blocks off, and foxes with monsters by them that alert them but
-// nobody they look for each tick, as the wolves they avoid.
+// nobody they look for each tick, as the wolves they avoid. Those of "sky" are `sky`'s.
 fn few(scene: str) -> List<(str, String, i32)> {
     return match scene {
+        "sky" => [],
         "vexes" => [("evoker", String("PersistenceRequired:1b"), 8), ("vex", String("PersistenceRequired:1b"), 12)],
         "sheep" => [("evoker", String("PersistenceRequired:1b"), 8), ("sheep", String("Color:11b"), 12)],
         "village" => [("iron_golem", String(""), 12), ("villager", String("Brain:\{memories:\{\"minecraft:last_slept\":\{value:1L\}\}\}"), 12)],
         "foxes" => [("fox", String(""), 12), ("zombie", String("PersistenceRequired:1b,NoAI:1b"), 12)],
         _ => panic("no scene {scene}"),
+    }
+}
+
+// Iron golems up in the air by two villagers who hate Alice, on a block among them. They take her up
+// but find no way to her, so they ask to stroll to a villager as their village's defence goes on,
+// which looks for villagers only until it starts.
+fn sky(rig: mut Rig, who: String) {
+    rig.console(String("setblock 0 99 0 minecraft:stone"))
+    rig.console(String("tp Alice 0 100 0"))
+    for k in 0..14 {
+        rig.console_fast("summon minecraft:iron_golem {k % 2 * 12 - 6} 100 {k / 2 * 3 - 9} \{NoGravity:1b\}")
+    }
+    for z in [-3, 3] {
+        rig.console_fast("summon minecraft:villager 0 100 {z} \{NoGravity:1b,NoAI:1b,Gossips:[\{Target:{who},Type:\"major_negative\",Value:100\}],Brain:\{memories:\{\"minecraft:last_slept\":\{value:1L\}\}\}\}")
     }
 }
 
@@ -132,6 +153,9 @@ fn traced(v: Vanilla, early: bool, scene: str) -> (List<String>, i32) {
             }
             n += 1
         }
+    }
+    if scene == "sky" {
+        sky(mut rig, who)
     }
     rig.server.trace_entities()
     rig.server.trace_mob_controls()
@@ -307,6 +331,59 @@ fn thorns_answered(v: Vanilla, early: bool, split: bool) {
     println("ok thorns: taken up in the same tick {answers[0]} times, in the next {answers[1]} (early {early}, split {split})")
 }
 
+// The number at `path` of the warden's data.
+fn of_warden(rig: mut Rig, path: str) -> f64 {
+    let said = answer_fast(mut rig, "data get entity @e[type=minecraft:warden,limit=1] {path}")
+    let words = said.trim().split(" ")
+    return f64.parse(words[words.len() - 1].replace("d", "").replace("f", "")) ?? panic("the warden's {path} is {said}")
+}
+
+// How far off a falling warden hears a cow's hurt: in the turn of a cow that ticks before it, in that
+// of one that ticks after it, and by a command between two ticks. Where `slow`, no mob ticks on
+// the quick way.
+fn falling_warden_hears(v: Vanilla, slow: bool) {
+    let (made, _) = one_player(v, RsaKey.generate(1024), "cal2684-falling-{slow}", String("Alice"))
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_drops false"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("tp Alice 0 -60 8"))
+    rig.console(String("gamemode creative Alice"))
+    if slow {
+        rig.server.trace_entities()
+    }
+    let turns: List<str> = ["before", "after", "between"]
+    for turn in turns {
+        rig.console(String("kill @e[type=!minecraft:player]"))
+        rig.tick_n(30)
+        if turn != "after" {
+            rig.console_fast(String("summon minecraft:cow 6 50 0 \{NoAI:1b,NoGravity:1b,Tags:[\"cow\"]\}"))
+        }
+        rig.console_fast(String("summon minecraft:warden 0 60 0 \{Brain:\{memories:\{\"minecraft:dig_cooldown\":\{value:\{\},ttl:1200L\}\}\}\}"))
+        if turn == "after" {
+            rig.console_fast(String("summon minecraft:cow 6 50 0 \{NoAI:1b,NoGravity:1b,Tags:[\"cow\"]\}"))
+        }
+        rig.tick_n(10)
+        let from = of_warden(mut rig, "Pos[1]")
+        if turn == "between" {
+            rig.console_fast(String("damage @e[tag=cow,limit=1] 1 minecraft:generic"))
+        } else {
+            let cow = tagged(rig, "cow")
+            let by = EventSource { id: cow.id, uuid: some(cow.uuid), living: true }
+            rig.server.stage_mob_callback(0, cow.id, Shown.GameEvent((String("minecraft:entity_damage"), (6.0, 50.0, 0.0), none, by, false)))
+            rig.tick()
+        }
+        let to = of_warden(mut rig, "Pos[1]")
+        check(turn == "between" or from - to > 0.3, "the warden fell only from {from} to {to}")
+        let up = (if turn == "before" { from } else { to }) + 2.465 - 50.0
+        let far = (36.0 + up * up).sqrt()
+        let heard = of_warden(mut rig, "listener.selector.event.distance")
+        check((heard - far).abs() < 0.01, "slow {slow}, {turn} its turn: the warden heard the cow {heard} blocks off, not {far}")
+    }
+    stopped(mut rig)
+    println("ok warden: it hears each event from where it is then (slow {slow})")
+}
+
 pub fn main() {
     let v = load_vanilla_data()
     golems_walk_on(v, true)
@@ -314,7 +391,9 @@ pub fn main() {
     thorns_answered(v, true, false)
     thorns_answered(v, false, false)
     thorns_answered(v, false, true)
-    let scenes: List<str> = ["crowd", "vexes", "sheep", "village", "foxes", "split"]
+    falling_warden_hears(v, false)
+    falling_warden_hears(v, true)
+    let scenes: List<str> = ["crowd", "vexes", "sheep", "village", "sky", "foxes", "split"]
     for scene in scenes {
         let (early, wanted) = traced(v, true, scene)
         let (late, found) = traced(v, false, scene)
