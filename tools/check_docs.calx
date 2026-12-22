@@ -37,7 +37,10 @@ module tools.check_docs
 // that they change together.
 //
 // It reads every Markdown file that isn't ignored. docs/decisions.md is only read for its rows,
-// since a row is never edited, so an old one may name what's gone.
+// since a row is never edited, so an old one may name what's gone. A decision with a file of its own
+// in docs/decisions/ isn't edited either: its form is checked, and its links only in the pull
+// request that adds it. A new decision can't be a row, since pull requests that each add one put one
+// another in conflict (CAL-2843).
 
 import std.cli.{cli}
 import std.env.{variable}
@@ -51,6 +54,11 @@ import std.url
 import tools.repo.{die, root}
 
 const DECISIONS: str = "docs/decisions.md"
+/// Where a decision has a file of its own, and what says how to write one.
+const DECISION_FILES: str = "docs/decisions/"
+const DECISION_FORM: str = "docs/decisions/README.md"
+/// The last number that may be a row of DECISIONS. Later ones have a file each.
+const LAST_ROW: usize = 2559
 
 /// A problem on a page: where it is, and what to change.
 pub struct Problem {
@@ -62,6 +70,8 @@ pub struct Problem {
     weight: Weight = Weight.Fails
     /// What makes it the same problem as one at the base, where that's less than its text.
     same: String = ""
+    /// Whether it counts only in the change that adds the page, as on one that's never edited.
+    once: bool = false
 }
 
 /// What a problem does to a pull request.
@@ -273,6 +283,8 @@ pub struct Patterns {
     cited: Regex
     decision: Regex
     row: Regex
+    decision_name: Regex
+    decision_date: Regex
     symbol: Regex
     call: Regex
     setting: Regex
@@ -298,6 +310,8 @@ pub fn patterns() -> Patterns {
         cited: regex(#"\[([^\]]*)\]\([^)]*decisions\.md[^)]*\)"#),
         decision: regex(#"\bD(\d{1,4})\b"#),
         row: regex(#"^\|\s*(D\d+)\s*\|"#),
+        decision_name: regex(#"^D[1-9]\d{0,3}$"#),
+        decision_date: regex(#"^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$"#),
         symbol: regex(#"^(?:[A-Za-z][\w.]*\.)?([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?:\(\))?$"#),
         call: regex(#"^(?:[A-Za-z][\w.]*\.)?([a-z][a-z0-9_]{3,})\([^)]*\)$"#),
         setting: regex(#"^([a-z][a-z0-9]*(?:[.-][a-z0-9]+)*)=[^=]*$"#),
@@ -759,7 +773,66 @@ fn check_marks(p: Page, re: mut Patterns, out: mut List<Problem>) {
     }
 }
 
-fn check_decisions(p: Page, rows: Set<String>, re: mut Patterns, out: mut List<Problem>) {
+/// Whether the file is a decision, which is never edited.
+fn is_decision(file: String) -> bool {
+    return file.starts_with(DECISION_FILES) and file != DECISION_FORM
+}
+
+/// The numbers of the decisions that are rows of DECISIONS, each there once and in no file too.
+pub fn check_rows(lines: List<Line>, tree: Tree, re: mut Patterns, out: mut List<Problem>) -> Set<String> {
+    var rows = Set<String>()
+    var n: usize = 0
+    for l in lines {
+        n += 1
+        let caps = re.row.captures(l.text.copy()) else continue
+        let id = caps.get(1) ?? String()
+        let file = "{DECISION_FILES}{id}.md"
+        if (usize.parse(id[1..]) ?? 0) > LAST_ROW {
+            out.push(Problem { file: DECISIONS, line: n, text: "has a row for {id}, and from D{LAST_ROW + 1} on each decision has a file of its own, so that pull requests don't conflict here. Move it to {file}, as {DECISION_FORM} says" })
+        } else if tree.files.contains(file.copy()) {
+            out.push(Problem { file: DECISIONS, line: n, text: "has a row for {id}, and so has {file}. Give the new one of the two another number" })
+        } else if rows.contains(id.copy()) {
+            out.push(Problem { file: DECISIONS, line: n, text: "has a second row for {id}. Give the new one of the two another number" })
+        }
+        rows.insert(id)
+    }
+    return rows
+}
+
+/// Checks that a decision's file has its number and what was decided as its heading, then the date,
+/// what it applies from, and the text.
+pub fn check_decision(file: String, lines: List<Line>, re: mut Patterns, out: mut List<Problem>) {
+    let id = file.trim_prefix(DECISION_FILES).trim_suffix(".md")
+    if re.decision_name.captures(id.copy()) == none {
+        out.push(Problem { file: file.copy(), line: 1, text: "isn't named for a decision's number, as D{LAST_ROW + 1}.md is. Rename it, or move it out of {DECISION_FILES}" })
+        return
+    }
+    if lines.is_empty() or not lines[0].text.starts_with("# {id}: ") {
+        out.push(Problem { file: file.copy(), line: 1, text: "doesn't start with its number and what was decided, as in `# {id}: What was decided`" })
+    }
+    var date = false
+    var applies = false
+    var said = false
+    for l in lines {
+        let t = l.text.trim()
+        if t.starts_with("# {id}: ") {
+            continue
+        } else if t.starts_with("- **Date:**") {
+            date = date or re.decision_date.captures(t.trim_prefix("- **Date:**").trim()) != none
+        } else if t.starts_with("- **Applies from:**") {
+            applies = applies or not t.trim_prefix("- **Applies from:**").trim().is_empty()
+        } else if not t.is_empty() {
+            said = true
+        }
+    }
+    for (there, what) in [(date, "the line `- **Date:** YYYY-MM-DD`"), (applies, "a line such as `- **Applies from:** Phase 7`"), (said, "text that says what was decided and why")] {
+        if not there {
+            out.push(Problem { file: file.copy(), line: 1, text: "doesn't have {what}. {DECISION_FORM} shows the form" })
+        }
+    }
+}
+
+fn check_decisions(p: Page, rows: Set<String>, tree: Tree, re: mut Patterns, out: mut List<Problem>) {
     var n: usize = 0
     for l in p.lines {
         n += 1
@@ -769,9 +842,12 @@ fn check_decisions(p: Page, rows: Set<String>, re: mut Patterns, out: mut List<P
         for caps in re.cited.captures_all(l.text.copy()) {
             for d in re.decision.captures_all(caps.get(1) ?? String()) {
                 let id = "D{d.get(1) ?? String()}"
-                if not rows.contains(id.copy()) {
-                    out.push(Problem { file: p.file.copy(), line: n, text: "cites {id}, and {DECISIONS} has no such row. Cite one it has, or add the row" })
+                if rows.contains(id.copy()) {
+                    continue
                 }
+                let file = "{DECISION_FILES}{id}.md"
+                let text = if tree.files.contains(file.copy()) { "links to {DECISIONS} for {id}, which has a file of its own. Link to {file}" } else { "cites {id}, which is neither a row of {DECISIONS} nor a file in {DECISION_FILES}. Cite a decision that's there, or add it" }
+                out.push(Problem { file: p.file.copy(), line: n, text: text })
             }
         }
     }
@@ -914,7 +990,7 @@ pub fn check_orphans(files: List<String>, links: Set<String>, out: mut List<Prob
             if not links.contains("rig/differences/README.md>{f}") {
                 out.push(Problem { file: f.copy(), line: 1, text: "isn't in the list in rig/differences/README.md. Add it there" })
             }
-        } else if f.starts_with("docs/") and not f.starts_with("docs/i18n/") and not links.contains(">{f}") {
+        } else if f.starts_with("docs/") and not f.starts_with("docs/i18n/") and not is_decision(f.copy()) and not links.contains(">{f}") {
             out.push(Problem { file: f.copy(), line: 1, text: "isn't linked from any other page. Link to it where a reader would look for it", weight: Weight.Look })
         }
     }
@@ -959,7 +1035,7 @@ fn names_addresses(p: String) -> bool {
         return false
     }
     if p.ends_with(".md") {
-        return p != DECISIONS
+        return p != DECISIONS and not is_decision(p)
     }
     if p.starts_with("site/src/") {
         return p.ends_with(".ts") or p.ends_with(".tsx")
@@ -2377,11 +2453,15 @@ fn lines_since(repo: String, base: String, file: String, renamed: List<(String, 
 }
 
 /// Of the problems a change brought, the ones that count. What a page names counts on a line the
-/// change left as it was, and one in Calcite's own style if the source defined it before.
+/// change left as it was, and one in Calcite's own style if the source defined it before. What's
+/// wrong on a page that's never edited counts if the change adds the page.
 fn counted(repo: String, base: String, fresh: List<Problem>, renamed: List<(String, String)>, defined: Set<String>) -> List<Problem> {
     var kept: List<Problem> = []
     var written = Map<String, Set<usize>>()
     for p in fresh {
+        if p.once and not lines_from(repo.copy(), ["ls-tree", "--name-only", base.copy(), "--", p.file.copy()]).is_empty() {
+            continue
+        }
         if p.names.is_empty() {
             kept.push(p.copy())
             continue
@@ -2448,6 +2528,7 @@ pub fn check_repo(repo: String) -> List<Problem> {
     var files: List<String> = []
     var all = Map<String, Set<String>>()
     var rows = Set<String>()
+    var decided: List<Page> = []
     var out: List<Problem> = []
     for f in paths {
         if not f.ends_with(".md") {
@@ -2460,11 +2541,12 @@ pub fn check_repo(repo: String) -> List<Problem> {
         all.insert(f.copy(), anchors(lines.copy(), mut re))
         files.push(f.copy())
         if f == DECISIONS {
-            for l in lines {
-                if let caps = re.row.captures(l.text.copy()) {
-                    rows.insert(caps.get(1) ?? String())
-                }
-            }
+            rows = check_rows(lines, tree, mut re, mut out)
+            continue
+        }
+        if is_decision(f.copy()) {
+            check_decision(f.copy(), lines.copy(), mut re, mut out)
+            decided.push(Page { file: f.copy(), lines: lines })
             continue
         }
         // Another project's page may link to what was left behind there.
@@ -2480,7 +2562,17 @@ pub fn check_repo(repo: String) -> List<Problem> {
         check_marks(p, mut re, mut out)
         missing_paths(p, tree, mut re, mut missing)
         check_commands(repo.copy(), p, tree, mut sources, mut re, mut out)
-        check_decisions(p, rows, mut re, mut out)
+        check_decisions(p, rows, tree, mut re, mut out)
+    }
+    var theirs = Set<String>()
+    var broken: List<Problem> = []
+    for p in decided {
+        check_links(p, tree, all, mut theirs, mut re, mut broken)
+    }
+    for p in broken {
+        var b = p.copy()
+        b.once = true
+        out.push(b)
     }
     let ignored = ignored_among(repo.copy(), missing)
     for (file, line, named) in missing {
@@ -2600,7 +2692,7 @@ fn listed_in(title: str, problems: List<Problem>) -> String {
 pub fn main() {
     let args = Args.parse()
     let now = check_repo(root())
-    var problems = now.copy()
+    var problems = now.filter(|p| not p.once)
     var old: List<Problem> = []
     if let since = args.base {
         if not now.is_empty() {
@@ -2609,7 +2701,7 @@ pub fn main() {
             let (before, defined) = problems_at(root(), base.copy(), renamed, now)
             let (fresh, still) = split_new(now, before)
             problems = counted(root(), base, fresh, renamed, defined)
-            old = still
+            old = still.filter(|p| not p.once)
         }
     }
     var wrong: List<Problem> = []
@@ -2750,6 +2842,7 @@ fn fails_after(change: fn(String)) -> String {
     put(dir.copy(), "tools/run.calx", "module tools.run\n")
     put(dir.copy(), "README.md", "# A\n\nSee [the page](docs/a.md).\n")
     put(dir.copy(), "docs/a.md", "# B\n\n`grow_tree` grows one, not through `blocks_motion`.\n\nIt's in `src/a.calx`, and `tools/run.calx` runs it.\n")
+    put(dir.copy(), "docs/decisions/D2560.md", "# D2560: One line\n\n- **Date:** 2026-12-22\n- **Applies from:** Phase 7\n\nSee [the page](../a.md) and `grow_tree`.\n")
     in_repo(dir.copy(), ["add", "-A"])
     in_repo(dir.copy(), ["commit", "-q", "-m", "one"])
     let base = git(dir.copy(), ["rev-parse", "HEAD"]).trim()
@@ -2875,6 +2968,62 @@ fn names_are_words_of_the_source() {
     wanted.insert(String("keep_player"))
     strike(String("fn keep_players(self) \{\}"), mut wanted)
     assert(not wanted.contains("keep_players") and wanted.contains("keep_player"), "only whole words count")
+}
+
+// What's wrong with rows and a file of decisions, in a repository with docs/decisions/D7.md.
+fn wrong_in(rows: String, file: str, text: str) -> String {
+    var re = patterns()
+    var out: List<Problem> = []
+    _ = check_rows(lines_of(rows), Tree.new(["docs/decisions/D7.md"]), mut re, mut out)
+    check_decision(String(file), lines_of(String(text)), mut re, mut out)
+    return shown(out)
+}
+
+const DECIDED: str = "# D2560: One line\n\n- **Date:** 2026-12-22\n- **Applies from:** Phase 7\n\nWhat and why.\n"
+
+@test
+fn a_new_decision_has_a_file_of_its_own() {
+    let head = "| # | Date |\n| --- | --- |\n"
+    let fits = wrong_in("{head}| D5 | x |\n| D2559 | x |\n| D6 | x |\n", "docs/decisions/D2560.md", DECIDED)
+    assert(fits.is_empty(), "rows in any order up to the last, and a file: {fits}")
+    let late = wrong_in("{head}| D2560 | x |\n", "docs/decisions/D2560.md", DECIDED)
+    assert(late.starts_with("docs/decisions.md:3: has a row for D2560, and from D2560 on") and late.contains("Move it to docs/decisions/D2560.md"), "a row for a later one: {late}")
+    let twice = wrong_in("{head}| D7 | x |\n| D8 | x |\n| D8 | y |\n", "docs/decisions/D2560.md", DECIDED)
+    assert(twice.contains("md:3: has a row for D7, and so has docs/decisions/D7.md") and twice.contains("md:5: has a second row for D8"), "numbers used twice: {twice}")
+}
+
+@test
+fn a_decisions_file_has_every_field() {
+    for name in ["docs/decisions/notes.md", "docs/decisions/D02560.md", "docs/decisions/2026/D2560.md"] {
+        let named = wrong_in(String(), name, DECIDED)
+        assert(named.contains("isn't named for a decision's number") and not named.contains(" | "), "{name}: {named}")
+    }
+    let other = wrong_in(String(), "docs/decisions/D2561.md", DECIDED)
+    assert(other.contains("doesn't start with its number") and other.contains("`# D2561: What was decided`"), "another number in the heading: {other}")
+    let bare = wrong_in(String(), "docs/decisions/D2560.md", "# D2560: One line\n\n- **Date:** 22 December\n- **Applies from:**\n")
+    assert(bare.contains("- **Date:** YYYY-MM-DD") and bare.contains("- **Applies from:** Phase 7") and bare.contains("text that says"), "nothing filled in: {bare}")
+}
+
+@test
+fn a_page_links_to_a_decision_where_it_is() {
+    var re = patterns()
+    var rows = Set<String>()
+    rows.insert(String("D5"))
+    var out: List<Problem> = []
+    let page = "[D5](decisions.md), [D7](decisions.md) and [D9](decisions.md), [D7](decisions/D7.md)\n"
+    check_decisions(Page { file: "docs/a.md", lines: lines_of(String(page)) }, rows, Tree.new(["docs/decisions/D7.md"]), mut re, mut out)
+    assert(out.len() == 2 and out[0].text.ends_with("Link to docs/decisions/D7.md") and out[1].text.starts_with("cites D9, which is neither"), "got {shown(out)}")
+}
+
+@test
+fn a_decisions_links_count_when_its_added() {
+    let added = fails_after(|d| put(d, "docs/decisions/D2561.md", "# D2561: Two\n\n- **Date:** 2026-12-22\n- **Applies from:** Phase 7\n\nSee [it](../b.md).\n"))
+    assert(added.starts_with("docs/decisions/D2561.md:6: links to `../b.md`") and not added.contains(" | "), "a new one: {added}")
+    let moved = fails_after(|d| {
+        rename(path.join(d.copy(), "docs/a.md"), path.join(d.copy(), "docs/c.md"))!
+        put(d, "README.md", "# A\n\nSee [the page](docs/c.md).\n")
+    })
+    assert(moved.is_empty(), "an old one, when what it links to moves: {moved}")
 }
 
 @test

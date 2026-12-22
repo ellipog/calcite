@@ -1,6 +1,6 @@
 # Decision log
 
-The source of truth for settled questions, alongside `CALX_SPEC.md`. Add new decisions at the bottom with the next number. Never edit an old entry; supersede it with a new one that names it.
+The source of truth for settled questions, alongside `CALX_SPEC.md`. From D2560 on, each decision has a file of its own in [`decisions/`](decisions/README.md). Don't add rows here: pull requests that each add one put one another in conflict. Never edit an old entry; supersede it with a new one that names it.
 
 | # | Date | Decision | Choice | Applies from |
 | --- | --- | --- | --- | --- |
