@@ -2752,4 +2752,12 @@ int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t
     return t->live_text_resolve(t->host, ctx, world, text_ptr, text_len, x, y, z, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* at_ptr, size_t at_len, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 339u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_entity_level) + sizeof(t->live_entity_level) || t->live_entity_level == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_entity_level(t->host, ctx, entity, world, at_ptr, at_len, out);
+}
+
 #endif

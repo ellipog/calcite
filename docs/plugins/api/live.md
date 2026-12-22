@@ -1845,3 +1845,23 @@ int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t
 | `z` | `i32` | Its Z. |
 
 Result: `bytes`. The text, an unnamed NBT text component.
+
+## live_entity_level
+
+Takes an entity to a position in another world, `teleportTo`, a player too, off what it rides and with all that rides it. It can't use a portal for a while then, `setPortalCooldown`. `not_found` where the chunk there isn't fully loaded, and `conflict` where a plugin refuses a player's teleport or the entity is in that world already.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 339 | 1.8 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* at_ptr, size_t at_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `world` | [`handle:world`](README.md#handles) | The other world. |
+| `at` | [`layout:Location`](types.md#location) | Where. Its `world` isn't read. |
+
+Result: [`handle:entity`](README.md#handles). The entity there. Don't use the handle it had any more: it's stale but where it's a player's.
