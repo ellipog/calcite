@@ -161,7 +161,7 @@ import world.leash.{ELASTIC_DISTANCE, GHAST_ELASTIC_DISTANCE, GHAST_SNAP_DISTANC
 import world.fireball.{BREEZE_WIND_CHARGE, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WITHER_SKULL}
 import world.event_source.{EventSource}
 import world.loot.{Drawless, Loot, LootEntity, LootParams, effect_list, provider_enchanted, spawn_enchanted}
-import world.living.{AskedHit, HEARS_DAMAGE, HEARS_HEAL, KNOCK_HURT, WornLocated, consumed_sound, CubeKnock, infested_silverfish, BODY_SLOT, Spread, drawn_block, Hunt, Barter, FireballFired, Common, CrossbowShot, equip_sound, Creep, Death, Fired, Flung, Hurled, Hurt, Kinetic, Laid, Living, LivingFacts, Listening, Wings, Reach, Removed, Sent, Shown, Spilled, Split, StabDue, Stepped, Tossed, Wake, Ward, Warding, floatable_depth, kinetic_of, random_teleport_spot, reach_of, view_vector}
+import world.living.{HEARS_DAMAGE, HEARS_HEAL, KNOCK_HURT, WornLocated, consumed_sound, CubeKnock, infested_silverfish, BODY_SLOT, Spread, drawn_block, Hunt, Barter, FireballFired, Common, CrossbowShot, equip_sound, Creep, Death, Fired, Flung, Hurled, Hurt, Kinetic, Laid, Living, LivingFacts, Listening, Wings, Reach, Removed, Sent, Shown, Spilled, Split, StabDue, Stepped, Tossed, Wake, Ward, Warding, floatable_depth, kinetic_of, random_teleport_spot, reach_of, view_vector}
 import java.uuid.{Uuid as JavaUuid}
 import chat.component.{Component, template_string}
 import world.menu.{count_of, empty_stack, same_components, same_stack, with_count}
@@ -24953,9 +24953,32 @@ impl Mob {
     /// its first checks, not invulnerable to it, not dead or dying, nor fire while it resists
     /// fire, it gets up, `stopSleeping`, where `blocks` have room about its bed, at the game time
     /// `now`.
-
     pub fn wakes_for_hurt(self, types: DamageTypes, d: Damage, immune: bool) -> bool {
-        return self.living.sleeping != none and not self.living.invulnerable_to(types, d, self.living.fire_immune, immune) and not self.living.dead_or_dying() and not (types.is(d.kind, IS_FIRE) and self.living.has_effect(FIRE_RESISTANCE))
+        return self.living.sleeping != none and self.takes_hurt(types, d, immune)
+    }
+
+    // Whether the damage `d` gets past the first checks of `hurtServer`.
+    fn takes_hurt(self, types: DamageTypes, d: Damage, immune: bool) -> bool {
+        return not self.living.invulnerable_to(types, d, self.living.fire_immune, immune) and not self.living.dead_or_dying() and not (types.is(d.kind, IS_FIRE) and self.living.has_effect(FIRE_RESISTANCE))
+    }
+
+    /// `ward` with what plugins' `entity_damage` leaves of the hit it's for, asked ahead of what's done
+    /// before `hurt_as_living` would ask them, so nothing is of a hit they cancel (CAL-2822): none
+    /// where they've been asked, hear of none or it isn't hurt by it.
+    pub fn asked_early<B: Warding>(self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, ward: Ward, blocks: B) -> Ward? {
+        if ward.asked or not blocks.hears_of(HEARS_DAMAGE) or not self.takes_hurt(types, d, ward.immune) { return none }
+        var told = ward.copy()
+        told.asked = true
+        told.hit = self.living.ask_hit(self.address(), lf, types, d, amount, blocks)
+        return some(told)
+    }
+
+    // Whether its kind does something of a hit by `d` before `LivingEntity.hurtServer` has it.
+    fn acts_before_hurt(self, types: DamageTypes, d: Damage) -> bool {
+        if self.species == SULFUR_CUBE {
+            return self.has_body_item() and not types.is(d.kind, SULFUR_CUBE_WITH_BLOCK_IMMUNE_TO)
+        }
+        return self.species == AXOLOTL or self.species == PANDA or self.species == BAT or self.species == PARROT or self.guardian_kind()
     }
 
     pub fn finish_hurt_wake_in<B: CollisionBlocks, C>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, rows: mut C, wake: mut WakeCtx<B, C>, now: i64, heard: usize) {
@@ -41697,8 +41720,10 @@ impl Mob {
     // `hurt_self`, and whether it was hurt, as `hurtServer` says (D434).
     fn hurt_self_was<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, name: str, amount: f32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
         let before = sounds.len()
-        let damage = self.begin_self_hurt(lf, blocks, items, name, amount, before)
+        var damage = self.begin_self_hurt(lf, blocks, items, name, amount, before)
         if self.wakes_for_hurt(lf.damage, damage.source, damage.ward.immune) {
+            if let told = self.asked_early(lf, lf.damage, damage.source, amount, damage.ward, blocks) { damage.ward = told }
+            if damage.ward.refused() { return false }
             self.wake_now(lf, f, m, mut blocks, sounds, mut rows, mut wake_ctx)
         }
         return self.finish_self_hurt(lf, blocks, items, damage, before, mut sounds)
@@ -42317,6 +42342,11 @@ impl Mob {
             // `Allay.hurtServer` (CAL-207): nothing from the player it likes.
             return Hurt()
         }
+        if blocks.hears_of(HEARS_DAMAGE) and self.acts_before_hurt(types, d) {
+            if let told = self.asked_early(lf, types, d, amount, ward, blocks) {
+                return if told.refused() { Hurt() } else { self.hurt_warded(lf, types, d, amount, now, told, blocks, mut sounds, mut missing) }
+            }
+        }
         if self.species == AXOLOTL and not self.no_ai() {
             // `Axolotl.hurtServer` (CAL-207): with its AI, 1 in 3, then where a draw under 3 is under
             // the damage or its health's under half, the damage less than its health, in water, by
@@ -42434,6 +42464,9 @@ impl Mob {
         }
         if (d.cause_species >= 0 and self.wither_friend(d.cause_species)) or (d.player != none and self.wither_friend_players()) {
             return Hurt()
+        }
+        if let told = self.asked_early(lf, types, d, amount, ward, blocks) {
+            return if told.refused() { Hurt() } else { self.wither_hurt(lf, types, d, amount, now, told, blocks, mut sounds, mut missing) }
         }
         if self.wither.destroy_blocks_tick <= 0 {
             self.wither.destroy_blocks_tick = 20
@@ -43423,8 +43456,8 @@ impl Mob {
         }
         // Plugins' `entity_damage`, before anything of the hit is done: cancelled, it never came
         // (CAL-2822).
-        var asked: AskedHit? = none
-        if not shrugged and blocks.hears_of(HEARS_DAMAGE) {
+        var asked = ward.hit
+        if not shrugged and not ward.asked and blocks.hears_of(HEARS_DAMAGE) {
             let answer = self.living.ask_hit(self.address(), lf, types, d, dealt, blocks) else return Hurt()
             asked = some(answer)
         }
