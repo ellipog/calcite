@@ -1,10 +1,11 @@
 module jrt.scheduler
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{CRAFT_SCHEDULER, CRAFT_TASK, ILLEGAL_PLUGIN_ACCESS_EXCEPTION, ILLEGAL_STATE_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{ASYNC_TURN, CRAFT_SCHEDULER, CRAFT_TASK, ILLEGAL_PLUGIN_ACCESS_EXCEPTION, ILLEGAL_STATE_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.events.{full_name}
 import jrt.game.{ASYNC_THREAD, LAST_TASK, TASKS, add_to, game_number, keep_in, kept_in, list_in, listed, log_thrown, need, set_game_number, set_listed}
 import jrt.object.{same}
+import jrt.tasks.{goes_on}
 import jrt.threads
 import jrt.vm.{Vm, int}
 
@@ -26,8 +27,6 @@ const PERIOD: usize = 1
 const ASYNC: usize = 2
 /// Whether what it runs is a `Consumer` that takes the task.
 const TAKES_TASK: usize = 3
-/// Whether an asynchronous task has had its turn, and runs the next time.
-const AT_BACK: usize = 4
 
 const ONCE: i64 = -1
 const CANCELLED: i64 = -2
@@ -86,22 +85,40 @@ fn plugin_name(vm: Vm, plugin: Ref) -> String {
 
 /// What the queue calls when it's a task's turn.
 //@ org/bukkit/craftbukkit/scheduler/CraftTask.run()V
-pub fn take_turn(vm: mut Vm, task: Ref) {
-    if vm.peek_l(task, PERIOD) == CANCELLED {
+pub fn take_turn(vm: mut Vm, task: Ref) ! Thrown {
+    if vm.peek_i(task, ASYNC) == 0 {
+        try run_now(mut vm, task)
+        return
+    }
+    if vm.peek_l(task, PERIOD) != CANCELLED {
+        // A job of its own, since a repeated task can come again while this one waits for the network.
+        let turn = vm.new_object(ASYNC_TURN)
+        vm.put_r(turn, 0, task)
+        let thread = kept_in(mut vm, ASYNC_THREAD)
+        _ = threads.after_ticks(mut vm, turn, thread, 0, 0)
+    }
+}
+
+/// An asynchronous task's turn, after the tick's others.
+//@ calcite/AsyncTurn.run()V
+pub fn take_async_turn(vm: mut Vm, turn: Ref) ! Thrown {
+    let task = vm.peek_r(turn, 0)
+    try run_now(mut vm, task)
+}
+
+fn run_now(vm: mut Vm, task: Ref) ! Thrown {
+    // One that's cancelled while it waits for the network has started, so it finishes.
+    if vm.peek_l(task, PERIOD) == CANCELLED and not goes_on(vm) {
         return
     }
     let is_async = vm.peek_i(task, ASYNC) != 0
-    if is_async and vm.peek_i(task, AT_BACK) == 0 {
-        vm.put_i(task, AT_BACK, 1)
-        let thread = kept_in(mut vm, ASYNC_THREAD)
-        _ = threads.after_ticks(mut vm, task, thread, 0, 0)
-        return
-    }
-    vm.put_i(task, AT_BACK, 0)
     if vm.peek_l(task, PERIOD) == ONCE {
         take_out(mut vm, task)
     }
     if let err(e) = run(mut vm, task) {
+        if e == Thrown.Waiting {
+            fail e
+        }
         let plugin = vm.peek_r(task, OWNER)
         let owner = full_name(vm, plugin)
         let name = plugin_name(vm, plugin)

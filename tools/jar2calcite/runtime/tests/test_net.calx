@@ -1,9 +1,12 @@
 // The network, and tasks that wait for it.
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{BUFFERED_READER, DATA_OUTPUT_STREAM, EXCEPTION, FUTURE_TASK, GSON_BUILDER, HASH_MAP, INPUT_STREAM_READER, INTEGER, JSON_ARRAY, JSON_OBJECT, MAP, OBJECT_ARRAY, PACKAGE, STRING_ARRAY, URI, URL}
+import jrt.classes.{ASYNC_TURN, BUFFERED_READER, CRAFT_TASK, DATA_OUTPUT_STREAM, EXCEPTION, FUTURE_TASK, GSON_BUILDER, HASH_MAP, INPUT_STREAM_READER, INTEGER, JAVA_PLUGIN, JSON_ARRAY, JSON_OBJECT, MAP, OBJECT_ARRAY, PACKAGE, STRING_ARRAY, URI, URL}
 import jrt.gson
+import jrt.bukkit
 import jrt.net
+import jrt.plugins
+import jrt.scheduler
 import jrt.tasks
 import jrt.threads
 import jrt.object.{box_bool, box_double, box_int, table_entries}
@@ -24,6 +27,7 @@ fn main() {
     queue_waits()
     futures_wait()
     repeats_and_cancels()
+    bukkit_waits()
     statistics()
     statistics_fail()
     addresses()
@@ -251,6 +255,14 @@ fn run_named(vm: mut Vm, o: Ref) ! Thrown {
         try threads.task_run(mut vm, o)
         return
     }
+    if vm.is_a(o, CRAFT_TASK) {
+        try scheduler.take_turn(mut vm, o)
+        return
+    }
+    if vm.is_a(o, ASYNC_TURN) {
+        try scheduler.take_async_turn(mut vm, o)
+        return
+    }
     let (what, rest) = (try vm.text(vm.peek_r(o, 0))).split_once(" ") ?? (String(), String())
     match what {
         "fetch" => {
@@ -357,6 +369,49 @@ fn repeats_and_cancels() {
     is(tick(mut vm), "got last", "which lets it finish")
     is(tick(mut vm), "", "and doesn't bring it back")
     assert(vm.waits.parked.is_empty(), "with nothing left behind")
+}
+
+fn bukkit_waits() {
+    var vm = queue_vm()
+    vm.resources.insert("plugin.yml", String("name: T\nversion: '1'\nmain: a.B\n").to_bytes())
+    let plugin = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, plugin)!
+    assert(plugins.enable(mut vm, plugin), "the plugin is enabled")
+    let s = bukkit.get_scheduler(mut vm)
+    // JustTPA's timer goes on while its update check waits.
+    let check = named(mut vm, "fetch 5")
+    _ = scheduler.run_task_async(mut vm, s, plugin, check)!
+    let beat = named(mut vm, "say beat")
+    let timer = scheduler.run_task_timer_async(mut vm, s, plugin, beat, 0, 1)!
+    is(tick(mut vm), "asks 5|beat", "a check asks")
+    is(tick(mut vm), "beat", "a timer goes on while it waits")
+    vm.host.web.insert("http://a.example/5", answer(200, "five"))
+    is(tick(mut vm), "got five|beat", "and it goes on once it can")
+    scheduler.cancel(mut vm, timer)!
+    // On a server two runs of a slow timer overlap.
+    let slow = named(mut vm, "fetch 6")
+    let slow_timer = scheduler.run_task_timer_async(mut vm, s, plugin, slow, 0, 1)!
+    is(tick(mut vm), "asks 6", "a slow timer asks")
+    is(tick(mut vm), "asks 6", "and again before the first answer")
+    scheduler.cancel(mut vm, slow_timer)!
+    vm.host.web.insert("http://a.example/6", answer(200, "six"))
+    is(tick(mut vm), "got six|got six", "and both finish, though it's cancelled")
+    is(tick(mut vm), "", "without coming again")
+    // A failure is told as Bukkit tells it, and waiting isn't one.
+    let lost = named(mut vm, "fetch gone")
+    _ = scheduler.run_task_async(mut vm, s, plugin, lost)!
+    is(tick(mut vm), "asks gone", "nothing is logged for a task that waits")
+    vm.host.web.insert("http://a.example/gone", HttpResult.Failed(HttpFailure.Refused))
+    let failed = tick(mut vm)
+    assert(failed.starts_with("log WARN [T] Plugin T v1 generated an exception while executing task ") or failed.starts_with("WARN [T] Plugin T v1 generated an exception while executing task "), "a task that throws is logged: {failed}")
+    assert(failed.ends_with("java.net.ConnectException: Connection refused"), "with why")
+    // The server's own task can wait too, and everything else goes on.
+    let sync = named(mut vm, "fetch 7")
+    _ = scheduler.run_task(mut vm, s, plugin, sync)!
+    is(tick(mut vm), "asks 7", "a task on the server's thread asks")
+    vm.host.web.insert("http://a.example/7", answer(200, "seven"))
+    is(tick(mut vm), "got seven", "and goes on in a later tick")
+    assert(vm.waits.parked.is_empty(), "with nothing left waiting")
 }
 
 /// bStats' `sendData`.
