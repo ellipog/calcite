@@ -1,0 +1,168 @@
+/// Sample only the serialized vanilla chunk. Keep the original foot sample and
+/// at most 64 sparse pick candidates out to six blocks of digging plus six of
+/// fake-field dependency. Never expand full-mode scatter or read block entities.
+module server.mining_samples
+
+import protocol.wire.{DecodeError, Reader, Writer}
+import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
+
+fn palette_data(r: mut Reader, n: usize, local_bits: i32, keep: bool) -> (u8, List<i32>, List<u64>) ! DecodeError {
+    let bits = try r.u8()
+    if bits == 0 { return (0u8, [try r.varint()], []) }
+    if bits > 32 { fail DecodeError { message: "invalid palette width" } }
+    var palette = List<i32>()
+    if i32(bits) <= local_bits {
+        let entries = try r.count(n)
+        for _ in 0..entries {
+            let id = try r.varint()
+            if keep { palette.push(id) }
+        }
+    }
+    let per = 64usize / usize(bits)
+    let count = (n + per - 1) / per
+    var words = List<u64>()
+    if keep {
+        for _ in 0..count { words.push(u64.wrap(try r.i64())) }
+    } else {
+        _ = try r.bytes(count * 8)
+    }
+    return (bits, palette, words)
+}
+
+pub fn mining_chunk_samples(packet: List<u8>, px: i32, py: i32, pz: i32, min_y: i32) -> List<(i32, i32, i32, i32)> ! DecodeError {
+    return try sparse_samples(packet, px, py, pz, min_y, none)
+}
+
+pub fn sparse_samples(packet: List<u8>, px: i32, py: i32, pz: i32, min_y: i32, candidates: Set<i32>?) -> List<(i32, i32, i32, i32)> ! DecodeError {
+    // Only copy the body of chunks intersecting the sample. A packet ID takes at most five bytes.
+    if packet.len() < 13 { fail DecodeError { message: "short chunk packet" } }
+    var head = List<u8>()
+    for i in 0usize..13 { head.push(packet[i]) }
+    var header = Reader.new(head)
+    _ = try header.varint()
+    let cx = try header.i32()
+    let cz = try header.i32()
+    let radius = if candidates == none { 1 } else { 12 }
+    if (i64(px) - i64(radius)) >> 4 > i64(cx) or (i64(px) + i64(radius)) >> 4 < i64(cx) or
+        (i64(pz) - i64(radius)) >> 4 > i64(cz) or (i64(pz) + i64(radius)) >> 4 < i64(cz) { return [] }
+    if packet.len() > 262144 { fail DecodeError { message: "chunk outside observation budget" } }
+    var r = Reader.new(packet.copy())
+    _ = try r.varint()
+    _ = try r.i32()
+    _ = try r.i32()
+    let maps = try r.count(32)
+    for _ in 0..maps {
+        _ = try r.varint()
+        let size = try r.count(512)
+        _ = try r.bytes(size * 8)
+    }
+    let length = try r.count(262144)
+    var data = Reader.new(try r.bytes(length))
+    var out = List<(i32, i32, i32, i32)>()
+    var local = List<(i32, i32, i32, i32)>()
+    var base = min_y
+    for _ in 0..64 {
+        if data.left() == 0 or i64(base) > i64(py) + i64(radius) { break }
+        _ = try data.i16()
+        _ = try data.i16()
+        let keep = i64(base) + 15 >= i64(py) - i64(radius)
+        let (bits, palette, words) = try palette_data(mut data, 4096, 8, keep)
+        _ = try palette_data(mut data, BIOME_ENTRIES, BIOME_MAX_BITS, false)
+        if keep {
+            for dy in -radius..radius + 1 {
+                let y = py + dy
+                if y < base or y >= base + 16 { continue }
+                for dz in -radius..radius + 1 {
+                    let z = pz + dz
+                    if z >> 4 != cz { continue }
+                    for dx in -radius..radius + 1 {
+                        let x = px + dx
+                        if x >> 4 != cx { continue }
+                        let at = usize.wrap(((y - base) << 8) | ((z & 15) << 4) | (x & 15))
+                        var shown = 0i32
+                        if bits != 0 {
+                            let per = 64usize / usize(bits)
+                            let shift = u64(at % per) * u64(bits)
+                            shown = i32.wrap((words[at / per] >> shift) & ((1u64 << u64(bits)) - 1))
+                        }
+                        if bits <= 8 {
+                            if usize.wrap(shown) >= palette.len() { fail DecodeError { message: "invalid palette index" } }
+                            shown = palette[usize.wrap(shown)]
+                        }
+                        let close = dx.abs() <= 1 and dy.abs() <= 1 and dz.abs() <= 1
+                        if let picks = candidates {
+                            if out.len() < 64 and picks.contains(shown) {
+                                out.push((x, y, z, shown))
+                                continue
+                            }
+                        }
+                        if close { local.push((x, y, z, shown)) }
+                    }
+                }
+            }
+        }
+        base += 16
+    }
+    for cell in local { out.push(cell) }
+    return out
+}
+
+@test
+fn samples_match_the_queued_palette_at_a_section_and_chunk_edge() {
+    var data = Writer.new()
+    data.i16(4096)
+    data.i16(0)
+    data.u8(0)
+    data.varint(44)
+    data.u8(0)
+    data.varint(7)
+    data.i16(4096)
+    data.i16(0)
+    data.u8(4)
+    data.varint(2)
+    data.varint(55)
+    data.varint(66)
+    // x=-1, y=0, z=0 is local position 15 in the upper section.
+    data.i64(1i64 << 60)
+    for _ in 1..256 { data.i64(0) }
+    data.u8(0)
+    data.varint(8)
+    let sections = data.into_bytes()
+    var p = Writer.new()
+    p.varint(31)
+    p.i32(-1)
+    p.i32(0)
+    p.varint(1)
+    p.varint(3)
+    p.varint(1)
+    p.i64(12)
+    p.count(sections.len())
+    p.raw(sections)
+    let body = p.into_bytes()
+    let samples = mining_chunk_samples(body, -1, 0, 0, -16)!
+    assert(samples.len() == 12)
+    var picks = Set<i32>()
+    picks.insert(66)
+    let distant = sparse_samples(body, 5, 0, 0, -16, some(picks))!
+    assert(distant.len() == 1 and distant.contains((-1, 0, 0, 66)))
+    assert(samples.contains((-1, -1, 0, 44)))
+    assert(samples.contains((-1, 0, 0, 66)))
+    assert(samples.contains((-2, 0, 0, 55)))
+    assert(samples.contains((-1, 1, 0, 55)))
+    assert(mining_chunk_samples(body, 1000, 0, 1000, -16)!.is_empty())
+}
+
+@test
+fn broken_mining_samples_do_not_invent_a_block() {
+    let err(_) = mining_chunk_samples([], 0, 0, 0, 0) else panic("accepted an empty packet")
+    var p = Writer.new()
+    p.varint(31)
+    p.i32(0)
+    p.i32(0)
+    p.varint(0)
+    p.varint(5)
+    p.i16(100)
+    p.i16(0)
+    p.u8(65)
+    let err(_) = mining_chunk_samples(p.into_bytes(), 0, 0, 0, 0) else panic("accepted a width of 65 bits")
+}

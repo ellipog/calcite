@@ -953,3 +953,89 @@ int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64
 | `rows` | `bytes` | 最大 8 個の minecraft 効果 ID を 0～255 の Int 増幅値に対応付ける NBT 複合タグ。空の複合タグで解除します。対応する効果（speed, haste, strength, jump_boost, resistance, fire_resistance, water_breathing, night_vision, slow_falling, dolphins_grace）。 |
 
 成功時は 0 を返します。
+
+## player_mining_views
+
+このリージョンで接続中のプレイヤー 1 人について、最近の観測記録を最大 32 件読み取ります。送信キューの記録から受信、視認、意図は確認できません。未対応の観測や欠落は不明として扱います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 249 | 1.8 | region | `mining_observer` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンで接続中のプレイヤー。 |
+| `after` | `i64` | この連番の次から読み取ります。最初は 0 を指定します。負の値は無効です。 |
+
+結果: `bytes`. セッション、ワールド、カーソル、欠落フラグ、順序付きの記録を含む無名の NBT コンパウンドです。各フィールドはイベントガイドに記載されています。
+
+## mining_visibility_settings
+
+ワールドのシードやおとりの鍵を公開せず、鉱石の表示設定を取得します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 250 | 1.8 | global, region | `mining_observer` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. 設定を含む無名の NBT コンパウンドです。
+
+## mining_visibility_stats
+
+プレイヤーの識別情報や座標を含まない鉱石表示の集計値を取得します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 251 | 1.8 | global, region | `mining_observer` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. 集計値を含む無名の NBT コンパウンドです。
+
+## player_visibility_profile
+
+この地域のプレイヤーの視界設定と適用可能な制限を読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 252 | 1.8 | region | `visibility_control` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 現在のプレイヤーセッション。 |
+
+結果: `bytes`. ワールド、リビジョン、設定、残りティック数、光線、おとり、厳格モードの可否を含む無名の NBT 複合タグ。
+
+## player_set_visibility_profile
+
+より厳しい設定を要求します。更新や解除は所有者のみ可能です。管理者の保護設定を維持します。次のフレームで確認してください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 253 | 1.8 | region | `visibility_control` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 現在のプレイヤーセッション。 |
+| `revision` | `i64` | 現在のワールドのリビジョン。不一致は conflict を返します。 |
+| `profile` | [`enum:VisibilityProfile`](types.md#visibilityprofile) | `ordinary` は自分のリースを解除します。このサーバーにない値は `bad_argument`、`hide-ores-raycast` なしの `strict_rays` は `unsupported` を返します。 |
+| `ticks` | `i32` | 1 から 1200 ティック、解除時は 0。 |
+
+成功時は 0 を返します。

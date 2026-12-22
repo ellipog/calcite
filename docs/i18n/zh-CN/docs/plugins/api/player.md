@@ -953,3 +953,89 @@ int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64
 | `rows` | `bytes` | NBT 复合标签，最多将八个 minecraft 效果 ID 映射到 0 至 255 的 Int 放大等级。传入空复合标签可清除加成。支持的效果（speed, haste, strength, jump_boost, resistance, fire_resistance, water_breathing, night_vision, slow_falling, dolphins_grace）。 |
 
 成功时返回 0。
+
+## player_mining_views
+
+读取当前区域内一名在线玩家最近的最多 32 条记录。数据包进入发送队列并不证明玩家已经接收、看见或有特定意图。缺失或不支持的记录保持未知。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 249 | 1.8 | region | `mining_observer` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 当前区域内的在线玩家。 |
+| `after` | `i64` | 从此序号之后开始读取，初次传零。负值无效。 |
+
+结果： `bytes`. 未命名的 NBT 复合标签，包含会话、世界、游标、缺失标记和有序记录。事件指南中介绍了各个字段。
+
+## mining_visibility_settings
+
+读取当前矿石可见性设置，不公开世界种子或诱饵密钥。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 250 | 1.8 | global, region | `mining_observer` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 包含设置的未命名 NBT 复合标签。
+
+## mining_visibility_stats
+
+读取矿石可见性的汇总计数，不含玩家身份或位置。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 251 | 1.8 | global, region | `mining_observer` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 包含计数的未命名 NBT 复合标签。
+
+## player_visibility_profile
+
+读取该区域内玩家的可见性配置及可用限制。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 252 | 1.8 | region | `visibility_control` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家当前的会话。 |
+
+结果： `bytes`. 未命名 NBT 复合标签，包含世界、修订号、配置、剩余刻数、射线、诱饵和严格模式支持状态。
+
+## player_set_visibility_profile
+
+请求更严格的配置。仅所有者可以续期或清除，不得降低管理员设置的防护。下一帧读取确认。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 253 | 1.8 | region | `visibility_control` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家当前的会话。 |
+| `revision` | `i64` | 当前世界的修订号。不匹配时返回 conflict。 |
+| `profile` | [`enum:VisibilityProfile`](types.md#visibilityprofile) | `ordinary` 会取消你的租约。此服务器没有的取值返回 `bad_argument`，未启用 `hide-ores-raycast` 时 `strict_rays` 返回 `unsupported`。 |
+| `ticks` | `i32` | 1 至 1200 刻，清除时为 0。 |
+
+成功时返回 0。

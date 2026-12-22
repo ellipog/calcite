@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Por defecto (`require-trusted-plugins=false`), cualquier capacidad conocida indicada en `plugin.toml` se concede salvo que aparezca en `deny` en `plugins/capabilities.toml`. Cuando un plugin recibe automáticamente capacidades elevadas (fuera de las 9 básicas y sin concesión explícita), Calcite las registra al arrancar.
 
-Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 26 capacidades se conceden solo con pedirlas, y las otras 17 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
+Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 28 capacidades se conceden solo con pedirlas, y las otras 19 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
 
 ```toml
 [plugins.notes]
@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-En modo estricto, un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player` y `protect_mining`, que siguen requiriendo `grant`. Estas concesiones no aíslan el código nativo. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas.
+En modo estricto, un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` y `protect_mining`, que siguen requiriendo `grant`. Estas concesiones no aíslan el código nativo. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas.
 
 Un plugin que pide una capacidad que no se le concede se carga igualmente. La consola nombra lo que no se le concedió, `has_capability` devuelve false para ello, y cada función que lo necesita devuelve `missing_capability`. Se rechaza una [recarga](reloading.md) cuya nueva versión recibiría otras capacidades, así que el cambio requiere reiniciar.
 

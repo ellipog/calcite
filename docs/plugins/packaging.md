@@ -108,7 +108,7 @@ With the server stopped, copy only `package.calcite` to `plugins/hello.calcite` 
 
 Start the server. By default, an unlisted bundle runs `plugin.wasm` if present, or its native library otherwise. With `require-trusted-plugins=true`, add its manifest ID to `trusted-plugins` to allow the native library, or select its WASM build with `wasm-plugins`. `trusted-source-plugins` only authorizes local `--safe-only` source builds. See [calcite.properties](../guide/configuration.md#plugins).
 
-Native code runs without a sandbox and can run as soon as the library opens. By default every plugin gets the capabilities it requests, listed or not. With `require-trusted-plugins=true`, `trusted-plugins` grants every requested capability except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player`, and `protect_mining`. It trusts the ID, not a specific file. Verify any native binary before installing it, including replacements.
+Native code runs without a sandbox and can run as soon as the library opens. By default every plugin gets the capabilities it requests, listed or not. With `require-trusted-plugins=true`, `trusted-plugins` grants every requested capability except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player`, and `protect_mining`. It trusts the ID, not a specific file. Verify any native binary before installing it, including replacements.
 
 ## Player ranks
 

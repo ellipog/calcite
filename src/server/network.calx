@@ -68,7 +68,9 @@ import plugin.permissions.{Answer as PermissionAnswer}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{CAP_WORLD_WRITE, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
+import plugin.mining_views.{CAUSE_DIG, CAUSE_EDIT, CAUSE_NEAR, CAUSE_RAY, CAUSE_REFRESH, VisibilityLease, VisibilitySnapshot, PresentationCause, MiningViews, RepairTally, Presentation, VIEW_ABORT, VIEW_MINED, VIEW_START, VIEW_STOP}
+import server.mining_samples.{sparse_samples}
+import plugin.abi_v1.{CAP_WORLD_WRITE, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_VISIBILITY_CONTROL, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
 import plugin.abi_v1.{EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN}
 import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
@@ -870,6 +872,10 @@ struct Connection {
     // Local only. A plugin callback can open enough menus to reuse the wire ID.
     menu_serial: u64 = 0
     mining_origin: MiningOrigin? = none
+    mining_views: Box<MiningViews>? = none
+    visibility: VisibilityLease = VisibilityLease()
+    visibility_inflight: i64 = 0
+    visibility_applied: i64 = 1
     // Whether its listener's been told it's gone, `onDisconnect`, as vanilla's connection keeps
     // `disconnectionHandled`: the player's out of the world, and it waits only for its `Closed`
     // event. One the server closed is handled in the tick's connections after, as vanilla's
@@ -9186,6 +9192,10 @@ pub struct Network {
     // The last ID given an entity a chunk's generation made, from a count of its own, as the
     // rig's agent gives vanilla's worker's (CAL-558).
     generated_ids: i32 = 0
+    // Zero keeps the ordinary block fanout and compression paths untouched.
+    mining_clock: i64 = 0
+    presentation_source: u8 = 0
+    visibility_control: bool = false
     ticks: i32
     // The wall clock's time, which players' messages are stamped with.
     clock: Timestamp
@@ -17117,10 +17127,55 @@ impl Network {
         } else { 0u64 }
         self.unload_budget = if self.link.recording() or self.link.replaying() or self.world.settings.rig_gate { none } else { budget }
         self.plugin_between = self.plugins_pending()
+        let control_before = self.visibility_control
+        self.visibility_control = false
+        let observing_before = self.mining_clock != 0
+        self.mining_clock = 0
+        if self.driver.value != none and self.ticks % 20 == 0 { self.sample_mining_visibility() }
         if let d = mut self.driver.value {
             d.host.tick_time(now)
             d.host.new_tick(cutoff)
+            for p in d.host.plugins {
+                if not p.enabled or p.guard.disabled { continue }
+                if p.granted & (1u64 << CAP_MINING_OBSERVER) != 0 { self.mining_clock = i64.wrap(d.host.permission_tick) }
+                if p.granted & (1u64 << CAP_VISIBILITY_CONTROL) != 0 { self.visibility_control = true }
+            }
             d.host.start_service_tick(i64(self.ticks) + 1, self.world.game_time, self.clock.unix_ms)
+        }
+        if control_before or self.visibility_control {
+            for slot in 0..self.connections.len() {
+                if let cell = mut self.connections[slot] {
+                    if let c = mut cell.value {
+                        if let owner = c.visibility.owner {
+                            var epoch: u64? = none
+                            if let dr = self.driver.value {
+                                if usize(owner) < dr.host.plugins.len() {
+                                    let i = usize(owner)
+                                    if dr.host.plugins[i].enabled and not dr.host.plugins[i].guard.disabled and dr.host.plugins[i].granted & (1u64 << CAP_VISIBILITY_CONTROL) != 0 {
+                                        epoch = some(dr.host.plugins[i].reload_epoch)
+                                    }
+                                }
+                            }
+                            if not c.visibility.valid(i64(self.ticks), epoch, self.visibility_control) or c.player.mode == GameType.Spectator {
+                                c.visibility.clear()
+                                c.player.ray_due = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if observing_before != (self.mining_clock != 0) {
+            for level in mut self.levels {
+                level.trace_presentations(self.mining_clock != 0)
+            }
+        }
+        if observing_before and self.mining_clock == 0 {
+            for slot in 0..self.connections.len() {
+                if let cell = mut self.connections[slot] {
+                    if let c = mut cell.value { c.mining_views = none }
+                }
+            }
         }
         self.net_handshakes = 0
         if now >= self.net_count_until {
@@ -19426,7 +19481,9 @@ impl Network {
                     if not con.player.far_kept.is_empty() {
                         _ = con.player.far_kept.remove(r.section)
                     }
+                    if self.mining_clock != 0 { self.presentation_source = CAUSE_RAY }
                     self.send_shared(mut con, r.packet.copy())
+                    if self.mining_clock != 0 { self.presentation_source = 0 }
                     for (p, st) in r.entities {
                         if let packet = self.levels[d].block_entity_update(p.x, p.y, p.z, st) {
                             self.xray_stats.since.entity_updates += 1
@@ -19440,7 +19497,9 @@ impl Network {
                     }
                     self.xray_stats.since.hide_packets += 1
                     self.xray_stats.since.hide_bytes += u64(h.value.len())
+                    if self.mining_clock != 0 { self.presentation_source = CAUSE_RAY }
                     self.send_shared(mut con, h.copy())
+                    if self.mining_clock != 0 { self.presentation_source = 0 }
                 }
             }
         }
@@ -19503,7 +19562,9 @@ impl Network {
             for r in shown {
                 self.xray_stats.since.reveal_packets += 1
                 self.xray_stats.since.reveal_bytes += u64(r.packet.value.len())
+                if self.mining_clock != 0 { self.presentation_source = CAUSE_NEAR }
                 self.send_shared(mut con, r.packet.copy())
+                if self.mining_clock != 0 { self.presentation_source = 0 }
                 for (p, st) in r.entities {
                     if let packet = self.levels[d].block_entity_update(p.x, p.y, p.z, st) {
                         self.xray_stats.since.entity_updates += 1
@@ -19608,7 +19669,7 @@ impl Network {
     // The blocks the player's watch found, sent them: those to show as they are, with their block
     // entities after, and those to hide as the chunk's packet sends them, a section's in one
     // shared packet (D2490).
-    fn ray_send(mut self, con: mut Connection, d: usize, show: List<(i32, i32, i32)>, hide: List<(i32, i32, i32)>) {
+    fn ray_send(mut self, con: mut Connection, d: usize, show: List<(i32, i32, i32)>, hide: List<(i32, i32, i32)>, proximity: bool = false) {
         for (x, y, z) in show {
             seen_cell(mut con, x, y, z, true)
         }
@@ -19626,7 +19687,9 @@ impl Network {
                 self.xray_stats.since.hide_packets += 1
                 self.xray_stats.since.hide_bytes += size
             }
+            if self.mining_clock != 0 { self.presentation_source = if proximity { CAUSE_NEAR } else { CAUSE_RAY } }
             self.send_shared(mut con, r.packet.copy())
+            if self.mining_clock != 0 { self.presentation_source = 0 }
             for (p, st) in r.entities {
                 if let packet = self.levels[d].block_entity_update(p.x, p.y, p.z, st) {
                     self.xray_stats.since.entity_updates += 1
@@ -19666,7 +19729,9 @@ impl Network {
         let w = con.player.watch.take() else return
         let reach = con.player.reach.take()
         let dt = if con.player.ray_tick >= 0 { f64.nearest(tick - con.player.ray_tick).max(1.0) } else { 0.0 }
-        let eyes = if dt > 0.0 { RayEyes { x: ex, y: ey, z: ez, vx: (ex - lx) / dt, vy: (ey - ly) / dt, vz: (ez - lz) / dt, ahead: look_ahead(con.latency) } } else { RayEyes { x: ex, y: ey, z: ez, ahead: look_ahead(con.latency) } }
+        let ahead = if con.visibility.owner == none { look_ahead(con.latency) } else { 0.0 }
+        con.visibility_inflight = con.visibility.revision
+        let eyes = if dt > 0.0 { RayEyes { x: ex, y: ey, z: ez, vx: (ex - lx) / dt, vy: (ey - ly) / dt, vz: (ez - lz) / dt, ahead: ahead } } else { RayEyes { x: ex, y: ey, z: ez, ahead: ahead } }
         con.player.ray_eyes = (ex, ey, ez)
         con.player.ray_tick = tick
         con.player.ray_due = false
@@ -19695,6 +19760,8 @@ impl Network {
                 continue
             }
             con.player.ray_away = false
+            con.visibility_applied = con.visibility_inflight
+            if con.visibility_applied != con.visibility.revision { con.player.ray_due = true }
             let d = con.player.dim
             var gone = List<i64>()
             for op in con.player.ray_ops {
@@ -19949,7 +20016,7 @@ impl Network {
     // translated for them; else sent as `send_bytes` sends any (D2490).
     fn send_shared(mut self, con: mut Connection, body: own Shared<List<u8>>) {
         let pid = leading_varint(body.value)
-        if self.dry == none and not con.gone and not con.closing and con.outbound == State.Play and not self.sending.contain_test and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not filter_metadata(self.packet_items, State.Play, pid) and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and not faked_packet(con, pid, false) and not hooked_out(self.net_hooks, con, pid) {
+        if (self.mining_clock == 0 or not mining_packet(pid)) and self.dry == none and not con.gone and not con.closing and con.outbound == State.Play and not self.sending.contain_test and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not filter_metadata(self.packet_items, State.Play, pid) and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and not faked_packet(con, pid, false) and not hooked_out(self.net_hooks, con, pid) {
             con.last_sent = (con.outbound, pid)
             con.out.shared_packet(body)
             self.list(mut con)
@@ -26079,6 +26146,7 @@ impl Network {
         if not withheld.is_empty() {
             self.send_withheld(d, withheld)
         }
+        if let e = mut self.levels[d].presentation_edits { e.value.clear() }
     }
 
     // `broadcast_changes`' light and blocks.
@@ -26289,7 +26357,7 @@ impl Network {
                 }
                 if not show.is_empty() {
                     self.xray_stats.since.disguised_resent += u64(show.len())
-                    self.ray_send(mut con, d, show, List<(i32, i32, i32)>())
+                    self.ray_send(mut con, d, show, List<(i32, i32, i32)>(), proximity: true)
                 }
             } else if con.player.dim == d and (ray_watching(con) or con.player.ray_away) {
                 for (x, y, z) in cells {
@@ -26364,7 +26432,11 @@ impl Network {
                     let key = section_key(x >> 4, y >> 4, z >> 4)
                     if near or (near_mode and near_cube(key, at, reach)) or con.player.far_shown.contains(key) {
                         seen_cell(mut con, x, y, z, true)
+                        if self.mining_clock != 0 {
+                            self.presentation_source = if near or near_mode { CAUSE_NEAR } else { CAUSE_RAY }
+                        }
                         self.send(mut con, ClientboundBlockUpdate { pos: BlockPos { x: x, y: y, z: z }, state: i32.wrap(state) }, State.Play)
+                        if self.mining_clock != 0 { self.presentation_source = 0 }
                     }
                 }
             }
@@ -26414,7 +26486,9 @@ impl Network {
                 none => false,
             }
             if send {
+                if self.mining_clock != 0 { self.presentation_source = CAUSE_EDIT }
                 self.send_fanout_slot(i, mut fan, packet)
+                if self.mining_clock != 0 { self.presentation_source = 0 }
                 for j in 0..entity_packets.len() {
                     self.send_fanout_slot(i, mut entity_fans[j], entity_packets[j])
                 }
@@ -34017,6 +34091,20 @@ impl Network {
                     if let c = mut cx_cb_26204.value {
                         online[i].abilities = plugin_abilities(c.player.abilities)
                         online[i].food = PluginFoodStatus { food: c.player.status.food, saturation: c.player.status.saturation }
+                        if self.mining_clock != 0 {
+                            if let journal = mut c.mining_views {
+                                if journal.value.dim != c.player.dim { journal.value.reset(c.player.dim, self.mining_clock) }
+                                online[i].mining_views = journal.value.snapshot()
+                            }
+                        }
+                        if self.visibility_control and c.player.dim < self.levels.len() {
+                            let (ray, decoys) = self.levels[c.player.dim].presentation_settings()
+                            online[i].visibility = some(VisibilitySnapshot {
+                                lease: c.visibility, tick: i64(self.ticks), ray: ray, decoys: decoys,
+                                supported: ray and c.player.mode != GameType.Spectator,
+                                pending: c.visibility_applied != c.visibility.revision and ray and c.player.mode != GameType.Spectator,
+                            })
+                        }
                         online[i].experience = some(PluginExperienceStatus { level: c.player.status.xp_level, progress: c.player.status.xp_progress, total: c.player.status.xp_total })
                         if let a = self.world.advancements {
                             online[i].advancements = some((a.copy(), c.player.advancements.completed_now(a.value)))
@@ -37777,6 +37865,21 @@ impl Network {
         } else { false }
         if assets_changed { self.refresh_plugin_resource_pack() }
         if not swapped { return }
+        // A replacement can gain an observation grant. Its first frame must not
+        // inherit the old instance's cursor, groups or pre-correction evidence.
+        if self.mining_clock != 0 or self.visibility_control {
+            for slot in 0..self.connections.len() {
+                if let cell = mut self.connections[slot] {
+                    if let c = mut cell.value {
+                        if c.visibility.owner != none {
+                            c.visibility.clear()
+                            c.player.ray_due = true
+                        }
+                        if let journal = mut c.mining_views { journal.value.clear_history(self.mining_clock) }
+                    }
+                }
+            }
+        }
         self.effect_removals.clear()
         self.commands = none
         if self.registry_reloaded {
@@ -39039,6 +39142,20 @@ impl Network {
                     }
                 }
             },
+            PlayerChange.Visibility(raw, world, caller, revision, ticks) => {
+                if usize(caller) != owner or not self.visibility_control { return }
+                let epoch = self.plugin_epoch(owner) else return
+                if self.driver.value!.host.plugins[owner].guard.disabled or self.driver.value!.host.plugins[owner].granted & (1u64 << CAP_VISIBILITY_CONTROL) == 0 { return }
+                let slot = self.plugin_slot(raw) else return
+                var c = self.take_conn(slot) else return
+                let d = c.player.dim
+                if d < self.levels.len() and self.plugin_world_handle(d) == world and c.visibility.permits(caller, revision) and
+                    (ticks == 0 or (c.player.mode != GameType.Spectator and self.levels[d].presentation_settings().0)) {
+                    c.visibility.set(caller, epoch, i64(self.ticks), ticks)
+                    c.player.ray_due = true
+                }
+                self.put_conn(slot, c)
+            },
             // `/xp add <player> <points> points`.
             PlayerChange.Experience(raw, points) => {
                 let slot = self.plugin_slot(raw) else return
@@ -39704,6 +39821,9 @@ impl Network {
     fn write_wire_frame(mut self, con: mut Connection, raw: own List<u8>) {
         if self.dry != none or con.gone or con.closing { return }
         self.drain_fast_send(mut con)
+        if self.mining_clock != 0 and con.outbound == State.Play and mining_packet(leading_varint(raw)) {
+            self.invalidate_mining(mut con)
+        }
         self.link.sent(con.conn, raw)
         if self.sending.contain_test or not con.out.push_plain(raw) {
             con.out.packet(raw)
@@ -49880,6 +50000,11 @@ impl Network {
         }
         con.mining_origin = none
         self.settle_player_batches(plugin_player(con), none, "wrong_world")
+        if con.player.dim != to {
+            con.visibility.clear()
+            con.visibility_applied = con.visibility.revision
+            con.visibility_inflight = 0
+        }
         con.player.dim = to
         con.player.plugin_entity = 0
         self.combat_party_moved(mut con)
@@ -81717,7 +81842,7 @@ impl Network {
         let is_boss = pid == ClientboundBossEvent.id(State.Play)
         let is_gate_transition = pid == ClientboundStartConfiguration.id(State.Play)
         let is_bad = unwritable(packet) != none
-        let global_slow = not self.rider_pending.is_empty() or is_bad or self.world.settings.rig_gate or filter_metadata(self.packet_items, State.Play, pid)
+        let global_slow = (self.mining_clock != 0 and mining_packet(pid)) or not self.rider_pending.is_empty() or is_bad or self.world.settings.rig_gate or filter_metadata(self.packet_items, State.Play, pid)
         let link_live = not self.link.recording() and not self.link.replaying()
         let hooks_active = self.net_hooks.active()
         let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
@@ -81925,7 +82050,7 @@ impl Network {
             some(cx_cb_67433) => { let c = cx_cb_67433.value else panic("empty conn"); mapped(c.hooks, self.net_hooks) },
             none => return,
         }
-        let needs_slow = not self.rider_pending.is_empty() or unwritable(packet) != none or match self.connections[slot] {
+        let needs_slow = (self.mining_clock != 0 and mining_packet(pid)) or not self.rider_pending.is_empty() or unwritable(packet) != none or match self.connections[slot] {
             some(cx_cb_67437) => { let c = cx_cb_67437.value else panic("empty conn"); c.player.stats.has_scored() or filter_metadata(self.packet_items, c.outbound, pid) or faked_packet(c, pid, spawns_fake_id(pid, packet)) or hooked_out(self.net_hooks, c, pid) },
             none => return,
         }
@@ -82050,7 +82175,7 @@ impl Network {
             var last_pid: i32 = -1
             for packet in packets {
                 let pid = leading_varint(packet)
-                if pid == ClientboundBossEvent.id(State.Play) or pid == ClientboundStartConfiguration.id(State.Play) or unwritable(packet) != none or filter_metadata(self.packet_items, State.Play, pid) {
+                if (self.mining_clock != 0 and mining_packet(pid)) or pid == ClientboundBossEvent.id(State.Play) or pid == ClientboundStartConfiguration.id(State.Play) or unwritable(packet) != none or filter_metadata(self.packet_items, State.Play, pid) {
                     all_ok = false
                     break
                 }
@@ -82117,7 +82242,7 @@ impl Network {
         }
         if self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.active() and not self.sending.contain_test {
             let pid = leading_varint(packet)
-            if pid != ClientboundBossEvent.id(State.Play) and pid != ClientboundStartConfiguration.id(State.Play) and unwritable(packet) == none and not filter_metadata(self.packet_items, State.Play, pid) {
+            if (self.mining_clock == 0 or not mining_packet(pid)) and pid != ClientboundBossEvent.id(State.Play) and pid != ClientboundStartConfiguration.id(State.Play) and unwritable(packet) == none and not filter_metadata(self.packet_items, State.Play, pid) {
                 let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
                 var f = self.fanout_buf.take() ?? List<u8>()
                 f.clear()
@@ -82208,7 +82333,7 @@ impl Network {
         }
         if self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.active() and not self.sending.contain_test {
             let pid = leading_varint(packet)
-            if pid != ClientboundBossEvent.id(State.Play) and pid != ClientboundStartConfiguration.id(State.Play) and unwritable(packet) == none and not filter_metadata(self.packet_items, State.Play, pid) {
+            if (self.mining_clock == 0 or not mining_packet(pid)) and pid != ClientboundBossEvent.id(State.Play) and pid != ClientboundStartConfiguration.id(State.Play) and unwritable(packet) == none and not filter_metadata(self.packet_items, State.Play, pid) {
                 let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
                 var f = self.fanout_buf.take() ?? List<u8>()
                 f.clear()
@@ -82748,7 +82873,7 @@ impl Network {
         if mask == 0u64 {
             return
         }
-        if fast_ok and (mask & ~fast_valid0) == 0u64 and (fast_threshold < 0 or raw_pkt.len() < usize.wrap(fast_threshold)) {
+        if fast_ok and (self.mining_clock == 0 or not mining_packet(pid)) and (mask & ~fast_valid0) == 0u64 and (fast_threshold < 0 or raw_pkt.len() < usize.wrap(fast_threshold)) {
             f_buf.clear()
             if preframe_plain_into(raw_pkt, fast_threshold, mut f_buf) {
                 var bits = mask
@@ -82874,7 +82999,7 @@ impl Network {
             return
         }
         let (fast_ok, fast_threshold, fast_valid0) = self.compact_fast_valid0(d)
-        let fast_batch_ok = fast_ok and (fast_threshold < 0 or fast_threshold >= 32)
+        let fast_batch_ok = fast_ok and self.mining_clock == 0 and (fast_threshold < 0 or fast_threshold >= 32)
         let upd_pid = ClientboundBlockUpdate.id(State.Play)
         let trn_pid = ClientboundAddTransientBlock.id(State.Play)
         let rem_pid = ClientboundRemoveEntities.id(State.Play)
@@ -105101,6 +105226,134 @@ impl Network {
     // one they dig, its stage sent the others. Changing the face only changes it. Stopping on
     // the block dug, if not air, breaks it where it's dug 0.7 of the way, its cracks taken off,
     // or keeps digging it till it's through, unless one's kept already. Aborting stops.
+    fn invalidate_mining(self, con: mut Connection) {
+        if let journal = mut con.mining_views { journal.value.reset(con.player.dim, self.mining_clock) }
+    }
+
+    fn observe_dig(self, con: mut Connection, kind: u8, x: i32, y: i32, z: i32, op: i64, origin: i64 = 0) {
+        let d = con.player.dim
+        if con.mining_views == none { con.mining_views = some(Box(MiningViews { dim: d })) }
+        let unsupported = con.hooks.translator != none or mapped(con.hooks, self.net_hooks) or not con.fakes.is_empty()
+        if let journal = mut con.mining_views {
+            if unsupported or journal.value.dim != d { journal.value.reset(d, self.mining_clock) }
+            journal.value.action(self.mining_clock, kind, x, y, z, op, origin: origin, mode: con.player.mode.id())
+        }
+    }
+
+    // Notes a chunk queued to the player, though its packet is still to be encoded or was
+    // compressed for another. What it showed is only ever said of a decoy repaired later.
+    fn observe_chunk(self, con: mut Connection, c: ChunkPos, evidence: (i64, i64, u8), plain: bool) {
+        let d = con.player.dim
+        if con.outbound != State.Play or con.gone or con.closing or con.carried.adopting { return }
+        if con.mining_views == none { con.mining_views = some(Box(MiningViews { dim: d })) }
+        let (made, sent, missing) = evidence
+        if let journal = mut con.mining_views {
+            if journal.value.dim != d { journal.value.reset(d, self.mining_clock) }
+            let known = plain and con.fakes.is_empty() and con.hooks.translator == none
+            journal.value.chunk_sent(c.x, c.z, self.mining_clock, if known { made } else { -1 }, sent, missing)
+        }
+    }
+
+    // Read only the final queue input, never a dry run or a hypothetical disguise sampled
+    // later at dig time. Pending codec jobs have no plain packet here and remain unknown.
+    fn observe_presentation(self, con: mut Connection, pid: i32, body: List<u8>) {
+        let play = State.Play
+        let d = con.player.dim
+        if d >= self.levels.len() or con.outbound != play or con.gone or con.closing or con.carried.adopting or
+            mapped(con.hooks, self.net_hooks) or hooked_out(self.net_hooks, con, pid) or not con.fakes.is_empty() or
+            pid == ClientboundRespawn.id(play) or pid == ClientboundStartConfiguration.id(play) {
+            self.invalidate_mining(mut con)
+            return
+        }
+        if pid == ClientboundForgetLevelChunk.id(play) {
+            if let journal = mut con.mining_views {
+                var rd = Reader.new(body.copy())
+                if let ok(_) = rd.varint() {
+                    if let ok(forgot) = ClientboundForgetLevelChunk.read(mut rd) {
+                        journal.value.forget(forgot.pos.x, forgot.pos.z, self.mining_clock)
+                        return
+                    }
+                }
+                journal.value.reset(d, self.mining_clock)
+            }
+            return
+        }
+        let px = mth_floor(con.player.x)
+        let py = mth_floor(con.player.y)
+        let pz = mth_floor(con.player.z)
+        let chunk = pid == ClientboundLevelChunkWithLight.id(play)
+        let single = pid == ClientboundBlockUpdate.id(play)
+        let source = if single { 1u8 } else if chunk { 3u8 } else { 2u8 }
+        var cells = List<(i32, i32, i32, i32)>()
+        if chunk {
+            let ok(sample) = sparse_samples(body, px, py, pz, self.world.dims[d].min_y, self.levels[d].nearby_decoys(py)) else {
+                self.invalidate_mining(mut con)
+                return
+            }
+            if sample.is_empty() { return }
+            cells = sample
+        } else {
+            if body.len() > 40960 {
+                self.invalidate_mining(mut con)
+                return
+            }
+            var rd = Reader.new(body.copy())
+            if let err(_) = rd.varint() {
+                self.invalidate_mining(mut con)
+                return
+            }
+            if single {
+                let ok(p) = ClientboundBlockUpdate.read(mut rd) else {
+                    self.invalidate_mining(mut con)
+                    return
+                }
+                cells.push((p.pos.x, p.pos.y, p.pos.z, p.state))
+            } else {
+                let ok(p) = ClientboundSectionBlocksUpdate.read(mut rd) else {
+                    self.invalidate_mining(mut con)
+                    return
+                }
+                let sx = i32.wrap(p.section >> 42) << 4
+                let sy = i32.wrap((p.section << 44) >> 44) << 4
+                let sz = i32.wrap((p.section << 22) >> 42) << 4
+                if p.blocks.len() > 4096 {
+                    self.invalidate_mining(mut con)
+                    return
+                }
+                for entry in p.blocks {
+                    let local = i32.wrap(entry & 4095)
+                    cells.push((sx | (local >> 8), sy | (local & 15), sz | ((local >> 4) & 15), i32.wrap(entry >> 12)))
+                }
+            }
+        }
+        if con.mining_views == none { con.mining_views = some(Box(MiningViews { dim: d })) }
+        if let journal = mut con.mining_views {
+            if journal.value.dim != d { journal.value.reset(d, self.mining_clock) }
+            let serial = journal.value.next_packet()
+            for (x, y, z, shown) in cells {
+                if shown < 0 or (i64(x) - i64(px)).abs() > 12 or (i64(y) - i64(py)).abs() > 12 or (i64(z) - i64(pz)).abs() > 12 {
+                    journal.value.discard(x, y, z, self.mining_clock)
+                    if not chunk { journal.value.cell_sent(x, y, z) }
+                    continue
+                }
+                var image = if journal.value.classify(self.mining_clock, chunk) {
+                    self.levels[d].mining_presentation(x, y, z, u32.wrap(shown))
+                } else { Presentation {} }
+                image.source = source
+                image.tick = self.mining_clock
+                image.packet = serial
+                image.state = shown
+                var cause = PresentationCause { kind: if chunk { CAUSE_REFRESH } else { self.presentation_source } }
+                if cause.kind == CAUSE_EDIT {
+                    cause = PresentationCause {}
+                    if let e = self.levels[d].presentation_edits { cause = e.value.sent(x, y, z) }
+                }
+                journal.value.record(x, y, z, image, cause)
+                if not chunk { journal.value.cell_sent(x, y, z) }
+            }
+        }
+    }
+
     fn block_break_action(mut self, con: mut Connection, x: i32, y: i32, z: i32, action: i32, direction: i32) {
         if action == START_DESTROY_BLOCK or action == ABORT_DESTROY_BLOCK {
             con.mining_origin = none
@@ -105122,6 +105375,10 @@ impl Network {
         if y > self.world.dims[d].min_y + self.world.dims[d].height - 1 {
             self.send_block(mut con, f, x, y, z)
             return
+        }
+        if self.mining_clock != 0 and self.dry == none {
+            let kind = if action == START_DESTROY_BLOCK { VIEW_START } else if action == ABORT_DESTROY_BLOCK { VIEW_ABORT } else { VIEW_STOP }
+            self.observe_dig(mut con, kind, x, y, z, 0)
         }
         // A dig of a block hidden from them, as no honest client can aim at one, does nothing:
         // no attack, which would light a redstone ore for everyone, and a reply of the block as
@@ -106656,8 +106913,11 @@ impl Network {
             }
         }
         let reward_op = if observe { attempt.op } else { 0i64 }
-        let mined = self.break_body(mut con, target, shared, false, edits, late, checked, mut dispatched, mut attempt.harvested, reward_op)
+        let mined = self.break_body(mut con, target, shared, false, edits, late, checked, mut dispatched, mut attempt.harvested, reward_op, attempt.op)
         self.levels[d].done_mined()
+        if self.mining_clock != 0 and self.dry == none and mined and attempt.harvested and con.player.dim == d {
+            self.observe_dig(mut con, VIEW_MINED, x, y, z, attempt.op, origin: attempt.origin)
+        }
         if mined and attempt.harvested and observe and attempt.op > 0 and con.player.dim == d {
             self.remember_break(mut con, attempt, target.pos, selected, epoch, teleport)
             dispatched = true
@@ -106767,7 +107027,7 @@ impl Network {
     // what its `block_break` event made of its drops and XP; where `late`, its dry run stopped,
     // and the event's dispatched here, as they're queued, `late_break`, and `dispatched` set.
     // Where `checked`, its dry run ran a shulker box's loot, which isn't run in one of its own.
-    fn break_body(mut self, con: mut Connection, target: BreakTarget, shared: Shared<Env>, preview: bool, edits: BreakEdits?, late: bool, checked: bool, dispatched: mut bool, harvested: mut bool, reward_op: i64 = 0) -> bool {
+    fn break_body(mut self, con: mut Connection, target: BreakTarget, shared: Shared<Env>, preview: bool, edits: BreakEdits?, late: bool, checked: bool, dispatched: mut bool, harvested: mut bool, reward_op: i64 = 0, actual_op: i64 = 0) -> bool {
         let d = con.player.dim
         let BreakTarget { pos: pos, state: state, correct: correct, held: held, operation: operation, .. } = target
         let BlockPos { x: x, y: y, z: z } = pos
@@ -106923,9 +107183,15 @@ impl Network {
             self.levels[d].spill_origin = none
         }
         let navigation_finish = self.begin_block_navigation(d)
+        let tracing = self.mining_clock != 0 and not preview and self.dry == none
+        var prior_edit = PresentationCause {}
+        if tracing {
+            prior_edit = self.levels[d].observe_write(PresentationCause { kind: CAUSE_DIG, actor: plugin_player(con), op: actual_op, origin: target.origin, pos: some((x, y, z)) })
+        }
         let changed = match finish_break_block(shared.value, mut self.levels[d], as_broken, adjusted, x, y, z, by) {
             ok(r) => r,
             err(thrown) => {
+                if tracing { _ = self.levels[d].observe_write(prior_edit) }
                 if trace {
                     self.levels[d].spill_target = none
                     self.levels[d].spill_origin = none
@@ -106937,6 +107203,7 @@ impl Network {
                 return false
             },
         }
+        if tracing { _ = self.levels[d].observe_write(prior_edit) }
         var source: (usize, usize, List<i32>)? = none
         var expected = 0usize
         if trace {
@@ -107622,6 +107889,11 @@ impl Network {
             self.send(mut con, ClientboundChunkBatchStart {}, State.Play)
             for i in at..at + size {
                 let c = batch[i]
+                // Drop previous evidence even when a deferred or cached encoding has no plain
+                // packet available here. A re-send must never inherit the old presentation.
+                if self.mining_clock != 0 {
+                    if let journal = mut con.mining_views { journal.value.forget(c.x, c.z, self.mining_clock) }
+                }
                 // Its packet hides the traced blocks that aren't covered, and those near the
                 // player are sent them after it (D2490).
                 if self.levels[d].reveal_reach() != none {
@@ -107663,6 +107935,7 @@ impl Network {
                 } else {
                     self.levels[d].packet(c, self.world.dims[d].ground, keep)
                 }
+                let evidence = self.levels[d].packet_evidence()
                 match pkt {
                     ChunkPacket.Plain(p) => self.send_bytes(mut con, p),
                     ChunkPacket.Shared { packet, key, version } => {
@@ -107679,6 +107952,7 @@ impl Network {
                         } else if private_chunk {
                             self.send_bytes(mut con, packet)
                         } else {
+                            if self.mining_clock != 0 { self.observe_presentation(mut con, ClientboundLevelChunkWithLight.id(State.Play), packet) }
                             self.link.sent(con.conn, packet)
                             con.out.shared(packet, key, version)
                         }
@@ -107695,6 +107969,7 @@ impl Network {
                             }
                         } else {
                             if let p = packet {
+                                if self.mining_clock != 0 { self.observe_presentation(mut con, ClientboundLevelChunkWithLight.id(State.Play), p) }
                                 self.link.sent(con.conn, p)
                             }
                             con.out.compressed(body, threshold)
@@ -107713,6 +107988,7 @@ impl Network {
                             }
                         } else {
                             if let p = packet {
+                                if self.mining_clock != 0 { self.observe_presentation(mut con, ClientboundLevelChunkWithLight.id(State.Play), p) }
                                 self.link.sent(con.conn, p)
                             }
                             con.out.shared_compressed(body, threshold)
@@ -107742,6 +108018,7 @@ impl Network {
                         }
                     },
                 }
+                if self.mining_clock != 0 { self.observe_chunk(mut con, c, evidence, not private_chunk and not viewed) }
                 self.xray_stats.since.chunk_packets += 1
                 // What the debug views have of it, `startTrackingChunk` (CAL-505).
                 self.debug_chunk_sent(d, mut con, c)
@@ -121092,6 +121369,139 @@ impl Network {
     }
 
     // What anti-xray counted since the server started, as the profiler reads it (D2490).
+    // One immutable snapshot per sample. Never run the per-player diagnostics or
+    // expose the decoy field, seed or individual identities through this path.
+    fn sample_mining_visibility(mut self) {
+        var enabled = false
+        if let d = self.driver.value {
+            for p in d.host.plugins {
+                if p.enabled and not p.guard.disabled and p.granted & (1u64 << CAP_MINING_OBSERVER) != 0 {
+                    enabled = true
+                    break
+                }
+            }
+        }
+        if not enabled {
+            if let d = mut self.driver.value {
+                d.host.bindings.visibility_stats = none
+                d.host.bindings.visibility_settings = none
+            }
+            return
+        }
+        let settings = self.mining_visibility_config()
+        // Wall time and asynchronous completion counters are not replay inputs.
+        let stats: Shared<List<u8>>? = if self.link.recording() or self.link.replaying() { none } else { self.mining_visibility_counters() }
+        if let d = mut self.driver.value {
+            d.host.bindings.visibility_settings = settings
+            d.host.bindings.visibility_stats = stats
+        }
+    }
+
+    fn mining_visibility_config(self) -> Shared<List<u8>>? {
+        let config = self.world.settings.anti_xray.copy()
+        var values = JavaHashMap<String, Tag>()
+        values.insert(String("tick"), Tag.Long(i64(self.ticks)))
+        values.insert(String("version"), Tag.Int(1))
+        values.insert(String("scope"), Tag.Str(String("global")))
+        values.insert(String("updates"), Tag.Str(String("restart_required")))
+        values.insert(String("pending_known"), Tag.Byte(0))
+        values.insert(String("enabled"), Tag.Byte(if config.on { 1 } else { 0 }))
+        values.insert(String("raycast"), Tag.Byte(if config.on and config.ray { 1 } else { 0 }))
+        values.insert(String("configured_raycast"), Tag.Byte(if config.ray { 1 } else { 0 }))
+        let mode = if config.scatter { config.fake_ores_text() } else { String("off") }
+        values.insert(String("decoys"), Tag.Str(if config.on { mode.copy() } else { String("off") }))
+        values.insert(String("configured_decoys"), Tag.Str(mode))
+        var extra = List<Tag>()
+        var size = 0usize
+        for name in config.hidden {
+            size += name.len()
+            if extra.len() >= 1024 or size > 16384 { return none }
+            extra.push(Tag.Str(name.copy()))
+        }
+        values.insert(String("extra_blocks"), Tag.List(extra))
+        return match frame_event(values) {
+            ok(bytes) => some(Shared(bytes)),
+            err(_) => none,
+        }
+    }
+
+    /// The tick a viewer's history counts by, as a test compares one with it.
+    pub fn host_tick_for_test(self) -> u64 {
+        return if let d = self.driver.value { d.host.permission_tick } else { 0u64 }
+    }
+
+    /// How many of those online a mining history is kept for.
+    pub fn mining_histories_for_test(self) -> i32 {
+        var kept = 0
+        for i in 0..self.connections.len() {
+            if let cell = self.connections[i] {
+                let c = cell.value else continue
+                if c.mining_views != none { kept += 1 }
+            }
+        }
+        return kept
+    }
+
+    /// Why the repairs near the digs of those online had an earlier image or not, together.
+    pub fn repair_tally(self) -> RepairTally {
+        var sum = RepairTally()
+        for i in 0..self.connections.len() {
+            if let cell = self.connections[i] {
+                let c = cell.value else continue
+                if let journal = c.mining_views { sum.add(journal.value.tally) }
+            }
+        }
+        return sum
+    }
+
+    fn mining_visibility_counters(self) -> Shared<List<u8>>? {
+        let tallied = self.repair_tally()
+        let counts = self.xray_counts()
+        let since = self.xray_stats.since.copy()
+        var values = JavaHashMap<String, Tag>()
+        values.insert(String("tick"), Tag.Long(i64(self.ticks)))
+        values.insert(String("version"), Tag.Int(1))
+        values.insert(String("repairs_cached"), Tag.Long(tallied.cached))
+        values.insert(String("repairs_attested"), Tag.Long(tallied.attested))
+        values.insert(String("repairs_unsent"), Tag.Long(tallied.unsent))
+        values.insert(String("repairs_stale"), Tag.Long(tallied.stale))
+        values.insert(String("repairs_late"), Tag.Long(tallied.late))
+        values.insert(String("repairs_edge"), Tag.Long(tallied.edge))
+        values.insert(String("repairs_replaced"), Tag.Long(tallied.replaced))
+        values.insert(String("repairs_mixed"), Tag.Long(tallied.mixed))
+        values.insert(String("ticks"), Tag.Long(i64.wrap(since.ticks)))
+        values.insert(String("tick_ns"), Tag.Long(i64.wrap(since.tick_ns)))
+        values.insert(String("xray_ns"), Tag.Long(i64.wrap(since.xray_ns)))
+        values.insert(String("work_ns"), Tag.Long(i64.wrap(since.work_ns)))
+        values.insert(String("watch_ns"), Tag.Long(i64.wrap(since.watch_ns)))
+        values.insert(String("reach_ns"), Tag.Long(i64.wrap(since.reach_ns)))
+        values.insert(String("far_waited_dropped"), Tag.Long(i64.wrap(since.far_waited_dropped)))
+        values.insert(String("far_owed_peak"), Tag.Long(i64.wrap(since.far_owed_peak)))
+        values.insert(String("reveal_bytes_peak"), Tag.Long(i64.wrap(since.reveal_bytes_peak)))
+        values.insert(String("kept_packet_bytes_peak"), Tag.Long(i64.wrap(since.kept_packet_bytes_peak)))
+        values.insert(String("terrain_bytes_peak"), Tag.Long(i64.wrap(since.terrain_bytes_peak)))
+        values.insert(String("chunks"), Tag.Long(i64.wrap(counts.chunks)))
+        values.insert(String("cells"), Tag.Long(i64.wrap(counts.cells)))
+        values.insert(String("fakes"), Tag.Long(i64.wrap(counts.fakes)))
+        values.insert(String("steps"), Tag.Long(i64.wrap(counts.steps)))
+        values.insert(String("lines"), Tag.Long(i64.wrap(counts.lines)))
+        values.insert(String("cut"), Tag.Long(i64.wrap(counts.cut)))
+        values.insert(String("walks"), Tag.Long(i64.wrap(counts.walks)))
+        values.insert(String("shown"), Tag.Long(i64.wrap(counts.shown)))
+        values.insert(String("hidden"), Tag.Long(i64.wrap(counts.hidden)))
+        values.insert(String("reveals"), Tag.Long(i64.wrap(counts.reveals)))
+        values.insert(String("entities"), Tag.Long(i64.wrap(counts.entities)))
+        values.insert(String("bytes"), Tag.Long(i64.wrap(counts.bytes)))
+        values.insert(String("resent"), Tag.Long(i64.wrap(counts.resent)))
+        values.insert(String("late"), Tag.Long(i64.wrap(counts.late)))
+        values.insert(String("restates"), Tag.Long(i64.wrap(counts.restates)))
+        values.insert(String("restates_capped"), Tag.Long(i64.wrap(counts.restates_capped)))
+        return match frame_event(values) {
+            ok(bytes) => some(Shared(bytes)),
+            err(_) => none,
+        }
+    }
+
     fn xray_counts(self) -> XrayCounts {
         let since = self.xray_stats.since.copy()
         return XrayCounts {
@@ -155119,6 +155529,7 @@ impl Network {
                 },
             }
         }
+        let changed_by_hook = unhooked != none
         let outgoing = if client_ids {
             match client_packet(con.hooks, self.net_hooks, con.outbound, hooked, self.packet_items, self.streams) {
                 // A custom block entity's that a vanilla client isn't sent, with what an
@@ -155222,6 +155633,16 @@ impl Network {
         if not translated_drop and not con.hooks.has_disconnect_op() {
             if not unreplayed {
                 self.link.sent(con.conn, wire_out, replay_check: replay_check)
+            }
+            if self.mining_clock != 0 and con.outbound == State.Play {
+                let wire_id = leading_varint(wire_out)
+                if mining_packet(wire_id) or mining_packet(sent_now.1) {
+                    if plugins_own or translated or client_ids or ran_translator or unreplayed or wire_id != sent_now.1 or changed_by_hook {
+                        self.invalidate_mining(mut con)
+                    } else {
+                        self.observe_presentation(mut con, wire_id, wire_out)
+                    }
+                }
             }
             con.last_sent = sent_now
             if self.sending.contain_test or not con.out.push_plain(wire_out) {
@@ -164329,6 +164750,11 @@ fn faked_packet(con: Connection, pid: i32, fake_add: bool) -> bool {
     if con.type_displays.loaded and type_block_packet(pid) { return true }
     let shows = not con.fake_entities.is_empty() or con.fake_entities.any_taken()
     return shows and (pid == ClientboundAddEntity.id(play) or pid == ClientboundRemoveEntities.id(play) or pid == ClientboundRespawn.id(play) or pid == ClientboundStartConfiguration.id(play))
+}
+
+fn mining_packet(pid: i32) -> bool {
+    let play = State.Play
+    return type_block_packet(pid) or pid == ClientboundLevelChunkWithLight.id(play) or pid == ClientboundForgetLevelChunk.id(play) or pid == ClientboundRespawn.id(play) or pid == ClientboundStartConfiguration.id(play)
 }
 
 fn type_block_packet(pid: i32) -> bool {

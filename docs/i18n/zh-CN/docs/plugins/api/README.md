@@ -7,7 +7,7 @@ description: calcite_v1 插件 ABI，由唯一定义 plugins/api/v1/calcite_v1.t
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-版本 1.7，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
+版本 1.8，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
 
 Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v1_bind` 的宿主表调用，WASM 插件从 `calcite_v1` 模块导入相同的函数。参数仅为普通 C 和 WASM 值：整数、浮点数、64 位句柄、上下文令牌，以及指向插件自身内存的指针与长度对。
 
@@ -173,6 +173,8 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `action_audit` | 23 | 否 | 读取操作记录中的方块实体和物品栏数据，并在模拟前否决挖掘。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
 | `udp_listen` | 24 | 否 | 实时接收 UDP 数据报并回复近期的发送方。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
 | `mine_from_origin` | 25 | 否 | 允许 `try_break_as_player` 在正常触及范围外开采距最初采掘位置不超过 16 格的方块。还需要 `mine_as_player`。设为 `require-trusted-plugins=true` 时，即使是受信任的插件，这两项能力也都需要显式授权。 |
+| `mining_observer` | 26 | 否 | 读取有限的挖掘记录和附近方块的显示记录。严格模式下，受信任的插件也需要显式授权。 |
+| `visibility_control` | 27 | 否 | 临时加强玩家的可见性限制。严格模式下，受信任的插件也需要显式授权。 |
 
 ### 按能力划分的导入 {#imports-by-capability}
 
@@ -203,6 +205,8 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon` |
 | `mine_as_player` | `try_break_as_player`, `break_blocks_as_player`, `break_batch_result` |
 | `udp_listen` | `async_udp_listen` |
+| `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
+| `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
 
 ## 导出 {#exports}
 

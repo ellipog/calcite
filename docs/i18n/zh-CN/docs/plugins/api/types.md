@@ -553,6 +553,15 @@ description: calcite_v1 的枚举及批量记录布局。
 | `closed` | 2 | 视图已关闭且不再有效。 |
 | `rejected` | 3 | 请求的菜单未能打开。 |
 
+### VisibilityProfile
+
+`hide-ores-raycast` 向某个玩家显示多少内容，用于 `player_set_visibility_profile`。配置只会比管理员的设置显示得更少，绝不会更多。以后的版本可能会增加新的取值。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `ordinary` | 0 | 使用管理员的设置。 |
+| `strict_rays` | 1 | 视线从玩家眼睛当前所在的位置发出，而不是从即将到达的位置发出。 |
+
 ## 布局 {#layouts}
 
 布局为固定的小端序记录，在 C、Calx 和 WASM 中相同。偏移量和大小以字节为单位。

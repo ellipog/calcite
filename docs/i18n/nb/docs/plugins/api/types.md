@@ -553,6 +553,15 @@ Hva som skjedde med en virtuell meny som følges.
 | `closed` | 2 | Visningen ble lukket og er ikke lenger gyldig. |
 | `rejected` | 3 | Den forespurte menyen ble ikke åpnet. |
 
+### VisibilityProfile
+
+Hvor mye `hide-ores-raycast` viser én spiller, for `player_set_visibility_profile`. En profil viser alltid mindre enn operatørens innstillinger, aldri mer. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `ordinary` | 0 | Operatørens innstillinger. |
+| `strict_rays` | 1 | Linjene trekkes fra der øynene til spilleren er, ikke fra der de snart vil være. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.

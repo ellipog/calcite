@@ -170,7 +170,7 @@ Every handler needs `events`. These need one more, and subscribing without it re
 | `"player_mined"`, `"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-By default the server grants what the manifest asks for, unless the operator denies it. With `require-trusted-plugins=true`, `action_audit`, `protect_mining`, `mine_as_player` and `mine_from_origin` each need a `grant` in `plugins/capabilities.toml`, even for a plugin in `trusted-plugins`. See [capabilities](capabilities-and-budgets.md#capabilities).
+By default the server grants what the manifest asks for, unless the operator denies it. With `require-trusted-plugins=true`, `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `mine_as_player` and `mine_from_origin` each need a `grant` in `plugins/capabilities.toml`, even for a plugin in `trusted-plugins`. See [capabilities](capabilities-and-budgets.md#capabilities).
 
 ## Events
 
@@ -347,6 +347,14 @@ In API 1.6, a `player_break_result` with `reason = "denied"` and `check_failed =
 Send the request from the direct event, a region command or a scheduled task for that player. A broken tool, an expired origin or a changed target can return `STATUS_CONFLICT` immediately. A target that changes after queuing gives `stale`. The server queues up to 256 requests and processes up to 16 per tick.
 
 Keep the returned request number. Only the requesting plugin receives the result. Count a harvest only when `reason` is `mined`. A requested break carries its own `op` and the same `origin`. Ignore events with `secondary = true` when starting a series. Discard outstanding IDs on reload or disable. If you run out of callback budget, you can miss a result. Never assume a missing result means the block is still there.
+
+**Mining observations (API 1.8).** Request `mining_observer` in the manifest. Under `require-trusted-plugins=true` the operator must grant it explicitly, even to a trusted plugin; otherwise it's given unless `deny` lists it. It allows reads only. In a player region callback, call `player_mining_views(player, after)` with zero first, then use `next` for that session and world. Each NBT page holds up to 32 of the last 128 rows. Stop on an empty page. Discard prior conclusions after a gap, invalidation, session change or world change.
+
+A row records a mining action or a nearby queued presentation. A packet provides no proof of delivery, sight or intent. Unknown data stays unknown. A fake can cover a real ore. Only sparse decoys have a local group ID. Ignore full mode, ambiguous groups and corrections without a known cause. Read `mining_visibility_settings()` and `mining_visibility_stats()` globally or in a region. Samples refresh every 20 ticks. Stats are unavailable during recording and replay. Settings changes require a restart.
+
+A row's fields are `tick`, `type`, `pos`, `actor`, `op`, `prior`, `current`, `cause`, `cause_pos`, each present where the server knows it. `prior` and `current` describe an image as `real`, `concealed`, `fake`, or `unknown`. `cause` is one of `direct`, `other_player`, `secondary`, `explosion`, `piston`, `ray`, `proximity`, `refresh`, `unknown`. After a decoy is taken back, `prior` gives the decoy's `state`, its vein's `group`, `underlay = "ground_only"` where nothing valuable was under it, and the `tick` its chunk was queued. `kit.read_mining_views` decodes a page. `type` is one of `start`, `stop`, `abort`, `mined`, `update`, `invalidated`. Rows also carry `seq`, `gamemode`, `secondary`, `origin` and `restored`, which is 1 where what was hidden is shown as it is. An image also has `packet`, `chunk_packet`, `tick`, `source`, `mode`, where `mode` is `veins` or `full`. After an invalidation its kind is `invalidated`.
+
+**Strict ray profile (API 1.8).** The separate `visibility_control` capability, granted the same way, allows `player_visibility_profile(player)` and `player_set_visibility_profile(player, revision, profile, ticks)` in the player's region. Use the revision just read. When `strict_supported` is set, `strict_rays` disables predictive lookahead for 1 to 1200 ticks. Read back after the next watch step. The owner can clear with `ordinary` and zero ticks. Shared decoy encoding stays fixed. A correction's `cause` is unknown if changes overlap or the evidence is incomplete. Never infer an actor from timing.
 
 **Ordered batches (API 1.6).** Declare `events` and `mine_as_player`. Subscribe to `player_mined` in the region. Batches do not send `player_break_result`. After a direct harvest, use `queue_breaks(ctx, player, world, origin, targets, reserve)` from `calcite.kit` or the raw `break_blocks_as_player` call. Save the returned ticket.
 

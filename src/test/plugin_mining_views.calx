@@ -1,0 +1,776 @@
+/// Compare two loopback clients' block packets with a read-only plugin's per-session
+/// journal. No plugin can mine, change a block or edit an outgoing packet in this scene.
+module test.plugin_mining_views
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundBlockUpdate, ClientboundSectionBlocksUpdate, ClientboundSystemChat, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAction}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader, Writer}
+import registry.builtin.{builtin_entries}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.process.{Command, current_exe}
+import test.anti_xray_audit.{read_sent}
+import test.support.hostile.{Rig, chunks_received, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
+import world.anti_xray.{Settings as XraySettings}
+import world.blocks.{default_offsets, first_states}
+import world.digging.{ABORT_DESTROY_BLOCK, START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const SCOPE: str = #"
+import calcite.{RegionCtx, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_UNSUPPORTED}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text, one_tag, read_mining_views}
+import std.nbt.{Tag}
+
+@plugin(id: "scope", api: "1.8")
+pub struct Scope {
+    history: History
+    counters: Counters
+    profile: Profile
+    tighten: Tighten
+    restore: Restore
+    repairs: Repairs
+}
+
+fn long(m: LinkedMap<String, Tag>, key: str) -> i64 {
+    if let Tag.Long(v) = m.find(key) { return v }
+    if let Tag.Int(v) = m.find(key) { return i64(v) }
+    return -1
+}
+
+// Every update since the last break asked about, with what the viewer had there before.
+@command("repairs")
+pub fn repairs(ctx: RegionCtx, src: Source) -> Text {
+    let player = src.player() else return Text.plain("offline")
+    var after = 0i64
+    var mined = 0
+    var out = String("")
+    for _ in 0..5 {
+        let page = read_mining_views(ctx, player, after)!
+        if page.rows.is_empty() { break }
+        after = page.next
+        for row in page.rows {
+            let Tag.Compound(m) = row else return Text.plain("bad row")
+            let Tag.String(kind) = m.find("type") else return Text.plain("no type")
+            if kind == "mined" {
+                mined += 1
+                out = String("")
+            }
+            if kind != "update" { continue }
+            let Tag.IntArray(at) = m.find("pos") else return Text.plain("no pos")
+            let Tag.Compound(prior) = m.find("prior") else return Text.plain("no prior")
+            let Tag.String(image) = prior.find("kind") else return Text.plain("no image")
+            let Tag.String(cause) = m.find("cause") else return Text.plain("no cause")
+            let ground = prior.contains("underlay") and prior["underlay"] == Tag.String("ground_only")
+            out = "{out}R,{at[0]},{at[1]},{at[2]},{cause},{image},{long(prior, "state")},{long(prior, "group")},{if ground { 1 } else { 0 }},{long(prior, "tick")},{long(m, "tick")};"
+        }
+    }
+    return Text.plain("repairs {mined} {out}.")
+}
+
+@command("counters")
+pub fn counters(ctx: RegionCtx, _src: Source) -> Text {
+    let Tag.Compound(m) = one_tag(ctx.mining_visibility_stats()!)! else return Text.plain("bad sample")
+    let Tag.Int(v) = m.find("version") else return Text.plain("no version")
+    let Tag.Long(tick) = m.find("tick") else return Text.plain("no tick")
+    let Tag.Long(_) = m.find("xray_ns") else return Text.plain("no duration")
+    let Tag.Long(_) = m.find("chunks") else return Text.plain("no chunks")
+    let Tag.Long(_) = m.find("far_waited_dropped") else return Text.plain("no drops")
+    let Tag.Long(_) = m.find("terrain_bytes_peak") else return Text.plain("no peak")
+    if v != 1 or tick < 20 or tick % 20 != 0 or m.contains("players") { return Text.plain("bad fields") }
+    return Text.plain("server counters ok.")
+}
+
+fn settings(ctx: RegionCtx) -> bool {
+    let Tag.Compound(m) = one_tag(ctx.mining_visibility_settings()!)! else return false
+    let Tag.Int(v) = m.find("version") else return false
+    let Tag.String(scope) = m.find("scope") else return false
+    let Tag.String(updates) = m.find("updates") else return false
+    let Tag.Byte(pending) = m.find("pending_known") else return false
+    let Tag.Byte(enabled) = m.find("enabled") else return false
+    let Tag.Byte(ray) = m.find("raycast") else return false
+    let Tag.String(decoys) = m.find("decoys") else return false
+    let Tag.List(_) = m.find("extra_blocks") else return false
+    let Tag.Long(_) = m.find("tick") else return false
+    if v != 1 or pending != 0 or scope != "global" or updates != "restart_required" { return false }
+    if enabled == 0 and (ray != 0 or decoys != "off") { return false }
+    if decoys != "off" and decoys != "veins" and decoys != "full" { return false }
+    let err(no_stats) = ctx.mining_visibility_stats() else return false
+    return no_stats.code == STATUS_NOT_FOUND
+}
+
+@command("tighten")
+pub fn tighten(ctx: RegionCtx, src: Source) -> Text {
+    let player = src.player() else return Text.plain("offline")
+    let Tag.Compound(m) = one_tag(ctx.player_visibility_profile(player)!)! else return Text.plain("no profile")
+    let Tag.Long(rev) = m.find("revision") else return Text.plain("no revision")
+    let Tag.Byte(supported) = m.find("strict_supported") else return Text.plain("no strict flag")
+    if supported == 0 { return Text.plain("strict unavailable") }
+    let err(unknown) = ctx.player_set_visibility_profile(player, rev, 2, 100) else return Text.plain("unknown profile accepted")
+    let err(stale) = ctx.player_set_visibility_profile(player, rev + 1, 1, 100) else return Text.plain("stale profile accepted")
+    let err(invalid) = ctx.player_set_visibility_profile(player, rev, 1, 1201) else return Text.plain("lease too long")
+    if unknown.code != STATUS_BAD_ARGUMENT or stale.code != STATUS_CONFLICT or invalid.code != STATUS_BAD_ARGUMENT { return Text.plain("wrong rejection") }
+    ctx.player_set_visibility_profile(player, rev, 1, 100)!
+    return Text.plain("queued.")
+}
+
+@command("profile")
+pub fn profile(ctx: RegionCtx, src: Source) -> Text {
+    let player = src.player() else return Text.plain("offline")
+    let Tag.Compound(m) = one_tag(ctx.player_visibility_profile(player)!)! else return Text.plain("no profile")
+    let Tag.Int(mode) = m.find("profile") else return Text.plain("no mode")
+    let Tag.Byte(owned) = m.find("own") else return Text.plain("no owner")
+    let Tag.Byte(pending) = m.find("pending") else return Text.plain("no pending flag")
+    let Tag.String(decoys) = m.find("decoys") else return Text.plain("no decoys")
+    return Text.plain("profile {mode} {owned} {pending} {decoys}.")
+}
+
+@command("restore")
+pub fn restore(ctx: RegionCtx, src: Source) -> Text {
+    let player = src.player() else return Text.plain("offline")
+    let Tag.Compound(m) = one_tag(ctx.player_visibility_profile(player)!)! else return Text.plain("no profile")
+    let Tag.Long(rev) = m.find("revision") else return Text.plain("no revision")
+    ctx.player_set_visibility_profile(player, rev, 0, 0)!
+    return Text.plain("cleared.")
+}
+
+@command("history")
+pub fn history(ctx: RegionCtx, src: Source) -> Text {
+    let player = src.player() else return Text.plain("offline")
+    if not settings(ctx) { return Text.plain("bad settings") }
+    let Tag.Compound(v) = one_tag(ctx.player_visibility_profile(player)!)! else return Text.plain("no profile")
+    let Tag.Long(revision) = v.find("revision") else return Text.plain("no revision")
+    let err(unavailable) = ctx.player_set_visibility_profile(player, revision, 1, 30) else return Text.plain("watch enabled without rays")
+    if unavailable.code != STATUS_UNSUPPORTED { return Text.plain("wrong disabled status") }
+    let err(bad) = ctx.player_mining_views(player, -1) else return Text.plain("accepted invalid cursor")
+    if bad.code != STATUS_BAD_ARGUMENT { return Text.plain("wrong cursor status") }
+    let page = read_mining_views(ctx, player)!
+    if page.session.raw != player.raw or page.world.raw == 0 { return Text.plain("wrong owner") }
+    let tail = read_mining_views(ctx, player, page.next)!
+    if tail.next != page.next or tail.gap or not tail.rows.is_empty() { return Text.plain("duplicate page") }
+    var starts = 0
+    var aborts = 0
+    var mined = 0
+    var updates = 0
+    var first = -1
+    var last = -1
+    var seq = 0i64
+    var tick = 0i64
+    for row in page.rows {
+        let Tag.Compound(m) = row else return Text.plain("bad row")
+        let Tag.Long(s) = m.find("seq") else return Text.plain("no seq")
+        let Tag.Long(t) = m.find("tick") else return Text.plain("no tick")
+        let Tag.String(kind) = m.find("type") else return Text.plain("no type")
+        if s <= seq or t < tick { return Text.plain("out of order") }
+        seq = s
+        tick = t
+        if kind == "invalidated" { continue }
+        let Tag.IntArray(pos) = m.find("pos") else return Text.plain("no pos")
+        if pos != [0, -60, 1] { continue }
+        let Tag.Compound(prior) = m.find("prior") else return Text.plain("no prior")
+        let Tag.Compound(now) = m.find("current") else return Text.plain("no current")
+        if kind == "abort" { aborts += 1 }
+        if kind == "mined" { mined += 1 }
+        if kind == "start" {
+            let Tag.Int(state) = now.find("state") else return Text.plain("unknown start")
+            let Tag.Long(at) = now.find("tick") else return Text.plain("unknown packet tick")
+            let Tag.Long(packet) = now.find("packet") else return Text.plain("unknown packet")
+            let Tag.String(image) = now.find("kind") else return Text.plain("unknown image")
+            if at > t or packet <= 0 or image != "real" { return Text.plain("unproven start") }
+            if starts > 0 and state != first { return Text.plain("changed during abort") }
+            first = state
+            starts += 1
+        }
+        if kind == "update" {
+            let Tag.Int(old) = prior.find("state") else return Text.plain("no previous")
+            let Tag.Int(state) = now.find("state") else return Text.plain("no update")
+            let Tag.Long(before) = prior.find("packet") else return Text.plain("no previous packet")
+            let Tag.Long(next) = now.find("packet") else return Text.plain("no new packet")
+            if old == state or old != first or next <= before { return Text.plain("false transition") }
+            last = state
+            updates += 1
+        }
+    }
+    return Text.plain("history {starts} {aborts} {mined} {updates} {first} {last}.")
+}
+"#
+
+fn observer_host(dir: String, runtime: String, replaying: bool) -> PluginHost {
+    let vanilla = load_vanilla_data()
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("scope")], replays: replaying }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.plugins.len() == 1 and host.plugins[0].runtime == runtime)
+    host.bind_registries(vanilla.registries.copy())
+    return host
+}
+
+fn said(rig: mut Rig, at: usize, line: String) -> String {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick()
+    var reply: String? = none
+    for _ in 0..400 {
+        if let packets = mut rig.clients[at].command_packets {
+            while let (name, body) = packets.pop() {
+                if name == "system_chat" {
+                    var r = Reader.new(body)
+                    let text = ClientboundSystemChat.read(mut r)!.content.to_json()
+                    // Receiving a diamond can announce an advancement in the same tick.
+                    if not text.contains("chat.type.advancement.") { reply = some(text) }
+                }
+            }
+        }
+        if reply != none { break }
+        rig.wait_step()
+    }
+    let got = reply else panic("no reply to {line}, closed {rig.clients[at].closed}")
+    rig.tick()
+    return got
+}
+
+fn expect(rig: mut Rig, at: usize, command: String, wanted: String) {
+    let got = said(mut rig, at, command.copy())
+    assert(got.contains(wanted), "{command} expected {wanted}, got {got}")
+}
+
+fn wire_state(rig: Rig, at: usize) -> i32 {
+    var shown = -1
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    for i in 0..raw.len() {
+        let (id, body) = raw[i].copy()
+        let name = names[usize.wrap(id)].copy()
+        var r = Reader.new(body)
+        if name == "block_update" {
+            let u = ClientboundBlockUpdate.read(mut r)!
+            if u.pos.x == 0 and u.pos.y == -60 and u.pos.z == 1 { shown = u.state }
+        } else if name == "section_blocks_update" {
+            let u = ClientboundSectionBlocksUpdate.read(mut r)!
+            let sx = i32.wrap(u.section >> 42)
+            let sy = i32.wrap((u.section << 44) >> 44)
+            let sz = i32.wrap((u.section << 22) >> 42)
+            for k in 0..u.blocks.len() {
+                let b = u.blocks[k]
+                let place = i32.wrap(b & 4095)
+                let x = sx * 16 + ((place >> 8) & 15)
+                let y = sy * 16 + (place & 15)
+                let z = sz * 16 + ((place >> 4) & 15)
+                if x == 0 and y == -60 and z == 1 { shown = i32.wrap(b >> 12) }
+            }
+        }
+    }
+    return shown
+}
+
+fn swing(rig: mut Rig, actor: usize, action: i32, serial: i32) {
+    let pos = BlockPos { x: 0, y: -60, z: 1 }
+    rig.send(actor, packet(ServerboundPlayerAction { action: action, pos: pos, direction: 2u8, sequence: serial }, State.Play))
+    rig.tick()
+}
+
+fn settle(rig: mut Rig) {
+    for _ in 0..4 {
+        rig.server.wait_rays_for_test()
+        rig.tick()
+    }
+}
+
+fn live_counters(dir: String, runtime: String) {
+    let host = observer_host(dir, runtime, false)
+    let net = Net.new()!
+    var v = load_vanilla_data()
+    var config = XraySettings.parse_rays(true, String(""), true)
+    _ = config.fake_ores(String("veins"))
+    v.world.settings.anti_xray = config
+    var srv = open_server_on(v, Link.live(net), "{dir}/live", true)
+    srv.install_plugins(host)
+    let port = srv.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+    let at = rig.game_time() + 40
+    let actor = rig.join("Steve", some(at))
+    let second_at = rig.game_time() + 40
+    let other = rig.join("Alex", some(second_at))
+    rig.console("gamemode survival @a")
+    rig.tick_n(24)
+    expect(mut rig, actor, "scope:counters", "server counters ok.")
+    expect(mut rig, actor, "scope:tighten", "queued.")
+    settle(mut rig)
+    expect(mut rig, actor, "scope:profile", "profile 1 1 0 veins.")
+    expect(mut rig, other, "scope:profile", "profile 0 0 0 veins.")
+    expect(mut rig, actor, "scope:restore", "cleared.")
+    settle(mut rig)
+    expect(mut rig, actor, "scope:profile", "profile 0 0 0 veins.")
+    expect(mut rig, actor, "scope:tighten", "queued.")
+    rig.tick_n(101)
+    settle(mut rig)
+    expect(mut rig, actor, "scope:profile", "profile 0 0 0 veins.")
+    stopped(mut rig)
+}
+
+// The box of stone the repairs are looked for in, chunks away from where the players join.
+const BOX_X: i32 = 96
+const BOX_Y: i32 = -60
+const BOX_Z: i32 = -16
+const BOX_SIDE: i32 = 32
+const BOX_HIGH: i32 = 24
+
+fn box_at(x: i32, y: i32, z: i32) -> usize? {
+    let (bx, by, bz) = (x - BOX_X, y - BOX_Y, z - BOX_Z)
+    if bx < 0 or by < 0 or bz < 0 or bx >= BOX_SIDE or by >= BOX_HIGH or bz >= BOX_SIDE { return none }
+    return some(usize.wrap((by * BOX_SIDE + bz) * BOX_SIDE + bx))
+}
+
+// What the client has of the box after the packets it took since last asked, 0 to 65535 a state.
+fn follow(rig: mut Rig, at: usize, view: mut List<i32>) {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    rig.clients[at].play_bytes = some(List<(i32, List<u8>)>())
+    for (id, body) in raw {
+        let name = names[usize.wrap(id)].copy()
+        var r = Reader.new(body.copy())
+        if name == "level_chunk_with_light" {
+            let cx = r.i32()!
+            let cz = r.i32()!
+            if box_at(cx * 16, BOX_Y, cz * 16) == none { continue }
+            var w = Writer.new()
+            w.varint(id)
+            w.raw(body)
+            let chunk = read_sent(w.into_bytes(), 65536)
+            for y in BOX_Y..BOX_Y + BOX_HIGH {
+                for z in 0..16 {
+                    for x in 0..16 {
+                        let up = y + 64
+                        let st = chunk.sections[usize.wrap(up >> 4)][usize.wrap(((up & 15) << 8) | (z << 4) | x)]
+                        view[box_at(cx * 16 + x, y, cz * 16 + z)!] = i32.wrap(st)
+                    }
+                }
+            }
+        } else if name == "block_update" {
+            let u = ClientboundBlockUpdate.read(mut r)!
+            if let i = box_at(u.pos.x, u.pos.y, u.pos.z) { view[i] = u.state }
+        } else if name == "section_blocks_update" {
+            let u = ClientboundSectionBlocksUpdate.read(mut r)!
+            let sx = i32.wrap(u.section >> 42) * 16
+            let sy = i32.wrap((u.section << 44) >> 44) * 16
+            let sz = i32.wrap((u.section << 22) >> 42) * 16
+            for b in u.blocks {
+                let place = i32.wrap(b & 4095)
+                if let i = box_at(sx + (place >> 8), sy + (place & 15), sz + ((place >> 4) & 15)) { view[i] = i32.wrap(b >> 12) }
+            }
+        }
+    }
+}
+
+fn had(view: List<i32>, x: i32, y: i32, z: i32) -> i32 {
+    let i = box_at(x, y, z) else return -1
+    return view[i]
+}
+
+const AROUND: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+
+// A fake in the client's `view` near `mid` and still all stone out to seven steps but for its own
+// vein, and a block five steps from it: the way to it, which has nothing of another vein around.
+fn lone_fake(view: List<i32>, stone: i32, mid: (i32, i32, i32), used: List<(i32, i32, i32)>) -> ((i32, i32, i32), (i32, i32, i32))? {
+    for y in mid.1 - 9..mid.1 + 10 {
+        for z in mid.2 - 10..mid.2 + 11 {
+            for x in mid.0 - 10..mid.0 + 11 {
+                let st = had(view, x, y, z)
+                if st <= 0 or st == stone { continue }
+                var arms = 0
+                for (dx, dy, dz) in AROUND { if had(view, x + dx, y + dy, z + dz) == st { arms += 1 } }
+                // Only an anchor has arms on several sides.
+                if arms < 2 { continue }
+                var apart = true
+                for (ux, uy, uz) in used { if (ux - x).abs() + (uy - y).abs() + (uz - z).abs() < 12 { apart = false } }
+                if not apart { continue }
+                for (dx, dy, dz) in AROUND {
+                    let at = (x + dx * 5, y + dy * 5, z + dz * 5)
+                    if had(view, at.0, at.1, at.2) == stone and had(view, at.0 + dy, at.1 + dz, at.2 + dx) == stone { return some(((x, y, z), at)) }
+                }
+            }
+        }
+    }
+    return none
+}
+
+// The rows the plugin reads of the last break, each checked against what the client had: how many
+// said a fake was there, and whether the fake at `target` was among them, and when it was sent.
+fn check_repairs(rig: mut Rig, at: usize, before: List<i32>, target: (i32, i32, i32), what: str) -> (i32, i64) {
+    let text = said(mut rig, at, "scope:repairs")
+    var found = 0
+    var when = -1i64
+    for part in text.split(";") {
+        let start = part.find("R,") else continue
+        let v = part[start..].split(",")
+        if v.len() != 11 { continue }
+        let (x, y, z) = (i32.parse(v[1])!, i32.parse(v[2])!, i32.parse(v[3])!)
+        if v[5] != "fake" { continue }
+        assert(i32.parse(v[6])! == had(before, x, y, z), "{what}: said {v[6]} at {x},{y},{z}, the client had {had(before, x, y, z)}")
+        assert(i32.parse(v[7])! > 0 and v[4] == "direct", "{what}: {part}")
+        // A vein at the box's foot can have the grass under it as a neighbour, which isn't ground.
+        assert(v[8] == "1" or y < BOX_Y + 2, "{what}: {part}")
+        let (sent, now) = (i32.parse(v[9])!, i32.parse(v[10])!)
+        assert(sent < now, "{what}: sent {sent}, repaired {now}")
+        found += 1
+        if (x, y, z) == target { when = i64(sent) }
+    }
+    println("  {what}: {found} fakes named, the target's chunk sent at {when}")
+    return (found, when)
+}
+
+fn mine(rig: mut Rig, at: usize, p: (i32, i32, i32), serial: i32) {
+    rig.send(at, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: p.0, y: p.1, z: p.2 }, direction: 1u8, sequence: serial }, State.Play))
+}
+
+fn go(rig: mut Rig, who: usize, name: str, x: i32, y: i32, z: i32) {
+    rig.console("tp {name} {x}.5 {y} {z}.5")
+    rig.tick()
+    rig.accept_pending(who)
+    for _ in 0..8 {
+        rig.send(who, chunks_received())
+        rig.tick_n(4)
+    }
+}
+
+// Two players sent a box of stone chunks away, still to be encoded as it's queued, who then come
+// to it and mine near sparse fakes: what the plugin reads is what each client's own packets had.
+fn live_repairs(dir: String, runtime: String) {
+    let host = observer_host(dir, runtime, false)
+    let net = Net.new()!
+    var v = load_vanilla_data()
+    var config = XraySettings.parse_rays(true, String(""), false)
+    _ = config.fake_ores(String("veins"))
+    v.world.settings.anti_xray = config
+    var srv = open_server_on(v, Link.live(net), "{dir}/repairs", true)
+    srv.install_plugins(host)
+    let port = srv.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+    let at = rig.game_time() + 40
+    let steve = rig.join("Steve", some(at))
+    let later = rig.game_time() + 40
+    let alex = rig.join("Alex", some(later))
+    for line in ["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "gamemode survival @a", "effect give @a resistance infinite 4 true"] { rig.console(line) }
+    let (mx, my, mz) = (BOX_X + 16, BOX_Y + 11, BOX_Z + 16)
+    rig.console("forceload add {BOX_X} {BOX_Z} {BOX_X + BOX_SIDE - 1} {BOX_Z + BOX_SIDE - 1}")
+    rig.tick_n(20)
+    rig.console("fill {BOX_X} {BOX_Y} {BOX_Z} {BOX_X + BOX_SIDE - 1} {BOX_Y + BOX_HIGH - 1} {BOX_Z + BOX_SIDE - 1} stone")
+    rig.console("fill {mx} {my} {mz} {mx} {my + 1} {mz} air")
+    for name in ["Steve", "Alex"] {
+        rig.console("attribute {name} minecraft:block_break_speed base set 1024")
+        rig.console("attribute {name} minecraft:block_interaction_range base set 20")
+        rig.console("item replace entity {name} weapon.mainhand with diamond_pickaxe")
+    }
+    // Away and back to within the view, so the box is sent as it stands from two chunks off, well past
+    // where chunks are read as they're queued.
+    var views: List<List<i32>> = [[-1i32; 24576], [-1i32; 24576]]
+    for (who, name) in [(steve, "Steve"), (alex, "Alex")] {
+        go(mut rig, who, name, 900, -60, 0)
+        rig.clients[who].play_bytes = some(List<(i32, List<u8>)>())
+        go(mut rig, who, name, mx - 32, -60, mz)
+        rig.tick_n(20)
+        follow(mut rig, who, mut views[who])
+        assert(had(views[who], BOX_X, BOX_Y, BOX_Z) > 0, "{name} wasn't sent the box from afar")
+        go(mut rig, who, name, mx, my, mz)
+        follow(mut rig, who, mut views[who])
+    }
+    let stone = had(views[steve], BOX_X, BOX_Y, BOX_Z)
+    var used = List<(i32, i32, i32)>()
+    var serial = 20
+    var direct = 0
+    for who in [steve, alex] {
+        for _ in 0..2 {
+            let (target, dig) = lone_fake(views[who], stone, (mx, my, mz), used) else panic("no lone fake for {who}")
+            used.push(target)
+            serial += 1
+            let before = views[who].copy()
+            mine(mut rig, who, dig, serial)
+            rig.tick_n(3)
+            for other in [steve, alex] { follow(mut rig, other, mut views[other]) }
+            assert(had(views[who], dig.0, dig.1, dig.2) == 0, "the dig didn't go through")
+            assert(had(views[who], target.0, target.1, target.2) == stone, "the fake wasn't taken back")
+            let (count, when) = check_repairs(mut rig, who, before, target, if who == steve { "first viewer, sent from afar" } else { "second viewer, sent from afar" })
+            assert(count > 0 and when > 0, "the fake taken back wasn't named")
+            direct += count
+        }
+    }
+    let tally = rig.server.repair_tally()
+    println("  afar: attested {tally.attested}, cached {tally.cached}, unsent {tally.unsent}, stale {tally.stale}, late {tally.late}, edge {tally.edge}, sent again {tally.replaced}")
+    assert(tally.attested > 0 and tally.attested + tally.cached >= i64(direct), "nothing came from the chunks queued")
+    // Sent again: only the later packet's time is named.
+    go(mut rig, steve, "Steve", 900, -60, 0)
+    let left = i64.wrap(rig.server.host_tick_for_test())
+    go(mut rig, steve, "Steve", mx - 32, -60, mz)
+    go(mut rig, steve, "Steve", mx, my, mz)
+    follow(mut rig, steve, mut views[steve])
+    let (again, dig_again) = lone_fake(views[steve], stone, (mx, my, mz), used) else panic("no lone fake once back")
+    used.push(again)
+    let returned = views[steve].copy()
+    mine(mut rig, steve, dig_again, 40)
+    rig.tick_n(3)
+    follow(mut rig, steve, mut views[steve])
+    let (_, resent) = check_repairs(mut rig, steve, returned, again, "sent again")
+    assert(resent > left, "the resent chunk's time is {resent}, not after {left}")
+    // Two blocks near one fake in a tick: neither can be said to have taken it back.
+    let (both, first) = lone_fake(views[steve], stone, (mx, my, mz), used) else panic("no lone fake for two digs")
+    let (ddx, ddy, ddz) = ((first.0 - both.0) / 5, (first.1 - both.1) / 5, (first.2 - both.2) / 5)
+    let second = (both.0 + ddx * 4 + ddy, both.1 + ddy * 4 + ddz, both.2 + ddz * 4 + ddx)
+    let whole_view = views[steve].copy()
+    mine(mut rig, steve, first, 50)
+    mine(mut rig, steve, second, 51)
+    rig.tick_n(3)
+    follow(mut rig, steve, mut views[steve])
+    assert(had(views[steve], both.0, both.1, both.2) == stone, "the fake near two digs stayed")
+    let (_, double) = check_repairs(mut rig, steve, whole_view, both, "two digs at once")
+    assert(double < 0, "a fake two digs took back was put down to one")
+    stopped(mut rig)
+}
+
+fn ore_state() -> i32 {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == "diamond_ore" { return i32.wrap(first_states()[i] + default_offsets()[i]) }
+    }
+    panic("no diamond ore")
+}
+
+// Two players walk one tunnel in step toward an ore round its corner. Where they'll be in two ticks
+// the ore is in sight, and where they are it isn't, so only the one on the operator's settings is
+// sent it. A step on, both see it and both have it: the strict profile hides nothing in sight.
+fn live_strict(dir: String, runtime: String) {
+    let host = observer_host(dir, runtime, false)
+    let net = Net.new()!
+    var v = load_vanilla_data()
+    v.world.settings.anti_xray = XraySettings.parse_rays(true, String(""), true)
+    var srv = open_server_on(v, Link.live(net), "{dir}/strict", true)
+    srv.install_plugins(host)
+    let port = srv.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+    let at = rig.game_time() + 40
+    let steve = rig.join("Steve", some(at))
+    let later = rig.game_time() + 40
+    let alex = rig.join("Alex", some(later))
+    for line in ["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "gamemode survival @a"] { rig.console(line) }
+    let (cx, y, z) = (BOX_X + 20, BOX_Y + 8, BOX_Z + 8)
+    rig.console("forceload add {BOX_X} {BOX_Z} {BOX_X + BOX_SIDE - 1} {BOX_Z + BOX_SIDE - 1}")
+    rig.tick_n(20)
+    rig.console("fill {BOX_X} {BOX_Y} {BOX_Z} {BOX_X + BOX_SIDE - 1} {BOX_Y + BOX_HIGH - 1} {BOX_Z + BOX_SIDE - 1} stone")
+    rig.console("fill {BOX_X + 4} {y} {z} {cx} {y + 1} {z} air")
+    rig.console("fill {cx} {y} {z + 1} {cx} {y + 1} {z + 8} air")
+    rig.console("setblock {cx} {y + 1} {z + 9} diamond_ore")
+    let ore = ore_state()
+    var views: List<List<i32>> = [[-1i32; 24576], [-1i32; 24576]]
+    for (who, name) in [(steve, "Steve"), (alex, "Alex")] {
+        go(mut rig, who, name, 900, -60, 0)
+        rig.clients[who].play_bytes = some(List<(i32, List<u8>)>())
+        go(mut rig, who, name, BOX_X + 6, y, z)
+    }
+    expect(mut rig, steve, "scope:tighten", "queued.")
+    settle(mut rig)
+    expect(mut rig, steve, "scope:profile", "profile 1 1 0 off.")
+    expect(mut rig, alex, "scope:profile", "profile 0 0 0 off.")
+    for who in [steve, alex] {
+        follow(mut rig, who, mut views[who])
+        let shown = had(views[who], cx, y + 1, z + 9)
+        assert(shown > 0 and shown != ore, "{who} has {shown} where the ore is, before it's in sight")
+    }
+    var first: [i32; 2] = [-1, -1]
+    for i in 0..40 {
+        // Two fifths of a block a tick, up to the middle of the corner.
+        let x = (f64(BOX_X) + 6.5 + f64(i) * 0.4).min(f64(cx) + 0.5)
+        for who in [steve, alex] {
+            rig.send(who, packet(ServerboundMovePlayerPos { x: x, y: f64(y), z: f64(z) + 0.5, flags: 1u8 }, State.Play))
+            rig.send(who, packet(ServerboundClientTickEnd {}, State.Play))
+        }
+        rig.tick()
+        rig.server.wait_rays_for_test()
+        for who in [steve, alex] {
+            follow(mut rig, who, mut views[who])
+            if first[who] < 0 and had(views[who], cx, y + 1, z + 9) == ore { first[who] = i }
+        }
+    }
+    assert(not rig.clients[steve].closed and not rig.clients[alex].closed, "a player was disconnected on the way")
+    println("  strict rays: the ore round the corner came at step {first[alex]}, and with the profile at {first[steve]}")
+    assert(first[alex] >= 0 and first[steve] >= 0, "the ore in sight never came: {first[alex]} {first[steve]}")
+    assert(first[steve] > first[alex], "the strict profile changed nothing: {first[alex]} {first[steve]}")
+    stopped(mut rig)
+}
+
+// One scene twice, without a plugin and with one observing: each client is shown the same blocks, and
+// nothing is kept of anyone where no one observes. Without decoys, whose places are random by world.
+fn live_unobserved(dir: String, runtime: String) {
+    var scenes = List<List<i32>>()
+    for observed in [false, true] {
+        let net = Net.new()!
+        var v = load_vanilla_data()
+        v.world.settings.anti_xray = XraySettings.parse_rays(true, String(""), false)
+        var srv = open_server_on(v, Link.live(net), "{dir}/scene-{observed}", true)
+        if observed { srv.install_plugins(observer_host(dir.copy(), runtime.copy(), false)) }
+        let port = srv.listen("127.0.0.1", 0)!
+        var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+        let at = rig.game_time() + 40
+        let steve = rig.join("Steve", some(at))
+        for line in ["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "gamemode survival @a", "effect give @a resistance infinite 4 true"] { rig.console(line) }
+        let (mx, my, mz) = (BOX_X + 16, BOX_Y + 11, BOX_Z + 16)
+        rig.console("forceload add {BOX_X} {BOX_Z} {BOX_X + BOX_SIDE - 1} {BOX_Z + BOX_SIDE - 1}")
+        rig.tick_n(20)
+        rig.console("fill {BOX_X} {BOX_Y} {BOX_Z} {BOX_X + BOX_SIDE - 1} {BOX_Y + BOX_HIGH - 1} {BOX_Z + BOX_SIDE - 1} stone")
+        rig.console("fill {mx} {my} {mz} {mx} {my + 1} {mz} air")
+        rig.console("setblock {mx + 3} {my} {mz} diamond_ore")
+        rig.console("setblock {mx} {my} {mz + 2} diamond_ore")
+        rig.console("setblock {mx - 4} {my} {mz} diamond_ore")
+        rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+        rig.console("item replace entity Steve weapon.mainhand with diamond_pickaxe")
+        var view: List<i32> = [-1i32; 24576]
+        go(mut rig, steve, "Steve", 900, -60, 0)
+        rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+        go(mut rig, steve, "Steve", mx, my, mz)
+        follow(mut rig, steve, mut view)
+        scenes.push(view.copy())
+        for (i, p) in [(mx + 1, my, mz), (mx + 2, my, mz), (mx, my, mz + 1)].enumerate() {
+            mine(mut rig, steve, p, 20 + i32.wrap(i))
+            rig.tick_n(3)
+            follow(mut rig, steve, mut view)
+            assert(had(view, p.0, p.1, p.2) == 0, "dig {i} didn't go through")
+            scenes.push(view.copy())
+        }
+        let kept = rig.server.mining_histories_for_test()
+        assert(kept == (if observed { 1 } else { 0 }), "{kept} histories kept, observed {observed}")
+        stopped(mut rig)
+    }
+    // The ore the first digs reach is hidden until the second, and the one behind never shows.
+    let (ox, oy, oz) = (BOX_X + 16, BOX_Y + 11, BOX_Z + 16)
+    let ore = ore_state()
+    assert(had(scenes[1], ox + 3, oy, oz) != ore and had(scenes[2], ox + 3, oy, oz) == ore, "the ore wasn't hidden, then shown")
+    assert(had(scenes[3], ox, oy, oz + 2) == ore and had(scenes[3], ox - 4, oy, oz) != ore, "the wrong ores are shown")
+    for i in 0usize..4 { assert(scenes[i] == scenes[i + 4], "what's shown differs once observed, step {i}") }
+}
+
+fn record_session(dir: String, runtime: String) {
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.scope]\ngrant = [\"mining_observer\", \"visibility_control\"]\n")!
+    let host = observer_host(dir, runtime, false)
+    let net = Net.new()!
+    var srv = open_server_on(load_vanilla_data(), Link.record(net), "{dir}/world", true)
+    srv.install_plugins(host)
+    let port = srv.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+    let first_at = rig.game_time() + 40
+    let actor = rig.join("Steve", some(first_at))
+    let second_at = rig.game_time() + 40
+    let other = rig.join("Alex", some(second_at))
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    rig.console("gamemode survival @a")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.console("tp Alex 2.5 -60 0.5")
+    rig.accept_pending(actor)
+    rig.accept_pending(other)
+    rig.console("item replace entity Steve weapon.mainhand with diamond_pickaxe")
+    rig.tick_n(10)
+    for who in [actor, other] { rig.clients[who].play_bytes = some(List<(i32, List<u8>)>()) }
+    rig.console("fill 0 -60 1 1 -60 1 diamond_ore")
+    rig.tick_n(4)
+    let ore = wire_state(rig, actor)
+    assert(ore > 0 and wire_state(rig, other) == ore, "both clients must receive the ore")
+    swing(mut rig, actor, START_DESTROY_BLOCK, 8)
+    swing(mut rig, actor, ABORT_DESTROY_BLOCK, 9)
+    expect(mut rig, actor, "scope:history", "history 1 1 0 0 {ore} -1.")
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+    swing(mut rig, actor, START_DESTROY_BLOCK, 10)
+    rig.tick_n(3)
+    assert(wire_state(rig, actor) == 0 and wire_state(rig, other) == 0, "both clients must receive air")
+    expect(mut rig, actor, "scope:history", "history 2 1 1 1 {ore} 0.")
+    expect(mut rig, other, "scope:history", "history 0 0 0 0 -1 -1.")
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write("{dir}/observed.log", rig.server.take_log())!
+}
+
+fn replay_session(dir: String, runtime: String) {
+    let data = read("{dir}/observed.log")!
+    var replay = open_server_on(load_vanilla_data(), Link.replay(data)!, "{dir}/replay", true, false)
+    replay.install_plugins(observer_host(dir, runtime, true))
+    let report = replay.replay_all()
+    assert(report.same(), report.to_string())
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_MINING_VIEWS_DIR") {
+        let runtime = variable("CALCITE_MINING_VIEWS_RUNTIME")!
+        let workers = case_workers()
+        set_workers(workers)
+        if variable("CALCITE_MINING_VIEWS_REPAIRS") != none {
+            live_repairs(dir, runtime.copy())
+            println("{runtime} live repairs")
+        } else if variable("CALCITE_MINING_VIEWS_STRICT") != none {
+            live_strict(dir, runtime.copy())
+            println("{runtime} strict rays")
+        } else if variable("CALCITE_MINING_VIEWS_UNOBSERVED") != none {
+            live_unobserved(dir, runtime.copy())
+            println("{runtime} the same blocks shown observed and not")
+        } else if variable("CALCITE_MINING_VIEWS_LIVE") != none {
+            live_counters(dir, runtime.copy())
+            println("{runtime} live counters")
+        } else if variable("CALCITE_MINING_VIEWS_RECORD") != none {
+            record_session(dir, runtime.copy())
+            println("{runtime} mining views, both viewers, abort and committed update")
+        } else {
+            replay_session(dir, runtime.copy())
+            println("{runtime} mining views replay, {workers} workers")
+        }
+        return
+    }
+    let prebuilt = variable("CALCITE_MINING_VIEWS_FIXTURES")
+    let publish = "CALCITE_BUILD_MINING_VIEWS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["scope"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "scope", String(SCOPE), "\"commands\", \"mining_observer\", \"visibility_control\"", runtime == "wasm", "1.8"), "building scope needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            let live = Command.new(current_exe()).arg("plugin_mining_views").env("CALCITE_MINING_VIEWS_DIR", dir.copy()).env("CALCITE_MINING_VIEWS_RUNTIME", String(runtime)).env("CALCITE_MINING_VIEWS_RECORD", "1").output()!
+            assert(live.status.success(), "{runtime}: {live.text()}{live.error_text()}")
+            print(live.text())
+            let counters = Command.new(current_exe()).arg("plugin_mining_views").env("CALCITE_MINING_VIEWS_DIR", dir.copy()).env("CALCITE_MINING_VIEWS_RUNTIME", String(runtime)).env("CALCITE_MINING_VIEWS_LIVE", "1").output()!
+            assert(counters.status.success(), "{runtime}: {counters.text()}{counters.error_text()}")
+            print(counters.text())
+            let repaired = Command.new(current_exe()).arg("plugin_mining_views").env("CALCITE_MINING_VIEWS_DIR", dir.copy()).env("CALCITE_MINING_VIEWS_RUNTIME", String(runtime)).env("CALCITE_MINING_VIEWS_REPAIRS", "1").output()!
+            assert(repaired.status.success(), "{runtime}: {repaired.text()}{repaired.error_text()}")
+            print(repaired.text())
+            let strict = Command.new(current_exe()).arg("plugin_mining_views").env("CALCITE_MINING_VIEWS_DIR", dir.copy()).env("CALCITE_MINING_VIEWS_RUNTIME", String(runtime)).env("CALCITE_MINING_VIEWS_STRICT", "1").output()!
+            assert(strict.status.success(), "{runtime}: {strict.text()}{strict.error_text()}")
+            print(strict.text())
+            let plain = Command.new(current_exe()).arg("plugin_mining_views").env("CALCITE_MINING_VIEWS_DIR", dir.copy()).env("CALCITE_MINING_VIEWS_RUNTIME", String(runtime)).env("CALCITE_MINING_VIEWS_UNOBSERVED", "1").output()!
+            assert(plain.status.success(), "{runtime}: {plain.text()}{plain.error_text()}")
+            print(plain.text())
+            for workers in [1, 4] {
+                let child = Command.new(current_exe()).arg("plugin_mining_views").env("CALCITE_MINING_VIEWS_DIR", dir.copy()).env("CALCITE_MINING_VIEWS_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").output()!
+                assert(child.status.success(), "{runtime} on {workers} workers: {child.text()}{child.error_text()}")
+                print(child.text())
+            }
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

@@ -7,7 +7,7 @@ description: 唯一の定義 plugins/api/v1/calcite_v1.toml から生成した c
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-バージョン 1.7。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
+バージョン 1.8。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
 
 Calcite とプラグインの間の安定したフラットな ABI です。ネイティブプラグインは `calcite_v1_bind` に渡されたホストテーブルを使い、WASM プラグインは `calcite_v1` モジュールから同じ関数をインポートします。引数は単純な C と WASM の値に限られます。整数、浮動小数点数、64 ビットハンドル、コンテキストトークン、プラグイン自身のメモリを指すポインターと長さの組です。
 
@@ -173,6 +173,8 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `action_audit` | 23 | いいえ | 操作記録からブロックエンティティとインベントリのデータを読み、シミュレーションの前に採掘を拒否できます。`require-trusted-plugins=true` の場合は、信頼済みのプラグインにも明示的な許可が必要です。 |
 | `udp_listen` | 24 | いいえ | UDP データグラムを受信し、最近の送信元に返信します。`require-trusted-plugins=true` の場合は、信頼済みプラグインにも明示的な許可が必要です。 |
 | `mine_from_origin` | 25 | いいえ | `try_break_as_player` で通常のリーチ外でも最初に採掘したブロックから 16 ブロック以内を対象にできます。`mine_as_player` も必要です。`require-trusted-plugins=true` の場合は、信頼済みのプラグインでも、両方に明示的な許可が必要です。 |
+| `mining_observer` | 26 | いいえ | 採掘と周囲に表示されたブロックの履歴を件数を制限して読み取ります。厳格モードでは、信頼済みのプラグインにも明示的な許可が必要です。 |
+| `visibility_control` | 27 | いいえ | プレイヤーの視界制限を一時的に強化します。厳格モードでは、信頼済みのプラグインにも明示的な許可が必要です。 |
 
 ### 権限別インポート {#imports-by-capability}
 
@@ -203,6 +205,8 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon` |
 | `mine_as_player` | `try_break_as_player`, `break_blocks_as_player`, `break_batch_result` |
 | `udp_listen` | `async_udp_listen` |
+| `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
+| `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
 
 ## エクスポート {#exports}
 

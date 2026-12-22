@@ -94,6 +94,7 @@ import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
 import world.blocks.{STATE_COUNT}
 import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_TICK, BlockAsk, NO_ORIENTATION}
 import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE}
+import plugin.mining_views.{CAUSE_BLAST, CAUSE_PISTON, PresentationCause, PresentationEdits, Presentation, VIEW_CONCEALED, VIEW_FAKE, VIEW_REAL}
 import plugin.registries.{Def as PluginDef, PluginRegistries}
 import world.block_entity_ticks.{PLUGIN_TICKER}
 import world.block_entity_updates.{custom_update_tag}
@@ -2124,6 +2125,9 @@ struct Kept {
     threshold: i32
     version: u64
     entities: List<u8>
+    // `packet_made` and `packet_missing` as it was made.
+    made: i64 = -1
+    missing: u8 = 0
     view: List<u8>? = none
     view_body: Shared<List<u8>>? = none
     view_threshold: i32 = -1
@@ -3837,6 +3841,15 @@ pub struct Level {
     // packets send them now; while it works, those blocks, as in the field still, to tell what was
     // sent before; and the steps to the blocks within `FAKE_REACH` + 1 of one, nearest first, each
     // with how far it is (D2490).
+    pub presentation_edits: Box<PresentationEdits>? = none
+    // The last of its writes counted, kept while no one observes.
+    presentation_stamp: i64 = 0
+    // The chunks around the one last read for its packet that weren't held, a bit each in the
+    // order `hiding_for` reads them; and of the packet last given, the writes counted as it was
+    // made, below zero where they weren't, and the same bits.
+    hiding_missing: u8 = 0
+    packet_made: i64 = -1
+    packet_missing: u8 = 0
     fake_queue: List<(i32, i32, i32, u32)> = List<(i32, i32, i32, u32)>()
     fake_lost: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>()
     fake_ball: List<(i32, i32, i32, i32)> = List<(i32, i32, i32, i32)>()
@@ -6666,6 +6679,10 @@ impl Level {
             self.edges_owed.insert(k, had | missing)
             self.columns.track_arrivals = true
         }
+        self.hiding_missing = missing
+        for i in 4usize..around.len() {
+            if around[i] == none { self.hiding_missing = self.hiding_missing | u8.wrap(1u32 << u32.wrap(i)) }
+        }
         let stamp = if near { self.reveal_ask(pos.pack()) } else { 0u64 }
         return some(Hiding { xray: xray, around: around, edges: edges, stamp: stamp })
     }
@@ -7415,12 +7432,62 @@ impl Level {
         self.reveals.insert(k, e)
     }
 
+    /// Starts or stops counting the writes that say what a repaired decoy replaced.
+    pub fn trace_presentations(mut self, on: bool) {
+        let last = if let e = self.presentation_edits { e.value.count() } else { self.presentation_stamp }
+        self.presentation_stamp = last
+        self.presentation_edits = if on { some(Box(PresentationEdits.starting(self.presentation_stamp))) } else { none }
+    }
+
+    /// Of the packet last given for a chunk, how many writes had been counted as it was made, below
+    /// zero where its fakes aren't known, how many have now, and which chunks beside it were missing.
+    pub fn packet_evidence(self) -> (i64, i64, u8) {
+        let e = self.presentation_edits else return (-1, 0, 0u8)
+        return (self.packet_made, e.value.count(), self.packet_missing)
+    }
+
+    pub fn observe_write(mut self, cause: PresentationCause) -> PresentationCause {
+        if let e = mut self.presentation_edits {
+            let previous = e.value.active
+            e.value.active = cause
+            return previous
+        }
+        return PresentationCause {}
+    }
+
+    pub fn nearby_decoys(self, py: i32) -> Set<i32>? {
+        let a = self.xray else return none
+        if not a.value.scatter or not a.value.veins or i64(py) - 12 >= i64(a.value.max_y) { return none }
+        var states = Set<i32>()
+        // Also allow the arm of an anchor across a band or deepslate split.
+        for dy in -13..14 {
+            for st in a.value.picks_at(py + dy) { states.insert(i32.wrap(st)) }
+        }
+        return some(states)
+    }
+
+    pub fn presentation_settings(mut self) -> (bool, i32) {
+        if let a = self.anti_xray() {
+            let mode = if not a.value.scatter { 0 } else if a.value.veins { 1 } else { 2 }
+            return (a.value.ray and a.value.near > 0, mode)
+        }
+        return (false, 0)
+    }
+
     // What line of sight is told: the block at x, y, z was set from `old` to `now`.
     fn sight_block(mut self, x: i32, y: i32, z: i32, old: u32, now: u32) {
         if self.xray == none {
             return
         }
         let xray = self.xray.copy() else return
+        if let e = mut self.presentation_edits {
+            e.value.changed(x, y, z)
+            // Anything but a block leaving the field, or two alike to it, may add a fake that's
+            // sent to no one till the chunk is.
+            if xray.value.scatter and not xray.value.leaves_field(old, now) and (xray.value.field_of(old) != xray.value.field_of(now) or xray.value.class(old) & GROUND != xray.value.class(now) & GROUND) {
+                e.value.doubt(x, z, FAKE_REACH + 1)
+            }
+        }
         let start = unsafe { Instant.now() }
         if not self.reveals.is_empty() {
             self.forget_reveals(x, y, z)
@@ -7583,7 +7650,8 @@ impl Level {
         }
         let reach = FAKE_REACH + (if made.value.veins { 1 } else { 0 })
         var looked = OpenHashSet<i64>()
-        var before = List<(i32, i32, i32, u32)>()
+        var before = List<(i32, i32, i32, u32, (i32, i32, i32)?, bool)>()
+        let traced = self.presentation_edits != none and made.value.veins
         let queue = self.fake_queue.copy()
         self.fake_queue.clear()
         for (px, py, pz, _) in queue {
@@ -7609,18 +7677,27 @@ impl Level {
                     continue
                 }
                 if let was = self.fake_at(made.value, x, y, z) {
-                    before.push((x, y, z, was))
+                    let anchor = if traced { self.sparse_anchor(made.value, x, y, z) } else { none }
+                    let ground = if let (ax, ay, az) = anchor { self.only_ground(made.value, ax, ay, az) } else { false }
+                    before.push((x, y, z, was, anchor, ground))
                 }
             }
         }
         self.fake_lost.clear()
-        for (x, y, z, was) in before {
+        for (x, y, z, was, anchor, ground) in before {
             let pos = ChunkPos { x: x >> 4, z: z >> 4 }
             let k = pos.pack()
             let real = self.own_state(k, x, y, z) else continue
             let cover = self.sight_disguise(x, y, z)
             if (cover ?? real) == was {
+                // Sent to no one, so where it's another vein's now, no chunk sent before says so.
+                if traced and self.sparse_anchor(made.value, x, y, z) != anchor {
+                    if let e = mut self.presentation_edits { e.value.doubt(x, z, 0) }
+                }
                 continue
+            }
+            if let e = mut self.presentation_edits {
+                e.value.corrected(x, y, z, reach, was, cover ?? real, queue, anchor, ground)
             }
             match cover {
                 some(_) => self.mark_covered(pos, k, x, y, z),
@@ -18086,7 +18163,17 @@ impl Level {
         let Env { facts: f, .. } = e
         let block = f.block(state)
         if block == f.ids.piston or block == f.ids.sticky_piston {
-            return try trigger_event(e, mut self, state, ev.x, ev.y, ev.z, ev.b0, ev.b1, listening, cancel_piston)
+            let saved = self.observe_write(PresentationCause { kind: CAUSE_PISTON })
+            match trigger_event(e, mut self, state, ev.x, ev.y, ev.z, ev.b0, ev.b1, listening, cancel_piston) {
+                ok(result) => {
+                    _ = self.observe_write(saved)
+                    return result
+                },
+                err(thrown) => {
+                    _ = self.observe_write(saved)
+                    fail thrown
+                },
+            }
         }
         let kind = f.class_name(block)
         if kind == "NoteBlock" {
@@ -20180,8 +20267,17 @@ impl Level {
         return self.packet_with(pos, flat, keep, true)
     }
 
+    // A packet being made now, `hidden` where it's encoded with what the level hides.
+    fn packet_hidden(mut self, hidden: bool) {
+        if not hidden { return }
+        self.packet_made = if let e = self.presentation_edits { e.value.count() } else { -1 }
+        self.packet_missing = self.hiding_missing
+    }
+
     fn packet_with(mut self, pos: ChunkPos, flat: FlatWorld, keep: bool, defer_encode: bool) -> ChunkPacket {
         let k = pos.pack()
+        self.packet_made = -1
+        self.packet_missing = 0
         if not self.far_lighting.is_empty() {
             self.release_far_light(k)
         }
@@ -20192,6 +20288,9 @@ impl Level {
             _ = self.packets.remove(k)
         }
         if self.packets.contains(k) {
+            // As it was made, however long ago.
+            self.packet_made = self.packets[k].made
+            self.packet_missing = self.packets[k].missing
             if keep {
                 return self.packets[k].copied(k, defer_encode)
             }
@@ -20215,6 +20314,7 @@ impl Level {
                 }
                 if let idx = self.columns.live_idx.get(k) {
                     let hiding = self.hiding_for(pos)
+                    self.packet_hidden(hiding != none)
                     if defer_encode {
                         self.columns.live_chunks[idx].share()
                         let snap = Shared(self.columns.live_chunks[idx].copy())
@@ -20224,6 +20324,7 @@ impl Level {
                     }
                 } else {
                     let hiding = if let Body.Saved(_) = self.columns.slots[k] { self.hiding_for(pos) } else { none }
+                    self.packet_hidden(hiding != none)
                     match self.columns.slots[k] {
                         Body.Saved(s) => {
                             if defer_encode {
@@ -20251,7 +20352,7 @@ impl Level {
                 if keep {
                     self.versions += 1
                     let shared = Shared(pend)
-                    self.packets.insert(k, Kept { packet: none, pending: some(shared.copy()), body: none, threshold: -1, version: self.versions, entities: entities })
+                    self.packets.insert(k, Kept { packet: none, pending: some(shared.copy()), body: none, threshold: -1, version: self.versions, entities: entities, made: self.packet_made, missing: self.packet_missing })
                     return ChunkPacket.PendingShared { pending: shared, key: k, version: self.versions }
                 }
                 self.release(k)
@@ -20260,7 +20361,7 @@ impl Level {
             if let p = made {
                 if keep {
                     self.versions += 1
-                    self.packets.insert(k, Kept { packet: some(p.copy()), body: none, threshold: -1, version: self.versions, entities: entities })
+                    self.packets.insert(k, Kept { packet: some(p.copy()), body: none, threshold: -1, version: self.versions, entities: entities, made: self.packet_made, missing: self.packet_missing })
                     return ChunkPacket.Shared { packet: p, key: k, version: self.versions }
                 }
                 self.release(k)
@@ -20272,6 +20373,7 @@ impl Level {
             var packet: List<u8>? = none
             var pending_far: PendingChunk? = none
             let hiding = if let Body.Saved(_) = self.far[k].body { self.hiding_for(pos) } else { none }
+            self.packet_hidden(hiding != none)
             match self.far[k].body {
                 Body.Saved(s) => {
                     let saved = if let r = s.rest { r.block_entities() } else { List<Tag>() }
@@ -33684,7 +33786,10 @@ impl BlockLevel for Level {
                 }
             }
         }
-        return self.set_block_limited(x, y, z, AIR_STATE, 3, UPDATE_LIMIT)
+        let saved = self.observe_write(PresentationCause { kind: CAUSE_BLAST })
+        let changed = self.set_block_limited(x, y, z, AIR_STATE, 3, UPDATE_LIMIT)
+        _ = self.observe_write(saved)
+        return changed
     }
 
     fn ray_block_fast(self, x: i32, y: i32, z: i32, last_k: mut i64, last_li: mut usize, has_last: mut bool) -> u32? {
@@ -38630,8 +38735,13 @@ impl Level {
         if not xray.veins {
             return if self.fakeable(xray, x, y, z) { some(xray.pick(x, y, z)) } else { none }
         }
+        let (ax, ay, az) = self.sparse_anchor(xray, x, y, z) else return none
+        return some(xray.vein_pick(ax, ay, az, y))
+    }
+
+    fn sparse_anchor(self, xray: AntiXray, x: i32, y: i32, z: i32) -> (i32, i32, i32)? {
         if xray.anchor_at(x, y, z) {
-            return if self.fakeable(xray, x, y, z) { some(xray.vein_pick(x, y, z, y)) } else { none }
+            return if self.fakeable(xray, x, y, z) { some((x, y, z)) } else { none }
         }
         var looked = false
         for d in 0usize..6 {
@@ -38646,10 +38756,51 @@ impl Level {
                 looked = true
             }
             if self.fakeable(xray, x + dx, y + dy, z + dz) {
-                return some(xray.vein_pick(x + dx, y + dy, z + dz, y))
+                return some((x + dx, y + dy, z + dz))
             }
         }
         return none
+    }
+
+    // A sparse cluster is an anchor and at most its six face neighbours. Check
+    // even the unused arms. A missing neighbour or any overlap loses certainty.
+    fn only_ground(self, xray: AntiXray, x: i32, y: i32, z: i32) -> bool {
+        let center = self.then_state(x, y, z) else return false
+        if xray.class(center) & (GROUND | HIDES) != GROUND { return false }
+        for (dx, dy, dz) in VEIN_SIDES {
+            let other = self.then_state(x + dx, y + dy, z + dz) else return false
+            if xray.class(other) & (GROUND | HIDES) != GROUND { return false }
+        }
+        return true
+    }
+
+    // Only for the exact revision being queued. Never reconstruct an older
+    // packet from today's level, or infer a mask just from the shown ore type.
+    pub fn mining_presentation(self, x: i32, y: i32, z: i32, shown: u32) -> Presentation {
+        if not self.in_height(y) or not self.fake_lost.is_empty() { return Presentation {} }
+        let real = self.own_state(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), x, y, z) else return Presentation {}
+        if let made = self.xray {
+            if made.value.scatter and y < made.value.max_y and made.value.class(real) & (HIDES | GROUND) != 0u8 {
+                if made.value.veins {
+                    if let (ax, ay, az) = self.sparse_anchor(made.value, x, y, z) {
+                        if made.value.vein_pick(ax, ay, az, y) == shown {
+                            if real == shown { return Presentation {} }
+                            return Presentation { kind: VIEW_FAKE, sparse: true, ground: self.only_ground(made.value, ax, ay, az), anchor: some((ax, ay, az)) }
+                        }
+                    }
+                } else if self.fake_at(made.value, x, y, z) == some(shown) {
+                    if real == shown { return Presentation {} }
+                    return Presentation { kind: VIEW_FAKE }
+                }
+            }
+            if real != shown and self.sight_disguise(x, y, z) == some(shown) {
+                return Presentation { kind: VIEW_CONCEALED }
+            }
+        } else if self.xray_config != none {
+            return Presentation {}
+        }
+        if real == shown { return Presentation { kind: VIEW_REAL } }
+        return Presentation {}
     }
 
     // Whether every block beside x, y, z covers it by `xray`, as a chunk's packet takes them: a

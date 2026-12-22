@@ -953,3 +953,89 @@ int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64
 | `rows` | `bytes` | Composto NBT com até oito IDs de efeitos do minecraft e amplificadores Int de 0 a 255. Um composto vazio remove os bônus. Efeitos aceitos (speed, haste, strength, jump_boost, resistance, fire_resistance, water_breathing, night_vision, slow_falling, dolphins_grace). |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_mining_views
+
+Leia até 32 observações recentes de um jogador conectado nesta região. Um pacote na fila não confirma recebimento, visibilidade nem intenção. Observações indisponíveis permanecem desconhecidas.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 249 | 1.8 | region | `mining_observer` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador conectado nesta região. |
+| `after` | `i64` | Leia após este número de sequência. Comece em zero. Valores negativos são inválidos. |
+
+Resultado: `bytes`. Um composto NBT sem nome com sessão, mundo, cursor, indicador de lacunas e registros em ordem. O guia de eventos descreve os campos.
+
+## mining_visibility_settings
+
+Leia as configurações ativas de visibilidade de minérios sem revelar sementes nem chaves de iscas.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 250 | 1.8 | global, region | `mining_observer` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Um composto NBT sem nome com as configurações.
+
+## mining_visibility_stats
+
+Leia os contadores agregados de visibilidade de minérios sem identidades nem posições.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 251 | 1.8 | global, region | `mining_observer` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Um composto NBT sem nome com os contadores.
+
+## player_visibility_profile
+
+Lê o perfil de visibilidade e as restrições disponíveis na região.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 252 | 1.8 | region | `visibility_control` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | A sessão atual do jogador. |
+
+Resultado: `bytes`. Composto NBT sem nome com mundo, revisão, perfil, ticks restantes, raios, iscas e disponibilidade do modo restrito.
+
+## player_set_visibility_profile
+
+Solicita um perfil mais restrito. Só o titular pode renovar ou remover. O mínimo do operador permanece. Confira no próximo ciclo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 253 | 1.8 | region | `visibility_control` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | A sessão atual do jogador. |
+| `revision` | `i64` | Revisão atual no mundo. Divergências retornam conflict. |
+| `profile` | [`enum:VisibilityProfile`](types.md#visibilityprofile) | `ordinary` remove a sua concessão. Um valor que este servidor não tenha retorna `bad_argument`, e `strict_rays` sem `hide-ores-raycast` retorna `unsupported`. |
+| `ticks` | `i32` | De 1 a 1200 ticks ou 0 para remover. |
+
+Retorna 0 se a operação for bem-sucedida.

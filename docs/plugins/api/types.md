@@ -553,6 +553,15 @@ What happened to a tracked virtual menu.
 | `closed` | 2 | The view closed and is no longer valid. |
 | `rejected` | 3 | The requested menu did not open. |
 
+### VisibilityProfile
+
+How much `hide-ores-raycast` shows one player, for `player_set_visibility_profile`. A profile only ever shows them less than the operator's settings do. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `ordinary` | 0 | The operator's settings. |
+| `strict_rays` | 1 | Lines are drawn from where the player's eyes are, and not from where they'll soon be. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
