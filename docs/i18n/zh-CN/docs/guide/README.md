@@ -14,7 +14,7 @@ Calcite 已通过其[开发计划](../../../../PLAN.md)中第 0 至第 6 阶段�
 - 探索与原版生成结果一致的主世界、下界与末地，支持 Terralith 等数据包，服务端按原版格式保存和加载世界；
 - 按原版规则进行生存游玩：破坏、放置与使用方块和物品，背包与容器、合成、烧炼、酿造、附魔与交易；生物 AI、繁殖与自然生成；红石、流体与方块刻；战斗、状态效果、战利品与进度；袭击、末影龙与凋灵。
 
-测试框架会逐数据包地将上述每项行为与原版服务端进行比对；Calcite 刻意保留的[行为差异](../../../../../rig/differences/README.md)均有记录。原版命令均可使用，包括 `ban`、`whitelist` 与 `op`，并支持数据包的函数、谓词、物品修饰器、配方以及 `/reload` 与 `/datapack`。遇到 Calcite 尚未实现的特性时，控制台会在触发处输出 `… isn't in Calcite yet`。插件支持将在第 7 阶段推出。
+测试框架会逐数据包地将上述每项行为与原版服务端进行比对；Calcite 刻意保留的[行为差异](../../../../../rig/differences/README.md)均有记录。原版命令均可使用，包括 `ban`、`whitelist` 与 `op`，并支持数据包的函数、谓词、物品修饰器、配方以及 `/reload` 与 `/datapack`。遇到 Calcite 尚未实现的特性时，控制台会在触发处输出 `… isn't in Calcite yet`。[插件](installing-plugins.md)可以用 `/plugin` 安装。
 
 在 Linux 和 macOS 上，服务端重启切换至新构建时玩家不会断线，遇到崩溃时也能保持连接且最多仅损失约四分之一秒的游戏进度：详见[重启、崩溃与托管](../hosting.md)。
 
@@ -28,7 +28,8 @@ Calcite 已通过其[开发计划](../../../../PLAN.md)中第 0 至第 6 阶段�
 6. [预生成区块](../pregen.md)
 7. [在代理后运行](proxies.md)
 8. [控制台](console.md)
-9. [录制与回放](recording.md)
-10. [世界与原版兼容性](vanilla.md)
-11. [性能分析](profiling.md)
-12. [编写第一个原生 Calx 插件](../plugins/first-plugin.md)
+9. [安装插件](installing-plugins.md)
+10. [录制与回放](recording.md)
+11. [世界与原版兼容性](vanilla.md)
+12. [性能分析](profiling.md)
+13. [编写第一个原生 Calx 插件](../plugins/first-plugin.md)

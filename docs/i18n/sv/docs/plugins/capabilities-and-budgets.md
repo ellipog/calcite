@@ -87,6 +87,10 @@ Alla utom en negativ status skriver `crash-reports/plugin-<time>-<id>.txt`, upps
 
 Efter `plugin-fault-limit` krascher (5 som standard) inom `plugin-fault-window-seconds` (60 som standard) inaktiveras pluginen: den anropas inte längre, dess heap frigörs, och terminalen, loggen och operatörerna i chatten får veta det. Den förblir inaktiverad tills servern startas om, eftersom `/plugin reload` bara tar en plugin som körs. En plugin med pågående världsgenerering inaktiveras när den har lagt sig.
 
+Sätt `plugin-fault-limit=0` för att aldrig inaktivera en plugin för dess krascher, till exempel en översättare som alla spelare på en äldre version är beroende av. För en enda plugin sätter du `fault-limit` (0 till 1000) under `[plugins.<id>]` i `plugins/capabilities.toml`. Den gäller då i stället för serverns gräns.
+
+Med gränsen 0 stoppas ett anrop som kraschar fortfarande, och en klient kopplas fortfarande från när översättaren kraschar på en av dess ramar. I varje tidsfönster får bara de 5 första krascherna en rad i loggen och en kraschrapport. Därefter säger en rad hur många fler det var. En WebAssembly-plugin som har slutat svara efter en panik fortsätter att krascha tills den laddas om.
+
 ## Karantän {#quarantine}
 
 Isolering kan inte begränsa allt som en betrodd native plugin gör: en krasch i dess `unsafe`-kod, som ett segmenteringsfel, avslutar servern. Varje anrop körs under kontexten `plugin:<id>:<handler>`, så kraschrapporten namnger pluginen, och servern [sätter den i karantän](../hosting.md#the-crash-report-and-the-quarantine). Den laddas inte vid nästa start förrän en operatör tar bort dess post med `quarantine release`, med numret som `quarantine list` ger den.

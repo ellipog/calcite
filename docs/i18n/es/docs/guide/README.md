@@ -14,7 +14,7 @@ Calcite ha superado las metas de las Fases 0 a 6 de su [plan](../../../../PLAN.m
 - explorar mundos generados igual que en vanilla, en el Overworld, el Nether y el End, con datapacks como Terralith, mientras el servidor los guarda y carga en el formato de vanilla;
 - jugar en supervivencia igual que en vanilla: romper, colocar y usar bloques y objetos, inventarios, fabricación, fundición, pociones, encantamientos y comercio; mobs con su IA, cría y aparición; redstone, fluidos y ticks de bloques; combate, efectos, botín y avances; incursiones, el Dragón del End y el Wither.
 
-El banco de pruebas compara cada una de estas cosas con el servidor oficial de vanilla, paquete por paquete; las [diferencias](../../../../../rig/differences/README.md) que Calcite mantiene a propósito están documentadas. Los comandos de vanilla funcionan, entre ellos `ban`, `whitelist` y `op`, junto con funciones de datapacks, predicados, modificadores de objetos y recetas, `/reload` y `/datapack`. Cuando se alcanza una función que Calcite todavía no tiene, se registra en la consola como "… isn't in Calcite yet". Los plugins llegan en la Fase 7.
+El banco de pruebas compara cada una de estas cosas con el servidor oficial de vanilla, paquete por paquete; las [diferencias](../../../../../rig/differences/README.md) que Calcite mantiene a propósito están documentadas. Los comandos de vanilla funcionan, entre ellos `ban`, `whitelist` y `op`, junto con funciones de datapacks, predicados, modificadores de objetos y recetas, `/reload` y `/datapack`. Cuando se alcanza una función que Calcite todavía no tiene, se registra en la consola como "… isn't in Calcite yet". Los [plugins](installing-plugins.md) se instalan con `/plugin`.
 
 En Linux y macOS, los jugadores permanecen conectados mientras el servidor se reinicia en una compilación nueva, y también ante un fallo, perdiendo como máximo alrededor de un cuarto de segundo de partida: consulta [Reinicios, fallos y alojamiento](../hosting.md).
 
@@ -28,7 +28,8 @@ En Linux y macOS, los jugadores permanecen conectados mientras el servidor se re
 6. [Pregenerar chunks](../pregen.md)
 7. [Detrás de un proxy](proxies.md)
 8. [La consola](console.md)
-9. [Grabación y reproducción](recording.md)
-10. [Mundos y vanilla](vanilla.md)
-11. [Perfilado](profiling.md)
-12. [Tu primer plugin nativo en Calx](../plugins/first-plugin.md)
+9. [Instalar plugins](installing-plugins.md)
+10. [Grabación y reproducción](recording.md)
+11. [Mundos y vanilla](vanilla.md)
+12. [Perfilado](profiling.md)
+13. [Tu primer plugin nativo en Calx](../plugins/first-plugin.md)

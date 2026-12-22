@@ -63,6 +63,7 @@ Los comandos propios de Calcite vienen además de los de vanilla. `gmc` y simila
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Instala la compilación más reciente para la misma versión de Minecraft, dice si hay una o vuelve a la compilación anterior ([Actualizaciones y cambios de versión](configuration.md#updates-and-upgrades)) |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Pasa a una versión más reciente de Minecraft, o lista las que hay ([Actualizaciones y cambios de versión](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Lista lo que hizo fallar el servidor y se mantiene fuera del mundo, o devuelve un elemento ([Cuarentena](../hosting.md#the-crash-report-and-the-quarantine)) |
+| `plugin ...` | Busca, instala, actualiza, elimina y recarga plugins ([Instalar plugins](installing-plugins.md)) |
 | `flyspeed [<speed>]` | Velocidad de vuelo de un jugador como múltiplo de la de vanilla, hasta 1000, para pruebas. Mientras vuela, el límite de distancia antes de considerar un movimiento demasiado rápido aumenta proporcionalmente, para no devolverlo atrás |
 | `dimension <dimension> [<player>]` | Lleva a un jugador a otra dimensión, para pruebas |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Muestra o cambia el idioma de los comandos y avisos de Calcite (desde la consola también cambia la interfaz de consola y los registros de Calcite) |

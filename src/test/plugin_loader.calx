@@ -61,13 +61,13 @@ import plugin.host.{Post}
 import protocol.ids.{packet_names}
 import protocol.play.{ClientboundSetPlayerTeam}
 import protocol.state.{Bound, State}
-import plugin.isolation.{Budget, Clocked, Fault, FaultKind, FaultWindow, Guard, NativeTiming, ReportQueue, write_report}
+import plugin.isolation.{Budget, Clocked, FAULTS_LOGGED, Fault, FaultKind, FaultWindow, Guard, NativeTiming, ReportQueue, write_report}
 import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, TerrainSlot, order}
 import plugin.datapacks.{find_packs}
 import plugin.manifest.{Manifest, Version, VersionReq, id_problem}
 import plugin.native.{CALX_PLUGIN_ABI_VERSION, NativeInput, NativeLib, OpenError, peek, read_descriptor, run_call}
 import plugin.native_v1.{TABLE_BYTES, TABLE_HEADER_WORDS, TABLE_WORDS, table}
-import plugin.notices.{entries, ops_chat, took, why}
+import plugin.notices.{entries, fault_line, ops_chat, took, why}
 import plugin.source_compiler.{Request, calx_version, compile, key, point_at_sdk, tree_hash}
 import protocol.ids.{PROTOCOL_VERSION}
 import server.log.{Level}
@@ -294,11 +294,17 @@ deny = ["files", "session_op"]
     check(translator.frame_limit_ms() == 24 and translator.tick_ms == 10, "a frame override leaves tick work alone")
     check(b.tick_ms == 20 and b.worldgen_ms == 500 and b.heap_mb == 64, "the operator's budgets, and the defaults")
     check(p.budgets(String("other")).tick_ms == 10, "the default tick budget is 10 ms")
+    let limits = Policy.parse(String("[plugins.a]\nfault-limit = 0\n[plugins.b]\nfault-limit = 40\n[plugins.c]\nheap-mb = 64\n"), [], Budgets {})!
+    check(limits.fault_limit(String("a"), 5) == 0 and limits.fault_limit(String("b"), 0) == 40, "a plugin's own fault limit")
+    check(limits.fault_limit(String("c"), 5) == 5 and limits.fault_limit(String("d"), 0) == 0, "the server's, where the plugin has none")
     for (text, want) in [
         ("[plugins.a]\ngrant = [\"flying\"]", "there's no capability `flying`"),
         ("[plugins.a]\nframe-budget-ms = 0", "frame-budget-ms is from 1"),
         ("[plugins.a]\nframe-budget-ms = 60001", "frame-budget-ms is from 1"),
         ("[plugins.a]\ntick-budget-ms = 0", "tick-budget-ms is from 1"),
+        ("[plugins.a]\nfault-limit = -1", "fault-limit is from 0 to 1000"),
+        ("[plugins.a]\nfault-limit = 1001", "fault-limit is from 0 to 1000"),
+        ("[plugins.a]\nfault-limit = \"never\"", "fault-limit is a whole number"),
         ("[plugins.a]\ncolor = 1", "there's no `color`"),
         ("plugins = 3", "[plugins] is a table"),
     ] {
@@ -1869,7 +1875,7 @@ fn core_host() {
 
 fn notice_texts() {
     check(took(840) == "840 µs" and took(12400) == "12.4 ms" and took(1520000) == "1.52 s", "times")
-    let f = Fault { plugin: String("demo"), handler: String("on_call"), kind: FaultKind.OutOfFuel, message: String("ran past its 10 ms budget"), micros: 10000, report: some(String("crash-reports/plugin-x-demo.txt")), count: 5, disabled: true }
+    let f = Fault { plugin: String("demo"), handler: String("on_call"), kind: FaultKind.OutOfFuel, message: String("ran past its 10 ms budget"), micros: 10000, report: some(String("crash-reports/plugin-x-demo.txt")), count: 5, limit: 5, disabled: true }
     let all = [
         Notice.Loaded(String("demo"), String("0.1.0"), String("native"), 1200),
         Notice.Slow(String("demo"), 400000),
@@ -1879,6 +1885,7 @@ fn notice_texts() {
         Notice.Denied(String("demo"), [String("console")], [String("flying")]),
         Notice.Log(String("demo"), LOG_LEVEL_INFO, String("hello")),
         Notice.Faulted(f.copy()),
+        Notice.MoreFaults(String("demo"), 1),
     ]
     let problems = [
         Problem.Unreadable(String("x")), Problem.Duplicate(String("p")), Problem.DuplicateLibrary(String("other")), Problem.Api(2, 0), Problem.Missing(String("d"), String("^1")),
@@ -1888,9 +1895,15 @@ fn notice_texts() {
         Problem.Policy(String("e")), Problem.Protocol([1i64]), Problem.BundleChanged(String("a.calcite")),
         Problem.BundleTooLarge(String("a.calcite"), 536870912), Problem.DuplicateEntry(String("a.calcite"), String("plugin.toml")),
     ]
+    var counted = f.copy()
+    counted.limit = 0
+    counted.disabled = false
+    check(fault_line(f, Locale.En, 60).contains("(fault 5 of 5)") and fault_line(counted, Locale.En, 60).contains("(fault 5 in 60 s)"), "a fault's count, of its limit or in the window")
     for loc in Locale.all() {
+        let line = fault_line(counted, loc, 60)
+        check(line.contains("5") and line.contains("60") and line.contains("demo"), "{loc.code()}: a fault with no limit")
         for n in all {
-            for e in entries(n.copy(), loc, 5, 60) {
+            for e in entries(n.copy(), loc, 60) {
                 check(not e.message.is_empty(), "{loc.code()}: a notice's line")
             }
         }
@@ -1900,13 +1913,13 @@ fn notice_texts() {
         let blocked = Notice.MiningBlocked(String("guard"))
         let warning = ops_chat(blocked.copy(), loc, 60)!
         check(warning.contains("guard") and warning.contains("player_break_check"), "{loc.code()}: missing protection alert: {warning}")
-        let report = entries(blocked, loc, 5, 60)
+        let report = entries(blocked, loc, 60)
         check(report.len() == 1 and report[0].message.contains("player_break_check"), "{loc.code()}: missing protection log")
         let chat = ops_chat(Notice.Faulted(f.copy()), loc, 60)!
         check(chat.contains("demo") and chat.contains("5"), "{loc.code()}: the operators' alert: {chat}")
     }
-    check(entries(Notice.Faulted(f.copy()), Locale.En, 5, 60).len() == 2, "a disabling fault logs the fault and the alert")
-    check(entries(Notice.Summary(0, 0, 1), Locale.En, 5, 60).is_empty(), "no plugins, no summary")
+    check(entries(Notice.Faulted(f.copy()), Locale.En, 60).len() == 2, "a disabling fault logs the fault and the alert")
+    check(entries(Notice.Summary(0, 0, 1), Locale.En, 60).is_empty(), "no plugins, no summary")
     check(ops_chat(Notice.Loaded(String("a"), String("1"), String("native"), 1), Locale.En, 60) == none, "loading tells no operator")
     check(why(Problem.OnLoad(-7), Locale.En).contains("missing_capability"), "a status by its name")
 }
@@ -2299,12 +2312,96 @@ fn summary_refusals(scratch: String) {
     let ns = host.take_notices()
     check(host.load_order.is_empty(), "nothing loads")
     check(summary_of(ns.copy()) == some((0usize, 5usize)), "summary counts discover and check refusals: {summary_of(ns)}")
-    check(not entries(Notice.Summary(0, 5, 100), Locale.En, 5, 60).is_empty(), "summary logs when only refusals happened")
+    check(not entries(Notice.Summary(0, 5, 100), Locale.En, 60).is_empty(), "summary logs when only refusals happened")
 }
 
 fn abort_startup(settings: own Settings, log: own Sender<String>) {
     let host = PluginHost.start(settings, [fake_runtime(log)])
     check(host.load_order == [String("wasmy")], "loaded before startup failed")
+}
+
+// The fault notices of `id` and how many more it's said to have had, of the notices the host has.
+fn told_faults(host: mut PluginHost, id: str) -> (List<Fault>, List<u64>) {
+    var faults = List<Fault>()
+    var more = List<u64>()
+    for n in host.take_notices() {
+        if let Notice.Faulted(f) = n { if f.plugin == id { faults.push(f.copy()) } }
+        if let Notice.MoreFaults(who, count) = n { if who == id { more.push(count) } }
+    }
+    return (faults, more)
+}
+
+// Has a call of plugin `i` fault in each of the next `ticks` ticks.
+fn trap_ticks(host: mut PluginHost, i: usize, ticks: i32) {
+    for _ in 0..ticks {
+        host.new_tick()
+        check(host.call(i, String("event:trap"), SCOPE_GLOBAL, Budget.Tick, 4, 0, []).fault != none, "the call faults")
+    }
+}
+
+// A plugin whose fault limit is 0 is never disabled, for all plugins or for it alone. Each of its
+// calls that faults is still stopped, and the first few in a window get lines and reports of their
+// own, the others one line for all of them.
+fn never_disabled(scratch: String) {
+    let dir = join(scratch.copy(), "never_disabled")
+    make_dir_all(dir.copy())!
+    for id in ["guarded", "kept"] {
+        write(join(dir.copy(), "{id}.wasm"), [0u8, 97, 115, 109])!
+        write_text(join(dir.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n")!
+    }
+    var rx = Receiver<String>()
+    let file = join(dir.copy(), "capabilities.toml")
+    for (server, policy, guarded_stays) in [(2, "[plugins.kept]\nfault-limit = 0\n", false), (0, "[plugins.guarded]\nfault-limit = 2\n", false), (0, "", true)] {
+        write_text(file.copy(), String(policy))!
+        var s = Settings {}
+        s.dir = dir.copy()
+        s.cache = join(scratch.copy(), "never_disabled_cache")
+        s.reports = join(scratch.copy(), "never_disabled_reports")
+        s.fault_limit = server
+        var host = PluginHost.start(s, [FakeRuntime { log: rx.sender() }])
+        _ = host.take_notices()
+        let guarded = host.find(String("guarded"))!
+        let kept = host.find(String("kept"))!
+        for _ in 0..12 {
+            host.new_tick()
+            for i in [guarded, kept] {
+                if not host.plugins[i].enabled { continue }
+                let out = host.call(i, String("event:trap"), SCOPE_GLOBAL, Budget.Tick, 4, 0, [])
+                check(out.status == none and out.fault!.kind == FaultKind.Panicked, "the call that faults is stopped")
+            }
+        }
+        check(host.plugins[kept].enabled and host.plugins[kept].guard.faults == 12, "a limit of 0 never disables it")
+        check(host.plugins[guarded].enabled == guarded_stays, "each plugin has its own limit: {server} {policy}")
+        let (faults, more) = told_faults(mut host, "kept")
+        check(faults.len() == FAULTS_LOGGED and more.is_empty(), "the first few faults have lines: {faults.len()}")
+        for f in faults { check(f.report != none and not f.disabled, "and reports") }
+        check(host.call(kept, String("c"), SCOPE_GLOBAL, Budget.Tick, 1, 40, []).status == some(42), "its next call runs")
+        for _ in 0..60 * 20 { host.new_tick() }
+        let (none_after, counted) = told_faults(mut host, "kept")
+        check(none_after.is_empty() and counted == [7u64], "one line counts the others: {counted}")
+        for _ in 0..60 * 20 { host.new_tick() }
+        check(host.take_notices().is_empty(), "and nothing more is said without more faults")
+
+        // A fault still waiting for its line as the others are told of isn't counted among them.
+        let second: u64 = 1000000000
+        host.plugins[kept].guard.input_time(1000 * second)
+        trap_ticks(mut host, kept, 8)
+        check(told_faults(mut host, "kept").0.len() == FAULTS_LOGGED, "a new window has lines of its own")
+        for _ in 0..60 * 20 - 2 { host.new_tick() }
+        check(not host.has_notices(), "the others are told of too early")
+        host.plugins[kept].guard.input_time(2000 * second)
+        check(host.call(kept, String("event:trap"), SCOPE_GLOBAL, Budget.Tick, 4, 0, []).fault!.count == 1, "the window is over")
+        host.new_tick()
+        let (waiting, others) = told_faults(mut host, "kept")
+        check(waiting.len() == 1 and others == [3u64], "a fault with a line is counted again: {others}")
+
+        // Those the log hasn't told of are told of as the server stops.
+        trap_ticks(mut host, kept, 7)
+        host.shutdown()
+        let (last, left) = told_faults(mut host, "kept")
+        check(last.len() == FAULTS_LOGGED - 1 and left == [3u64], "the others are lost at a stop: {left}")
+    }
+    _ = drain_events(mut rx)
 }
 
 fn foreign_runtime(scratch: String) {
@@ -3582,7 +3679,7 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     check(host.take_notices().contains(conflict.copy()), "log conflict at load")
     for loc in Locale.all() {
         let warning = ops_chat(conflict.copy(), loc, 60)!
-        check(entries(conflict.copy(), loc, 5, 60)[0].level == Level.Warn and warning.contains("minecraft:overworld") and warning.contains("alpine") and warning.contains("terrain") and warning.contains("plugins/overrides.toml"), "localized conflict warning")
+        check(entries(conflict.copy(), loc, 60)[0].level == Level.Warn and warning.contains("minecraft:overworld") and warning.contains("alpine") and warning.contains("terrain") and warning.contains("plugins/overrides.toml"), "localized conflict warning")
     }
     var chunk = Chunk.new(states, -32, 2, 0)
     let outer: List<(u64, String)> = [(info.world, String("example:outer"))]
@@ -4031,6 +4128,7 @@ pub fn main() {
     policy_fail_closed(scratch.copy())
     summary_refusals(scratch.copy())
     foreign_runtime(scratch.copy())
+    never_disabled(scratch.copy())
     if calx_path() != none {
         // CLibrary keeps DLLs mapped until exit. Each case re-enters just this test, even in a suite batch.
         native_cases(scratch.copy())

@@ -6,7 +6,7 @@ module test.updater
 
 import command.dispatcher.{entity_types}
 import server.build_info.{current_target}
-import server.commands.{OWNERS, Parsed, UpdateAsk, UpgradeAsk, full_tree, parse_in}
+import server.commands.{OWNERS, Parsed, PluginAsk, UpdateAsk, UpgradeAsk, full_tree, parse_in}
 import server.config.{CalciteConfig, default_text}
 import plugin.wasm_sidecar.{library_name}
 import server.updater.{
@@ -18,7 +18,7 @@ import server.updater.{
 }
 import server.i18n.{Locale, updater_rollback_undone}
 import server.log.{Log}
-import server.plugin_set.{PluginPaths, RESTORE_PENDING, ROLLBACK_POINT, restore_pending, snapshot, unmark_restore}
+import server.plugin_set.{PluginPaths, RESTORE_PENDING, ROLLBACK_POINT, restore_pending, rollback_point, snapshot, update_rollback_point}
 import java.properties.{Properties}
 import std.bytes.{hex}
 import std.env.{os, variable}
@@ -163,22 +163,45 @@ fn check_commands() {
         ok(Parsed.Upgrade(UpgradeAsk.Apply(ver, bak, plugs, force))) => check("[{ver}] {bak} {plugs} {force}", "[26.5] false false false"),
         _ => panic("failed to parse `upgrade 26.5 --no-backup --no-plugins`"),
     }
-    match parse_in(t, String("plugin search Sample Tools"), OWNERS, types) {
-        ok(Parsed.Update(UpdateAsk.PluginSearch(query, 0))) => check(query, "Sample Tools"),
-        _ => panic("failed to parse plugin search"),
-    }
-    for release in ["sample", "sample@1.0.0"] {
-        let input = "plugin install {release}"
-        match parse_in(t, input.copy(), OWNERS, types) {
-            ok(Parsed.Update(UpdateAsk.PluginInstall(wanted, 0))) => check(wanted, String(release)),
-            _ => panic("failed to parse plugin install"),
+    for (input, want) in [
+        ("plugin", "list"), ("plugin list", "list"),
+        ("plugin browse", "browse 1"), ("plugin browse 3", "browse 3"),
+        ("plugin search Sample Tools", "search [Sample Tools] 1"), ("plugin search Sample Tools --page 2", "search [Sample Tools] 2"),
+        ("plugin search a --page 0", "search [a --page 0] 1"), ("plugin search --page 2", "search [--page 2] 1"),
+        ("plugin info sample", "info sample"),
+        ("plugin install sample", "install sample"), ("plugin install sample@1.0.0", "install sample@1.0.0"),
+        ("plugin update", "check"), ("plugin update check", "check"), ("plugin update all", "update all"), ("plugin update sample", "update sample"),
+        ("plugin remove sample", "remove sample false"), ("plugin remove sample --data", "remove sample true"),
+        ("plugin rollback", "rollback false"), ("plugin rollback confirm", "rollback true"),
+    ] {
+        match parse_in(t, String(input), OWNERS, types) {
+            ok(Parsed.Update(UpdateAsk.Plugin(ask))) => {
+                check(plugin_ask(ask), String(want))
+                let changes = want.starts_with("install") or want.starts_with("update") or want.starts_with("remove") or want == "rollback true"
+                if ask.changes() != changes { panic("`{input}` changes the server: {ask.changes()}") }
+            },
+            _ => panic("failed to parse `{input}`"),
         }
-        if let ok(_) = parse_in(t, input, OWNERS - 1, types) {
-            panic("non-owner could install a plugin")
+        if let ok(_) = parse_in(t, String(input), OWNERS - 1, types) {
+            panic("`{input}` ran for someone who isn't an owner")
         }
     }
-    if let ok(_) = parse_in(t, String("plugin search Sample"), OWNERS - 1, types) {
-        panic("non-owner could search the directory")
+    for input in ["plugin browse 0", "plugin search", "plugin info", "plugin install", "plugin remove", "plugin remove sample --all", "plugin remove a b", "plugin rollback now", "plugin nothing"] {
+        if let ok(_) = parse_in(t, String(input), OWNERS, types) { panic("`{input}` ran") }
+    }
+}
+
+fn plugin_ask(ask: PluginAsk) -> String {
+    return match ask {
+        PluginAsk.List => String("list"),
+        PluginAsk.Browse(page) => "browse {page}",
+        PluginAsk.Search(query, page) => "search [{query}] {page}",
+        PluginAsk.Info(id) => "info {id}",
+        PluginAsk.Install(release) => "install {release}",
+        PluginAsk.UpdateCheck => String("check"),
+        PluginAsk.Update(id) => "update {id.copy() ?? String("all")}",
+        PluginAsk.Remove(id, data) => "remove {id} {data}",
+        PluginAsk.Rollback(confirmed) => "rollback {confirmed}",
     }
 }
 
@@ -860,8 +883,9 @@ pub fn main() {
     check(text_of(lib.copy()), "LIB_V1")
     check_bool(update_undone(fake_exe.copy()), false, "a rollback that went in clears the mark")
 
-    // A binary update staged after a plugins-only rollback point still goes back with the plugins:
-    // the rollback doesn't leave the new program in place because the point says plugins-only.
+    // A binary update staged after a plugins-only rollback point goes back without the plugins:
+    // the point is an older change's, which the update isn't (D2520). `/plugin rollback` still
+    // has it.
     let rollback_backups = path.join(root.copy(), "upgrade-backups")
     make_dir_all(path.join(root.copy(), "plugins"))!
     make_dir_all(path.join(root.copy(), "plugins-data/p"))!
@@ -912,10 +936,12 @@ pub fn main() {
     }
     check_bool(rolled_back_with_binary, true, "the rollback answered")
     check(text_of(fake_exe.copy()), "OLD_V1")
-    check_bool(restore_pending(rollback_backups.copy()), true, "the plugin rollback is pending")
-    unmark_restore(rollback_backups.copy())!
+    check_bool(restore_pending(rollback_backups.copy()), false, "the plugins went back with the program")
+    check_bool(rollback_point(rollback_backups.copy()) == some(rollback_snap.dir.copy()), true, "the plugin change's rollback point is kept")
 
-    // Verify cross-version upgrade backs up world and emits ReadyColdUpgrade
+    // Verify cross-version upgrade backs up world and emits ReadyColdUpgrade. It's the last change
+    // too, so `/update rollback` leaves an older plugin change's plugins alone after it.
+    write_text(path.join(rollback_backups.copy(), String(ROLLBACK_POINT)), "plugins-only\n{rollback_snap.dir}\n")!
     var got_cold_upgrade = false
     updater.send(UpdateMsg.ApplyUpgrade { target_version: String("26.5"), backup: true, include_plugins: true, force: false })
     guard = 0
@@ -945,6 +971,7 @@ pub fn main() {
         guard += 1
     }
     check_bool(got_cold_upgrade, true, "received ReadyColdUpgrade")
+    check_bool(rollback_point(rollback_backups.copy()) != none and update_rollback_point(rollback_backups.copy()) == none, true, "an upgrade is the last change")
 
     // Clean up any backups folder created in cwd by handle_apply_upgrade, and join worker cleanly.
     updater.stop()
