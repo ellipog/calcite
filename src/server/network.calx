@@ -116,7 +116,7 @@ import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
-import world.entities.{CompactFalling, IsoMobLane, MobClaims, MobSight, run_iso_mob_lane, sight_of, Entity, DeferredEntityItem, FALLING}
+import world.entities.{CompactFalling, Enchanted, same_places, IsoMobLane, MobClaims, MobSight, run_iso_mob_lane, sight_of, Entity, DeferredEntityItem, FALLING}
 import plugin.abi_v1.{EVENT_ITEM_PICKUP, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.abi_v1.{Abilities as PluginAbilities, ExperienceStatus as PluginExperienceStatus, FoodStatus as PluginFoodStatus, Merchant as PluginMerchant}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_END, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
@@ -4704,11 +4704,23 @@ impl MobTurn {
     }
 }
 
-// How `owner_turns` ended.
+// How `owner_turns` ended: with none left, with the one it was to run done, or after something that may
+// have changed a player, so that the players are read again for the turns to come. That was an attack,
+// a command or a teleport in a whole turn, `Changed`, or in what comes before an entity's own step, its
+// enchantments, `Before`.
 enum OwnerTurns {
     AllDone
     OneDone
-    Attacked
+    Changed
+    Before(Enchanted)
+}
+
+// What `tick_one` did: ticked nothing as there's none left, ticked one, or stopped before its step, as
+// its enchantments may have changed a player.
+enum TurnStep {
+    None
+    Ticked
+    Before(Enchanted)
 }
 
 struct MobViews {
@@ -10137,6 +10149,9 @@ pub struct Network {
     tick_followers_active: bool = false
     // Reads the players again before every round of a split tick's turns, for tests (CAL-2766).
     fresh_player_lists: bool = false
+    // Goes up as commands run and as a player is teleported. Where it did in an entity's turn, the
+    // players are read again for the turns after it (CAL-2810).
+    player_writes: u64 = 0
     ticking_entities: bool = false
     deferred_effect_writes: DeferredEffectWrites = DeferredEffectWrites()
     // With `--rng-reseed`, the game time from which each level's random is seeded again and the
@@ -30945,6 +30960,14 @@ impl Network {
         let es = eb.value else panic("empty es")
         let regions = es.regions else return 0
         return regions.value.player_lists
+    }
+
+    /// How many times the level `d`'s mobs have made where players are in their list, for tests
+    /// (CAL-2810).
+    pub fn player_indexes_made(self, d: usize) -> usize {
+        let eb = self.entities[d] else return 0
+        let es = eb.value else panic("empty es")
+        return es.list.player_index_builds
     }
 
     /// Has a split tick read the players again before every round of turns, in place of only once a
@@ -51926,6 +51949,7 @@ impl Network {
     // turned by the pitch they turn by, then the yaw, from where they were to where they are, as
     // `Vec3.xRot` and `yRot` turn it, of `Mth`'s table (D577).
     fn teleport_by(mut self, con: mut Connection, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32) {
+        self.player_writes += 1
         let ox = if relatives & 1 != 0 { con.player.x } else { 0.0 }
         let oy = if relatives & 2 != 0 { con.player.y } else { 0.0 }
         let oz = if relatives & 4 != 0 { con.player.z } else { 0.0 }
@@ -54011,9 +54035,10 @@ impl Network {
         let players = List<Follower>()
         var pushed = List<i32>()
         while self.entities[d]!.value!.list.arrow_waiting() {
-            let (going, ticking, sounds, syncs, _) = self.tick_one(d, 0, f, players, false)
-            if not going {
-                break
+            let (step, ticking, sounds, syncs, _) = self.tick_one(d, 0, f, players, false, none)
+            match step {
+                TurnStep.Ticked => {},
+                _ => break,
             }
             var heard = sounds
             _ = self.finish_tick_one(d, ticking, f, players, mut heard, syncs, mut pushed)
@@ -55145,19 +55170,20 @@ impl Network {
         }
         var players_dirty = false
         var pushed = List<i32>()
+        var enchanted: Enchanted? = none
         loop {
             let end = if let given = region_players {
-                self.owner_turns(d, before, f, given.value, single, mut players_dirty, mut pushed)
+                self.owner_turns(d, before, f, given.value, single, enchanted, mut players_dirty, mut pushed)
             } else {
-                self.owner_turns(d, before, f, players, single, mut players_dirty, mut pushed)
+                self.owner_turns(d, before, f, players, single, enchanted, mut players_dirty, mut pushed)
             }
-            if end == OwnerTurns.AllDone {
-                break
+            match end {
+                OwnerTurns.AllDone => break,
+                OwnerTurns.OneDone => return players_dirty,
+                OwnerTurns.Changed => enchanted = none,
+                OwnerTurns.Before(e) => enchanted = some(e),
             }
-            if end == OwnerTurns.OneDone {
-                return players_dirty
-            }
-            // The rest find the players as the attack left them.
+            // The rest find the players as they are now.
             let hurt = self.owner_followers(d, f, owner)
             var again_bx = self.take_entities_box(d)
             if let again = mut again_bx.value {
@@ -55169,13 +55195,15 @@ impl Network {
                     again.list.share_players_now(given)
                     region_players = some(given)
                 } else {
+                    if not same_places(players, hurt) {
+                        again.list.invalidate_near_players()
+                    }
                     again.list.set_players_now(hurt.copy())
                     players = hurt
                 }
-                again.list.invalidate_near_players()
             }
             self.put_entities_box(d, again_bx)
-            if single and not self.more_of_turn(d, f) {
+            if single and enchanted == none and not self.more_of_turn(d, f) {
                 return players_dirty
             }
         }
@@ -55211,16 +55239,20 @@ impl Network {
     }
 
     // `tick_owner`'s turns, given `players`, till there are none left, one is done where it's to be a
-    // `single` one, or one attacked a player, which changes the list for the rest.
-    fn owner_turns(mut self, d: usize, before: u64, f: Facts, players: List<Follower>, single: bool, players_dirty: mut bool, pushed: mut List<i32>) -> OwnerTurns {
+    // `single` one, or one may have changed a player, `OwnerTurns`. The first goes on after its
+    // enchantments where they're what did, `enchanted`.
+    fn owner_turns(mut self, d: usize, before: u64, f: Facts, players: List<Follower>, single: bool, enchanted: Enchanted?, players_dirty: mut bool, pushed: mut List<i32>) -> OwnerTurns {
         let min_y = self.world.dims[d].min_y
         let fast = self.levels[d].fast_lava
+        var going_on = enchanted
         loop {
+            let goes_on = going_on.take()
+            let changes = self.player_writes
             var got_pending = false
             var ticking_one: i32? = none
             var sounds_one = List<EntitySound>()
             var ghast_syncs_one = List<GhastSync>()
-            if not single and not self.tracing and self.world.dims[d].raids.raids.is_empty() and self.held_grants.is_empty() {
+            if not single and goes_on == none and not self.tracing and self.world.dims[d].raids.raids.is_empty() and self.held_grants.is_empty() {
                 let (done_all, yielded_for_slow, f_ticking, f_sounds, f_syncs) = self.tick_items_fast(d, before, f, min_y, fast, players)
                 if done_all {
                     break
@@ -55234,9 +55266,16 @@ impl Network {
             }
             var pre_dirty = false
             if not got_pending {
-                let (going, s_ticking, s_sounds, s_syncs, s_pre_dirty) = self.tick_one(d, before, f, players, single)
-                if not going {
-                    break
+                let (step, s_ticking, s_sounds, s_syncs, s_pre_dirty) = self.tick_one(d, before, f, players, single, goes_on)
+                // What ran before its step can have changed a player, even if the entity then left and
+                // was the last one due.
+                if s_pre_dirty {
+                    players_dirty = true
+                }
+                match step {
+                    TurnStep.None => break,
+                    TurnStep.Before(e) => return OwnerTurns.Before(e),
+                    TurnStep.Ticked => {},
                 }
                 ticking_one = s_ticking
                 sounds_one = s_sounds
@@ -55310,11 +55349,15 @@ impl Network {
                 }
                 self.entity_turn_callbacks(d)
             }
+            if self.player_writes != changes {
+                self.clear_tick_followers()
+                attacked = true
+            }
             if attacked or had_callbacks or followers_dirty or pre_dirty or pushed.len() > pushed_before {
                 players_dirty = true
             }
             if attacked {
-                return OwnerTurns.Attacked
+                return OwnerTurns.Changed
             }
             if single and not self.more_of_turn(d, f) {
                 return OwnerTurns.OneDone
@@ -56006,7 +56049,9 @@ impl Network {
     // they came, the items gone taken from those who saw them, with what it showed among them.
     // The level's facts are given back before what it showed is done, as a player its attack hurts
     // may die, which reads them (CAL-159). Whether there was one, and its pending post-tick work.
-    fn tick_one(mut self, d: usize, before: u64, f: Facts, players: List<Follower>, single: bool) -> (bool, i32?, List<EntitySound>, List<GhastSync>, bool) {
+    // Where its enchantments may have changed a player it stops before its step, and is called again
+    // with the players as they are now and what it stopped with, `enchanted` (CAL-2810).
+    fn tick_one(mut self, d: usize, before: u64, f: Facts, players: List<Follower>, single: bool, enchanted: Enchanted?) -> (TurnStep, i32?, List<EntitySound>, List<GhastSync>, bool) {
         // A mob's or armor stand's `EnchantmentHelper.tickEffects` at the start of
         // `LivingEntity.baseTick` (before `Entity.baseTick`, CAL-218, CAL-547, CAL-1437).
         var pre_dirty = false
@@ -56107,13 +56152,27 @@ impl Network {
                 }
             }
         }
+        if let e = enchanted {
+            if ench_id == some(e.id) {
+                ench_id = none
+            }
+        }
         if let eid = ench_id {
+            let changes = self.player_writes
+            var nearest: f64? = none
+            if let coming = coming_bx.value {
+                nearest = coming.list.nearest_player(eid, players)
+            }
             self.clear_tick_followers()
             var tmp = coming_bx.value.take()!
             tmp = if ench_is_mob { self.mob_tick_enchantments(tmp, d, eid) } else { self.stand_tick_enchantments(tmp, d, eid) }
             coming_bx.value = some(tmp)
             self.send_level_events(d)
             pre_dirty = true
+            if self.player_writes != changes {
+                self.put_entities_box(d, coming_bx)
+                return (TurnStep.Before(Enchanted { id: eid, nearest: nearest }), none, List<EntitySound>(), List<GhastSync>(), true)
+            }
         }
         // Its way through a portal read before its step, on the server's thread there and then,
         // with the level's entities in, so a main-thread pass may wait for what it reads
@@ -56137,14 +56196,14 @@ impl Network {
             if let held = es_opt.take() {
                 self.put_entities_box(d, held)
             }
-            return (false, none, List<EntitySound>(), List<GhastSync>(), pre_dirty)
+            return (TurnStep.None, none, List<EntitySound>(), List<GhastSync>(), pre_dirty)
         }
         let t = self.item_facts.take() else {
             if let held = es_opt.take() {
                 self.put_entities_box(d, held)
             }
             self.movement = some(m)
-            return (false, none, List<EntitySound>(), List<GhastSync>(), pre_dirty)
+            return (TurnStep.None, none, List<EntitySound>(), List<GhastSync>(), pre_dirty)
         }
         let codecs = self.items.take() else {
             if let held = es_opt.take() {
@@ -56152,7 +56211,7 @@ impl Network {
             }
             self.movement = some(m)
             self.item_facts = some(t)
-            return (false, none, List<EntitySound>(), List<GhastSync>(), pre_dirty)
+            return (TurnStep.None, none, List<EntitySound>(), List<GhastSync>(), pre_dirty)
         }
         let lf = self.living_facts.take() else {
             if let held = es_opt.take() {
@@ -56161,7 +56220,7 @@ impl Network {
             self.movement = some(m)
             self.item_facts = some(t)
             self.items = some(codecs)
-            return (false, none, List<EntitySound>(), List<GhastSync>(), pre_dirty)
+            return (TurnStep.None, none, List<EntitySound>(), List<GhastSync>(), pre_dirty)
         }
         let min_y = self.world.dims[d].min_y
         let fast = self.levels[d].fast_lava
@@ -56211,7 +56270,9 @@ impl Network {
             let physics = self.physics_types != none and self.physics_turn(d, es, [ticking, riding_next, resuming])
             let paths = if self.pathfinding_types != none { self.path_turn(d, es, [ticking, riding_next, resuming]) } else { none }
             let lent_turn = (goal_turn or combat_turn or physics or paths != none) and self.lend_path_turn(d, goal_turn, physics, paths)
+            es.list.enchanted = enchanted
             going = es.list.tick_next_live(before, f, m, t, lf, codecs, mut self.levels[d], min_y, fast, players, mut sounds, some(write_mob_wake_bed))
+            es.list.enchanted = none
             if lent_turn { self.end_goal_turn(d) }
             if self.profiler.active {
                 if let (ekind, ecx, ecz) = p_ent_info {
@@ -56245,9 +56306,9 @@ impl Network {
         self.living_facts = some(lf)
         self.put_entities_box(d, es_bx)
         if not going {
-            return (false, none, List<EntitySound>(), List<GhastSync>(), pre_dirty)
+            return (TurnStep.None, none, List<EntitySound>(), List<GhastSync>(), pre_dirty)
         }
-        return (true, ticking, sounds, ghast_syncs, pre_dirty)
+        return (TurnStep.Ticked, ticking, sounds, ghast_syncs, pre_dirty)
     }
 
     // Completes an entity's tick once `level_random`, `pois`, and facts have been restored to
@@ -124247,6 +124308,7 @@ impl Network {
             return
         }
         self.queue_running = true
+        self.player_writes += 1
         let was = self.begin_commands(sender)
         let suspended_maps = self.suspend_map_loans()
         // Command selectors and their effects see the committed directory,
