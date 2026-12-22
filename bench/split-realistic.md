@@ -143,6 +143,57 @@ Each phase in every mode, in ms/tick, the median of the rounds:
 | Block events | 0.02 | 0.02 | 0.02 | 0.02 | 0.02 | 0.02 |
 | Datapack functions | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
 
+### One overloaded region on 22 December 2026
+
+`loads` with 64 bots at 64 sites, so 64 regions, three rounds each for 8 and 4 threads. It ran on the same machine at loads of 40 to 67 from other work, with the settings [above](#on-a-busy-machine) and `CALCITE_REALISTIC_VIEW=3`. The server is revision `7c758815f` plus the audit, switched off, built with Calx `0.1.0-nightly.202612220620`. It ran split, which ticks mobs by region. A default server has ticked them in one pass since ([D2568](../docs/decisions/D2568.md)) and hasn't been timed under these loads.
+
+Times are in ms, the median of the rounds (lowest to highest). An answer is what a bot waits after it uses an item, and these are the bots at the 63 light sites. The 8 and 4 thread runs came one after the other, so don't compare them with each other.
+
+| Threads and load | Tick mean | Tick p50 | Tick p95 | Tick p99 | Answer p50 | Answer p95 | Answer p99 | Ticks over 50 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8, even | 97.1 (67.5 to 109.4) | 86.8 (55.8 to 100.1) | 185.1 (128.8 to 199.9) | 291.3 (264.4 to 329.3) | 149.3 (103.7 to 170.6) | 372.9 (366.2 to 375.9) | 616.6 (502.5 to 723.3) | 901 of 1,131 |
+| 8, heavy | 152.6 (133.0 to 184.6) | 139.0 (105.6 to 174.1) | 292.8 (268.0 to 344.5) | 417.7 (373.2 to 461.5) | 234.8 (210.2 to 296.9) | 552.0 (515.9 to 639.8) | 719.2 (686.5 to 814.6) | all |
+| 8, spread | 116.6 (112.7 to 143.4) | 96.3 (89.7 to 133.9) | 259.6 (237.5 to 275.7) | 365.9 (346.7 to 431.6) | 182.2 (164.8 to 227.3) | 508.4 (499.4 to 548.4) | 680.5 (635.8 to 868.4) | all |
+| 8, spikes | 99.3 (72.5 to 137.8) | 87.7 (58.0 to 128.4) | 225.1 (175.5 to 303.5) | 305.8 (258.5 to 417.4) | 151.0 (112.4 to 217.1) | 440.0 (360.8 to 633.4) | 665.5 (561.8 to 936.2) | 845 of 1,026 |
+| 4, even | 102.1 (83.0 to 122.0) | 90.6 (68.1 to 102.7) | 199.3 (186.1 to 243.2) | 338.0 (259.1 to 435.1) | 154.7 (123.5 to 178.3) | 399.5 (363.7 to 496.7) | 609.5 (483.3 to 775.5) | 964 of 988 |
+| 4, heavy | 166.7 (133.8 to 170.9) | 145.1 (111.5 to 147.4) | 318.4 (262.1 to 361.5) | 406.8 (380.8 to 475.3) | 244.8 (204.3 to 254.9) | 514.8 (484.6 to 641.4) | 656.1 (647.7 to 820.7) | all |
+
+| Threads and load | Tick mean against even (95% range) | By round |
+| --- | ---: | ---: |
+| 8, heavy | +72.7% (+57.2 to +88.2) | +40.5 to +98.5 |
+| 8, spread | +41.7% (+24.4 to +59.0) | +9.4 to +76.1 |
+| 8, spikes | +17.7% (+2.9 to +32.5) | -5.4 to +47.6 |
+| 4, heavy | +51.2% (+41.1 to +61.3) | +39.4 to +60.6 |
+
+Every region ticks at the same time, so one that's overloaded delays all players alike: the bot at the heavy site waited 269 ms for an answer on average and those at the light sites 266. When TNT goes off, that one tick's entities take about 145 ms where they took 35.
+
+Two runs of one round with the audit on, on 8 threads, give what the tick waited for. In them the tick took 77 and 111 ms under the even load, and 122 and 170 under the heavy one.
+
+- **The heavy region's own work is about two thirds of what the load adds**, 31 and 38 ms. Of that, 96 to 97% is its mobs, which run one after another once no other region has any left, and 3% is its clocks. Random ticks are under 0.2%.
+- **The rest is the server's**: telling players of more mobs, chunk tickets, and the tick thread's passes over all the regions between mobs.
+
+The workers wait for each other in two kinds of loops. "Least" is how long a loop would take with its work shared out perfectly, so what's above it is all that another order of the regions, or one worker taking work from another, could save.
+
+| Loop | Load | Took, ms/tick | Least, ms/tick | Workers' time spent waiting |
+| --- | --- | ---: | ---: | ---: |
+| Mobs' turns, 37 to 40 rounds a tick | Even | 5.5 and 9.4 | 1.7 and 2.3 | 67 and 73% |
+| | Heavy | 6.5 and 9.7 | 1.6 and 2.3 | 71 and 74% |
+| Random ticks and weather | Even | 1.1 and 1.5 | 0.7 and 0.8 | 30 and 40% |
+| | Heavy | 1.2 and 1.6 | 0.7 and 0.8 | 37 and 41% |
+| Random ticks and weather | 40 bots at 8 sites, full view | 2.6 | 1.4 | 53% |
+| Natural spawning | 40 bots at 8 sites, full view | 2.4 | 1.3 | 57% |
+
+Nearly all the waiting is in the mobs' turns, which only `--live-region-actors` splits. In random ticks and weather it's 0.4 to 0.8 ms, at most 0.7% of the tick. With natural spawning on, at 40 bots in 8 places, random ticks, weather and spawning have 2.3 ms of it together, 3% of the 72 ms tick. There were as many threads as regions there, so no order would save any of that, only cutting the largest region into parts.
+
+What makes distant players wait for each other, most first:
+
+1. **The shared tick.** Nothing about an overloaded region stays in it. Clocks of their own for the regions would give the other 63 back at most what the load adds: 73% on 8 threads and 51% on 4. If a region may only fall a few ticks behind, that absorbs a spike, not a lasting load. Such clocks would also need mobs ticked by region again.
+2. **The tick thread's own work**, which every region waits for: mobs in one pass, scheduled ticks, block entities, chunk tickets and packets.
+3. **Handing over what crossed between regions, and working out the regions again**, about 1 ms a tick under the even load and 1.5 to 2 under the heavy one.
+4. **Commands and functions that reach the whole world**, 0.005 ms a tick here, and 0.05 with TNT placed by command.
+
+Under the heavy load, split recorded on 4 threads and replayed on 1 gave the same 917 MB of packets, with the heavy region cut into cells in between (`parity` with `CALCITE_REALISTIC_LOAD=heavy`).
+
 ### Earlier runs
 
 These timed one server at a time, and split has changed a lot since, so don't compare their times with the ones above. They also predate the fixed encoder cap. In those runs, changing the pool width also changed packet encoding capacity, so the comparisons do not isolate region-worker scaling.
