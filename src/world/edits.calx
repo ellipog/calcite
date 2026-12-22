@@ -1,0 +1,428 @@
+/// Large block edits plugins queue, `world_edit`: each changes its blocks in order over as many
+/// ticks as it takes, loads the chunks it needs as it reaches them, and keeps what it replaced, so
+/// the same rows given back undo it. How far each tick goes is a count of blocks and never a
+/// measure of time, so a replay changes the same blocks in the same tick.
+module world.edits
+
+import world.change_log.{ChangeCause}
+
+/// A row is a block and its block entity's data, or, by its length below 0, one of these: a line of
+/// the same block going east, a column of biome cells going up, an entity to add, or one to take
+/// out by its UUID.
+pub const ROW_BLOCK: i32 = 0
+pub const ROW_LINE: i32 = -1
+pub const ROW_BIOME: i32 = -2
+pub const ROW_ADD: i32 = -3
+pub const ROW_REMOVE: i32 = -4
+
+/// The longest line, and the most cells in a column.
+pub const MAX_LINE: i32 = 1048576
+pub const MAX_CELLS: i32 = 1024
+
+/// What a copy takes besides blocks and their data.
+pub const COPY_BIOMES: u32 = 1
+pub const COPY_ENTITIES: u32 = 2
+
+/// The most blocks one copy reads.
+pub const MAX_COPY: i64 = 268435456
+
+/// How many bytes a block takes in an edit, before its block entity's data.
+pub const EDIT_BYTES: usize = 24
+
+/// The expected state that matches any block.
+pub const EDIT_ANY: u32 = 0xFFFFFFFF
+
+/// How many bytes `world_edit_read` starts with.
+pub const EDIT_HEAD_BYTES: usize = 64
+
+/// The most bytes one plugin's edits hold in one world, those waiting and what they replaced.
+pub const MAX_EDIT_BYTES: usize = 67108864
+
+/// How many of those an edit takes besides its rows, so that many small ones are held to it too.
+pub const JOB_BYTES: usize = 256
+
+/// The most blocks one edit changes in a tick, and all of a world's do.
+pub const MAX_EDIT_RATE: i32 = 65536
+
+/// How many ticks an ended edit's outcome is kept for its plugin.
+pub const EDIT_KEPT_TICKS: i64 = 12000
+
+pub const EDIT_WAITING: i32 = 0
+pub const EDIT_RUNNING: i32 = 1
+pub const EDIT_DONE: i32 = 2
+pub const EDIT_STOPPED: i32 = 3
+
+/// One block of an edit.
+pub struct EditRow {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    /// What it's to be now, `EDIT_ANY` for anything. Another block is left as it is.
+    pub expect: u32 = EDIT_ANY
+    pub state: u32
+    /// Its block entity's data as binary NBT, empty for none.
+    /// An added entity's data, its place within its block kept, or a removed one's UUID.
+    pub data: List<u8> = []
+    pub kind: i32 = ROW_BLOCK
+    /// How many blocks or cells it's of.
+    pub count: i32 = 1
+}
+
+fn i32_at(bytes: List<u8>, at: usize) -> i32 {
+    var v = 0u32
+    for i in 0..4usize { v |= u32(bytes[at + i]) << u32.wrap(i * 8) }
+    return i32.wrap(v)
+}
+
+fn put_i32(out: mut List<u8>, v: i32) {
+    for i in 0..4u32 { out.push(u8.wrap(u32.wrap(v) >> (i * 8))) }
+}
+
+fn put_i64(out: mut List<u8>, v: i64) {
+    for i in 0..8u32 { out.push(u8.wrap(u64.wrap(v) >> (i * 8))) }
+}
+
+// The kind of the row at `at`, how many it's of, where its data starts and where it ends; none
+// where it's cut short or no kind there is.
+fn shape_at(bytes: List<u8>, at: usize) -> (i32, i32, usize, usize)? {
+    if at + EDIT_BYTES > bytes.len() { return none }
+    let head = at + EDIT_BYTES
+    let left = bytes.len() - head
+    let size = i32_at(bytes, at + 20)
+    if size >= 0 {
+        if usize.wrap(size) > left { return none }
+        return some((ROW_BLOCK, 1, head, head + usize.wrap(size)))
+    }
+    if size == ROW_REMOVE {
+        if left < 16 { return none }
+        return some((size, 1, head, head + 16))
+    }
+    if size < ROW_REMOVE or left < 4 { return none }
+    let n = i32_at(bytes, head)
+    if size == ROW_ADD {
+        if n <= 0 or usize.wrap(n) > left - 4 { return none }
+        return some((size, 1, head + 4, head + 4 + usize.wrap(n)))
+    }
+    if n < 1 or n > (if size == ROW_LINE { MAX_LINE } else { MAX_CELLS }) { return none }
+    return some((size, n, head + 4, head + 4))
+}
+
+/// The row at byte `at` of `bytes`, and where the next one starts; none where it's cut short.
+pub fn row_at(bytes: List<u8>, at: usize) -> (EditRow, usize)? {
+    let (kind, count, start, end) = shape_at(bytes, at) else return none
+    var data = List<u8>()
+    if end > start {
+        data.reserve(end - start)
+        for i in start..end { data.push(bytes[i]) }
+    }
+    return some((EditRow { x: i32_at(bytes, at), y: i32_at(bytes, at + 4), z: i32_at(bytes, at + 8), expect: u32.wrap(i32_at(bytes, at + 12)), state: u32.wrap(i32_at(bytes, at + 16)), data: data, kind: kind, count: count }, end))
+}
+
+pub fn put_row(out: mut List<u8>, r: EditRow) {
+    put_i32(mut out, r.x)
+    put_i32(mut out, r.y)
+    put_i32(mut out, r.z)
+    put_i32(mut out, i32.wrap(r.expect))
+    put_i32(mut out, i32.wrap(r.state))
+    match r.kind {
+        ROW_BLOCK => put_i32(mut out, i32.wrap(r.data.len())),
+        ROW_REMOVE => put_i32(mut out, ROW_REMOVE),
+        ROW_ADD => {
+            put_i32(mut out, ROW_ADD)
+            put_i32(mut out, i32.wrap(r.data.len()))
+        },
+        _ => {
+            put_i32(mut out, r.kind)
+            put_i32(mut out, r.count)
+        },
+    }
+    out.extend(r.data)
+}
+
+/// How many blocks, biome cells and entities `bytes` changes; none where it's malformed or names a
+/// state from `states` on, a biome from `biomes` on, or a height outside `low` and `high`.
+pub fn count_rows(bytes: List<u8>, states: u32, biomes: u32, low: i32, high: i32) -> i64? {
+    var at: usize = 0
+    var count = 0i64
+    while at < bytes.len() {
+        let (kind, n, _, end) = shape_at(bytes, at) else return none
+        let y = i32_at(bytes, at + 4)
+        if kind != ROW_ADD and kind != ROW_REMOVE {
+            let expect = u32.wrap(i32_at(bytes, at + 12))
+            let known = if kind == ROW_BIOME { biomes } else { states }
+            if y < low or y >= high or u32.wrap(i32_at(bytes, at + 16)) >= known or (expect != EDIT_ANY and expect >= known) { return none }
+            if kind == ROW_BIOME and ((y - low) >> 2) + n > (high - low) >> 2 { return none }
+            if kind == ROW_LINE and i64(i32_at(bytes, at)) + i64(n) > 2147483647 { return none }
+        }
+        at = end
+        count += i64(n)
+    }
+    return some(count)
+}
+
+/// An area being copied into rows, chunk by chunk.
+pub struct Copying {
+    pub min: (i32, i32, i32)
+    pub max: (i32, i32, i32)
+    pub kinds: u32
+    /// The chunk it's at, and the next block there.
+    pub chunk: (i32, i32)
+    pub next: (i32, i32, i32)
+}
+
+pub struct EditJob {
+    pub id: i64
+    pub plugin: String
+    /// Whoever asked for it, as a UUID's halves.
+    pub actor: (i64, i64)? = none
+    pub flags: i32
+    pub rate: i32
+    pub rows: List<u8>
+    pub total: i64
+    /// Whether what it replaces is kept.
+    pub keep: bool = true
+    // The next row's first byte.
+    pub at: usize = 0
+    // How much of that row is done.
+    pub into: i32 = 0
+    /// The area it copies, where it copies rather than changes; `undo` is then what it copied.
+    pub copying: Copying? = none
+    pub done: i64 = 0
+    pub changed: i64 = 0
+    pub conflicts: i64 = 0
+    pub failed: i64 = 0
+    pub phase: i32 = EDIT_WAITING
+    ended: i64 = 0
+    // The rows that put back what it replaced, and where each starts.
+    undo: List<u8> = []
+    undo_at: List<u32> = []
+    // The last of `undo` while blocks after it could still join it as a line.
+    tail: (i32, i32, i32, u32, u32, i32)? = none
+}
+
+impl EditJob {
+    pub fn cause(self, kind: i32) -> ChangeCause {
+        return ChangeCause { kind: kind, actor: self.actor, plugin: self.plugin.copy() }
+    }
+
+    fn ended_now(self) -> bool {
+        return self.phase >= EDIT_DONE
+    }
+
+    /// Keeps the row that puts back what it changed, unless it's to keep none.
+    pub fn replaced(mut self, r: EditRow) {
+        if self.keep { self.add_row(r) }
+    }
+
+    /// Adds a row to what it gives back, a block that goes on the last one's line to that.
+    pub fn add_row(mut self, r: EditRow) {
+        if r.kind != ROW_BLOCK or not r.data.is_empty() {
+            self.tail = none
+            self.undo_at.push(u32.wrap(self.undo.len()))
+            put_row(mut self.undo, r)
+            return
+        }
+        if let (x, y, z, expect, state, n) = self.tail {
+            if r.y == y and r.z == z and r.x == x + n and r.expect == expect and r.state == state and n < MAX_LINE {
+                let end = self.undo.len()
+                if n > 1 { self.undo.truncate(end - 4) }
+                if n == 1 {
+                    self.undo.truncate(end - 4)
+                    put_i32(mut self.undo, ROW_LINE)
+                }
+                put_i32(mut self.undo, n + 1)
+                self.tail = some((x, y, z, expect, state, n + 1))
+                return
+            }
+        }
+        self.undo_at.push(u32.wrap(self.undo.len()))
+        put_row(mut self.undo, r)
+        self.tail = some((r.x, r.y, r.z, r.expect, r.state, 1))
+    }
+
+    /// How many bytes it holds of rows still to do and of what it gives back.
+    pub fn held(self) -> usize {
+        return self.rows.len() - self.at.min(self.rows.len()) + self.undo.len() + self.undo_at.len() * 4
+    }
+
+    // Its outcome, then what undoes it from the `from`th row back on, the last changed first, or
+    // what it copied from there on, as many as fit in `room` bytes and `most` rows once it has
+    // ended. A row that takes more than `room` by itself comes alone.
+    fn page(self, from: i64, most: usize, room: usize) -> List<u8> {
+        let count = i64.wrap(self.undo_at.len())
+        var next = from.max(0).min(count)
+        var body = List<u8>()
+        if self.ended_now() {
+            var taken: usize = 0
+            while next < count and taken < most {
+                let i = usize.wrap(if self.copying != none { next } else { count - 1 - next })
+                let start = usize(self.undo_at[i])
+                let end = if i + 1 < self.undo_at.len() { usize(self.undo_at[i + 1]) } else { self.undo.len() }
+                if taken > 0 and EDIT_HEAD_BYTES + body.len() + end - start > room { break }
+                for b in start..end { body.push(self.undo[b]) }
+                next += 1
+                taken += 1
+            }
+        }
+        var out = List<u8>()
+        out.reserve(EDIT_HEAD_BYTES + body.len())
+        put_i32(mut out, self.phase)
+        put_i32(mut out, 0)
+        put_i64(mut out, self.done)
+        put_i64(mut out, self.total)
+        put_i64(mut out, self.changed)
+        put_i64(mut out, self.conflicts)
+        put_i64(mut out, self.failed)
+        put_i64(mut out, next)
+        put_i64(mut out, if self.ended_now() { count } else { 0 })
+        out.extend(body)
+        return out
+    }
+}
+
+/// One world's edits, in the order they were queued.
+pub struct Edits {
+    pub jobs: List<EditJob> = []
+}
+
+impl Edits {
+    pub fn is_empty(self) -> bool {
+        return self.jobs.is_empty()
+    }
+
+    /// How many more bytes `plugin`'s edits may hold here.
+    pub fn room(self, plugin: String) -> usize {
+        var held: usize = 0
+        for j in self.jobs { if j.plugin == plugin { held += JOB_BYTES + j.held() } }
+        return if held >= MAX_EDIT_BYTES { 0 } else { MAX_EDIT_BYTES - held }
+    }
+
+    pub fn page(self, plugin: String, id: i64, from: i64, most: usize, room: usize) -> List<u8>? {
+        for j in self.jobs {
+            if j.id == id and j.plugin == plugin { return some(j.page(from, most, room)) }
+        }
+        return none
+    }
+
+    /// Stops `plugin`'s edit `id` where it is, or forgets it where it has ended.
+    pub fn end(mut self, plugin: String, id: i64, now: i64) {
+        var kept = List<EditJob>()
+        for j in self.jobs {
+            if j.id != id or j.plugin != plugin {
+                kept.push(j.copy())
+            } else if not j.ended_now() {
+                var stopped = j.copy()
+                stopped.finish(EDIT_STOPPED, now)
+                kept.push(stopped)
+            }
+        }
+        self.jobs = kept
+    }
+
+    /// Forgets the edits that ended long ago.
+    pub fn expire(mut self, now: i64) {
+        self.jobs.retain(|j| not j.ended_now() or now - j.ended < EDIT_KEPT_TICKS)
+    }
+
+    /// How many are still changing blocks.
+    pub fn working(self) -> i32 {
+        var n = 0
+        for j in self.jobs { if not j.ended_now() { n += 1 } }
+        return n
+    }
+}
+
+impl EditJob {
+    pub fn finish(mut self, phase: i32, now: i64) {
+        self.phase = phase
+        self.ended = now
+        self.rows = []
+    }
+}
+
+@test
+fn an_undo_comes_back_last_first_and_only_once_done() {
+    var rows = List<u8>()
+    put_row(mut rows, EditRow { x: 1, y: 2, z: -3, state: 9 })
+    put_row(mut rows, EditRow { x: 4, y: 2, z: 5, expect: 7, state: 0, data: [10, 0, 0, 0] })
+    assert(count_rows(rows, 10, 1, 0, 16) == some(2i64), "count")
+    assert(count_rows(rows, 9, 1, 0, 16) == none and count_rows(rows, 10, 1, 3, 16) == none, "bad state or height")
+    let (second, end) = row_at(rows, EDIT_BYTES)!
+    assert(second.x == 4 and second.expect == 7 and second.data == [10, 0, 0, 0] and end == rows.len(), "row")
+    var cut = rows.copy()
+    _ = cut.pop()
+    assert(count_rows(cut, 10, 1, 0, 16) == none, "cut short")
+    var edits = Edits()
+    var job = EditJob { id: 3, plugin: "ward", flags: 2, rate: 10, rows: rows, total: 2 }
+    job.replaced(EditRow { x: 1, y: 2, z: -3, expect: 9, state: 1 })
+    job.replaced(EditRow { x: 1, y: 2, z: -3, expect: 8, state: 9 })
+    edits.jobs.push(job)
+    assert(edits.page("ward", 3, 0, 10, 4096)!.len() == EDIT_HEAD_BYTES, "nothing to undo while it runs")
+    assert(edits.page("other", 3, 0, 10, 4096) == none, "another plugin's")
+    edits.end("ward", 3, 100)
+    let page = edits.page("ward", 3, 0, 1, 4096)!
+    assert(row_at(page, EDIT_HEAD_BYTES)!.0.expect == 8, "last first")
+    assert(row_at(edits.page("ward", 3, 1, 1, 4096)!, EDIT_HEAD_BYTES)!.0.state == 1, "then the first")
+    edits.expire(100 + EDIT_KEPT_TICKS - 1)
+    assert(not edits.is_empty() and edits.working() == 0, "kept")
+    edits.expire(100 + EDIT_KEPT_TICKS)
+    assert(edits.is_empty(), "expired")
+}
+
+@test
+fn edits_are_held_to_what_is_left_to_do_and_undo() {
+    var rows = List<u8>()
+    for x in 0..4 { put_row(mut rows, EditRow { x: x * 2, y: 1, z: 1, state: 2 }) }
+    var edits = Edits()
+    edits.jobs.push(EditJob { id: 1, plugin: "ward", flags: 2, rate: 10, rows: rows.copy(), total: 4 })
+    assert(edits.room("ward") == MAX_EDIT_BYTES - JOB_BYTES - rows.len() and edits.room("other") == MAX_EDIT_BYTES, "a plugin's own")
+    edits.jobs[0].at = EDIT_BYTES * 3
+    assert(edits.jobs[0].held() == EDIT_BYTES, "rows done still count")
+    // A row that takes more than a page by itself comes alone, so it can be read at all.
+    var big = List<u8>()
+    for _ in 0..200 { big.push(7) }
+    edits.jobs[0].replaced(EditRow { x: 0, y: 1, z: 1, state: 1, data: big.copy() })
+    edits.jobs[0].replaced(EditRow { x: 2, y: 1, z: 1, state: 1 })
+    edits.end("ward", 1, 5)
+    let first = edits.page("ward", 1, 0, 10, 100)!
+    assert(row_at(first, EDIT_HEAD_BYTES)!.0.x == 2 and first.len() == EDIT_HEAD_BYTES + EDIT_BYTES, "the big one waits")
+    let second = edits.page("ward", 1, 1, 10, 100)!
+    assert(row_at(second, EDIT_HEAD_BYTES)!.0.data == big, "the big one alone")
+}
+
+@test
+fn blocks_in_a_line_are_kept_as_one_row() {
+    var job = EditJob { id: 1, plugin: "ward", flags: 2, rate: 10, rows: [], total: 0 }
+    for x in 0..5 { job.replaced(EditRow { x: x, y: 1, z: 1, expect: 3, state: 2 }) }
+    job.replaced(EditRow { x: 5, y: 1, z: 1, expect: 4, state: 2 })
+    job.replaced(EditRow { x: 6, y: 1, z: 1, expect: 4, state: 2, data: [10, 0, 0, 0] })
+    job.replaced(EditRow { x: 7, y: 1, z: 1, expect: 4, state: 2 })
+    assert(job.undo_at.len() == 4, "{job.undo_at.len()} rows")
+    assert(count_rows(job.undo, 5, 1, 0, 16) == some(8i64), "all are counted")
+    let (line, end) = row_at(job.undo, 0)!
+    assert(line.kind == ROW_LINE and line.count == 5 and line.x == 0 and line.expect == 3 and end == 28, "a line")
+    assert(row_at(job.undo, end)!.0.kind == ROW_BLOCK, "then a block")
+}
+
+@test
+fn rows_of_other_kinds_are_read_back() {
+    var rows = List<u8>()
+    let kinds = [
+        EditRow { x: 4, y: 0, z: 8, state: 6, kind: ROW_BIOME, count: 4 },
+        EditRow { x: 1, y: 900, z: 1, state: 0, kind: ROW_ADD, data: [10, 0, 0, 0] },
+        EditRow { x: 1, y: 2, z: 1, state: 0, kind: ROW_REMOVE, data: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] },
+    ]
+    for r in kinds { put_row(mut rows, r) }
+    assert(count_rows(rows, 1, 7, 0, 16) == some(6i64), "count")
+    assert(count_rows(rows, 1, 6, 0, 16) == none and count_rows(rows, 1, 7, 0, 12) == none, "no such biome or too tall")
+    var at: usize = 0
+    for want in kinds {
+        let (r, next) = row_at(rows, at)!
+        assert(r.kind == want.kind and r.count == want.count and r.data == want.data, "kind {want.kind}")
+        at = next
+    }
+    assert(at == rows.len(), "all of it")
+    var cut = List<u8>()
+    put_row(mut cut, EditRow { x: 0, y: 0, z: 0, state: 0, kind: ROW_LINE, count: 0 })
+    assert(count_rows(cut, 1, 1, 0, 16) == none, "an empty line")
+}

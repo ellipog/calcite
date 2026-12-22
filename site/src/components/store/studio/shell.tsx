@@ -38,6 +38,7 @@ function errorLines(d: StoreDict, e: unknown): string[] {
 interface StudioValue {
 	token: string;
 	account: Account;
+	verified: boolean;
 	uploads: Upload[] | null;
 	projects: StudioProject[];
 	drafts: Draft[];
@@ -183,7 +184,7 @@ export function StudioShell({ children }: { children: ReactNode }) {
 			outcomeRef={statusRef}
 		>
 			<StudioContext.Provider
-				value={{ token, account: state.session.account, uploads: list, projects, drafts, saveDraft, removeDraft, profile, saveProfile, reload, version, run, fail, busy }}
+				value={{ token, account: state.session.account, verified: state.session.verified === true, uploads: list, projects, drafts, saveDraft, removeDraft, profile, saveProfile, reload, version, run, fail, busy }}
 			>
 				{children}
 			</StudioContext.Provider>

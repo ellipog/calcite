@@ -412,7 +412,7 @@ Murió una criatura.
 
 ## entity_heal
 
-Una entidad viva está a punto de recuperar salud. El servidor aún no dispara este evento.
+Un jugador está a punto de recuperar salud. Las demás entidades aún no lo disparan.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -421,8 +421,8 @@ Una entidad viva está a punto de recuperar salud. El servidor aún no dispara e
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
-| `amount` | `f32` | sí | Puntos de salud. |
-| `reason` | `str` | no | El motivo de la curación, como `regen`, `eating` o `magic`. |
+| `amount` | `f32` | sí | Puntos de salud, finitos y como mínimo 0. |
+| `reason` | `str` | no | El motivo: `eating`, `peaceful`, `regen`, `magic` o `wither`. |
 
 ## effect_apply
 
@@ -465,7 +465,7 @@ Un proyectil impactó en una entidad o un bloque. Cancelar deja que lo atraviese
 
 ## explosion
 
-Una explosión está a punto de romper bloques y dañar entidades. El servidor aún no dispara este evento.
+Una explosión está a punto de romper bloques y dañar entidades. Cancelarla lo detiene todo, también su sonido. Un manejador puede quitar bloques de `blocks`; los que añada se ignoran. Al cambiar `power` se vuelven a calcular los bloques, y entonces `blocks` se ignora. Para mantener las explosiones fuera de un lugar, `world_guards_set` lo hace sin una llamada.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -478,6 +478,9 @@ Una explosión está a punto de romper bloques y dañar entidades. El servidor a
 | `power` | `f32` | sí | La potencia de la explosión. |
 | `blocks` | `list:block_pos` | sí | Los bloques que rompe la explosión. |
 | `entities` | [`list:handle:entity`](README.md#handles) | no | Las entidades que alcanza la explosión. |
+| `cause` | `i32` | no | Qué tipo de explosión es, con los números de causa de `world_guards_set`: 4 dinamita, 5 creeper, 6 bola de fuego, 7 wither y 8 cualquier otra. Lo envían los servidores desde la 1.11. Opcional. |
+| `source` | `str` | no | El tipo de la entidad que explotó, como `minecraft:tnt`, o vacío si no la hay, como con una cama. Lo envían los servidores desde la 1.11. Opcional. |
+| `actor` | `nbt` | no | Quien la provocó, como compuesto con el `uuid` en cuatro enteros, si el servidor lo sabe. Lo envían los servidores desde la 1.11. Opcional. |
 
 ## entity_target
 
@@ -494,7 +497,7 @@ Una criatura está eligiendo un nuevo objetivo. El servidor aún no dispara este
 
 ## portal_use
 
-Una entidad va a atravesar un portal. El servidor aún no dispara este evento.
+Un jugador va a atravesar un portal, antes de que se construya la salida. Las demás entidades aún no lo disparan.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -504,7 +507,7 @@ Una entidad va a atravesar un portal. El servidor aún no dispara este evento.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `from` | [`handle:world`](README.md#handles) | no | El mundo del que sale la entidad. |
-| `to` | [`handle:world`](README.md#handles) | sí | El mundo al que va la entidad. |
+| `to` | [`handle:world`](README.md#handles) | no | El mundo al que va. |
 
 ## chunk_load
 
@@ -1098,3 +1101,91 @@ Estado final del equipo en la barrera de plugins. La primera observación, la re
 | `before` | `nbt` | no | Equipo anterior por ranura o un compuesto vacío en una instantánea nueva. |
 | `after` | `nbt` | no | Objetos actuales por ranura (mainhand, offhand, feet, legs, chest, head, body, saddle). |
 | `unavailable` | `bool` | no | Si el equipo no cabe en el evento, ambos compuestos están vacíos. Descarta las bonificaciones anteriores y espera una instantánea nueva. Opcional. |
+
+## player_action
+
+Acción del jugador ya realizada. No se puede cancelar. Los datos opcionales solo describen esta acción.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 73 | 1.10 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | Jugador que actuó. |
+| `world` | [`handle:world`](README.md#handles) | no | Mundo de la acción. |
+| `action` | `str` | no | Clave de la acción. Consulta la guía de eventos. |
+| `tick` | `i64` | no | Tick del servidor. |
+| `x` | `f64` | no | Coordenada x del jugador. |
+| `y` | `f64` | no | Coordenada y del jugador. |
+| `z` | `f64` | no | Coordenada z del jugador. |
+| `target` | `i32` | no | ID temporal de la entidad en ese mundo, no un identificador persistente. Opcional. |
+| `item` | `str` | no | Clave del objeto asociado. Opcional. |
+| `weapon` | `str` | no | Clave del arco o la ballesta que disparó el proyectil, si se conoce. Opcional. |
+| `slot` | `str` | no | Ranura del objeto reparado. Opcional. |
+| `amount` | `i32` | no | Puntos de durabilidad recuperados. Opcional. |
+| `block` | `block_pos` | no | El bloque objetivo, si la acción tiene uno. Opcional. |
+
+## block_placed
+
+Colocación confirmada del bloque principal tras las actualizaciones. Para cancelar usa block_place.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 74 | 1.10 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | Jugador que actuó. |
+| `world` | [`handle:world`](README.md#handles) | no | Mundo de la acción. |
+| `pos` | `block_pos` | no | Posición del bloque principal. |
+| `state` | `u32` | no | ID del estado final. |
+| `against` | `block_pos` | no | Bloque pulsado. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | Mano utilizada. |
+| `item` | `str` | no | Clave del objeto original. |
+| `tick` | `i64` | no | Tick del servidor. |
+
+## piston_committed
+
+El pistón inició el movimiento. Comprueba el estado de destino cuando termine antes de activar un dispositivo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 75 | 1.10 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | Mundo de la acción. |
+| `pos` | `block_pos` | no | Posición del pistón. |
+| `extending` | `bool` | no | Indica si se extiende. |
+| `blocks` | `list:block_pos` | no | Orígenes en orden de movimiento. |
+| `destinations` | `list:block_pos` | no | Destino de cada origen. |
+| `states` | `nbt` | no | Matriz de enteros con los ID de estado originales en el mismo orden. |
+| `destroyed` | `list:block_pos` | no | Posiciones destruidas. |
+
+## player_attack_entity
+
+Un jugador está a punto de golpear con su propia mano a una entidad a su alcance: una criatura, otro jugador, un marco, un cuadro, un soporte para armaduras, un vehículo o cualquier otra que se pueda golpear. Un barrido y una estocada preguntan una vez por cada entidad que alcanzan. Al cancelarlo la entidad queda como está, sin daño, empuje ni fuego. Los proyectiles no lo disparan.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 76 | 1.11 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad, que puede ser un jugador. |
+
+## player_boxes_changed
+
+Un jugador está en otras cajas etiquetadas del `world_guards_set` de este plugin que un tick antes: caminó, iba montado, fue teletransportado, cambió de mundo o entró al servidor, o cambiaron las propias cajas. Solo se avisa al plugin dueño de las cajas, como mucho una vez por tick y después del movimiento. De quien deja el servidor no se avisa que sale de cajas, sino con `player_quit`. Para impedirle entrar o salir, rechaza 45 o 46 en la caja.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 77 | 1.11 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo en el que está ahora, donde están las cajas en las que entró. |
+| `change` | `nbt` | no | Un compuesto con dos arrays de enteros de etiquetas: `entered` (en las que entró) y `left` (de las que salió). Estas últimas pueden ser del mundo en el que estaba antes. |

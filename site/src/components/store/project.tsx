@@ -17,6 +17,7 @@ import { tagsOf } from '@/lib/store/search';
 import { Emblem, Picture } from './art';
 import { Avatar } from './avatar';
 import { useStore } from './context';
+import { CreatorName } from './creator-name';
 import { Gallery } from './gallery';
 import { Icon } from './icons';
 import { AllTags, SaveButton, Select, StatusText } from './parts';
@@ -325,7 +326,7 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 				</div>
 				<div className="byline">
 					<Link className="creator" href={href(creatorPath(listing.publisher))}>
-						<Avatar account={listing.publisher} /> {displayName(d, publisher)}
+						<Avatar account={listing.publisher} /> <span><CreatorName name={displayName(d, publisher)} verified={publisher?.verified} /></span>
 					</Link>
 					<span>{downloadCount(d, intl, project.downloads)}</span>
 					{port && (

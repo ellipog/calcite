@@ -517,7 +517,7 @@ Sets whether the server moves what the player on `connection` steers, for a tran
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 258 | 1.10 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+| 267 | 1.12 | net | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);
@@ -536,7 +536,7 @@ Sets whether a stack that a `container_click` on `connection` gives no component
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 259 | 1.11 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+| 268 | 1.13 | net | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);
@@ -555,7 +555,7 @@ Sets whether one click of a translated client uses one thing. A click is up to f
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 260 | 1.12 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+| 269 | 1.14 | net | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32_t on);

@@ -517,7 +517,7 @@ Define se o servidor move o que o jogador de `connection` conduz, para um client
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 258 | 1.10 | net | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+| 267 | 1.12 | net | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
 
 ```c
 int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);
@@ -536,7 +536,7 @@ Define se uma pilha à qual um `container_click` em `connection` não dá compon
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 259 | 1.11 | net | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+| 268 | 1.13 | net | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
 
 ```c
 int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);
@@ -555,7 +555,7 @@ Define se um clique de um cliente traduzido usa uma coisa só. Um clique são at
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 260 | 1.12 | net | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+| 269 | 1.14 | net | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
 
 ```c
 int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32_t on);

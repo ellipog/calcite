@@ -517,7 +517,7 @@ int32_t calcite_v1_custom_payload_channel(uint64_t ctx, uint8_t* out_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 258 | 1.10 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+| 267 | 1.12 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, uint32_t on);
@@ -536,7 +536,7 @@ int32_t calcite_v1_connection_server_steers(uint64_t ctx, uint64_t connection, u
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 259 | 1.11 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+| 268 | 1.13 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, uint32_t on);
@@ -555,7 +555,7 @@ int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 260 | 1.12 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+| 269 | 1.14 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_use_once(uint64_t ctx, uint64_t connection, uint32_t on);

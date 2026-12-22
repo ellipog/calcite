@@ -15,7 +15,7 @@ import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.tag.{Accounter, Tag, read_any}
-import plugin.isolation.{FaultKind, MAX_CONNECTION_HEAPS, connection_heap_count}
+import plugin.isolation.{FaultKind, MAX_CONNECTION_HEAPS, REFUSAL_WINDOW, connection_heap_count}
 import plugin.abi_v1.{
     STATUS_NOT_FOUND,
     AbiHandle, CALL_KIND_FRAME, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CAP_EVENTS, CAP_NET_HTTP,
@@ -1979,7 +1979,9 @@ fn handle_net(token: u64, kind: u32, target: u64, data: List<u8>) ! AbiError {
             let st = try net.connection_state_read(CURRENT)
             // Its player rides nothing before play.
             let r_steers = match net.connection_server_steers(CURRENT, true) { err(e) => e.code, ok => 0 }
-            if r_steers != STATUS_WRONG_PHASE { return }
+            // Nor does it click in anything.
+            let r_clicks = match net.connection_clicks_by_item(CURRENT, true) { err(e) => e.code, ok => 0 }
+            if r_steers != STATUS_WRONG_PHASE or r_clicks != STATUS_WRONG_PHASE { return }
             let info_bytes = try net.connection_info(CURRENT)
             if st == [7u8, 8, 9] and not info_bytes.is_empty() {
                 if let ok(Tag.Compound(m)) = from_bytes(info_bytes) {
@@ -2001,8 +2003,9 @@ fn handle_net(token: u64, kind: u32, target: u64, data: List<u8>) ! AbiError {
             let url = match net.resource_pack_url(CURRENT, "hud") { ok(u) => u, err(e) => "status {e.code}" }
             let other = match net.resource_pack_url(CURRENT, "other") { ok(u) => u, err(e) => "status {e.code}" }
             try net.log(LOG_LEVEL_INFO, "frame pack {url} {other}")
-            // And to have the server move what its player steers.
+            // And to have the server move what its player steers, and compare its clicks by item.
             try net.connection_server_steers(CURRENT, true)
+            try net.connection_clicks_by_item(CURRENT, true)
         }
         // Regression: stop() must translate farewell ClientboundDisconnect (Play ID 33) BEFORE disabling plugins!
         if dir == DIRECTION_CLIENTBOUND and state == 4 and pid == 33 {
@@ -2174,7 +2177,7 @@ fn native_plugin_sdk_e2e() {
     let sdk = join(current_dir()!, "plugins/sdk").replace("\\", "/")
     write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"refract_e2e\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
     write_text(join(src.copy(), "refract_e2e.calx"), NATIVE_TRANSLATOR_SRC)!
-    write_text(join(plugins.copy(), "refract_e2e.toml"), "id = \"refract_e2e\"\nversion = \"1.0.0\"\napi_version = \"1.12\"\nprotocol = [779]\ncapabilities = [\"events\", \"raw_packets\"]\n")!
+    write_text(join(plugins.copy(), "refract_e2e.toml"), "id = \"refract_e2e\"\nversion = \"1.0.0\"\napi_version = \"1.14\"\nprotocol = [779]\ncapabilities = [\"events\", \"raw_packets\"]\n")!
     write_text(join(cfg_dir, "config.toml"), "greeting = \"hello_net\"\n")!
     // Never disabled for its faults, as 7h3 has more of them than the default allows.
     write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.refract_e2e]\nfault-limit = 0\n")!
@@ -2600,6 +2603,18 @@ fn exercise_native_translator(dir: String) {
     }
     yes(saw_cap_warn, "cap rejection logged clear operator warning: {cap_logs}")
 
+    // More of them in the next minute are counted, not logged one by one (CAL-2607).
+    for _ in 0..4 {
+        let c = rig.connect()
+        rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), c)
+        rig.send(packet_bytes(0x56, [0xDDu8]), c)
+        yes(rig.clients[c].closed, String("each excess connection is closed"))
+        rig.settle()
+    }
+    rig.tick(50)
+    let flood_logs = plugin_logs(mut rig).filter(|line| line.contains("connection heap"))
+    yes(flood_logs.is_empty(), "a flood of connections past the cap filled the log: {flood_logs}")
+
     // Existing c_cap1 still runs, then closes cleanly.
     rig.send(packet_bytes(0x56, [0x00u8]), c_cap1)
     let r_c1b = rig.clients[c_cap1].frame() ?? panic("expected 0x79 reply 2 for c_cap1")
@@ -2613,6 +2628,13 @@ fn exercise_native_translator(dir: String) {
     yes(rig.server.driver.value!.host.plugins[0].guard.heap_used() == 0, "heap_used == 0 after closing c_cap1")
     yes(connection_heap_count() == 0, "connection_heap_count == 0 after closing c_cap1")
     _ = plugin_logs(mut rig)
+    // The minute's end tells of them, whether or not the cap still holds.
+    var counted = List<String>()
+    for _ in 0..REFUSAL_WINDOW {
+        rig.tick(50)
+        counted.extend(plugin_logs(mut rig))
+    }
+    yes(counted == [String("closed 4 more connections that got no connection heap")], "the connections counted: {counted}")
     _ = rig.server.take_logs()
 
     // 7i. Native SDK 1.7 FRAME_DIRECTION_ACCEPTED: player_login refusal suppresses accepted,
@@ -2725,6 +2747,7 @@ fn exercise_native_translator(dir: String) {
     yes(packs.contains("frame pack http://localhost:25565/{sha}.zip status {STATUS_NOT_FOUND}"), "a frame call reads a pack's address: {packs}")
     yes(packs.contains("region pack http://localhost:25565/{sha}.zip"), "a region call reads a pack's address: {packs}")
     yes(rig.server.server_steers_for_test(notch) == some(true), "the server moves what a translated client's player steers, as the plugin said in the login's frame")
+    yes(rig.server.clicks_by_item_for_test(notch) == some(true), "a translated client's clicks are compared by item, as the plugin said there too")
 
     // Regression: server.halt() -> stop() sends farewell ClientboundDisconnect while translator is
     // STILL enabled so the client receives translated 0x7D [0xBA, 0xBE], then delivers FRAME_DIRECTION_CLOSED!

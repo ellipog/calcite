@@ -64,14 +64,14 @@ En post identifiseres av eier, levetid og navn. Eieren angis med en `DataOwner` 
 | `chunk` | Chunkhandle | Verdenen og posisjonen til chunken. Posten følger chunken når regioner deles eller slås sammen. |
 | `world` | Verdenshandle | Navnet på verdenen. |
 
-Poster for entiteter virker ikke ennå. Datakallene kan ikke se hvilken entitet et handle viser til, så alle nøkler av typen `entity` gir `stale_handle`. Tabellen viser hvordan de skal lagres. En chunknøkkel er et handle fra [`chunk_at`](worlds-and-blocks.md#chunks) eller en chunkhendelse.
+En `entity`-nøkkel er handlet til en entitet i en hvilken som helst verden, eller til en som det samme kallet nettopp har spawnet. Entiteten til en spiller regnes som spilleren, og en del av en enderdrage som dragen. De varige postene til en entitet fjernes når den er borte for godt, altså drept, despawnet eller forkastet. De blir værende når den lastes ut sammen med chunken sin eller bytter dimensjon. En papegøye som setter seg på skulderen til en spiller, forkastes, så postene fjernes. En chunknøkkel er et handle fra [`chunk_at`](worlds-and-blocks.md#chunks) eller en chunkhendelse.
 
 Levetiden angis med `Lifetime`.
 
 | Levetid | Varighet |
 | --- | --- |
 | `saved` | Til posten fjernes. Skrives ved siden av verdenen ved hver autolagring og når serveren stopper. Posten føres også i rescue-journalen, så den alltid følger verdenen ved et krasj. |
-| `session` | I minnet til eieren forsvinner (en spiller logger ut eller en verden lastes ut) eller serveren stopper. Posten blir med gjennom en hot restart. Poster for en chunk blir værende til serveren stopper, også etter at chunken er lastet ut. |
+| `session` | I minnet til eieren forsvinner (en spiller logger ut, en entitet er borte eller lastes ut, eller en chunk eller verden lastes ut) eller serveren stopper. Posten blir med gjennom en hot restart. En post for en entitet eller chunk som ikke er lastet inn da, fjernes etter 30 sekunder hvis entiteten eller chunken fortsatt ikke er lastet inn. |
 
 Varige poster ligger i `plugins-data/<id>/` ved siden av verdensmappen, aldri inni den. Dermed forblir filene til verdenen slik vanilla skriver dem.
 
@@ -81,7 +81,7 @@ Et kall kan lese det det selv skriver, med en gang. Senere kall i samme region s
 
 ## Poster med @save og @session {#records-with-save-and-session}
 
-Med `@save(per: Owner.Player)` på en struktur får du én varig post per eier. `@session` gir en øktpost. `per` kan være `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` eller `Owner.World`, men poster for entiteter virker ikke ennå. Hvert felt trenger en standardverdi fordi en post som ikke finnes ennå, leses som en tom post.
+Med `@save(per: Owner.Player)` på en struktur får du én varig post per eier. `@session` gir en øktpost. `per` kan være `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` eller `Owner.World`. Hvert felt trenger en standardverdi fordi en post som ikke finnes ennå, leses som en tom post.
 
 Strukturen får tre metoder. For `Owner.Global` utelates eierparameteren.
 
@@ -101,7 +101,7 @@ Disse virker i en region og i den globale instansen og krever `persistence`.
 
 | Kall | Hva det gjør | Mulige feil |
 | --- | --- | --- |
-| `data_read(owner, key, lifetime, name)` | Henter posten som en NBT-compound eller en tom bytesekvens hvis den mangler. | `bad_argument` for ukjent eier eller en `global`-nøkkel som ikke er 0. `bad_handle` for feil type handle for eieren. `stale_handle` for en spiller, chunk eller verden serveren ikke kjenner, og for alle entiteter. |
+| `data_read(owner, key, lifetime, name)` | Henter posten som en NBT-compound eller en tom bytesekvens hvis den mangler. | `bad_argument` for ukjent eier eller en `global`-nøkkel som ikke er 0. `bad_handle` for feil type handle for eieren. `stale_handle` for en spiller, entitet, chunk eller verden serveren ikke kjenner. |
 | `data_write(owner, key, lifetime, name, nbt)` | Lagrer posten. | Som `data_read`, i tillegg `bad_argument` for tomt navn, navn over 256 byte, post over 1 MiB eller ukjent levetid. `bad_layout` hvis `nbt` ikke er én NBT-compound, hvis en ny skriving gir en nøkkel eller streng over 65 535 byte eller en post over 1 MiB, eller hvis en varig post er nøstet for dypt til å lagres. `io_error` hvis eierens lagringsfil finnes, men ikke kan leses. |
 | `data_remove(owner, key, lifetime, name)` | Fjerner posten. | Som `data_read`, i tillegg `bad_argument` for ukjent levetid. `io_error` som for `data_write`. I den globale instansen gis `not_found` hvis posten mangler. I en region lykkes det å fjerne en post som mangler. |
 
