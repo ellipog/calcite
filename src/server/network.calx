@@ -340,7 +340,7 @@ import world.rails.{CartOutput, is_rail, rail_shape}
 import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
 import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name, without_clicks}
-import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, Movement, PortalProcess, Touched, touch_block, Travel as PortalWay}
+import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, intersected, Movement, PortalProcess, Touched, touch_block, Travel as PortalWay}
 import world.drops.{award_experience, checked_roll, clone_with_block_entity, get_drops_at_or_throw, holds_items, loot_too_deep, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components}
 import world.bundle_weight.{content_weight}
@@ -353,7 +353,7 @@ import world.effects.{ActiveEffect, BLINDNESS, FREEZING, OOZING, WEAKNESS, WIND_
 import world.player_effects.{EffectEvent, PlayerEffects}
 import world.living.{Barter, FireballFired, Flung, Hunt, Laid, Spilled, Spread, Tossed, aim_of, BodyWear, read_icon, WornLocated, infested_silverfish, webs_about, drawn_block, ArmorStand, BODY_SLOT, StandUse, Beat, Blast, DragonStrike, FallingHurt, Fell, Creep, CrossbowShot, Death, Fanged, Fired, Hurled, Hurt, Living, LivingFacts, Removal, Removed, RiderTold, Shown, Split, Stab, StabDue, Kinetic, KineticCondition, kinetic_of, player_reach_of, StandBreak, StandHurt, StandHurter, Stepped, Ward, armor_share, climbable_at, climbable_state, in_wall_at, random_teleport_spot, vec3_of, view_vector}
 import world.bucket.{Poured, empty_contents, pickup_block, pours_into}
-import world.clip.{BlockHit, border_collides, box_within_border, shape_clip, clip_collider, clip_including_border, clip_outline, clip_outline_fluids, clip_outline_sources, clip_visual, within_border}
+import world.clip.{BlockHit, border_collides, box_within_border, forgets_on_way, shape_clip, clip_collider, clip_including_border, clip_outline, clip_outline_fluids, clip_outline_sources, clip_visual, within_border}
 import world.difficulty.{LocalDifficulty, Moon, moon_brightness}
 import world.vibrations.{EntityListener, Hearing}
 import world.mob.{MobOrder, OMINOUS_LAYERS, raiders_tagged, ominous_patterns, board as mount_rider, FROSTBITE, MANNEQUIN, enemy_kind, squid_kind, ALLAY, WARDEN, CREAKING, COPPER_GOLEM, GOAT, FROG, TADPOLE, AXOLOTL, stack_of, charging_sounds, SNIFFER, SNIFF_IDLING, camel_kind, GIANT, ILLUSIONER, CAMEL, CAMEL_HUSK, BREEZE, STRIDER, HAPPY_GHAST, NAUTILUS, ZOMBIE_NAUTILUS, nautilus_kind, WANDERING_TRADER, TRADER_LLAMA, IRON_GOLEM, SULFUR_CUBE, WITHER_BOSS, SNOW_GOLEM, ARMADILLO, TROPICAL_FISH, PUFFERFISH, SQUID, GLOW_SQUID, DOLPHIN, WOLF, CAT, OCELOT, RABBIT, POLAR_BEAR, FOX, LLAMA, PANDA, PARROT, TURTLE, BAT, SALMON, parrot_mimics, whole_stack, own_component, bow_power, uncounted, charged_of, crossbow_charged, charge_duration, without_component, illager_kind, EVOKER, MAGMA_CUBE, BLAZE, GHAST, ZOMBIFIED_PIGLIN, SHULKER, HOGLIN, ZOGLIN, PIGLIN_BRUTE, PIGLIN, RED_WOOL, BEE, CHICKEN, COD, COW, Hatch, Interaction, dye_id, passenger_average, CREEPER, DONKEY, DROWNED, ENDERMAN, ENDERMITE, ENDER_DRAGON, HORSE, INTERACT_PASS, INTERACT_SUCCESS, INTERACT_SERVER, INTERACT_CONSUME, MOOSHROOM, Making, Mob, Occasion, PIG, SHEEP, SILVERFISH, SKELETON, SLIME, STRAY, HUSK, BOGGED, PARCHED, WITHER_SKELETON, CAVE_SPIDER, PHANTOM, GUARDIAN, ELDER_GUARDIAN, VINDICATOR, PILLAGER, RAVAGER, VEX, zombie_kind, finalize_reads_chickens, SPIDER, SpawnGroup, VILLAGER, WITCH, ZOMBIE, ZOMBIE_HORSE, SKELETON_HORSE, MULE, ZOMBIE_VILLAGER, bed_sleep_height, bed_yaw, held_name, species_among, species_named, type_name}
@@ -4383,6 +4383,9 @@ struct Player {
     // the blocks under them were last sent them again, `lastSupportedBlocksSend` (D419).
     fall: f64 = 0.0
     in_water: bool = false
+    // Whether a move of theirs went through water since their fluids were last looked at,
+    // `EntityFluidInteraction.Tracker.touchedWhileMoving` (CAL-2962).
+    touched_water: bool = false
     water: f64 = 0.0
     lava: f64 = 0.0
     based: bool = false
@@ -99765,6 +99768,9 @@ impl Network {
             }
             if i.fluid {
                 c.advance(i.step)
+                if f.is_water(i.state) {
+                    con.player.touched_water = true
+                }
                 fluid_effects(f, i, mut c)
             }
         }
@@ -145442,10 +145448,36 @@ impl Network {
         return all
     }
 
+    // `ServerPlayer.fallDamageResettingHack` (26.4, CAL-2962) of the player moved down from `from`,
+    // their box there now `b`: each block it went through, `forEachBlockIntersectedBetween`. What
+    // resets a fall on their way, `forgets_on_way`, forgets it before the way down is added to it;
+    // and water they went through, `collidedWithFluid`, takes the fall away though they weren't in it
+    // as their fluids were last looked at, as where moves that came together took them to its bottom.
+    fn fall_on_way(mut self, con: mut Connection, f: Facts, t: BodyFacts, b: Aabb, from: (f64, f64, f64)) {
+        let d = con.player.dim
+        let (fx, fy, fz) = from
+        let to = (con.player.x, con.player.y, con.player.z)
+        let (dx, dy, dz) = (to.0 - fx, to.1 - fy, to.2 - fz)
+        let start = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, fx, fy, fz)
+        for i in intersected(from, to, b).met {
+            let state = self.levels[d].collision_state(i.x, i.y, i.z) ?? 0
+            if state == 0 {
+                continue
+            }
+            if forgets_on_way(f, t.reset, state, (i.x, i.y, i.z), self.world.portal_delay == 0, con.player.fall, from, to) {
+                self.reset_fall(mut con)
+            }
+            if f.is_water(state) and fluid_met(f, self.levels[d], state, i.x, i.y, i.z, start, dx, dy, dz) {
+                con.player.touched_water = true
+            }
+        }
+    }
+
     // What a move from `fx`, `fy`, `fz`, the player on the ground after it or not, `ground`,
     // does to their fall (D418), `taken` or sent back (D420): the block they stand on,
     // `checkSupportingBlock`, found as `setOnGroundWithMovement` finds it where the move was
-    // taken, then as `doCheckFallDamage` does; then, unless their box a block larger meets a
+    // taken, then, what they went through on the way down looked at, `fall_on_way`, as
+    // `doCheckFallDamage` does; then, unless their box a block larger meets a
     // chunk not loaded, `touchingUnloadedChunk`, their fall checked, `check_fall`; gone where
     // they went up; and, where it was taken, the move's statistics and exhaustion,
     // `movement_statistics`. Their jump, and the slowing of the block they're on that
@@ -145470,17 +145502,20 @@ impl Network {
             finds += 1
         }
         var prev_no_blocks = con.player.no_blocks
-        var first_find = true
-        for _ in 0..finds {
-            if not first_find and con.player.no_blocks == prev_no_blocks {
+        let fell = con.player.fall
+        for find in 0..finds {
+            if find > 0 and con.player.no_blocks == prev_no_blocks and con.player.fall == fell {
                 break
             }
-            first_find = false
             prev_no_blocks = con.player.no_blocks
             let mover = Mover { y: y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
             let found = support_of(f, m, self.levels[d], b, x, y, z, mover, ground, dx, dz, con.player.no_blocks)
             con.player.support = found
             con.player.no_blocks = ground and found == none
+            // A move sent back leaves them where they were, so it never goes down.
+            if find == 0 and dy < 0.0 {
+                self.fall_on_way(mut con, f, t, b, (fx, fy, fz))
+            }
         }
         if loaded {
             self.check_fall(mut con, f, m, t, lf, dy, ground)
@@ -146435,6 +146470,7 @@ impl Network {
     // `AbstractBoat.modifyPassengerFluidInteractionBox`, so one on water doesn't wet them
     // (CAL-537).
     fn player_fluids(mut self, con: mut Connection, f: Facts, t: BodyFacts) {
+        con.player.touched_water = false
         let d = con.player.dim
         let pose = con.player.entity_data.number(POSE_ID)
         let b = scaled_pose_box(pose, con.player.scale, con.player.x, con.player.y, con.player.z)
@@ -146501,10 +146537,10 @@ impl Network {
     }
 
     // `doCheckFallDamage`'s `checkFallDamage` for the player, `dy` down or up, on the ground or
-    // not (D418), on the block below their feet, `getOnPosLegacy`: out of water, their fluids
-    // looked at again; landing from past their safe fall distance on what isn't air, its dust, as
-    // `LivingEntity` throws it up; out of water and going down, the way down added to their fall,
-    // a float's worth; on the ground, the block's `fallOn` where they fell, `land_on`, and the fall
+    // not (D418), on the block below their feet, `getOnPosLegacy`: going down, the way down added
+    // to their fall, which water they're in or went through takes away and lava they're in halves;
+    // landing from past their safe fall distance on what isn't air, its dust, as `LivingEntity`
+    // throws it up; on the ground, the block's `fallOn` where they fell, `land_on`, and the fall
     // gone. Landing from a fall, their enchantments' location-changed effects run first,
     // `onChangedBlock` (D524); and their `HIT_GROUND` after the block's `fallOn` (CAL-275).
     fn check_fall(mut self, con: mut Connection, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, dy: f64, ground: bool) {
@@ -146517,7 +146553,7 @@ impl Network {
         if dy < 0.0 {
             con.player.fall = con.player.fall - dy
         }
-        if con.player.in_water {
+        if con.player.in_water or con.player.touched_water {
             con.player.fall = 0.0
         } else if con.player.lava > 0.0 {
             con.player.fall = con.player.fall * 0.5
