@@ -11,7 +11,7 @@ Meldinger mellom instanser av samme plugin og til andre plugins. De leveres i fa
 
 ## message_send
 
-Sender en melding til en av pluginens egne instanser. Den leveres ved barrieren. Fra et net-kall sendes den når kallet returnerer uten feil, så en håndterer for nyttelast kan overlate arbeid til regionen der spilleren er.
+Sender en melding til en av pluginens egne instanser. Den leveres ved barrieren. At kallet lykkes, betyr at meldingen er godtatt, ikke at den er kommet fram. Målet kan fortsatt forsvinne før det. Fra et net-kall sendes den når kallet returnerer uten feil, så en håndterer for nyttelast kan overlate arbeid til regionen der spilleren er.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -27,7 +27,7 @@ int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uin
 | `key` | `u64` | Mottakerens handle, eller 0 for den globale instansen. |
 | `channel` | `u32` | Kanalen som mottakerens `on_call` får. |
 | `payload` | `bytes` | Nyttelasten, kodet av pluginen. |
-| `flags` | `u32` | Bit 1 lagrer meldingen til en frakoblet spiller logger inn. Bit 2 laster inn målchunken hvis den ikke allerede er lastet. |
+| `flags` | `u32` | Bit 1 lagrer meldingen til en frakoblet spiller logger inn. Bit 2 beholder den for en chunk som ikke er lastet inn, og laster inn chunken. |
 
 Returnerer 0 når kallet lykkes.
 

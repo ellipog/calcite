@@ -64,7 +64,7 @@ import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Problem as Plugi
 import plugin.bundle.{Artifact}
 import plugin.block_views.{BlockView}
 import plugin.capabilities.{Budgets}
-import plugin.service_host.{Snapshot as PluginSnapshot}
+import plugin.service_host.{Departures, Snapshot as PluginSnapshot}
 import plugin.permissions.{Answer as PermissionAnswer}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
@@ -2890,6 +2890,44 @@ impl LentEntities {
 }
 
 impl LentRegionEntities for LentEntities {
+    fn uuid(self, raw: u64) -> Uuid? {
+        let handle = AbiHandle { raw: raw }
+        if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
+        let id = i32.wrap(handle.index())
+        var found: Uuid? = none
+        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+            if self.worlds.value[dim].0 == 0 or found != none { continue }
+            let slot = unsafe { entities_slot_at(self.entities_at, dim) }
+            if let bx = slot.value {
+                if let es = bx.value {
+                    let whole = if let (dragon, _) = es.list.part_of(id) { dragon } else { id }
+                    if let u = es.list.uuid_of(whole) {
+                        if es.list.id_with_uuid(u) == some(whole) { found = some(Uuid.new(u.0, u.1)) }
+                    }
+                }
+            }
+            unsafe { _ = slot.into_ptr() }
+        }
+        return found
+    }
+
+    fn find(self, id: Uuid) -> (usize, i32, i32)? {
+        var found: (usize, i32, i32)? = none
+        for dim in 0..self.entities_count.min(self.worlds.value.len()) {
+            if self.worlds.value[dim].0 == 0 or found != none { continue }
+            let slot = unsafe { entities_slot_at(self.entities_at, dim) }
+            if let bx = slot.value {
+                if let es = bx.value {
+                    if let entity = es.list.id_with_uuid((id.most, id.least)) {
+                        if let (x, z) = es.list.entity_chunk(entity) { found = some((dim, x, z)) }
+                    }
+                }
+            }
+            unsafe { _ = slot.into_ptr() }
+        }
+        return found
+    }
+
     fn entity(self, raw: u64, region_world: u64) -> EventEntity? {
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
@@ -15602,7 +15640,7 @@ impl Network {
     // Saves `level.dat`, as `saveDataTag` does, with the game time and the wall clock's time now,
     // then the world gen settings, the first time, as `saveAndJoin` saves what's marked.
     fn save_level(mut self) {
-        if let d = mut self.driver.value { d.host.settle_service_writes() }
+        self.settle_plugin_owners()
         var saving = self.saving.take() else return
         saving.tick = u64.wrap(self.world.game_time)
         if let d = mut self.driver.value { d.host.flush_services(mut saving) }
@@ -17813,7 +17851,7 @@ impl Network {
         self.tick_callbacks = none
         self.link.tick(now)
         let has_terrain_requests = if let d = self.driver.value {
-            not d.host.terrain_requests.is_empty() or not d.host.terrain_tickets.is_empty()
+            not d.host.terrain_requests.is_empty() or not d.host.terrain_tickets.is_empty() or d.host.has_loading_mail()
         } else { false }
         if has_terrain_requests { self.settle_terrain_requests() }
         if self.handshakes_waiting { self.resume_handshakes(now) }
@@ -34544,7 +34582,7 @@ impl Network {
                     let root = if let origin = c.mining_origin {
                         if mining_tick.wrapping_sub(origin.tick) <= 200 { origin.op } else { 0i64 }
                     } else { 0i64 }
-                    online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, skin: skin, skin_full: full, removed: c.player.removed, waiting_for_respawn: c.player.waiting_for_respawn, departing: leaving == some(slot), yaw: c.player.y_rot, pitch: c.player.x_rot, selected_slot: u32.wrap(c.player.selected), mining_origin: root })
+                    online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, skin: skin, skin_full: full, removed: c.player.removed, waiting_for_respawn: c.player.waiting_for_respawn, departing: leaving == some(slot), entity: c.player.plugin_entity, yaw: c.player.y_rot, pitch: c.player.x_rot, selected_slot: u32.wrap(c.player.selected), mining_origin: root })
                     if joins or regional { online_slots.push(slot) }
                 }
             }
@@ -34595,6 +34633,7 @@ impl Network {
                         online[i].gliding = gliding(c)
                         online[i].invisibility_effect = c.player.effects.has(INVISIBILITY)
                         online[i].snapshot = plugin_snapshot(mut c.player, online[i].info, mut self.plugin_entities, self.plugin_player_kind)
+                        online[i].entity = c.player.plugin_entity
                         online[i].entity_id = c.player.entity_id
                     }
                 }
@@ -34612,9 +34651,23 @@ impl Network {
         return LentEntities.of(self.entities, worlds, owners, items, self.world.custom_entities.copy(), world)
     }
 
+    // `owners` with a region of its own for each chunk that the messages and tasks of the phase to
+    // come are for, or their entities are in, and no region owns (CAL-2712).
+    fn lend_called_chunks(mut self, view: PluginSnapshot, worlds: Shared<List<(u64, String)>>, owners: own Shared<Owners>, world_phase: bool) -> Shared<Owners> {
+        let entities = self.lend_region_entities(worlds, none)
+        let called = if let d = self.driver.value {
+            d.host.called_chunks(view, LentLevels.of(self.levels), entities, world_phase)
+        } else { return owners }
+        if called.is_empty() { return owners }
+        var with = owners.value.copy()
+        for (d, x, z) in called { with.lend(d, x, z) }
+        return Shared(with)
+    }
+
     fn player_callbacks(mut self, phase: PluginPhase) {
         let net = phase == PluginPhase.Packet and self.net_callbacks()
         let services = phase != PluginPhase.Equipment and self.has_plugin_services()
+        if services and phase == PluginPhase.Packet { self.tell_departures(true) }
         var regional = false
         let joins = if let driver = self.driver.value {
             let listens = (phase == PluginPhase.Packet or phase == PluginPhase.Join) and (driver.host.listens(EVENT_PLAYER_JOIN) or driver.host.listens(EVENT_HOT_RESTART_ADOPT))
@@ -34636,21 +34689,25 @@ impl Network {
         if completed.is_empty() and not net and not joins and not regional and not tick_start and not (phase == PluginPhase.Global and services) { return }
         let slots = self.by_joining()
         var joined = List<usize>()
-        let (directory, snapshot) = self.player_directory(slots, joins, mut joined, regional)
+        let (directory, placed) = self.player_directory(slots, joins, mut joined, regional)
         if regional or not joined.is_empty() { self.bind_player_inventories(directory.value) }
         let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         var pending = List<(usize, PlayerChange)>()
         var said = List<(u64, Component)>()
         let worlds = Shared(if services { view.worlds.copy() } else { self.plugin_worlds() })
+        let snapshot = if services and (phase == PluginPhase.Packet or phase == PluginPhase.World) {
+            if let owners = placed { some(self.lend_called_chunks(view, worlds.copy(), owners.copy(), phase == PluginPhase.World)) } else { none }
+        } else { placed }
         let borders = if tick_start or phase == PluginPhase.Global or phase == PluginPhase.WorldEnd { some(self.plugin_border_view()) } else { none }
         let features = if borders != none { some(self.plugin_world_features()) } else { none }
         let local_calls = if phase == PluginPhase.WorldEnd {
             if let owners = snapshot { owners.value.total_regions() != 0 } else { false }
         } else { regional or not joined.is_empty() }
         // Equipment notifications carry the committed stacks and player
-        // directory. They do not borrow every mob in every region.
-        let entities: LentEntities? = if local_calls and phase != PluginPhase.Equipment { some(self.lend_region_entities(worlds.copy(), snapshot.copy())) } else { none }
-        let draws = if entities != none { some(self.lend_draws()) } else { none }
+        // directory. They do not borrow every mob in every region. A services phase with no
+        // regional calls only finds where messages and records' entities are.
+        let entities: LentEntities? = if (local_calls or services) and phase != PluginPhase.Equipment { some(self.lend_region_entities(worlds.copy(), snapshot.copy())) } else { none }
+        let draws = if local_calls and phase != PluginPhase.Equipment { some(self.lend_draws()) } else { none }
         let bans = if phase == PluginPhase.Global { self.plugin_ban_frame() } else { none }
         let conn_snaps = self.all_conn_snapshots()
         var drawn: EntityDraws? = none
@@ -34815,7 +34872,7 @@ impl Network {
         // A command, but not its suggestions, may spawn entities (CAL-1592).
         let worlds = Shared(view.worlds.copy())
         let lent: EntityDraws? = if suggesting { none } else { some(self.lend_draws()) }
-        let entities: LentEntities? = if call.global or suggesting { none } else { some(self.lend_region_entities(worlds.copy(), snapshot.copy(), world)) }
+        let entities: LentEntities? = if suggesting { none } else { some(self.lend_region_entities(worlds.copy(), snapshot.copy(), world)) }
         let bans = if call.global and not suggesting { self.plugin_ban_frame() } else { none }
         let conn_snaps = Shared(self.all_conn_snapshots())
         var drawn: EntityDraws? = none
@@ -38658,10 +38715,103 @@ impl Network {
             self.refresh_equipment_effects()
         }
         self.apply_plugin_world_changes()
-        if not self.has_plugin_services() { return }
+        if not self.has_plugin_services() {
+            self.tell_departures(false)
+            return
+        }
         let world = self.plugin_snapshot()
-        if let d = mut self.driver.value { d.host.barrier_services(world) }
+        let gone = self.take_departures(world)
+        self.lend_finder(world)
+        if let d = mut self.driver.value { d.host.barrier_services_after(world, gone) }
+        self.return_finder()
         self.plugin_broadcasts()
+    }
+
+    // Has every level say what leaves it from now, while plugins may keep something on it, or no
+    // more, forgetting what's said (CAL-2714).
+    fn tell_departures(mut self, on: bool) {
+        for d in 0..self.levels.len() {
+            if self.levels[d].tell_unloaded != on {
+                self.levels[d].tell_unloaded = on
+                self.levels[d].unloaded_full.clear()
+            }
+            if d >= self.entities.len() { continue }
+            if let bx = mut self.entities[d] {
+                if let es = mut bx.value {
+                    if es.list.tell_removed != on {
+                        es.list.tell_removed = on
+                        es.list.removed.clear()
+                    }
+                }
+            }
+        }
+    }
+
+    // What left the levels since this was last asked, of the worlds `world` has, empty where no
+    // plugin keeps anything on an entity or a chunk.
+    fn take_departures(mut self, world: PluginSnapshot) -> Departures {
+        var gone = Departures()
+        let kept = if let d = self.driver.value { d.host.keeps_owners() } else { false }
+        for d in 0..self.levels.len() {
+            if not self.levels[d].unloaded_full.is_empty() {
+                if kept and d < world.worlds.len() and world.worlds[d].0 != 0 {
+                    for pos in self.levels[d].unloaded_full { gone.chunks.push((world.worlds[d].1.copy(), pos.x, pos.z)) }
+                }
+                self.levels[d].unloaded_full.clear()
+            }
+            if d >= self.entities.len() { continue }
+            if let bx = mut self.entities[d] {
+                if let es = mut bx.value {
+                    if es.list.removed.is_empty() { continue }
+                    if kept {
+                        for (u, destroyed) in es.list.removed {
+                            if destroyed { gone.destroyed.push(Uuid.new(u.0, u.1)) } else { gone.entities.push(Uuid.new(u.0, u.1)) }
+                        }
+                    }
+                    es.list.removed.clear()
+                }
+            }
+        }
+        return gone
+    }
+
+    // Lends the host the levels and entities between ticks, so the services find where things are.
+    fn lend_finder(mut self, world: PluginSnapshot) {
+        let entities = self.lend_region_entities(Shared(world.worlds.copy()), none)
+        if let d = mut self.driver.value {
+            d.host.bindings.levels = some(LentLevels.of(self.levels))
+            d.host.bindings.region_entities = some(entities)
+        }
+    }
+
+    fn return_finder(mut self) {
+        if let d = mut self.driver.value {
+            d.host.bindings.levels = none
+            d.host.bindings.region_entities = none
+        }
+    }
+
+    // What plugins keep on the entities and chunks that went since the last barrier, let go before
+    // the server saves, so what's saved of a killed entity is in the same save as its death. Where
+    // a level's entities are out in the middle of a step, only the data writes are made, as the
+    // next barrier does the rest.
+    fn settle_plugin_owners(mut self) {
+        if not self.has_plugin_services() { return }
+        var whole = true
+        for slot in self.entities {
+            if let bx = slot {
+                if bx.value == none { whole = false }
+            } else { whole = false }
+        }
+        if not whole {
+            if let d = mut self.driver.value { d.host.settle_service_writes() }
+            return
+        }
+        let world = self.plugin_snapshot()
+        let gone = self.take_departures(world)
+        self.lend_finder(world)
+        if let d = mut self.driver.value { d.host.settle_departures(world, gone) }
+        self.return_finder()
     }
 
     fn plugin_ban_frame(mut self) -> BanFrame? {
@@ -39264,22 +39414,43 @@ impl Network {
         return false
     }
 
+    // The chunks that plugin messages sent with the load flag wait for or are being handed over
+    // in, whose tickets last until none is (CAL-2712).
+    fn mail_terrain(self) -> Set<TerrainRequest> {
+        var wanted = Set<TerrainRequest>()
+        let d = self.driver.value else return wanted
+        if not d.host.has_loading_mail() { return wanted }
+        let worlds = self.plugin_worlds()
+        for (name, x, z) in d.host.mail_chunks() {
+            let at = worlds.position(|w| w.0 != 0 and w.1 == name) else continue
+            wanted.insert(TerrainRequest { world: worlds[at].0, cx: x, cz: z })
+        }
+        return wanted
+    }
+
     fn settle_terrain_requests(mut self) {
         var queued = List<TerrainRequest>()
         var active = List<TerrainTicket>()
         var ready_ticks = 100u64
+        var limit = 0usize
         if let d = mut self.driver.value {
             ready_ticks = d.host.settings.terrain_ready_ticks
+            limit = d.host.settings.terrain_ticket_limit
             queued = d.host.terrain_requests.copy()
             active = d.host.terrain_tickets.copy()
             d.host.terrain_requests.clear()
             d.host.invalidate_terrain_held()
         } else { return }
+        let wanted = self.mail_terrain()
         var kept = List<TerrainTicket>()
         let ticket = Ticket.with_radius(TicketType.PluginTerrain, 0)
         for held in active {
             let dim = self.plugin_world_slot(held.request.world) else continue
             let pos = ChunkPos { x: held.request.cx, z: held.request.cz }
+            if held.mail {
+                if wanted.contains(held.request) { kept.push(held) } else { _ = self.levels[dim].dm.remove_ticket(pos.pack(), ticket) }
+                continue
+            }
             var ready = held.ready
             var ttl = held.left
             if not ready {
@@ -39294,15 +39465,29 @@ impl Network {
             }
             if ttl > 1 {
                 kept.push(TerrainTicket { request: held.request, left: ttl - 1, ready: ready })
+            } else if wanted.contains(held.request) {
+                kept.push(TerrainTicket { request: held.request, left: 0, mail: true })
             } else {
                 _ = self.levels[dim].dm.remove_ticket(pos.pack(), ticket)
             }
         }
         for destination in queued {
             let dim = self.plugin_world_slot(destination.world) else continue
+            let asked = TerrainTicket { request: destination, left: 100u64, ready: false }
+            if let at = kept.position(|t| t.mail and t.request == destination) {
+                kept[at] = asked
+                continue
+            }
             let k = ChunkPos { x: destination.cx, z: destination.cz }.pack()
             _ = self.levels[dim].dm.add_ticket(k, ticket)
-            kept.push(TerrainTicket { request: destination, left: 100u64, ready: false })
+            kept.push(asked)
+        }
+        for destination in wanted {
+            if kept.len() >= limit { break }
+            if kept.position(|t| t.request == destination) != none { continue }
+            let dim = self.plugin_world_slot(destination.world) else continue
+            _ = self.levels[dim].dm.add_ticket(ChunkPos { x: destination.cx, z: destination.cz }.pack(), ticket)
+            kept.push(TerrainTicket { request: destination, left: 0, mail: true })
         }
         if let d = mut self.driver.value {
             d.host.terrain_tickets = kept
@@ -42024,22 +42209,22 @@ impl Network {
 
     // The player `con`'s ender pearls taken out with them as they leave, `UNLOADED_WITH_PLAYER`
     // (D580): out of their levels, those who saw them told, kept among the player's, so saved
-    // with them and not with their chunks.
+    // with them and not with their chunks. They come back with the player, so what plugins saved
+    // on them stays (CAL-2714).
     fn unload_pearls(mut self, con: Connection) -> bool {
         var unloaded = false
         for d in 0..self.entities.len() {
-            if self.entities[d] == none {
-                continue
-            }
+            var pearls = List<i32>()
             if let cx_eb_31235 = self.entities[d] {
                 let es_ref = cx_eb_31235.value else panic("empty es")
-                if es_ref.journal_unloaded.is_empty() {
-                    continue
-                }
+                for (id, _) in es_ref.list.pearls_of(con.player.serial) { pearls.push(id) }
+            }
+            if pearls.is_empty() {
+                continue
             }
             var es = self.take_entities(d)
-            for (id, _) in es.list.pearls_of(con.player.serial) {
-                es.list.remove(id)
+            for id in pearls {
+                es.list.unload(id)
                 unloaded = true
             }
             for g in es.list.take_gone() {
