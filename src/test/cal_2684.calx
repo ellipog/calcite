@@ -8,10 +8,13 @@
 ///
 /// An iron golem walks on toward the wolf that hurt it once another has, and the first is out of its
 /// follow range: its goal alone still names that wolf, a kind golems don't look for.
+///
+/// A zombie whose spear meets a husk whose thorns hurt it takes the husk up as its goals next start,
+/// in the same tick where they do then, also where its level splits its tick.
 module test.cal_2684
 
 import std.crypto.{RsaKey}
-import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import test.support.hostile.{Rig, Vanilla, answer, answer_fast, load_vanilla_data, one_player, stopped}
 import world.goals.{Goal}
 
 fn check(good: bool, what: String) {
@@ -76,17 +79,13 @@ fn kinds(who: String) -> List<(str, String, i32)> {
 }
 
 // A few kinds alone, for what they seldom do in a crowd: evokers that count their vexes before they
-// summon more, evokers with no target who turn blue sheep red, iron golems who stroll to
-// villagers, and zombies whose spears meet villagers whose thorns hurt them in their own turn.
+// summon more, evokers with no target who turn blue sheep red, and iron golems who stroll to
+// villagers.
 fn few(scene: str) -> List<(str, String, i32)> {
     return match scene {
         "vexes" => [("evoker", String("PersistenceRequired:1b"), 8), ("vex", String("PersistenceRequired:1b"), 12)],
         "sheep" => [("evoker", String("PersistenceRequired:1b"), 8), ("sheep", String("Color:11b"), 12)],
         "village" => [("iron_golem", String(""), 12), ("villager", String(""), 12)],
-        "spears" => [
-            ("zombie", String("PersistenceRequired:1b,active_effects:[\{id:\"minecraft:resistance\",amplifier:3,duration:-1\}],equipment:\{mainhand:\{id:\"minecraft:iron_spear\",count:1\}\}"), 12),
-            ("villager", String("active_effects:[\{id:\"minecraft:resistance\",amplifier:3,duration:-1\}],equipment:\{chest:\{id:\"minecraft:netherite_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\}\}"), 24),
-        ],
         _ => panic("no scene {scene}"),
     }
 }
@@ -239,11 +238,79 @@ fn golems_walk_on(v: Vanilla, early: bool) {
     println("ok golems: {kept} of {walked} walked on toward a wolf only their walk still names (early {early})")
 }
 
+// Zombies with spears after a villager, a husk with thorns in their way: how many ticks after the
+// thorns each took the husk up. Goals start every other tick, so never more than one. Around each of
+// two players far apart where `split`.
+fn thorns_answered(v: Vanilla, early: bool, split: bool) {
+    let (made, _) = one_player(v, RsaKey.generate(1024), "cal2684-thorns-{early}-{split}", String("Alice"))
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_drops false"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("difficulty normal"))
+    rig.console(String("time set 18000"))
+    rig.console(String("tp Alice 0 -60 12"))
+    rig.console(String("gamemode creative Alice"))
+    var places: List<i32> = [0]
+    if split {
+        let bob = rig.join("Bob")
+        rig.console(String("gamemode creative Bob"))
+        rig.console(String("tp Bob 720 -60 12"))
+        rig.accept_pending(bob)
+        places.push(720)
+    }
+    rig.server.find_prey_early(early)
+    rig.server.check_entities(not early)
+    var answers: List<i32> = [0, 0]
+    var width = 0usize
+    for round in 0..8 {
+        rig.console(String("kill @e[type=!minecraft:player]"))
+        rig.tick_n(30 + round % 2)
+        for x in places {
+            rig.console_fast("summon minecraft:zombie {x} -60 0 \{PersistenceRequired:1b,Tags:[\"at{x}\"],equipment:\{mainhand:\{id:\"minecraft:iron_spear\",count:1\}\}\}")
+            rig.console_fast("summon minecraft:husk {x + 6} -60 0 \{NoAI:1b,PersistenceRequired:1b,equipment:\{chest:\{id:\"minecraft:netherite_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\}\}\}")
+            rig.console_fast("summon minecraft:villager {x + 10} -60 0 \{NoAI:1b\}")
+        }
+        var ids = rig.server.mob_ids_for_test(0)
+        ids.sort()
+        check(ids.len() == places.len() * 3, "{ids.len()} mobs around {places.len()} players")
+        var waiting = places.copy()
+        for _ in 0..200 {
+            if waiting.is_empty() {
+                break
+            }
+            rig.tick()
+            width = width.max(rig.server.mob_turn_width(0))
+            var still = List<i32>()
+            for x in waiting {
+                let at = if x == 0 { 0usize } else { 3usize }
+                if rig.server.mob_target_for_test(0, ids[at]) != some(ids[at + 1]) {
+                    still.push(x)
+                    continue
+                }
+                let said = answer_fast(mut rig, "data get entity @e[tag=at{x},limit=1] ticks_since_last_hurt_by_mob")
+                let words = said.trim().split(" ")
+                let after = i32.parse(words[words.len() - 1]) ?? panic("the zombie's hurt is {said}")
+                check(after == 0 or after == 1, "early {early}, split {split}: a zombie took up the husk {after} ticks after its thorns")
+                answers[usize.wrap(after)] += 1
+            }
+            waiting = still
+        }
+    }
+    check(width == if split { 2usize } else { 0usize }, "thorns: {width} regions' mobs took their turns")
+    check(answers[0] > 0 and answers[1] > 0, "early {early}, split {split}: zombies took up husks {answers[0]} times in the tick of their thorns and {answers[1]} in the next")
+    stopped(mut rig)
+    println("ok thorns: taken up in the same tick {answers[0]} times, in the next {answers[1]} (early {early}, split {split})")
+}
+
 pub fn main() {
     let v = load_vanilla_data()
     golems_walk_on(v, true)
     golems_walk_on(v, false)
-    let scenes: List<str> = ["crowd", "vexes", "sheep", "village", "spears", "split"]
+    thorns_answered(v, true, false)
+    thorns_answered(v, false, false)
+    thorns_answered(v, false, true)
+    let scenes: List<str> = ["crowd", "vexes", "sheep", "village", "split"]
     for scene in scenes {
         let (early, wanted) = traced(v, true, scene)
         let (late, found) = traced(v, false, scene)
