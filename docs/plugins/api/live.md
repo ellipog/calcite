@@ -968,7 +968,7 @@ Result: `bytes`. Their handles, each a little-endian `u64`.
 
 ## live_entity_stack
 
-What an entity holds or wears, or the stack of an item entity.
+What an entity holds or wears, or the stack it is or shows.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -987,7 +987,7 @@ Result: `bytes`. The stack, or nothing.
 
 ## live_entity_stack_set
 
-Sets what an entity holds or wears, or the stack of an item entity.
+Sets what an entity holds or wears, or the stack it is or shows. Those who see it get it at once.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

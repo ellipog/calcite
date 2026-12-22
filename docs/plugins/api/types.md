@@ -815,7 +815,7 @@ Where an entity has a stack.
 | `head` | 5 | Its head. |
 | `body` | 6 | Its body, such as a horse's armor. |
 | `saddle` | 7 | Its saddle. |
-| `item` | 8 | The stack an item entity is. |
+| `item` | 8 | The stack an item entity is, or the first `item` in the `data` of one of the plugin's types. |
 
 ### LiveActKind
 

@@ -170765,9 +170765,13 @@ impl Network {
             LiveFound.Mob(d, e) => {
                 let held = self.entities[d] else return STATUS_STALE_HANDLE
                 let es = held.value else return STATUS_STALE_HANDLE
-                if slot == LIVE_SLOT_ITEM and not es.list.is_item(e) { return STATUS_BAD_ARGUMENT }
-                let (_, there) = es.list.entity_slot(e, id)
-                given = there
+                if slot == LIVE_SLOT_ITEM and not es.list.is_item(e) {
+                    let (_, there) = self.live_data_stack(d, e) else return STATUS_BAD_ARGUMENT
+                    given = there
+                } else {
+                    let (_, there) = es.list.entity_slot(e, id)
+                    given = there
+                }
             },
         }
         return self.live_put_stack(given, mut out)
@@ -170786,9 +170790,12 @@ impl Network {
             },
             LiveFound.Mob(d, e) => {
                 if slot == LIVE_SLOT_ITEM {
-                    let held = self.entities[d] else return STATUS_STALE_HANDLE
-                    let es = held.value else return STATUS_STALE_HANDLE
-                    if not es.list.is_item(e) { return STATUS_BAD_ARGUMENT }
+                    if not self.live_is_item(d, e) {
+                        let (at, _) = self.live_data_stack(d, e) else return STATUS_BAD_ARGUMENT
+                        let shown = given ?? Tag.Compound(JavaHashMap<String, Tag>())
+                        let body = self.live_stack_body(shown) else return STATUS_BAD_ARGUMENT
+                        return self.live_data_put(d, e, at, shown, body)
+                    }
                 }
                 if not self.put_slot(SlotRef { owner: 0, id: id, entity: some((d, e)) }, given) { return STATUS_BAD_ARGUMENT }
             },
@@ -171321,6 +171328,78 @@ impl Network {
     fn on_live_entity_slot(mut self, entity: AbiHandle, slot: u32, value: List<u8>) -> i32 {
         let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
         let LiveFound.Mob(d, id) = found else return STATUS_BAD_ARGUMENT
+        let shape = self.live_data_shape(d, id, slot) else return STATUS_BAD_ARGUMENT
+        var tag = Tag.End
+        if shape.is_held() {
+            if not self.items_ready() { return STATUS_UNSUPPORTED }
+            let items = self.items else return STATUS_UNSUPPORTED
+            let streams = self.streams else return STATUS_UNSUPPORTED
+            var r = Reader.new(value.copy())
+            if let ok(got) = items.read_shape(shape, mut r, streams) {
+                if r.left() == 0 { tag = got }
+            }
+        } else {
+            var r = Reader.new(value.copy())
+            if let ok(got) = shape.read(mut r) {
+                if r.left() == 0 { tag = got }
+            }
+        }
+        if let Tag.End = tag { return STATUS_BAD_ARGUMENT }
+        return self.live_data_put(d, id, slot, tag, value)
+    }
+
+    // The shape of the value `slot` of the `data` of the plugin's entity `id` in the level `d`.
+    fn live_data_shape(self, d: usize, id: i32, slot: u32) -> Codec? {
+        let held = self.entities[d] else return none
+        let es = held.value else return none
+        let (kind, _) = es.list.live_spawn(id) else return none
+        let entry = self.custom_entry(REGISTRY_ENTITY_TYPE, u32.wrap(kind)) else return none
+        let PluginDef.Entity(def) = entry.def else return none
+        if usize(slot) >= def.data.len() { return none }
+        return some(def.data[usize(slot)].codec.copy())
+    }
+
+    // The stack `shown`, an empty compound for none, as the value of an entity is on the wire.
+    fn live_stack_body(self, shown: Tag) -> List<u8>? {
+        let streams = self.streams else return none
+        let regs = self.world.registries else return none
+        var w = Writer.new()
+        if let err(_) = Codec.Item.write_with(shown, streams, regs.value, mut w) { return none }
+        return some(w.into_bytes())
+    }
+
+    // Whether the entity `id` in the level `d` is an item entity.
+    fn live_is_item(self, d: usize, id: i32) -> bool {
+        let held = self.entities[d] else return false
+        let es = held.value else return false
+        return es.list.is_item(id)
+    }
+
+    // The place in the `data` of the plugin's entity `id` in the level `d` of the first stack there, and
+    // what it holds.
+    fn live_data_stack(self, d: usize, id: i32) -> (u32, Tag?)? {
+        let held = self.entities[d] else return none
+        let es = held.value else return none
+        let (kind, _) = es.list.live_spawn(id) else return none
+        let entry = self.custom_entry(REGISTRY_ENTITY_TYPE, u32.wrap(kind)) else return none
+        let PluginDef.Entity(def) = entry.def else return none
+        for i in 0..def.data.len() {
+            let s = def.data[i].copy()
+            if let Codec.Item = s.codec {
+                let there = es.list.live_kept_value(id, s.name) ?? s.default.copy()
+                let full = match there {
+                    Tag.Compound(m) => m.contains("id"),
+                    _ => false,
+                }
+                return some((u32.wrap(i), if full { some(there) } else { none }))
+            }
+        }
+        return none
+    }
+
+    // Sets the value `slot` of the `data` of the plugin's entity `id` in the level `d` to `tag`, which is
+    // `value` on the wire, for those who see it at once.
+    fn live_data_put(mut self, d: usize, id: i32, slot: u32, tag: Tag, value: List<u8>) -> i32 {
         var es = self.take_entities_keep_compact(d)
         let lent = es.list.lend_custom(id) else {
             self.put_entities(d, es)
@@ -171335,19 +171414,14 @@ impl Network {
                 if let (_, known) = def.template { templated = usize(slot) < def.data.len() and usize(def.data[usize(slot)].index) < known }
                 if usize(slot) < def.data.len() {
                     let s = def.data[usize(slot)].copy()
-                    var r = Reader.new(value.copy())
-                    if let ok(tag) = s.codec.read(mut r) {
-                        if r.left() == 0 {
-                            c.keep(s.name.copy(), tag)
-                            var w = Writer.new()
-                            w.u8(s.index)
-                            w.varint(s.serializer)
-                            w.raw(value)
-                            w.u8(255u8)
-                            update = some(w.into_bytes())
-                            status = STATUS_OK
-                        }
-                    }
+                    c.keep(s.name.copy(), tag.copy())
+                    var w = Writer.new()
+                    w.u8(s.index)
+                    w.varint(s.serializer)
+                    w.raw(value)
+                    w.u8(255u8)
+                    update = some(w.into_bytes())
+                    status = STATUS_OK
                 }
             }
         }

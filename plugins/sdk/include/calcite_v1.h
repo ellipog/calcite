@@ -3286,9 +3286,11 @@ CALCITE_V1_IMPORT("live_entity_hurt") int32_t calcite_v1_live_entity_hurt(uint64
 CALCITE_V1_IMPORT("live_entity_ride") int32_t calcite_v1_live_entity_ride(uint64_t ctx, uint64_t entity, uint64_t vehicle, uint32_t force);
 /* The entities that ride one, in their order. (ID 294) */
 CALCITE_V1_IMPORT("live_entity_riders") int32_t calcite_v1_live_entity_riders(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
-/* What an entity holds or wears, or the stack of an item entity. (ID 295) */
+/* What an entity holds or wears, or the stack it is or shows. (ID 295) */
 CALCITE_V1_IMPORT("live_entity_stack") int32_t calcite_v1_live_entity_stack(uint64_t ctx, uint64_t entity, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
-/* Sets what an entity holds or wears, or the stack of an item entity. (ID 296) */
+/* Sets what an entity holds or wears, or the stack it is or shows. Those who see it get it at
+ * once. (ID 296)
+ */
 CALCITE_V1_IMPORT("live_entity_stack_set") int32_t calcite_v1_live_entity_stack_set(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
 /* The players who see an entity. (ID 297) */
 CALCITE_V1_IMPORT("live_watchers") int32_t calcite_v1_live_watchers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
