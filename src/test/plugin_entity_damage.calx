@@ -16,7 +16,7 @@ import plugin.notices.{why}
 import plugin.service_host.{LiveInputs}
 import plugin.wasm.{WasmConfig}
 import protocol.ids.{packet_names}
-import protocol.play.{ServerboundAttack, ServerboundInteract, ServerboundPlayerAction, ServerboundSetCarriedItem}
+import protocol.play.{PERFORM_RESPAWN, ServerboundAttack, ServerboundClientCommand, ServerboundInteract, ServerboundPlayerAction, ServerboundPlayerLoaded, ServerboundSetCarriedItem}
 
 import protocol.state.{Bound, State}
 import server.i18n.{Locale}
@@ -43,6 +43,8 @@ import world.pos.{BlockPos}
 // damage. In lane 19 what the players of a hit have is read, and changed. A mob's heals it takes the
 // same way, and leaves players' alone. And a redstone lamp told of a change beside it says what stands
 // about it. In lane 14 what each player has is read as one's hurt and as one dies, and one more put in.
+// In lane 33 the first stack and the chestplate of a hit's players are put back as they are, and in lane
+// 34 a hit deals 7 tenths.
 const WARD: str = #"
 import calcite.{AbiError, BLOCK_RULE_ACTION_VANILLA, BlockBox, BlockNeighborCall, BlockPos, BlockRuleAnswer, Entity, EntitySnapshot, LOG_LEVEL_INFO, Player, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_OUT_OF_REGION, Vec3, World}
 import calcite.attrs.{Priority, on, override, plugin}
@@ -160,6 +162,15 @@ fn read_held(ctx: RegionCtx, player: Player, body: Entity) ! AbiError {
     try ctx.inventory_set(inventory, 1, try ctx.inventory_get(inventory, 0))
 }
 
+// The first stack and the chestplate of `player` put where they are, as they're read.
+fn put_again(ctx: RegionCtx, player: Player) ! AbiError {
+    let inventory = try ctx.player_inventory(player)
+    for slot in [0u32, 38u32] {
+        let stack = try ctx.inventory_get(inventory, slot)
+        if not stack.is_empty() { try ctx.inventory_set(inventory, slot, stack) }
+    }
+}
+
 @override("block_rules", target: "minecraft:redstone_lamp", ops: 1)
 pub fn lamp(ctx: RegionCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiError {
     let told = BlockNeighborCall.decode(input) else fail AbiError { code: -1 }
@@ -191,13 +202,15 @@ pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
     }
     if lane == 14 { try count_held(ctx) }
     if lane == 18 { try speed_up(ctx, raw, 0.7) }
-    if lane == 19 {
+    if lane == 19 or lane == 33 {
         for one in try ctx.server_players() {
             let player = Player { raw: one.player }
             let body = try ctx.player_entity(player)
-            if body.raw == raw or e.get<u64>("attacker") == some(body.raw) { try read_held(ctx, player, body) }
+            if body.raw != raw and e.get<u64>("attacker") != some(body.raw) { continue }
+            if lane == 19 { try read_held(ctx, player, body) } else { try put_again(ctx, player) }
         }
     }
+    if lane == 34 { try ctx.event_set_field("amount", to_bytes(Tag.Float(amount * 0.7f32))) }
     if lane == 20 { try ctx.event_set_field("amount", to_bytes(Tag.Float(amount / 2.0f32))) }
     if lane == 21 { try ctx.event_set_field("amount", to_bytes(Tag.Float(0.0f32))) }
     if lane == 22 { try ctx.event_set_field("knockback", to_bytes(Tag.Double(1.0))) }
@@ -477,6 +490,95 @@ fn undisturbed(rig: mut Rig, trace: mut List<String>) {
     for z in [29, -29] { rig.console("fill 6 -51 {z} 7 -51 {z} minecraft:air") }
 }
 
+// Whether `what` was pushed along x.
+fn moved(rig: mut Rig, what: String) -> bool {
+    return not answer(mut rig, "data get entity {what} Motion[0] 1000").ends_with(" is 0")
+}
+
+// What's done after a hit, whether it hurt or not, isn't done of one that's cancelled: a warden isn't
+// angry, an explosion doesn't push and an arrow isn't used up on a dragon.
+fn unfelt(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    for z in [36, -36] {
+        for struck in [false, true] {
+            if struck { steve_to(mut rig, steve, 4.5, z) }
+            rig.console("summon warden 6.5 -60 {mid(z)} \{Silent:1b\}")
+            rig.tick()
+            if struck {
+                let shown = rig.clients[steve].seen.len()
+                let warden = rig.clients[steve].seen[shown - 1]
+                rig.send(steve, packet(ServerboundAttack { entity_id: warden }, State.Play))
+                rig.tick()
+            } else {
+                rig.console("damage {at("warden", z)} 1 minecraft:player_attack by Steve")
+            }
+            expect(mut rig, mut trace, "warden player_attack player 1.0 40 {z < 0}")
+            passes(mut rig, "{if z > 0 { "if" } else { "unless" }} data entity {at("warden", z)} anger.suspects[0]")
+            clear(mut rig, mut trace)
+        }
+    }
+    rig.console("effect clear Steve")
+
+    rig.console("gamerule mob_griefing false")
+    for z in [35, -35] {
+        stands(mut rig, "villager", z)
+        stands(mut rig, "creeper", z, ",ignited:1b,Fuse:0s,ExplosionRadius:2b", 4.5)
+        rig.tick_n(2)
+        let mobs = heard(mut rig)
+        check(mobs.len() == 1 and mobs[0].starts_with("villager player_explosion creeper ") and mobs[0].ends_with(" 0 {z < 0}"), "a villager beside a creeper in lane {z}: {mobs}")
+        check(moved(mut rig, at("villager", z)) == (z > 0), "the villager in lane {z} pushed by the creeper")
+        trace.extend(mobs)
+        clear(mut rig, mut trace)
+        steve_to(mut rig, steve, 6.5, z)
+        rig.console("summon creeper 4.5 -59 {mid(z)} \{NoAI:1b,NoGravity:1b,Silent:1b,ignited:1b,Fuse:0s,ExplosionRadius:2b\}")
+        rig.tick_n(2)
+        let players = heard(mut rig)
+        check(players.len() == 1 and players[0].starts_with("player player_explosion creeper ") and players[0].ends_with(" 0 {z < 0}"), "Steve beside a creeper in lane {z}: {players}")
+        check(moved(mut rig, String("Steve")) == (z > 0), "Steve in lane {z} pushed by the creeper")
+        trace.extend(players)
+        clear(mut rig, mut trace)
+        heal(mut rig)
+    }
+    rig.console("gamerule mob_griefing true")
+
+    for z in [40, -40] {
+        rig.console("summon ender_dragon 6.5 -50 {mid(z)} \{DragonPhase:10,Rotation:[0f,0f],Silent:1b\}")
+        rig.tick()
+        rig.console("summon arrow -1.5 -48.5 {mid(z)} \{NoGravity:1b,Motion:[9d,0d,0d]\}")
+        rig.console("data modify entity @e[type=arrow,limit=1] Owner set from entity Steve UUID")
+        rig.tick()
+        let got = heard(mut rig)
+        check(not got.is_empty() and got.all(|l| l.starts_with("ender_dragon arrow player ") and l.ends_with(" {z < 0}")), "an arrow and a dragon in lane {z}: {got}")
+        passes(mut rig, "{if z > 0 { "unless" } else { "if" }} entity @e[type=arrow]")
+        trace.extend(got)
+        rig.console("kill @e[type=!player]")
+        rig.tick_n(205)
+        clear(mut rig, mut trace)
+    }
+}
+
+// A parrot on a player's shoulder flies off as they're hurt, but not by a hit that's cancelled.
+fn shouldered(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    stands(mut rig, "parrot", 1)
+    rig.console("data modify entity {at("parrot", 1)} Owner set from entity Steve UUID")
+    // One gets on 100 ticks after it's made, or since it last got off.
+    rig.tick_n(105)
+    steve_to(mut rig, steve, 6.5, -1)
+    rig.console("data merge entity {at("parrot", 1)} \{NoAI:0b,NoGravity:0b\}")
+    rig.console("tp @e[type=parrot] Steve")
+    rig.tick_n(10)
+    passes(mut rig, "unless entity @e[type=parrot]")
+    // And stays on for 20.
+    rig.tick_n(25)
+    for z in [-1, 1] {
+        steve_to(mut rig, steve, 6.5, z)
+        rig.console("damage Steve 2 minecraft:generic")
+        expect(mut rig, mut trace, "player generic no_one 2.0 0 {z < 0}")
+        passes(mut rig, "{if z > 0 { "if" } else { "unless" }} entity @e[type=parrot]")
+    }
+    clear(mut rig, mut trace)
+    heal(mut rig)
+}
+
 // Hits in a mob's own turn, and from what hits it.
 fn taken(rig: mut Rig, trace: mut List<String>, steve: usize) {
     for z in [5, -5] { rig.console("summon pig 6.5 -50 {mid(z)}") }
@@ -696,6 +798,12 @@ fn player(rig: mut Rig, trace: mut List<String>, steve: usize) {
     for _ in 0..2 { rig.console("damage Steve 4 minecraft:generic") }
     expect(mut rig, mut trace, "player generic no_one 0.0 0 false")
     steve_health(mut rig, "20.0")
+    // 7 tenths of 3.5, over that again, is a little less than 1.
+    rig.tick_n(20)
+    steve_to(mut rig, steve, 6.5, 34)
+    for _ in 0..2 { rig.console("damage Steve 3.5 minecraft:generic") }
+    expect(mut rig, mut trace, "player generic no_one 2.45 0 false")
+    heal(mut rig)
     for (z, want, push) in [(3, 400, 40), (22, 1000, 100), (23, 0, 0)] {
         steve_to(mut rig, steve, 6.5, z)
         rig.tick_n(20)
@@ -733,7 +841,7 @@ fn player(rig: mut Rig, trace: mut List<String>, steve: usize) {
 
     // Behind a shield, which takes and is worn by what's left of the hit.
     rig.console("item replace entity Steve weapon.mainhand with minecraft:shield")
-    for (z, left, worn) in [(16, "4.0", "5"), (20, "2.0", "5"), (-16, "4.0", "5")] {
+    for (z, left, worn) in [(16, "4.0", "5"), (33, "4.0", "10"), (20, "2.0", "10"), (-16, "4.0", "10")] {
         steve_to(mut rig, steve, 6.5, z)
         rig.tick_n(20)
         rig.send(steve, use_item(1, 90.0f32, 0.0f32))
@@ -744,6 +852,59 @@ fn player(rig: mut Rig, trace: mut List<String>, steve: usize) {
         reads(mut rig, "Steve SelectedItem.components.\"minecraft:damage\"", ": {worn}")
     }
     rig.console("clear Steve")
+}
+
+// A stack a handler puts where it was is worn by the hit all the same.
+fn wears(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    rig.console("item replace entity Steve armor.chest with minecraft:iron_chestplate")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:iron_sword")
+    steve_to(mut rig, steve, 4.5, 33)
+    rig.tick_n(20)
+    rig.console("damage Steve 8 minecraft:mob_attack at 0.5 -60 33.5")
+    expect(mut rig, mut trace, "player mob_attack no_one 8.0 40 false")
+    reads(mut rig, "Steve equipment.chest.components.\"minecraft:damage\"", ": 2")
+    rig.console("summon pig 6.5 -60 33.5 \{NoAI:1b,Silent:1b\}")
+    rig.tick_n(20)
+    let shown = rig.clients[steve].seen.len()
+    let pig = rig.clients[steve].seen[shown - 1]
+    rig.send(steve, packet(ServerboundAttack { entity_id: pig }, State.Play))
+    rig.tick_n(2)
+    expect(mut rig, mut trace, "pig player_attack player 6.0 40 false")
+    reads(mut rig, "Steve SelectedItem.components.\"minecraft:damage\"", ": 1")
+    rig.console("clear Steve")
+    clear(mut rig, mut trace)
+    heal(mut rig)
+}
+
+// What a handler puts in the inventory of who's hit is there as the hit kills them: a totem in their hand
+// saves them, and what they have is dropped, no more and no less.
+fn fallen(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    steve_to(mut rig, steve, 6.5, 19)
+    rig.console("item replace entity Steve hotbar.0 with minecraft:totem_of_undying")
+    rig.send(steve, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
+    rig.tick_n(2)
+    rig.console("damage Steve 100 minecraft:generic")
+    expect(mut rig, mut trace, "totem_of_undying nothing true false, then totem_of_undying, player generic no_one 100.0 0 false")
+    steve_health(mut rig, "1.0")
+    rig.tick()
+    passes(mut rig, "if items entity Steve hotbar.0 minecraft:totem_of_undying")
+    passes(mut rig, "unless items entity Steve hotbar.1 *")
+    rig.console("effect clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:stick")
+    rig.tick_n(20)
+    rig.console("damage Steve 100 minecraft:generic")
+    expect(mut rig, mut trace, "stick nothing true false, then stick, player generic no_one 100.0 0 false")
+    rig.tick()
+    let sticks = answer(mut rig, "execute if entity @e[type=item]")
+    check(sticks.contains("ount: 2"), "two sticks dropped: {sticks}")
+    reads(mut rig, "Steve Inventory", ": []")
+    rig.send(steve, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick_n(4)
+    rig.accept_pending(steve)
+    rig.send(steve, packet(ServerboundPlayerLoaded {}, State.Play))
+    rig.tick_n(80)
+    rig.send(steve, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    clear(mut rig, mut trace)
 }
 
 // `name` has `item` in their second slot, and then nothing at all.
@@ -883,11 +1044,15 @@ fn session(rig: mut Rig) -> List<String> {
     rig.tick_n(80)
     dealt(mut rig, mut trace)
     undisturbed(mut rig, mut trace)
+    unfelt(mut rig, mut trace, steve)
+    shouldered(mut rig, mut trace, steve)
     taken(mut rig, mut trace, steve)
     orders(mut rig, mut trace)
     ruled(mut rig, mut trace)
     healed(mut rig, mut trace, steve)
     player(mut rig, mut trace, steve)
+    wears(mut rig, mut trace, steve)
+    fallen(mut rig, mut trace, steve)
     strikers(mut rig, mut trace, steve)
     dropped(mut rig, mut trace, steve)
     return trace

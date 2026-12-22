@@ -1378,7 +1378,7 @@ impl SkinLayers {
 }
 
 // What handlers of events in the middle of something changed of players, kept till that's over; the
-// stacks they put in inventories are in the host's `kept_inventory`.
+// stacks they put in inventories are in the host's `kept_inventory` and `dosed_inventory`.
 struct DeferredEffectWrites {
     players: List<(usize, PlayerChange)> = []
     menus: List<VirtualInventoryOpen> = []
@@ -10716,6 +10716,12 @@ pub struct Network {
     // Whether the last mob `shoot_mob` hurt set what dealt the hurt alight, as a sitting ender
     // dragon sets an arrow it takes none of, for the arrow's hit to do (CAL-167).
     shot_kindled: bool = false
+    // Whether plugins cancelled the last hit on a mob or a player, for the explosion that dealt it
+    // (CAL-2822).
+    hit_cancelled: bool = false
+    // Whether a player is using up what they hold, whose hand is set once that's done, so nothing's put
+    // there before (CAL-2822).
+    consuming: bool = false
     // The hoglins to tell of what hurt one of them, `broadcastAttackTarget`, once its level's
     // entities are back, `put_entities` (CAL-200).
     hoglin_alerts: List<HoglinAlert> = List<HoglinAlert>()
@@ -38320,7 +38326,7 @@ impl Network {
                     effect_players.push(d.host.player_changes[i].copy())
                 }
                 while d.host.player_changes.len() > base_players { _ = d.host.player_changes.pop() }
-                d.host.keep_inventory(base_inventory)
+                d.host.keep_inventory(base_inventory, event == EVENT_EFFECT_APPLY)
                 for i in base_menus..d.host.virtual_inventory_opens.len() {
                     effect_menus.push(d.host.virtual_inventory_opens[i].copy())
                 }
@@ -38821,7 +38827,7 @@ impl Network {
                     effect_players.push(driver.host.player_changes[i].copy())
                 }
                 while driver.host.player_changes.len() > base_players { _ = driver.host.player_changes.pop() }
-                driver.host.keep_inventory(base_inventory)
+                driver.host.keep_inventory(base_inventory, event == EVENT_EFFECT_APPLY)
                 for i in base_menus..driver.host.virtual_inventory_opens.len() {
                     effect_menus.push(driver.host.virtual_inventory_opens[i].copy())
                 }
@@ -38839,7 +38845,7 @@ impl Network {
 
     fn has_effect_writes(self) -> bool {
         if not self.deferred_effect_writes.players.is_empty() or not self.deferred_effect_writes.menus.is_empty() { return true }
-        return if let d = self.driver.value { not d.host.kept_inventory.is_empty() or not d.host.inventory_changes.is_empty() } else { false }
+        return if let d = self.driver.value { not d.host.kept_inventory.is_empty() or not d.host.dosed_inventory.is_empty() or not d.host.inventory_changes.is_empty() } else { false }
     }
 
     fn flush_effect_writes(mut self) {
@@ -38856,8 +38862,10 @@ impl Network {
             // Those kept are what was put last in a slot others were put in too.
             inventory = d.host.inventory_changes.copy()
             inventory.extend(d.host.kept_inventory.copy())
+            inventory.extend(d.host.dosed_inventory.copy())
             d.host.inventory_changes.clear()
             d.host.kept_inventory.clear()
+            d.host.dosed_inventory.clear()
             if self.applying_menus {
                 d.host.virtual_inventory_opens.extend(deferred_menus)
             } else {
@@ -38876,6 +38884,22 @@ impl Network {
         let lent = self.lend_player(con)
         self.flush_effect_writes()
         self.take_lent(mut con, lent)
+    }
+
+    // The stacks that wait to be put in the inventory of the player `con` put there now, before a hit
+    // goes on to wear, use up or drop what's in it (CAL-2822): given after, they'd undo that.
+    fn give_kept_stacks(mut self, con: mut Connection) {
+        let raw = plugin_player(con)
+        let given = if let d = mut self.driver.value { d.host.take_kept_inventory(raw) } else { return }
+        if given.is_empty() or con.player.removed { return }
+        var mask = 0u64
+        for change in given {
+            if change.slot >= PLAYER_SLOTS { continue }
+            con.player.inventory.set_slot(player_slot_id(change.slot), con.player.selected, change.stack.copy())
+            mask = mask | (1u64 << u64(change.slot))
+        }
+        // The rest is sent as their tick sends what changed in the menu they have open.
+        self.send_unlisted_slots(mut con, mask)
     }
 
     // `player_death` for `con`, about to drop `stacks` and `xp` as they die, in the region holding
@@ -39002,6 +39026,11 @@ impl Network {
 
     fn sync_inventory_changes(mut self, c: mut Connection, mask: u64) {
         self.broadcast_menu(mut c)
+        self.send_unlisted_slots(mut c, mask)
+    }
+
+    // Those of the slots `mask` that the menu the player has open doesn't list, sent on their own.
+    fn send_unlisted_slots(mut self, c: mut Connection, mask: u64) {
         // Container menus omit equipment. A lectern omits the whole inventory.
         let first = match c.player.container {
             none => PLAYER_SLOTS,
@@ -72929,13 +72958,14 @@ impl Network {
         }
         self.give_back_mob_random(d, mut mob, lent_random)
         mob.trade_pays = false
-        if mob.species == WARDEN {
+        if mob.species == WARDEN and not h.cancelled {
             // `Warden.hurtServer`'s end, of what caused it, as it is now (CAL-951).
             self.warden_hurt(all, d, mut mob, source, lf)
         }
         // Who hurt a tame one named now, for its owner's message (CAL-701).
         self.name_hurts(all, d, mut mob)
         self.shot_kindled = h.kindled
+        self.hit_cancelled = h.cancelled
         if let who = source.player {
             if let shooter = self.remote_player_shooter(all.list, who) {
                 if h.resisted > 0.0f32 or h.absorbed > 0.0f32 {
@@ -76104,7 +76134,10 @@ impl Network {
                     }
                 }
             } else {
+                self.hit_cancelled = false
                 all = self.blast_hurt(all, d, source, b.id, b.kind, damage_amount(e, b.dist_sqr, b.exposure))
+                // A hit plugins cancelled never came, so it doesn't push either (CAL-2822).
+                if self.hit_cancelled { return all }
             }
         }
         if all.list.vehicle_of(b.id) == none {
@@ -76315,12 +76348,16 @@ impl Network {
             // player who lit the TNT (CAL-699).
             let attacker = self.looted_in(all, d, source.cause)
             let dealt_by = if source.direct != source.cause { self.looted_in(all, d, source.direct) } else { none }
-            if kind == 8 {
-                let (back, _, _) = self.shoot_mob(all, d, id, source, amount, attacker, dealt_by, false, false, none)
-                return back
+            var target = id
+            var part: usize? = none
+            if kind != 8 {
+                let (dragon, at) = all.list.part_of(id) else return all
+                target = dragon
+                part = some(at)
             }
-            let (dragon, part) = all.list.part_of(id) else return all
-            let (back, _, _) = self.shoot_mob(all, d, dragon, source, amount, attacker, dealt_by, false, false, some(part))
+            let (back, hurt, _) = self.shoot_mob(all, d, target, source, amount, attacker, dealt_by, false, false, part)
+            // One of a hit it led to may have been cancelled, not its own.
+            if hurt { self.hit_cancelled = false }
             return back
         }
         if kind == 128 {
@@ -76345,8 +76382,15 @@ impl Network {
         if damages(e) and not b.spared {
             let blame = self.blast_blame(con, source)
             if let lf = self.living_facts.take() {
-                _ = self.hurt_player_by(mut con, lf, source, damage_amount(e, b.dist_sqr, b.exposure), blame)
+                self.hit_cancelled = false
+                let hurt = self.hurt_player_by(mut con, lf, source, damage_amount(e, b.dist_sqr, b.exposure), blame)
                 self.living_facts = some(lf)
+                // A hit plugins cancelled never came, so it doesn't push them either (CAL-2822).
+                if self.hit_cancelled and not hurt {
+                    self.put_conn(slot, con)
+                    self.grants_due_slots()
+                    return
+                }
             }
         }
         let pushed_ok = not b.flying and con.player.mode != GameType.Spectator and con.player.vehicle == none
@@ -117136,7 +117180,7 @@ impl Network {
                 self.post_shown(d, posted)
             }
         }
-        if mob.species == WARDEN {
+        if mob.species == WARDEN and not h.cancelled {
             // `Warden.hurtServer`'s end, of the player, as they are now (CAL-951).
             self.warden_hurt_by_player(con, d, mut mob, source, lf)
         }
@@ -118157,6 +118201,7 @@ impl Network {
     // death took from their hand in the attack, its enchantments' or the target's armor's effects
     // after it killing them, is worn where it went, `wear_taken` (D450).
     fn attack_after(mut self, con: mut Connection, d: usize, s: Struck, dealt: f32, at: (f64, f64, f64)) {
+        self.give_kept_stacks(mut con)
         if let n = s.per {
             let spinning = con.player.stab_hand == none and (i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0 and con.player.spin_item != none
             let (taken, drop) = if con.player.stab_hand == some(1) {
@@ -148624,44 +148669,33 @@ impl Network {
             return false
         }
         // `Player.hurtServer`: what's on their shoulders let off (CAL-201), made again with the
-        // living facts this hurt has lent (CAL-745).
-        self.shoulders_off_lent(mut con, lf)
-        var damage = amount
-        if source.scales(lf.damage) {
-            let difficulty = self.difficulty_in(d)
-            if difficulty == Difficulty.Peaceful {
-                damage = 0.0f32
-            }
-            if difficulty == Difficulty.Easy {
-                damage = (damage / 2.0f32 + 1.0f32).min(damage)
-            }
-            if difficulty == Difficulty.Hard {
-                damage = damage * 3.0f32 / 2.0f32
-            }
+        // living facts this hurt has lent (CAL-745); where plugins hear of the hit only once they
+        // have, as one they cancel never came (CAL-2822).
+        let asks = self.dry == none and self.plugins_listen(EVENT_ENTITY_DAMAGE)
+        if not asks {
+            self.shoulders_off_lent(mut con, lf)
         }
-        if damage == 0.0f32 and not source.zero_damage_knockback {
+        let dealt = self.player_hit(con, lf, source, amount) else {
+            if asks {
+                self.shoulders_off_lent(mut con, lf)
+            }
             return false
         }
-        // `LivingEntity.hurtServer`'s own `isInvulnerableTo`, the third of a hurt's, drawing as
-        // the others do where what they wear may make them immune (CAL-1386).
-        if self.spares(con, lf.damage, source) {
-            return false
-        }
-        // `LivingEntity.hurtServer`: none of fire while they have fire resistance (D514).
-        if lf.damage.is(kind, IS_FIRE) and con.player.effects.has(FIRE_RESISTANCE) {
-            return false
-        }
-        if damage < 0.0f32 {
-            damage = 0.0f32
-        }
-        let dealt = damage
+        var damage = dealt
         // Plugins' `entity_damage`, before anything of the hit is done: cancelled, it never came
         // (CAL-2822).
         var pushed: f64? = none
-        if self.dry == none and self.plugins_listen(EVENT_ENTITY_DAMAGE) {
-            let (left, push) = self.player_hurt_left(mut con, lf, source, damage, striker) else return false
+        if asks {
+            let (left, push) = self.player_hurt_left(mut con, lf, source, damage, striker) else {
+                self.hit_cancelled = true
+                return false
+            }
             damage = left
             pushed = push
+            self.shoulders_off_lent(mut con, lf)
+            if not self.consuming {
+                self.give_kept_stacks(mut con)
+            }
         }
         // Asleep, they're woken, `stopSleeping`, forcefully (D574).
         if con.player.sleeping != none {
@@ -148693,7 +148727,15 @@ impl Network {
         var whole = true
         // The hit as it came, where plugins changed it: its cooldown and the hits after are held
         // against that, as much of it blocked as of what they left (CAL-2822).
-        let came = if left == dealt { damage } else if left > 0.0f32 { damage * (dealt / left) } else { self.unblocked(con, lf, kind, dealt) }
+        let came = if left == dealt {
+            damage
+        } else if damage == left {
+            dealt
+        } else if left > 0.0f32 {
+            damage * (dealt / left)
+        } else {
+            self.unblocked(con, lf, kind, dealt)
+        }
         // Vanilla's cooldown rule, or plugins' `combat` `invulnerability` op's answer where a claim
         // on players asks it (CAL-2186).
         var cooled = cooldown_rule(came, con.player.last_hurt, con.player.damage_cooldown, lf.damage.is(kind, BYPASSES_COOLDOWN))
@@ -148762,6 +148804,9 @@ impl Network {
         // has a second, `playSecondaryHurtSound`, heard by all near, them too (D442).
         let thorny = kind == lf.damage.id("thorns")
         if not (con.player.entity_data.float(HEALTH) > 0.0f32) {
+            // What handlers put in their inventory is theirs before a totem in it is looked for and it's
+            // dropped (CAL-2822).
+            self.give_kept_stacks(mut con)
             // A totem saves them where it can, neither sound heard then (D518).
             if not self.player_totem(mut con, lf, kind) {
                 if whole {
@@ -148820,6 +148865,38 @@ impl Network {
         }
         self.send_level_events_with(d, mut con)
         return success
+    }
+
+    // How much of `amount` a hit by `source` on the player `con` deals before anything's done about it, by
+    // their difficulty, `Player.hurtServer`; none where it comes to nothing at all, or they don't take
+    // it.
+    fn player_hit(mut self, con: Connection, lf: LivingFacts, source: Damage, amount: f32) -> f32? {
+        var damage = amount
+        if source.scales(lf.damage) {
+            let difficulty = self.difficulty_in(con.player.dim)
+            if difficulty == Difficulty.Peaceful {
+                damage = 0.0f32
+            }
+            if difficulty == Difficulty.Easy {
+                damage = (damage / 2.0f32 + 1.0f32).min(damage)
+            }
+            if difficulty == Difficulty.Hard {
+                damage = damage * 3.0f32 / 2.0f32
+            }
+        }
+        if damage == 0.0f32 and not source.zero_damage_knockback {
+            return none
+        }
+        // `LivingEntity.hurtServer`'s own `isInvulnerableTo`, the third of a hurt's, drawing as
+        // the others do where what they wear may make them immune (CAL-1386).
+        if self.spares(con, lf.damage, source) {
+            return none
+        }
+        // `LivingEntity.hurtServer`: none of fire while they have fire resistance (D514).
+        if lf.damage.is(source.kind, IS_FIRE) and con.player.effects.has(FIRE_RESISTANCE) {
+            return none
+        }
+        return some(if damage < 0.0f32 { 0.0f32 } else { damage })
     }
 
     // `damage` of the type `kind` as it hits the player `con` past what they block with: five times
@@ -156583,6 +156660,7 @@ impl Network {
     // itself where a block item that's eaten is eaten on a block (CAL-495). What's left in their
     // hand.
     fn consume_held(mut self, con: mut Connection, lf: LivingFacts, stack: Tag, c: Consumable, after: bool) -> Tag? {
+        self.consuming = true
         self.emit_consume(mut con, c, 16)
         con.player.stats.award(String("minecraft:used"), stack_item(some(stack.copy())), 1)
         self.consume_item(mut con, stack.copy())
@@ -156600,6 +156678,7 @@ impl Network {
         }
         self.consume_player(mut con, lf, c.effects.copy(), watched)
         self.post_by_player(mut con, if c.drinks() { "minecraft:drink" } else { "minecraft:eat" })
+        self.consuming = false
         let infinite = con.player.abilities.instabuild
         let left = if infinite { some(stack.copy()) } else { shrunk(stack.copy(), 1) }
         if not after {
