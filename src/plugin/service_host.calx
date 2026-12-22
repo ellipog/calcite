@@ -627,6 +627,9 @@ pub struct ServiceHost {
     attached: Set<Owner> = Set<Owner>()
     fresh: List<Owner> = []
     unseen: List<(Owner, i64)> = []
+    // The entities that got their first saved records of a plugin since they were last looked for,
+    // which take them along if they never come, as one a call spawned that its world refused.
+    born: List<(String, Uuid)> = []
     // A world went, and its entities may have gone with it untold.
     recheck: bool = false
     chunks: List<(String, i32, i32)> = []
@@ -910,7 +913,7 @@ impl ServiceHost {
         self.plugins.insert(id.copy(), Plugin { folder: folder.copy(), config: config, granted: granted })
         let data = file_input(self.files, Owner.Global.file(id), mut tape)
         let loaded = self.store.load(data, id, Owner.Global)
-        if not self.files.replay { self.store.find_entities(self.files, id) }
+        if not self.files.replay { self.store.find_entities(self.files) }
         return problem ?? loaded
     }
 
@@ -1222,6 +1225,8 @@ impl ServiceHost {
                 }
             }
             self.recheck = not self.attached.is_empty()
+            // One spawned there just before may be in what the world saved.
+            self.born.clear()
         }
         self.left_all(gone)
         if let Owner.Player(who) = owner { self.virtuals.left(who) }
@@ -1265,7 +1270,8 @@ impl ServiceHost {
     /// Lets go of the entities and chunks that went since the last barrier, those `gone` has that
     /// `finder` doesn't find (CAL-2714). An entity that went for good takes its saved records with
     /// it. One that only unloaded keeps those, as a chunk does, and loses the rest, and one that
-    /// changed dimension keeps everything, as it's here again with the same UUID.
+    /// changed dimension keeps everything, as it's here again with the same UUID. One that never
+    /// came, as its world refused it, takes what was saved on it since along (CAL-2746).
     pub fn settle_owners(mut self, finder: dyn Finder, gone: Departures) {
         if self.attached.is_empty() and (gone.destroyed.is_empty() or not self.store.has_entities()) { return }
         var leaving = Set<Owner>()
@@ -1296,14 +1302,24 @@ impl ServiceHost {
             if not here(finder, owner) { self.unseen.push((owner.copy(), self.elapsed + ATTACH_WAIT)) }
         }
         self.fresh.clear()
+        var never = Set<Owner>()
         if not self.unseen.is_empty() {
             var waiting = List<(Owner, i64)>()
             for (owner, until) in self.unseen {
                 if leaving.contains(owner) or here(finder, owner) { continue }
-                if self.elapsed < until { waiting.push((owner.copy(), until)) } else { leaving.insert(owner.copy()) }
+                if self.elapsed < until { waiting.push((owner.copy(), until)) } else { never.insert(owner.copy()) }
             }
             self.unseen = waiting
         }
+        if not self.born.is_empty() {
+            var waiting = List<(String, Uuid)>()
+            for (plugin, id) in self.born {
+                let owner = Owner.Entity(id)
+                if never.contains(owner) { self.store.erase(plugin, id) } else if self.awaited(owner) { waiting.push((plugin.copy(), id)) }
+            }
+            self.born = waiting
+        }
+        for owner in never { leaving.insert(owner.copy()) }
         if not leaving.is_empty() { self.left_all(leaving) }
     }
 
@@ -1870,6 +1886,9 @@ impl ServiceHost {
         if lifetime == LIFETIME_SAVED and not self.reach_saved(plugin, o) { return STATUS_IO_ERROR }
         self.attach(o)
         if lifetime == LIFETIME_SAVED and self.region_of(ctx) == none and self.store.load(self.files, plugin, o) != none { return STATUS_IO_ERROR }
+        if let Owner.Entity(id) = o {
+            if lifetime == LIFETIME_SAVED and not self.store.has_records(plugin, o) { self.born.push((plugin.copy(), id)) }
+        }
         let ci = usize(ctx.slot())
         var writes: Pending? = none
         if let c = mut self.calls[ci] {
