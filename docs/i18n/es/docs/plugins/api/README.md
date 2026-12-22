@@ -57,6 +57,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | [Protocolo y conexiones](net.md) | Paquetes sin procesar, saludo inicial, canales de cargas personalizadas, tareas de configuración, reasignación de registros y decisiones de inicio de sesión. Las funciones de paquetes sin procesar se fijan a una versión de protocolo. |
 | [RPC de administración](rpc.md) | Métodos que un plugin añade a la API JSON-RPC del servidor de administración para que sus clientes los llamen. |
 | [Paquetes de recursos](resource_pack.md) | Paquetes que un plugin publica con el servidor en marcha y la dirección desde la que un jugador descarga cada uno. |
+| [Carpeta de datos](data_folder.md) | Una carpeta de `plugins/` que se lee y se escribe al momento. Las rutas son relativas a ella, con `/` entre los nombres. Una llamada fallida devuelve `not_found` si no existe el archivo o una carpeta del camino, `denied` si la ruta sale de la carpeta o el sistema la rechaza, `budget_exceeded` al superar los límites de llamadas y bytes, e `io_error` en cualquier otro caso. Después, `last_error` explica el motivo. El tiempo de estas llamadas no cuenta para los presupuestos del plugin. |
 | [Eventos](events.md) | Todos los eventos, sus ámbitos y sus campos. |
 | [Proveedores](providers.md) | Todos los sistemas de juego reemplazables y sus operaciones. |
 | [Tipos](types.md) | Enumeraciones y disposiciones de registros en bloque. |
@@ -143,6 +144,7 @@ Un identificador es un `u64`: el índice del slot en los bits 0 a 31, su generac
 | `plugin_events` | 10 | 1.0 | Eventos que un plugin define y dispara y a los que se suscriben otros. Están disponibles para plugins nativos y WebAssembly, no para los de otros entornos de ejecución. |
 | `management_rpc` | 11 | 1.0 | Métodos que un plugin añade a la API JSON-RPC del servidor de administración. |
 | `resource_packs` | 12 | 1.8 | Paquetes de recursos que un plugin publica con el servidor en marcha y que los jugadores descargan desde el propio puerto del servidor o desde la dirección del operador. |
+| `data_folder` | 13 | 1.16 | Una carpeta de `plugins/` que un plugin lee y escribe al momento, como la que tenía cuando era un plugin de Java. |
 
 ## Capacidades {#capabilities}
 
@@ -179,6 +181,7 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, s
 | `mining_observer` | 26 | no | Lee observaciones limitadas de extracciones y bloques mostrados cerca del jugador. En modo estricto, incluso los plugins de confianza necesitan permiso explícito. |
 | `visibility_control` | 27 | no | Controla temporalmente una visibilidad más estricta para un jugador de la región. En modo estricto, incluso los plugins de confianza necesitan permiso explícito. |
 | `whole_world` | 28 | no | Alcanza a todos los jugadores, bloques y entidades del servidor desde cualquier llamada. Los eventos, comandos, tareas, mensajes y resultados asíncronos del plugin se ejecutan en el ámbito `server`, en un solo hilo mientras no se procesa ninguna región. |
+| `data_folder` | 29 | no | Lee y escribe la carpeta que `data_folder` indica en `plugin.toml`, `plugins/<data_folder>/`, con llamadas que responden al momento. Con `require-trusted-plugins=true` hace falta el permiso del operador o que el plugin sea de confianza. |
 
 ### Importaciones por capacidad {#imports-by-capability}
 
@@ -212,6 +215,7 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | `udp_listen` | `async_udp_listen` |
 | `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
+| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
 
 ## Exportaciones {#exports}
 

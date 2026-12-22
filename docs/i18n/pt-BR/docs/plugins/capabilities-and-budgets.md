@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Por padrão (`require-trusted-plugins=false`), qualquer capacidade conhecida listada em `plugin.toml` é concedida, a menos que esteja em `deny` em `plugins/capabilities.toml`. Quando um plugin recebe automaticamente capacidades elevadas (fora das 9 básicas e sem concessão explícita), o Calcite registra essas capacidades na inicialização.
 
-Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 29 capacidades são concedidas só por pedir e as outras 20 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
+Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 30 capacidades são concedidas só por pedir e as outras 21 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
 
 ```toml
 [plugins.notes]
@@ -61,7 +61,7 @@ Em um tradutor de protocolos, `frame-budget-ms` limita cada quadro de entrada ou
 
 ### O que um orçamento mede {#what-a-budget-measures}
 
-Um orçamento conta o tempo de CPU que a thread do plugin gasta na chamada, incluindo as funções do host que ela chama. O tempo que a thread passa esperando para rodar, como quando a máquina está sobrecarregada ou usando swap, não conta. Uma chamada que leva mais que o quádruplo do orçamento em tempo real, e pelo menos 50 ms, estoura o orçamento seja qual for o tempo de CPU, então uma que dorme ou espera um lock ou E/S também não consegue segurar o tick. Um quadro de um tradutor tem pelo menos 1 segundo de tempo real, porque cada um que estoura o orçamento desconecta um jogador.
+Um orçamento conta o tempo de CPU que a thread do plugin gasta na chamada, incluindo as funções do host que ela chama. O tempo que a thread passa esperando para rodar, como quando a máquina está sobrecarregada ou usando swap, não conta. Uma chamada que leva mais que o quádruplo do orçamento em tempo real, e pelo menos 50 ms, estoura o orçamento seja qual for o tempo de CPU, então uma que dorme ou espera um lock ou E/S também não consegue segurar o tick. Um quadro de um tradutor tem pelo menos 1 segundo de tempo real, porque cada um que estoura o orçamento desconecta um jogador. O tempo gasto nas chamadas da [pasta de dados](data-and-config.md#the-data-folder) não conta para nenhum dos dois limites.
 
 ### Como uma chamada é interrompida {#how-a-call-is-stopped}
 

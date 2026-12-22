@@ -127,6 +127,7 @@ export const STORE_SV: StoreDict = {
 		mining_observer: 'Läser vad spelare bryter och vad anti-xray visar dem i närheten',
 		visibility_control: 'Gör anti-xray strängare för en spelare under en stund',
 		whole_world: 'Når alla spelare, block och entiteter från alla anrop',
+		data_folder: 'Läser och skriver en mapp i plugins, till exempel den gamla Java-mappen',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

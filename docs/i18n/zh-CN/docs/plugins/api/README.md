@@ -57,6 +57,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | [协议和连接](net.md) | 原始数据包、握手、自定义负载通道、配置任务、注册表重映射和登录判定。原始数据包函数与特定协议版本绑定。 |
 | [管理 RPC](rpc.md) | 插件为管理服务器的 JSON-RPC API 添加的方法，供管理客户端调用。 |
 | [资源包](resource_pack.md) | 插件在服务器运行时发布的资源包，以及玩家下载每个资源包的地址。 |
+| [数据文件夹](data_folder.md) | `plugins/` 中可即时读写的一个文件夹。路径相对于该文件夹，名称之间用 `/` 分隔。调用失败时，文件或途经的文件夹不存在返回 `not_found`；路径在文件夹之外或被系统拒绝返回 `denied`；超出调用次数或字节数上限返回 `budget_exceeded`；其他情况返回 `io_error`。随后可用 `last_error` 获取文字说明。这些调用花费的时间不计入插件的预算。 |
 | [事件](events.md) | 所有事件及其作用域和字段。 |
 | [提供器](providers.md) | 所有可替换的游戏系统及其操作。 |
 | [类型](types.md) | 枚举及批量记录的布局。 |
@@ -143,6 +144,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `plugin_events` | 10 | 1.0 | 由一个插件定义和触发、供其他插件订阅的事件。支持原生和 WebAssembly 插件；其他运行时的插件不支持。 |
 | `management_rpc` | 11 | 1.0 | 插件添加到管理服务器 JSON-RPC API 的方法。 |
 | `resource_packs` | 12 | 1.8 | 插件在服务器运行时发布的资源包，玩家从服务器自己的端口或运营者设置的地址下载。 |
+| `data_folder` | 13 | 1.16 | `plugins/` 中的一个文件夹，插件可即时读写，例如它作为 Java 插件时使用的文件夹。 |
 
 ## 能力 {#capabilities}
 
@@ -179,6 +181,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `mining_observer` | 26 | 否 | 读取有限的挖掘记录和附近方块的显示记录。严格模式下，受信任的插件也需要显式授权。 |
 | `visibility_control` | 27 | 否 | 临时加强区域内一名玩家的可见性限制。严格模式下，受信任的插件也需要显式授权。 |
 | `whole_world` | 28 | 否 | 从任何调用中访问服务器上的所有玩家、方块和实体。插件的事件、命令、任务、消息和异步结果在 `server` 作用域中运行，于没有区域执行刻处理时在单个线程上执行。 |
+| `data_folder` | 29 | 否 | 通过即时返回结果的调用，读写 `plugin.toml` 中 `data_folder` 指定的文件夹 `plugins/<data_folder>/`。启用 `require-trusted-plugins=true` 时，需要服主授权，或插件受信任。 |
 
 ### 按能力划分的导入 {#imports-by-capability}
 
@@ -212,6 +215,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `udp_listen` | `async_udp_listen` |
 | `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
+| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
 
 ## 导出 {#exports}
 

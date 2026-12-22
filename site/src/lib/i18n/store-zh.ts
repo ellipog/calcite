@@ -127,6 +127,7 @@ export const STORE_ZH: StoreDict = {
 		mining_observer: '读取玩家挖掘的内容，以及反矿透在附近向其显示的内容',
 		visibility_control: '在一段时间内对某个玩家启用更严格的反矿透',
 		whole_world: '从任何调用中访问所有玩家、方块和实体',
+		data_folder: '读写 plugins 中的一个文件夹，例如它原来的 Java 插件文件夹',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

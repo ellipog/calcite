@@ -1,0 +1,821 @@
+/// Checks plugins' data folders (CAL-2839), `plugin.data_folder`: the one folder in `plugins/` a
+/// plugin names, read and written by calls that answer at once. The names a manifest may give and
+/// the paths a call may, against a plugin that tries to get out; what each call does and how it
+/// fails; the limits; changes held while a version hasn't taken over; and the loader's refusal of a
+/// folder that's another plugin's. Then a plugin built as WebAssembly and as a native library picks
+/// up a folder from Paper, writes and reads back in one call and in `on_load`, finds it all after a
+/// restart, isn't faulted by a slow disk, and is replayed from a recording with the disk untouched.
+module test.plugin_data_folder
+
+import plugin.abi_v1.{CAP_DATA_FOLDER, DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, LOG_LEVEL_INFO, SCOPE_GLOBAL, SCOPE_NET, SCOPE_REGION, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED}
+import plugin.bundle.{native_ext, target}
+import plugin.data_folder.{Answer, Ask, DataFolders, LOAD_CALLS, MAX_FILE, MAX_HELD, TICK_BYTES, TICK_CALLS}
+import plugin.datapacks.{find_packs}
+import plugin.isolation.{Budget, tick_cutoff_ns}
+import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
+import plugin.manifest.{Manifest, data_folder_problem}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate, pin_for, this_target}
+import server.i18n.{Locale}
+import server.link.{Link, PlayerFileTape}
+import std.env.{os, variable}
+import std.fs.{Kind, copy_dir_all, exists, list, make_dir_all, make_link, metadata, read, read_text, remove_dir_all, remove_file, set_mode, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe, which}
+import std.thread.{sleep}
+import std.time.{Instant}
+import std.zip.{Writer}
+import test.support.crash_child.{with_crash_dir}
+
+fn check(good: bool, what: String) {
+    if not good { panic(what) }
+}
+
+fn text(s: str) -> List<u8> { return s.to_bytes() }
+
+fn filled(n: usize, byte: u8) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(n)
+    for _ in 0..n { out.push(byte) }
+    return out
+}
+
+// `ask`'s answer is `status`, and where it fails, its words have `words` in them.
+fn gives(folders: mut DataFolders, ask: Ask, status: i32, words: str = "") -> Answer {
+    let got = folders.run("sethome", ask)
+    check(got.status == status and got.why.contains(words), "{ask}: got {got.status} `{got.why}`, not {status} `{words}`")
+    if status < 0 { check(got.why.starts_with("plugins/SetHome") and got.data.is_empty(), "{ask}'s words: `{got.why}`") }
+    return got
+}
+
+// Each thing a plugin can ask of `path`, moving something onto it too.
+fn every(path: String) -> List<Ask> {
+    return [
+        Ask.Read(path.copy()), Ask.Write(path.copy(), text("x")), Ask.Append(path.copy(), text("x")), Ask.Stat(path.copy()), Ask.List(path.copy()), Ask.Make(path.copy()),
+        Ask.Remove(path.copy()), Ask.Rename(path.copy(), "new"), Ask.Rename("mine", path.copy()),
+    ]
+}
+
+fn names(folders: mut DataFolders, path: own String) -> String {
+    return String.from_utf8(gives(mut folders, Ask.List(path), STATUS_OK).data)!.replace("\u{0}", ",")
+}
+
+fn holds(folders: mut DataFolders, path: String, what: str) {
+    let got = gives(mut folders, Ask.Read(path.copy()), STATUS_OK)
+    check(got.data == what.to_bytes(), "{path} holds `{String.from_utf8(got.data) ?? "?"}`, not `{what}`")
+}
+
+fn folders_in(plugins: String) -> DataFolders {
+    var f = DataFolders.new(plugins, false)
+    f.open("sethome", "SetHome")
+    return f
+}
+
+// --- names ------------------------------------------------------------------------------------------
+
+fn manifest_names() {
+    for good in ["SetHome", "Essentials_X", "World-Guard", "My.Plugin", "a", "9Lives"] {
+        check(data_folder_problem(good) == none, "`{good}` is a folder's name")
+    }
+    let bad: List<String> = [
+        "", ".", "..", "../x", "a/b", "a\\b", "/etc", "C:", "C:x", "a\u{0}b", "a b", " a", "a ", ".hidden", ".paper-remapped", "a.", "é", "Ａ", "SetHome\u{200c}",
+        "sdk", "SDK", "con", "NUL", "nul.txt", "COM1", "lpt9.x", "capabilities.toml", "OVERRIDES.TOML", "x.calcite", "x.wasm", "x.so", "x.DLL", "x.dylib",
+        "a".repeat(65),
+    ]
+    for name in bad { check(data_folder_problem(name) != none, "`{name}` can't be a folder's name") }
+
+    let head = "id = \"sethome\"\nversion = \"1.0.0\"\napi_version = \"1.16\"\n"
+    let ok(m) = Manifest.parse("{head}capabilities = [\"data_folder\"]\ndata_folder = \"SetHome\"\n") else panic("the manifest a converted plugin has")
+    check(m.data_folder == some(String("SetHome")) and m.writes_own_folder(), "the folder it names")
+    for (rest, words) in [
+        ("capabilities = [\"data_folder\"]\n", "go together"),
+        ("data_folder = \"SetHome\"\n", "go together"),
+        ("capabilities = [\"data_folder\"]\ndata_folder = \"../world\"\n", "can't be a data folder"),
+        ("capabilities = [\"data_folder\"]\ndata_folder = 3\n", "is text"),
+        ("capabilities = [\"data_folder\"]\ndata_folder = [\"a\", \"b\"]\n", "is text"),
+    ] {
+        match Manifest.parse("{head}{rest}") {
+            ok(_) => panic("the manifest took {rest}"),
+            err(e) => check(e.contains(words), "{rest}: {e}"),
+        }
+    }
+}
+
+// --- the calls --------------------------------------------------------------------------------------
+
+fn calls(dir: String) {
+    let plugins = join(dir, "calls")
+    make_dir_all(plugins)!
+    var f = folders_in(plugins)
+    let root = join(plugins, "SetHome")
+
+    // Nothing's there yet, as before a plugin's `getDataFolder().mkdirs()`.
+    _ = gives(mut f, Ask.Stat(""), STATUS_NOT_FOUND, "not found")
+    _ = gives(mut f, Ask.List(""), STATUS_NOT_FOUND)
+    _ = gives(mut f, Ask.Read("homes.yml"), STATUS_NOT_FOUND, "plugins/SetHome/homes.yml: not found")
+    _ = gives(mut f, Ask.Write("homes.yml", text("x")), STATUS_NOT_FOUND)
+    _ = gives(mut f, Ask.Append("homes.yml", text("x")), STATUS_NOT_FOUND)
+    check(not exists(root), "a failed write made the folder")
+    _ = gives(mut f, Ask.Make(""), 1)
+    _ = gives(mut f, Ask.Make(""), 0)
+
+    _ = gives(mut f, Ask.Write("homes.yml", text("a: 1\n")), STATUS_OK)
+    holds(mut f, "homes.yml", "a: 1\n")
+    _ = gives(mut f, Ask.Append("homes.yml", text("b: 2\n")), STATUS_OK)
+    holds(mut f, "homes.yml", "a: 1\nb: 2\n")
+    _ = gives(mut f, Ask.Append("log.txt", text("one")), STATUS_OK)
+    let stat = gives(mut f, Ask.Stat("homes.yml"), STATUS_OK).stat!
+    let real = metadata(join(root, "homes.yml"))!
+    check(stat.kind == DATA_FOLDER_KIND_FILE and stat.size == 10 and stat.modified == real.modified.unix_ms, "homes.yml's stat: {stat}")
+    check(gives(mut f, Ask.Stat(""), STATUS_OK).stat!.kind == DATA_FOLDER_KIND_FOLDER, "the folder's own kind")
+
+    _ = gives(mut f, Ask.Make("data/players"), 1)
+    _ = gives(mut f, Ask.Write("data/players/a.yml", text("home")), STATUS_OK)
+    _ = gives(mut f, Ask.Write("data/none/a.yml", text("home")), STATUS_NOT_FOUND)
+    check(names(mut f, "") == "data,homes.yml,log.txt" and names(mut f, "data/players") == "a.yml", "the names in the folder")
+    _ = gives(mut f, Ask.Read("data"), STATUS_IO_ERROR, "is a directory")
+    _ = gives(mut f, Ask.Write("data", text("x")), STATUS_IO_ERROR, "is a directory")
+    _ = gives(mut f, Ask.List("homes.yml"), STATUS_IO_ERROR, "not a directory")
+    _ = gives(mut f, Ask.Make("homes.yml/x"), STATUS_IO_ERROR, "a file is in the way")
+    _ = gives(mut f, Ask.Write("homes.yml/x", text("x")), STATUS_IO_ERROR, "a file is in the way")
+    _ = gives(mut f, Ask.Stat("homes.yml/x"), STATUS_NOT_FOUND)
+
+    _ = gives(mut f, Ask.Rename("homes.yml", "homes.yml.old"), STATUS_OK)
+    _ = gives(mut f, Ask.Read("homes.yml"), STATUS_NOT_FOUND)
+    _ = gives(mut f, Ask.Rename("log.txt", "homes.yml.old"), STATUS_OK)
+    holds(mut f, "homes.yml.old", "one")
+    _ = gives(mut f, Ask.Rename("gone", "x"), STATUS_NOT_FOUND)
+    _ = gives(mut f, Ask.Rename("homes.yml.old", "nowhere/x"), STATUS_NOT_FOUND)
+    _ = gives(mut f, Ask.Rename("homes.yml.old", "data"), STATUS_IO_ERROR, "already exists")
+    _ = gives(mut f, Ask.Rename("data", "data/players/data"), STATUS_IO_ERROR, "inside itself")
+    _ = gives(mut f, Ask.Rename("data", "saved"), STATUS_OK)
+    holds(mut f, "saved/players/a.yml", "home")
+
+    _ = gives(mut f, Ask.Remove("saved"), STATUS_IO_ERROR, "directory not empty")
+    _ = gives(mut f, Ask.Remove("saved/players/a.yml"), STATUS_OK)
+    // What a stop left in the middle of a write is no plugin's, and stops nothing.
+    write_text(join(root, "saved/players/.calcite-tmp"), "half")!
+    check(names(mut f, "saved/players") == "", "a leftover is shown")
+    _ = gives(mut f, Ask.Read("saved/players/.calcite-tmp"), STATUS_DENIED)
+    _ = gives(mut f, Ask.Remove("saved/players"), STATUS_OK)
+    _ = gives(mut f, Ask.Remove("saved"), STATUS_OK)
+    _ = gives(mut f, Ask.Remove("saved"), STATUS_NOT_FOUND)
+    write_text(join(root, ".calcite-tmp"), "half")!
+    _ = gives(mut f, Ask.Write("homes.yml", text("whole")), STATUS_OK)
+    check(list(root)! == [String("homes.yml"), String("homes.yml.old")], "the folder after a write over a leftover: {list(root)!}")
+
+    // A file keeps its mode, and one the operator made read-only stays as it is.
+    if os() != "windows" {
+        set_mode(join(root, "homes.yml"), 0o640)!
+        _ = gives(mut f, Ask.Write("homes.yml", text("again")), STATUS_OK)
+        check(metadata(join(root, "homes.yml"))!.mode & 0o777 == 0o640, "a write changed the file's mode")
+        check(metadata(join(root, "homes.yml.old"))!.mode & 0o600 == 0o600, "a new file's mode")
+    }
+    set_mode(join(root, "homes.yml"), 0o444)!
+    _ = gives(mut f, Ask.Write("homes.yml", text("no")), STATUS_DENIED, "read-only")
+    _ = gives(mut f, Ask.Append("homes.yml", text("no")), STATUS_DENIED, "read-only")
+    _ = gives(mut f, Ask.Rename("homes.yml.old", "homes.yml"), STATUS_DENIED, "read-only")
+    set_mode(join(root, "homes.yml"), 0o644)!
+
+    // A plugin with no folder has none, and names in any script are fine.
+    check(f.run("other", Ask.Read("homes.yml")).status == STATUS_UNSUPPORTED, "a plugin with no data folder read one")
+    _ = gives(mut f, Ask.Write("héjem 家.yml", text("ok")), STATUS_OK)
+    holds(mut f, "héjem 家.yml", "ok")
+}
+
+// --- getting out ------------------------------------------------------------------------------------
+
+fn escapes(dir: String) {
+    let plugins = join(dir, "escapes")
+    let root = join(plugins, "SetHome")
+    make_dir_all(join(root, "in"))!
+    make_dir_all(join(plugins, "other/files"))!
+    write_text(join(plugins, "other/files/secret"), "theirs")!
+    write_text(join(plugins, "capabilities.toml"), "")!
+    write_text(join(dir, "server.properties"), "rcon.password=x")!
+    write_text(join(root, "mine"), "mine")!
+    var f = folders_in(plugins)
+    let outside: List<String> = [
+        "../other/files/secret", "..", "../SetHome/mine", "in/../../other/files/secret", "./mine", "in/./x", "in/..", "/etc/passwd", "//etc/passwd",
+        join(plugins, "other/files/secret"), "C:\\Windows\\win.ini", "C:mine", "c:/x", "\\\\server\\share", "..\\other", "in\\x", "mine\u{0}.txt", "\u{0}",
+        "mine:stream", "mine\n[Server thread/INFO]: fake", "in/\u{1b}[2J", "a\u{7f}", "in//x", "in/", "/", ".", "mine.", "mine ", "in/... ", "nul", "in/CON.yml", "com1", "x".repeat(513),
+        // Each would make this folder a plugin the next start builds and runs, or on some disk is that name.
+        "plugin.toml", "PLUGIN.toml", "Plugin.Toml", "plugin\u{200c}.toml", "\u{feff}plugin.toml", ".calcite-tmp", "in/.CALCITE-tmp",
+    ]
+    for path in outside {
+        for ask in every(path) { _ = gives(mut f, ask, STATUS_DENIED) }
+    }
+    // The data folder itself can be looked at, and neither moved, removed nor written.
+    for ask in [Ask.Read(""), Ask.Write("", text("x")), Ask.Append("", text("x")), Ask.Remove(""), Ask.Rename("", "x"), Ask.Rename("mine", "")] { _ = gives(mut f, ask, STATUS_DENIED) }
+    // Further down, it's a file like any other.
+    _ = gives(mut f, Ask.Write("in/plugin.toml", text("x")), STATUS_OK)
+    _ = gives(mut f, Ask.Remove("in/plugin.toml"), STATUS_OK)
+    check(read_text(join(plugins, "other/files/secret"))! == some(String("theirs")) and list(root)! == [String("in"), String("mine")], "an escape changed something: {list(root)!}")
+    check(list(plugins)! == [String("SetHome"), String("capabilities.toml"), String("other")], "an escape left something in plugins: {list(plugins)!}")
+
+    // Links, to a folder, to a file, to nothing and to the folder itself, wherever they are.
+    if let err(e) = make_link(join(plugins, "other"), join(root, "out")) {
+        println("no links here ({e}), skipping them")
+        return
+    }
+    make_link(join(plugins, "other/files/secret"), join(root, "in/file"))!
+    make_link(join(plugins, "made"), join(root, "nothing"))!
+    let linked: List<String> = ["out", "out/files", "out/files/secret", "out/new", "in/file", "nothing", "nothing/x"]
+    for path in linked {
+        for ask in every(path) { _ = gives(mut f, ask, STATUS_DENIED, "a link") }
+    }
+    // One where a write goes first is replaced, never written through.
+    make_link(join(plugins, "other/files/secret"), join(root, ".calcite-tmp"))!
+    _ = gives(mut f, Ask.Write("mine", text("still mine")), STATUS_OK)
+    check(read_text(join(plugins, "other/files/secret"))! == some(String("theirs")) and not exists(join(plugins, "made")), "a link was followed")
+    // And the folder itself being one.
+    make_link(join(plugins, "other"), join(plugins, "Linked"))!
+    f.open("sethome", "Linked")
+    for ask in [Ask.Stat(""), Ask.List(""), Ask.Make(""), Ask.Read("files/secret"), Ask.Write("files/secret", text("x"))] {
+        let got = f.run("sethome", ask)
+        check(got.status == STATUS_DENIED and got.why.contains("a link"), "a linked data folder: {got.status} {got.why}")
+    }
+}
+
+// --- limits -----------------------------------------------------------------------------------------
+
+fn limits(dir: String) {
+    let plugins = join(dir, "limits")
+    make_dir_all(join(plugins, "SetHome"))!
+    var f = folders_in(plugins)
+    let most = filled(MAX_FILE, 7)
+    let over = filled(MAX_FILE + 1, 7)
+    _ = gives(mut f, Ask.Write("big", over.copy()), STATUS_IO_ERROR, "16 MiB")
+    _ = gives(mut f, Ask.Append("big", over.copy()), STATUS_IO_ERROR, "16 MiB")
+    write(join(plugins, "SetHome/over"), over)!
+    f.begin_tick()
+    _ = gives(mut f, Ask.Read("over"), STATUS_IO_ERROR, "16 MiB")
+    // A tick's bytes, read and written alike, to the last one.
+    for _ in 0..usize.wrap(TICK_BYTES / u64(MAX_FILE)) - 1 { _ = gives(mut f, Ask.Write("big", most.copy()), STATUS_OK) }
+    check(gives(mut f, Ask.Read("big"), STATUS_OK).data == most, "16 MiB read back")
+    _ = gives(mut f, Ask.Write("small", text("x")), STATUS_BUDGET_EXCEEDED, "used up")
+    _ = gives(mut f, Ask.Read("big"), STATUS_BUDGET_EXCEEDED, "used up")
+    // One plugin's use isn't another's, and the next tick starts again.
+    f.open("other", "Other")
+    check(f.run("other", Ask.Make("")).status == 1, "another plugin's calls")
+    f.begin_tick()
+    _ = gives(mut f, Ask.Write("small", text("x")), STATUS_OK)
+    f.begin_tick()
+    for _ in 0..TICK_CALLS { check(f.run("sethome", Ask.Stat("small")).status == STATUS_OK, "a tick's calls") }
+    _ = gives(mut f, Ask.Stat("small"), STATUS_BUDGET_EXCEEDED, "used up")
+    // A load has room for more.
+    f.begin_load("sethome")
+    check(LOAD_CALLS > TICK_CALLS, "a load's calls")
+    for _ in 0..TICK_CALLS + 1 { check(f.run("sethome", Ask.Stat("small")).status == STATUS_OK, "a load's calls") }
+    for _ in 0..usize.wrap(TICK_BYTES / u64(MAX_FILE)) + 1 { _ = gives(mut f, Ask.Read("big"), STATUS_OK) }
+}
+
+// --- holding ----------------------------------------------------------------------------------------
+
+// What's on the disk under `root`, each file with what it holds.
+fn tree(root: String, at: String = "") -> String {
+    var out = List<String>()
+    for name in list(join(root, at))! {
+        let path = if at.is_empty() { name.copy() } else { "{at}/{name}" }
+        if metadata(join(root, path))!.kind == Kind.Dir { out.push("{path}/ {tree(root, path)}".trim()) } else { out.push("{path}={read_text(join(root, path))! ?? "?"}") }
+    }
+    return out.join(" ")
+}
+
+fn holding(dir: String) {
+    let plugins = join(dir, "holding")
+    let root = join(plugins, "SetHome")
+    make_dir_all(join(root, "old/deep"))!
+    write_text(join(root, "config.yml"), "v1")!
+    write_text(join(root, "gone.yml"), "x")!
+    write_text(join(root, "old/a"), "A")!
+    write_text(join(root, "old/deep/b"), "B")!
+    write_text(join(root, "swap"), "file")!
+    let before = tree(root)
+    for keeps in [false, true] {
+        var f = folders_in(plugins)
+        f.hold()
+        holds(mut f, "config.yml", "v1")
+        _ = gives(mut f, Ask.Write("config.yml", text("v2")), STATUS_OK)
+        _ = gives(mut f, Ask.Append("config.yml", text("+")), STATUS_OK)
+        holds(mut f, "config.yml", "v2+")
+        check(gives(mut f, Ask.Stat("config.yml"), STATUS_OK).stat!.size == 3, "a held file's size")
+        _ = gives(mut f, Ask.Append("new.log", text("n")), STATUS_OK)
+        _ = gives(mut f, Ask.Remove("gone.yml"), STATUS_OK)
+        _ = gives(mut f, Ask.Read("gone.yml"), STATUS_NOT_FOUND)
+        _ = gives(mut f, Ask.Make("made/in"), 1)
+        _ = gives(mut f, Ask.Write("made/in/c", text("C")), STATUS_OK)
+        _ = gives(mut f, Ask.Write("none/c", text("C")), STATUS_NOT_FOUND)
+        _ = gives(mut f, Ask.Remove("old"), STATUS_IO_ERROR, "not empty")
+        _ = gives(mut f, Ask.Rename("old", "moved"), STATUS_OK)
+        _ = gives(mut f, Ask.Read("old/deep/b"), STATUS_NOT_FOUND)
+        holds(mut f, "moved/deep/b", "B")
+        // A file where a folder was, and a folder where a file was.
+        _ = gives(mut f, Ask.Write("old", text("now a file")), STATUS_OK)
+        _ = gives(mut f, Ask.Remove("swap"), STATUS_OK)
+        _ = gives(mut f, Ask.Make("swap"), 1)
+        check(names(mut f, "swap") == "", "a folder held where a file is")
+        _ = gives(mut f, Ask.Write("swap/in", text("I")), STATUS_OK)
+        check(names(mut f, "") == "config.yml,made,moved,new.log,old,swap" and names(mut f, "moved") == "a,deep", "the names held: {names(mut f, "")}")
+        _ = gives(mut f, Ask.Read("../x"), STATUS_DENIED)
+        check(tree(root) == before, "a held change reached the disk: {tree(root)}")
+        if keeps {
+            let lost = f.release()
+            check(lost.is_empty(), "changes were lost: {lost}")
+        } else {
+            f.forget()
+            check(tree(root) == before, "a dropped change reached the disk: {tree(root)}")
+            holds(mut f, "config.yml", "v1")
+        }
+    }
+    let want = "config.yml=v2+ made/ made/in/ made/in/c=C moved/ moved/a=A moved/deep/ moved/deep/b=B new.log=n old=now a file swap/ swap/in=I"
+    check(tree(root) == want, "what was held, written: {tree(root)}")
+
+    // What can't be written once it's let go is said, and what may wait has a limit.
+    var f = folders_in(plugins)
+    f.begin_load("sethome")
+    f.hold()
+    let big = filled(MAX_FILE, 1)
+    for i in 0..MAX_HELD / MAX_FILE { _ = gives(mut f, Ask.Write("big{i}", big.copy()), STATUS_OK) }
+    _ = gives(mut f, Ask.Write("one", text("x")), STATUS_IO_ERROR, "waiting")
+    f.forget()
+    f.hold()
+    _ = gives(mut f, Ask.Write("made/in/c", text("late")), STATUS_OK)
+    remove_dir_all(join(root, "made"))!
+    let lost = f.release()
+    check(lost.len() == 1 and lost[0].0 == "sethome" and lost[0].1.contains("plugins/SetHome/made/in/c"), "a change that couldn't be written: {lost}")
+}
+
+// --- recording --------------------------------------------------------------------------------------
+
+fn taped(dir: String) {
+    let plugins = join(dir, "taped")
+    make_dir_all(plugins)!
+    var f = folders_in(plugins)
+    f.tape = PlayerFileTape { recording: true }
+    let script: List<Ask> = [Ask.Make(""), Ask.Read("a"), Ask.Write("a", text("1")), Ask.Append("a", text("2")), Ask.Read("a"), Ask.Stat("a"), Ask.List(""), Ask.Read("../x"), Ask.Rename("a", "b"), Ask.Remove("b"), Ask.Remove("b")]
+    var came = List<String>()
+    for ask in script { came.push("{f.run("sethome", ask)}") }
+    check(f.tape.kept.len() == script.len() - 1, "a path no disk decides is kept: {f.tape.kept.len()}")
+    let kept = f.tape.kept.copy()
+
+    var again = DataFolders.new(join(dir, "nowhere"), true)
+    again.open("sethome", "SetHome")
+    again.tape = PlayerFileTape { replay: some(kept.copy()) }
+    for (i, ask) in script.enumerate() { check("{again.run("sethome", ask)}" == came[i], "replayed {ask}") }
+    check(again.problem() == none and not exists(join(dir, "nowhere")), "a replay that did the same: {again.problem()}")
+
+    // Another call, other bytes, and one call fewer are each a difference.
+    var other = DataFolders.new(plugins, true)
+    other.open("sethome", "SetHome")
+    other.tape = PlayerFileTape { replay: some(kept.copy()) }
+    check(other.run("sethome", Ask.Stat("")).status == STATUS_IO_ERROR and (other.problem() ?? "").contains("out of order"), "a call the recording didn't make")
+    other.tape = PlayerFileTape { replay: some(kept[2..3].copy()) }
+    check((other.problem() ?? "").contains("did not make"), "a call the replay didn't make")
+    check(other.run("sethome", Ask.Write("a", text("9"))).status == STATUS_OK and (other.problem() ?? "").contains("other bytes"), "a write of other bytes")
+    other.tape = PlayerFileTape {}
+    check(other.run("sethome", Ask.Make("")).status == STATUS_IO_ERROR and list(plugins)! == [String("SetHome")], "a replay with nothing recorded used the disk")
+}
+
+// --- the plugin -------------------------------------------------------------------------------------
+
+// Runs the lines of a call's input, each `op|path|more`, one after another in the one call, and
+// answers with a line for each: its status, then what it read or why it failed. `on_load` counts
+// its loads in `loads`, and fails where the folder holds `refuse`.
+const GUEST: str = #"
+import calcite.{DataFolderStat}
+import calcite.abi
+
+fn last(ctx: u64) -> String {
+    var why = List<u8>()
+    _ = abi.last_error(ctx, mut why)
+    return String.from_utf8(why) ?? String("not text")
+}
+
+fn act(ctx: u64, line: String) -> String {
+    let parts = line.split("|")
+    // A reload's own call, which gives the version before.
+    if parts.len() < 3 { return line.copy() }
+    let path = parts[1].copy()
+    let more = parts[2].copy()
+    var out = List<u8>()
+    let op = parts[0].copy()
+    let status = if op == "read" { abi.data_folder_read(ctx, path, mut out) } else if op == "write" { abi.data_folder_write(ctx, path, more.to_bytes()) } else if op == "append" { abi.data_folder_append(ctx, path, more.to_bytes()) } else if op == "stat" { abi.data_folder_stat(ctx, path, mut out) } else if op == "list" { abi.data_folder_list(ctx, path, mut out) } else if op == "make" { abi.data_folder_make(ctx, path) } else if op == "remove" { abi.data_folder_remove(ctx, path) } else if op == "rename" { abi.data_folder_rename(ctx, path, more) } else { abi.log(ctx, 2, more) }
+    if status < 0 { return "{status} {last(ctx)}" }
+    if op == "stat" {
+        let s = DataFolderStat.read(out, 0)
+        return "{s.kind} {s.size}"
+    }
+    if op == "read" and out.len() > 1000 { return "{out.len()} bytes" }
+    if op == "read" or op == "list" { return (String.from_utf8(out) ?? String("not text")).replace("\u{0}", ",") }
+    return "{status}"
+}
+
+@export_c("calcite_v1_on_load")
+fn on_load(ctx: u64) -> i32 {
+    _ = abi.data_folder_make(ctx, "")
+    var out = List<u8>()
+    let got = abi.data_folder_read(ctx, "loads", mut out)
+    let before = if got < 0 { 0 } else { i32.parse(String.from_utf8(out) ?? String()) ?? 0 }
+    let wrote = abi.data_folder_write(ctx, "loads", "{before + 1}".to_bytes())
+    let seen = act(ctx, "read|loads|")
+    _ = abi.log(ctx, 2, "loaded {seen} {wrote}")
+    return if act(ctx, "stat|refuse|").starts_with("0 ") { -1 } else { 0 }
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 { return -1 }
+    var lines = List<String>()
+    for line in (String.from_utf8(input) ?? String()).split("\n") { lines.push(act(ctx, line)) }
+    return abi.invocation_output(ctx, lines.join("\n").to_bytes())
+}
+
+@export_c("calcite_v1_on_unload")
+fn on_unload(ctx: u64) -> i32 {
+    _ = abi.data_folder_append(ctx, "stops", "stopped;".to_bytes())
+    return 0
+}
+"#
+
+struct Builds {
+    wasm: List<u8>
+    native: List<u8>
+}
+
+// Builds the plugin once, for each of the test's processes to read.
+fn build(dir: String, calx: String) {
+    copy_dir_all("plugins/sdk", join(dir, "sdk"))!
+    let src = join(dir, "guest")
+    make_dir_all(src)!
+    write_text(join(src, "calx.toml"), "[package]\nname = \"guest\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    write_text(join(src, "guest.calx"), GUEST)!
+    let lib = "guest.{native_ext()}"
+    let wasm_args: List<String> = ["build", "--target", "wasm32", "guest.calx", "-o", "plugin.wasm"]
+    let native_args: List<String> = ["build", "--plugin", "guest.calx", "-o", lib.copy()]
+    for args in [wasm_args, native_args] {
+        let result = Command.new(calx).args(args).dir(src).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").timeout(600000).output()!
+        if not result.status.success() { panic("{result.text()}{result.error_text()}") }
+    }
+}
+
+fn built(dir: String) -> Builds {
+    let src = join(dir, "guest")
+    return Builds { wasm: read(join(src, "plugin.wasm"))!, native: read(join(src, "guest.{native_ext()}"))! }
+}
+
+// A bundle of plugin `id` in `dir`, whose data folder is `folder` where it asks for one.
+fn package(dir: String, id: str, folder: str, builds: Builds, wasm: bool) {
+    let wants = if folder.is_empty() { String() } else { "capabilities = [\"data_folder\"]\ndata_folder = \"{folder}\"\n" }
+    var zip = Writer.new()
+    zip.add("plugin.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.16\"\n{wants}".to_bytes())
+    if wasm { zip.add("plugin.wasm", builds.wasm) } else { zip.add("native/{target()}.{native_ext()}", builds.native) }
+    write(join(dir, "{id}.calcite"), zip.finish())!
+}
+
+fn settings_at(dir: String, name: String, library: String) -> Settings {
+    let home = join(dir, name)
+    var s = Settings { dir: join(home, "plugins"), cache: join(home, "cache"), reports: join(home, "reports"), universe: join(home, "world") }
+    make_dir_all(s.dir)!
+    s.wasm = some(WasmConfig { library: some(library.copy()) })
+    return s
+}
+
+fn asks(host: mut PluginHost, id: str, script: String, scope: u32 = SCOPE_GLOBAL, budget: Budget = Budget.Tick) -> String {
+    let i = host.find(id) else panic("{id} isn't loaded: {host.take_notices()}")
+    let out = host.call(i, "script", scope, budget, 2, 40, script.to_bytes())
+    check(out.fault == none and out.status == some(0), "{id} ran `{script}`: {out.status} {out.fault}")
+    return String.from_utf8(host.output(i))!
+}
+
+fn answers(host: mut PluginHost, id: str, script: String, want: String, scope: u32 = SCOPE_GLOBAL) {
+    let got = asks(mut host, id, script, scope)
+    check(got == want, "{id}, `{script}`:\n{got}\nnot\n{want}")
+}
+
+fn refusal(notices: List<Notice>, id: str) -> Problem? {
+    for n in notices {
+        if let Notice.Refused(who, p) = n {
+            if who == id { return some(p.copy()) }
+        }
+    }
+    return none
+}
+
+// A folder from Paper, and a write read back in one call from each scope.
+fn moves_in(dir: String, builds: Builds, library: String, wasm: bool) {
+    let settings = settings_at(dir, if wasm { "wasm" } else { "native" }, library)
+    let root = join(settings.dir, "SetHome")
+    make_dir_all(join(root, "players"))!
+    write_text(join(root, "homes.yml"), "steve: 1,2,3")!
+    package(settings.dir, "converted", "SetHome", builds, wasm)
+    var host = PluginHost.start(settings, [])
+    let started = host.take_notices()
+    check(started.contains(Notice.Log("converted", LOG_LEVEL_INFO, "loaded 1 0")), "on_load wrote and read back: {started}")
+    host.new_tick()
+    answers(mut host, "converted", "read|homes.yml|\nstat|homes.yml|\nlist||\nstat|players|", "steve: 1,2,3\n0 12\nhomes.yml,loads,players\n1 0")
+    for (scope, name) in [(SCOPE_GLOBAL, "g"), (SCOPE_REGION, "r"), (SCOPE_NET, "n")] {
+        answers(mut host, "converted", "write|players/{name}.yml|home of {name}\nappend|players/{name}.yml|!\nread|players/{name}.yml|", "0\n0\nhome of {name}!", scope)
+    }
+    // Each kind of failure, with words for Java's `getMessage`.
+    answers(mut host, "converted", "read|none.yml|\nread|../converted.calcite|\nread|players|\nmake|a/b|\nmake|a/b|", "-9 plugins/SetHome/none.yml: not found\n-10 plugins/SetHome/../converted.calcite: not a path in the data folder\n-17 plugins/SetHome/players: is a directory\n1\n0")
+    // More than an SDK's first buffer holds.
+    write(join(root, "long"), filled(300000, 65))!
+    answers(mut host, "converted", "read|long|\nremove|long|\nrename|homes.yml|homes.old|\nread|homes.old|", "300000 bytes\n0\n0\nsteve: 1,2,3")
+    host.shutdown()
+    check(read_text(join(root, "stops"))! == some(String("stopped;")), "on_unload's write")
+    println("ok a folder from Paper on {runs_on(wasm)}")
+}
+
+fn runs_on(wasm: bool) -> str { return if wasm { "WebAssembly" } else { "a native library" } }
+
+// The next start, after `moves_in`'s, finds what it wrote.
+fn restarted(dir: String, library: String, wasm: bool) {
+    let settings = settings_at(dir, if wasm { "wasm" } else { "native" }, library)
+    var host = PluginHost.start(settings, [])
+    let started = host.take_notices()
+    check(started.contains(Notice.Log("converted", LOG_LEVEL_INFO, "loaded 2 0")), "the restart read what was written: {started}")
+    host.new_tick()
+    answers(mut host, "converted", "read|players/r.yml|\nread|homes.old|\nread|stops|", "home of r!\nsteve: 1,2,3\nstopped;")
+    host.shutdown()
+    println("ok what survives a restart on {runs_on(wasm)}")
+}
+
+// A disk slower than every budget faults nothing and stops nothing in the tick: each call to it
+// takes 150 ms, where the plugin has 10 ms, 50 on the wall clock, and what's left of the tick is
+// 400, which the plugin's own work never nears.
+fn slow_disk(dir: String, builds: Builds, library: String, wasm: bool) {
+    var settings = settings_at(dir, if wasm { "slow-wasm" } else { "slow-native" }, library)
+    settings.fault_limit = 1
+    package(settings.dir, "converted", "SetHome", builds, wasm)
+    package(settings.dir, "peer", "Peer", builds, wasm)
+    var host = PluginHost.start(settings, [])
+    _ = host.take_notices()
+    host.slow_data_folders_for_test(150000000)
+    for budget in [Budget.Tick, Budget.Client] {
+        host.new_tick(tick_cutoff_ns(50000000, 425000000))
+        let began = unsafe { Instant.now() }
+        let got = asks(mut host, "converted", "write|a|1\nread|a|\nappend|a|2\nread|a|\nlog||still running", SCOPE_GLOBAL, budget)
+        check(got == "0\n1\n0\n12\n0", "a slow disk's answers: {got}")
+        check(unsafe { Instant.now() }.secs_since(began) > 0.6, "the disk wasn't slow")
+        // The tick's other calls still run, another plugin's too.
+        answers(mut host, "converted", "log||later", "0")
+        answers(mut host, "peer", "log||later", "0")
+        let rest = host.take_notices()
+        for n in rest {
+            if let Notice.Faulted(f) = n { panic("a slow disk faulted {f.plugin}: {f.message}") }
+        }
+        check(host.plugins[host.find("converted")!].enabled, "a slow disk disabled the plugin")
+    }
+    host.shutdown()
+    println("ok a slow disk on {runs_on(wasm)}")
+}
+
+const RECORDED: str = "read|homes.yml|\nwrite|homes.yml|alex\nread|homes.yml|\nstat|homes.yml|\nlist||\nread|none|\nremove|homes.yml|"
+
+fn recorded(dir: String, builds: Builds, library: String, wasm: bool) {
+    let name = if wasm { "log-wasm" } else { "log-native" }
+    let settings = settings_at(dir, name, library)
+    let root = join(settings.dir, "SetHome")
+    make_dir_all(root)!
+    write_text(join(root, "homes.yml"), "steve")!
+    package(settings.dir, "converted", "SetHome", builds, wasm)
+    var link = Link.record(Net.new()!)
+    var host = PluginHost.before_packs_with_inputs(settings, mut link)
+    check(host.take_notices().contains(Notice.Log("converted", LOG_LEVEL_INFO, "loaded 1 0")), "on_load, recorded")
+    host.new_tick()
+    host.start_service_tick(1, 1, 1)
+    let got = asks(mut host, "converted", RECORDED)
+    check(got == "steve\n0\nalex\n0 4\nhomes.yml,loads\n-9 plugins/SetHome/none: not found\n0", "the recording's answers: {got}")
+    host.keep_player_files(mut link)
+    write(join(dir, "{name}.inputs"), link.take_log())!
+    write_text(join(dir, "{name}.answers"), got)!
+    host.shutdown()
+    println("ok recorded on {runs_on(wasm)}")
+}
+
+// The same calls on a replay: the same answers, from the log alone.
+fn replayed(dir: String, library: String, wasm: bool) {
+    let name = if wasm { "log-wasm" } else { "log-native" }
+    let settings = settings_at(dir, name, library)
+    let root = join(settings.dir, "SetHome")
+    // Nothing here is what the recording found, and none of it may be read or changed.
+    remove_dir_all(root)!
+    make_dir_all(root)!
+    write_text(join(root, "homes.yml"), "someone else")!
+    var link = Link.replay(read(join(dir, "{name}.inputs"))!)!
+    var host = PluginHost.before_packs_with_inputs(settings, mut link)
+    check(host.take_notices().contains(Notice.Log("converted", LOG_LEVEL_INFO, "loaded 1 0")), "on_load, replayed")
+    host.new_tick()
+    host.start_service_tick(1, 1, 1)
+    let got = asks(mut host, "converted", RECORDED)
+    check(some(got.copy()) == read_text(join(dir, "{name}.answers"))!, "the replay's answers: {got}")
+    link.compare_player_files(host.player_file_problem())
+    check(link.report().differences == 0, "the replay differs: {link.report()}")
+    check(tree(root) == "homes.yml=someone else", "the replay used the disk: {tree(root)}")
+    // One call more than the recording has is a difference.
+    _ = asks(mut host, "converted", "stat||")
+    link.compare_player_files(host.player_file_problem())
+    let report = link.report()
+    check(report.differences == 1 and (report.first.copy() ?? "").contains("data folder call converted stat"), "a call the recording didn't make: {report}")
+    println("ok replayed on {runs_on(wasm)}")
+}
+
+fn reload(host: mut PluginHost) -> List<Notice> {
+    let ReloadAsked.Readying(_) = host.ask_reload(some([String("converted")]), false) else panic("the reload wasn't made ready")
+    let asked = unsafe { Instant.now() }
+    while host.reloading() {
+        check(unsafe { Instant.now() }.secs_since(asked) < 60.0, "the reload was never made ready")
+        _ = host.finish_reloads()
+        if host.reloading() { unsafe { sleep(5000000) } }
+    }
+    return host.take_notices()
+}
+
+// A live reload's new version writes nothing unless it takes over, and neither does a new process
+// that's still on probation.
+fn takes_over(dir: String, builds: Builds, library: String) {
+    let settings = settings_at(dir, "reload", library)
+    let root = join(settings.dir, "SetHome")
+    package(settings.dir, "converted", "SetHome", builds, true)
+    var host = PluginHost.start(settings.copy(), [])
+    check(read_text(join(root, "loads"))! == some(String("1")), "the first load")
+    write_text(join(root, "refuse"), "")!
+    let refused = reload(mut host)
+    check(refused.contains(Notice.Log("converted", LOG_LEVEL_INFO, "loaded 2 0")), "the new version saw its own write: {refused}")
+    check(refused.any(|n| if let Notice.NotReloaded(_, _, Problem.OnLoad(-1)) = n { true } else { false }), "the new version was refused: {refused}")
+    check(read_text(join(root, "loads"))! == some(String("1")) and read_text(join(root, "stops"))! == some(String("stopped;")), "a refused version's write stayed: {tree(root)}")
+    host.new_tick()
+    answers(mut host, "converted", "read|loads|\nwrite|after|old one\nread|after|", "1\n0\nold one")
+    remove_file(join(root, "refuse"))!
+    let taken = reload(mut host)
+    check(taken.any(|n| if let Notice.Reloaded(_, _, _, _, _) = n { true } else { false }) and not taken.any(|n| if let Notice.Faulted(_) = n { true } else { false }), "the new version took over: {taken}")
+    check(read_text(join(root, "loads"))! == some(String("2")), "the write of a version that took over: {tree(root)}")
+    // Another folder needs a restart, as only a start checks it against every plugin's.
+    package(settings.dir, "converted", "Elsewhere", builds, true)
+    check(reload(mut host).any(|n| if let Notice.NotReloaded(_, _, Problem.ReloadRestart) = n { true } else { false }), "a reload to another folder")
+    package(settings.dir, "converted", "SetHome", builds, true)
+    host.shutdown()
+
+    let was = tree(root)
+    var trying = settings.copy()
+    trying.probation = true
+    var link = Link.live(Net.new()!)
+    var next = PluginHost.before_packs_with_inputs(trying, mut link)
+    next.new_tick()
+    answers(mut next, "converted", "read|loads|\nwrite|trial|x\nread|trial|", "3\n0\nx")
+    _ = next.cut_io(mut link)
+    check(tree(root) == was, "a process on probation wrote: {tree(root)}")
+    next.release_services()
+    _ = next.cut_io(mut link)
+    check(read_text(join(root, "loads"))! == some(String("3")) and read_text(join(root, "trial"))! == some(String("x")), "a process that took over didn't write: {tree(root)}")
+    next.shutdown()
+    println("ok changes held until a version takes over")
+}
+
+// Which plugins may have which folders.
+fn claims(dir: String, builds: Builds, library: String) {
+    var settings = settings_at(dir, "claims", library)
+    let at = settings.dir.copy()
+    // Two that name one folder, in other letters: neither gets the other's data.
+    package(at, "first", "Shared", builds, true)
+    package(at, "second", "SHARED", builds, true)
+    // The folder of another plugin that's here, and of one built from source.
+    package(at, "thief", "Victim", builds, true)
+    package(at, "victim", "", builds, true)
+    make_dir_all(join(at, "Source"))!
+    write_text(join(at, "Source/plugin.toml"), "id = \"built\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nmain = \"built.calx\"\n")!
+    package(at, "reader", "source", builds, true)
+    // Its own, by its ID, whose `data/` is then no data pack: the plugin could write one.
+    package(at, "own", "Own", builds, true)
+    make_dir_all(join(at, "own/data/own/function"))!
+    make_dir_all(join(at, "victim/data/victim/function"))!
+    var host = PluginHost.start(settings.copy(), [])
+    let first = host.take_notices()
+    check(refusal(first, "first") == some(Problem.FolderTaken("Shared", "second")) and refusal(first, "second") == some(Problem.FolderTaken("SHARED", "first")), "two plugins and one folder: {first}")
+    check(refusal(first, "thief") == some(Problem.FolderTaken("Victim", "victim")), "another plugin's folder: {first}")
+    check(refusal(first, "reader") == some(Problem.FolderBuilt("source")), "a source plugin's folder: {first}")
+    check(host.find("victim") != none and host.find("own") != none, "the plugins that did nothing wrong: {first}")
+    check(first.contains(Notice.AutoCapabilities("own", ["data_folder"])), "the capability is said to be an elevated one: {first}")
+    var packs = List<String>()
+    for p in find_packs(host).packs { packs.push(p.plugin.copy()) }
+    check(packs == [String("victim")], "data packs from plugins' folders: {packs}")
+    host.new_tick()
+    // One that didn't ask for it has none.
+    answers(mut host, "victim", "read|x|", "-7 ")
+    host.shutdown()
+
+    // The operator settles it by denying one.
+    write_text(join(at, "capabilities.toml"), "[plugins.second]\ndeny = [\"data_folder\"]\n")!
+    host = PluginHost.start(settings.copy(), [])
+    let settled = host.take_notices()
+    check(refusal(settled, "first") == none and refusal(settled, "second") == none, "with one denied: {settled}")
+    host.new_tick()
+    answers(mut host, "first", "write|mine|1\nread|mine|", "0\n1")
+    answers(mut host, "second", "read|mine|", "-7 ")
+    host.shutdown()
+
+    // Under require-trusted-plugins it takes the operator.
+    settings.require_trusted = true
+    write_text(join(at, "capabilities.toml"), "[plugins.first]\ngrant = [\"data_folder\"]\n")!
+    host = PluginHost.start(settings, [])
+    let strict = host.take_notices()
+    check(strict.contains(Notice.Denied("own", ["data_folder"], [])) and refusal(strict, "first") == none, "in strict mode: {strict}")
+    let i = host.find("first")!
+    check(host.plugins[i].granted == 1u64 << u64(CAP_DATA_FOLDER), "the operator's grant")
+    host.shutdown()
+    for loc in Locale.all() {
+        let words = why(Problem.FolderTaken("Shared", "second"), loc)
+        check(words.contains("plugins/Shared") and words.contains("second") and words.contains("data_folder") and why(Problem.FolderBuilt("Src"), loc).contains("plugins/Src"), "the refusal's words: {words}")
+    }
+    println("ok which plugins may have which folders")
+}
+
+fn test_library() -> String? {
+    let ci = variable("CI") != none
+    var notes = List<String>()
+    match locate(none, ci, "cache", mut notes) {
+        ok(path) => return some(path),
+        err(e) => {
+            if ci { panic("Wasmtime sidecar: {e}") }
+            if let pin = pin_for(this_target()) {
+                if let kept = pin.cached("cache") { return some(kept) }
+            }
+            println("no Wasmtime sidecar ({e}), skipping the plugin")
+            return none
+        },
+    }
+}
+
+// One line of checks, each step in a process of its own, as a native library starts once in each.
+struct Steps {
+    dir: String
+    steps: List<str>
+    said: String = String()
+    failed: bool = false
+}
+
+impl Steps {
+    fn run(mut self) {
+        for step in self.steps {
+            if self.failed { return }
+            let out = Command.new(current_exe()).arg("plugin_data_folder").env("CALCITE_DATA_FOLDER_DIR", self.dir).env("CALCITE_DATA_FOLDER_STEP", step).timeout(300000).output()!
+            self.said.push_str("{out.text()}{out.error_text()}")
+            self.failed = not out.status.success()
+        }
+    }
+}
+
+fn take_step(name: String, dir: String) {
+    let library = test_library() else panic("the Wasmtime sidecar went")
+    let builds = built(dir)
+    let wasm = name.ends_with("wasm")
+    if name.starts_with("moves_in") { moves_in(dir, builds, library, wasm) }
+    if name.starts_with("restarted") { restarted(dir, library, wasm) }
+    if name.starts_with("slow") { slow_disk(dir, builds, library, wasm) }
+    if name.starts_with("recorded") { recorded(dir, builds, library, wasm) }
+    if name.starts_with("replayed") { replayed(dir, library, wasm) }
+    if name == "takes_over" { takes_over(dir, builds, library) }
+    if name == "claims" { claims(dir, builds, library) }
+}
+
+pub fn main() {
+    if let name = variable("CALCITE_DATA_FOLDER_STEP") {
+        take_step(name, variable("CALCITE_DATA_FOLDER_DIR")!)
+        return
+    }
+    let dir = temp_dir()!
+    manifest_names()
+    calls(dir)
+    escapes(dir)
+    limits(dir)
+    holding(dir)
+    taped(dir)
+    remove_dir_all(dir)!
+    println("ok names, calls, escapes, limits, holding and recording")
+
+    let given = variable("CALX") ?? String()
+    let compiler = if given.is_empty() { which("calx") } else { some(given) }
+    if compiler == none or which("wasm-ld") == none {
+        println("no calx or wasm-ld, skipping the plugin")
+    } else if test_library() != none {
+        with_crash_dir(|home| {
+            build(home, compiler!)
+            let lines: List<List<str>> = [
+                ["moves_in wasm", "restarted wasm"], ["moves_in native", "restarted native"], ["recorded wasm", "replayed wasm"], ["recorded native", "replayed native"],
+                ["slow wasm", "slow native"], ["takes_over", "claims"],
+            ]
+            var all = List<Steps>()
+            for steps in lines { all.push(Steps { dir: home.copy(), steps: steps.copy() }) }
+            parallel for s in mut all { s.run() }
+            for s in all {
+                check(not s.failed, "the plugin's checks failed: {s.said}")
+                print(s.said)
+            }
+        })
+    }
+    println("ok")
+}

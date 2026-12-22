@@ -30,6 +30,7 @@ import plugin.abi_v1.{Uuid as PluginUuid}
 import std.fs.{is_file}
 import plugin.commands.{ArgumentParsers, CommandRegistry, VanillaParsers}
 import plugin.config.{PluginConfig}
+import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, DataFolders}
 import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, valid_node}
 import plugin.rpc_methods.{RpcMethod, RpcMethods}
@@ -623,6 +624,8 @@ pub struct ServiceHost {
     /// may still be on its way to the disk (CAL-2839).
     pub players_folder: String? = none
     pub visited: Set<Uuid> = Set<Uuid>()
+    /// The folders plugins read and write at once (CAL-2839).
+    pub folders: DataFolders
     files: DiskFiles
     world: dyn World
     // The entity the call under way names, by its handle and UUID, set around each such call.
@@ -884,6 +887,7 @@ impl ServiceHost {
             io: AsyncIo.new(plugins.copy(), replays),
             logs: [],
             console: [],
+            folders: DataFolders.new(plugins, replays),
             files: DiskFiles { root: universe.copy(), replay: replays },
             world: world,
             provider: none,
@@ -960,6 +964,7 @@ impl ServiceHost {
             queue.drop_plugin(id)
         }
         self.io.drop_plugin(id)
+        self.folders.drop_plugin(id)
         self.randoms.forget(id)
         self.drop_events(id)
         self.virtuals.drop_plugin(id)
@@ -1047,6 +1052,7 @@ impl ServiceHost {
     /// `let_go` keeps the new version's where it took over.
     pub fn set_aside(mut self, id: String) -> Aside? {
         if not self.io.hold_reload() { return none }
+        self.folders.hold()
         self.invalidate_calls(id)
         var aside = Aside {
             commands: self.commands.copy(),
@@ -1094,6 +1100,7 @@ impl ServiceHost {
     pub fn put_back(mut self, id: String, aside: own Aside) {
         self.invalidate_calls(id)
         self.io.end_reload(id, aside.io, false)
+        self.folders.forget()
         self.commands.restore_plugin(id.copy(), aside.commands)
         self.rpc.restore_plugin(id.copy(), aside.rpc)
         self.permissions.restore_plugin(id.copy(), aside.permissions)
@@ -1133,6 +1140,7 @@ impl ServiceHost {
     /// version wrote as it loaded are saved now (CAL-2052).
     pub fn let_go(mut self, id: String, aside: own Aside) {
         self.io.end_reload(id, aside.io, true)
+        self.release_folders()
         for queue in mut self.queues.values() {
             queue.drop_plugin(id)
         }
@@ -1708,18 +1716,30 @@ impl ServiceHost {
     pub fn inherit_work(mut self, global: u32, regions: List<(u32, u32)>, holding: bool) {
         if holding { self.task_origin = none }
         self.io.inherit(global, holding)
+        if holding { self.folders.hold() }
         for (region, serial) in regions { self.queues.insert(region, IoQueue.new(region, serial)) }
     }
 
     pub fn release_work(mut self) {
         self.task_origin = some(if self.elapsed > 0 { self.elapsed - 1 } else { 0 })
         self.io.release()
+        self.release_folders()
+    }
+
+    fn release_folders(mut self) {
+        for (id, why) in self.folders.release() { self.logs.push((id.copy(), 4, why.copy())) }
+    }
+
+    /// Does what the plugin of call `ctx` asks of its data folder (CAL-2839).
+    pub fn data_folder(mut self, ctx: CtxToken, ask: FolderAsk) -> FolderAnswer {
+        return self.folders.run(self.plugin_of(ctx), ask)
     }
 
     // Packet callbacks can schedule work before the global phase extracts due tasks.
     pub fn start_tick(mut self, elapsed: i64, game_time: i64, now_ms: i64) {
         self.elapsed = elapsed
         self.clock.begin(game_time, now_ms)
+        self.folders.begin_tick()
         for c in mut self.caches.values() {
             c.begin(u64.wrap(elapsed))
         }

@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Som standard (`require-trusted-plugins=false`) beviljas varje känd behörighet som listas i `plugin.toml` om den inte står under `deny` i `plugins/capabilities.toml`. När en plugin automatiskt får utökade behörigheter (utöver de 9 grundläggande och inte redan beviljade av operatören) loggar Calcite dem vid start.
 
-Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 29 behörigheterna på begäran, och de övriga 20 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
+Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 30 behörigheterna på begäran, och de övriga 21 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
 
 ```toml
 [plugins.notes]
@@ -61,7 +61,7 @@ För en protokollöversättare sätter `frame-budget-ms` en separat gräns för 
 
 ### Vad en budget mäter {#what-a-budget-measures}
 
-En budget räknar processortiden som pluginens tråd lägger på anropet, värdfunktionerna den anropar inräknade. Tid som tråden väntar på att få köra, som när maskinen är överbelastad eller swappar, räknas inte. Ett anrop som tar mer än fyra gånger sin budget i verklig tid, och minst 50 ms, är över budget oavsett processortid, så ett anrop som sover eller väntar på ett lås eller I/O kan ändå inte hålla upp ticken. En översättarram har minst 1 sekund i verklig tid, eftersom varje ram över budget kopplar från en spelare.
+En budget räknar processortiden som pluginens tråd lägger på anropet, värdfunktionerna den anropar inräknade. Tid som tråden väntar på att få köra, som när maskinen är överbelastad eller swappar, räknas inte. Ett anrop som tar mer än fyra gånger sin budget i verklig tid, och minst 50 ms, är över budget oavsett processortid, så ett anrop som sover eller väntar på ett lås eller I/O kan ändå inte hålla upp ticken. En översättarram har minst 1 sekund i verklig tid, eftersom varje ram över budget kopplar från en spelare. Tid i [datamappens](data-and-config.md#the-data-folder) anrop räknas inte mot någon av gränserna.
 
 ### Hur ett anrop stoppas {#how-a-call-is-stopped}
 

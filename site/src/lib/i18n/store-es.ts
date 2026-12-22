@@ -132,6 +132,7 @@ export const STORE_ES: StoreDict = {
 		mining_observer: 'Lee lo que minan los jugadores y lo que el anti-xray les muestra cerca',
 		visibility_control: 'Hace más estricto el anti-xray para un jugador durante un tiempo',
 		whole_world: 'Llega a todos los jugadores, bloques y entidades desde cualquier llamada',
+		data_folder: 'Lee y escribe una carpeta de plugins, como la que usaba en Java',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

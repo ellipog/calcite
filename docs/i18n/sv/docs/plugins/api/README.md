@@ -57,6 +57,7 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | [Protokoll och anslutningar](net.md) | Råa paket, handskakningen, egna payload-kanaler, konfigurationsuppgifter, ommappning av register och inloggningsbeslut. Funktionerna för råa paket är protokollbundna. |
 | [RPC för hantering](rpc.md) | Metoder som en plugin lägger till i hanteringsserverns JSON-RPC-API, som dess klienter anropar. |
 | [Resurspaket](resource_pack.md) | Paket som en plugin publicerar medan servern kör, och adressen en spelare hämtar vart och ett från. |
+| [Datamapp](data_folder.md) | En mapp i `plugins/` som läses och skrivs direkt. Sökvägar är relativa till den, med `/` mellan namnen. Ett anrop som misslyckas ger `not_found` när filen eller en mapp på vägen inte finns, `denied` för en sökväg utanför mappen eller en som systemet nekar, `budget_exceeded` över gränserna för anrop och byte, och `io_error` för allt annat. `last_error` säger sedan varför i ord. Tiden i de här anropen räknas inte mot pluginens budgetar. |
 | [Händelser](events.md) | Varje händelse, dess omfång och dess fält. |
 | [Leverantörer](providers.md) | Varje utbytbart spelsystem och dess åtgärder. |
 | [Typer](types.md) | Enum-typer och layouterna för bulkposter. |
@@ -143,6 +144,7 @@ Ett handtag är en `u64`: platsens index i bit 0 till 31, platsens generation i 
 | `plugin_events` | 10 | 1.0 | Händelser som en plugin definierar och utlöser, och som andra pluginer prenumererar på. Native pluginer och WebAssembly-pluginer har det; en plugin på en annan körmiljö har det inte. |
 | `management_rpc` | 11 | 1.0 | Metoder som en plugin lägger till i hanteringsserverns JSON-RPC-API. |
 | `resource_packs` | 12 | 1.8 | Resurspaket som en plugin publicerar medan servern kör, och som spelarna hämtar från serverns egen port eller från adressen som operatören har angett. |
+| `data_folder` | 13 | 1.16 | En mapp i `plugins/` som en plugin läser och skriver direkt, till exempel den den hade som Java-plugin. |
 
 ## Behörigheter {#capabilities}
 
@@ -179,6 +181,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `mining_observer` | 26 | nej | Läs begränsade observationer av brytning och av vilka block som visats i närheten. I strikt läge behöver även betrodda pluginer ett uttryckligt medgivande. |
 | `visibility_control` | 27 | nej | Styr tillfälligt striktare synlighet för en spelare. I strikt läge behöver även betrodda pluginer ett uttryckligt medgivande. |
 | `whole_world` | 28 | nej | Nå alla spelare, block och entiteter på servern från alla anrop. Pluginens händelser, kommandon, uppgifter, meddelanden och asynkrona resultat körs i omfånget `server`, på en tråd medan ingen region tickar. |
+| `data_folder` | 29 | nej | Läsa och skriva mappen som `data_folder` anger i `plugin.toml`, `plugins/<data_folder>/`, med anrop som svarar direkt. Med `require-trusted-plugins=true` måste operatören ge behörigheten, eller så måste pluginen vara betrodd. |
 
 ### Importer efter behörighet {#imports-by-capability}
 
@@ -212,6 +215,7 @@ En `plugin.wasm` som importerar någon av de här `calcite_v1`-funktionerna mås
 | `udp_listen` | `async_udp_listen` |
 | `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
+| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
 
 ## Exporter {#exports}
 

@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 16u
 #define CALCITE_V1_ABI_VERSION 0x10010u
-#define CALCITE_V1_FN_COUNT 279u
+#define CALCITE_V1_FN_COUNT 287u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -121,6 +121,7 @@ extern "C" {
 #define CALCITE_V1_FEATURE_PLUGIN_EVENTS 10u
 #define CALCITE_V1_FEATURE_MANAGEMENT_RPC 11u
 #define CALCITE_V1_FEATURE_RESOURCE_PACKS 12u
+#define CALCITE_V1_FEATURE_DATA_FOLDER 13u
 
 #define CALCITE_V1_CAP_EVENTS 0u
 #define CALCITE_V1_CAP_COMMANDS 1u
@@ -151,6 +152,7 @@ extern "C" {
 #define CALCITE_V1_CAP_MINING_OBSERVER 26u
 #define CALCITE_V1_CAP_VISIBILITY_CONTROL 27u
 #define CALCITE_V1_CAP_WHOLE_WORLD 28u
+#define CALCITE_V1_CAP_DATA_FOLDER 29u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -424,6 +426,8 @@ extern "C" {
 #define CALCITE_V1_VIRTUAL_MENU_PHASE_REJECTED 3u
 #define CALCITE_V1_VISIBILITY_PROFILE_ORDINARY 0u
 #define CALCITE_V1_VISIBILITY_PROFILE_STRICT_RAYS 1u
+#define CALCITE_V1_DATA_FOLDER_KIND_FILE 0u
+#define CALCITE_V1_DATA_FOLDER_KIND_FOLDER 1u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -1183,6 +1187,19 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldInfo, world) == 0, "CalciteV1Wor
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldInfo, min_y) == 8, "CalciteV1WorldInfo.min_y is at 8");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldInfo, height) == 12, "CalciteV1WorldInfo.height is at 12");
 
+/* What `data_folder_stat` found. */
+typedef struct CalciteV1DataFolderStat {
+    uint64_t size;
+    int64_t modified;
+    uint32_t kind;
+    uint32_t reserved;
+} CalciteV1DataFolderStat;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1DataFolderStat) == 24, "CalciteV1DataFolderStat is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, size) == 0, "CalciteV1DataFolderStat.size is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, modified) == 8, "CalciteV1DataFolderStat.modified is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, kind) == 16, "CalciteV1DataFolderStat.kind is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, reserved) == 20, "CalciteV1DataFolderStat.reserved is at 20");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -1473,6 +1490,14 @@ typedef struct CalciteHostV1 {
     int32_t (*entity_world)(void* host, uint64_t ctx, uint64_t entity, uint64_t* out);
     int32_t (*entity_by_uuid)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
     int32_t (*player_has_played)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
+    int32_t (*data_folder_read)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*data_folder_write)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
+    int32_t (*data_folder_append)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
+    int32_t (*data_folder_stat)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*data_folder_list)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*data_folder_make)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
+    int32_t (*data_folder_remove)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
+    int32_t (*data_folder_rename)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2796,6 +2821,32 @@ CALCITE_V1_IMPORT("entity_by_uuid") int32_t calcite_v1_entity_by_uuid(uint64_t c
  * (ID 278)
  */
 CALCITE_V1_IMPORT("player_has_played") int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
+/* Reads a whole file. One over 16 MiB returns `io_error`. (ID 279) */
+CALCITE_V1_IMPORT("data_folder_read") int32_t calcite_v1_data_folder_read(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+/* Replaces a whole file, or makes it. It's written beside the file and renamed over it, so a crash
+ * leaves the old file or the new one. The folder it's in must be there. (ID 280)
+ */
+CALCITE_V1_IMPORT("data_folder_write") int32_t calcite_v1_data_folder_write(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
+/* Adds to the end of a file, or makes it. The folder it's in must be there. (ID 281) */
+CALCITE_V1_IMPORT("data_folder_append") int32_t calcite_v1_data_folder_append(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len);
+/* Says whether a path is a file or a folder, its size and when it was last changed. Returns
+ * `not_found` when nothing is there. (ID 282)
+ */
+CALCITE_V1_IMPORT("data_folder_stat") int32_t calcite_v1_data_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+/* Lists the names in a folder, sorted by their bytes. (ID 283) */
+CALCITE_V1_IMPORT("data_folder_list") int32_t calcite_v1_data_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+/* Makes a folder and each missing one on the way to it. Returns 1 if it made the folder and 0 if
+ * it was already there. A file in the way returns `io_error`. (ID 284)
+ */
+CALCITE_V1_IMPORT("data_folder_make") int32_t calcite_v1_data_folder_make(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
+/* Removes a file or an empty folder. A folder with something in it returns `io_error`, and the
+ * data folder itself `denied`. (ID 285)
+ */
+CALCITE_V1_IMPORT("data_folder_remove") int32_t calcite_v1_data_folder_remove(uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
+/* Moves a file or folder within the data folder. A file replaces a file at the new path, and a
+ * folder takes only a free path, else `io_error`. The folder it moves to must be there. (ID 286)
+ */
+CALCITE_V1_IMPORT("data_folder_rename") int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

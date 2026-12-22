@@ -573,6 +573,15 @@ Cuánto muestra `hide-ores-raycast` a un jugador, para `player_set_visibility_pr
 | `ordinary` | 0 | Los ajustes del operador. |
 | `strict_rays` | 1 | Las líneas salen de donde están los ojos del jugador, no de donde estarán en breve. |
 
+### DataFolderKind
+
+Qué es una ruta de la carpeta de datos del plugin.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `file` | 0 | Un archivo. |
+| `folder` | 1 | Una carpeta. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.
@@ -1037,3 +1046,14 @@ Un mundo cargado y su altura de construcción. 16 bytes, con alineación de 8.
 | `world` | `u64` | 0 | El identificador del mundo. |
 | `min_y` | `i32` | 8 | La Y más baja de un bloque. |
 | `height` | `i32` | 12 | Su altura en bloques: la Y más alta de un bloque es `min_y + height - 1`. |
+
+### DataFolderStat
+
+Lo que encontró `data_folder_stat`. 24 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `size` | `u64` | 0 | El tamaño del archivo en bytes, 0 si es una carpeta. |
+| `modified` | `i64` | 8 | Cuándo cambió por última vez, en milisegundos desde 1970. |
+| `kind` | `u32` | 16 | Un `DataFolderKind`. |
+| `reserved` | `u32` | 20 | Cero. |

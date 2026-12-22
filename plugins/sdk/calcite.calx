@@ -20,7 +20,7 @@ pub const ABI_VERSION: u32 = 0x10010
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 279
+pub const FN_COUNT: u32 = 287
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 80
 /// How many providers the ABI defines.
@@ -150,8 +150,11 @@ pub const FEATURE_MANAGEMENT_RPC: u32 = 11
 /// The `resource_packs` feature's bit, for `has_feature`. Resource packs a plugin publishes while
 /// the server runs, which players download from the server's own port or the operator's address.
 pub const FEATURE_RESOURCE_PACKS: u32 = 12
+/// The `data_folder` feature's bit, for `has_feature`. One folder in `plugins/` that a plugin reads
+/// and writes at once, such as the one it had as a Java plugin.
+pub const FEATURE_DATA_FOLDER: u32 = 13
 /// Every feature this version of the ABI defines, as a bit set.
-pub const FEATURES_ALL: u64 = 0x1fff
+pub const FEATURES_ALL: u64 = 0x3fff
 
 /// The `events` capability's bit. Subscribe to events and change their outcome.
 pub const CAP_EVENTS: u32 = 0
@@ -232,6 +235,10 @@ pub const CAP_VISIBILITY_CONTROL: u32 = 27
 /// call. The plugin's events, commands, tasks, messages and async results run in the `server`
 /// scope, on one thread while no region ticks.
 pub const CAP_WHOLE_WORLD: u32 = 28
+/// The `data_folder` capability's bit. Read and write the folder `data_folder` names in
+/// `plugin.toml`, `plugins/<data_folder>/`, with calls that answer at once. With
+/// `require-trusted-plugins=true`, needs the operator's grant or a trusted plugin.
+pub const CAP_DATA_FOLDER: u32 = 29
 /// The capabilities granted on request, without the operator, as a bit set.
 pub const CAPS_GRANTED: u64 = 0x1ff
 
@@ -868,6 +875,10 @@ pub const VISIBILITY_PROFILE_ORDINARY: u32 = 0
 /// `VisibilityProfile.strict_rays`: Lines are drawn from where the player's eyes are, and not from
 /// where they'll soon be.
 pub const VISIBILITY_PROFILE_STRICT_RAYS: u32 = 1
+/// `DataFolderKind.file`: A file.
+pub const DATA_FOLDER_KIND_FILE: u32 = 0
+/// `DataFolderKind.folder`: A folder.
+pub const DATA_FOLDER_KIND_FOLDER: u32 = 1
 
 /// The `status_ping` event. A client pinged the server list. Changing the fields changes the reply.
 pub const EVENT_STATUS_PING: u32 = 0
@@ -4257,6 +4268,75 @@ impl WorldInfo {
     }
 }
 
+/// The size of a `DataFolderStat` record, in bytes.
+pub const DATA_FOLDER_STAT_SIZE: usize = 24
+
+/// What `data_folder_stat` found.
+pub struct DataFolderStat {
+    /// The file's size in bytes, 0 for a folder.
+    pub size: u64 = 0
+    /// When it was last changed, in milliseconds since 1970.
+    pub modified: i64 = 0
+    /// A `DataFolderKind`.
+    pub kind: u32 = 0
+    /// Zero.
+    pub reserved: u32 = 0
+}
+
+impl DataFolderStat {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_u64_le(mut out, self.size)
+        bytes.put_i64_le(mut out, self.modified)
+        bytes.put_u32_le(mut out, self.kind)
+        bytes.put_u32_le(mut out, self.reserved)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 24 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> DataFolderStat {
+        return DataFolderStat { size: bytes.u64_le(b, at + 0), modified: bytes.i64_le(b, at + 8), kind: bytes.u32_le(b, at + 16), reserved: bytes.u32_le(b, at + 20) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> DataFolderStat? {
+        if b.len() != DATA_FOLDER_STAT_SIZE {
+            return none
+        }
+        return some(DataFolderStat.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<DataFolderStat>? {
+        if b.len() % DATA_FOLDER_STAT_SIZE != 0 {
+            return none
+        }
+        var out: List<DataFolderStat> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(DataFolderStat.read(b, at))
+            at += DATA_FOLDER_STAT_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<DataFolderStat>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * DATA_FOLDER_STAT_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
 /// A context in the `region` scope. A region's tick: events, player commands, tasks on players,
 /// entities and chunks, and messages to a position. Views of anything in the region are valid until
 /// the handler returns (D16, D50).
@@ -6603,6 +6683,75 @@ fn do_player_has_played(token: u64, uuid: Uuid) -> bool ! AbiError {
     return status != 0
 }
 
+fn do_data_folder_read(token: u64, path: String) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.data_folder_read(token, path, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_data_folder_write(token: u64, path: String, data: List<u8>) ! AbiError {
+    let status = abi.data_folder_write(token, path, data)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_data_folder_append(token: u64, path: String, data: List<u8>) ! AbiError {
+    let status = abi.data_folder_append(token, path, data)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_data_folder_stat(token: u64, path: String) -> DataFolderStat ! AbiError {
+    var out: List<u8> = []
+    let status = abi.data_folder_stat(token, path, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    let decoded = DataFolderStat.decode(out) else {
+        fail AbiError { code: STATUS_BAD_LAYOUT }
+    }
+    return decoded
+}
+
+fn do_data_folder_list(token: u64, path: String) -> String ! AbiError {
+    var out: List<u8> = []
+    let status = abi.data_folder_list(token, path, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    let decoded = String.from_utf8(out) else {
+        fail AbiError { code: STATUS_BAD_UTF8 }
+    }
+    return decoded
+}
+
+fn do_data_folder_make(token: u64, path: String) -> bool ! AbiError {
+    let status = abi.data_folder_make(token, path)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return status != 0
+}
+
+fn do_data_folder_remove(token: u64, path: String) ! AbiError {
+    let status = abi.data_folder_remove(token, path)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_data_folder_rename(token: u64, from: String, to: String) ! AbiError {
+    let status = abi.data_folder_rename(token, from, to)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -7902,6 +8051,51 @@ impl RegionCtx {
     pub fn entity_world(self, entity: Entity) -> World ! AbiError {
         return try do_entity_world(self.token, entity)
     }
+
+    /// Reads a whole file. One over 16 MiB returns `io_error`.
+    pub fn data_folder_read(self, path: String) -> List<u8> ! AbiError {
+        return try do_data_folder_read(self.token, path)
+    }
+
+    /// Replaces a whole file, or makes it. It's written beside the file and renamed over it, so a
+    /// crash leaves the old file or the new one. The folder it's in must be there.
+    pub fn data_folder_write(self, path: String, data: List<u8>) ! AbiError {
+        try do_data_folder_write(self.token, path, data)
+    }
+
+    /// Adds to the end of a file, or makes it. The folder it's in must be there.
+    pub fn data_folder_append(self, path: String, data: List<u8>) ! AbiError {
+        try do_data_folder_append(self.token, path, data)
+    }
+
+    /// Says whether a path is a file or a folder, its size and when it was last changed. Returns
+    /// `not_found` when nothing is there.
+    pub fn data_folder_stat(self, path: String) -> DataFolderStat ! AbiError {
+        return try do_data_folder_stat(self.token, path)
+    }
+
+    /// Lists the names in a folder, sorted by their bytes.
+    pub fn data_folder_list(self, path: String) -> String ! AbiError {
+        return try do_data_folder_list(self.token, path)
+    }
+
+    /// Makes a folder and each missing one on the way to it. Returns 1 if it made the folder and 0
+    /// if it was already there. A file in the way returns `io_error`.
+    pub fn data_folder_make(self, path: String) -> bool ! AbiError {
+        return try do_data_folder_make(self.token, path)
+    }
+
+    /// Removes a file or an empty folder. A folder with something in it returns `io_error`, and the
+    /// data folder itself `denied`.
+    pub fn data_folder_remove(self, path: String) ! AbiError {
+        try do_data_folder_remove(self.token, path)
+    }
+
+    /// Moves a file or folder within the data folder. A file replaces a file at the new path, and a
+    /// folder takes only a free path, else `io_error`. The folder it moves to must be there.
+    pub fn data_folder_rename(self, from: String, to: String) ! AbiError {
+        try do_data_folder_rename(self.token, from, to)
+    }
 }
 
 impl GlobalCtx {
@@ -8995,6 +9189,51 @@ impl GlobalCtx {
     pub fn chunk_loaded(self, world: World, chunk_x: i32, chunk_z: i32) -> bool ! AbiError {
         return try do_chunk_loaded(self.token, world, chunk_x, chunk_z)
     }
+
+    /// Reads a whole file. One over 16 MiB returns `io_error`.
+    pub fn data_folder_read(self, path: String) -> List<u8> ! AbiError {
+        return try do_data_folder_read(self.token, path)
+    }
+
+    /// Replaces a whole file, or makes it. It's written beside the file and renamed over it, so a
+    /// crash leaves the old file or the new one. The folder it's in must be there.
+    pub fn data_folder_write(self, path: String, data: List<u8>) ! AbiError {
+        try do_data_folder_write(self.token, path, data)
+    }
+
+    /// Adds to the end of a file, or makes it. The folder it's in must be there.
+    pub fn data_folder_append(self, path: String, data: List<u8>) ! AbiError {
+        try do_data_folder_append(self.token, path, data)
+    }
+
+    /// Says whether a path is a file or a folder, its size and when it was last changed. Returns
+    /// `not_found` when nothing is there.
+    pub fn data_folder_stat(self, path: String) -> DataFolderStat ! AbiError {
+        return try do_data_folder_stat(self.token, path)
+    }
+
+    /// Lists the names in a folder, sorted by their bytes.
+    pub fn data_folder_list(self, path: String) -> String ! AbiError {
+        return try do_data_folder_list(self.token, path)
+    }
+
+    /// Makes a folder and each missing one on the way to it. Returns 1 if it made the folder and 0
+    /// if it was already there. A file in the way returns `io_error`.
+    pub fn data_folder_make(self, path: String) -> bool ! AbiError {
+        return try do_data_folder_make(self.token, path)
+    }
+
+    /// Removes a file or an empty folder. A folder with something in it returns `io_error`, and the
+    /// data folder itself `denied`.
+    pub fn data_folder_remove(self, path: String) ! AbiError {
+        try do_data_folder_remove(self.token, path)
+    }
+
+    /// Moves a file or folder within the data folder. A file replaces a file at the new path, and a
+    /// folder takes only a free path, else `io_error`. The folder it moves to must be there.
+    pub fn data_folder_rename(self, from: String, to: String) ! AbiError {
+        try do_data_folder_rename(self.token, from, to)
+    }
 }
 
 impl WorldgenCtx {
@@ -9752,6 +9991,51 @@ impl NetCtx {
     /// connection.
     pub fn connection_use_once(self, connection: Connection, on: bool) ! AbiError {
         try do_connection_use_once(self.token, connection, on)
+    }
+
+    /// Reads a whole file. One over 16 MiB returns `io_error`.
+    pub fn data_folder_read(self, path: String) -> List<u8> ! AbiError {
+        return try do_data_folder_read(self.token, path)
+    }
+
+    /// Replaces a whole file, or makes it. It's written beside the file and renamed over it, so a
+    /// crash leaves the old file or the new one. The folder it's in must be there.
+    pub fn data_folder_write(self, path: String, data: List<u8>) ! AbiError {
+        try do_data_folder_write(self.token, path, data)
+    }
+
+    /// Adds to the end of a file, or makes it. The folder it's in must be there.
+    pub fn data_folder_append(self, path: String, data: List<u8>) ! AbiError {
+        try do_data_folder_append(self.token, path, data)
+    }
+
+    /// Says whether a path is a file or a folder, its size and when it was last changed. Returns
+    /// `not_found` when nothing is there.
+    pub fn data_folder_stat(self, path: String) -> DataFolderStat ! AbiError {
+        return try do_data_folder_stat(self.token, path)
+    }
+
+    /// Lists the names in a folder, sorted by their bytes.
+    pub fn data_folder_list(self, path: String) -> String ! AbiError {
+        return try do_data_folder_list(self.token, path)
+    }
+
+    /// Makes a folder and each missing one on the way to it. Returns 1 if it made the folder and 0
+    /// if it was already there. A file in the way returns `io_error`.
+    pub fn data_folder_make(self, path: String) -> bool ! AbiError {
+        return try do_data_folder_make(self.token, path)
+    }
+
+    /// Removes a file or an empty folder. A folder with something in it returns `io_error`, and the
+    /// data folder itself `denied`.
+    pub fn data_folder_remove(self, path: String) ! AbiError {
+        try do_data_folder_remove(self.token, path)
+    }
+
+    /// Moves a file or folder within the data folder. A file replaces a file at the new path, and a
+    /// folder takes only a free path, else `io_error`. The folder it moves to must be there.
+    pub fn data_folder_rename(self, from: String, to: String) ! AbiError {
+        try do_data_folder_rename(self.token, from, to)
     }
 }
 
@@ -11391,5 +11675,50 @@ impl ServerCtx {
     /// offline.
     pub fn player_has_played(self, uuid: Uuid) -> bool ! AbiError {
         return try do_player_has_played(self.token, uuid)
+    }
+
+    /// Reads a whole file. One over 16 MiB returns `io_error`.
+    pub fn data_folder_read(self, path: String) -> List<u8> ! AbiError {
+        return try do_data_folder_read(self.token, path)
+    }
+
+    /// Replaces a whole file, or makes it. It's written beside the file and renamed over it, so a
+    /// crash leaves the old file or the new one. The folder it's in must be there.
+    pub fn data_folder_write(self, path: String, data: List<u8>) ! AbiError {
+        try do_data_folder_write(self.token, path, data)
+    }
+
+    /// Adds to the end of a file, or makes it. The folder it's in must be there.
+    pub fn data_folder_append(self, path: String, data: List<u8>) ! AbiError {
+        try do_data_folder_append(self.token, path, data)
+    }
+
+    /// Says whether a path is a file or a folder, its size and when it was last changed. Returns
+    /// `not_found` when nothing is there.
+    pub fn data_folder_stat(self, path: String) -> DataFolderStat ! AbiError {
+        return try do_data_folder_stat(self.token, path)
+    }
+
+    /// Lists the names in a folder, sorted by their bytes.
+    pub fn data_folder_list(self, path: String) -> String ! AbiError {
+        return try do_data_folder_list(self.token, path)
+    }
+
+    /// Makes a folder and each missing one on the way to it. Returns 1 if it made the folder and 0
+    /// if it was already there. A file in the way returns `io_error`.
+    pub fn data_folder_make(self, path: String) -> bool ! AbiError {
+        return try do_data_folder_make(self.token, path)
+    }
+
+    /// Removes a file or an empty folder. A folder with something in it returns `io_error`, and the
+    /// data folder itself `denied`.
+    pub fn data_folder_remove(self, path: String) ! AbiError {
+        try do_data_folder_remove(self.token, path)
+    }
+
+    /// Moves a file or folder within the data folder. A file replaces a file at the new path, and a
+    /// folder takes only a free path, else `io_error`. The folder it moves to must be there.
+    pub fn data_folder_rename(self, from: String, to: String) ! AbiError {
+        try do_data_folder_rename(self.token, from, to)
     }
 }

@@ -7,7 +7,8 @@
 /// A call that returns but took longer than its budget on the clock counts as one that ran out.
 /// The clock is the thread's CPU time, so a call isn't charged for time the host's thread spent
 /// waiting to run; past `backstop_ns` of wall time, a call is over whatever its CPU time
-/// (CAL-1967).
+/// (CAL-1967). Time spent in the calls that read and write its data folder is on neither clock
+/// (CAL-2839).
 ///
 /// - **Budgets.** A tick's calls share the plugin's tick budget, 10 ms by default, which
 ///   `new_tick` starts again; a worldgen chunk stage's call gets the worldgen budget, 500 ms by
@@ -747,6 +748,9 @@ pub struct Guard {
     // group's wall time (CAL-1967).
     tick_spent_ns: u64 = 0
     tick_cutoff_ns: u64 = 0
+    // The clock that gathers the time of data folder calls, and what it held as the tick began.
+    folder_clock: u64 = 0
+    folder_before: u64 = 0
     // The clock reading at which a library's call running ahead on a worker stops at its next host
     // call, 0 for its fuel alone (CAL-1801).
     ahead_stop_ns: u64 = 0
@@ -1169,7 +1173,8 @@ impl CallClock {
 /// The nanoseconds the service clock at `at` holds, 0 without one. A routed service call that
 /// faults adds its whole time, the fault's capture and report included, so its callers' own time
 /// leaves that out: the fault is the service's (CAL-1760). Every other call's time is its caller's
-/// too.
+/// too. `data_folder.off_budget` adds the time of data folder calls here, to `routed_clock`'s cell
+/// and to `fault_cpu_clock`'s, as that's no plugin's own (CAL-2839).
 pub fn clock_ns(at: u64) -> u64 {
     if at == 0 { return 0 }
     return unsafe { calcite_deadline_clock_load(at) }
@@ -1220,6 +1225,12 @@ impl Guard {
     /// The clock's cells must outlive the guard.
     pub unsafe fn use_call_clock(mut self, clock: CallClock) {
         self.call_clock = clock
+    }
+
+    /// Has the end of a tick move on by the time data folder calls take in it, which the service
+    /// clock at `at` gathers, 0 for none. The clock must outlive the guard (CAL-2839).
+    pub unsafe fn use_folder_clock(mut self, at: u64) {
+        self.folder_clock = at
     }
 
     pub fn call_on_wall(self) -> bool {
@@ -1483,6 +1494,7 @@ impl Guard {
     pub fn new_tick(mut self, cutoff_ns: u64 = 0) {
         self.wasm_timing = none
         self.tick_cutoff_ns = cutoff_ns
+        self.folder_before = clock_ns(self.folder_clock)
         self.tick_spent_ns = 0
         self.tick_closed_ns = 0
         self.open = false
@@ -1530,7 +1542,8 @@ impl Guard {
     }
 
     pub fn call_cutoff_ns(self, budget: Budget) -> u64 {
-        return if budget == Budget.Tick and self.forced == none and not self.call_clock.is_set() { self.tick_cutoff_ns } else { 0u64 }
+        if self.tick_cutoff_ns == 0 or budget != Budget.Tick or self.forced != none or self.call_clock.is_set() { return 0 }
+        return self.tick_cutoff_ns + clock_ns(self.folder_clock).saturating_sub(self.folder_before)
     }
 
     /// Whether `client` has spent its part of the budget for clients in this tick, counting what

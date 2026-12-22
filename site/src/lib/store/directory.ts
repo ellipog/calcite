@@ -42,6 +42,7 @@ export const CAPABILITIES = {
 	mining_observer: 'owner',
 	visibility_control: 'owner',
 	whole_world: 'trusted',
+	data_folder: 'trusted',
 } as const;
 export type Capability = keyof typeof CAPABILITIES;
 

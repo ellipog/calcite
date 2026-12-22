@@ -127,6 +127,7 @@ export const STORE_JA: StoreDict = {
 		mining_observer: 'プレイヤーが掘ったものと、アンチ X-ray がその近くで見せたものを読み取る',
 		visibility_control: '特定のプレイヤーに対するアンチ X-ray を一定時間厳しくする',
 		whole_world: 'どの呼び出しからでもすべてのプレイヤー、ブロック、エンティティに届く',
+		data_folder: 'Java 版で使っていたフォルダーなど、plugins 内の 1 つのフォルダーを読み書きする',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',
