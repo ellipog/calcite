@@ -81,6 +81,8 @@ export interface ClientDict {
 		menu: string;
 		close: string;
 		language: string;
+		chooseLanguage: string;
+		suggestedLanguage: string;
 	};
 	code: {
 		copy: string;
@@ -467,6 +469,8 @@ export const CLIENT_EN: ClientDict = {
 		menu: 'menu',
 		close: 'close',
 		language: 'Language',
+		chooseLanguage: 'Choose language',
+		suggestedLanguage: 'Suggested',
 	},
 	code: {
 		copy: 'copy',
