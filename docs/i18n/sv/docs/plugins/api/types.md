@@ -231,6 +231,17 @@ Vad en asynkron filåtgärd gör, i pluginens egen mapp.
 | `delete` | 3 | Tar bort filen. |
 | `list` | 4 | Listar en mapps namn, ett per rad. |
 
+### PackSource
+
+Vad `resource_pack_publish` gör paketet av.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `file` | 0 | En färdig zip under `plugins/<id>/files/`, som serveras precis som den är. |
+| `folder` | 1 | En mapp under `plugins/<id>/files/`, som Calcite zippar. Namn som börjar med en punkt utelämnas. |
+| `zip` | 2 | En färdig zips byte, som serveras precis som de är. |
+| `entries` | 3 | Filer som Calcite zippar: en namnlös NBT-compound från varje sökväg i paketet, till exempel `assets/minecraft/lang/en_us.json`, till dess innehåll som en bytearray. |
+
 ### SocketKind
 
 Typerna av asynkrona socketar.
@@ -552,6 +563,15 @@ Vad som hände med en virtuell meny som följs.
 | `click` | 1 | Den aktuella menyn fick ett klick som inte avbröts. |
 | `closed` | 2 | Vyn stängdes och är inte längre giltig. |
 | `rejected` | 3 | Den begärda menyn öppnades inte. |
+
+### VisibilityProfile
+
+Hur mycket `hide-ores-raycast` visar en spelare, för `player_set_visibility_profile`. En profil visar alltid mindre än operatörens inställningar, aldrig mer. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `ordinary` | 0 | Operatörens inställningar. |
+| `strict_rays` | 1 | Linjerna dras från där spelarens ögon är, inte från där de snart kommer att vara. |
 
 ## Layouter {#layouts}
 

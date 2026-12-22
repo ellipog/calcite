@@ -1,0 +1,1005 @@
+/// Passive evidence scoped to one connection. Only the last presentation at nearby cells
+/// is cached. It becomes readable at a dig or a subsequent nearby packet, never as a map.
+module plugin.mining_views
+
+import nbt.tag.{Tag}
+
+pub const VIEW_UNKNOWN: u8 = 0
+pub const VIEW_REAL: u8 = 1
+pub const VIEW_CONCEALED: u8 = 2
+pub const VIEW_FAKE: u8 = 3
+pub const VIEW_INVALIDATED: u8 = 4
+pub const VIEW_START: u8 = 1
+pub const VIEW_STOP: u8 = 2
+pub const VIEW_ABORT: u8 = 3
+pub const VIEW_MINED: u8 = 4
+const VIEW_UPDATE: u8 = 5
+const VIEW_RESET: u8 = 6
+
+// A producer labels one committed write, never an inferred action around the same tick.
+pub const CAUSE_DIG: u8 = 1
+pub const CAUSE_BLAST: u8 = 2
+pub const CAUSE_PISTON: u8 = 3
+pub const CAUSE_RAY: u8 = 4
+pub const CAUSE_NEAR: u8 = 5
+pub const CAUSE_REFRESH: u8 = 6
+pub const CAUSE_EDIT: u8 = 7
+
+pub struct PresentationCause {
+    pub kind: u8 = 0
+    pub actor: u64 = 0
+    pub op: i64 = 0
+    pub origin: i64 = 0
+    pub pos: (i32, i32, i32)? = none
+    pub was: i32 = -1
+    pub now: i32 = -1
+    // Which write this was in its level. For a repaired sparse decoy, the vein as it stood
+    // before the write, and the newest write that could have made a decoy there without the
+    // viewers being sent it. None of these leave this module.
+    stamp: i64 = 0
+    since: i64 = 0
+    anchor: (i32, i32, i32)? = none
+    ground: bool = false
+}
+
+// Chunks remembered with a write that could have made a decoy, before all older chunks are doubted.
+const UNSURE_CHUNKS: usize = 1024
+// Enough for the widest view, 32 chunks each way.
+const SENT_CHUNKS: usize = 4400
+const SENT_CELLS: usize = 512
+// And in all of a viewer's chunks together, so a long stay among many changes costs little.
+const SENT_CELLS_ALL: usize = 8192
+
+pub struct PresentationEdits {
+    pub active: PresentationCause = PresentationCause()
+    writes: List<PresentationCause> = []
+    lost: bool = false
+    corrections: Map<(i32, i32, i32), PresentationCause> = Map<(i32, i32, i32), PresentationCause>()
+    // Writes counted since observation began, over every tick. It never goes back.
+    stamp: i64 = 0
+    floor: i64 = 0
+    unsure: Map<(i32, i32), i64> = Map<(i32, i32), i64>()
+}
+
+impl PresentationEdits {
+    /// Starts after `last`, so nothing encoded while no one was observing is ever trusted.
+    pub fn starting(last: i64) -> PresentationEdits {
+        return PresentationEdits { stamp: last + 1, floor: last + 1 }
+    }
+
+    pub fn count(self) -> i64 {
+        return self.stamp
+    }
+
+    // A decoy may now be computed at x, z that no viewer was sent. Chunks encoded before
+    // this can't vouch for what the level computes there.
+    pub fn doubt(mut self, x: i32, z: i32, reach: i32) {
+        for cx in (x - reach) >> 4..((x + reach) >> 4) + 1 {
+            for cz in (z - reach) >> 4..((z + reach) >> 4) + 1 {
+                if self.unsure.len() >= UNSURE_CHUNKS and not self.unsure.contains((cx, cz)) {
+                    self.unsure.clear()
+                    self.floor = self.stamp
+                }
+                self.unsure.insert((cx, cz), self.stamp)
+            }
+        }
+    }
+
+    fn since(self, x: i32, z: i32) -> i64 {
+        return (self.unsure.get((x >> 4, z >> 4)) ?? 0).max(self.floor)
+    }
+
+    pub fn clear(mut self) {
+        self.writes.clear()
+        self.corrections.clear()
+        self.lost = false
+    }
+
+    pub fn changed(mut self, x: i32, y: i32, z: i32) {
+        self.stamp += 1
+        // A later write after a repair pass can supersede its output before fanout.
+        if not self.corrections.is_empty() { self.lost = true }
+        if self.writes.len() >= 128 {
+            self.lost = true
+            return
+        }
+        var item = self.active
+        if item.kind == CAUSE_DIG and item.pos != some((x, y, z)) { item = PresentationCause {} }
+        item.pos = some((x, y, z))
+        item.stamp = self.stamp
+        self.writes.push(item)
+    }
+
+    // Only the actual repair loop can name an affected cell. A second write in the
+    // dependency ball, including a rewrite of the same cell, destroys attribution.
+    pub fn corrected(mut self, x: i32, y: i32, z: i32, reach: i32, was: u32, now: u32, losses: List<(i32, i32, i32, u32)>, anchor: (i32, i32, i32)? = none, ground: bool = false) {
+        if self.lost { return }
+        let key = (x, y, z)
+        if self.corrections.len() >= 256 or losses.len() > 128 {
+            self.lost = true
+            return
+        }
+        if self.corrections.contains(key) {
+            self.corrections.insert(key, PresentationCause {})
+            return
+        }
+        var found = PresentationCause {}
+        for entry in self.writes {
+            let (px, py, pz) = entry.pos else continue
+            if (i64(px) - i64(x)).abs() + (i64(py) - i64(y)).abs() + (i64(pz) - i64(z)).abs() > i64(reach) { continue }
+            if found.pos != none { return }
+            found = entry
+        }
+        if found.kind == 0 { return }
+        var distinct = 0
+        for (px, py, pz, _) in losses {
+            if (i64(px) - i64(x)).abs() + (i64(py) - i64(y)).abs() + (i64(pz) - i64(z)).abs() > i64(reach) { continue }
+            if found.pos != some((px, py, pz)) { return }
+            distinct += 1
+        }
+        if distinct != 1 { return }
+        found.was = i32.wrap(was)
+        found.now = i32.wrap(now)
+        found.anchor = anchor
+        found.ground = ground
+        found.since = self.since(x, z)
+        self.corrections.insert(key, found)
+    }
+
+    pub fn sent(self, x: i32, y: i32, z: i32) -> PresentationCause {
+        if self.lost { return PresentationCause {} }
+        return self.corrections.get((x, y, z)) ?? PresentationCause {}
+    }
+}
+
+fn reason(c: PresentationCause, session: u64) -> String {
+    if c.kind == CAUSE_DIG and c.actor != 0 {
+        if c.origin > 0 { return String("secondary") }
+        return if c.actor == session { String("direct") } else { String("other_player") }
+    }
+    if c.kind == CAUSE_BLAST { return String("explosion") }
+    if c.kind == CAUSE_PISTON { return String("piston") }
+    if c.kind == CAUSE_RAY { return String("ray") }
+    if c.kind == CAUSE_NEAR { return String("proximity") }
+    if c.kind == CAUSE_REFRESH { return String("refresh") }
+    return String("unknown")
+}
+
+/// Session-local, actor-owned. A lease can only narrow predictions made by
+/// an already active ray watch. No chunk bytes or world settings are replaced.
+pub struct VisibilityLease {
+    pub revision: i64 = 1
+    pub owner: u32? = none
+    pub expires: i64 = 0
+    pub epoch: u64 = 0
+}
+
+impl VisibilityLease {
+    pub fn permits(self, owner: u32, revision: i64) -> bool {
+        return self.revision == revision and (self.owner == none or self.owner == some(owner))
+    }
+
+    pub fn clear(mut self) {
+        self.revision += 1
+        self.owner = none
+        self.expires = 0
+        self.epoch = 0
+    }
+
+    pub fn set(mut self, owner: u32, epoch: u64, now: i64, ticks: i32) {
+        self.clear()
+        if ticks > 0 {
+            self.owner = some(owner)
+            self.epoch = epoch
+            self.expires = now + i64(ticks)
+        }
+    }
+
+    pub fn valid(self, now: i64, epoch: u64?, granted: bool) -> bool {
+        return self.owner != none and granted and epoch == some(self.epoch) and now < self.expires
+    }
+}
+
+pub struct VisibilitySnapshot {
+    pub lease: VisibilityLease = VisibilityLease()
+    pub tick: i64 = 0
+    pub ray: bool = false
+    pub decoys: i32 = 0
+    pub supported: bool = false
+    pub pending: bool = false
+}
+
+impl VisibilitySnapshot {
+    pub fn tag(self, world: u64, caller: u32) -> Tag {
+        var m = JavaHashMap<String, Tag>()
+        m.insert(String("world"), Tag.Long(i64.wrap(world)))
+        m.insert(String("revision"), Tag.Long(self.lease.revision))
+        m.insert(String("profile"), Tag.Int(if self.lease.owner == none { 0 } else { 1 }))
+        m.insert(String("remaining"), Tag.Int(i32.wrap((self.lease.expires - self.tick).max(0))))
+        m.insert(String("own"), Tag.Byte(if self.lease.owner == some(caller) { 1 } else { 0 }))
+        m.insert(String("ray"), Tag.Byte(if self.ray { 1 } else { 0 }))
+        m.insert(String("decoys"), Tag.Str(if self.decoys == 1 { String("veins") } else if self.decoys == 2 { String("full") } else { String("off") }))
+        m.insert(String("strict_supported"), Tag.Byte(if self.supported { 1 } else { 0 }))
+        m.insert(String("pending"), Tag.Byte(if self.pending { 1 } else { 0 }))
+        return Tag.Compound(m)
+    }
+}
+
+/// Only the presented protocol state. The original state and the decoy key never enter this module.
+pub struct Presentation {
+    pub state: i32 = -1
+    pub kind: u8 = VIEW_UNKNOWN
+    pub sparse: bool = false
+    pub ground: bool = false
+    // Only while the server attributes a sparse decoy. Cleared before caching a presentation.
+    pub anchor: (i32, i32, i32)? = none
+    pub group: i64 = 0
+    pub packet: i64 = 0
+    pub chunk_packet: i64 = 0
+    pub tick: i64 = 0
+    pub source: u8 = 0
+}
+
+pub struct ViewRow {
+    seq: i64
+    tick: i64
+    event: u8
+    x: i32
+    y: i32
+    z: i32
+    op: i64
+    origin: i64 = 0
+    mode: i32 = -1
+    prior: Presentation
+    current: Presentation
+    cause: PresentationCause = PresentationCause()
+}
+
+// One chunk packet queued to this viewer that was encoded with sparse decoys. `made` and `sent`
+// count the level's writes when it was encoded and queued, `missing` the chunks beside it that
+// weren't there to read. `replaced` are its cells sent again on their own since.
+struct SentChunk {
+    serial: i64
+    tick: i64
+    made: i64
+    sent: i64
+    missing: u8
+    replaced: Set<i32> = Set<i32>()
+}
+
+/// Why each attributed repair near a dig had an earlier image or not. Counts only.
+pub struct RepairTally {
+    pub cached: i64 = 0
+    pub attested: i64 = 0
+    pub unsent: i64 = 0
+    pub stale: i64 = 0
+    pub late: i64 = 0
+    pub edge: i64 = 0
+    pub replaced: i64 = 0
+    pub mixed: i64 = 0
+}
+
+impl RepairTally {
+    pub fn add(mut self, other: RepairTally) {
+        self.cached += other.cached
+        self.attested += other.attested
+        self.unsent += other.unsent
+        self.stale += other.stale
+        self.late += other.late
+        self.edge += other.edge
+        self.replaced += other.replaced
+        self.mixed += other.mixed
+    }
+}
+
+fn cell_key(x: i32, y: i32, z: i32) -> i32 {
+    return ((y + 2048) << 8) | ((z & 15) << 4) | (x & 15)
+}
+
+// Whether a decoy at x, z depends on a chunk that was missing as its own was encoded. Sides
+// are in the order the encoder reads them: west, east, north, south, then the corners.
+fn beside_missing(missing: u8, x: i32, z: i32, reach: i32) -> bool {
+    if missing == 0u8 { return false }
+    let west = (x & 15) < reach
+    let east = (x & 15) > 15 - reach
+    let north = (z & 15) < reach
+    let south = (z & 15) > 15 - reach
+    let near_side = [west, east, north, south, west and north, east and north, west and south, east and south]
+    for i in 0usize..8 {
+        if near_side[i] and (u32(missing) >> u32.wrap(i)) & 1u32 != 0u32 { return true }
+    }
+    return false
+}
+
+pub struct MiningViews {
+    pub dim: usize
+    cells: Map<(i32, i32, i32), Presentation> = Map<(i32, i32, i32), Presentation>()
+    rows: List<ViewRow> = List<ViewRow>()
+    frozen: Shared<List<ViewRow>>? = none
+    seq: i64 = 0
+    serial: i64 = 0
+    chunks: Map<(i32, i32), i64> = Map<(i32, i32), i64>()
+    groups: Map<(i32, i32, i32), i64> = Map<(i32, i32, i32), i64>()
+    group_serial: i64 = 0
+    budget_tick: i64 = 0
+    classified: i32 = 0
+    focus: (i32, i32, i32, i64)? = none
+    sent: Map<(i32, i32), SentChunk> = Map<(i32, i32), SentChunk>()
+    // How many cells `sent` keeps, or more where chunks were let go since it was last counted.
+    resent: usize = 0
+    pub tally: RepairTally = RepairTally()
+}
+
+fn near(a: i32, b: i32) -> bool {
+    return i64(a) - i64(b) >= -6 and i64(a) - i64(b) <= 6
+}
+
+impl MiningViews {
+    pub fn snapshot(mut self) -> Shared<List<ViewRow>>? {
+        if self.rows.is_empty() { return none }
+        if self.frozen == none { self.frozen = some(Shared(self.rows.copy())) }
+        return self.frozen.copy()
+    }
+
+    fn append(mut self, tick: i64, event: u8, x: i32, y: i32, z: i32, op: i64, prior: Presentation, current: Presentation, origin: i64 = 0, mode: i32 = -1, cause: PresentationCause? = none) {
+        self.frozen = none
+        self.seq += 1
+        if self.rows.len() == 128 { _ = self.rows.remove(0) }
+        self.rows.push(ViewRow { seq: self.seq, tick: tick, event: event, x: x, y: y, z: z, op: op, prior: prior, current: current, origin: origin, mode: mode, cause: cause ?? PresentationCause {} })
+    }
+
+    pub fn clear_history(mut self, tick: i64) {
+        let dim = self.dim
+        self.rows.clear()
+        self.reset(dim, tick)
+    }
+
+    pub fn reset(mut self, dim: usize, tick: i64) {
+        if dim != self.dim {
+            self.rows.clear()
+            self.dim = dim
+        }
+        self.chunks.clear()
+        self.sent.clear()
+        self.overflowed(tick)
+    }
+
+    // Too many cells or veins to keep. What chunks were queued still holds.
+    fn overflowed(mut self, tick: i64) {
+        self.cells.clear()
+        self.groups.clear()
+        self.focus = none
+        self.append(tick, VIEW_RESET, 0, 0, 0, 0, Presentation {}, Presentation { kind: VIEW_INVALIDATED })
+    }
+
+    pub fn forget(mut self, cx: i32, cz: i32, tick: i64) {
+        _ = self.chunks.remove((cx, cz))
+        _ = self.sent.remove((cx, cz))
+        // A sparse group can have members one cell either side of an anchor. Losing one
+        // of those chunks invalidates the attribution even on its still-loaded side.
+        let left = i64(cx) * 16
+        let front = i64(cz) * 16
+        var gone = Set<i64>()
+        var anchors = List<(i32, i32, i32)>()
+        for (key, serial) in self.groups {
+            let (x, _, z) = key
+            if i64(x) >= left - 1 and i64(x) <= left + 16 and i64(z) >= front - 1 and i64(z) <= front + 16 {
+                anchors.push(key)
+                gone.insert(serial)
+            }
+        }
+        for key in anchors { _ = self.groups.remove(key) }
+        var lost = List<(i32, i32, i32)>()
+        for (key, shown) in self.cells {
+            let (x, _, z) = key
+            if (x >> 4 == cx and z >> 4 == cz) or gone.contains(shown.group) { lost.push(key) }
+        }
+        for key in lost { _ = self.cells.remove(key) }
+        if let (x, y, z, _) = self.focus {
+            if (x >> 4 == cx and z >> 4 == cz) or lost.contains((x, y, z)) {
+                self.focus = none
+                self.append(tick, VIEW_RESET, x, y, z, 0, Presentation {}, Presentation { kind: VIEW_INVALIDATED })
+            }
+        }
+    }
+
+    // Classification can inspect neighboring cells. Reserve most of the budget for live changes.
+    pub fn classify(mut self, tick: i64, chunk: bool) -> bool {
+        if tick != self.budget_tick {
+            self.budget_tick = tick
+            self.classified = 0
+        }
+        if self.classified >= 48 or (chunk and self.classified >= 36) { return false }
+        self.classified += 1
+        return true
+    }
+
+    pub fn next_packet(mut self) -> i64 {
+        self.serial += 1
+        return self.serial
+    }
+
+    /// Notes that the chunk's packet was queued to this viewer, whichever way it's encoded.
+    /// `made` is below zero where its decoys can't be vouched for.
+    pub fn chunk_sent(mut self, cx: i32, cz: i32, tick: i64, made: i64, sent: i64, missing: u8) {
+        if self.chunks.len() >= SENT_CHUNKS and not self.chunks.contains((cx, cz)) {
+            self.chunks.clear()
+            self.sent.clear()
+        }
+        // A packet with its bytes at hand was numbered as it was read.
+        let serial = self.chunks.get((cx, cz)) ?? self.next_packet()
+        self.chunks.insert((cx, cz), serial)
+        if made < 0 {
+            _ = self.sent.remove((cx, cz))
+            return
+        }
+        self.sent.insert((cx, cz), SentChunk { serial: serial, tick: tick, made: made, sent: sent, missing: missing })
+    }
+
+    /// Notes that the cell was queued on its own, so its chunk's packet no longer says what it is.
+    pub fn cell_sent(mut self, x: i32, y: i32, z: i32) {
+        let key = (x >> 4, z >> 4)
+        var full = false
+        if let c = mut self.sent.find(key) {
+            let before = c.replaced.len()
+            c.replaced.insert(cell_key(x, y, z))
+            self.resent += c.replaced.len() - before
+            full = c.replaced.len() > SENT_CELLS
+        }
+        if full { _ = self.sent.remove(key) }
+        if self.resent > SENT_CELLS_ALL {
+            self.resent = 0
+            for (_, c) in self.sent { self.resent += c.replaced.len() }
+            // Forgetting chunks only leaves later repairs unknown.
+            if self.resent > SENT_CELLS_ALL / 2 {
+                self.sent.clear()
+                self.resent = 0
+            }
+        }
+    }
+
+    // What this viewer's own chunk packet showed at a repaired cell, where that is certain: it
+    // was encoded after anything that could have added a decoy, with every chunk the decoy
+    // depends on, it was queued before the write, and the cell wasn't sent again since.
+    fn attested(mut self, x: i32, y: i32, z: i32, cause: PresentationCause, count: bool) -> Presentation? {
+        let anchor = cause.anchor else return none
+        var why = 0
+        var found: Presentation? = none
+        if let c = self.sent.find((x >> 4, z >> 4)) {
+            if c.replaced.contains(cell_key(x, y, z)) {
+                why = 1
+            } else if c.made < cause.since {
+                why = 2
+            } else if c.sent >= cause.stamp {
+                why = 3
+            } else if beside_missing(c.missing, x, z, 6) {
+                why = 4
+            } else {
+                why = 5
+                found = some(Presentation { state: cause.was, kind: VIEW_FAKE, sparse: true, ground: cause.ground, anchor: some(anchor), packet: c.serial, chunk_packet: c.serial, tick: c.tick, source: 4 })
+            }
+        }
+        if count {
+            if why == 0 { self.tally.unsent += 1 }
+            if why == 1 { self.tally.replaced += 1 }
+            if why == 2 { self.tally.stale += 1 }
+            if why == 3 { self.tally.late += 1 }
+            if why == 4 { self.tally.edge += 1 }
+            if why == 5 { self.tally.attested += 1 }
+        }
+        return found
+    }
+
+    // The opaque number of the vein at `anchor` in this viewer's history.
+    fn group_of(mut self, anchor: (i32, i32, i32), tick: i64) -> i64 {
+        if let serial = self.groups.get(anchor) { return serial }
+        if self.groups.len() == 128 { self.overflowed(tick) }
+        self.group_serial += 1
+        self.groups.insert(anchor, self.group_serial)
+        return self.group_serial
+    }
+
+    pub fn action(mut self, tick: i64, event: u8, x: i32, y: i32, z: i32, op: i64, origin: i64 = 0, mode: i32 = -1) {
+        let shown = self.cells.get((x, y, z)) ?? Presentation {}
+        self.focus = some((x, y, z, tick))
+        self.append(tick, event, x, y, z, op, shown, shown, origin: origin, mode: mode)
+    }
+
+    pub fn discard(mut self, x: i32, y: i32, z: i32, tick: i64) {
+        if self.cells.remove((x, y, z)) == none { return }
+        if let (fx, fy, fz, _) = self.focus {
+            if near(fx, x) and near(fy, y) and near(fz, z) {
+                self.focus = none
+                self.append(tick, VIEW_RESET, x, y, z, 0, Presentation {}, Presentation { kind: VIEW_INVALIDATED })
+            }
+        }
+    }
+
+    pub fn presented(mut self, x: i32, y: i32, z: i32, value: Presentation) {
+        self.record(x, y, z, value, PresentationCause {})
+    }
+
+    pub fn record(mut self, x: i32, y: i32, z: i32, value: Presentation, cause: PresentationCause) {
+        var shown = value
+        let key = (x, y, z)
+        let chunk = (x >> 4, z >> 4)
+        if shown.source == 3 and self.chunks.get(chunk) != some(shown.packet) {
+            self.forget(chunk.0, chunk.1, shown.tick)
+        }
+        if self.cells.len() == 256 and not self.cells.contains(key) {
+            self.overflowed(shown.tick)
+        }
+        // Only name a generation for which there was an observed chunk packet.
+        // A block update for an unobserved chunk has no inferable generation.
+        if shown.source == 3 {
+            if self.chunks.len() >= SENT_CHUNKS and not self.chunks.contains(chunk) {
+                self.chunks.clear()
+                self.sent.clear()
+            }
+            self.chunks.insert(chunk, shown.packet)
+        }
+        shown.chunk_packet = self.chunks.get(chunk) ?? 0
+        var prior = self.cells.get(key) ?? Presentation {}
+        var beside = false
+        if let (fx, fy, fz, when) = self.focus {
+            beside = shown.tick >= when and shown.tick - when <= 3 and near(fx, x) and near(fy, y) and near(fz, z)
+        }
+        if cause.was >= 0 and shown.source != 3 {
+            if prior.kind == VIEW_FAKE and prior.state == cause.was {
+                if beside { self.tally.cached += 1 }
+            } else if prior.state < 0 or (prior.source == 3 and prior.state == cause.was and prior.kind == VIEW_UNKNOWN) {
+                if let kept = self.attested(x, y, z, cause, beside) {
+                    // Naming the vein can drop what's remembered, which ends the association too.
+                    if beside {
+                        prior = kept
+                        prior.group = self.group_of(kept.anchor!, shown.tick)
+                        prior.anchor = none
+                    }
+                }
+            } else if beside {
+                self.tally.mixed += 1
+            }
+        }
+        // A restatement proves the same numeric presentation. It is not a transition,
+        // and a change in the underlying classification cannot establish what the viewer saw.
+        if prior.state >= 0 and prior.state == shown.state {
+            let same_group = if shown.kind == VIEW_FAKE and shown.sparse {
+                if let anchor = shown.anchor { prior.group > 0 and self.groups.get(anchor) == some(prior.group) } else { false }
+            } else { true }
+            if not same_group or prior.kind != shown.kind or prior.sparse != shown.sparse or prior.ground != shown.ground {
+                self.cells.insert(key, Presentation { state: shown.state, packet: shown.packet, tick: shown.tick, source: shown.source })
+            }
+            return
+        }
+        if shown.kind == VIEW_FAKE and shown.sparse {
+            if let anchor = shown.anchor {
+                shown.group = self.group_of(anchor, shown.tick)
+            }
+        }
+        shown.anchor = none
+        self.cells.insert(key, shown)
+        if let (fx, fy, fz, when) = self.focus {
+            if shown.tick >= when and shown.tick - when <= 3 and near(fx, x) and near(fy, y) and near(fz, z) {
+                let certain = if cause.was >= 0 {
+                    prior.kind == VIEW_FAKE and cause.was == prior.state and cause.now == shown.state and shown.kind != VIEW_UNKNOWN
+                } else { true }
+                self.append(shown.tick, VIEW_UPDATE, x, y, z, 0, prior, shown, cause: if certain { some(cause) } else { none })
+            }
+        }
+    }
+}
+
+fn name_of(event: u8) -> String {
+    if event == VIEW_START { return String("start") }
+    if event == VIEW_STOP { return String("stop") }
+    if event == VIEW_ABORT { return String("abort") }
+    if event == VIEW_MINED { return String("mined") }
+    if event == VIEW_UPDATE { return String("update") }
+    return String("invalidated")
+}
+
+fn image(v: Presentation) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    let kind = if v.kind == VIEW_REAL { "real" } else if v.kind == VIEW_CONCEALED { "concealed" } else if v.kind == VIEW_FAKE { "fake" } else if v.kind == VIEW_INVALIDATED { "invalidated" } else { "unknown" }
+    m.insert(String("kind"), Tag.Str(String(kind)))
+    if v.state >= 0 {
+        m.insert(String("state"), Tag.Int(v.state))
+        m.insert(String("packet"), Tag.Long(v.packet))
+        if v.chunk_packet > 0 { m.insert(String("chunk_packet"), Tag.Long(v.chunk_packet)) }
+        m.insert(String("tick"), Tag.Long(v.tick))
+        let source = if v.source == 1 { "single" } else if v.source == 2 { "section" } else if v.source == 4 { "chunk_repair" } else { "chunk" }
+        m.insert(String("source"), Tag.Str(String(source)))
+    }
+    if v.kind == VIEW_FAKE {
+        if v.sparse and v.group > 0 { m.insert(String("group"), Tag.Long(v.group)) }
+        m.insert(String("mode"), Tag.Str(if v.sparse { String("veins") } else { String("full") }))
+        m.insert(String("underlay"), Tag.Str(if v.ground { String("ground_only") } else { String("mixed_or_unknown") }))
+    }
+    return Tag.Compound(m)
+}
+
+pub fn view_page(session: u64, world: u64, after: i64, snapshot: Shared<List<ViewRow>>?) -> Tag {
+    var root = JavaHashMap<String, Tag>()
+    var rows = List<Tag>()
+    var cursor = after
+    var gap = false
+    if let history = snapshot {
+        if not history.value.is_empty() and (after < history.value[0].seq - 1 or after > history.value[history.value.len() - 1].seq) {
+            cursor = 0
+            gap = true
+        }
+        for row in history.value {
+            if row.seq <= cursor { continue }
+            var m = JavaHashMap<String, Tag>()
+            m.insert(String("seq"), Tag.Long(row.seq))
+            m.insert(String("tick"), Tag.Long(row.tick))
+            m.insert(String("type"), Tag.Str(name_of(row.event)))
+            if row.event != VIEW_RESET { m.insert(String("pos"), Tag.IntArray([row.x, row.y, row.z])) }
+            if row.op > 0 { m.insert(String("op"), Tag.Long(row.op)) }
+            if row.mode >= 0 { m.insert(String("gamemode"), Tag.Int(row.mode)) }
+            if row.event == VIEW_MINED {
+                m.insert(String("secondary"), Tag.Byte(if row.origin != 0 { 1 } else { 0 }))
+                if row.origin > 0 or row.op > 0 {
+                    m.insert(String("origin"), Tag.Long(if row.origin > 0 { row.origin } else { row.op }))
+                }
+            }
+            if row.event == VIEW_RESET { m.insert(String("cause"), Tag.Str(String("invalidated"))) }
+            if row.event == VIEW_UPDATE {
+                let c = row.cause
+                m.insert(String("cause"), Tag.Str(reason(c, session)))
+                if let (x, y, z) = c.pos { m.insert(String("cause_pos"), Tag.IntArray([x, y, z])) }
+                if c.actor != 0 {
+                    m.insert(String("actor"), Tag.Long(i64.wrap(c.actor)))
+                    m.insert(String("secondary"), Tag.Byte(if c.origin > 0 { 1 } else { 0 }))
+                    if c.op > 0 {
+                        m.insert(String("op"), Tag.Long(c.op))
+                        m.insert(String("origin"), Tag.Long(if c.origin > 0 { c.origin } else { c.op }))
+                    }
+                }
+            }
+            m.insert(String("prior"), image(row.prior))
+            m.insert(String("current"), image(row.current))
+            let restored = row.event == VIEW_UPDATE and (row.prior.kind == VIEW_FAKE or row.prior.kind == VIEW_CONCEALED) and row.current.kind == VIEW_REAL and row.prior.state != row.current.state
+            m.insert(String("restored"), Tag.Byte(if restored { 1i8 } else { 0i8 }))
+            if row.event == VIEW_RESET { gap = true }
+            rows.push(Tag.Compound(m))
+            cursor = row.seq
+            if rows.len() == 32 { break }
+        }
+    } else if after > 0 {
+        gap = true
+        cursor = 0
+    }
+    root.insert(String("version"), Tag.Int(1))
+    root.insert(String("session"), Tag.Long(i64.wrap(session)))
+    root.insert(String("world"), Tag.Long(i64.wrap(world)))
+    root.insert(String("next"), Tag.Long(cursor))
+    root.insert(String("gap"), Tag.Byte(if gap { 1i8 } else { 0i8 }))
+    root.insert(String("rows"), Tag.List(rows))
+    return Tag.Compound(root)
+}
+
+@test
+fn a_mined_row_remembers_origin_mode_and_only_a_known_chunk_generation() {
+    var journal = MiningViews { dim: 0 }
+    journal.presented(1, 2, 3, Presentation { state: 4, kind: VIEW_REAL, source: 3, tick: 1, packet: 11 })
+    journal.presented(1, 2, 3, Presentation { state: 0, kind: VIEW_REAL, source: 1, tick: 2, packet: 12 })
+    journal.action(2, VIEW_MINED, 1, 2, 3, 102, origin: 99, mode: 0)
+    let Tag.Compound(page) = view_page(55, 66, 0, journal.snapshot()) else panic("missing page")
+    let Tag.List(entries) = page.find("rows") else panic("missing rows")
+    let Tag.Compound(row) = entries[0] else panic("missing harvest")
+    let Tag.Compound(displayed) = row.find("current") else panic("missing presentation")
+    assert(row["secondary"] == Tag.Byte(1) and row["origin"] == Tag.Long(99))
+    assert(row["op"] == Tag.Long(102) and row["gamemode"] == Tag.Int(0))
+    assert(displayed["chunk_packet"] == Tag.Long(11) and displayed["packet"] == Tag.Long(12))
+    journal.forget(0, 0, 3)
+    journal.presented(1, 2, 3, Presentation { state: 5, kind: VIEW_REAL, source: 2, tick: 4, packet: 13 })
+    journal.action(4, VIEW_START, 1, 2, 3, 0)
+    assert(journal.rows[journal.rows.len() - 1].current.chunk_packet == 0)
+}
+
+@test
+fn sparse_history_keeps_the_queued_fake_before_two_corrections() {
+    let fake = Presentation { state: 101, kind: VIEW_FAKE, sparse: true, anchor: some((2, 4, 5)), ground: true, packet: 1, tick: 10, source: 3 }
+    var journal = MiningViews { dim: 1 }
+    journal.presented(2, 4, 5, fake)
+    journal.presented(3, 4, 5, fake)
+    assert(journal.snapshot() == none, "unmined cells cannot be listed")
+    journal.action(11, VIEW_START, 2, 4, 5, 0)
+    let old = journal.snapshot() else panic("missing initial snapshot")
+    assert(old.value.len() == 1 and old.value[0].current.state == 101 and old.value[0].current.group > 0)
+    assert(old.value[0].current.anchor == none)
+    var same = fake
+    same.packet = 2
+    same.tick = 11
+    same.source = 1
+    journal.presented(2, 4, 5, same)
+    assert(journal.rows.len() == 1, "a restatement created a transition")
+    journal.presented(2, 4, 5, Presentation { kind: VIEW_CONCEALED, state: 22, packet: 3, tick: 11, source: 2 })
+    journal.presented(3, 4, 5, Presentation { kind: VIEW_REAL, state: 23, packet: 3, tick: 11, source: 2 })
+    journal.presented(2, 4, 5, Presentation { kind: VIEW_REAL, state: 24, packet: 4, tick: 12, source: 1 })
+    assert(journal.rows.len() == 4 and old.value.len() == 1, "an earlier callback's snapshot changed")
+    let Tag.Compound(m) = view_page(90, 80, 1, journal.snapshot()) else panic("missing history")
+    let Tag.List(rows) = m["rows"] else panic("missing rows")
+    assert(rows.len() == 3 and m["gap"] == Tag.Byte(0) and m["next"] == Tag.Long(4))
+    let Tag.Compound(first) = rows[0] else panic("missing first change")
+    let Tag.Compound(second) = rows[1] else panic("missing second change")
+    let Tag.Compound(third) = rows[2] else panic("missing third change")
+    let Tag.Compound(before) = first["prior"] else panic("missing previous image")
+    let Tag.Compound(neighbor) = second["prior"] else panic("missing previous neighbor")
+    assert(before["kind"] == Tag.Str(String("fake")) and before["state"] == Tag.Int(101))
+    assert(before["underlay"] == Tag.Str(String("ground_only")) and before["group"] == neighbor["group"])
+    assert(not before.contains("anchor") and not before.contains("seed") and not before.contains("real"))
+    assert(first["restored"] == Tag.Byte(0) and second["restored"] == Tag.Byte(1) and third["restored"] == Tag.Byte(1))
+    assert(first["current"] == third["prior"])
+    let Tag.Compound(end) = view_page(90, 80, 4, journal.snapshot()) else panic("missing tail")
+    assert(end["rows"] == Tag.List([]) and end["gap"] == Tag.Byte(0))
+}
+
+@test
+fn mining_history_invalidates_on_chunk_loss_world_change_and_reload() {
+    var journal = MiningViews { dim: 1 }
+    let fake = Presentation { state: 101, kind: VIEW_FAKE, sparse: true, anchor: some((-1, 4, 2)), packet: 1, tick: 3, source: 3 }
+    journal.presented(-1, 4, 2, fake)
+    journal.action(4, VIEW_START, -1, 4, 2, 0)
+    let was = journal.rows[0].current.group
+    assert(was > 0)
+    journal.forget(1, 0, 4)
+    assert(journal.rows.len() == 1)
+    journal.forget(-1, 0, 5)
+    journal.action(6, VIEW_ABORT, -1, 4, 2, 0)
+    assert(journal.rows[1].current.kind == VIEW_INVALIDATED and journal.rows[2].current.state < 0)
+    journal.presented(-1, 4, 2, fake)
+    journal.action(7, VIEW_START, -1, 4, 2, 0)
+    assert(journal.rows[journal.rows.len() - 1].current.group > was)
+    journal.reset(2, 8)
+    journal.action(9, VIEW_START, -1, 4, 2, 0)
+    assert(journal.rows.len() == 2 and journal.rows[1].current.kind == VIEW_UNKNOWN)
+    journal.clear_history(10)
+    let Tag.Compound(m) = view_page(90, 81, 0, journal.snapshot()) else panic("missing reset")
+    let Tag.List(rows) = m["rows"] else panic("missing rows")
+    assert(m["gap"] == Tag.Byte(1) and rows.len() == 1 and journal.seq > 4)
+}
+
+@test
+fn mining_history_clamps_pages_and_work() {
+    var journal = MiningViews { dim: 1 }
+    for i in 0..49 {
+        assert(journal.classify(8, i < 12) == (i < 48))
+    }
+    assert(not journal.classify(8, true) and journal.classify(9, true))
+    for i in 0..150 { journal.action(i64(i), VIEW_MINED, 1, 2, 3, i64(i) + 1) }
+    let Tag.Compound(m) = view_page(90, 80, 0, journal.snapshot()) else panic("missing history")
+    let Tag.List(rows) = m["rows"] else panic("missing rows")
+    let Tag.Compound(first) = rows[0] else panic("missing oldest row")
+    assert(first["op"] == Tag.Long(23) and rows.len() == 32 and m["next"] == Tag.Long(54) and m["gap"] == Tag.Byte(1))
+    let Tag.Compound(next) = view_page(90, 80, 54, journal.snapshot()) else panic("missing next")
+    assert(next["next"] == Tag.Long(86) and next["gap"] == Tag.Byte(0))
+    let Tag.Compound(wrong) = view_page(90, 80, 500, journal.snapshot()) else panic("missing wrong")
+    assert(wrong["gap"] == Tag.Byte(1))
+    journal.presented(1, 2, 3, Presentation { state: 1, kind: VIEW_REAL, tick: 153, packet: 4, source: 1 })
+    assert(journal.seq == 150, "the association window expired")
+}
+
+@test
+fn mining_history_does_not_infer_a_restoration_from_an_unchanged_state() {
+    var journal = MiningViews { dim: 1 }
+    journal.presented(1, 2, 3, Presentation { kind: VIEW_FAKE, state: 31, packet: 1, tick: 1, source: 1 })
+    journal.action(2, VIEW_START, 1, 2, 3, 0)
+    journal.presented(1, 2, 3, Presentation { kind: VIEW_REAL, state: 31, packet: 2, tick: 2, source: 1 })
+    journal.action(2, VIEW_STOP, 1, 2, 3, 0)
+    assert(journal.rows.len() == 2 and journal.rows[1].current.kind == VIEW_UNKNOWN)
+    let Tag.Compound(m) = image(journal.rows[0].current) else panic("missing full scatter image")
+    assert(m["mode"] == Tag.Str(String("full")) and m["underlay"] == Tag.Str(String("mixed_or_unknown")) and not m.contains("group"))
+}
+
+@test
+fn a_group_cannot_outlive_a_neighbor_chunk_or_change_anchor_on_a_resend() {
+    var journal = MiningViews { dim: 0 }
+    let a = Presentation { state: 44, kind: VIEW_FAKE, sparse: true, anchor: some((15, 2, 3)), packet: 1, tick: 1, source: 1 }
+    journal.presented(14, 2, 3, a)
+    journal.presented(15, 2, 3, a)
+    journal.presented(16, 2, 3, a)
+    journal.action(2, VIEW_START, 15, 2, 3, 0)
+    let old = journal.rows[0].current.group
+    journal.forget(1, 0, 3)
+    assert(journal.focus == none and journal.cells.is_empty() and journal.groups.is_empty())
+    journal.action(3, VIEW_STOP, 15, 2, 3, 0)
+    assert(journal.rows[2].current.kind == VIEW_UNKNOWN and journal.rows[2].current.group == 0)
+    journal.presented(15, 2, 3, a)
+    assert(journal.cells.get((15, 2, 3))!.group > old)
+    var b = a
+    b.anchor = some((14, 2, 3))
+    b.packet = 2
+    b.tick = 3
+    journal.presented(15, 2, 3, b)
+    journal.action(3, VIEW_START, 15, 2, 3, 0)
+    assert(journal.rows.len() == 4 and journal.rows[3].current.kind == VIEW_UNKNOWN)
+    assert(journal.rows[3].current.group == 0 and journal.rows[3].current.state == 44)
+    journal.discard(15, 2, 3, 4)
+    assert(journal.focus == none and journal.rows[4].event == VIEW_RESET)
+}
+
+@test
+fn cause_follows_the_repair_only_with_unambiguous_writes() {
+    var edits = PresentationEdits()
+    edits.active = PresentationCause { kind: CAUSE_DIG, actor: 42, op: 98, pos: some((11, 1, 2)) }
+    edits.changed(11, 1, 2)
+    edits.corrected(17, 1, 2, 6, 96, 3, [(11, 1, 2, 5u32)])
+    let cause = edits.sent(17, 1, 2)
+    assert(reason(cause, 42) == "direct" and reason(cause, 101) == "other_player")
+    var history = MiningViews { dim: 1 }
+    history.presented(17, 1, 2, Presentation { kind: VIEW_FAKE, sparse: true, ground: true, anchor: some((16, 1, 2)), state: 96, packet: 7, source: 3, tick: 4 })
+    history.action(5, VIEW_START, 11, 1, 2, 0)
+    history.record(17, 1, 2, Presentation { kind: VIEW_CONCEALED, state: 3, packet: 8, source: 2, tick: 5 }, cause)
+    let Tag.Compound(page) = view_page(42, 7, 1, history.snapshot()) else panic("missing page")
+    let Tag.List(rows) = page.find("rows") else panic("missing list")
+    let Tag.Compound(entry) = rows[0] else panic("missing update at six blocks")
+    assert(entry["cause"] == Tag.Str(String("direct")) and entry["actor"] == Tag.Long(42))
+    assert(entry["origin"] == Tag.Long(98) and entry["op"] == Tag.Long(98) and entry["restored"] == Tag.Byte(0))
+    edits.changed(12, 1, 2)
+    assert(edits.sent(17, 1, 2).kind == 0)
+    edits.clear()
+    edits.changed(11, 1, 2)
+    edits.active = PresentationCause { kind: CAUSE_DIG, actor: 43, op: 99, origin: 90, pos: some((12, 1, 2)) }
+    assert(reason(edits.active, 43) == "secondary")
+    edits.changed(12, 1, 2)
+    edits.corrected(17, 1, 2, 6, 96, 3, [(11, 1, 2, 5u32), (12, 1, 2, 5u32)])
+    assert(edits.sent(17, 1, 2).kind == 0)
+    edits.clear()
+    edits.active = PresentationCause { kind: CAUSE_BLAST }
+    edits.changed(12, 1, 2)
+    edits.corrected(17, 1, 2, 6, 96, 3, [(12, 1, 2, 5u32)])
+    assert(reason(edits.sent(17, 1, 2), 42) == "explosion")
+    edits.clear()
+    for i in 0..129 { edits.changed(i, 1, 2) }
+    edits.corrected(17, 1, 2, 6, 96, 3, [(12, 1, 2, 5u32)])
+    assert(edits.sent(17, 1, 2).kind == 0)
+}
+
+@test
+fn leases_are_per_viewer_and_end_on_epoch_expiry_or_revocation() {
+    var a = VisibilityLease()
+    let b = VisibilityLease()
+    assert(a.permits(0, 1) and b.permits(1, 1))
+    a.set(0, 7, 30, 3)
+    assert(not a.permits(0, 1) and not a.permits(1, 2) and a.permits(0, 2))
+    assert(a.valid(32, some(7u64), true))
+    assert(not a.valid(33, some(7u64), true))
+    assert(not a.valid(30, some(8u64), true))
+    assert(not a.valid(30, some(7u64), false))
+    assert(not a.valid(30, none, true) and b.owner == none)
+    a.clear()
+    assert(a.owner == none and a.permits(1, 3) and a.expires == 0)
+}
+
+fn repair_of(x: i32, edits: mut PresentationEdits) -> PresentationCause {
+    edits.active = PresentationCause { kind: CAUSE_DIG, actor: 42, pos: some((x - 6, 1, 2)) }
+    edits.changed(x - 6, 1, 2)
+    edits.corrected(x, 1, 2, 6, 96, 3, [(x - 6, 1, 2, 5u32)], some((x - 1, 1, 2)), true)
+    return edits.sent(x, 1, 2)
+}
+
+// The row a repair at x left in a journal the dig began in, if any.
+fn repaired(journal: mut MiningViews, x: i32, cause: PresentationCause, tick: i64) -> ViewRow {
+    journal.action(tick, VIEW_MINED, x - 6, 1, 2, 0)
+    let packet = journal.next_packet()
+    journal.record(x, 1, 2, Presentation { kind: VIEW_REAL, state: 3, packet: packet, source: 2, tick: tick }, cause)
+    return journal.rows[journal.rows.len() - 1]
+}
+
+@test
+fn a_chunk_still_being_encoded_vouches_for_a_repaired_decoy() {
+    var edits = PresentationEdits.starting(80)
+    var near_one = MiningViews { dim: 1 }
+    var other = MiningViews { dim: 1 }
+    near_one.chunk_sent(0, 0, 5, edits.count(), edits.count(), 0)
+    let cause = repair_of(8, mut edits)
+    let row = repaired(mut near_one, 8, cause, 9)
+    assert(row.event == VIEW_UPDATE and row.prior.kind == VIEW_FAKE and row.prior.state == 96 and row.prior.sparse and row.prior.ground)
+    assert(row.prior.group > 0 and row.prior.tick == 5 and row.prior.anchor == none and row.prior.packet < row.current.packet)
+    assert(row.prior.chunk_packet > 0 and row.prior.chunk_packet == row.current.chunk_packet)
+    assert(row.cause.kind == CAUSE_DIG and near_one.tally.attested == 1)
+    let Tag.Compound(m) = image(row.prior) else panic("no image")
+    assert(m["source"] == Tag.Str(String("chunk_repair")) and m["underlay"] == Tag.Str(String("ground_only")))
+    // The same repair says nothing of a viewer who wasn't sent the chunk.
+    let unsent = repaired(mut other, 8, cause, 9)
+    assert(unsent.prior.state < 0 and unsent.cause.kind == 0 and other.tally.unsent == 1)
+}
+
+@test
+fn a_chunk_vouches_only_for_what_it_was_encoded_and_queued_with() {
+    // Queued after the write, encoded before something filled a hole, and never known.
+    for (made, sent, filled, why) in [(1i64, 2i64, false, 1), (1, 1, true, 2), (-1, 1, false, 3)] {
+        var edits = PresentationEdits.starting(0)
+        var journal = MiningViews { dim: 1 }
+        journal.chunk_sent(0, 0, 5, made, sent, 0)
+        if filled {
+            edits.active = PresentationCause {}
+            edits.changed(15, 60, 15)
+            edits.doubt(15, 15, 6)
+            edits.clear()
+        }
+        let row = repaired(mut journal, 8, repair_of(8, mut edits), 9)
+        assert(row.prior.state < 0 and row.cause.kind == 0, "case {why}")
+        assert((why == 1 and journal.tally.late == 1) or (why == 2 and journal.tally.stale == 1) or (why == 3 and journal.tally.unsent == 1))
+    }
+}
+
+@test
+fn a_cell_sent_again_or_a_chunk_let_go_no_longer_vouches() {
+    for how in 0..4 {
+        var edits = PresentationEdits.starting(0)
+        var journal = MiningViews { dim: 1 }
+        journal.chunk_sent(0, 0, 5, 1, 1, 0)
+        if how == 0 { journal.cell_sent(8, 1, 2) }
+        if how == 1 { journal.forget(0, 0, 6) }
+        if how == 2 { journal.reset(1, 6) }
+        if how == 3 { for i in 0..513 { journal.cell_sent(i & 15, 100 + (i >> 4), 3) } }
+        let row = repaired(mut journal, 8, repair_of(8, mut edits), 9)
+        assert(row.prior.state < 0 and row.cause.kind == 0 and journal.tally.attested == 0, "case {how}")
+        // Sent again, the chunk is a new generation with its own tick.
+        edits.clear()
+        journal.chunk_sent(0, 0, 10, edits.count(), edits.count(), 0)
+        let again = repaired(mut journal, 9, repair_of(9, mut edits), 12)
+        assert(again.prior.kind == VIEW_FAKE and again.prior.tick == 10, "again {how}")
+    }
+}
+
+@test
+fn a_chunk_missing_beside_only_casts_doubt_on_that_side() {
+    assert(beside_missing(1, 5, 8, 6) and not beside_missing(1, 6, 8, 6))
+    assert(beside_missing(2, 10, 8, 6) and not beside_missing(2, 9, 8, 6))
+    assert(beside_missing(4, 8, 0, 6) and beside_missing(8, 8, -1, 6) and not beside_missing(12, 8, 8, 6))
+    assert(beside_missing(16, 0, 0, 6) and not beside_missing(16, 0, 8, 6) and beside_missing(128, 15, 15, 6))
+    var edits = PresentationEdits.starting(0)
+    var journal = MiningViews { dim: 1 }
+    journal.chunk_sent(0, 0, 5, 1, 1, 2)
+    assert(repaired(mut journal, 12, repair_of(12, mut edits), 9).prior.state < 0 and journal.tally.edge == 1)
+}
+
+@test
+fn two_edits_near_one_decoy_stay_unattributed_with_the_chunk_known() {
+    var edits = PresentationEdits.starting(0)
+    var journal = MiningViews { dim: 1 }
+    journal.chunk_sent(0, 0, 5, 1, 1, 0)
+    for x in [2, 3] {
+        edits.active = PresentationCause { kind: CAUSE_DIG, actor: 42, pos: some((x, 1, 2)) }
+        edits.changed(x, 1, 2)
+    }
+    edits.corrected(8, 1, 2, 6, 96, 3, [(2, 1, 2, 5u32), (3, 1, 2, 5u32)], some((8, 1, 2)), true)
+    let row = repaired(mut journal, 8, edits.sent(8, 1, 2), 9)
+    assert(row.prior.state < 0 and row.cause.kind == 0 and journal.tally.attested == 0)
+}
+
+@test
+fn remembered_chunks_and_doubts_are_bounded() {
+    var journal = MiningViews { dim: 1 }
+    for i in 0..4401 { journal.chunk_sent(i, 0, 5, 1, 1, 0) }
+    assert(journal.sent.len() == 1 and journal.chunks.len() == 1)
+    var edits = PresentationEdits.starting(0)
+    for i in 0..1025 {
+        edits.changed(i * 16 + 8, 1, 8)
+        edits.doubt(i * 16 + 8, 8, 6)
+    }
+    assert(edits.unsure.len() == 1 and edits.since(8, 8) == edits.count())
+    // Too many cells drops the images, not which chunks were queued.
+    var many = MiningViews { dim: 1 }
+    many.chunk_sent(0, 0, 5, 1, 1, 0)
+    for i in 0..300 { many.presented(i & 15, 200 + (i >> 4), 200, Presentation { state: 1, kind: VIEW_REAL, packet: 1, tick: 5, source: 1 }) }
+    assert(many.cells.len() < 256 and many.sent.len() == 1)
+}
+
+@test
+fn cells_sent_again_are_bounded() {
+    var views = MiningViews { dim: 0 }
+    for c in 0..64 { views.chunk_sent(c, 0, 1, 1, 1, 0u8) }
+    var most = 0usize
+    for c in 0..64 {
+        for i in 0..400 { views.cell_sent(c * 16 + (i & 15), i >> 8, (i >> 4) & 15) }
+        var kept = 0usize
+        for (_, chunk) in views.sent { kept += chunk.replaced.len() }
+        most = most.max(kept)
+    }
+    assert(most > 4096 and most <= SENT_CELLS_ALL, "kept {most} cells")
+}

@@ -43,6 +43,7 @@ import chat.component.{Component}
 import world.combat.{Blame}
 import server.log.{Entry}
 import std.env.{variable}
+import std.pool.{workers}
 import std.time.{Instant}
 import world.uuids.{uuid_of}
 import world.event_source.{EventSource, Landing}
@@ -703,6 +704,11 @@ struct MobCopy {
     live: Box<Entity?>?
     frozen: Box<Entity?>? = none
 }
+
+/// The fewest cut copies `end_tick` drops on the pool rather than on the tick thread. A mob's copy
+/// takes about 0.6 µs to drop, so fewer take under 20 µs in all, most of which waking the pool
+/// would cost (CAL-2642).
+pub const CUT_DROP_POOL_MIN: usize = 32
 
 fn freeze_entity_row(row: own Box<Entity?>) -> (Box<Entity?>, Box<Entity?>) {
     var rows = FrozenEntityRows { live: row, frozen: Box<Entity?>(none) }
@@ -2356,6 +2362,16 @@ pub struct Entities {
     pub lend_copies: u64 = 0
     pub widest_copies: usize = 0
     pub cut_copies: u64 = 0
+    // The cut copies `end_tick` takes out of the frozen stores to drop together, kept empty
+    // between ticks so the list's room is reused (CAL-2642).
+    cut_gone: List<Box<Entity?>?> = List<Box<Entity?>?>()
+    /// Test-only: `end_tick` drops the tick's cut copies on the tick thread however many there
+    /// are, as before CAL-2642, rather than on the pool.
+    pub debug_serial_drops: bool = false
+    /// How many cut copies `end_tick` dropped on the pool since the level began, and the most one
+    /// tick dropped there, for tests (CAL-2642).
+    pub pool_drops: u64 = 0
+    pub widest_drops: usize = 0
     /// How many lent mobs kept no cut copy since the level began, and how many owners the last
     /// split tick sealed, for tests (CAL-2305).
     pub skips: u64 = 0
@@ -33201,6 +33217,25 @@ impl Entities {
         return asks
     }
 
+    // Drops the cut copies `end_tick` took out: on the pool, each copy owned by its own element,
+    // where there are at least `CUT_DROP_POOL_MIN` of them and more than one worker, and on the
+    // tick thread otherwise or with `debug_serial_drops` (CAL-2642). Nothing reads a copy as it
+    // goes, and dropping one touches only what it owns and the counts of what it shares, which are
+    // atomic.
+    fn drop_cut_copies(mut self) {
+        let n = self.cut_gone.len()
+        if n >= CUT_DROP_POOL_MIN and unsafe { workers() } > 1 and not self.debug_serial_drops {
+            parallel for row in mut self.cut_gone {
+                row = none
+            }
+            self.pool_drops += u64(n)
+            if n > self.widest_drops {
+                self.widest_drops = n
+            }
+        }
+        self.cut_gone.clear()
+    }
+
     /// Ends a tick: the empty places go once there are as many as entities.
     pub fn end_tick(mut self) {
         if self.width > 1 {
@@ -33233,11 +33268,14 @@ impl Entities {
             for hi in 0..self.hot.len() {
                 self.hot[hi].valid = false
             }
+            // Every cut copy the tick made is taken out of the frozen stores and dropped together
+            // once they're all out (CAL-2642).
             for k in 0..self.width {
-                self.cut_copies += u64(self.stores[k].dirty.len())
-                for di in 0..self.stores[k].dirty.len() {
+                let made = self.stores[k].dirty.len()
+                self.cut_copies += u64(made)
+                for di in 0..made {
                     let off = self.stores[k].dirty[di]
-                    self.stores[self.width + k].rows[off] = none
+                    self.cut_gone.push(self.stores[self.width + k].rows[off].take())
                 }
                 self.stores[k].dirty.clear()
                 for si in 0..self.stores[k].skipped.len() {
@@ -33253,6 +33291,7 @@ impl Entities {
                     self.stores[self.width + k].rows.truncate(live_len)
                 }
             }
+            self.drop_cut_copies()
         }
         // The happy ghasts another owner's turn told, each now, once every turn's done, where
         // it's still here (CAL-2628).

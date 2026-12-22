@@ -953,3 +953,89 @@ int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64
 | `rows` | `bytes` | Sammensatt NBT-tagg med opptil åtte effekt-ID-er fra minecraft og forsterkere av typen Int fra 0 til 255. En tom tagg fjerner bonusene. Støttede effekter (speed, haste, strength, jump_boost, resistance, fire_resistance, water_breathing, night_vision, slow_falling, dolphins_grace). |
 
 Returnerer 0 når kallet lykkes.
+
+## player_mining_views
+
+Les opptil 32 nylige gruveobservasjoner for en tilkoblet spiller i denne regionen. En pakke i køen bekrefter verken mottak, hva spilleren så, eller hensikten. Manglende opplysninger forblir ukjente.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 253 | 1.9 | region | `mining_observer` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren som er tilkoblet i denne regionen. |
+| `after` | `i64` | Les etter dette sekvensnummeret. Begynn på null. Negative verdier er ugyldige. |
+
+Resultat: `bytes`. En navnløs NBT-forbindelse med økt, verden, markør, tegn på hull og ordnede oppføringer. Hendelsesveiledningen beskriver feltene.
+
+## mining_visibility_settings
+
+Les gjeldende innstillinger for malmsynlighet uten å vise verdensfrø eller nøkler til lokkeblokker.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 254 | 1.9 | global, region | `mining_observer` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En navnløs NBT-forbindelse med innstillingene.
+
+## mining_visibility_stats
+
+Les samlede tellere for malmsynlighet uten spilleridentiteter eller posisjoner.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 255 | 1.9 | global, region | `mining_observer` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En navnløs NBT-forbindelse med tellerne.
+
+## player_visibility_profile
+
+Les synlighetsprofilen og tilgjengelige begrensninger i regionen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 256 | 1.9 | region | `visibility_control` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spillerens gjeldende økt. |
+
+Resultat: `bytes`. Navnløs NBT-struktur med verden, revisjon, profil, gjenstående ticker, stråler, lokkeblokker og støtte for streng modus.
+
+## player_set_visibility_profile
+
+Legg en midlertidig strengere profil i kø med revisjonen fra `player_visibility_profile`. Bare pluginen som eier profilen, kan fornye eller fjerne den. Operatørens verdensinnstillinger er fortsatt minstevernet. Les på nytt i neste ramme for å bekrefte.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 257 | 1.9 | region | `visibility_control` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spillerens gjeldende økt. |
+| `revision` | `i64` | Gjeldende revisjon i verdenen. Avvik gir conflict. |
+| `profile` | [`enum:VisibilityProfile`](types.md#visibilityprofile) | `ordinary` fjerner din egen profil. En verdi denne serveren ikke har, gir `bad_argument`, og `strict_rays` uten `hide-ores-raycast` gir `unsupported`. |
+| `ticks` | `i32` | Hvor lenge profilen varer, 1 til 1200 serverticker, eller 0 for fjerning. |
+
+Returnerer 0 når kallet lykkes.

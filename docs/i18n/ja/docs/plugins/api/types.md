@@ -231,6 +231,17 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `delete` | 3 | ファイルを削除する。 |
 | `list` | 4 | フォルダー内の名前を 1 行に 1 件ずつ列挙する。 |
 
+### PackSource
+
+`resource_pack_publish` がパックを作る元。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `file` | 0 | `plugins/<id>/files/` 内の完成した zip。そのまま配信します。 |
+| `folder` | 1 | `plugins/<id>/files/` 内のフォルダー。Calcite が zip にまとめます。ドットで始まる名前は含めません。 |
+| `zip` | 2 | 完成した zip のバイト列。そのまま配信します。 |
+| `entries` | 3 | Calcite が zip にまとめるファイル。`assets/minecraft/lang/en_us.json` のようなパック内のパスから、内容のバイト配列への名前なし NBT 複合タグです。 |
+
 ### SocketKind
 
 非同期ソケットの種類。
@@ -552,6 +563,15 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `click` | 1 | 現在のメニューでクリックが発生し、キャンセルされませんでした。 |
 | `closed` | 2 | ビューが閉じられ、無効になりました。 |
 | `rejected` | 3 | 要求したメニューは開きませんでした。 |
+
+### VisibilityProfile
+
+`hide-ores-raycast` が 1 人のプレイヤーに見せる範囲で、`player_set_visibility_profile` に使います。プロファイルは運営者の設定より見せるものを減らすだけで、増やすことはありません。今後のバージョンで追加されることがあります。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `ordinary` | 0 | 運営者の設定のままです。 |
+| `strict_rays` | 1 | 視線は、少し先の予測位置ではなく、プレイヤーの今の目の位置から引かれます。 |
 
 ## レイアウト {#layouts}
 
