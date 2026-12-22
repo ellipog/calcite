@@ -156,11 +156,10 @@ Legacy x86-64-v2 ビルド（[ナイトリービルドをダウンロード](sta
 
 リリース一覧の取得には `https://calcitemc.com/api/releases.json` を使うため共有ホスティングの IP でも GitHub API のレート制限を避けられ、アーカイブとチェックサム本体は GitHub Releases から直接取得します。
 
-`calcite.properties` の次の 3 つの設定で、これを自動で実行できます。
+新しい Minecraft バージョンに移るのは `upgrade` だけです。`update` は、`calcite.properties` の次の 2 つの設定で自動で実行できます。
 
 - `auto-update` の既定値は `check` で、新しいビルドが出るとコンソールに表示します。`apply` はそれをインストールし、`off` はどちらも行いません。確認するのは起動の 15 秒後と、その後 6 時間ごとです。環境変数 `CI` または `GITHUB_ACTIONS` が設定されている場合はオフになります。
 - `auto-update-when` の既定値は `anytime` です。`empty` にすると、`apply` は誰もオンラインでなくなるまで待ちます。
-- `auto-upgrade` はまだ何もしません。新しい Minecraft バージョンに移るには `upgrade` を使ってください。
 
 RCON から `update` と `upgrade` を実行するには `restart-into-from-rcon=true` が必要です。`update check` と `upgrade check` には必要ありません。
 
