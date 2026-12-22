@@ -1382,7 +1382,7 @@ CI ([`.github/workflows/rig.yml`](../.github/workflows/rig.yml)) runs what [`too
 - the rig's own tests, above, and the data converter's, with `tools/run_rig_tests.calx`;
 - the packets the tests send, read with vanilla's own codecs;
 - the score against the committed hashes, `calx rig/runner/rig.calx score --strict` (`P1.9`), with the pinned server jar, which the `registries` probe reads;
-- the lockstep check, `calx rig/lockstep.calx`, plain and with `--terrain` and `--portal-riders`;
+- the lockstep check, `calx rig/lockstep.calx`, plain and with `--terrain` and `--portal-riders`, and on `main` with `--regroup` too, on Linux;
 - the stop signals, `calx rig/signals.calx`.
 
 Debug builds and the stack depth tests run after a push to `main`, in [`rig-deep.yml`](../.github/workflows/rig-deep.yml). [`live-bot-gate.yml`](../.github/workflows/live-bot-gate.yml) runs [`live_bot_gate.calx`](../src/rig/live_bot_gate.calx) on pull requests that change the network, chunk or entity code it plays through.
