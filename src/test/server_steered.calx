@@ -1,6 +1,7 @@
 /// Checks what `connection_server_steers` turns on: the server moves what a player steers by the
 /// keys, look and jumps of their client, as that client would have, and tells them where it goes.
-/// The speeds are what a player's client gives each vehicle on flat ground, in water or on lava.
+/// The speeds are what vanilla's rules give each vehicle on flat ground, in water, in the air or on
+/// lava, once it's as fast as it gets.
 module test.server_steered
 
 import protocol.ids.{packet_names}
@@ -135,7 +136,7 @@ fn server(v: Vanilla, rsa: RsaKey, name: str) -> (Rig, usize) {
     var rig = made
     rig.console("gamemode survival Rider")
     rig.console("difficulty peaceful")
-    rig.console("forceload add -48 -48 48 48")
+    rig.console("forceload add -48 -48 48 80")
     rig.tick()
     return (rig, c)
 }
@@ -170,23 +171,38 @@ fn steers(rig: mut Rig, c: usize, on: bool) {
     rig.server.set_server_steers_for_test(id, on)
 }
 
-// The pace ahead once it's settled, the player's told where it goes, and it stops as the key's let
-// go.
-fn paced(rig: mut Rig, c: usize, id: i32, held: u8, want: f64, what: str) {
+// `START_SPRINTING` or `STOP_SPRINTING`.
+fn sprint(rig: mut Rig, c: usize, on: bool) {
+    var w = Writer.new()
+    w.varint(rig.clients[c].id)
+    w.varint(if on { 1 } else { 2 })
+    w.varint(0)
+    rig.send(c, named(String("player_command"), w))
+}
+
+// The pace, in blocks a second, of what walks the ground at `speed`, told to walk `ahead`: each
+// tick adds that much, and the ground leaves 0.546 of it for the next.
+fn walk(speed: f64, ahead: f64) -> f64 {
+    return speed * ahead / (1.0 - 0.546) * 20.0
+}
+
+// It's as fast as it should be after `run` ticks of the keys `held`, the player's told where it
+// goes, and it stops as they let go: of the keys, or with none, of the stick that leads it.
+fn paced(rig: mut Rig, c: usize, id: i32, held: u8, run: i32, want: f64, what: str) {
     let from = at(mut rig)
     rig.clients[c].play_bytes = some([])
     keys(mut rig, c, held)
-    rig.tick_n(30)
+    rig.tick_n(run)
     let got = pace(mut rig, 10)
     println("{what}: {got} blocks a second, want {want}")
-    near(got, want, want * 0.02, "{what}'s pace")
-    keys(mut rig, c, 0)
-    rig.tick_n(60)
+    near(got, want, want * 0.005, "{what}'s pace")
+    if held == 0 { rig.console("clear Rider") } else { keys(mut rig, c, 0) }
+    rig.tick_n(run + 30)
     near(pace(mut rig, 5), 0.0, 0.01, "{what} let go of")
     let now = at(mut rig)
     let ((x, y, z), moves) = told(rig, c, id, from)
     rig.clients[c].play_bytes = none
-    // A living thing's moves are told of every third tick, each step in them.
+    // Its moves are told of a few ticks at a time, each step in them.
     assert(moves > 10, "{what}: the player was told of {moves} moves")
     near(x, now.0, 0.01, "{what}'s told x")
     near(y, now.1, 0.01, "{what}'s told y")
@@ -195,8 +211,7 @@ fn paced(rig: mut Rig, c: usize, id: i32, held: u8, want: f64, what: str) {
 
 const SADDLED: str = "equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}"
 
-// What walks on the ground, or on lava. A living thing's pace settles at 43.17 blocks a second for
-// each 1 of its speed.
+// What walks on the ground, or on lava.
 fn land_mounts(v: Vanilla, rsa: RsaKey) {
     let (made, c) = server(v, rsa, "land")
     var rig = made
@@ -214,9 +229,9 @@ fn land_mounts(v: Vanilla, rsa: RsaKey) {
 
     steers(mut rig, c, true)
     let horse = mount(mut rig, c, "horse", "Tame:1b,{SADDLED},attributes:[\{id:\"minecraft:movement_speed\",base:0.225d\}]", -60.0)
-    paced(mut rig, c, horse, FORWARD, 9.71, "a horse")
+    paced(mut rig, c, horse, FORWARD, 30, walk(0.225, 0.98), "a horse")
     // A quarter backwards.
-    paced(mut rig, c, horse, BACK, 9.71 / 4.0, "a horse backwards")
+    paced(mut rig, c, horse, BACK, 30, walk(0.225, 0.98 / 4.0), "a horse backwards")
 
     // Their client's own moves for it aren't taken.
     let here = at(mut rig)
@@ -225,21 +240,22 @@ fn land_mounts(v: Vanilla, rsa: RsaKey) {
     near(at(mut rig).2, here.2, 0.0001, "a horse the server moves, its rider's client saying it moved")
 
     let camel = mount(mut rig, c, "camel", String(SADDLED), -60.0)
-    paced(mut rig, c, camel, FORWARD, 3.885, "a camel")
-    paced(mut rig, c, camel, FORWARD | SPRINT, 8.202, "a camel at a sprint")
+    paced(mut rig, c, camel, FORWARD, 30, walk(0.09, 0.98), "a camel")
+    sprint(mut rig, c, true)
+    paced(mut rig, c, camel, FORWARD | SPRINT, 30, walk(0.19, 0.98), "a camel at a sprint")
+    sprint(mut rig, c, false)
 
-    let pig = mount(mut rig, c, "pig", String(SADDLED), -60.0)
-    // Nothing in hand to steer it by.
-    keys(mut rig, c, 0)
+    // A stick leads these ahead, with no key held. Without AI, so they stand once it's gone.
+    let led = "NoAI:1b,{SADDLED}"
+    let pig = mount(mut rig, c, "pig", led.copy(), -60.0)
     rig.console("item replace entity Rider weapon.mainhand with minecraft:carrot_on_a_stick")
-    rig.tick()
-    paced(mut rig, c, pig, 0, 2.428, "a pig")
+    paced(mut rig, c, pig, 0, 30, walk(0.25 * 0.225, 1.0), "a pig")
 
-    rig.console("item replace entity Rider weapon.mainhand with minecraft:warped_fungus_on_a_stick")
     rig.console("fill -4 -61 -4 4 -61 44 minecraft:lava")
     rig.tick()
-    let strider = mount(mut rig, c, "strider", String(SADDLED), -60.0)
-    paced(mut rig, c, strider, 0, 4.155, "a strider")
+    let strider = mount(mut rig, c, "strider", led, -60.0)
+    rig.console("item replace entity Rider weapon.mainhand with minecraft:warped_fungus_on_a_stick")
+    paced(mut rig, c, strider, 0, 30, walk(0.175 * 0.55, 1.0), "a strider")
     stopped(mut rig)
 }
 
@@ -304,13 +320,14 @@ fn horse_turns_and_jumps(v: Vanilla, rsa: RsaKey) {
 fn boats(v: Vanilla, rsa: RsaKey) {
     let (made, c) = server(v, rsa, "boat")
     var rig = made
-    rig.console("fill -20 -61 -20 20 -61 44 minecraft:water")
+    rig.console("fill -20 -61 -20 20 -61 76 minecraft:water")
     rig.tick()
     steers(mut rig, c, true)
     for kind in ["oak_boat", "bamboo_raft"] {
         let id = mount(mut rig, c, kind, String(""), -60.4)
         rig.tick_n(20)
-        paced(mut rig, c, id, FORWARD, 8.0, kind)
+        // Pushed 0.04 a tick, with the water leaving 0.9 of it.
+        paced(mut rig, c, id, FORWARD, 80, 8.0, kind)
         // Left turns it left, east of south.
         let from = at(mut rig)
         keys(mut rig, c, FORWARD | LEFT)
@@ -329,7 +346,9 @@ fn swimmers_and_fliers(v: Vanilla, rsa: RsaKey) {
     steers(mut rig, c, true)
     let ghast = mount(mut rig, c, "happy_ghast", "equipment:\{body:\{id:\"minecraft:white_harness\",count:1\}\}", -58.0)
     rig.tick_n(20)
-    paced(mut rig, c, ghast, FORWARD, 3.9, "a happy ghast")
+    // Its flying speed, 0.05, by 3.9 is how far it's told to fly, and by 5/3 how hard; the air
+    // leaves 0.91 of it.
+    paced(mut rig, c, ghast, FORWARD, 80, 0.05 * 3.9 * 0.05 * 5.0 / 3.0 / 0.09 * 20.0, "a happy ghast")
     let low = at(mut rig).1
     keys(mut rig, c, JUMP)
     rig.tick_n(20)
@@ -339,12 +358,18 @@ fn swimmers_and_fliers(v: Vanilla, rsa: RsaKey) {
 
     rig.console("ride Rider dismount")
     rig.console("kill @e[type=!player]")
-    rig.console("fill -10 -60 -10 10 -52 40 minecraft:water")
+    rig.console("fill -10 -60 -10 10 -52 60 minecraft:water")
     rig.console("effect give Rider minecraft:water_breathing infinite")
     rig.tick()
-    let nautilus = mount(mut rig, c, "nautilus", "Tame:1b,{SADDLED}", -57.0)
+    let nautilus = mount(mut rig, c, "nautilus", "Owner:[I;1,2,3,4],{SADDLED}", -57.0)
+    // 0.0325 a tick of its speed, 1, and the water leaves 0.9 of it.
+    paced(mut rig, c, nautilus, FORWARD, 80, 6.5, "a nautilus")
+    // Up, looking up.
+    let deep = at(mut rig).1
+    look(mut rig, c, 0.0f32, -45.0f32)
     keys(mut rig, c, FORWARD)
-    rig.tick_n(30)
-    println("a nautilus: {pace(mut rig, 10)} blocks a second, {nautilus}")
+    rig.tick_n(10)
+    let risen = at(mut rig).1
+    assert(risen > deep + 0.5, "a nautilus went up to {risen} from {deep}")
     stopped(mut rig)
 }
