@@ -17,21 +17,15 @@ import std.hash.{md5}
 // leaving, so `==` and maps work, and a new one the next time they join, as on Paper. One a plugin
 // still holds after that stays where the player left, and what's sent to it goes nowhere.
 
-const NAME: usize = 0
-/// The place of a player's `Location` when they left.
-const LEFT_AT: usize = 1
-/// The places after a UUID's halves: whether they left, and the game mode they had then.
-const LEFT: usize = 2
-const LEFT_MODE: usize = 3
+/// The place of the name chat shows, a component or null, after what every entity has.
+const SHOWN_NAME: usize = 3
+/// The place of the game mode they had when they left.
+const LEFT_MODE: usize = 9
 
 /// Who runs a command.
 pub enum Who { Console, Player(Uuid) }
 
 // Finding them.
-
-pub fn uuid_of(vm: Vm, o: Ref) -> Uuid ! Thrown {
-    return Uuid { most: try vm.get_l(o, 0), least: try vm.get_l(o, 1) }
-}
 
 /// The object of a player who's online, made when it's first asked for.
 pub fn player_ref(vm: mut Vm, who: Uuid) -> Ref {
@@ -83,10 +77,9 @@ pub fn everyone(vm: mut Vm) -> List<Ref> {
 /// still knew.
 pub fn forget(vm: mut Vm, player: Ref, at: Place?, mode: i32) {
     if let place = at {
-        let there = location_at(mut vm, place)
-        vm.put_r(player, LEFT_AT, there)
+        note(mut vm, player, EntityInfo { kind: "minecraft:player", place: place.copy() })
     }
-    vm.put_i(player, LEFT, 1)
+    vm.put_i(player, GONE, 1)
     vm.put_i(player, LEFT_MODE, mode)
     let hash = uuid_hash(vm.peek_l(player, 0), vm.peek_l(player, 1))
     let all = table_in(mut vm, PLAYERS)
@@ -113,13 +106,9 @@ pub fn sender(vm: mut Vm, who: Who) -> Ref {
     }
 }
 
-/// Any loaded entity: a player's own object, or one made for the UUID.
+/// Any loaded entity's object, a player's too, or null if the server hasn't got it.
 pub fn entity_ref(vm: mut Vm, who: Uuid) -> Ref {
-    if vm.host.is_online(who) {
-        return player_ref(mut vm, who)
-    }
-    let living = if let e = vm.host.entity(who) { e.living } else { false }
-    return new_person(mut vm, if living { CRAFT_LIVING_ENTITY } else { CRAFT_ENTITY }, who)
+    return if vm.host.is_online(who) { player_ref(mut vm, who) } else { loaded_ref(mut vm, who) }
 }
 
 /// The online player with exactly this name, in any case, or null.
@@ -183,7 +172,7 @@ fn is_here(vm: Vm, player: Ref) -> bool ! Thrown {
         try vm.not_null(player)
         return false
     }
-    return vm.peek_i(player, LEFT) == 0 and vm.host.is_online(try uuid_of(vm, player))
+    return vm.peek_i(player, GONE) == 0 and vm.host.is_online(try uuid_of(vm, player))
 }
 
 // Names and identity.
@@ -200,24 +189,13 @@ pub fn get_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if name != NULL or class == CRAFT_OFFLINE_PLAYER {
         return name
     }
-    if let e = vm.host.entity(try uuid_of(vm, this)) {
-        // Vanilla's English name, but for the few types whose name isn't their key's.
-        return vm.new_text(titled(e.kind))
+    // The name it was given, or else its type's.
+    let shown = try custom_name_text(mut vm, this)
+    if shown != NULL {
+        return shown
     }
-    return vm.new_text("Entity")
-}
-
-// `minecraft:iron_golem` as `Iron Golem`.
-fn titled(key: String) -> String {
-    var out = String()
-    for word in key[(key.find(":") ?? 0)..].trim_prefix(":").split("_") {
-        if not out.is_empty() {
-            out.push(' ')
-        }
-        out.push_str(word[..1].to_upper_root())
-        out.push_str(word[1..])
-    }
-    return out
+    let kind = try kind_of(mut vm, this)
+    return vm.new_text(english(kind))
 }
 
 /// The name of a sender or a player.
@@ -294,10 +272,15 @@ pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
 
 //@ org/bukkit/craftbukkit/CraftOfflinePlayer.hashCode()I
 //@ org/bukkit/craftbukkit/entity/CraftPlayer.hashCode()I
-//@ org/bukkit/craftbukkit/entity/CraftEntity.hashCode()I
 pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
     let who = try uuid_of(vm, this)
     return 485 + uuid_hash(who.most, who.least)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEntity.hashCode()I
+pub fn entity_hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let who = try uuid_of(vm, this)
+    return uuid_hash(who.most, who.least)
 }
 
 //@ org/bukkit/craftbukkit/CraftOfflinePlayer.toString()Ljava/lang/String;
@@ -502,17 +485,19 @@ pub fn play_sound_from(vm: mut Vm, this: Ref, from: Ref, sound: Ref, volume: f32
 pub fn location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let who = try uuid_of(vm, this)
     if vm.is_a(this, CRAFT_PLAYER) {
-        let left_at = vm.peek_r(this, LEFT_AT)
-        if left_at != NULL {
-            return try clone_location(mut vm, left_at)
+        if vm.peek_i(this, GONE) == 0 {
+            if let at = vm.host.place_of(who) {
+                return location_at(mut vm, at)
+            }
         }
-        if let at = vm.host.place_of(who) {
-            return location_at(mut vm, at)
-        }
-    } else if let e = vm.host.entity(who) {
+    } else if let e = try info(mut vm, this) {
         return location_at(mut vm, e.place)
     }
-    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "The server doesn't have {who.text()} any more")
+    let last = last_place(mut vm, this)
+    if last == NULL {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "The server doesn't have {who.text()} any more")
+    }
+    return last
 }
 
 //@ org/bukkit/entity/Entity.getLocation()Lorg/bukkit/Location;
@@ -537,15 +522,23 @@ pub fn get_location_into(vm: mut Vm, this: Ref, into: Ref) -> Ref ! Thrown {
 //@ org/bukkit/entity/LivingEntity.getEyeLocation()Lorg/bukkit/Location;
 pub fn get_eye_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let at = try location(mut vm, this)
-    let up = try eye_height(vm, this)
+    let up = try eye_height(mut vm, this)
     let y = vm.peek_d(at, 1)
     vm.put_d(at, 1, y + up)
     return at
 }
 
-//@ org/bukkit/entity/Player.getEyeHeight()D
-pub fn eye_height(vm: Vm, this: Ref) -> f64 ! Thrown {
-    return if try is_sneaking(vm, this) { 1.27 } else { 1.62 }
+//@ org/bukkit/entity/LivingEntity.getEyeHeight()D
+pub fn eye_height(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return if let b = try body_of(mut vm, this) { b.eye_height } else { 0.0 }
+}
+
+//@ org/bukkit/entity/LivingEntity.getEyeHeight(Z)D
+pub fn eye_height_standing(vm: mut Vm, this: Ref, ignore_pose: bool) -> f64 ! Thrown {
+    if ignore_pose and vm.is_a(this, CRAFT_PLAYER) {
+        return 1.62
+    }
+    return try eye_height(mut vm, this)
 }
 
 //@ org/bukkit/entity/Entity.getWorld()Lorg/bukkit/World;
@@ -611,7 +604,7 @@ fn move_to(vm: mut Vm, this: Ref, to: Ref, cause: Ref) -> bool ! Thrown {
         let there = try place_at(mut vm, to)
         return vm.host.teleport(who, there)
     }
-    if not (try is_here(vm, this)) or (try health(vm, this)) <= 0.0 {
+    if not (try is_here(vm, this)) or (try health(mut vm, this)) <= 0.0 {
         return false
     }
     let event = new_event(mut vm, PLAYER_TELEPORT_EVENT, this)
@@ -654,63 +647,19 @@ pub fn teleport_to_for(vm: mut Vm, this: Ref, other: Ref, cause: Ref) -> bool ! 
 
 // How they are.
 
-fn state(vm: Vm, this: Ref) -> EntityInfo? ! Thrown {
-    let who = try uuid_of(vm, this)
-    if vm.is_a(this, CRAFT_PLAYER) and not (try is_here(vm, this)) {
-        return none
-    }
-    return vm.host.entity(who)
-}
-
-fn health(vm: Vm, this: Ref) -> f64 ! Thrown {
-    return if let e = try state(vm, this) { f64(e.health) } else { 0.0 }
+fn health(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return if let e = try info(mut vm, this) { f64(e.health) } else { 0.0 }
 }
 
 //@ org/bukkit/entity/Damageable.getHealth()D
-pub fn get_health(vm: Vm, this: Ref) -> f64 ! Thrown {
-    return try health(vm, this)
-}
-
-//@ org/bukkit/entity/Entity.isDead()Z
-pub fn is_dead(vm: Vm, this: Ref) -> bool ! Thrown {
-    let e = (try state(vm, this)) else return true
-    return e.living and e.health <= 0.0
-}
-
-//@ org/bukkit/entity/Entity.isValid()Z
-pub fn is_valid(vm: Vm, this: Ref) -> bool ! Thrown {
-    return not (try is_dead(vm, this))
-}
-
-//@ org/bukkit/entity/Entity.isOnGround()Z
-pub fn is_on_ground(vm: Vm, this: Ref) -> bool ! Thrown {
-    return if let e = try state(vm, this) { e.on_ground } else { false }
-}
-
-//@ org/bukkit/entity/Player.isSneaking()Z
-//@ org/bukkit/entity/Entity.isSneaking()Z
-pub fn is_sneaking(vm: Vm, this: Ref) -> bool ! Thrown {
-    return if let e = try state(vm, this) { e.sneaking } else { false }
-}
-
-//@ org/bukkit/entity/Player.isSprinting()Z
-pub fn is_sprinting(vm: Vm, this: Ref) -> bool ! Thrown {
-    return if let e = try state(vm, this) { e.sprinting } else { false }
-}
-
-//@ org/bukkit/entity/Entity.getVelocity()Lorg/bukkit/util/Vector;
-pub fn get_velocity(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let v = if let e = try state(vm, this) { e.velocity } else { (0.0, 0.0, 0.0) }
-    return new_vector(mut vm, v)
+pub fn get_health(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return try health(mut vm, this)
 }
 
 //@ org/bukkit/entity/Entity.getType()Lorg/bukkit/entity/EntityType;
 pub fn get_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    if vm.is_a(this, CRAFT_PLAYER) {
-        return entity_type_of(mut vm, "minecraft:player")
-    }
-    let e = (try state(vm, this)) else return NULL
-    return entity_type_of(mut vm, e.kind)
+    let kind = try kind_of(mut vm, this)
+    return type_ref(mut vm, kind)
 }
 
 //@ org/bukkit/event/entity/EntityEvent.getEntityType()Lorg/bukkit/entity/EntityType;
@@ -722,7 +671,7 @@ pub fn event_entity_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ org/bukkit/entity/HumanEntity.getGameMode()Lorg/bukkit/GameMode;
 pub fn get_game_mode(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let who = try uuid_of(vm, this)
-    let mode = if vm.peek_i(this, LEFT) != 0 { vm.peek_i(this, LEFT_MODE) } else { vm.host.game_mode(who) }
+    let mode = if vm.peek_i(this, GONE) != 0 { vm.peek_i(this, LEFT_MODE) } else { vm.host.game_mode(who) }
     return game_mode(mut vm, mode)
 }
 
