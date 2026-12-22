@@ -251,7 +251,7 @@ import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.player_save.{PlayerSaveSnap}
-import server.saving.{Save, Saving, WRITERS as SAVE_WRITERS}
+import server.saving.{SETTLE_NANOS, Save, Saving, WRITERS as SAVE_WRITERS}
 import storage.pin.{pin_read}
 import storage.world_templates.{is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, recover_world, stage_template}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals}
@@ -16956,7 +16956,32 @@ impl Network {
     fn journal_last(mut self) {
         if self.journal_every <= 0 { return }
         self.journal_now()
-        if let s = mut self.saving { s.settle_providers() }
+        if let s = mut self.saving { s.settle_providers(SETTLE_NANOS) }
+        self.wait_saves()
+        self.prune_journal_unloaded()
+    }
+
+    // What the level `d` hands over to be saved as it closes, and every entity chunk, in a batch of
+    // its own, while its store is still open. Only in a world that a plugin made in a storage
+    // provider, where nothing else takes it there: `journal_last` was before it (CAL-2917). What
+    // the provider refuses stays in the journal, and its store asks again till it has closed.
+    fn journal_closing(mut self, d: usize) {
+        if self.journal_every <= 0 or not self.shared_provider_dimensions.contains(d) { return }
+        let batch_seq = self.journal_batches + 1
+        let folder = self.dim_folder(d)
+        var saves = List<Save>()
+        for (pos, whole) in self.levels[d].journal_snapshots() {
+            saves.push(Save.Chunk("{folder}/region", pos, whole.copy()))
+        }
+        self.journal_entities(d, 0, 0, 1, batch_seq, "{folder}/entities", mut saves)
+        for (pos, tag) in self.levels[d].journal_pois() {
+            saves.push(Save.Poi("{folder}/poi", pos, tag.copy()))
+        }
+        // Counted only where there is one, as entity chunks saved later wait for the batch after it.
+        if saves.is_empty() { return }
+        self.journal_batches = batch_seq
+        if not self.hand_batch(saves, [], batch_seq) { return }
+        if let s = mut self.saving { s.settle_providers(0) }
         self.wait_saves()
         self.prune_journal_unloaded()
     }
@@ -17258,12 +17283,7 @@ impl Network {
         if drain_all and self.journal_in == 0 {
             self.journal_in = self.journal_every
         }
-        var saving = self.saving.take() else return
-        saving.tick = tick
-        let snapshot_tick = tick.max(self.journal_entity_tick ?? tick)
-        self.journal_entity_tick = some(snapshot_tick + 1)
-        saving.snapshot(tick, saves, live, batch_seq, some(snapshot_tick))
-        self.saving = some(saving)
+        if not self.hand_batch(saves, live, batch_seq) { return }
         // A batch after an autosave, once light's handed the chunk savers what the autosave gave
         // it, the chunk and entity threads asked to say once they've written what it handed them
         // after durability arrives, so the journal can let go of its chunks of then without
@@ -17310,6 +17330,19 @@ impl Network {
             self.journal_probes = some((at, gen, probes))
             self.start_journal_prune_wait()
         }
+    }
+
+    // Hands the saver `saves` as the journal's batch `batch_seq`, all as this tick has them, beside
+    // `live`; false where there's no saver.
+    fn hand_batch(mut self, saves: own List<Save>, live: own List<Save>, batch_seq: u64) -> bool {
+        var saving = self.saving.take() else return false
+        let tick = u64.wrap(self.world.game_time)
+        saving.tick = tick
+        let snapshot_tick = tick.max(self.journal_entity_tick ?? tick)
+        self.journal_entity_tick = some(snapshot_tick + 1)
+        saving.snapshot(tick, saves, live, batch_seq, some(snapshot_tick))
+        self.saving = some(saving)
+        return true
     }
 
     // Removes preserved unloaded entity snapshots once the saver confirms a batch containing them
@@ -32570,6 +32603,11 @@ impl Network {
     /// The level `d`'s `Level.catalyst_after_listener_read`.
     pub fn catalyst_after_listener_read(mut self, d: usize, x: f64, y: f64, z: f64) -> (bool, bool, bool, bool) {
         return self.levels[d].catalyst_after_listener_read(x, y, z)
+    }
+
+    /// The level `d`'s `Level.unqueued_for_test`.
+    pub fn unqueued_for_test(self, d: usize) -> List<ChunkPos> {
+        return self.levels[d].unqueued_for_test()
     }
 
     /// The level `d`'s `Level.waiting_for_test`.
@@ -92355,7 +92393,7 @@ impl Network {
             if not fresh {
                 if (unloading or (shared and not es.empty.contains(k))) and self.journal_every > 0 {
                     es.journal_unloaded.insert(k, (pos, none, 0u64))
-                    cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
+                    if not shared { cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX) }
                 }
                 if not es.empty.contains(k) {
                     es.empty.insert(k)
@@ -92380,7 +92418,7 @@ impl Network {
         let encoded = write_entities(pos, some(tags))
         if (shared or (unloading and not alone)) and self.journal_every > 0 {
             es.journal_unloaded.insert(k, (pos, encoded.copy(), 0u64))
-            cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
+            if not shared { cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX) }
         }
         if not shared {
             if let held = es.jobs.take() {
@@ -92617,6 +92655,9 @@ impl Network {
         // Several reads can come back at once, and each is saved as it's taken in, so not before the last is
         // (CAL-2913).
         if away == 0 and after.reading == 0 {
+            self.put_entities(d, after)
+            self.journal_closing(d)
+            after = self.take_entities(d)
             after.closed = true
             if let held = after.jobs.take() {
                 var jobs = held
@@ -113108,6 +113149,10 @@ impl Network {
         self.link.drained(d)
         let who = DRAINED_WAITS - i32.wrap(d)
         self.light_waits_from_log(d, who)
+        if self.shared_provider_dimensions.contains(d) {
+            self.levels[d].close_decorated()
+            self.journal_closing(d)
+        }
         self.levels[d].drained()
         self.light_waits_taken(d, who, "as its generator drained")
     }
