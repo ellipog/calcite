@@ -377,7 +377,7 @@ An entity was removed: killed, discarded or despawned. The server doesn't fire t
 
 ## entity_damage
 
-An entity is about to take damage. The server doesn't fire this event yet.
+A player is about to take damage, after invulnerability, the damage cooldown and difficulty, and before blocking and armor. Cancelling leaves them unhurt. The server doesn't fire it for mobs and other entities yet.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

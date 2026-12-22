@@ -120,6 +120,48 @@ O host lê o arquivo quando o plugin carrega, e de novo quando um [recarregament
 | `config_read()` | O texto de `config.toml` como está neste tick. Região ou instância global. | |
 | `config_write_default(toml)` | Grava `toml` como a configuração se ainda não houver arquivo, ou acrescenta as chaves dele que faltam no arquivo. O arquivo é gravado quando o carregamento dá certo. `@config` a chama. Instância global, só na fase de carregamento. | `bad_argument` se `toml` não for TOML. `io_error` se o arquivo existente não puder ser lido. Um arquivo que não pode ser gravado é registrado no log. `wrong_phase` depois do carregamento. |
 
+## A pasta de dados {#the-data-folder}
+
+Um plugin que era um plugin Java tem seus arquivos em `plugins/<Name>/`, e os lê e grava no meio do código. Ele pode continuar fazendo as duas coisas. `data_folder`, em `plugin.toml`, indica uma pasta em `plugins/`, e as chamadas abaixo trabalham nela e respondem na hora, inclusive em `on_load`:
+
+```toml
+id = "sethome"
+version = "1.0.0"
+api_version = "1.0"
+capabilities = ["data_folder"]
+data_folder = "SetHome"
+```
+
+Um plugin escrito para o Calcite fica melhor com os registros e a configuração acima, ou com [`async_file`](async-io.md), que não segura o tick.
+
+O nome tem de 1 a 64 letras, dígitos, `_`, `-` e `.`, escrito como a pasta. Um plugin não é carregado se a pasta dele for a de outro plugin ou a do código-fonte de algum plugin, sem diferenciar maiúsculas de minúsculas. Se dois plugins indicarem a mesma pasta, nenhum é carregado: remova um deles ou coloque `data_folder` em `deny` para um deles em `plugins/capabilities.toml`. Com `require-trusted-plugins=true`, o operador precisa conceder a capacidade ou confiar no plugin.
+
+| Chamada | O que faz |
+| --- | --- |
+| `data_folder_read(path)` | Lê um arquivo inteiro, de até 16 MiB. |
+| `data_folder_write(path, data)` | Substitui ou cria um arquivo, de até 16 MiB. O conteúdo é gravado ao lado do arquivo e renomeado sobre ele, então uma falha do servidor deixa o arquivo antigo ou o novo. |
+| `data_folder_append(path, data)` | Acrescenta dados ao fim de um arquivo, ou o cria. |
+| `data_folder_stat(path)` | Um `DataFolderStat`: arquivo ou pasta, tamanho e quando foi alterado pela última vez. |
+| `data_folder_list(path)` | Os nomes em uma pasta, ordenados e separados por um byte zero. |
+| `data_folder_make(path)` | Cria uma pasta e as que faltam no caminho. 1 se criou, 0 se já existia. |
+| `data_folder_remove(path)` | Remove um arquivo ou uma pasta vazia. |
+| `data_folder_rename(from, to)` | Move um arquivo ou uma pasta. Um arquivo substitui outro arquivo. |
+
+Elas funcionam em uma região, na instância global e em `NetCtx`. Um caminho é relativo à pasta, tem `/` entre os nomes e no máximo 512 bytes. Um caminho vazio é a própria pasta, para `stat`, `list` e `make`. `write`, `append` e `rename` não criam a pasta onde o arquivo vai ficar. Quando uma chamada falha, `last_error` diz o motivo, por exemplo `plugins/SetHome/homes.yml: not found`:
+
+| Status | Quando |
+| --- | --- |
+| `not_found` | O arquivo, ou uma pasta no caminho até ele, não existe. |
+| `denied` | O caminho sai da pasta ou passa por um link, o sistema recusa, o arquivo é somente leitura ou é `plugin.toml` diretamente na pasta. |
+| `io_error` | Qualquer outra coisa: disco cheio, uma pasta onde se espera um arquivo, uma pasta que não está vazia ou um arquivo com mais de 16 MiB. |
+| `budget_exceeded` | O plugin fez 4.096 chamadas ou moveu 64 MiB neste tick, ou este tick esperou 15 segundos pelos arquivos e [chunks](calling-the-host.md) dos plugins, todos juntos. É menos quando `crash-hang-seconds` está abaixo de 25. Em `on_load` e `on_unload`, são 65.536 chamadas e 1 GiB, sem limite de tempo enquanto o servidor inicia e para. |
+
+O servidor espera pelo disco, como o Paper, então um disco lento deixa o tick lento. Esse tempo não é cobrado do plugin: não conta para os [orçamentos](capabilities-and-budgets.md#what-a-budget-measures) dele e não faz uma chamada falhar.
+
+O que uma chamada grava permanece mesmo que ela falhe depois. Enquanto uma [recarga](reloading.md) carrega uma nova versão, ou o novo processo de uma reinicialização a quente está em teste, as mudanças ficam na memória, onde as chamadas do próprio plugin as veem, e são gravadas quando ele assume. Uma gravação de entradas guarda o resultado de cada chamada, inclusive o conteúdo dos arquivos, e uma reprodução não lê nem grava nada.
+
+Se a pasta tiver o mesmo nome que o ID do plugin, sem diferenciar maiúsculas, nenhum pacote de dados é lido de `plugins/<id>/data/`.
+
 Os dados de plugin ficam separados de onde os chunks do mundo são guardados. Um plugin também pode guardar os chunks de mundos criados com `world_create`: veja [criar mundos](worlds-and-blocks.md#storage) e o [contrato do provedor de armazenamento de mundos](../../../../../docs/plugins/STORAGE.md).
 
-Referência (em inglês): [data](../../../../../docs/plugins/api/data.md), [config](../../../../../docs/plugins/api/config.md).
+Referência (em inglês): [data](../../../../../docs/plugins/api/data.md), [config](../../../../../docs/plugins/api/config.md), [pasta de dados](../../../../../docs/plugins/api/data_folder.md).

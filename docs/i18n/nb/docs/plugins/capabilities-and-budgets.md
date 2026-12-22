@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Som standard (`require-trusted-plugins=false`) gis alle kjente rettigheter som står i `plugin.toml`, med mindre de står under `deny` i `plugins/capabilities.toml`. Når en plugin automatisk får utvidede rettigheter (utenfor de 9 grunnleggende, og uten eksplisitt godkjenning), skriver Calcite dem til oppstartsloggen.
 
-Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 28 rettigheter på forespørsel, mens de andre 19 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
+Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 31 rettigheter på forespørsel, mens de andre 22 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
 
 ```toml
 [plugins.notes]
@@ -37,12 +37,13 @@ En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsoll
 | Kall | Budsjett |
 |---|---|
 | De fleste kall i en tick, som hendelser, kommandoer og oppgaver | Pluginens kall deler tick-budsjettet på normalt 10 ms. Hvert kall får det som er igjen i ticken. |
+| De samme kallene for en plugin med [`hold_tick`](#plugins-that-may-be-slow), og kall for det en klient har sendt | 5 s, eller en femdel av `crash-hang-seconds` hvis det er mindre |
 | Kall utløst av noe en klient har sendt, som en håndterer for `"player_move"`, eller når en administrasjonsklient kaller en [RPC-metode](services.md#management-rpc-methods) i en plugin | Hvert kall får et tick-budsjett. I tillegg må kallene fra hver klient holde seg innenfor sin andel av ett ekstra tick-budsjett (se [store mengder kall](events.md#floods)). |
 | Et trinn i verdensgenereringen | Hvert trinn for hver chunk får budsjettet for verdensgenerering, normalt 500 ms. |
 | En nettverkskrok for en råpakke serveren sender | Pluginens kall for utgående pakker i samme tick deler et eget tick-budsjett uavhengig av andre kall (se [råpakker](raw-packets.md#budget)). |
 | En annen plugin kaller en av [tjenestene](services.md#time) | Hvert kall får et eget tick-budsjett uavhengig av pluginens egne kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. |
 | Et `"mob_ai"`-[lag](providers.md#wraps) som får et kall videresendt fra forrige lag | Det som er igjen av pluginens tick-budsjett som for andre kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. Tiden belastes ikke den som kaller. |
-| `on_load` og `on_unload` | 5 s |
+| `on_load`, `on_unload`, `on_reload` og håndtererne for `"server_started"` og `"server_stopping"` | 5 s |
 
 Når en plugin har brukt opp tick-budsjettet, hoppes resten av kallene i samme tick over uten at det teller som en feil. Meldinger og oppgaver som bare kjører én gang, går ikke tapt. De [venter til neste tick](tasks-and-messages.md#messages).
 
@@ -59,9 +60,17 @@ heap-mb = 512
 
 For en protokolloversetter setter `frame-budget-ms` en egen grense for hver innkommende og utgående ramme og for varselet om lukking (1 til 60000 ms). En ny installasjon gir 20 ms per ramme og 10 ms til vanlig arbeid per tick. Uten `frame-budget-ms` gjelder først en eksplisitt `tick-budget-ms` for pluginen, deretter en eventuell endret tickgrense for serveren. Innkommende rammer teller fortsatt mot avsenderens andel. Ved feil i oversetteren kobles klienten fra.
 
+### Plugins som kan være trege {#plugins-that-may-be-slow}
+
+Kode skrevet for Paper holder serveren igjen mens den jobber, og ingenting stopper den. En plugin som er konvertert fra Java, ber derfor om `hold_tick`. Serveren venter da opptil 5 sekunder på kallene dens i en tick, i stedet for å stoppe et kall etter 10 ms, og tickfristen stopper dem heller ikke. En `tick-budget-ms` du gir pluginen ved navn, gjelder i stedet for de 5 sekundene. Alle andre plugins beholder budsjettet de hadde.
+
+Når en slik plugin holder serveren igjen i 50 ms eller mer i én tick, sier loggen hvor lenge og i hvilken håndterer, høyst én gang per 10 sekunder. Et kall som aldri blir ferdig, stoppes etter de 5 sekundene, lenge før `crash-hang-seconds` starter serveren på nytt. Når disse pluginene har holdt en tick igjen i ett sekund til sammen, hoppes de senere kallene deres i den ticken over, som når et budsjett er brukt opp.
+
+Med `require-trusted-plugins=true` må du gi `hold_tick`, eller pluginen må være klarert. Uten den lastes pluginen likevel inn, med de vanlige 10 ms, og konsollen advarer om at den kan slutte å virke.
+
 ### Hva budsjettet måler {#what-a-budget-measures}
 
-Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjoner den kaller hos hosten. Ventetid før tråden får kjøre, for eksempel ved overbelastning eller veksling til disk, teller ikke. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes det likevel som en overskridelse uansett CPU-tid. Slik kan heller ikke kall som sover eller venter på en lås eller I/O, holde igjen ticken. En ramme i en protokolloversetter har minst 1 sekund i faktisk tid, fordi hver ramme over budsjettet kobler fra en spiller.
+Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjoner den kaller hos hosten. Ventetid før tråden får kjøre, for eksempel ved overbelastning eller veksling til disk, teller ikke. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes det likevel som en overskridelse uansett CPU-tid. Slik kan heller ikke kall som sover eller venter på en lås eller I/O, holde igjen ticken. En ramme i en protokolloversetter har minst 1 sekund i faktisk tid, fordi hver ramme over budsjettet kobler fra en spiller. Tid brukt i kallene til [datamappen](data-and-config.md#the-data-folder) teller ikke mot noen av grensene.
 
 ### Slik stoppes et kall {#how-a-call-is-stopped}
 
@@ -70,7 +79,7 @@ Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjone
 
 ## Minne {#memory}
 
-`plugin-heap-mb` i `calcite.properties` (normalt 256 MiB, fra 1 til 1 024) eller pluginens egen `heap-mb` setter minnegrensen.
+`plugin-heap-mb` i `calcite.properties` (normalt 256 MiB, fra 1 til 1 024) eller pluginens egen `heap-mb` setter minnegrensen. Så lenge `plugin-heap-mb` er 256, har en plugin med `hold_tick` og uten egen `heap-mb` 512.
 
 - **Native.** Hvert kall kjører med en egen heap for pluginen. Den rommer opptil minnegrensen og nullstilles når kallet returnerer. Fylles den opp, får kallet panikk. Det teller som en feil. Mellom kall lagrer pluginen det den trenger hos hosten, som [data og konfigurasjon](data-and-config.md), og i registreringshandlene den setter i `on_load`.
 - **WebAssembly.** Grensen gjelder det lineære minnet til hver instans. Minnet beholdes mellom kall og krymper aldri. Pluginens kall deler én instans. En terrengplugin har opptil 16 til for trinnene i verdensgenereringen. Modulen kan ikke utvide minnet utover grensen. En Calx-plugin får da panikk, som teller som en feil.

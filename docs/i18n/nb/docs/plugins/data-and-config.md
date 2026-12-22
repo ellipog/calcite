@@ -120,6 +120,48 @@ Hosten leser filen ved innlasting og på nytt når en [omlasting under drift](re
 | `config_read()` | Henter teksten i `config.toml` for denne ticken. Regional eller global instans. | |
 | `config_write_default(toml)` | Skriver `toml` som konfigurasjon hvis filen ikke finnes, ellers legges manglende nøkler til. Filen skrives når innlastingen lykkes. Kalles av `@config`. Bare i den globale instansen ved innlasting. | `bad_argument` hvis `toml` ikke er TOML. `io_error` hvis den eksisterende filen ikke kan leses. Skrivefeil logges. `wrong_phase` etter innlasting. |
 
+## Datamappen {#the-data-folder}
+
+En plugin som var en Java-plugin, har filene sine i `plugins/<Name>/` og leser og skriver dem midt i koden sin. Den kan fortsette med begge deler. `data_folder` i `plugin.toml` navngir én mappe i `plugins/`, og kallene under virker i den og svarer med én gang, også i `on_load`:
+
+```toml
+id = "sethome"
+version = "1.0.0"
+api_version = "1.0"
+capabilities = ["data_folder"]
+data_folder = "SetHome"
+```
+
+En plugin som er skrevet for Calcite, er bedre tjent med postene og konfigurasjonen over, eller med [`async_file`](async-io.md), som ikke holder igjen ticken.
+
+Navnet er 1 til 64 bokstaver, sifre, `_`, `-` og `.`, skrevet slik mappen heter. En plugin lastes ikke inn hvis mappen tilhører en annen plugin eller inneholder kildekoden til en plugin, uansett store og små bokstaver. Hvis to pluginer navngir samme mappe, lastes ingen av dem inn. Fjern en av dem, eller sett `data_folder` under `deny` for en av dem i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` må operatøren gi rettigheten eller klarere pluginen.
+
+| Kall | Hva det gjør |
+| --- | --- |
+| `data_folder_read(path)` | Leser en hel fil på opptil 16 MiB. |
+| `data_folder_write(path, data)` | Erstatter eller lager en fil på opptil 16 MiB. Innholdet skrives ved siden av filen og får så navnet dens, slik at et serverkrasj etterlater enten den gamle filen eller den nye. |
+| `data_folder_append(path, data)` | Legger til på slutten av en fil, eller lager den. |
+| `data_folder_stat(path)` | En `DataFolderStat`: fil eller mappe, størrelse og når den sist ble endret. |
+| `data_folder_list(path)` | Navnene i en mappe, sortert, med en nullbyte mellom seg. |
+| `data_folder_make(path)` | Lager en mappe og dem som mangler på veien. 1 hvis den ble laget, 0 hvis den var der. |
+| `data_folder_remove(path)` | Fjerner en fil eller en tom mappe. |
+| `data_folder_rename(from, to)` | Flytter en fil eller mappe. En fil erstatter en fil. |
+
+De virker i en region, i den globale instansen og i `NetCtx`. En sti er relativ til mappen, har `/` mellom navnene og er på høyst 512 byte. En tom sti er selve mappen, for `stat`, `list` og `make`. `write`, `append` og `rename` lager ikke mappen en fil skal ligge i. Når et kall mislykkes, sier `last_error` hvorfor, for eksempel `plugins/SetHome/homes.yml: not found`:
+
+| Status | Når |
+| --- | --- |
+| `not_found` | Filen, eller en mappe på veien til den, finnes ikke. |
+| `denied` | Stien går ut av mappen eller gjennom en lenke, systemet nekter, filen er skrivebeskyttet, eller det er `plugin.toml` rett i mappen. |
+| `io_error` | Alt annet: full disk, en mappe der det skal være en fil, en mappe som ikke er tom, eller en fil over 16 MiB. |
+| `budget_exceeded` | Pluginen har gjort 4096 kall eller flyttet 64 MiB i denne ticken, eller ticken har ventet 15 sekunder på filene og [chunkene](calling-the-host.md) til pluginene, alle til sammen. Det er mindre når `crash-hang-seconds` er under 25. I `on_load` og `on_unload` er grensen 65 536 kall og 1 GiB, uten tidsgrense mens serveren starter og stopper. |
+
+Serveren venter på disken, slik Paper gjør, så en treg disk gir en treg tick. Pluginen belastes ikke for den tiden: Den teller ikke mot [budsjettene](capabilities-and-budgets.md#what-a-budget-measures) og kan ikke få et kall til å feile.
+
+Det et kall skriver, blir værende selv om kallet deretter mislykkes. Mens en [omlasting](reloading.md) laster inn en ny versjon, eller den nye prosessen i en hot restart er på prøve, holdes endringene i minnet, der pluginens egne kall ser dem. De skrives når versjonen har overtatt. Et opptak tar vare på resultatet av hvert kall, også filinnhold, og en avspilling verken leser eller skriver noe.
+
+Hvis mappen heter det samme som pluginens egen ID, uansett store og små bokstaver, leses det ingen datapack fra `plugins/<id>/data/`.
+
 Plugindata lagres separat fra chunkene i verdenen. En plugin kan også lagre chunkene i verdener som er laget med `world_create`. Se [å opprette verdener](worlds-and-blocks.md#storage) og [kontrakten for lagring av verdener](../../../../../docs/plugins/STORAGE.md).
 
-Se referansen for [data](../../../../../docs/plugins/api/data.md) og [konfigurasjon](../../../../../docs/plugins/api/config.md).
+Se referansen for [data](../../../../../docs/plugins/api/data.md), [konfigurasjon](../../../../../docs/plugins/api/config.md) og [datamappen](api/data_folder.md).

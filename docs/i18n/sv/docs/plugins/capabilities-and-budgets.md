@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Som standard (`require-trusted-plugins=false`) beviljas varje känd behörighet som listas i `plugin.toml` om den inte står under `deny` i `plugins/capabilities.toml`. När en plugin automatiskt får utökade behörigheter (utöver de 9 grundläggande och inte redan beviljade av operatören) loggar Calcite dem vid start.
 
-Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 28 behörigheterna på begäran, och de övriga 19 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
+Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 31 behörigheterna på begäran, och de övriga 22 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
 
 ```toml
 [plugins.notes]
@@ -37,12 +37,13 @@ En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnge
 | Anrop | Budget |
 |---|---|
 | De flesta anrop i en tick: händelser, kommandon, uppgifter | Tickbudgeten, 10 ms som standard, delad av pluginens anrop i ticken. Varje anrop får det som återstår av den i ticken. |
+| Samma anrop för ett plugin med [`hold_tick`](#plugins-that-may-be-slow), och anrop för det en klient har skickat | 5 s, eller en femtedel av `crash-hang-seconds` om det är mindre |
 | Ett anrop för något som en klient skickade, som en `"player_move"`-hanterare, eller en hanteringsklients anrop av en plugins [RPC-metod](services.md#management-rpc-methods) | Tickbudgeten för varje anrop, där varje klients anrop hålls till en andel av ytterligare en tickbudget ([flöden](events.md#floods)) |
 | Ett steg i världsgenereringen | Världsgenereringsbudgeten, 500 ms som standard, för varje chunksteg |
 | En rå nätverkskroks anrop för ett paket som servern skickar | Tickbudgeten, delad av pluginens anrop för paket som servern skickar i ticken, skild från dess andra anrop ([råa paket](raw-packets.md#budget)) |
 | En annan plugins anrop av en av dess [tjänster](services.md#time) | Tickbudgeten för varje anrop, skild från dess egna anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms |
 | Ett `"mob_ai"`-[lager](providers.md#wraps) som lagret före det skickar ett anrop vidare till | Det som återstår av pluginens tickbudget, som för dess andra anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms. Dess tid debiteras inte anroparen. |
-| `on_load` och `on_unload` | 5 s |
+| `on_load`, `on_unload`, `on_reload` och hanterarna för `"server_started"` och `"server_stopping"` | 5 s |
 
 När en plugins anrop i en tick har förbrukat dess tickbudget hoppas dess senare anrop i den ticken över, utan krasch. Meddelanden och uppgifter som körs en gång går inte förlorade: de [väntar till nästa tick](tasks-and-messages.md#messages).
 
@@ -59,9 +60,17 @@ heap-mb = 512
 
 För en protokollöversättare sätter `frame-budget-ms` en separat gräns för varje inkommande eller utgående ram och stängningsbeskedet (1 till 60000 ms). En ny installation tillåter 20 ms per översättarram och 10 ms för vanligt tickarbete. Om `frame-budget-ms` saknas gäller fortfarande en uttrycklig `tick-budget-ms` för den här pluginen, följt av en servergräns för tick som inte är standard. Inkommande ramar räknas fortfarande mot den sändande klientens andel. Ett översättarfel kopplar fortfarande från klienten.
 
+### Plugins som kan vara långsamma {#plugins-that-may-be-slow}
+
+Kod skriven för Paper håller upp servern medan den arbetar, och inget stoppar den. Ett plugin som är konverterat från Java begär därför `hold_tick`. Servern väntar då upp till 5 sekunder på dess anrop under en tick, i stället för att stoppa ett efter 10 ms, och tickens tidsgräns stoppar dem inte heller. En `tick-budget-ms` som du ger pluginet vid namn gäller i stället för de 5 sekunderna. Alla andra plugins behåller den budget de hade.
+
+När ett sådant plugin håller upp servern i 50 ms eller mer under en tick säger loggen hur länge och i vilken hanterare, högst en gång per 10 sekunder. Ett anrop som aldrig blir klart stoppas efter de 5 sekunderna, långt innan `crash-hang-seconds` startar om servern. När dessa plugins har hållit upp en tick i sammanlagt en sekund hoppas deras senare anrop i den ticken över, som när en budget är slut.
+
+Med `require-trusted-plugins=true` krävs att du beviljar `hold_tick`, eller att pluginet är betrott. Utan den läses pluginet ändå in, med de vanliga 10 ms, och konsolen varnar för att det kan sluta fungera.
+
 ### Vad en budget mäter {#what-a-budget-measures}
 
-En budget räknar processortiden som pluginens tråd lägger på anropet, värdfunktionerna den anropar inräknade. Tid som tråden väntar på att få köra, som när maskinen är överbelastad eller swappar, räknas inte. Ett anrop som tar mer än fyra gånger sin budget i verklig tid, och minst 50 ms, är över budget oavsett processortid, så ett anrop som sover eller väntar på ett lås eller I/O kan ändå inte hålla upp ticken. En översättarram har minst 1 sekund i verklig tid, eftersom varje ram över budget kopplar från en spelare.
+En budget räknar processortiden som pluginens tråd lägger på anropet, värdfunktionerna den anropar inräknade. Tid som tråden väntar på att få köra, som när maskinen är överbelastad eller swappar, räknas inte. Ett anrop som tar mer än fyra gånger sin budget i verklig tid, och minst 50 ms, är över budget oavsett processortid, så ett anrop som sover eller väntar på ett lås eller I/O kan ändå inte hålla upp ticken. En översättarram har minst 1 sekund i verklig tid, eftersom varje ram över budget kopplar från en spelare. Tid i [datamappens](data-and-config.md#the-data-folder) anrop räknas inte mot någon av gränserna.
 
 ### Hur ett anrop stoppas {#how-a-call-is-stopped}
 
@@ -70,7 +79,7 @@ En budget räknar processortiden som pluginens tråd lägger på anropet, värdf
 
 ## Minne {#memory}
 
-`plugin-heap-mb` i `calcite.properties` (256 MiB som standard, 1 till 1024) eller en plugins egen `heap-mb` begränsar dess minne.
+`plugin-heap-mb` i `calcite.properties` (256 MiB som standard, 1 till 1024) eller en plugins egen `heap-mb` begränsar dess minne. Så länge `plugin-heap-mb` är 256 har en plugin med `hold_tick` och utan egen `heap-mb` 512.
 
 - **Native.** Varje anrop körs i en egen heap för pluginen som rymmer upp till taket och nollställs när anropet returnerar. Ett anrop som fyller den får panik, vilket är en krasch. Det som en plugin behåller mellan anrop finns i värden, som dess [data och konfiguration](data-and-config.md), och i registreringshandtagen som den sätter i `on_load`.
 - **WebAssembly.** Taket gäller varje instans linjära minne, som finns kvar mellan anrop och aldrig krymper. Pluginens anrop delar en instans, och en terrängplugin har upp till 16 till för sina världsgenereringssteg. Modulen kan inte växa sitt minne förbi taket: en Calx-plugin får panik, vilket är en krasch.

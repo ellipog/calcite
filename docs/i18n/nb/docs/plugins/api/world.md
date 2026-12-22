@@ -15,7 +15,7 @@ En innlastet verden slått opp etter dimensjonens ID.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 51 | 1.0 | region, global | ingen | `core` | versjonsuavhengig |
+| 51 | 1.0 | region, global, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -33,7 +33,7 @@ Dimensjons-ID-en til en verden.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 52 | 1.0 | region, global, worldgen | ingen | `core` | versjonsuavhengig |
+| 52 | 1.0 | region, global, worldgen, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -51,7 +51,7 @@ Oppretter eller laster inn en verden mens serveren kjører. Handlet du får, har
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 53 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 53 | 1.0 | global, server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -70,7 +70,7 @@ Legger utlasting av en verden pluginen har opprettet, i kø til tick-barrieren o
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 54 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 54 | 1.0 | global, server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
@@ -89,7 +89,7 @@ Toppen av en kolonne ifølge et av vanillas høydekart. Verdenen leses under kal
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 55 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 55 | 1.0 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -110,7 +110,7 @@ Spiller en lyd i den kallende regionens verden for spillere innenfor vanillas ly
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 56 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 56 | 1.0 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
@@ -132,7 +132,7 @@ Viser partikler innenfor vanillas vanlige rekkevidde på 32 blokker. Posisjonen 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 57 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 57 | 1.0 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
@@ -155,7 +155,7 @@ Angir om den forespurte verdenen venter på åpning, er publisert eller ikke kun
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 170 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 170 | 1.0 | global, server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out);
@@ -173,7 +173,7 @@ Leser den faktiske grensen (world border) i en innlastet verden, inkludert godkj
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 190 | 1.1 | global | ingen | `core` | versjonsuavhengig |
+| 190 | 1.1 | global, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_border(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -191,7 +191,7 @@ Legger en endring av diameteren på den faktiske grensen (world border) i kø. D
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 191 | 1.1 | global | `world_write` | `core` | versjonsuavhengig |
+| 191 | 1.1 | global, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_set_border_size(uint64_t ctx, uint64_t world, double diameter, int32_t ticks);
@@ -211,7 +211,7 @@ Legger en endring av midtpunktet for den faktiske grensen (world border) i kø. 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 192 | 1.1 | global | `world_write` | `core` | versjonsuavhengig |
+| 192 | 1.1 | global, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_set_border_center(uint64_t ctx, uint64_t world, double x, double z);
@@ -231,7 +231,7 @@ Legger endring av PvP-innstillingen i den valgte verdenen i kø til tick-barrier
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 193 | 1.1 | global | `world_write` | `core` | versjonsuavhengig |
+| 193 | 1.1 | global, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_set_pvp(uint64_t ctx, uint64_t world, uint32_t enabled);
@@ -250,7 +250,7 @@ Legger overstyring av regelen spawn_mobs i den valgte verdenen i kø til tick-ba
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 194 | 1.1 | global | `world_write` | `core` | versjonsuavhengig |
+| 194 | 1.1 | global, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_set_spawning(uint64_t ctx, uint64_t world, uint32_t enabled);
@@ -269,7 +269,7 @@ Setter vanskelighetsgraden i den valgte verdenen ved tick-barrieren.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 195 | 1.1 | global | `world_write` | `core` | versjonsuavhengig |
+| 195 | 1.1 | global, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t difficulty);
@@ -288,7 +288,7 @@ Stiller standardklokken i den valgte verdenen ved tick-barrieren.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 196 | 1.1 | global | `world_write` | `core` | versjonsuavhengig |
+| 196 | 1.1 | global, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_set_time(uint64_t ctx, uint64_t world, int32_t ticks);
@@ -307,7 +307,7 @@ Setter været i den valgte verdenen ved tick-barrieren.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 197 | 1.1 | global | `world_write` | `core` | versjonsuavhengig |
+| 197 | 1.1 | global, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
@@ -327,7 +327,7 @@ Laster ut en tom, dynamisk Anvil-verden med varig lagring og erstatter det enest
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 199 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 199 | 1.1 | global, server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
@@ -345,7 +345,7 @@ Laster ut en tom, dynamisk Anvil-verden og gjenoppretter øyeblikksbildet utenfo
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 200 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 200 | 1.1 | global, server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
@@ -363,7 +363,7 @@ Laster ut og sletter en tom, dynamisk Anvil-verden og øyeblikksbildet utenfor t
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 201 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 201 | 1.1 | global, server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
@@ -381,7 +381,7 @@ Leser en kolonne fra et høydekart i en ferdig chunk i en publisert verden, ogs�
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 225 | 1.5 | region, global | ingen | `core` | versjonsuavhengig |
+| 225 | 1.5 | region, global, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -402,7 +402,7 @@ Legger en midlertidig lastetillatelse for målchunken i kø etter et vellykket k
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 226 | 1.5 | region, global | `world_write` | `core` | versjonsuavhengig |
+| 226 | 1.5 | region, global, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
@@ -422,7 +422,7 @@ Setter i kø en betinget gjenoppretting av relaterte blokker, items på bakken o
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 230 | 1.5 | region | `world_write` | `core` | versjonsuavhengig |
+| 230 | 1.5 | region, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_restore(uint64_t ctx, uint64_t world, const uint8_t* plan_ptr, size_t plan_len, int64_t* out);
@@ -441,7 +441,7 @@ Angir hva denne pluginen overvåker av endringer i en verden. Så lenge en plugi
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 258 | 1.11 | region, global | `action_audit` | `core` | versjonsuavhengig |
+| 258 | 1.11 | region, global, server | `action_audit` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t kinds);
@@ -460,7 +460,7 @@ Leser en side av de lagrede endringene i en overvåket verden, eldste først, ut
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 259 | 1.11 | region, global | `action_audit` | `core` | versjonsuavhengig |
+| 259 | 1.11 | region, global, server | `action_audit` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -480,7 +480,7 @@ Erstatter boksene i en verden denne pluginen beskytter. Serveren avviser selv de
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 260 | 1.11 | region, global | `world_write` | `core` | versjonsuavhengig |
+| 260 | 1.11 | region, global, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
@@ -499,7 +499,7 @@ Setter en redigering av et hvilket som helst antall blokker, biomer og entiteter
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 261 | 1.11 | region, global | `world_write` | `core` | versjonsuavhengig |
+| 261 | 1.11 | region, global, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
@@ -522,7 +522,7 @@ Hvor langt en av pluginens redigeringer er kommet og, når den er ferdig, radene
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 262 | 1.11 | region, global | `world_write` | `core` | versjonsuavhengig |
+| 262 | 1.11 | region, global, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -543,7 +543,7 @@ Stopper en av pluginens redigeringer der den er når neste tick starter, og beho
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 263 | 1.11 | region, global | `world_write` | `core` | versjonsuavhengig |
+| 263 | 1.11 | region, global, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_edit_end(uint64_t ctx, uint64_t world, int64_t edit);
@@ -562,7 +562,7 @@ Setter i kø en kopi av en boks hvor som helst i en verden til rader `world_edit
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 264 | 1.11 | region, global | `world_write` | `core` | versjonsuavhengig |
+| 264 | 1.11 | region, global, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
@@ -583,7 +583,7 @@ Viser partikler av alle vanillas typer, med tilleggsvalgene `/particle` tar, for
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 276 | 1.18 | region | ingen | `core` | versjonsuavhengig |
+| 276 | 1.18 | region, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
@@ -599,5 +599,86 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | `speed` | `f32` | Farten. |
 | `flags` | [`enum:ParticleFlag`](types.md#particleflag) | Biter fra `ParticleFlag`, eller 0. Andre biter gir `bad_argument`. |
 | `player` | [`handle:player`](README.md#handles) | Den eneste spilleren som får dem. Spilleren må være i denne regionen og i `world`. Null for alle spillere innenfor 32 blokker, eller 512 med `force`. Nullhandlet er tillatt. |
+
+Returnerer 0 når kallet lykkes.
+
+## chunk_loaded
+
+Om en chunk i en innlastet verden er lastet inn, slik at blokkene kan leses. Laster ikke inn noe: be om en chunk med `terrain_request`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 279 | 1.20 | region, global, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `chunk_x` | `i32` | X for chunken. |
+| `chunk_z` | `i32` | Z for chunken. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## chunk_load
+
+Laster inn en chunk før kallet returnerer, og lager den hvis den ikke finnes, slik at blokkene kan leses. Serveren venter på den, slik Paper gjør, og den tiden teller ikke mot pluginens budsjetter. Gir 0 når serveren ikke kan vente, for eksempel for en hendelse midt i ticken til en entitet, eller når en tick har ventet 15 sekunder på filene og chunkene til pluginene, mindre når `crash-hang-seconds` er under 25: chunken kan være der i en senere tick. Chunken holdes ikke inne: den kan lastes ut igjen noen tick senere. Bare WebAssembly-plugins kan vente på en: en native plugin får `unsupported` for en chunk som ikke er lastet inn, og ber om den med `terrain_request`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 291 | 1.20 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `chunk_x` | `i32` | X for chunken. |
+| `chunk_z` | `i32` | Z for chunken. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## world_uuid
+
+UUID-en til en verden, den samme etter en omstart: den Bukkit la igjen i `uid.dat` i verdensmappen, eller en som lages av verdenens seed og dimensjon.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 295 | 1.20 | region, global, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+
+Resultat: [`layout:Uuid`](types.md#uuid). UUID-en.
+
+## world_sound
+
+Spiller en lyd for alle spillere som er nære nok til å høre den, med samme slags navn som i `player_sound`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 298 | 1.20 | region, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen til denne regionen. |
+| `sound` | `str` | ID-en til lyden. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Glidebryteren den spilles under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Hvor. |
+| `volume` | `f32` | Volum, 1 for normalt. Over 1 høres den lenger unna. |
+| `pitch` | `f32` | Tonehøyde, 1 for normal. |
 
 Returnerer 0 når kallet lykkes.

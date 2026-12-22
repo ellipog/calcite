@@ -1,0 +1,422 @@
+/// Chunks a plugin's call loads at once in a world that makes mobs (CAL-2839), on Wasmtime: the
+/// entities a new chunk comes with and those the call spawns share no IDs, also where the call then
+/// faults; the tick waits for such chunks no longer than it may, one of them or many; and a plugin
+/// isn't disabled in the middle of its own call by the terrain it made for it. Beside it, a plugin
+/// made for API 1.0 that goes on as it did: what its commands answer, and the sound it plays someone
+/// it has just sent to another world.
+module test.plugin_chunk_load
+
+import nbt.snbt.{parse}
+import plugin.abi_v1.{COMMAND_ANSWER_UNKNOWN}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import server.play.{World}
+import server.properties.{ServerProperties}
+
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import std.time.{Instant}
+import storage.world_gen.{WorldGenSettings}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_with_plugins, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+
+const LOADS: str = #"
+import calcite.{BlockBox, GlobalCtx, PROVIDER_MODE_REPLACE, REGISTRY_ENTITY_TYPE, ServerCtx, Vec3}
+import calcite.abi
+import calcite.attrs.{command, plugin}
+import calcite.{AbiError}
+import calcite.kit.{Part, Text}
+import std.bytes.{i32_le}
+
+@plugin(id: "loads", api: "1.20")
+pub struct Loads {
+    make: Make
+    count: Count
+    ground: Ground
+}
+
+/// Loads `n` new chunks in a row from chunk X `from`, and spawns a pig after each, high over it. Then
+/// it panics where it's told to.
+@command("make")
+pub fn make(ctx: ServerCtx, from: i32, n: i32, pigs: bool, panics: bool) -> Text ! Text {
+    let w = try ctx.world_by_name("minecraft:overworld")
+    let pig = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")
+    var there = 0
+    for i in 0..n {
+        if try ctx.chunk_load(w, from + i, 0) { there += 1 }
+        if pigs { _ = try ctx.entity_spawn(w, pig, Vec3 { x: f64((from + i) * 16) + 8.5, y: 250.0, z: 8.5 }, []) }
+    }
+    if panics { panic("after {there} chunks") }
+    return Text.plain("made {there} of {n}, tick {try ctx.server_tick() >= 0}.")
+}
+
+/// How many entities are in the `n` chunks from chunk X `from`.
+@command("count")
+pub fn count(ctx: ServerCtx, from: i32, n: i32) -> Text ! Text {
+    let w = try ctx.world_by_name("minecraft:overworld")
+    var all = 0
+    for cx in from..from + n {
+        all += i32.wrap((try ctx.entities_in_box(w, BlockBox { min_x: cx * 16, min_y: -64, min_z: 0, max_x: cx * 16 + 15, max_y: 319, max_z: 15 })).len())
+    }
+    return Text.plain("counted {all}.")
+}
+
+/// Terrain of its own, where the test asks for it: nothing at all, and a fault past chunk X 500.
+pub struct Ground {}
+
+impl Part for Ground {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        if GROUND { _ = try ctx.provider_claim(0, "minecraft:overworld", PROVIDER_MODE_REPLACE, 0) }
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != 4 { return none }
+        _ = target
+        _ = data
+        var stage = List<u8>()
+        if abi.worldgen_stage(token, mut stage) < 40 { return some(-1) }
+        if i32_le(stage, 16) >= 500 { panic("no ground here") }
+        return some(0)
+    }
+}
+
+const GROUND: bool = MAKES_GROUND
+"#
+
+const PLAIN: str = #"
+import calcite.{AbiError, GlobalCtx, Location, REGISTRY_SOUND_EVENT, RegionCtx, Vec3}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{CommandInput, Part, Source, Text, arg_spec, command_spec}
+import std.nbt.{Tag}
+
+@plugin(id: "plain", api: "1.0")
+pub struct Plain {
+    answers: Answers
+    leave: Leave
+}
+
+/// `answers N` returns N, as a plugin in C may return what it likes that's zero or more.
+pub struct Answers {}
+
+impl Part for Answers {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.command_register(command_spec(["answers"], [arg_spec("n", "integer", LinkedMap<String, Tag>(), false)], -1, "", "global"))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        _ = token
+        _ = target
+        if kind != 1 { return none }
+        let ok(cmd) = CommandInput.read(data) else return none
+        if cmd.command != "answers" { return none }
+        let Tag.Int(n) = cmd.args.find("n") else return some(-1)
+        return some(n)
+    }
+}
+
+/// Sends the player to the Nether, and plays them a sound where they still are.
+@command("leave")
+pub fn leave(ctx: RegionCtx, src: Source) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    let at = try ctx.player_location(me)
+    let nether = try ctx.world_by_name("minecraft:the_nether")
+    try ctx.player_teleport(me, Location { world: nether.raw, x: 4.5, y: 120.0, z: 4.5, yaw: 0.0f32, pitch: 0.0f32 })
+    try ctx.player_play_sound(me, try ctx.id_resolve(REGISTRY_SOUND_EVENT, "minecraft:entity.enderman.teleport"), Vec3 { x: at.x, y: at.y, z: at.z }, 1.0f32, 1.0f32)
+    return Text.plain("bye.")
+}
+"#
+
+const LOADS_MAY: str = "\"commands\", \"world_write\", \"whole_world\", \"hold_tick\", \"providers\""
+const PLAIN_MAY: str = "\"commands\", \"world_write\""
+
+// Vanilla's data on an Overworld of plains, which come with animals.
+fn plains() -> Vanilla {
+    let v = load_vanilla_data()
+    var props = ServerProperties.defaults()
+    props.spawn_protection = 0
+    props.view_distance = 2
+    props.simulation_distance = 2
+    let seed = 20261222i64
+    var gen = WorldGenSettings.new_world(seed, false, String("minecraft:normal"))
+    gen.dimensions.insert("minecraft:overworld", parse(#"{type:"minecraft:overworld",generator:{type:"minecraft:noise",settings:"minecraft:overworld",biome_source:{type:"minecraft:fixed",biome:"minecraft:plains"}}}"#)!)
+    var world = World.load(props, seed, v.registries.copy(), v.chat_types.copy(), gen.dimensions, none, v.lang.copy())!
+    world.advancements = some(v.advancements.copy())
+    world.recipes = some(v.recipes.copy())
+    world.settings.command_spam_threshold_seconds = 0
+    return Vanilla {
+        registries: v.registries.copy(),
+        lang: v.lang.copy(),
+        resources: v.resources.copy(),
+        chat_types: v.chat_types.copy(),
+        advancements: v.advancements.copy(),
+        recipes: v.recipes.copy(),
+        configuration: v.configuration.copy(),
+        world: world,
+    }
+}
+
+fn started(dir: String, plugins: String, vanilla: own Vanilla, most: i32 = 5) -> Rig {
+    var settings = Settings { dir: plugins.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), fault_limit: most, live_terrain: true }
+    settings.wasm = some(WasmConfig { allow_download: true })
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    let srv = open_server_with_plugins(vanilla, net, host, join(dir, "world"))
+    let port = srv.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+fn asked(rig: mut Rig, line: String) -> String {
+    rig.server.rcon(line)
+    return rig.server.rcon_reply()
+}
+
+fn faults(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { out.push("{f.plugin} {f.handler}: {f.message}") }
+        }
+    }
+    return out
+}
+
+// The IDs of the Overworld's mobs with a place of their own in the list, each there once.
+fn mobs(rig: Rig, when: String) -> List<i32> {
+    var ids = rig.server.mob_ids_for_test(0)
+    ids.sort()
+    for i in 1..ids.len() { assert(ids[i] != ids[i - 1], "{when}: the ID {ids[i]} is there twice, in {ids}") }
+    return ids
+}
+
+// How many entities there are, all in the Overworld. Two that got one ID count once.
+fn entities(rig: mut Rig) -> i32 {
+    let said = asked(mut rig, "execute if entity @e")
+    return if said.contains("Count: ") { i32.parse(said.split("Count: ")[1].trim())! } else { 0 }
+}
+
+// Keeps the 40 chunks from chunk X `from` on, loading those that aren't there.
+fn keep(rig: mut Rig, from: i32) {
+    let kept = asked(mut rig, "forceload add {from * 16} 0 {(from + 39) * 16} 0")
+    assert(kept.contains("Marked 40 chunks"), kept)
+}
+
+// The animals the chunks the test loads come with, with no plugin about: those from 1000 and from
+// 1100.
+fn animals(dir: String) -> (i32, i32) {
+    var rig = started(join(dir.copy(), "alone"), join(dir, "plain"), plains())
+    _ = asked(mut rig, "tick freeze")
+    var found: [i32; 2] = [0, 0]
+    for i in 0usize..2 {
+        let from = if i == 0 { 1000 } else { 1100 }
+        keep(mut rig, from)
+        var left = 0
+        for _ in 0..6000 {
+            rig.tick()
+            rig.wait_step()
+            while left < 40 and asked(mut rig, "execute if loaded {(from + left) * 16} 0 0").contains("passed") { left += 1 }
+            if left == 40 { break }
+        }
+        assert(left == 40, "chunk {from + left} never came")
+        rig.tick_n(5)
+        found[i] = entities(mut rig)
+    }
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    return (found[0], found[1] - found[0])
+}
+
+// The game is frozen, so nothing spawns or dies but what the calls and their chunks bring.
+fn shared_ids(dir: String) {
+    let (first, second) = animals(dir)
+    assert(first >= 4 and second >= 4, "40 chunks of plains come with animals: {first} and {second}")
+    var rig = started(dir, join(dir.copy(), "plugins"), plains())
+    _ = asked(mut rig, "tick freeze")
+    rig.tick_n(2)
+    let made = asked(mut rig, "loads:make 1000 40 true false")
+    assert(made == "made 40 of 40, tick true.", made)
+    keep(mut rig, 1000)
+    rig.tick_n(3)
+    let after = entities(mut rig)
+    assert(after == first + 40, "40 pigs and the chunks' {first} animals: {after}")
+    // What's kept has neighbours, with animals of their own.
+    let row = asked(mut rig, "execute if entity @e[x=16000,y=-64,z=0,dx=639,dy=383,dz=15]").split("Count: ")[1].trim().copy()
+    let counted = asked(mut rig, "loads:count 1000 40")
+    assert(counted == "counted {row}.", "the plugin finds them all: {counted}, not {row}")
+    let ids = mobs(rig, "after 40 chunks")
+    let (last, _) = rig.server.identity_counters()
+    assert(ids[ids.len() - 1] <= last, "the next ID is after every one that's taken: {last}, {ids}")
+
+    // One that faults spawned nothing, and what its chunks came with stays.
+    let failed = asked(mut rig, "loads:make 1100 40 true true")
+    assert(not failed.contains("made"), failed)
+    keep(mut rig, 1100)
+    let told = faults(mut rig)
+    assert(told.len() == 1 and told[0].contains("after 40 chunks"), "{told}")
+    rig.tick_n(3)
+    let left = entities(mut rig)
+    assert(left == after + second, "the chunks' {second} animals and no pig: {left} after {after}")
+    for _ in 0..12 { assert(asked(mut rig, "summon minecraft:pig 16008 250 8").contains("Summoned"), "a pig") }
+    rig.tick_n(3)
+    let all = entities(mut rig)
+    assert(all == left + 12, "nobody made room for the pigs: {all} of {left + 12}")
+    _ = mobs(rig, "after summoning")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("a chunk's animals and a call's have IDs of their own")
+}
+
+fn limited_wait(dir: String) {
+    var rig = started(dir, join(dir.copy(), "plugins"), plains())
+    rig.tick_n(2)
+    // A tenth of a second in place of 15, shared by all a tick's calls.
+    if let d = mut rig.server.driver.value { d.host.limit_waits(100000000) }
+    let began = unsafe { Instant.now() }
+    let many = asked(mut rig, "loads:make 2000 400 false false")
+    let took = unsafe { Instant.now() }.secs_since(began)
+    let there = i32.parse(many.split(" ")[1])!
+    assert(there < 400 and many.ends_with("tick true."), "the call goes on past the limit: {many}")
+    assert(took < 3.0, "the tick waited {took} s of the 0.1 it may")
+    // The rest of the tick waits for none, and the next one for some again.
+    assert(asked(mut rig, "loads:make 3000 1 false false") == "made 0 of 1, tick true.", "nothing's left of the tick's time")
+    rig.tick_n(1)
+    // One it asked for and didn't wait for comes all the same.
+    for _ in 0..400 {
+        rig.tick()
+        rig.wait_step()
+        if asked(mut rig, "execute if loaded 48000 0 0").contains("passed") { break }
+    }
+    if let d = mut rig.server.driver.value { d.host.limit_waits(1) }
+    rig.tick_n(1)
+    let one = unsafe { Instant.now() }
+    assert(asked(mut rig, "loads:make 4000 1 false false") == "made 0 of 1, tick true.", "one long wait is cut short too")
+    assert(unsafe { Instant.now() }.secs_since(one) < 2.0, "it was")
+    assert(faults(mut rig).is_empty(), "waiting is no fault")
+    rig.tick_n(2)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("a tick waits for chunks no longer than it may")
+}
+
+// The caller made the terrain that failed. It's disabled for it once its call is over, not while its
+// own code is running.
+fn own_terrain(dir: String) {
+    var rig = started(dir, join(dir.copy(), "ground"), plains(), most: 1)
+    rig.tick_n(2)
+    let made = asked(mut rig, "loads:make 600 3 false false")
+    assert(made.ends_with("of 3, tick true."), "its call goes on to its end: {made}, {faults(mut rig)}")
+    rig.tick_n(3)
+    assert(rig.server.driver.value!.host.plugins.len() == 1 and not rig.server.driver.value!.host.plugins[0].enabled, "then it's disabled")
+    assert(not asked(mut rig, "loads:make 700 1 false false").contains("made"), "and its command with it")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("a plugin outlives the terrain it failed to make, till its call is over")
+}
+
+fn old_plugin(dir: String) {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    var rig = started(dir, join(dir.copy(), "plain"), vanilla)
+    let ann = rig.join("Ann")
+    for n in [0, 1, 7, i32.MAX] {
+        let said = asked(mut rig, "plain:answers {n}")
+        assert(not said.contains("Unknown"), "an answer of {n}: {said}")
+    }
+    let unknown = asked(mut rig, "plain:answers {COMMAND_ANSWER_UNKNOWN}")
+    assert(unknown.contains("Unknown or incomplete command"), "the one that says so: {unknown}")
+
+    rig.clients[ann].listening = true
+    rig.clients[ann].command_packets = some([])
+    rig.send(ann, packet(ServerboundChatCommand { command: "plain:leave" }, State.Play))
+    rig.tick_n(3)
+    rig.accept_pending(ann)
+    rig.tick_n(2)
+    let order = rig.clients[ann].heard.filter(|n| n == "sound" or n == "respawn")
+    assert(order == ["sound", "respawn"], "the sound where they were, before they go: {order}")
+    for (name, body) in rig.clients[ann].command_packets.take() ?? List<(String, List<u8>)>() {
+        if name != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        assert(not ClientboundSystemChat.read(mut r)!.content.to_json().contains("refused"), "no call was refused")
+    }
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("a plugin made for API 1.0 goes on as it did")
+}
+
+fn built(dir: String, folder: str, id: str, code: String, may: str, api: str) {
+    let made = join(dir.copy(), "{folder}-made")
+    assert(build_plugin(made.copy(), id, code, may, true, api), "building {id} needs calx")
+    copy_dir_all(join(made, "plugins"), join(dir, String(folder)))!
+}
+
+// One of the test's parts, in a process of its own.
+struct Step {
+    name: str
+    dir: String
+    said: String = String()
+    failed: bool = false
+}
+
+impl Step {
+    fn run(mut self) {
+        let out = Command.new(current_exe()).arg("plugin_chunk_load").env("CALCITE_CHUNK_LOAD_DIR", self.dir).env("CALCITE_CHUNK_LOAD_STEP", self.name).timeout(600000).output()!
+        self.said = "{out.text()}{out.error_text()}"
+        self.failed = not out.status.success()
+    }
+}
+
+pub fn main() {
+    if let step = variable("CALCITE_CHUNK_LOAD_STEP") {
+        let place = variable("CALCITE_CHUNK_LOAD_DIR")!
+        if step == "shared_ids" { shared_ids(place) } else if step == "limited_wait" { limited_wait(place) } else if step == "own_terrain" { own_terrain(place) } else { old_plugin(place) }
+        return
+    }
+    let prebuilt = variable("CALCITE_CHUNK_LOAD_FIXTURES")
+    let publish = "CALCITE_BUILD_CHUNK_LOAD_FIXTURES"
+    if prebuilt == none and not fixture_runtimes(none, publish, ["loads"]).contains("wasm") {
+        println("no wasm-ld, skipping the plugins")
+        return
+    }
+    let dir = temp_dir()!
+    if let root = prebuilt {
+        for folder in ["plugins", "ground", "plain"] { copy_dir_all(join(root.copy(), String(folder)), join(dir.copy(), String(folder)))! }
+    } else {
+        built(dir, "plugins", "loads", LOADS.replace("MAKES_GROUND", "false"), LOADS_MAY, "1.20")
+        built(dir, "ground", "loads", LOADS.replace("MAKES_GROUND", "true"), LOADS_MAY, "1.20")
+        built(dir, "plain", "plain", String(PLAIN), PLAIN_MAY, "1.0")
+    }
+    if let root = variable(publish) {
+        make_dir_all(root.copy())!
+        for folder in ["plugins", "ground", "plain"] { copy_dir_all(join(dir.copy(), String(folder)), join(root.copy(), String(folder)))! }
+        remove_dir_all(dir)!
+        return
+    }
+    // They share nothing, so they run side by side.
+    var all = List<Step>()
+    for name in ["shared_ids", "limited_wait", "own_terrain", "old_plugin"] {
+        let place = join(dir.copy(), String(name))
+        for folder in ["plugins", "ground", "plain"] { copy_dir_all(join(dir.copy(), String(folder)), join(place.copy(), String(folder)))! }
+        all.push(Step { name: name, dir: place })
+    }
+    parallel for s in mut all { s.run() }
+    var failed = List<str>()
+    for s in all {
+        print(s.said)
+        if s.failed { failed.push(s.name) }
+    }
+    assert(failed.is_empty(), "failed: {failed}")
+    remove_dir_all(dir)!
+    println("ok")
+}

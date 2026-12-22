@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 默认情况下（`require-trusted-plugins=false`），`plugin.toml` 中列出的所有已知能力都会自动授予，除非在 `plugins/capabilities.toml` 的 `deny` 中被拒绝。如果插件自动获得了高权限能力（不在 9 项基础能力内且未由管理员显式授予），Calcite 会在启动日志中列出它们。
 
-在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，28 项能力中有 9 项申请即授予，其余 19 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
+在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，31 项能力中有 9 项申请即授予，其余 22 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
 
 ```toml
 [plugins.notes]
@@ -37,12 +37,13 @@ deny = ["files"]
 | 调用 | 预算 |
 |---|---|
 | tick 中的大多数调用：事件、命令、任务 | tick 预算，默认 10 ms，由插件在该 tick 中的调用共享。每次调用获得该 tick 剩下的预算。 |
+| 拥有 [`hold_tick`](#plugins-that-may-be-slow) 的插件的上述调用，以及针对客户端发送内容的调用 | 5 秒；若 `crash-hang-seconds` 的五分之一更短，则以它为准 |
 | 针对客户端发送内容的调用，例如 `"player_move"` 处理函数，或管理客户端对插件 [RPC 方法](services.md#management-rpc-methods)的调用 | 每次调用一个 tick 预算，每个客户端的调用限制在另一个 tick 预算中的一份之内（[洪泛](events.md#floods)） |
 | 世界生成阶段 | 世界生成预算，默认 500 ms，每个区块阶段一份 |
 | 原始网络钩子针对服务器发送的数据包的调用 | tick 预算，由插件在该 tick 中针对服务器发送的数据包的调用共享，与其他调用分开（[原始数据包](raw-packets.md#budget)） |
 | 其他插件对它的[服务](services.md#time)的调用 | 每次调用一个 tick 预算，与它自己在该 tick 中的调用分开计算，且不超过调用方剩余量减去 1 ms |
 | 上一层把调用交给它的 `"mob_ai"` [层](providers.md#wraps) | 插件 tick 预算的剩余部分，与它在该 tick 中的其他调用一样，且不超过调用方剩余量减去 1 ms。它的时间不计入调用方。 |
-| `on_load` 和 `on_unload` | 5 秒 |
+| `on_load`、`on_unload`、`on_reload`，以及 `"server_started"` 和 `"server_stopping"` 处理函数 | 5 秒 |
 
 插件在某个 tick 中的调用用完 tick 预算后，它在该 tick 中之后的调用会被跳过，不算故障。消息和只运行一次的任务不会丢失：它们会[等到下一个 tick](tasks-and-messages.md#messages)。
 
@@ -59,9 +60,17 @@ heap-mb = 512
 
 对于协议转换插件，`frame-budget-ms` 单独限制每个接收帧、发送帧和关闭通知的处理时间（1 到 60000 毫秒）。全新安装时每个转换帧的预算为 20 毫秒，常规刻任务的预算为 10 毫秒。未设置 `frame-budget-ms` 时，优先沿用该插件明确设置的 `tick-budget-ms`，其次沿用服务器自定义的刻预算。接收帧仍占用发送客户端的配额。转换插件发生故障时，客户端仍会断开连接。
 
+### 可能较慢的插件 {#plugins-that-may-be-slow}
+
+为 Paper 编写的代码在运行时会让服务器等待，没有什么会终止它。因此，从 Java 转换来的插件会请求 `hold_tick`。这样服务器在一刻内最多等待它的调用 5 秒，而不是在 10 毫秒时终止，刻的截止时间也不会终止它们。如果按名称为该插件设置了 `tick-budget-ms`，则以它代替 5 秒。其他插件的预算保持不变。
+
+当这类插件在一刻内让服务器停顿 50 毫秒或更久时，日志会说明停顿了多久、发生在哪个处理函数中，每 10 秒最多一次。永不结束的调用会在 5 秒后被终止，远早于 `crash-hang-seconds` 重启服务器。这些插件在一刻内总共停顿满一秒后，它们在该刻的后续调用会被跳过，与预算用尽时相同。
+
+`require-trusted-plugins=true` 时，`hold_tick` 需要你授予，或该插件受信任。没有它，插件仍会加载，但使用通常的 10 毫秒，控制台会警告它可能停止工作。
+
 ### 预算计量的是什么 {#what-a-budget-measures}
 
-预算计量的是插件线程在这次调用上花费的 CPU 时间，包括它调用的主机函数。线程等待运行的时间不计入，例如机器过载或在交换内存时。实际耗时超过预算四倍且至少 50 ms 的调用，无论 CPU 时间多少都算超出预算，因此休眠或等待锁或 I/O 的调用也无法拖住 tick。协议转换插件的每个帧至少有 1 秒的实际时间，因为每次超出预算都会断开一名玩家的连接。
+预算计量的是插件线程在这次调用上花费的 CPU 时间，包括它调用的主机函数。线程等待运行的时间不计入，例如机器过载或在交换内存时。实际耗时超过预算四倍且至少 50 ms 的调用，无论 CPU 时间多少都算超出预算，因此休眠或等待锁或 I/O 的调用也无法拖住 tick。协议转换插件的每个帧至少有 1 秒的实际时间，因为每次超出预算都会断开一名玩家的连接。[数据文件夹](data-and-config.md#the-data-folder)调用花费的时间不计入上述任何一项。
 
 ### 调用如何被停止 {#how-a-call-is-stopped}
 
@@ -70,7 +79,7 @@ heap-mb = 512
 
 ## 内存 {#memory}
 
-`calcite.properties` 中的 `plugin-heap-mb`（默认 256 MiB，1 到 1024）或单个插件的 `heap-mb` 限制它的内存。
+`calcite.properties` 中的 `plugin-heap-mb`（默认 256 MiB，1 到 1024）或单个插件的 `heap-mb` 限制它的内存。当 `plugin-heap-mb` 为 256 时，拥有 `hold_tick` 且没有自己的 `heap-mb` 的插件上限为 512 MiB。
 
 - **原生。** 每次调用都在插件自己的堆中运行，这个堆最多容纳到上限，并在调用返回时重置。把堆用满的调用会 panic，算作故障。插件在调用之间保留的内容存放在主机中，例如它的[数据和配置](data-and-config.md)，以及它在 `on_load` 中设置的注册句柄。
 - **WebAssembly。** 上限作用于每个实例的线性内存，这块内存在调用之间保留，并且不会缩小。插件的调用共用一个实例，地形插件还为世界生成阶段另有最多 16 个实例。模块无法让内存增长到超过上限：Calx 插件会 panic，算作故障。

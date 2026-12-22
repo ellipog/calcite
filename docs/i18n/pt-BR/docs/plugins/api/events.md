@@ -377,7 +377,7 @@ Uma entidade foi removida por morte, descarte ou desaparecimento. O servidor ain
 
 ## entity_damage
 
-Uma entidade está prestes a sofrer dano. O servidor ainda não dispara este evento.
+Um jogador está prestes a sofrer dano, depois da invulnerabilidade, da pausa entre danos e da dificuldade, e antes do bloqueio e da armadura. Cancelar o deixa ileso. O servidor ainda não dispara este evento para mobs e outras entidades.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

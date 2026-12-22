@@ -34,7 +34,7 @@ Om en spelare har en behörighetsnod, och frågar behörighetsleverantören om n
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 84 | 1.0 | region, global, net | ingen | `core` | versionstålig |
+| 84 | 1.0 | region, global, net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);
@@ -65,3 +65,23 @@ int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* pr
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Vem som har underliggande noder som standard. |
 
 Returnerar 0 vid framgång.
+
+## permission_check_default
+
+Om en spelare har en behörighetsnod, som `permission_check` svarar, men med anroparens egen standard för en nod som inget plugin har registrerat. Ett plugin som skapar noder medan det körs, som Bukkit-plugins kan, ger den standard det satte för var och en.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 299 | 1.20 | region, global, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `node` | `str` | Noden. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Vem som har den när inget plugin har registrerat den. |
+
+Returnerar 1 för ja och 0 för nej.
