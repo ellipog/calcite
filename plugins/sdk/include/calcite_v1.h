@@ -2361,8 +2361,10 @@ CALCITE_V1_IMPORT("connection_protocol_set") int32_t calcite_v1_connection_proto
  * live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int),
  * `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte),
  * `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if
- * disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String), `port`
- * (Int), `peer_ip` (String) and `peer_port` (Int). (ID 212)
+ * disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where
+ * the client connected), `typed_host` (String, what the player typed, which differs from `host`
+ * when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`),
+ * `port` (Int), `peer_ip` (String) and `peer_port` (Int). (ID 212)
  */
 CALCITE_V1_IMPORT("connection_info") int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
 /* Cleanly disconnects `connection` with `reason`, sending the appropriate state disconnect packet
