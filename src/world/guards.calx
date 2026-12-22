@@ -13,7 +13,7 @@ module world.guards
 import nbt.tag.{Tag}
 import resources.identifier.{Identifier}
 
-import world.world_causes.{ACT_BREAK, ACT_ENTER, ACT_LEAVE, ACT_PVP, ANSWERED, CAUSE_PLUGIN, CROSSINGS, GUARDED_CAUSES, PLAYER_ACTS, SPAWNS, cause_bit}
+import world.world_causes.{ACT_BREAK, ACT_ENTER, ACT_LEAVE, ACT_PVP, ANSWERED, CAUSE_COMMAND, CAUSE_PLUGIN, CROSSINGS, GUARDED_CAUSES, PLAYER_ACTS, SPAWNS, cause_bit}
 
 /// The most boxes one plugin guards in one world.
 pub const MAX_GUARDS: usize = 65536
@@ -170,7 +170,7 @@ pub fn read_guards(bytes: List<u8>) -> GuardSet? {
             deny: u64_at(bytes, at + 48), allow: u64_at(bytes, at + 56), outside: u64_at(bytes, at + 64), mobs: u32_at(bytes, at + 72),
         }
         if box.min_x > box.max_x or box.min_y > box.max_y or box.min_z > box.max_z { return none }
-        if (box.deny | box.allow | box.outside) & ~GUARDED_CAUSES != 0 or box.outside & PLAYER_ACTS != 0 { return none }
+        if (box.deny | box.allow | box.outside) & ~GUARDED_CAUSES != 0 or box.outside & (PLAYER_ACTS | cause_bit(CAUSE_PLUGIN) | cause_bit(CAUSE_COMMAND)) != 0 { return none }
         if usize(box.members) > groups or usize(box.message) > messages or usize(box.mobs) > lists or u32_at(bytes, at + 76) != 0 { return none }
         if box.corners != 0 and (box.corners < 3 or usize(box.corners) > MAX_CORNERS or usize(box.corner) + usize(box.corners) > corners) { return none }
         out.boxes.push(box)
@@ -277,16 +277,21 @@ pub fn guards_id() -> Identifier {
     return Identifier { namespace: "calcite", path: "guards" }
 }
 
-/// The guards of each plugin in the saved file `root`; what can't be read is left out.
-pub fn load_guards(root: JavaHashMap<String, Tag>) -> List<(String, GuardSet)> {
+// How `pack` lays them out, for a later one to know.
+const GUARDS_VERSION: i32 = 1
+
+/// The guards of each plugin in the saved file `root`. The plugins whose guards can't be read, or
+/// were saved another way than this server's, go in `unread`.
+pub fn load_guards(root: JavaHashMap<String, Tag>, unread: mut List<String>) -> List<(String, GuardSet)> {
     var out = List<(String, GuardSet)>()
     let Tag.Compound(data) = root.find("data") else return out
+    let known = if let Tag.Int(version) = data.find("version") { version == GUARDS_VERSION } else { false }
     if let Tag.Compound(plugins) = data.find("plugins") {
         for (id, held) in plugins {
-            let Tag.ByteArray(kept) = held else continue
             var bytes = List<u8>()
-            for b in kept { bytes.push(u8.wrap(b)) }
-            if let set = read_guards(bytes) { out.push((id.copy(), set)) }
+            if let Tag.ByteArray(kept) = held { for b in kept { bytes.push(u8.wrap(b)) } }
+            let read = if known and not bytes.is_empty() { read_guards(bytes) } else { none }
+            if let set = read { out.push((id.copy(), set)) } else { unread.push(id.copy()) }
         }
     }
     return out
@@ -308,6 +313,7 @@ impl Guards {
             plugins.insert(id.copy(), Tag.ByteArray(kept))
         }
         var data = JavaHashMap<String, Tag>()
+        data.insert(String("version"), Tag.Int(GUARDS_VERSION))
         data.insert(String("plugins"), Tag.Compound(plugins))
         return Tag.Compound(data)
     }
@@ -324,10 +330,11 @@ impl Guards {
         for (id, g) in self.owners {
             if not g.tells { continue }
             var tags = List<u32>()
+            var seen = Set<u32>()
             if let near = g.near.find(key) {
-                for i in near { g.tag_in(usize(i), x, y, z, mut tags) }
+                for i in near { g.tag_in(usize(i), x, y, z, mut tags, mut seen) }
             }
-            for i in g.wide { g.tag_in(usize(i), x, y, z, mut tags) }
+            for i in g.wide { g.tag_in(usize(i), x, y, z, mut tags, mut seen) }
             if not tags.is_empty() { out.push((id.copy(), tags)) }
         }
         return out
@@ -469,9 +476,12 @@ impl Guards {
 }
 
 impl Guarded {
-    fn tag_in(self, i: usize, x: i32, y: i32, z: i32, out: mut List<u32>) {
+    fn tag_in(self, i: usize, x: i32, y: i32, z: i32, out: mut List<u32>, seen: mut Set<u32>) {
         let b = self.set.boxes[i]
-        if b.tag != 0 and b.holds(self.set.corners, x, y, z) and not out.contains(b.tag) { out.push(b.tag) }
+        if b.tag != 0 and b.holds(self.set.corners, x, y, z) and not seen.contains(b.tag) {
+            seen.insert(b.tag)
+            out.push(b.tag)
+        }
     }
 }
 
@@ -669,9 +679,24 @@ fn plugins_and_commands_answer_for_what_they_change() {
     // Saved and loaded, they say the same.
     var root = JavaHashMap<String, Tag>()
     root.insert(String("data"), g.pack())
-    let back = load_guards(root)
-    assert(back.len() == 1 and back[0].0 == "ward" and guard_bytes(back[0].1) == guard_bytes(g.set_of("ward")))
+    var unread = List<String>()
+    let back = load_guards(root, mut unread)
+    assert(back.len() == 1 and unread.is_empty() and back[0].0 == "ward" and guard_bytes(back[0].1) == guard_bytes(g.set_of("ward")))
     assert(back[0].1.messages[0] == "Nø" and back[0].1.boxes[0].tag == 5)
+    // A plugin's that can't be read are left out, and it's named; and all of a later server's.
+    let Tag.Compound(packed) = g.pack() else panic("not a compound")
+    for (version, broken, want) in [(1, true, 1usize), (2, false, 0usize)] {
+        var plugins = JavaHashMap<String, Tag>()
+        if let Tag.Compound(held) = packed.find("plugins") { for (id, bytes) in held { plugins.insert(id.copy(), bytes.copy()) } }
+        if broken { plugins.insert(String("cut"), Tag.ByteArray([1i8, 0i8, 0i8])) }
+        var data = JavaHashMap<String, Tag>()
+        data.insert(String("version"), Tag.Int(version))
+        data.insert(String("plugins"), Tag.Compound(plugins))
+        var other = JavaHashMap<String, Tag>()
+        other.insert(String("data"), Tag.Compound(data))
+        unread = []
+        assert(load_guards(other, mut unread).len() == want and unread == [String(if broken { "cut" } else { "ward" })], "version {version}: {unread.join(" ")}")
+    }
 }
 
 @test

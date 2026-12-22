@@ -225,7 +225,7 @@ import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{anti_xray_layers, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
-import server.i18n.{log_plugin_asset_conflict, log_plugin_resource_pack, plugin_invalid_provider_starts}
+import server.i18n.{log_boxes_unread, log_plugin_asset_conflict, log_plugin_resource_pack, plugin_invalid_provider_starts}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
@@ -4111,8 +4111,9 @@ struct Player {
     // next landing throws up a smash's dust, `spawnExtraParticlesOnFall`.
     impulse_grace: i32 = 0
     impulse_at: (f64, f64, f64)? = none
-    // Where a guard last let them be, as their tick ended, and whether they rode then; and the
-    // tagged boxes they were in, by the guards their level had, for `mind_boxes`.
+    // Where a guard last let them be, as their tick ended, and whether they rode then or have been
+    // pushed since; and the tagged boxes they were in, by the guards their level had, for
+    // `mind_boxes`.
     let_at: (usize, f64, f64, f64)? = none
     rode: bool = false
     boxes_as: u64 = 0
@@ -9463,7 +9464,7 @@ pub struct Network {
     scheduled: Deque<Scheduled> = Deque<Scheduled>()
     joins: u64 = 0
     plugin_entities: u64 = 0
-    entity_player_handoffs: List<(u64, u64, PluginLocation)> = []
+    entity_player_handoffs: List<(u64, u64, PluginLocation, String)> = []
     plugin_player_kind: u64 = 0
     // Each level's `mob_ai` tick, from its `sense` calls to the end of its entities' ticks
     // (CAL-1568).
@@ -38599,7 +38600,12 @@ impl Network {
         }
         self.logs.extend(lines)
         lines = []
-        if let data = self.dynamic_saved(files, guards_id(), mut lines) { dim.guards = load_guards(data) }
+        if let data = self.dynamic_saved(files, guards_id(), mut lines) {
+            var unread = List<String>()
+            dim.guards = load_guards(data, mut unread)
+            let world = dim.id.to_string()
+            for id in unread { lines.push(Entry.error(log_boxes_unread(Locale.En, id, world)).calcite(Look.Words(log_boxes_unread(self.locale, id, world)))) }
+        }
         if let data = self.dynamic_saved(files, raids_id(), mut lines) { dim.raids = Raids.load(data, mut lines, mut self.world.raid_seeds) }
         self.logs.extend(lines)
         return wanted
@@ -38900,9 +38906,9 @@ impl Network {
                 EntityAction.Teleport(to) => {
                     let dest = self.plugin_world_slot(to.world) else return
                     if dest == d and order.owners.value.of(d, mth_floor(to.x) >> 4, mth_floor(to.z) >> 4) == order.region {
-                        self.plugin_teleport(order.player, to)
+                        self.plugin_teleport(order.player, to, plugin: order.plugin.copy())
                     } else {
-                        self.entity_player_handoffs.push((order.player, order.target, to))
+                        self.entity_player_handoffs.push((order.player, order.target, to, order.plugin.copy()))
                     }
                 },
                 EntityAction.Modify(op) => self.plugin_player_entity_order(slot, op),
@@ -38912,8 +38918,10 @@ impl Network {
         }
         let id = i32.wrap(AbiHandle { raw: order.target }.index())
         if not self.plugin_entity_is_local(d, id, order) { return }
+        // Where a mob walks and looks, and what it goes for, isn't a change to it.
         let alters = match order.action {
-            EntityAction.Remove | EntityAction.MergeNbt(_) => true,
+            EntityAction.Remove | EntityAction.MergeNbt(_) | EntityAction.Teleport(_) => true,
+            EntityAction.Modify(MobOrder.Velocity(_, _, _)) | EntityAction.Modify(MobOrder.Hurt(_, _, _)) => true,
             _ => false,
         }
         if alters and not self.levels[d].guards_idle(CAUSE_PLUGIN) {
@@ -38925,6 +38933,10 @@ impl Network {
         match order.action {
             EntityAction.Teleport(to) => {
                 let dest = self.plugin_world_slot(to.world) else return
+                let was = self.levels[dest].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
+                let kept = self.levels[dest].change_guarded(mth_floor(to.x), mth_floor(to.y), mth_floor(to.z))
+                self.levels[dest].end_cause(was)
+                if kept { return }
                 if let err(_) = self.entity_teleport(d, id, dest, to.x, to.y, to.z, 0, to.yaw, to.pitch, none, false, 0) {}
             },
             EntityAction.Remove => {
@@ -39165,9 +39177,9 @@ impl Network {
     fn plugin_handoffs(mut self) {
         let entities = self.entity_player_handoffs.copy()
         self.entity_player_handoffs.clear()
-        for (raw, target, to) in entities {
+        for (raw, target, to, plugin) in entities {
             let slot = self.plugin_teleport_slot(raw) else continue
-            if self.connections[slot]!.value!.player.plugin_entity == target { self.plugin_handoff(raw, to) }
+            if self.connections[slot]!.value!.player.plugin_entity == target { self.plugin_handoff(raw, to, plugin: plugin) }
         }
         var pending = List<(usize, u64, PluginLocation, u64, i32)>()
         if let driver = mut self.driver.value {
@@ -41375,7 +41387,13 @@ impl Network {
             self.logs.extend(lines)
             return
         }
-        let d = con.player.dim
+        var d = con.player.dim
+        // One a guard sent to the world's spawn left it in the world they were saved in.
+        if con.prepare.rerouted {
+            if let Tag.Str(name) = data.find("Dimension") {
+                if let ok(id) = Identifier.parse(name) { d = self.world.dimension_of(id) ?? d }
+            }
+        }
         if d >= self.entities.len() or self.entities[d] == none {
             return
         }
@@ -41445,7 +41463,6 @@ impl Network {
                 self.add_read(d, e.copy())
             }
         }
-        // One a guard sent to the world's spawn left it where it was.
         if con.prepare.rerouted { return }
         let attach = uuid_of(root, "Attach")
         let es = self.take_entities(d)
@@ -53842,6 +53859,7 @@ impl Network {
         self.living_facts = some(lf)
         self.movement = some(m)
         self.item_facts = some(t)
+        con.player.rode = true
         self.moved_from(mut con, was)
         self.play_steps(d, mut con, sounds)
         self.post_player_events(d, f, mut con, posted)
@@ -53911,6 +53929,7 @@ impl Network {
                 body.value.body.others.clear()
                 let posted = body.value.take_game_events()
                 body_back(mut con, body)
+                con.player.rode = true
                 self.moved_from(mut con, was)
                 self.play_steps(d, mut con, sounds)
                 self.post_player_events(d, f, mut con, posted)
@@ -115865,23 +115884,26 @@ impl Network {
         return true
     }
 
+    // Whether a guard refuses the player `con` arriving at `x`, `y`, `z` in the level `d`.
+    fn arrival_refused(self, con: Connection, d: usize, x: f64, y: f64, z: f64) -> bool {
+        if self.levels[d].guards_idle(ACT_ARRIVE) or con.profile == none { return false }
+        let id = player_id(con)
+        return self.levels[d].refuse_player(ACT_ARRIVE, mth_floor(x), mth_floor(y), mth_floor(z), some((id.most, id.least))) != none
+    }
+
     // Whether a guard refuses the player `con` the place found for them to join or respawn at, so
     // that they're to go to the world's spawn. That one is taken as it's found, as they must be
     // somewhere.
     fn sent_to_spawn(self, con: mut Connection) -> bool {
-        let d = con.prepare.dim
-        if con.prepare.rerouted or self.levels[d].guards_idle(ACT_ARRIVE) { return false }
-        if con.profile == none { return false }
-        let id = player_id(con)
-        if self.levels[d].refuse_player(ACT_ARRIVE, mth_floor(con.prepare.x), mth_floor(con.prepare.y), mth_floor(con.prepare.z), some((id.most, id.least))) == none { return false }
+        if con.prepare.rerouted or not self.arrival_refused(con, con.prepare.dim, con.prepare.x, con.prepare.y, con.prepare.z) { return false }
         con.prepare.rerouted = true
         con.prepare.found = false
         con.prepare.block = false
         return true
     }
 
-    // As the player's tick ends: carried over a box's edge they may not cross, or got off there,
-    // they're put back where they were a tick before; and the tagged boxes they've gone into and
+    // As the player's tick ends: carried or pushed over a box's edge they may not cross, or got off
+    // there, they're put back where they were a tick before; and the tagged boxes they've gone into and
     // out of since, however they went, told to the plugins whose they are.
     fn mind_boxes(mut self, con: mut Connection) {
         let d = con.player.dim
@@ -127268,7 +127290,7 @@ impl Network {
                     match self.levels[td].load_block_entity_input(x, y, z, tag, items.copy(), false, mut problems) {
                         // A lectern's book and a sign's lines resolved as they're loaded, `resolveBook`
                         // and `resolveLines` (CAL-495, CAL-871).
-                        ok(_) => self.resolve_loaded(td, x, y, z),
+                        ok(_) => if not self.levels[td].change_guarded(x, y, z) { self.resolve_loaded(td, x, y, z) },
                         err(what) => self.levels[td].unimplemented("A block entity clone copied: {what}"),
                     }
                     if not problems.is_empty() {
@@ -137421,7 +137443,15 @@ impl Network {
                                 if cancelled == i + 1 and cancelled < victims.len() { first_name = self.picked_name(victims[cancelled]) }
                             }
                         },
-                        Picked.Entity(ed, id) => try self.entity_teleport(ed, id, pose.dim, pose.x, pose.y, pose.z, 0, pose.y_rot, pose.x_rot, none, source.eyes, source.client),
+                        Picked.Entity(ed, id) => {
+                            // Nor into a box that refuses it.
+                            if self.levels[pose.dim].change_guarded(mth_floor(pose.x), mth_floor(pose.y), mth_floor(pose.z)) {
+                                cancelled += 1
+                                if cancelled == i + 1 and cancelled < victims.len() { first_name = self.picked_name(victims[cancelled]) }
+                                continue
+                            }
+                            try self.entity_teleport(ed, id, pose.dim, pose.x, pose.y, pose.z, 0, pose.y_rot, pose.x_rot, none, source.eyes, source.client)
+                        },
                     }
                 }
                 let target_name = self.picked_name(target)
@@ -137502,7 +137532,14 @@ impl Network {
                                 if cancelled == i + 1 and cancelled < victims.len() { first_name = self.picked_name(victims[cancelled]) }
                             }
                         },
-                        Picked.Entity(ed, id) => try self.entity_teleport(ed, id, d, x, y, z, relatives, y_rot, x_rot, look, source.eyes, source.client),
+                        Picked.Entity(ed, id) => {
+                            if self.levels[d].change_guarded(mth_floor(x), mth_floor(y), mth_floor(z)) {
+                                cancelled += 1
+                                if cancelled == i + 1 and cancelled < victims.len() { first_name = self.picked_name(victims[cancelled]) }
+                                continue
+                            }
+                            try self.entity_teleport(ed, id, d, x, y, z, relatives, y_rot, x_rot, look, source.eyes, source.client)
+                        },
                     }
                 }
                 let (fx, fy, fz) = (format_fixed(x, 6), format_fixed(y, 6), format_fixed(z, 6))
@@ -154432,7 +154469,8 @@ impl Network {
         let charges = if anchor { f.get_int(state, String("charges")) ?? 0 } else { 0 }
         if anchor and (config.forced or charges > 0) and self.attribute_at(d, respawn_anchor_works(), x, y, z).flag {
             if let (sx, sy, sz) = anchor_stand_up_position(f, m, self.levels[d], border, x, y, z, 0.6f32, 1.8f32, true) {
-                if not config.forced and not con.prepare.keep_block {
+                // One a guard keeps them from spends nothing: they go to the world's spawn.
+                if not config.forced and not con.prepare.keep_block and not self.arrival_refused(con, d, sx, sy, sz) {
                     match f.with_int(state, String("charges"), charges - 1) {
                         ok(used) => {
                             let lent_maps = self.maps_acquire(d)
@@ -155060,6 +155098,7 @@ impl Network {
         self.player_goes(con)
         let missing = con.prepare.missing
         let keep_all = con.prepare.keep_all
+        let rerouted = con.prepare.rerouted
         let kept: RespawnConfig? = if missing { none } else { con.player.respawn.copy() }
         let y_rot = if finite(con.prepare.y_rot) { con.prepare.y_rot } else { 0.0f32 }
         var x_rot = 0.0f32
@@ -155165,7 +155204,7 @@ impl Network {
         self.send_commands(mut con)
         self.enter_level(mut con)
         self.init_inventory(mut con)
-        if not keep_all {
+        if not keep_all and not rerouted {
             self.anchor_depletes(mut con, original)
         }
         reset_position(mut con)
@@ -160912,8 +160951,10 @@ fn boxes_of(all: List<(String, List<u32>)>, owner: String) -> List<u32> {
 
 // Those of `tags` not among `others`.
 fn tags_beyond(tags: List<u32>, others: List<u32>) -> Tag {
+    var known = Set<u32>()
+    for t in others { known.insert(t) }
     var out = List<i32>()
-    for t in tags { if not others.contains(t) { out.push(i32.wrap(t)) } }
+    for t in tags { if not known.contains(t) { out.push(i32.wrap(t)) } }
     return Tag.IntArray(out)
 }
 
