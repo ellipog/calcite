@@ -1,0 +1,685 @@
+module jrt.profiles
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_OFFLINE_PLAYER, CRAFT_PLAYER, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, NULL_POINTER_EXCEPTION, PLAYER_PROFILE, PLAYER_TEXTURES, PROFILE_PROPERTY, SKIN_MODEL, URL}
+import jrt.enums_bukkit.{known}
+import jrt.game.{elements, listed, need, set_listed}
+import jrt.ids.{new_uuid}
+import jrt.net.{url_init}
+import jrt.object.{new_table, same, table_put, text_of}
+import jrt.outside.{Uuid}
+import jrt.stack.{compound, listed_tags, text_in}
+import jrt.vm.{Vm, int}
+import std.bytes.{base64, from_base64}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+
+// Player profiles: who someone is and the skin they have, as heads and plugins that change skins use
+// them. A profile here has what the server knows, and asks nobody outside it.
+
+// A profile's name, its UUID and an ArrayList of ProfileProperty.
+const NAME: usize = 0
+const ID: usize = 1
+const PROPERTIES: usize = 2
+
+// A property's.
+const KEY: usize = 0
+const VALUE: usize = 1
+const SIGNATURE: usize = 2
+
+// The textures': the skin's and the cape's addresses as Strings, and the model.
+const SKIN: usize = 0
+const CAPE: usize = 1
+const MODEL: usize = 2
+
+const TEXTURES: str = "textures"
+
+pub fn new_property(vm: mut Vm, name: String, value: String, signature: String?) -> Ref {
+    let o = vm.new_object(PROFILE_PROPERTY)
+    let first = vm.new_text(name.copy())
+    vm.put_r(o, KEY, first)
+    let second = vm.new_text(value.copy())
+    vm.put_r(o, VALUE, second)
+    if let s = signature {
+        let third = vm.new_text(s.copy())
+        vm.put_r(o, SIGNATURE, third)
+    }
+    return o
+}
+
+/// A profile of a name and a UUID, either of which can be null.
+pub fn new_profile(vm: mut Vm, id: Ref, name: Ref) -> Ref {
+    let o = vm.new_object(PLAYER_PROFILE)
+    vm.put_r(o, ID, id)
+    vm.put_r(o, NAME, name)
+    let all = vm.new_list([])
+    vm.put_r(o, PROPERTIES, all)
+    return o
+}
+
+/// The profile of a player who's online or was here, with the skin they're seen with.
+pub fn profile_of(vm: mut Vm, who: Uuid) -> Ref {
+    let id = new_uuid(mut vm, who.most, who.least)
+    var name = NULL
+    if let n = vm.host.player_name(who) {
+        name = vm.new_text(n)
+    }
+    let o = new_profile(mut vm, id, name)
+    if let (value, signature) = vm.host.bags.skin(who) {
+        let p = new_property(mut vm, TEXTURES, value, signature)
+        let list = vm_list(vm, o)
+        set_listed(mut vm, list, [p])
+    }
+    return o
+}
+
+fn vm_list(vm: Vm, profile: Ref) -> Ref {
+    return vm.peek_r(profile, PROPERTIES)
+}
+
+//@ org/bukkit/OfflinePlayer.getPlayerProfile()Lcom/destroystokyo/paper/profile/PlayerProfile;
+//@ org/bukkit/OfflinePlayer.getPlayerProfile()Lorg/bukkit/profile/PlayerProfile;
+//@ org/bukkit/entity/Player.getPlayerProfile()Lcom/destroystokyo/paper/profile/PlayerProfile;
+//@ org/bukkit/entity/Player.getPlayerProfile()Lorg/bukkit/profile/PlayerProfile;
+pub fn player_profile(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = Uuid { most: try vm.get_l(this, 0), least: try vm.get_l(this, 1) }
+    let o = profile_of(mut vm, who)
+    // Someone the server has never seen can still have a name a plugin asked for them by.
+    if vm.peek_r(o, NAME) == NULL and vm.is_a(this, CRAFT_OFFLINE_PLAYER) {
+        let name = vm.peek_r(this, 0)
+        vm.put_r(o, NAME, name)
+    }
+    return o
+}
+
+/// Gives a player the profile's skin. Their name and UUID stay as they are.
+//@ org/bukkit/entity/Player.setPlayerProfile(Lcom/destroystokyo/paper/profile/PlayerProfile;)V
+pub fn set_player_profile(vm: mut Vm, this: Ref, profile: Ref) ! Thrown {
+    try need(mut vm, profile, "The profile cannot be null")
+    if not vm.is_a(this, CRAFT_PLAYER) {
+        try vm.not_null(this)
+        return
+    }
+    let who = Uuid { most: vm.peek_l(this, 0), least: vm.peek_l(this, 1) }
+    let p = find_property(vm, profile, TEXTURES)
+    if p == NULL {
+        vm.host.bags.set_skin(who, none)
+        return
+    }
+    let value = try vm.text(vm.peek_r(p, VALUE))
+    let signed = vm.peek_r(p, SIGNATURE)
+    let signature: String? = if signed == NULL { none } else { some(try vm.text(signed)) }
+    vm.host.bags.set_skin(who, some((value, signature)))
+}
+
+// Making them.
+
+// Who's meant by a name or a UUID, if they're online: what isn't given is theirs, and their skin.
+fn filled(vm: mut Vm, id: Ref, name: Ref, exact: bool) -> Ref ! Thrown {
+    if id == NULL and name == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Unable to create a profile without id or name")
+    }
+    var who: Uuid? = none
+    if id != NULL {
+        who = some(Uuid { most: try vm.get_l(id, 0), least: try vm.get_l(id, 1) })
+    } else {
+        who = vm.host.find_player(try vm.text(name))
+    }
+    if let there = who {
+        if vm.host.is_online(there) {
+            let o = profile_of(mut vm, there)
+            if exact {
+                vm.put_r(o, ID, id)
+                vm.put_r(o, NAME, name)
+            }
+            return o
+        }
+    }
+    return new_profile(mut vm, id, name)
+}
+
+//@ org/bukkit/Bukkit.createProfile(Ljava/util/UUID;)Lcom/destroystokyo/paper/profile/PlayerProfile;
+//@ org/bukkit/Bukkit.createPlayerProfile(Ljava/util/UUID;)Lorg/bukkit/profile/PlayerProfile;
+pub fn create_by_id(vm: mut Vm, id: Ref) -> Ref ! Thrown {
+    return try filled(mut vm, id, NULL, false)
+}
+
+//@ org/bukkit/Bukkit.createProfile(Ljava/lang/String;)Lcom/destroystokyo/paper/profile/PlayerProfile;
+//@ org/bukkit/Bukkit.createPlayerProfile(Ljava/lang/String;)Lorg/bukkit/profile/PlayerProfile;
+pub fn create_by_name(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try filled(mut vm, NULL, name, false)
+}
+
+//@ org/bukkit/Bukkit.createProfile(Ljava/util/UUID;Ljava/lang/String;)Lcom/destroystokyo/paper/profile/PlayerProfile;
+//@ org/bukkit/Bukkit.createPlayerProfile(Ljava/util/UUID;Ljava/lang/String;)Lorg/bukkit/profile/PlayerProfile;
+pub fn create(vm: mut Vm, id: Ref, name: Ref) -> Ref ! Thrown {
+    return try filled(mut vm, id, name, false)
+}
+
+//@ org/bukkit/Bukkit.createProfileExact(Ljava/util/UUID;Ljava/lang/String;)Lcom/destroystokyo/paper/profile/PlayerProfile;
+pub fn create_exact(vm: mut Vm, id: Ref, name: Ref) -> Ref ! Thrown {
+    return try filled(mut vm, id, name, true)
+}
+
+//@ org/bukkit/Server.createProfile(Ljava/util/UUID;)Lcom/destroystokyo/paper/profile/PlayerProfile;
+//@ org/bukkit/Server.createPlayerProfile(Ljava/util/UUID;)Lorg/bukkit/profile/PlayerProfile;
+pub fn server_create_by_id(vm: mut Vm, _this: Ref, id: Ref) -> Ref ! Thrown {
+    return try filled(mut vm, id, NULL, false)
+}
+
+//@ org/bukkit/Server.createProfile(Ljava/lang/String;)Lcom/destroystokyo/paper/profile/PlayerProfile;
+//@ org/bukkit/Server.createPlayerProfile(Ljava/lang/String;)Lorg/bukkit/profile/PlayerProfile;
+pub fn server_create_by_name(vm: mut Vm, _this: Ref, name: Ref) -> Ref ! Thrown {
+    return try filled(mut vm, NULL, name, false)
+}
+
+//@ org/bukkit/Server.createProfile(Ljava/util/UUID;Ljava/lang/String;)Lcom/destroystokyo/paper/profile/PlayerProfile;
+//@ org/bukkit/Server.createPlayerProfile(Ljava/util/UUID;Ljava/lang/String;)Lorg/bukkit/profile/PlayerProfile;
+pub fn server_create(vm: mut Vm, _this: Ref, id: Ref, name: Ref) -> Ref ! Thrown {
+    return try filled(mut vm, id, name, false)
+}
+
+//@ org/bukkit/Server.createProfileExact(Ljava/util/UUID;Ljava/lang/String;)Lcom/destroystokyo/paper/profile/PlayerProfile;
+pub fn server_create_exact(vm: mut Vm, _this: Ref, id: Ref, name: Ref) -> Ref ! Thrown {
+    return try filled(mut vm, id, name, true)
+}
+
+// What a profile says.
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.getName()Ljava/lang/String;
+//@ org/bukkit/profile/PlayerProfile.getName()Ljava/lang/String;
+pub fn get_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+/// Gives the name it had.
+//@ com/destroystokyo/paper/profile/PlayerProfile.setName(Ljava/lang/String;)Ljava/lang/String;
+pub fn set_name(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, NAME)
+    vm.put_r(this, NAME, name)
+    return had
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.getId()Ljava/util/UUID;
+//@ org/bukkit/profile/PlayerProfile.getUniqueId()Ljava/util/UUID;
+pub fn get_id(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ID)
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.setId(Ljava/util/UUID;)Ljava/util/UUID;
+pub fn set_id(vm: mut Vm, this: Ref, id: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, ID)
+    vm.put_r(this, ID, id)
+    return had
+}
+
+fn properties(vm: Vm, profile: Ref) -> List<Ref> {
+    return listed(vm, vm.peek_r(profile, PROPERTIES))
+}
+
+fn property_name(vm: Vm, p: Ref) -> String {
+    return if let ok(t) = vm.text(vm.peek_r(p, KEY)) { t } else { "" }
+}
+
+fn find_property(vm: Vm, profile: Ref, name: str) -> Ref {
+    for p in properties(vm, profile) {
+        if property_name(vm, p) == name {
+            return p
+        }
+    }
+    return NULL
+}
+
+/// A set that shows what's there now. Changes go through the profile.
+//@ com/destroystokyo/paper/profile/PlayerProfile.getProperties()Ljava/util/Set;
+pub fn get_properties(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let out = new_table(mut vm, HASH_SET, true)
+    for p in properties(vm, this) {
+        _ = try table_put(mut vm, out, p, NULL)
+    }
+    return out
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.hasProperty(Ljava/lang/String;)Z
+pub fn has_property(vm: Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if name == NULL {
+        return false
+    }
+    let wanted = try vm.text(name)
+    return properties(vm, this).any(|p| property_name(vm, p) == wanted)
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.setProperty(Lcom/destroystokyo/paper/profile/ProfileProperty;)V
+pub fn set_property(vm: mut Vm, this: Ref, property: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(property)
+    let name = property_name(vm, property)
+    var all = properties(vm, this).filter(|p| property_name(vm, p) != name)
+    all.push(property)
+    let list = vm_list(vm, this)
+    set_listed(mut vm, list, all)
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.setProperties(Ljava/util/Collection;)V
+pub fn set_properties(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    for p in try elements(mut vm, all) {
+        try set_property(mut vm, this, p)
+    }
+}
+
+fn remove_named(vm: mut Vm, this: Ref, name: String) -> bool {
+    let had = properties(vm, this)
+    let left = had.filter(|p| property_name(vm, p) != name)
+    let changed = left.len() != had.len()
+    let list = vm_list(vm, this)
+    set_listed(mut vm, list, left)
+    return changed
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.removeProperty(Ljava/lang/String;)Z
+pub fn remove_property(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if name == NULL {
+        return false
+    }
+    let wanted = try vm.text(name)
+    return remove_named(mut vm, this, wanted)
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.removeProperty(Lcom/destroystokyo/paper/profile/ProfileProperty;)Z
+pub fn remove_property_like(vm: mut Vm, this: Ref, property: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(property)
+    let name = property_name(vm, property)
+    return remove_named(mut vm, this, name)
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.removeProperties(Ljava/util/Collection;)Z
+pub fn remove_properties(vm: mut Vm, this: Ref, all: Ref) -> bool ! Thrown {
+    var changed = false
+    for p in try elements(mut vm, all) {
+        if try remove_property_like(mut vm, this, p) {
+            changed = true
+        }
+    }
+    return changed
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.clearProperties()V
+pub fn clear_properties(vm: mut Vm, this: Ref) ! Thrown {
+    let list = try vm.get_r(this, PROPERTIES)
+    set_listed(mut vm, list, [])
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.hasTextures()Z
+pub fn has_textures(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return find_property(vm, this, TEXTURES) != NULL
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.isComplete()Z
+pub fn is_complete(vm: Vm, this: Ref) -> bool ! Thrown {
+    if (try vm.get_r(this, ID)) == NULL {
+        return false
+    }
+    let name = vm.peek_r(this, NAME)
+    return name != NULL and not (try vm.text(name)).trim().is_empty()
+}
+
+/// Fills in what the server knows of someone who has been here.
+//@ com/destroystokyo/paper/profile/PlayerProfile.completeFromCache()Z
+pub fn complete_from_cache(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let id = try vm.get_r(this, ID)
+    let name = vm.peek_r(this, NAME)
+    if id == NULL and name != NULL {
+        if let who = vm.host.find_player(try vm.text(name)) {
+            let found = new_uuid(mut vm, who.most, who.least)
+            vm.put_r(this, ID, found)
+        }
+    } else if id != NULL and name == NULL {
+        let who = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+        if let n = vm.host.player_name(who) {
+            let found = vm.new_text(n)
+            vm.put_r(this, NAME, found)
+        }
+    }
+    return try is_complete(vm, this)
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.completeFromCache(Z)Z
+pub fn complete_from_cache_as(vm: mut Vm, this: Ref, _online: bool) -> bool ! Thrown {
+    return try complete_from_cache(mut vm, this)
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.completeFromCache(ZZ)Z
+pub fn complete_from_cache_by(vm: mut Vm, this: Ref, _lookup: bool, _online: bool) -> bool ! Thrown {
+    return try complete_from_cache(mut vm, this)
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.clone()Lcom/destroystokyo/paper/profile/PlayerProfile;
+//@ org/bukkit/profile/PlayerProfile.clone()Lorg/bukkit/profile/PlayerProfile;
+pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = try vm.get_r(this, ID)
+    let name = vm.peek_r(this, NAME)
+    let all = properties(vm, this)
+    let o = new_profile(mut vm, id, name)
+    let list = vm_list(vm, o)
+    set_listed(mut vm, list, all)
+    return o
+}
+
+//@ com/destroystokyo/paper/profile/CraftPlayerProfile.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(other, PLAYER_PROFILE) {
+        return false
+    }
+    for at in [NAME, ID, PROPERTIES] {
+        let a = vm.peek_r(this, at)
+        let b = vm.peek_r(other, at)
+        if not try same(mut vm, a, b) {
+            return false
+        }
+    }
+    return true
+}
+
+//@ com/destroystokyo/paper/profile/CraftPlayerProfile.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let id = try vm.get_r(this, ID)
+    let name = vm.peek_r(this, NAME)
+    let first = if id == NULL { 0 } else { i32.wrap(vm.peek_l(id, 0) ^ vm.peek_l(id, 1)) }
+    return first * 31 + (if name == NULL { 0 } else { (try vm.text(name)).java_hash() })
+}
+
+// Properties.
+
+//@ com/destroystokyo/paper/profile/ProfileProperty.<init>(Ljava/lang/String;Ljava/lang/String;)V
+pub fn init_property(vm: mut Vm, this: Ref, name: Ref, value: Ref) ! Thrown {
+    try init_signed(mut vm, this, name, value, NULL)
+}
+
+//@ com/destroystokyo/paper/profile/ProfileProperty.<init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+pub fn init_signed(vm: mut Vm, this: Ref, name: Ref, value: Ref, signature: Ref) ! Thrown {
+    for (o, said) in [(name, "ProfileProperty name can not be null"), (value, "ProfileProperty value can not be null")] {
+        if o == NULL {
+            fail vm.raise(NULL_POINTER_EXCEPTION, said)
+        }
+    }
+    try vm.set_r(this, KEY, name)
+    vm.put_r(this, VALUE, value)
+    vm.put_r(this, SIGNATURE, signature)
+}
+
+//@ com/destroystokyo/paper/profile/ProfileProperty.getName()Ljava/lang/String;
+pub fn get_property_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, KEY)
+}
+
+//@ com/destroystokyo/paper/profile/ProfileProperty.getValue()Ljava/lang/String;
+pub fn get_property_value(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, VALUE)
+}
+
+//@ com/destroystokyo/paper/profile/ProfileProperty.getSignature()Ljava/lang/String;
+pub fn get_property_signature(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SIGNATURE)
+}
+
+//@ com/destroystokyo/paper/profile/ProfileProperty.isSigned()Z
+pub fn is_property_signed(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_r(this, SIGNATURE)) != NULL
+}
+
+//@ com/destroystokyo/paper/profile/ProfileProperty.equals(Ljava/lang/Object;)Z
+pub fn property_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(other, PROFILE_PROPERTY) {
+        return false
+    }
+    for at in [KEY, VALUE, SIGNATURE] {
+        let a = vm.peek_r(this, at)
+        let b = vm.peek_r(other, at)
+        if not try same(mut vm, a, b) {
+            return false
+        }
+    }
+    return true
+}
+
+/// By its name alone, as a profile has one of each.
+//@ com/destroystokyo/paper/profile/ProfileProperty.hashCode()I
+pub fn property_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.text(try vm.get_r(this, KEY))).java_hash()
+}
+
+// Textures: what's inside the `textures` property, which is JSON in Base64.
+
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.getTextures()Lorg/bukkit/profile/PlayerTextures;
+//@ org/bukkit/profile/PlayerProfile.getTextures()Lorg/bukkit/profile/PlayerTextures;
+pub fn get_textures(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let o = vm.new_object(PLAYER_TEXTURES)
+    let classic = known(mut vm, SKIN_MODEL, "CLASSIC")
+    vm.put_r(o, MODEL, classic)
+    let p = find_property(vm, this, TEXTURES)
+    if p == NULL {
+        return o
+    }
+    let value = try vm.text(vm.peek_r(p, VALUE))
+    let signed = vm.peek_r(p, SIGNATURE) != NULL
+    vm.put_i(o, 1, int(signed))
+    let bytes = from_base64(value) else return o
+    let ok(j) = parse(String.from_utf8(bytes) ?? "") else return o
+    vm.put_l(o, 0, j.get("timestamp")?.as_i64() ?? 0)
+    let all = j.get("textures") ?? Json.Null
+    for (name, at) in [("SKIN", SKIN), ("CAPE", CAPE)] {
+        if let url = all.get(name)?.get("url")?.as_str() {
+            let held = vm.new_text(url)
+            vm.put_r(o, at, held)
+        }
+    }
+    if all.get("SKIN")?.get("metadata")?.get("model")?.as_str() == some("slim") {
+        let slim = known(mut vm, SKIN_MODEL, "SLIM")
+        vm.put_r(o, MODEL, slim)
+    }
+    return o
+}
+
+//@ com/destroystokyo/paper/profile/PlayerProfile.setTextures(Lorg/bukkit/profile/PlayerTextures;)V
+//@ org/bukkit/profile/PlayerProfile.setTextures(Lorg/bukkit/profile/PlayerTextures;)V
+pub fn set_textures(vm: mut Vm, this: Ref, textures: Ref) ! Thrown {
+    try vm.not_null(this)
+    if textures == NULL or try textures_empty(vm, textures) {
+        _ = remove_named(mut vm, this, TEXTURES)
+        return
+    }
+    var all = LinkedMap<String, Json>()
+    for (name, at) in [("SKIN", SKIN), ("CAPE", CAPE)] {
+        let url = vm.peek_r(textures, at)
+        if url == NULL {
+            continue
+        }
+        var one = LinkedMap<String, Json>()
+        one.insert("url", Json.Str(try vm.text(url)))
+        if at == SKIN and vm.peek_i(vm.peek_r(textures, MODEL), 0) == 1 {
+            var about = LinkedMap<String, Json>()
+            about.insert("model", Json.Str("slim"))
+            one.insert("metadata", Json.Object(about))
+        }
+        all.insert(String(name), Json.Object(one))
+    }
+    var whole = LinkedMap<String, Json>()
+    whole.insert("textures", Json.Object(all))
+    let value = base64("{Json.Object(whole)}".to_bytes())
+    let p = new_property(mut vm, TEXTURES, value, none)
+    try set_property(mut vm, this, p)
+}
+
+//@ org/bukkit/profile/PlayerTextures.isEmpty()Z
+pub fn textures_empty(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_r(this, SKIN)) == NULL and vm.peek_r(this, CAPE) == NULL
+}
+
+//@ org/bukkit/profile/PlayerTextures.clear()V
+pub fn clear_textures(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_r(this, SKIN, NULL)
+    vm.put_r(this, CAPE, NULL)
+    let classic = known(mut vm, SKIN_MODEL, "CLASSIC")
+    vm.put_r(this, MODEL, classic)
+    vm.put_l(this, 0, 0)
+    vm.put_i(this, 1, 0)
+}
+
+fn url_at(vm: mut Vm, this: Ref, at: usize) -> Ref ! Thrown {
+    let held = try vm.get_r(this, at)
+    if held == NULL {
+        return NULL
+    }
+    let o = vm.new_object(URL)
+    try url_init(mut vm, o, held)
+    return o
+}
+
+fn set_url(vm: mut Vm, this: Ref, at: usize, url: Ref) ! Thrown {
+    try vm.not_null(this)
+    if url == NULL {
+        vm.put_r(this, at, NULL)
+        return
+    }
+    let text = try text_of(mut vm, url)
+    let after = text.trim_prefix("https://").trim_prefix("http://").copy()
+    let host = after[..after.find("/") ?? after.len()].copy()
+    if host != "textures.minecraft.net" {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Expected host 'textures.minecraft.net' but got '{host}'")
+    }
+    if not after[host.len()..].starts_with("/texture/") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Expected path starting with '/texture/' but got '{after[host.len()..]}'")
+    }
+    let held = vm.new_text(text)
+    vm.put_r(this, at, held)
+    // What Mojang signed isn't this any more.
+    vm.put_l(this, 0, 0)
+    vm.put_i(this, 1, 0)
+}
+
+//@ org/bukkit/profile/PlayerTextures.getSkin()Ljava/net/URL;
+pub fn get_skin(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try url_at(mut vm, this, SKIN)
+}
+
+//@ org/bukkit/profile/PlayerTextures.getCape()Ljava/net/URL;
+pub fn get_cape(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try url_at(mut vm, this, CAPE)
+}
+
+//@ org/bukkit/profile/PlayerTextures.setSkin(Ljava/net/URL;)V
+pub fn set_skin(vm: mut Vm, this: Ref, url: Ref) ! Thrown {
+    try set_skin_as(mut vm, this, url, NULL)
+}
+
+//@ org/bukkit/profile/PlayerTextures.setSkin(Ljava/net/URL;Lorg/bukkit/profile/PlayerTextures$SkinModel;)V
+pub fn set_skin_as(vm: mut Vm, this: Ref, url: Ref, model: Ref) ! Thrown {
+    try set_url(mut vm, this, SKIN, url)
+    let classic = known(mut vm, SKIN_MODEL, "CLASSIC")
+    vm.put_r(this, MODEL, if model == NULL or url == NULL { classic } else { model })
+}
+
+//@ org/bukkit/profile/PlayerTextures.setCape(Ljava/net/URL;)V
+pub fn set_cape(vm: mut Vm, this: Ref, url: Ref) ! Thrown {
+    try set_url(mut vm, this, CAPE, url)
+}
+
+//@ org/bukkit/profile/PlayerTextures.getSkinModel()Lorg/bukkit/profile/PlayerTextures$SkinModel;
+pub fn get_skin_model(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, MODEL)
+}
+
+//@ org/bukkit/profile/PlayerTextures.getTimestamp()J
+pub fn get_timestamp(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, 0)
+}
+
+//@ org/bukkit/profile/PlayerTextures.isSigned()Z
+pub fn is_signed(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 1)) != 0
+}
+
+// As an item has it.
+
+/// A profile as the `profile` component of a head.
+pub fn profile_tag(vm: Vm, profile: Ref) -> Tag ! Thrown {
+    var m = LinkedMap<String, Tag>()
+    let name = try vm.get_r(profile, NAME)
+    if name != NULL {
+        let text = try vm.text(name)
+        if not text.is_empty() {
+            m.insert("name", Tag.String(text))
+        }
+    }
+    let id = vm.peek_r(profile, ID)
+    if id != NULL {
+        let (most, least) = (vm.peek_l(id, 0), vm.peek_l(id, 1))
+        m.insert("id", Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)]))
+    }
+    var all: List<Tag> = []
+    for p in properties(vm, profile) {
+        var one = LinkedMap<String, Tag>()
+        one.insert("name", Tag.String(property_name(vm, p)))
+        one.insert("value", Tag.String(try vm.text(vm.peek_r(p, VALUE))))
+        let signed = vm.peek_r(p, SIGNATURE)
+        if signed != NULL {
+            one.insert("signature", Tag.String(try vm.text(signed)))
+        }
+        all.push(Tag.Compound(one))
+    }
+    if not all.is_empty() {
+        m.insert("properties", Tag.List(all))
+    }
+    return Tag.Compound(m)
+}
+
+/// The profile a head's component says. A name alone can be there without a compound around it.
+pub fn tag_profile(vm: mut Vm, t: Tag) -> Ref {
+    if let String(only) = t {
+        let name = vm.new_text(only.copy())
+        return new_profile(mut vm, NULL, name)
+    }
+    let m = compound(some(t.copy()))
+    var name = NULL
+    if let n = text_in(m, "name") {
+        name = vm.new_text(n)
+    }
+    var id = NULL
+    if let held = m.find("id") {
+        if let IntArray(p) = held {
+            if p.len() == 4 {
+                id = new_uuid(mut vm, (i64(p[0]) << 32) | (i64(p[1]) & 0xFFFFFFFF), (i64(p[2]) << 32) | (i64(p[3]) & 0xFFFFFFFF))
+            }
+        }
+    }
+    let o = new_profile(mut vm, id, name)
+    var all: List<Ref> = []
+    if let held = m.find("properties") {
+        for one in listed_tags(some(held.copy())) {
+            let p = compound(some(one.copy()))
+            all.push(new_property(mut vm, text_in(p, "name") ?? "", text_in(p, "value") ?? "", text_in(p, "signature")))
+        }
+        // A map from each name to its values is the same.
+        for (key, _) in compound(some(held.copy())) {
+            for v in listed_tags(some(child_list(held, key))) {
+                all.push(new_property(mut vm, key, v.as_str() ?? "", none))
+            }
+        }
+    }
+    let list = vm_list(vm, o)
+    set_listed(mut vm, list, all)
+    return o
+}
+
+fn child_list(t: Tag, key: String) -> Tag {
+    return t.get(key) ?? Tag.End
+}

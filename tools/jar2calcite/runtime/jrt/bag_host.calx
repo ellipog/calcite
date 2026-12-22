@@ -1,6 +1,6 @@
 module jrt.bag_host
 
-import jrt.bags.{Bag, MenuInfo, Station}
+import jrt.bags.{Bag, Keeper, MenuInfo, Station}
 import jrt.outside.{Uuid}
 import jrt.stack.{Stack}
 import std.nbt.{Tag}
@@ -20,8 +20,15 @@ pub struct BagHost {
     /// The components items have of their own, by `minecraft:bread food`.
     pub defaults: Map<String, Tag> = Map()
     pub cooldowns: Map<String, i32> = Map()
+    /// What plugins keep on entities, worlds, chunks and blocks.
+    pub data: Map<String, LinkedMap<String, Tag>> = Map()
+    /// The skins players have: a texture's value and its signature.
+    pub skins: Map<String, (String, String?)> = Map()
     /// The plugin's containers a click changed since the plugin last looked.
     pub changed: Set<i64> = Set()
+    /// The numbers menus have, by the player's UUID and the number's place.
+    pub numbers: Map<String, i32> = Map()
+
     menus_opened: i64 = 0
 }
 
@@ -35,6 +42,15 @@ pub fn key_of(bag: Bag) -> String {
         Entity(who) => "entity {who.text()}",
         Gear(who) => "gear {who.text()}",
         Container(number) => "container {number}",
+    }
+}
+
+fn name_of(k: Keeper) -> String {
+    return match k {
+        Entity(who) => "entity {who.text()}",
+        World(id) => "world {id}",
+        Chunk(id, x, z) => "chunk {id} {x} {z}",
+        Block(id, x, y, z) => "block {id} {x} {y} {z}",
     }
 }
 
@@ -106,9 +122,9 @@ impl BagHost {
         return some(MenuInfo { number: 0, menu: "inventory", size: 5 })
     }
 
-    /// Opens a menu of the type `menu` over the slots of `bag`. A plugin's own container starts with
-    /// `slots`, unless someone has it open already.
-    pub fn open(mut self, who: Uuid, bag: Bag, menu: String, title: String, slots: List<Stack?>) -> bool {
+    /// Opens a menu of the type `menu` over the slots of `bag`, and gives its number, or 0 if it can't.
+    /// A plugin's own container starts with `slots`, unless someone has it open already.
+    pub fn open(mut self, who: Uuid, bag: Bag, menu: String, title: String, slots: List<Stack?>) -> i64 {
         self.menus_opened += 1
         var info = MenuInfo { number: self.menus_opened, menu: menu.copy(), title: title.copy(), size: i32.wrap(slots.len()) }
         if let Container(number) = bag {
@@ -119,15 +135,48 @@ impl BagHost {
         }
         self.menus.insert(who.text(), info)
         self.done.push("open {who.text()} {menu} {title} {key_of(bag)}")
-        return true
+        return self.menus_opened
     }
 
-    /// Opens one of the server's own menus.
-    pub fn open_station(mut self, who: Uuid, station: Station) -> bool {
+    /// Opens one of the server's own menus, and gives its number, or 0 if it can't.
+    pub fn open_station(mut self, who: Uuid, station: Station) -> i64 {
         self.menus_opened += 1
-        self.menus.insert(who.text(), MenuInfo { number: self.menus_opened, menu: station.menu.copy(), size: 10, block: station.block.copy(), entity: station.entity })
+        let size = i32.wrap(station.slots.len().max(1))
+        self.menus.insert(who.text(), MenuInfo { number: self.menus_opened, menu: station.menu.copy(), title: station.title.copy() ?? "\"\"", size, block: station.block.copy(), entity: station.entity })
+        var slots = station.slots.copy()
+        slots.extend(empty(37))
+        self.held.insert("menu {who.text()}", slots)
         self.done.push("station {who.text()} {station.menu}")
-        return true
+        return self.menus_opened
+    }
+
+    /// What's on a player's cursor.
+    pub fn cursor(self, who: Uuid) -> Stack? {
+        let all = self.slots(Bag.Menu(who))
+        return if all.is_empty() { none } else { all[all.len() - 1].copy() }
+    }
+
+    pub fn set_cursor(mut self, who: Uuid, stack: Stack?) {
+        let last = self.slots(Bag.Menu(who)).len()
+        if last > 0 {
+            self.put(Bag.Menu(who), i32.wrap(last - 1), stack)
+        }
+    }
+
+    /// Changes one of a menu's numbers, such as how far a furnace's arrow is.
+    pub fn set_property(mut self, who: Uuid, which: i32, value: i32) {
+        self.numbers.insert("{who.text()} {which}", value)
+        self.done.push("property {who.text()} {which} {value}")
+    }
+
+    pub fn property(self, who: Uuid, which: i32) -> i32 {
+        return self.numbers.get("{who.text()} {which}") ?? 0
+    }
+
+    /// Has a player drop an item that isn't in their inventory, and gives its entity.
+    pub fn toss(mut self, who: Uuid, stack: Stack, randomly: bool) -> Uuid? {
+        self.done.push("toss {who.text()} {shown(some(stack.copy()))} {randomly}")
+        return none
     }
 
     pub fn close(mut self, who: Uuid) {
@@ -179,6 +228,33 @@ impl BagHost {
     pub fn set_hand(mut self, who: Uuid, slot: i32) {
         self.hands.insert(who.text(), slot)
         self.done.push("hand {who.text()} {slot}")
+    }
+
+    /// What plugins keep on something, by each key's whole text.
+    pub fn kept(self, by: Keeper) -> LinkedMap<String, Tag> {
+        let all = self.data.find(name_of(by)) else return LinkedMap()
+        return all.copy()
+    }
+
+    pub fn keep(mut self, by: Keeper, values: LinkedMap<String, Tag>) {
+        self.data.insert(name_of(by), values.copy())
+        self.done.push("keep {name_of(by)} {Tag.Compound(values.copy())}")
+    }
+
+    /// The skin a player who's online is seen with: the texture's value and its signature.
+    pub fn skin(self, who: Uuid) -> (String, String?)? {
+        let s = self.skins.find(who.text()) else return none
+        return some(s.copy())
+    }
+
+    pub fn set_skin(mut self, who: Uuid, to: (String, String?)?) {
+        if let (value, signature) = to {
+            self.skins.insert(who.text(), (value.copy(), signature.copy()))
+            self.done.push("skin {who.text()} {value}")
+        } else {
+            _ = self.skins.remove(who.text())
+            self.done.push("skin {who.text()} none")
+        }
     }
 
     /// A component an item has of its own.
