@@ -1,0 +1,539 @@
+module jrt.inflate
+
+import std.zlib.{adler32}
+
+// Deflate (RFC 1951) and zlib (RFC 1950) read in pieces, as `java.util.zip.Inflater` takes them: a plugin
+// gives some input, takes what comes of it, and gives more. `std.zlib` is faster, but wants a stream whole,
+// so everything that has one whole uses that.
+//
+// A step that finds too little input changes nothing, and is done again once there's more.
+
+const WINDOW: usize = 32768
+const FAST_BITS: u32 = 9
+
+const LENGTHS: [i32; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const LENGTH_BITS: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const DISTANCES: [i32; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const DISTANCE_BITS: [u32; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+// A set of codes: how many there are of each length and the symbols in order, and what each of the next nine
+// bits starts with, as the symbol and its code's length above it, or 0.
+struct Codes {
+    counts: List<i32> = []
+    symbols: List<u16> = []
+    fast: List<u16> = []
+}
+
+impl Codes {
+    // None if the lengths fit no set of codes.
+    fn of(lengths: List<u8>) -> Codes? {
+        var counts: List<i32> = []
+        for _ in 0..16 {
+            counts.push(0)
+        }
+        for l in lengths {
+            counts[usize(l)] += 1
+        }
+        counts[0] = 0
+        // More codes than there's room for.
+        var left = 1
+        for l in 1usize..16usize {
+            left = left * 2 - counts[l]
+            if left < 0 {
+                return none
+            }
+        }
+        var starts: List<i32> = [0, 0]
+        for l in 1usize..15usize {
+            starts.push(starts[l] + counts[l])
+        }
+        var symbols: List<u16> = []
+        for _ in 0..lengths.len() {
+            symbols.push(0)
+        }
+        // Each length's first code, for the table of short ones.
+        var codes: List<u32> = [0]
+        var code = 0u32
+        for l in 1usize..16usize {
+            code = (code + u32.wrap(counts[l - 1])) << 1
+            codes.push(code)
+        }
+        var fast: List<u16> = []
+        for _ in 0..1 << FAST_BITS {
+            fast.push(0)
+        }
+        for (s, l) in lengths.enumerate() {
+            if l == 0 {
+                continue
+            }
+            let n = usize(l)
+            symbols[usize.wrap(starts[n])] = u16.wrap(s)
+            starts[n] += 1
+            let its = codes[n]
+            codes[n] += 1
+            if u32(l) <= FAST_BITS {
+                // The stream has a code's bits from its highest.
+                var turned = 0u32
+                for i in 0..u32(l) {
+                    turned |= (its >> i & 1) << (u32(l) - 1 - i)
+                }
+                while turned < 1 << FAST_BITS {
+                    fast[usize(turned)] = u16.wrap(s | n << 9)
+                    turned += 1 << u32(l)
+                }
+            }
+        }
+        return some(Codes { counts, symbols, fast })
+    }
+}
+
+enum Doing { Header, Block, Stored, Coded, Check, Done }
+
+/// What a step came to.
+pub enum Step {
+    /// Something was done.
+    Went
+    /// There's too little input for the next step.
+    Starved
+    Ended
+    /// It isn't deflate, and why, in zlib's words.
+    Bad(str)
+    /// It wants a dictionary, which has this Adler-32.
+    Dictionary
+}
+
+pub struct Inflate {
+    /// Whether there's no zlib header and checksum around it.
+    pub raw: bool
+    input: List<u8> = []
+    /// Where it is in the input, in bits.
+    at: usize = 0
+    doing: Doing = Doing.Header
+    is_last: bool = false
+    stored: usize = 0
+    literals: Codes = Codes()
+    distances: Codes = Codes()
+    /// What's made: up to `given` it's taken already, and kept only for what comes to refer back to it.
+    out: List<u8> = []
+    given: usize = 0
+    /// The checksum of all that's made, up to `summed`.
+    sum: u32 = 1
+    summed: usize = 0
+    starved: bool = false
+    /// The checksum of the dictionary it asks for, once it does.
+    pub asks: u32 = 0
+    pub wants_dictionary: bool = false
+    pub total_in: i64 = 0
+    pub total_out: i64 = 0
+}
+
+impl Inflate {
+    pub fn add(mut self, bytes: List<u8>) {
+        // What's been read isn't needed again.
+        let done = self.at / 8
+        if done > 0 {
+            self.input = self.input[done..].copy()
+            self.at -= done * 8
+        }
+        self.input.extend(bytes)
+        self.total_in += i64.wrap(bytes.len())
+        self.starved = false
+    }
+
+    /// The bytes of input it hasn't come to.
+    pub fn remaining(self) -> usize {
+        if self.starved {
+            return 0
+        }
+        return self.input.len() - ((self.at + 7) / 8).min(self.input.len())
+    }
+
+    pub fn is_done(self) -> bool {
+        return self.doing == Doing.Done and self.given == self.out.len()
+    }
+
+    /// The dictionary it asked for. False if it isn't that one.
+    pub fn give_dictionary(mut self, bytes: List<u8>) -> bool {
+        if not self.raw and adler32(bytes) != self.asks {
+            return false
+        }
+        self.out = bytes.copy()
+        self.given = bytes.len()
+        self.summed = bytes.len()
+        self.wants_dictionary = false
+        return true
+    }
+
+    // The next `n` bits, or -1.
+    fn peek(self, n: u32) -> i32 {
+        if self.at + usize(n) > self.input.len() * 8 {
+            return -1
+        }
+        var v = 0u32
+        var got = 0u32
+        var byte = self.at / 8
+        let skip = u32.wrap(self.at % 8)
+        while got < n + skip {
+            v |= u32(self.input[byte]) << got
+            got += 8
+            byte += 1
+        }
+        return i32.wrap(v >> skip & ((1u32 << n) - 1))
+    }
+
+    fn bits(mut self, n: u32) -> i32 {
+        let v = self.peek(n)
+        if v >= 0 {
+            self.at += usize(n)
+        }
+        return v
+    }
+
+    // The next symbol, -1 if there's too little input, or -2 if no code is like it.
+    fn symbol(mut self, literal: bool) -> i32 {
+        let left = self.input.len() * 8 - self.at
+        // As many bits as there are, with zeros after them.
+        var ahead = 0
+        let n = u32.wrap(left.min(15))
+        if n > 0 {
+            ahead = self.peek(n)
+        }
+        let codes = if literal { self.literals.fast[usize.wrap(ahead & 511)] } else { self.distances.fast[usize.wrap(ahead & 511)] }
+        if codes != 0 {
+            let length = u32(codes) >> 9
+            if length > n {
+                return -1
+            }
+            self.at += usize(length)
+            return i32(codes) & 511
+        }
+        var code = 0
+        var first = 0
+        var index = 0
+        for l in 1usize..16usize {
+            if l > usize(n) {
+                return -1
+            }
+            code |= ahead >> i32.wrap(l - 1) & 1
+            let count = if literal { self.literals.counts[l] } else { self.distances.counts[l] }
+            if code - count < first {
+                let place = usize.wrap(index + code - first)
+                let s = if literal { self.literals.symbols[place] } else { self.distances.symbols[place] }
+                self.at += l
+                return i32(s)
+            }
+            index += count
+            first = (first + count) << 1
+            code <<= 1
+        }
+        return -2
+    }
+
+    /// Goes on until there are more than `want` bytes to take, or as far as the input goes.
+    pub fn go_on(mut self, want: usize) -> Step {
+        while self.out.len() - self.given <= want {
+            let step = self.step()
+            match step {
+                Went => {},
+                _ => {
+                    if let Starved = step {
+                        self.starved = true
+                    }
+                    return step
+                },
+            }
+        }
+        return Step.Went
+    }
+
+    /// At most `n` of the bytes that are ready.
+    pub fn take(mut self, n: usize) -> List<u8> {
+        let end = (self.given + n).min(self.out.len())
+        let got = self.out[self.given..end].copy()
+        self.given = end
+        self.total_out += i64.wrap(got.len())
+        if self.given > WINDOW * 4 {
+            self.add_up()
+            let cut = self.given - WINDOW
+            self.out = self.out[cut..].copy()
+            self.given -= cut
+            self.summed -= cut
+        }
+        return got
+    }
+
+    fn add_up(mut self) {
+        if not self.raw {
+            self.sum = adler_on(self.sum, self.out, self.summed)
+        }
+        self.summed = self.out.len()
+    }
+
+    /// The Adler-32 of all it has made.
+    pub fn checksum(mut self) -> u32 {
+        self.add_up()
+        return self.sum
+    }
+
+    fn step(mut self) -> Step {
+        return match self.doing {
+            Header => self.header(),
+            Block => self.block(),
+            Stored => self.copy_stored(),
+            Coded => self.coded(),
+            Check => self.check(),
+            Done => Step.Ended,
+        }
+    }
+
+    fn header(mut self) -> Step {
+        if self.raw {
+            self.doing = Doing.Block
+            return Step.Went
+        }
+        let both = self.peek(16)
+        if both < 0 {
+            return Step.Starved
+        }
+        let method = both & 0xFF
+        let flags = both >> 8
+        if (method << 8 | flags) % 31 != 0 {
+            return Step.Bad("incorrect header check")
+        }
+        if method & 15 != 8 {
+            return Step.Bad("unknown compression method")
+        }
+        if method >> 4 > 7 {
+            return Step.Bad("invalid window size")
+        }
+        if flags & 0x20 != 0 {
+            if self.at + 48 > self.input.len() * 8 {
+                return Step.Starved
+            }
+            self.at += 16
+            self.asks = self.big_endian()
+            self.wants_dictionary = true
+            // The header is behind it, so what comes next is a block once it has the dictionary.
+            self.doing = Doing.Block
+            return Step.Dictionary
+        }
+        self.at += 16
+        self.doing = Doing.Block
+        return Step.Went
+    }
+
+    fn big_endian(mut self) -> u32 {
+        var v = 0u32
+        for _ in 0..4 {
+            v = v << 8 | u32.wrap(self.bits(8))
+        }
+        return v
+    }
+
+    fn block(mut self) -> Step {
+        if self.wants_dictionary {
+            return Step.Dictionary
+        }
+        if self.is_last {
+            self.at = (self.at + 7) / 8 * 8
+            self.doing = if self.raw { Doing.Done } else { Doing.Check }
+            return Step.Went
+        }
+        let from = self.at
+        let start = self.bits(3)
+        if start < 0 {
+            return Step.Starved
+        }
+        match start >> 1 {
+            0 => {
+                self.at = (self.at + 7) / 8 * 8
+                let size = self.bits(16)
+                let turned = self.bits(16)
+                if size < 0 or turned < 0 {
+                    self.at = from
+                    return Step.Starved
+                }
+                if size != turned ^ 0xFFFF {
+                    return Step.Bad("invalid stored block lengths")
+                }
+                self.stored = usize.wrap(size)
+                self.doing = Doing.Stored
+            },
+            1 => {
+                var lengths: List<u8> = []
+                for i in 0..288 {
+                    lengths.push(if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 })
+                }
+                self.literals = Codes.of(lengths) ?? Codes()
+                var fives: List<u8> = []
+                for _ in 0..30 {
+                    fives.push(5)
+                }
+                self.distances = Codes.of(fives) ?? Codes()
+                self.doing = Doing.Coded
+            },
+            2 => {
+                match self.read_codes() {
+                    Went => self.doing = Doing.Coded,
+                    Starved => {
+                        self.at = from
+                        return Step.Starved
+                    },
+                    other => return other,
+                }
+            },
+            _ => return Step.Bad("invalid block type"),
+        }
+        self.is_last = start & 1 != 0
+        return Step.Went
+    }
+
+    // A block's own codes.
+    fn read_codes(mut self) -> Step {
+        let sizes = self.bits(14)
+        if sizes < 0 {
+            return Step.Starved
+        }
+        let literals = usize.wrap((sizes & 31) + 257)
+        let distances = usize.wrap((sizes >> 5 & 31) + 1)
+        if literals > 286 or distances > 30 {
+            return Step.Bad("too many length or distance symbols")
+        }
+        var lengths: List<u8> = []
+        for _ in 0..19 {
+            lengths.push(0)
+        }
+        for i in 0..usize.wrap((sizes >> 10) + 4) {
+            let l = self.bits(3)
+            if l < 0 {
+                return Step.Starved
+            }
+            lengths[ORDER[i]] = u8.wrap(l)
+        }
+        let short_codes = Codes.of(lengths) else return Step.Bad("invalid code lengths set")
+        self.literals = short_codes
+        lengths = []
+        while lengths.len() < literals + distances {
+            let s = self.symbol(true)
+            if s < 0 {
+                return if s == -1 { Step.Starved } else { Step.Bad("invalid code lengths set") }
+            }
+            if s < 16 {
+                lengths.push(u8.wrap(s))
+                continue
+            }
+            let more = self.bits(if s == 16 { 2 } else if s == 17 { 3 } else { 7 })
+            if more < 0 {
+                return Step.Starved
+            }
+            if s == 16 and lengths.is_empty() {
+                return Step.Bad("invalid bit length repeat")
+            }
+            let l = if s == 16 { lengths[lengths.len() - 1] } else { 0u8 }
+            for _ in 0..more + (if s == 18 { 11 } else { 3 }) {
+                lengths.push(l)
+            }
+        }
+        if lengths.len() > literals + distances {
+            return Step.Bad("invalid bit length repeat")
+        }
+        if lengths[256] == 0 {
+            return Step.Bad("invalid code -- missing end-of-block")
+        }
+        let first = Codes.of(lengths[..literals]) else return Step.Bad("invalid literal/lengths set")
+        let second = Codes.of(lengths[literals..]) else return Step.Bad("invalid distances set")
+        self.literals = first
+        self.distances = second
+        return Step.Went
+    }
+
+    fn copy_stored(mut self) -> Step {
+        if self.stored == 0 {
+            self.doing = Doing.Block
+            return Step.Went
+        }
+        let from = self.at / 8
+        let n = (self.input.len() - from).min(self.stored)
+        if n == 0 {
+            return Step.Starved
+        }
+        let part = self.input[from..from + n].copy()
+        self.out.extend(part)
+        self.at += n * 8
+        self.stored -= n
+        return Step.Went
+    }
+
+    // One symbol, with what it repeats.
+    fn coded(mut self) -> Step {
+        let from = self.at
+        let s = self.symbol(true)
+        if s < 0 {
+            self.at = from
+            return if s == -1 { Step.Starved } else { Step.Bad("invalid literal/length code") }
+        }
+        if s < 256 {
+            self.out.push(u8.wrap(s))
+            return Step.Went
+        }
+        if s == 256 {
+            self.doing = Doing.Block
+            return Step.Went
+        }
+        if s > 285 {
+            return Step.Bad("invalid literal/length code")
+        }
+        let more = self.bits(LENGTH_BITS[usize.wrap(s - 257)])
+        let d = if more < 0 { -1 } else { self.symbol(false) }
+        if d == -2 or d > 29 {
+            return Step.Bad("invalid distance code")
+        }
+        let further = if d < 0 { -1 } else { self.bits(DISTANCE_BITS[usize.wrap(d)]) }
+        if further < 0 {
+            self.at = from
+            return Step.Starved
+        }
+        let length = LENGTHS[usize.wrap(s - 257)] + more
+        let back = usize.wrap(DISTANCES[usize.wrap(d)] + further)
+        if back > self.out.len() {
+            return Step.Bad("invalid distance too far back")
+        }
+        for _ in 0..length {
+            let b = self.out[self.out.len() - back]
+            self.out.push(b)
+        }
+        return Step.Went
+    }
+
+    fn check(mut self) -> Step {
+        if self.at + 32 > self.input.len() * 8 {
+            return Step.Starved
+        }
+        let wanted = self.big_endian()
+        if self.checksum() != wanted {
+            return Step.Bad("incorrect data check")
+        }
+        self.doing = Doing.Done
+        return Step.Went
+    }
+}
+
+/// An Adler-32 carried on over the bytes from `from` on.
+pub fn adler_on(sum: u32, bytes: List<u8>, from: usize) -> u32 {
+    var a = sum & 0xFFFF
+    var b = sum >> 16
+    var i = from
+    while i < bytes.len() {
+        // As many as can be added before either could be too large.
+        let end = (i + 5552).min(bytes.len())
+        for x in bytes[i..end] {
+            a += u32(x)
+            b += a
+        }
+        a %= 65521
+        b %= 65521
+        i = end
+    }
+    return b << 16 | a
+}
