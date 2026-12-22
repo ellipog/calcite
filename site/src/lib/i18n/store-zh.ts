@@ -83,7 +83,8 @@ export const STORE_ZH: StoreDict = {
 		copied: '已复制',
 		copyFailed: '复制失败',
 		copyNamed: '复制 {cmd} 命令',
-		preview: '仅为预览。安装和更新尚未上线。',
+		older: '提示未知命令？请先运行 /update。',
+		guide: '安装插件',
 		trust: '信任',
 		means: {
 			'WASM Sandboxed': '在沙盒中以受限内存运行，只能使用它声明的能力，被你拒绝的除外。',

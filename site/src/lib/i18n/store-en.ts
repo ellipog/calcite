@@ -84,7 +84,8 @@ export interface StoreDict {
 		copied: string;
 		copyFailed: string;
 		copyNamed: string;
-		preview: string;
+		older: string;
+		guide: string;
 		trust: string;
 		means: Record<Badge | 'Verified CI Build', string>;
 		trustNative: string;
@@ -455,7 +456,8 @@ export const STORE_EN: StoreDict = {
 		copied: 'copied',
 		copyFailed: 'copy failed',
 		copyNamed: 'Copy {cmd} command',
-		preview: 'Preview only. Installs and updates aren’t live.',
+		older: 'Unknown command? Run /update first.',
+		guide: 'Installing plugins',
 		trust: 'Trust',
 		means: {
 			'WASM Sandboxed': 'Runs in a sandbox with limited memory and only the capabilities it declares, less any you deny.',

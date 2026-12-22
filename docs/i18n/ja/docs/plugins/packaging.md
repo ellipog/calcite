@@ -104,7 +104,7 @@ Calcite は、すべてのパスが次の規則に従うパッケージだけを
 
 ## インストールと信頼設定の確認 {#install-and-check-trust}
 
-サーバーを停止し、`package.calcite` だけをサーバーディレクトリ内の `plugins/hello.calcite` にコピーします。展開は不要です。重複検出を避けるため、同じ ID の単体ライブラリ、ソースディレクトリ、古いパッケージは `plugins/` の外に置きます。
+ストアのプラグインは `/plugin install` でインストールします（[プラグインのインストール](../guide/installing-plugins.md)）。自分のパッケージを試すには、サーバーを停止し、`package.calcite` だけをサーバーディレクトリ内の `plugins/hello.calcite` にコピーします。展開は不要です。重複検出を避けるため、同じ ID の単体ライブラリ、ソースディレクトリ、古いパッケージは `plugins/` の外に置きます。
 
 サーバーを起動します。デフォルトでは、信頼リストにないバンドルは、`plugin.wasm` があればそれを、なければネイティブライブラリを実行します。`require-trusted-plugins=true` の場合は、マニフェスト ID を `trusted-plugins` に追加してネイティブライブラリを許可するか、`wasm-plugins` で WASM ビルドを選びます。`trusted-source-plugins` が許可するのは、ローカルでの `--safe-only` のソースビルドだけです。[calcite.properties](../guide/configuration.md#plugins) を参照してください。
 
