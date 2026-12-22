@@ -360,8 +360,11 @@ Handles stay valid while the entity is in its world. One that goes to another wo
 | `live_player_cooldown`, `live_player_using` | An item's cooldown, and holding down use. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Give an advancement's criterion, add to a statistic, read one. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Whether spawn protection, the world border and other plugins' guards let them, or someone who isn't online, change a block, and whether their game mode does. |
+| `live_guarded` | Whether other plugins' guards let the plugin itself change what's at a position. |
 
 A player has two handles: their own, which `live_player` takes, and that of their entity, `LivePlayer.entity`, which the entity functions take. Before the plugin changes a block for a player where vanilla wouldn't have asked already, call `live_may_build` and `live_may_use`. The server checks neither for `live_block_set`. What another plugin guards against plugins with `world_guards_set` stays as it is, though: changing a block, an entity or a container there gives `conflict`, or false from `live_block_set` and `live_block_break`. The plugin's own entities and block entities there can still be changed, but not added.
+
+A plugin that moves something takes it in one call and gives it in another, and only the first may be refused: a machine at the edge of a guarded place would copy a chest there with all it holds, or an item lying there every tick. So ask `live_guarded` about each position before anything is taken or given, and treat what's guarded as not there. It gives 2 where the plugin may change nothing, 1 where only other positions are guarded, and 0 where nothing in the world is, so one question is enough then.
 
 The click calls come before the server has done anything with the click. Answering 1 means it's done: no block is used, no item is placed, and no other plugin's live instance is asked. Answer it only for clicks that are yours.
 

@@ -930,7 +930,7 @@ int32_t calcite_v1_live_entity_hurt(uint64_t ctx, uint64_t entity, const uint8_t
 
 ## live_entity_ride
 
-让一个实体乘坐另一个，与 `startRiding` 相同。
+让一个实体乘坐另一个，与 `startRiding` 相同。没有乘坐时返回 false，其中任一实体受其他插件保护时也是如此。在那里仍可离开坐骑。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, 
 
 ## live_container_set
 
-设置容器的一个槽位，并通知观察它的对象。
+设置容器的一个槽位，并通知观察它的对象。容器或大型箱子的任一半受其他插件保护时返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2115,7 +2115,7 @@ int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x,
 
 ## live_dispense
 
-像那里的发射器那样发射物品堆中的一个，按物品的 `minecraft:dispense_behavior` 处理，无需发射器：带有声音和烟雾。周围区块未加载时返回 `not_found`。不会询问插件自己的物品。
+像那里的发射器那样发射物品堆中的一个，按物品的 `minecraft:dispense_behavior` 处理，无需发射器：带有声音和烟雾。周围区块未加载时返回 `not_found`，前方位置受其他插件保护时返回 `conflict`。不会询问插件自己的物品。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2345,7 +2345,7 @@ int32_t calcite_v1_live_data_fix(uint64_t ctx, const uint8_t* kind_ptr, size_t k
 
 ## live_block_placed
 
-执行某位置的方块在放置后所做的事，`Block.setPlacedBy`，没有放置者：床和门的另一半、完成图案后生成的凋灵、绊线的连线、命令方块的通电状态。请在 `live_block_set` 之后调用。没有后续动作的方块不起作用。
+执行某位置的方块在放置后所做的事，`Block.setPlacedBy`，没有放置者：床和门的另一半、完成图案后生成的凋灵、绊线的连线、命令方块的通电状态。请在 `live_block_set` 之后调用。没有后续动作的方块不起作用。该位置受其他插件保护时返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2364,3 +2364,24 @@ int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, in
 | `stack` | `bytes` | 放置它所用的物品堆，或没有内容。 |
 
 成功时返回 0。
+
+## live_guarded
+
+其他插件用 `world_guards_set` 设防的内容是否阻止本插件更改某位置：方块、其中存放的内容以及其中的实体，`live_block_set`、`live_container_set`、`live_entity_remove` 等在那里都会被拒绝。用两次调用移动东西的插件应先询问，否则没能取走的东西仍会被给出。大型箱子只要有一半受保护，两半都算受保护。插件自己的防护不计。即使此处返回 2，插件仍可更改自己的实体以及自己方块中存放的内容。区块不必已加载。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 397 | 1.19 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `x` | `i32` | X 坐标。 |
+| `y` | `i32` | Y 坐标。 |
+| `z` | `i32` | Z 坐标。 |
+
+结果： `u32`. 0 表示该世界中没有任何防护阻止插件更改，因此在下一次被调用之前无需再询问其他位置；1 表示别处有，但此处没有；2 表示此处有。

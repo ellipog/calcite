@@ -930,7 +930,7 @@ Retorna 1 se a condição for verdadeira e 0 caso contrário.
 
 ## live_entity_ride
 
-Faz uma entidade montar em outra, como `startRiding`.
+Faz uma entidade montar em outra, como `startRiding`. False se não montou, também quando outro plugin protege uma das duas. Descer é possível mesmo ali.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Resultado: `bytes`. Para cada slot com uma pilha, seu número e o tamanho da pil
 
 ## live_container_set
 
-Define um slot de um contêiner e avisa o que o observa.
+Define um slot de um contêiner e avisa o que o observa. `conflict` se outro plugin o protege, ou protege qualquer uma das metades de um baú duplo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2115,7 +2115,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_dispense
 
-Ejeta uma unidade de uma pilha como um ejetor ali faria, segundo o `minecraft:dispense_behavior` do item, sem um ejetor: com seu som e sua fumaça. `not_found` se os chunks ao redor não estão carregados. Não se pergunta pelos itens do próprio plugin.
+Ejeta uma unidade de uma pilha como um ejetor ali faria, segundo o `minecraft:dispense_behavior` do item, sem um ejetor: com seu som e sua fumaça. `not_found` se os chunks ao redor não estão carregados, e `conflict` se outro plugin protege o lugar à frente. Não se pergunta pelos itens do próprio plugin.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2345,7 +2345,7 @@ Resultado: `bytes`. O valor como esta versão o tem, NBT sem nome.
 
 ## live_block_placed
 
-Faz o que o bloco de uma posição faz depois de ser colocado, `Block.setPlacedBy` sem ninguém que o colocou: a outra metade de uma cama e de uma porta, o wither de um padrão completo, a linha de uma corda de armadilha, a energia de um bloco de comando. Chame-a depois de `live_block_set`. Um bloco que não tem nada a fazer nesse caso não faz nada.
+Faz o que o bloco de uma posição faz depois de ser colocado, `Block.setPlacedBy` sem ninguém que o colocou: a outra metade de uma cama e de uma porta, o wither de um padrão completo, a linha de uma corda de armadilha, a energia de um bloco de comando. Chame-a depois de `live_block_set`. Um bloco que não tem nada a fazer nesse caso não faz nada. `conflict` se outro plugin protege a posição.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2364,3 +2364,24 @@ int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, in
 | `stack` | `bytes` | A pilha com que é colocado, ou nada. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## live_guarded
+
+Se o que outros plugins protegem com `world_guards_set` impede este plugin de mudar uma posição: o bloco, o que ele contém e as entidades nele, o que ali é recusado a `live_block_set`, `live_container_set`, `live_entity_remove` e semelhantes. Um plugin que move algo em duas chamadas pergunta antes; senão, o que não conseguiu tirar ele entrega mesmo assim. A metade de um baú duplo conta como protegida se qualquer uma das duas estiver. As proteções do próprio plugin não contam. As próprias entidades, e o que os próprios blocos contêm, ele pode mudar mesmo onde isto dá 2. O chunk não precisa estar carregado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 397 | 1.19 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `u32`. 0 se nenhuma proteção impede o plugin de mudar algo no mundo, e então não é preciso perguntar por outras posições antes da próxima chamada; 1 se alguma impede, mas não aqui; 2 se alguma impede aqui.

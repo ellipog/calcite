@@ -360,8 +360,11 @@ Os handles continuam válidos enquanto a entidade está no mundo dela. Uma que v
 | `live_player_cooldown`, `live_player_using` | A espera de um item, e manter o uso pressionado. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Dão um critério de um progresso, somam a uma estatística, leem uma. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Se a proteção do ponto de nascimento, a borda do mundo e as proteções de outros plugins deixam que ele, ou alguém que não está online, mude um bloco, e se o modo de jogo dele deixa. |
+| `live_guarded` | Se as proteções de outros plugins deixam que o próprio plugin mude o que há em uma posição. |
 
 Um jogador tem dois handles: o próprio, que `live_player` recebe, e o da entidade dele, `LivePlayer.entity`, que as funções de entidade recebem. Antes que o plugin mude um bloco por um jogador onde o vanilla já não teria perguntado, chame `live_may_build` e `live_may_use`. O servidor não verifica nenhum dos dois para `live_block_set`. Mas o que outro plugin protege contra plugins com `world_guards_set` fica como está: mudar ali um bloco, uma entidade ou um contêiner dá `conflict`, ou false em `live_block_set` e `live_block_break`. As entidades e entidades de bloco do próprio plugin ali ainda podem ser mudadas, mas não adicionadas.
+
+Um plugin que move algo tira em uma chamada e entrega em outra, e pode ser que só a primeira seja recusada: uma máquina na beira de um lugar protegido copiaria um baú dali com tudo o que contém, ou a cada tick um item que está ali no chão. Por isso, pergunte a `live_guarded` por cada posição antes de tirar ou entregar algo, e trate o que está protegido como se não estivesse ali. Ela dá 2 onde o plugin não pode mudar nada, 1 onde só outras posições estão protegidas, e 0 onde nada no mundo está, e então basta uma pergunta.
 
 As chamadas de clique vêm antes de o servidor ter feito qualquer coisa com o clique. Responder 1 significa que está feito: nenhum bloco é usado, nenhum item é colocado, e a instância live de nenhum outro plugin é consultada. Responda isso só para cliques que são seus.
 

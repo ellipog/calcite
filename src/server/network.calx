@@ -175622,6 +175622,14 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_guarded(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, out: mut u32) -> i32 {
+        if off_world(x, y, z) { return STATUS_BAD_ARGUMENT }
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_guarded(world, x, y, z, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_may_use(mut self, ctx: CtxToken, player: AbiHandle, x: i32, y: i32, z: i32, stack: List<u8>, breaks: bool) -> i32 {
         if off_world(x, y, z) { return STATUS_BAD_ARGUMENT }
         var n = unsafe { network_at(self.at) }
@@ -175979,6 +175987,26 @@ impl Network {
     // The same for what's in the block at x, y, z, but not for one of the plugin's own.
     fn live_kept_block(mut self, d: usize, x: i32, y: i32, z: i32) -> bool {
         return not self.live_own_block(d, x, y, z) and self.live_kept_at(d, f64(x), f64(y), f64(z))
+    }
+
+    // Whether the block at x, y, z is half of a double chest whose other half is guarded: what
+    // changes the slots of one half reaches the other's.
+    fn live_half_kept(mut self, d: usize, x: i32, y: i32, z: i32) -> bool {
+        if self.levels[d].guards_idle(CAUSE_PLUGIN) { return false }
+        let state = self.levels[d].read_block(x, y, z) else return false
+        let f = self.block_facts(d) else return false
+        if not f.is_a(f.block(state), "ChestBlock") { return false }
+        let (ox, oy, oz) = other_half(f, state, x, y, z) else return false
+        let there = self.levels[d].read_block(ox, oy, oz) else return false
+        return f.block(there) == f.block(state) and self.live_kept_at(d, f64(ox), f64(oy), f64(oz))
+    }
+
+    // Whether a guard keeps the plugin from changing what's at x, y, z: 0 for one of nothing in the
+    // level, 1 for one elsewhere, 2 for one here.
+    fn on_live_guarded(mut self, world: AbiHandle, x: i32, y: i32, z: i32, out: mut u32) -> i32 {
+        let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
+        out = if self.levels[d].guards_idle_but(CAUSE_PLUGIN, self.live_name) { 0 } else if self.live_kept_at(d, f64(x), f64(y), f64(z)) or self.live_half_kept(d, x, y, z) { 2 } else { 1 }
+        return STATUS_OK
     }
 
     fn live_is_own(self, d: usize, id: i32) -> bool {
@@ -178469,7 +178497,7 @@ impl Network {
             ok(s) => s,
             err(status) => return status,
         }
-        if self.live_kept_block(d, x, y, z) { return STATUS_CONFLICT }
+        if self.live_kept_block(d, x, y, z) or self.live_half_kept(d, x, y, z) { return STATUS_CONFLICT }
         let lent = self.live_change(d)
         let took = self.levels[d].set_reached_slot_at(x, y, z, usize(slot), given)
         self.live_changed(d, lent)
@@ -178920,7 +178948,13 @@ impl Network {
             if not self.levels[d].full(ChunkPos { x: cx >> 4, z: cz >> 4 }) { return STATUS_NOT_FOUND }
         }
         let shared = self.levels[d].shared_env() else return STATUS_UNSUPPORTED
-        if shared.value.facts.get_name(state, "facing") == none { return STATUS_BAD_ARGUMENT }
+        let front = match facing_of(shared.value.facts, state) {
+            ok(side) => side,
+            err(_) => return STATUS_BAD_ARGUMENT,
+        }
+        // All it does is in front of it.
+        let (fx, fy, fz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+        if self.live_kept_at(d, f64(fx), f64(fy), f64(fz)) or self.live_half_kept(d, fx, fy, fz) { return STATUS_CONFLICT }
         let lent = self.live_change(d)
         let (blockers, wearers, shearables) = self.dispenser_reach(d)
         self.levels[d].place.blockers = blockers
@@ -179030,7 +179064,8 @@ impl Network {
             return 1
         }
         if vd != d { return STATUS_BAD_ARGUMENT }
-        if under == some(vid) { return 0 }
+        if under == some(vid) or self.live_kept(d, vid) { return 0 }
+        if let LiveFound.Mob(_, _) = rider { if self.live_kept(d, id) { return 0 } }
         // None that's the rider or rides it, `startRiding`'s look up from what it's to ride.
         var at: i32? = some(vid)
         for _ in 0..4096 {
@@ -180956,6 +180991,7 @@ impl Network {
             err(status) => return status,
         }
         if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return STATUS_NOT_FOUND }
+        if self.live_kept_at(d, f64(x), f64(y), f64(z)) { return STATUS_CONFLICT }
         let p = self.placing.copy() else return STATUS_UNSUPPORTED
         let state = self.levels[d].read_block(x, y, z) else return STATUS_NOT_FOUND
         let lent = self.live_change(d)

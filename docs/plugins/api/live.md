@@ -930,7 +930,7 @@ Returns 1 for yes and 0 for no.
 
 ## live_entity_ride
 
-Has an entity ride another, as `startRiding` does.
+Has an entity ride another, as `startRiding` does. False where it didn't, as where another plugin guards either of them. One can get off even there.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Result: `bytes`. For each slot with a stack its number and the stack's length as
 
 ## live_container_set
 
-Sets a slot of a container, and tells what watches it.
+Sets a slot of a container, and tells what watches it. `conflict` where another plugin guards it, or either half of a double chest.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2115,7 +2115,7 @@ Returns 0 on success.
 
 ## live_dispense
 
-Dispenses one of a stack as a dispenser there would, by the item's `minecraft:dispense_behavior`, without a dispenser: with its sound and smoke. `not_found` where the chunks around aren't loaded. A plugin's own items aren't asked about.
+Dispenses one of a stack as a dispenser there would, by the item's `minecraft:dispense_behavior`, without a dispenser: with its sound and smoke. `not_found` where the chunks around aren't loaded, and `conflict` where another plugin guards the place in front. A plugin's own items aren't asked about.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2345,7 +2345,7 @@ Result: `bytes`. The value as this version has it, unnamed NBT.
 
 ## live_block_placed
 
-Does what the block at a position does once it's been placed, `Block.setPlacedBy` with nobody who placed it: a bed's and a door's other half, the wither of a finished pattern, a tripwire's line, a command block's power. Call it after `live_block_set`. A block with nothing to do then does nothing.
+Does what the block at a position does once it's been placed, `Block.setPlacedBy` with nobody who placed it: a bed's and a door's other half, the wither of a finished pattern, a tripwire's line, a command block's power. Call it after `live_block_set`. A block with nothing to do then does nothing. `conflict` where another plugin guards the position.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2364,3 +2364,24 @@ int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, in
 | `stack` | `bytes` | The stack it's placed from, or nothing. |
 
 Returns 0 on success.
+
+## live_guarded
+
+Whether what other plugins guard with `world_guards_set` keeps this plugin from changing a position: the block, what it holds and the entities in it, which `live_block_set`, `live_container_set`, `live_entity_remove` and the like are refused there. A plugin that moves something in two calls asks first, or what it couldn't take it gives all the same. Half of a double chest counts as guarded where either half is. The plugin's own guards don't count. Its own entities, and what its own blocks hold, it can change even where this gives 2. The chunk needn't be loaded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 397 | 1.19 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Result: `u32`. 0 where no guard keeps the plugin from changing anything in the world, so it needn't ask about other positions before its next call; 1 where one does, but not here; 2 where one does here.

@@ -360,8 +360,11 @@ Handtag är giltiga så länge entiteten är i sin värld. En som går till en a
 | `live_player_cooldown`, `live_player_using` | Ett föremåls nedkylning, och att hålla inne användning. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Ger ett framstegs kriterium, lägger till i en statistik, läser en. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Om skyddet runt spawn, världsgränsen och andra pluginers skydd låter dem, eller någon som inte är inloggad, ändra ett block, och om deras spelläge gör det. |
+| `live_guarded` | Om andra pluginers skydd låter pluginen själv ändra det som finns på en position. |
 
 En spelare har två handtag: sitt eget, som `live_player` tar, och det för sin entitet, `LivePlayer.entity`, som entitetsfunktionerna tar. Innan pluginen ändrar ett block åt en spelare där vanilla inte redan skulle ha frågat, anropa `live_may_build` och `live_may_use`. Servern kontrollerar ingen av dem för `live_block_set`. Det som en annan plugin skyddar mot pluginer med `world_guards_set` förblir däremot som det är: att ändra ett block, en entitet eller en behållare där ger `conflict`, eller false från `live_block_set` och `live_block_break`. Pluginens egna entiteter och blockentiteter där kan fortfarande ändras, men inte läggas till.
+
+En plugin som flyttar något tar det i ett anrop och ger det i ett annat, och det kan vara att bara det första nekas: En maskin vid kanten av ett skyddat område skulle kopiera en kista där med allt som den innehåller, eller ett föremål som ligger där, varje tick. Fråga därför `live_guarded` om varje position innan något tas eller ges, och behandla det som är skyddat som om det inte fanns där. Den ger 2 där pluginen inte får ändra något, 1 där bara andra positioner är skyddade, och 0 när inget i världen är det, och då räcker det att fråga en gång.
 
 Klickanropen kommer innan servern har gjort något med klicket. Svaret 1 betyder att det är klart: inget block används, inget föremål placeras, och ingen annan plugins liveinstans tillfrågas. Svara det bara för klick som är dina.
 

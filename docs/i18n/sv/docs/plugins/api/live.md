@@ -930,7 +930,7 @@ Returnerar 1 för ja och 0 för nej.
 
 ## live_entity_ride
 
-Låter en entitet rida en annan, som `startRiding` gör.
+Låter en entitet rida en annan, som `startRiding` gör. False när den inte gjorde det, även när en annan plugin skyddar någon av dem. Att kliva av går även där.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Resultat: `bytes`. För varje plats med en stack: dess nummer och stackens läng
 
 ## live_container_set
 
-Sätter en plats i en behållare och meddelar det som bevakar den.
+Sätter en plats i en behållare och meddelar det som bevakar den. `conflict` när en annan plugin skyddar den, eller någon av halvorna av en dubbelkista.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2115,7 +2115,7 @@ Returnerar 0 vid framgång.
 
 ## live_dispense
 
-Släpper ut ett föremål ur en stack som en dispenser där skulle göra, enligt föremålets `minecraft:dispense_behavior`, utan en dispenser: med dess ljud och rök. `not_found` när chunkarna omkring inte är laddade. En plugin tillfrågas inte om sina egna föremål.
+Släpper ut ett föremål ur en stack som en dispenser där skulle göra, enligt föremålets `minecraft:dispense_behavior`, utan en dispenser: med dess ljud och rök. `not_found` när chunkarna omkring inte är laddade, och `conflict` när en annan plugin skyddar platsen framför. En plugin tillfrågas inte om sina egna föremål.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2345,7 +2345,7 @@ Resultat: `bytes`. Värdet så som den här versionen har det, NBT utan namn.
 
 ## live_block_placed
 
-Gör det som blocket på en position gör när det har placerats, `Block.setPlacedBy` utan någon som placerade det: en sängs och en dörrs andra halva, withern från ett färdigt mönster, en snubbeltråds linje, ett kommandoblocks ström. Anropa den efter `live_block_set`. Ett block som inte har något att göra då gör ingenting.
+Gör det som blocket på en position gör när det har placerats, `Block.setPlacedBy` utan någon som placerade det: en sängs och en dörrs andra halva, withern från ett färdigt mönster, en snubbeltråds linje, ett kommandoblocks ström. Anropa den efter `live_block_set`. Ett block som inte har något att göra då gör ingenting. `conflict` när en annan plugin skyddar positionen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2364,3 +2364,24 @@ int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, in
 | `stack` | `bytes` | Stacken det placeras från, eller ingenting. |
 
 Returnerar 0 vid framgång.
+
+## live_guarded
+
+Om det som andra pluginer skyddar med `world_guards_set` hindrar den här pluginen från att ändra en position: blocket, det som det innehåller och entiteterna i det, vilket `live_block_set`, `live_container_set`, `live_entity_remove` och liknande nekas där. En plugin som flyttar något med två anrop frågar först, annars ger den ifrån sig det som den inte kunde ta. Halvan av en dubbelkista räknas som skyddad när någon av halvorna är det. Pluginens egna skydd räknas inte. Sina egna entiteter, och det som dess egna block innehåller, kan den ändra även där detta ger 2. Chunken behöver inte vara laddad.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 397 | 1.19 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Resultat: `u32`. 0 när inget skydd hindrar pluginen från att ändra något i världen, så att den inte behöver fråga om andra positioner före sitt nästa anrop; 1 när något gör det, men inte här; 2 när något gör det här.

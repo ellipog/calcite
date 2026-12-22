@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 19u
 #define CALCITE_V1_ABI_VERSION 0x10013u
-#define CALCITE_V1_FN_COUNT 397u
+#define CALCITE_V1_FN_COUNT 398u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2162,6 +2162,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_data_fix)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* nbt_ptr, size_t nbt_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_block_placed)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
     int32_t (*pack_registry_send)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
+    int32_t (*live_guarded)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3636,7 +3637,9 @@ CALCITE_V1_IMPORT("live_entity_client") int32_t calcite_v1_live_entity_client(ui
 CALCITE_V1_IMPORT("live_entity_slot") int32_t calcite_v1_live_entity_slot(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* value_ptr, size_t value_len);
 /* Hurts an entity, as `hurtServer` does. (ID 320) */
 CALCITE_V1_IMPORT("live_entity_hurt") int32_t calcite_v1_live_entity_hurt(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, float amount, uint64_t source, uint64_t direct);
-/* Has an entity ride another, as `startRiding` does. (ID 321) */
+/* Has an entity ride another, as `startRiding` does. False where it didn't, as where another
+ * plugin guards either of them. One can get off even there. (ID 321)
+ */
 CALCITE_V1_IMPORT("live_entity_ride") int32_t calcite_v1_live_entity_ride(uint64_t ctx, uint64_t entity, uint64_t vehicle, uint32_t force);
 /* The entities that ride one, in their order. (ID 322) */
 CALCITE_V1_IMPORT("live_entity_riders") int32_t calcite_v1_live_entity_riders(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -3689,7 +3692,9 @@ CALCITE_V1_IMPORT("live_menu_close") int32_t calcite_v1_live_menu_close(uint64_t
 CALCITE_V1_IMPORT("live_container") int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
 /* What's in a container's slots. (ID 341) */
 CALCITE_V1_IMPORT("live_container_read") int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
-/* Sets a slot of a container, and tells what watches it. (ID 342) */
+/* Sets a slot of a container, and tells what watches it. `conflict` where another plugin guards
+ * it, or either half of a double chest. (ID 342)
+ */
 CALCITE_V1_IMPORT("live_container_set") int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
 /* The slots of a container that can be reached from a side. (ID 343) */
 CALCITE_V1_IMPORT("live_container_side") int32_t calcite_v1_live_container_side(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
@@ -3849,7 +3854,8 @@ CALCITE_V1_IMPORT("live_tree") int32_t calcite_v1_live_tree(uint64_t ctx, uint64
 CALCITE_V1_IMPORT("live_entity_through") int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
 /* Dispenses one of a stack as a dispenser there would, by the item's
  * `minecraft:dispense_behavior`, without a dispenser: with its sound and smoke. `not_found` where
- * the chunks around aren't loaded. A plugin's own items aren't asked about. (ID 380)
+ * the chunks around aren't loaded, and `conflict` where another plugin guards the place in front.
+ * A plugin's own items aren't asked about. (ID 380)
  */
 CALCITE_V1_IMPORT("live_dispense") int32_t calcite_v1_live_dispense(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
 /* Has blocks act on a plugin's own entity, `applyEffectsFromBlocks`, from where it was at the
@@ -3940,7 +3946,7 @@ CALCITE_V1_IMPORT("live_data_fix") int32_t calcite_v1_live_data_fix(uint64_t ctx
 /* Does what the block at a position does once it's been placed, `Block.setPlacedBy` with nobody
  * who placed it: a bed's and a door's other half, the wither of a finished pattern, a tripwire's
  * line, a command block's power. Call it after `live_block_set`. A block with nothing to do then
- * does nothing. (ID 395)
+ * does nothing. `conflict` where another plugin guards the position. (ID 395)
  */
 CALCITE_V1_IMPORT("live_block_placed") int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
 /* Sends a client in configuration a data pack registry of its mod's, which the client expects of
@@ -3955,6 +3961,15 @@ CALCITE_V1_IMPORT("live_block_placed") int32_t calcite_v1_live_block_placed(uint
  * configuration, and `denied` for a registry the server sends itself. (ID 396)
  */
 CALCITE_V1_IMPORT("pack_registry_send") int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
+/* Whether what other plugins guard with `world_guards_set` keeps this plugin from changing a
+ * position: the block, what it holds and the entities in it, which `live_block_set`,
+ * `live_container_set`, `live_entity_remove` and the like are refused there. A plugin that moves
+ * something in two calls asks first, or what it couldn't take it gives all the same. Half of a
+ * double chest counts as guarded where either half is. The plugin's own guards don't count. Its
+ * own entities, and what its own blocks hold, it can change even where this gives 2. The chunk
+ * needn't be loaded. (ID 397)
+ */
+CALCITE_V1_IMPORT("live_guarded") int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

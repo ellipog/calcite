@@ -360,8 +360,11 @@ Et handle er gyldig så lenge entiteten er i verdenen sin. En som går til en an
 | `live_player_cooldown`, `live_player_using` | Nedkjølingen for et item, og det å holde inne bruk. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Gir et kriterium i en advancement, legger til i en statistikk, leser en. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Om beskyttelsen rundt spawn, verdensgrensen og andre plugins' vern lar spilleren, eller noen som ikke er pålogget, endre en blokk, og om spillmodusen gjør det. |
+| `live_guarded` | Om andre plugins' vern lar pluginen selv endre det som er på en posisjon. |
 
 En spiller har to handles: sitt eget, som `live_player` tar, og det til entiteten, `LivePlayer.entity`, som entitetsfunksjonene tar. Før pluginen endrer en blokk for en spiller der vanilla ikke allerede ville ha sjekket, kaller du `live_may_build` og `live_may_use`. Serveren sjekker ingen av dem for `live_block_set`. Det en annen plugin verner mot plugins med `world_guards_set`, forblir likevel som det er: å endre en blokk, en entitet eller en beholder der gir `conflict`, eller false fra `live_block_set` og `live_block_break`. Pluginens egne entiteter og blokkentiteter der kan fortsatt endres, men ikke legges til.
+
+En plugin som flytter noe, tar det i ett kall og gir det i et annet, og det kan være at bare det første blir nektet: En maskin ved kanten av et vernet område ville kopiert en kiste der med alt den inneholder, eller et item som ligger der, hver tick. Spør derfor `live_guarded` om hver posisjon før noe tas eller gis, og behandle det som er vernet, som om det ikke er der. Den gir 2 der pluginen ikke kan endre noe, 1 der bare andre posisjoner er vernet, og 0 når ingenting i verdenen er det, og da holder det å spørre én gang.
 
 Klikk-kallene kommer før serveren har gjort noe med klikket. Svaret 1 betyr at det er ferdig: ingen blokk brukes, intet item plasseres, og live-instansene til andre plugins blir ikke spurt. Svar det bare for klikk som er dine.
 

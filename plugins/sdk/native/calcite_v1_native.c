@@ -3216,4 +3216,12 @@ int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const u
     return t->pack_registry_send(t->host, ctx, connection, registry_ptr, registry_len, folder_ptr, folder_len);
 }
 
+int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 397u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_guarded) + sizeof(t->live_guarded) || t->live_guarded == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_guarded(t->host, ctx, world, x, y, z, out);
+}
+
 #endif

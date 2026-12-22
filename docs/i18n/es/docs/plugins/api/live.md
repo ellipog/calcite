@@ -930,7 +930,7 @@ Devuelve 1 si se cumple la condición y 0 si no.
 
 ## live_entity_ride
 
-Hace que una entidad monte otra, como `startRiding`.
+Hace que una entidad monte otra, como `startRiding`. False si no lo hizo, también cuando otro plugin protege a alguna de las dos. Bajarse se puede incluso allí.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Resultado: `bytes`. Por cada ranura con una pila, su número y la longitud de la
 
 ## live_container_set
 
-Cambia una ranura de un contenedor y avisa a lo que lo observa.
+Cambia una ranura de un contenedor y avisa a lo que lo observa. `conflict` si otro plugin lo protege, o protege cualquiera de las mitades de un cofre doble.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2115,7 +2115,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## live_dispense
 
-Dispensa una unidad de una pila como lo haría allí un dispensador, según el `minecraft:dispense_behavior` del objeto, sin dispensador: con su sonido y su humo. `not_found` si los chunks de alrededor no están cargados. No se pregunta por los objetos del propio plugin.
+Dispensa una unidad de una pila como lo haría allí un dispensador, según el `minecraft:dispense_behavior` del objeto, sin dispensador: con su sonido y su humo. `not_found` si los chunks de alrededor no están cargados, y `conflict` si otro plugin protege el lugar de delante. No se pregunta por los objetos del propio plugin.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2345,7 +2345,7 @@ Resultado: `bytes`. El valor como lo tiene esta versión, NBT sin nombre.
 
 ## live_block_placed
 
-Hace lo que hace el bloque de una posición una vez colocado, `Block.setPlacedBy` sin nadie que lo colocara: la otra mitad de una cama o una puerta, el wither de un patrón completo, la línea de una cuerda trampa, la energía de un bloque de comandos. Llámala después de `live_block_set`. Un bloque que no tiene nada que hacer entonces no hace nada.
+Hace lo que hace el bloque de una posición una vez colocado, `Block.setPlacedBy` sin nadie que lo colocara: la otra mitad de una cama o una puerta, el wither de un patrón completo, la línea de una cuerda trampa, la energía de un bloque de comandos. Llámala después de `live_block_set`. Un bloque que no tiene nada que hacer entonces no hace nada. `conflict` si otro plugin protege la posición.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2364,3 +2364,24 @@ int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, in
 | `stack` | `bytes` | La pila con la que se coloca, o nada. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## live_guarded
+
+Si lo que otros plugins protegen con `world_guards_set` impide que este plugin cambie una posición: el bloque, lo que contiene y las entidades que hay en él, lo que allí se niega a `live_block_set`, `live_container_set`, `live_entity_remove` y similares. Un plugin que mueve algo en dos llamadas pregunta antes; si no, lo que no pudo quitar lo da de todos modos. La mitad de un cofre doble cuenta como protegida si lo está cualquiera de las dos. Las protecciones del propio plugin no cuentan. Sus propias entidades, y lo que contienen sus propios bloques, puede cambiarlos aunque esto dé 2. El chunk no tiene que estar cargado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 397 | 1.19 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `u32`. 0 si ninguna protección impide al plugin cambiar nada en el mundo, así que no hace falta preguntar por otras posiciones antes de su próxima llamada; 1 si alguna lo impide, pero no aquí; 2 si alguna lo impide aquí.
