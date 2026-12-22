@@ -1,6 +1,6 @@
 ---
 title: Inventários
-description: Como ler e alterar os inventários dos jogadores, montar pilhas de itens e abrir contêineres sem um bloco por trás.
+description: Como ler e alterar os inventários dos jogadores, criar itens personalizados e o que eles fazem, e abrir contêineres sem um bloco por trás.
 ---
 
 # Inventários
@@ -48,11 +48,13 @@ O inventário de um jogador tem 41 slots: de 0 a 8 a hotbar, de 9 a 35 o restant
 | `player_inventory(player)` | O inventário do jogador. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | O número de slots, 41. | `stale_handle` para um handle de outra chamada ou de um jogador que saiu. `out_of_region`. |
 | `inventory_get(inventory, slot)` | A pilha em um slot como NBT, ou bytes vazios para um slot vazio. | `bad_argument` para um slot acima de 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Coloca uma pilha em um slot, ou o esvazia com bytes vazios. Exige `world_write`. | `bad_argument` para um slot acima de 40, uma pilha sem um `id` do tipo string, ou componentes que não correspondem aos seus codecs. `bad_layout` se `item` não for NBT. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Coloca uma pilha em um slot, ou o esvazia com bytes vazios. Exige `world_write`. | `bad_argument` para um slot acima de 40, uma pilha sem um `id` do tipo string, ou componentes que não correspondem aos seus codecs. `bad_layout` se `item` não for NBT. `conflict` depois de `player_grant_items` na mesma chamada. `stale_handle`, `out_of_region`. |
 
-## Itens personalizados
+Essas chamadas também funcionam em outros inventários: o que um handler de `"container_open"` recebe, que pode ser alterado, os somente leitura que `"inventory_click"`, `"virtual_menu"` e `"container_close"` dão (`denied` para `inventory_set`), e um [contêiner virtual](#virtual-containers) enquanto roda a chamada que o abriu. Cada um tem o próprio tamanho, então consulte `inventory_size`.
 
-Registre o tipo durante o carregamento com a permissão `registries`. Plugins nativos e Wasm usam o mesmo SDK. O servidor salva `smith:charm`. Sem o modelo do pacote de recursos, o cliente vanilla vê uma esmeralda. Use `creative: false` se apenas o servidor deve distribuir o item.
+## Itens personalizados {#custom-items}
+
+Registre o tipo durante o carregamento, com a capacidade `registries`. Plugins nativos e Wasm usam o mesmo SDK. O servidor salva `smith:charm`. Sem o modelo do pacote de recursos, o cliente vanilla vê uma esmeralda. Use `creative: false` se apenas o servidor deve distribuir o item.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
@@ -97,25 +99,96 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
 }
 ```
 
-`player_item_lore` substitui as linhas que um plugin exibe para um jogador. Use `ViewerLore.put` com um caminho local e `send` para enviar a tabela completa na região do jogador. Reenvie a tabela ao mudar ou envie uma tabela vazia para limpar. O ID registrado é a chave padrão. `viewer_key` define o seletor visível `calcite:lore` em `custom_data` de qualquer pilha. Use-o apenas para exibição. O modo criativo exibe a descrição salva. A tabela é descartada ao desconectar ou recarregar o plugin.
-
 Na mesma chamada de região, passe o conteúdo atual do espaço de `inventory_get` para `spend`. Chame `inventory_set` apenas se receber `some`. `build` valida a pilha inteira sem alterar o inventário. Não grave uma cópia de uma chamada anterior.
 
 `change` consulta a alteração e `component` o valor efetivo. `unset` oculta o padrão, `reset` o restaura e `copy_component` copia um valor resolvido. Use `set` para qualquer componente persistente aceito pelo codec. As regras de `Tool` determinam velocidade e drops separadamente, em ordem. `modifier` substitui um par de atributo e ID. `on_consume` acrescenta um efeito.
 
 `put_data` e `put_tag` salvam `custom_data` com namespace visível ao cliente. Não confie nesses dados para verificar cargas ou propriedade. Componentes privados ficam no servidor e podem ser lidos por outros plugins.
 
-## Itens e contêineres {#items-and-containers}
+### Lore por jogador {#lore-per-viewer}
+
+`player_item_lore(player, rows)` mostra a um jogador uma lore diferente nos itens, sem alterar os itens. No SDK, preencha um `ViewerLore` com `put(ctx, key, lines)` e use `send` na região do jogador. Cada envio substitui tudo o que o plugin mostrava antes a esse jogador, e um envio vazio remove tudo. A lore vale até o jogador desconectar ou o plugin recarregar.
+
+`key` é o caminho de um dos itens personalizados do plugin, como `charm`. Para dar uma linha a qualquer outra pilha, ponha uma chave nela com `viewer_key`. Os outros clientes conseguem ver essa chave, então use-a só para exibição. Uma chave sem linhas oculta a lore do item. Jogadores no modo criativo veem a lore salva.
+
+A chamada falha com `denied` para uma chave em outro namespace, e com `bad_argument` acima de 32 chaves, 16 linhas por chave, 256 bytes por linha ou 8192 bytes no total.
+
+### Habilidades de itens {#item-abilities}
+
+`calcite.item_abilities` transforma um clique com um item em uma única ação. Inscreva-se com `@on` nos eventos que iniciam a habilidade: `"player_use_item"` (um clique com o botão direito), `"player_interact_block"`, `"player_interact_entity"` ou `"player_swing"`. `ability_input(ctx, e)` lê o evento, e retorna `none` para uma mão vazia ou um clique que outro handler já tratou. `claim(ctx, rule)` verifica o item, a mão e se o jogador está agachado, confere o slot de novo e marca o clique como tratado, então chame-o antes de fazer qualquer coisa.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
+import calcite.kit.{Event}
+
+@plugin(id: "mender", name: "Mender", version: "0.1.0")
+pub struct Mender {
+    mend: Mend
+}
+
+// Sneak and right-click with an amethyst shard to heal two hearts, every five seconds.
+@on("player_use_item")
+pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 100 }
+    var click = (try ability_input(ctx, e)) else return
+    if try click.claim(ctx, rule) {
+        try ctx.player_heal(click.player, 4.0f32)
+    }
+}
+```
+
+- `cooldown_ticks` (0 a 72000) mostra a recarga do vanilla no item, e só funciona com `"player_use_item"`. O balanço do braço não pode ser cancelado, então marcá-lo como tratado não impede o ataque.
+- Um clique em um bloco também pode enviar um uso. `AbilityGate`, mantido por jogador, deixa uma habilidade rodar no máximo uma vez por tick.
+- Compare pelo ID do item ou por um componente privado, nunca pelo nome ou pela lore, que um jogador consegue copiar.
+
+Outros módulos ajudam com o resto:
+
+| Módulo | Para |
+| --- | --- |
+| `calcite.item_cooldowns` | Recargas e cargas que o plugin guarda, compartilhadas entre itens ou gatilhos por `group`. `Cooldowns.claim(tick, rule)` gasta uma carga e diz se havia uma, e `read` diz quantas restam. Uma tabela por jogador, com 64 grupos em cada. Ela não é salva e não aparece no cliente. |
+| `calcite.item_triggers` | `first_trigger(ctx, e, rules)` dá o índice da primeira regra que corresponde a um evento, por item, mão, bloco, mundo, permissão e assim por diante. Não executa nada. |
+| `calcite.item_instances` | Itens únicos. Cada um recebe um número de série e uma revisão em componentes privados e um registro salvo, e uma cópia de uma revisão antiga é recusada. Chame-o só da instância global. O cabeçalho do módulo explica como entregar um item com segurança. |
+| `calcite.item_models` | Para uma ferramenta de build: gera as definições de itens, os modelos, as texturas e os arquivos de equipamento de um pacote de recursos (`ModelPack`), que vão na pasta do plugin antes de ele ser empacotado. |
+
+### Conjuntos de equipamento e atributos {#equipment-sets-and-stats}
+
+`calcite.equipment` lê o que um jogador veste em um handler de `"player_equipment_changed"`. `set_count(e, pieces)` conta quantas peças de um conjunto ele está usando, e `Bonuses` reúne até oito efeitos e os envia com [`player_equipment_effects`](players.md#gear-bonuses). `calcite.item_stats` soma um número próprio do plugin, como a chance de crítico, em tudo o que o jogador veste. O plugin decide o que esse número faz.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.equipment.{Bonuses, Piece, Slot, set_count}
+import calcite.kit.{Event}
+
+@plugin(id: "goldset", name: "Gold set", version: "0.1.0")
+pub struct GoldSet {
+    dress: Dress
+}
+
+// Two pieces of gold armor give Haste I, all four give Haste II.
+@on("player_equipment_changed")
+pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
+    if e.get<bool>("unavailable") ?? false { return }
+    let worn = try set_count(e, [
+        Piece { slot: Slot.Head, item: "minecraft:golden_helmet" },
+        Piece { slot: Slot.Chest, item: "minecraft:golden_chestplate" },
+        Piece { slot: Slot.Legs, item: "minecraft:golden_leggings" },
+        Piece { slot: Slot.Feet, item: "minecraft:golden_boots" },
+    ])
+    var gains = Bonuses {}
+    if worn >= 2 { try gains.offer("minecraft:haste", if worn == 4 { 1 } else { 0 }) }
+    try gains.apply(ctx, e)
+}
+```
+
+## Montar pilhas sem o SDK {#building-stacks-without-the-sdk}
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `item_make(item, count, components)` | Monta uma pilha de `count` de `item`, a entrada de registro de um item, com `components`: um compound de patches de componentes de dados, como o `components` de uma pilha os guarda, em que `!` antes de um ID remove esse componente, ou bytes vazios para nenhum. Retorna a pilha como NBT, como `inventory_set` a aceita. A pilha é verificada como o vanilla verifica uma montada a partir do argumento de item de um comando: cada componente com o codec dele, e a quantidade de 1 até o tamanho máximo de pilha do item. | `bad_handle` para uma entrada que não é um item. `bad_argument` para ar, uma quantidade fora de 1 até o tamanho da pilha, um tipo de componente que não existe, um valor que o codec dele não aceita, um componente de plugin que é enviado mas nunca salvo, um `custom_data` que define `"calcite:item"`, uma pilha com mais de 2 MiB de NBT, ou `components` que não é um compound. `bad_layout` se `components` não for NBT. `wrong_phase` antes de o mundo ter os registros dele, como em `on_load`. |
 | `item_component(stack, component)` | Um componente de dados de uma pilha como NBT, dada a entrada de registro do tipo de componente: o valor da própria pilha, ou senão o padrão do item dela. Bytes vazios quando nenhum dos dois o tem, ou para uma pilha vazia. | `bad_handle` para uma entrada que não é um tipo de componente. `bad_argument` para uma pilha que não é lida como uma. `bad_layout` se `stack` não for NBT. `wrong_phase` antes de o mundo ter os registros dele. |
-| `inventory_open_virtual(player, menu, title)` | Abre uma tela de contêiner sem bloco por trás e retorna o inventário dela. Exige o recurso e a capacidade `virtual`. | `unsupported`, `bad_handle`, `bad_layout`, `bad_argument`, `denied`. |
-
-Abre menus de baú (`minecraft:generic_9x1` a `minecraft:generic_9x6`), `minecraft:anvil` e `minecraft:hopper`. Use o identificador retornado para preencher os espaços durante a chamada de abertura. `inventory_click` fornece um instantâneo somente para leitura. Os cliques não movem itens do menu nem do jogador; fechar restaura o cursor.
-
-Em um menu virtual, `inventory_click` exige que a janela e o estado do menu sejam os atuais. Se um segundo clique chegar com o estado anterior ao primeiro clique, o Calcite reenvia o conteúdo e o item no cursor sem chamar o manipulador outra vez.
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -126,12 +199,78 @@ let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 ```
 
-## Mudar o título sem reabrir o baú
+## Contêineres virtuais {#virtual-containers}
 
-Para mudar de página em um baú virtual rastreado, passe a edição de `inventory_edit_virtual` para `inventory_set_virtual_title` na mesma chamada. Atualize os espaços nessa mesma edição. Se uma gravação falhar, a edição inteira será descartada.
+Um plugin pode abrir uma tela de contêiner sem nenhum bloco por trás, para um menu de botões. Os itens nela são só mostrados: um clique nunca move nada no menu nem no inventário do jogador, e fechar a tela restaura o cursor. Essas chamadas exigem `virtual` e um jogador na região que faz a chamada.
 
-## Entregar um kit completo
+| Chamada | Faz | Falha com |
+| --- | --- | --- |
+| `inventory_open_virtual(player, menu, title)` | Abre a tela depois que a chamada dá certo e retorna o inventário dela, para preencher com `inventory_set` na mesma chamada. `menu` vai de `minecraft:generic_9x1` a `minecraft:generic_9x6` (9 a 54 slots), ou é `minecraft:anvil` (3) ou `minecraft:hopper` (5). `title` é um componente de texto. | `unsupported` para outro menu. `bad_handle` para algo que não é um menu. `denied` em um handler de `"container_open"` ou `"container_close"`. `bad_layout` ou `bad_argument` para o título. |
+| `inventory_track_virtual(inventory, key)` | Na mesma chamada, pede eventos `"virtual_menu"` sobre essa tela e retorna o número de visualização dela. `key` é um número que o plugin escolhe para distinguir os menus dele. | `bad_argument` para uma chave negativa. `conflict` quando ela já é rastreada. `denied` para a tela de outro plugin. |
+| `inventory_edit_virtual(player, view)` | Uma cópia dos slots da tela aberta para alterar com `inventory_set`. Todos mudam juntos depois que a chamada dá certo. | `stale_handle` quando essa tela não está mais aberta. `denied` para a de outro plugin. `conflict` quando há uma edição ou um fechamento esperando. |
+| `inventory_set_virtual_title(inventory, title)` | Muda o título com uma dessas edições, sem fechar a tela. | `unsupported` para uma bigorna ou um funil. `denied` para um inventário que não é uma edição. |
+| `inventory_close_virtual(player, view)` | Fecha a tela, se ela ainda for a que está aberta. | Como `inventory_edit_virtual`. |
 
-Em um comando de entrega de kits na região do jogador, consulte `player_grant_sequence` e passe o número seguinte para `player_grant_items`. Se o kit inteiro não couber, nenhum item será entregue. Confira a sequência em um comando posterior antes de marcar o kit como recebido.
+Se uma escrita em uma edição falhar, a edição inteira é descartada. Em um menu com páginas, mude os slots e o título na mesma edição.
+
+`"virtual_menu"` diz quando a tela abriu, quando o jogador clicou e quando ela fechou. `/menu` abre uma linha com uma esmeralda no meio, e clicar nela fecha o menu:
+
+```calx
+import calcite.{AbiError, REGISTRY_MENU, RegionCtx, VIRTUAL_MENU_PHASE_CLICK}
+import calcite.attrs.{Owner, command, on, permission, plugin, session}
+import calcite.items.{new_item}
+import calcite.kit.{Event, Source, Text, tell}
+
+@plugin(id: "menus", name: "Menus", version: "0.1.0")
+pub struct Menus {
+    use_menu: UseMenu
+    open_menu: OpenMenu
+    menu: Menu
+    clicked: Clicked
+}
+
+const MAIN: i64 = 1
+
+@permission("menus.use")
+pub struct UseMenu {}
+
+// The menu the player has open, for the clicks in it.
+@session(per: Owner.Player)
+pub struct OpenMenu {
+    pub number: i64 = 0
+}
+
+@command("menu", requires: "menus.use")
+pub fn menu(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let row = try ctx.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x1"))
+    let screen = try ctx.inventory_open_virtual(player, row, try Text.plain("Menu").component(ctx))
+    var button = try new_item("minecraft:emerald")
+    try button.named("Say hello")
+    try ctx.inventory_set(screen, 4, try button.build(ctx))
+    try (OpenMenu { number: try ctx.inventory_track_virtual(screen, MAIN) }).put(ctx, player)
+}
+
+@on("virtual_menu")
+pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    if e.get<i64>("key") != some(MAIN) or e.get<u32>("phase") != some(VIRTUAL_MENU_PHASE_CLICK) { return }
+    if e.get<i32>("slot") == some(4) {
+        try tell(ctx, player, Text.plain("Hello!"))
+        try ctx.inventory_close_virtual(player, (try OpenMenu.of(ctx, player)).number)
+    }
+}
+```
+
+O plugin solicita `commands`, `events`, `persistence`, `virtual` e `world_write`. [Eventos](events.md#blocks-items-and-inventories) explica melhor as fases, e como `"inventory_click"` pode barrar um clique antes. Um segundo clique enviado antes de o cliente ver o resultado do primeiro não é repassado: em vez disso, o servidor reenvia a tela.
+
+## Entregar um kit inteiro {#giving-a-whole-kit}
+
+`player_grant_items(player, sequence, items)` entrega várias pilhas a um jogador, ou nenhuma se não couberem todas. Só funciona em um comando que o jogador executa na própria região (`denied` em qualquer outro lugar) e exige `world_write`.
+
+- `items` é uma lista NBT de 1 a 36 pilhas, com no máximo 262.144 bytes. Elas vão para a hotbar e os 27 slots acima dela, e nada cai no chão. Quando não cabem, a chamada falha com `denied`, no criativo também.
+- `sequence` é um a mais que o número que `player_grant_sequence(player)` dá, que começa em 0. Outro número falha com `conflict`, então um comando repetido não consegue entregar um kit duas vezes. O mesmo acontece com uma entrega em uma chamada que já alterou o inventário.
+- Os itens chegam depois que o comando dá certo, e só se o inventário, o lugar e o slot selecionado do jogador estiverem como estavam. Então confira em um comando posterior se o número subiu antes de registrar que o kit foi recebido.
+- Os números são do próprio plugin para cada jogador, e recomeçam quando o jogador reconecta ou o servidor reinicia.
 
 Referência (em inglês): [inventory](../../../../../docs/plugins/api/inventory.md).

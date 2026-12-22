@@ -110,7 +110,7 @@ int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uin
 
 ## block_entity_nbt_merge
 
-`/data merge block` と同様にブロックエンティティに NBT をマージし、クライアントに同期します。
+`/data merge block` と同様にブロックエンティティに NBT をマージし、クライアントに同期します。`console` がない場合、コマンドブロック、書見台、看板、吊り看板、スポナー、トライアルスポナーには `denied` を返します。これらのデータは、バニラではオペレーターしか設定できません。1 MiB を超えると `budget_exceeded` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

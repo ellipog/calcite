@@ -72,7 +72,8 @@ export function listAt(path: string): { current?: StoreList; inside: boolean } {
 	const under = (base: string) => path === base || path.startsWith(`${base}/`);
 	if (under(CREATORS)) return { current: 'creators', inside: path !== CREATORS };
 	if (under(tabPath('ports'))) return { current: 'ports', inside: path !== tabPath('ports') };
-	if (path === tabPath('plugins') || under(`${tabPath('plugins')}/plugins`)) return { current: 'plugins', inside: path !== tabPath('plugins') };
+	if (under(STUDIO) || under(ADMIN)) return { inside: false };
+	if (under(tabPath('plugins'))) return { current: 'plugins', inside: path !== tabPath('plugins') };
 	return { inside: false };
 }
 

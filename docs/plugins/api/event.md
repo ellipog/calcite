@@ -11,7 +11,7 @@ Subscribing to events, changing and cancelling the current one, and plugin-defin
 
 ## event_subscribe
 
-Subscribes the plugin to an event. The host dispatches only events some plugin subscribed to, so an unused event costs nothing.
+Subscribes the plugin to an event. The host dispatches only events some plugin subscribed to, so an unused event costs nothing. Some events need a capability besides `events`, and return `missing_capability` without it: `action_audit` for `block_break_check`, `block_break_committed`, `item_pickup_committed` and `world_restore_result`, `protect_mining` for `player_break_check` below `observe`, `mine_as_player` for `player_mined` and `player_break_result`, and `virtual` for `virtual_menu`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ Result: [`handle:subscription`](README.md#handles). The subscription.
 
 ## event_cancel
 
-Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled, such as a `block_break` that can't be. What a handler does is committed when it returns, whether or not the event ends up cancelled. A veto in `player_break_check` cannot be revoked.
+Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled, such as a `block_break` that can't be. What a handler does is committed when it returns, whether or not the event ends up cancelled. A veto in `player_break_check` or `block_break_check` cannot be revoked, and trying returns `denied`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -100,7 +100,7 @@ Result: `u32`. The event's ID, at or above `plugin_event_base`.
 
 ## event_fire
 
-Fires a plugin event the plugin defined, running its subscribers in this scope before it returns, in the order and with the cancelling built-in events have. Each handler runs as a service call does: capped at the firer's time left, at most 4 calls deep counting service calls and fires, and kept only if the firer's call succeeds. A handler refused for time, or whose plugin is in the chain already, is skipped. Returns `denied` for another plugin's event and in a `mob_ai` call, `on_unload` or a permission provider's call, `not_found` for an unknown one, `bad_argument` for a payload without exactly the schema's fields, by name, each once and in its shortest form, or with a raw zero byte in a string, whether or not anyone subscribes, and `wrong_phase` in `on_load`. The fields' types aren't checked.
+Fires a plugin event the plugin defined, running its subscribers in this scope before it returns, in the order and with the cancelling built-in events have. Each handler runs as a service call does: capped at the firer's time left, at most 4 calls deep counting service calls and fires, and kept only if the firer's call succeeds. A handler refused for time, or whose plugin is in the chain already, is skipped. Returns `denied` for another plugin's event and in a `mob_ai` call, `on_unload` or a permission provider's call, `not_found` for an unknown one, `bad_argument` for a payload without exactly the schema's fields, by name, each once and in its shortest form, with a raw zero byte in a string, over 1 MiB, or with a value whose NBT type isn't its field's, whether or not anyone subscribes, and `wrong_phase` in `on_load`. A field of a type the schema names itself isn't checked further.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

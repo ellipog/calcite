@@ -30,8 +30,11 @@ El aspecto de Calcite empieza con la tarjeta cuando el servidor está listo, en 
 - **TPS** son los ticks por segundo de los últimos 100 ticks, y **MSPT** la media de milisegundos que tardaron. TPS pasa a ámbar por debajo de 19.5 y a rojo por debajo de 15; MSPT pasa a ámbar por encima de 40 y a rojo por encima de 50.
 - **CPU** es la fracción de todos los procesadores usada por el proceso durante el último segundo, y **RAM** la memoria que ocupa sobre el máximo disponible: la memoria de la máquina o el límite del contenedor.
 - **Players**, los **chunks** dentro de su distancia de visión y el tiempo que lleva en línea (**up**).
+- Con plugins activos, cuántos hay y los milisegundos que toman por tick, en ámbar a partir de 20 y en rojo a partir de 40. Mientras corre `pregen`, cuánto lleva hecho y sus chunks por segundo.
 
-Los comandos se escriben junto a la barra, después de `›`, con las teclas habituales de una shell: flechas, Inicio y Fin, Ctrl+Izquierda y Ctrl+Derecha por palabras, arriba y abajo para los comandos escritos antes. Ctrl+C detiene el servidor, y un segundo Ctrl+C lo termina de inmediato.
+CPU pasa a ámbar a partir del 80% y a rojo a partir del 95%, y RAM a partir del 80% y del 90% de lo que puede usar. En una terminal demasiado estrecha para una línea, la barra ocupa dos.
+
+Los comandos se escriben junto a la barra, después de `›`, con las teclas habituales de una shell: flechas, Inicio y Fin, Ctrl+Izquierda y Ctrl+Derecha por palabras, arriba y abajo para los comandos escritos antes, y Ctrl+A, E, U, K y W como en una shell. Ctrl+C detiene el servidor, y un segundo Ctrl+C lo termina de inmediato.
 
 La barra se dibuja solo en una terminal que informa su tamaño y acepta entrada en modo raw, nunca en un archivo, una tubería o un panel de alojamiento, que reciben el registro plano.
 
@@ -41,19 +44,28 @@ La consola acepta lo mismo que una consola vanilla, entre ticks, así que el `st
 
 Dónde difiere Calcite:
 
-- **`locate`** encuentra la estructura, el bioma o el punto de interés más cercano en cualquier lugar, y en la dimensión que lo tiene, mientras que vanilla se detiene en el primero que encuentra ([locate structure](../../rig/differences/locate-nearest.md), [locate biome](../../rig/differences/locate-biome-nearest.md), [locate poi](../../rig/differences/locate-poi-anywhere.md)). Una búsqueda larga responde cuando termina sin frenar el tick.
-- **`jfr`** falla como en una JVM sin Flight Recorder, porque Calcite no es una JVM ([jfr](../../rig/differences/no-flight-recorder.md)). `perf` y `debug` registran lo que Calcite soporta.
-- **`test`** ejecuta pruebas de funciones. Las pruebas basadas en bloques fallan como pruebas que Calcite todavía no ejecuta (CAL-376).
+- **`locate`** encuentra la estructura, el bioma o el punto de interés más cercano en cualquier lugar, y en la dimensión que lo tiene, mientras que vanilla se detiene en el primero que encuentra ([locate structure](../../../../../rig/differences/locate-nearest.md), [locate biome](../../../../../rig/differences/locate-biome-nearest.md), [locate poi](../../../../../rig/differences/locate-poi-anywhere.md)). Una búsqueda larga responde cuando termina sin frenar el tick.
+- **`jfr`** falla como en una JVM sin Flight Recorder, porque Calcite no es una JVM ([jfr](../../../../../rig/differences/no-flight-recorder.md)). `perf` y `debug` registran lo que Calcite soporta.
+- **`test`** ejecuta pruebas de funciones y pruebas basadas en bloques, los dos tipos de vanilla. Una prueba de cualquier otro tipo falla como una que Calcite todavía no ejecuta.
+- **`version`** termina con una línea sobre la compilación de Calcite: su versión publicada o que es una compilación de desarrollo, su commit y su plataforma.
 
-Los comandos propios de Calcite vienen además de los de vanilla:
+Los comandos propios de Calcite vienen además de los de vanilla. `gmc` y similares, `flyspeed`, `dimension`, `language`, `tps`, `mspt` y `health` requieren nivel de permisos 2, `profile` nivel 3, y `pregen`, `restart`, `update`, `upgrade`, `quarantine` y `plugin` nivel 4:
 
 | Comando | Qué hace |
 | --- | --- |
 | `gmc`, `gms`, `gma`, `gmsp` `[<player>]` | Abreviaturas de `gamemode creative`, `survival`, `adventure` y `spectator` |
+| `tps` | TPS en tiempo real (5 s, 10 s, 1 min, 5 min y 15 min), MSPT en 10 s, CPU y RAM |
+| `mspt` | Percentiles de la duración de los ticks (media, p50, p95, p99 y máximo) en 10 s, 1 min y 5 min, y las fases del tick que más tiempo toman |
+| `health` | Estado del servidor: TPS, MSPT, CPU, RAM, recuentos por dimensión, colas de trabajo y picos de lag |
+| `profile ...` | Profiler integrado: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Perfilado](profiling.md)) |
 | `pregen ...` | Genera un área por adelantado ([Pregenerar chunks](../pregen.md)) |
-| `calcite flyspeed [<speed>]` | Velocidad de vuelo de un jugador como múltiplo de la de vanilla, hasta 1000, para pruebas. Mientras vuela, el límite de distancia antes de considerar un movimiento demasiado rápido aumenta proporcionalmente, para no devolverlo atrás |
-| `calcite dimension <dimension> [<player>]` | Lleva a un jugador a otra dimensión, para pruebas |
-| `calcite language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Muestra o cambia el idioma de los comandos y avisos de Calcite (desde la consola también cambia la interfaz de consola y los registros de Calcite) |
+| `restart`, `restart transfer`, `restart into <path>` | Reinicia el servidor y mantiene conectados a los jugadores cuando puede. `restart into` solo puede usarlo la consola, y RCON con `restart-into-from-rcon=true` ([Reinicios en caliente](../hosting.md#hot-restarts)) |
+| `update [check\|rollback\|<tag>] [--plugins] [--force]` | Instala la compilación más reciente para la misma versión de Minecraft, dice si hay una o vuelve a la compilación anterior ([Actualizaciones y cambios de versión](configuration.md#updates-and-upgrades)) |
+| `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Pasa a una versión más reciente de Minecraft, o lista las que hay ([Actualizaciones y cambios de versión](configuration.md#updates-and-upgrades)) |
+| `quarantine list`, `quarantine release <id>` | Lista lo que hizo fallar el servidor y se mantiene fuera del mundo, o devuelve un elemento ([Cuarentena](../hosting.md#the-crash-report-and-the-quarantine)) |
+| `flyspeed [<speed>]` | Velocidad de vuelo de un jugador como múltiplo de la de vanilla, hasta 1000, para pruebas. Mientras vuela, el límite de distancia antes de considerar un movimiento demasiado rápido aumenta proporcionalmente, para no devolverlo atrás |
+| `dimension <dimension> [<player>]` | Lleva a un jugador a otra dimensión, para pruebas |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Muestra o cambia el idioma de los comandos y avisos de Calcite (desde la consola también cambia la interfaz de consola y los registros de Calcite) |
 
 ## Registros {#logs}
 

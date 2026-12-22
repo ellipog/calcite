@@ -241,7 +241,7 @@ Uma gravação guarda o que o relógio decidiu de cada chamada, e uma reproduç�
 
 ## Métodos RPC de gerenciamento {#management-rpc-methods}
 
-Um plugin também pode adicionar métodos à API JSON-RPC do servidor de gerenciamento, que os clientes dele chamam com o segredo de gerenciamento. Cada um se chama `plugin:<id>/<name>`, com o ID do plugin, então não pode tomar o nome de outro plugin nem o do vanilla. Registrar um exige o recurso e a capacidade `management_rpc`. A capacidade nunca é concedida mediante solicitação: quem a concede é o operador, ao confiar no plugin em `trusted-plugins`, ou em `plugins/capabilities.toml`:
+Um plugin também pode adicionar métodos à API JSON-RPC do servidor de gerenciamento, que os clientes dele chamam com o segredo de gerenciamento. Cada um se chama `plugin:<id>/<name>`, com o ID do plugin, então não pode tomar o nome de outro plugin nem o do vanilla. Registrar um exige o recurso e a capacidade `management_rpc`. Com `require-trusted-plugins=true`, a capacidade não é concedida mediante solicitação: quem a concede é o operador, ao confiar no plugin em `trusted-plugins`, ou em `plugins/capabilities.toml`:
 
 ```toml
 [plugins.clock]

@@ -11,7 +11,7 @@ Objekt som bara finns i paket och visas för utvalda spelare.
 
 ## virtual_create
 
-Skapar ett objekt som bara finns i paket, och som inte visas för någon ännu.
+Skapar ett objekt som bara finns i paket, och som inte visas för någon ännu. Returnerar `not_found` för en värld som servern inte har, `wrong_phase` i ett `mob_ai`-anrop, och `denied` utöver pluginens 4096 objekt eller de 128 MiB som alla pluginers objekt delar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ Resultat: [`handle:virtual_object`](README.md#handles). Objektet.
 
 ## virtual_update
 
-Ändrar ett objekt som bara finns i paket, och skickar det igen till de spelare som ser det.
+Ändrar ett objekt som bara finns i paket, och skickar det igen till de spelare som ser det. Fält som utelämnas förblir som de var, utom för en dialog, vars hela spec ersätts.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -49,7 +49,7 @@ Returnerar 0 vid framgång.
 
 ## virtual_show
 
-Visar ett objekt som bara finns i paket för en spelare.
+Visar ett objekt som bara finns i paket för en spelare. Att visa det igen gör ingenting. Returnerar `denied` utöver vad en spelare får se, eller för en dialog som en annan spelare tittar på.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

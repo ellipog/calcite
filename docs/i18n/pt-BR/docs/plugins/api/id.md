@@ -48,7 +48,7 @@ Resultado: `str`. O ID com namespace.
 
 ## id_in_tag
 
-Verifica se uma entrada do registro pertence à tag conforme a definição atual dos pacotes de dados.
+Verifica se uma entrada do registro pertence à tag conforme a definição atual dos pacotes de dados. Ainda não está no host: retorna `unsupported`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

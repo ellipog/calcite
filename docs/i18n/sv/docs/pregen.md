@@ -18,7 +18,7 @@ Förgenereringen i minecraft:overworld är klar: 62 500 chunkar på 31 s, 1 956 
 
 ## Välj vad som ska genereras {#choosing-what-to-generate}
 
-Varje spelare, och konsolen, har ett eget urval. Det börjar som Chunkys standard: en kvadrat 500 block runt 0, 0, region för region. De här kommandona ändrar det, och nästa `pregen start` använder det:
+Varje spelare, och konsolen, har ett eget urval. Det börjar som Chunkys standard: en kvadrat 500 block runt 0, 0, region för region. En spelares urval glöms när spelaren lämnar. De här kommandona ändrar det, och nästa `pregen start` använder det:
 
 | Kommando | Vad det gör |
 | --- | --- |
@@ -28,7 +28,7 @@ Varje spelare, och konsolen, har ett eget urval. Det börjar som Chunkys standar
 | `pregen radius <radius> [<radius_z>]` | Radien, i block. En rektangel eller en ellips kan ha en annan längs `z`. |
 | `pregen shape <shape>` | `square`, `rectangle`, `circle`, `ellipse`, `diamond`, `triangle`, `pentagon`, `hexagon` eller `star`. Den första spetsen på en triangel, femhörning, sexhörning eller stjärna pekar mot norr. |
 | `pregen pattern <pattern>` | I vilken ordning chunkarna genereras: `region`, en regionfils 32 × 32 chunkar åt gången, vilket skriver varje fil i ett svep och är snabbast; `concentric`, kvadratiska ringar ut från mitten; `spiral`, en spiral ut från den; eller `loop`, rad för rad. |
-| `pregen worldborder` | En kvadrat lika stor som världsgränsen, 29 999 984 block runt 0, 0. |
+| `pregen worldborder` | En kvadrat lika stor som den vidaste världsgränsen, 29 999 984 block runt 0, 0, vad världens egen gräns än är satt till. |
 | `pregen selection` | Säger vad urvalet är nu och hur många chunkar det innehåller. |
 
 En chunk är med i området när dess mitt ligger inom formen.
@@ -43,13 +43,13 @@ En chunk är med i området när dess mitt ligger inom formen.
 | `pregen cancel` | Avbryter alla uppgifter. |
 | `pregen progress` | Säger hur det går för varje uppgift. |
 | `pregen quiet <seconds>` | Hur ofta konsolen får veta hur det går för uppgifterna: var 5:e sekund tills det ändras. |
-| `pregen silent` | Stänger av förloppsraderna, eller sätter på dem igen. Start, avslut, paus och avbrott sägs fortfarande. |
+| `pregen silent` | Stänger av förloppsraderna, även dem i chatten hos spelaren som startade en uppgift, eller sätter på dem igen. Start, avslut, paus och avbrott sägs fortfarande. |
 
 Spelaren som startade en uppgift får veta det i chatten varje gång ytterligare en tiondel är klar, och när den är färdig. Operatörer får veta när en uppgift startar, pausas, fortsätter eller avbryts, som vanilla berättar om andra kommandon.
 
 ## Så fungerar det {#how-it-works}
 
-En uppgift håller upp till 1 024 chunkar åt gången. Den läser in var och en med en egen biljett (ticket) och släpper den när chunken är helt genererad och belyst. Chunken sparas sedan och laddas ur, så minnet ligger stilla hur stort området än är. En chunk som redan är sparad som helt genererad läses in i stället för att genereras igen.
+En uppgift håller upp till 1 024 chunkar åt gången, eller, när ingen är inloggad, 64 för varje generatortråd, från 192 till 1 536. Den läser in var och en med en egen biljett (ticket) och släpper den när chunken är helt genererad och belyst. Chunken sparas sedan och laddas ur, så minnet ligger stilla hur stort området än är. En chunk som redan är sparad som helt genererad läses in i stället för att genereras igen.
 
 Uppgifter överlever omstarter och krascher. Hur långt var och en har kommit sparas i världens `data/calcite/pregen.dat`: när den startar, pausas, fortsätter, avbryts eller blir klar, var 30:e sekund medan den körs, och varje gång världen sparas. När servern startar fortsätter varje uppgift där den var, pausad om den var pausad. De chunkar den arbetade med när den stoppades genereras igen eller läses in.
 

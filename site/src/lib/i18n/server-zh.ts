@@ -14,7 +14,7 @@ export const SERVER_ZH: ServerDict = {
 	pages: {
 		benchmarks: {
 			title: '基准测试',
-			description: '与 Pumpkin、Vanilla、Paper 和 C2ME 的世界生成、光照和真实客户端飞行基准测试对比。',
+			description: '与 Pumpkin、原版、Paper 和 C2ME 对比世界生成，与原版对比光照，以及真实客户端的进服与飞行。',
 		},
 		plugins: {
 			title: '插件',
@@ -69,6 +69,7 @@ export const SERVER_ZH: ServerDict = {
 		kindLabels: {
 			bug: '已修复的原版缺陷',
 			exploit: '已封堵的漏洞',
+			feature: 'Calcite 比原版多做的事',
 			identity: 'Calcite 自身标识',
 			performance: '玩家无感知的优化',
 			platform: '原版依赖操作系统的行为',
@@ -92,7 +93,7 @@ export const SERVER_ZH: ServerDict = {
 		warning: '目前仅提供每夜构建版。打开世界前请先备份。',
 		worlds: { title: '迁移原版世界', text: '请使用世界文件夹的副本。数据包、白名单和 server.properties 无需转换。' },
 		cores: { title: '多线程处理', text: '世界生成、光照计算和存档由多个线程处理。游戏模拟仍在单个线程上运行。' },
-		plugins: { title: '插件支持', text: 'Calcite 加载 Calx 原生插件，不支持 Bukkit 插件。可在 SDK 预览中试用玩家命令和权限检查。' },
+		plugins: { title: '插件支持', text: 'Calcite 加载 Calx 原生插件和 WebAssembly 插件，不支持 Bukkit 插件。可试用带权限检查的玩家命令。' },
 		uptime: {
 			lead: '在 Linux 和 macOS 上，重启或崩溃时玩家仍保持连接。在 Windows 上，重启后玩家会自动重连，但崩溃会导致服务器停止运行。',
 			title: '热重启与崩溃恢复',
@@ -170,7 +171,7 @@ export const SERVER_ZH: ServerDict = {
 			fig25Title: '25× 速度（每秒 {blocks} 格）',
 			fig100Title: '100× 速度（每秒 {blocks} 格）',
 			figNote: '视野完整率（%） · 越高越好',
-			prose: '以原版 25 倍飞行速度前进时，客户端全程几乎拥有完整视野，缺失区块仅出现在最外圈：最近缺失区块的中位距离为 {nearest} 个区块。在 100 倍速下，每秒飞过 {chunksPerSec} 个区块，前方所需新区块超过 {threads} 线程的生成极限，几秒后便会甩开生成速度，但服务端仍持续以每秒 {sent} 个区块的速率发送。',
+			prose: '以原版 25 倍飞行速度前进时，客户端全程几乎拥有完整视野，缺失区块仅出现在最外圈：最近缺失区块的中位距离为 {nearest} 个区块。在 100 倍速下，每秒飞过 {chunksPerSec} 个区块，前方每秒所需的新区块超过服务端在这台 {threads} 线程机器上生成和发送的极限，几秒后玩家便会甩开服务端，但服务端仍持续以每秒 {sent} 个区块的速率发送。',
 			wholeTable: '完整数据表',
 			rows: [
 				'进服加载 95% 区块',
@@ -247,7 +248,7 @@ export const SERVER_ZH: ServerDict = {
 		},
 		run: {
 			title: '自行运行测试',
-			lead: '在仓库根目录直接用 Calx 运行。每项测试都会先编译发布版服务端。真实客户端基准需要安装了 Minecraft: Java 版的桌面环境。',
+			lead: '在仓库根目录直接用 Calx 运行。真实客户端和世界生成基准会先编译发布版服务端。真实客户端基准需要安装了 Minecraft: Java 版的桌面环境。',
 			comments: [
 				'# 真实客户端进服与飞行',
 				'# Calcite 与 Pumpkin 原版世界生成（3 轮轮换）',
@@ -259,33 +260,33 @@ export const SERVER_ZH: ServerDict = {
 	},
 	plugins: {
 		title: '插件',
-		lead: 'Calcite 从 .calcite 包中加载 Calx 原生插件。沙盒中的 WebAssembly 插件也将使用同一套 API。',
-		notBuiltTitle: 'SDK 预览',
-		notBuiltBody: 'API 仍可能变更。下方五个设计示例使用的语法早于 SDK 测试。',
+		lead: 'Calcite 加载 Calx 原生插件和沙盒化的 WebAssembly 插件，两者使用同一套 API。',
+		notBuiltTitle: 'API 1.0 尚未定稿',
+		notBuiltBody: '正式发布前仍可能有新增内容。每个指南页面都会说明其中哪些调用、事件和提供者目前还不能用。',
 		nativeTitle: '原生 Calx 插件',
 		nativePoints: [
-			'每个插件针对宿主 API 编译为共享库，服务端启动时并行加载。',
+			'每个插件针对宿主 API 编译为共享库。服务端启动时并行准备这些插件，然后按顺序加载。',
 			'编译器会静态检查代码运行上下文，防止处理函数越界访问其他区域的世界数据。',
-			'编译器会在循环中插入轻量预算检查，无需沙盒即可中止死循环插件；单插件 panic 只会停止该插件本身。',
-			'支持在两个 tick 之间热替换新构建，并通过钩子迁移旧版本的状态。',
+			'编译器会在循环中插入轻量预算检查，无需沙盒即可中止陷入死循环的调用；panic 只会结束该插件的这次调用。',
+			'支持在两个 tick 之间热替换新构建。已保存的记录会保留，旧版本存储的记录由钩子转换。',
 		],
 		wasmTitle: 'WASM 插件',
 		wasmPoints: [
-			'在 Wasmtime 中以导入函数形式暴露同一套 API，每个插件按需逐项授予权限能力。',
+			'在 Wasmtime 中以导入函数形式暴露同一套 API。插件会获得它申请的权限能力，除非服主拒绝。开启 require-trusted-plugins 后，其中大部分需要服主授予。',
 			'运行时强制执行预算限制，避免来源不明的插件拖慢服务端 tick。',
-			'支持任何可编译为 WASM 的语言，将从 API 自动生成 SDK（首批支持 Rust）。',
+			'SDK 仅适用于 Calx。用其他语言构建的模块必须自行导入 calcite_v1 函数。',
 			'严格遵守 API 边界的 Calx 插件，同一份源码可按需编译为原生或 WASM。',
 		],
 		coversTitle: 'API 覆盖范围',
-		coversLead: '这套 API 遵循一条原则：插件常见需求都只需几行代码，且在原生与 WASM 两种插件中表现完全一致。',
+		coversLead: 'API 的每个部分都有对应的指南页面。原生插件与 WASM 插件调用相同的函数。',
 		whereTitle: '代码运行位置',
 		whereLead: 'API 将区域内的工作与全服任务分开。世界模拟目前仍在单个线程上运行。',
 		samplesTitle: '五个示例插件',
-		samplesLead: '这五个示例早在 Calx 与 API 成型前就已写就，用来验证两者真正需要哪些能力。阶段 7 会把它们移植到正式语法并用于测试宿主，阶段 9 将它们整理为教程。',
+		samplesLead: '这五个示例最初起草时 Calx 与 API 都还不存在，用来弄清两者需要哪些能力。现在它们都能用 SDK 构建，既可编译为原生库，也可编译为 WebAssembly，Calcite 会在测试服务器上测试这两种构建。',
 		samplesTabLabel: '示例插件',
 		stressesLabel: '重点验证：',
 		settledTitle: '示例敲定的设计结论',
-		settledLead: '编写这些示例确定了 API 的关键约束，其中形成正式决策的条目均记录在决策日志中。',
+		settledLead: '起草这些示例确定了 API 的关键约束，其中形成正式决策的条目均记录在决策日志中。',
 		hostApiLink: '宿主 API 逐项说明',
 		samplesGithubLink: '在 GitHub 上查看示例',
 	},

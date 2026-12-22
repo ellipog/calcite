@@ -64,14 +64,14 @@ Un registro se encuentra por su dueño, su duración y su nombre. El dueño es u
 | `chunk` | Un handle de chunk | El mundo y la posición del chunk. Se mueve con el chunk cuando las regiones se dividen y se unen. |
 | `world` | Un handle de mundo | El nombre del mundo. |
 
-Las entidades y los chunks aún no se nombran a las llamadas de datos, así que una clave `entity` o `chunk` falla con `stale_handle`. Por ahora solo funcionan los registros `global`, `player` y `world`. La tabla indica cómo se guardarán los registros de entidades y de chunks.
+Los registros de entidades aún no funcionan: las llamadas de datos no pueden saber a qué entidad se refiere un handle, así que toda clave `entity` falla con `stale_handle`. La tabla indica cómo se guardarán. Una clave de chunk es un handle de [`chunk_at`](worlds-and-blocks.md#chunks) o de un evento de chunk.
 
 La duración es un `Lifetime`:
 
 | Duración | Dura |
 | --- | --- |
 | `saved` | Hasta que se elimina. Se escribe junto al mundo en cada autoguardado y al apagar el servidor, y a través del diario de rescate, así que un fallo nunca lo deja desfasado respecto al mundo. |
-| `session` | En memoria hasta que su dueño desaparece (un jugador se desconecta, una entidad se elimina, un chunk se descarga) o el servidor se detiene. Un reinicio en caliente lo conserva. |
+| `session` | En memoria hasta que su dueño desaparece (un jugador se desconecta o un mundo se descarga) o el servidor se detiene. Un reinicio en caliente lo conserva. El de un chunk se queda hasta que el servidor se detiene, incluso después de que se descargue el chunk. |
 
 Los registros guardados están en `plugins-data/<id>/` junto a la carpeta del mundo, nunca dentro, así que los archivos propios del mundo quedan como los escribe vanilla.
 
@@ -81,7 +81,7 @@ Las lecturas de una llamada ven sus propias escrituras al momento. En una regió
 
 ## Registros con @save y @session {#records-with-save-and-session}
 
-`@save(per: Owner.Player)` se pone en una struct y la convierte en un registro guardado, uno por dueño. `@session` crea un registro de sesión. `per` es `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` u `Owner.World`, aunque los registros de entidades y de chunks aún no funcionan. Cada campo necesita un valor predeterminado, ya que un registro que aún no existe se lee como uno en blanco.
+`@save(per: Owner.Player)` se pone en una struct y la convierte en un registro guardado, uno por dueño. `@session` crea un registro de sesión. `per` es `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` u `Owner.World`, aunque los registros de entidades aún no funcionan. Cada campo necesita un valor predeterminado, ya que un registro que aún no existe se lee como uno en blanco.
 
 La struct obtiene tres métodos. El parámetro del dueño se omite para `Owner.Global`:
 
@@ -101,11 +101,11 @@ Funcionan en una región y en la instancia global, y requieren `persistence`.
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
-| `data_read(owner, key, lifetime, name)` | El registro como un compuesto NBT, o bytes vacíos si no hay ninguno. | `bad_argument` para un dueño desconocido, o una clave `global` distinta de 0. `bad_handle` para una clave que no es un handle del tipo del dueño. `stale_handle` para un jugador o un mundo que el servidor no conoce, y para toda entidad y todo chunk. |
+| `data_read(owner, key, lifetime, name)` | El registro como un compuesto NBT, o bytes vacíos si no hay ninguno. | `bad_argument` para un dueño desconocido, o una clave `global` distinta de 0. `bad_handle` para una clave que no es un handle del tipo del dueño. `stale_handle` para un jugador, un chunk o un mundo que el servidor no conoce, y para toda entidad. |
 | `data_write(owner, key, lifetime, name, nbt)` | Guarda el registro. | Como `data_read`, y `bad_argument` para un nombre vacío o de más de 256 bytes, un registro de más de 1 MiB o una duración desconocida. `bad_layout` si `nbt` no es un único compuesto NBT, si al volver a escribirlo una clave o un texto pasaría de 65535 bytes o el registro de 1 MiB, o si uno guardado está anidado demasiado para guardarlo. `io_error` si el archivo guardado del dueño existe pero no se puede leer. |
 | `data_remove(owner, key, lifetime, name)` | Elimina el registro. | Como `data_read`, y `bad_argument` para una duración desconocida. `io_error` como en `data_write`. Desde la instancia global, `not_found` si no hay registro. En una región, eliminar un registro que no existe tiene éxito. |
 
-En un contexto global con `persistence`, `player_data_read(uuid, name)` y `player_data_write(uuid, name, nbt)` acceden por UUID a los registros guardados de tu plugin, aunque el jugador no esté conectado. La lectura de un registro inexistente devuelve bytes vacíos. Escribir para un jugador que nunca ha entrado no crea un perfil ni una sesión.
+`player_data_read(uuid, name)` y `player_data_write(uuid, name, nbt)` acceden por UUID a los registros guardados de un jugador, aunque no esté conectado, y solo desde la instancia global. Son los mismos registros que da `Owner.Player` con `saved`, y fallan como `data_read` y `data_write`. La lectura de un registro inexistente devuelve bytes vacíos. Escribir para un jugador que nunca ha entrado no crea un perfil ni una sesión. Los registros de sesión necesitan que el jugador esté conectado.
 
 ## Configuración {#config}
 
@@ -120,6 +120,6 @@ El host lee el archivo cuando se carga el plugin, y de nuevo cuando una [recarga
 | `config_read()` | El texto de `config.toml` tal como está en este tick. En una región o en la instancia global. | |
 | `config_write_default(toml)` | Escribe `toml` como configuración si aún no hay archivo, o añade las claves de él que le faltan al archivo. El archivo se escribe cuando la carga tiene éxito. `@config` la llama. Instancia global, solo durante la carga. | `bad_argument` si `toml` no es TOML. `io_error` si el archivo existente no se puede leer. Un archivo que no se puede escribir se registra en el log. `wrong_phase` después de la carga. |
 
-Los datos de los plugins son independientes de dónde se guardan los chunks del mundo. Un plugin que quisiera guardar los chunks por su cuenta sería un proveedor de almacenamiento de chunks, que está diseñado en el [contrato del proveedor de almacenamiento del mundo](../../../../../docs/plugins/STORAGE.md) pero no está construido.
+Los datos de los plugins son independientes de dónde se guardan los chunks del mundo. Un plugin también puede guardar los chunks de los mundos creados con `world_create`: consulta [cómo crear mundos](worlds-and-blocks.md#storage) y el [contrato del proveedor de almacenamiento del mundo](../../../../../docs/plugins/STORAGE.md) (en inglés).
 
 Referencia (en inglés): [datos](../../../../../docs/plugins/api/data.md), [configuración](../../../../../docs/plugins/api/config.md).

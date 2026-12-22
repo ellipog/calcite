@@ -1,0 +1,200 @@
+module test.cal_2679
+
+// CAL-2679: `/version` says vanilla's ten lines and then Calcite's build, to RCON and to a player
+// in their language, but not to a command block or its minecart, whose LastOutput stays vanilla's
+// last line, unless `execute as` a player has it told to them. A release names its tag, with a
+// link to its page, its commit and platform; a development build says it's one. None of Calcite's
+// root commands takes a name vanilla has, and where a plugin registers one of them, Calcite's
+// keeps the bare name and the plugin's is under its ID.
+
+import chat.component.{ClickEvent}
+import chat.language.{Language}
+import command.dispatcher.{Tree}
+import plugin.abi_v1.{STATUS_OK}
+import plugin.commands.{CommandRegistry}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.build_info.{current_target}
+import server.commands.{full_tree}
+import server.i18n.{Locale, version_dev_build}
+import server.network.{Network}
+import server.profiler_ui.{format_version_line_in}
+import std.crypto.{RsaKey}
+import std.nbt.{Tag, encode_any}
+import test.support.hostile.{Rig, load_vanilla_data, one_player, packet, stopped}
+
+// Calcite's own commands, as `rig/runner/sessiondiff.calx` takes them out of its tree.
+const OWN: [str; 17] = ["dimension", "flyspeed", "gmc", "gms", "gma", "gmsp", "health", "language", "mspt", "plugin", "pregen", "profile", "quarantine", "restart", "tps", "update", "upgrade"]
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn line() {
+    let lang = Language.empty()
+    let release = format_version_line_in(String("nightly-2026-12-21"), String("09494b237aa0"), String("linux-x64"), Locale.En)
+    check(release.get_string(lang) == "Calcite nightly-2026-12-21, commit 09494b2, linux-x64", "a release: {release.get_string(lang)}")
+    let click = release.extra[0].style.click_event.copy()
+    check(click == some(ClickEvent.OpenUrl(String("https://github.com/ellipog/calcite/releases/tag/nightly-2026-12-21"))), "a release's link: {release.to_json()}")
+    for loc in Locale.all() {
+        let dev = format_version_line_in(String(), String(), String("linux-arm64"), loc)
+        check(dev.get_string(lang) == "Calcite {version_dev_build(loc)}, linux-arm64", "a development build: {dev.get_string(lang)}")
+        check(dev.extra[0].style.click_event == none, "a development build has a link")
+    }
+    let short = format_version_line_in(String(), String("abc"), String("linux-x64"), Locale.En)
+    check(short.get_string(lang) == "Calcite development build, commit abc, linux-x64", "a short commit: {short.get_string(lang)}")
+}
+
+fn names() {
+    let vanilla = Tree.vanilla()
+    let all = full_tree()
+    for name in OWN {
+        check(vanilla.literal_under(0, name) == none, "vanilla has {name}")
+        check(all.literal_under(0, name) != none, "Calcite hasn't {name}")
+    }
+    check(all.nodes[0].children.len() == vanilla.nodes[0].children.len() + OWN.len(), "Calcite has a command that isn't in OWN")
+    check(all.literal_under(0, "calcite") == none, "/calcite is still there")
+}
+
+fn roots(t: Tree) -> List<String> {
+    var out = List<String>()
+    for c in t.nodes[0].children {
+        out.push(t.nodes[c].name.copy())
+    }
+    return out
+}
+
+fn spec(name: str) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert("path", Tag.List([Tag.String(String(name))]))
+    m.insert("args", Tag.List([]))
+    m.insert("optional_from", Tag.Int(-1))
+    m.insert("permission", Tag.String(String()))
+    m.insert("scope", Tag.String(String("region")))
+    var out = List<u8>()
+    encode_any(Tag.Compound(m), mut out)
+    return out
+}
+
+// A plugin that has registered commands of its own by two of the names, and one that's free.
+fn plugin_names() {
+    var reg = CommandRegistry.new()
+    var handle = 0u64
+    for name in ["flyspeed", "language", "wings"] {
+        handle += 1
+        let (status, why) = reg.register("flyer", handle, spec(name))
+        check(status == STATUS_OK, "{name} gave {status}: {why}")
+    }
+    let before = full_tree()
+    let merged = reg.merge(full_tree())
+    for name in ["flyspeed", "language"] {
+        let at = merged.tree.literal_under(0, name)
+        check(at == before.literal_under(0, name) and at != none, "{name} isn't Calcite's")
+        check(not merged.tree.plugin_runs.contains(at!), "/{name} runs the plugin's")
+        check(roots(merged.tree).contains("flyer:{name}"), "no /flyer:{name}")
+    }
+    check(merged.tree.literal_under(0, "wings") != none and merged.tree.literal_under(0, "flyer:wings") != none, "a free name isn't the plugin's")
+}
+
+fn rcon(server: mut Network, command: String) -> String {
+    server.rcon(command.copy())
+    check(not server.rcon_waiting(), "{command} didn't finish")
+    return server.rcon_reply()
+}
+
+// The chat lines the player `at` is sent over `ticks` ticks, none of them over the hotbar.
+fn heard(rig: mut Rig, at: usize, ticks: i32) -> List<String> {
+    for _ in 0..ticks {
+        rig.tick_step()
+    }
+    var out = List<String>()
+    let lang = Language.empty()
+    if let packets = mut rig.clients[at].command_packets {
+        for (name, body) in packets {
+            if name == "system_chat" {
+                var r = Reader.new(body.copy())
+                let chat = ClientboundSystemChat.read(mut r)!
+                check(not chat.overlay, "a line over the hotbar: {chat.content.get_string(lang)}")
+                out.push(chat.content.get_string(lang))
+            }
+        }
+        packets.clear()
+    }
+    return out
+}
+
+// Vanilla's ten lines, then Calcite's in `loc`.
+fn full(said: List<String>, loc: Locale, who: str) {
+    check(said.len() == 11, "{who} is told {said.len()} lines: {said}")
+    check(said[0] == "commands.version.header" and said[9] == "commands.version.stable.yes", "{who}: {said}")
+    check(said[10] == "Calcite {version_dev_build(loc)}, {current_target()!}", "{who}: {said[10]}")
+}
+
+fn live() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let (made, steve) = one_player(v, rsa, "cal-2679", "Steve", disable_spawns: true)
+    var rig = made
+    for loc in Locale.all() {
+        rig.server.set_locale(loc, false)
+        let said = rcon(mut rig.server, "version")
+        let ours = "Calcite {version_dev_build(loc)}, {current_target()!}"
+        // RCON has no line breaks, as vanilla's `RconConsoleSource`.
+        check(said.ends_with(ours) and said.split("Calcite").len() == 2, "/version in {loc.code()}: {said}")
+        check(said.starts_with("Server version info:") and said.contains("26.4.1"), "vanilla's lines: {said}")
+        // As 26.4.1's version.json has them.
+        check(said.contains("104.0") and said.contains("129.0") and said.contains("Dec 17"), "the pack versions and build time: {said}")
+    }
+    rig.server.set_locale(Locale.En, false)
+    let place = "execute at Steve run"
+    _ = rcon(mut rig.server, "{place} setblock ~ ~5 ~ command_block\{Command:\"version\"\}")
+    _ = rcon(mut rig.server, "{place} setblock ~ ~6 ~ redstone_block")
+    for _ in 0..5 {
+        rig.tick_step()
+    }
+    let kept = rcon(mut rig.server, "{place} data get block ~ ~5 ~ LastOutput")
+    check(kept.contains("commands.version.stable.yes") and not kept.contains("Calcite"), "a command block's LastOutput: {kept}")
+    let ran = rcon(mut rig.server, "{place} data get block ~ ~5 ~ SuccessCount")
+    check(ran.ends_with(": 1"), "the command block's count: {ran}")
+
+    // A minecart with one, on an activator rail.
+    _ = rcon(mut rig.server, "{place} setblock ~3 ~-1 ~ redstone_block")
+    _ = rcon(mut rig.server, "{place} setblock ~3 ~ ~ activator_rail[powered=true]")
+    _ = rcon(mut rig.server, "{place} summon command_block_minecart ~3 ~ ~ \{Command:\"version\"\}")
+    for _ in 0..12 {
+        rig.tick_step()
+    }
+    let carried = rcon(mut rig.server, "data get entity @e[type=command_block_minecart,limit=1] LastOutput")
+    check(carried.contains("commands.version.stable.yes") and not carried.contains("Calcite"), "the minecart's LastOutput: {carried}")
+    _ = rcon(mut rig.server, "kill @e[type=command_block_minecart]")
+
+    // A player who runs it is told in their language, and so is one a command block has run it.
+    _ = rcon(mut rig.server, "op Steve")
+    rig.clients[steve].command_packets = some([])
+    rig.send(steve, packet(ServerboundChatCommand { command: "language ja" }, State.Play))
+    _ = heard(mut rig, steve, 2)
+    rig.send(steve, packet(ServerboundChatCommand { command: "version" }, State.Play))
+    full(heard(mut rig, steve, 3), Locale.Ja, "Steve")
+    _ = rcon(mut rig.server, "{place} setblock ~ ~5 ~2 command_block\{Command:\"execute as Steve run version\"\}")
+    _ = heard(mut rig, steve, 2)
+    _ = rcon(mut rig.server, "{place} setblock ~ ~6 ~2 redstone_block")
+    // The first line is RCON's `setblock`, which every operator hears of.
+    let told = heard(mut rig, steve, 5)
+    check(told[0] == "chat.type.admin", "RCON's setblock first: {told}")
+    full(told[1..], Locale.Ja, "Steve, from a command block,")
+    let own_words = rcon(mut rig.server, "{place} data get block ~ ~5 ~2 LastOutput")
+    check(not own_words.contains("commands.version.") and not own_words.contains("Calcite"), "the block's LastOutput: {own_words}")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    line()
+    names()
+    plugin_names()
+    live()
+    println("ok")
+}

@@ -44,7 +44,7 @@ A plugin that asks for a capability it isn't granted still loads. The console na
 | A `"mob_ai"` [layer](providers.md#wraps) that the layer before it hands a call on to | What the plugin's tick budget has left, as for its other calls in the tick, and no more than its caller has left less 1 ms. Its time isn't charged to its caller. |
 | `on_load` and `on_unload` | 5 s |
 
-Once a plugin's calls in a tick have spent its tick budget, its later calls in that tick are skipped, with no fault.
+Once a plugin's calls in a tick have spent its tick budget, its later calls in that tick are skipped, with no fault. Messages and tasks that run once aren't lost: they [wait for the next tick](tasks-and-messages.md#messages).
 
 The server's tick deadline is separate from a plugin's budget. If it stops a call before the plugin runs out of budget, the host discards the call's pending effects. The stop does not count as a fault or disable the plugin, and replay stops the call at the recorded point.
 
@@ -61,7 +61,7 @@ For a protocol translator, `frame-budget-ms` sets a separate limit for each inco
 
 ### What a budget measures
 
-A budget counts the CPU time the plugin's thread spends on the call, the host functions it calls included. Time the thread spends waiting to run, as when the machine is overloaded or swapping, doesn't count. A call that takes more than four times its budget in real time, and at least 50 ms, is over budget whatever its CPU time, so one that sleeps or waits on a lock or I/O still can't hold the tick up.
+A budget counts the CPU time the plugin's thread spends on the call, the host functions it calls included. Time the thread spends waiting to run, as when the machine is overloaded or swapping, doesn't count. A call that takes more than four times its budget in real time, and at least 50 ms, is over budget whatever its CPU time, so one that sleeps or waits on a lock or I/O still can't hold the tick up. A translator frame has at least 1 second of real time, since each one over budget disconnects a player.
 
 ### How a call is stopped
 
@@ -85,7 +85,7 @@ A call faults when:
 
 All but a negative status write `crash-reports/plugin-<time>-<id>.txt`, laid out as vanilla's crash reports are. After a panic, a trap or a call stopped over its budget, a WebAssembly plugin's instance refuses every later call, which faults, until the plugin is reloaded, though its worldgen stages get a fresh instance. A native plugin's next call runs as usual.
 
-After `plugin-fault-limit` faults (5 by default) within `plugin-fault-window-seconds` (60 by default), the plugin is disabled: it's called no more, its heap is freed, and the terminal, the log and the operators in chat are told. It stays disabled until the server restarts, since `/calcite plugin reload` takes only a running plugin. A plugin with world generation in flight is disabled once that settles.
+After `plugin-fault-limit` faults (5 by default) within `plugin-fault-window-seconds` (60 by default), the plugin is disabled: it's called no more, its heap is freed, and the terminal, the log and the operators in chat are told. It stays disabled until the server restarts, since `/plugin reload` takes only a running plugin. A plugin with world generation in flight is disabled once that settles.
 
 ## Quarantine
 

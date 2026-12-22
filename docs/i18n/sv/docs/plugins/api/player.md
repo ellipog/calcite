@@ -195,7 +195,7 @@ Returnerar 0 vid framgång.
 
 ## player_kick
 
-Kopplar bort en spelare med en orsak.
+Kopplar från en spelare med en orsak. Saknas ännu i värden: den returnerar `unsupported`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -288,7 +288,7 @@ Returnerar 0 vid framgång.
 
 ## team_create
 
-Ställ skapandet av ett varaktigt lag på resultattavlan i kö om det saknas.
+Ställ skapandet av ett varaktigt lag i poängtavlan i kö om det saknas.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -338,8 +338,8 @@ int32_t calcite_v1_team_format(uint64_t ctx, const uint8_t* team_ptr, size_t tea
 | --- | --- | --- |
 | `team` | `str` | Lagets namn. |
 | `color` | `i32` | Vanilla-färg 0 till 15, eller -1 för att återställa. |
-| `prefix` | `str` | Markup före varje medlems namn, upp till 256 byte. |
-| `suffix` | `str` | Markup efter varje medlems namn, upp till 256 byte. |
+| `prefix` | `str` | Markering före varje medlems namn, upp till 256 byte. |
+| `suffix` | `str` | Markering efter varje medlems namn, upp till 256 byte. |
 
 Returnerar 0 vid framgång.
 
@@ -364,7 +364,7 @@ Returnerar 0 vid framgång.
 
 ## player_set_prefix
 
-Ställ ett sessionsprefix i kö för chattavsändaren, spelarlistan och en separat etikett ovanför huvudet. Rör inte lag eller signerat innehåll.
+Ställ ett sessionsprefix i kö för chattavsändaren, tab-listan och en separat etikett ovanför huvudet. Rör inte lag eller signerat innehåll.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -377,7 +377,7 @@ int32_t calcite_v1_player_set_prefix(uint64_t ctx, uint64_t player, const uint8_
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Inloggad spelare. |
-| `prefix` | `str` | Markup på upp till 256 byte, eller tom för att rensa ditt prefix. |
+| `prefix` | `str` | Markering på upp till 256 byte, eller tom för att rensa ditt prefix. |
 
 Returnerar 0 vid framgång.
 
@@ -420,7 +420,7 @@ Returnerar 0 vid framgång.
 
 ## player_entity
 
-Returnerar en lokal spelares entitet för `entity_snapshot`. Att återupplivas, byta värld eller koppla från gör handtaget ogiltigt. Andra entitetsanrop kan returnera `unsupported`.
+Returnerar en lokal spelares entitet för `entity_snapshot`. Att återuppstå, byta värld eller koppla från gör handtaget ogiltigt. De andra entitetsanropen tar det också, utom `entity_remove` och `entity_nbt_merge`, som returnerar `denied` för en spelare.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -539,7 +539,7 @@ Returnerar 0 vid framgång.
 
 ## player_prefix
 
-Läser det gällande pluginprefixet från spelarens ögonblicksbild, med tillfälliga lager före basprefixet. Omfattar inte formatering från lag på resultattavlan och tittar inte på skrivningar i kö.
+Läser det gällande pluginprefixet från spelarens ögonblicksbild, med tillfälliga lager före grundprefixet. Omfattar inte formatering från lag i poängtavlan och tittar inte på skrivningar i kö.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -557,7 +557,7 @@ Resultat: `bytes`. Prefixet som en NBT-textkomponent, eller en tom textkomponent
 
 ## player_set_prefix_layer
 
-Ställer ett tillfälligt lager för den anropande pluginen i kö. Det senast tillagda lagret kommer först; att uppdatera ett lager behåller dess position. Lager kommer före basprefixet och tas bort vid frånkoppling, urladdning av pluginen eller en lyckad omladdning av pluginen.
+Ställer ett tillfälligt lager för den anropande pluginen i kö. Det senast tillagda lagret kommer först; att uppdatera ett lager behåller dess position. Lager kommer före grundprefixet och tas bort vid frånkoppling, urladdning av pluginen eller en lyckad omladdning av pluginen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -570,7 +570,7 @@ int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Inloggad spelare. |
-| `prefix` | `str` | Markup på upp till 256 byte, eller tom för att bara rensa ditt lager. |
+| `prefix` | `str` | Markering på upp till 256 byte, eller tom för att bara rensa ditt lager. |
 
 Returnerar 0 vid framgång.
 
@@ -649,7 +649,7 @@ Returnerar 0 vid framgång.
 
 ## player_send_title
 
-Skickar titelns tider, och sedan undertiteln och titeln, till en spelare efter ett lyckat anrop.
+Skickar titelns tider, och sedan underrubriken och titeln, till en spelare efter ett lyckat anrop.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -672,7 +672,7 @@ Returnerar 0 vid framgång.
 
 ## player_clear_title
 
-Rensar en spelares titel och undertitel efter ett lyckat anrop.
+Rensar en spelares titel och underrubrik efter ett lyckat anrop.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -742,7 +742,7 @@ int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
-| `book` | `bytes` | En föremålsstapel med en skriven bok som en namnlös NBT-compound med written_book_content. Sidorna skickas som de anges. |
+| `book` | `bytes` | En föremålsstack med en skriven bok som en namnlös NBT-compound med written_book_content. Sidorna skickas som de anges. |
 
 Returnerar 0 vid framgång.
 
@@ -766,7 +766,7 @@ Resultat: `u32`. Index för den valda platsen i snabbfältet, 0 till 8.
 
 ## player_ban_create
 
-Skapar en bannlysning av en spelare efter ett lyckat globalt kommando eller schemalagt återanrop. En aktiv bannlysning eller en annan väntande ändring för spelaren returnerar conflict.
+Skapar en bannlysning av en spelare efter ett lyckat globalt kommando eller schemalagt återanrop, och kopplar från spelaren om hen är inloggad. En aktiv bannlysning eller en annan väntande ändring för spelaren returnerar conflict.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

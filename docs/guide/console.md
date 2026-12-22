@@ -30,8 +30,11 @@ Calcite's look starts with the card when the server is ready, in place of vanill
 - **TPS** is ticks a second over the last 100 ticks, and **MSPT** the mean milliseconds they took. TPS turns amber under 19.5 and red under 15, MSPT amber over 40 and red over 50.
 - **CPU** is the process's share of every processor over the last second, and **RAM** what it holds out of what it may: the machine's memory, or a container's limit.
 - **Players**, the **chunks** in their views, and the time it's been **up**.
+- With plugins enabled, how many and the milliseconds they take a tick, amber from 20 and red from 40. While `pregen` runs, how much of it is done and its chunks a second.
 
-Commands are typed beside the bar, after the `›`, with a shell's keys: arrows, Home and End, Ctrl+Left and Right by words, up and down for the commands typed before. Ctrl+C stops the server, and a second one ends it at once.
+CPU turns amber from 80% and red from 95%, and RAM from 80% and 90% of what it may use. On a terminal too narrow for one line, the bar takes two.
+
+Commands are typed beside the bar, after the `›`, with a shell's keys: arrows, Home and End, Ctrl+Left and Right by words, up and down for the commands typed before, and Ctrl+A, E, U, K and W as in a shell. Ctrl+C stops the server, and a second one ends it at once.
 
 The bar is drawn only on a terminal that gives its size and takes raw input, never in a file, a pipe or a hosting panel, which get the plain log.
 
@@ -43,21 +46,26 @@ Where Calcite differs:
 
 - **`locate`** finds the nearest structure, biome or point of interest anywhere, and in the dimension that has it, where vanilla's stops at the first it comes to ([locate structure](../../rig/differences/locate-nearest.md), [locate biome](../../rig/differences/locate-biome-nearest.md), [locate poi](../../rig/differences/locate-poi-anywhere.md)). A long search answers when it's done without holding the tick up.
 - **`jfr`** fails as it does on a JVM without the Flight Recorder, since Calcite isn't a JVM ([jfr](../../rig/differences/no-flight-recorder.md)). `perf` and `debug` record what Calcite can.
-- **`test`** runs function tests. Block-based tests fail as tests Calcite doesn't run yet (CAL-376).
+- **`test`** runs function tests and block-based tests, vanilla's two kinds. A test of any other kind fails as one Calcite doesn't run yet.
+- **`version`** ends with a line for Calcite's build: its release or that it's a development build, its commit and its platform.
 
-Calcite's own commands come after vanilla's:
+Calcite's own commands come after vanilla's. `gmc` and its like, `flyspeed`, `dimension`, `language`, `tps`, `mspt` and `health` need permission level 2, `profile` level 3, and `pregen`, `restart`, `update`, `upgrade`, `quarantine` and `plugin` level 4:
 
 | Command | What it does |
 | --- | --- |
 | `gmc`, `gms`, `gma`, `gmsp` `[<player>]` | Short for `gamemode creative`, `survival`, `adventure` and `spectator` |
 | `tps` | Live TPS (5s, 10s, 1m, 5m, 15m), 10s MSPT, CPU, and RAM |
 | `mspt` | Tick time percentiles (avg, p50, p95, p99, max) over 10s, 1m, and 5m, plus top tick phases |
-| `health` (or `calcite health`) | Server health snapshot: TPS, MSPT, CPU, RAM, per-dimension counts, worker queues, and spikes |
-| `profile ...` (or `calcite profile ...`) | Built-in profiler: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `monitor`, `open`, `share` ([Profiling](profiling.md)) |
+| `health` | Server health snapshot: TPS, MSPT, CPU, RAM, per-dimension counts, worker queues, and spikes |
+| `profile ...` | Built-in profiler: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Profiling](profiling.md)) |
 | `pregen ...` | Generates an area ahead of time ([Pregenerating chunks](../pregen.md)) |
-| `calcite flyspeed [<speed>]` | A player's flying speed as a multiple of vanilla's, up to 1,000, for testing. While they fly, how far a move may go before it's too quick grows with it, so a fast flight isn't sent back |
-| `calcite dimension <dimension> [<player>]` | Takes a player to another dimension, for testing |
-| `calcite language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Shows or switches the language for Calcite commands, in-game messages, and (from the console) the Calcite console UI and server logs |
+| `restart`, `restart transfer`, `restart into <path>` | Restarts the server, with the players kept connected where it can. Only the console can use `restart into`, and RCON with `restart-into-from-rcon=true` ([Hot restarts](../hosting.md#hot-restarts)) |
+| `update [check\|rollback\|<tag>] [--plugins] [--force]` | Installs the newest build for the same Minecraft version, says whether there is one, or goes back to the build before ([Updates and upgrades](configuration.md#updates-and-upgrades)) |
+| `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Moves to a newer Minecraft version, or lists the newer ones ([Updates and upgrades](configuration.md#updates-and-upgrades)) |
+| `quarantine list`, `quarantine release <id>` | Lists what crashed the server and is kept out of the world, or lets one thing back ([Quarantine](../hosting.md#the-crash-report-and-the-quarantine)) |
+| `flyspeed [<speed>]` | A player's flying speed as a multiple of vanilla's, up to 1,000, for testing. While they fly, how far a move may go before it's too quick grows with it, so a fast flight isn't sent back |
+| `dimension <dimension> [<player>]` | Takes a player to another dimension, for testing |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Shows or switches the language for Calcite commands, in-game messages, and (from the console) the Calcite console UI and server logs |
 
 ## Logs
 

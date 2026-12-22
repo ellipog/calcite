@@ -14,7 +14,7 @@ Calcite ships with a built-in profiler, an always-on lag spike recorder, live pe
 | `/tps` | 2 (gamemaster) | Rolling TPS (5s, 10s, 1m, 5m, 15m), 10s MSPT median/p95/max, process CPU, and RAM, plus plugins' time per tick when any are loaded |
 | `/mspt` | 2 (gamemaster) | Tick duration percentiles (avg, p50, p95, p99, max) over 10s, 1m, and 5m, plus top tick phases, plugins' share of the tick, the three slowest plugins, and anti-xray's share of the tick when it's on |
 | `/health` | 2 (gamemaster) | Full health snapshot: TPS, MSPT, CPU, RAM, loaded and ticking chunks, entities, block entities, worker queues, recent spikes, plugins loaded, disabled, their time per tick, faults, and heap, and, when anti-xray is on, its layers, its time per tick on and off the tick thread, and its memory |
-| `/profile ...` | 3 (admin) | Built-in deep profiler and spike inspector (also under `/calcite profile ...`) |
+| `/profile ...` | 3 (admin) | Built-in deep profiler and spike inspector |
 
 ## Built-in profiler
 
@@ -27,13 +27,15 @@ Start a recording in chat or the console:
 /profile stop --local
 ```
 
+`start` takes an optional length, such as `30s` or `2m`, after which the recording stops by itself, and `--share` or `--local`, which `stop` can override. Without a length it runs until `/profile stop`. `/profile stop --private` uploads without sharing, whatever `start` said.
+
 While running, Calcite measures every tick phase per dimension (between ticks, scheduled tasks, datapack functions, block and fluid ticks, chunk ticking subphases, block events, entities, block entities, network, and persistence), every ticked entity type, every ticking block entity type, per-chunk spatial hotspots, datapack functions, each plugin's time per handler, and anti-xray's time by part.
 
 When stopped:
 
 - The full report is saved locally under `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
 - Unless `--local` is passed or `profile-upload=false` is set in `calcite.properties`, Calcite uploads a gzipped copy in the background (never blocking a tick) to `profile-url` (default `https://calcitemc.com`) and prints a clickable link.
-- By default, uploaded profiles are **ephemeral**: anyone with the random URL can read the link while open (up to 2 hours), and the first browser tab that opens it owns the session and deletes it 15 seconds after closing. Click **Share for 24h** in the viewer (or run `/profile stop --share`) to create a world-readable link that lasts 24 hours.
+- By default, uploaded profiles are **ephemeral**: anyone with the random URL can read the link while open (up to 2 hours), and the first browser tab that opens it owns the session and deletes it 15 seconds after closing. A link nobody opens is deleted after 15 minutes. Click **Share for 24h** in the viewer (or run `/profile stop --share`) to create a world-readable link that lasts 24 hours.
 - Profiles never include player names, UUIDs, or IP addresses. They do include busy chunk coordinates, dimension IDs, datapack function IDs, OS/CPU/RAM counts, and the server commit.
 
 Other `/profile` subcommands:

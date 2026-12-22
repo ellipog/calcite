@@ -30,8 +30,11 @@ Calcites utseende starter med kortet når serveren er klar, i stedet for linjene
 - **TPS** er tick i sekundet over de siste 100 tickene, og **MSPT** er hvor mange millisekunder de tok i snitt. TPS blir gul under 19,5 og rød under 15. MSPT blir gul over 40 og rød over 50.
 - **CPU** er prosessens andel av alle prosessorene det siste sekundet, og **RAM** er hvor mye den bruker av det den har lov til: minnet i maskinen, eller grensen for en container.
 - Antall **spillere**, antall **chunker** innenfor synsvidden deres og hvor lenge serveren har vært **oppe**.
+- Har du aktive plugins, vises også antallet og hvor mange millisekunder de bruker per tick. Tiden blir gul fra 20 og rød fra 40. Mens `pregen` kjører, ser du hvor langt den har kommet, og hvor mange chunker den genererer i sekundet.
 
-Kommandoer skrives ved siden av statuslinjen, etter `›`, med de samme tastene som i et skall: piltaster, Home og End, Ctrl+venstre og Ctrl+høyre for å hoppe ett ord om gangen, og opp og ned for kommandoer du har skrevet før. Ctrl+C stopper serveren, og trykker du en gang til, avsluttes den med en gang.
+CPU blir gul fra 80 % og rød fra 95 %, og RAM blir gul fra 80 % og rød fra 90 % av det den har lov til å bruke. I en terminal som er for smal for én linje, går statuslinjen over to.
+
+Kommandoer skrives ved siden av statuslinjen, etter `›`, med de samme tastene som i et skall: piltaster, Home og End, Ctrl+venstre og Ctrl+høyre for å hoppe ett ord om gangen, opp og ned for kommandoer du har skrevet før, og Ctrl+A, E, U, K og W. Ctrl+C stopper serveren, og trykker du en gang til, avsluttes den med en gang.
 
 Statuslinjen tegnes bare i en terminal som oppgir størrelsen sin og tar imot rå inndata, aldri i en fil, en pipe eller et hostingpanel. Der får du den vanlige loggen.
 
@@ -43,21 +46,26 @@ Her skiller Calcite seg fra vanilla:
 
 - **`locate`** finner nærmeste struktur, biom eller interessepunkt hvor som helst, og i dimensjonen der det finnes, mens vanillas versjon stopper ved det første den kommer til ([locate structure](../../../../../rig/differences/locate-nearest.md), [locate biome](../../../../../rig/differences/locate-biome-nearest.md), [locate poi](../../../../../rig/differences/locate-poi-anywhere.md)). Et langt søk svarer når det er ferdig, uten å holde igjen ticken.
 - **`jfr`** gir samme feil som på en JVM uten Flight Recorder, siden Calcite ikke er en JVM ([jfr](../../../../../rig/differences/no-flight-recorder.md)). `perf` og `debug` tar opp det Calcite kan.
-- **`test`** kjører funksjonstester. Blokkbaserte tester består ikke, og merkes som tester Calcite ikke kjører ennå (CAL-376).
+- **`test`** kjører funksjonstester og blokkbaserte tester, de to typene vanilla har. En test av en annen type består ikke, og merkes som en test Calcite ikke kjører ennå.
+- **`version`** avslutter med en linje om Calcite: hvilken utgivelse det er eller at det er en utviklerversjon, commiten og plattformen.
 
-Calcites egne kommandoer kommer etter vanillas:
+Calcites egne kommandoer kommer etter vanillas. `gmc` og de andre kortformene, `flyspeed`, `dimension`, `language`, `tps`, `mspt` og `health` krever tillatelsesnivå 2, `profile` nivå 3, og `pregen`, `restart`, `update`, `upgrade`, `quarantine` og `plugin` nivå 4:
 
 | Kommando | Hva den gjør |
 | --- | --- |
 | `gmc`, `gms`, `gma`, `gmsp` `[<player>]` | Kortform for `gamemode creative`, `survival`, `adventure` og `spectator` |
 | `tps` | TPS akkurat nå (5 s, 10 s, 1 min, 5 min og 15 min), MSPT over 10 s, CPU og RAM |
 | `mspt` | Persentiler for tick-tid (snitt, p50, p95, p99 og maks) over 10 s, 1 min og 5 min, pluss tick-fasene som tar mest tid |
-| `health` (eller `calcite health`) | Øyeblikksbilde av helsen til serveren: TPS, MSPT, CPU, RAM, antall per dimensjon, arbeidskøer og lag spikes |
-| `profile ...` (eller `calcite profile ...`) | Innebygd profiler: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `monitor`, `open`, `share` ([Profilering](profiling.md)) |
+| `health` | Øyeblikksbilde av helsen til serveren: TPS, MSPT, CPU, RAM, antall per dimensjon, arbeidskøer og lag spikes |
+| `profile ...` | Innebygd profiler: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Profilering](profiling.md)) |
 | `pregen ...` | Genererer et område på forhånd ([Forhåndsgenerering av chunker](../pregen.md)) |
-| `calcite flyspeed [<speed>]` | Flyhastigheten til en spiller som et multiplum av vanillas, opptil 1 000, for testing. Mens spilleren flyr, øker grensen for hvor langt et steg kan gå før det regnes som for raskt, så rask flyging ikke blir sendt tilbake |
-| `calcite dimension <dimension> [<player>]` | Tar en spiller til en annen dimensjon, for testing |
-| `calcite language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Viser eller bytter språket for Calcite-kommandoer, meldinger i spillet og (fra konsollen) Calcites konsollgrensesnitt og serverlogger |
+| `restart`, `restart transfer`, `restart into <path>` | Starter serveren på nytt og holder spillerne tilkoblet der det går. `restart into` kan bare brukes fra konsollen, og fra RCON med `restart-into-from-rcon=true` ([Hot restart](../hosting.md#hot-restarts)) |
+| `update [check\|rollback\|<tag>] [--plugins] [--force]` | Installerer den nyeste versjonen for samme Minecraft-versjon, sier om det finnes en, eller går tilbake til den forrige versjonen ([Oppdateringer og oppgraderinger](configuration.md#updates-and-upgrades)) |
+| `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Går over til en nyere Minecraft-versjon, eller lister opp de nyere versjonene ([Oppdateringer og oppgraderinger](configuration.md#updates-and-upgrades)) |
+| `quarantine list`, `quarantine release <id>` | Lister opp det som krasjet serveren og holdes utenfor verdenen, eller slipper én ting inn igjen ([Karantene](../hosting.md#the-crash-report-and-the-quarantine)) |
+| `flyspeed [<speed>]` | Flyhastigheten til en spiller som et multiplum av vanillas, opptil 1 000, for testing. Mens spilleren flyr, øker grensen for hvor langt et steg kan gå før det regnes som for raskt, så rask flyging ikke blir sendt tilbake |
+| `dimension <dimension> [<player>]` | Tar en spiller til en annen dimensjon, for testing |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Viser eller bytter språket for Calcite-kommandoer, meldinger i spillet og (fra konsollen) Calcites konsollgrensesnitt og serverlogger |
 
 ## Logger {#logs}
 

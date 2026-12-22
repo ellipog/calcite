@@ -149,7 +149,7 @@ A que um registro armazenado pertence e o que ele acompanha (D36).
 | --- | --- | --- |
 | `global` | 0 | A instância global do plugin. A chave é 0. |
 | `player` | 1 | Um jogador, identificado pelo handle e armazenado pelo UUID. |
-| `entity` | 2 | Uma entidade, identificada pelo handle e armazenada pelo UUID. |
+| `entity` | 2 | Uma entidade, identificada pelo handle. Ainda não disponível: toda chave retorna `stale_handle`. |
 | `chunk` | 3 | Um chunk identificado pelo seu handle, que se move com as divisões e fusões de regiões. |
 | `world` | 4 | Um mundo, identificado pelo seu handle. |
 
@@ -160,7 +160,7 @@ Quanto tempo dura um registro armazenado.
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `saved` | 0 | É salvo junto ao mundo nos salvamentos automáticos e no desligamento, e também no diário de resgate. |
-| `session` | 1 | Fica na memória até seu dono sair ou o servidor parar, e é preservado nas reinicializações a quente. |
+| `session` | 1 | Fica na memória até seu jogador sair, seu mundo deixar de existir ou o servidor parar, e é preservado nas reinicializações a quente. O de um chunk permanece depois que ele é descarregado. |
 
 ### TaskOwner
 
@@ -170,8 +170,8 @@ O que uma tarefa agendada acompanha. Quando dispara, executa na região em que s
 | --- | --- | --- |
 | `global` | 0 | A instância global. A chave é 0. |
 | `player` | 1 | Um jogador, descartado ao sair do servidor. |
-| `entity` | 2 | Uma entidade, descartada quando é removida. |
-| `chunk` | 3 | Um chunk, descartado quando é descarregado. |
+| `entity` | 2 | Uma entidade. Ainda não disponível: toda chave retorna `stale_handle`. |
+| `chunk` | 3 | Um chunk. Uma execução que vence enquanto o chunk não está totalmente carregado é pulada. |
 
 ### MessageTarget
 
@@ -181,8 +181,8 @@ O destino de uma mensagem. As mensagens são entregues na barreira, em ordem cre
 | --- | --- | --- |
 | `global` | 0 | A instância global do plugin. A chave é 0. |
 | `player` | 1 | A região onde está um jogador. |
-| `entity` | 2 | A região onde está uma entidade. |
-| `chunk` | 3 | A região que contém um chunk. |
+| `entity` | 2 | A região onde está uma entidade. Ainda não disponível: toda chave retorna `stale_handle`. |
+| `chunk` | 3 | A região que contém um chunk. Ainda não há entrega: a mensagem é aceita e nunca chega. |
 
 ### ProviderMode
 
@@ -290,7 +290,7 @@ Por que o host chama `calcite_v1_on_call` de um plugin. Se houver entrada, ela �
 | `config_task` | 8 | Uma etapa de uma tarefa de configuração. O alvo é o handle da tarefa. No início, a entrada é a lista de canais do cliente, separada por NUL e possivelmente vazia. Na resposta, é o canal como string do protocolo, seguido da carga útil. |
 | `reload` | 9 | O plugin foi recarregado a quente depois que `calcite_v1_on_load` da nova versão concluiu com sucesso e ela assumiu a operação. O alvo é 0 e a entrada é a versão substituída, em UTF-8. |
 | `rpc` | 10 | Um cliente do servidor de administração chamou um método registrado com `rpc_register`. O alvo é o handle do método e a entrada é o texto JSON de `params` da solicitação, vazio se não houver parâmetros. O resultado é definido com `invocation_output` como texto JSON. Se não for definido, a resposta é `null`. Um status negativo retorna o erro -32603 com até 1 KiB do texto de saída em `data`. Assim como uma falha de serviço, isso não é uma falha do plugin. Um pânico ou interrupção por esgotar o orçamento retorna o mesmo erro sem `data`. |
-| `callback` | 11 | Um callback de um bloco personalizado ou tipo de entidade personalizado, indicado em `callbacks`. É chamado no plugin que registrou o tipo. O alvo é o handle da entrada do tipo no registro. A entrada é o bit de `BlockCallback` ou `EntityCallback` em um u32 little-endian, seguido do layout indicado pelo callback. Executa na thread do tick, na região do bloco ou da entidade e dentro do orçamento do tick. `use`, `break` e `interact` executam quando o jogador age, o `tick` da entidade no fim do seu turno e `neighbor`, `place`, `tick` e `random_tick` do bloco no fim da etapa que os provocou, na ordem em que ocorreram. Pode ler os blocos da região com `block_get`, `blocks_read` e `world_top_y`. A resposta pode ser vazia. Para `use` e `interact`, pode retornar um byte: 1 indica que o plugin tratou a ação, então o código do modelo não roda. Para `neighbor`, `tick`, `random_tick` e `place`, pode retornar um u32 little-endian com um atraso de 1 a 72000 ticks para agendar um tick naquela posição, se o bloco continuar no mesmo estado. Qualquer outra resposta é uma falha. Uma chamada que falha não faz mais nada. |
+| `callback` | 11 | Um callback de um bloco personalizado ou tipo de entidade personalizado, indicado em `callbacks`. É chamado no plugin que registrou o tipo. O alvo é o handle da entrada do tipo no registro. A entrada é o bit de `BlockCallback` ou `EntityCallback` em um u32 little-endian, seguido do layout indicado pelo callback. Executa na thread do tick, na região do bloco ou da entidade e dentro do orçamento do tick. `use`, `break` e `interact` executam quando o jogador age, o `tick` da entidade e depois o `physics` dela no fim do seu turno, o `hurt` dela após a cadeia de combate e `neighbor`, `place`, `tick` e `random_tick` do bloco no fim da etapa que os provocou, na ordem em que ocorreram. Pode ler e definir os blocos da região. A resposta pode ser vazia. Para `use` e `interact`, pode retornar um byte: 1 indica que o plugin tratou a ação, então o código do modelo não roda. Para `hurt`, pode retornar um byte: 1 aceita o golpe. Para `physics`, pode retornar um `Vec3`. Para `neighbor`, `tick`, `random_tick` e `place`, pode retornar um u32 little-endian com um atraso de 1 a 72000 ticks para agendar um tick naquela posição, se o bloco continuar no mesmo estado. Qualquer outra resposta é uma falha. Uma chamada que falha não faz mais nada. |
 | `dialog` | 12 | A primeira resposta válida do jogador a um diálogo virtual é enviada apenas ao plugin proprietário e processada no orçamento do cliente. O alvo é o handle do objeto virtual. A entrada é um composto NBT com `player` (um Long com o handle do jogador), `button` (um Int com índice a partir de zero) e `fields` (um composto de Strings não confiáveis). O retorno é um status, não um pacote. |
 | `service_undo` | 13 | Uma chamada a um serviço que optou pela notificação foi desfeita. O aviso é entregue após a chamada externa terminar, no escopo da chamada original, com seu handle de serviço e sua entrada. |
 | `frame` | 14 | Um quadro bruto de protocolo em uma conexão reivindicada por este plugin com `connection_translate`, ou seu aviso de fechamento ou de login aceito. `target` empacota o estado do protocolo (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 servidor, 1 cliente, 2 fechada, 3 aceita) e o ID do pacote na rede (`target >> 16`, ou 0 em `closed` e `accepted`). A entrada (`packet_read` ou `invocation_input`) é o corpo do pacote sem comprimento nem ID, vazio em `closed`, ou o perfil NBT final em `accepted`. Use `packet_cancel` para descartar, `packet_replace` para manter o mesmo ID com novo corpo, `frame_replace` para trocar ID e corpo, e `frame_emit` para emitir quadros extras em qualquer direção (somente `clientbound` em `accepted`). Em `closed`, a chamada é somente leitura. Se uma chamada `frame` falhar, o Calcite falha em modo fechado e desconecta o cliente. |
@@ -354,7 +354,7 @@ O que o seletor de objetivos de uma criatura pede a um objetivo do plugin na ope
 
 ### MoveCause
 
-Por que um jogador se moveu.
+Por que um jogador se moveu. Hoje `player_move_block` só informa `walk`.
 
 | Valor | Número | Significado |
 | --- | --- | --- |

@@ -32,7 +32,7 @@ Resultat: [`handle:provider`](README.md#handles). Registreringen.
 
 ## provider_call_next
 
-Kjører neste leverandør i kjeden for den aktive operasjonen. Det kan være et lag fra en annen plugin, en erstatning eller vanillas egen implementasjon. Kan kalles én gang per operasjon. I en `combat`-operasjon kan du bare kalle den hvis `provider_call_vanilla` ikke har kjørt.
+Kjører neste leverandør i kjeden for den aktive operasjonen. Det kan være et lag fra en annen plugin, en erstatning eller vanillas egen implementasjon. Kan kalles én gang per operasjon. Utenom `mob_ai` og `block_rules` kan du bare kalle den hvis `provider_call_vanilla` ikke har kjørt.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Resultat: `bytes`. Operasjonens utdata.
 
 ## provider_call_vanilla
 
-Kjører vanillas implementasjon av den aktive operasjonen og hopper over resten av kjeden. Kan kalles én gang per operasjon. I en `combat`-operasjon kan du bare kalle den hvis `provider_call_next` ikke har kjørt.
+Kjører vanillas implementasjon av den aktive operasjonen og hopper over resten av kjeden. Kan kalles én gang per operasjon. Utenom `mob_ai` og `block_rules` kan du bare kalle den hvis `provider_call_next` ikke har kjørt.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

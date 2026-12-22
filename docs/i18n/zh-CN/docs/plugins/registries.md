@@ -1,11 +1,11 @@
 ---
 title: 注册表
-description: 在插件加载时添加方块、物品、实体类型和其他注册表条目，以及客户端如何看到它们。
+description: 在插件加载时添加方块、物品、实体类型、配方和其他注册表条目，以及客户端如何看到它们。
 ---
 
 # 注册表
 
-插件在加载时（世界加载之前）向游戏的注册表添加条目：带有状态的方块、物品、实体类型等。注册表只能追加。自定义条目的数字 ID 排在其注册表中所有原版条目之后，因此原版 ID 都不会移动；存档按命名空间 ID 记录条目，因此插件更新后即使编号不同，世界也会保留其自定义方块和物品。插件加载完成后，注册表即被冻结。
+插件在加载时（世界加载之前）向游戏的注册表添加条目：带有状态的方块、物品、实体类型等。注册表只能追加。自定义条目的数字 ID 排在其注册表中所有原版条目之后，因此原版 ID 都不会移动；存档按命名空间 ID 记录条目，因此插件更新后即使编号不同，世界也会保留其自定义方块和物品。插件加载完成后，注册表即被冻结，但如果管理员设置了 `plugin-reload-registry-policy=reconfigure`，[热重载](reloading.md)仍可添加配方以外的条目。
 
 ## 示例 {#example}
 
@@ -35,7 +35,7 @@ pub struct LampItem {
 | --- | --- |
 | `@block(id, template:)` | 一个行为与 `template`（默认 `minecraft:stone`）相同的方块。每个字段是它的一个属性：`bool` 的取值是 `false` 和 `true`，整数的取值来自 `@range(min, max)`，且须在其类型范围内，从 `i32` 范围内开始时不得超过 2,147,483,647，`String` 的取值来自 `@values("a", "b")`，只用小写字母、数字和 `_`。每个字段的默认值都是字面量，这些默认值构成它的默认状态。一个方块最多有 65,536 个状态。 |
 | `@item(id, base:)` | 一个物品，其定义的键就是各字段及其默认值：`max_stack`（`i32`）、`components`（复合标签的 SNBT 文本，`String`，例如 `#"{'minecraft:rarity': 'rare'}"#`）、`block` 和 `base`（`String`）以及 `creative`（`bool`）。`base` 也可以作为参数而不是字段给出。其他名称或类型的字段，或服务器不接受的值（例如不在 1 到 99 之间的 `max_stack`，或不是 ID 的 `block` 或 `base`），会使构建失败。 |
-| `@entity(id)` | 一个实体类型，方式相同，键为 `width`、`height` 和 `eye_height`（`f32`），`category`（`String`），`tracking_range` 和 `update_interval`（`i32`），`fire_immune` 和 `summonable`（`bool`），`data`（数据槽复合标签列表的 SNBT 文本，`String`）以及 `callbacks`（`List<String>`）。`data` 数据槽的 `codec`，以及其 `default` 是否符合它，由服务器在加载插件时检查。 |
+| `@entity(id)` | 一个实体类型，方式相同，键为 `template` 和 `display`（`String`），`width`、`height` 和 `eye_height`（`f32`），`category`（`String`），`tracking_range` 和 `update_interval`（`i32`），`fire_immune` 和 `summonable`（`bool`），`data`（数据槽复合标签列表的 SNBT 文本，`String`）以及 `callbacks`（`List<String>`）。`data` 数据槽的 `codec`，以及其 `default` 是否符合它，由服务器在加载插件时检查。 |
 
 字段无法给出的键，例如方块的 `resistance` 或它在某些状态下的红石信号，要在单独的部件中通过 `registry_register` 和 `block_states_register` 注册。下面是同一盏灯，抗爆性与石头相同，点亮时发出强度 15 的红石信号：
 
@@ -66,7 +66,7 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 }
 ```
 
-注册需要 `registries` 能力，该能力只能由管理员授予：
+注册需要 `registries` 能力。只要 `plugin.toml` 申请了该能力，服务器就会授予，除非管理员拒绝。设为 `require-trusted-plugins=true` 时，管理员必须将插件加入 `trusted-plugins`，或授予该能力（见[能力](capabilities-and-budgets.md#capabilities)）：
 
 ```toml
 # plugins/capabilities.toml
@@ -76,7 +76,7 @@ grant = ["registries"]
 
 ## 调用 {#calls}
 
-这两个调用都只能在插件加载期间、在全局实例中使用。
+这些调用都只能在插件加载期间、在全局实例中使用。`recipe_register` 有[单独的一节](#recipes)。
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
@@ -119,13 +119,14 @@ grant = ["registries"]
 | 方块的 `use` | 在模板的处理之前，玩家使用它时。 | 插件已处理时为 1，此时模板的使用不会运行；或为空。 |
 | 方块的 `break` | 在模板的处理之后，玩家在创造模式以外用能采集它的东西破坏它时（即原版的 `playerDestroy` 运行时）。 | 空。 |
 | 实体的 `tick` | 在它自己的刻之后，回合结束时。 | 空。 |
+| 实体的 `physics` | 在 `tick` 之后，附带实体的位置和运动情况。 | 一个 `Vec3`，即让它移动的位移，每个轴都须为有限值且不超过 10 格。服务器会让它在碰到方块时停下。返回空则让它保持不动。 |
 | 实体的 `interact` | 在默认处理之前，玩家使用它时。 | 插件已处理时为 1，此时默认处理不会运行；或为空。 |
-
-`physics`: 在 `tick` 后运行；返回 `Vec3` 以进行带碰撞检测的移动，无返回值则保持原位。 `collide`: 仅报告重叠，不推挤。 `hurt`: 在战斗链之后运行；1 表示接受，0 或无返回值表示忽略。
+| 实体的 `collide` | 其他实体与它重叠时。两者都不会被推开。 | 空。 |
+| 实体的 `hurt` | 它被击中时，在所有战斗提供者之后，附带伤害类型、攻击者和伤害量。 | 1 表示承受这次攻击。0 或为空则忽略，因此没有此回调的类型不会受到伤害。 |
 
 延迟是 1 到 72000 刻的小端序 `u32`，到时如果方块仍是同一状态，它会再受到一次刻。其他任何应答都会使调用失败，而失败的调用不会改变任何东西。
 
-这些调用在刻线程上、在方块或实体所在的区域内、使用刻预算运行，并可以用 `block_get`、`blocks_read` 和 `world_top_y` 读取该区域的方块。`use`、`break` 和 `interact` 在玩家操作时运行。方块的其他回调会进入其所在维度的队列，在引起它们的步骤（例如一个计划刻或玩家的一个数据包）结束时按到来的顺序调用，它们引起的调用则排在它们之后。超过 512 次调用的连锁会在那里停止，服务器会在日志中记录跳过的内容。
+这些调用在刻线程上、在方块或实体所在的区域内、使用刻预算运行，并可以用 `block_get`、`blocks_read` 和 `world_top_y` 读取该区域的方块，用 `block_set` 和 `blocks_write` 设置方块，并对其中的实体使用[实体调用](entities.md#calls)。它们设置的内容会排在已在等待的调用之后。`use`、`break` 和 `interact` 在玩家操作时运行。方块的其他回调会进入其所在维度的队列，在引起它们的步骤（例如一个计划刻或玩家的一个数据包）结束时按到来的顺序调用，它们引起的调用则排在它们之后。超过 512 次调用的连锁会在那里停止，服务器会在日志中记录跳过的内容。
 
 使用 SDK 时，`@block` 和 `@entity` 为每个回调接受一个 `on_` 参数，指定它调用的函数名，并把该回调加入 `callbacks`：
 
@@ -158,7 +159,36 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 }
 ```
 
-方块的 `on_neighbor`、`on_tick`、`on_random_tick` 和 `on_place` 函数返回一个延迟，没有则返回 0；`on_use` 和实体的 `on_interact` 返回是否处理了这次使用；`on_break` 和实体的 `on_tick` 不返回任何值。
+方块的 `on_neighbor`、`on_tick`、`on_random_tick` 和 `on_place` 函数返回一个延迟，没有则返回 0；`on_use` 和实体的 `on_interact` 返回是否处理了这次使用；`on_break` 以及实体的 `on_tick` 和 `on_collide` 不返回任何值。实体的 `on_physics` 返回 `Vec3?`，`on_hurt` 返回它是否承受这次攻击。
+
+一个每刻向上飘 0.02 格、除魔法外不受任何伤害的小精灵：
+
+```calx
+import calcite.{EntityHurtCall, EntityPhysicsCall, RegionCtx, RegistryEntry, Vec3}
+import calcite.attrs.{entity, plugin}
+
+@plugin(id: "wisps", name: "Wisps", version: "0.1.0")
+pub struct Wisps {
+    wisp: Wisp
+}
+
+@entity("wisps:wisp", on_physics: "wisp_move", on_hurt: "wisp_hurt")
+pub struct Wisp {
+    pub template: String = "minecraft:interaction"
+    pub width: f32 = 1.0f32
+    pub height: f32 = 1.0f32
+    pub eye_height: f32 = 0.85f32
+    pub summonable: bool = true
+}
+
+fn wisp_move(_ctx: RegionCtx, call: EntityPhysicsCall) -> Vec3? ! AbiError {
+    return some(Vec3 { x: call.vx, y: 0.02, z: call.vz })
+}
+
+fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
+    return (try ctx.id_name(RegistryEntry { raw: call.damage_type })) == "minecraft:magic"
+}
+```
 
 自定义方块通过 `block_entity` 指定方块实体类型。若该类型设置了 `ticks: 1b`，每当该实体可以进行刻更新时，服务器就按方块实体的顺序回调注册它的插件。目标是该类型的条目句柄；输入为 `BLOCK_CALLBACK_TICK`，其后是 `BlockTickCall`，响应必须为空。使用 `block_entity_nbt_read` 和 `block_entity_nbt_merge` 读写其保存数据。启用 `sync: 1b`（默认值）时，变更数据和区块初始数据会发送给具有该类型重映射或原版显示的客户端。
 
@@ -190,8 +220,59 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 
 `custom_data` 中的 `"calcite:item"` 归服务器所有：`registry_register` 拒绝组件中设置了它的物品定义，`item_make` 拒绝设置了它的组件。
 
-## 注册配方
+## 配方 {#recipes}
 
-加载插件时调用 `recipe_register`。如果数据包中有同名配方，优先使用数据包的配方。修改插件配方后需重启服务器。若只允许玩家使用某个合成网格配方，请将 `player_only` 设为 `true`。
+`recipe_register(name, definition)` 在插件加载时添加一个配方。`definition` 是 JSON 文本，形式与数据包中的配方相同，并带有完整的 `type`。它需要 `registries`。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "forge", name: "Forge", version: "0.1.0")
+pub struct Forge {
+    recipes: Recipes
+}
+
+pub struct Recipes {}
+
+impl Part for Recipes {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // Eight sticks around a coal block make 16 torches. Only players can craft it.
+        try ctx.recipe_register(String("torches"), String(#"
+            {
+              "type": "minecraft:crafting_shaped",
+              "pattern": ["///", "/C/", "///"],
+              "key": { "/": "minecraft:stick", "C": "minecraft:coal_block" },
+              "result": { "id": "minecraft:torch", "count": 16 },
+              "player_only": true
+            }
+        "#))
+        try ctx.recipe_register(String("glass_pane"), String(#"
+            {
+              "type": "minecraft:stonecutting",
+              "ingredient": "minecraft:glass",
+              "result": { "id": "minecraft:glass_pane", "count": 2 }
+            }
+        "#))
+    }
+}
+```
+
+| 类型 | 说明 |
+| --- | --- |
+| `crafting_shaped`、`crafting_shapeless` | 材料可以写成 `{"item": ..., "components": {...}}`，此时列出的每个组件都必须完全匹配。这类配方不会出现在配方书中。 |
+| `crafting_transmute` | 将 `input` 物品的组件复制到唯一的 `result` 上。`material_count` 为 1 到 8。 |
+| `smelting`、`blasting`、`smoking`、`campfire_cooking` | 一个 `ingredient`，以及 1 到 32767 刻的 `cookingtime`。 |
+| `brewing` | `input`、`reagent`，以及每个瓶子的一个 `output`。[`"brew"`](events.md#world) 中有示例。 |
+| `stonecutting` | 一个 `ingredient`。 |
+| `smithing_transform` | `base`，以及可选的 `template` 和 `addition`。 |
+| `smithing_trim` | 用 `pattern` 代替 `result`。如果服务器没有该纹饰图案，则跳过该配方。 |
+
+每个类型都以 `minecraft:` 开头。在合成类型中，`"player_only": true` 表示该配方只供玩家使用：合成器会跳过它。要让配方取决于由谁合成，请在 [`"craft_item"`](events.md#blocks-items-and-inventories) 中检查。合成网格以外的材料须为原版物品。产物可以是插件自己的物品，前提是它已经注册并带有 `base`。
+
+数据包中的同名配方优先。更改或新增配方需要重启服务器：热重载会被拒绝。
+
+定义无法读取或超过 8192 字节，或者名称超过 256 字节或位于其他命名空间时，返回 `bad_argument`；名称已被使用时返回 `conflict`；插件的配方超过 256 个，或所有插件的配方合计超过 1024 个时，返回 `budget_exceeded`；加载之后调用返回 `wrong_phase`。
 
 参考文档（英文）：[registry](../../../../../docs/plugins/api/registry.md)。

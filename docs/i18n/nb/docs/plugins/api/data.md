@@ -11,7 +11,7 @@ NBT-poster som hosten eier per spiller, entitet, chunk, verden eller global inst
 
 ## data_read
 
-Leser en lagret post. Hosten eier bytene, så de følger eieren mellom regioner og bevares ved ny innlasting.
+Leser en lagret post. Hosten eier bytene, så de følger eieren mellom regioner og bevares ved ny innlasting. Poster for entiteter virker ikke ennå. Alle entitetsnøkler gir `stale_handle`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

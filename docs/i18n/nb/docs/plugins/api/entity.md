@@ -68,7 +68,7 @@ Returnerer 0 når kallet lykkes.
 
 ## entity_teleport
 
-Ber om å teleportere en entitet. Forlater den regionen, overføres den ved barrieren. Vanlige regionkall legger operasjonen i kø.
+Ber om å teleportere en entitet. Forlater den regionen, overføres den ved barrieren. Vanlige regionkall legger operasjonen i kø. Gir `denied` i en håndterer for `player_teleport`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ Returnerer 0 når kallet lykkes.
 
 ## entity_set_velocity
 
-Setter farten til en entitet. Kan brukes på den aktive moben i `act` for `mob_ai` og i `start`, `stop` og `tick` for et mål. Endringen trer i kraft sammen med de andre ordrene før moben flytter seg. Gir `wrong_phase` i `sense`, `can_use` og `can_continue` og `denied` for en annen entitet. Vanlige regionkall legger operasjonen i kø.
+Setter farten til en entitet. Kan brukes på den aktive moben i `act` for `mob_ai` og i `start`, `stop` og `tick` for et mål. Endringen trer i kraft sammen med de andre ordrene før moben flytter seg. Gir `wrong_phase` i `sense`, `can_use` og `can_continue`, og `denied` i et `mob_ai`-kall for alle andre entiteter enn moben selv. Vanlige regionkall godtar alle entiteter i regionen og legger operasjonen i kø.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ Returnerer 0 når kallet lykkes.
 
 ## entity_damage
 
-Skader en entitet etter vanillas skaderegler og eventuell kampleverandør. Kan brukes på den aktive moben i `act` for `mob_ai`. Skaden påføres når kallet returnerer, slik `/damage` gjør. Ingen spiller krediteres for skaden. En spiller, et tamt dyr eller en hest med eier som angriper gir derfor `bad_argument`. Har en spiller skadet moben de siste 100 tickene, regnes drapet likevel som spillerens, som med `/damage` i vanilla. Gir `wrong_phase` i `sense` og `goal` og `denied` for en annen entitet. Vanlige regionkall legger operasjonen i kø.
+Skader en entitet etter vanillas skaderegler og eventuell kampleverandør. Kan brukes på den aktive moben i `act` for `mob_ai`. Skaden påføres når kallet returnerer, slik `/damage` gjør. Ingen spiller krediteres for skaden. En spiller, et tamt dyr eller en hest med eier som angriper gir derfor `bad_argument`. Har en spiller skadet moben de siste 100 tickene, regnes drapet likevel som spillerens, som med `/damage` i vanilla. Gir `wrong_phase` i `sense` og `goal`, og `denied` i et `mob_ai`-kall for alle andre entiteter enn moben selv. Vanlige regionkall godtar alle entiteter i regionen og legger operasjonen i kø.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ Returnerer 0 når kallet lykkes.
 
 ## entity_heal
 
-Helbreder en levende entitet opptil maksimal helse. I `act` for `mob_ai` gjelder dette den aktive moben og trer i kraft når kallet returnerer. Gir `wrong_phase` i `sense` og `goal` og `denied` for en annen entitet. Vanlige regionkall legger operasjonen i kø.
+Helbreder en levende entitet opptil maksimal helse. I `act` for `mob_ai` gjelder dette den aktive moben og trer i kraft når kallet returnerer. Gir `wrong_phase` i `sense` og `goal`, og `denied` i et `mob_ai`-kall for alle andre entiteter enn moben selv. Vanlige regionkall godtar alle entiteter i regionen og legger operasjonen i kø.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -146,7 +146,7 @@ Returnerer 0 når kallet lykkes.
 
 ## entity_add_effect
 
-Gir en levende entitet en mob-effekt. I `act` for `mob_ai` gjelder dette den aktive moben og trer i kraft når kallet returnerer, som med `/effect give`. Gir `wrong_phase` i `sense` og `goal` og `denied` for en annen entitet. Vanlige regionkall legger operasjonen i kø.
+Gir en levende entitet en mob-effekt. I `act` for `mob_ai` gjelder dette den aktive moben og trer i kraft når kallet returnerer, som med `/effect give`. Gir `wrong_phase` i `sense` og `goal`, og `denied` i et `mob_ai`-kall for alle andre entiteter enn moben selv. Vanlige regionkall godtar alle entiteter i regionen og legger operasjonen i kø.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ Returnerer 0 når kallet lykkes.
 
 ## entity_remove_effect
 
-Fjerner en mob-effekt fra en levende entitet. I `act` for `mob_ai` gjelder dette den aktive moben og trer i kraft når kallet returnerer. Gir `wrong_phase` i `sense` og `goal` og `denied` for en annen entitet. Vanlige regionkall legger operasjonen i kø.
+Fjerner en mob-effekt fra en levende entitet. I `act` for `mob_ai` gjelder dette den aktive moben og trer i kraft når kallet returnerer. Gir `wrong_phase` i `sense` og `goal`, og `denied` i et `mob_ai`-kall for alle andre entiteter enn moben selv. Vanlige regionkall godtar alle entiteter i regionen og legger operasjonen i kø.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

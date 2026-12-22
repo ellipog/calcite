@@ -16,8 +16,12 @@
 ///
 /// And `listeners_touched` gives every listener that isn't as its mob is, after the same changes.
 ///
-/// Last, crowds of mobs with brains tick with every check on: each search of those near one gives
-/// the one that going through all of them gives.
+/// Crowds of mobs with brains tick with every check on: each search of those near one gives the one
+/// that going through all of them gives. So do two such crowds far apart, whose level splits its
+/// tick between them, where a kept record is also as its mob is.
+///
+/// Last, a mob's goal selector knows whether it breeds whichever other goals run, also with more
+/// goals than its bits have places for.
 module test.cal_2665
 
 import nbt.snbt.{parse_compound}
@@ -34,6 +38,7 @@ import world.inside.{intersected, swept_boxes}
 import world.item_entity.{ItemEntity}
 import world.leash.{Held, Leash}
 import world.experience_orb.{Follower}
+import world.goals.{Breed, Goal, GoalSelector}
 import world.living.{Listening, LivingFacts}
 import world.loot.{Loot}
 import world.mob.{ALLAY, COW, ENDER_DRAGON, EVOKER, FOX, IRON_GOLEM, Mob, PIG, PIGLIN, SPECIES_TOP, TRADER_LLAMA, VILLAGER, WARDEN, WOLF, ZOMBIE}
@@ -731,11 +736,19 @@ fn swept() -> (i64, i64) {
 }
 
 // Ticks crowds of mobs with brains near each other and a player, and those they look for, some
-// going as they do. `next_near` and `near_place` panic where they find another than they should.
-// How many had a target as each round ended.
-fn crowds(v: Vanilla) -> i32 {
-    let (made, _) = one_player(v, RsaKey.generate(1024), String("cal2665-crowds"), String("Alice"))
+// going as they do; two of them in regions of their own where `split`. `next_near` and `near_place`
+// panic where they find another than they should. How many had a target as each round ended, and how
+// many times a kept record was held against its mob.
+fn crowds(v: Vanilla, split: bool) -> (i32, u64) {
+    let (made, _) = one_player(v, RsaKey.generate(1024), "cal2665-crowds-{split}", String("Alice"))
     var rig = made
+    var places: List<i32> = [0]
+    if split {
+        let bob = rig.join("Bob")
+        rig.console(String("tp Bob 720 -60 0"))
+        rig.accept_pending(bob)
+        places.push(720)
+    }
     for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_griefing false"] {
         rig.console("gamerule {rule}")
     }
@@ -761,21 +774,33 @@ fn crowds(v: Vanilla) -> i32 {
         ("axolotl", "", 5),
         ("sniffer", "", 3),
         ("camel", "", 3),
+        ("fox", "", 4),
+        ("pillager", "PersistenceRequired:1b", 4),
+        ("wolf", "", 3),
     ]
     var n = 0
-    for (kind, data, count) in kinds {
-        for _ in 0..count {
+    for (kind, data, most) in kinds {
+        for _ in 0..if split { (most + 2) / 3 } else { most } {
             // Two blocks apart, in rows of eleven.
-            rig.console_fast("summon minecraft:{kind} {n % 11 * 2 - 10} -60 {n / 11 * 2 - 9} \{{data}\}")
+            for x in places {
+                rig.console_fast("summon minecraft:{kind} {x + n % 11 * 2 - 10} -60 {n / 11 * 2 - 9} \{{data}\}")
+            }
             n += 1
         }
     }
+    if split {
+        rig.console(String("effect give @a minecraft:resistance infinite 4"))
+    }
     var targets = 0
-    for round in 0..6 {
+    var width = 0usize
+    for round in 0..if split { 2 } else { 6 } {
         if round == 3 {
             rig.console_fast("summon minecraft:warden 0 -60 0")
         }
-        rig.tick_n(30)
+        for _ in 0..30 {
+            rig.tick()
+            width = width.max(rig.server.mob_turn_width(0))
+        }
         for id in 1..1000 {
             if rig.server.mob_target(0, id) != none {
                 targets += 1
@@ -790,8 +815,37 @@ fn crowds(v: Vanilla) -> i32 {
             }
         }
     }
+    check(width == if split { 2usize } else { 0usize }, "{width} regions' mobs took their turns, split: {split}")
+    let held = rig.server.kept_records_held(0)
     stopped(mut rig)
-    return targets
+    return (targets, held)
+}
+
+// Asks a selector of `n` goals whether it breeds with every pair of them running: only where one of
+// the two is a `BreedGoal`, which `breeds` says by its place.
+fn breeding_told(n: usize, breeds: List<usize>) -> i32 {
+    var g = GoalSelector()
+    for i in 0..n {
+        if breeds.contains(i) {
+            g.add(i32.wrap(i), 0u32, false, Goal.Breed(Breed { speed: 1.0 }))
+        } else {
+            g.add(i32.wrap(i), 0u32, false, Goal.Float(0))
+        }
+    }
+    check(not g.breeding(), String("a selector with nothing running breeds"))
+    var asked = 0
+    for i in 0..n {
+        for j in i..n {
+            g.set_running(i, true)
+            g.set_running(j, true)
+            let want = breeds.contains(i) or breeds.contains(j)
+            check(g.breeding() == want, "of {n} goals {i} and {j} run, and it breeds: {not want}")
+            g.set_running(i, false)
+            g.set_running(j, false)
+            asked += 1
+        }
+    }
+    return asked
 }
 
 pub fn main() {
@@ -815,8 +869,13 @@ pub fn main() {
     let (alone, twins) = found_by_uuid(v)
     check(alone > 1000 and twins > 1000, "only {alone} found alone and {twins} among others of the same UUID")
     println("ok 5 an entity is found by its UUID as among all ({alone} alone, {twins} with others of the same)")
-    let targets = crowds(v)
-    check(targets > 10, "only {targets} targets in crowds")
-    println("ok 6 brains in crowds find whom they should ({targets} targets)")
+    for split in [false, true] {
+        let (targets, held) = crowds(v, split)
+        check(targets > 10, "only {targets} targets in crowds, split: {split}")
+        check(held > 10000u64, "only {held} kept records held against their mobs, split: {split}")
+        println("ok 6 mobs in crowds find whom they should, split: {split} ({targets} targets, {held} kept records)")
+    }
+    let asked = breeding_told(12, [3usize, 7usize]) + breeding_told(70, [2usize, 63usize, 66usize])
+    println("ok 7 a mob that breeds is known to with any other goal running ({asked} pairs)")
     println("ok")
 }

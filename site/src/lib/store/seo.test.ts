@@ -4,11 +4,12 @@ import sitemap from '@/app/sitemap';
 import { LOCALES } from '@/lib/i18n/config';
 import { STORE_EN } from '@/lib/i18n/store-en';
 import { getStoreDict } from '@/lib/i18n/store';
-import { catalogueOf } from '@/lib/store/catalogue';
+import { bitsToPNG } from '@/lib/png';
+import { catalogueOf, projectOf } from '@/lib/store/catalogue';
 import { publisherOf } from '@/lib/store/creators';
-import { NEWEST } from '@/lib/store/fixtures/listings';
+import { NEWEST, releasesOf } from '@/lib/store/fixtures/listings';
 import { collectionLd, creatorLd, projectLd } from '@/lib/store/ld';
-import { avatarData, iconData } from '@/lib/store/og';
+import { avatarData, iconData, projectImage, shotData } from '@/lib/store/og';
 import { indexed, PRIVATE, STORE_INDEXED, storePages, storeRobots } from '@/lib/store/seo';
 
 const RECORD = {
@@ -31,16 +32,18 @@ test('the sitemap lists every Store page, and leaves the Store out while it is n
 	const projects = catalogueOf(NEWEST);
 	const pages = storePages(projects);
 	const paths = pages.map(([p]) => p);
-	assert.deepEqual(paths.slice(0, 2), ['/store', '/store/ports']);
-	for (const p of [...projects.plugins, ...projects.ports]) assert.ok(paths.includes(`/store/${p.tab}/${p.id}`), p.id);
-	assert.ok(paths.includes('/store/creators'));
-	assert.ok(paths.some((p) => /^\/store\/creators\/github\/[1-9][0-9]*$/.test(p)));
+	assert.deepEqual(paths.slice(0, 2), ['/plugins', '/plugins/ports']);
+	for (const p of projects.plugins) assert.ok(paths.includes(`/plugins/${p.id}`), p.id);
+	for (const p of projects.ports) assert.ok(paths.includes(`/plugins/ports/${p.id}`), p.id);
+	assert.ok(paths.includes('/plugins/creators'));
+	assert.ok(paths.some((p) => /^\/plugins\/creators\/github\/[1-9][0-9]*$/.test(p)));
 	assert.equal(new Set(paths).size, paths.length);
 	for (const [, at] of pages) if (at) assert.match(at, /^\d{4}-\d{2}-\d{2}$/);
-	assert.deepEqual(storePages({ plugins: [], ports: [] }), [['/store', undefined], ['/store/ports', undefined], ['/store/creators', undefined]]);
+	assert.deepEqual(storePages({ plugins: [], ports: [] }), [['/plugins', undefined], ['/plugins/ports', undefined], ['/plugins/creators', undefined]]);
 
 	const urls = (await sitemap()).map((e) => e.url);
-	assert.equal(urls.some((u) => u.includes('/store')), STORE_INDEXED);
+	assert.equal(urls.some((u) => /^https:\/\/calcitemc\.com(?:\/[a-z]{2})?\/plugins(?:\/|$)/.test(u)), STORE_INDEXED);
+	assert.ok(urls.includes('https://calcitemc.com/docs/plugins'));
 	assert.ok(urls.includes('https://calcitemc.com') && urls.includes('https://calcitemc.com/zh') && urls.includes('https://calcitemc.com/pt/download'));
 	for (const e of await sitemap()) assert.equal(Object.keys(e.alternates?.languages ?? {}).length, LOCALES.length, e.url);
 });
@@ -50,8 +53,8 @@ test('a plugin is a free SoftwareApplication at its canonical, localized address
 	const publisher = publisherOf({ ...RECORD, publisher: p.listing.publisher });
 	const ld = projectLd(getStoreDict('es'), 'es', p, publisher);
 	assert.equal(ld['@type'], 'SoftwareApplication');
-	assert.equal(ld['@id'], `https://calcitemc.com/store/plugins/${p.id}#software`);
-	assert.equal(ld.url, `https://calcitemc.com/es/store/plugins/${p.id}`);
+	assert.equal(ld['@id'], `https://calcitemc.com/plugins/${p.id}#software`);
+	assert.equal(ld.url, `https://calcitemc.com/es/plugins/${p.id}`);
 	assert.equal(ld.name, p.name);
 	assert.equal(ld.description, p.listing.directory.summary);
 	assert.equal(ld.inLanguage, 'es');
@@ -76,24 +79,24 @@ test("a creator's page is a ProfilePage about them, with their projects", () => 
 	const publisher = publisherOf(RECORD)!;
 	const ld = creatorLd(STORE_EN, 'ja', publisher, plugins.slice(0, 2));
 	assert.equal(ld['@type'], 'ProfilePage');
-	assert.equal(ld.url, 'https://calcitemc.com/ja/store/creators/github/4242');
+	assert.equal(ld.url, 'https://calcitemc.com/ja/plugins/creators/github/4242');
 	const who = ld.mainEntity as Record<string, unknown>;
 	assert.equal(who['@type'], 'Person');
 	assert.equal(who.name, 'Thimble Tram');
 	assert.equal(who.description, 'Ferries');
-	assert.deepEqual(ld.hasPart, plugins.slice(0, 2).map((p) => ({ '@id': `https://calcitemc.com/store/plugins/${p.id}#software` })));
+	assert.deepEqual(ld.hasPart, plugins.slice(0, 2).map((p) => ({ '@id': `https://calcitemc.com/plugins/${p.id}#software` })));
 	assert.equal(creatorLd(STORE_EN, 'en', publisher, []).hasPart, undefined);
 });
 
 test('a browse page lists its items in order', () => {
-	const ld = collectionLd('zh', 'Plugin store', '/store', [
-		['A', '/store/plugins/a'],
-		[undefined, '/store/creators/github/1'],
+	const ld = collectionLd('zh', 'Plugin store', '/plugins', [
+		['A', '/plugins/a'],
+		[undefined, '/plugins/creators/github/1'],
 	]);
-	assert.equal(ld.url, 'https://calcitemc.com/zh/store');
+	assert.equal(ld.url, 'https://calcitemc.com/zh/plugins');
 	assert.deepEqual((ld.mainEntity as Record<string, unknown>).itemListElement, [
-		{ '@type': 'ListItem', position: 1, url: 'https://calcitemc.com/zh/store/plugins/a', name: 'A' },
-		{ '@type': 'ListItem', position: 2, url: 'https://calcitemc.com/zh/store/creators/github/1' },
+		{ '@type': 'ListItem', position: 1, url: 'https://calcitemc.com/zh/plugins/a', name: 'A' },
+		{ '@type': 'ListItem', position: 2, url: 'https://calcitemc.com/zh/plugins/creators/github/1' },
 	]);
 });
 
@@ -123,6 +126,53 @@ test('a card draws an icon only when it is an https PNG or JPEG of at most 2 MiB
 	assert.equal(await iconData('http://media.example.invalid/i.png', serve(PNG)), null);
 	assert.equal(await iconData(undefined, serve(PNG)), null);
 	assert.equal(seen.length, before, 'no request for an icon that is not https');
+});
+
+test("a plugin's preview is its first gallery image, cropped as its banner, and the card with its icon without one", async () => {
+	const p = projectOf(releasesOf('pillowferry'));
+	const shot = { url: 'https://media.example.invalid/shot.png', alt: '', width: 1080, height: 1920 };
+	const icon = { url: 'https://media.example.invalid/icon.png', alt: '', width: 16, height: 16 };
+	// taller than the card, with ink only at its top, so the crop shows
+	const tall = bitsToPNG(Array.from({ length: 9 * 16 }, (_, i) => (i < 9 * 4 ? 1 : 0)), 9, 16, 120, '#1F3FD0', '#F8F8F5');
+	const square = bitsToPNG([1, 0, 0, 1], 2, 2, 8, '#1F3FD0', '#F8F8F5');
+	const draw = async (gallery: (typeof shot & { focus?: number })[], status = 200) => {
+		const seen: string[] = [];
+		const r = await projectImage({ ...p, listing: { ...p.listing, icon, gallery } }, async (input) => {
+			seen.push(String(input));
+			return String(input) === icon.url ? new Response(new Uint8Array(square)) : new Response(new Uint8Array(tall), { status });
+		});
+		const png = Buffer.from(await r.arrayBuffer());
+		assert.equal(r.headers.get('content-type'), 'image/png');
+		assert.equal(r.headers.get('cache-control'), 'public, max-age=600');
+		assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1200, 630]);
+		return { png, seen };
+	};
+	const [middle, top, second, none, gone] = await Promise.all([
+		draw([shot]),
+		draw([{ ...shot, focus: 0 }]),
+		draw([shot, { ...shot, url: 'https://media.example.invalid/second.png' }]),
+		draw([]),
+		draw([shot], 404),
+	]);
+	assert.deepEqual(middle.seen, [shot.url]);
+	assert.deepEqual(second.seen, [shot.url], 'only the first image is read');
+	assert.ok(!middle.png.equals(top.png), 'the crop follows the banner');
+	assert.deepEqual(none.seen, [icon.url]);
+	assert.ok(!middle.png.equals(none.png));
+	assert.deepEqual(gone.seen, [shot.url, icon.url]);
+	assert.ok(gone.png.equals(none.png), 'an image that cannot be read leaves the card');
+});
+
+test('a gallery image is drawn up to 8 MiB, past what an icon may have', async () => {
+	const sized = (n: number) => async () => {
+		const b = new Uint8Array(n);
+		b.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		return new Response(b);
+	};
+	const url = 'https://media.example.invalid/shot.png';
+	assert.match((await shotData(url, sized(8 * 1024 * 1024))) ?? '', /^data:image\/png;base64,/);
+	assert.equal(await shotData(url, sized(8 * 1024 * 1024 + 1)), null);
+	assert.equal(await iconData(url, sized(3 * 1024 * 1024)), null);
 });
 
 test("a creator card's avatar is drawn in the page's ink", () => {

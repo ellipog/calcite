@@ -110,7 +110,7 @@ Resultado: `bytes`. O composto NBT.
 
 ## block_entity_nbt_merge
 
-Mescla NBT em uma entidade de bloco, como `/data merge block`, e sincroniza com os clientes.
+Mescla NBT em uma entidade de bloco, como `/data merge block`, e sincroniza com os clientes. Sem `console`, retorna `denied` para blocos de comando, atris, placas, placas suspensas, geradores de criaturas e geradores do desafio, cujos dados o vanilla só deixa operadores definirem. Retorna `budget_exceeded` acima de 1 MiB.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

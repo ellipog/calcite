@@ -1,6 +1,6 @@
 ---
 title: インベントリ
-description: プレイヤーのインベントリの読み取りと変更、アイテムスタックの作成、ブロックのないコンテナを開く方法。
+description: プレイヤーのインベントリの読み取りと変更、カスタムアイテムとその動作の作成、ブロックのないコンテナを開く方法。
 ---
 
 # インベントリ
@@ -48,9 +48,11 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_inventory(player)` | プレイヤーのインベントリ。 | `out_of_region`、`stale_handle`。 |
 | `inventory_size(inventory)` | スロット数（41）。 | ほかの呼び出しのハンドル、または退出したプレイヤーのハンドルは `stale_handle`。`out_of_region`。 |
 | `inventory_get(inventory, slot)` | スロットのスタックの NBT。空のスロットでは空のバイト列。 | 40 を超えるスロットは `bad_argument`。`stale_handle`、`out_of_region`。 |
-| `inventory_set(inventory, slot, item)` | スロットにスタックを入れます。空のバイト列ではスロットを空にします。`world_write` が必要です。 | 40 を超えるスロット、文字列の `id` がないスタック、コーデックに合わないコンポーネントは `bad_argument`。`item` が NBT でなければ `bad_layout`。`stale_handle`、`out_of_region`。 |
+| `inventory_set(inventory, slot, item)` | スロットにスタックを入れます。空のバイト列ではスロットを空にします。`world_write` が必要です。 | 40 を超えるスロット、文字列の `id` がないスタック、コーデックに合わないコンポーネントは `bad_argument`。`item` が NBT でなければ `bad_layout`。同じ呼び出しで `player_grant_items` を呼んだ後は `conflict`。`stale_handle`、`out_of_region`。 |
 
-## カスタムアイテム
+これらの呼び出しは、ほかのインベントリにも使えます：`"container_open"` のハンドラーが受け取る変更可能なインベントリ、`"inventory_click"`、`"virtual_menu"`、`"container_close"` が渡す読み取り専用のインベントリ（`inventory_set` は `denied`）、そして[仮想コンテナ](#virtual-containers)（それを開いた呼び出しの実行中）です。サイズはそれぞれ異なるので、`inventory_size` で調べてください。
+
+## カスタムアイテム {#custom-items}
 
 読み込み時に `registries` 権限で型を登録します。ネイティブ版と Wasm 版のプラグインで同じ SDK を使えます。サーバーは `smith:charm` として保存します。リソースパックのモデルがない場合、バニラクライアントにはエメラルドとして表示されます。サーバーだけが配布するアイテムには `creative: false` を指定します。
 
@@ -97,25 +99,96 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
 }
 ```
 
-`player_item_lore` はプレイヤーごとにプラグインの説明文を置き換えます。`ViewerLore.put` にローカルパスを指定し、プレイヤーのリージョンで `send` を使って表全体を送ります。変更時に再送し、空の表で解除します。既定のキーは登録済み ID です。`viewer_key` は任意のスタックの `custom_data` に表示専用の `calcite:lore` を設定します。クリエイティブでは保存済みの説明が表示されます。切断またはプラグインの再読み込みで表を破棄します。
-
 同じリージョンコールバックの中で `inventory_get` から現在のスロットの内容を取得し、`spend` に渡します。`some` が返ったときだけ `inventory_set` を呼びます。`build` はインベントリを変更せずにスタック全体を検証します。前の呼び出しで得た値を書き戻さないでください。
 
 `change` は変更内容、`component` は実際の値を返します。`unset` は既定値を無効化し、`reset` は既定値に戻し、`copy_component` は解決済みの値を一つコピーします。`set` にはコーデックが受け付ける永続コンポーネントを指定できます。`Tool` のルールは速度とドロップを個別に順番に判定します。`modifier` は属性と ID の組を一つ置き換え、`on_consume` は効果を追加します。
 
 `put_data` と `put_tag` はクライアントから見える名前空間付きの `custom_data` を保存します。残り回数や所有者の判定には使わないでください。非公開コンポーネントはサーバー内に留まり、他のサーバープラグインからも読み取れます。
 
-## アイテムとコンテナ {#items-and-containers}
+### プレイヤーごとの説明文 {#lore-per-viewer}
+
+`player_item_lore(player, rows)` は、アイテムを変更せずに、1 人のプレイヤーにだけ別の説明文を表示します。SDK では、`put(ctx, key, lines)` で `ViewerLore` に内容を入れ、プレイヤーのリージョンから `send` で送ります。送るたびに、そのプラグインがそのプレイヤーに表示していたものがすべて置き換わり、空のものを送るとすべて消えます。プレイヤーが切断するか、プラグインがリロードされるまで有効です。
+
+`key` は、`charm` のような、プラグインのカスタムアイテムのパスです。それ以外のスタックに説明文を付けるには、`viewer_key` でスタックにキーを付けます。このキーはほかのクライアントからも見えるので、表示にだけ使ってください。行のないキーは、アイテムの説明文を隠します。クリエイティブモードのプレイヤーには、保存済みの説明文が表示されます。
+
+別の名前空間のキーは `denied`、キー 32 個、1 キーあたり 16 行、1 行あたり 256 バイト、合計 8192 バイトのいずれかを超えると `bad_argument` で失敗します。
+
+### アイテムのアビリティ {#item-abilities}
+
+`calcite.item_abilities` は、アイテムを使ったクリックを 1 つのアクションに変えます。アビリティのきっかけになるイベントを `@on` で購読します：`"player_use_item"`（右クリック）、`"player_interact_block"`、`"player_interact_entity"`、`"player_swing"` です。`ability_input(ctx, e)` はイベントを読み取り、手が空の場合や、ほかのハンドラーがすでに処理したクリックの場合は `none` を返します。`claim(ctx, rule)` はアイテム、手、スニークを確かめ、スロットをもう一度調べてから、クリックを処理済みにします。そのため、何かをする前に呼び出してください。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{Ability, ability_input}
+import calcite.kit.{Event}
+
+@plugin(id: "mender", name: "Mender", version: "0.1.0")
+pub struct Mender {
+    mend: Mend
+}
+
+// Sneak and right-click with an amethyst shard to heal two hearts, every five seconds.
+@on("player_use_item")
+pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = Ability { item: "minecraft:amethyst_shard", sneaking: some(true), cooldown_ticks: 100 }
+    var click = (try ability_input(ctx, e)) else return
+    if try click.claim(ctx, rule) {
+        try ctx.player_heal(click.player, 4.0f32)
+    }
+}
+```
+
+- `cooldown_ticks`（0 から 72000）は、アイテムにバニラのクールダウンを表示します。使えるのは `"player_use_item"` だけです。腕の振りはキャンセルできないので、`claim` しても攻撃は止まりません。
+- ブロックへのクリックでは、使用のイベントも送られることがあります。プレイヤーごとに `AbilityGate` を持たせると、1 つのアビリティの実行は 1 ティックに 1 回までになります。
+- 判定にはアイテムの ID か非公開コンポーネントを使い、名前や説明文は使わないでください。名前や説明文はプレイヤーが真似できます。
+
+残りの処理には、ほかのモジュールが使えます：
+
+| モジュール | 用途 |
+| --- | --- |
+| `calcite.item_cooldowns` | プラグインが管理するクールダウンとチャージ。`group` により、複数のアイテムやトリガーで共有できます。`Cooldowns.claim(tick, rule)` はチャージを 1 つ消費し、チャージがあったかどうかを返します。`read` は残りの数を返します。プレイヤーごとに 1 つの表を持ち、それぞれ 64 グループまでです。保存されず、クライアントにも表示されません。 |
+| `calcite.item_triggers` | `first_trigger(ctx, e, rules)` は、アイテム、手、ブロック、ワールド、パーミッションなどを基に、イベントに一致する最初のルールのインデックスを返します。何かを実行することはありません。 |
+| `calcite.item_instances` | 一点物のアイテム。それぞれが、非公開コンポーネントと保存されるレコードにシリアル番号とリビジョンを持ち、古いリビジョンのコピーは拒否されます。グローバルインスタンスからのみ呼び出してください。アイテムを安全に渡す方法は、モジュールの冒頭のコメントで説明しています。 |
+| `calcite.item_models` | ビルドツール向け：リソースパックのアイテム定義、モデル、テクスチャ、装備のファイルを作ります（`ModelPack`）。これらはパッケージ化する前にプラグインのフォルダーに入れます。 |
+
+### 装備セットとステータス {#equipment-sets-and-stats}
+
+`calcite.equipment` は、`"player_equipment_changed"` のハンドラーでプレイヤーが身に着けているものを読み取ります。`set_count(e, pieces)` はセットの装備をいくつ身に着けているかを数え、`Bonuses` は最大 8 個の効果を集めて [`player_equipment_effects`](players.md#gear-bonuses) で送ります。`calcite.item_stats` は、クリティカル率のようなプラグイン独自の数値を、プレイヤーが身に着けているものについて合計します。その数値が何をするかはプラグインが決めます。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.equipment.{Bonuses, Piece, Slot, set_count}
+import calcite.kit.{Event}
+
+@plugin(id: "goldset", name: "Gold set", version: "0.1.0")
+pub struct GoldSet {
+    dress: Dress
+}
+
+// Two pieces of gold armor give Haste I, all four give Haste II.
+@on("player_equipment_changed")
+pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
+    if e.get<bool>("unavailable") ?? false { return }
+    let worn = try set_count(e, [
+        Piece { slot: Slot.Head, item: "minecraft:golden_helmet" },
+        Piece { slot: Slot.Chest, item: "minecraft:golden_chestplate" },
+        Piece { slot: Slot.Legs, item: "minecraft:golden_leggings" },
+        Piece { slot: Slot.Feet, item: "minecraft:golden_boots" },
+    ])
+    var gains = Bonuses {}
+    if worn >= 2 { try gains.offer("minecraft:haste", if worn == 4 { 1 } else { 0 }) }
+    try gains.apply(ctx, e)
+}
+```
+
+## SDK を使わずにスタックを作る {#building-stacks-without-the-sdk}
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `item_make(item, count, components)` | アイテムのレジストリエントリ `item` から、個数 `count` のスタックを `components` 付きで作ります。`components` はデータコンポーネントのパッチの複合タグで、スタックの `components` と同じ形です。ID の前の `!` はそのコンポーネントを取り除きます。パッチがなければ空のバイト列を渡します。スタックを `inventory_set` が受け取る NBT で返します。スタックはバニラがコマンドのアイテム引数から作るスタックと同じように検証されます：各コンポーネントをコーデックで、個数を 1 からアイテムの最大スタック数までで。 | アイテムでないエントリは `bad_handle`。空気、1 から最大スタック数の外の個数、存在しないコンポーネントの種類、コーデックが受け付けない値、送信だけで保存されないプラグインのコンポーネント、`"calcite:item"` を設定する `custom_data`、NBT で 2 MiB を超えるスタック、複合タグでない `components` は `bad_argument`。`components` が NBT でなければ `bad_layout`。ワールドのレジストリが揃う前（`on_load` の中など）は `wrong_phase`。 |
 | `item_component(stack, component)` | コンポーネントの種類のレジストリエントリから、スタックのデータコンポーネントの 1 つを NBT で返します。スタック自身の値、なければアイテムの既定値です。どちらにもない場合と空のスタックでは空のバイト列。 | コンポーネントの種類でないエントリは `bad_handle`。スタックとして読めないスタックは `bad_argument`。`stack` が NBT でなければ `bad_layout`。ワールドのレジストリが揃う前は `wrong_phase`。 |
-| `inventory_open_virtual(player, menu, title)` | 背後にブロックのないコンテナ画面を開き、そのインベントリを返します。`virtual` の機能と権限が必要です。 | `unsupported`, `bad_handle`, `bad_layout`, `bad_argument`, `denied`. |
-
-チェスト（`minecraft:generic_9x1` から `minecraft:generic_9x6`）、`minecraft:anvil`、`minecraft:hopper` を開けます。返されたハンドルで、開く呼び出し中にスロットを設定できます。`inventory_click` は読み取り専用のスナップショットを渡します。クリックしてもメニューやプレイヤーのアイテムは移動せず、閉じるとカーソルが復元されます。
-
-仮想メニューでは、ウィンドウとメニューの状態が現在のものと一致する場合にのみ `inventory_click` が発生します。2 回目のクリックが 1 回目のクリック前の状態で届くと、Calcite はハンドラーを再度呼び出さず、メニューの内容とカーソル上のアイテムを再送します。
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -126,12 +199,78 @@ let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 ```
 
-## チェストを開き直さずにタイトルを変更する
+## 仮想コンテナ {#virtual-containers}
 
-追跡中の仮想チェストでページを切り替えるには、同じコールバック内で `inventory_edit_virtual` が返した編集ハンドルを `inventory_set_virtual_title` に渡します。スロットも同じハンドルで更新します。書き込みに失敗すると編集全体が破棄されます。
+プラグインは、ボタンのメニューなどのために、背後にブロックのないコンテナ画面を開けます。中のアイテムは表示されるだけです：クリックしてもメニューやプレイヤーのインベントリのものは動かず、画面を閉じるとカーソルは元に戻ります。これらの呼び出しには `virtual` と、呼び出し元のリージョンにいるプレイヤーが必要です。
 
-## キットをまとめて配布する
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `inventory_open_virtual(player, menu, title)` | 呼び出しが成功した後に画面を開き、そのインベントリを返します。中身は同じ呼び出しの中で `inventory_set` を使って入れます。`menu` は `minecraft:generic_9x1` から `minecraft:generic_9x6`（9 から 54 スロット）、`minecraft:anvil`（3）、`minecraft:hopper`（5）のいずれかです。`title` はテキストコンポーネントです。 | ほかのメニューは `unsupported`。メニューでないものは `bad_handle`。`"container_open"` か `"container_close"` のハンドラーの中では `denied`。タイトルについては `bad_layout` か `bad_argument`。 |
+| `inventory_track_virtual(inventory, key)` | 同じ呼び出しの中で、この画面についての `"virtual_menu"` イベントを要求し、そのビュー番号を返します。`key` は、プラグインが自分のメニューを区別するために決める数値です。 | 負の `key` は `bad_argument`。すでに追跡しているときは `conflict`。ほかのプラグインの画面は `denied`。 |
+| `inventory_edit_virtual(player, view)` | 開いている画面のスロットのコピー。`inventory_set` で変更します。変更は、呼び出しが成功した後にすべて同時に反映されます。 | その画面がもう開いていなければ `stale_handle`。ほかのプラグインの画面は `denied`。編集か閉じる操作が待機中のときは `conflict`。 |
+| `inventory_set_virtual_title(inventory, title)` | その編集を使って、画面を閉じずにタイトルを変更します。 | 金床とホッパーは `unsupported`。編集でないインベントリは `denied`。 |
+| `inventory_close_virtual(player, view)` | その画面がまだ開いていれば閉じます。 | `inventory_edit_virtual` と同じ。 |
 
-プレイヤーのリージョンでキットを配布するコマンドでは、`player_grant_sequence` を読み、次の番号を `player_grant_items` に渡します。全量が入らない場合は何も配布されません。後のコマンドで番号を再確認してから受け取り済みとして記録します。
+編集への書き込みが 1 つでも失敗すると、編集全体が破棄されます。ページのあるメニューでは、スロットとタイトルを同じ編集で変更してください。
+
+`"virtual_menu"` は、画面が開いたとき、プレイヤーがクリックしたとき、画面が閉じたときを知らせます。次の `/menu` は、中央にエメラルドのある 1 行の画面を開き、エメラルドをクリックするとメニューが閉じます：
+
+```calx
+import calcite.{AbiError, REGISTRY_MENU, RegionCtx, VIRTUAL_MENU_PHASE_CLICK}
+import calcite.attrs.{Owner, command, on, permission, plugin, session}
+import calcite.items.{new_item}
+import calcite.kit.{Event, Source, Text, tell}
+
+@plugin(id: "menus", name: "Menus", version: "0.1.0")
+pub struct Menus {
+    use_menu: UseMenu
+    open_menu: OpenMenu
+    menu: Menu
+    clicked: Clicked
+}
+
+const MAIN: i64 = 1
+
+@permission("menus.use")
+pub struct UseMenu {}
+
+// The menu the player has open, for the clicks in it.
+@session(per: Owner.Player)
+pub struct OpenMenu {
+    pub number: i64 = 0
+}
+
+@command("menu", requires: "menus.use")
+pub fn menu(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    let row = try ctx.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x1"))
+    let screen = try ctx.inventory_open_virtual(player, row, try Text.plain("Menu").component(ctx))
+    var button = try new_item("minecraft:emerald")
+    try button.named("Say hello")
+    try ctx.inventory_set(screen, 4, try button.build(ctx))
+    try (OpenMenu { number: try ctx.inventory_track_virtual(screen, MAIN) }).put(ctx, player)
+}
+
+@on("virtual_menu")
+pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    if e.get<i64>("key") != some(MAIN) or e.get<u32>("phase") != some(VIRTUAL_MENU_PHASE_CLICK) { return }
+    if e.get<i32>("slot") == some(4) {
+        try tell(ctx, player, Text.plain("Hello!"))
+        try ctx.inventory_close_virtual(player, (try OpenMenu.of(ctx, player)).number)
+    }
+}
+```
+
+このプラグインは `commands`、`events`、`persistence`、`virtual`、`world_write` を要求します。フェーズの詳細と、`"inventory_click"` で先にクリックを止める方法は、[イベント](events.md#blocks-items-and-inventories)で説明しています。1 回目のクリックの結果がクライアントに届く前に送られた 2 回目のクリックは、プラグインに渡されません：サーバーは代わりに画面を再送します。
+
+## キットをまとめて渡す {#giving-a-whole-kit}
+
+`player_grant_items(player, sequence, items)` は、プレイヤーに複数のスタックを渡します。全部が入りきらない場合は、何も渡しません。プレイヤーが自分のリージョンで実行したコマンドの中でのみ動作し（それ以外では `denied`）、`world_write` が必要です。
+
+- `items` は 1 から 36 個のスタックの NBT リストで、最大 262,144 バイトです。ホットバーとその上の 27 スロットに入り、地面には何も落ちません。入りきらないときは、クリエイティブでも `denied` で失敗します。
+- `sequence` は、`player_grant_sequence(player)` が返す番号（0 から始まります）に 1 を足したものです。ほかの番号は `conflict` で失敗するので、コマンドを再試行してもキットが 2 回渡されることはありません。すでにインベントリを変更した呼び出しの中での付与も `conflict` で失敗します。
+- アイテムはコマンドが成功した後に届きます。届くのは、プレイヤーのインベントリ、場所、選択中のスロットが元のままの場合だけです。そのため、キットを受け取り済みとして記録する前に、後のコマンドで番号が増えたことを確かめてください。
+- 番号はプラグインごと、プレイヤーごとのもので、プレイヤーが再接続するかサーバーが再起動すると最初に戻ります。
 
 リファレンス（英語）：[インベントリ](../../../../../docs/plugins/api/inventory.md)。

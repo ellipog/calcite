@@ -60,7 +60,7 @@ fn announced(data: List<u8>, channel: str) -> bool {
 }
 ```
 
-插件在 `plugin.toml` 中申请 `modded_clients`，由管理员在 `plugins/capabilities.toml` 中授予。拥有该模组的客户端会收到一个字节，即服务器端的模组版本，所有客户端随后都会继续进入游戏。SDK 目前还没有用于 net 调用的属性，因此该组件手动实现 `Part`。
+插件在 `plugin.toml` 中申请 `modded_clients`。设为 `require-trusted-plugins=true` 时，还需要管理员在 `plugins/capabilities.toml` 中授予。拥有该模组的客户端会收到一个字节，即服务器端的模组版本，所有客户端随后都会继续进入游戏。SDK 目前还没有用于 net 调用的属性，因此该组件手动实现 `Part`。
 
 ## net 作用域 {#the-net-scope}
 
@@ -77,9 +77,11 @@ fn announced(data: List<u8>, channel: str) -> bool {
 | 调用 | 能力 | 功能 |
 | --- | --- | --- |
 | `packet_intercept`、`packet_intercept_for`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`、`custom_payload_channel`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap` | `modded_clients` | `modded_clients` |
 
-这两种能力都不会在申请后授予。缺少相应能力的调用以 `missing_capability` 失败。宿主只向在 `plugin.toml` 中列出其所针对协议的插件提供 `raw_packets` 功能，因此没有该列表时，原始数据包调用会以 `unsupported` 失败。
+`connection_player` 不需要任何能力。协议转换插件所用的各个连接调用和帧调用需要的能力，见[参考文档](../../../../../docs/plugins/api/net.md)（英文）。
+
+设为 `require-trusted-plugins=true` 时，这两种能力都不会在申请后授予。缺少相应能力的调用以 `missing_capability` 失败。宿主只向在 `plugin.toml` 中列出其所针对协议的插件提供 `raw_packets` 功能，因此没有该列表时，原始数据包调用会以 `unsupported` 失败。
 
 ## 数据包 ID 和协议版本 {#packet-ids-and-protocol-versions}
 

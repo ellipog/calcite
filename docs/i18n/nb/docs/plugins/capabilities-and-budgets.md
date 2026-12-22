@@ -44,7 +44,7 @@ En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsoll
 | Et `"mob_ai"`-[lag](providers.md#wraps) som får et kall videresendt fra forrige lag | Det som er igjen av pluginens tick-budsjett som for andre kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. Tiden belastes ikke den som kaller. |
 | `on_load` og `on_unload` | 5 s |
 
-Når en plugin har brukt opp tick-budsjettet, hoppes resten av kallene i samme tick over uten at det teller som en feil.
+Når en plugin har brukt opp tick-budsjettet, hoppes resten av kallene i samme tick over uten at det teller som en feil. Meldinger og oppgaver som bare kjører én gang, går ikke tapt. De [venter til neste tick](tasks-and-messages.md#messages).
 
 Serverens tick-frist er uavhengig av pluginens budsjett. Hvis fristen stanser et kall før pluginen har brukt opp budsjettet, forkaster verten virkningene som kallet ennå ikke har tatt i bruk. Stansen teller ikke som en feil og deaktiverer ikke pluginen. Ved avspilling stoppes kallet på det registrerte stedet.
 
@@ -61,7 +61,7 @@ For en protokolloversetter setter `frame-budget-ms` en egen grense for hver innk
 
 ### Hva budsjettet måler {#what-a-budget-measures}
 
-Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjoner den kaller hos hosten. Ventetid før tråden får kjøre, for eksempel ved overbelastning eller veksling til disk, teller ikke. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes det likevel som en overskridelse uansett CPU-tid. Slik kan heller ikke kall som sover eller venter på en lås eller I/O, holde igjen ticken.
+Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjoner den kaller hos hosten. Ventetid før tråden får kjøre, for eksempel ved overbelastning eller veksling til disk, teller ikke. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes det likevel som en overskridelse uansett CPU-tid. Slik kan heller ikke kall som sover eller venter på en lås eller I/O, holde igjen ticken. En ramme i en protokolloversetter har minst 1 sekund i faktisk tid, fordi hver ramme over budsjettet kobler fra en spiller.
 
 ### Slik stoppes et kall {#how-a-call-is-stopped}
 
@@ -85,7 +85,7 @@ Et kall gir feil i disse tilfellene.
 
 Alle feil unntatt negativ status gir en rapport i `crash-reports/plugin-<time>-<id>.txt` med samme oppsett som krasjrapportene i vanilla. Etter panikk, en felle eller et kall som er stoppet fordi det gikk over budsjettet, avviser WebAssembly-instansen alle senere kall. De gir feil til pluginen lastes inn på nytt, men trinnene i verdensgenereringen får en ny instans. I en native plugin kjører neste kall som vanlig.
 
-Etter `plugin-fault-limit` feil (normalt 5) innen `plugin-fault-window-seconds` sekunder (normalt 60) slås pluginen av. Den får ingen flere kall, heapen frigjøres og det gis beskjed i terminalen, i loggen og til operatørene i chatten. Pluginen forblir avslått til serveren starter på nytt, siden `/calcite plugin reload` bare godtar plugins som kjører. Pågår det verdensgenerering i pluginen, slås den av når arbeidet er ferdig.
+Etter `plugin-fault-limit` feil (normalt 5) innen `plugin-fault-window-seconds` sekunder (normalt 60) slås pluginen av. Den får ingen flere kall, heapen frigjøres og det gis beskjed i terminalen, i loggen og til operatørene i chatten. Pluginen forblir avslått til serveren starter på nytt, siden `/plugin reload` bare godtar plugins som kjører. Pågår det verdensgenerering i pluginen, slås den av når arbeidet er ferdig.
 
 ## Karantene {#quarantine}
 

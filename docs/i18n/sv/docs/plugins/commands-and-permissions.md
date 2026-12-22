@@ -64,7 +64,7 @@ Pluginen begär behörigheten `commands` i `plugin.toml`, som beviljas på begä
 
 Funktionen returnerar ingenting eller en `Text`, som avsändaren ser som svaret. Den misslyckas med en `Text`, som avsändaren ser i rött. Ett misslyckat värdanrop inuti den, vidareskickat med `try`, visas som "the server refused it" med statusens namn.
 
-Varje kommando nås som `/<plugin>:<name>`, och som `/<name>` om inte vanilla har det namnet eller en plugin tidigare i plugin-id-ordning tog det.
+Varje kommando nås som `/<plugin>:<name>`, och som `/<name>` om inte vanilla eller Calcite har det namnet eller en plugin tidigare i plugin-id-ordning tog det.
 
 ## Argument {#arguments}
 
@@ -101,6 +101,51 @@ En typ som pluginen själv har implementerar `Argument`: `READS` (`"word"`, `"ph
 
 `arg_`-hjälpfunktionerna returnerar `none` för ett argument som inte angavs, och misslyckas med en `Text` för ett som inte går att läsa som typen.
 
+### Specen {#the-spec}
+
+En spec ger kommandon mer än vad `@command` kan, som en sökväg med flera ord eller ett tal med gränser. Den är ett NBT-compound:
+
+| Nyckel | Innehåller |
+| --- | --- |
+| `path` | En lista med kommandots literala ord, 1 till 8. |
+| `args` | En lista med dess argument, upp till 16. |
+| `optional_from` | Index för det första argumentet som får utelämnas, eller antalet argument om inget får det. |
+| `permission` | Noden som det kräver, eller en tom sträng. |
+| `scope` | `"region"` för bara spelare, i deras region, eller `"global"` för den globala instansen, även för konsolen och RCON. |
+
+Varje argument har ett `name`, en `parser`, valfria `props` och, med `suggest: "ask_server"`, kompletteringar från pluginen. Tolkarna är vanillas: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` och `word`.
+
+`props` beror på tolken:
+
+- `integer`, `long`, `float` och `double` tar `min` och `max`, av tolkens egen typ. Båda måste vara ändliga, och `min` får inte vara större än `max`. Klienten nekar ett tal utanför dem innan det skickas.
+- `entity` tar byte-värdena `single` (bara en träff) och `players` (bara spelare).
+- `resource` tar `registry`, registret som id:t måste finnas i.
+
+Den här delen registrerar `/kit give <player> <count>`, med ett antal från 1 till 64:
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.kit.{Part, arg_spec, command_spec}
+import std.nbt.{Tag}
+
+pub struct KitCommand {}
+
+impl Part for KitCommand {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        var who = LinkedMap<String, Tag>()
+        who.insert(String("single"), Tag.Byte(1))
+        who.insert(String("players"), Tag.Byte(1))
+        var limits = LinkedMap<String, Tag>()
+        limits.insert(String("min"), Tag.Int(1))
+        limits.insert(String("max"), Tag.Int(64))
+        let args: List<Tag> = [arg_spec("player", String("entity"), who, false), arg_spec("count", String("integer"), limits, false)]
+        _ = try ctx.command_register(command_spec(["kit", "give"], args, 2, String("kits.give"), "region"))
+    }
+}
+```
+
+Dess `part_call` hanterar sedan anropet, som i Homes-exemplet.
+
 ## Behörighetsnoder {#permission-nodes}
 
 `@permission("node")` sätts på en tom struct och registrerar noden vid laddningen. Structen får `node()` och `check(ctx, player)`, som anropar `permission_check`. En nod är 1 till 128 byte gemena bokstäver, siffror, `_` och `-`, i delar åtskilda av punkter, som `homes.use` eller `homes.admin.reload`.
@@ -123,12 +168,13 @@ Svar cachas i varje region resten av ticken, så att kontrollera samma nod för 
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
-| `command_register(spec)` | Registrerar ett kommando från en NBT-spec: dess literala sökväg, dess argument med deras tolkar, det första valfria argumentet, dess behörighetsnod och dess omfång. Returnerar kommandots handtag. `@command` anropar det. Global instans, bara i laddningsfasen. Kräver `commands`. | `bad_layout` för en spec som inte går att läsa, med orsaken i serverloggen: en sökväg med fler än 8 ord, ett ord som inte är 1 till 64 gemena bokstäver, siffror, `_`, `-` eller `.`, fler än 16 argument, två argument med samma namn, eller en tolk som en plugins kommando inte kan använda. `conflict` för en sökväg som pluginen redan registrerat, eller en literal och ett argument med samma namn på ett ställe. `bad_argument` för ett plugin-id med en `.`, som inte kan inleda ett kommando. `wrong_phase` efter laddningen. |
+| `command_register(spec)` | Registrerar ett kommando från en NBT-spec: dess literala sökväg, dess argument med deras tolkar, det första valfria argumentet, dess behörighetsnod och dess omfång. Returnerar kommandots handtag. `@command` anropar det. Global instans, bara i laddningsfasen. Kräver `commands`. | `bad_layout` för en spec som inte går att läsa, med orsaken i serverloggen: en sökväg med fler än 8 ord, ett ord som inte är 1 till 64 gemena bokstäver, siffror, `_`, `-` eller `.`, fler än 16 argument, två argument med samma namn, ett `message`-argument vars namn är över 16 tecken, gränser som inte passar tolken, eller en tolk som en plugins kommando inte kan använda. `conflict` för en sökväg som pluginen redan registrerat, eller en literal och ett argument med samma namn på ett ställe. `bad_argument` för ett plugin-id med en `.`, som inte kan inleda ett kommando. `wrong_phase` efter laddningen. |
 | `command_reply(text, failure)` | Svarar den som körde det aktuella kommandot, i rött när `failure` är true. `text` är en NBT-textkomponent. Svar skickas i ordning när anropet returnerar, och kastas om det misslyckas. Region eller global instans. | `bad_argument` om `text` inte är en textkomponent eller är över 1 MiB. `budget_exceeded` när anropets köade ändringar passerar 8 MiB. |
-| `command_run_console(line)` | Ställer ett kommando, utan `/`, i kö för att köras som konsolen vid barriären. Kommandon som köats av ett misslyckat återanrop kastas. Global instans. Kräver `console`, som bara operatören beviljar. | `bad_argument` för en tom rad eller en som innehåller en radbrytning; `budget_exceeded` när anropet får slut på effektbytes. |
+| `command_run_console(line)` | Ställer ett kommando, utan `/`, i kö för att köras som konsolen vid barriären. Kommandon som köats av ett misslyckat återanrop kastas. Global instans. Kräver `console`, som kör vilket kommando som helst, så med `require-trusted-plugins=true` måste en operatör [bevilja den](capabilities-and-budgets.md#capabilities) eller lita på pluginen. | `bad_argument` för en tom rad eller en som innehåller en radbrytning; `budget_exceeded` när anropet får slut på effektbytes. |
 | `permission_register(node, granted_to)` | Registrerar en nod med dess `PermissionDefault`. Att registrera den igen ändrar dess standardvärde. `@permission` anropar det. Global instans, bara i laddningsfasen. | `bad_argument` för en nod som inte är giltig eller ett standardvärde över 5. `conflict` för en nod som en annan plugin registrerat. `wrong_phase` efter laddningen. |
+| `permission_register_namespace(prefix, granted_to)` | Sätter standardvärdet för varje nod under `prefix`, även sådana som används först senare, som `homes.warp.spawn` under `homes.warp`. Själva prefixet omfattas inte. Det gäller tills pluginen laddas ur. Global instans, bara i laddningsfasen. | `bad_argument` för ett prefix som inte är pluginens id eller under det, ett över 126 byte eller ett standardvärde över 5. `wrong_phase` efter laddningen. |
 | `permission_check(player, node)` | Om spelaren har noden: 1 för ja, 0 för nej. Den frågar behörighetsleverantören, om det finns ett anspråk på en, och går annars efter standardvärdet och spelarens operatörsnivå. Region, global instans och nät. | `bad_handle` för ett handtag som inte är en spelares. `stale_handle` för en spelare som servern inte känner till. `denied` inne i en behörighetsleverantörs egen kontroll. |
 
-Vid laddningen, anropa `permission_register_namespace("homes.warp", granted_to)` för att sätta ett standardvärde för warp-noder som skapas senare, som `homes.warp.spawn`. Använd ditt plugin-id eller en punktad nod under det. Det beviljar inte själva prefixet. Ett uttryckligt svar från leverantören vinner, sedan en exakt registrering, sedan den längsta matchande namnrymden.
+Där flera gäller vinner behörighetsleverantörens svar, sedan nodens egen registrering, sedan det längsta prefixet.
 
 Referens: [command](api/command.md), [permission](api/permission.md).

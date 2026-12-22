@@ -241,7 +241,7 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 
 ## 管理 RPC メソッド {#management-rpc-methods}
 
-プラグインは、管理サーバーの JSON-RPC API にメソッドを追加することもできます。管理サーバーのクライアントは、管理用シークレットを使ってそれを呼び出します。各メソッドにはプラグインの ID の下で `plugin:<id>/<name>` という名前が付くので、ほかのプラグインやバニラの名前を奪うことはありません。登録には `management_rpc` 機能と権限が必要です。この権限は要求しても付与されません：運用者が `trusted-plugins` でプラグインを信頼するか、`plugins/capabilities.toml` で付与します：
+プラグインは、管理サーバーの JSON-RPC API にメソッドを追加することもできます。管理サーバーのクライアントは、管理用シークレットを使ってそれを呼び出します。各メソッドにはプラグインの ID の下で `plugin:<id>/<name>` という名前が付くので、ほかのプラグインやバニラの名前を奪うことはありません。登録には `management_rpc` 機能と権限が必要です。`require-trusted-plugins=true` では、この権限は要求しても付与されません：運用者が `trusted-plugins` でプラグインを信頼するか、`plugins/capabilities.toml` で付与します：
 
 ```toml
 [plugins.clock]

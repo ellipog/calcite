@@ -11,7 +11,7 @@ ABI-versionen, funktioner, behörigheter, fel, loggning, och indata och utdata f
 
 ## abi_version
 
-Värdens ABI-version. En plugin som byggts mot en senare delversion kontrollerar funktioner innan den använder funktioner som lagts till sedan dess.
+Värdens ABI-version. En plugin som byggts mot en senare minorversion kontrollerar funktioner innan den använder funktioner som lagts till sedan dess.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

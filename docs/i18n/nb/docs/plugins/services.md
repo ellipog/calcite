@@ -132,7 +132,7 @@ Et typet kall kan feile med statusene for `service_call` [nedenfor](#calls) og m
 | `not_found` | Fra `lookup` hvis pluginen ikke er lastet inn eller ikke eksporterer en tjeneste med dette navnet i hovedversjonen fra deklarasjonen. Fra `call` hvis leverandøren mangler funksjonen med denne indeksen, for eksempel en som ble lagt til i en senere underversjon. |
 | `bad_argument` | Leverandøren kunne ikke lese argumentene i henhold til deklarasjonen. Dataene er ikke nøyaktig én sammensatt verdi uten etterfølgende byte, et felt uten standardverdi mangler eller et felt har feil type. Funksjonen kjørte ikke. |
 | `bad_layout` | Svaret er ikke nøyaktig én tagg av typen som er deklarert hos klienten, eller svaret er ikke tomt der ingen svartype er oppgitt. Funksjonen kjørte. Endringene beholdes med mindre klientens eget kall feiler. |
-| Funksjonens status | Funksjonen feilet med `AbiError`. Klienten får statusen uendret. Alle endringene forkastes. |
+| Funksjonens status | Funksjonen ga en `AbiError`. Klienten får statusen uendret. Alle endringene forkastes. |
 
 ## Eksport {#exporting}
 
@@ -227,7 +227,7 @@ En eksportert tjeneste som er oppført i `act_services = ["write"]`, kan også k
 
 ## Tidsbruk {#time}
 
-Hvert tjenestekall får hele tjenestens eget tickbudsjett, `tick_ms`, uavhengig av tiden tjenestepluginen bruker på egne kall i samme tick. Hvis tjenesten overskrider budsjettet, regnes det som en kjørefeil som for andre kall.
+Hvert tjenestekall får hele tjenestens eget tick-budsjett, `tick_ms`, uavhengig av tiden tjenestepluginen bruker på egne kall i samme tick. Hvis tjenesten overskrider budsjettet, regnes det som en kjørefeil som for andre kall.
 
 Kallet belaster også tiden til den som kaller. Grensen er den laveste av tjenestens eget budsjett og det som er igjen hos den som kaller, minus 1 ms, målt i både tid og drivstoff. Den siste millisekunden er en reserve som kan brukes når kallet returnerer. En WebAssembly-klient har drivstoffet som gjenstår i dens eget kall. Hvis ingenting gjenstår utover reserven, starter ikke kallet.
 
@@ -241,14 +241,14 @@ Et opptak lagrer utfallet av tidskontrollen for hvert kall, og avspilling bruker
 
 ## RPC-metoder for administrasjon {#management-rpc-methods}
 
-En plugin kan også legge til metoder i JSON-RPC-API-et til administrasjonsserveren. Klientene kaller dem med administrasjonshemmeligheten. Navnet er `plugin:<id>/<name>` med pluginens ID, slik at metoden ikke kan ta et navn fra en annen plugin eller fra vanilla. Registrering krever funksjonen og rettigheten `management_rpc`. Rettigheten gis aldri automatisk på forespørsel. Operatøren må gi pluginen tillit i `trusted-plugins` eller tildele rettigheten i `plugins/capabilities.toml`.
+En plugin kan også legge til metoder i JSON-RPC-API-et til administrasjonsserveren. Klientene kaller dem med administrasjonshemmeligheten. Navnet er `plugin:<id>/<name>` med pluginens ID, slik at metoden ikke kan ta et navn fra en annen plugin eller fra vanilla. Registrering krever funksjonen og rettigheten `management_rpc`. Med `require-trusted-plugins=true` gis ikke rettigheten automatisk på forespørsel. Da må operatøren gi pluginen tillit i `trusted-plugins` eller tildele rettigheten i `plugins/capabilities.toml`.
 
 ```toml
 [plugins.clock]
 grant = ["management_rpc"]
 ```
 
-Sett `@rpc_method(name, description:)` på `fn(ctx: GlobalCtx, params: String) -> String`, som også kan feile med `String` eller `AbiError`. Metoden registreres når pluginen lastes inn. Uten rettigheten feiler innlastingen. Hvert kall kjører funksjonen på servertråden i det globale virkeområdet med pluginens klientbudsjett, som en spillerkommando. Kallet har tickbudsjettet for seg selv uavhengig av pluginens egne kall. Når klientkallene har brukt sin del av en tick, hoppes resten av kallene i den ticken over. `params` er forespørselens `params` som JSON-tekst eller tom hvis feltet mangler. Returverdien er resultatet som JSON-tekst, med tom tekst for `null`. En feil av typen `String` gir feil −32603 med teksten i feilens `data`, avkortet til høyst 1 KiB ved en tegngrense. En feil av typen `AbiError` gir samme feil uten `data`. Ingen av delene teller som kjørefeil.
+Sett `@rpc_method(name, description:)` på `fn(ctx: GlobalCtx, params: String) -> String`, som også kan feile med `String` eller `AbiError`. Metoden registreres når pluginen lastes inn. Uten rettigheten feiler innlastingen. Hvert kall kjører funksjonen på servertråden i det globale virkeområdet med pluginens klientbudsjett, som en spillerkommando. Kallet har tick-budsjettet for seg selv uavhengig av pluginens egne kall. Når klientkallene har brukt sin del av en tick, hoppes resten av kallene i den ticken over. `params` er forespørselens `params` som JSON-tekst eller tom hvis feltet mangler. Returverdien er resultatet som JSON-tekst, med tom tekst for `null`. En feil av typen `String` gir feil −32603 med teksten i feilens `data`, avkortet til høyst 1 KiB ved en tegngrense. En feil av typen `AbiError` gir samme feil uten `data`. Ingen av delene teller som kjørefeil.
 
 Denne klokken svarer på `plugin:clock/tick` med serverens tick.
 
@@ -295,6 +295,6 @@ Mulige feil fra `service_call`
 | `service_failed` | Tjenesten utløste panikk eller en felle, svarte med mer enn 1 MiB eller brukte opp sitt eget budsjett. I siste tilfelle hadde den som kalte, mer tid igjen, og tjenesten ble stoppet ved budsjettgrensen eller avsluttet mer enn 2 ms etter den (18 ms for en WebAssembly-tjeneste på Windows). Alle endringene forkastes. Hvert tilfelle regnes som en kjørefeil for tjenesten, unntatt et svar på over 1 MiB. |
 | `budget_exceeded` | Den som kalte, hadde ingen tid eller drivstoff igjen utover reserven på 1 ms ved start, et tidligere kall i samme ytterste kall brukte opp det videresendte budsjettet, tjenesten stoppet ved eller fullførte etter grensen for tiden eller drivstoffet til den som kalte, en tjeneste på eget budsjett avsluttet inntil 2 ms etter grensen, eller endringene ville overskredet grensen for endringer i kø hos den som kalte. Alle tjenestens endringer forkastes. Tjenesten belastes bare med en kjørefeil hvis den avsluttet mer enn 2 ms etter grensen (18 ms for en WebAssembly-tjeneste på Windows). |
 | `bad_argument` | `input` er større enn 1 MiB. |
-| Tjenestens egen status | Tjenesten feilet med en negativ status som den som kalte, får uendret. Alle endringene forkastes. |
+| Tjenestens egen status | Tjenesten ga en negativ status, og den som kalte, får den uendret. Alle endringene forkastes. |
 
 Se [tjenester](../../../../../docs/plugins/api/service.md) og [RPC](../../../../../docs/plugins/api/rpc.md).

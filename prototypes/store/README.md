@@ -1,8 +1,8 @@
 # Plugin store design reference
 
-The approved design for the plugin store pages, kept as a working prototype.
-The public pages on the site are built from it. Its catalogue, creators,
-download counts and analytics are invented sample data.
+The first approved design for the plugin store pages, kept as a working
+prototype. The site's pages were built from it and have been redesigned since.
+Its catalogue, creators, download counts and analytics are invented sample data.
 
 Open it with:
 
@@ -11,7 +11,7 @@ calx serve prototypes/store --bind 127.0.0.1 --port 8460
 ```
 
 Then visit [Store](http://127.0.0.1:8460/) or [Studio](http://127.0.0.1:8460/#/studio).
-`a/` and `b/` are earlier layout variants.
+`a/` and `b/` are earlier layout variants, and `c/` redirects to the Store.
 
 Not included:
 

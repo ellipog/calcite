@@ -5,17 +5,22 @@ description: Build a plugin from source and read its startup message without sta
 
 # Your first native Calx plugin
 
-On Linux, start at the root of a Calcite checkout with a Calx nightly that supports `--plugin` on your `PATH`. Copy the loader sources and SDK from the same revision into a temporary directory. Create the four files shown below there, not in a live server's `plugins` directory.
+On Linux, start at the root of a Calcite checkout with a Calx nightly that supports `--plugin` on your `PATH`. Copy the loader sources, the checkout's `calx.toml`, the package it depends on and the SDK from the same revision into a temporary directory. Create the four files shown below there, not in a live server's `plugins` directory.
 
 ```sh
 work=$(mktemp -d) &&
-  mkdir -p "$work/plugins/hello" &&
+  mkdir -p "$work/bench" "$work/plugins/hello" &&
+  cp calx.toml "$work/" &&
   cp -R src "$work/src" &&
+  cp -R bench/properties "$work/bench/properties" &&
   cp -R plugins/sdk "$work/plugins/sdk" &&
   cd "$work"
 ```
 
 ```text
+calx.toml
+bench/
+  properties/
 src/try_hello.calx
 plugins/
   sdk/
