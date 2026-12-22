@@ -342,7 +342,8 @@ fn add_media_pixels(db: Database) ! StoreError {
 }
 
 // media_removals (CAL-2113): the listing images whose public file is still to be removed, by
-// SHA-256, each with when its removal is due and how often it has failed. No part of the format,
+// SHA-256, each with when its removal is due and how often it has failed. Release bundles taken
+// down are in it too (CAL-2758), with `BUNDLE_EXT` as their type. No part of the format,
 // as media_pixels isn't. A store from before it kept no note of a removal that failed, so every
 // image taken down by then is owed one. All of them are due when a store opens.
 fn add_media_removals(db: Database) ! StoreError {
@@ -1562,27 +1563,39 @@ impl DirectoryStore {
     /// Takes the approved release `digest` down for good, by `admin` at `now`, for `reason`: it's
     /// withdrawn as `revoke` withdraws it, or kept withdrawn when it was revoked already, and its
     /// bytes are removed from `staging/` and the public blobs, so nothing serves them again and
-    /// the same bytes can't be staged again. The catalog records the takedown before the bytes
-    /// go, so a takedown that fails partway is finished by the next one. False when it isn't
-    /// approved or is taken down already.
+    /// the same bytes can't be staged again. Public bytes whose storage is away go later
+    /// (`remove_owed`). False when it isn't approved or is taken down already, and then any bytes
+    /// still left are removed all the same.
     pub fn take_down(self, digest: String, admin: Owner, reason: String, now: i64) -> bool ! StoreError {
         if admin.problem() != none or not digest_ok(digest.copy()) or reason.is_empty() {
             return false
         }
-        let changed = try self.db.execute(#"
-            UPDATE reviews SET revoked_at=coalesce(revoked_at,?1),revoked_provider=?2,revoked_account=?3,revoked_reason=?4,taken_down=1
-            WHERE sha256=?5 AND decision='approved' AND taken_down=0
-            "#,
-            [Value.Int(now), Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), Value.Text(reason.copy()), Value.Text(digest.copy())])
-        if changed == 1 {
+        let row = try self.db.query_one("SELECT taken_down FROM reviews WHERE sha256=? AND decision='approved'", [Value.Text(digest.copy())]) else return false
+        let changed = row[0].as_int() != some(1)
+        try self.db.begin()
+        if let err(e) = self.release_taken_down(digest, changed, admin, reason, now) {
+            try self.end()
+            fail e
+        }
+        if let err(e) = self.db.commit() {
+            try self.end()
+            fail StoreError.Catalog(e)
+        }
+        try self.drop_staged(digest.copy())
+        // One that fails is still owed.
+        if let err(_) = self.remove_public(digest) {}
+        return changed
+    }
+
+    // In a transaction: the takedown of the release `digest`, unless it's taken down already, and
+    // the removal its public bytes are owed.
+    fn release_taken_down(self, digest: String, changes: bool, admin: Owner, reason: String, now: i64) ! StoreError {
+        if changes {
+            _ = try self.db.execute("UPDATE reviews SET revoked_at=coalesce(revoked_at,?1),revoked_provider=?2,revoked_account=?3,revoked_reason=?4,taken_down=1 WHERE sha256=?5",
+                [Value.Int(now), Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), Value.Text(reason.copy()), Value.Text(digest.copy())])
             try self.forget_activity(digest.copy())
         }
-        if try self.db.query_one("SELECT 1 FROM reviews WHERE sha256=? AND taken_down=1", [Value.Text(digest.copy())]) != none {
-            let staged = "{self.root}/staging/{digest}.calcite"
-            if try kind(staged.copy()) == some(Kind.File) { try remove_file(staged) }
-            try self.public.remove(digest)
-        }
-        return changed == 1
+        try self.owe_removal(digest, BUNDLE_EXT)
     }
 
     /// The size, ID and version of the release `digest` while the index lists it, published and not revoked,
@@ -2661,6 +2674,8 @@ const MEDIA_COLUMNS: str = "id,sha256,kind,type,width,height,size,alt,position,s
 
 // The most images `look_at_media` reads when a store opens, so it opens soon.
 const LOOK_MAX: i64 = 200
+// The type media_removals has for a release bundle: its file's ending, as an image's is.
+const BUNDLE_EXT: str = "calcite"
 // The most public files `remove_owed` removes in one go, as the store answers nothing meanwhile.
 const OWED_MAX: i64 = 10
 // The longest wait between two tries at a removal, in seconds.
@@ -2897,22 +2912,39 @@ impl DirectoryStore {
         }
     }
 
-    // Notes that the public file of the image `digest` is to be removed.
-    fn owe_removal(self, digest: String, ty: MediaType) ! StoreError {
-        _ = try self.db.execute("INSERT INTO media_removals(image,type) VALUES(?,?) ON CONFLICT(image) DO NOTHING", [Value.Text(digest.copy()), Value.Text(String(ty.ext()))])
+    // Notes that the public file of `digest` is to be removed, an image or a release bundle by its
+    // file's ending.
+    fn owe_removal(self, digest: String, ext: str) ! StoreError {
+        _ = try self.db.execute("INSERT INTO media_removals(image,type) VALUES(?,?) ON CONFLICT(image) DO NOTHING", [Value.Text(digest.copy()), Value.Text(String(ext))])
     }
 
-    // Removes the public file of the image `digest` when that's owed, and the note of it once the
-    // file is confirmed gone. While a row of it is approved, only the note goes. False when the
-    // file is still there.
+    // The public file of `digest`, an image of this type or a release bundle, if it's at most
+    // `PEEK_MAX` bytes.
+    fn peek(self, digest: String, image: MediaType?) -> List<u8>? ! BlobError {
+        if let ty = image {
+            return try self.public.get_media(digest, ty, PEEK_MAX)
+        }
+        return try self.public.get_stored(digest, PEEK_MAX)
+    }
+
+    // Removes the public file of `digest` when that's owed, and the note of it once the file is
+    // confirmed gone. While a row of the image is approved, only the note goes. False when the file
+    // is still there.
     fn remove_public(self, digest: String) -> bool ! StoreError {
         let key = [Value.Text(digest.copy())].to_list()
         let owed = try self.db.query_one("SELECT type,EXISTS (SELECT 1 FROM listing_media WHERE sha256=image AND state='approved') FROM media_removals WHERE image=?", key.copy()) else return true
         if owed[1].as_int() != some(1) {
-            let ty = MediaType.of_ext(owed[0].as_text() ?? String()) else fail StoreError.InvalidRecord
-            try self.public.remove_media(digest.copy(), ty)
+            let ext = owed[0].as_text() ?? String()
+            let image = MediaType.of_ext(ext.copy())
+            if let ty = image {
+                try self.public.remove_media(digest.copy(), ty)
+            } else if ext == BUNDLE_EXT {
+                try self.public.remove(digest.copy())
+            } else {
+                fail StoreError.InvalidRecord
+            }
             // A remote store may answer a DELETE before it does it.
-            let gone = match self.public.get_media(digest, ty, PEEK_MAX) {
+            let gone = match self.peek(digest, image) {
                 ok(found) => found == none,
                 err(e) => if occupied(e) { false } else { fail StoreError.Blobs(e) },
             }
@@ -2924,10 +2956,11 @@ impl DirectoryStore {
         return true
     }
 
-    /// Tries again at `now` to remove the public files of images that no listing shows any more,
-    /// up to `OWED_MAX` of those due. One that fails waits a minute after its first failure, and
-    /// longer after each one more, up to an hour. It stops at the first that fails because of the
-    /// storage, which would hold up each of the rest too, and all that are owed wait with that one.
+    /// Tries again at `now` to remove the public files of images that no listing shows any more and
+    /// of releases taken down, up to `OWED_MAX` of those due. One that fails waits a minute after
+    /// its first failure, and longer after each one more, up to an hour. It stops at the first that
+    /// fails because of the storage, which would hold up each of the rest too, and all that are
+    /// owed wait with that one.
     pub fn remove_owed(self, now: i64) ! StoreError {
         var stuck = false
         // One due later than any wait was noted before the clock was set back.
@@ -3049,7 +3082,7 @@ impl DirectoryStore {
     fn media_removed(self, row: MediaRow) ! StoreError {
         _ = try self.db.execute("DELETE FROM listing_media WHERE id=? AND sha256=?", [Value.Text(row.id.copy()), Value.Text(row.sha256.copy())])
         if row.state == "approved" {
-            try self.owe_removal(row.sha256.copy(), row.ty)
+            try self.owe_removal(row.sha256.copy(), row.ty.ext())
         }
     }
 
@@ -3082,7 +3115,7 @@ impl DirectoryStore {
             let bytes = try read_checked(staged.copy(), digest.copy(), BUNDLE_MAX) else fail StoreError.Files(FsError.NotFound)
             // Owed until the catalog has the approval, so one that fails or is cut short leaves
             // no public file.
-            try self.owe_removal(digest.copy(), row.ty)
+            try self.owe_removal(digest.copy(), row.ty.ext())
             // The public backend moves the file it takes, and other rows may still need the
             // staged one, so it gets a copy.
             let copy = "{staged}.{temp_suffix()}.take"
@@ -3229,7 +3262,7 @@ impl DirectoryStore {
             _ = try self.db.execute("UPDATE listing_media SET state='taken_down',decided_provider=?,decided_account=?,decided_at=?,reason=? WHERE sha256=? AND state != 'taken_down'",
                 [Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), Value.Int(now), Value.Text(reason.copy()), Value.Text(sha.copy())])
             let ty = MediaType.of_ext(row[1].as_text() ?? String()) else fail StoreError.InvalidRecord
-            try self.owe_removal(sha, ty)
+            try self.owe_removal(sha, ty.ext())
         }
     }
 

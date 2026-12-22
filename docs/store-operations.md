@@ -101,7 +101,7 @@ The directory takes uploads from the `publish-plugin.yml` workflow only once `.e
 
 ## Takedowns and launch
 
-- An image taken down while its storage is away leaves the media host at once. Its file is removed later: the directory tries again within a minute, then less often, up to an hour apart, and whenever it starts. Each of those tries that fails is in its log as `removing a listing image, to be tried again`.
+- An image or a release taken down while its storage is away is off the store at once. Its file is removed later: the directory tries again within a minute, then less often, up to an hour apart, and whenever it starts. Each of those tries that fails is in its log as `removing a public file, to be tried again`.
 - After a takedown, purge the affected public media URLs in any CDN. Do not cache previews or shared bundle downloads. Caddy allows up to 50 MiB for trailer uploads and 8 MiB for image uploads; the directory also enforces each media kind's limit. Verify trailer range playback through the media hostname.
 - Verify the real production OAuth callback, TLS, publisher workflow audience and reviewed ref/SHA, off-host restore and signed downloads. Follow the [official root key procedure](store-official-root.md) and pin the real official root in the Calcite client before advertising its default download origin.
 - Set `STORE_BUILD=public` to include the Store, Studio and Admin without the internal brand and component pages. Verify that build and move the official directory to its own clean data and keys. Set `STORE_PRIVATE=0` when public access is approved. Set `STORE_INDEXABLE=1` only when indexing is approved, then redeploy to rebuild the site. Run health and the publish/download check again.
