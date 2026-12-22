@@ -1,6 +1,6 @@
 module tools.jar2calcite.reflect
 
-import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_ENUM, ACC_INTERFACE, ACC_STATIC, ClassFile, signature}
+import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_ENUM, ACC_INTERFACE, ACC_PUBLIC, ACC_STATIC, ClassFile, signature}
 import tools.jar2calcite.flow.{Flow, Names, Site, TOKEN, Value, follow, has_variable, names_in}
 import tools.jar2calcite.library.{Lib}
 import tools.jar2calcite.program.{Program, Reflected, begin, is_library}
@@ -321,6 +321,7 @@ impl Keeper {
                 }
             },
             Service => self.keep_providers(mut p, who),
+            Beans => self.keep_properties(mut p, who, s.where_at),
             Reads => self.keep_bound(mut p, who, READ, s.where_at),
             Writes => self.keep_bound(mut p, who, WRITTEN, s.where_at),
             Constants => keep_constants(mut p, who, "values", s.where_at),
@@ -625,6 +626,33 @@ impl Keeper {
         }
     }
 
+    // The methods that read and write the properties of a class, as `getName`, `isOpen` and `setName`.
+    // A library that takes any object asks this of all of them, and then only the classes that the
+    // plugin names or puts annotations on are likely to be a config's.
+    fn keep_properties(self, p: mut Program, who: Who, where_at: String) {
+        var left: usize = 0
+        for c in who.plugins {
+            let is_meant = not who.is_many or p.named.contains(c)
+            if not is_meant {
+                left += 1
+            }
+            for up in above(p, c) {
+                let k = plugin_file(p, up) else continue
+                keep_bits(mut p, up, METHODS)
+                for m in 0..p.files[k].methods.len() {
+                    let method = p.files[k].methods[m].copy()
+                    let is_own = method.flags & ACC_PUBLIC != 0 and method.flags & (ACC_STATIC | ACC_SYNTHETIC) == 0
+                    if self.can_run and is_own and is_accessor(method.name, method.desc) and (is_meant or is_marked(p, k, m)) {
+                        _ = p.need_callable(up, method.name, method.desc, false)
+                    }
+                }
+            }
+        }
+        if left > 0 and self.can_run {
+            note(mut p, "{dotted(where_at)} reads the properties of any of {who.plugins.len()} classes. Those of the {left} that the code never names can only be seen, unless they have an annotation")
+        }
+    }
+
     fn keep_named(self, p: mut Program, who: Who, wanted: Called, counts: List<i32>?, where_at: String) {
         for c in who.plugins {
             for up in above(p, c) {
@@ -763,6 +791,10 @@ fn note_wants(p: mut Program, calls: Set<String>) {
         if (c.contains("Annotation") and not c.starts_with("Annotation.")) or c.ends_with(".getDefaultValue") {
             p.reflected.wants_annotations = true
         }
+        // Whoever goes over all of them can ask each for its type.
+        if c.ends_with(".getAnnotations") or c.ends_with(".getDeclaredAnnotations") or c.ends_with(".getParameterAnnotations") {
+            p.reflected.wants_all_annotations = true
+        }
         if c.starts_with("Parameter.") {
             p.reflected.wants_names = true
         }
@@ -871,12 +903,16 @@ fn keep_annotations(p: mut Program) {
         let class = i32.wrap(c)
         let k = plugin_file(p, class) else {
             // Java's own, such as `Retention`.
-            if annotation >= 0 and class != annotation and p.classes[c].is_interface and p.is_a(class, annotation) and p.has_calls_to(class) {
+            if annotation >= 0 and class != annotation and p.classes[c].is_interface and p.is_a(class, annotation) and (p.reflected.wants_all_annotations or p.has_calls_to(class)) {
                 p.reflected.proxied.insert(class, true)
+                let holds = match p.classes[c].name { "java/lang/annotation/Retention" => "java/lang/annotation/RetentionPolicy", "java/lang/annotation/Target" => "java/lang/annotation/ElementType", _ => "" }
+                if let id = p.class_ids.get(holds) {
+                    keep_constants(mut p, Who { others: [id] }, "valueOf", "an annotation")
+                }
             }
             continue
         }
-        if not p.is_annotation(class) or not (p.named.contains(class) or p.has_calls_to(class)) {
+        if not p.is_annotation(class) or not (p.reflected.wants_all_annotations or p.named.contains(class) or p.has_calls_to(class)) {
             continue
         }
         p.reflected.proxied.insert(class, true)
@@ -885,6 +921,12 @@ fn keep_annotations(p: mut Program) {
             for name in names_in(m.desc) {
                 if let id = p.class_ids.get(name) {
                     need_enum(mut p, id)
+                    // The library's give the one an annotation says.
+                    let is_librarys = plugin_file(p, id) == none and p.classes[usize.wrap(id)].parent == (p.class_ids.get("java/lang/Enum") ?? -1)
+                    if is_librarys {
+                        let where_at = name_of(p, class)
+                        keep_constants(mut p, Who { others: [id] }, "valueOf", where_at)
+                    }
                 }
             }
         }
@@ -916,6 +958,10 @@ fn keep_heads(p: mut Program) {
             at = outer
         }
     }
+}
+
+fn is_accessor(name: String, desc: String) -> bool {
+    return ((name.starts_with("get") or name.starts_with("is")) and desc.starts_with("()")) or (name.starts_with("set") and desc.ends_with(")V") and takes_one_of(desc, some([1])))
 }
 
 fn takes_one_of(desc: String, counts: List<i32>?) -> bool {
