@@ -207,6 +207,7 @@ Vad det kräver:
 Vem som får meddelandet i stället för en överföring:
 
 - spelare som fortfarande loggar in, eftersom inloggningsprotokollet inte har något överföringspaket
+- spelare som är anslutna genom en plugin som översätter deras protokollversion, när en ny process tar över, eftersom den pluginen stannar när servern fryser, innan någon överföring skickas
 - alla, när `accepts-transfers` är av
 - alla, bakom en Velocity-proxy (`velocity-forwarding=true`), eftersom en överföring skulle ta dem förbi proxyn.
 

@@ -207,6 +207,7 @@ Qué necesita:
 Quién recibe el mensaje en lugar de una transferencia:
 
 - los jugadores que aún están iniciando sesión, porque el protocolo de inicio de sesión no tiene paquete de transferencia;
+- los jugadores conectados a través de un plugin que traduce su versión del protocolo, cuando un proceso nuevo toma el relevo, porque ese plugin se detiene cuando el servidor se congela, antes de que se envíe ninguna transferencia;
 - todos, cuando `accepts-transfers` está desactivado;
 - todos, detrás de un proxy Velocity (`velocity-forwarding=true`), porque una transferencia los sacaría del proxy.
 

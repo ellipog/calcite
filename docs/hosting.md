@@ -207,6 +207,7 @@ What it needs:
 Who gets the message instead of a transfer:
 
 - players still logging in, because the login protocol has no transfer packet;
+- players connected through a plugin that translates their protocol version, when a new process takes over, because that plugin stops as the server freezes, before any transfer is sent;
 - everyone, when `accepts-transfers` is off;
 - everyone, behind a Velocity proxy (`velocity-forwarding=true`), because a transfer would take them around the proxy.
 
