@@ -1,7 +1,7 @@
 module plugin.directory_mcp
 
 import plugin.directory_handover.{Owner}
-import plugin.directory_listing.{COMMANDS_MAX, command_problem, link_problem, long_text, page_link_problem, reserved_directory_id, text_problem, translations_of}
+import plugin.directory_listing.{COMMANDS_MAX, DESCRIPTION_MAX, FieldProblem, NOT_A_LIST, NOT_TEXT, TAGS_MAX, TAG_MAX, command_problem, field_problem, link_problem, long_text, page_link_problem, reserved_directory_id, text_problem, translations_of, unknown_field}
 import plugin.directory_store.{DirectoryStore, StoreError, UploadDraft}
 import plugin.manifest.{id_problem}
 import std.json.{Json, parse}
@@ -22,6 +22,8 @@ pub enum Tool {
 pub enum Result {
     Data(Json)
     Error(str)
+    // A draft that can't be one, and which of its fields is why.
+    Invalid(FieldProblem)
 }
 
 pub fn field(doc: Json, name: str) -> String {
@@ -159,8 +161,9 @@ pub fn valid_tag(tag: String) -> bool {
     return true
 }
 
-fn project_listing(current: Json, changes: Json, create: bool) -> Json? {
-    let Json.Object(fields) = changes else return none
+// The draft `changes` makes of `current`, or the first thing wrong with it.
+fn project_listing(current: Json, changes: Json, create: bool) -> Json ! FieldProblem {
+    let Json.Object(fields) = changes else fail field_problem(String(), String("it isn't an object"))
     var out = LinkedMap<String, Json>()
     if let Json.Object(old) = current { out = old.copy() }
     for (key, value) in fields {
@@ -174,52 +177,54 @@ fn project_listing(current: Json, changes: Json, create: bool) -> Json? {
         }
         match key {
             "project" => { continue },
-            "revision" => if not create { continue } else { return none },
+            "revision" => if not create { continue } else { fail field_problem(key, String("a new draft has none")) },
             "kind" => {
-                if not create { return none }
+                if not create { fail field_problem(key, String("it's set when the draft is made")) }
                 let kind = value.as_str() ?? String()
-                if kind != "plugin" and kind != "port" { return none }
+                if kind != "plugin" and kind != "port" { fail field_problem(key, String("it isn't plugin or port")) }
             },
             "name" | "summary" | "authors" | "license" | "category" | "calcite" | "original" | "permission" => {
-                let value_text = value.as_str() else return none
-                if text_problem(value_text.copy()) != none { return none }
+                let value_text = value.as_str() else fail field_problem(key, String(NOT_TEXT))
+                if let why = text_problem(value_text) { fail field_problem(key, why) }
             },
             "description" => {
-                let description = value.as_str() else return none
-                if not valid_long(description, 20000) { return none }
+                let description = value.as_str() else fail field_problem(key, String(NOT_TEXT))
+                if let err(why) = long_text(description, DESCRIPTION_MAX) { fail field_problem(key, why) }
             },
             "translations" => {
-                let ok(clean) = translations_of(value.copy()) else return none
-                out.insert(key.copy(), clean)
+                out.insert(key.copy(), try translations_of(value.copy()))
                 continue
             },
             "repository" | "homepage" | "issues" | "upstream" => {
-                let link = value.as_str() else return none
-                if not link.starts_with("https://") or link_problem(link.copy()) != none { return none }
+                let link = value.as_str() else fail field_problem(key, String(NOT_TEXT))
+                if let why = link_problem(link) { fail field_problem(key, why) }
             },
             "trailer" => {
-                let link = value.as_str() else return none
-                if page_link_problem(link) != none { return none }
+                let link = value.as_str() else fail field_problem(key, String(NOT_TEXT))
+                if let why = page_link_problem(link) { fail field_problem(key, why) }
             },
             "commands" => {
-                let Json.Array(commands) = value else return none
-                if commands.len() > COMMANDS_MAX { return none }
+                let Json.Array(commands) = value else fail field_problem(key, String(NOT_A_LIST))
+                if commands.len() > COMMANDS_MAX { fail field_problem(key, "it has more than {COMMANDS_MAX}") }
                 var seen: List<String> = []
                 for item in commands {
-                    let command = item.as_str() else return none
-                    if command_problem(command.copy()) != none or seen.contains(command.copy()) { return none }
+                    let nth = seen.len() + 1
+                    let command = item.as_str() else fail field_problem(key, "number {nth}: {NOT_TEXT}")
+                    if let why = command_problem(command.copy()) { fail field_problem(key, "number {nth}: {why}") }
+                    if seen.contains(command.copy()) { fail field_problem(key, "number {nth}: it's there twice") }
                     seen.push(command)
                 }
             },
             "tags" => {
-                let Json.Array(tags) = value else return none
-                if tags.len() > 5 { return none }
-                for tag in tags {
-                    let label = tag.as_str() else return none
-                    if label.len() > 24 or text_problem(label.copy()) != none { return none }
+                let Json.Array(tags) = value else fail field_problem(key, String(NOT_A_LIST))
+                if tags.len() > TAGS_MAX { fail field_problem(key, "it has more than {TAGS_MAX}") }
+                for (i, tag) in tags.enumerate() {
+                    let label = tag.as_str() else fail field_problem(key, "number {i + 1}: {NOT_TEXT}")
+                    if label.len() > TAG_MAX { fail field_problem(key, "number {i + 1}: it's over {TAG_MAX} bytes") }
+                    if let why = text_problem(label) { fail field_problem(key, "number {i + 1}: {why}") }
                 }
             },
-            _ => return none,
+            _ => fail unknown_field(key),
         }
         out.insert(key.copy(), value.copy())
     }
@@ -227,14 +232,18 @@ fn project_listing(current: Json, changes: Json, create: bool) -> Json? {
     _ = out.remove(String("id"))
     _ = out.remove(String("updated"))
     let result = Json.Object(out)
-    if field(result, "kind").is_empty() or field(result, "name").trim().is_empty() or field(result, "summary").trim().is_empty() {
-        return none
+    for name in ["kind", "name", "summary"] {
+        if field(result, name).trim().is_empty() { fail field_problem(String(name), String("it's missing")) }
     }
-    let no_permission = field(result, "license").trim().is_empty() and field(result, "permission").trim().is_empty()
-    if field(result, "kind") == "port" and (field(result, "authors").trim().is_empty() or no_permission or field(result, "upstream").is_empty()) {
-        return none
+    if field(result, "kind") == "port" {
+        for name in ["authors", "upstream"] {
+            if field(result, name).trim().is_empty() { fail field_problem(String(name), String("it's missing, and a port has one")) }
+        }
+        if field(result, "license").trim().is_empty() and field(result, "permission").trim().is_empty() {
+            fail field_problem(String("permission"), String("it's missing, and a port has it or a license"))
+        }
     }
-    return some(result)
+    return result
 }
 
 pub fn projects(store: DirectoryStore, owner: Owner, call: Tool) -> Result ! StoreError {
@@ -246,15 +255,21 @@ pub fn projects(store: DirectoryStore, owner: Owner, call: Tool) -> Result ! Sto
             return if rows.is_empty() { Result.Error("project_not_found") } else { Result.Data(rows[0].copy()) }
         },
         Tool.Create(id, args) => {
-            if reserved_directory_id(id.copy()) { return Result.Error("invalid_listing") }
-            let listing = project_listing(Json.Null, args, true) else return Result.Error("invalid_listing")
+            if reserved_directory_id(id.copy()) { return Result.Invalid(field_problem(String("project"), String("no plugin can have it"))) }
+            let listing = match project_listing(Json.Null, args, true) {
+                ok(made) => made,
+                err(p) => return Result.Invalid(p),
+            }
             if not (try store.create_creator_project(owner.copy(), id.copy(), listing)) { return Result.Error("project_exists_or_limit") }
             return try projects(store, owner, Tool.Project(id.copy()))
         },
         Tool.Update(id, revision, args) => {
             let rows = try store.creator_projects(owner.copy(), id.copy())
             if rows.is_empty() { return Result.Error("project_not_found") }
-            let listing = project_listing(rows[0].copy(), args, false) else return Result.Error("invalid_listing")
+            let listing = match project_listing(rows[0].copy(), args, false) {
+                ok(made) => made,
+                err(p) => return Result.Invalid(p),
+            }
             if not (try store.update_creator_project(owner.copy(), id.copy(), revision, listing)) { return Result.Error("revision_conflict") }
             return try projects(store, owner, Tool.Project(id.copy()))
         },
