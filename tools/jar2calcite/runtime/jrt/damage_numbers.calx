@@ -1,0 +1,199 @@
+module jrt.damage_numbers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ENTITY_DAMAGE_EVENT_DAMAGE_MODIFIER, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.enums_bukkit.{all_constants}
+import jrt.object.{text_of}
+import jrt.vm.{Vm, int}
+
+// The numbers in an `EntityDamageEvent`: what the damage starts as, and what each thing that protects
+// from it takes off, which Bukkit calls modifiers. Each modifier works on what the ones before it left,
+// as Minecraft does it, so changing the damage changes them too.
+
+/// The modifiers, in their order.
+pub const BASE: usize = 0
+const COOLDOWN: usize = 1
+const FREEZING: usize = 2
+const HARD_HAT: usize = 3
+const BLOCKING: usize = 4
+const ARMOR: usize = 5
+const RESISTANCE: usize = 6
+const MAGIC: usize = 7
+const ABSORPTION: usize = 8
+const COUNT: usize = 9
+
+/// The places in the event's numbers: which modifiers it has, a bit each, what each is now and what
+/// each was at first, and then the seven of `Guards`.
+const HAS: usize = 2
+const NOW: usize = 3
+const FIRST: usize = 12
+const GUARDS: usize = 21
+
+/// What protects an entity from some damage. What the damage passes by is 0.
+pub struct Guards {
+    /// How far the damage is under what hurt it a moment ago.
+    pub last: f64 = 0.0
+    /// What cold hurts it more by: 4 times for those it hurts most.
+    pub cold: f64 = 0.0
+    /// The part of it a helmet takes, a quarter from what falls on one.
+    pub hat: f64 = 0.0
+    /// The part a shield takes.
+    pub shield: f64 = 0.0
+    pub armor: f64 = 0.0
+    pub toughness: f64 = 0.0
+    /// The part resistance takes.
+    pub resistance: f64 = 0.0
+    /// The part enchantments take.
+    pub enchantments: f64 = 0.0
+    pub absorption: f64 = 0.0
+}
+
+// What a modifier makes of `left`, below 0 for what it takes off.
+fn taken(g: Guards, modifier: usize, left: f64) -> f64 {
+    return match modifier {
+        COOLDOWN => -g.last.min(left),
+        FREEZING => left * g.cold,
+        HARD_HAT => -(left * g.hat),
+        BLOCKING => -(left * g.shield),
+        ARMOR => {
+            if g.armor <= 0.0 { 0.0 } else {
+                let held = (g.armor - left / (2.0 + g.toughness / 4.0)).max(g.armor * 0.2).min(20.0)
+                -(left * held / 25.0)
+            }
+        },
+        RESISTANCE => -(left * g.resistance),
+        MAGIC => -(left * g.enchantments),
+        ABSORPTION => -g.absorption.min(left),
+        _ => 0.0,
+    }
+}
+
+fn guards_in(vm: Vm, event: Ref) -> Guards {
+    return Guards {
+        last: vm.peek_d(event, GUARDS + 0), cold: vm.peek_d(event, GUARDS + 1), hat: vm.peek_d(event, GUARDS + 2), shield: vm.peek_d(event, GUARDS + 3), armor: vm.peek_d(event, GUARDS + 4),
+        toughness: vm.peek_d(event, GUARDS + 5), resistance: vm.peek_d(event, GUARDS + 6), enchantments: vm.peek_d(event, GUARDS + 7), absorption: vm.peek_d(event, GUARDS + 8),
+    }
+}
+
+/// Damage nothing protects from, as a plugin's own event has it.
+pub fn put_damage(vm: mut Vm, event: Ref, damage: f64) {
+    vm.put_i(event, HAS, 1)
+    vm.put_d(event, NOW, damage)
+    vm.put_d(event, FIRST, damage)
+}
+
+/// Damage to a living entity, with what protects it. `blocks` is for one that could hold a shield up.
+pub fn put_guarded(vm: mut Vm, event: Ref, damage: f64, g: Guards, blocks: bool) {
+    for (i, v) in [g.last, g.cold, g.hat, g.shield, g.armor, g.toughness, g.resistance, g.enchantments, g.absorption].enumerate() {
+        vm.put_d(event, GUARDS + i, v)
+    }
+    let has = (1 << BASE) | (1 << ARMOR) | (1 << RESISTANCE) | (1 << MAGIC) | (1 << ABSORPTION)
+    let more = (int(blocks) << BLOCKING) | (int(g.hat > 0.0) << HARD_HAT) | (int(g.cold > 0.0) << FREEZING) | (int(g.last > 0.0) << COOLDOWN)
+    vm.put_i(event, HAS, has | more)
+    var left = damage
+    vm.put_d(event, NOW, damage)
+    vm.put_d(event, FIRST, damage)
+    for i in 1..COUNT {
+        let part = if vm.peek_i(event, HAS) & (1 << i) != 0 { taken(g, i, left) } else { 0.0 }
+        vm.put_d(event, NOW + i, part)
+        vm.put_d(event, FIRST + i, part)
+        left += part
+    }
+}
+
+/// What's left once everything has taken its part.
+pub fn final_damage(vm: Vm, event: Ref) -> f64 {
+    var all = 0.0
+    for i in 0..COUNT {
+        if vm.peek_i(event, HAS) & (1 << i) != 0 {
+            all += vm.peek_d(event, NOW + i)
+        }
+    }
+    return all
+}
+
+/// Whether a plugin changed what something takes, and not only the damage it starts as.
+pub fn has_own_parts(vm: Vm, event: Ref) -> bool {
+    let g = guards_in(vm, event)
+    var left = vm.peek_d(event, NOW)
+    for i in 1..COUNT {
+        if vm.peek_i(event, HAS) & (1 << i) != 0 {
+            let part = taken(g, i, left)
+            if (part - vm.peek_d(event, NOW + i)).abs() > 0.0001 {
+                return true
+            }
+            left += part
+        }
+    }
+    return false
+}
+
+// The place of a modifier, from the constant.
+fn modifier_of(vm: mut Vm, what: Ref) -> usize ! Thrown {
+    try vm.not_null(what)
+    let all = all_constants(mut vm, ENTITY_DAMAGE_EVENT_DAMAGE_MODIFIER)
+    return all.position(|c| c == what) ?? BASE
+}
+
+//@ org/bukkit/event/entity/EntityDamageEvent.getDamage()D
+pub fn get_damage(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return try vm.get_d(this, NOW)
+}
+
+//@ org/bukkit/event/entity/EntityDamageEvent.getFinalDamage()D
+pub fn get_final_damage(vm: Vm, this: Ref) -> f64 ! Thrown {
+    try vm.not_null(this)
+    return final_damage(vm, this)
+}
+
+//@ org/bukkit/event/entity/EntityDamageEvent.setDamage(D)V
+pub fn set_damage(vm: mut Vm, this: Ref, to: f64) ! Thrown {
+    // Each modifier moves by as much as it would have with the new damage from the start.
+    let g = guards_in(vm, this)
+    var had = try vm.get_d(this, NOW)
+    var left = to
+    vm.put_d(this, NOW, to)
+    for i in 1..COUNT {
+        if vm.peek_i(this, HAS) & (1 << i) == 0 {
+            continue
+        }
+        let before = taken(g, i, had)
+        let after = taken(g, i, left)
+        let now = vm.peek_d(this, NOW + i)
+        // What takes some off never adds any, nor the other way.
+        let moved = now + after - before
+        vm.put_d(this, NOW + i, if now > 0.0 { moved.max(0.0) } else { moved.min(0.0) })
+        had += before
+        left += after
+    }
+}
+
+//@ org/bukkit/event/entity/EntityDamageEvent.getDamage(Lorg/bukkit/event/entity/EntityDamageEvent$DamageModifier;)D
+pub fn get_part(vm: mut Vm, this: Ref, what: Ref) -> f64 ! Thrown {
+    let i = try modifier_of(mut vm, what)
+    return try vm.get_d(this, NOW + i)
+}
+
+//@ org/bukkit/event/entity/EntityDamageEvent.getOriginalDamage(Lorg/bukkit/event/entity/EntityDamageEvent$DamageModifier;)D
+pub fn get_first_part(vm: mut Vm, this: Ref, what: Ref) -> f64 ! Thrown {
+    let i = try modifier_of(mut vm, what)
+    return try vm.get_d(this, FIRST + i)
+}
+
+//@ org/bukkit/event/entity/EntityDamageEvent.isApplicable(Lorg/bukkit/event/entity/EntityDamageEvent$DamageModifier;)Z
+pub fn has_part(vm: mut Vm, this: Ref, what: Ref) -> bool ! Thrown {
+    let i = try modifier_of(mut vm, what)
+    return (try vm.get_i(this, HAS)) & (1 << i) != 0
+}
+
+//@ org/bukkit/event/entity/EntityDamageEvent.setDamage(Lorg/bukkit/event/entity/EntityDamageEvent$DamageModifier;D)V
+pub fn set_part(vm: mut Vm, this: Ref, what: Ref, to: f64) ! Thrown {
+    if not (try has_part(mut vm, this, what)) {
+        let part = try text_of(mut vm, what)
+        let entity = vm.peek_r(this, 1)
+        let who = if entity == NULL { String("null") } else { try text_of(mut vm, entity) }
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "{part} is not applicable to {who}")
+    }
+    let i = try modifier_of(mut vm, what)
+    vm.put_d(this, NOW + i, to)
+}
