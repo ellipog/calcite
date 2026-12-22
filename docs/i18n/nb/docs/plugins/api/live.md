@@ -181,7 +181,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_tick_schedule
 
-Planlegger en tick for blokken på en posisjon, slik `scheduleTick` gjør. En som allerede venter der for den blokken, blir som den er.
+Planlegger en tick for blokken på en posisjon, slik `scheduleTick` gjør. En som allerede venter der for den blokken, blir som den er. `conflict` når en annen plugin beskytter den, med mindre blokken er pluginens egen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1726,7 +1726,7 @@ Returnerer 1 for ja og 0 for nei.
 
 ## live_fluid_tick
 
-Planlegger en tick for væsken på en posisjon, eller fjerner væsketickene som venter der. Ingenting skjer når det ikke er noen væske å ticke.
+Planlegger en tick for væsken på en posisjon, eller fjerner væsketickene som venter der. Ingenting skjer når det ikke er noen væske å ticke. `conflict` når en annen plugin beskytter den, med mindre blokken der er pluginens egen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

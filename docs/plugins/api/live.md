@@ -181,7 +181,7 @@ Returns 0 on success.
 
 ## live_tick_schedule
 
-Schedules a tick for the block at a position, as `scheduleTick` does. One already waiting there for that block stays as it is.
+Schedules a tick for the block at a position, as `scheduleTick` does. One already waiting there for that block stays as it is. `conflict` where another plugin guards it, unless the block is the plugin's own.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1726,7 +1726,7 @@ Returns 1 for yes and 0 for no.
 
 ## live_fluid_tick
 
-Schedules a tick of the fluid that's at a position, or takes out the fluid ticks waiting there. Nothing happens where there's no fluid to tick.
+Schedules a tick of the fluid that's at a position, or takes out the fluid ticks waiting there. Nothing happens where there's no fluid to tick. `conflict` where another plugin guards it, unless the block there is the plugin's own.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

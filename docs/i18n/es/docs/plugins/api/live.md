@@ -181,7 +181,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## live_tick_schedule
 
-Programa un tick para el bloque de una posición, como `scheduleTick`. Si ya espera uno ahí para ese bloque, queda como está.
+Programa un tick para el bloque de una posición, como `scheduleTick`. Si ya espera uno ahí para ese bloque, queda como está. `conflict` si lo protege otro plugin, salvo que el bloque sea del propio plugin.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1726,7 +1726,7 @@ Devuelve 1 si se cumple la condición y 0 si no.
 
 ## live_fluid_tick
 
-Programa un tick del fluido que hay en una posición, o quita los ticks de fluido que esperan ahí. No pasa nada si no hay un fluido que pueda hacer tick.
+Programa un tick del fluido que hay en una posición, o quita los ticks de fluido que esperan ahí. No pasa nada si no hay un fluido que pueda hacer tick. `conflict` si lo protege otro plugin, salvo que el bloque que hay ahí sea del propio plugin.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

@@ -181,7 +181,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_tick_schedule
 
-Agenda um tick para o bloco de uma posição, como `scheduleTick`. Um que já espera ali para esse bloco fica como está.
+Agenda um tick para o bloco de uma posição, como `scheduleTick`. Um que já espera ali para esse bloco fica como está. `conflict` se outro plugin o protege, a não ser que o bloco seja do próprio plugin.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1726,7 +1726,7 @@ Retorna 1 se a condição for verdadeira e 0 caso contrário.
 
 ## live_fluid_tick
 
-Agenda um tick do fluido que está em uma posição, ou retira os ticks de fluido que esperam ali. Nada acontece se não há fluido que possa executar um tick.
+Agenda um tick do fluido que está em uma posição, ou retira os ticks de fluido que esperam ali. Nada acontece se não há fluido que possa executar um tick. `conflict` se outro plugin o protege, a não ser que o bloco dali seja do próprio plugin.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

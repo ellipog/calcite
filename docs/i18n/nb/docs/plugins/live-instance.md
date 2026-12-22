@@ -202,7 +202,7 @@ fn places(input: List<u8>) -> List<(i32, i32, i32)> {
 3. **Drift.** Tick, callbacks og resten.
 4. **Stopp.** `save` og så `stop` kommer før den siste lagringen. Minnet frigjøres sammen med serveren.
 
-En forvarmet `/restart` gir verdenen videre til en ny prosess. Den gamle instansen får `save` før det, men ikke `stop`, og den nye prosessen starter sin egen.
+En forvarmet `/restart` gir verdenen videre til en ny prosess. Den gamle instansen får `save` før det, men ikke `stop`, og den nye prosessen starter sin egen. Hvis omstarten mislykkes, fortsetter den gamle instansen med alt den har i minnet. Spillerne blir i spillet, og de som har pluginens mod, beholder kanalene og ID-ene sine. Alle konfigureres på nytt, med et kort lasteskjermbilde, hvis det pluginene registrerer er endret, eller det `pack_registry_send` sendte.
 
 `/plugin reload` bytter ut instansen. Den gamle får `entity_save` for entitetene sine, `save` og `stop`, som når serveren stopper. Så kjører `on_unload` i den vanlige heapen, uten instansen. Den nye får kallet med typen `CALL_KIND_RELOAD` i det globale scopet hvis delen sender det videre, deretter `start`, og `chunk_load`, `entity_load` og `player_join` for alt som finnes, som etter en omstart. Menyene dens lukkes. Hvis den nye versjonen avvises etter at den gamle har stoppet, er minnet til den gamle der fortsatt, og den får `start` og resten igjen. Tøm derfor alt ved `start`. En plugin som registrerer blokker, kan bare lastes på nytt når [reglene for ny innlasting](reloading.md#when-its-refused) tillater det.
 

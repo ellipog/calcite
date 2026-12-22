@@ -120,6 +120,7 @@ Uma configuração alterada antes do reinício, ou uma build nova, pode fazer o 
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | O resource pack antigo é retirado e o novo é oferecido. Recusar um resource pack obrigatório desconecta o jogador, como no login |
 | `max-world-size`, a borda do mundo | A borda do mundo |
 | Tags, receitas e conquistas, de datapacks ou de uma build nova | As tags, as receitas, o livro de receitas e as conquistas |
+| Os canais que os plugins registram | A lista nova |
 | Qualquer outra coisa no jogo | A lista de jogadores, o horário, o clima, o spawn, a taxa de ticks, a vida, a experiência, os efeitos, os atributos, as boss bars, os comandos e o inventário são enviados de novo |
 
 Estas não avisam nada aos clientes e valem a partir do início do novo processo: `allow-flight`, `allowed-connection-ids`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-legacy-status`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `key-rotation-period-seconds`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `status-contact-details`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`; os listeners, `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`; e todas as configurações do calcite.properties que as outras tabelas desta seção não citam. `crash-guard` e `crash-keep-players` só são lidas quando o processo que você iniciou começa, então um reinício não as muda.
@@ -147,6 +148,8 @@ Estas não avisam nada aos clientes e valem a partir do início do novo processo
 | As dimensões, como um datapack que adiciona ou remove uma |
 | Os registros, como um datapack que muda uma variante de pintura, um bioma ou um tipo de dimensão, ou uma build nova com outros registros |
 | As feature flags ativadas, como um feature pack |
+| Os blocos, itens, entidades e o mais que os plugins registram, como ao adicionar, remover ou atualizar um plugin |
+| Um registro de um datapack que um plugin envia aos clientes com o mod dele |
 | `level-name`, outro mundo |
 | Algo que a build antiga informou aos clientes e que esta build não conhece |
 

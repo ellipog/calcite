@@ -202,7 +202,7 @@ fn places(input: List<u8>) -> List<(i32, i32, i32)> {
 3. **Funcionamento.** Ticks, callbacks e o resto.
 4. **Parada.** `save` e depois `stop` vêm antes do último salvamento. A memória é liberada com o servidor.
 
-Um `/restart` pré-aquecido entrega o mundo a um novo processo. A instância antiga recebe `save` antes disso, não `stop`, e o novo processo inicia a sua própria.
+Um `/restart` pré-aquecido entrega o mundo a um novo processo. A instância antiga recebe `save` antes disso, não `stop`, e o novo processo inicia a sua própria. Se a reinicialização falhar, a instância antiga continua com tudo o que tem na memória. Os jogadores continuam no jogo, e os que têm o mod do plugin mantêm os canais e IDs deles. Todos são configurados de novo, com uma breve tela de carregamento, se o que os plugins registram tiver mudado ou o que `pack_registry_send` enviou.
 
 `/plugin reload` substitui a instância. A antiga recebe `entity_save` para as suas entidades, `save` e `stop`, como quando o servidor para. Depois `on_unload` roda no heap comum, sem a instância. A nova recebe a chamada do tipo `CALL_KIND_RELOAD` no escopo global se a parte a passar adiante, depois `start`, e `chunk_load`, `entity_load` e `player_join` para tudo o que há, como depois de um reinício. Os menus dela são fechados. Se a nova versão é recusada depois que a antiga parou, a memória da antiga ainda está lá, e ela recebe `start` e o resto de novo. Então limpe tudo em `start`. Um plugin que registra blocos só pode ser recarregado onde as [regras de recarga](reloading.md#when-its-refused) deixam.
 

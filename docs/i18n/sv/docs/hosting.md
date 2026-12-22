@@ -120,6 +120,7 @@ En inställning som ändrats före omstarten, eller ett nytt bygge, kan betyda a
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Det gamla paketet tas bort och det nya erbjuds. Att tacka nej till ett obligatoriskt paket kopplar bort spelaren, som vid inloggning |
 | `max-world-size`, världsgränsen | Världsgränsen |
 | Taggar, recept och framsteg, från datapaket eller ett nytt bygge | Taggarna, recepten, receptboken och framstegen |
+| Kanalerna som pluginer registrerar | Den nya listan |
 | Allt annat i spelet | Spelarlistan, tid, väder, spawnpunkt, tickhastighet, hälsa, erfarenhet, effekter, attribut, boss bars, kommandon och inventarium skickas igen |
 
 De här berättar ingenting för klienterna och gäller från den nya processens start: `allow-flight`, `allowed-connection-ids`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-legacy-status`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `key-rotation-period-seconds`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `status-contact-details`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`; lyssnarna, `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`; och varje inställning i calcite.properties som de andra tabellerna i det här avsnittet inte nämner. `crash-guard` och `crash-keep-players` läses bara när processen du startade startar, så en omstart ändrar dem inte.
@@ -147,6 +148,8 @@ De här berättar ingenting för klienterna och gäller från den nya processens
 | Dimensionerna, som ett datapaket som lägger till eller tar bort en |
 | Registren, som ett datapaket som ändrar en målningsvariant, ett biom eller en dimensionstyp, eller ett nytt bygge med andra register |
 | De aktiverade funktionerna, som ett funktionspaket |
+| Blocken, föremålen, entiteterna och annat som pluginer registrerar, som när en plugin läggs till, tas bort eller uppdateras |
+| Ett register från ett datapaket som en plugin skickar till klienter med sin mod |
 | `level-name`, en annan värld |
 | Något som det gamla bygget berättade för klienterna som det här bygget inte känner till |
 

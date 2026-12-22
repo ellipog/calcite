@@ -202,7 +202,7 @@ fn places(input: List<u8>) -> List<(i32, i32, i32)> {
 3. **Drift.** Tickar, återanrop och resten.
 4. **Stopp.** `save` och sedan `stop` kommer före den sista sparningen. Minnet frigörs med servern.
 
-En förvärmd `/restart` lämnar över världen till en ny process. Den gamla instansen får `save` före det, inte `stop`, och den nya processen startar en egen.
+En förvärmd `/restart` lämnar över världen till en ny process. Den gamla instansen får `save` före det, inte `stop`, och den nya processen startar en egen. Om omstarten misslyckas fortsätter den gamla instansen med allt den har i minnet. Spelarna stannar i spelet, och de som har pluginens mod behåller sina kanaler och id:n. Alla konfigureras om, med en kort laddningsskärm, om det som pluginer registrerar har ändrats, eller det som `pack_registry_send` skickade.
 
 `/plugin reload` byter ut instansen. Den gamla får `entity_save` för sina entiteter, `save` och `stop`, som när servern stannar. Sedan körs `on_unload` i den vanliga heapen, utan instansen. Den nya får anropet med typen `CALL_KIND_RELOAD` i det globala scopet om delen skickar det vidare, sedan `start`, och `chunk_load`, `entity_load` och `player_join` för allt som finns, som efter en omstart. Dess menyer stängs. Om den nya versionen nekas efter att den gamla har stoppats finns den gamlas minne kvar, och den får `start` och resten igen. Rensa därför allt vid `start`. En plugin som registrerar block kan bara laddas om där [reglerna för omladdning](reloading.md#when-its-refused) tillåter det.
 

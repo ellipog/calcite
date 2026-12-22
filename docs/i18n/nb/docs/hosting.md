@@ -120,6 +120,7 @@ En innstilling som er endret før omstarten, eller en ny versjon, kan bety at de
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Den gamle resource packen fjernes, og den nye tilbys. Avslår spilleren en påkrevd pakke, blir spilleren koblet fra, slik som ved innlogging |
 | `max-world-size`, world borderen | World borderen |
 | Tagger, oppskrifter og advancements, fra datapacks eller en ny versjon | Taggene, oppskriftene, oppskriftsboken og advancementene |
+| Kanalene pluginer registrerer | Den nye listen |
 | Alt annet i spillet | Tab-listen, tiden, været, spawnpunktet, tick-raten, helsen, erfaringen, effektene, attributtene, boss bars, kommandoene og inventaret sendes på nytt |
 
 Disse innstillingene sendes ikke til klientene og gjelder fra den nye prosessen starter: `allow-flight`, `allowed-connection-ids`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-legacy-status`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `key-rotation-period-seconds`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `status-contact-details`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`. Det samme gjelder lytterne `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*` og `status-heartbeat-interval`, og alle innstillinger i calcite.properties som de andre tabellene i denne delen ikke nevner. `crash-guard` og `crash-keep-players` leses bare når du selv starter prosessen, så en omstart endrer dem ikke.
@@ -147,6 +148,8 @@ Disse innstillingene sendes ikke til klientene og gjelder fra den nye prosessen 
 | Dimensjonene, for eksempel med en datapack som legger til eller fjerner en |
 | Registrene, for eksempel med en datapack som endrer en malerivariant, et biom eller en dimensjonstype, eller en ny versjon med andre registre |
 | Feature flags som er slått på, for eksempel med en feature pack |
+| Blokkene, gjenstandene, entitetene og annet som pluginer registrerer, for eksempel når en plugin legges til, fjernes eller oppdateres |
+| Et register fra en datapack som en plugin sender til klienter med moden sin |
 | `level-name`, en annen verden |
 | Noe den gamle versjonen fortalte klientene, som denne versjonen ikke kjenner til |
 

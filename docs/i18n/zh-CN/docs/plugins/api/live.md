@@ -181,7 +181,7 @@ int32_t calcite_v1_live_signal_set(uint64_t ctx, uint64_t world, int32_t x, int3
 
 ## live_tick_schedule
 
-为某位置的方块安排一次刻，与 `scheduleTick` 相同。那里已有为该方块等待的刻时保持不变。
+为某位置的方块安排一次刻，与 `scheduleTick` 相同。那里已有为该方块等待的刻时保持不变。如果有其他插件保护该位置，则返回 `conflict`，除非方块属于本插件。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1726,7 +1726,7 @@ int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8
 
 ## live_fluid_tick
 
-为某位置的流体安排一次刻，或取消在那里等待的流体刻。没有可执行刻的流体时不起作用。
+为某位置的流体安排一次刻，或取消在那里等待的流体刻。没有可执行刻的流体时不起作用。如果有其他插件保护该位置，则返回 `conflict`，除非那里的方块属于本插件。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

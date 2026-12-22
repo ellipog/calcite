@@ -181,7 +181,7 @@ Returnerar 0 vid framgång.
 
 ## live_tick_schedule
 
-Schemalägger en tick för blocket på en position, som `scheduleTick` gör. En som redan väntar där för det blocket förblir som den är.
+Schemalägger en tick för blocket på en position, som `scheduleTick` gör. En som redan väntar där för det blocket förblir som den är. `conflict` där en annan plugin skyddar det, om inte blocket är pluginens eget.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1726,7 +1726,7 @@ Returnerar 1 för ja och 0 för nej.
 
 ## live_fluid_tick
 
-Schemalägger en tick för vätskan som finns på en position, eller tar bort vätsketickarna som väntar där. Ingenting händer när det inte finns någon vätska att ticka.
+Schemalägger en tick för vätskan som finns på en position, eller tar bort vätsketickarna som väntar där. Ingenting händer när det inte finns någon vätska att ticka. `conflict` där en annan plugin skyddar den, om inte blocket där är pluginens eget.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

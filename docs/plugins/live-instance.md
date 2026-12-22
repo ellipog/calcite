@@ -202,7 +202,7 @@ fn places(input: List<u8>) -> List<(i32, i32, i32)> {
 3. **Running.** Ticks, callbacks and the rest.
 4. **Stop.** `save` and then `stop` come before the last save. The memory is freed with the server.
 
-A pre-warmed `/restart` hands the world to a new process. The old instance gets `save` before that, not `stop`, and the new process starts one of its own.
+A pre-warmed `/restart` hands the world to a new process. The old instance gets `save` before that, not `stop`, and the new process starts one of its own. If the restart fails, the old instance goes on with all it has in memory. Players stay in the game, and those with the plugin's mod keep their channels and IDs. Everyone is configured again, a moment's loading screen, if what plugins register has changed, or what `pack_registry_send` sent.
 
 `/plugin reload` replaces the instance. The old one gets `entity_save` for its entities, `save` and `stop`, as when the server stops. Then `on_unload` runs in the ordinary heap, without the instance. The new one gets the call with the kind `CALL_KIND_RELOAD` in the global scope if the part passes it on, then `start`, and `chunk_load`, `entity_load` and `player_join` for all there is, as after a restart. Its menus are closed. If the new version is refused after the old one stopped, the old one's memory is still there, and it gets `start` and the rest again. So clear everything at `start`. A plugin that registers blocks can only be reloaded where the [rules for reloading](reloading.md#when-its-refused) let it.
 

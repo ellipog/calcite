@@ -120,6 +120,7 @@ A setting changed before the restart, or a new build, can mean the new process w
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | The old pack taken away and the new one offered. Declining a required pack disconnects, as it does at login |
 | `max-world-size`, the world border | The world border |
 | Tags, recipes and advancements, from data packs or a new build | The tags, the recipes, the recipe book and the advancements |
+| The channels plugins register | The new list |
 | Anything else in game | The tab list, time, weather, spawn point, tick rate, health, experience, effects, attributes, boss bars, commands and inventory are sent again |
 
 These tell clients nothing and apply from the new process's start: `allow-flight`, `allowed-connection-ids`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-legacy-status`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `key-rotation-period-seconds`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `status-contact-details`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`; the listeners, `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`; and every setting in calcite.properties that this section's other tables don't name. `crash-guard` and `crash-keep-players` are read only when the process you started starts, so a restart doesn't change them.
@@ -147,6 +148,8 @@ These tell clients nothing and apply from the new process's start: `allow-flight
 | The dimensions, as a data pack that adds or removes one |
 | The registries, as a data pack that changes a painting variant, a biome or a dimension type, or a new build with other registries |
 | The enabled features, as a feature pack |
+| The blocks, items, entities and so on that plugins register, as with a plugin added, removed or updated |
+| A data pack's registry that a plugin sends to clients with its mod |
 | `level-name`, another world |
 | Something the old build told clients that this build doesn't know of |
 

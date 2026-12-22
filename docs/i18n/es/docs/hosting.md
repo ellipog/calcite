@@ -120,6 +120,7 @@ Un ajuste modificado antes del reinicio, o una compilación nueva, puede hacer q
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Se retira el paquete anterior y se ofrece el nuevo. Rechazar un paquete obligatorio desconecta, igual que al entrar |
 | `max-world-size`, el borde del mundo | El borde del mundo |
 | Etiquetas, recetas y avances, de datapacks o una compilación nueva | Las etiquetas, recetas, el libro de recetas y los avances |
+| Los canales que registran los plugins | La lista nueva |
 | Cualquier otra cosa en partida | Se vuelven a enviar la lista de jugadores, la hora, el clima, el punto de aparición, la frecuencia de ticks, la salud, la experiencia, los efectos, los atributos, las barras de jefe, los comandos y el inventario |
 
 Estos ajustes no notifican nada a los clientes y se aplican desde el arranque del proceso nuevo: `allow-flight`, `allowed-connection-ids`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-legacy-status`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `key-rotation-period-seconds`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `status-contact-details`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`; los listeners `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`; y todos los ajustes de calcite.properties que las demás tablas de esta sección no nombran. `crash-guard` y `crash-keep-players` solo se leen cuando arranca el proceso que iniciaste, así que un reinicio no los cambia.
@@ -147,6 +148,8 @@ Estos ajustes no notifican nada a los clientes y se aplican desde el arranque de
 | Las dimensiones, por ejemplo un datapack que añade o quita una |
 | Los registros, por ejemplo un datapack que cambia una variante de cuadro, un bioma o un tipo de dimensión, o una compilación nueva con otros registros |
 | Las funciones habilitadas, como un paquete de características |
+| Los bloques, objetos, entidades y demás que registran los plugins, por ejemplo al añadir, quitar o actualizar un plugin |
+| Un registro de un datapack que un plugin envía a los clientes con su mod |
 | `level-name`, otro mundo |
 | Algo que la compilación anterior envió a los clientes y esta compilación no conoce |
 

@@ -213,7 +213,7 @@ import server.client_debug_info.{ClientDebugInfo}
 import server.fake_blocks.{FakeSpot, FakeView, overlaid}
 import server.configuration.{Configuration, strip_color, update_tags}
 import server.plugin_resource_pack.{Listener as PluginPackListener, Settings as PluginPackSettings, pack_id as plugin_pack_id, url as plugin_pack_url}
-import server.handoff.{HandedPlayer, HandedServer, needs_configuring}
+import server.handoff.{HandedHooks, HandedIntercept, HandedPlayer, HandedServer, needs_configuring}
 import server.i18n.{cmd_plugin_recording, cmd_plugin_store_checking, local_chat_tag, local_whitelist_request, store_removing}
 import server.commands.{PluginAsk}
 import server.plugin_store.{HostPlugin, PluginState, StoreNames, host_plugin}
@@ -12397,7 +12397,13 @@ impl Network {
     /// simulation distances, what the login said of three game rules and the resource pack, which
     /// packets in game tell it; and online mode, secure chat and the most players, which the
     /// connections already there keep. The brand, which names the version, isn't among them.
-    pub fn handoff_contract(mut self) -> List<u8> {
+    ///
+    /// Where plugins have any (CAL-2676): what clients go by of the custom entries,
+    /// `PluginRegistries.contract_facts`, and each registry `pack_registry_send` sent with the packs'
+    /// files, which only configuration tells them; and the plugins' channels, which are announced
+    /// again. This one's packs are read for the registries the old server's contract, `old`,
+    /// names, as no client has been sent any here.
+    pub fn handoff_contract(mut self, old: List<u8> = []) -> List<u8> {
         var out = String()
         out.push_str("protocol={PROTOCOL_VERSION}\n")
         let first = self.configuration.opening.copy()
@@ -12456,7 +12462,75 @@ impl Network {
         out.push_str("online mode={self.settings.online_mode}\n")
         out.push_str("secure chat={self.world.settings.enforces_secure_chat and self.settings.online_mode}\n")
         out.push_str("max players={self.world.settings.max_players}\n")
+        if let dr = self.driver.value {
+            let facts = dr.host.bindings.custom.value.contract_facts()
+            if not facts.is_empty() { out.push_str("plugin registries={hashed(facts)}\n") }
+        }
+        for line in (String.from_utf8(old.copy()) ?? String()).lines() {
+            let named = line[..(line.find("=") ?? line.len())].split(" ")
+            if named.len() != 4 or named[0] != "pack" or named[1] != "registry" { continue }
+            if let ok(_) = Identifier.parse(named[2].copy()) { _ = self.pack_registry(named[2].copy(), named[3].copy()) }
+        }
+        for sent in self.pack_registries {
+            var packets = List<u8>()
+            for p in sent.packets { packets.extend(p) }
+            out.push_str("pack registry {sent.registry} {sent.folder}={hashed(packets)}\n")
+        }
+        let channels = self.net_hooks.channel_facts()
+        if not channels.is_empty() { out.push_str("plugin channels={hashed(channels)}\n") }
         return out.to_bytes()
+    }
+
+    // The plugin numbered `plugin`'s ID, and the number of the one with the ID `id`, none where
+    // there's no such plugin.
+    fn plugin_id_of(self, plugin: u32) -> String? {
+        let dr = self.driver.value else return none
+        if usize(plugin) >= dr.host.plugins.len() { return none }
+        return some(dr.host.plugins[usize(plugin)].manifest.id.copy())
+    }
+
+    fn plugin_numbered(self, id: String) -> u32? {
+        let dr = self.driver.value else return none
+        for i in 0..dr.host.plugins.len() {
+            if dr.host.plugins[i].manifest.id == id { return some(u32.wrap(i)) }
+        }
+        return none
+    }
+
+    // What plugins know of `con`'s connection, as `handed` hands it over (CAL-2676).
+    fn handed_hooks(self, con: Connection) -> HandedHooks {
+        let h = con.hooks.copy()
+        var out = HandedHooks { channels: h.client_channel_list(), remaps: h.remap.pairs(), handshake: h.handshake.copy(), protocol: h.client_protocol, server_steers: h.server_steers, clicks_by_item: h.clicks_by_item, use_once: h.use_once, resend: h.resend }
+        for (plugin, data) in h.plugin_state {
+            if let id = self.plugin_id_of(plugin) { out.states.push((id, data.copy())) }
+        }
+        for (plugin, state, packet, nth, on) in self.net_hooks.own_settings(h) {
+            if let id = self.plugin_id_of(plugin) { out.intercepts.push(HandedIntercept { plugin: id, state: state, packet: packet, nth: nth, on: on }) }
+        }
+        return out
+    }
+
+    // Gives the connection of `con`, taken over, what the old server's plugins knew of it (CAL-2676);
+    // but not the IDs its client was sent where they aren't the server's any longer, `renumbered`:
+    // it's configured again then, and the plugin gives it new ones.
+    fn restore_hooks(mut self, con: mut Connection, handed: HandedHooks, renumbered: bool) {
+        con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        for c in handed.channels { con.hooks.client_channels.insert(c.copy()) }
+        if not renumbered {
+            for (registry, pairs) in handed.remaps { _ = con.hooks.remap.set_for_client(self.net_hooks.server_remap, registry, pairs) }
+        }
+        for (id, data) in handed.states {
+            if let plugin = self.plugin_numbered(id) { con.hooks.set_state(plugin, data) }
+        }
+        for i in handed.intercepts {
+            if let plugin = self.plugin_numbered(i.plugin) { self.net_hooks.restore_setting(mut con.hooks, plugin, i.state, i.packet, i.nth, i.on) }
+        }
+        con.hooks.handshake = handed.handshake.copy()
+        con.hooks.client_protocol = handed.protocol
+        con.hooks.server_steers = handed.server_steers
+        con.hooks.clicks_by_item = handed.clicks_by_item
+        con.hooks.use_once = handed.use_once
+        con.hooks.resend = handed.resend
     }
 
     /// Each player in the world's socket, as `handed` hands it, with their entity ID, in the order
@@ -12535,7 +12609,7 @@ impl Network {
                     some(l) => String(l.code()),
                     none => String(),
                 }
-                players.push(HandedPlayer { socket: fd, unsent: unsent, decoder: con.codec.handed(), encoder: encoder, accepted: con.accepted, transferred: con.transferred, waived: con.waived, profile: profile, information: con.information.copy(), keep_alive_challenge: con.keep_alive_time, keep_alive_age: ms - con.keep_alive_time, keep_alive_pending: con.keep_alive_pending, latency: con.latency, times_sent: con.times_sent, times_read: con.times_read, entity_id: con.player.entity_id, joined: con.player.joined, tick_count: con.player.tick_count, teleport_id: con.player.teleport_id, awaiting: con.player.awaiting, awaiting_time: con.player.awaiting_time, awaiting_x: con.player.awaiting_x, awaiting_y: con.player.awaiting_y, awaiting_z: con.player.awaiting_z, ack: con.player.ack, kept_entities: con.player.kept_entities.copy(), container_counter: con.player.container_counter, menu_state: con.player.menu_state, asked: con.player.asked, action_age: ms - con.player.last_action, sender: con.player.sender.handed(), session: con.player.session.copy(), chain: con.player.chain.handed(), last_seen: con.player.last_seen.handed(), signatures: con.player.signatures.handed(), next_chat_index: con.player.next_chat_index, entities: entities, bars: con.carried.bars.copy(), cooldowns: con.player.cooldowns.handed(), secure: con.carried.secure ?? con.carried.told_secure, digging: con.player.digging, load_timer: con.player.load_timer, waiting_for_respawn: con.player.waiting_for_respawn, peer: peer_text(con.peer), locale_override: override_code })
+                players.push(HandedPlayer { socket: fd, unsent: unsent, decoder: con.codec.handed(), encoder: encoder, accepted: con.accepted, transferred: con.transferred, waived: con.waived, profile: profile, information: con.information.copy(), keep_alive_challenge: con.keep_alive_time, keep_alive_age: ms - con.keep_alive_time, keep_alive_pending: con.keep_alive_pending, latency: con.latency, times_sent: con.times_sent, times_read: con.times_read, entity_id: con.player.entity_id, joined: con.player.joined, tick_count: con.player.tick_count, teleport_id: con.player.teleport_id, awaiting: con.player.awaiting, awaiting_time: con.player.awaiting_time, awaiting_x: con.player.awaiting_x, awaiting_y: con.player.awaiting_y, awaiting_z: con.player.awaiting_z, ack: con.player.ack, kept_entities: con.player.kept_entities.copy(), container_counter: con.player.container_counter, menu_state: con.player.menu_state, asked: con.player.asked, action_age: ms - con.player.last_action, sender: con.player.sender.handed(), session: con.player.session.copy(), chain: con.player.chain.handed(), last_seen: con.player.last_seen.handed(), signatures: con.player.signatures.handed(), next_chat_index: con.player.next_chat_index, entities: entities, bars: con.carried.bars.copy(), cooldowns: con.player.cooldowns.handed(), secure: con.carried.secure ?? con.carried.told_secure, digging: con.player.digging, load_timer: con.player.load_timer, waiting_for_respawn: con.player.waiting_for_respawn, peer: peer_text(con.peer), locale_override: override_code, hooks: self.handed_hooks(con) })
             }
             self.put_conn(slot, con)
         }
@@ -12996,6 +13070,7 @@ impl Network {
             con.carried.secure = some(p.secure)
             con.waived = p.waived
             con.joined = true
+            self.restore_hooks(mut con, p.hooks, changes.contains(String("plugin registries")))
             if reconfigure {
                 // Asked back to configuration on the stream it has, which then runs as a login's
                 // does, with what this process tells clients; then it joins again, without a word,
@@ -13175,6 +13250,10 @@ impl Network {
             }
             if changes.contains(String("resource pack")) {
                 self.repack(mut con)
+            }
+            if changes.contains(String("plugin channels")) {
+                self.net_hooks.begin_play(mut con.hooks)
+                self.flush_hooks(mut con)
             }
             // Their inventory as it is, which the screens' closing may have changed, at the state
             // their client counts from.
@@ -177317,6 +177396,8 @@ impl Network {
         self.give_env(d)
         let shared = self.levels[d].shared_env() else return STATUS_NOT_FOUND
         let state = self.levels[d].read_block(x, y, z) else return STATUS_NOT_FOUND
+        // The rule `Level.decay_leaves` has: a tick isn't set off where a guard keeps the block.
+        if self.live_kept_at(d, f64(x), f64(y), f64(z)) and not self.live_own_block(d, x, y, z) { return STATUS_CONFLICT }
         self.levels[d].schedule_block_tick(shared.value.facts.block(state), x, y, z, delay, priority)
         return STATUS_OK
     }
@@ -181312,6 +181393,7 @@ impl Network {
         let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
         if delay < -1 or delay > 72000 { return STATUS_BAD_ARGUMENT }
         if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return STATUS_NOT_FOUND }
+        if self.live_kept_at(d, f64(x), f64(y), f64(z)) and not self.live_own_block(d, x, y, z) { return STATUS_CONFLICT }
         if delay == -1 {
             self.levels[d].clear_fluid_ticks(x, y, z)
             return STATUS_OK

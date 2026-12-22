@@ -3541,7 +3541,8 @@ CALCITE_V1_IMPORT("live_signal") int32_t calcite_v1_live_signal(uint64_t ctx, ui
  */
 CALCITE_V1_IMPORT("live_signal_set") int32_t calcite_v1_live_signal_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t weak, uint32_t strong, int32_t analog);
 /* Schedules a tick for the block at a position, as `scheduleTick` does. One already waiting there
- * for that block stays as it is. (ID 286)
+ * for that block stays as it is. `conflict` where another plugin guards it, unless the block is
+ * the plugin's own. (ID 286)
  */
 CALCITE_V1_IMPORT("live_tick_schedule") int32_t calcite_v1_live_tick_schedule(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t delay, int32_t priority);
 /* The saved data of the block entity at a position. Gives `not_found` where there's none. (ID 287) */
@@ -3768,7 +3769,8 @@ CALCITE_V1_IMPORT("live_portal_exit") int32_t calcite_v1_live_portal_exit(uint64
  */
 CALCITE_V1_IMPORT("live_entity_effect") int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
 /* Schedules a tick of the fluid that's at a position, or takes out the fluid ticks waiting there.
- * Nothing happens where there's no fluid to tick. (ID 362)
+ * Nothing happens where there's no fluid to tick. `conflict` where another plugin guards it,
+ * unless the block there is the plugin's own. (ID 362)
  */
 CALCITE_V1_IMPORT("live_fluid_tick") int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
 /* The scores of a scoreboard objective. `not_found` where there's no such objective. (ID 363) */

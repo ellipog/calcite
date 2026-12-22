@@ -40,6 +40,7 @@ import registry.item_views.{CUSTOM_DATA, MARKER, has_marker}
 import registry.names.{Names}
 import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import resources.identifier.{Identifier}
+import std.bytes.{put_u32_le}
 import world.attributes.{attribute_id, attribute_id_str}
 import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
 import world.callbacks.{BLOCK_CALLBACK_NAMES, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, ITEM_DISPENSE, BLOCK_USE, ITEM_CALLBACK_NAMES}
@@ -624,6 +625,26 @@ impl RemapTable {
         return id
     }
 
+    /// The registries with a map that `set_for_client` takes, each with its pairs as that takes
+    /// them, in order: what a hot restart hands over of a connection's (CAL-2676).
+    pub fn pairs(self) -> List<(u32, List<u8>)> {
+        var out = List<(u32, List<u8>)>()
+        for registry in 0..REGISTRY_COUNT {
+            if not self.has(registry) or self.is_fallback(registry) { continue }
+            let map = self.maps[usize(registry)] else continue
+            var from = List<u32>()
+            for (id, _) in map { from.push(id) }
+            from.sort()
+            var pairs = List<u8>()
+            for id in from {
+                put_u32_le(mut pairs, id)
+                put_u32_le(mut pairs, map[id])
+            }
+            out.push((registry, pairs))
+        }
+        return out
+    }
+
     /// Whether the registry has a bijective/registry-wide map in `maps`.
     pub fn has(self, registry: u32) -> bool {
         return usize(registry) < self.maps.len() and self.maps[usize(registry)] != none
@@ -1014,6 +1035,37 @@ impl PluginRegistries {
             }
         }
         return true
+    }
+
+    /// What clients go by of the custom entries, for a hot restart's contract (CAL-2676): each
+    /// one's registry, ID, name and definition, which says what a client without the mod is shown
+    /// in its place; each block's states, and what such a client is shown for each; and the IDs
+    /// every client is sent. Nothing where there are no entries.
+    pub fn contract_facts(self) -> List<u8> {
+        var out = List<u8>()
+        for (registry, pairs) in self.server_remap.pairs() {
+            put_u32_le(mut out, registry)
+            put_u32_le(mut out, u32.wrap(pairs.len()))
+            out.extend(pairs)
+        }
+        for list in self.entries {
+            for i in 0..list.len() {
+                let e = list[i].copy()
+                put_u32_le(mut out, e.registry)
+                put_u32_le(mut out, e.id)
+                put_u32_le(mut out, u32.wrap(e.name.len()))
+                out.extend(e.name.to_bytes())
+                if let err(_) = e.definition.write_any(mut out) { out.push(0) }
+                let Def.Block(b) = e.def else continue
+                put_u32_le(mut out, b.first_state)
+                put_u32_le(mut out, u32.wrap(b.states.len()))
+                if let states = self.state_definitions.find(u32.wrap(i)) {
+                    if let err(_) = states.write_any(mut out) { out.push(0) }
+                }
+                for s in 0..b.states.len() { put_u32_le(mut out, self.block_view.state(b.first_state + u32.wrap(s))) }
+            }
+        }
+        return out
     }
 
     /// Whether loading is over, so nothing more can be added.

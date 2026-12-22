@@ -120,6 +120,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | 移除旧资源包并推送新资源包。拒绝必选资源包会像登录时一样断开连接 |
 | `max-world-size`, 世界边界 | 更新世界边界 |
 | 数据包或新构建带来的标签、配方与进度变化 | 重新下发标签、配方、配方书与进度 |
+| 插件注册的频道 | 新的频道列表 |
 | 其他游戏内状态 | 重新同步玩家列表（Tab 栏）、时间、天气、出生点、刻速率、生命值、经验、状态效果、属性、Boss 血条、命令与背包 |
 
 以下配置项不涉及通知客户端，直接在新进程启动时生效：`allow-flight`、`allowed-connection-ids`、`broadcast-console-to-ops`、`broadcast-rcon-to-ops`、`chat-spam-threshold-seconds`、`command-spam-threshold-seconds`、`enable-legacy-status`、`enable-status`、`entity-broadcast-range-percentage`、`function-permission-level`、`hide-online-players`、`key-rotation-period-seconds`、`log-ips`、`max-chained-neighbor-updates`、`max-tick-time`、`pause-when-empty-seconds`、`player-idle-timeout`、`rate-limit`、`region-file-compression`、`spawn-protection`、`status-contact-details`、`sync-chunk-writes`、`text-filtering-config`、`text-filtering-version`；监听器配置 `enable-query`、`query.port`、`enable-rcon`、`rcon.port`、`rcon.password`、`management-server-*`、`status-heartbeat-interval`；以及 `calcite.properties` 中本节其他各表未列出的所有设置。`crash-guard` 和 `crash-keep-players` 仅在你启动的进程启动时读取，因此重启不会改变它们。
@@ -147,6 +148,8 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 | 维度变更（如数据包新增或移除维度） |
 | 注册表变更（如数据包修改画作变种、生物群系或维度类型，或新构建带有不同注册表） |
 | 启用的特性包（feature pack） |
+| 插件注册的方块、物品、实体等（如添加、移除或更新插件） |
+| 插件发送给装有其模组的客户端的数据包注册表 |
 | `level-name`（切换为另一个世界） |
 | 旧构建曾发送给客户端但当前构建不识别的未知变更 |
 

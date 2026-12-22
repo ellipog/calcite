@@ -25,8 +25,10 @@ module server.handoff
 
 import auth.profile.{GameProfile}
 import java.uuid.{Uuid}
+import plugin.net_hooks.{HandshakeInfo, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS}
 import protocol.chat.{ChatSession}
 import protocol.common.{ClientInformation}
+import protocol.handshake.{ClientIntent}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.bytes.{find_byte, from_hex, hex}
 import std.c.{CLibrary}
@@ -44,8 +46,9 @@ import world.pos.{BlockPos}
 /// (CAL-1550), format 7 the listening socket's `server-ip` (CAL-964), format 8 what the
 /// plugins' services carry (`plugin.carry`, CAL-1570), and format 9 each player's cancelled
 /// break guard (CAL-1711). Format 10 adds block entities waiting for the ack (CAL-1813).
-/// Format 11 adds the login check waived by a plugin (CAL-2036).
-pub const FORMAT: i32 = 11
+/// Format 11 adds the login check waived by a plugin (CAL-2036), and format 12 what plugins know
+/// of each connection, `HandedHooks` (CAL-2676).
+pub const FORMAT: i32 = 12
 
 /// The oldest format a child reads: format 7 is format 8 without the plugins' services, which
 /// then start empty, format 6 is format 7 without the listening socket's
@@ -93,6 +96,128 @@ pub struct HandedServer {
     pub plugins: List<u8> = []
     /// The handoff format version read from the blob header (not serialized separately; defaults to `FORMAT`).
     pub format: i32 = FORMAT
+}
+
+/// What plugins know of a player's connection and keep for it, `ConnHooks`, that a client says or
+/// is told once and the child would have no way to ask for again (CAL-2676). What only a login or
+/// a configuration has isn't in it, nor what a plugin that translates a client's packets keeps,
+/// as its clients aren't handed over. Plugins are named by their IDs, since the child may number
+/// them otherwise.
+pub struct HandedHooks {
+    /// The channels the client said it takes.
+    pub channels: List<String> = List<String>()
+    /// The IDs the client knows each registry's entries by, where a plugin gave it others, as
+    /// `RemapTable.pairs` writes them.
+    pub remaps: List<(u32, List<u8>)> = List<(u32, List<u8>)>()
+    /// What each plugin keeps for the connection.
+    pub states: List<(String, List<u8>)> = List<(String, List<u8>)>()
+    /// The plugins' interceptions switched on or off for this connection alone.
+    pub intercepts: List<HandedIntercept> = List<HandedIntercept>()
+    /// The client's handshake and the protocol version it said it speaks.
+    pub handshake: HandshakeInfo? = none
+    pub protocol: i32 = 0
+    pub server_steers: bool = false
+    pub clicks_by_item: bool = false
+    pub use_once: bool = false
+    pub resend: bool = false
+}
+
+/// One of a plugin's interceptions of a packet the server sends, `nth` of those it has of that
+/// packet, and whether it's on.
+pub struct HandedIntercept {
+    pub plugin: String
+    pub state: u32
+    pub packet: u32
+    pub nth: u32
+    pub on: bool
+}
+
+impl HandedHooks {
+    /// Whether it takes format 12. What every client says of itself in its handshake doesn't
+    /// alone, so a server whose plugins know nothing more still restarts into a build before that.
+    pub fn is_plain(self) -> bool {
+        return self.channels.is_empty() and self.remaps.is_empty() and self.states.is_empty() and self.intercepts.is_empty() and
+            not self.server_steers and not self.clicks_by_item and not self.use_once and not self.resend
+    }
+
+    fn write(self, w: mut Writer) {
+        write_count(mut w, self.channels.len())
+        for c in self.channels { w.string(c, i32.wrap(MAX_CHANNEL_NAME)) }
+        write_count(mut w, self.remaps.len())
+        for (registry, pairs) in self.remaps {
+            w.varint(i32.wrap(registry))
+            w.byte_array(pairs)
+        }
+        write_count(mut w, self.states.len())
+        for (plugin, data) in self.states {
+            w.string(plugin, 256)
+            w.byte_array(data)
+        }
+        write_count(mut w, self.intercepts.len())
+        for i in self.intercepts {
+            w.string(i.plugin, 256)
+            w.varint(i32.wrap(i.state))
+            w.varint(i32.wrap(i.packet))
+            w.varint(i32.wrap(i.nth))
+            w.bool(i.on)
+        }
+        match self.handshake {
+            some(h) => {
+                w.bool(true)
+                w.i32(h.protocol)
+                w.string(h.host, 32767)
+                w.string(h.typed_host, 32767)
+                w.u16(h.port)
+                w.bool(h.intention == ClientIntent.Transfer)
+                write_count(mut w, h.markers.len())
+                for m in h.markers { w.string(m, 32767) }
+                w.bool(h.replaced)
+            },
+            none => w.bool(false),
+        }
+        w.i32(self.protocol)
+        w.bool(self.server_steers)
+        w.bool(self.clicks_by_item)
+        w.bool(self.use_once)
+        w.bool(self.resend)
+    }
+
+    fn read(r: mut Reader) -> HandedHooks ! DecodeError {
+        var out = HandedHooks()
+        let channels = try read_count(mut r, MAX_CLIENT_CHANNELS)
+        for _ in 0..channels { out.channels.push(try r.string(i32.wrap(MAX_CHANNEL_NAME))) }
+        let remaps = try read_count(mut r, 256)
+        for _ in 0..remaps {
+            let registry = u32.wrap(try r.varint())
+            out.remaps.push((registry, try read_bytes(mut r)))
+        }
+        let states = try read_count(mut r, 65536)
+        for _ in 0..states {
+            let plugin = try r.string(256)
+            out.states.push((plugin, try read_bytes(mut r)))
+        }
+        let intercepts = try read_count(mut r, 65536)
+        for _ in 0..intercepts {
+            out.intercepts.push(HandedIntercept { plugin: try r.string(256), state: u32.wrap(try r.varint()), packet: u32.wrap(try r.varint()), nth: u32.wrap(try r.varint()), on: try r.bool() })
+        }
+        if try r.bool() {
+            let protocol = try r.i32()
+            let host = try r.string(32767)
+            let typed = try r.string(32767)
+            let port = try r.u16()
+            let intention = if try r.bool() { ClientIntent.Transfer } else { ClientIntent.Login }
+            var markers = List<String>()
+            let n = try read_count(mut r, 65536)
+            for _ in 0..n { markers.push(try r.string(32767)) }
+            out.handshake = some(HandshakeInfo { protocol: protocol, host: host, typed_host: typed, port: port, intention: intention, markers: markers, replaced: try r.bool() })
+        }
+        out.protocol = try r.i32()
+        out.server_steers = try r.bool()
+        out.clicks_by_item = try r.bool()
+        out.use_once = try r.bool()
+        out.resend = try r.bool()
+        return out
+    }
 }
 
 /// A player, as their client has them: what the child agrees with exactly.
@@ -176,6 +301,8 @@ pub struct HandedPlayer {
     pub peer: String = "-"
     /// Per-player `/language` override (`""` = follow client/server, else `"en"`/`"zh"`/`"ja"`/`"es"`/`"pt"`/`"nb"`/`"sv"`).
     pub locale_override: String = String()
+    /// What plugins know of their connection (CAL-2676).
+    pub hooks: HandedHooks = HandedHooks()
 }
 
 fn write_count(w: mut Writer, n: usize) {
@@ -214,6 +341,7 @@ impl HandedPlayer {
             }
         }
         if format >= 11 { w.u8(self.waived) }
+        if format >= 12 { self.hooks.write(mut w) }
     }
 
     // The original Stage payload, without the socket, unsent bytes or ciphers.
@@ -381,7 +509,8 @@ impl HandedPlayer {
             0 | 1 | 2 | 4 | 8 => {},
             _ => fail DecodeError { message: "invalid login waiver" },
         }
-        return HandedPlayer { socket: -1, unsent: [], decoder: [], encoder: [], accepted: accepted, transferred: transferred, waived: waived, profile: profile, information: information, keep_alive_challenge: challenge, keep_alive_age: keep_age, keep_alive_pending: pending, latency: latency, times_sent: times_sent, times_read: times_read, entity_id: entity_id, joined: joined, tick_count: tick_count, teleport_id: teleport_id, awaiting: awaiting, awaiting_time: awaiting_time, awaiting_x: ax, awaiting_y: ay, awaiting_z: az, ack: ack, kept_entities: kept_entities, container_counter: counter, menu_state: menu_state, asked: asked, action_age: action_age, sender: sender, session: session, chain: chain, last_seen: last_seen, signatures: signatures, next_chat_index: next_chat_index, entities: entities, bars: bars, cooldowns: cooldowns, secure: secure, digging: digging, load_timer: load_timer, waiting_for_respawn: waiting_for_respawn, peer: peer, locale_override: locale_override }
+        let hooks = if format >= 12 { try HandedHooks.read(mut r) } else { HandedHooks() }
+        return HandedPlayer { socket: -1, unsent: [], decoder: [], encoder: [], accepted: accepted, transferred: transferred, waived: waived, profile: profile, information: information, keep_alive_challenge: challenge, keep_alive_age: keep_age, keep_alive_pending: pending, latency: latency, times_sent: times_sent, times_read: times_read, entity_id: entity_id, joined: joined, tick_count: tick_count, teleport_id: teleport_id, awaiting: awaiting, awaiting_time: awaiting_time, awaiting_x: ax, awaiting_y: ay, awaiting_z: az, ack: ack, kept_entities: kept_entities, container_counter: counter, menu_state: menu_state, asked: asked, action_age: action_age, sender: sender, session: session, chain: chain, last_seen: last_seen, signatures: signatures, next_chat_index: next_chat_index, entities: entities, bars: bars, cooldowns: cooldowns, secure: secure, digging: digging, load_timer: load_timer, waiting_for_respawn: waiting_for_respawn, peer: peer, locale_override: locale_override, hooks: hooks }
     }
 }
 
@@ -389,7 +518,7 @@ impl HandedServer {
     /// Keep writing the older formats when they can carry everything, so a restart into
     /// an older build still works.
     pub fn to_blob(self) -> List<u8> {
-        let format = if self.players.any(|p| p.waived != 0) { 11 } else if self.players.any(|p| not p.kept_entities.is_empty()) { 10 } else if self.players.any(|p| p.digging.stop_cancelled) { 9 } else if self.plugins.is_empty() { 7 } else { 8 }
+        let format = if self.players.any(|p| not p.hooks.is_plain()) { 12 } else if self.players.any(|p| p.waived != 0) { 11 } else if self.players.any(|p| not p.kept_entities.is_empty()) { 10 } else if self.players.any(|p| p.digging.stop_cancelled) { 9 } else if self.plugins.is_empty() { 7 } else { 8 }
         var w = Writer.new()
         w.string(String(MAGIC), 64)
         w.i32(format)
@@ -583,7 +712,7 @@ pub enum Tier {
 /// One this build doesn't know, as another build's, is configured again, which tells a client
 /// all of it.
 pub fn change_tier(name: String) -> Tier {
-    for game in ["links", "tags", "recipes", "view distance", "simulation distance", "login rules", "resource pack"] {
+    for game in ["links", "tags", "recipes", "view distance", "simulation distance", "login rules", "resource pack", "plugin channels"] {
         if name == game {
             return Tier.Game
         }

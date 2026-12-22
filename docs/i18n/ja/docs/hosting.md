@@ -120,6 +120,7 @@ D2268 以前は凍結後に新プロセスを起動していたため、同じ 7
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | 旧パックを削除して新パックを提示。必須パックを拒否するとログイン時と同様に切断 |
 | `max-world-size`, ワールドボーダー | ワールドボーダー |
 | データパックや新ビルドによるタグ、レシピ、進捗 | タグ、レシピ、レシピブック、進捗 |
+| プラグインが登録するチャンネル | 新しい一覧 |
 | その他のゲーム内状態 | タブリスト、時刻、天候、スポーン地点、ティックレート、体力、経験値、ステータス効果、属性、ボスバー、コマンド、インベントリを再送信 |
 
 以下の設定はクライアントへの通知を必要とせず、新プロセスの起動時点から適用されます：`allow-flight`, `allowed-connection-ids`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-legacy-status`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `key-rotation-period-seconds`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `status-contact-details`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`、各種リスナー（`enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`）、および `calcite.properties` の設定のうち、このセクションのほかの表に出ていないものすべて。`crash-guard` と `crash-keep-players` は最初に起動したプロセスの起動時にのみ読み込まれるため、再起動しても変わりません。
@@ -147,6 +148,8 @@ D2268 以前は凍結後に新プロセスを起動していたため、同じ 7
 | ディメンション（データパックによる追加・削除など） |
 | レジストリ（データパックによる絵画・バイオーム・ディメンションタイプの変更や、新ビルドのレジストリ変更） |
 | 有効な機能フラグ（フィーチャーパックなど） |
+| プラグインが登録するブロック、アイテム、エンティティなど（プラグインの追加、削除、更新など） |
+| プラグインが自分の MOD を入れたクライアントに送る、データパックのレジストリ |
 | `level-name`（別のワールドへの切り替え） |
 | 旧ビルドがクライアントに伝えた項目のうち、このビルドが知らないもの |
 
