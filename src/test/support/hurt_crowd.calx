@@ -1,0 +1,154 @@
+/// A crowd that burns, drowns, falls, fights, heals and splits about each player, and what's left
+/// of a run with it, held against another's: for tests of what hurts and heals a mob in its own turn
+/// (CAL-2822).
+module test.support.hurt_crowd
+
+import plugin.loader.{PluginHost}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import std.crypto.{RsaKey}
+import std.hash.{sha256}
+import std.net.{Net}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, Vanilla, answer, open_server, stopped}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+/// What a player at `x` has about them: mobs hurt by each thing that can hurt one in its own turn,
+/// mobs that heal, and mobs that fight, push and split.
+pub fn furnish(rig: mut Rig, x: i32) {
+    let still = "NoAI:1b"
+    // Cows that push each other over magma, one of them on fire.
+    rig.console("fill {x + 2} -61 2 {x + 5} -61 5 minecraft:magma_block")
+    rig.console("fill {x + 2} -60 2 {x + 5} -60 5 minecraft:glass hollow")
+    rig.console("fill {x + 3} -60 3 {x + 4} -60 4 minecraft:air")
+    for i in 0..8 {
+        rig.console("summon cow {x + 3}.{3 + i % 5} -60 3.{3 + i % 4}")
+    }
+    rig.console("summon cow {x + 3}.5 -60 4.5 \{Fire:200s\}")
+    // A tank a villager drowns in, a cactus beside a sheep, a pig in lava and a pig in snow.
+    rig.console("fill {x + 9} -60 2 {x + 11} -57 4 minecraft:glass")
+    rig.console("fill {x + 10} -60 3 {x + 10} -58 3 minecraft:water")
+    rig.console("summon villager {x + 10}.5 -60 3.5 \{Air:5s,{still}\}")
+    rig.console("setblock {x + 9} -60 8 minecraft:cactus")
+    rig.console("summon sheep {x + 10}.2 -60 8.5 \{{still}\}")
+    rig.console("setblock {x + 12} -61 8 minecraft:lava")
+    rig.console("summon pig {x + 12}.5 -61 8.5 \{{still}\}")
+    rig.console("setblock {x + 14} -60 8 minecraft:powder_snow")
+    rig.console("summon pig {x + 14}.5 -60 8.5 \{TicksFrozen:200,{still}\}")
+    // Falls, effects and slow healing.
+    for i in 0..3 {
+        rig.console("summon pig {x - 3 - i} {-52 + i} 3")
+        rig.console("summon slime {x - 3 - i * 2} -56 7 \{Size:1\}")
+    }
+    let poison = "\{id:\"minecraft:poison\",duration:400,amplifier:2b\}"
+    let wither = "\{id:\"minecraft:wither\",duration:400,amplifier:2b\}"
+    let regeneration = "\{id:\"minecraft:regeneration\",duration:400,amplifier:2b\}"
+    rig.console("summon cow {x - 3} -60 -3 \{Health:9f,active_effects:[{poison}]\}")
+    rig.console("summon cow {x - 5} -60 -3 \{Health:4f,active_effects:[{wither}]\}")
+    rig.console("summon cow {x - 7} -60 -3 \{Health:2f,active_effects:[{regeneration}]\}")
+    rig.console("summon allay {x - 9} -60 -3 \{Health:4f\}")
+    rig.console("summon horse {x - 11} -60 -3 \{Health:4f,Tame:1b\}")
+    // Fights, and what splits, teleports or wakes as it's hurt.
+    rig.console("summon wolf {x + 4} -60 -5")
+    rig.console("summon sheep {x + 6} -60 -5")
+    rig.console("summon iron_golem {x + 9} -60 -8")
+    rig.console("summon zombie {x + 11} -60 -8 \{Fire:100s\}")
+    rig.console("summon enderman {x - 14} -60 4 \{Fire:200s\}")
+    rig.console("summon silverfish {x - 14} -60 8 \{Fire:200s\}")
+    rig.console("summon armadillo {x - 14} -60 -8 \{Fire:200s\}")
+    rig.console("summon magma_cube {x + 15} -60 -4 \{Size:2,active_effects:[{wither}]\}")
+    rig.console("summon vex {x + 12} -58 -12 \{life_ticks:3\}")
+    rig.console("summon pig {x - 8} -60 11 \{Fire:200s,Passengers:[\{id:\"minecraft:zombie\",IsBaby:1b\}]\}")
+}
+
+/// What a run left: a line for each packet each player was sent, for where the mobs are and how they
+/// are, and for what the server said; and how many turns were kept in case, and dropped.
+pub struct Run {
+    pub lines: List<String>
+    pub kept: u64
+    pub again: u64
+}
+
+/// The players in place at night on a new world in `folder`, `far` 2000 blocks off where `split`,
+/// with the plugins of `host` where given.
+pub fn start(v: Vanilla, rsa: RsaKey, folder: String, threads: usize, split: bool, host: own PluginHost?) -> (Rig, List<usize>) {
+    set_workers(threads)
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder, true)
+    if let h = host { server.install_plugins(h) }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    var players: List<usize> = [rig.join("Hub", some(100))]
+    if split {
+        rig.server.enable_live_actors()
+        let far = rig.join("Far", some(200))
+        rig.console("tp Far 2000 -60 0")
+        rig.accept_pending(far)
+        players.push(far)
+    }
+    rig.console("time set 18000")
+    rig.console("tp Hub 0.5 -60 0.5")
+    for name in ["Hub", "Far"] {
+        rig.console("gamemode creative {name}")
+    }
+    rig.tick_n(3)
+    let (regions, _) = rig.server.lockstep_region_counts()
+    check(regions == players.len(), "{regions} regions, want {players.len()}")
+    rig.server.check_entities(true)
+    return (rig, players)
+}
+
+/// A run of 100 ticks with a crowd about each player, each worker's turn dropped and run again where
+/// `again`.
+pub fn scene(v: Vanilla, rsa: RsaKey, folder: String, threads: usize, split: bool, again: bool, host: own PluginHost?) -> Run {
+    let (made, players) = start(v, rsa, folder, threads, split, host)
+    var rig = made
+    _ = rig.server.take_logs()
+    for c in players {
+        rig.clients[c].play_bytes = some([])
+    }
+    rig.server.set_turns_again(again)
+    furnish(mut rig, 0)
+    if split {
+        furnish(mut rig, 2000)
+    }
+    rig.tick_n(100)
+    var lines = List<String>()
+    for e in rig.server.take_logs() {
+        lines.push("said: {e.message}")
+    }
+    for part in ["Pos", "Health", "HurtTime"] {
+        for kind in ["cow", "pig", "sheep", "villager", "slime", "magma_cube", "allay", "horse", "wolf", "iron_golem", "zombie", "enderman", "silverfish", "armadillo", "vex"] {
+            lines.push("{part}: {answer(mut rig, "execute as @e[type={kind}] run data get entity @s {part}").replace("\n", ", ")}")
+        }
+    }
+    // The next entity's ID and random show what was drawn and handed out so far.
+    rig.console("summon pig 0 -50 0 \{Tags:[\"last\"]\}")
+    rig.tick_n(2)
+    check(not rig.server.went_unasked(), "plugins weren't asked about a hurt or a heal on the server's thread")
+    let (kept, ran) = rig.server.turns_again(0)
+    let names = packet_names(State.Play, Bound.Clientbound)
+    for c in players {
+        let sent = rig.clients[c].play_bytes.take() ?? List<(i32, List<u8>)>()
+        check(sent.len() > 100, "{rig.clients[c].name} was sent {sent.len()} packets")
+        for i in 0..sent.len() {
+            lines.push("{rig.clients[c].name} {i} {names[usize.wrap(sent[i].0)]} {sent[i].1.len()} {sha256(sent[i].1)}")
+        }
+    }
+    stopped(mut rig)
+    return Run { lines: lines, kept: kept, again: ran }
+}
+
+/// Fails at the first line of the run `a` that isn't as in `b`.
+pub fn same_run(a: List<String>, b: List<String>, what: String) {
+    for i in 0..a.len().min(b.len()) {
+        check(a[i] == b[i], "{what}, line {i + 1}:\n{a[i]}\n{b[i]}")
+    }
+    check(a.len() == b.len(), "{what}: {a.len()} lines and {b.len()}")
+}

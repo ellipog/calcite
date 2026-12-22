@@ -1,0 +1,719 @@
+/// `entity_damage` as each kind of hit comes to a mob or a player, natively and on Wasmtime
+/// (CAL-2822): asked once before anything of the hit is done, which lands as it would where it's
+/// left alone; cancelled, it never came; changed, it deals and pushes what's left of it, while the
+/// hits after are held against it as it came. What a handler asks for is done once the hit is over.
+/// A session of it all, recorded with 1 worker and with 4, replays the same, and with split region
+/// owners it's asked in the same order on 1 worker and on 4. A plugin that hears every hit and
+/// changes nothing leaves each player's packets as they'd be with none, on 1 and 4 workers, split
+/// and not.
+module test.plugin_entity_damage
+
+import plugin.async_io.{IoTape}
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.service_host.{LiveInputs}
+import plugin.wasm.{WasmConfig}
+import protocol.ids.{packet_names}
+import protocol.play.{ServerboundAttack}
+import protocol.state.{Bound, State}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, exists, is_file, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.hash.{sha256}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data, load_vanilla_data_for, open_server, open_server_on, packet, stopped, use_item}
+import test.support.hurt_crowd.{furnish, same_run, scene}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child_on}
+
+// It has every hit north of z = 0 come to nothing. In lane 20 a hit deals half, in lane 21 nothing;
+// in lane 22 it pushes by 1 and in lane 23 not at all. In lane 24 a marker and a block of gold are
+// put where it lands, in lane 25 what it hits is taken out, in lane 26 the attacker is hit back, and
+// in lane 27 what can be read of it is. In lane 28 it tries what an amount can't be. In lane 18 it
+// sets the speed of what a projectile hits as it hears of the hit, and again as it hears of the
+// damage.
+const WARD: str = #"
+import calcite.{AbiError, BlockBox, BlockPos, Entity, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, Vec3, World}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "ward", api: "1.10")
+pub struct Ward {
+    shot: Shot
+    hit: Hit
+    seen: Seen
+}
+
+fn kind_of(ctx: RegionCtx, raw: u64) -> String ! AbiError {
+    let s = try ctx.entity_snapshot(Entity { raw: raw })
+    return (try ctx.id_name(RegistryEntry { raw: s.kind })).replace("minecraft:", "")
+}
+
+fn overworld(ctx: RegionCtx) -> World ! AbiError {
+    return try ctx.world_by_name(String("minecraft:overworld"))
+}
+
+fn speed_up(ctx: RegionCtx, raw: u64, up: f64) ! AbiError {
+    try ctx.entity_set_velocity(Entity { raw: raw }, Vec3 { x: 0.0, y: up, z: 0.0 })
+}
+
+@on("projectile_hit")
+pub fn shot(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity") else return
+    if (try ctx.entity_snapshot(Entity { raw: raw })).z.floor() == 18.0 { try speed_up(ctx, raw, 0.3) }
+}
+
+@on("entity_damage")
+pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity") else fail AbiError { code: -1 }
+    let me = Entity { raw: raw }
+    let at = try ctx.entity_snapshot(me)
+    let lane = i32.saturate(at.z.floor())
+    if lane < 0 { try Event.cancel(ctx, true) }
+    let amount = e.get<f32>("amount") else fail AbiError { code: -1 }
+    if lane == 18 { try speed_up(ctx, raw, 0.7) }
+    if lane == 20 { try ctx.event_set_field("amount", to_bytes(Tag.Float(amount / 2.0f32))) }
+    if lane == 21 { try ctx.event_set_field("amount", to_bytes(Tag.Float(0.0f32))) }
+    if lane == 22 { try ctx.event_set_field("knockback", to_bytes(Tag.Double(1.0))) }
+    if lane == 23 { try ctx.event_set_field("knockback", to_bytes(Tag.Double(0.0))) }
+    if lane == 24 {
+        let world = try overworld(ctx)
+        _ = try ctx.entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:marker"), Vec3 { x: at.x, y: at.y, z: at.z }, [])
+        let gold = try ctx.block_state_resolve(String("minecraft:gold_block"))
+        try ctx.block_set(world, BlockPos { x: i32.saturate(at.x.floor()), y: i32.saturate(at.y.floor()) - 2, z: lane }, gold, 3u32)
+    }
+    if lane == 25 { try ctx.entity_remove(me) }
+    if lane == 26 {
+        if let attacker = e.get<u64>("attacker") {
+            try ctx.entity_damage(Entity { raw: attacker }, 1.0f32, try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:thorns"), none)
+        }
+    }
+    if lane == 27 {
+        let Tag.Compound(saved) = try from_bytes(try ctx.entity_nbt_read(me)) else fail AbiError { code: -1 }
+        let (x, y) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()))
+        let near = try ctx.entities_in_box(try overworld(ctx), BlockBox { min_x: x - 4, min_y: y - 2, min_z: lane, max_x: x + 4, max_y: y + 2, max_z: lane })
+        var told = "{saved["Health"].to_snbt()} {saved.contains("Pos")}"
+        for other in near {
+            let read = if let err(refused) = ctx.entity_nbt_read(Entity { raw: other.entity }) { "{refused.code}" } else { String("read") }
+            told.push_str(", {try kind_of(ctx, other.entity)} {other.health} {read}")
+        }
+        try ctx.log(LOG_LEVEL_INFO, told)
+    }
+    if lane == 28 {
+        try ctx.event_set_field("amount", to_bytes(Tag.Float(1.5f32)))
+        for bad in [Tag.Float(-0.5f32), Tag.Float(f32.NAN), Tag.Float(f32.INFINITY), Tag.Int(1)] {
+            let err(problem) = ctx.event_set_field("amount", to_bytes(bad)) else fail AbiError { code: -1 }
+            assert(problem.code == STATUS_BAD_ARGUMENT)
+        }
+        for bad in [Tag.Double(-0.5), Tag.Double(f64.NAN), Tag.Double(f64.INFINITY)] {
+            let err(problem) = ctx.event_set_field("knockback", to_bytes(bad)) else fail AbiError { code: -1 }
+            assert(problem.code == STATUS_BAD_ARGUMENT)
+        }
+    }
+}
+
+@on("entity_damage", priority: Priority.Observe)
+pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
+    let who = try kind_of(ctx, e.get<u64>("entity")!)
+    let source = (try ctx.id_name(RegistryEntry { raw: e.get<u64>("source")! })).replace("minecraft:", "")
+    var by = String("no_one")
+    if let attacker = e.get<u64>("attacker") { by = try kind_of(ctx, attacker) }
+    let push = (e.get<f64>("knockback")! * 100.0).round()
+    try ctx.log(LOG_LEVEL_INFO, "{who} {source} {by} {e.get<f32>("amount")!} {push} {try ctx.event_cancelled()}")
+}
+"#
+
+// It hears every hit and reads what's about it, and leaves it alone.
+const WITNESS: str = #"
+import calcite.{AbiError, BlockBox, Entity, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "witness", api: "1.10")
+pub struct Witness {
+    hit: Hit
+}
+
+@on("entity_damage")
+pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity") else fail AbiError { code: -1 }
+    let at = try ctx.entity_snapshot(Entity { raw: raw })
+    if at.flags & 128 == 0 { assert(not (try ctx.entity_nbt_read(Entity { raw: raw })).is_empty()) }
+    let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()))
+    let near = try ctx.entities_in_box(try ctx.world_by_name(String("minecraft:overworld")), BlockBox { min_x: x - 1, min_y: y - 1, min_z: z - 1, max_x: x + 1, max_y: y + 1, max_z: z + 1 })
+    assert(near.any(|s| s.entity == raw))
+    assert(not (try ctx.server_players()).is_empty())
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay {
+        panic("failed: {reason}")
+    }
+}
+
+// The host of the plugin `id` in `dir`, what it reads of the disk recorded on `tape` or read from it.
+fn host_of<T: IoTape>(id: str, dir: String, universe: String, tape: mut T, replays: bool = false) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: universe.copy(), trusted: [String(id)], fault_limit: 5, replays: replays }
+    settings.budgets.tick_ms = 5000
+    if not is_file(join(dir.copy(), "plugins/{id}.{native_ext()}")) {
+        settings.wasm = some(WasmConfig { allow_download: true })
+    }
+    var host = PluginHost.before_packs_with_inputs(settings, mut tape)
+    for n in host.take_notices() {
+        if let Notice.Refused(refused, problem) = n { panic("{refused}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}, after {out}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+// What the plugin logged since it was last asked.
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return lines(d.host.take_notices())
+}
+
+fn expect(rig: mut Rig, trace: mut List<String>, row: String) {
+    let got = heard(mut rig)
+    check(got.join(", ") == row, "expected {row}, got {got}")
+    trace.extend(got)
+}
+
+// Each of `rows` heard at least once, and nothing else.
+fn expect_each(rig: mut Rig, trace: mut List<String>, rows: List<String>) {
+    let got = heard(mut rig)
+    for row in rows { check(got.contains(row), "expected {rows}, got {got}") }
+    for line in got { check(rows.contains(line), "expected {rows}, got {got}") }
+    trace.extend(got)
+}
+
+fn passes(rig: mut Rig, test: String) {
+    let got = answer(mut rig, "execute {test}")
+    check(got.contains("Test passed"), "{test}: {got}")
+}
+
+// What `data get` answers of `what` ends with `want`.
+fn reads(rig: mut Rig, what: String, want: String) {
+    let got = answer(mut rig, "data get entity {what}")
+    check(got.ends_with(want), "{what}, not {want}: {got}")
+}
+
+// The middle of the block `n`.
+fn mid(n: i32) -> f64 {
+    return f64(n) + 0.5
+}
+
+// The one `kind` in lane `z`.
+fn at(kind: str, z: i32) -> String {
+    return "@e[type={kind},x=0,y=-64,z={z},dx=12,dy=24,dz=0,limit=1]"
+}
+
+// `kind`, which stays where it is, in lane `z`, 10 above the ground, with the values `nbt` too.
+fn stands(rig: mut Rig, kind: str, z: i32, nbt: str = "", x: f64 = 6.5) {
+    rig.console("summon {kind} {x} -50 {mid(z)} \{NoAI:1b,NoGravity:1b,Silent:1b{nbt}\}")
+}
+
+fn health(rig: mut Rig, kind: str, z: i32, want: str) {
+    reads(mut rig, "{at(kind, z)} Health", ": {want}f")
+}
+
+// What the one `kind` in lane `z` was pushed by along x, in thousandths.
+fn pushed(rig: mut Rig, kind: str, z: i32, want: i32) {
+    reads(mut rig, "{at(kind, z)} Motion[0] 1000", " is {want}")
+}
+
+// All but the players gone, dying mobs too.
+fn clear(rig: mut Rig, trace: mut List<String>) {
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(25)
+    trace.extend(heard(mut rig))
+}
+
+fn steve_to(rig: mut Rig, steve: usize, x: f64, z: i32) {
+    rig.console("tp Steve {x} -60 {mid(z)}")
+    rig.accept_pending(steve)
+    rig.tick_n(3)
+}
+
+// Hits the console deals, each on the server's thread as it's said.
+fn dealt(rig: mut Rig, trace: mut List<String>) {
+    for z in [1, -1, 3, -3, 20, 21, 22, 23, 28] { stands(mut rig, "pig", z) }
+    for z in [1, -1] { rig.console("damage {at("pig", z)} 3 minecraft:generic") }
+    expect(mut rig, mut trace, "pig generic no_one 3.0 0 false, pig generic no_one 3.0 0 true")
+    health(mut rig, "pig", 1, "7.0")
+    health(mut rig, "pig", -1, "10.0")
+    reads(mut rig, "{at("pig", 1)} HurtTime", ": 10s")
+    reads(mut rig, "{at("pig", -1)} HurtTime", ": 0s")
+    // One that was cancelled starts no cooldown.
+    for z in [1, -1] { rig.console("damage {at("pig", z)} 2 minecraft:generic") }
+    expect(mut rig, mut trace, "pig generic no_one 2.0 0 true")
+
+    // Halved, and within its cooldown held against as it came: as much again comes to nothing, and
+    // of more only what's past it is dealt, halved too.
+    rig.console("damage {at("pig", 20)} 4 minecraft:generic")
+    health(mut rig, "pig", 20, "8.0")
+    rig.console("damage {at("pig", 20)} 4 minecraft:generic")
+    health(mut rig, "pig", 20, "8.0")
+    rig.console("damage {at("pig", 20)} 6 minecraft:generic")
+    health(mut rig, "pig", 20, "7.0")
+    expect(mut rig, mut trace, "pig generic no_one 2.0 0 false, pig generic no_one 1.0 0 false")
+    // All of it taken off, it's a hit all the same.
+    for _ in 0..2 { rig.console("damage {at("pig", 21)} 4 minecraft:generic") }
+    expect(mut rig, mut trace, "pig generic no_one 0.0 0 false")
+    health(mut rig, "pig", 21, "10.0")
+    reads(mut rig, "{at("pig", 21)} HurtTime", ": 10s")
+
+    for z in [3, -3, 22, 23] { rig.console("damage {at("pig", z)} 1 minecraft:mob_attack at 0.5 -50 {mid(z)}") }
+    expect(mut rig, mut trace, "pig mob_attack no_one 1.0 40 false, pig mob_attack no_one 1.0 40 true, pig mob_attack no_one 1.0 100 false, pig mob_attack no_one 1.0 0 false")
+    for (z, want) in [(3, 400), (-3, 0), (22, 1000), (23, 0)] { pushed(mut rig, "pig", z, want) }
+    rig.console("damage {at("pig", 28)} 3 minecraft:mob_attack at 0.5 -50 28.5")
+    expect(mut rig, mut trace, "pig mob_attack no_one 1.5 40 false")
+    health(mut rig, "pig", 28, "8.5")
+    clear(mut rig, mut trace)
+}
+
+// Hits in a mob's own turn, and from what hits it.
+fn taken(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    for z in [5, -5] { rig.console("summon pig 6.5 -50 {mid(z)}") }
+    rig.tick_n(40)
+    expect_each(mut rig, mut trace, ["pig fall no_one 7.0 0 false", "pig fall no_one 7.0 0 true"])
+    passes(mut rig, "if entity @e[type=pig,z=0,dz=12,x=-20,dx=60,y=-64,dy=24,nbt=\{Health:3.0f\}]")
+    passes(mut rig, "if entity @e[type=pig,z=-12,dz=11,x=-20,dx=60,y=-64,dy=24,nbt=\{Health:10.0f\}]")
+    clear(mut rig, mut trace)
+
+    for z in [7, -7] { stands(mut rig, "pig", z, ",Fire:20s") }
+    for z in [9, -9] { stands(mut rig, "cow", z, ",active_effects:[\{id:\"minecraft:poison\",duration:25,amplifier:0b\}]") }
+    rig.tick_n(5)
+    expect_each(mut rig, mut trace, ["pig on_fire no_one 1.0 0 false", "pig on_fire no_one 1.0 0 true", "cow magic no_one 1.0 0 false", "cow magic no_one 1.0 0 true"])
+    health(mut rig, "pig", 7, "9.0")
+    health(mut rig, "pig", -7, "10.0")
+    health(mut rig, "cow", 9, "9.0")
+    health(mut rig, "cow", -9, "10.0")
+    clear(mut rig, mut trace)
+
+    // A zombie's own blows, in its turn.
+    for z in [11, -11] {
+        rig.console("summon villager 6.5 -60 {mid(z)} \{NoAI:1b,Silent:1b\}")
+        rig.console("summon zombie 5.3 -60 {mid(z)} \{IsBaby:0b\}")
+    }
+    rig.tick_n(60)
+    expect_each(mut rig, mut trace, ["villager mob_attack zombie 3.0 40 false", "villager mob_attack zombie 3.0 40 true"])
+    health(mut rig, "villager", -11, "20.0")
+    passes(mut rig, "unless entity @e[type=villager,x=0,y=-64,z=11,dx=12,dy=24,dz=0,nbt=\{Health:20.0f\}]")
+    clear(mut rig, mut trace)
+
+    for z in [13, -13, 18] {
+        stands(mut rig, "pig", z)
+        rig.console("summon arrow 2.5 -49.5 {mid(z)} \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+    }
+    var got = List<String>()
+    for _ in 0..12 {
+        rig.tick()
+        got.extend(heard(mut rig))
+        if got.len() >= 3 { break }
+    }
+    check(got.join(", ") == "pig arrow no_one 3.0 40 false, pig arrow no_one 3.0 40 true, pig arrow no_one 3.0 40 false", "the arrows' hits: {got}")
+    trace.extend(got)
+    health(mut rig, "pig", 13, "7.0")
+    health(mut rig, "pig", -13, "10.0")
+    // What was asked for as the arrow hit comes before what was as it hurt.
+    reads(mut rig, "{at("pig", 18)} Motion[1] 10", " is 7")
+    clear(mut rig, mut trace)
+
+    // A player's blow.
+    for z in [15, -15] {
+        steve_to(mut rig, steve, 4.5, z)
+        rig.console("summon pig 6.5 -60 {mid(z)} \{NoAI:1b,Silent:1b\}")
+        rig.tick_n(20)
+        let shown = rig.clients[steve].seen.len()
+        let pig = rig.clients[steve].seen[shown - 1]
+        rig.send(steve, packet(ServerboundAttack { entity_id: pig }, State.Play))
+        rig.tick_n(2)
+        expect(mut rig, mut trace, "pig player_attack player 1.0 40 {z < 0}")
+        health(mut rig, "pig", z, if z > 0 { "9.0" } else { "10.0" })
+        clear(mut rig, mut trace)
+    }
+}
+
+// What a handler asks for in the middle of a mob's turn, and what it reads there.
+fn orders(rig: mut Rig, trace: mut List<String>) {
+    stands(mut rig, "pig", 24, ",Fire:20s")
+    stands(mut rig, "pig", 25, ",Fire:20s")
+    rig.tick_n(2)
+    expect(mut rig, mut trace, "pig on_fire no_one 1.0 0 false, pig on_fire no_one 1.0 0 false")
+    health(mut rig, "pig", 24, "9.0")
+    passes(mut rig, "if entity @e[type=marker,x=6.5,y=-50,z=24.5,distance=..0.1]")
+    passes(mut rig, "if block 6 -52 24 minecraft:gold_block")
+    passes(mut rig, "unless entity {at("pig", 25)}")
+
+    // What it deals is offered in its turn, once the hit it's heard of is over.
+    stands(mut rig, "villager", 26)
+    stands(mut rig, "zombie", 26, ",IsBaby:0b", 8.5)
+    rig.console("damage {at("villager", 26)} 2 minecraft:mob_attack by {at("zombie", 26)}")
+    rig.tick()
+    expect(mut rig, mut trace, "villager mob_attack zombie 2.0 40 false, zombie thorns no_one 1.0 40 false")
+    health(mut rig, "villager", 26, "18.0")
+    passes(mut rig, "unless entity @e[type=zombie,nbt=\{Health:20.0f\}]")
+
+    stands(mut rig, "cow", 27, "", 8.5)
+    stands(mut rig, "pig", 27, ",Fire:20s")
+    rig.tick_n(2)
+    let told = heard(mut rig)
+    check(told.len() == 2 and told[0].starts_with("10.0f true, ") and told[0].contains("pig 10.0 read") and told[0].contains("cow 10.0 ") and not told[0].contains("cow 10.0 read") and told[1] == "pig on_fire no_one 1.0 0 false", "what's read of a pig on fire beside a cow: {told}")
+    trace.extend(told)
+    clear(mut rig, mut trace)
+}
+
+fn steve_health(rig: mut Rig, want: str) {
+    reads(mut rig, "Steve Health", ": {want}f")
+}
+
+// Healed whole, past the cooldown of the last hit.
+fn heal(rig: mut Rig) {
+    rig.tick_n(20)
+    rig.console("effect give Steve minecraft:instant_health 1 4 true")
+    rig.tick_n(2)
+    steve_health(mut rig, "20.0")
+}
+
+fn player(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    for z in [1, -1] {
+        steve_to(mut rig, steve, 6.5, z)
+        rig.console("damage Steve 4 minecraft:generic")
+        expect(mut rig, mut trace, "player generic no_one 4.0 0 {z < 0}")
+        steve_health(mut rig, if z > 0 { "16.0" } else { "20.0" })
+        heal(mut rig)
+    }
+    steve_to(mut rig, steve, 6.5, 20)
+    for want in ["18.0", "18.0"] {
+        rig.console("damage Steve 4 minecraft:generic")
+        steve_health(mut rig, want)
+    }
+    rig.console("damage Steve 6 minecraft:generic")
+    steve_health(mut rig, "17.0")
+    expect(mut rig, mut trace, "player generic no_one 2.0 0 false, player generic no_one 1.0 0 false")
+    heal(mut rig)
+    steve_to(mut rig, steve, 6.5, 21)
+    for _ in 0..2 { rig.console("damage Steve 4 minecraft:generic") }
+    expect(mut rig, mut trace, "player generic no_one 0.0 0 false")
+    steve_health(mut rig, "20.0")
+    for (z, want, push) in [(3, 400, 40), (22, 1000, 100), (23, 0, 0)] {
+        steve_to(mut rig, steve, 6.5, z)
+        rig.tick_n(20)
+        rig.console("damage Steve 1 minecraft:mob_attack at 0.5 -60 {mid(z)}")
+        expect(mut rig, mut trace, "player mob_attack no_one 1.0 {push} false")
+        reads(mut rig, "Steve Motion[0] 1000", " is {want}")
+    }
+    heal(mut rig)
+
+    // In the player's own tick, from a mob's blow and an arrow's.
+    for z in [9, -9] {
+        steve_to(mut rig, steve, 6.5, z)
+        rig.console("effect give Steve minecraft:poison 2 0 true")
+        rig.tick_n(45)
+        expect_each(mut rig, mut trace, ["player magic no_one 1.0 0 {z < 0}"])
+        heal(mut rig)
+    }
+    for z in [11, -11] {
+        steve_to(mut rig, steve, 6.5, z)
+        rig.console("summon zombie 5.3 -60 {mid(z)} \{IsBaby:0b\}")
+        rig.tick_n(40)
+        expect_each(mut rig, mut trace, ["player mob_attack zombie 3.0 40 {z < 0}"])
+        clear(mut rig, mut trace)
+        heal(mut rig)
+    }
+    for z in [13, -13] {
+        steve_to(mut rig, steve, 6.5, z)
+        rig.console("summon arrow 2.5 -59 {mid(z)} \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+        rig.tick_n(6)
+        expect(mut rig, mut trace, "player arrow no_one 3.0 40 {z < 0}")
+        steve_health(mut rig, if z > 0 { "17.0" } else { "20.0" })
+        clear(mut rig, mut trace)
+        heal(mut rig)
+    }
+
+    // Behind a shield, which takes and is worn by what's left of the hit.
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:shield")
+    for (z, left, worn) in [(16, "4.0", "5"), (20, "2.0", "5"), (-16, "4.0", "5")] {
+        steve_to(mut rig, steve, 6.5, z)
+        rig.tick_n(20)
+        rig.send(steve, use_item(1, 90.0f32, 0.0f32))
+        rig.tick_n(10)
+        rig.console("damage Steve 4 minecraft:mob_attack at 0.5 -60 {mid(z)}")
+        expect(mut rig, mut trace, "player mob_attack no_one {left} 40 {z < 0}")
+        steve_health(mut rig, "20.0")
+        reads(mut rig, "Steve SelectedItem.components.\"minecraft:damage\"", ": {worn}")
+    }
+}
+
+fn session(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule mob_drops false", "gamerule random_tick_speed 0", "gamerule natural_health_regeneration false", "time set midnight", "difficulty normal"] {
+        rig.console(String(c))
+    }
+    let steve = rig.join("Steve")
+    steve_to(mut rig, steve, 0.5, 0)
+    rig.console("gamemode survival Steve")
+    // Past the time a player who's just joined can't be hurt.
+    rig.tick_n(80)
+    dealt(mut rig, mut trace)
+    taken(mut rig, mut trace, steve)
+    orders(mut rig, mut trace)
+    player(mut rig, mut trace, steve)
+    check(not rig.server.went_unasked(), String("the plugin wasn't asked about a hurt on the server's thread"))
+    return trace
+}
+
+// --- Replays --------------------------------------------------------------------------------
+
+fn recorded(dir: String) {
+    let threads = case_workers()
+    set_workers(threads)
+    let home = join(dir.copy(), "recorded-{threads}")
+    make_dir_all(home.copy())!
+    copy_dir_all(join(dir.copy(), "plugins"), join(home.copy(), "plugins"))!
+    let net = Net.new()!
+    var link = Link.record(net)
+    let (vanilla, host) = load_vanilla_data_for(host_of("ward", home, home, mut link))
+    var server = open_server_on(vanilla, link, join(home.copy(), "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.server.reseed_levels(0, 2822)
+    let trace = session(mut rig)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write_text(join(dir.copy(), "hurts-{threads}.txt"), trace.join("\n"))!
+    write(join(dir.copy(), "hurts-{threads}.log"), rig.server.take_log())!
+}
+
+fn replayed(dir: String, made: usize) {
+    let threads = case_workers()
+    set_workers(threads)
+    let home = join(dir.copy(), "recorded-{made}")
+    var link = Link.replay(read(join(dir.copy(), "hurts-{made}.log"))!)!
+    let (vanilla, host) = load_vanilla_data_for(host_of("ward", home, join(home.copy(), "replay-universe-{threads}"), mut link, true))
+    var replay = open_server_on(vanilla, link, join(home.copy(), "replay-{threads}"), true, false)
+    replay.install_plugins(host)
+    replay.reseed_levels(0, 2822)
+    let report = replay.replay_all()
+    check(report.same(), "recorded with {made} workers, replayed with {threads}: {report.to_string()}")
+    let d = mut replay.driver.value else panic("no plugins")
+    let got = lines(d.host.take_notices())
+    check(got.join("\n") == read_text(join(dir, "hurts-{made}.txt"))!!, "the hurts recorded with {made} workers, replayed with {threads}: {got}")
+}
+
+// --- Split owners --------------------------------------------------------------------------
+
+const APART: i32 = 2000
+
+// A tick, but for its barrier.
+fn before_barrier(rig: mut Rig) {
+    rig.now += 50000000
+    check(rig.server.packet_phase(rig.now), String("tick paused"))
+    rig.server.global_phase(rig.now)
+    rig.server.world_phase(rig.now)
+}
+
+// Two players far apart, each with a crowd that's hurt every way, asked about in turn, and an arrow
+// that hits another owner's pig, asked about as it's dealt at the barrier.
+fn split(dir: String) {
+    let threads = case_workers()
+    set_workers(threads)
+    var tape = LiveInputs {}
+    let (vanilla, host) = load_vanilla_data_for(host_of("ward", dir, join(dir.copy(), "split-{threads}"), mut tape))
+    let net = Net.new()!
+    var server = open_server(vanilla, net, RsaKey.generate(1024), join(dir.copy(), "split-world-{threads}"), true)
+    server.install_plugins(host)
+    server.enable_live_actors()
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let west = rig.join("West")
+    let east = rig.join("East")
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0", "time set midnight", "gamemode creative West", "gamemode creative East"] { rig.console(String(c)) }
+    rig.console("tp West 0.5 -60 0.5")
+    rig.console("tp East {APART}.5 -60 0.5")
+    for c in [west, east] { rig.accept_pending(c) }
+    rig.tick_n(20)
+    let from = rig.game_time()
+    rig.server.reseed_levels(i64(from) + 2, 2822)
+    rig.tick_n(3)
+    let (regions, actors) = rig.server.lockstep_region_counts()
+    check(regions == 2 and actors >= 2, "{regions} regions and {actors} actors")
+    rig.server.check_entities(true)
+    for c in [west, east] { rig.clients[c].play_bytes = some([]) }
+    _ = heard(mut rig)
+
+    // The east's come into the level first, but the west's region goes first in each round.
+    for x in [APART, 0] { furnish(mut rig, x) }
+    var trace = List<String>()
+    for tick in 0..60 {
+        rig.tick()
+        trace.push("tick {tick}: {heard(mut rig).join(", ")}")
+    }
+    for want in [" on_fire ", " drown ", " cactus ", " lava ", " freeze ", " fall ", " magic ", " wither ", " mob_attack ", " hot_floor ", " true", " false"] {
+        check(trace.any(|l| l.contains(want)), "{threads} workers: no hurt of{want}in\n{trace.join("\n")}")
+    }
+    let (kept, again) = rig.server.turns_again(0)
+    check(kept > again and again > 20, "{threads} workers: {kept} turns kept in case, and {again} dropped")
+
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(25)
+    _ = heard(mut rig)
+    for x in [APART, 0] {
+        for z in [7, -7, 20] {
+            rig.console("summon pig {mid(APART - x + 6)} -50 {mid(z)} \{NoAI:1b,NoGravity:1b,Tags:[\"far{x}_{z}\"]\}")
+            rig.console("summon arrow {mid(x + 8)} -40 {mid(z)} \{NoGravity:1b,Tags:[\"over{x}_{z}\"]\}")
+        }
+    }
+    rig.tick_n(3)
+    for x in [0, APART] {
+        for z in [7, -7, 20] {
+            rig.console("tp @e[tag=over{x}_{z}] {mid(APART - x + 4)} -49.5 {mid(z)}")
+            rig.console("data merge entity @e[tag=over{x}_{z},limit=1] \{Motion:[4d,0d,0d],damage:1d\}")
+        }
+    }
+    before_barrier(mut rig)
+    let early = heard(mut rig)
+    check(early.is_empty(), "{threads} workers: hurts of another owner's pig asked about before the barrier: {early}")
+    rig.server.barrier()
+    rig.settle()
+    let late = heard(mut rig)
+    trace.push("barrier: {late.join(", ")}")
+    check(late.filter(|l| l == "pig arrow no_one 4.0 40 false").len() == 2 and late.filter(|l| l == "pig arrow no_one 4.0 40 true").len() == 2 and late.filter(|l| l == "pig arrow no_one 2.0 40 false").len() == 2 and late.len() == 6, "{threads} workers: the hurts of another owner's pigs, asked about at the barrier: {late}")
+    for x in [0, APART] {
+        for (z, want) in [(7, "6.0"), (-7, "10.0"), (20, "8.0")] { reads(mut rig, "@e[tag=far{x}_{z},limit=1] Health", ": {want}f") }
+    }
+    for tick in 0..5 {
+        rig.tick()
+        trace.push("after {tick}: {heard(mut rig).join(", ")}")
+    }
+    check(not rig.server.went_unasked(), "{threads} workers: the plugin wasn't asked about a hurt on the server's thread")
+    let names = packet_names(State.Play, Bound.Clientbound)
+    for c in [west, east] {
+        if let sent = rig.clients[c].play_bytes {
+            for (id, body) in sent { trace.push("{rig.clients[c].name} {names[usize.wrap(id)]} {sha256(body)}") }
+        }
+    }
+    let (a, b) = rig.server.peek_level_random_for_test(0)
+    trace.push("level random {a} {b}")
+    write_text(join(dir.copy(), "split-{threads}.txt"), trace.join("\n"))!
+    stopped(mut rig)
+}
+
+// --- A plugin that changes nothing -----------------------------------------------------------
+
+fn crowd_file(plugins: bool, threads: usize, apart: bool) -> String {
+    return "crowd-{plugins}-{threads}-{apart}.txt"
+}
+
+// What's left of a crowd, with the plugin in `dir` or with none, about one player and two far apart.
+fn crowds(dir: String, plugins: bool, apart: bool) {
+    let threads = case_workers()
+    var tape = LiveInputs {}
+    let world = join(dir.copy(), "crowd-world-{plugins}-{threads}-{apart}")
+    let rsa = RsaKey.generate(1024)
+    let run = if plugins {
+        let (vanilla, host) = load_vanilla_data_for(host_of("witness", dir, join(dir.copy(), "crowd-{threads}-{apart}"), mut tape))
+        scene(vanilla, rsa, world, threads, apart, false, some(host))
+    } else {
+        scene(load_vanilla_data(), rsa, world, threads, apart, false, none)
+    }
+    // Only a split level's workers run mobs that might have to be asked about.
+    if plugins and apart { check(run.kept > 1000 and run.again > 20, "{threads} workers: {run.kept} turns kept in case, and {run.again} dropped") }
+    if not plugins { check(run.kept == 0 and run.again == 0, "{threads} workers: {run.kept} turns kept with nobody to ask, and {run.again} dropped") }
+    write_text(join(dir, crowd_file(plugins, threads, apart)), run.lines.join("\n"))!
+}
+
+fn text_of(dir: String, name: String) -> List<String> {
+    let text = read_text(join(dir.copy(), name.copy()))! ?? panic("{name} isn't text")
+    return text.split("\n")
+}
+
+// A new folder with just the plugin `id` of those in `built`.
+fn just(built: String, id: str) -> String {
+    let dir = temp_dir()!
+    make_dir_all(join(dir.copy(), "plugins"))!
+    for file in ["{id}.toml", "{id}.wasm", "{id}.{native_ext()}"] {
+        let from = join(built.copy(), "plugins/{file}")
+        if exists(from.copy()) { copy(from, join(dir.copy(), "plugins/{file}"))! }
+    }
+    return dir
+}
+
+fn on_threads(key: str, dir: String) {
+    for threads in [1usize, 4] { run_child_on("plugin_entity_damage", key, dir.copy(), threads, true) }
+}
+
+// The plugin in `dir` leaves everything as it is with none, on each count of workers.
+fn left_alone(dir: String, runtime: str) {
+    for (heard_key, unheard_key, apart) in [("CALCITE_HURTS_HEARD_WHOLE", "CALCITE_HURTS_UNHEARD_WHOLE", false), ("CALCITE_HURTS_HEARD_SPLIT", "CALCITE_HURTS_UNHEARD_SPLIT", true)] {
+        run_child_on("plugin_entity_damage", unheard_key, dir.copy(), 4, true)
+        let plain = text_of(dir, crowd_file(false, 4, apart))
+        on_threads(heard_key, dir)
+        for threads in [1usize, 4] {
+            same_run(plain, text_of(dir, crowd_file(true, threads, apart)), "{runtime}: split {apart}, with no plugin and with one that changes nothing on {threads} workers")
+        }
+    }
+}
+
+pub fn main() {
+    for (key, made) in [("CALCITE_HURTS_RECORD", 0usize), ("CALCITE_HURTS_REPLAY_1", 1usize), ("CALCITE_HURTS_REPLAY_4", 4usize)] {
+        if let dir = variable(key) {
+            if made == 0 { recorded(dir) } else { replayed(dir, made) }
+            return
+        }
+    }
+    if let dir = variable("CALCITE_HURTS_SPLIT") {
+        split(dir)
+        return
+    }
+    for (key, plugins, apart) in [("CALCITE_HURTS_HEARD_WHOLE", true, false), ("CALCITE_HURTS_HEARD_SPLIT", true, true), ("CALCITE_HURTS_UNHEARD_WHOLE", false, false), ("CALCITE_HURTS_UNHEARD_SPLIT", false, true)] {
+        if let dir = variable(key) {
+            crowds(dir, plugins, apart)
+            return
+        }
+    }
+    let prebuilt = variable("CALCITE_HURTS_FIXTURES")
+    let publish = "CALCITE_BUILD_HURTS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["ward", "witness"]) {
+        let built = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(built.copy(), "plugins"))!
+        } else {
+            for (id, code) in [("ward", WARD), ("witness", WITNESS)] {
+                check(build_plugin(built.copy(), id, String(code), "\"events\", \"world_write\"", runtime == "wasm", "1.10"), "building {id} needs calx")
+            }
+        }
+        if published(built.copy(), publish, runtime) { continue }
+        let dir = just(built, "ward")
+        on_threads("CALCITE_HURTS_RECORD", dir)
+        let hurts = text_of(dir, String("hurts-1.txt"))
+        same_run(hurts, text_of(dir, String("hurts-4.txt")), "{runtime}: the hurts on 1 worker and on 4")
+        for key in ["CALCITE_HURTS_REPLAY_1", "CALCITE_HURTS_REPLAY_4", "CALCITE_HURTS_SPLIT"] { on_threads(key, dir) }
+        same_run(text_of(dir, String("split-1.txt")), text_of(dir, String("split-4.txt")), "{runtime}: split, on 1 worker and on 4")
+        remove_dir_all(dir)!
+        let still = just(built, "witness")
+        left_alone(still, runtime)
+        remove_dir_all(still)!
+        remove_dir_all(built)!
+        println("{runtime}: {hurts.len()} hurts, recorded and replayed on 1 and 4 workers, split, and left alone")
+    }
+    println("ok")
+}
