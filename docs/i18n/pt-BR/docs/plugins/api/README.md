@@ -181,6 +181,7 @@ O plugin solicita capacidades em `plugin.toml`. Por padrão, recebe todas elas, 
 | `mining_observer` | 26 | não | Leia um histórico limitado de mineração e dos blocos exibidos nas proximidades. No modo estrito, até plugins confiáveis precisam de autorização explícita. |
 | `visibility_control` | 27 | não | Controla temporariamente uma visibilidade mais restrita para um jogador da região. No modo estrito, até plugins confiáveis precisam de autorização explícita. |
 | `whole_world` | 28 | não | Alcança todos os jogadores, blocos e entidades do servidor a partir de qualquer chamada. Os eventos, comandos, tarefas, mensagens e resultados assíncronos do plugin rodam no escopo `server`, em uma única thread enquanto nenhuma região é processada. |
+| `hold_tick` | 30 | não | Levar até 5 segundos em um tick, como código escrito para o Paper pode, onde outro plugin seria interrompido no orçamento de tick. O servidor espera por ele, e o log diz quando isso aconteceu. Com `require-trusted-plugins=true`, precisa da concessão do operador ou de um plugin confiável. |
 | `data_folder` | 29 | não | Lê e grava a pasta que `data_folder` indica em `plugin.toml`, `plugins/<data_folder>/`, com chamadas que respondem na hora. Com `require-trusted-plugins=true`, precisa da autorização do operador ou de um plugin confiável. |
 
 ### Importações por capacidade {#imports-by-capability}

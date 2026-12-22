@@ -181,6 +181,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `mining_observer` | 26 | nej | Läs begränsade observationer av brytning och av vilka block som visats i närheten. I strikt läge behöver även betrodda pluginer ett uttryckligt medgivande. |
 | `visibility_control` | 27 | nej | Styr tillfälligt striktare synlighet för en spelare. I strikt läge behöver även betrodda pluginer ett uttryckligt medgivande. |
 | `whole_world` | 28 | nej | Nå alla spelare, block och entiteter på servern från alla anrop. Pluginens händelser, kommandon, uppgifter, meddelanden och asynkrona resultat körs i omfånget `server`, på en tråd medan ingen region tickar. |
+| `hold_tick` | 30 | nej | Ta upp till 5 sekunder på en tick, som kod skriven för Paper kan, där ett annat plugin skulle stoppas vid sin tickbudget. Servern väntar på det, och loggen säger när det hände. Med `require-trusted-plugins=true` krävs operatörens beviljande eller ett betrott plugin. |
 | `data_folder` | 29 | nej | Läsa och skriva mappen som `data_folder` anger i `plugin.toml`, `plugins/<data_folder>/`, med anrop som svarar direkt. Med `require-trusted-plugins=true` måste operatören ge behörigheten, eller så måste pluginen vara betrodd. |
 
 ### Importer efter behörighet {#imports-by-capability}

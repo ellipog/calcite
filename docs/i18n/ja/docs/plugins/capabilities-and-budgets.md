@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 デフォルト（`require-trusted-plugins=false`）では、`plugin.toml` に記載された既知の権限は `plugins/capabilities.toml` の `deny` に含まれない限り付与されます。基本 9 権限以外の昇格権限が自動で付与された場合、Calcite は起動時のログにそれらを記録します。
 
-厳格モードにするには `calcite.properties` で `require-trusted-plugins=true` を設定します。厳格モードでは 30 個の権限のうち 9 個が要求で付与され、残り 21 個は `plugins/capabilities.toml` で管理者が付与する必要があります。`deny` で権限を取り消せます。
+厳格モードにするには `calcite.properties` で `require-trusted-plugins=true` を設定します。厳格モードでは 31 個の権限のうち 9 個が要求で付与され、残り 22 個は `plugins/capabilities.toml` で管理者が付与する必要があります。`deny` で権限を取り消せます。
 
 ```toml
 [plugins.notes]

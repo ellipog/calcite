@@ -128,6 +128,7 @@ export const STORE_SV: StoreDict = {
 		visibility_control: 'Gör anti-xray strängare för en spelare under en stund',
 		whole_world: 'Når alla spelare, block och entiteter från alla anrop',
 		data_folder: 'Läser och skriver en mapp i plugins, till exempel den gamla Java-mappen',
+		hold_tick: 'Kan hålla upp servern lika länge som ett Paper-plugin',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

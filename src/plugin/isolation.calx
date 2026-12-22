@@ -124,6 +124,23 @@ fn backstop_of(budget: Budget, limit_ns: u64) -> u64 {
     return if frame and ns < FRAME_BACKSTOP_NS { FRAME_BACKSTOP_NS } else { ns }
 }
 
+/// How long a plugin with `hold_tick` may take over a tick, in milliseconds, where the hang restart
+/// leaves room for it: as long as a load (CAL-2839).
+pub const HOLD_TICK_MS: i32 = LOAD_BUDGET_MS
+/// How long such plugins may have held a tick up, all together, before none of them starts another
+/// call in it. A call that has started isn't cut short for what others took.
+pub const HOLD_START_NS: u64 = 1000000000
+/// How long one has to hold a tick up for the log to say so: a whole tick.
+pub const HELD_UP_NS: u64 = 50000000
+
+/// What a plugin with `hold_tick` gets on a server restarted after `hang_seconds` without a tick, 0
+/// for never: a fifth of that at most, as its file calls may take 15 seconds more and a machine that's
+/// busy half as long again.
+pub fn hold_tick_ms(hang_seconds: i32) -> i32 {
+    if hang_seconds <= 0 or hang_seconds >= HOLD_TICK_MS / 200 { return HOLD_TICK_MS }
+    return hang_seconds * 200
+}
+
 /// Which budget a call runs on.
 pub enum Budget {
     /// A tick's handler: the tick budget, shared by the plugin's calls in one tick.
@@ -747,6 +764,9 @@ pub struct Guard {
     // The tick budget's time spent: what the closed groups of calls were charged, and the open
     // group's wall time (CAL-1967).
     tick_spent_ns: u64 = 0
+    /// Whether it starts no more calls in this tick, as plugins that may hold it up have held it for
+    /// long enough (CAL-2839).
+    pub waits: bool = false
     tick_cutoff_ns: u64 = 0
     // The clock that gathers the time of data folder calls, and what it held as the tick began.
     folder_clock: u64 = 0
@@ -1493,6 +1513,7 @@ impl Guard {
     /// clients, of which a client that ran past its part owes what it ran past.
     pub fn new_tick(mut self, cutoff_ns: u64 = 0) {
         self.wasm_timing = none
+        self.waits = false
         self.tick_cutoff_ns = cutoff_ns
         self.folder_before = clock_ns(self.folder_clock)
         self.tick_spent_ns = 0
@@ -1542,7 +1563,7 @@ impl Guard {
     }
 
     pub fn call_cutoff_ns(self, budget: Budget) -> u64 {
-        if self.tick_cutoff_ns == 0 or budget != Budget.Tick or self.forced != none or self.call_clock.is_set() { return 0 }
+        if self.tick_cutoff_ns == 0 or self.budgets.holds or budget != Budget.Tick or self.forced != none or self.call_clock.is_set() { return 0 }
         return self.tick_cutoff_ns + clock_ns(self.folder_clock).saturating_sub(self.folder_before)
     }
 
@@ -1662,8 +1683,20 @@ impl Guard {
         return self.tick_spent_ns < u64.wrap(self.budgets.tick_ms) * 10000 * percent
     }
 
+    // The wall time a call given `limit_ns` on `budget` may take: `backstop_of`, or for a plugin that
+    // may hold the tick up, half as long again, as the hang restart comes on the same clock (CAL-2839).
+    fn wall_ns(self, budget: Budget, limit_ns: u64) -> u64 {
+        return if self.budgets.holds { (limit_ns / 2 * 3).max(BACKSTOP_MIN_NS) } else { backstop_of(budget, limit_ns) }
+    }
+
     /// The milliseconds a call on `budget` may take now.
     pub fn budget_ms(self, budget: Budget) -> i64 {
+        if self.waits {
+            match budget {
+                Budget.Tick | Budget.Outbound | Budget.Client | Budget.Packet => return 0,
+                _ => {},
+            }
+        }
         return match budget {
             Budget.Tick => {
                 let left = i64(self.budgets.tick_ms) * 1000000 - i64.wrap(self.tick_spent_ns)
@@ -1701,8 +1734,8 @@ impl Guard {
     /// have left of theirs (CAL-1967), and on `Budget.Outbound` what its tick's calls have left
     /// (CAL-2072).
     pub fn backstop_left_ns(self, budget: Budget) -> u64 {
-        if budget != Budget.Tick and budget != Budget.Outbound { return backstop_of(budget, self.left_ns(budget)) }
-        let all = backstop_ns(u64.wrap(self.budgets.tick_ms) * 1000000)
+        if budget != Budget.Tick and budget != Budget.Outbound { return self.wall_ns(budget, self.left_ns(budget)) }
+        let all = self.wall_ns(budget, u64.wrap(self.budgets.tick_ms) * 1000000)
         let wall = if budget == Budget.Tick { self.tick_wall_ns } else { self.outbound_wall_ns }
         return if wall >= all { 0 } else { all - wall }
     }
@@ -2127,7 +2160,7 @@ impl Guard {
         let limit = if shared { i64(self.budgets.tick_ms) } else { ms }
         let limit_ns = u64.wrap(limit) * 1000000
         let wall = if budget == Budget.Tick { self.tick_wall_ns } else if budget == Budget.Outbound { self.outbound_wall_ns } else { ns }
-        let backstop = backstop_of(budget, limit_ns)
+        let backstop = self.wall_ns(budget, limit_ns)
         let held = wall > backstop
         let over = spent > limit_ns or held
         let natural = if cutoff { CLOCK_CUTOFF } else if epoch { CLOCK_EPOCH } else if stopped_at != -1 or late_fuel { CLOCK_OVER } else { match stop {

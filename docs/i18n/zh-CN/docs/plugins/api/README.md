@@ -181,6 +181,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `mining_observer` | 26 | 否 | 读取有限的挖掘记录和附近方块的显示记录。严格模式下，受信任的插件也需要显式授权。 |
 | `visibility_control` | 27 | 否 | 临时加强区域内一名玩家的可见性限制。严格模式下，受信任的插件也需要显式授权。 |
 | `whole_world` | 28 | 否 | 从任何调用中访问服务器上的所有玩家、方块和实体。插件的事件、命令、任务、消息和异步结果在 `server` 作用域中运行，于没有区域执行刻处理时在单个线程上执行。 |
+| `hold_tick` | 30 | 否 | 像为 Paper 编写的代码那样，在一刻内最多耗时 5 秒，而其他插件会在用完刻预算时被终止。服务器会等待它，并在日志中说明。`require-trusted-plugins=true` 时，需要管理员授予，或该插件受信任。 |
 | `data_folder` | 29 | 否 | 通过即时返回结果的调用，读写 `plugin.toml` 中 `data_folder` 指定的文件夹 `plugins/<data_folder>/`。启用 `require-trusted-plugins=true` 时，需要服主授权，或插件受信任。 |
 
 ### 按能力划分的导入 {#imports-by-capability}

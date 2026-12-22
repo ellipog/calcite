@@ -82,7 +82,7 @@ import world.brain.{BrainEdit, BrainTable}
 import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
-import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
+import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, HELD_UP_NS, HOLD_START_NS, HOLD_TICK_MS, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate, unfollowed_at}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.act_service.{MAX_ACT_JOURNAL, decode as decode_act_journal, encode as encode_act_journal}
@@ -171,6 +171,9 @@ pub struct Settings {
     pub budgets: Budgets = Budgets {}
     pub terrain_ticket_limit: usize = DEFAULT_TERRAIN_TICKETS
     pub terrain_ready_ticks: u64 = 100
+    /// How many milliseconds a plugin with `hold_tick` has in a tick, `isolation.hold_tick_ms` of
+    /// `crash-hang-seconds` (CAL-2839).
+    pub hold_ms: i32 = HOLD_TICK_MS
     /// `plugin-fault-limit` and `plugin-fault-window-seconds`.
     pub fault_limit: i32 = 5
     pub fault_window_seconds: i32 = 60
@@ -398,6 +401,13 @@ pub enum Notice {
     Log(String, u32, String)
     /// A fault in a plugin's call.
     Faulted(Fault)
+    /// A plugin with `hold_tick` held the server up for a tick or more (CAL-2839): its ID, for how many
+    /// ticks since the last such line, the milliseconds they took in all, and the handler that took
+    /// longest with its milliseconds. At most once in ten seconds per plugin.
+    HeldTick(String, u64, u64, String, u64)
+    /// A plugin asked for `hold_tick` and wasn't granted it: its ID and its budget in a tick, which
+    /// stops it.
+    MayStop(String, i32)
     /// How many more faults a plugin that's never disabled had in the window, past those with lines of
     /// their own.
     MoreFaults(String, u64)
@@ -2882,6 +2892,22 @@ impl Router {
     }
 }
 
+// How a plugin with `hold_tick` holds the server up (CAL-2839): what its calls took in this tick, the
+// ticks since it was last told of that it held for as long as a tick or more, what those took, the
+// call that took longest and its handler, and the tick it was told of.
+struct HeldUp {
+    plugin: String
+    tick_ns: u64 = 0
+    ticks: u64 = 0
+    all_ns: u64 = 0
+    longest_ns: u64 = 0
+    handler: String = String()
+    told: u64? = none
+}
+
+// How many times the usual fuel for a millisecond such a plugin has.
+const HOLD_FUEL: u64 = 8
+
 // A plugin on its way through the checks, before it's loaded.
 struct Candidate {
     manifest: Manifest
@@ -3814,6 +3840,9 @@ pub struct PluginHost {
     /// if its call succeeded, for the server to set at the end of the step that made them
     /// (CAL-2200).
     pub block_writes: List<BlockWrite> = List<BlockWrite>()
+    // The time plugins with `hold_tick` have held this tick up, and how each has (CAL-2839).
+    held_ns: u64 = 0
+    held_up: SortedMap<String, HeldUp> = SortedMap<String, HeldUp>()
     // The plugins granted `whole_world` that a reload put in place, by ID, with the version each
     // replaced, till their `on_reload` is called (CAL-2839).
     entering: List<(String, String)> = []
@@ -4275,6 +4304,7 @@ impl PluginHost {
             if not d.denied.is_empty() or not d.unknown.is_empty() {
                 self.notices.push(Notice.Denied(m.id.copy(), d.denied.copy(), d.unknown.copy()))
             }
+            if d.denied.contains("hold_tick") { self.notices.push(Notice.MayStop(m.id.copy(), policy.budgets(m.id.copy()).tick_ms)) }
             out.push(Candidate { manifest: m.copy(), artifact: art, trusted: trusted, granted: d.granted, auto_elevated: d.auto_elevated.copy(), wasm_missed: pick == WasmPick.Native })
         }
         for i in 0..out.len() {
@@ -4375,7 +4405,7 @@ impl PluginHost {
             }
             c.micros += unsafe { Instant.now() }.nanos_since(start) / 1000
         }
-        let budgets = policy.budgets(id.copy())
+        let budgets = policy.budgets_with(id.copy(), c.granted, self.settings.hold_ms)
         var guard = Guard.new(id.copy(), budgets, policy.fault_limit(id.copy(), self.settings.fault_limit), self.settings.fault_window_seconds, native != none) else {
             self.notices.push(Notice.Refused(id.copy(), Problem.HeapUnavailable))
             return false
@@ -4614,7 +4644,10 @@ impl PluginHost {
     // which tests lower to run a store down. On the wall clock, its start and every call outside
     // `invoke_backend`'s are charged their wall time too (CAL-1967).
     fn wasm_limits(self, budgets: Budgets) -> WasmLimits {
-        let rate = if let c = self.settings.wasm { c.limits.fuel_per_ms } else { WasmLimits {}.fuel_per_ms }
+        var rate = if let c = self.settings.wasm { c.limits.fuel_per_ms } else { WasmLimits {}.fuel_per_ms }
+        // A fast machine burns several times the usual fuel in a millisecond, so a plugin that may be
+        // slow has enough for its time to run out first (CAL-2839).
+        if budgets.holds { rate = rate.saturating_mul(HOLD_FUEL) }
         return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), load_ms: u32.wrap(LOAD_BUDGET_MS), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, cpu_floor: wall_floor(self.settings.wall_clock) }
     }
 
@@ -5829,6 +5862,8 @@ impl PluginHost {
                 self.bindings.menu_owner = some((u32.wrap(i), epoch))
             }
         }
+        let holds = self.plugins[i].guard.budgets.holds and budget != Budget.Load and budget != Budget.Worldgen
+        let since = unsafe { Instant.now() }
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
         self.bindings.terrain_requests_open = false
         self.bindings.terrain_held = none
@@ -5837,6 +5872,7 @@ impl PluginHost {
         self.bindings.mining = none
         self.bindings.batch_mining = none
         self.bindings.restoring = none
+        if holds { self.note_held(i, handler, unsafe { Instant.now() }.nanos_since(since).max(out.nanos)) }
         if not tick_limited { _ = self.plugins[i].guard.swap_tick_cutoff(saved_cutoff) }
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
             out.output = plugin_output(self.plugins[i])
@@ -6861,6 +6897,7 @@ impl PluginHost {
             for _ in 0..count { self.ready_restores.push(self.restores.remove(0)) }
         }
         self.waiting_clients.clear()
+        self.tell_held()
         let window = u64.wrap(self.settings.fault_window_seconds) * 20
         for p in mut self.plugins {
             p.guard.new_tick(cutoff_ns)
@@ -6876,6 +6913,50 @@ impl PluginHost {
 
     pub fn leave_tick(mut self) {
         for p in mut self.plugins { p.guard.leave_tick() }
+    }
+
+    // Notes what plugin `i`, which may hold the tick up, took over a call of `handler`, its files
+    // included, and lets no other such plugin start one once they've held it for long enough
+    // (CAL-2839).
+    fn note_held(mut self, i: usize, handler: String, ns: u64) {
+        self.held_ns += ns
+        let id = self.plugins[i].manifest.id.copy()
+        var h = self.held_up.remove(id) ?? HeldUp { plugin: id.copy() }
+        h.tick_ns += ns
+        if ns > h.longest_ns {
+            h.longest_ns = ns
+            h.handler = handler.copy()
+        }
+        self.held_up.insert(id, h)
+        if self.held_ns < HOLD_START_NS { return }
+        for p in mut self.plugins {
+            if p.guard.budgets.holds { p.guard.waits = true }
+        }
+    }
+
+    // As a tick starts, says which plugins held the last one up, or more of them since each was last
+    // said to.
+    fn tell_held(mut self) {
+        self.held_ns = 0
+        if self.held_up.is_empty() { return }
+        var due = List<Notice>()
+        for h in mut self.held_up.values() {
+            if h.tick_ns >= HELD_UP_NS {
+                h.ticks += 1
+                h.all_ns += h.tick_ns
+            } else if h.ticks == 0 {
+                h.longest_ns = 0
+            }
+            h.tick_ns = 0
+            let recent = if let at = h.told { self.permission_tick.wrapping_sub(at) < 200 } else { false }
+            if h.ticks == 0 or recent { continue }
+            due.push(Notice.HeldTick(h.plugin.copy(), h.ticks, h.all_ns / 1000000, h.handler.copy(), h.longest_ns / 1000000))
+            h.told = some(self.permission_tick)
+            h.ticks = 0
+            h.all_ns = 0
+            h.longest_ns = 0
+        }
+        self.notices.extend(due)
     }
 
     /// Whether what `client` sent waits for the next tick: a raw hook's call for it in this tick
@@ -8769,7 +8850,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             wasm.limits.folder_clock = bindings.folder_clock
             // On the wall, the epoch charges it its wall time: no CPU reading is past `u64.MAX`.
             wasm.limits.cpu_floor = if p.guard.call_on_wall() { u64.MAX } else { start.cpu }
-            wasm.limits.backstop_ns = if serving { bindings.service_backstop_ns } else if budget == Budget.Frame or budget == Budget.InboundFrame { p.guard.backstop_left_ns(budget) } else { 0u64 }
+            wasm.limits.backstop_ns = if serving { bindings.service_backstop_ns } else if budget == Budget.Frame or budget == Budget.InboundFrame or (p.guard.budgets.holds and budget != Budget.Load) { p.guard.backstop_left_ns(budget) } else { 0u64 }
             wasm.limits.tick_ms = u32.wrap(ms)
             wasm.limits.clock = clock
             wasm.limits.fault_cpu_clock = cpu_clock
@@ -9159,7 +9240,7 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
     let d = policy.decide(id.copy(), c.manifest.capabilities.copy())
     r.granted = d.granted
     r.trusted = c.trusted
-    r.budgets = policy.budgets(id.copy())
+    r.budgets = policy.budgets_with(id.copy(), d.granted, s.hold_ms)
     r.faults = policy.fault_limit(id.copy(), s.fault_limit)
     r.foreign = c.foreign
     r.cache_entry = c.cache_entry.copy()
