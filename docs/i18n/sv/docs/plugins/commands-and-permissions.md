@@ -111,7 +111,7 @@ En spec ger kommandon mer än vad `@command` kan, som en sökväg med flera ord 
 | `args` | En lista med dess argument, upp till 16. |
 | `optional_from` | Index för det första argumentet som får utelämnas, eller antalet argument om inget får det. |
 | `permission` | Noden som det kräver, eller en tom sträng. |
-| `scope` | `"region"` för bara spelare, i deras region, eller `"global"` för den globala instansen, även för konsolen och RCON. |
+| `scope` | `"region"` för bara spelare, i deras region, `"global"` för den globala instansen, även för konsolen och RCON, eller `"live"` för samma sak i pluginens [liveinstans](live-instance.md#the-calls-it-gets). |
 
 Varje argument har ett `name`, en `parser`, valfria `props` och, med `suggest: "ask_server"`, kompletteringar från pluginen. Tolkarna är vanillas: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` och `word`.
 

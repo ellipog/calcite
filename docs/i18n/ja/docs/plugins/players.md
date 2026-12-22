@@ -220,4 +220,6 @@ SDK の[装備ヘルパー](inventories.md#equipment-sets-and-stats)は、セッ
 
 `kit.player_head(ctx, player)` は、ほかのプレイヤーに見えているスキンのプレイヤーの頭を、アイテムスタックの NBT で返します。
 
+[live インスタンス](live-instance.md#players)では、これらの呼び出しがすべてのプレイヤーに使え、`live_player` などは即座に作用します。
+
 リファレンス（英語）：[プレイヤー](../../../../../docs/plugins/api/player.md)。

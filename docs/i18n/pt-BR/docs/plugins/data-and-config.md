@@ -5,7 +5,7 @@ description: Como guardar registros por jogador, entidade, chunk, mundo ou para 
 
 # Dados e configuração
 
-O host guarda os dados de um plugin para ele: registros NBT que pertencem a um jogador, uma entidade, um chunk, um mundo ou à instância global do plugin. Um registro acompanha seu dono de região em região, e os registros salvos são gravados ao lado do mundo junto com os salvamentos dele. Um plugin nativo não guarda estado próprio entre chamadas, então tudo de que ele precisa se lembrar fica aqui. As configurações dele ficam em `plugins/<id>/config.toml`, que o host lê e o plugin preenche com seus valores padrão.
+O host guarda os dados de um plugin para ele: registros NBT que pertencem a um jogador, uma entidade, um chunk, um mundo ou à instância global do plugin. Um registro acompanha seu dono de região em região, e os registros salvos são gravados ao lado do mundo junto com os salvamentos dele. Um plugin nativo não guarda estado próprio entre chamadas, exceto em uma [instância live](live-instance.md), então tudo de que ele precisa se lembrar fica aqui. As configurações dele ficam em `plugins/<id>/config.toml`, que o host lê e o plugin preenche com seus valores padrão.
 
 ## Exemplo {#example}
 

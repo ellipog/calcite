@@ -220,4 +220,6 @@ Kontot ändras inte, och ett lager försvinner när spelaren kopplar från eller
 
 `kit.player_head(ctx, player)` returnerar ett spelarhuvud med skinnet som andra ser, som en föremålsstacks NBT.
 
+I en [liveinstans](live-instance.md#players) fungerar de här anropen för varje spelare, och `live_player` med flera verkar direkt.
+
 Referens: [player](api/player.md).

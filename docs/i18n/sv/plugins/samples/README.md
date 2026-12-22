@@ -43,6 +43,12 @@ Bygg [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/mod
 
 Använd en testserver: klienter som inte annonserar `modded_showcase:version` i `minecraft:register` innan de svarar på Select Known Packs kan inte ansluta. Servern synkar skadetypen `modded_showcase:resonance` och skickar en versionsutmaning på en byte (`1`) på `modded_showcase:version`. En klient kontrollerar registerposten och svarar på samma kanal med sin stödda version som en byte. Bara version `1` låter konfigurationen slutföras. TCP-testet simulerar den här klienten; ingen klientmod för Fabric eller NeoForge ingår.
 
+## Exempel med liveinstans {#live-showcase}
+
+[`live_showcase.calx`](../../../../../plugins/samples/live_showcase/live_showcase.calx) lägger till en mätare med en [liveinstans](../../docs/plugins/live-instance.md) bakom. När du använder en går den och varje mätare som sitter ihop med den upp ett steg, till 15 och sedan tillbaka till 0. De lyser, räknar ner ett steg varje sekund och en komparator kan läsa dem. Det de visar sparas i deras blockentiteter. Få en med `/give @s live_showcase:gauge`.
+
+Bygg från `live_showcase/` med `calx build --plugin --release live_showcase.calx`. Den är bara native. Lägg biblioteket bredvid [`live_showcase.toml`](../../../../../plugins/samples/live_showcase/live_showcase.toml), och kopiera `data/` till `plugins/live_showcase/data/` för dess loot table. Med `require-trusted-plugins=true` måste operatören bevilja `live` och `registries`.
+
 ## Exempel på världsgenerering och mobb-AI/strid {#world-generation-and-mob-aicombat-showcases}
 
 - [Världsgenerering](../../../../../plugins/samples/worldgen_showcase/README.md) (på engelska): Ersätt Övervärldens terräng med granitåsar och seedade dioritådror.

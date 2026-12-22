@@ -5,7 +5,7 @@ description: 读取和更改玩家的物品栏，制作自定义物品及其功�
 
 # 物品栏
 
-插件用 `player_inventory` 获取玩家的物品栏，并逐个槽位读写。物品堆叠以 NBT 形式跨越 ABI，格式与原版保存的相同：一个包含 `id`、`count` 和可选 `components` 的复合标签。空槽位为空字节。
+插件用 `player_inventory` 获取玩家的物品栏，并逐个槽位读写。物品堆叠以 NBT 形式跨越 ABI，格式与原版保存的相同：一个包含 `id`、`count` 和可选 `components` 的复合标签。空槽位为空字节。[live 实例](live-instance.md#menus)可以打开由它自己管理槽位的菜单，也可用于装有模组的客户端。
 
 ```calx
 import calcite.{AbiError, RegionCtx}

@@ -47,7 +47,7 @@ En del som structen utelämnar körs aldrig. Om inte pluginen namnger den någon
 
 ## Kontexter och omfång {#contexts-and-scopes}
 
-Varje anrop körs i en kontext som värden skapade för det, och varje funktion tar den kontexten först. SDK:n ger en hanterare dess kontext som en av fem typer, och varje typ har bara metoderna som dess omfång får anropa, så ett anrop från fel omfång kompilerar inte.
+Varje anrop körs i en kontext som värden skapade för det, och varje funktion tar den kontexten först. SDK:n ger en hanterare dess kontext som en av sex typer, och varje typ har bara metoderna som dess omfång får anropa, så ett anrop från fel omfång kompilerar inte.
 
 | Omfång | Kontext | Kör |
 | --- | --- | --- |
@@ -55,6 +55,7 @@ Varje anrop körs i en kontext som värden skapade för det, och varje funktion 
 | global | `GlobalCtx` | Laddningen och urladdningen, `@every`-timers, meddelanden till den globala instansen och konsolkommandon. |
 | worldgen | `WorldgenCtx` | En världsgenereringsleverantörs anrop: chunksteg på chunkarbetartrådar, spawnpositionen och strukturuppslag. |
 | net | `NetCtx` | En anslutnings nätverkshantering: statusping, inloggningar, konfiguration, råa paket och egna payloads. |
+| live | `LiveCtx` | Anropen av en [liveinstans](../../docs/plugins/live-instance.md), på servertråden, för native pluginer med behörigheten `live`. Det som dess `live_*`-funktioner ändrar ändras direkt, var som helst på servern. |
 | storage | `StorageCtx` | Anropen till en leverantör av världslagring, på en egen arbetare. Se [Världslagring](../../../../../docs/plugins/STORAGE.md) (på engelska). |
 
 En kontext varar lika länge som sin hanterare. Handtag, som `Player` eller `Task`, kan lagras och skickas mellan regioner; ett handtag vars spelare har lämnat eller vars entitet är borta ger `stale_handle`.
@@ -86,22 +87,22 @@ capabilities = ["files", "net_http"]
 
 Som standard får en plugin varje behörighet den begär, om inte operatören har den under `deny` i `plugins/capabilities.toml`.
 
-Med `require-trusted-plugins=true` i `calcite.properties` beviljas bara 9 av de 28 behörigheterna på begäran, som `files`. De andra 19, som `providers`, `console` eller `net_http`, kräver också att operatören beviljar dem i `plugins/capabilities.toml`:
+Med `require-trusted-plugins=true` i `calcite.properties` beviljas bara 9 av de 29 behörigheterna på begäran, som `files`. De andra 20, som `providers`, `console` eller `net_http`, kräver också att operatören beviljar dem i `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
 grant = ["net_http"]
 ```
 
-I det läget får ett id i `trusted-plugins` dem utan att operatören beviljar dem, utom de sex som operatören alltid måste bevilja. [Referensen](../../docs/plugins/api/README.md#capabilities) listar vilka som beviljas på begäran, och [Behörigheter och budgetar](../../docs/plugins/capabilities-and-budgets.md) har reglerna. Utan den strikta inställningen loggar servern vid starten vilka av de 17 som en plugin fick utan att operatören beviljat dem.
+I det läget får ett id i `trusted-plugins` dem utan att operatören beviljar dem, utom de åtta som operatören alltid måste bevilja. [Referensen](../../docs/plugins/api/README.md#capabilities) listar vilka som beviljas på begäran, och [Behörigheter och budgetar](../../docs/plugins/capabilities-and-budgets.md) har reglerna. Utan den strikta inställningen loggar servern vid starten vilka av de 20 som en plugin fick utan att operatören beviljat dem.
 
 ## Versioner {#versions}
 
-ABI:t har version 1.11. En plugin som byggts för `calcite_v1` laddas på varje Calcite med ABI-huvudversion 1: servern kontrollerar bara huvudversionen i `api_version`, så `"1.0"` är rätt för varje plugin. Minorversioner lägger bara till funktioner, händelser och leverantörer, och referensen anger vilken version var och en kom i. På en äldre server returnerar en nyare funktion `unsupported`, så en plugin kontrollerar `has_feature` eller `abi_version` innan den förlitar sig på en. Id:n slås upp via namn vid laddningen, kompileras aldrig in, så pluginer fortsätter att fungera över Minecraft-uppdateringar.
+ABI:t har version 1.16. En plugin som byggts för `calcite_v1` laddas på varje Calcite med ABI-huvudversion 1: servern kontrollerar bara huvudversionen i `api_version`, så `"1.0"` är rätt för varje plugin. Minorversioner lägger bara till funktioner, händelser och leverantörer, och referensen anger vilken version var och en kom i. På en äldre server returnerar en nyare funktion `unsupported`, så en plugin kontrollerar `has_feature` eller `abi_version` innan den förlitar sig på en. Id:n slås upp via namn vid laddningen, kompileras aldrig in, så pluginer fortsätter att fungera över Minecraft-uppdateringar.
 
 ## Status {#status}
 
-Sidorna beskriver ABI 1.11. Värden implementerar inte varje funktion och utlöser inte varje händelse ännu. En funktion som den inte implementerar returnerar `unsupported`, och varje sida anger på en rad vilka av dess anrop, händelser och leverantörer som inte fungerar ännu.
+Sidorna beskriver ABI 1.16. Värden implementerar inte varje funktion och utlöser inte varje händelse ännu. En funktion som den inte implementerar returnerar `unsupported`, och varje sida anger på en rad vilka av dess anrop, händelser och leverantörer som inte fungerar ännu.
 
 ## Sidor {#pages}
 
@@ -121,10 +122,11 @@ Sidorna beskriver ABI 1.11. Värden implementerar inte varje funktion och utlös
 14. [Leverantörer](../../docs/plugins/providers.md)
 15. [Världsgenerering](../../docs/plugins/worldgen.md)
 16. [Råa paket och moddade klienter](../../docs/plugins/raw-packets.md)
-17. [Asynkron I/O](../../docs/plugins/async-io.md)
-18. [Resurspaket](../../docs/plugins/resource-packs.md)
-19. [Paketera en native plugin](../../docs/plugins/packaging.md)
-20. [Bygga en WASM-plugin](../../docs/plugins/wasm.md)
-21. [Omladdning](../../docs/plugins/reloading.md)
-22. [Behörigheter och budgetar](../../docs/plugins/capabilities-and-budgets.md)
-23. [Testa en plugin](../../docs/plugins/testing.md)
+17. [Liveinstanser](../../docs/plugins/live-instance.md)
+18. [Asynkron I/O](../../docs/plugins/async-io.md)
+19. [Resurspaket](../../docs/plugins/resource-packs.md)
+20. [Paketera en native plugin](../../docs/plugins/packaging.md)
+21. [Bygga en WASM-plugin](../../docs/plugins/wasm.md)
+22. [Omladdning](../../docs/plugins/reloading.md)
+23. [Behörigheter och budgetar](../../docs/plugins/capabilities-and-budgets.md)
+24. [Testa en plugin](../../docs/plugins/testing.md)

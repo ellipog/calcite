@@ -43,6 +43,12 @@ Pack links はリソースパックを公開し、プレイヤーにリンクを
 
 テスト用サーバーで使ってください。Select Known Packs に応答する前に `minecraft:register` で `modded_showcase:version` を通知しないクライアントは参加できません。サーバーはダメージタイプ `modded_showcase:resonance` を同期し、`modded_showcase:version` で 1 バイトのバージョン照会（`1`）を送ります。クライアントはレジストリの項目を確認し、対応バージョンを 1 バイトで同じチャンネルに返信します。バージョン `1` の場合のみ設定が完了します。TCP テストはこのクライアントを模擬します。Fabric や NeoForge 用のクライアント MOD は同梱していません。
 
+## live インスタンスの実例 {#live-showcase}
+
+[`live_showcase.calx`](../../../../../plugins/samples/live_showcase/live_showcase.calx) は、[live インスタンス](../../docs/plugins/live-instance.md)で動く計器を追加します。1 つを使うと、それとつながっているすべての計器が 1 増え、15 まで進むと 0 に戻ります。計器は光り、毎秒 1 ずつ減り、比較器で読み取れます。表示している値はブロックエンティティに保存されます。`/give @s live_showcase:gauge` で入手できます。
+
+`live_showcase/` で `calx build --plugin --release live_showcase.calx` を実行してビルドします。ネイティブ専用です。ライブラリを [`live_showcase.toml`](../../../../../plugins/samples/live_showcase/live_showcase.toml) と同じ場所に置き、戦利品テーブルのために `data/` を `plugins/live_showcase/data/` にコピーします。`require-trusted-plugins=true` では、`live` と `registries` を付与する必要があります。
+
 ## ワールド生成と Mob AI・戦闘の実例 {#world-generation-and-mob-aicombat-showcases}
 
 - [ワールド生成](../../../../../plugins/samples/worldgen_showcase/README.md)：オーバーワールドの地形を、花崗岩の尾根とシードで決まる閃緑岩の筋に置き換えます。

@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Som standard (`require-trusted-plugins=false`) gis alle kjente rettigheter som står i `plugin.toml`, med mindre de står under `deny` i `plugins/capabilities.toml`. Når en plugin automatisk får utvidede rettigheter (utenfor de 9 grunnleggende, og uten eksplisitt godkjenning), skriver Calcite dem til oppstartsloggen.
 
-Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 28 rettigheter på forespørsel, mens de andre 19 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
+Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 29 rettigheter på forespørsel, mens de andre 20 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
 
 ```toml
 [plugins.notes]
@@ -42,6 +42,7 @@ En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsoll
 | En nettverkskrok for en råpakke serveren sender | Pluginens kall for utgående pakker i samme tick deler et eget tick-budsjett uavhengig av andre kall (se [råpakker](raw-packets.md#budget)). |
 | En annen plugin kaller en av [tjenestene](services.md#time) | Hvert kall får et eget tick-budsjett uavhengig av pluginens egne kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. |
 | Et `"mob_ai"`-[lag](providers.md#wraps) som får et kall videresendt fra forrige lag | Det som er igjen av pluginens tick-budsjett som for andre kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. Tiden belastes ikke den som kaller. |
+| Alle kall til en plugin med en [live-instans](live-instance.md#limits), unntatt verdensgenerering, rå pakkerammer, `on_load` og `on_unload` | 60 s for hvert kall, utenom tick-budsjettet |
 | `on_load` og `on_unload` | 5 s |
 
 Når en plugin har brukt opp tick-budsjettet, hoppes resten av kallene i samme tick over uten at det teller som en feil. Meldinger og oppgaver som bare kjører én gang, går ikke tapt. De [venter til neste tick](tasks-and-messages.md#messages).
@@ -72,7 +73,7 @@ Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjone
 
 `plugin-heap-mb` i `calcite.properties` (normalt 256 MiB, fra 1 til 1 024) eller pluginens egen `heap-mb` setter minnegrensen.
 
-- **Native.** Hvert kall kjører med en egen heap for pluginen. Den rommer opptil minnegrensen og nullstilles når kallet returnerer. Fylles den opp, får kallet panikk. Det teller som en feil. Mellom kall lagrer pluginen det den trenger hos hosten, som [data og konfigurasjon](data-and-config.md), og i registreringshandlene den setter i `on_load`.
+- **Native.** Hvert kall kjører med en egen heap for pluginen. Den rommer opptil minnegrensen og nullstilles når kallet returnerer. Fylles den opp, får kallet panikk. Det teller som en feil. Mellom kall lagrer pluginen det den trenger hos hosten, som [data og konfigurasjon](data-and-config.md), og i registreringshandlene den setter i `on_load`. En plugin med rettigheten `live` har også en [live-instans](live-instance.md), og minnet til den nullstilles ikke.
 - **WebAssembly.** Grensen gjelder det lineære minnet til hver instans. Minnet beholdes mellom kall og krymper aldri. Pluginens kall deler én instans. En terrengplugin har opptil 16 til for trinnene i verdensgenereringen. Modulen kan ikke utvide minnet utover grensen. En Calx-plugin får da panikk, som teller som en feil.
 
 ## Feil {#faults}
@@ -83,7 +84,7 @@ Et kall gir feil i disse tilfellene.
 - Kallet bruker opp kvoten eller overskrider budsjettet.
 - `on_call` returnerer negativ status. Unntaket er tjenester og håndterere for hendelser fra andre plugins. Der går statusen tilbake til den som kalte.
 
-Alle feil unntatt negativ status gir en rapport i `crash-reports/plugin-<time>-<id>.txt` med samme oppsett som krasjrapportene i vanilla. Etter panikk, en felle eller et kall som er stoppet fordi det gikk over budsjettet, avviser WebAssembly-instansen alle senere kall. De gir feil til pluginen lastes inn på nytt, men trinnene i verdensgenereringen får en ny instans. I en native plugin kjører neste kall som vanlig.
+Alle feil unntatt negativ status gir en rapport i `crash-reports/plugin-<time>-<id>.txt` med samme oppsett som krasjrapportene i vanilla. Etter panikk, en felle eller et kall som er stoppet fordi det gikk over budsjettet, avviser WebAssembly-instansen alle senere kall. De gir feil til pluginen lastes inn på nytt, men trinnene i verdensgenereringen får en ny instans. I en native plugin kjører neste kall som vanlig. En [live-instans](live-instance.md#faults) som stoppes, mister minnet og starter på nytt.
 
 Når en protokolloversetter feiler på en ramme, sier linjen i loggen og rapporten også hva den holdt på med: pakken, spilleren og størrelsen på innholdet i pakken, for eksempel `in play/minecraft:container_set_content to Steve, 214312 bytes`. En pakke fra en eldre klient oppgis med nummeret den har i den klientens protokoll.
 

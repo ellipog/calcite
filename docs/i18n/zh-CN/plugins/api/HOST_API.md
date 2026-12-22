@@ -47,7 +47,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 
 ## 上下文与作用域 {#contexts-and-scopes}
 
-每次调用都在宿主为其创建的上下文中运行，每个函数的第一个参数都是该上下文。SDK 以五种类型之一将上下文交给处理函数，每种类型只有其作用域可以调用的方法，因此从错误的作用域发起调用无法通过编译。
+每次调用都在宿主为其创建的上下文中运行，每个函数的第一个参数都是该上下文。SDK 以六种类型之一将上下文交给处理函数，每种类型只有其作用域可以调用的方法，因此从错误的作用域发起调用无法通过编译。
 
 | 作用域 | 上下文 | 运行内容 |
 | --- | --- | --- |
@@ -55,6 +55,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | global | `GlobalCtx` | 加载和卸载、`@every` 定时器、发给全局实例的消息以及控制台命令。 |
 | worldgen | `WorldgenCtx` | 世界生成提供者的调用：在区块工作线程上运行的区块阶段、出生点和结构查找。 |
 | net | `NetCtx` | 连接的网络处理：状态查询、登录、配置、原始数据包和自定义负载。 |
+| live | `LiveCtx` | [live 实例](../../docs/plugins/live-instance.md)的调用，在服务器线程上运行，供具有 `live` 能力的原生插件使用。其 `live_*` 函数所做的更改在服务器任何地方都立即生效。 |
 | storage | `StorageCtx` | 世界存储提供者的调用，在它自己的工作线程上运行。见[世界存储](../../../../../docs/plugins/STORAGE.md)。 |
 
 上下文的有效期与其处理函数相同。句柄（如 `Player` 或 `Task`）可以存储，也可以在区域之间传递。如果句柄对应的玩家已离开或实体已消失，会得到 `stale_handle`。
@@ -86,22 +87,22 @@ capabilities = ["files", "net_http"]
 
 默认情况下，插件会获得它申请的所有能力，除非管理员在 `plugins/capabilities.toml` 的 `deny` 中列出了该能力。
 
-在 `calcite.properties` 中设置 `require-trusted-plugins=true` 时，28 种能力中只有 9 种在申请后即授予，例如 `files`。另外 19 种（如 `providers`、`console` 或 `net_http`）还需要管理员在 `plugins/capabilities.toml` 中授予：
+在 `calcite.properties` 中设置 `require-trusted-plugins=true` 时，29 种能力中只有 9 种在申请后即授予，例如 `files`。另外 20 种（如 `providers`、`console` 或 `net_http`）还需要管理员在 `plugins/capabilities.toml` 中授予：
 
 ```toml
 [plugins.notes]
 grant = ["net_http"]
 ```
 
-在该模式下，`trusted-plugins` 中的 ID 无需授予即可获得这些能力，但其中六种始终需要授予。[参考文档](../../../../../docs/plugins/api/README.md#capabilities)列出了哪些能力在申请后即授予，规则见[能力与预算](../../docs/plugins/capabilities-and-budgets.md)。未启用严格设置时，服务器会在启动时记录插件未经授予就获得了这 17 种能力中的哪些。
+在该模式下，`trusted-plugins` 中的 ID 无需授予即可获得这些能力，但其中八种始终需要授予。[参考文档](../../../../../docs/plugins/api/README.md#capabilities)列出了哪些能力在申请后即授予，规则见[能力与预算](../../docs/plugins/capabilities-and-budgets.md)。未启用严格设置时，服务器会在启动时记录插件未经授予就获得了这 20 种能力中的哪些。
 
 ## 版本 {#versions}
 
-ABI 的当前版本为 1.11。为 `calcite_v1` 构建的插件可以在 ABI 主版本为 1 的任何 Calcite 上加载：服务器只检查 `api_version` 的主版本，因此 `"1.0"` 适用于所有插件。次版本只会新增函数、事件和提供者，参考文档会注明各项从哪个版本开始提供。在较旧的服务器上，较新的函数返回 `unsupported`，因此插件在依赖这类函数之前，应先用 `has_feature` 或 `abi_version` 检查。ID 在加载时按名称解析，从不编译进插件，因此插件在 Minecraft 更新后仍能正常工作。
+ABI 的当前版本为 1.16。为 `calcite_v1` 构建的插件可以在 ABI 主版本为 1 的任何 Calcite 上加载：服务器只检查 `api_version` 的主版本，因此 `"1.0"` 适用于所有插件。次版本只会新增函数、事件和提供者，参考文档会注明各项从哪个版本开始提供。在较旧的服务器上，较新的函数返回 `unsupported`，因此插件在依赖这类函数之前，应先用 `has_feature` 或 `abi_version` 检查。ID 在加载时按名称解析，从不编译进插件，因此插件在 Minecraft 更新后仍能正常工作。
 
 ## 状态 {#status}
 
-这些页面描述的是 ABI 1.11。宿主尚未实现所有函数，也尚未触发所有事件。未实现的函数返回 `unsupported`，每个页面都会用一行说明其中哪些调用、事件和提供者尚不可用。
+这些页面描述的是 ABI 1.16。宿主尚未实现所有函数，也尚未触发所有事件。未实现的函数返回 `unsupported`，每个页面都会用一行说明其中哪些调用、事件和提供者尚不可用。
 
 ## 页面 {#pages}
 
@@ -121,10 +122,11 @@ ABI 的当前版本为 1.11。为 `calcite_v1` 构建的插件可以在 ABI 主�
 14. [提供者](../../docs/plugins/providers.md)
 15. [世界生成](../../docs/plugins/worldgen.md)
 16. [原始数据包和模组客户端](../../docs/plugins/raw-packets.md)
-17. [异步 I/O](../../docs/plugins/async-io.md)
-18. [资源包](../../docs/plugins/resource-packs.md)
-19. [打包原生插件](../../docs/plugins/packaging.md)
-20. [构建 WASM 插件](../../docs/plugins/wasm.md)
-21. [热重载](../../docs/plugins/reloading.md)
-22. [能力与预算](../../docs/plugins/capabilities-and-budgets.md)
-23. [测试插件](../../docs/plugins/testing.md)
+17. [live 实例](../../docs/plugins/live-instance.md)
+18. [异步 I/O](../../docs/plugins/async-io.md)
+19. [资源包](../../docs/plugins/resource-packs.md)
+20. [打包原生插件](../../docs/plugins/packaging.md)
+21. [构建 WASM 插件](../../docs/plugins/wasm.md)
+22. [热重载](../../docs/plugins/reloading.md)
+23. [能力与预算](../../docs/plugins/capabilities-and-budgets.md)
+24. [测试插件](../../docs/plugins/testing.md)

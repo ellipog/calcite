@@ -76,12 +76,12 @@ Register namnges med `REGISTRY_*`-konstanter. Ett handtag från `id_resolve` fö
 | --- | --- | --- |
 | `id_resolve` | Ett handtag för ett id med namnrymd, som `minecraft:stone`, i ett register. | `not_found` |
 | `id_name` | Ett handtags id med namnrymd. | `bad_handle` |
-| `id_in_tag` | Om en post finns i en tagg, som datapaket definierar den nu. | |
+| `id_in_tag` | Om en post finns i en tagg, som datapaket definierar den nu. | `unsupported`, utom för ett block i ett anrop av [leverantören `"feature"`](worldgen.md#feature-types). |
 | `block_state_resolve` | Körnings-id:t för ett blocktillstånd skrivet som kommandon skriver det, som `minecraft:oak_stairs[facing=east]`. Utelämnade egenskaper får sina standardvärden. | `not_found` för ett block som inte finns. `bad_argument` för text som inte går att läsa. `wrong_phase` vid laddningen för ett eget block vars tillstånd inte har angetts ännu. |
 | `block_state_name` | Ett blocktillstånd utskrivet med varje egenskap, som `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` efter det sista tillståndet. |
 | `text_parse` | En textkomponent, som NBT, från markering som `<green>Hi <bold>{name}`. `kit.Text.parse` omsluter den. | `unsupported` på världsgenereringens arbetare. |
 | `text_plain` | En komponents vanliga text, med översättningar på engelska som servern loggar dem. En nyckel som vanilla inte har ger komponentens reservtext, eller själva nyckeln. Medan pluginer laddas vid starten är vanillas texter inte inlästa än, så en översättning ger alltid sin reservtext eller nyckel. | `bad_argument` om bytena inte är en textkomponent. `unsupported` på världsgenereringens arbetare. |
 
-Saknas ännu i värden: `server_protocol`, `server_game_version`, `id_in_tag`. De returnerar `unsupported`.
+Saknas ännu i värden: `server_protocol`, `server_game_version`. De returnerar `unsupported`.
 
 Signaturer, omfång och layouter finns i referensen: [Kärna](api/core.md), [Server, tid och slump](api/server.md), [Id:n med namnrymd](api/id.md) och [Text](api/text.md).

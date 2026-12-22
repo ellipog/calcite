@@ -47,7 +47,7 @@ I [Din første native Calx-plugin](../../docs/plugins/first-plugin.md) bygger du
 
 ## Kontekster og virkeområder {#contexts-and-scopes}
 
-Hvert kall kjører i en kontekst som hosten oppretter for kallet. Alle funksjoner tar konteksten som første argument. SDK-en gir hver hendelseshåndterer én av fem konteksttyper. Hver type har bare metodene du kan kalle innenfor virkeområdet. Prøver du å kalle en metode fra feil virkeområde, får du en kompileringsfeil.
+Hvert kall kjører i en kontekst som hosten oppretter for kallet. Alle funksjoner tar konteksten som første argument. SDK-en gir hver hendelseshåndterer én av seks konteksttyper. Hver type har bare metodene du kan kalle innenfor virkeområdet. Prøver du å kalle en metode fra feil virkeområde, får du en kompileringsfeil.
 
 | Virkeområde | Kontekst | Hva kjører her? |
 | --- | --- | --- |
@@ -55,6 +55,7 @@ Hvert kall kjører i en kontekst som hosten oppretter for kallet. Alle funksjone
 | global | `GlobalCtx` | Innlasting og utlasting, `@every`-tidtakere, meldinger til den globale instansen og konsollkommandoer. |
 | worldgen | `WorldgenCtx` | Kallene til en leverandør av verdensgenerering: chunktrinnene på arbeidstrådene for chunker, spawnposisjonen og strukturoppslag. |
 | net | `NetCtx` | Nettverkshåndteringen for en tilkobling: statusping, innlogging, konfigurasjon, rå pakker og egendefinerte data. |
+| live | `LiveCtx` | Kallene til en [live-instans](../../docs/plugins/live-instance.md), på servertråden, for native plugins med rettigheten `live`. Det `live_*`-funksjonene endrer, endres med en gang, hvor som helst på serveren. |
 | storage | `StorageCtx` | Kallene til en leverandør av verdenslagring, på en egen arbeidstråd. Se [Lagring av verdener](../../../../../docs/plugins/STORAGE.md). |
 
 Konteksten varer så lenge håndtereren kjører. Du kan lagre handles som `Player` og `Task` og sende dem mellom regioner. Et handle til en spiller som har logget av, eller en entitet som er borte, gir `stale_handle`.
@@ -86,22 +87,22 @@ capabilities = ["files", "net_http"]
 
 Som standard får en plugin alle rettighetene den ber om, med mindre de står under `deny` for den i `plugins/capabilities.toml`.
 
-Med `require-trusted-plugins=true` i `calcite.properties` gis bare 9 av de 28 rettighetene på forespørsel, blant annet `files`. De 19 andre, som `providers`, `console` og `net_http`, må operatøren også gi i `plugins/capabilities.toml`:
+Med `require-trusted-plugins=true` i `calcite.properties` gis bare 9 av de 29 rettighetene på forespørsel, blant annet `files`. De 20 andre, som `providers`, `console` og `net_http`, må operatøren også gi i `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
 grant = ["net_http"]
 ```
 
-Med denne innstillingen får en ID i `trusted-plugins` dem uten `grant`, bortsett fra de seks som alltid krever det. [API-referansen](../../docs/plugins/api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel, og reglene står i [Rettigheter og budsjetter](../../docs/plugins/capabilities-and-budgets.md). Uten innstillingen logger serveren ved oppstart hvilke av de 17 en plugin fikk uten `grant`.
+Med denne innstillingen får en ID i `trusted-plugins` dem uten `grant`, bortsett fra de åtte som alltid krever det. [API-referansen](../../docs/plugins/api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel, og reglene står i [Rettigheter og budsjetter](../../docs/plugins/capabilities-and-budgets.md). Uten innstillingen logger serveren ved oppstart hvilke av de 20 en plugin fikk uten `grant`.
 
 ## Versjoner {#versions}
 
-ABI-et har versjon 1.11. En plugin bygd for `calcite_v1` kan lastes inn i alle Calcite-utgaver med hovedversjon 1 av ABI-et. Serveren sjekker bare hovedversjonen i `api_version`, så `"1.0"` er riktig for alle plugins. Nye underversjoner legger bare til funksjoner, hendelser og leverandører, og referansen viser hvilken versjon hver av dem kom i. På en eldre server returnerer en nyere funksjon `unsupported`. Sjekk derfor med `has_feature` eller `abi_version` før du baserer deg på en. ID-er slås opp etter navn ved innlasting og bygges aldri inn i programmet. Dermed fortsetter pluginene å virke når Minecraft oppdateres.
+ABI-et har versjon 1.16. En plugin bygd for `calcite_v1` kan lastes inn i alle Calcite-utgaver med hovedversjon 1 av ABI-et. Serveren sjekker bare hovedversjonen i `api_version`, så `"1.0"` er riktig for alle plugins. Nye underversjoner legger bare til funksjoner, hendelser og leverandører, og referansen viser hvilken versjon hver av dem kom i. På en eldre server returnerer en nyere funksjon `unsupported`. Sjekk derfor med `has_feature` eller `abi_version` før du baserer deg på en. ID-er slås opp etter navn ved innlasting og bygges aldri inn i programmet. Dermed fortsetter pluginene å virke når Minecraft oppdateres.
 
 ## Status {#status}
 
-Sidene beskriver ABI 1.11. Hosten har ennå ikke implementert alle funksjonene eller tatt i bruk alle hendelsene. En funksjon som mangler, returnerer `unsupported`. Hver side oppgir på én linje hvilke kall, hendelser og leverandører som ennå ikke virker.
+Sidene beskriver ABI 1.16. Hosten har ennå ikke implementert alle funksjonene eller tatt i bruk alle hendelsene. En funksjon som mangler, returnerer `unsupported`. Hver side oppgir på én linje hvilke kall, hendelser og leverandører som ennå ikke virker.
 
 ## Sider {#pages}
 
@@ -121,10 +122,11 @@ Sidene beskriver ABI 1.11. Hosten har ennå ikke implementert alle funksjonene e
 14. [Leverandører](../../docs/plugins/providers.md)
 15. [Verdensgenerering](../../docs/plugins/worldgen.md)
 16. [Rå pakker og klienter med mods](../../docs/plugins/raw-packets.md)
-17. [Asynkron I/O](../../docs/plugins/async-io.md)
-18. [Resource packs](../../docs/plugins/resource-packs.md)
-19. [Pakk en native plugin](../../docs/plugins/packaging.md)
-20. [Bygg en WASM-plugin](../../docs/plugins/wasm.md)
-21. [Last inn på nytt](../../docs/plugins/reloading.md)
-22. [Rettigheter og budsjetter](../../docs/plugins/capabilities-and-budgets.md)
-23. [Test en plugin](../../docs/plugins/testing.md)
+17. [Live-instanser](../../docs/plugins/live-instance.md)
+18. [Asynkron I/O](../../docs/plugins/async-io.md)
+19. [Resource packs](../../docs/plugins/resource-packs.md)
+20. [Pakk en native plugin](../../docs/plugins/packaging.md)
+21. [Bygg en WASM-plugin](../../docs/plugins/wasm.md)
+22. [Last inn på nytt](../../docs/plugins/reloading.md)
+23. [Rettigheter og budsjetter](../../docs/plugins/capabilities-and-budgets.md)
+24. [Test en plugin](../../docs/plugins/testing.md)

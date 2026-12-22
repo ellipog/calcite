@@ -58,6 +58,36 @@ Velg `init` (3) med `provider_claim_ops(claim, 9)` ved lasting, eller `init` og 
 
 Bygg de samme dataene fra de samme inndataene. Ikke behold tilstand i native globale variabler eller i WASM-minne. Kallene har verken chunk, trinnets tilfeldighetsgenerator eller serverklokke. En arbeider kan bygge bufferen på nytt etter en pause. `shutdown` får bufferdataene når kopien tas ut av bruk på vanlig måte. Avspilling leser terrenget fra opptaket og kjører ingen av kallene.
 
+## Feature-typer {#feature-types}
+
+En `"feature"`-leverandør er en egen feature-type fra pluginen, `Feature` i vanilla. Målet for kravet er ID-en til typen. En `worldgen/feature`-fil i datapacken til pluginen eller en verden kan da ha denne `type`, med alt annet pluginen vil ha i den. Plasserte features, biomer og `/place feature` bruker den som en hvilken som helst annen.
+
+```calx
+@override("feature", target: "slab:pillar", replace: true)
+pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let (x, y, z) = (i32_le(input, 4), i32_le(input, 8), i32_le(input, 12))
+    var rows = List<u8>()
+    for up in 0..1 + try ctx.worldgen_random_next(2) {
+        put_i32_le(mut rows, x)
+        put_i32_le(mut rows, y + up)
+        put_i32_le(mut rows, z)
+        put_u32_le(mut rows, STONE)
+    }
+    try ctx.worldgen_blocks_write(rows)
+    return [1]
+}
+```
+
+Den krever rettigheten `providers` og `replace: true`. `provider_claim` gir `bad_argument` for `*` eller en wrapper, `unsupported` for en av typene i vanilla og `conflict` for et krav nummer to på samme type. En type som to plugins krever, går til den med høyest prioritet.
+
+Inndataene er operasjons-ID-en, X, Y og Z for utgangspunktet, verdenens laveste Y og høyden, alle som 4-byte tall i little-endian, og deretter filen til featuren som JSON. Svar med én byte, 1 hvis featuren plasserte noe. `/place feature` melder at det mislyktes hvis den ikke gjorde det.
+
+Kallene er `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` og `worldgen_blocks_write`. De virker bare i disse kallene: i et chunk-trinn gir de `wrong_phase`, og det gjør også chunk-trinnets kall her. Tilfeldighetstallene er de vanilla ville gitt featuren, så det som plasseres etter den, avhenger av hvor mange den trekker. Trekk like mange for samme inndata. Flere chunker plasserer features samtidig, hver på sin egen tråd, så ikke behold tilstand mellom kall.
+
+Et ferdigbygd native-bibliotek i `trusted-plugins` kan legge til feature-typer, selv om det ikke kan generere terreng: det har funksjonen `feature_types`, men ikke `worldgen`. Serveren kaller det fra flere tråder samtidig, så koden må tåle det. Hvis pluginen deaktiveres, plasserer den neste pluginen med typen featurene, og uten en slik plasseres ingenting.
+
+Avspilling av et opptak kaller pluginen på nytt.
+
 ## Kall {#calls}
 
 Bare `WorldgenCtx` har disse kallene. Kaller du dem via ABI-et fra et annet virkeområde, får du `wrong_scope`. I et kall for verdensgenerering som ikke er et chunktrinn, for eksempel operasjonen `spawn_position`, gir kallene for chunktrinn `wrong_phase`.
@@ -78,6 +108,15 @@ Les eller skriv hele trinnet med `worldgen_sections_read()` og `worldgen_section
 
 Endringer i seksjoner, høydekart og entiteter blir bare synlige hvis kallet lykkes.
 
+Når en feature-type plasserer en feature:
+
+| Kall | Returnerer | Regler og feil |
+| --- | --- | --- |
+| `worldgen_random_next(bits)` | De neste `bits` bitene fra featurens tilfeldighetskilde, `BitRandomSource.next`. | `bad_argument` hvis antallet biter ikke er 1–32. |
+| `worldgen_height(heightmap, x, z)` | Én over den høyeste blokken høydekartet teller i kolonnen, `getHeight`. | `bad_argument` for et høydekart som ikke finnes. `out_of_region` utenfor de 3 × 3 chunkene rundt den som dekoreres. |
+| `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | Tilstandene i en boks, hver som en `u32` i little-endian, etter Y, så Z, så X. Den største `u32` der featuren ikke kan skrive. | `bad_argument` for mer enn 33 blokker per side. |
+| `worldgen_blocks_write(blocks)` | Ingenting. Setter tilstander slik malmer settes: høydekart og naboer endres ikke, og ingen blokkentitet opprettes. | Én rad per blokk: X, Y, Z og tilstanden. `out_of_region` der featuren ikke kan skrive. |
+
 `world_name` virker også i et kall for verdensgenerering, for verdenen i `StageInfo`.
 
-Se referansen for [verdensgenerering](../../../../../docs/plugins/api/worldgen.md) og [leverandøren `"worldgen"`](../../../../../docs/plugins/api/providers.md).
+Se referansen for [verdensgenerering](../../../../../docs/plugins/api/worldgen.md) og [leverandørene `"worldgen"` og `"feature"`](../../../../../docs/plugins/api/providers.md).

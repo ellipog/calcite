@@ -5,7 +5,7 @@ description: 查找和创建世界，更改世界的边界和规则，读取和�
 
 # 世界和方块
 
-插件用 `World` 句柄指代世界，每个已加载的维度对应一个。方块调用接受一个世界和调用方区域中的一个 `BlockPos`，方块以运行时方块状态 ID 表示，与[世界生成](worldgen.md)中相同。
+插件用 `World` 句柄指代世界，每个已加载的维度对应一个。方块调用接受一个世界和调用方区域中的一个 `BlockPos`，方块以运行时方块状态 ID 表示，与[世界生成](worldgen.md)中相同。对于在一刻之内各项更改相互依赖的机器，原生插件可以使用 [live 实例](live-instance.md)，它能立即更改任何世界中的方块。
 
 ```calx
 import calcite.{AbiError, RegionCtx}

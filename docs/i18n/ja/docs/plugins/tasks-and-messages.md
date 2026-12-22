@@ -82,4 +82,6 @@ pub fn show(ctx: RegionCtx, m: Tip) ! AbiError {
 
 プラグインがアンロードされると、そのタスクと、そのプラグインとの間のメッセージは破棄されます。
 
+[live インスタンス](live-instance.md#later)を持つプラグインでは、タスクとメッセージからそのメモリが見えますが、`live_*` 関数は使えません。
+
 リファレンス（英語）：[タスク](../../../../../docs/plugins/api/task.md)、[メッセージ](../../../../../docs/plugins/api/message.md)。

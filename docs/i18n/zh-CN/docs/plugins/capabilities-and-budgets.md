@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 默认情况下（`require-trusted-plugins=false`），`plugin.toml` 中列出的所有已知能力都会自动授予，除非在 `plugins/capabilities.toml` 的 `deny` 中被拒绝。如果插件自动获得了高权限能力（不在 9 项基础能力内且未由管理员显式授予），Calcite 会在启动日志中列出它们。
 
-在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，28 项能力中有 9 项申请即授予，其余 19 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
+在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，29 项能力中有 9 项申请即授予，其余 20 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
 
 ```toml
 [plugins.notes]
@@ -42,6 +42,7 @@ deny = ["files"]
 | 原始网络钩子针对服务器发送的数据包的调用 | tick 预算，由插件在该 tick 中针对服务器发送的数据包的调用共享，与其他调用分开（[原始数据包](raw-packets.md#budget)） |
 | 其他插件对它的[服务](services.md#time)的调用 | 每次调用一个 tick 预算，与它自己在该 tick 中的调用分开计算，且不超过调用方剩余量减去 1 ms |
 | 上一层把调用交给它的 `"mob_ai"` [层](providers.md#wraps) | 插件 tick 预算的剩余部分，与它在该 tick 中的其他调用一样，且不超过调用方剩余量减去 1 ms。它的时间不计入调用方。 |
+| 带有 [live 实例](live-instance.md#limits)的插件的每次调用，世界生成、原始数据包帧、`on_load` 和 `on_unload` 除外 | 每次调用 60 秒，与 tick 预算分开计算 |
 | `on_load` 和 `on_unload` | 5 秒 |
 
 插件在某个 tick 中的调用用完 tick 预算后，它在该 tick 中之后的调用会被跳过，不算故障。消息和只运行一次的任务不会丢失：它们会[等到下一个 tick](tasks-and-messages.md#messages)。
@@ -72,7 +73,7 @@ heap-mb = 512
 
 `calcite.properties` 中的 `plugin-heap-mb`（默认 256 MiB，1 到 1024）或单个插件的 `heap-mb` 限制它的内存。
 
-- **原生。** 每次调用都在插件自己的堆中运行，这个堆最多容纳到上限，并在调用返回时重置。把堆用满的调用会 panic，算作故障。插件在调用之间保留的内容存放在主机中，例如它的[数据和配置](data-and-config.md)，以及它在 `on_load` 中设置的注册句柄。
+- **原生。** 每次调用都在插件自己的堆中运行，这个堆最多容纳到上限，并在调用返回时重置。把堆用满的调用会 panic，算作故障。插件在调用之间保留的内容存放在主机中，例如它的[数据和配置](data-and-config.md)，以及它在 `on_load` 中设置的注册句柄。具有 `live` 能力的插件还有一个 [live 实例](live-instance.md)，其内存不会重置。
 - **WebAssembly。** 上限作用于每个实例的线性内存，这块内存在调用之间保留，并且不会缩小。插件的调用共用一个实例，地形插件还为世界生成阶段另有最多 16 个实例。模块无法让内存增长到超过上限：Calx 插件会 panic，算作故障。
 
 ## 故障 {#faults}
@@ -83,7 +84,7 @@ heap-mb = 512
 - 它用完燃料或超出预算；
 - 它的 `on_call` 返回负状态码，但服务的调用和其他插件事件的处理函数除外，它们的状态码会返回给调用方。
 
-除负状态码外，其余情况都会写入 `crash-reports/plugin-<时间>-<id>.txt`，格式与原版的崩溃报告相同。在 panic、trap 或因超出预算被停止的调用之后，WebAssembly 插件的实例会拒绝之后的每次调用，这些调用都算作故障，直到插件被重新加载，不过它的世界生成阶段会使用新的实例。原生插件的下一次调用照常运行。
+除负状态码外，其余情况都会写入 `crash-reports/plugin-<时间>-<id>.txt`，格式与原版的崩溃报告相同。在 panic、trap 或因超出预算被停止的调用之后，WebAssembly 插件的实例会拒绝之后的每次调用，这些调用都算作故障，直到插件被重新加载，不过它的世界生成阶段会使用新的实例。原生插件的下一次调用照常运行。被停止的 [live 实例](live-instance.md#faults)会失去内存并重新开始。
 
 当协议转换插件在处理某一帧时发生故障，日志行和报告还会说明它当时在处理什么：数据包、玩家以及数据包正文的大小，例如 `in play/minecraft:container_set_content to Steve, 214312 bytes`。来自旧版客户端的数据包以其在该客户端协议中的编号表示。
 

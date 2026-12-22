@@ -220,4 +220,6 @@ Kontoen endres ikke, og et lag forsvinner når spilleren kobler fra, eller når 
 
 `kit.player_head(ctx, player)` returnerer et spillerhode med skinnet andre ser, som NBT for en stabel.
 
+I en [live-instans](live-instance.md#players) virker disse kallene for alle spillere, og `live_player` og andre virker med en gang.
+
 Se referansen for [spillere](../../../../../docs/plugins/api/player.md).

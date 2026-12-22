@@ -47,7 +47,7 @@ Uma parte que a struct não lista nunca é executada. A menos que o plugin a nom
 
 ## Contextos e escopos {#contexts-and-scopes}
 
-Cada chamada roda em um contexto que o host criou para ela, e toda função recebe esse contexto como primeiro argumento. O SDK entrega o contexto ao handler como um de cinco tipos, e cada tipo só tem os métodos que seu escopo pode chamar, então uma chamada do escopo errado não compila.
+Cada chamada roda em um contexto que o host criou para ela, e toda função recebe esse contexto como primeiro argumento. O SDK entrega o contexto ao handler como um de seis tipos, e cada tipo só tem os métodos que seu escopo pode chamar, então uma chamada do escopo errado não compila.
 
 | Escopo | Contexto | Executa |
 | --- | --- | --- |
@@ -55,6 +55,7 @@ Cada chamada roda em um contexto que o host criou para ela, e toda função rece
 | global | `GlobalCtx` | O carregamento e o descarregamento, os timers `@every`, as mensagens para a instância global e os comandos do console. |
 | worldgen | `WorldgenCtx` | As chamadas de um provedor de worldgen: os estágios de chunk nas threads de trabalho de chunks, o ponto de nascimento e a busca de estruturas. |
 | net | `NetCtx` | O tratamento de rede de uma conexão: pings de status, logins, configuração, pacotes brutos e payloads personalizados. |
+| live | `LiveCtx` | As chamadas de uma [instância live](../../docs/plugins/live-instance.md), na thread do servidor, para plugins nativos com a capacidade `live`. O que as funções `live_*` dela alteram muda na hora, em qualquer lugar do servidor. |
 | storage | `StorageCtx` | As chamadas de um provedor de armazenamento de mundos, na própria thread de trabalho dele. Veja [Armazenamento de mundos](../../../../../docs/plugins/STORAGE.md) (em inglês). |
 
 Um contexto dura o mesmo que seu handler. Handles, como `Player` ou `Task`, podem ser guardados e enviados entre regiões. Um handle cujo jogador saiu ou cuja entidade não existe mais gera `stale_handle`.
@@ -86,22 +87,22 @@ capabilities = ["files", "net_http"]
 
 Por padrão, um plugin recebe todas as capacidades que solicita, a menos que o operador as liste em `deny` em `plugins/capabilities.toml`.
 
-Com `require-trusted-plugins=true` em `calcite.properties`, só 9 das 28 capacidades são concedidas mediante solicitação, como `files`. As outras 19, como `providers`, `console` ou `net_http`, também precisam ser concedidas pelo operador em `plugins/capabilities.toml`:
+Com `require-trusted-plugins=true` em `calcite.properties`, só 9 das 29 capacidades são concedidas mediante solicitação, como `files`. As outras 20, como `providers`, `console` ou `net_http`, também precisam ser concedidas pelo operador em `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
 grant = ["net_http"]
 ```
 
-Nesse modo, um ID em `trusted-plugins` as recebe sem uma concessão, exceto as seis que sempre precisam de uma. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais são concedidas mediante solicitação, e [Capacidades e orçamentos](../../docs/plugins/capabilities-and-budgets.md) tem as regras. Sem o modo estrito, o servidor registra no log da inicialização quais das 17 um plugin recebeu sem uma concessão.
+Nesse modo, um ID em `trusted-plugins` as recebe sem uma concessão, exceto as oito que sempre precisam de uma. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais são concedidas mediante solicitação, e [Capacidades e orçamentos](../../docs/plugins/capabilities-and-budgets.md) tem as regras. Sem o modo estrito, o servidor registra no log da inicialização quais das 20 um plugin recebeu sem uma concessão.
 
 ## Versões {#versions}
 
-A ABI está na versão 1.11. Um plugin compilado para `calcite_v1` carrega em qualquer Calcite com a versão maior 1 da ABI: o servidor verifica só a versão maior de `api_version`, então `"1.0"` serve para todo plugin. Versões menores apenas adicionam funções, eventos e provedores, e a referência dá a versão em que cada um entrou. Em um servidor mais antigo, uma função mais nova retorna `unsupported`, então um plugin verifica `has_feature` ou `abi_version` antes de depender de uma. Os IDs são resolvidos pelo nome no carregamento, nunca compilados no código, então os plugins continuam funcionando entre atualizações do Minecraft.
+A ABI está na versão 1.16. Um plugin compilado para `calcite_v1` carrega em qualquer Calcite com a versão maior 1 da ABI: o servidor verifica só a versão maior de `api_version`, então `"1.0"` serve para todo plugin. Versões menores apenas adicionam funções, eventos e provedores, e a referência dá a versão em que cada um entrou. Em um servidor mais antigo, uma função mais nova retorna `unsupported`, então um plugin verifica `has_feature` ou `abi_version` antes de depender de uma. Os IDs são resolvidos pelo nome no carregamento, nunca compilados no código, então os plugins continuam funcionando entre atualizações do Minecraft.
 
 ## Status {#status}
 
-As páginas descrevem a ABI 1.11. O host ainda não implementa todas as funções nem dispara todos os eventos. Uma função que ele não implementa retorna `unsupported`, e cada página diz em uma linha quais de suas chamadas, eventos e provedores ainda não funcionam.
+As páginas descrevem a ABI 1.16. O host ainda não implementa todas as funções nem dispara todos os eventos. Uma função que ele não implementa retorna `unsupported`, e cada página diz em uma linha quais de suas chamadas, eventos e provedores ainda não funcionam.
 
 ## Páginas {#pages}
 
@@ -121,10 +122,11 @@ As páginas descrevem a ABI 1.11. O host ainda não implementa todas as funçõe
 14. [Provedores](../../docs/plugins/providers.md)
 15. [Geração de mundo](../../docs/plugins/worldgen.md)
 16. [Pacotes brutos e clientes com mods](../../docs/plugins/raw-packets.md)
-17. [E/S assíncrona](../../docs/plugins/async-io.md)
-18. [Pacotes de recursos](../../docs/plugins/resource-packs.md)
-19. [Como empacotar um plugin nativo](../../docs/plugins/packaging.md)
-20. [Como compilar um plugin WASM](../../docs/plugins/wasm.md)
-21. [Recarregar ao vivo](../../docs/plugins/reloading.md)
-22. [Capacidades e orçamentos](../../docs/plugins/capabilities-and-budgets.md)
-23. [Testar um plugin](../../docs/plugins/testing.md)
+17. [Instâncias live](../../docs/plugins/live-instance.md)
+18. [E/S assíncrona](../../docs/plugins/async-io.md)
+19. [Pacotes de recursos](../../docs/plugins/resource-packs.md)
+20. [Como empacotar um plugin nativo](../../docs/plugins/packaging.md)
+21. [Como compilar um plugin WASM](../../docs/plugins/wasm.md)
+22. [Recarregar ao vivo](../../docs/plugins/reloading.md)
+23. [Capacidades e orçamentos](../../docs/plugins/capabilities-and-budgets.md)
+24. [Testar um plugin](../../docs/plugins/testing.md)

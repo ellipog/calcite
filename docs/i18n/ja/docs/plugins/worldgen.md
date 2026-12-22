@@ -58,6 +58,36 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 同じ入力から同じバイト列を生成してください。ネイティブのグローバル変数や WASM メモリに状態を保持しないでください。フックにはチャンク、ステージの乱数源、サーバーの時計はありません。アイドル後にはキャッシュが再構築されることがあります。正常にコピーを破棄するとき、`shutdown` はそのバイト列を受け取ります。リプレイは記録済みの地形を読み、フックを実行しません。
 
+## 地物タイプ {#feature-types}
+
+`"feature"` プロバイダーは、プラグイン独自の地物タイプ（バニラの `Feature`）です。クレームのターゲットはタイプの ID です。プラグインやワールドのデータパックの `worldgen/feature` ファイルでその `type` を指定でき、プラグインが必要とするほかの内容も入れられます。配置済み地物、バイオーム、`/place feature` は、ほかのタイプと同じように使います。
+
+```calx
+@override("feature", target: "slab:pillar", replace: true)
+pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let (x, y, z) = (i32_le(input, 4), i32_le(input, 8), i32_le(input, 12))
+    var rows = List<u8>()
+    for up in 0..1 + try ctx.worldgen_random_next(2) {
+        put_i32_le(mut rows, x)
+        put_i32_le(mut rows, y + up)
+        put_i32_le(mut rows, z)
+        put_u32_le(mut rows, STONE)
+    }
+    try ctx.worldgen_blocks_write(rows)
+    return [1]
+}
+```
+
+`providers` 権限と `replace: true` が必要です。`provider_claim` は、`*` やラップには `bad_argument`、バニラのタイプには `unsupported`、同じタイプへの 2 つ目のクレームには `conflict` で失敗します。2 つのプラグインがクレームしたタイプは、優先度が最も高いものに渡ります。
+
+入力は、操作 ID、原点の X、Y、Z、ワールドの最も低い Y とその高さ（どれも 4 バイトのリトルエンディアンの数値）、続いて JSON 形式の地物のファイルです。1 バイトで応答し、地物が何かを置いたときは 1 にします。置かなかったときは、`/place feature` が失敗を伝えます。
+
+使える呼び出しは `worldgen_random_next`、`worldgen_height`、`worldgen_blocks_read`、`worldgen_blocks_write` です。これらはこの呼び出しの中でだけ使えます。チャンクのステージでは `wrong_phase` で失敗し、チャンクのステージの呼び出しもここでは同じです。乱数はバニラがその地物に渡すものなので、後に置かれるものは、いくつ引いたかで変わります。同じ入力には同じだけ引いてください。複数のチャンクがそれぞれのスレッドで同時に地物を置くので、呼び出しの間で状態を保持しないでください。
+
+`trusted-plugins` にあるビルド済みのネイティブライブラリは、地形は生成できませんが、地物タイプは追加できます。機能 `feature_types` はありますが、`worldgen` はありません。サーバーは複数のスレッドから同時に呼び出すので、コードはそれに対応している必要があります。プラグインが無効になると、同じタイプを持つ次のプラグインが地物を置き、それもなければ何も置かれません。
+
+記録のリプレイでは、プラグインがもう一度呼び出されます。
+
 ## 呼び出し {#calls}
 
 これらを持つのは `WorldgenCtx` だけです。ほかのスコープから ABI 経由で呼び出すと `wrong_scope` で失敗します。チャンクステージではないワールド生成の呼び出し（`spawn_position` 操作など）では、チャンクステージ用の呼び出しは `wrong_phase` で失敗します。
@@ -78,6 +108,15 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 セクション、高さマップ、エンティティは、呼び出しが成功した場合だけ反映されます。
 
+地物タイプが地物を置くとき：
+
+| 呼び出し | 戻り値 | 規則とエラー |
+| --- | --- | --- |
+| `worldgen_random_next(bits)` | 地物の乱数の次の `bits` ビット、`BitRandomSource.next`。 | ビット数が 1 から 32 でなければ `bad_argument`。 |
+| `worldgen_height(heightmap, x, z)` | その列で高さマップが数える最も高いブロックの 1 つ上、`getHeight`。 | 存在しない高さマップには `bad_argument`。装飾中のチャンクを囲む 3×3 チャンクの外では `out_of_region`。 |
+| `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | 箱の中のステート。それぞれリトルエンディアンの `u32` で、Y、Z、X の順に並びます。地物が書き込めない場所は最大の `u32` です。 | 1 辺が 33 ブロックを超えると `bad_argument`。 |
+| `worldgen_blocks_write(blocks)` | なし。鉱石と同じようにステートを置きます。高さマップや隣のブロックは変わらず、ブロックエンティティも作られません。 | 1 ブロックにつき 1 行：X、Y、Z、ステート。地物が書き込めない場所では `out_of_region`。 |
+
 `world_name` もワールド生成の呼び出し内で使え、`StageInfo` のワールドについて返します。
 
-リファレンス（英語）：[ワールド生成](../../../../../docs/plugins/api/worldgen.md)、[`"worldgen"` プロバイダー](../../../../../docs/plugins/api/providers.md)。
+リファレンス（英語）：[ワールド生成](../../../../../docs/plugins/api/worldgen.md)、[`"worldgen"` と `"feature"` のプロバイダー](../../../../../docs/plugins/api/providers.md)。

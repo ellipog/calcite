@@ -11,6 +11,8 @@ Begynn med [Din første native Calx-plugin](first-plugin.md). Bruk den midlertid
 
 Kall `PluginHost.start` med innstillingene til testpluginen. Hent varslene rett etter oppstart og etter hvert kall du tester. La testen feile ved `Notice.Refused` eller `Notice.Faulted`. Sjekk at `Notice.Loaded` oppgir forventet plugin og versjon, og at `Notice.Log` har forventet plugin-ID og melding. For `hello` skal du få `0.1.0` og `Hello from Calx!`. Sammenlign disse feltene i stedet for den formaterte konsollinjen eller et tidsstempel. Slå av hosten til slutt.
 
+En [live-instans](live-instance.md#testing) trenger en server med verdener, så test den med kommandoer på en testserver.
+
 ## Opptak og avspilling {#record-and-replay}
 
 Start hosten med `PluginHost.before_packs_with_inputs` og en `Link` som tar opp. Send de samme inndataene til en ny host med en `Link` for avspilling laget fra opptaket. Kontroller resultatene og varslene på nytt, og sjekk at avspillingen har brukt opp de registrerte avgjørelsene. Avhenger oppførselen av et tidsavbrudd, sender du inn en klokke i stedet for å vente på at maskinen skal bli treg.

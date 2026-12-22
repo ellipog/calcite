@@ -76,12 +76,12 @@ Registrene har navn fra `REGISTRY_*`-konstantene. Et handle fra `id_resolve` er 
 | --- | --- | --- |
 | `id_resolve` | Et handle for en ID med navnerom, for eksempel `minecraft:stone`, i et register. | `not_found` |
 | `id_name` | ID-en med navnerom som handlet viser til. | `bad_handle` |
-| `id_in_tag` | Om en oppføring er med i en tagg slik gjeldende datapacks definerer den. | |
+| `id_in_tag` | Om en oppføring er med i en tagg slik gjeldende datapacks definerer den. | `unsupported`, unntatt for en blokk i et kall til [leverandøren `"feature"`](worldgen.md#feature-types). |
 | `block_state_resolve` | Kjøretids-ID-en til en blokktilstand skrevet som i kommandoer, for eksempel `minecraft:oak_stairs[facing=east]`. Utelatte egenskaper får standardverdien. | `not_found` for en blokk som ikke finnes. `bad_argument` for uleselig tekst. `wrong_phase` ved innlasting av en egendefinert blokk som ennå ikke har fått tilstander. |
 | `block_state_name` | En blokktilstand med alle egenskapene skrevet ut, for eksempel `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` for en ID etter siste tilstand. |
 | `text_parse` | En tekstkomponent i NBT-format fra formatering som `<green>Hi <bold>{name}`. `kit.Text.parse` pakker inn kallet. | `unsupported` på arbeidstråder for verdensgenerering. |
 | `text_plain` | Ren tekst fra en komponent, med oversettelser på engelsk slik serveren logger dem. En nøkkel vanilla ikke har, gir reserveteksten fra komponenten eller selve nøkkelen. Mens plugins lastes inn ved oppstart, er tekstene til vanilla ikke lest ennå, så da gir en oversettelse alltid reserveteksten eller nøkkelen. | `bad_argument` hvis bytene ikke utgjør en tekstkomponent. `unsupported` på arbeidstråder for verdensgenerering. |
 
-Mangler fortsatt i hosten: `server_protocol`, `server_game_version` eller `id_in_tag`. De returnerer `unsupported`.
+Mangler fortsatt i hosten: `server_protocol` og `server_game_version`. De returnerer `unsupported`.
 
 Du finner signaturer, virkeområder og dataoppsett i referansen for [kjernen](../../../../../docs/plugins/api/core.md), [serveren, tid og tilfeldige tall](../../../../../docs/plugins/api/server.md), [ID-er med navnerom](../../../../../docs/plugins/api/id.md) og [tekst](../../../../../docs/plugins/api/text.md).

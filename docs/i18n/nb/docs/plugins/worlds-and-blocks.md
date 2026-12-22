@@ -5,7 +5,7 @@ description: Finn og opprett verdener, endre grensene og reglene deres, les og e
 
 # Verdener og blokker
 
-En plugin viser til en verden med et `World`-handle, ett per innlastet dimensjon. Blokkkall tar en verden og en `BlockPos` i regionen som gjør kallet. Blokker angis med ID-en blokktilstanden har under kjøring, som i [Verdensgenerering](worldgen.md).
+En plugin viser til en verden med et `World`-handle, ett per innlastet dimensjon. Blokkkall tar en verden og en `BlockPos` i regionen som gjør kallet. Blokker angis med ID-en blokktilstanden har under kjøring, som i [Verdensgenerering](worldgen.md). For maskiner der endringene avhenger av hverandre innenfor en tick, kan en native plugin ha en [live-instans](live-instance.md), som endrer blokker i alle verdener med en gang.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

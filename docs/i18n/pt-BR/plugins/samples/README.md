@@ -43,6 +43,12 @@ Compile [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/
 
 Use um servidor de testes: clientes que não anunciam `modded_showcase:version` em `minecraft:register` antes de responder a Select Known Packs não podem entrar. O servidor sincroniza o tipo de dano `modded_showcase:resonance` e envia um desafio de versão de um byte (`1`) por `modded_showcase:version`. O cliente verifica a entrada no registro e responde pelo mesmo canal com um byte que indica a versão que suporta. Só a versão `1` conclui a configuração. O teste TCP simula esse cliente; não há um mod de cliente para Fabric ou NeoForge incluído.
 
+## Demonstração de instância live {#live-showcase}
+
+[`live_showcase.calx`](../../../../../plugins/samples/live_showcase/live_showcase.calx) adiciona um medidor com uma [instância live](../../docs/plugins/live-instance.md) por trás. Usar um aumenta em um o valor dele e de todos os medidores ligados a ele, até 15, e depois volta a 0. Eles se iluminam, diminuem um a cada segundo, e um comparador os lê. O que mostram é salvo nas entidades de bloco deles. Obtenha um com `/give @s live_showcase:gauge`.
+
+Compile em `live_showcase/` com `calx build --plugin --release live_showcase.calx`. É só nativo. Instale a biblioteca ao lado de [`live_showcase.toml`](../../../../../plugins/samples/live_showcase/live_showcase.toml) e copie `data/` para `plugins/live_showcase/data/`, por causa da tabela de saque. Com `require-trusted-plugins=true`, ele precisa de concessões para `live` e `registries`.
+
 ## Demonstrações de geração de mundo e IA e combate de criaturas {#world-generation-and-mob-aicombat-showcases}
 
 - [Geração de mundo](../../../../../plugins/samples/worldgen_showcase/README.md): Substitui o terreno do mundo normal por cristas de granito com veios de diorito definidos pela semente.

@@ -5,7 +5,7 @@ description: 读取实体的位置、运动和状态，以及生成、移动、�
 
 # 实体
 
-插件用 `Entity` 句柄指代实体，并以 `EntitySnapshot` 的形式读取实体。实体调用在区域中运行，作用于该区域中的实体。
+插件用 `Entity` 句柄指代实体，并以 `EntitySnapshot` 的形式读取实体。实体调用在区域中运行，作用于该区域中的实体。[live 实例](live-instance.md#entities)有自己的调用，可用于服务器上的任何实体。
 
 ```calx
 import calcite.{AbiError, RegionCtx}

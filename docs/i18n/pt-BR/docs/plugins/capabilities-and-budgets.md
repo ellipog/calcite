@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Por padrão (`require-trusted-plugins=false`), qualquer capacidade conhecida listada em `plugin.toml` é concedida, a menos que esteja em `deny` em `plugins/capabilities.toml`. Quando um plugin recebe automaticamente capacidades elevadas (fora das 9 básicas e sem concessão explícita), o Calcite registra essas capacidades na inicialização.
 
-Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 28 capacidades são concedidas só por pedir e as outras 19 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
+Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 29 capacidades são concedidas só por pedir e as outras 20 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
 
 ```toml
 [plugins.notes]
@@ -42,6 +42,7 @@ Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console
 | A chamada de um hook de rede bruto para um pacote que o servidor envia | O orçamento de tick, dividido entre as chamadas do plugin para pacotes que o servidor envia no tick, separado das outras chamadas dele ([pacotes brutos](raw-packets.md#budget)) |
 | A chamada de outro plugin a um dos [serviços](services.md#time) dele | O orçamento de tick para cada chamada, à parte das chamadas próprias dele no tick, e nunca mais do que resta a quem chama menos 1 ms |
 | Uma [camada](providers.md#wraps) de `"mob_ai"` para a qual a camada anterior passa uma chamada | O que resta do orçamento de tick do plugin, como nas outras chamadas dele no tick, e nunca mais do que resta a quem chama menos 1 ms. O tempo dela não é cobrado de quem chama. |
+| Toda chamada de um plugin com uma [instância live](live-instance.md#limits), exceto as de geração de mundo, os quadros de pacotes brutos, `on_load` e `on_unload` | 60 s para cada chamada, à parte do orçamento de tick |
 | `on_load` e `on_unload` | 5 s |
 
 Quando as chamadas de um plugin em um tick já gastaram o orçamento de tick dele, as chamadas seguintes nesse tick são puladas, sem falha. Mensagens e tarefas que rodam uma vez não se perdem: elas [esperam o tick seguinte](tasks-and-messages.md#messages).
@@ -72,7 +73,7 @@ Um orçamento conta o tempo de CPU que a thread do plugin gasta na chamada, incl
 
 `plugin-heap-mb` em `calcite.properties` (256 MiB por padrão, de 1 a 1024) ou o `heap-mb` próprio de um plugin limita a memória dele.
 
-- **Nativo.** Cada chamada roda em um heap próprio do plugin que comporta até o limite e é esvaziado quando a chamada retorna. Uma chamada que o enche entra em pânico, o que é uma falha. O que um plugin guarda entre chamadas fica no host, como os [dados e a configuração](data-and-config.md) dele, e nos handles de registro que ele define em `on_load`.
+- **Nativo.** Cada chamada roda em um heap próprio do plugin que comporta até o limite e é esvaziado quando a chamada retorna. Uma chamada que o enche entra em pânico, o que é uma falha. O que um plugin guarda entre chamadas fica no host, como os [dados e a configuração](data-and-config.md) dele, e nos handles de registro que ele define em `on_load`. Um plugin com a capacidade `live` também tem uma [instância live](live-instance.md), cuja memória não é esvaziada.
 - **WebAssembly.** O limite vale para a memória linear de cada instância, que dura entre chamadas e nunca diminui. As chamadas do plugin compartilham uma instância, e um plugin de terreno tem até 16 a mais para as etapas de geração do mundo. O módulo não consegue aumentar a memória além do limite: um plugin em Calx entra em pânico, o que é uma falha.
 
 ## Falhas {#faults}
@@ -83,7 +84,7 @@ Uma chamada falha quando:
 - fica sem combustível ou estoura o orçamento,
 - o `on_call` dela retorna um status negativo, exceto o de um serviço ou o de um handler de um evento de outro plugin, cujo status volta para quem chamou.
 
-Todas, menos um status negativo, gravam `crash-reports/plugin-<hora>-<id>.txt`, no formato dos crash reports do vanilla. Depois de um pânico, um trap ou uma chamada interrompida por estourar o orçamento, a instância de um plugin WebAssembly recusa todas as chamadas seguintes, que falham, até o plugin ser recarregado, embora as etapas de geração do mundo dele recebam uma instância nova. A próxima chamada de um plugin nativo roda normalmente.
+Todas, menos um status negativo, gravam `crash-reports/plugin-<hora>-<id>.txt`, no formato dos crash reports do vanilla. Depois de um pânico, um trap ou uma chamada interrompida por estourar o orçamento, a instância de um plugin WebAssembly recusa todas as chamadas seguintes, que falham, até o plugin ser recarregado, embora as etapas de geração do mundo dele recebam uma instância nova. A próxima chamada de um plugin nativo roda normalmente. Uma [instância live](live-instance.md#faults) que é interrompida perde a memória e recomeça.
 
 Quando um tradutor de protocolo falha em um quadro, a linha no log e o relatório também dizem no que ele trabalhava: o pacote, o jogador e o tamanho do corpo do pacote, por exemplo `in play/minecraft:container_set_content to Steve, 214312 bytes`. Um pacote de um cliente mais antigo é indicado pelo número que tem no protocolo desse cliente.
 

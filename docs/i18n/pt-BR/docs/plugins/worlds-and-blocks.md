@@ -5,7 +5,7 @@ description: Como encontrar e criar mundos, mudar as bordas e as regras deles, l
 
 # Mundos e blocos
 
-Um plugin identifica um mundo por um handle `World`, um para cada dimensão carregada. As chamadas de bloco recebem um mundo e um `BlockPos` na região que faz a chamada, e os blocos são IDs de runtime de estados de bloco, como em [Geração de mundo](worldgen.md).
+Um plugin identifica um mundo por um handle `World`, um para cada dimensão carregada. As chamadas de bloco recebem um mundo e um `BlockPos` na região que faz a chamada, e os blocos são IDs de runtime de estados de bloco, como em [Geração de mundo](worldgen.md). Para máquinas cujas mudanças dependem umas das outras dentro de um tick, um plugin nativo pode ter uma [instância live](live-instance.md), que altera blocos em qualquer mundo na hora.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

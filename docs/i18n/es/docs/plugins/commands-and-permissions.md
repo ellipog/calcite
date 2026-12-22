@@ -111,7 +111,7 @@ Una especificación da a los comandos más de lo que permite `@command`, como un
 | `args` | Una lista con sus argumentos, hasta 16. |
 | `optional_from` | El índice del primer argumento que se puede omitir, o el número de argumentos si no hay ninguno. |
 | `permission` | El nodo que necesita, o una cadena vacía. |
-| `scope` | `"region"` solo para jugadores, en su región, o `"global"` para la instancia global, también desde la consola y RCON. |
+| `scope` | `"region"` solo para jugadores, en su región, `"global"` para la instancia global, también desde la consola y RCON, o `"live"` para lo mismo en la [instancia live](live-instance.md#the-calls-it-gets) del plugin. |
 
 Cada argumento tiene un `name`, un `parser`, `props` opcionales y, con `suggest: "ask_server"`, completados del plugin. Los parsers son los de vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` y `word`.
 

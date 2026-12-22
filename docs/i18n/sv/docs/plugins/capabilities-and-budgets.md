@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Som standard (`require-trusted-plugins=false`) beviljas varje känd behörighet som listas i `plugin.toml` om den inte står under `deny` i `plugins/capabilities.toml`. När en plugin automatiskt får utökade behörigheter (utöver de 9 grundläggande och inte redan beviljade av operatören) loggar Calcite dem vid start.
 
-Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 28 behörigheterna på begäran, och de övriga 19 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
+Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 29 behörigheterna på begäran, och de övriga 20 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
 
 ```toml
 [plugins.notes]
@@ -42,6 +42,7 @@ En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnge
 | En rå nätverkskroks anrop för ett paket som servern skickar | Tickbudgeten, delad av pluginens anrop för paket som servern skickar i ticken, skild från dess andra anrop ([råa paket](raw-packets.md#budget)) |
 | En annan plugins anrop av en av dess [tjänster](services.md#time) | Tickbudgeten för varje anrop, skild från dess egna anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms |
 | Ett `"mob_ai"`-[lager](providers.md#wraps) som lagret före det skickar ett anrop vidare till | Det som återstår av pluginens tickbudget, som för dess andra anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms. Dess tid debiteras inte anroparen. |
+| Varje anrop av en plugin med en [liveinstans](live-instance.md#limits), utom för världsgenerering, råa paketramar, `on_load` och `on_unload` | 60 s för varje anrop, vid sidan av tickbudgeten |
 | `on_load` och `on_unload` | 5 s |
 
 När en plugins anrop i en tick har förbrukat dess tickbudget hoppas dess senare anrop i den ticken över, utan krasch. Meddelanden och uppgifter som körs en gång går inte förlorade: de [väntar till nästa tick](tasks-and-messages.md#messages).
@@ -72,7 +73,7 @@ En budget räknar processortiden som pluginens tråd lägger på anropet, värdf
 
 `plugin-heap-mb` i `calcite.properties` (256 MiB som standard, 1 till 1024) eller en plugins egen `heap-mb` begränsar dess minne.
 
-- **Native.** Varje anrop körs i en egen heap för pluginen som rymmer upp till taket och nollställs när anropet returnerar. Ett anrop som fyller den får panik, vilket är en krasch. Det som en plugin behåller mellan anrop finns i värden, som dess [data och konfiguration](data-and-config.md), och i registreringshandtagen som den sätter i `on_load`.
+- **Native.** Varje anrop körs i en egen heap för pluginen som rymmer upp till taket och nollställs när anropet returnerar. Ett anrop som fyller den får panik, vilket är en krasch. Det som en plugin behåller mellan anrop finns i värden, som dess [data och konfiguration](data-and-config.md), och i registreringshandtagen som den sätter i `on_load`. En plugin med behörigheten `live` har också en [liveinstans](live-instance.md), vars minne inte nollställs.
 - **WebAssembly.** Taket gäller varje instans linjära minne, som finns kvar mellan anrop och aldrig krymper. Pluginens anrop delar en instans, och en terrängplugin har upp till 16 till för sina världsgenereringssteg. Modulen kan inte växa sitt minne förbi taket: en Calx-plugin får panik, vilket är en krasch.
 
 ## Krascher {#faults}
@@ -83,7 +84,7 @@ Ett anrop kraschar när:
 - det får slut på bränsle eller överskrider sin budget,
 - dess `on_call` returnerar en negativ status, utom en tjänsts eller en hanterares för en annan plugins händelse, vars status går tillbaka till dess anropare.
 
-Alla utom en negativ status skriver `crash-reports/plugin-<time>-<id>.txt`, uppställd som vanillas kraschrapporter. Efter en panik, en trap eller ett anrop som stoppats över sin budget nekar en WebAssembly-plugins instans varje senare anrop, som kraschar, tills pluginen laddas om, men dess världsgenereringssteg får en ny instans. En native plugins nästa anrop körs som vanligt.
+Alla utom en negativ status skriver `crash-reports/plugin-<time>-<id>.txt`, uppställd som vanillas kraschrapporter. Efter en panik, en trap eller ett anrop som stoppats över sin budget nekar en WebAssembly-plugins instans varje senare anrop, som kraschar, tills pluginen laddas om, men dess världsgenereringssteg får en ny instans. En native plugins nästa anrop körs som vanligt. En [liveinstans](live-instance.md#faults) som stoppas förlorar sitt minne och börjar om.
 
 När en protokollöversättare kraschar på en ram säger raden i loggen och rapporten också vad den höll på med: paketet, spelaren och storleken på paketets innehåll, till exempel `in play/minecraft:container_set_content to Steve, 214312 bytes`. Ett paket från en äldre klient anges med numret det har i den klientens protokoll.
 

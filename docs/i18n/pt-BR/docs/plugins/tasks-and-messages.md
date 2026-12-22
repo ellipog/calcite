@@ -82,4 +82,6 @@ O plugin que recebe pega o payload no canal em sua instância global, como pega 
 
 Quando um plugin é descarregado, as tarefas dele e as mensagens para ele e dele são descartadas.
 
+Em um plugin com uma [instância live](live-instance.md#later), tarefas e mensagens veem a memória dela, mas não podem usar as funções `live_*`.
+
 Referência (em inglês): [task](../../../../../docs/plugins/api/task.md), [message](../../../../../docs/plugins/api/message.md).

@@ -56,7 +56,7 @@ permissions = "ranks"
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者、没有 `worldgen` 功能时的 `"worldgen"`，对 `*` 或没有 goal 选择器或 Brain 的类型的 `"mob_ai"` 声明，对 `*` 或不是生物的类型的 `"pathfinding"` 或 `"physics"` 声明，目标不是 `*`、`minecraft:player` 或生物类型的 `"combat"` 声明，对 `*` 的 `"block_rules"` 声明，或目标不在其所在小节列出范围内的 `"spawning"`、`"fluid_rules"` 或 `"trades"` 声明，返回 `unsupported`。没有 `auth` 能力时的 `"auth"`，或者管理员没有为其设置 `local:identity` 的插件声明 `local:identity`，返回 `denied`。`"permissions"`、`"auth"` 或 `"worldgen"` 的包装，目标不是全部的 `"permissions"`，目标既不是全部也不是 `local:identity` 的 `"auth"`，目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"` 或 `"combat"`，或目标不是命名空间 ID 的 `"mob_ai"`、`"pathfinding"`、`"physics"` 或 `"block_rules"`，返回 `bad_argument`。对同一目标的第二个声明，或已有插件声明 `"auth"` 时再次声明它，返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
+| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者、没有 `worldgen` 功能时的 `"worldgen"`，没有 `feature_types` 功能时的 `"feature"`，对原版类型的 `"feature"` 声明，对 `*` 或没有 goal 选择器或 Brain 的类型的 `"mob_ai"` 声明，对 `*` 或不是生物的类型的 `"pathfinding"` 或 `"physics"` 声明，目标不是 `*`、`minecraft:player` 或生物类型的 `"combat"` 声明，对 `*` 的 `"block_rules"` 声明，或目标不在其所在小节列出范围内的 `"spawning"`、`"fluid_rules"` 或 `"trades"` 声明，返回 `unsupported`。没有 `auth` 能力时的 `"auth"`，或者管理员没有为其设置 `local:identity` 的插件声明 `local:identity`，返回 `denied`。`"permissions"`、`"auth"`、`"worldgen"` 或 `"feature"` 的包装，目标不是命名空间 ID 的 `"feature"`，目标不是全部的 `"permissions"`，目标既不是全部也不是 `local:identity` 的 `"auth"`，目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"` 或 `"combat"`，或目标不是命名空间 ID 的 `"mob_ai"`、`"pathfinding"`、`"physics"` 或 `"block_rules"`，返回 `bad_argument`。对同一目标的第二个声明，或已有插件声明 `"auth"` 时再次声明它，返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `worldgen_claim(target, mode, priority, stages)` | 声明。包装或替换掩码 `stages` 中的世界生成阶段。`@override` 上的 `stages:` 会替你完成。 | 见[世界生成](worldgen.md#when-it-runs)。 |
 | `provider_call_next(provider, input)` | 下一层以 `input` 运行当前操作的输出。`provider` 是本次调用所针对的声明。见[包装](#wraps)。 | 在该声明自己的调用之外调用，在 `"mob_ai"` 的 `goal` 调用中调用，或在同一个操作中第二次调用，返回 `wrong_phase`。在 `"mob_ai"` 和 `"block_rules"` 操作中，`provider_call_next` 和 `provider_call_vanilla` 各可运行一次。在其他提供者的操作中，两者只能运行其中一个，且只能运行一次。在调用中指定的不是它自己的声明，或下一层的插件已被禁用，返回 `stale_handle`。`"permissions"`、`"auth"` 或存储声明返回 `unsupported`。输入不是该操作的完整输入时返回 `bad_layout`。`"pathfinding"`、`"spawning"`、`"trades"` 和 `"worldgen"` 只接受该操作自己的输入，且不得修改。超过深度上限返回 `denied`。按[包装](#wraps)所述返回 `budget_exceeded` 或 `service_failed`，以及下一层自己的错误。 |
 | `provider_call_vanilla(provider, input)` | 原版对当前操作的输出，跳过链中其余的层。 | 与 `provider_call_next` 相同，但没有来自下一层的错误。 |
@@ -433,10 +433,11 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"auth"` | `providers`, `auth` | 0 `login` | [离线模式直连登录和受信任的本地身份](#authentication)。 |
 | `"permissions"` | `providers` | 0 `check` | 权限检查。 |
 | `"view"` | `providers` | 0 `chunk`、1 `entity` | 发送给每名玩家的内容，用于按玩家区分的方块和伪装。 |
+| `"feature"` | `feature_types` | 0 `place` | 插件的一种特征类型，供数据包的特征使用。参见[特征类型](worldgen.md#feature-types)。 |
 
 [提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
 
-当前已路由：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。这些提供者的每个操作都会被调用。不带 `stages:` 的 `"worldgen"` 声明只覆盖 `terrain` 阶段。
+当前已路由：`"auth"`、`"block_rules"`、`"combat"`、`"feature"`、`"fluid_rules"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。这些提供者的每个操作都会被调用。不带 `stages:` 的 `"worldgen"` 声明只覆盖 `terrain` 阶段。
 
 为 `natural` 声明 `minecraft:monster` 等生物类别，或为 `special` 声明 `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege` 或 `minecraft:wandering_trader`。两种操作均可返回二进制 NBT 列表（空列表阻止生成），或返回字节 `0` 交给原版。用 `provider_claim_ops` 启用 `caps`，即可覆盖类别的全局、区域或本地上限。声明 `minecraft:spawner` 或 `minecraft:trial_spawner` 后，可在周期或尝试到期时委托、跳过或替换 SpawnData。矿车及区块生成时的刷怪不在此范围内。
 

@@ -34,8 +34,8 @@ pub struct LampItem {
 | 属性 | 注册的内容 |
 | --- | --- |
 | `@block(id, template:)` | 一个行为与 `template`（默认 `minecraft:stone`）相同的方块。每个字段是它的一个属性：`bool` 的取值是 `false` 和 `true`，整数的取值来自 `@range(min, max)`，且须在其类型范围内，从 `i32` 范围内开始时不得超过 2,147,483,647，`String` 的取值来自 `@values("a", "b")`，只用小写字母、数字和 `_`。每个字段的默认值都是字面量，这些默认值构成它的默认状态。一个方块最多有 65,536 个状态。 |
-| `@item(id, base:)` | 一个物品，其定义的键就是各字段及其默认值：`max_stack`（`i32`）、`components`（复合标签的 SNBT 文本，`String`，例如 `#"{'minecraft:rarity': 'rare'}"#`）、`block` 和 `base`（`String`）以及 `creative`（`bool`）。`base` 也可以作为参数而不是字段给出。其他名称或类型的字段，或服务器不接受的值（例如不在 1 到 99 之间的 `max_stack`，或不是 ID 的 `block` 或 `base`），会使构建失败。 |
-| `@entity(id)` | 一个实体类型，方式相同，键为 `template` 和 `display`（`String`），`width`、`height` 和 `eye_height`（`f32`），`category`（`String`），`tracking_range` 和 `update_interval`（`i32`），`fire_immune` 和 `summonable`（`bool`），`data`（数据槽复合标签列表的 SNBT 文本，`String`）以及 `callbacks`（`List<String>`）。`data` 数据槽的 `codec`，以及其 `default` 是否符合它，由服务器在加载插件时检查。 |
+| `@item(id, base:)` | 一个物品，其定义的键就是各字段及其默认值：`max_stack`（`i32`）、`components`（复合标签的 SNBT 文本，`String`，例如 `#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base` 和 `crafting_remainder`（`String`）、`creative`、`swings` 和 `breaks_blocks`（`bool`）、`use_duration`（`i32`）以及 `callbacks`（字面量组成的 `List<String>`）。`base` 也可以作为参数而不是字段给出。其他名称或类型的字段，或服务器不接受的值（例如不在 1 到 99 之间的 `max_stack`，或不是 ID 的 `block` 或 `base`），会使构建失败。 |
+| `@entity(id)` | 一个实体类型，方式相同，键为 `template` 和 `display`（`String`），`width`、`height` 和 `eye_height`（`f32`），`category`（`String`），`tracking_range` 和 `update_interval`（`i32`），`fire_immune`、`summonable`、`sync_velocity`、`no_gravity`、`no_physics`、`saved`、`solo_rider` 和 `attached`（`bool`），`pick_item`（`String`），`held`（含 3 个数字的列表的 SNBT 文本，`String`），`data`（数据槽复合标签列表的 SNBT 文本，`String`）以及 `callbacks`（`List<String>`）。`data` 数据槽的 `codec`，以及其 `default` 是否符合它，由服务器在加载插件时检查。 |
 
 字段无法给出的键，例如方块的 `resistance` 或它在某些状态下的红石信号，要在单独的部件中通过 `registry_register` 和 `block_states_register` 注册。下面是同一盏灯，抗爆性与石头相同，点亮时发出强度 15 的红石信号：
 
@@ -91,20 +91,39 @@ grant = ["registries"]
 
 | 注册表 | 定义键 |
 | --- | --- |
-| `REGISTRY_BLOCK` | `template`，提供其行为的原版方块（默认 `minecraft:stone`）；`shown`，原版客户端在其位置看到的原版状态，例如 `minecraft:oak_slab[type=top]`；`hardness`、`resistance`、`sound`；`light` 和 `opacity`，0 到 15；`collision` 和 `outline`，以方块的十六分之一为单位的盒子列表 `[x0, y0, z0, x1, y1, z1]`；`weak`、`strong` 和 `conductor`，其红石信号；`replaceable`、`random_ticks`；`block_entity`；`item`；以及其状态。 |
-| `REGISTRY_ITEM` | `max_stack`，1 到 99（默认 64）；`components`，每个物品堆叠默认带有的数据组件；`block`，它放置的方块；`base`，原版客户端看到的代替它的原版物品；`creative`，创造模式玩家能否制造它（默认 true）。 |
-| `REGISTRY_DATA_COMPONENT_TYPE` | `codec`、`persistent`、`synced`。 |
+| `REGISTRY_BLOCK` | `template`，提供其行为的原版方块（默认 `minecraft:stone`）；`shown`，原版客户端在其位置看到的原版状态，例如 `minecraft:oak_slab[type=top]`；`hardness`、`resistance`、`sound`；`light` 和 `opacity`，0 到 15；`collision` 和 `outline`，以方块的十六分之一为单位的盒子列表 `[x0, y0, z0, x1, y1, z1]`；`support`，同样是盒子，立在它上面或挂在它下面的东西所依据的形状（默认是它的碰撞形状）；`ignite` 和 `burn`，0 到 255，旁边的火引燃它和烧掉它的可能性（默认同模板）；`weak`、`strong` 和 `conductor`，其红石信号；`analog`，比较器是否读取它（默认同模板）；`loot_table`，它掉落什么（默认是它自己的 ID 的战利品表 `<namespace>:blocks/<path>`，前提是插件或某个世界的数据包中有它，否则是模板的；`minecraft:empty` 表示什么也不掉），以及 `tool`，是否只有用合适的工具才掉落；`push`，活塞对它的作用：`push_pull`、`push`、`popped`、`immoveable` 或 `ignore_entity`；`bounce`，它把下落弹回多少，0 到 1；`replaceable`、`random_ticks`；`solid`，它是否阻挡移动，使雨停在它上面，生物也把它算作一列的顶部（默认取决于它是否有 `collision`）；`suffocates`，头在其中的人是否会窒息，`burns`，熔岩是否会引燃它，以及 `map_color`，它在地图上的颜色编号（各自默认同模板）；`skylight`，天空光是否完整穿过它，`occludes`、`shape_occludes` 和 `occlusion`（它遮住的面，按方向顺序的位），决定它如何遮挡光和相邻方块（默认同模板）；`fluid`，其中的流体，以及 `fluid_level`，0 为源，1 到 7 依次减少，8 为下落的；`air`；`fall_damage`，落在它上面时还剩多少摔落伤害，0 到 1；`landing_particles`，落在它上面的东西是否扬起它的尘土（默认 true）；`friction`，它有多滑；`passes_power`，在它是 `conductor` 时，是否传递周围的信号（默认 true）；`wire`，红石线从哪些侧面与它相连，值为 1 左移从红石线到它的方向（0 下、1 上、2 北、3 南、4 西、5 东），64 表示高一格或低一格的红石线；`pathfindable`，生物的寻路能否穿过它；`picked`，选取它时得到的物品；`absorbs`，击中它就消失且不产生其他效果的投掷物类型，例如 `minecraft:egg`；`no_flow`，它上方的流体不沿其流动的轴，`x` 或 `z`，或用三个 -1 到 1 的步数指向另一个方块，采用那个方块的 `no_flow`；`plain_rail`，它是否是只做所有铁轨都做的事的铁轨，不管它的模板还做什么；`door`，对生物、风弹和梯子来说它是 `wooden` 门、`iron` 门还是 `trapdoor`，它们依据它的 `open`、`half`、`facing` 和 `powered` 判断，并通过它的 `open` 回调让插件打开它；`collision_for`，一个复合标签，给出它对 `player`、`item` 和 `minecart` 不同的碰撞形状；`scaffold`，它的碰撞是否像脚手架那样只对在它上方且不在下降的东西有效，潜行时可以爬下去；`counts_as`，它的方块实体保存数据中的一个键，其中的方块状态（`{id, properties}`）在以下方面代替它：有多滑、多硬、声音和爆炸抗性如何，用什么挖掘，如何缓冲摔落，Boss 能破坏什么，以及它是否增强附魔台；`turned`、`left_right` 和 `front_back`，结构旋转或镜像它时[它的状态会变成什么](#blocks-that-turn)；`own_shape`，插件是否用 `live_block_boxes` 给个别方块设置自己的盒子（默认 false），在 `collision` 为空时这些盒子只是轮廓；`weathers`，它像铜一样随机锈蚀成的方块，`age`，锈蚀程度，0 到 3，以及 `waxed`，用蜜脾涂蜡后变成的方块；`block_entity`，以及 `has_block_entity`，没有方块实体的状态为 false；`container`，漏斗、投掷器和合成器能否向它放入和取出物品堆，由其插件的 live 实例对 `container_read` 的应答决定；`item`，它对应的物品，玩家选取它时得到此物品，它的台阶也用此物品叠成双层（默认是第一个以它为 `block` 的自定义物品；没有则没有物品）；以及其状态。 |
+| `REGISTRY_ITEM` | `max_stack`，1 到 99（默认 64）；`components`，每个物品堆叠默认带有的数据组件；`block`，插件自己没有接管使用时它放置的方块，按该方块的 `template` 的规则：台阶叠成双层，楼梯会转向，墙会连接，门会有上半部分；`base`，原版客户端看到的代替它的原版物品；`creative`，创造模式玩家能否制造它（默认 true）；`use_duration`，使用一次持续多少刻，至少为 1（默认由其组件决定）；`crafting_remainder`，在合成、酿造或作为燃料时每个留下的物品；`swings`，为 false 时，拿着它的玩家手臂不挥动；`breaks_blocks`，为 false 时，玩家主手拿着它不会破坏方块；`callbacks`，由 `use_tick`、`finish`、`release`、`stacked_on`、`stacked_on_me` 和 `dispense` 组成的列表。 |
+| `REGISTRY_DATA_COMPONENT_TYPE` | `codec`、`persistent`、`synced`；`predicate`，随它提供的物品谓词，供命令和数据包使用：`id`，它在 `minecraft:data_component_predicate_type` 中的名称，`field`，编解码器记录中与给定值比较的字段，以及 `default`，物品堆没有该组件时此字段的值。 |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`，它可以所在的方块；`ticks`；`sync`，是否将更改发送给该区块的玩家。 |
-| `REGISTRY_ENTITY_TYPE` | `template`, 向不认识自定义类型的客户端显示的原版类型; `width` 和 `height`，均为有限且不小于 0 的值（可以像原版的 `marker` 一样为 0×0），以及 `eye_height`；`category`；以区块为单位的 `tracking_range` 和以游戏刻为单位的 `update_interval`；`fire_immune`、`summonable`；`data`，其自己的同步数据槽。 |
-| `REGISTRY_FLUID` | `block`、`bucket`、`tick_rate`、`spread`（1 到 8）、`source_conversion`。 |
+| `REGISTRY_ENTITY_TYPE` | `template`, 向不认识自定义类型的客户端显示的原版类型; `width` 和 `height`，均为有限且不小于 0 的值（可以像原版的 `marker` 一样为 0×0），以及 `eye_height`；`category`；以区块为单位的 `tracking_range` 和以游戏刻为单位的 `update_interval`；`fire_immune`、`summonable`；`sync_velocity`，其运动变化时是否发送（默认 true）；`no_gravity`；`no_physics`，插件移动它时是否穿过方块；`held`，`[x, y, z]`，它骑乘的东西托住它的位置，从它的脚部算起；`saved`，它是否随区块保存，连同骑乘它的东西（默认 true）；`solo_rider`，独自骑乘它的玩家离开时是否像骑马一样把它带走，而不是留在区块里（默认 true）；`attached`，它是否像画一样挂在方块上：活塞、潜影贝或其他移动或推动它的东西会以 `minecraft:generic_kill` 调用它的 `hurt`，而不是移动它，并且不破坏方块的爆炸或来自水中之物的爆炸不会波及它（默认 false）；`pick_item`，玩家用鼠标中键选取它时得到的物品；`data`，其自己的同步数据槽。 |
+| `REGISTRY_FLUID` | `block`，它的流体方块，其 `level` 属性表示有多少流体，0 为源，1 到 7 依次减少，8 为下落的（没有该属性则不流动）；`bucket`，它的桶，玩家和发射器可以倒空和装满；`tick_rate`，两步之间的刻数（默认 5）；`spread`，它在平地上流多远，1 到 8（默认 4；原版规则没有 4 到 6 这几种距离，因此结果为 3；水为 7）；`slope_distance`，它在多远范围内寻找向下的路，1 到 8（默认 4）；`source_conversion`，两个源是否生成第三个（默认 true）；`turns_lava`，两个方块状态，例如 `minecraft:oak_log[axis=x]`，分别是它旁边的熔岩源和流动熔岩变成的状态；`physics`，其中的东西如何运动：`none`，如同在空气中（默认），`water`，像在水中一样游泳、漂浮和溺水，或 `lava`，像在浅层熔岩中一样减速但不会着火，且物品会下沉；以及 `fall_distance`，每次在其中移动后剩余的下落距离比例，0 到 1（`water` 默认 0，`lava` 默认 0.5，`none` 默认 1）。只有当它的方块位于方块标签 `minecraft:washed_away_by_fluids` 中时，其他流体才会流入它的位置，水和熔岩就是如此；该标签由插件的数据包添加。所有插件合计最多 29 种流体。 |
 | `REGISTRY_MENU` | `slots`、`screen`。 |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`、`codec`。 |
 | `REGISTRY_SOUND_EVENT` | `range`，能听到它的固定距离。 |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`。 |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`；`fallback`，一个原版参数类型（默认 `brigadier:string`）。 |
 | `REGISTRY_MOB_EFFECT` | `category`，`beneficial`、`harmful` 或 `neutral`；`color`，`0xRRGGBB`；`instant`。 |
+| `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`，它在客户端 `map_decorations` 图集中的精灵图（默认是它自己的 ID）；`show_on_item_frame`，是否绘制在物品展示框里的地图上（默认 false）；`track_count`，是否计入 256 个标记的上限，超过后地图不再接受旗帜（默认 false）。用 [`live_map_mark`](live-instance.md#marks-on-maps) 把它的标记放到地图上。没有它的客户端不会收到这些标记。 |
 
 条目没有的键取默认值，宿主不认识的键会被保留。方块和实体类型还接受 `callbacks`，即插件为它们处理的方法，见下文。其他所有注册表（如生物群系、魔咒和伤害类型）按原样保存定义，即该条目的数据包内容；宿主不会检查它。
+
+### 会旋转的方块 {#blocks-that-turn}
+
+通过 `/place`、结构方块、拼图方块或世界生成以旋转或镜像方式放置的结构，以及 `blocks_transform`，都会旋转和镜像原版方块的状态。插件的方块保持原样，除非其定义说明它的每个状态会变成哪一个：
+
+| 键 | 用于 |
+| --- | --- |
+| `turned` | 顺时针转四分之一圈后。半圈是两次，逆时针四分之一圈是三次。 |
+| `left_right` | 左右镜像后：南北互换。 |
+| `front_back` | 前后镜像后：东西互换。 |
+
+每个都是整数数组，方块的每个状态对应一个数字，按 `block_states_register` 给出的顺序，第一个为 0。一个依次朝向 `north`、`east`、`south` 或 `west` 的方块：
+
+```
+{properties: {facing: ["north", "east", "south", "west"]}, turned: [I; 1, 2, 3, 0], left_right: [I; 2, 1, 0, 3], front_back: [I; 0, 3, 2, 1]}
+```
+
+长度不同的列表，或含有不属于该方块状态的数字的列表，会以 `bad_argument` 拒绝：定义中有 `properties` 时由 `registry_register` 拒绝，否则由 `block_states_register` 拒绝。从未获得状态的方块不会旋转。
 
 ## 回调 {#callbacks}
 
@@ -123,10 +142,29 @@ grant = ["registries"]
 | 实体的 `interact` | 在默认处理之前，玩家使用它时。 | 插件已处理时为 1，此时默认处理不会运行；或为空。 |
 | 实体的 `collide` | 其他实体与它重叠时。两者都不会被推开。 | 空。 |
 | 实体的 `hurt` | 它被击中时，在所有战斗提供者之后，附带伤害类型、攻击者和伤害量。 | 1 表示承受这次攻击。0 或为空则忽略，因此没有此回调的类型不会受到伤害。 |
+| 方块的 `remove` | 其他方块占据它的位置时。 | 空。 |
+| 方块的 `shape` | 在模板的处理之后，相邻方块改变形状时。 | 空。 |
+| 方块的 `inside` | 实体的碰撞箱位于方块的空间内时，每刻一次。 | 空。 |
+| 方块的 `land` | 实体站在它上面时，每移动一次。 | 空。 |
+| 方块的 `step_on` | 实体在它上面着地的每一刻。 | 空。 |
+| 方块的 `fall_on` | 实体从高处落到它上面时，在摔落伤害到实体（矿车则是其乘客）之前。 | 1 表示不造成伤害；或为空，此时由方块的 `fall_damage` 或它的 `counts_as` 所指的方块决定。对下落的方块或爆炸的 TNT 矿车没有影响。 |
+| 方块的 `projectile` | 弹射物击中它时。 | 空。 |
+| 方块的 `minecart` | 它是铁轨，矿车经过它时。 | 空。 |
+| 方块的 `neighbor_changed_entity` | 比较器从旁边方块读到的内容变化时，例如容器中的物品堆。 | 空。 |
+| 方块的 `before_break` | 玩家破坏它之前，创造模式下也一样。方块及其方块实体仍在。 | 1 表示保留方块；或为空。 |
+| 方块的 `pick` | 玩家选取它时，代替它的 `picked` 物品。 | 选取得到的物品堆，前面是其长度（小端序 `u32`）；为空则没有。 |
+| 方块的 `drops` | 代替它的战利品表，在掉落之前。玩家破坏它时，方块及其方块实体仍在。 | 要掉落的物品堆，每个前面是其长度（小端序 `u32`）。 |
+| 物品的 `use_tick` | 玩家持续使用它的每一刻。 | 空。 |
+| 物品的 `finish` | 使用持续满其全部刻数时。 | 插件已完成其效果时为 1；为空则按其 `minecraft:consumable` 消耗它。 |
+| 物品的 `release` | 玩家在那之前松开它时。 | 产生了效果时为 1；或为空。 |
+| 物品的 `stacked_on` | 玩家用光标拿着它点击一个槽位时。创造模式玩家在自己物品栏中的点击发生在客户端。 | 依次为槽位和光标改为持有的内容，每个物品堆前面是其长度（小端序 `u32`）；为空则执行点击本身的效果。 |
+| 物品的 `stacked_on_me` | 玩家点击它所在的槽位，且光标上的物品堆没有接管点击时。 | 同 `stacked_on`。 |
 
 延迟是 1 到 72000 刻的小端序 `u32`，到时如果方块仍是同一状态，它会再受到一次刻。其他任何应答都会使调用失败，而失败的调用不会改变任何东西。
 
-这些调用在刻线程上、在方块或实体所在的区域内、使用刻预算运行，并可以用 `block_get`、`blocks_read` 和 `world_top_y` 读取该区域的方块，用 `block_set` 和 `blocks_write` 设置方块，并对其中的实体使用[实体调用](entities.md#calls)。它们设置的内容会排在已在等待的调用之后。`use`、`break` 和 `interact` 在玩家操作时运行。方块的其他回调会进入其所在维度的队列，在引起它们的步骤（例如一个计划刻或玩家的一个数据包）结束时按到来的顺序调用，它们引起的调用则排在它们之后。超过 512 次调用的连锁会在那里停止，服务器会在日志中记录跳过的内容。
+这些调用在刻线程上、在方块或实体所在的区域内、使用刻预算运行，并可以用 `block_get`、`blocks_read` 和 `world_top_y` 读取该区域的方块，用 `block_set` 和 `blocks_write` 设置方块，并对其中的实体使用[实体调用](entities.md#calls)。它们设置的内容会排在已在等待的调用之后。`use`、`before_break`、`break`、`interact`，以及玩家摔落和挖掘时的 `fall_on` 和 `drops`，在玩家操作时运行。实体在自己的刻中对方块做的事，即 `inside`、`land`、`step_on`、`fall_on` 和 `minecart`，在其世界的实体都执行完刻之后，按它们执行的顺序调用。方块的其他回调会进入其所在维度的队列，在引起它们的步骤（例如一个计划刻或玩家的一个数据包）结束时按到来的顺序调用，它们引起的调用则排在它们之后。超过 512 次调用的连锁会在那里停止，服务器会在日志中记录跳过的内容。
+
+在具有 `live` 能力的插件中，这些调用会进入其 [live 实例](live-instance.md#what-a-change-sets-off)，可以使用 `live_*` 函数，并且不占用刻预算。
 
 使用 SDK 时，`@block` 和 `@entity` 为每个回调接受一个 `on_` 参数，指定它调用的函数名，并把该回调加入 `callbacks`：
 
@@ -274,5 +312,23 @@ impl Part for Recipes {
 数据包中的同名配方优先。更改或新增配方需要重启服务器：热重载会被拒绝。
 
 定义无法读取或超过 8192 字节，或者名称超过 256 字节或位于其他命名空间时，返回 `bad_argument`；名称已被使用时返回 `conflict`；插件的配方超过 256 个，或所有插件的配方合计超过 1024 个时，返回 `budget_exceeded`；加载之后调用返回 `wrong_phase`。
+
+## 在数据包中 {#in-a-data-pack}
+
+插件的 `data/` 以及其他任何数据包中的文件，都可以在配方、标签、战利品表、进度、魔咒和方块变换器中，用 ID 引用插件的方块、物品、组件、流体和实体类型。
+
+插件的数据包在世界的数据包之后加载，因此它的文件优先。如果要让世界的数据包能像对待 Fabric 模组那样更改或移除插件自带的内容，请在 `plugins/<id>/` 中其 `data/` 旁边放一个 `pack.mcmeta`，在 `pack` 旁边写上 `"calcite": {"below_world": true}`。这样该数据包就紧接在原版之后加载。`.calcite` 插件包没有 `pack.mcmeta`，因此这需要使用文件夹。
+
+配方的 `type` 可以是插件注册的 `recipe_serializer`。服务器只检查文件是否为一个带有已知类型的对象。配方书不会显示该配方，但进度和配方标签可以引用它。插件在自己的 [live 实例](live-instance.md#data-packs)中用 `live_resource` 自行读取该文件。
+
+服务器从不在熔炉或切石机中制作这样的配方。如果序列化器的定义中有 `crafting: 1b`，它会在工作台、玩家自己的合成格和合成器中制作，如同 Java 的 `CustomRecipe`。此时由插件的 live 实例在 live 调用 `craft` 中说明一个合成格会产出什么：
+
+- 输入依次为合成格的宽和高（小端序 `u32`，不含内容四周的空行和空列）、配方的 ID，以及逐行排列的每个槽位的物品堆，数量均为 1。ID 和每个物品堆前面都有其长度（小端序 `u32`）。
+- 应答是合成格产出的物品堆；不匹配则为空，然后轮到后面的配方。
+- 每个槽位留下其物品的 `crafting_remainder`。
+
+服务器会保留每个应答，只有在合成格不同、执行 `/reload` 之后或 live 实例重新启动之后才会再次询问，因此应答只能取决于输入。这些调用不带玩家，插件失败时什么也不产出。对于服务器尚未询问过的合成格，`live_craft` 会跳过这些配方。
+
+在内存中保存状态并每刻运行的方块和实体，见 [live 实例](live-instance.md)。
 
 参考文档（英文）：[registry](../../../../../docs/plugins/api/registry.md)。

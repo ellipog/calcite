@@ -5,7 +5,7 @@ description: Como ler a posição, o movimento e o estado das entidades, e criá
 
 # Entidades
 
-Um plugin identifica uma entidade por um handle `Entity` e a lê como um `EntitySnapshot`. As chamadas de entidade rodam em uma região e funcionam com as entidades dessa região.
+Um plugin identifica uma entidade por um handle `Entity` e a lê como um `EntitySnapshot`. As chamadas de entidade rodam em uma região e funcionam com as entidades dessa região. Uma [instância live](live-instance.md#entities) tem chamadas próprias, para qualquer entidade do servidor.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

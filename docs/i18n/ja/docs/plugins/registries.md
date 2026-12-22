@@ -34,8 +34,8 @@ pub struct LampItem {
 | アトリビュート | 登録するもの |
 | --- | --- |
 | `@block(id, template:)` | `template`（既定は `minecraft:stone`）と同じように動作するブロック。各フィールドがそのプロパティになります：`bool` の値は `false` と `true`、整数の値はその型に収まり、`i32` 内から始まるなら 2,147,483,647 を超えない `@range(min, max)` から、`String` の値は小文字、数字、`_` で書いた `@values("a", "b")` から取ります。各フィールドの既定値はリテラルで、それらがデフォルトのステートになります。1 つのブロックのステートは最大 65,536 個です。 |
-| `@item(id, base:)` | フィールドとその既定値を定義のキーとするアイテム：`max_stack`（`i32`）、`components`（コンパウンドの SNBT を書いた `String`。例：`#"{'minecraft:rarity': 'rare'}"#`）、`block` と `base`（`String`）、`creative`（`bool`）。`base` はフィールドの代わりに引数でも指定できます。ほかの名前や型のフィールド、または 1 から 99 の範囲外の `max_stack` や ID ではない `block` や `base` のようにサーバーが受け付けない値があると、ビルドに失敗します。 |
-| `@entity(id)` | 同じようにして作るエンティティの種類。キーは `template`、`display`（`String`）、`width`、`height`、`eye_height`（`f32`）、`category`（`String`）、`tracking_range`、`update_interval`（`i32`）、`fire_immune`、`summonable`（`bool`）、`data`（スロットのコンパウンドのリストの SNBT を書いた `String`）、`callbacks`（`List<String>`）。`data` のスロットの `codec` と、その `default` が合っているかどうかは、サーバーがプラグインを読み込むときに確かめます。 |
+| `@item(id, base:)` | フィールドとその既定値を定義のキーとするアイテム：`max_stack`（`i32`）、`components`（コンパウンドの SNBT を書いた `String`。例：`#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base`、`crafting_remainder`（`String`）、`creative`、`swings`、`breaks_blocks`（`bool`）、`use_duration`（`i32`）、`callbacks`（リテラルの `List<String>`）。`base` はフィールドの代わりに引数でも指定できます。ほかの名前や型のフィールド、または 1 から 99 の範囲外の `max_stack` や ID ではない `block` や `base` のようにサーバーが受け付けない値があると、ビルドに失敗します。 |
+| `@entity(id)` | 同じようにして作るエンティティの種類。キーは `template`、`display`（`String`）、`width`、`height`、`eye_height`（`f32`）、`category`（`String`）、`tracking_range`、`update_interval`（`i32`）、`fire_immune`、`summonable`、`sync_velocity`、`no_gravity`、`no_physics`、`saved`、`solo_rider`、`attached`（`bool`）、`pick_item`（`String`）、`held`（3 個の数値のリストの SNBT を書いた `String`）、`data`（スロットのコンパウンドのリストの SNBT を書いた `String`）、`callbacks`（`List<String>`）。`data` のスロットの `codec` と、その `default` が合っているかどうかは、サーバーがプラグインを読み込むときに確かめます。 |
 
 ブロックの `resistance` や一部のステートでのレッドストーン信号など、フィールドでは指定できないキーは、専用のパーツで `registry_register` と `block_states_register` を使って登録します。同じランプを、石と同じ爆発耐性にし、点灯時に強さ 15 のレッドストーン信号を出すようにしたものです：
 
@@ -91,20 +91,39 @@ grant = ["registries"]
 
 | レジストリ | 定義のキー |
 | --- | --- |
-| `REGISTRY_BLOCK` | `template`（動作を受け継ぐバニラのブロック、既定値 `minecraft:stone`）、`shown`（バニラのクライアントに代わりに表示するバニラのステート、例えば `minecraft:oak_slab[type=top]`）、`hardness`、`resistance`、`sound`、`light` と `opacity`（0 から 15）、`collision` と `outline`（ブロックの 16 分の 1 単位の箱 `[x0, y0, z0, x1, y1, z1]` のリスト）、`weak`、`strong`、`conductor`（レッドストーン信号）、`replaceable`、`random_ticks`、`block_entity`、`item`、およびステート。 |
-| `REGISTRY_ITEM` | `max_stack`（1 から 99、既定値 64）、`components`（スタックが別の指定をしない限りすべてのスタックが持つデータコンポーネント）、`block`（設置するブロック）、`base`（バニラのクライアントに代わりに見せるバニラのアイテム）、`creative`（クリエイティブのプレイヤーが作れるかどうか、既定値 true）。 |
-| `REGISTRY_DATA_COMPONENT_TYPE` | `codec`、`persistent`、`synced`。 |
+| `REGISTRY_BLOCK` | `template`（動作を受け継ぐバニラのブロック、既定値 `minecraft:stone`）、`shown`（バニラのクライアントに代わりに表示するバニラのステート、例えば `minecraft:oak_slab[type=top]`）、`hardness`、`resistance`、`sound`、`light` と `opacity`（0 から 15）、`collision` と `outline`（ブロックの 16 分の 1 単位の箱 `[x0, y0, z0, x1, y1, z1]` のリスト）、`support`（これも箱で、上に立つものやぶら下がるものが基準にする形、既定値は衝突判定の形）、`ignite` と `burn`（0 から 255、隣の火が燃え移る確率と燃え尽きる確率、既定値はテンプレートのもの）、`weak`、`strong`、`conductor`（レッドストーン信号）、`analog`（コンパレーターが読み取るかどうか、既定値はテンプレートのもの）、`loot_table`（ドロップするもの。既定値は、プラグインかワールドのデータパックにあれば自分の ID の `<namespace>:blocks/<path>`、なければテンプレートのもの。何も落とさないなら `minecraft:empty`）と `tool`（正しい道具でだけドロップするかどうか）、`push`（ピストンの作用：`push_pull`、`push`、`popped`、`immoveable`、`ignore_entity`）、`bounce`（落下をどれだけ跳ね返すか、0 から 1）、`replaceable`、`random_ticks`、`solid`（移動を妨げるかどうか。雨がそこで止まり、モブが列の一番上として数えます。既定値は `collision` があるかどうか）、`suffocates`（頭が中にあると窒息するかどうか）、`burns`（溶岩で火がつくかどうか）、`map_color`（地図での色の番号）（どれも既定値はテンプレートのもの）、`skylight`（空の光がそのまま通り抜けるかどうか）、`occludes`、`shape_occludes`、`occlusion`（覆う面を方向の順のビットで表したもの）（光や隣のブロックの隠し方で、既定値はテンプレートのもの）、`fluid`（中の液体）と `fluid_level`（水源は 0、1 から 7 は順に少なく、8 は落下中）、`air`、`fall_damage`（上に落ちたときに残る落下ダメージの割合、0 から 1）、`landing_particles`（落ちてきたものがほこりを立てるかどうか、既定値 true）、`friction`（滑りやすさ）、`passes_power`（`conductor` のとき、周りの信号を伝えるかどうか、既定値 true）、`wire`（レッドストーンダストがつながる面。ダストから見たこのブロックの方向（0 下、1 上、2 北、3 南、4 西、5 東）だけ 1 をシフトした値で、64 は 1 ブロック上か下のダスト）、`pathfindable`（モブの経路が通れるかどうか）、`picked`（ピックしたときのアイテム）、`absorbs`（当たるとそのまま消え、ほかに何も起きない投てき物の種類。例：`minecraft:egg`）、`no_flow`（上にある液体が流れない軸の `x` か `z`、または `no_flow` を借りるブロックまでの -1 から 1 の 3 つの歩数）、`plain_rail`（テンプレートがほかに何をしても、すべてのレールがすることだけをするレールかどうか）、`door`（モブ、ウィンドチャージ、はしごにとって `wooden` のドアか、`iron` のドアか、`trapdoor` か。これらは `open`、`half`、`facing`、`powered` を見て、`open` コールバックでプラグインに開けさせます）、`collision_for`（`player`、`item`、`minecart` で違う場合の衝突判定のコンパウンド）、`scaffold`（足場のように、上にいて降りようとしていないものにだけ衝突するかどうか。スニークすると降ります）、`counts_as`（ブロックエンティティの保存データの中で、代わりに数えるブロックステート（`{id, properties}`）のキー。滑りやすさ、硬さ、音、爆発耐性、何で掘れるか、落下の和らげ方、ボスが何を壊すか、エンチャントテーブルを強化するかに使います）、`turned`、`left_right`、`front_back`（構造物が回転や反転をするとき[ステートが何になるか](#blocks-that-turn)）、`own_shape`（プラグインが `live_block_boxes` で個々のブロックに独自の箱を与えるかどうか、既定値 false。`collision` が空なら、箱は輪郭だけになります）、`weathers`（銅のようにランダムに風化して変わる先のブロック）、`age`（風化の度合い、0 から 3）、`waxed`（ハニカムで変わる先のブロック）、`block_entity` と `has_block_entity`（ブロックエンティティのないステートでは false）、`container`（ホッパー、ドロッパー、クラフターがスタックを出し入れするかどうか。プラグインの live インスタンスが `container_read` に答えます）、`item`（このブロックのアイテム。ピックしたプレイヤーが受け取り、ハーフブロックを 2 段にします。既定値は、このブロックを `block` とする最初のカスタムアイテムで、なければアイテムはありません）、およびステート。 |
+| `REGISTRY_ITEM` | `max_stack`（1 から 99、既定値 64）、`components`（スタックが別の指定をしない限りすべてのスタックが持つデータコンポーネント）、`block`（プラグインが使用を引き受けないときに設置するブロック。そのブロックの `template` の規則に従い、ハーフブロックは 2 段になり、階段は向きを変え、塀はつながり、ドアには上半分が付きます）、`base`（バニラのクライアントに代わりに見せるバニラのアイテム）、`creative`（クリエイティブのプレイヤーが作れるかどうか、既定値 true）、`use_duration`（1 回の使用が続くティック数、1 以上、既定値はコンポーネントのもの）、`crafting_remainder`（クラフト、醸造、燃料で 1 個ごとに残るアイテム）、`swings`（false なら、持っているプレイヤーの腕は動きません）、`breaks_blocks`（false なら、プレイヤーがメインハンドに持っていてもブロックを壊しません）、`callbacks`（`use_tick`、`finish`、`release`、`stacked_on`、`stacked_on_me`、`dispense` のリスト）。 |
+| `REGISTRY_DATA_COMPONENT_TYPE` | `codec`、`persistent`、`synced`、`predicate`（コマンドやパックのために付属するアイテム述語。`id` は `minecraft:data_component_predicate_type` での名前、`field` は渡された値と比べるコーデックのレコードのフィールド、`default` はこのコンポーネントのないスタックでのそのフィールドの値）。 |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`（置かれうるブロック）、`ticks`、`sync`（変更をチャンクのプレイヤーに送るかどうか）。 |
-| `REGISTRY_ENTITY_TYPE` | `template`, カスタムの種類を知らないクライアントに表示するバニラの種類; `width` と `height`（どちらも有限で 0 以上。バニラの `marker` のように 0×0 も可）、`eye_height`、`category`、`tracking_range`（チャンク単位）と `update_interval`（ティック単位）、`fire_immune`、`summonable`、`data`（独自の同期データスロット）。 |
-| `REGISTRY_FLUID` | `block`、`bucket`、`tick_rate`、`spread`（1 から 8）、`source_conversion`。 |
+| `REGISTRY_ENTITY_TYPE` | `template`, カスタムの種類を知らないクライアントに表示するバニラの種類; `width` と `height`（どちらも有限で 0 以上。バニラの `marker` のように 0×0 も可）、`eye_height`、`category`、`tracking_range`（チャンク単位）と `update_interval`（ティック単位）、`fire_immune`、`summonable`、`sync_velocity`（動きが変わるたびに送るかどうか、既定値 true）、`no_gravity`、`no_physics`（プラグインが動かすときブロックを通り抜けるかどうか）、`held`（`[x, y, z]`、乗っている相手がこのエンティティを支える位置を足元から測ったもの）、`saved`（乗っているものも含めてチャンクと一緒に保存するかどうか、既定値 true）、`solo_rider`（一人で乗っているプレイヤーが退出するとき、チャンクに残さずウマのように連れていくかどうか、既定値 true）、`attached`（絵画のようにブロックに掛かっているかどうか。ピストン、シュルカーなど、動かしたり押したりするものは、動かす代わりに `minecraft:generic_kill` で `hurt` を呼び出します。ブロックを壊さない爆発や、水中のものによる爆発は届きません。既定値 false）、`pick_item`（マウスの中ボタンでピックしたプレイヤーが受け取るアイテム）、`data`（独自の同期データスロット）。 |
+| `REGISTRY_FLUID` | `block`（液体ブロック。その `level` プロパティが量を表し、水源は 0、1 から 7 は順に少なく、8 は落下中です。このプロパティがなければ流れません）、`bucket`（バケツのアイテム。プレイヤーとディスペンサーが空にしたり満たしたりします）、`tick_rate`（1 段ごとのティック数、既定値 5）、`spread`（平地で流れる距離、1 から 8、既定値 4。バニラの規則には 4 から 6 の距離がないので、3 になります。水は 7）、`slope_distance`（下り口を探す距離、1 から 8、既定値 4）、`source_conversion`（2 つの水源が 3 つ目を作るかどうか、既定値 true）、`turns_lava`（隣の溶岩源と流れる溶岩がそれぞれ変わる 2 つのブロックステート。例：`minecraft:oak_log[axis=x]`）、`physics`（中にいるものの動き方。`none` は空気中と同じ（既定値）、`water` は水中のように泳ぎ、浮き、溺れます。`lava` は浅い溶岩のように遅くなりますが燃えず、アイテムは沈みます）、`fall_distance`（中で動くたびに残る落下距離の割合、0 から 1。既定値は `water` で 0、`lava` で 0.5、`none` で 1）。ほかの液体がこの液体の場所に流れ込むのは、水や溶岩と同じく、そのブロックがブロックタグ `minecraft:washed_away_by_fluids` に入っているときだけです。タグにはプラグインのデータパックが追加します。液体は、全プラグイン合わせて 29 種類まで登録できます。 |
 | `REGISTRY_MENU` | `slots`、`screen`。 |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`、`codec`。 |
 | `REGISTRY_SOUND_EVENT` | `range`（聞こえる固定の距離）。 |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`。 |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`、`fallback`（バニラの引数の種類、既定値 `brigadier:string`）。 |
 | `REGISTRY_MOB_EFFECT` | `category`（`beneficial`、`harmful`、`neutral` のいずれか）、`color`（`0xRRGGBB`）、`instant`。 |
+| `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`（クライアントの `map_decorations` アトラスにあるスプライト、既定値は自分の ID）、`show_on_item_frame`（額縁の中の地図にも描くかどうか、既定値 false）、`track_count`（256 個の装飾の上限に数えるかどうか。超えると地図は旗を受け付けません。既定値 false）。この種類の印は [`live_map_mark`](live-instance.md#marks-on-maps) で地図に付けます。この種類を持たないクライアントには送られません。 |
 
 エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオーム、エンチャント、ダメージの種類など、ほかのすべてのレジストリは、定義を渡されたとおりに保持します。これはエントリのデータパックの内容で、ホストは確認しません。
+
+### 回転するブロック {#blocks-that-turn}
+
+`/place`、ストラクチャーブロック、ジグソーブロック、ワールド生成が回転や反転をして置く構造物と `blocks_transform` は、バニラのブロックのステートを回転し、反転します。プラグインのブロックは、それぞれのステートがどのステートになるかを定義で指定しない限り、そのままです。
+
+| キー | 使われるとき |
+| --- | --- |
+| `turned` | 時計回りに 4 分の 1 回転した後。半回転はその 2 回分、反時計回りの 4 分の 1 回転は 3 回分です。 |
+| `left_right` | 左右に反転した後。北と南が入れ替わります。 |
+| `front_back` | 前後に反転した後。東と西が入れ替わります。 |
+
+どれも整数の配列で、ブロックのステートごとに 1 つの数値を、`block_states_register` が返す順に並べます。最初のステートは 0 です。順に `north`、`east`、`south`、`west` を向くブロックの例です。
+
+```
+{properties: {facing: ["north", "east", "south", "west"]}, turned: [I; 1, 2, 3, 0], left_right: [I; 2, 1, 0, 3], front_back: [I; 0, 3, 2, 1]}
+```
+
+長さの違うリストや、ブロックのステートにない数値を含むリストは `bad_argument` で拒否されます。定義に `properties` があれば `registry_register` が、なければ `block_states_register` が拒否します。ステートを与えられないブロックは回転しません。
 
 ## コールバック {#callbacks}
 
@@ -123,10 +142,29 @@ grant = ["registries"]
 | エンティティの `interact` | 既定の処理の前、プレイヤーが使ったとき。 | プラグインが処理したときは 1 で、既定の処理は実行されません。または空。 |
 | エンティティの `collide` | ほかのエンティティが重なったとき。どちらも押し出されません。 | 空。 |
 | エンティティの `hurt` | 攻撃を受けたとき。戦闘プロバイダーの処理の後で、ダメージの種類、攻撃者、ダメージ量が渡されます。 | ダメージを受けるなら 1。0 か空なら無視されるので、このコールバックのない種類はダメージを受けません。 |
+| ブロックの `remove` | ほかのブロックがその場所に置き換わるとき。 | 空。 |
+| ブロックの `shape` | テンプレートの処理の後、隣のブロックの形が変わったとき。 | 空。 |
+| ブロックの `inside` | エンティティの当たり判定がブロックの空間に入っているとき、1 ティックに 1 回。 | 空。 |
+| ブロックの `land` | エンティティが上に立っている間の移動ごと。 | 空。 |
+| ブロックの `step_on` | エンティティがその上で地面に着いている各ティック。 | 空。 |
+| ブロックの `fall_on` | エンティティが上に落ちたとき。落下ダメージをエンティティが、トロッコならその乗り手が受ける前です。 | ダメージを受けないなら 1、または空。空なら、ブロックの `fall_damage` か、`counts_as` が指すブロックに従います。落下するブロックや、爆発する TNT 付きトロッコには影響しません。 |
+| ブロックの `projectile` | 飛び道具が当たったとき。 | 空。 |
+| ブロックの `minecart` | レールの場合、トロッコが上を通るとき。 | 空。 |
+| ブロックの `neighbor_changed_entity` | コンテナのスタックなど、コンパレーターが隣のブロックから読み取る内容が変わったとき。 | 空。 |
+| ブロックの `before_break` | プレイヤーが壊す前。クリエイティブモードでも呼ばれます。ブロックもブロックエンティティもまだあります。 | ブロックを残すなら 1、または空。 |
+| ブロックの `pick` | プレイヤーがピックしたとき、`picked` のアイテムの代わりに。 | ピックで得るスタック。前にその長さをリトルエンディアンの `u32` で付けます。何も得ないなら空。 |
+| ブロックの `drops` | ルートテーブルの代わりに、ドロップの前。プレイヤーが壊すときは、ブロックもブロックエンティティもまだあります。 | ドロップするスタック。それぞれの前にその長さをリトルエンディアンの `u32` で付けます。 |
+| アイテムの `use_tick` | プレイヤーが使い続けている各ティック。 | 空。 |
+| アイテムの `finish` | 使用がすべてのティックを終えたとき。 | プラグインがその動作をしたときは 1。空なら `minecraft:consumable` に従って消費します。 |
+| アイテムの `release` | その前にプレイヤーが使うのをやめたとき。 | 何かが起きたときは 1、または空。 |
+| アイテムの `stacked_on` | プレイヤーがこのアイテムをカーソルに持ってスロットをクリックしたとき。クリエイティブのプレイヤーが自分のインベントリでするクリックは、クライアントで処理されます。 | スロット、カーソルの順に、代わりに入るスタック。それぞれの前にその長さをリトルエンディアンの `u32` で付けます。空ならクリック本来の動作をします。 |
+| アイテムの `stacked_on_me` | プレイヤーがこのアイテムのあるスロットをクリックし、カーソルのスタックがクリックを引き受けなかったとき。 | `stacked_on` と同じ。 |
 
 遅延は 1 から 72000 ティックのリトルエンディアンの `u32` で、その時間が経ったときにブロックが同じステートのままなら、ブロックはもう一度ティックを受けます。それ以外の応答は呼び出しの失敗になり、失敗した呼び出しは何も変えません。
 
-呼び出しはティックスレッドで、ブロックやエンティティのリージョンの中で、ティックの予算で実行され、`block_get`、`blocks_read`、`world_top_y` でそのリージョンのブロックを読み、`block_set` と `blocks_write` で設定し、そこにいるエンティティに[エンティティの呼び出し](entities.md#calls)を使えます。設定した内容は、すでに待っている呼び出しの後ろでキューに入ります。`use`、`break`、`interact` はプレイヤーの操作のときに実行されます。ブロックのほかのコールバックはそのレベルのキューに入り、それを引き起こしたステップ（予約されたティックやプレイヤーのパケットなど）が終わるときに、来た順に呼び出されます。それらが引き起こす呼び出しは、その後ろでキューに入ります。512 回を超えて続く呼び出しの連鎖はそこで止まり、サーバーは飛ばしたものをログに記録します。
+呼び出しはティックスレッドで、ブロックやエンティティのリージョンの中で、ティックの予算で実行され、`block_get`、`blocks_read`、`world_top_y` でそのリージョンのブロックを読み、`block_set` と `blocks_write` で設定し、そこにいるエンティティに[エンティティの呼び出し](entities.md#calls)を使えます。設定した内容は、すでに待っている呼び出しの後ろでキューに入ります。`use`、`before_break`、`break`、`interact` と、プレイヤーが落ちたり掘ったりしたときの `fall_on` と `drops` は、プレイヤーの操作のときに実行されます。エンティティが自分のティックでブロックにすること（`inside`、`land`、`step_on`、`fall_on`、`minecart`）は、そのワールドのエンティティのティックがすべて終わった後に、ティックした順に呼び出されます。ブロックのほかのコールバックはそのレベルのキューに入り、それを引き起こしたステップ（予約されたティックやプレイヤーのパケットなど）が終わるときに、来た順に呼び出されます。それらが引き起こす呼び出しは、その後ろでキューに入ります。512 回を超えて続く呼び出しの連鎖はそこで止まり、サーバーは飛ばしたものをログに記録します。
+
+`live` 権限を持つプラグインでは、これらの呼び出しは [live インスタンス](live-instance.md#what-a-change-sets-off)に届き、`live_*` 関数を使え、ティックの予算には数えられません。
 
 SDK では、`@block` と `@entity` はコールバックごとに `on_` 引数を受け取ります。引数は呼び出す関数の名前で、そのコールバックは `callbacks` に加えられます：
 
@@ -274,5 +312,23 @@ impl Part for Recipes {
 同じ名前のデータパックのレシピがあれば、そちらが優先されます。レシピの変更や追加にはサーバーの再起動が必要で、ライブリロードは拒否されます。
 
 読み取れない定義、8192 バイトを超える定義、256 バイトを超える名前、別の名前空間の名前は `bad_argument`、使用済みの名前は `conflict`、プラグインのレシピが 256 個、または全プラグインの合計が 1024 個を超えると `budget_exceeded`、読み込み後は `wrong_phase` で失敗します。
+
+## データパックの中 {#in-a-data-pack}
+
+プラグインの `data/` やほかのデータパックのファイルは、レシピ、タグ、ルートテーブル、進捗、エンチャント、ブロック変換で、プラグインのブロック、アイテム、コンポーネント、液体、エンティティの種類を ID で指定できます。
+
+プラグインのデータパックはワールドのパックより後に読み込まれるので、プラグインのファイルが優先されます。Fabric の MOD のように、プラグインに含まれるものをワールドのパックが変えたり外したりできるようにするには、`plugins/<id>/` の `data/` の隣に、`pack` と並べて `"calcite": {"below_world": true}` を書いた `pack.mcmeta` を置きます。すると、パックはバニラのすぐ後に読み込まれます。`.calcite` バンドルには `pack.mcmeta` がないので、これにはフォルダーが必要です。
+
+レシピの `type` には、プラグインが登録した `recipe_serializer` を指定できます。サーバーが確認するのは、ファイルが知っている種類を持つオブジェクトであることだけです。このレシピはレシピブックには出ませんが、進捗やレシピタグでは指定できます。ファイルは、プラグインが自分の [live インスタンス](live-instance.md#data-packs)から `live_resource` で読み取ります。
+
+サーバーは、このようなレシピをかまどや石切台で作ることはありません。シリアライザーの定義に `crafting: 1b` があれば、Java の `CustomRecipe` と同じように、作業台、プレイヤー自身のグリッド、クラフターで作ります。そのとき、グリッドから何ができるかは、プラグインの live インスタンスが live 呼び出し `craft` で答えます。
+
+- 入力は、中身の周りの空の行と列を除いたグリッドの幅と高さ（リトルエンディアンの `u32`）、レシピの ID、行ごとに並んだ各スロットのスタック（個数はすべて 1）です。ID と各スタックの前には、その長さがリトルエンディアンの `u32` で付きます。
+- 応答は、グリッドからできるスタックです。合わなければ空で、次のレシピの番になります。
+- 各スロットには、アイテムの `crafting_remainder` が残ります。
+
+サーバーは応答を保持し、別のグリッドのとき、`/reload` の後、live インスタンスが新しく始まった後にだけもう一度尋ねます。そのため、応答は入力だけで決まらなければなりません。呼び出しにプレイヤーは付かず、プラグインが失敗すると何もできません。サーバーがまだ尋ねていないグリッドでは、`live_craft` はこれらのレシピを飛ばします。
+
+状態をメモリに保持して毎ティック動くブロックとエンティティについては、[live インスタンス](live-instance.md)を参照してください。
 
 リファレンス（英語）：[レジストリ](../../../../../docs/plugins/api/registry.md)。

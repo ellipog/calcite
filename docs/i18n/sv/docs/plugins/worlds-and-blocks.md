@@ -5,7 +5,7 @@ description: Hitta och skapa världar, ändra deras gränser och regler, läsa o
 
 # Världar och block
 
-En plugin namnger en värld med ett `World`-handtag, ett per inläst dimension. Blockanrop tar en värld och en `BlockPos` i den anropande regionen, och block är blocktillstånds-id:n vid körning, som i [Världsgenerering](worldgen.md).
+En plugin namnger en värld med ett `World`-handtag, ett per inläst dimension. Blockanrop tar en värld och en `BlockPos` i den anropande regionen, och block är blocktillstånds-id:n vid körning, som i [Världsgenerering](worldgen.md). För maskiner vars ändringar beror på varandra inom en tick kan en native plugin ha en [liveinstans](live-instance.md), som ändrar block i vilken värld som helst direkt.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

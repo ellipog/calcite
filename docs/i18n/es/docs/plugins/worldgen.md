@@ -58,6 +58,36 @@ Activa `init` (3) con `provider_claim_ops(claim, 9)` durante la carga, o `init` 
 
 Produce los mismos bytes para las mismas entradas. No guardes estado en variables globales nativas ni en la memoria WASM. Los hooks no disponen de chunk, RNG de etapa ni reloj del servidor. El caché puede reconstruirse tras un periodo de inactividad. `shutdown` recibe sus bytes al retirar la copia normalmente. La reproducción lee el terreno grabado sin ejecutar los hooks.
 
+## Tipos de característica {#feature-types}
+
+Un proveedor `"feature"` es un tipo de característica del plugin, `Feature` en vanilla. El destino de la reclamación es el ID del tipo. Un archivo `worldgen/feature` del paquete de datos del plugin, o del de un mundo, puede tener entonces ese `type`, con cualquier otra cosa que el plugin quiera en él, y las características colocadas, los biomas y `/place feature` lo usan como cualquier otro.
+
+```calx
+@override("feature", target: "slab:pillar", replace: true)
+pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let (x, y, z) = (i32_le(input, 4), i32_le(input, 8), i32_le(input, 12))
+    var rows = List<u8>()
+    for up in 0..1 + try ctx.worldgen_random_next(2) {
+        put_i32_le(mut rows, x)
+        put_i32_le(mut rows, y + up)
+        put_i32_le(mut rows, z)
+        put_u32_le(mut rows, STONE)
+    }
+    try ctx.worldgen_blocks_write(rows)
+    return [1]
+}
+```
+
+Necesita la capacidad `providers` y `replace: true`. `provider_claim` falla con `bad_argument` para `*` o una envoltura, con `unsupported` para uno de los tipos de vanilla y con `conflict` para una segunda reclamación del mismo tipo. Un tipo que reclaman dos plugins es del que tiene la prioridad más alta.
+
+La entrada es el ID de la operación, las X, Y y Z del origen, la Y más baja del mundo y su altura, todo números little-endian de 4 bytes, y después el archivo de la característica como JSON. Responde con un byte, 1 si la característica colocó algo. `/place feature` dice que falló si no lo hizo.
+
+Las llamadas son `worldgen_random_next`, `worldgen_height`, `worldgen_blocks_read` y `worldgen_blocks_write`. Solo funcionan en estas llamadas: en una etapa de chunk fallan con `wrong_phase`, igual que aquí las llamadas de las etapas de chunk. Los números aleatorios son los que vanilla daría a la característica, así que lo que se coloca después de ella depende de cuántos saca. Saca los mismos con la misma entrada. Varios chunks colocan características a la vez, cada uno en su propio hilo, así que no guardes estado entre llamadas.
+
+Una biblioteca nativa precompilada en `trusted-plugins` puede añadir tipos de característica, aunque no puede generar terreno: tiene `feature_types`, pero no `worldgen`. El servidor la llama desde varios hilos a la vez, así que su código debe estar preparado para eso. Si el plugin se desactiva, el siguiente plugin con el tipo coloca sus características, y si no hay ninguno, no colocan nada.
+
+La reproducción de una grabación vuelve a llamar al plugin.
+
 ## Llamadas {#calls}
 
 Solo un `WorldgenCtx` las tiene. Llamadas a través de la ABI desde otro ámbito, fallan con `wrong_scope`. En una llamada de worldgen que no es una etapa de chunk, como la operación `spawn_position`, las llamadas de etapa de chunk fallan con `wrong_phase`.
@@ -78,6 +108,15 @@ Solo un `WorldgenCtx` las tiene. Llamadas a través de la ABI desde otro ámbito
 
 Las secciones, los mapas de altura y las entidades solo se aplican si la llamada termina con éxito.
 
+Donde un tipo de característica coloca una característica:
+
+| Llamada | Devuelve | Reglas y errores |
+| --- | --- | --- |
+| `worldgen_random_next(bits)` | Los siguientes `bits` bits aleatorios de la característica, `BitRandomSource.next`. | `bad_argument` para un número de bits que no va de 1 a 32. |
+| `worldgen_height(heightmap, x, z)` | Uno por encima del bloque más alto que cuenta el mapa de altura en la columna, `getHeight`. | `bad_argument` para un mapa de altura que no existe. `out_of_region` más allá de los 3 por 3 chunks alrededor del que se decora. |
+| `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | Los estados de una caja, un `u32` little-endian cada uno, por Y, luego Z, luego X. El `u32` más grande donde la característica no puede escribir. | `bad_argument` para más de 33 bloques por lado. |
+| `worldgen_blocks_write(blocks)` | Nada. Pone los estados como se ponen los minerales: no cambia mapas de altura ni vecinos, y no se crea ninguna entidad de bloque. | Una fila por bloque: X, Y, Z y el estado. `out_of_region` donde la característica no puede escribir. |
+
 `world_name` también funciona en una llamada de worldgen, para el mundo de `StageInfo`.
 
-Referencia (en inglés): [worldgen](../../../../../docs/plugins/api/worldgen.md), [el proveedor `"worldgen"`](../../../../../docs/plugins/api/providers.md).
+Referencia (en inglés): [worldgen](../../../../../docs/plugins/api/worldgen.md), [los proveedores `"worldgen"` y `"feature"`](../../../../../docs/plugins/api/providers.md).
