@@ -516,7 +516,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_particles
 
-Sender partikler bare til denne spilleren i den kallende regionen. Serveren sjekker ikke avstanden. Partikkeltyper som krever tilleggsvalg, gir `unsupported`.
+Sender partikler bare til denne spilleren i den kallende regionen. Serveren sjekker ikke avstanden. Partikkeltyper med tilleggsvalg gir `unsupported`: vis dem med `particle_show`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

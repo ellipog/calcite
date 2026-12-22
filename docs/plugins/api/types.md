@@ -327,6 +327,14 @@ What `event_flags` says of the current event. A bit set.
 | `writable` | 2 | The handler can change at least one of its fields. `event_set_field` can still refuse another, such as a `block_break`'s `drops` once some have spawned. |
 | `cancelled` | 4 | It's cancelled so far, as `event_cancelled` says. |
 
+### ParticleFlag
+
+How `particle_show` shows a particle. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `force` | 1 | As `/particle` with `force`: up to 512 blocks away, and also to players who have particles turned down. Without it, a client shows none that are over 32 blocks away. |
+
 ### BlockCallback
 
 A custom block's callbacks, a bit each, as its definition's `callbacks` names them: which of vanilla's block methods its plugin handles for it.
