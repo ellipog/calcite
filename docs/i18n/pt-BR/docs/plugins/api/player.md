@@ -1174,3 +1174,44 @@ int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size
 | `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID do jogador. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## player_op_level
+
+O nível de operador de um jogador, online ou não.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 292 | 1.16 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID do jogador. |
+
+Retorna a quantidade. De 1 a 4, ou 0 para um jogador que não é operador.
+
+## player_sound
+
+Toca um som para um jogador, com o nome usado em `/playsound`, então um som que só existe em um pacote de recursos também funciona.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 293 | 1.16 | region, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `sound` | `str` | O ID do som, como `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | O controle de volume com que ele toca. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Em que ponto do mundo do jogador. |
+| `volume` | `f32` | Volume, 1 para o normal. |
+| `pitch` | `f32` | Tom, 1 para o normal. |
+
+Retorna 0 se a operação for bem-sucedida.

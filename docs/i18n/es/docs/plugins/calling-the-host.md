@@ -123,7 +123,13 @@ Una llamada ve sus propios cambios al momento: los jugadores y entidades donde l
 | `entity_world` | El mundo en el que está una entidad. También en el ámbito de región. | `stale_handle` |
 | `entity_by_uuid` | Una entidad cargada, o la de un jugador conectado, por su UUID. Solo en el ámbito del servidor. | `not_found` |
 | `player_has_played` | Si un jugador ya ha estado en el servidor. Solo en el ámbito del servidor. | |
+| `chunk_load` | Carga un chunk antes de volver, y lo genera si no existe. El servidor lo espera, sin contar para los presupuestos del plugin. 0 cuando no puede esperar, como en medio del tick de una entidad. Requiere `world_write`. Solo en el ámbito del servidor. | `stale_handle` para un mundo que no está cargado. `bad_argument` más allá del borde del mundo. |
+| `world_uuid` | El UUID propio de un mundo, el mismo tras un reinicio. Lo da el `uid.dat` de Bukkit en la carpeta del mundo, si existe. También en los ámbitos de región y global. | `wrong_phase` durante la carga. `stale_handle` |
+| `player_op_level` | El nivel de un operador por su UUID, conectado o no, y 0 para cualquier otro. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
+| `player_sound`, `world_sound` | Reproducen un sonido con el nombre que usa `/playsound`, en un control `SOUND_CATEGORY_*`. También en el ámbito de región. | `bad_argument` para un nombre que no es un ID o un control desconocido. |
+| `permission_check_default` | `permission_check`, con el valor por defecto de quien llama para un nodo que ningún plugin registró. También en los ámbitos de región y global. | `stale_handle` |
+| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` y `level-name`. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
 
-Aún no están en el host: `server_protocol`, `server_game_version`, `id_in_tag`. Devuelven `unsupported`.
+Aún no están en el host: `id_in_tag`. Devuelve `unsupported`.
 
 Las firmas, los ámbitos y las disposiciones de datos están en la referencia (en inglés): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tiempo y aleatoriedad](../../../../../docs/plugins/api/server.md), [IDs con espacio de nombres](../../../../../docs/plugins/api/id.md) y [Texto](../../../../../docs/plugins/api/text.md).

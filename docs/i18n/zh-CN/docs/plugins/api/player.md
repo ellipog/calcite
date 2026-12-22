@@ -1174,3 +1174,44 @@ int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size
 | `uuid` | [`layout:Uuid`](types.md#uuid) | 玩家的 UUID。 |
 
 是则返回 1，否则返回 0。
+
+## player_op_level
+
+玩家的管理员等级，无论是否在线。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 292 | 1.16 | region, global, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | 玩家的 UUID。 |
+
+返回数量。 1 到 4，不是管理员的玩家为 0。
+
+## player_sound
+
+向一名玩家播放声音，名称写法与 `/playsound` 相同，因此只存在于资源包中的声音也可以使用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 293 | 1.16 | region, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `sound` | `str` | 声音的 ID，例如 `minecraft:entity.enderman.teleport`。 |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | 播放时使用的滑块。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 在玩家所在世界中的位置。 |
+| `volume` | `f32` | 音量，1 为正常。 |
+| `pitch` | `f32` | 音高，1 为正常。 |
+
+成功时返回 0。

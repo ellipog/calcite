@@ -140,6 +140,7 @@ Hvem som har en tillatelsesnode når ingen tilgangsleverandør bestemmer noe ann
 | `op_level_3` | 3 | Operatører på nivå 3 eller høyere. |
 | `op_level_4` | 4 | Operatører på nivå 4. |
 | `nobody` | 5 | Ingen før tillatelsen gis. |
+| `not_op` | 6 | Alle spillere som ikke er operatører. |
 
 ### DataOwner
 
@@ -581,6 +582,24 @@ Hva en sti i pluginens datamappe er.
 | --- | --- | --- |
 | `file` | 0 | En fil. |
 | `folder` | 1 | En mappe. |
+
+### SoundCategory
+
+Volumglidebryteren en klient spiller en lyd under.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `master` | 0 | Bare hovedvolumet. |
+| `music` | 1 | Musikk. |
+| `record` | 2 | Platespillere og noteblokker. |
+| `weather` | 3 | Vær. |
+| `block` | 4 | Blokker. |
+| `hostile` | 5 | Fiendtlige skapninger. |
+| `neutral` | 6 | Vennlige skapninger. |
+| `player` | 7 | Spillere. |
+| `ambient` | 8 | Omgivelser. |
+| `voice` | 9 | Stemmer og tale. |
+| `ui` | 10 | Brukergrensesnittet. |
 
 ## Minneoppsett {#layouts}
 

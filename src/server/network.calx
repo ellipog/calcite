@@ -65,7 +65,7 @@ import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Problem as Plugi
 import plugin.bundle.{Artifact}
 import plugin.block_views.{BlockView}
 import plugin.capabilities.{Budgets}
-import plugin.service_host.{Departures, Snapshot as PluginSnapshot}
+import plugin.service_host.{Departures, ServerFacts, Snapshot as PluginSnapshot}
 import plugin.permissions.{Answer as PermissionAnswer}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
@@ -98,7 +98,7 @@ import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{Fare, PacketFx}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, player_slot_id}
-import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, mob_handle}
+import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, mob_handle}
 import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
@@ -275,7 +275,7 @@ import storage.saved.{SavedFiles}
 import storage.store.{DimensionStores, ProviderCheckpoint, RecordKind, RecordStore, StoreId, StoreOwners, WorldId, store_error, store_line}
 import std.fs.{Kind as FsKind, kind as fs_kind}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_UNSUPPORTED}
-import std.fs.{disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write as write_bytes}
+import std.fs.{disk_usage, is_dir, is_file, make_dir, make_dir_all, read as read_file, read_text, remove_dir_all, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{world_gen_id}
@@ -3079,6 +3079,22 @@ impl LentEntities {
             }
         }
         unsafe { _ = slot.into_ptr() }
+    }
+}
+
+// Loads chunks for a plugin's call while it waits (CAL-2839). `at` is the network's address, taken
+// through the view of it that the method making the call holds, so it's good while that runs.
+struct ChunkLoads {
+    at: u64
+}
+
+impl LentChunks for ChunkLoads {
+    fn load(self, dim: usize, cx: i32, cz: i32) -> bool {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let there = network.value.plugin_chunk_load(dim, ChunkPos { x: cx, z: cz })
+        unsafe { _ = network.into_ptr() }
+        return there
     }
 }
 
@@ -10166,6 +10182,13 @@ pub struct Network {
     ticking_entities: bool = false
     // The knockback plugins set for the hit under way on a player (CAL-2839).
     hit_knock: f64? = none
+    // Whether a plugin's call waits for a chunk, and the chunks that came to be full meanwhile, for
+    // the plugins to be told of once it's over: the world, the place, and whether they're new
+    // (CAL-2839).
+    loading_for_plugin: bool = false
+    late_loads: List<(usize, ChunkPos, bool)> = []
+    // Each world's own UUID, by its ID, once a plugin could ask (CAL-2839).
+    world_uuids: Map<String, Uuid> = Map<String, Uuid>()
     deferred_effect_writes: DeferredEffectWrites = DeferredEffectWrites()
     // With `--rng-reseed`, the game time from which each level's random is seeded again and the
     // base it's seeded from, and the levels whose have been (D316); and the levels seeded again
@@ -35034,15 +35057,84 @@ impl Network {
         return if let d = self.driver.value { d.host.whole_world() } else { false }
     }
 
-    // The worlds' borders, and which of them have a clock and weather of their own, lent the host.
+    // The worlds' borders, and which of them have a clock and weather of their own, lent the host,
+    // and what loads a chunk while a call waits for it.
     fn bind_world_state(mut self) {
         let borders = self.plugin_border_view()
         let (clocks, weather) = self.plugin_world_features()
+        let chunks = ChunkLoads { at: unsafe { u64(addr_of(mut self).addr()) } }
         if let d = mut self.driver.value {
+            d.host.bindings.chunks = some(chunks)
             d.host.bindings.world_borders = some(borders)
             d.host.bindings.world_clocks = some(clocks)
             d.host.bindings.world_weather = some(weather)
         }
+    }
+
+    // Loads the chunk at `pos` of world `dim` for a plugin's call in the server scope, which waits
+    // for it (CAL-2839), as a block a command names is loaded, `read_now`. The plugin host is in the
+    // middle of that call, so nothing here may touch it: what the pass would tell plugins waits in
+    // `late_loads`. Whether the chunk's full.
+    fn plugin_chunk_load(mut self, dim: usize, pos: ChunkPos) -> bool {
+        if dim >= self.levels.len() or self.loading_for_plugin { return false }
+        if self.levels[dim].full(pos) { return true }
+        if not self.pass_allowed() { return false }
+        self.loading_for_plugin = true
+        let there = self.read_now(dim, pos)
+        self.loading_for_plugin = false
+        return there
+    }
+
+    // Tells plugins of the chunks that came to be full while one's call waited for a chunk, those
+    // still here (CAL-2839).
+    fn tell_late_loads(mut self) {
+        if self.late_loads.is_empty() { return }
+        let late = self.late_loads.copy()
+        self.late_loads.clear()
+        if not self.chunk_plugins_listen(EVENT_CHUNK_LOAD) { return }
+        for (dim, pos, fresh) in late {
+            if dim >= self.levels.len() or not self.levels[dim].full(pos) { continue }
+            let frame = self.chunk_event_frame(dim)
+            let here = unsafe { u64(addr_of(mut self.levels[dim]).addr()) }
+            frame.dispatch(here, pos, some(fresh), mut self.link)
+            self.queue_plugin_writes()
+        }
+    }
+
+    // What the server says of itself to the plugins that ask (CAL-2839).
+    fn publish_facts(mut self) {
+        let asked = if let d = self.driver.value { not d.host.plugins.is_empty() } else { false }
+        if not asked { return }
+        var worlds = List<(u64, Uuid)>()
+        for d in 0..self.world.dims.len() {
+            if self.world.dims[d].inactive { continue }
+            worlds.push((self.plugin_world_handle(d), self.own_world_uuid(d)))
+        }
+        let facts = ServerFacts { online_mode: self.settings.online_mode, max_players: self.world.settings.max_players, level_name: self.level_name.copy(), ops: self.access.op_levels(), worlds: worlds }
+        if let d = mut self.driver.value { d.host.know_facts(facts) }
+    }
+
+    // The own UUID of the world `d`: the one Bukkit left in `uid.dat`, or one made from the world's
+    // seed and dimension, which is the same each time.
+    fn own_world_uuid(mut self, d: usize) -> Uuid {
+        let name = self.world.dims[d].id.to_string()
+        if let known = self.world_uuids.get(name) { return known }
+        var id = Uuid.name_based("calcite:world:{self.world.seed}:{name}".to_bytes())
+        if let files = self.players {
+            if not self.link.replaying() {
+                let root = files.folder.replace("\\", "/").trim_suffix("/players/data").copy()
+                let folder = if name == "minecraft:overworld" { root } else { join_path(root, self.dim_folder(d)) }
+                if let ok(bytes) = read_file(join_path(folder, "uid.dat")) {
+                    if bytes.len() == 16 {
+                        var b: [u8; 16] = [0; 16]
+                        for i in 0usize..16 { b[i] = bytes[i] }
+                        id = Uuid.from_bytes(b)
+                    }
+                }
+            }
+        }
+        self.world_uuids.insert(name, id)
+        return id
     }
 
     // What `bind_whole` lends a global call, none where no plugin's calls run in the server scope.
@@ -37176,7 +37268,8 @@ impl Network {
     // Whether an enabled plugin subscribes to `event`. Where none ever did, as with no plugins,
     // that's one test of a bit; the host is asked only where one did, as it may be disabled now.
     fn plugins_listen(self, event: u32) -> bool {
-        if not self.hooks.has(event) { return false }
+        // The host is in the middle of a call (CAL-2839).
+        if self.loading_for_plugin or not self.hooks.has(event) { return false }
         let d = self.driver.value else return false
         return d.host.listens(event)
     }
@@ -38699,6 +38792,7 @@ impl Network {
             }
         }
         let folder = if let files = self.players { if self.whole_world() { some(files.folder.copy()) } else { none } } else { none }
+        self.publish_facts()
         if let d = mut self.driver.value {
             if let players = folder { d.host.know_players(players) }
             d.host.service_clock(self.world.game_time, self.clock.unix_ms)
@@ -39039,6 +39133,7 @@ impl Network {
         if let d = mut self.driver.value { d.host.start_chunk_events(mut self.link) }
         // The rest of the barrier calls the claims of the plugins now in place (CAL-2203).
         self.reframe_rules()
+        self.enter_reloaded_plugins()
         if self.permission_paths != none { self.permission_restore = self.connections.len() }
         self.permission_paths = none
         for c in mut self.connections {
@@ -39175,6 +39270,7 @@ impl Network {
 
     fn plugin_barrier(mut self, finish_reloads: bool = false) {
         self.flush_effect_writes()
+        self.tell_late_loads()
         self.apply_waiting_changes()
         self.notify_effect_removals()
         self.notify_level_changes()
@@ -40781,13 +40877,15 @@ impl Network {
             some(i)
         } else { none }
         let (packet, range, centered) = match effect {
-            PacketFx.Sound(name, volume, pitch) => {
+            PacketFx.Sound(name, category, volume, pitch) => {
+                // One the server doesn't know, such as a resource pack's, goes by its name, as
+                // `/playsound` sends it.
                 let id = self.sound_id(name)
-                if id < 0 { return }
+                let holder = if id < 0 { SoundHolder { id: 0, name: name.copy() } } else { SoundHolder { id: id + 1 } }
                 var random = self.levels[dim].lend_level_random()
                 let seed = random.next_long()
                 self.levels[dim].give_back_level_random(random)
-                let p = ClientboundSound { sound: SoundHolder { id: id + 1 }, source: 0, x: i32.saturate(at.x * 8.0), y: i32.saturate(at.y * 8.0), z: i32.saturate(at.z * 8.0), volume: volume, pitch: pitch, seed: seed }
+                let p = ClientboundSound { sound: holder, source: i32.wrap(category), x: i32.saturate(at.x * 8.0), y: i32.saturate(at.y * 8.0), z: i32.saturate(at.z * 8.0), volume: volume, pitch: pitch, seed: seed }
                 (encode_play(p), 16.0 * f64(volume.max(1.0f32)), false)
             },
             PacketFx.Particles(name, spread, count, speed) => {
@@ -89189,7 +89287,12 @@ impl Network {
                 self.pair_opened(d, pos)
             }
         }
-        let changes = if self.levels_ready and self.chunk_plugins_listen(EVENT_CHUNK_LOAD) {
+        let changes = if self.loading_for_plugin {
+            var late = self.late_loads.copy()
+            let changes = self.levels[d].take_full_changes_with(true, |_here, pos, fresh| late.push((d, pos, fresh)))
+            self.late_loads = late
+            changes
+        } else if self.levels_ready and self.chunk_plugins_listen(EVENT_CHUNK_LOAD) {
             let frame = self.chunk_event_frame(d)
             let changes = frame.take_full_changes(mut self.levels[d], mut self.link)
             self.queue_plugin_writes()
@@ -120738,8 +120841,10 @@ impl Network {
         // A callback can change permissions or unload its commands. Restore the shared tree first.
         for ask in asks {
             let reply = self.invoke_command(ask, true) else continue
-            var b = Builder.new(command.copy(), start)
-            for text in read_suggestions(reply.output) {
+            // One that completes a later word of the argument says where that starts (CAL-2839).
+            let (skip, texts) = read_suggestions(reply.output)
+            var b = Builder.new(command.copy(), (start + skip).min(units.len()))
+            for text in texts {
                 b.suggest(text.copy(), none)
             }
             if not b.list.is_empty() and not contributors.contains(ask.plugin) { contributors.push(ask.plugin.copy()) }
@@ -166858,6 +166963,7 @@ impl Network {
             }
         }
         let conn_snaps = Shared(self.all_conn_snapshots())
+        self.publish_facts()
         let whole = self.lend_whole()
         var drawn: EntityDraws? = none
         if let d = mut self.driver.value {
@@ -166875,6 +166981,27 @@ impl Network {
         self.queue_plugin_writes()
         self.apply_waiting_changes()
         self.drain_between()
+    }
+
+    // `on_reload` of the plugins granted `whole_world` that a reload just put in place, which sees
+    // the server's worlds and players as any call of theirs does (CAL-2839).
+    fn enter_reloaded_plugins(mut self) {
+        let due = if let d = self.driver.value { d.host.has_entering() } else { false }
+        if not due { return }
+        self.publish_facts()
+        let whole = self.lend_whole()
+        var drawn: EntityDraws? = none
+        if let d = mut self.driver.value {
+            let client = d.host.client
+            d.host.client = 0
+            if let loan = whole { bind_whole(mut d.host, loan) }
+            d.host.enter_reloaded()
+            if whole != none { drawn = unbind_whole(mut d.host) }
+            d.host.client = client
+        }
+        self.give_back_draws(drawn)
+        self.queue_plugin_writes()
+        self.apply_waiting_changes()
     }
 
     fn server_stopping(mut self) {

@@ -596,3 +596,64 @@ int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, i
 | `chunk_z` | `i32` | O Z do chunk. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## chunk_load
+
+Carrega um chunk antes de retornar, e o gera se ele não existir, para que os blocos possam ser lidos. O servidor espera por ele, como o Paper faz, e esse tempo não conta nos orçamentos do plugin. Retorna 0 quando o servidor não pode esperar, como em um evento no meio do tick de uma entidade. O chunk não fica retido: pode ser descarregado alguns ticks depois.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 287 | 1.16 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `chunk_x` | `i32` | O X do chunk. |
+| `chunk_z` | `i32` | O Z do chunk. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## world_uuid
+
+O UUID próprio de um mundo, o mesmo depois de reiniciar: o que o Bukkit deixou em `uid.dat` na pasta do mundo, ou um criado a partir da seed e da dimensão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 291 | 1.16 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+
+Resultado: [`layout:Uuid`](types.md#uuid). O UUID.
+
+## world_sound
+
+Toca um som para todos os jogadores perto o bastante para ouvi-lo, com o mesmo tipo de nome de `player_sound`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 294 | 1.16 | region, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo, o desta região. |
+| `sound` | `str` | O ID do som. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | O controle de volume com que ele toca. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Onde. |
+| `volume` | `f32` | Volume, 1 para o normal. Acima de 1, chega mais longe. |
+| `pitch` | `f32` | Tom, 1 para o normal. |
+
+Retorna 0 se a operação for bem-sucedida.

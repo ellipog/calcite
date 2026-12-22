@@ -140,6 +140,7 @@ Vem som har en behörighetsnod när ingen behörighetsleverantör säger något 
 | `op_level_3` | 3 | Operatörer på nivå 3 och uppåt. |
 | `op_level_4` | 4 | Operatörer på nivå 4. |
 | `nobody` | 5 | Ingen, tills den tilldelas. |
+| `not_op` | 6 | Alla spelare som inte är operatörer. |
 
 ### DataOwner
 
@@ -581,6 +582,24 @@ Vad en sökväg i pluginens datamapp är.
 | --- | --- | --- |
 | `file` | 0 | En fil. |
 | `folder` | 1 | En mapp. |
+
+### SoundCategory
+
+Volymreglaget en klient spelar ett ljud under.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `master` | 0 | Bara huvudvolymen. |
+| `music` | 1 | Musik. |
+| `record` | 2 | Jukeboxar och notblock. |
+| `weather` | 3 | Väder. |
+| `block` | 4 | Block. |
+| `hostile` | 5 | Fientliga varelser. |
+| `neutral` | 6 | Vänliga varelser. |
+| `player` | 7 | Spelare. |
+| `ambient` | 8 | Omgivningen. |
+| `voice` | 9 | Röster och tal. |
+| `ui` | 10 | Gränssnittet. |
 
 ## Layouter {#layouts}
 

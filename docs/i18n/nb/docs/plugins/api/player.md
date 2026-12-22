@@ -1174,3 +1174,44 @@ int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size
 | `uuid` | [`layout:Uuid`](types.md#uuid) | UUID-en til spilleren. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## player_op_level
+
+Operatørnivået til en spiller, pålogget eller ikke.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 292 | 1.16 | region, global, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID-en til spilleren. |
+
+Returnerer antallet. 1 til 4, eller 0 for en spiller som ikke er operatør.
+
+## player_sound
+
+Spiller en lyd for én spiller, med samme navn som i `/playsound`, så en lyd som bare finnes i en ressurspakke virker også.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 293 | 1.16 | region, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `sound` | `str` | ID-en til lyden, for eksempel `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Glidebryteren den spilles under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Hvor i verdenen til spilleren. |
+| `volume` | `f32` | Volum, 1 for normalt. |
+| `pitch` | `f32` | Tonehøyde, 1 for normal. |
+
+Returnerer 0 når kallet lykkes.

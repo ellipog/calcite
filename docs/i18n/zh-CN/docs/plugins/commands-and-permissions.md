@@ -96,7 +96,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `arg_parsed<T>(cmd, name)` | 一个插件参数，由 `T.parse_arg` 读取。 |
 | `need(value, name)` | 该值；必需参数缺失时，失败并给出“missing argument”。 |
 | `reply(ctx, text, failure)` | 向发送者发送 `text`，`failure` 为 true 时显示为红色。 |
-| `suggest(ctx, options)` | 答复补全请求。只发送前 256 个选项。 |
+| `suggest(ctx, options)` | 答复补全请求。只发送前 256 个选项，它们会替换整个参数。要补全 `greedy` 参数中靠后的单词，请把输出设为包含 `options` 和 `from` 的复合标签，`from` 是该单词之前的 UTF-16 单元数。 |
 | `command_spec(path, args, optional_from, permission, scope)` | 构建 `command_register` 接受的规格。每个参数由 `arg_spec` 构建。 |
 
 `arg_` 系列辅助函数对未给出的参数返回 `none`，对无法按该类型读取的参数以 `Text` 失败。

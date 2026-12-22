@@ -143,3 +143,45 @@ int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 結果: [`layouts:WorldInfo`](types.md#worldinfo). ワールドごとに 1 件のレコード。
+
+## server_online_mode
+
+サーバーがプレイヤーのアカウントを Mojang に確認するかどうか（`online-mode`）。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 288 | 1.16 | region, global, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_online_mode(uint64_t ctx);
+```
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## server_max_players
+
+サーバーが受け入れるプレイヤーの数（`max-players`）。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 289 | 1.16 | region, global, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_max_players(uint64_t ctx);
+```
+
+件数を返します。 プレイヤーの最大数。
+
+## server_level_name
+
+ワールドのフォルダー名（`level-name`）。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 290 | 1.16 | region, global, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `str`. `world` などの名前。

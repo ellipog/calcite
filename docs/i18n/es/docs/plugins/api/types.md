@@ -140,6 +140,7 @@ Quién tiene un nodo de permiso si ningún proveedor de permisos indica lo contr
 | `op_level_3` | 3 | Operadores de nivel 3 o superior. |
 | `op_level_4` | 4 | Operadores de nivel 4. |
 | `nobody` | 5 | Nadie hasta que se conceda el permiso. |
+| `not_op` | 6 | Todos los jugadores que no son operadores. |
 
 ### DataOwner
 
@@ -581,6 +582,24 @@ Qué es una ruta de la carpeta de datos del plugin.
 | --- | --- | --- |
 | `file` | 0 | Un archivo. |
 | `folder` | 1 | Una carpeta. |
+
+### SoundCategory
+
+El control de volumen con el que el cliente reproduce un sonido.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `master` | 0 | Solo el volumen general. |
+| `music` | 1 | Música. |
+| `record` | 2 | Tocadiscos y bloques musicales. |
+| `weather` | 3 | Clima. |
+| `block` | 4 | Bloques. |
+| `hostile` | 5 | Criaturas hostiles. |
+| `neutral` | 6 | Criaturas amistosas. |
+| `player` | 7 | Jugadores. |
+| `ambient` | 8 | Ambiente y entorno. |
+| `voice` | 9 | Voz y diálogo. |
+| `ui` | 10 | La interfaz. |
 
 ## Disposiciones {#layouts}
 

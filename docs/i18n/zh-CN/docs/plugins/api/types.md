@@ -140,6 +140,7 @@ description: calcite_v1 的枚举及批量记录布局。
 | `op_level_3` | 3 | 等级 3 及以上的管理员。 |
 | `op_level_4` | 4 | 等级 4 的管理员。 |
 | `nobody` | 5 | 在授予前无人拥有权限。 |
+| `not_op` | 6 | 所有不是管理员的玩家。 |
 
 ### DataOwner
 
@@ -581,6 +582,24 @@ description: calcite_v1 的枚举及批量记录布局。
 | --- | --- | --- |
 | `file` | 0 | 文件。 |
 | `folder` | 1 | 文件夹。 |
+
+### SoundCategory
+
+客户端播放声音时使用的音量滑块。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `master` | 0 | 仅主音量。 |
+| `music` | 1 | 音乐。 |
+| `record` | 2 | 唱片机和音符盒。 |
+| `weather` | 3 | 天气。 |
+| `block` | 4 | 方块。 |
+| `hostile` | 5 | 敌对生物。 |
+| `neutral` | 6 | 友好生物。 |
+| `player` | 7 | 玩家。 |
+| `ambient` | 8 | 环境。 |
+| `voice` | 9 | 声音和语音。 |
+| `ui` | 10 | 界面。 |
 
 ## 布局 {#layouts}
 

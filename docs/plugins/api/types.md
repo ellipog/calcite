@@ -140,6 +140,7 @@ Who has a permission node when no permission provider says otherwise.
 | `op_level_3` | 3 | Operators of level 3 and up. |
 | `op_level_4` | 4 | Operators of level 4. |
 | `nobody` | 5 | No one, until granted. |
+| `not_op` | 6 | Every player who isn't an operator. |
 
 ### DataOwner
 
@@ -581,6 +582,24 @@ What a path in the plugin's data folder is.
 | --- | --- | --- |
 | `file` | 0 | A file. |
 | `folder` | 1 | A folder. |
+
+### SoundCategory
+
+The volume slider a client plays a sound under.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `master` | 0 | Master volume alone. |
+| `music` | 1 | Music. |
+| `record` | 2 | Jukeboxes and note blocks. |
+| `weather` | 3 | Weather. |
+| `block` | 4 | Blocks. |
+| `hostile` | 5 | Hostile creatures. |
+| `neutral` | 6 | Friendly creatures. |
+| `player` | 7 | Players. |
+| `ambient` | 8 | Ambient and environment. |
+| `voice` | 9 | Voice and speech. |
+| `ui` | 10 | The interface. |
 
 ## Layouts
 

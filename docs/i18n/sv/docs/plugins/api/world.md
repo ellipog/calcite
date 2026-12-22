@@ -596,3 +596,64 @@ int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, i
 | `chunk_z` | `i32` | Chunkens Z. |
 
 Returnerar 1 för ja och 0 för nej.
+
+## chunk_load
+
+Laddar en chunk innan anropet returnerar, och skapar den om den inte finns, så att blocken kan läsas. Servern väntar på den, som Paper gör, och den tiden räknas inte mot pluginets budgetar. Ger 0 när servern inte kan vänta, till exempel för en händelse mitt i en entitets tick. Chunken hålls inte kvar: den kan laddas ur igen några tick senare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 287 | 1.16 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `chunk_x` | `i32` | Chunkens X. |
+| `chunk_z` | `i32` | Chunkens Z. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## world_uuid
+
+En världs eget UUID, detsamma efter en omstart: det Bukkit lämnade i `uid.dat` i världens mapp, eller ett som görs av världens seed och dimension.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 291 | 1.16 | region, global, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+
+Resultat: [`layout:Uuid`](types.md#uuid). UUID:t.
+
+## world_sound
+
+Spelar ett ljud för alla spelare som är nära nog att höra det, med samma slags namn som i `player_sound`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 294 | 1.16 | region, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen, den här regionens. |
+| `sound` | `str` | Ljudets ID. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Reglaget det spelas under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Var. |
+| `volume` | `f32` | Volym, 1 för normal. Över 1 hörs det längre bort. |
+| `pitch` | `f32` | Tonhöjd, 1 för normal. |
+
+Returnerar 0 vid framgång.

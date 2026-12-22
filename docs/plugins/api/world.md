@@ -596,3 +596,64 @@ int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, i
 | `chunk_z` | `i32` | The chunk's Z. |
 
 Returns 1 for yes and 0 for no.
+
+## chunk_load
+
+Loads a chunk before it returns, making it if nothing has, so its blocks can be read. The server waits for it, as Paper does, and that time doesn't count toward the plugin's budgets. Returns 0 where the server can't wait, as for an event in the middle of an entity's tick. The chunk isn't kept: it can unload again a few ticks later.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 287 | 1.16 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `chunk_x` | `i32` | The chunk's X. |
+| `chunk_z` | `i32` | The chunk's Z. |
+
+Returns 1 for yes and 0 for no.
+
+## world_uuid
+
+A world's own UUID, the same after a restart: the one Bukkit left in `uid.dat` in the world's folder, or one made from the world's seed and dimension.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 291 | 1.16 | region, global, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+
+Result: [`layout:Uuid`](types.md#uuid). The UUID.
+
+## world_sound
+
+Plays a sound to every player near enough to hear it, named as `player_sound` names it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 294 | 1.16 | region, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world, this region's. |
+| `sound` | `str` | The sound's ID. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | The slider it plays under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where. |
+| `volume` | `f32` | Volume, 1 for normal. Above 1 it carries further. |
+| `pitch` | `f32` | Pitch, 1 for normal. |
+
+Returns 0 on success.

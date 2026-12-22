@@ -96,7 +96,7 @@ Um tipo do próprio plugin implementa `Argument`: `READS` (`"word"`, `"phrase"` 
 | `arg_parsed<T>(cmd, name)` | Um argumento do plugin, lido por `T.parse_arg`. |
 | `need(value, name)` | O valor, ou a falha "missing argument" para um argumento obrigatório que falta. |
 | `reply(ctx, text, failure)` | Envia `text` a quem enviou o comando, em vermelho quando `failure` é true. |
-| `suggest(ctx, options)` | Responde a um pedido de sugestões. As primeiras 256 opções são enviadas. |
+| `suggest(ctx, options)` | Responde a um pedido de sugestões. As primeiras 256 opções são enviadas e substituem o argumento inteiro. Para completar uma palavra posterior de um `greedy`, defina a saída como um compound com `options` e `from`, as unidades UTF-16 antes dessa palavra. |
 | `command_spec(path, args, optional_from, permission, scope)` | Monta a especificação que `command_register` recebe. `arg_spec` monta cada argumento. |
 
 As funções `arg_` retornam `none` para um argumento que não foi dado e falham com um `Text` para um que não pode ser lido como o tipo.

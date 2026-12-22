@@ -143,3 +143,45 @@ int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Resultat: [`layouts:WorldInfo`](types.md#worldinfo). Én post per verden.
+
+## server_online_mode
+
+Om serveren sjekker spillernes kontoer hos Mojang, `online-mode`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 288 | 1.16 | region, global, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_online_mode(uint64_t ctx);
+```
+
+Returnerer 1 for ja og 0 for nei.
+
+## server_max_players
+
+Hvor mange spillere serveren tar imot, `max-players`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 289 | 1.16 | region, global, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_max_players(uint64_t ctx);
+```
+
+Returnerer antallet. Det høyeste antallet spillere.
+
+## server_level_name
+
+Navnet på mappen til verdenen, `level-name`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 290 | 1.16 | region, global, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Navnet, for eksempel `world`.

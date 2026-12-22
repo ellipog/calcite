@@ -65,3 +65,23 @@ int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* pr
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | 子孫ノードの権限を既定で持つ対象。 |
 
 成功時は 0 を返します。
+
+## permission_check_default
+
+プレイヤーが権限ノードを持つかどうかを `permission_check` と同じように答えます。ただし、どのプラグインも登録していないノードには呼び出し側の既定値を使います。Bukkit プラグインのように実行中にノードを作るプラグインは、それぞれに決めた既定値を渡します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 295 | 1.16 | region, global, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `node` | `str` | ノード。 |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | どのプラグインも登録していないときに持つ人。 |
+
+該当する場合は 1、そうでなければ 0 を返します。

@@ -596,3 +596,64 @@ int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, i
 | `chunk_z` | `i32` | 区块的 Z。 |
 
 是则返回 1，否则返回 0。
+
+## chunk_load
+
+在返回之前加载一个区块，没有就生成，以便读取其中的方块。服务器会等待它，与 Paper 一样，这段时间不计入插件的预算。服务器无法等待时返回 0，例如实体刻进行到一半时的事件。区块不会被保留，几刻之后可能再次卸载。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 287 | 1.16 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `chunk_x` | `i32` | 区块的 X。 |
+| `chunk_z` | `i32` | 区块的 Z。 |
+
+是则返回 1，否则返回 0。
+
+## world_uuid
+
+世界自己的 UUID，重启后不变：Bukkit 在世界文件夹的 `uid.dat` 中留下的那个，或由世界种子和维度生成的一个。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 291 | 1.16 | region, global, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+
+结果： [`layout:Uuid`](types.md#uuid). UUID。
+
+## world_sound
+
+向所有近到能听见的玩家播放声音，名称写法与 `player_sound` 相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 294 | 1.16 | region, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界，即此区域所在的世界。 |
+| `sound` | `str` | 声音的 ID。 |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | 播放时使用的滑块。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 位置。 |
+| `volume` | `f32` | 音量，1 为正常。大于 1 时传得更远。 |
+| `pitch` | `f32` | 音高，1 为正常。 |
+
+成功时返回 0。

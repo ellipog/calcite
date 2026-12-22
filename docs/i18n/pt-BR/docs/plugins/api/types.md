@@ -140,6 +140,7 @@ Quem tem um nó de permissão quando nenhum provedor de permissões determina o 
 | `op_level_3` | 3 | Operadores de nível 3 ou superior. |
 | `op_level_4` | 4 | Operadores de nível 4. |
 | `nobody` | 5 | Ninguém até que a permissão seja concedida. |
+| `not_op` | 6 | Todos os jogadores que não são operadores. |
 
 ### DataOwner
 
@@ -581,6 +582,24 @@ O que é um caminho na pasta de dados do plugin.
 | --- | --- | --- |
 | `file` | 0 | Um arquivo. |
 | `folder` | 1 | Uma pasta. |
+
+### SoundCategory
+
+O controle de volume com que o cliente toca um som.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `master` | 0 | Só o volume principal. |
+| `music` | 1 | Música. |
+| `record` | 2 | Toca-discos e blocos musicais. |
+| `weather` | 3 | Clima. |
+| `block` | 4 | Blocos. |
+| `hostile` | 5 | Criaturas hostis. |
+| `neutral` | 6 | Criaturas amigáveis. |
+| `player` | 7 | Jogadores. |
+| `ambient` | 8 | Ambiente. |
+| `voice` | 9 | Voz e fala. |
+| `ui` | 10 | A interface. |
 
 ## Layouts {#layouts}
 

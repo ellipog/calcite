@@ -123,7 +123,13 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `entity_world` | エンティティがいるワールド。リージョンスコープでも使えます。 | `stale_handle` |
 | `entity_by_uuid` | ロード済みのエンティティ、またはオンラインプレイヤーのエンティティを UUID で取得します。サーバースコープ専用です。 | `not_found` |
 | `player_has_played` | プレイヤーが以前このサーバーに来たことがあるかどうか。サーバースコープ専用です。 | |
+| `chunk_load` | 戻る前にチャンクをロードし、なければ生成します。サーバーは待ちますが、プラグインの予算には数えません。エンティティのティックの途中など、待てないときは 0 です。`world_write` が必要です。サーバースコープ専用です。 | ロードされていないワールドには `stale_handle`。ワールドの端を越えると `bad_argument`。 |
+| `world_uuid` | ワールド自身の UUID。再起動後も変わりません。ワールドのフォルダーに Bukkit の `uid.dat` があればその値です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。`stale_handle` |
+| `player_op_level` | UUID で調べたオペレーターレベル。オンラインでなくても使え、それ以外の人は 0 です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
+| `player_sound`、`world_sound` | `/playsound` と同じ名前の書き方で、`SOUND_CATEGORY_*` のスライダーを指定して音を鳴らします。リージョンスコープでも使えます。 | ID でない名前や未知のスライダーには `bad_argument`。 |
+| `permission_check_default` | `permission_check` と同じですが、どのプラグインも登録していないノードには呼び出し側の既定値を使います。リージョンとグローバルのスコープでも使えます。 | `stale_handle` |
+| `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players`、`level-name`。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
 
-まだホストにないもの：`server_protocol`、`server_game_version`、`id_in_tag`。これらは `unsupported` を返します。
+まだホストにないもの：`id_in_tag`。`unsupported` を返します。
 
 シグネチャ、スコープ、レイアウトはリファレンス（英語）にあります：[コア](../../../../../docs/plugins/api/core.md)、[サーバー、時間、乱数](../../../../../docs/plugins/api/server.md)、[名前空間付き ID](../../../../../docs/plugins/api/id.md)、[テキスト](../../../../../docs/plugins/api/text.md)。

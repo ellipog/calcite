@@ -123,7 +123,13 @@ Et kall ser sine egne endringer med en gang: spillere og entiteter der det flytt
 | `entity_world` | Verdenen en entitet er i. Finnes også i regionkonteksten. | `stale_handle` |
 | `entity_by_uuid` | En innlastet entitet, eller entiteten til en pålogget spiller, slått opp etter UUID. Bare i serverkonteksten. | `not_found` |
 | `player_has_played` | Om en spiller har vært på serveren før. Bare i serverkonteksten. | |
+| `chunk_load` | Laster inn en chunk før kallet returnerer, og lager den hvis den ikke finnes. Serveren venter på den, uten at det teller mot pluginens budsjetter. 0 når den ikke kan vente, for eksempel midt i ticken til en entitet. Krever `world_write`. Bare i serverkonteksten. | `stale_handle` for en verden som ikke er lastet inn. `bad_argument` utenfor verdens kant. |
+| `world_uuid` | UUID-en til en verden, den samme etter en omstart. Den kommer fra Bukkits `uid.dat` i verdensmappen når filen finnes. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. `stale_handle` |
+| `player_op_level` | Nivået til en operatør etter UUID, pålogget eller ikke, og 0 for alle andre. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
+| `player_sound`, `world_sound` | Spiller en lyd med samme navn som i `/playsound`, under en `SOUND_CATEGORY_*`-glidebryter. Finnes også i regionkonteksten. | `bad_argument` for et navn som ikke er en ID, eller en ukjent glidebryter. |
+| `permission_check_default` | `permission_check`, med kallerens standard for en node ingen plugin har registrert. Finnes også i region- og global-konteksten. | `stale_handle` |
+| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` og `level-name`. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
 
-Mangler fortsatt i hosten: `server_protocol`, `server_game_version` eller `id_in_tag`. De returnerer `unsupported`.
+Mangler fortsatt i hosten: `id_in_tag`. Den returnerer `unsupported`.
 
 Du finner signaturer, virkeområder og dataoppsett i referansen for [kjernen](../../../../../docs/plugins/api/core.md), [serveren, tid og tilfeldige tall](../../../../../docs/plugins/api/server.md), [ID-er med navnerom](../../../../../docs/plugins/api/id.md) og [tekst](../../../../../docs/plugins/api/text.md).

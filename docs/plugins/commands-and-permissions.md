@@ -96,7 +96,7 @@ A type of the plugin's own implements `Argument`: `READS` (`"word"`, `"phrase"` 
 | `arg_parsed<T>(cmd, name)` | A plugin argument, read by `T.parse_arg`. |
 | `need(value, name)` | The value, or the failure "missing argument" for a required one that's absent. |
 | `reply(ctx, text, failure)` | Sends `text` to the sender, in red when `failure` is true. |
-| `suggest(ctx, options)` | Answers a completion request. The first 256 options are sent. |
+| `suggest(ctx, options)` | Answers a completion request. The first 256 options are sent, and replace the whole argument. To complete a later word of a `greedy` one, set the output to a compound of `options` and `from`, the UTF-16 units before that word. |
 | `command_spec(path, args, optional_from, permission, scope)` | Builds the spec `command_register` takes. `arg_spec` builds each argument. |
 
 The `arg_` helpers return `none` for an argument that wasn't given, and fail with a `Text` for one that doesn't read as the type.

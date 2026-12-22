@@ -143,3 +143,45 @@ int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Resultado: [`layouts:WorldInfo`](types.md#worldinfo). Un registro por mundo.
+
+## server_online_mode
+
+Si el servidor comprueba las cuentas de los jugadores con Mojang, `online-mode`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 288 | 1.16 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_online_mode(uint64_t ctx);
+```
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## server_max_players
+
+Cuántos jugadores admite el servidor, `max-players`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 289 | 1.16 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_max_players(uint64_t ctx);
+```
+
+Devuelve la cantidad. El máximo de jugadores.
+
+## server_level_name
+
+El nombre de la carpeta del mundo, `level-name`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 290 | 1.16 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `str`. El nombre, como `world`.

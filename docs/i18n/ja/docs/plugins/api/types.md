@@ -140,6 +140,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `op_level_3` | 3 | レベル 3 以上のオペレーター。 |
 | `op_level_4` | 4 | レベル 4 のオペレーター。 |
 | `nobody` | 5 | 権限が付与されるまで誰も持たない。 |
+| `not_op` | 6 | オペレーターではないすべてのプレイヤー。 |
 
 ### DataOwner
 
@@ -581,6 +582,24 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- |
 | `file` | 0 | ファイル。 |
 | `folder` | 1 | フォルダー。 |
+
+### SoundCategory
+
+クライアントが音を鳴らすときの音量スライダー。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `master` | 0 | 主音量のみ。 |
+| `music` | 1 | 音楽。 |
+| `record` | 2 | ジュークボックスと音符ブロック。 |
+| `weather` | 3 | 天候。 |
+| `block` | 4 | ブロック。 |
+| `hostile` | 5 | 敵対的な生き物。 |
+| `neutral` | 6 | 友好的な生き物。 |
+| `player` | 7 | プレイヤー。 |
+| `ambient` | 8 | 環境音。 |
+| `voice` | 9 | 声と会話。 |
+| `ui` | 10 | インターフェース。 |
 
 ## レイアウト {#layouts}
 

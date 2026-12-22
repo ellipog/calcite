@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 16u
 #define CALCITE_V1_ABI_VERSION 0x10010u
-#define CALCITE_V1_FN_COUNT 287u
+#define CALCITE_V1_FN_COUNT 296u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -239,6 +239,7 @@ extern "C" {
 #define CALCITE_V1_PERMISSION_DEFAULT_OP_LEVEL_3 3u
 #define CALCITE_V1_PERMISSION_DEFAULT_OP_LEVEL_4 4u
 #define CALCITE_V1_PERMISSION_DEFAULT_NOBODY 5u
+#define CALCITE_V1_PERMISSION_DEFAULT_NOT_OP 6u
 #define CALCITE_V1_DATA_OWNER_GLOBAL 0u
 #define CALCITE_V1_DATA_OWNER_PLAYER 1u
 #define CALCITE_V1_DATA_OWNER_ENTITY 2u
@@ -428,6 +429,17 @@ extern "C" {
 #define CALCITE_V1_VISIBILITY_PROFILE_STRICT_RAYS 1u
 #define CALCITE_V1_DATA_FOLDER_KIND_FILE 0u
 #define CALCITE_V1_DATA_FOLDER_KIND_FOLDER 1u
+#define CALCITE_V1_SOUND_CATEGORY_MASTER 0u
+#define CALCITE_V1_SOUND_CATEGORY_MUSIC 1u
+#define CALCITE_V1_SOUND_CATEGORY_RECORD 2u
+#define CALCITE_V1_SOUND_CATEGORY_WEATHER 3u
+#define CALCITE_V1_SOUND_CATEGORY_BLOCK 4u
+#define CALCITE_V1_SOUND_CATEGORY_HOSTILE 5u
+#define CALCITE_V1_SOUND_CATEGORY_NEUTRAL 6u
+#define CALCITE_V1_SOUND_CATEGORY_PLAYER 7u
+#define CALCITE_V1_SOUND_CATEGORY_AMBIENT 8u
+#define CALCITE_V1_SOUND_CATEGORY_VOICE 9u
+#define CALCITE_V1_SOUND_CATEGORY_UI 10u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -1498,6 +1510,15 @@ typedef struct CalciteHostV1 {
     int32_t (*data_folder_make)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
     int32_t (*data_folder_remove)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len);
     int32_t (*data_folder_rename)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+    int32_t (*chunk_load)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+    int32_t (*server_online_mode)(void* host, uint64_t ctx);
+    int32_t (*server_max_players)(void* host, uint64_t ctx);
+    int32_t (*server_level_name)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_uuid)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_op_level)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
+    int32_t (*player_sound)(void* host, uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+    int32_t (*world_sound)(void* host, uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+    int32_t (*permission_check_default)(void* host, uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2847,6 +2868,35 @@ CALCITE_V1_IMPORT("data_folder_remove") int32_t calcite_v1_data_folder_remove(ui
  * folder takes only a free path, else `io_error`. The folder it moves to must be there. (ID 286)
  */
 CALCITE_V1_IMPORT("data_folder_rename") int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+/* Loads a chunk before it returns, making it if nothing has, so its blocks can be read. The server
+ * waits for it, as Paper does, and that time doesn't count toward the plugin's budgets. Returns 0
+ * where the server can't wait, as for an event in the middle of an entity's tick. The chunk isn't
+ * kept: it can unload again a few ticks later. (ID 287)
+ */
+CALCITE_V1_IMPORT("chunk_load") int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+/* Whether the server checks players' accounts with Mojang, `online-mode`. (ID 288) */
+CALCITE_V1_IMPORT("server_online_mode") int32_t calcite_v1_server_online_mode(uint64_t ctx);
+/* How many players the server takes, `max-players`. (ID 289) */
+CALCITE_V1_IMPORT("server_max_players") int32_t calcite_v1_server_max_players(uint64_t ctx);
+/* The name of the world's folder, `level-name`. (ID 290) */
+CALCITE_V1_IMPORT("server_level_name") int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* A world's own UUID, the same after a restart: the one Bukkit left in `uid.dat` in the world's
+ * folder, or one made from the world's seed and dimension. (ID 291)
+ */
+CALCITE_V1_IMPORT("world_uuid") int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+/* A player's operator level, online or not. (ID 292) */
+CALCITE_V1_IMPORT("player_op_level") int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
+/* Plays a sound to one player, named as `/playsound` names it, so one that only a resource pack
+ * has works too. (ID 293)
+ */
+CALCITE_V1_IMPORT("player_sound") int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+/* Plays a sound to every player near enough to hear it, named as `player_sound` names it. (ID 294) */
+CALCITE_V1_IMPORT("world_sound") int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+/* Whether a player has a permission node, as `permission_check` says it, but with the caller's own
+ * default for a node no plugin registered. A plugin that makes nodes as it runs, as Bukkit plugins
+ * can, passes the default it gave each. (ID 295)
+ */
+CALCITE_V1_IMPORT("permission_check_default") int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -143,3 +143,45 @@ int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Resultat: [`layouts:WorldInfo`](types.md#worldinfo). En post per värld.
+
+## server_online_mode
+
+Om servern kontrollerar spelarnas konton hos Mojang, `online-mode`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 288 | 1.16 | region, global, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_online_mode(uint64_t ctx);
+```
+
+Returnerar 1 för ja och 0 för nej.
+
+## server_max_players
+
+Hur många spelare servern tar emot, `max-players`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 289 | 1.16 | region, global, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_max_players(uint64_t ctx);
+```
+
+Returnerar antalet. Det högsta antalet spelare.
+
+## server_level_name
+
+Namnet på världens mapp, `level-name`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 290 | 1.16 | region, global, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Namnet, till exempel `world`.

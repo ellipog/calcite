@@ -596,3 +596,64 @@ int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, i
 | `chunk_z` | `i32` | Z for chunken. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## chunk_load
+
+Laster inn en chunk før kallet returnerer, og lager den hvis den ikke finnes, slik at blokkene kan leses. Serveren venter på den, slik Paper gjør, og den tiden teller ikke mot pluginens budsjetter. Gir 0 når serveren ikke kan vente, for eksempel for en hendelse midt i ticken til en entitet. Chunken holdes ikke inne: den kan lastes ut igjen noen tick senere.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 287 | 1.16 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `chunk_x` | `i32` | X for chunken. |
+| `chunk_z` | `i32` | Z for chunken. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## world_uuid
+
+UUID-en til en verden, den samme etter en omstart: den Bukkit la igjen i `uid.dat` i verdensmappen, eller en som lages av verdenens seed og dimensjon.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 291 | 1.16 | region, global, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+
+Resultat: [`layout:Uuid`](types.md#uuid). UUID-en.
+
+## world_sound
+
+Spiller en lyd for alle spillere som er nære nok til å høre den, med samme slags navn som i `player_sound`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 294 | 1.16 | region, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen til denne regionen. |
+| `sound` | `str` | ID-en til lyden. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Glidebryteren den spilles under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Hvor. |
+| `volume` | `f32` | Volum, 1 for normalt. Over 1 høres den lenger unna. |
+| `pitch` | `f32` | Tonehøyde, 1 for normal. |
+
+Returnerer 0 når kallet lykkes.

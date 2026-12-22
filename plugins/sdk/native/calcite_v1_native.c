@@ -2336,4 +2336,76 @@ int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, siz
     return t->data_folder_rename(t->host, ctx, from_ptr, from_len, to_ptr, to_len);
 }
 
+int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 287u || (size_t)t->struct_size < offsetof(CalciteHostV1, chunk_load) + sizeof(t->chunk_load) || t->chunk_load == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->chunk_load(t->host, ctx, world, chunk_x, chunk_z);
+}
+
+int32_t calcite_v1_server_online_mode(uint64_t ctx) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 288u || (size_t)t->struct_size < offsetof(CalciteHostV1, server_online_mode) + sizeof(t->server_online_mode) || t->server_online_mode == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->server_online_mode(t->host, ctx);
+}
+
+int32_t calcite_v1_server_max_players(uint64_t ctx) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 289u || (size_t)t->struct_size < offsetof(CalciteHostV1, server_max_players) + sizeof(t->server_max_players) || t->server_max_players == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->server_max_players(t->host, ctx);
+}
+
+int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 290u || (size_t)t->struct_size < offsetof(CalciteHostV1, server_level_name) + sizeof(t->server_level_name) || t->server_level_name == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->server_level_name(t->host, ctx, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 291u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_uuid) + sizeof(t->world_uuid) || t->world_uuid == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_uuid(t->host, ctx, world, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 292u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_op_level) + sizeof(t->player_op_level) || t->player_op_level == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_op_level(t->host, ctx, uuid_ptr, uuid_len);
+}
+
+int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 293u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_sound) + sizeof(t->player_sound) || t->player_sound == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_sound(t->host, ctx, player, sound_ptr, sound_len, category, at_ptr, at_len, volume, pitch);
+}
+
+int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 294u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_sound) + sizeof(t->world_sound) || t->world_sound == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_sound(t->host, ctx, world, sound_ptr, sound_len, category, at_ptr, at_len, volume, pitch);
+}
+
+int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 295u || (size_t)t->struct_size < offsetof(CalciteHostV1, permission_check_default) + sizeof(t->permission_check_default) || t->permission_check_default == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->permission_check_default(t->host, ctx, player, node_ptr, node_len, granted_to);
+}
+
 #endif

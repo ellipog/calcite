@@ -44,7 +44,7 @@ import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
 import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE}
-import plugin.service_host.{Broadcast, Departures, LiveInputs, ServiceHost, ServiceUndo, Snapshot}
+import plugin.service_host.{Broadcast, Departures, LiveInputs, ServerFacts, ServiceHost, ServiceUndo, Snapshot}
 import plugin.services.{Delivery, Finder, Firing, Follows, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, PostSnapshot, Scheduled, Scheduler, SchedulerSnapshot, Target, loading_chunk}
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_COMMAND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
@@ -498,7 +498,7 @@ pub struct Plugin {
 fn whole_kind(kind: u32) -> bool {
     return match kind {
         CALL_KIND_EVENT | CALL_KIND_COMMAND | CALL_KIND_TASK | CALL_KIND_MESSAGE | CALL_KIND_ASYNC => true,
-        CALL_KIND_CALLBACK | CALL_KIND_DIALOG | CALL_KIND_RPC => true,
+        CALL_KIND_CALLBACK | CALL_KIND_DIALOG | CALL_KIND_RPC | CALL_KIND_RELOAD => true,
         _ => false,
     }
 }
@@ -3814,6 +3814,9 @@ pub struct PluginHost {
     /// if its call succeeded, for the server to set at the end of the step that made them
     /// (CAL-2200).
     pub block_writes: List<BlockWrite> = List<BlockWrite>()
+    // The plugins granted `whole_world` that a reload put in place, by ID, with the version each
+    // replaced, till their `on_reload` is called (CAL-2839).
+    entering: List<(String, String)> = []
     /// The moves calls in the server scope asked for since the last barrier, which makes them.
     pub waiting_moves: List<PlayerChange> = []
     // The states among the first of them, as calls in the server scope read them (CAL-2839).
@@ -5984,6 +5987,11 @@ impl PluginHost {
         if let s = mut self.services { s.value.players_folder = some(folder) }
     }
 
+    /// What the server says of itself (CAL-2839).
+    pub fn know_facts(mut self, facts: own ServerFacts) {
+        if let s = mut self.services { s.value.facts = some(Shared(facts)) }
+    }
+
     /// Whether the player `id` is known to have been here before.
     pub fn visited(self, id: Uuid) -> bool {
         return if let s = self.services { s.value.visited.contains(id) } else { false }
@@ -6446,7 +6454,10 @@ impl PluginHost {
         // client did is refused where a handler that could cancel it didn't run, so a flood
         // can't get past a check (CAL-2019).
         let lifecycle = event == EVENT_PLAYER_JOIN or event == EVENT_PLAYER_KICK or event == EVENT_PLAYER_QUIT or event == EVENT_PLAYER_TRANSFER or event == EVENT_HOT_RESTART_ADOPT
-        let load_call = if let n = notice { n.loading } else { false }
+        // A plugin sets itself up in `server_started`, before any player can join, and puts itself
+        // away in `server_stopping`, each once in a run, so they have the time a load has (CAL-2839).
+        let once = event == EVENT_SERVER_STARTED or event == EVENT_SERVER_STOPPING
+        let load_call = once or (if let n = notice { n.loading } else { false })
         let budget = if load_call { Budget.Load } else if self.client == 0 { Budget.Tick } else if lifecycle { Budget.Packet } else { Budget.Client }
         let tick_limited = not load_call and event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
         var unjudged = false
@@ -9666,8 +9677,29 @@ impl PluginHost {
         // The old version is only gone now, after the replacement committed.
         self.queue_change(i, PluginChange.Reload)
         self.queue_change(i, PluginChange.Enabled)
-        _ = self.call(i, String("on_reload"), SCOPE_GLOBAL, Budget.Load, CALL_KIND_RELOAD, 0, from.to_bytes())
+        // One whose calls reach the whole world waits for the server to lend it (CAL-2839).
+        if self.plugins[i].whole() {
+            self.entering.push((id, from))
+        } else {
+            _ = self.call(i, String("on_reload"), SCOPE_GLOBAL, Budget.Load, CALL_KIND_RELOAD, 0, from.to_bytes())
+        }
         return true
+    }
+
+    /// Whether a plugin granted `whole_world` was put in place and hasn't had its `on_reload`.
+    pub fn has_entering(self) -> bool {
+        return not self.entering.is_empty()
+    }
+
+    /// Calls `on_reload` of the plugins granted `whole_world` that a reload put in place, with the
+    /// server's worlds and players lent (CAL-2839).
+    pub fn enter_reloaded(mut self) {
+        let waiting = self.entering.copy()
+        self.entering.clear()
+        for (id, from) in waiting {
+            let i = self.find(id) else continue
+            _ = self.call(i, String("on_reload"), SCOPE_GLOBAL, Budget.Load, CALL_KIND_RELOAD, 0, from.to_bytes())
+        }
     }
 
     // Why the new version `r` can't take plugin `i`'s place live, or none. A plugin that depends
