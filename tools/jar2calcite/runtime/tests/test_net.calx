@@ -1,0 +1,561 @@
+// The network, and tasks that wait for it.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BUFFERED_READER, DATA_OUTPUT_STREAM, EXCEPTION, GSON_BUILDER, HASH_MAP, INPUT_STREAM_READER, INTEGER, JSON_ARRAY, JSON_OBJECT, MAP, OBJECT_ARRAY, STRING_ARRAY, URI, URL}
+import jrt.gson
+import jrt.net
+import jrt.object.{box_bool, box_double, box_int, table_entries}
+import jrt.streams_io
+import jrt.vm.{CAUSE, MESSAGE, Vm}
+import jrt.waits.{HttpAnswer, HttpFailure, HttpHeader, HttpResult}
+
+const API: str = "https://api.modrinth.com/v2/project/GM9AuKjX/version?include_changelog=false&loaders=paper"
+const STATS: str = "https://bStats.org/api/v2/data/bukkit"
+
+fn main() {
+    update_check()
+    update_check_fails()
+    memory_goes_back()
+    two_requests()
+    refused_waits()
+    no_handler_sees_it()
+    statistics()
+    statistics_fail()
+    addresses()
+    requests()
+    json_reading()
+    json_failures()
+    json_values()
+    json_changes()
+    json_writing()
+    json_plain()
+    println("net: all passed")
+}
+
+fn is(got: String, want: String, why: str) {
+    assert(got == want, "{why}: `{got}`, not `{want}`")
+}
+
+fn told(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let class = vm.class_name(vm.class_of(o)!)
+    let message = vm.peek_r(o, MESSAGE)
+    return if message == NULL { class } else { "{class}: {vm.text(message)!}" }
+}
+
+fn text(vm: Vm, o: Ref) -> String {
+    return if o == NULL { "null" } else { vm.text(o)! }
+}
+
+fn answer(status: i32, body: str) -> HttpResult {
+    return HttpResult.Answered(HttpAnswer { status: status, headers: [HttpHeader { name: "content-type", value: "application/json" }, HttpHeader { name: "X-Two", value: "a" }, HttpHeader { name: "X-Two", value: "b" }], body: String(body).to_bytes() })
+}
+
+/// JustTPA's update check, a call at a time as its bytecode has it.
+fn check_updates(vm: mut Vm, _task: Ref) ! Thrown {
+    vm.host.log("INFO", "Checking for updates...")
+    let client = net.new_http_client(mut vm)
+    let builder = net.new_request_builder(mut vm)
+    let address = vm.new_text(API)
+    let uri = try net.uri_create(mut vm, address)
+    _ = try net.request_uri(mut vm, builder, uri)
+    _ = try net.method_get(mut vm, builder)
+    let name = vm.new_text("User-Agent")
+    let value = vm.new_text("JustTPA/1")
+    _ = try net.add_header(mut vm, builder, name, value)
+    let request = try net.build_request(mut vm, builder)
+    let handler = net.handle_text(mut vm)
+    let response = try net.send(mut vm, client, request, handler)
+    if (try net.response_status(vm, response)) != 200 {
+        vm.host.log("WARN", "Failed to check for updates")
+        return
+    }
+    let body = try net.response_body(vm, response)
+    let tree = try gson.parse_string(mut vm, body)
+    let list = try gson.as_array(mut vm, tree)
+    let newest = try gson.array_get(mut vm, list, 0)
+    let first = try gson.as_object(mut vm, newest)
+    let key = vm.new_text("version_number")
+    let number = try gson.object_get(vm, first, key)
+    let version = try gson.as_string(mut vm, number)
+    let shown = try vm.text(version)
+    vm.host.log("INFO", "A new version is available: {shown}")
+}
+
+fn new_task(vm: mut Vm) -> Ref {
+    let task = vm.new_object(EXCEPTION)
+    vm.keep(task)
+    return task
+}
+
+fn update_check() {
+    var vm = start()
+    let task = new_task(mut vm)
+    let before = vm.live_count()
+    assert(not net.run_waiting(mut vm, task, check_updates)!, "the task waits")
+    assert(vm.live_count() == before and vm.host.asked.len() == 1, "with nothing left behind but its request")
+    is(vm.host.done.join("|"), "log INFO Checking for updates...", "what it said first is said at once")
+    assert(not net.run_waiting(mut vm, task, check_updates)! and vm.host.asked.len() == 1, "asking again changes nothing")
+    vm.collect()
+    vm.host.web.insert(API, answer(200, "[\{\"version_number\": \"3.2\"\}]"))
+    assert(net.run_waiting(mut vm, task, check_updates)!, "it's over once the answer is there")
+    is(vm.host.done.join("|"), "log INFO Checking for updates...|log INFO A new version is available: 3.2", "and goes on from there")
+    let ask = vm.host.asked[0].copy()
+    assert(vm.host.asked.len() == 1 and ask.method == "GET" and not ask.follow and ask.headers.len() == 1, "with one request, as the plugin wrote it")
+    is(ask.headers[0].value, "JustTPA/1", "and its own User-Agent")
+    // The same object can run again, as a timer's does.
+    assert(not net.run_waiting(mut vm, task, check_updates)!, "a second run waits for an answer of its own")
+    assert(net.run_waiting(mut vm, task, check_updates)! and vm.host.asked.len() == 2, "and gets it")
+    let broken = new_task(mut vm)
+    vm.host.web.insert(API, answer(500, "oops"))
+    assert(not net.run_waiting(mut vm, broken, check_updates)! and net.run_waiting(mut vm, broken, check_updates)!, "a bad status is an answer")
+    is(vm.host.done[vm.host.done.len() - 1], "log WARN Failed to check for updates", "which the plugin sees")
+}
+
+fn failing(vm: mut Vm, why: HttpFailure) -> Ref {
+    let task = new_task(mut vm)
+    vm.host.web.insert(API, HttpResult.Failed(why.copy()))
+    assert(not net.run_waiting(mut vm, task, check_updates)!, "the task waits")
+    if let err(e) = net.run_waiting(mut vm, task, check_updates) {
+        return vm.caught(e)
+    }
+    panic("a request that failed threw nothing")
+}
+
+fn update_check_fails() {
+    var vm = start()
+    let e = failing(mut vm, HttpFailure.UnknownHost)
+    is(told(mut vm, Thrown.Ex(e)), "java.net.ConnectException", "an unknown host has no message")
+    let root = vm.peek_r(vm.peek_r(e, CAUSE), CAUSE)
+    is(told(mut vm, Thrown.Ex(root)), "java.nio.channels.UnresolvedAddressException", "but a cause")
+    let refused = failing(mut vm, HttpFailure.Refused)
+    is(told(mut vm, Thrown.Ex(refused)), "java.net.ConnectException: Connection refused", "no server")
+    let late = failing(mut vm, HttpFailure.TimedOut)
+    is(told(mut vm, Thrown.Ex(late)), "java.net.http.HttpTimeoutException: request timed out", "no answer")
+    assert(vm.waits.parked.is_empty() and not vm.waits.running, "and nothing waits any more")
+}
+
+/// Counts in an object that was there before, then asks.
+fn count_and_ask(vm: mut Vm, task: Ref) ! Thrown {
+    let counter = vm.peek_r(task, CAUSE)
+    let n = vm.peek_i(counter, 0)
+    vm.put_i(counter, 0, n + 1)
+    let extra = vm.new_text("made on the way")
+    vm.put_r(task, MESSAGE, extra)
+    try check_updates(mut vm, task)
+}
+
+fn memory_goes_back() {
+    var vm = start()
+    let task = new_task(mut vm)
+    let counter = box_int(mut vm, 5)
+    vm.put_r(task, CAUSE, counter)
+    assert(not net.run_waiting(mut vm, task, count_and_ask)!, "the task waits")
+    assert(vm.peek_i(counter, 0) == 5 and vm.peek_r(task, MESSAGE) == NULL, "as if it hadn't started")
+    // Others go on while it waits, and it sees what they did.
+    vm.put_i(counter, 0, 10)
+    vm.host.web.insert(API, answer(500, ""))
+    assert(net.run_waiting(mut vm, task, count_and_ask)! and vm.peek_i(counter, 0) == 11, "and it counts once")
+    assert(vm.is_a(counter, INTEGER), "in the same object")
+}
+
+fn fetch(vm: mut Vm, address: String) -> String ! Thrown {
+    let url = vm.new_object(URL)
+    let given = vm.new_text(address.copy())
+    try net.url_init(mut vm, url, given)
+    let c = try net.open_connection(mut vm, url)
+    let stream = try net.get_input_stream(mut vm, c)
+    return try streams_io.read_bytes_text(mut vm, stream)
+}
+
+fn ask_twice(vm: mut Vm, _task: Ref) ! Thrown {
+    vm.host.log("INFO", "one")
+    let a = try fetch(mut vm, "http://a.example/1")
+    vm.host.log("INFO", "got {a}")
+    let b = try fetch(mut vm, "http://a.example/{a}")
+    vm.host.log("INFO", "got {b}")
+}
+
+fn two_requests() {
+    var vm = start()
+    let task = new_task(mut vm)
+    vm.host.web.insert("http://a.example/1", answer(200, "2"))
+    vm.host.web.insert("http://a.example/2", answer(200, "end"))
+    assert(not net.run_waiting(mut vm, task, ask_twice)! and not net.run_waiting(mut vm, task, ask_twice)! and net.run_waiting(mut vm, task, ask_twice)!, "it waits for each")
+    is(vm.host.done.join("|"), "log INFO one|log INFO got 2|log INFO got end", "and says everything once")
+    assert(vm.host.asked.len() == 2, "with two requests")
+}
+
+fn save_and_ask(vm: mut Vm, task: Ref) ! Thrown {
+    _ = vm.host.make_folder("cache")
+    try check_updates(mut vm, task)
+}
+
+fn ask_the_time(vm: mut Vm, _task: Ref) ! Thrown {
+    vm.host.clock += 1
+    let now = vm.host.now_millis()
+    _ = try fetch(mut vm, "http://a.example/?t={now}")
+}
+
+fn refused_waits() {
+    var vm = start()
+    let task = new_task(mut vm)
+    // A change that can't be taken back would happen twice.
+    if let err(e) = net.run_waiting(mut vm, task, save_and_ask) {
+        is(told(mut vm, e), "java.io.IOException: Calcite can't wait for {API}, since this task has changed something outside already and would do it twice", "a task that changed something can't wait")
+    } else {
+        panic("a change would happen twice")
+    }
+    assert(vm.host.asked.is_empty(), "so it doesn't ask")
+    if let err(e) = check_updates(mut vm, task) {
+        is(told(mut vm, e), "java.io.IOException: Calcite can't wait for {API} here, since the server would stop. Only an asynchronous task can", "nor can the server's own thread")
+    } else {
+        panic("the server waited")
+    }
+    var runs = 0
+    loop {
+        runs += 1
+        assert(runs < 10, "a task that never asks the same must end")
+        for ask in vm.host.asked {
+            vm.host.web.insert(ask.url.copy(), answer(200, ""))
+        }
+        match net.run_waiting(mut vm, task, ask_the_time) {
+            ok(over) => assert(not over, "it can't get an answer"),
+            err(e) => {
+                assert(told(mut vm, e).contains("asks for something else each time"), "and says so")
+                break
+            },
+        }
+    }
+}
+
+fn no_handler_sees_it() {
+    var vm = start()
+    if let err(e) = vm.landed(Thrown.Waiting) {
+        assert(e == Thrown.Waiting, "a Java handler, `finally` too, lets a waiting task through")
+    } else {
+        panic("a handler caught a waiting task")
+    }
+    let o = vm.landed(Thrown.NullPointer)!
+    is(told(mut vm, Thrown.Ex(o)), "java.lang.NullPointerException", "and gets everything else")
+}
+
+/// bStats' `sendData`.
+fn send_data(vm: mut Vm, _task: Ref) ! Thrown {
+    let url = vm.new_object(URL)
+    let address = vm.new_text(STATS)
+    try net.url_init(mut vm, url, address)
+    let c = try net.open_connection(mut vm, url)
+    let method = vm.new_text("POST")
+    try net.set_request_method(mut vm, c, method)
+    for (name, value) in [("Accept", "application/json"), ("Connection", "close"), ("Content-Encoding", "gzip"), ("Content-Length", "3")] {
+        let n = vm.new_text(String(name))
+        let v = vm.new_text(String(value))
+        try net.add_request_property(mut vm, c, n, v)
+    }
+    for (name, value) in [("Content-Type", "application/json"), ("User-Agent", "Metrics-Service/1")] {
+        let n = vm.new_text(String(name))
+        let v = vm.new_text(String(value))
+        try net.set_request_property(mut vm, c, n, v)
+    }
+    try net.set_do_output(mut vm, c, true)
+    let out = vm.new_object(DATA_OUTPUT_STREAM)
+    let behind = try net.get_output_stream(mut vm, c)
+    streams_io.filter_out_init(mut vm, out, behind)
+    let bytes = jrt_bytes(mut vm, [1, 2, 3])
+    try streams_io.write_array(mut vm, out, bytes)
+    try (vm.hooks.close)(mut vm, out)
+    let decoder = vm.new_object(INPUT_STREAM_READER)
+    let stream = try net.get_input_stream(mut vm, c)
+    try streams_io.stream_reader_init(mut vm, decoder, stream)
+    let reader = vm.new_object(BUFFERED_READER)
+    try streams_io.buffered_reader_init(mut vm, reader, decoder)
+    let line = try streams_io.read_line(mut vm, reader)
+    try (vm.hooks.close)(mut vm, reader)
+    let shown = text(vm, line)
+    vm.host.log("INFO", "Sent data to bStats and received response: {shown}")
+}
+
+fn jrt_bytes(vm: mut Vm, bytes: List<i8>) -> Ref {
+    let a = vm.new_bytes(OBJECT_ARRAY, i32.wrap(bytes.len()))!
+    for (i, b) in bytes.enumerate() {
+        vm.store_b(a, i32.wrap(i), i32(b))!
+    }
+    return a
+}
+
+fn statistics() {
+    var vm = start()
+    let task = new_task(mut vm)
+    vm.host.web.insert(STATS, answer(200, "\{\"message\":\"Success\"\}\n"))
+    assert(not net.run_waiting(mut vm, task, send_data)! and net.run_waiting(mut vm, task, send_data)!, "bStats waits, then goes on")
+    is(vm.host.done.join("|"), "log INFO Sent data to bStats and received response: \{\"message\":\"Success\"\}", "with the answer")
+    let ask = vm.host.asked[0].copy()
+    assert(vm.host.asked.len() == 1 and ask.method == "POST" and ask.body == [1u8, 2, 3], "its body goes once")
+    is(ask.headers.map(|h| "{h.name}: {h.value}").join("|"), "Accept: application/json|Content-Encoding: gzip|Content-Type: application/json|User-Agent: Metrics-Service/1", "with the plugin's headers, less those Java writes itself")
+}
+
+fn asks_plainly(vm: mut Vm, _task: Ref) ! Thrown {
+    _ = try fetch(mut vm, "http://a.example/x#part")
+}
+
+fn failed_plainly(vm: mut Vm, result: HttpResult) -> String {
+    let task = new_task(mut vm)
+    vm.host.web.insert("http://a.example/x", result.copy())
+    assert(not net.run_waiting(mut vm, task, asks_plainly)!, "it waits")
+    if let err(e) = net.run_waiting(mut vm, task, asks_plainly) {
+        return told(mut vm, e)
+    }
+    return "nothing"
+}
+
+fn statistics_fail() {
+    var vm = start()
+    is(failed_plainly(mut vm, answer(404, "no")), "java.io.FileNotFoundException: http://a.example/x#part", "404 is a missing file")
+    is(failed_plainly(mut vm, answer(503, "no")), "java.io.IOException: Server returned HTTP response code: 503 for URL: http://a.example/x#part", "another bad status says which")
+    is(failed_plainly(mut vm, HttpResult.Failed(HttpFailure.UnknownHost)), "java.net.UnknownHostException: a.example", "an unknown host has its name")
+    is(failed_plainly(mut vm, HttpResult.Failed(HttpFailure.TimedOut)), "java.net.SocketTimeoutException: Read timed out", "a late answer")
+    let names = vm.host.asked[0].headers.map(|h| h.name.copy())
+    is(names.join("|"), "User-Agent|Accept", "Java adds its own headers")
+}
+
+fn uri_told(vm: mut Vm, address: str) -> String {
+    let given = vm.new_text(String(address))
+    let o = vm.new_object(URI)
+    if let err(e) = net.uri_init(mut vm, o, given) {
+        return told(mut vm, e)
+    }
+    let host = text(vm, net.get_host(vm, o)!)
+    let path_ref = net.get_path(mut vm, o)!
+    let query_ref = net.get_query(mut vm, o)!
+    return "{host} {net.get_port(vm, o)!} {text(vm, path_ref)} {text(vm, query_ref)}"
+}
+
+fn url_told(vm: mut Vm, address: str) -> String {
+    let given = vm.new_text(String(address))
+    let o = vm.new_object(URL)
+    if let err(e) = net.url_init(mut vm, o, given) {
+        return told(mut vm, e)
+    }
+    let file = net.url_file(mut vm, o)!
+    return "{text(vm, net.get_host(vm, o)!)} {net.get_port(vm, o)!} {text(vm, file)} {text(vm, net.address_text(vm, o)!)}"
+}
+
+fn addresses() {
+    var vm = start()
+    is(uri_told(mut vm, "https://me@Example.com:8443/a%20b?q=%C3%A9#f"), "Example.com 8443 /a b q=é", "a URI has its parts")
+    is(uri_told(mut vm, "http://a.example/a b"), "java.net.URISyntaxException: Illegal character in path at index 18: http://a.example/a b", "a space isn't allowed")
+    is(uri_told(mut vm, "http://a.example/é?a=\{\}"), "java.net.URISyntaxException: Illegal character in query at index 21: http://a.example/é?a=\{\}", "the place counts characters")
+    is(uri_told(mut vm, "http://"), "java.net.URISyntaxException: Expected authority at index 7: http://", "a host has to come")
+    is(uri_told(mut vm, "a%zz"), "java.net.URISyntaxException: Malformed escape pair at index 1: a%zz", "an escape needs its digits")
+    is(uri_told(mut vm, "mailto:a@b"), "null -1 null null", "one that isn't a place has no parts")
+    let bad = vm.new_text("http://a b")
+    if let err(e) = net.uri_create(mut vm, bad) {
+        is(told(mut vm, e), "java.lang.IllegalArgumentException: Illegal character in authority at index 7: http://a b", "create throws its own")
+    } else {
+        panic("a bad URI was made")
+    }
+    is(url_told(mut vm, " https://a.example:81/x?y#z "), "a.example 81 /x?y https://a.example:81/x?y#z", "a URL has its parts")
+    is(url_told(mut vm, "a.example/x"), "java.net.MalformedURLException: no protocol: a.example/x", "a URL needs a protocol")
+    is(url_told(mut vm, "nope://a"), "java.net.MalformedURLException: unknown protocol: nope", "that Java knows")
+}
+
+fn requests() {
+    var vm = start()
+    let b = net.new_request_builder(mut vm)
+    if let err(e) = net.build_request(mut vm, b) {
+        is(told(mut vm, e), "java.lang.IllegalStateException: uri is null", "a request needs a URI")
+    } else {
+        panic("a request without a URI was made")
+    }
+    let host = vm.new_text("Host")
+    let value = vm.new_text("x")
+    if let err(e) = net.add_header(mut vm, b, host, value) {
+        is(told(mut vm, e), "java.lang.IllegalArgumentException: restricted header name: \"Host\"", "Java keeps some headers")
+    } else {
+        panic("a header Java keeps was taken")
+    }
+    let odd = vm.new_array_of(STRING_ARRAY, [host])
+    if let err(e) = net.add_headers(mut vm, b, odd) {
+        is(told(mut vm, e), "java.lang.IllegalArgumentException: wrong number, 1, of parameters", "names come with values")
+    } else {
+        panic("a name without a value was taken")
+    }
+    let file = vm.new_text("file:/x")
+    let uri = net.uri_create(mut vm, file)!
+    if let err(e) = net.request_uri(mut vm, b, uri) {
+        is(told(mut vm, e), "java.lang.IllegalArgumentException: invalid URI scheme file", "and only the web")
+    } else {
+        panic("a file was asked for")
+    }
+}
+
+/// What JsonParser makes of this, as its toString has it, or what it throws, less Gson's link.
+fn parsed(vm: mut Vm, json: str) -> String {
+    let given = vm.new_text(String(json))
+    match gson.parse_string(mut vm, given) {
+        ok(e) => {
+            let shown = gson.element_string(mut vm, e)!
+            return text(vm, shown)
+        },
+        err(e) => return told(mut vm, e).lines()[0].copy(),
+    }
+}
+
+fn json_reading() {
+    var vm = start()
+    is(parsed(mut vm, #" {"b": [1, -2.50, 1e3], "a": {"x": null, "y": true}, "": "é\n"} "#), #"{"b":[1,-2.50,1e3],"a":{"x":null,"y":true},"":"é\n"}"#, "order and numbers stay as they were")
+    is(parsed(mut vm, #"{"a":1,"b":2,"a":3}"#), #"{"a":3,"b":2}"#, "a key twice keeps its place and its last value")
+    is(parsed(mut vm, #""\ud83d\ude00\u0041\/\'""#), "\"\u{1F600}A/'\"", "escapes are read")
+    is(parsed(mut vm, #"{a: 'x', b = word; "c" => 012} // done"#), #"{"a":"x","b":"word","c":"012"}"#, "it's as lenient as Gson")
+    is(parsed(mut vm, "[1,,2,]"), "[1,null,2,null]", "a missing element is null")
+    is(parsed(mut vm, "# note\n[TRUE, Null, /* no */ nan]"), "[true,null,\"nan\"]", "words are what they look like")
+    is(parsed(mut vm, ")]\}'\n\{\}"), "\{\}", "a guard against browsers is skipped")
+    is(parsed(mut vm, "  "), "null", "nothing is null")
+    is(parsed(mut vm, "[<a>]"), "[\"<a>\"]", "toString leaves HTML alone")
+}
+
+fn json_failures() {
+    var vm = start()
+    is(parsed(mut vm, "[1, 2"), "com.google.gson.JsonSyntaxException: java.io.EOFException: End of input at line 1 column 6 path $[2]", "it ends too early")
+    is(parsed(mut vm, "\{\"a\" 1\}"), "com.google.gson.JsonSyntaxException: com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 7 path $.a", "a colon is missing")
+    is(parsed(mut vm, "\{\"a\":1,\}"), "com.google.gson.JsonSyntaxException: com.google.gson.stream.MalformedJsonException: Expected name at line 1 column 9 path $.a", "a comma too many")
+    is(parsed(mut vm, "\{\} x"), "com.google.gson.JsonSyntaxException: Did not consume the entire document.", "more after the end")
+    is(parsed(mut vm, "\n[\"x"), "com.google.gson.JsonSyntaxException: com.google.gson.stream.MalformedJsonException: Unterminated string at line 2 column 4 path $[0]", "an open string")
+    let deep = "[".repeat(300)
+    let given = vm.new_text(deep)
+    if let err(e) = gson.parse_string(mut vm, given) {
+        assert(told(mut vm, e).contains("Nesting limit 255 reached"), "too deep")
+    } else {
+        panic("it went too deep")
+    }
+}
+
+fn element(vm: mut Vm, json: str) -> Ref {
+    let given = vm.new_text(String(json))
+    return gson.parse_string(mut vm, given)!
+}
+
+fn json_values() {
+    var vm = start()
+    let n = element(mut vm, "7.9")
+    assert(gson.as_int(mut vm, n)! == 7 and gson.as_double(mut vm, n)! == 7.9 and gson.is_a_number(vm, n)!, "a number is any number")
+    let s = element(mut vm, "\"12\"")
+    assert(gson.as_int(mut vm, s)! == 12 and gson.is_string(vm, s)! and not gson.as_boolean(mut vm, s)!, "a string of digits is one too")
+    let word = element(mut vm, "\"abc\"")
+    if let err(e) = gson.as_int(mut vm, word) {
+        is(told(mut vm, e), "java.lang.NumberFormatException: For input string: \"abc\"", "another isn't")
+    } else {
+        panic("a word was a number")
+    }
+    let o = element(mut vm, "\{\"a\":1\}")
+    if let err(e) = gson.as_array(mut vm, o) {
+        is(told(mut vm, e), "java.lang.IllegalStateException: Not a JSON Array: \{\"a\":1\}", "an object isn't an array")
+    } else {
+        panic("an object was an array")
+    }
+    if let err(e) = gson.as_string(mut vm, o) {
+        is(told(mut vm, e), "java.lang.UnsupportedOperationException: JsonObject", "or a string")
+    } else {
+        panic("an object was a string")
+    }
+    let one = element(mut vm, "[\"x\"]")
+    let shown = gson.as_string(mut vm, one)!
+    is(text(vm, shown), "x", "an array of one is its element")
+    let none_there = element(mut vm, "[]")
+    if let err(e) = gson.array_get(mut vm, none_there, 0) {
+        is(told(mut vm, e), "java.lang.IndexOutOfBoundsException: Index 0 out of bounds for length 0", "past the end throws")
+    } else {
+        panic("an empty array had an element")
+    }
+    let same = element(mut vm, "\{\"b\":[1],\"a\":\"x\"\}")
+    let other = element(mut vm, "\{\"a\":\"x\",\"b\":[1.0]\}")
+    assert(gson.element_equals(mut vm, same, other)! and not gson.element_equals(mut vm, same, o)!, "order doesn't matter to equals")
+}
+
+fn json_changes() {
+    var vm = start()
+    let o = vm.new_object(JSON_OBJECT)
+    gson.json_init(mut vm, o)
+    let a = vm.new_text("a")
+    let v = vm.new_text("1 < 2")
+    gson.add_property(mut vm, o, a, v)!
+    let b = vm.new_text("b")
+    gson.object_add(mut vm, o, b, NULL)!
+    let list = vm.new_object(JSON_ARRAY)
+    gson.array_init(mut vm, list)
+    let two = box_int(mut vm, 2)
+    gson.array_add_value(mut vm, list, two)!
+    gson.array_add(mut vm, list, o)!
+    let copied = gson.deep_copy(mut vm, list)!
+    assert(gson.object_remove(mut vm, o, a)! != NULL and gson.object_remove(mut vm, o, a)! == NULL, "a member goes once")
+    let shown = gson.element_string(mut vm, list)!
+    is(text(vm, shown), "[2,\{\"b\":null\}]", "an array sees its elements change")
+    let kept = gson.element_string(mut vm, copied)!
+    is(text(vm, kept), "[2,\{\"a\":\"1 < 2\",\"b\":null\}]", "and a deep copy doesn't")
+    assert(gson.array_size(vm, list)! == 2 and gson.has(vm, o, b)! and not gson.has(vm, o, a)!, "with what's left")
+    let names = gson.key_set(mut vm, o)!
+    assert(table_entries(vm, names)!.len() == 1, "and its keys")
+    let entries = gson.entry_set(mut vm, o)!
+    let entry = table_entries(vm, entries)![0].0
+    _ = gson.node_set_value(mut vm, entry, list)!
+    assert(gson.object_get(vm, o, b)! == list, "an entry changes its object")
+}
+
+fn json_writing() {
+    var vm = start()
+    let b = vm.new_object(GSON_BUILDER)
+    let plain = gson.create(mut vm, b)!
+    let e = element(mut vm, #"{"a":"<b> & 'c'","n":null,"list":[1,{}],"none":[]}"#)
+    let shown = gson.to_json(mut vm, plain, e)!
+    is(text(vm, shown), #"{"a":"\u003cb\u003e \u0026 \u0027c\u0027","list":[1,{}],"none":[]}"#, "Gson escapes HTML and leaves nulls out")
+    _ = gson.pretty_printing(mut vm, b)!
+    _ = gson.serialize_nulls(mut vm, b)!
+    _ = gson.no_html_escaping(mut vm, b)!
+    let pretty = gson.create(mut vm, b)!
+    let long = gson.to_json(mut vm, pretty, e)!
+    is(text(vm, long), "\{\n  \"a\": \"<b> & 'c'\",\n  \"n\": null,\n  \"list\": [\n    1,\n    \{\}\n  ],\n  \"none\": []\n\}", "unless it's told not to")
+    let nothing = gson.to_json(mut vm, plain, NULL)!
+    is(text(vm, nothing), "null", "null is null")
+    let odd = box_double(mut vm, f64.NAN)
+    if let err(x) = gson.to_json(mut vm, plain, odd) {
+        assert(told(mut vm, x).starts_with("java.lang.IllegalArgumentException: NaN is not a valid double value"), "JSON has no NaN")
+    } else {
+        panic("NaN was written")
+    }
+    let yes = box_bool(mut vm, true)
+    let half = box_double(mut vm, 0.5)
+    let items = vm.new_list([yes, half, NULL])
+    let out = gson.to_json(mut vm, plain, items)!
+    is(text(vm, out), "[true,0.5,null]", "a list of boxes is an array")
+    let other = vm.new_object(EXCEPTION)
+    if let err(x) = gson.to_json(mut vm, plain, other) {
+        is(told(mut vm, x), "java.lang.NoSuchMethodError: Gson can't write a java.lang.Exception here", "a plugin's class says so")
+    } else {
+        panic("a class was written")
+    }
+}
+
+fn json_plain() {
+    var vm = start()
+    let b = vm.new_object(GSON_BUILDER)
+    let g = gson.create(mut vm, b)!
+    let json = vm.new_text(#"{"n": 3, "list": ["x"], "in": {"y": false}}"#)
+    let as_map = vm.class_object(HASH_MAP)
+    let m = gson.from_json(mut vm, g, json, as_map)!
+    assert(vm.is_a(m, HASH_MAP) and vm.is_a(m, MAP), "a map comes back as asked")
+    let back = gson.to_json(mut vm, g, m)!
+    assert(text(vm, back).contains("\"n\":3.0"), "whose numbers are doubles")
+    let wrong = vm.new_text("[1]")
+    if let err(e) = gson.from_json(mut vm, g, wrong, as_map) {
+        is(told(mut vm, e).lines()[0].copy(), "com.google.gson.JsonSyntaxException: java.lang.IllegalStateException: Expected BEGIN_OBJECT but was BEGIN_ARRAY at path $", "an array isn't a map")
+    } else {
+        panic("an array was a map")
+    }
+    let other = vm.class_object(EXCEPTION)
+    if let err(e) = gson.from_json(mut vm, g, json, other) {
+        is(told(mut vm, e), "java.lang.NoSuchMethodError: Gson can't read into java.lang.Exception here", "a plugin's class says so")
+    } else {
+        panic("a class was read")
+    }
+}

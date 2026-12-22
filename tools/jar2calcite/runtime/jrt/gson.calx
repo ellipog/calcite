@@ -1,0 +1,1552 @@
+module jrt.gson
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{text_of_units, units_of}
+import jrt.classes.{ARRAY_LIST, BOOLEAN, CHARACTER, CLASS, COLLECTION, DOUBLE, EOFEXCEPTION, FLOAT, GSON, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, INTEGER, JSON_ARRAY, JSON_ELEMENT, JSON_NULL, JSON_OBJECT, JSON_PRIMITIVE, JSON_SYNTAX_EXCEPTION, LAZILY_PARSED_NUMBER, LINKED_HASH_MAP, LINKED_HASH_SET, LINKED_TREE_MAP, LINKED_TREE_MAP_NODE, LIST, LONG, MALFORMED_JSON_EXCEPTION, MAP, MAP_ENTRY, NO_SUCH_METHOD_ERROR, NUMBER, NUMBER_FORMAT_EXCEPTION, OBJECT, SHORT, STRING, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.data.{Data}
+import jrt.object.{box_bool, box_double, box_int, box_long, hash_of, new_table, same, table_entries, text_of}
+import jrt.streams_io.{put_units, read_text}
+import jrt.table.{Table}
+import jrt.vm.{CAUSE, Vm}
+
+// `com.google.gson`, which Paper has on its classpath: the tree of `JsonElement`s, a parser as
+// lenient as `JsonParser`'s, and `Gson` to and from the tree, maps, lists and boxes. Making or
+// reading a plugin's own class needs its fields' names, which the machine doesn't have.
+
+const GUIDE: str = "\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#"
+
+// Reading.
+
+struct Reader {
+    text: String
+    at: usize = 0
+    /// Where in the document it is, `$.a[0]`.
+    path: List<String> = ["$"]
+}
+
+enum Fault {
+    /// The text ends too early.
+    End
+    Bad(String)
+}
+
+const NOT_IN_WORDS: str = "/\\;#=\{\}[]:, \t\u{C}\r\n"
+
+impl Reader {
+    fn peek(self) -> u8 {
+        return if self.at < self.text.len() { self.text.byte_at(self.at) } else { 0u8 }
+    }
+
+    // Goes past white space and comments, and gives what's next, or 0 at the end.
+    fn next(mut self) -> u8 ! Fault {
+        while self.at < self.text.len() {
+            let b = self.peek()
+            if b == b' ' or b == b'\n' or b == b'\r' or b == b'\t' {
+                self.at += 1
+            } else if b == b'#' {
+                self.skip_line()
+            } else if b == b'/' and self.text[self.at..].starts_with("//") {
+                self.skip_line()
+            } else if b == b'/' and self.text[self.at..].starts_with("/*") {
+                let end = self.text[self.at + 2..].find("*/") else fail Fault.Bad("Unterminated comment")
+                self.at += end + 4
+            } else {
+                return b
+            }
+        }
+        return 0
+    }
+
+    fn skip_line(mut self) {
+        while self.at < self.text.len() and self.peek() != b'\n' and self.peek() != b'\r' {
+            self.at += 1
+        }
+    }
+
+    // ` at line 1 column 5 path $.a`, as Gson says where it is.
+    fn place(self) -> String {
+        let done = self.text[..if self.at < self.text.len() { self.at } else { self.text.len() }].copy()
+        let line = done.split("\n").len()
+        let start = if let n = done.find_last("\n") { n + 1 } else { 0usize }
+        return " at line {line} column {done[start..].utf16_len() + 1} path {self.path.join("")}"
+    }
+
+    fn quoted(mut self, end: u8) -> String ! Fault {
+        self.at += 1
+        let from = self.at
+        while self.at < self.text.len() and self.peek() != end and self.peek() != b'\\' {
+            self.at += 1
+        }
+        if self.at >= self.text.len() {
+            fail Fault.Bad("Unterminated string")
+        }
+        if self.peek() == end {
+            self.at += 1
+            return self.text[from..self.at - 1].copy()
+        }
+        // With escapes, which can be halves of a pair, it's put together as UTF-16.
+        var units = units_of(self.text[from..self.at].copy())
+        loop {
+            if self.at >= self.text.len() {
+                fail Fault.Bad("Unterminated string")
+            }
+            let b = self.peek()
+            if b == end {
+                self.at += 1
+                return text_of_units(units)
+            }
+            if b == b'\\' {
+                units.push(try self.escape())
+                continue
+            }
+            let run = self.at
+            while self.at < self.text.len() and self.peek() != end and self.peek() != b'\\' {
+                self.at += 1
+            }
+            units.extend(units_of(self.text[run..self.at].copy()))
+        }
+    }
+
+    fn escape(mut self) -> u16 ! Fault {
+        self.at += 2
+        if self.at > self.text.len() {
+            fail Fault.Bad("Unterminated escape sequence")
+        }
+        match self.text.byte_at(self.at - 1) {
+            b'u' => {
+                if self.at + 4 > self.text.len() {
+                    fail Fault.Bad("Unterminated escape sequence")
+                }
+                var v = 0u32
+                for i in 0usize..4 {
+                    let d = self.text.byte_at(self.at + i)
+                    let n = match d {
+                        b'0'..=b'9' => d - b'0',
+                        b'a'..=b'f' => d - b'a' + 10,
+                        b'A'..=b'F' => d - b'A' + 10,
+                        _ => fail Fault.Bad("Malformed Unicode escape \\u{hex_shown(self.text, self.at)}"),
+                    }
+                    v = v * 16 + u32(n)
+                }
+                self.at += 4
+                return u16.wrap(v)
+            },
+            b't' => return 9,
+            b'b' => return 8,
+            b'n' => return 10,
+            b'r' => return 13,
+            b'f' => return 12,
+            b'\n' => return 10,
+            b'\'' => return 0x27,
+            b'"' => return 0x22,
+            b'\\' => return 0x5C,
+            b'/' => return 0x2F,
+            _ => fail Fault.Bad("Invalid escape sequence"),
+        }
+    }
+
+    // A word without quotes, which is a string unless it's a number, `true`, `false` or `null`.
+    fn word(mut self) -> String {
+        let from = self.at
+        while self.at < self.text.len() and not (self.peek() < 0x80 and NOT_IN_WORDS.contains("{rune(self.peek())}")) {
+            self.at += 1
+        }
+        return self.text[from..self.at].copy()
+    }
+}
+
+// The four characters after `\u`, or as many as are whole.
+fn hex_shown(text: String, from: usize) -> String {
+    var out = String()
+    for r in text[from..].runes() {
+        if out.utf16_len() >= 4 {
+            break
+        }
+        out.push(r)
+    }
+    return out
+}
+
+/// Whether `s` is a number as JSON writes one.
+fn is_number(s: String) -> bool {
+    let b = s.to_bytes()
+    var i: usize = 0
+    if i < b.len() and b[i] == b'-' {
+        i += 1
+    }
+    let first = i
+    while i < b.len() and b[i] >= b'0' and b[i] <= b'9' {
+        i += 1
+    }
+    if i == first or (b[first] == b'0' and i > first + 1) {
+        return false
+    }
+    if i < b.len() and b[i] == b'.' {
+        i += 1
+        let part = i
+        while i < b.len() and b[i] >= b'0' and b[i] <= b'9' {
+            i += 1
+        }
+        if i == part {
+            return false
+        }
+    }
+    if i < b.len() and (b[i] == b'e' or b[i] == b'E') {
+        i += 1
+        if i < b.len() and (b[i] == b'+' or b[i] == b'-') {
+            i += 1
+        }
+        let power = i
+        while i < b.len() and b[i] >= b'0' and b[i] <= b'9' {
+            i += 1
+        }
+        if i == power {
+            return false
+        }
+    }
+    return i == b.len()
+}
+
+fn read_value(vm: mut Vm, r: mut Reader, depth: i32) -> Ref ! Fault {
+    let b = try r.next()
+    if b == b'"' or b == b'\'' {
+        let s = try r.quoted(b)
+        return new_string(mut vm, s)
+    }
+    if b == b'\{' or b == b'[' {
+        if depth >= 255 {
+            fail Fault.Bad("Nesting limit 255 reached")
+        }
+        r.at += 1
+        return if b == b'[' { try read_array(mut vm, mut r, depth) } else { try read_object(mut vm, mut r, depth) }
+    }
+    if b == 0 and r.at >= r.text.len() {
+        fail Fault.End
+    }
+    let w = r.word()
+    if w.is_empty() {
+        r.at += 1
+        fail Fault.Bad("Expected value")
+    }
+    return match w.to_lower_root() {
+        "null" => json_null(mut vm),
+        "true" | "false" => {
+            let v = box_bool(mut vm, w.to_lower_root() == "true")
+            new_primitive(mut vm, v)
+        },
+        _ => if is_number(w) { new_number(mut vm, w) } else { new_string(mut vm, w) },
+    }
+}
+
+fn read_array(vm: mut Vm, r: mut Reader, depth: i32) -> Ref ! Fault {
+    var items: List<Ref> = []
+    r.path.push("[0]")
+    loop {
+        let b = try r.next()
+        if b == b']' {
+            r.at += 1
+            // A comma at the end leaves a null after it.
+            if not items.is_empty() {
+                items.push(json_null(mut vm))
+            }
+            break
+        }
+        if b == b',' or b == b';' {
+            r.at += 1
+            items.push(json_null(mut vm))
+            r.path[r.path.len() - 1] = "[{items.len()}]"
+            continue
+        }
+        items.push(try read_value(mut vm, mut r, depth + 1))
+        r.path[r.path.len() - 1] = "[{items.len()}]"
+        let after = try r.next()
+        if after == 0 and r.at >= r.text.len() {
+            fail Fault.End
+        }
+        r.at += 1
+        if after == b']' {
+            break
+        }
+        if after != b',' and after != b';' {
+            fail Fault.Bad("Unterminated array")
+        }
+    }
+    _ = r.path.pop()
+    let list = vm.new_list(items)
+    let array = vm.new_object(JSON_ARRAY)
+    vm.put_r(array, 0, list)
+    return array
+}
+
+fn read_object(vm: mut Vm, r: mut Reader, depth: i32) -> Ref ! Fault {
+    let o = new_table(mut vm, JSON_OBJECT, true)
+    r.path.push(".")
+    var first = true
+    loop {
+        let b = try r.next()
+        if b == b'\}' and first {
+            r.at += 1
+            break
+        }
+        first = false
+        var key = String()
+        if b == b'"' or b == b'\'' {
+            key = try r.quoted(b)
+        } else if b == 0 and r.at >= r.text.len() {
+            fail Fault.End
+        } else {
+            key = r.word()
+            if key.is_empty() {
+                r.at += 1
+                fail Fault.Bad("Expected name")
+            }
+        }
+        r.path[r.path.len() - 1] = ".{key}"
+        let mid = try r.next()
+        if mid == 0 and r.at >= r.text.len() {
+            fail Fault.End
+        }
+        r.at += 1
+        if mid == b'=' {
+            if r.peek() == b'>' {
+                r.at += 1
+            }
+        } else if mid != b':' {
+            fail Fault.Bad("Expected ':'")
+        }
+        let v = try read_value(mut vm, mut r, depth + 1)
+        put_member(mut vm, o, key, v)
+        let after = try r.next()
+        if after == 0 and r.at >= r.text.len() {
+            fail Fault.End
+        }
+        r.at += 1
+        if after == b'\}' {
+            break
+        }
+        if after != b',' and after != b';' {
+            fail Fault.Bad("Unterminated object")
+        }
+    }
+    _ = r.path.pop()
+    return o
+}
+
+/// `JsonParser.parseString`, with its exceptions.
+fn parse(vm: mut Vm, text: String) -> Ref ! Thrown {
+    var r = Reader { text: text.copy() }
+    // A prefix some servers put before JSON so a browser can't run it.
+    if text.starts_with(")]\}'\n") {
+        r.at = 5
+    }
+    var fault: Fault? = none
+    match r.next() {
+        ok(b) => {
+            if b == 0 and r.at >= r.text.len() {
+                return json_null(mut vm)
+            }
+        },
+        err(f) => fault = some(f),
+    }
+    if fault == none {
+        match read_value(mut vm, mut r, 0) {
+            ok(v) => {
+                match r.next() {
+                    ok(b) => {
+                        if b == 0 and r.at >= r.text.len() {
+                            return v
+                        }
+                        if vm.is_a(v, JSON_NULL) {
+                            return v
+                        }
+                        fail vm.raise(JSON_SYNTAX_EXCEPTION, "Did not consume the entire document.")
+                    },
+                    err(f) => fault = some(f),
+                }
+            },
+            err(f) => fault = some(f),
+        }
+    }
+    let place = r.place()
+    let (class, message) = match fault ?? Fault.End {
+        End => (EOFEXCEPTION, "End of input{place}"),
+        Bad(why) => (MALFORMED_JSON_EXCEPTION, "{why}{place}{GUIDE}malformed-json"),
+    }
+    let cause = vm.new_throwable(class, message)
+    let said = "{vm.class_name(class)}: {message}"
+    let e = vm.new_throwable(JSON_SYNTAX_EXCEPTION, said)
+    vm.put_r(e, CAUSE, cause)
+    fail Thrown.Ex(e)
+}
+
+//@ com/google/gson/JsonParser.<init>()V
+//@ com/google/gson/JsonObject.<init>()V
+//@ com/google/gson/JsonNull.<init>()V
+//@ com/google/gson/Gson.<init>()V
+//@ com/google/gson/GsonBuilder.<init>()V
+pub fn json_init(vm: mut Vm, this: Ref) {
+    if vm.is_a(this, JSON_OBJECT) {
+        vm.objects[usize(this.id)].data = Data.Table(Table.new(true, -1))
+    }
+}
+
+//@ com/google/gson/JsonParser.parseString(Ljava/lang/String;)Lcom/google/gson/JsonElement;
+pub fn parse_string(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let given = try vm.text(text)
+    return try parse(mut vm, given)
+}
+
+//@ com/google/gson/JsonParser.parseReader(Ljava/io/Reader;)Lcom/google/gson/JsonElement;
+pub fn parse_reader(vm: mut Vm, reader: Ref) -> Ref ! Thrown {
+    let given = try read_text(mut vm, reader)
+    return try parse(mut vm, given)
+}
+
+//@ com/google/gson/JsonParser.parse(Ljava/lang/String;)Lcom/google/gson/JsonElement;
+pub fn parser_parse(vm: mut Vm, _this: Ref, text: Ref) -> Ref ! Thrown {
+    return try parse_string(mut vm, text)
+}
+
+//@ com/google/gson/JsonParser.parse(Ljava/io/Reader;)Lcom/google/gson/JsonElement;
+pub fn parser_parse_reader(vm: mut Vm, _this: Ref, reader: Ref) -> Ref ! Thrown {
+    return try parse_reader(mut vm, reader)
+}
+
+// Making elements.
+
+/// `JsonNull.INSTANCE`.
+pub fn json_null(vm: mut Vm) -> Ref {
+    return vm.single(JSON_NULL)
+}
+
+//@ com/google/gson/JsonNull.INSTANCE:Lcom/google/gson/JsonNull;
+pub fn json_null_field(vm: mut Vm) -> Ref {
+    return json_null(mut vm)
+}
+
+fn new_primitive(vm: mut Vm, value: Ref) -> Ref {
+    let p = vm.new_object(JSON_PRIMITIVE)
+    vm.put_r(p, 0, value)
+    return p
+}
+
+fn new_string(vm: mut Vm, text: String) -> Ref {
+    let t = vm.new_text(text.copy())
+    return new_primitive(mut vm, t)
+}
+
+fn new_number(vm: mut Vm, text: String) -> Ref {
+    let t = vm.new_text(text.copy())
+    let n = vm.new_object(LAZILY_PARSED_NUMBER)
+    vm.put_r(n, 0, t)
+    return new_primitive(mut vm, n)
+}
+
+/// A String, Number, Boolean or Character as an element, and null as `JsonNull`.
+fn element_of(vm: mut Vm, value: Ref) -> Ref {
+    if value == NULL {
+        return json_null(mut vm)
+    }
+    var v = value
+    if vm.is_a(value, CHARACTER) {
+        let unit = u16.wrap(vm.peek_i(value, 0))
+        v = vm.new_text(text_of_units([unit]))
+    }
+    return new_primitive(mut vm, v)
+}
+
+//@ com/google/gson/JsonPrimitive.<init>(Ljava/lang/String;)V
+//@ com/google/gson/JsonPrimitive.<init>(Ljava/lang/Number;)V
+//@ com/google/gson/JsonPrimitive.<init>(Ljava/lang/Boolean;)V
+//@ com/google/gson/JsonPrimitive.<init>(Ljava/lang/Character;)V
+pub fn primitive_init(vm: mut Vm, this: Ref, value: Ref) ! Thrown {
+    try vm.not_null(value)
+    let made = element_of(mut vm, value)
+    let v = vm.peek_r(made, 0)
+    vm.put_r(this, 0, v)
+}
+
+// What an element is.
+
+//@ com/google/gson/JsonElement.isJsonObject()Z
+pub fn is_object(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(this, JSON_OBJECT)
+}
+
+//@ com/google/gson/JsonElement.isJsonArray()Z
+pub fn is_array(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(this, JSON_ARRAY)
+}
+
+//@ com/google/gson/JsonElement.isJsonPrimitive()Z
+pub fn is_primitive(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(this, JSON_PRIMITIVE)
+}
+
+//@ com/google/gson/JsonElement.isJsonNull()Z
+pub fn is_null(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(this, JSON_NULL)
+}
+
+fn only(vm: mut Vm, this: Ref, class: i32, what: str) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(this, class) {
+        let shown = try written(mut vm, this, PLAIN)
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Not a JSON {what}: {shown}")
+    }
+    return this
+}
+
+//@ com/google/gson/JsonElement.getAsJsonObject()Lcom/google/gson/JsonObject;
+pub fn as_object(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try only(mut vm, this, JSON_OBJECT, "Object")
+}
+
+//@ com/google/gson/JsonElement.getAsJsonArray()Lcom/google/gson/JsonArray;
+pub fn as_array(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try only(mut vm, this, JSON_ARRAY, "Array")
+}
+
+//@ com/google/gson/JsonElement.getAsJsonPrimitive()Lcom/google/gson/JsonPrimitive;
+pub fn as_primitive(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try only(mut vm, this, JSON_PRIMITIVE, "Primitive")
+}
+
+//@ com/google/gson/JsonElement.getAsJsonNull()Lcom/google/gson/JsonNull;
+pub fn as_null(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try only(mut vm, this, JSON_NULL, "Null")
+}
+
+// The value of a primitive, or of the only element of an array.
+fn value_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if vm.is_a(this, JSON_PRIMITIVE) {
+        return vm.peek_r(this, 0)
+    }
+    if vm.is_a(this, JSON_ARRAY) {
+        let items = try vm.items(vm.peek_r(this, 0))
+        if items.len() != 1 {
+            fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Array must have size 1, but has size {items.len()}")
+        }
+        return try value_of(mut vm, items[0])
+    }
+    let what = if vm.is_a(this, JSON_NULL) { "JsonNull" } else { "JsonObject" }
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, what)
+}
+
+// A String, Boolean or Number as text.
+fn value_text(vm: mut Vm, v: Ref) -> String ! Thrown {
+    let class = try vm.class_of(v)
+    if class == STRING {
+        return try vm.text(v)
+    }
+    if class == LAZILY_PARSED_NUMBER {
+        return try vm.text(vm.peek_r(v, 0))
+    }
+    if class == BOOLEAN {
+        return "{vm.peek_i(v, 0) != 0}"
+    }
+    if class == DOUBLE {
+        return "{vm.peek_d(v, 0)}"
+    }
+    if class == FLOAT {
+        return "{vm.peek_f(v, 0)}"
+    }
+    if vm.is_a(v, NUMBER) and [INTEGER, LONG, SHORT].contains(class) {
+        return "{vm.peek_l(v, 0)}"
+    }
+    return try text_of(mut vm, v)
+}
+
+fn element_text(vm: mut Vm, this: Ref) -> String ! Thrown {
+    let v = try value_of(mut vm, this)
+    return try value_text(mut vm, v)
+}
+
+//@ com/google/gson/JsonElement.getAsString()Ljava/lang/String;
+pub fn as_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try element_text(mut vm, this)
+    return vm.new_text(text)
+}
+
+//@ com/google/gson/JsonElement.getAsBoolean()Z
+pub fn as_boolean(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try element_text(mut vm, this)).to_lower_root() == "true"
+}
+
+fn not_a_number(vm: mut Vm, text: String) -> Thrown {
+    return vm.raise(NUMBER_FORMAT_EXCEPTION, if text.is_empty() { "empty String" } else { "For input string: \"{text}\"" })
+}
+
+// The digits of a number as Java's parse methods take them.
+fn digits(text: String) -> i64? {
+    return i64.parse(text.trim_prefix("+").copy())
+}
+
+//@ com/google/gson/JsonElement.getAsLong()J
+pub fn as_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let v = try value_of(mut vm, this)
+    let text = try value_text(mut vm, v)
+    if let n = digits(text) {
+        return n
+    }
+    // Only a number may have a fraction, which goes.
+    let d = f64.parse(text) else fail not_a_number(mut vm, text)
+    if not vm.is_a(v, NUMBER) {
+        fail not_a_number(mut vm, text)
+    }
+    return i64.saturate(d)
+}
+
+//@ com/google/gson/JsonElement.getAsInt()I
+pub fn as_int(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let n = try as_long(mut vm, this)
+    let v = try value_of(mut vm, this)
+    if i32.try_from(n) == none and not vm.is_a(v, NUMBER) {
+        let text = try value_text(mut vm, v)
+        fail not_a_number(mut vm, text)
+    }
+    return i32.wrap(n)
+}
+
+//@ com/google/gson/JsonElement.getAsShort()S
+pub fn as_short(vm: mut Vm, this: Ref) -> i16 ! Thrown {
+    return i16.wrap(try as_int(mut vm, this))
+}
+
+//@ com/google/gson/JsonElement.getAsByte()B
+pub fn as_byte(vm: mut Vm, this: Ref) -> i8 ! Thrown {
+    return i8.wrap(try as_int(mut vm, this))
+}
+
+//@ com/google/gson/JsonElement.getAsDouble()D
+pub fn as_double(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let text = try element_text(mut vm, this)
+    let d = f64.parse(text.trim()) else fail not_a_number(mut vm, text)
+    return d
+}
+
+//@ com/google/gson/JsonElement.getAsFloat()F
+pub fn as_float(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let text = try element_text(mut vm, this)
+    let f = f32.parse(text.trim()) else fail not_a_number(mut vm, text)
+    return f
+}
+
+//@ com/google/gson/JsonElement.getAsNumber()Ljava/lang/Number;
+pub fn as_number(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let v = try value_of(mut vm, this)
+    if vm.is_a(v, NUMBER) {
+        return v
+    }
+    if vm.is_a(v, BOOLEAN) {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Primitive is neither a number nor a string")
+    }
+    let n = vm.new_object(LAZILY_PARSED_NUMBER)
+    vm.put_r(n, 0, v)
+    return n
+}
+
+//@ com/google/gson/JsonPrimitive.isString()Z
+pub fn is_string(vm: Vm, this: Ref) -> bool ! Thrown {
+    return vm.is_a(try vm.get_r(this, 0), STRING)
+}
+
+//@ com/google/gson/JsonPrimitive.isNumber()Z
+pub fn is_a_number(vm: Vm, this: Ref) -> bool ! Thrown {
+    return vm.is_a(try vm.get_r(this, 0), NUMBER)
+}
+
+//@ com/google/gson/JsonPrimitive.isBoolean()Z
+pub fn is_boolean(vm: Vm, this: Ref) -> bool ! Thrown {
+    return vm.is_a(try vm.get_r(this, 0), BOOLEAN)
+}
+
+//@ com/google/gson/internal/LazilyParsedNumber.toString()Ljava/lang/String;
+pub fn lazy_text(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+fn lazy_value(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return new_primitive(mut vm, this)
+}
+
+//@ com/google/gson/internal/LazilyParsedNumber.intValue()I
+pub fn lazy_int(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let p = try lazy_value(mut vm, this)
+    return try as_int(mut vm, p)
+}
+
+//@ com/google/gson/internal/LazilyParsedNumber.longValue()J
+pub fn lazy_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let p = try lazy_value(mut vm, this)
+    return try as_long(mut vm, p)
+}
+
+//@ com/google/gson/internal/LazilyParsedNumber.doubleValue()D
+pub fn lazy_double(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let p = try lazy_value(mut vm, this)
+    return try as_double(mut vm, p)
+}
+
+//@ com/google/gson/internal/LazilyParsedNumber.floatValue()F
+pub fn lazy_float(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let p = try lazy_value(mut vm, this)
+    return try as_float(mut vm, p)
+}
+
+//@ com/google/gson/internal/LazilyParsedNumber.hashCode()I
+pub fn lazy_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.text(try vm.get_r(this, 0))).java_hash()
+}
+
+//@ com/google/gson/internal/LazilyParsedNumber.equals(Ljava/lang/Object;)Z
+pub fn lazy_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return vm.is_a(other, LAZILY_PARSED_NUMBER) and (try vm.text(try vm.get_r(this, 0))) == (try vm.text(vm.peek_r(other, 0)))
+}
+
+// JsonObject, whose keys are always strings, so it finds them without asking their class.
+
+fn member(vm: Vm, o: Ref, key: String) -> i32 {
+    if let Table(t) = vm.objects[usize(o.id)].data {
+        var node = t.first(key.java_hash())
+        while node >= 0 {
+            if let Text(s) = vm.objects[usize(t.key(node).id)].data {
+                if s.text == key {
+                    return node
+                }
+            }
+            node = t.next_same(node)
+        }
+    }
+    return -1
+}
+
+fn put_member(vm: mut Vm, o: Ref, key: String, value: Ref) {
+    let node = member(vm, o, key)
+    let name = if node < 0 { vm.new_text(key.copy()) } else { NULL }
+    if let Table(t) = mut vm.objects[usize(o.id)].data {
+        if node < 0 {
+            _ = t.insert(key.java_hash(), name, value, false)
+        } else {
+            t.set_value(node, value)
+        }
+    }
+}
+
+fn get_member(vm: Vm, o: Ref, key: String) -> Ref {
+    let node = member(vm, o, key)
+    if node >= 0 {
+        if let Table(t) = vm.objects[usize(o.id)].data {
+            return t.value(node)
+        }
+    }
+    return NULL
+}
+
+//@ com/google/gson/JsonObject.add(Ljava/lang/String;Lcom/google/gson/JsonElement;)V
+pub fn object_add(vm: mut Vm, this: Ref, key: Ref, value: Ref) ! Thrown {
+    try vm.not_null(this)
+    let name = try vm.text(key)
+    let v = if value == NULL { json_null(mut vm) } else { value }
+    put_member(mut vm, this, name, v)
+}
+
+//@ com/google/gson/JsonObject.addProperty(Ljava/lang/String;Ljava/lang/String;)V
+//@ com/google/gson/JsonObject.addProperty(Ljava/lang/String;Ljava/lang/Number;)V
+//@ com/google/gson/JsonObject.addProperty(Ljava/lang/String;Ljava/lang/Boolean;)V
+//@ com/google/gson/JsonObject.addProperty(Ljava/lang/String;Ljava/lang/Character;)V
+pub fn add_property(vm: mut Vm, this: Ref, key: Ref, value: Ref) ! Thrown {
+    try vm.not_null(this)
+    let name = try vm.text(key)
+    let v = element_of(mut vm, value)
+    put_member(mut vm, this, name, v)
+}
+
+//@ com/google/gson/JsonObject.get(Ljava/lang/String;)Lcom/google/gson/JsonElement;
+pub fn object_get(vm: Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return if key == NULL { NULL } else { get_member(vm, this, try vm.text(key)) }
+}
+
+//@ com/google/gson/JsonObject.has(Ljava/lang/String;)Z
+pub fn has(vm: Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return key != NULL and member(vm, this, try vm.text(key)) >= 0
+}
+
+//@ com/google/gson/JsonObject.remove(Ljava/lang/String;)Lcom/google/gson/JsonElement;
+pub fn object_remove(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let had = try object_get(vm, this, key)
+    if had != NULL {
+        let node = member(vm, this, try vm.text(key))
+        if let Table(t) = mut vm.objects[usize(this.id)].data {
+            t.remove(node)
+        }
+    }
+    return had
+}
+
+fn member_as(vm: Vm, this: Ref, key: Ref, class: i32) -> Ref ! Thrown {
+    let v = try object_get(vm, this, key)
+    return try vm.cast(v, class)
+}
+
+//@ com/google/gson/JsonObject.getAsJsonObject(Ljava/lang/String;)Lcom/google/gson/JsonObject;
+pub fn member_object(vm: Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try member_as(vm, this, key, JSON_OBJECT)
+}
+
+//@ com/google/gson/JsonObject.getAsJsonArray(Ljava/lang/String;)Lcom/google/gson/JsonArray;
+pub fn member_array(vm: Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try member_as(vm, this, key, JSON_ARRAY)
+}
+
+//@ com/google/gson/JsonObject.getAsJsonPrimitive(Ljava/lang/String;)Lcom/google/gson/JsonPrimitive;
+pub fn member_primitive(vm: Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try member_as(vm, this, key, JSON_PRIMITIVE)
+}
+
+//@ com/google/gson/JsonObject.size()I
+pub fn object_size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try table_entries(vm, this)).len())
+}
+
+//@ com/google/gson/JsonObject.isEmpty()Z
+pub fn object_is_empty(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try table_entries(vm, this)).is_empty()
+}
+
+// A set of `keys` with these hashes, in this order. It's a copy: taking from it leaves the object.
+fn set_of(vm: mut Vm, keys: List<Ref>, hashes: List<i32>) -> Ref {
+    var t = Table.new(true, -1)
+    for (k, h) in keys.zip(hashes) {
+        _ = t.insert(h, k, NULL, false)
+    }
+    return vm.new_with(LINKED_HASH_SET, Data.Table(t))
+}
+
+//@ com/google/gson/JsonObject.keySet()Ljava/util/Set;
+pub fn key_set(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var keys: List<Ref> = []
+    var hashes: List<i32> = []
+    for (k, _) in try table_entries(vm, this) {
+        keys.push(k)
+        hashes.push((try vm.text(k)).java_hash())
+    }
+    return set_of(mut vm, keys, hashes)
+}
+
+//@ com/google/gson/JsonObject.entrySet()Ljava/util/Set;
+pub fn entry_set(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var nodes: List<Ref> = []
+    var hashes: List<i32> = []
+    for (k, v) in try table_entries(vm, this) {
+        let n = vm.new_object(LINKED_TREE_MAP_NODE)
+        vm.put_r(n, 0, k)
+        vm.put_r(n, 1, v)
+        vm.put_r(n, 2, this)
+        nodes.push(n)
+        hashes.push(try hash_of(mut vm, n))
+    }
+    return set_of(mut vm, nodes, hashes)
+}
+
+//@ com/google/gson/internal/LinkedTreeMap$Node.getKey()Ljava/lang/Object;
+pub fn node_key(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ com/google/gson/internal/LinkedTreeMap$Node.getValue()Ljava/lang/Object;
+pub fn node_value(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ com/google/gson/internal/LinkedTreeMap$Node.setValue(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn node_set_value(vm: mut Vm, this: Ref, value: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, 1)
+    try vm.not_null(value)
+    vm.put_r(this, 1, value)
+    let o = vm.peek_r(this, 2)
+    let key = try vm.text(vm.peek_r(this, 0))
+    put_member(mut vm, o, key, value)
+    return had
+}
+
+//@ com/google/gson/internal/LinkedTreeMap$Node.hashCode()I
+pub fn node_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let key = (try vm.text(try vm.get_r(this, 0))).java_hash()
+    let v = vm.peek_r(this, 1)
+    return key ^ try element_hash(mut vm, v)
+}
+
+//@ com/google/gson/internal/LinkedTreeMap$Node.equals(Ljava/lang/Object;)Z
+pub fn node_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if not vm.is_a(other, LINKED_TREE_MAP_NODE) {
+        // Java compares it with any other map's entry, which only that map's class can open.
+        if vm.is_a(other, MAP_ENTRY) {
+            fail vm.raise(NO_SUCH_METHOD_ERROR, "a JsonObject's entry compared with another map's")
+        }
+        return false
+    }
+    let same_key = (try vm.text(try vm.get_r(this, 0))) == (try vm.text(vm.peek_r(other, 0)))
+    let a = vm.peek_r(this, 1)
+    let b = vm.peek_r(other, 1)
+    return same_key and try same(mut vm, a, b)
+}
+
+//@ com/google/gson/internal/LinkedTreeMap$Node.toString()Ljava/lang/String;
+pub fn node_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let key = try vm.text(try vm.get_r(this, 0))
+    let v = vm.peek_r(this, 1)
+    let shown = try written(mut vm, v, PLAIN)
+    return vm.new_text("{key}={shown}")
+}
+
+// JsonArray
+
+//@ com/google/gson/JsonArray.<init>()V
+pub fn array_init(vm: mut Vm, this: Ref) {
+    let list = vm.new_list([])
+    vm.put_r(this, 0, list)
+}
+
+//@ com/google/gson/JsonArray.<init>(I)V
+pub fn array_init_sized(vm: mut Vm, this: Ref, size: i32) ! Thrown {
+    if size < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Illegal Capacity: {size}")
+    }
+    array_init(mut vm, this)
+}
+
+fn elements(vm: Vm, this: Ref) -> List<Ref> ! Thrown {
+    return try vm.items(try vm.get_r(this, 0))
+}
+
+fn change(vm: mut Vm, this: Ref, items: own List<Ref>) {
+    let list = vm.peek_r(this, 0)
+    if let Items(xs) = mut vm.objects[usize(list.id)].data {
+        if xs.list.len() != items.len() {
+            xs.changes += 1
+        }
+        xs.list = items
+    }
+}
+
+//@ com/google/gson/JsonArray.add(Lcom/google/gson/JsonElement;)V
+pub fn array_add(vm: mut Vm, this: Ref, value: Ref) ! Thrown {
+    var items = try elements(vm, this)
+    items.push(if value == NULL { json_null(mut vm) } else { value })
+    change(mut vm, this, items)
+}
+
+//@ com/google/gson/JsonArray.add(Ljava/lang/String;)V
+//@ com/google/gson/JsonArray.add(Ljava/lang/Number;)V
+//@ com/google/gson/JsonArray.add(Ljava/lang/Boolean;)V
+//@ com/google/gson/JsonArray.add(Ljava/lang/Character;)V
+pub fn array_add_value(vm: mut Vm, this: Ref, value: Ref) ! Thrown {
+    let made = element_of(mut vm, value)
+    try array_add(mut vm, this, made)
+}
+
+//@ com/google/gson/JsonArray.addAll(Lcom/google/gson/JsonArray;)V
+pub fn array_add_all(vm: mut Vm, this: Ref, other: Ref) ! Thrown {
+    var items = try elements(vm, this)
+    items.extend(try elements(vm, other))
+    change(mut vm, this, items)
+}
+
+fn check_index(vm: mut Vm, index: i32, size: usize) ! Thrown {
+    if index < 0 or usize.wrap(index) >= size {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index {index} out of bounds for length {size}")
+    }
+}
+
+//@ com/google/gson/JsonArray.get(I)Lcom/google/gson/JsonElement;
+pub fn array_get(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
+    let items = try elements(vm, this)
+    try check_index(mut vm, index, items.len())
+    return items[usize.wrap(index)]
+}
+
+//@ com/google/gson/JsonArray.set(ILcom/google/gson/JsonElement;)Lcom/google/gson/JsonElement;
+pub fn array_set(vm: mut Vm, this: Ref, index: i32, value: Ref) -> Ref ! Thrown {
+    var items = try elements(vm, this)
+    try check_index(mut vm, index, items.len())
+    let had = items[usize.wrap(index)]
+    items[usize.wrap(index)] = if value == NULL { json_null(mut vm) } else { value }
+    change(mut vm, this, items)
+    return had
+}
+
+//@ com/google/gson/JsonArray.remove(I)Lcom/google/gson/JsonElement;
+pub fn array_remove(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
+    var items = try elements(vm, this)
+    try check_index(mut vm, index, items.len())
+    let had = items.remove(usize.wrap(index))
+    change(mut vm, this, items)
+    return had
+}
+
+fn place_in(vm: mut Vm, this: Ref, value: Ref) -> usize? ! Thrown {
+    for (i, v) in (try elements(vm, this)).enumerate() {
+        if try same(mut vm, v, value) {
+            return some(i)
+        }
+    }
+    return none
+}
+
+//@ com/google/gson/JsonArray.contains(Lcom/google/gson/JsonElement;)Z
+pub fn array_contains(vm: mut Vm, this: Ref, value: Ref) -> bool ! Thrown {
+    return (try place_in(mut vm, this, value)) != none
+}
+
+//@ com/google/gson/JsonArray.remove(Lcom/google/gson/JsonElement;)Z
+pub fn array_remove_value(vm: mut Vm, this: Ref, value: Ref) -> bool ! Thrown {
+    let at = (try place_in(mut vm, this, value)) else return false
+    _ = try array_remove(mut vm, this, i32.wrap(at))
+    return true
+}
+
+//@ com/google/gson/JsonArray.size()I
+pub fn array_size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try elements(vm, this)).len())
+}
+
+//@ com/google/gson/JsonArray.isEmpty()Z
+pub fn array_is_empty(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try elements(vm, this)).is_empty()
+}
+
+//@ com/google/gson/JsonArray.iterator()Ljava/util/Iterator;
+pub fn array_iterator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let list = try vm.get_r(this, 0)
+    return try (vm.hooks.iterator)(mut vm, list)
+}
+
+//@ com/google/gson/JsonArray.asList()Ljava/util/List;
+pub fn as_list(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+// Comparing and copying.
+
+fn copy_element(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if vm.is_a(this, JSON_ARRAY) {
+        var items: List<Ref> = []
+        for v in try elements(vm, this) {
+            items.push(try copy_element(mut vm, v))
+        }
+        let a = vm.new_object(JSON_ARRAY)
+        let list = vm.new_list(items)
+        vm.put_r(a, 0, list)
+        return a
+    }
+    if vm.is_a(this, JSON_OBJECT) {
+        let o = new_table(mut vm, JSON_OBJECT, true)
+        for (k, v) in try table_entries(vm, this) {
+            let made = try copy_element(mut vm, v)
+            let key = try vm.text(k)
+            put_member(mut vm, o, key, made)
+        }
+        return o
+    }
+    // The rest never change.
+    return this
+}
+
+//@ com/google/gson/JsonElement.deepCopy()Lcom/google/gson/JsonElement;
+//@ com/google/gson/JsonObject.deepCopy()Lcom/google/gson/JsonObject;
+//@ com/google/gson/JsonArray.deepCopy()Lcom/google/gson/JsonArray;
+//@ com/google/gson/JsonPrimitive.deepCopy()Lcom/google/gson/JsonPrimitive;
+//@ com/google/gson/JsonNull.deepCopy()Lcom/google/gson/JsonNull;
+pub fn deep_copy(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try copy_element(mut vm, this)
+}
+
+// Whether a primitive's number is a whole one of Java's own.
+fn is_whole(vm: Vm, v: Ref) -> bool {
+    return vm.is_a(v, NUMBER) and [INTEGER, LONG, SHORT].any(|c| vm.is_a(v, c))
+}
+
+//@ com/google/gson/JsonElement.equals(Ljava/lang/Object;)Z
+pub fn element_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if this == other {
+        return true
+    }
+    if not vm.is_a(other, JSON_ELEMENT) or (try vm.class_of(this)) != (try vm.class_of(other)) {
+        return false
+    }
+    if vm.is_a(this, JSON_NULL) {
+        return true
+    }
+    if vm.is_a(this, JSON_ARRAY) {
+        let a = try elements(vm, this)
+        let b = try elements(vm, other)
+        if a.len() != b.len() {
+            return false
+        }
+        for (x, y) in a.zip(b) {
+            if not try element_equals(mut vm, x, y) {
+                return false
+            }
+        }
+        return true
+    }
+    if vm.is_a(this, JSON_OBJECT) {
+        let a = try table_entries(vm, this)
+        if a.len() != (try table_entries(vm, other)).len() {
+            return false
+        }
+        for (k, v) in a {
+            let w = get_member(vm, other, try vm.text(k))
+            if w == NULL or not try element_equals(mut vm, v, w) {
+                return false
+            }
+        }
+        return true
+    }
+    let a = vm.peek_r(this, 0)
+    let b = vm.peek_r(other, 0)
+    if is_whole(vm, a) and is_whole(vm, b) {
+        return vm.peek_l(a, 0) == vm.peek_l(b, 0)
+    }
+    if vm.is_a(a, NUMBER) and vm.is_a(b, NUMBER) {
+        let x = try as_double(mut vm, this)
+        let y = try as_double(mut vm, other)
+        return x == y or (x.is_nan() and y.is_nan())
+    }
+    return (try vm.class_of(a)) == (try vm.class_of(b)) and (try value_text(mut vm, a)) == (try value_text(mut vm, b))
+}
+
+fn folded(n: i64) -> i32 {
+    return i32.wrap(n ^ (n >>> 32))
+}
+
+//@ com/google/gson/JsonElement.hashCode()I
+pub fn element_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    if vm.is_a(this, JSON_ARRAY) {
+        var h = 1
+        for v in try elements(vm, this) {
+            h = h * 31 + try element_hash(mut vm, v)
+        }
+        return h
+    }
+    if vm.is_a(this, JSON_OBJECT) {
+        var h = 0
+        for (k, v) in try table_entries(vm, this) {
+            let key = (try vm.text(k)).java_hash()
+            h += key ^ try element_hash(mut vm, v)
+        }
+        return h
+    }
+    if vm.is_a(this, JSON_NULL) {
+        return 1
+    }
+    let v = vm.peek_r(this, 0)
+    if is_whole(vm, v) {
+        return folded(vm.peek_l(v, 0))
+    }
+    if vm.is_a(v, NUMBER) {
+        return folded(i64.wrap((try as_double(mut vm, this)).to_bits()))
+    }
+    if vm.is_a(v, BOOLEAN) {
+        return if vm.peek_i(v, 0) != 0 { 1231 } else { 1237 }
+    }
+    return (try vm.text(v)).java_hash()
+}
+
+// Writing.
+
+struct Style {
+    nulls: bool
+    pretty: bool
+    /// Whether `<`, `>`, `&`, `=` and `'` are escaped, as `Gson` does unless it's told not to.
+    html: bool
+}
+
+/// How an element's `toString` writes it.
+const PLAIN: Style = Style { nulls: true, pretty: false, html: false }
+
+fn write_string(out: mut String, text: String, html: bool) {
+    out.push('"')
+    for r in text.runes() {
+        match r {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{C}' => out.push_str("\\f"),
+            '<' | '>' | '&' | '=' | '\'' if html => out.push_str("\\u{u32(r):04x}"),
+            '\u{2028}' | '\u{2029}' | '\u{0}'..='\u{1F}' => out.push_str("\\u{u32(r):04x}"),
+            _ => out.push(r),
+        }
+    }
+    out.push('"')
+}
+
+fn new_line(out: mut String, style: Style, depth: usize) {
+    if style.pretty {
+        out.push('\n')
+        out.push_str("  ".repeat(depth))
+    }
+}
+
+fn written(vm: mut Vm, o: Ref, style: Style) -> String ! Thrown {
+    var out = String()
+    try write_any(mut vm, o, style, 0, mut out)
+    return out
+}
+
+// Writes an element, or anything else `Gson.toJson` can take.
+fn write_any(vm: mut Vm, o: Ref, style: Style, depth: usize, out: mut String) ! Thrown {
+    if depth > 1000 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "this is inside itself")
+    }
+    if o == NULL or vm.is_a(o, JSON_NULL) {
+        out.push_str("null")
+        return
+    }
+    if vm.is_a(o, JSON_PRIMITIVE) {
+        let v = vm.peek_r(o, 0)
+        try write_any(mut vm, v, style, depth, mut out)
+        return
+    }
+    if vm.is_a(o, STRING) {
+        write_string(mut out, try vm.text(o), style.html)
+        return
+    }
+    if vm.is_a(o, CHARACTER) {
+        write_string(mut out, text_of_units([u16.wrap(vm.peek_i(o, 0))]), style.html)
+        return
+    }
+    if vm.is_a(o, BOOLEAN) or vm.is_a(o, NUMBER) {
+        let text = try value_text(mut vm, o)
+        if ["NaN", "Infinity", "-Infinity"].any(|t| text == t) {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{text} is not a valid double value as per JSON specification. To override this behavior, use GsonBuilder.serializeSpecialFloatingPointValues() method.")
+        }
+        out.push_str(text)
+        return
+    }
+    if vm.is_a(o, JSON_OBJECT) or vm.is_a(o, MAP) {
+        var is_table = false
+        if let Table(_) = vm.objects[usize(o.id)].data {
+            is_table = true
+        }
+        if not is_table {
+            fail cannot(mut vm, o)
+        }
+        let all = try table_entries(vm, o)
+        try write_members(mut vm, all, style, depth, mut out)
+        return
+    }
+    let items = try items_of(mut vm, o)
+    out.push('[')
+    for (i, v) in items.enumerate() {
+        if i > 0 {
+            out.push(',')
+        }
+        new_line(mut out, style, depth + 1)
+        try write_any(mut vm, v, style, depth + 1, mut out)
+    }
+    if not items.is_empty() {
+        new_line(mut out, style, depth)
+    }
+    out.push(']')
+}
+
+fn write_members(vm: mut Vm, all: List<(Ref, Ref)>, style: Style, depth: usize, out: mut String) ! Thrown {
+    out.push('\{')
+    var any = false
+    for (k, v) in all {
+        if not style.nulls and (v == NULL or vm.is_a(v, JSON_NULL)) {
+            continue
+        }
+        if any {
+            out.push(',')
+        }
+        any = true
+        new_line(mut out, style, depth + 1)
+        let key = if k == NULL { String("null") } else { try value_text(mut vm, k) }
+        write_string(mut out, key, style.html)
+        out.push_str(if style.pretty { ": " } else { ":" })
+        try write_any(mut vm, v, style, depth + 1, mut out)
+    }
+    if any {
+        new_line(mut out, style, depth)
+    }
+    out.push('\}')
+}
+
+fn cannot(vm: mut Vm, o: Ref) -> Thrown {
+    let class = vm.class_name(vm.objects[usize(o.id)].class)
+    return vm.raise(NO_SUCH_METHOD_ERROR, "Gson can't write a {class} here")
+}
+
+// The elements of an array, a collection or a JsonArray.
+fn items_of(vm: mut Vm, o: Ref) -> List<Ref> ! Thrown {
+    if vm.is_a(o, JSON_ARRAY) {
+        return try elements(vm, o)
+    }
+    let data = vm.objects[usize(o.id)].data.copy()
+    var out: List<Ref> = []
+    match data {
+        Refs(xs) => return xs.copy(),
+        Items(xs) => return xs.list.copy(),
+        Ints(xs) => {
+            for x in xs {
+                out.push(box_int(mut vm, x))
+            }
+        },
+        Longs(xs) => {
+            for x in xs {
+                out.push(box_long(mut vm, x))
+            }
+        },
+        Doubles(xs) => {
+            for x in xs {
+                out.push(box_double(mut vm, x))
+            }
+        },
+        _ => {
+            if not vm.is_a(o, COLLECTION) {
+                fail cannot(mut vm, o)
+            }
+            let it = try (vm.hooks.iterator)(mut vm, o)
+            while (try (vm.hooks.has_next)(mut vm, it)) != 0 {
+                out.push(try (vm.hooks.next)(mut vm, it))
+            }
+        },
+    }
+    return out
+}
+
+//@ com/google/gson/JsonElement.toString()Ljava/lang/String;
+pub fn element_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = try written(mut vm, this, PLAIN)
+    return vm.new_text(text)
+}
+
+// Gson and GsonBuilder. Both keep how they write in the same places.
+
+const NULLS: usize = 0
+const PRETTY: usize = 1
+const NOT_HTML: usize = 2
+
+fn style_of(vm: Vm, this: Ref) -> Style ! Thrown {
+    return Style { nulls: (try vm.get_i(this, NULLS)) != 0, pretty: vm.peek_i(this, PRETTY) != 0, html: vm.peek_i(this, NOT_HTML) == 0 }
+}
+
+//@ com/google/gson/GsonBuilder.serializeNulls()Lcom/google/gson/GsonBuilder;
+pub fn serialize_nulls(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.set_i(this, NULLS, 1)
+    return this
+}
+
+//@ com/google/gson/GsonBuilder.setPrettyPrinting()Lcom/google/gson/GsonBuilder;
+pub fn pretty_printing(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.set_i(this, PRETTY, 1)
+    return this
+}
+
+//@ com/google/gson/GsonBuilder.disableHtmlEscaping()Lcom/google/gson/GsonBuilder;
+pub fn no_html_escaping(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.set_i(this, NOT_HTML, 1)
+    return this
+}
+
+//@ com/google/gson/GsonBuilder.setLenient()Lcom/google/gson/GsonBuilder;
+pub fn lenient(vm: Vm, this: Ref) -> Ref ! Thrown {
+    // Gson reads leniently without it too.
+    try vm.not_null(this)
+    return this
+}
+
+//@ com/google/gson/GsonBuilder.create()Lcom/google/gson/Gson;
+pub fn create(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let g = vm.new_object(GSON)
+    for at in [NULLS, PRETTY, NOT_HTML] {
+        let v = vm.peek_l(this, at)
+        vm.put_l(g, at, v)
+    }
+    return g
+}
+
+//@ com/google/gson/Gson.toJson(Ljava/lang/Object;)Ljava/lang/String;
+//@ com/google/gson/Gson.toJson(Lcom/google/gson/JsonElement;)Ljava/lang/String;
+pub fn to_json(vm: mut Vm, this: Ref, o: Ref) -> Ref ! Thrown {
+    let style = try style_of(vm, this)
+    let text = try written(mut vm, o, style)
+    return vm.new_text(text)
+}
+
+//@ com/google/gson/Gson.toJson(Ljava/lang/Object;Ljava/lang/Appendable;)V
+//@ com/google/gson/Gson.toJson(Lcom/google/gson/JsonElement;Ljava/lang/Appendable;)V
+pub fn to_json_writer(vm: mut Vm, this: Ref, o: Ref, to: Ref) ! Thrown {
+    let style = try style_of(vm, this)
+    try vm.not_null(to)
+    let text = try written(mut vm, o, style)
+    // A StringBuilder is text, and anything else that can be appended to here is a Writer.
+    if let Text(_) = vm.objects[usize(to.id)].data {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "Gson.toJson into a StringBuilder")
+    }
+    try put_units(mut vm, to, units_of(text))
+}
+
+// A tree of elements for anything `toJson` takes.
+fn tree(vm: mut Vm, o: Ref, depth: i32) -> Ref ! Thrown {
+    if o == NULL {
+        return json_null(mut vm)
+    }
+    if vm.is_a(o, JSON_ELEMENT) {
+        return o
+    }
+    if vm.is_a(o, STRING) or vm.is_a(o, NUMBER) or vm.is_a(o, BOOLEAN) or vm.is_a(o, CHARACTER) {
+        return element_of(mut vm, o)
+    }
+    // Written and read again, a map's keys are strings and its order stays.
+    if depth > 0 {
+        fail cannot(mut vm, o)
+    }
+    let text = try written(mut vm, o, PLAIN)
+    return try parse(mut vm, text)
+}
+
+//@ com/google/gson/Gson.toJsonTree(Ljava/lang/Object;)Lcom/google/gson/JsonElement;
+pub fn to_json_tree(vm: mut Vm, this: Ref, o: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try tree(mut vm, o, 0)
+}
+
+// What an element is as plain Java: maps, lists, strings, booleans and doubles.
+fn plain_value(vm: mut Vm, e: Ref, map_class: i32) -> Ref ! Thrown {
+    if vm.is_a(e, JSON_NULL) {
+        return NULL
+    }
+    if vm.is_a(e, JSON_ARRAY) {
+        var items: List<Ref> = []
+        for v in try elements(vm, e) {
+            items.push(try plain_value(mut vm, v, LINKED_TREE_MAP))
+        }
+        return vm.new_list(items)
+    }
+    if vm.is_a(e, JSON_OBJECT) {
+        var t = Table.new(map_class != HASH_MAP, -1)
+        for (k, v) in try table_entries(vm, e) {
+            let made = try plain_value(mut vm, v, LINKED_TREE_MAP)
+            _ = t.insert((try vm.text(k)).java_hash(), k, made, false)
+        }
+        return vm.new_with(map_class, Data.Table(t))
+    }
+    let v = vm.peek_r(e, 0)
+    if vm.is_a(v, NUMBER) {
+        let d = try as_double(mut vm, e)
+        return box_double(mut vm, d)
+    }
+    return v
+}
+
+fn shape(vm: Vm, e: Ref) -> str {
+    if vm.is_a(e, JSON_OBJECT) {
+        return "BEGIN_OBJECT"
+    }
+    if vm.is_a(e, JSON_ARRAY) {
+        return "BEGIN_ARRAY"
+    }
+    let v = vm.peek_r(e, 0)
+    return if vm.is_a(v, STRING) { "STRING" } else if vm.is_a(v, BOOLEAN) { "BOOLEAN" } else { "NUMBER" }
+}
+
+fn read_as(vm: mut Vm, e: Ref, wanted: Ref) -> Ref ! Thrown {
+    try vm.not_null(wanted)
+    if not vm.is_a(wanted, CLASS) {
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "Gson can only read into a class here, not a TypeToken's type")
+    }
+    let class = vm.peek_i(wanted, 0)
+    if vm.extends(class, JSON_ELEMENT) {
+        return try vm.cast(e, class)
+    }
+    if vm.is_a(e, JSON_NULL) {
+        return NULL
+    }
+    let expected = if [OBJECT, STRING, BOOLEAN, INTEGER, LONG, DOUBLE].contains(class) {
+        ""
+    } else if [MAP, HASH_MAP, LINKED_HASH_MAP, LINKED_TREE_MAP].contains(class) {
+        "BEGIN_OBJECT"
+    } else if [LIST, COLLECTION, ARRAY_LIST].contains(class) {
+        "BEGIN_ARRAY"
+    } else {
+        let what = vm.class_name(class)
+        fail vm.raise(NO_SUCH_METHOD_ERROR, "Gson can't read into {what} here")
+    }
+    let is_box = [STRING, BOOLEAN, INTEGER, LONG, DOUBLE].contains(class)
+    if (not expected.is_empty() and expected != shape(vm, e)) or (is_box and not vm.is_a(e, JSON_PRIMITIVE)) {
+        let want = if is_box { "a string" } else { expected }
+        let why = "Expected {want} but was {shape(vm, e)} at path ${GUIDE}unexpected-json-structure"
+        let cause = vm.new_throwable(ILLEGAL_STATE_EXCEPTION, why)
+        let thrown = vm.new_throwable(JSON_SYNTAX_EXCEPTION, "java.lang.IllegalStateException: {why}")
+        vm.put_r(thrown, CAUSE, cause)
+        fail Thrown.Ex(thrown)
+    }
+    if class == STRING {
+        return try as_string(mut vm, e)
+    }
+    if class == BOOLEAN {
+        let v = try as_boolean(mut vm, e)
+        return box_bool(mut vm, v)
+    }
+    if class == INTEGER {
+        let v = try as_int(mut vm, e)
+        return box_int(mut vm, v)
+    }
+    if class == LONG {
+        let v = try as_long(mut vm, e)
+        return box_long(mut vm, v)
+    }
+    if class == DOUBLE {
+        let v = try as_double(mut vm, e)
+        return box_double(mut vm, v)
+    }
+    return try plain_value(mut vm, e, if class == HASH_MAP or class == LINKED_HASH_MAP { class } else { LINKED_TREE_MAP })
+}
+
+//@ com/google/gson/Gson.fromJson(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;
+//@ com/google/gson/Gson.fromJson(Ljava/lang/String;Ljava/lang/reflect/Type;)Ljava/lang/Object;
+pub fn from_json(vm: mut Vm, _this: Ref, text: Ref, class: Ref) -> Ref ! Thrown {
+    if text == NULL {
+        return NULL
+    }
+    let given = try vm.text(text)
+    // No document at all is null, whatever is wanted.
+    if given.trim().is_empty() {
+        return NULL
+    }
+    let e = try parse(mut vm, given)
+    return try read_as(mut vm, e, class)
+}
+
+//@ com/google/gson/Gson.fromJson(Ljava/io/Reader;Ljava/lang/Class;)Ljava/lang/Object;
+//@ com/google/gson/Gson.fromJson(Ljava/io/Reader;Ljava/lang/reflect/Type;)Ljava/lang/Object;
+pub fn from_json_reader(vm: mut Vm, this: Ref, reader: Ref, class: Ref) -> Ref ! Thrown {
+    let given = try read_text(mut vm, reader)
+    let text = vm.new_text(given)
+    return try from_json(mut vm, this, text, class)
+}
+
+//@ com/google/gson/Gson.fromJson(Lcom/google/gson/JsonElement;Ljava/lang/Class;)Ljava/lang/Object;
+//@ com/google/gson/Gson.fromJson(Lcom/google/gson/JsonElement;Ljava/lang/reflect/Type;)Ljava/lang/Object;
+pub fn from_json_element(vm: mut Vm, _this: Ref, e: Ref, class: Ref) -> Ref ! Thrown {
+    return if e == NULL { NULL } else { try read_as(mut vm, e, class) }
+}
