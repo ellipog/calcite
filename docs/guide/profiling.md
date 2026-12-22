@@ -106,6 +106,8 @@ Like vanilla, Calcite warns when the tick loop falls more than `1 s + 20 * step`
 
 Because of that 300-tick throttle window, a steady overload reports the accumulated backlog across the whole window rather than a single freeze: at an average of 85 ms/tick, 300 ticks take about 25.5 s of wall time while advancing 15 s of game time, producing a ~10,500 ms (~210 tick) warning roughly every 25 s. In `console-style=calcite`, the warning shows the window duration and average tick time directly (for example, `10500 ms behind over the last 25 s (avg 85 ms/tick), skipping 210 ticks`). Use `/mspt` or `/profile spikes` to tell steady overload apart from isolated stalls.
 
+The warning also says what took the time: the part of the tick that took most while the server fell behind and its share, the longest tick, the loaded chunks and the memory the server uses. In `logs/latest.log` and `console-style=vanilla` that's a line of its own right after vanilla's, for example `Slowest part: entities, 62%. Worst tick: 412 ms. Loaded chunks: 2304. Memory: 3.10 GB`. In `console-style=calcite` it's the end of the same line. `The delay came between two ticks` means that no tick was slow and something held the server up between them, such as a machine that was paused.
+
 ## Native CPU profiling with Linux `perf`
 
 Linux nightly builds keep every function's frame pointer, so `perf record -g` follows each sample's whole call stack, and they aren't stripped, so it names each function. The frame pointers cost no time that could be measured: six replays of the same recorded session took 8.7 to 10.4 seconds with them and 9.2 to 10.6 seconds without.

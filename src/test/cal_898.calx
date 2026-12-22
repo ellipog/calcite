@@ -14,10 +14,12 @@ import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.chunk_jobs.{ChunkContext, Loaded, SavedChunk}
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_entity_chunk}
-import server.i18n.{Locale, console_overload}
+import server.i18n.{Locale, console_overload, console_overload_with, tick_part}
 import server.layout.{Layout, MERGE_DISTANCE, Placed}
 import server.level.{Level}
 import server.log.{OverloadTracker}
+import server.profiler.{PHASE_CHUNKS, PHASE_COUNT, PHASE_ENTITIES, PHASE_NETWORK, Profiler, phase_id}
+import server.profiler_ui.{format_overload_cause}
 import std.fs.{is_dir, remove_dir_all}
 import std.net.{Event, Net}
 import storage.chunk.{ChunkFormat}
@@ -402,6 +404,39 @@ fn test_overload_warning_i18n() {
         let fallback = console_overload(loc, 2500, 50, 0, 0)
         check(fallback.contains("2500") and fallback.contains("50"), "missing numbers in fallback overload for {loc.code()}: {fallback}")
     }
+    // Why the server fell behind (CAL-2929): 20 ticks of 100 ms, 62 of them in entities, one of them
+    // twice as long, after 10 where chunks took most.
+    var p = Profiler.new()
+    var now: u64 = 1000000000
+    for k in 0i32..30 {
+        p.begin_tick(k, now, 1700000000000 + i64(k) * 100)
+        let whole: u64 = if k == 25 { 2 } else { 1 }
+        p.add_phase(if k < 10 { PHASE_CHUNKS } else { PHASE_ENTITIES }, 62000000 * whole)
+        p.add_phase(PHASE_NETWORK, 20000000 * whole)
+        _ = p.end_tick(100000000 * whole)
+        now += 100000000 * whole
+    }
+    let slow = p.slowest_part(20) else panic("no slowest part after 30 ticks")
+    check(slow.phase == PHASE_ENTITIES and slow.percent == 62 and slow.worst_ns == 200000000, "slowest part: {phase_id(slow.phase)} {slow.percent}% {slow.worst_ns}")
+    check(p.slowest_part(0) == none, String("no ticks have no slowest part"))
+    check_str(
+        console_overload_with(Locale.En, console_overload(Locale.En, 10648, 212, 25, 85), format_overload_cause(some(slow), 2304, 3328599654, Locale.En)),
+        String("10648 ms behind over the last 25 s (avg 85 ms/tick), skipping 212 ticks. Slowest part: entities, 62%. Worst tick: 200 ms. Loaded chunks: 2304. Memory: 3.10 GB"),
+        "overload en with its cause",
+    )
+    check_str(format_overload_cause(none, 441, 524288000, Locale.En), String("The delay came between two ticks. Loaded chunks: 441. Memory: 500 MB"), "overload en between ticks")
+    for loc in Locale.all() {
+        let cause = format_overload_cause(some(slow), 441, 524288000, loc)
+        check(cause.contains(tick_part(loc, PHASE_ENTITIES)) and cause.contains("62") and cause.contains("200") and cause.contains("441") and cause.contains("500"), "missing parts in the cause for {loc.code()}: {cause}")
+        check(not cause.contains("\n"), "the cause for {loc.code()} is more than a line")
+        var seen = List<String>()
+        for phase in 0..PHASE_COUNT {
+            let name = tick_part(loc, phase)
+            check(not name.is_empty() and not seen.contains(name), "phase {phase_id(phase)} has no name of its own in {loc.code()}: {name}")
+            seen.push(name)
+        }
+        check(loc == Locale.En or tick_part(loc, PHASE_ENTITIES) != tick_part(Locale.En, PHASE_ENTITIES), "entities aren't translated for {loc.code()}")
+    }
     println("ok overload_warning_i18n")
 }
 
@@ -428,6 +463,7 @@ fn test_overload_tracker() {
     tracker.tick_done(stall_done, next)
     let w_tick = tracker.check(stall_done, mut next, step) else panic("expected warning after single tick stall")
     check(w_tick.behind_ms == 3000 and w_tick.skipped_ticks == 60, "single stall behind/ticks mismatch: {w_tick.behind_ms}ms / {w_tick.skipped_ticks}")
+    check(w_tick.ticks == 1, "a stall inside a tick has {w_tick.ticks} ticks")
     check(w_tick.window_s == 3 and w_tick.avg_ms == 3050, "single stall window/avg diluted by healthy stretch: {w_tick.window_s}s / {w_tick.avg_ms}ms")
     check_str(
         console_overload(Locale.En, w_tick.behind_ms, w_tick.skipped_ticks, w_tick.window_s, w_tick.avg_ms),
@@ -446,6 +482,7 @@ fn test_overload_tracker() {
     let between_now = next + 3000000000
     let w_between = tracker.check(between_now, mut next, step) else panic("expected warning after between-tick stall")
     check(w_between.behind_ms == 3000 and w_between.skipped_ticks == 60, "between-tick stall behind/ticks mismatch")
+    check(w_between.ticks == 0, "a stall between ticks has {w_between.ticks} ticks")
     check(w_between.window_s == 0 and w_between.avg_ms == 0, "between-tick stall with 0 ticks must fall back: {w_between.window_s}s / {w_between.avg_ms}ms")
     check_str(
         console_overload(Locale.En, w_between.behind_ms, w_between.skipped_ticks, w_between.window_s, w_between.avg_ms),
@@ -471,6 +508,7 @@ fn test_overload_tracker() {
             } else if not second_warn_ok {
                 second_at = tick_idx
                 check(w.behind_ms == 10530 and w.skipped_ticks == 210, "second steady warning behind/ticks: {w.behind_ms} / {w.skipped_ticks}")
+                check(w.ticks == 300, "the second steady warning has {w.ticks} ticks")
                 check(w.window_s == 26 and w.avg_ms == 85, "second steady warning window/avg: {w.window_s}s / {w.avg_ms}ms")
                 check_str(
                     console_overload(Locale.En, w.behind_ms, w.skipped_ticks, w.window_s, w.avg_ms),

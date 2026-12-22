@@ -106,6 +106,8 @@ Assim como no vanilla, o Calcite emite um aviso quando o loop de ticks atrasa ma
 
 Por causa dessa janela de 300 ticks, uma sobrecarga contínua relata o atraso acumulado na janela inteira, e não uma travada única: com média de 85 ms/tick, 300 ticks levam cerca de 25,5 s de tempo real enquanto avançam 15 s de tempo de jogo, gerando um aviso de ~10.500 ms (~210 ticks) a cada ~25 s. Em `console-style=calcite`, o aviso mostra a duração da janela e o tempo médio por tick diretamente (por exemplo, `10500 ms de atraso acumulado nos últimos 25 s (média 85 ms/tick), pulando 210 ticks`). Use `/mspt` ou `/profile spikes` para diferenciar sobrecarga contínua de travadas isoladas.
 
+O aviso também diz o que tomou o tempo: a parte do tick que mais demorou enquanto o servidor se atrasava e sua porcentagem, o tick mais longo, os chunks carregados e a memória que o servidor usa. Em `logs/latest.log` e com `console-style=vanilla`, isso é uma linha própria logo depois da linha do vanilla, por exemplo `Slowest part: entities, 62%. Worst tick: 412 ms. Loaded chunks: 2304. Memory: 3.10 GB`. Com `console-style=calcite`, fica no fim da mesma linha. `The delay came between two ticks` significa que nenhum tick foi lento e que algo segurou o servidor entre dois deles, como uma máquina pausada.
+
 ## Profiling nativo de CPU com o `perf` do Linux {#native-cpu-profiling-with-linux-perf}
 
 As builds nightly para Linux mantêm o frame pointer de cada função, então o `perf record -g` acompanha a pilha de chamadas inteira de cada amostra, e, como não são stripped, o perf consegue dar nome a cada função. Os frame pointers não custam tempo mensurável: seis replays da mesma sessão gravada levaram de 8.7 a 10.4 segundos com eles e de 9.2 a 10.6 segundos sem eles.
