@@ -214,7 +214,7 @@ A task that isn't finished within 30 seconds, or whose plugin is disabled while 
 
 ## Registry remapping
 
-A client whose mods add registry entries may number them differently from the server. `registry_remap(connection, registry, mapping)` tells Calcite how that connection's client numbers one registry, and from then on the IDs the server sends that client are translated. `mapping` is little-endian `u32` pairs, the server's ID and then the client's. IDs it doesn't list go out unchanged. An empty mapping removes the connection's remapping for that registry.
+A client whose mods add registry entries may number them differently from the server. `registry_remap(connection, registry, mapping)` tells Calcite how that connection's client numbers one registry, and from then on the IDs the server sends that client are translated. `mapping` is little-endian `u32` pairs, the server's ID and then the client's. IDs it doesn't list go out unchanged. An empty mapping removes the connection's remapping for that registry. Where a configuration task remaps a registry that has tags, the client is sent the tags once more as the tasks end, with the plugins' own blocks where it now knows them.
 
 | Call | Does | Fails with |
 | --- | --- | --- |
