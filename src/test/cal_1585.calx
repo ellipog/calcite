@@ -11,7 +11,8 @@ module test.cal_1585
 // for the Nether and comes back. It's done as it is, on 1 and 3 workers, and with the hot marks low
 // enough that the joined region is cut into cells and parts while it's cut, on 1 and 8. What every
 // client was sent, tick by tick, every entity in every tick, the owners, the blocks and the saved
-// world are the same on both.
+// world are the same on both. CALCITE_CHECK_ENTITIES compares every entity over and over, so with it
+// set, the second run of each two has that check on, and only as regions join, part or are cut anew.
 
 import protocol.ids.{packet_names}
 import protocol.play.{ON_GROUND, ServerboundClientTickEnd, ServerboundMovePlayerPos}
@@ -19,6 +20,7 @@ import protocol.state.{Bound, State}
 import server.hot_cuts.{FIRST_CELL_ID}
 import server.link.{Link}
 import server.log.{Entry}
+import std.env.{variable}
 import std.fs.{Kind, read, walk}
 import std.hash.{sha256}
 import std.net.{Net}
@@ -30,6 +32,7 @@ import storage.players.{PlayerFiles}
 import storage.region.{RegionFile}
 import storage.world.{WorldFolder}
 import test.support.hostile.{Rig, Vanilla, WORLDS, answer, hex, load_vanilla_data, open_server_with, packet, stopped, vehicle_move}
+import world.entities.{parse_check_entities}
 import world.modes.{Difficulty, GameType}
 import world.pos.{ChunkPos}
 
@@ -92,6 +95,8 @@ struct Session {
     at: List<(f64, f64)>
     riding: usize?
     ticks: List<Tick>
+    // Those the entity check is on for.
+    checked: Set<usize>
 }
 
 impl Session {
@@ -124,7 +129,9 @@ impl Session {
     }
 
     fn tick(mut self) {
+        self.rig.server.check_entities(self.checked.contains(self.ticks.len()))
         self.rig.tick()
+        self.rig.server.check_entities(false)
         self.settle_places()
         var sent = List<(usize, i32, List<u8>)>()
         var chunks = List<String>()
@@ -248,12 +255,13 @@ fn saved(folder: String) -> List<(String, String)> {
     return saves
 }
 
-fn run(v: Vanilla, threads: usize, hot: bool) -> Run {
+fn run(v: Vanilla, threads: usize, hot: bool, checked: own Set<usize>) -> Run {
     set_workers(threads)
     let folder = "{WORLDS}/cal1585-{threads}-{hot}"
     let net = Net.new()!
     var server = open_server_with(v, Link.live(net), "{folder}/world", true, true, none, deterministic_saves: true)
     server.enable_live_actors()
+    server.check_entities(false)
     // Three players tick 75 chunks between them, and there's always an entity in those.
     if hot { server.set_hot_limits_for_test(75, 60) }
     server.set_clock(Timestamp { unix_ms: 1700000000000 })
@@ -272,7 +280,7 @@ fn run(v: Vanilla, threads: usize, hot: bool) -> Run {
         rig.console("tp P{p} {HOME[p]} -60 {LANE[p]} 0 0")
         rig.accept_pending(c)
     }
-    var s = Session { rig: rig, keep_alive: id_of("keep_alive"), chunk: id_of("level_chunk_with_light"), at: List<(f64, f64)>(), riding: none, ticks: List<Tick>() }
+    var s = Session { rig: rig, keep_alive: id_of("keep_alive"), chunk: id_of("level_chunk_with_light"), at: List<(f64, f64)>(), riding: none, ticks: List<Tick>(), checked: checked }
     for p in 0..PLAYERS {
         s.at.push((HOME[p], LANE[p]))
         s.rig.clients[p].play_bytes = some(List<(i32, List<u8>)>())
@@ -389,6 +397,17 @@ fn check_busy(r: Run, hot: bool) {
     if hot { check(cut_parts >= 3 and cuts >= 6, "only {cut_parts} regions parted while they were cut, and the cells changed {cuts} times") }
 }
 
+// The ticks in which regions joined, parted or were cut anew, with the one before each and the one
+// after.
+fn turns(r: Run) -> Set<usize> {
+    var found = Set<usize>()
+    for i in 1..r.ticks.len() {
+        if r.ticks[i].regions == r.ticks[i - 1].regions and r.ticks[i].owners == r.ticks[i - 1].owners and r.ticks[i].cells == r.ticks[i - 1].cells { continue }
+        for t in i - 1..(i + 2).min(r.ticks.len()) { found.insert(t) }
+    }
+    return found
+}
+
 fn first_difference(a: List<String>, b: List<String>) -> String {
     for i in 0..a.len().min(b.len()) {
         if a[i] != b[i] { return "{i}:\n{a[i]}\n{b[i]}" }
@@ -443,12 +462,15 @@ pub fn main() {
     // the same in every run of a live server, on one worker or many (D1701).
     check(v.world.dims[1].id.path == "the_nether", "the Nether isn't the second level")
     v.world.dims[1].gen = none
+    let checking = parse_check_entities(variable("CALCITE_CHECK_ENTITIES"))
     var wrong = List<String>()
     for (hot, threads) in [(false, 3usize), (true, 8)] {
-        let one = run(v, 1, hot)
+        let one = run(v, 1, hot, Set<usize>())
         check_busy(one, hot)
         check(not one.saves.is_empty(), "nothing was saved")
-        for what in differences(one, run(v, threads, hot)) { wrong.push("hot={hot}, 1 worker against {threads}: {what}") }
+        let checked = if checking { turns(one) } else { Set<usize>() }
+        if checking { println("hot={hot}: the check is on for {checked.len()} of {one.ticks.len()} ticks") }
+        for what in differences(one, run(v, threads, hot, checked)) { wrong.push("hot={hot}, 1 worker against {threads}: {what}") }
     }
     set_workers(original)
     check(wrong.is_empty(), "{wrong.len()} differences:\n{wrong[..wrong.len().min(20)].join("\n")}")
