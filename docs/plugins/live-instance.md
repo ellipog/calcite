@@ -290,6 +290,8 @@ Positions are three `i32`s after the world's handle. Worlds come with most calls
 
 `live_block_set` with the state that's there already does nothing. Another state of the same block keeps the block entity and doesn't call `remove`, but `place` does come, as vanilla's `onPlace` does. So check in `place` whether you know the block already, or pass `BLOCK_UPDATE_SKIP_ON_PLACE`.
 
+When `remove` comes with `BLOCK_PLACE_FLAG_SKIP_SIDE_EFFECTS` in its call's `moved`, drop nothing of what the block entity held. `/setblock`, `/fill`, `/clone` and pistons take blocks away like that, except with `destroy`, and so does `live_block_set` with `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`.
+
 The signals of `live_signal_set` replace those of the block's state. `weak` and `strong` have 4 bits for each side, side 0 (down) in the lowest, and `analog` is what a comparator reads, 0 to 15 or -1 for nothing. For the comparator to look at the block at all, its definition needs `analog: 1b`. The function tells nobody: call `live_block_update` with `LIVE_UPDATE_NEIGHBORS` or `LIVE_UPDATE_COMPARATORS` afterwards.
 
 ### Block entities

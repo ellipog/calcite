@@ -117,6 +117,15 @@ How a block change is applied, as vanilla's `setBlock` flags. The usual value is
 | `skip_block_entity_sideeffects` | 256 | The block entity taken away does nothing as it goes: a container doesn't drop what it holds. |
 | `skip_on_place` | 512 | Don't run the new block's `onPlace`. |
 
+### BlockPlaceFlag
+
+How a custom block was placed or taken away, in `BlockPlaceCall`'s `moved`. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `piston` | 1 | A piston moved it. |
+| `skip_side_effects` | 2 | For `remove`: it was taken away with `BlockUpdate`'s `skip_block_entity_sideeffects`, as `/setblock`, `/fill`, `/clone` and pistons do, so what its block entity holds isn't dropped. |
+
 ### Priority
 
 When a handler runs among others for the same event or packet. Within a priority, dependencies run first, then plugins in ID order.
@@ -402,7 +411,7 @@ A custom block's callbacks, a bit each, as its definition's `callbacks` names th
 | `use` | 8 | `useWithoutItem` and `useItemOn`: a player used it. Before the template's own. Input `BlockUseCall`. |
 | `break` | 16 | `playerDestroy`: a player broke it. After the template's own. Input `BlockBreakCall`. |
 | `place` | 32 | `onPlace`: it was placed. After the template's own. Input `BlockPlaceCall`. |
-| `remove` | 64 | It was replaced by a block that isn't it. Input `BlockPlaceCall`, whose `state` is the state it was and `old` the one there now. |
+| `remove` | 64 | It was replaced by a block that isn't it. Input `BlockPlaceCall`, whose `state` is the state it was and `old` the one there now. Where `moved` has `skip_side_effects`, it drops nothing of what it holds. |
 | `shape` | 128 | `updateShape`: a block beside it changed shape. After the template's own. Input `BlockNeighborCall`, whose `source` is the block there and `orientation` the side it's on: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
 | `inside` | 256 | `entityInside`: an entity's box went into the block's space along its moves of a tick, whatever the block's shape. Once a block and tick, after the entities of its world have ticked, a player's after their own tick. Input `BlockEntityCall`. |
 | `land` | 512 | An entity moved and this is the block it's on, `getOnPosLegacy`, whether it fell or not: each move of its own while it stands there. After the same ticks as `inside`. Input `BlockEntityCall`. |
@@ -1124,7 +1133,7 @@ A custom block's `place` callback, after the 4-byte callback bit. 32 bytes, alig
 | `z` | `i32` | 16 | Z. |
 | `state` | `u32` | 20 | The block's runtime block-state ID. |
 | `old` | `u32` | 24 | The runtime block-state ID it replaced. |
-| `moved` | `u32` | 28 | 1 where a piston moved it, else 0. |
+| `moved` | `u32` | 28 | How it came or went, in bits: `BlockPlaceFlag`. |
 
 ### EntityTickCall
 

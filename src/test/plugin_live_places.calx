@@ -1,20 +1,21 @@
 /// Checks a player places the blocks a plugin's items say they place, where its live instance leaves
-/// that to the server, as the items of the blocks they take after are placed (CAL-2676).
+/// that to the server, as the items of the blocks they take after are placed, and that a plugin is
+/// told of a block that goes without dropping what it holds (CAL-2676).
 module test.plugin_live_places
 
-import protocol.play.{ServerboundPickItemFromBlock, ServerboundUseItemOn}
+import protocol.play.{ServerboundPickItemFromBlock, ServerboundPlayerAction, ServerboundUseItemOn}
 import protocol.state.{State}
 import std.env.{variable}
 import std.fs.{make_dir_all, write_text}
 import std.path.{join}
 import test.support.hostile.{Rig, answer, packet, stopped}
-import test.support.live_probe.{hears, joined, lines, probe, probe_server}
+import test.support.live_probe.{hears, joined, lines, probe, probe_server, step}
 import test.support.plugin_fixture.{live_fixture, run_child}
 import world.pos.{BlockPos}
 
 const ID: str = "probe"
 
-const IMPORTS: str = "AbiError, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM"
+const IMPORTS: str = "AbiError, BLOCK_CALLBACK_REMOVE, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, BlockPlaceCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM"
 
 const CODE: str = #"
 struct Probe {
@@ -28,7 +29,7 @@ fn register(ctx: GlobalCtx) ! AbiError {
     _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "crate", nbt("\{blocks:['probe:crate']\}"))
     let blocks: List<(str, String)> = [
         ("full", String("template:'minecraft:stone'")),
-        ("crate", String("template:'minecraft:stone',block_entity:'probe:crate'")),
+        ("crate", String("template:'minecraft:stone',block_entity:'probe:crate',callbacks:['remove']")),
         ("plain", String("template:'minecraft:stone'")),
         ("bare", String("template:'minecraft:furnace'")),
         ("rug", String("template:'minecraft:white_carpet'")),
@@ -48,13 +49,21 @@ fn register(ctx: GlobalCtx) ! AbiError {
 }
 
 impl Probe {
-    fn other(mut self, _ctx: LiveCtx, _target: u32, _input: List<u8>) -> bool ! AbiError {
+    fn other(mut self, ctx: LiveCtx, target: u32, input: List<u8>) -> bool ! AbiError {
         self.uses += 1
+        if target == 1000 and u32_le(input, 0) == BLOCK_CALLBACK_REMOVE { say(ctx, "gone {BlockPlaceCall.read(input, 4).moved}") }
         return false
     }
 
-    fn step(mut self, _ctx: LiveCtx, _n: i32, _world: World, _player: Player) ! AbiError {
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, _player: Player) ! AbiError {
         self.uses += 1
+        let flags = BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS | (if n == 1 { BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS } else { 0 })
+        _ = try ctx.live_block_set(world, 10, -59, 12, 0, flags)
+        loop {
+            let e = try ctx.live_event()
+            if e.is_empty() { return }
+            _ = try self.other(ctx, 1000, e[8..].copy())
+        }
     }
 }
 "#
@@ -216,6 +225,44 @@ fn all_kinds(rig: mut Rig, hands: mut Hands) {
     Hands.cleared(mut rig)
 }
 
+// How each way a crate goes is told: with bit 2 where what it holds isn't to drop.
+fn ways_gone(rig: mut Rig, hands: mut Hands) {
+    rig.console(String("gamemode creative Steve"))
+    rig.tick_n(1)
+    for (way, want) in [
+        ("setblock 10 -59 12 air", 2),
+        ("setblock 10 -59 12 stone strict", 2),
+        ("fill 10 -59 12 10 -59 12 air", 2),
+        ("fill 10 -59 12 10 -59 12 stone strict", 2),
+        ("clone 10 -59 12 10 -59 12 13 -59 14 replace move", 2),
+        ("setblock 10 -59 12 air destroy", 0),
+        ("fill 10 -59 12 10 -59 12 air destroy", 0),
+        ("a player", 0),
+        ("the plugin", 0),
+        ("the plugin, quietly", 2),
+    ] {
+        rig.console(String("setblock 10 -59 12 probe:crate"))
+        rig.tick_n(1)
+        _ = lines(mut rig)
+        var got = List<String>()
+        if way == "a player" {
+            hands.sequence += 1
+            rig.send(hands.who, packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: 10, y: -59, z: 12 }, direction: 1u8, sequence: hands.sequence }, State.Play))
+            rig.tick_n(1)
+            got = lines(mut rig)
+        } else if String(way).starts_with("the plugin") {
+            got = step(mut rig, hands.alex, if want == 2 { 1 } else { 2 })
+        } else {
+            rig.console(String(way))
+            rig.tick_n(1)
+            got = lines(mut rig)
+        }
+        if got.join("; ") != "gone {want}" { hands.wrong.push("{way}: said [{got.join("; ")}], not gone {want}") }
+        Hands.cleared(mut rig)
+    }
+    _ = lines(mut rig)
+}
+
 pub fn main() {
     if variable("CALCITE_LIVE_PLACES") == none {
         let built = live_fixture("places", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
@@ -256,6 +303,8 @@ pub fn main() {
         hands.left(mut rig, "probe:slab", 1)
     }
     Hands.cleared(mut rig)
+
+    ways_gone(mut rig, mut hands)
 
     // In creative the stack stays as it is.
     rig.console(String("gamemode creative Steve"))
