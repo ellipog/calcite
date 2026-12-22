@@ -76,14 +76,14 @@ import registry.registries.{Registries}
 import worldgen.biome_manager.{upscale_single_chunk}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
-import worldgen.pieces.{LateStarts, Start, StartPatch, read_structures, start_ids_read, with_late_pieces}
+import worldgen.pieces.{LateStarts, Start, StartPatch, read_structures, starts_twice, with_late_pieces}
 import worldgen.generator.{BLOCK_SHIFT, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_shared_data, started_data}
 import worldgen.density.{DensitySource}
 import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
 import plugin.abi_v1.{WORLDGEN_STAGE_BIOMES}
 import worldgen.worker_cache as terrain_cache
 import worldgen.terrain_tape.{PendingTerrain, RecordedStarts, biome_snapshot, encode_recorded_chunk_stage, encode_recorded_starts, encode_terrain}
-import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
+import worldgen.locate.{LevelStarts, Nearest, Reach, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange, RegionChunk}
 import worldgen.scheduler.{Carried, Evicted, Retro, Saved, Scheduler, WholeChunk}
@@ -1181,6 +1181,9 @@ pub fn proto_of_cached(pos: ChunkPos, read: ChunkRead, context: ChunkContext, li
                 cache.put_inflate(raw)
                 on(io, io_thread(), mut lines)
                 var p = Proto()
+                if starts_fail(context, structures, pos, mut lines) {
+                    return p
+                }
                 p.started = true
                 p.starts = starts_of(structures)
                 p.chunk = some(chunk.into_shared())
@@ -1247,6 +1250,10 @@ fn saved_part(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Shared<C
         err(_) => return (none, none, false),
     }
     let data = parsed else return (none, none, false)
+    var checks = ElementChecks {}
+    if starts_twice(context.format, data.structures, pos, mut checks, mut lines) != none {
+        return (none, none, false)
+    }
     let past = context.format.has_starts(data.status)
     if data.sections.is_empty() {
         return (none, none, past)
@@ -1545,6 +1552,8 @@ fn prepare_stored_cached(pos: ChunkPos, stored: Stored, context: ChunkContext, l
     let biomes_upgraded = eff_status != data.status
     let lit_only = not context.format.is_full(eff_status)
     if lit_only and not context.format.has_light(eff_status) {
+        // The generator, which carries on from it, finds nothing there where its read fails.
+        _ = starts_fail(context, data.structures, pos, mut lines)
         return Loaded.Generate
     }
     var upscaled_biomes = List<BiomeContainer>()
@@ -1667,19 +1676,13 @@ fn prepare_stored_cached(pos: ChunkPos, stored: Stored, context: ChunkContext, l
     // `generateSpawn`'s `isUpgrading`, and goes once it's full, as a `LevelChunk` has none.
     // The starts read where there are no templates, `ElementChecks`, which leaves out and logs
     // what vanilla's loaders leave out; a worker of the generator gives them their boxes after,
-    // `reloaded` (CAL-1164, CAL-1213). A start whose `id` isn't an identifier throws out of
-    // vanilla's `read`, so the chunk fails to load, as any other load that throws does.
-    var checks = ElementChecks {}
-    var unread: String? = none
-    match read_structures(context.format, data.structures, pos, mut checks, mut lines) {
-        ok(t) => data.structures = t,
-        err(e) => unread = some(e),
-    }
-    if let t = unread {
-        lines.push(failed_load(pos).with_thrown(t.copy()))
-        report_chunk_io(context.io_report, "Chunk load failure", t, [], pos, mut lines)
+    // `reloaded` (CAL-1164, CAL-1213). Two starts of one structure throw out of vanilla's `read`,
+    // so the chunk fails to load, as any other load that throws does (CAL-2595).
+    if starts_fail(context, data.structures, pos, mut lines) {
         return Loaded.Generate
     }
+    var checks = ElementChecks {}
+    data.structures = read_structures(context.format, data.structures, pos, mut checks, mut lines)
     let retrogen = lit_only and not biomes_upgraded and data.retrogen != none
     let old = data.blending != none
     let upgrade_left = data.upgrade.take()
@@ -1990,6 +1993,16 @@ pub fn report_io(report: IoReport?, storage: str, title: str, exception: String,
 // `reportChunkLoadFailure`'s line.
 fn failed_load(pos: ChunkPos) -> Entry {
     return Entry.error("Failed to load chunk {pos.x},{pos.z}")
+}
+
+// Whether the read of the chunk at `pos` throws for the `structures` it saves, `starts_twice`,
+// logged and reported in `lines` as a failed load (CAL-2595).
+fn starts_fail(context: ChunkContext, structures: Tag, pos: ChunkPos, lines: mut List<Entry>) -> bool {
+    var checks = ElementChecks {}
+    let thrown = starts_twice(context.format, structures, pos, mut checks, mut lines) else return false
+    lines.push(failed_load(pos).with_thrown(thrown.copy()))
+    report_chunk_io(context.io_report, "Chunk load failure", thrown, [], pos, mut lines)
+    return true
 }
 
 // A chunk's position as `ChunkPos.toString` writes it.
@@ -5118,17 +5131,10 @@ pub fn has_pieces(structures: Tag) -> bool {
 pub fn checked_starts(context: ChunkContext, pos: ChunkPos, starts: own Tag?) -> Tag? {
     let saved = starts else return none
     var wrapped = JavaHashMap<String, Tag>()
-    wrapped.insert(String("starts"), saved.copy())
+    wrapped.insert(String("starts"), saved)
     var checks = ElementChecks {}
     var quiet = List<Entry>()
-    return match read_structures(context.format, Tag.Compound(wrapped), pos, mut checks, mut quiet) {
-        ok(t) => some(t),
-        err(_) => {
-            var kept = JavaHashMap<String, Tag>()
-            kept.insert(String("starts"), saved)
-            some(Tag.Compound(kept))
-        },
-    }
+    return some(read_structures(context.format, Tag.Compound(wrapped), pos, mut checks, mut quiet))
 }
 
 /// The `starts` compound of a chunk's `structures`, none where there's none.
@@ -5496,9 +5502,10 @@ pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved,
         err(_) => return (Saved.Nothing, none, none, none),
     }
     let read = parsed else return (Saved.Nothing, none, none, none)
-    // A start whose `id` isn't an identifier fails the load, `read_structures`, and the chunk's
-    // made again from nothing (CAL-1164).
-    if not start_ids_read(context.format, read.structures) {
+    // Two starts of one structure fail the load, `starts_twice`, and the chunk's made again from
+    // nothing (CAL-2595).
+    var checks = ElementChecks {}
+    if starts_twice(context.format, read.structures, pos, mut checks, mut lines) != none {
         return (Saved.Nothing, none, none, none)
     }
     // One saved at another position is read where it was asked for, `read`'s relocation, and
@@ -5946,8 +5953,8 @@ struct LocateAsk {
     y: i32
     z: i32
     reach: Reach
-    // What the level knows of chunks' starts, by `chunk_key` (CAL-1190).
-    known: Map<i64, KnownStarts>
+    // What the level knows of chunks' starts (CAL-1190).
+    known: LevelStarts
     reply: Sender<Nearest>
 }
 
@@ -6076,7 +6083,7 @@ impl Task for GenWorker {
                     let more = reads_after(sought, reach)
                     // What's saved of the chunks' starts, read from the IO thread as the search
                     // comes to them (CAL-1190).
-                    var saved_look = SavedLook.new(known, IoSaved { to_io: io.share(), context: context! })
+                    var saved_look = SavedLook.of(known, IoSaved { to_io: io.share(), context: context! })
                     // How long it takes is only told.
                     let began = unsafe { Instant.now() }
                     var found = held[0].locate(rings.copy(), sought.copy(), x, y, z, reach.copy(), mut saved_look)
@@ -10346,7 +10353,7 @@ impl ChunkJobs {
     /// says, as an eye of ender searches for a stronghold (D599) and `locate structure` (D600):
     /// `locate_later`'s, waited for, as vanilla's tick waits. Nothing's found where nothing
     /// generates.
-    pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own Map<i64, KnownStarts>) -> Nearest {
+    pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own LevelStarts) -> Nearest {
         let more = reads_after(sought, reach)
         var back = self.locate_later(sought, x, y, z, reach, known) else return Nearest.nothing()
         var found = back.wait() ?? Nearest.nothing()
@@ -10366,7 +10373,7 @@ impl ChunkJobs {
     /// Asks for the nearest of the structures `sought` is for, as `locate`, without waiting
     /// (D600): the generator's thread waits for the rings to be whole, then a worker searches,
     /// and what it finds comes to what's given back. None where there's no generator.
-    pub fn locate_later(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own Map<i64, KnownStarts>) -> Receiver<Nearest>? {
+    pub fn locate_later(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own LevelStarts) -> Receiver<Nearest>? {
         self.start()
         self.start_gen()
         self.flush_pending_gen_time()

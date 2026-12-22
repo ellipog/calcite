@@ -1,0 +1,274 @@
+module test.cal_2626
+
+// CAL-2626: what a mob's turn does to a mob another owner holds. Two mobs of different owners that
+// breed with each other in one tick, as a brain names its partner wherever it is, make one baby,
+// from the one a single owner ticks first, where they made two: the other takes its breeding back,
+// a frog its spawn to lay and a villager the bed it took. The partner is out of love and grown
+// again, where it stayed in love. A third that bred with one of the two takes it back and stays in
+// love, whichever owner holds it, and a villager has the food it digested back. A villager tells
+// another owner's of who murdered it. Each split run gives the same with 1 and 4 workers, freezing
+// all or skipping cut copies, as a single-owner run.
+
+import resources.identifier.{Identifier}
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.cal_1580.{before_delivery, player_owner, split_players, tagged}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.goals.{Bred}
+import world.living.{Shown}
+import world.mob.{VILLAGER}
+import world.pos.{BlockPos}
+
+const STILL: str = "PersistenceRequired:1b,attributes:[\{id:\"minecraft:movement_speed\",base:0d\}]"
+
+// Where the beds are, too high for a villager to walk to and claim.
+const BEDS_Y: i32 = -40
+
+// A mob of a lane: its tag, its type, how far along the lane it stands and whether it crosses from
+// the West player's area in the tick it breeds; and whom it breeds with, where it does, only in a
+// split run where `split_only`, as the mobs before it have its partner out of love by its turn in a
+// single-owner one.
+struct Lover {
+    tag: str
+    kind: str = "goat"
+    along: f64 = 0.0
+    crosses: bool = false
+    with: str = ""
+    split_only: bool = false
+}
+
+// What `bred` says where the first of each two that breed makes the one baby.
+const ONE_EACH: [str; 28] = [
+    "first_stays: Age 5999, InLove 0, babies 1",
+    "second_crosses: Age 5999, InLove 0, babies 0",
+    "first_crosses: Age 5999, InLove 0, babies 1",
+    "second_stays: Age 5999, InLove 0, babies 0",
+    "due: Age 5999, InLove 0, babies 1",
+    "not_due: Age 5999, InLove 0, babies 0",
+    "takes: Age 5999, InLove 0, babies 1",
+    "left: Age 0, InLove 553, babies 0",
+    "taken: Age 5999, InLove 0, babies 0",
+    "near: Age 5999, InLove 0, babies 1",
+    "shared: Age 5999, InLove 0, babies 0",
+    "late: Age 0, InLove 553, babies 0",
+    "early: Age 5999, InLove 0, babies 1",
+    "middle: Age 5999, InLove 0, babies 0",
+    "last: Age 0, InLove 553, babies 0",
+    "frog_1: Age none, InLove 0, to lay true",
+    "frog_2: Age none, InLove 0, to lay false",
+    "frog_3: Age none, InLove 0, to lay true",
+    "frog_4: Age none, InLove 0, to lay false",
+    #"villager_1: Age 0, food 0b, [{count: 4, id: "minecraft:bread"}]"#,
+    #"villager_2: Age 5999, food 0b, [{count: 4, id: "minecraft:bread"}]"#,
+    "villagers born 1, beds free 0 1",
+    #"villager_3: Age 0, food 12b, [{count: 4, id: "minecraft:bread"}]"#,
+    #"villager_4: Age 5999, food 0b, [{count: 4, id: "minecraft:bread"}]"#,
+    #"villager_5: Age 0, food 12b, [{count: 4, id: "minecraft:bread"}]"#,
+    "villagers born 1, beds free 0 1",
+    #"the witness's gossip: [{Target: [I; 72, 2, 6, 1], Type: "major_negative", Value: 25}]"#,
+    "bred: West has 8 [bred]",
+]
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// What a `data get` answers, after its "data: ", or "none" where it found nothing.
+fn data(rig: mut Rig, tag: str, path: str) -> String {
+    let said = answer(mut rig, "data get entity @e[tag={tag},limit=1] {path}")
+    let at = said.find("data: ") else return String("none")
+    return said[at + 6..]
+}
+
+// How many entities `selector` finds, as `execute if entity` says it.
+fn count(rig: mut Rig, selector: String) -> String {
+    let said = answer(mut rig, "execute if entity {selector}")
+    let at = said.find("Count: ") else return String("0")
+    return said[at + 7..]
+}
+
+// The lanes of mobs in love, each at its column and row, made in the order they tick in.
+fn lanes() -> List<(i32, i32, List<Lover>)> {
+    return [
+        (4, -24, [Lover { tag: "first_stays", with: "second_crosses" }, Lover { tag: "second_crosses", along: 2.0, crosses: true, with: "first_stays", split_only: true }]),
+        (4, -12, [Lover { tag: "first_crosses", crosses: true, with: "second_stays" }, Lover { tag: "second_stays", along: 2.0, with: "first_crosses", split_only: true }]),
+        // Only the first breeds.
+        (4, 12, [Lover { tag: "due", with: "not_due" }, Lover { tag: "not_due", along: 2.0, crosses: true }]),
+        // The first and last breed with each other, and the one between them with neither.
+        (4, 24, [Lover { tag: "takes", along: 2.0, with: "taken" }, Lover { tag: "left", along: 4.5 }, Lover { tag: "taken", crosses: true, with: "takes", split_only: true }]),
+        // The first two are one owner's, and the last finds its partner bred with the first.
+        (18, -24, [Lover { tag: "near", with: "shared" }, Lover { tag: "shared", along: 2.0 }, Lover { tag: "late", along: 4.5, crosses: true, with: "shared", split_only: true }]),
+        // The first and last are one owner's, both in love with the second.
+        (18, -12, [Lover { tag: "early", crosses: true, with: "middle" }, Lover { tag: "middle", along: 2.0, with: "early", split_only: true }, Lover { tag: "last", along: 4.5, crosses: true, with: "middle", split_only: true }]),
+        (18, 12, [Lover { tag: "frog_1", kind: "frog", with: "frog_2" }, Lover { tag: "frog_2", kind: "frog", along: 2.0, crosses: true }]),
+        (18, 24, [Lover { tag: "frog_3", kind: "frog", with: "frog_4" }, Lover { tag: "frog_4", kind: "frog", along: 2.0, crosses: true, with: "frog_3", split_only: true }]),
+    ]
+}
+
+// One string per mob, and what each lane made.
+fn bred(v: Vanilla, rsa: RsaKey, threads: usize, split: bool, mode: str) -> List<String> {
+    set_workers(threads)
+    let folder = "cal2626-{threads}-{split}-{mode}"
+    let run = "{threads} {mode} split={split}"
+    var rig = if split { split_players(v, rsa, folder).0 } else { one_player(v, rsa, folder, "West", true).0 }
+    rig.server.set_mob_skips(mode == "freeze_all", false, false)
+    rig.console("gamemode creative @a")
+    rig.console("scoreboard objectives add bred minecraft.custom:minecraft.animals_bred")
+    // The lanes are where the East player is, at `b`. What crosses goes to the West player's area, at
+    // `s`, for a tick, and is back when they breed.
+    let b = if split { 1024 } else { 0 }
+    let s = if split { 6 } else { 26 }
+    let west = player_owner("West")
+    for (x, z, lane) in lanes() {
+        for l in lane {
+            rig.console("summon {l.kind} {f64(b + x) + 0.5 + l.along} -60 {z}.5 \{NoAI:1b,PersistenceRequired:1b,InLove:600,LoveCause:{west},Tags:[\"parent\",\"{l.tag}\"]\}")
+        }
+    }
+    for (tag, x) in [("villager_1", b), ("villager_2", s)] {
+        rig.console("summon villager {x}.5 -60 44.5 \{NoAI:1b,PersistenceRequired:1b,Inventory:[\{id:\"minecraft:bread\",count:4\}],Tags:[\"{tag}\"]\}")
+    }
+    // The first two are one owner's, and the last finds its partner bred with the first.
+    for (tag, x) in [("villager_3", b), ("villager_4", b + 2), ("villager_5", s + 10)] {
+        rig.console("summon villager {x}.5 -60 36.5 \{NoAI:1b,PersistenceRequired:1b,FoodLevel:12b,Inventory:[\{id:\"minecraft:bread\",count:4\}],Tags:[\"{tag}\"]\}")
+    }
+    for x in [b, b + 4, b + 8, b + 12] {
+        rig.console("setblock {x} {BEDS_Y} 48 white_bed[part=head,facing=north]")
+        rig.console("setblock {x} {BEDS_Y} 49 white_bed[part=foot,facing=north]")
+    }
+    // The witness is near the one murdered, whom the murderer comes to.
+    rig.console("summon villager {b + 14}.5 -60 36.5 \{{STILL},Tags:[\"witness\"]\}")
+    rig.console("summon villager {b + 14}.5 -60 39.5 \{{STILL},Health:1f,Tags:[\"murdered\"]\}")
+    rig.console("summon vindicator {s + 14}.5 -60 42.5 \{NoAI:1b,PersistenceRequired:1b,UUID:[I;72,2,6,1],Tags:[\"murderer\"]\}")
+    rig.tick_n(45)
+    for (_, z, lane) in lanes() {
+        for (n, l) in lane.enumerate() {
+            if l.crosses {
+                rig.console("tp @e[tag={l.tag}] {s + i32.wrap(n) * 10}.5 -60 {z}.5")
+            }
+        }
+    }
+    rig.console("tp @e[tag=murdered] {s + 14}.5 -60 39.5")
+    rig.tick()
+    for (x, z, lane) in lanes() {
+        for l in lane {
+            if l.crosses {
+                rig.console("tp @e[tag={l.tag}] {f64(b + x) + 0.5 + l.along} -60 {z}.5")
+            }
+        }
+    }
+    for (tag, x, z) in [("villager_2", b + 2, 44), ("villager_5", b + 4, 36), ("murdered", b + 14, 39), ("murderer", b + 14, 41)] {
+        rig.console("tp @e[tag={tag}] {x}.5 -60 {z}.5")
+    }
+    let here = rig.server.entity_region(0, tagged(rig, "witness").id)
+    for (_, _, lane) in lanes() {
+        for l in lane {
+            check((rig.server.entity_region(0, tagged(rig, l.tag).id) != here) == (split and l.crosses), "{run}: the wrong owner for {l.tag}")
+        }
+    }
+    for tag in ["villager_2", "villager_5", "murdered", "murderer"] {
+        check((rig.server.entity_region(0, tagged(rig, tag).id) != here) == split, "{run}: the wrong owner for {tag}")
+    }
+    // A brain breeds at a time it draws, so who breeds this tick is staged.
+    for (_, _, lane) in lanes() {
+        for l in lane {
+            if not l.with.is_empty() and (split or not l.split_only) {
+                let (id, with) = (tagged(rig, l.tag).id, tagged(rig, l.with).id)
+                rig.server.stage_breeding(0, id, with)
+            }
+        }
+    }
+    stage_villagers(mut rig, b, split, entity_type_id(v, "villager"))
+    // A brain looks around at a time it draws, which may be the tick it's away, so what the one
+    // murdered has in view is staged.
+    let (murdered, murderer, witness) = (tagged(rig, "murdered").id, tagged(rig, "murderer").id, tagged(rig, "witness").id)
+    rig.server.stage_view(0, murdered, witness)
+    rig.server.stage_mob_callback(0, murderer, Shown.Attack((murdered, f64(b) + 14.5, -60.0, 39.5)))
+    before_delivery(mut rig)
+    rig.server.barrier()
+    var out = List<String>()
+    for (x, z, lane) in lanes() {
+        for l in lane {
+            let love = "{l.tag}: Age {data(mut rig, l.tag, "Age")}, InLove {data(mut rig, l.tag, "InLove")}"
+            if l.kind == "frog" {
+                out.push("{love}, to lay {data(mut rig, l.tag, "Brain.memories").contains("is_pregnant")}")
+            } else {
+                out.push("{love}, babies {count(mut rig, "@e[type=goat,tag=!parent,x={f64(b + x) + 0.5 + l.along},y=-60,z={z}.5,distance=..0.9]")}")
+            }
+        }
+    }
+    let villagers = [(44, b, ["villager_1", "villager_2"].to_list()), (36, b + 8, ["villager_3", "villager_4", "villager_5"].to_list())]
+    for (z, bed, tags) in villagers {
+        for tag in tags {
+            out.push("{tag}: Age {data(mut rig, tag, "Age")}, food {data(mut rig, tag, "FoodLevel")}, {data(mut rig, tag, "Inventory")}")
+        }
+        out.push("villagers born {count(mut rig, "@e[type=villager,tag=!villager_1,tag=!villager_2,tag=!villager_3,tag=!villager_4,tag=!villager_5,x={b}.5,y=-60,z={z}.5,distance=..5]")}, beds free {rig.server.bed_tickets(0, BlockPos { x: bed, y: BEDS_Y, z: 48 }, false)} {rig.server.bed_tickets(0, BlockPos { x: bed + 4, y: BEDS_Y, z: 48 }, false)}")
+    }
+    out.push("the witness's gossip: {data(mut rig, "witness", "Gossips")}")
+    // A stat reaches the scoreboard with its player's next packet or tick.
+    rig.tick()
+    out.push("bred: {answer(mut rig, "scoreboard players get West bred")}")
+    stopped(mut rig)
+    return out
+}
+
+fn entity_type_id(v: Vanilla, path: str) -> u32 {
+    let registries = v.registries.value.copy()
+    let i = registries.find_builtin(String("entity_type"))!
+    return u32.wrap(registries.builtin[i].id(Identifier { namespace: "minecraft", path: String(path) })!)
+}
+
+// What the villagers breeding this tick show, the second of the first two and the last of the other
+// three only in a split run, each with the bed it took and telling the other to digest once it has
+// digested itself. `villager` is their type's ID.
+fn stage_villagers(rig: mut Rig, b: i32, split: bool, villager: u32) {
+    for (n, x) in [b, b + 4, b + 8, b + 12].enumerate() {
+        let taken = split or n % 2 == 0
+        let free = rig.server.bed_tickets(0, BlockPos { x: x, y: BEDS_Y, z: 48 }, taken)
+        check(free == (if taken { 0 } else { 1 }), "split={split}: the bed at {x} has {free} free")
+    }
+    // In a split run the second and the last digested as they bred, in their own turns; in a
+    // single-owner run only the first digests, and has the second do so.
+    if split {
+        rig.console("data merge entity @e[tag=villager_5,limit=1] \{Age:6000,FoodLevel:0b\}")
+    } else {
+        rig.console("data merge entity @e[tag=villager_2,limit=1] \{FoodLevel:12b\}")
+    }
+    let ids = [1, 2, 3, 4, 5].map(|n| tagged(rig, "villager_{n}").id)
+    let births = [(ids[0], ids[1], 44, b), (ids[1], ids[0], 44, b + 4), (ids[2], ids[3], 36, b + 8), (ids[4], ids[3], 36, b + 12)]
+    for (n, one) in births.enumerate() {
+        let (parent, partner, z, bed) = one
+        if split or n % 2 == 0 {
+            rig.server.stage_mob_callback(0, parent, birth(partner, villager, f64(b), z, (bed, BEDS_Y, 48)))
+            rig.server.stage_digest(0, parent, partner)
+        }
+    }
+}
+
+fn birth(partner: i32, kind: u32, x: f64, z: i32, bed: (i32, i32, i32)) -> Shown {
+    return Shown.Bred(Bred { partner: partner, species: VILLAGER, kind: kind, variant: 0, partner_variant: 0, x: x + 0.5, y: -60.0, z: f64(z) + 0.5, orb: 0, bed: some(bed) })
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let whole = bred(v, rsa, 1usize, false, "skip")
+    println(whole.join("\n"))
+    check(whole == ONE_EACH.to_list().map(|line| String(line)), String("a single owner's run didn't breed as it must"))
+    var wrong = String()
+    for threads in [1usize, 4usize] {
+        for mode in ["skip", "freeze_all"] {
+            let split = bred(v, rsa, threads, true, mode)
+            for i in 0..whole.len() {
+                if split[i] != whole[i] {
+                    wrong = "{wrong}\n{threads} {mode} split {split[i]} vs single owner {whole[i]}"
+                }
+            }
+        }
+    }
+    set_workers(original)
+    check(wrong.is_empty(), "split runs differ:{wrong}")
+    println("ok")
+}

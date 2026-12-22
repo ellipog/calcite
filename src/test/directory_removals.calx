@@ -4,11 +4,13 @@ module test.directory_removals
 // listing showing an image notes that its file is to go, and `remove_owed` tries again until the
 // file is confirmed gone: while a fake WebDAV store refuses, can't be reached or answers before it
 // has removed anything, after the store opens again, and in a catalog from before the notes. An
-// image another listing still shows, or one approved again since, keeps its file. The bytes of a
+// image another listing still shows, or one approved again since, keeps its file. One taken down while
+// it's on its way from the WebDAV store isn't served or cached (CAL-2114). The bytes of a
 // release taken down go the same way (CAL-2758). The service's own part, trying at start, is in
 // directory_media_e2e.
 
-import directory.blob_cache.{CachedBlobs}
+import directory.blob_cache.{CachedBlobs, MediaFetcher}
+import directory.blobs.{MediaCopy, MediaPlace}
 import directory.media.{Intake, MediaKind, MediaLimits, take_image}
 import directory.public_blobs.{PublicBlobs}
 import directory.remote_blobs.{Credentials, RemoteBlobs}
@@ -16,7 +18,7 @@ import plugin.directory_review.{Decision, Review}
 import plugin.directory_store.{CATALOG_FORMAT, DirectoryStore, MediaStaged, StoreError}
 import server.i18n.{Locale}
 import std.bytes.{hex}
-import std.fs.{exists, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
+import std.fs.{exists, list, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
 import std.hash.{sha256}
 import std.image.{Color, Image, Kind}
 import std.sqlite.{Database, Value}
@@ -451,6 +453,37 @@ fn many() {
     println("ok many")
 }
 
+// Images fetched from the remote store, one of them taken down before its bytes were handed over.
+fn on_its_way() {
+    let dir = temp_dir()!
+    let fake = start("", String())
+    let store = open_on(dir.copy(), fake.base.copy())
+    let fetcher = MediaFetcher.new("{dir}/store/cache", 1 << 20, RemoteBlobs.new(fake.base.copy(), Credentials.Anonymous)!)
+    make_dir_all("{dir}/keys")!
+    let signer = loaded("{dir}/keys", 7, "online-1", key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + 2592000)]), NOW)
+    let r = staged(store, upload("sample", "1.0.0", "on its way"), account(ALICE))
+    check(store.decide(r.copy(), Decision.ManuallyApproved, false, admin(), NOW)! and store.publish(r.sha256, signer, NOW)!, "published")
+    let gone = image(MediaKind.Gallery, 90)
+    let kept = image(MediaKind.Gallery, 91)
+    for of in [gone.copy(), kept.copy()] {
+        approved(store, "sample", MediaKind.Gallery, of)
+        check(match store.public_media(of.sha256, of.ty)! { some(MediaPlace.Away) => true, _ => false }, "shown, and not in the cache")
+    }
+    let late = fetcher.fetch(gone.sha256, gone.ty, 1 << 20)!
+    check(late != none and list("{dir}/store/cache/incoming")!.len() == 1, "its bytes came")
+    check(taken_down(store, gone), "taken down")
+    check(store.keep_media(gone.sha256, gone.ty, late)! == none and store.public_media(gone.sha256, gone.ty)! == none, "so it isn't served")
+    check(list("{dir}/store/cache/incoming")!.is_empty() and list("{dir}/store/cache/media")!.is_empty(), "and no copy stays")
+
+    let path = "{dir}/store/cache/media/{kept.sha256}.{kept.ty.ext()}"
+    check(match store.keep_media(kept.sha256, kept.ty, fetcher.fetch(kept.sha256, kept.ty, 1 << 20)!)! { some(MediaCopy.File(p)) => p == path, _ => false }, "the other is served from the cache")
+    check(match store.public_media(kept.sha256, kept.ty)! { some(MediaPlace.File(p)) => p == path, _ => false } and read(path)! == kept.bytes, "from then on")
+    store.close()!
+    _ = finish(fake)
+    remove_dir_all(dir)!
+    println("ok on_its_way")
+}
+
 fn count(dir: String) -> usize {
     return owed(dir).split(", ").len()
 }
@@ -464,5 +497,6 @@ pub fn main() {
     one_outage()
     release()
     many()
+    on_its_way()
     println("ok")
 }
