@@ -1,6 +1,6 @@
 module tools.jar2calcite.program
 
-import tools.jar2calcite.classfile.{ACC_PRIVATE, ACC_STATIC, ClassFile, Member}
+import tools.jar2calcite.classfile.{ACC_ABSTRACT, ACC_PRIVATE, ACC_STATIC, ClassFile, Member}
 import tools.jar2calcite.ir.{Body, CallKind, Kind, Lambda, kind_of, translate}
 import tools.jar2calcite.library.{Lib, LibFn}
 
@@ -47,6 +47,8 @@ pub struct Function {
 pub struct LambdaClass {
     pub lambda: Lambda
     pub class: i32
+    /// The class whose code makes it.
+    pub maker: i32
 }
 
 /// A method of the plugin's with `@EventHandler`, once the plugin makes its class.
@@ -110,6 +112,7 @@ pub struct Program {
     function_ids: Map<String, usize>
     virtual_ids: Map<String, usize>
     lambda_ids: Map<String, usize>
+    needs_setup: Set<i32> = Set()
     queue: List<usize>
 }
 
@@ -140,6 +143,7 @@ pub fn build(lib: own Lib, files: own List<ClassFile>, main_class: String) -> Pr
         return p
     }
     let root = p.class_ids.get(main_class) else fail "the jar has no class {main_class}, which plugin.yml names as its main class"
+    p.need_setup(root)
     p.make(root)
     try p.need_exact(main_class, "<init>", "()V")
     while let next = p.queue.pop() {
@@ -432,8 +436,7 @@ impl Program {
         while c >= 0 {
             let t = self.found_in(c, "getHandlerList", "()Lorg/bukkit/event/HandlerList;")
             if not is_nothing(t) {
-                let name = self.classes[usize.wrap(c)].name.copy()
-                self.need_setup(name)
+                self.need_setup(c)
                 return self.need_target(t)
             }
             c = self.classes[usize.wrap(c)].parent
@@ -619,27 +622,92 @@ impl Program {
         return t
     }
 
-    /// The method that sets up a plugin class's static fields, if it or what it extends has one.
-    pub fn setup_of(self, class: i32) -> usize? {
+    // A class's static fields are set up when it's first used: when one is made, or a static method
+    // or field of its own is reached. What it extends is set up before it, and so are its interfaces
+    // that have a default method.
+
+    // The class's own method for that, by `method_key`.
+    fn own_setup(self, class: i32) -> usize? {
         if let Plugin(k) = self.classes[usize.wrap(class)].origin {
             if let m = self.files[k].find_method("<clinit>", "()V") {
-                return self.function_ids.get("{method_key(k, m)}")
+                return some(method_key(k, m))
             }
         }
         return none
     }
 
-    // A class's static fields are set up when it's first used, and so are its parents'.
-    fn need_setup(mut self, name: String) {
-        var id = self.class_id(name)
-        while id >= 0 {
-            if let Plugin(k) = self.classes[usize.wrap(id)].origin {
-                if let m = self.files[k].find_method("<clinit>", "()V") {
-                    _ = self.need_target(Target.Function(method_key(k, m)))
-                }
-            }
-            id = self.classes[usize.wrap(id)].parent
+    /// The class's own method that sets up its static fields, in `functions`.
+    pub fn setup_of(self, class: i32) -> usize? {
+        let key = self.own_setup(class) else return none
+        return self.function_ids.get("{key}")
+    }
+
+    /// Whether the first use of `class` runs anything.
+    pub fn has_setup(self, class: i32) -> bool {
+        return self.own_setup(class) != none or not self.set_up_before(class).is_empty()
+    }
+
+    /// The classes set up before `class`, in order, of those where that runs anything.
+    pub fn set_up_before(self, class: i32) -> List<i32> {
+        var out: List<i32> = []
+        let c = usize.wrap(class)
+        if self.classes[c].is_interface {
+            return out
         }
+        let parent = self.classes[c].parent
+        if parent >= 0 and self.has_setup(parent) {
+            out.push(parent)
+        }
+        var seen: Set<i32> = Set()
+        for up in self.classes[c].interfaces {
+            self.add_interface(up, mut seen, mut out)
+        }
+        return out
+    }
+
+    // Adds `class` after the interfaces it extends, if it has a default method and something to set up.
+    fn add_interface(self, class: i32, seen: mut Set<i32>, out: mut List<i32>) {
+        if seen.contains(class) {
+            return
+        }
+        seen.insert(class)
+        for up in self.classes[usize.wrap(class)].interfaces {
+            self.add_interface(up, mut seen, mut out)
+        }
+        if let Plugin(k) = self.classes[usize.wrap(class)].origin {
+            let has_default = self.files[k].methods.any(|m| m.flags & (ACC_ABSTRACT | ACC_STATIC) == 0)
+            if has_default and self.own_setup(class) != none {
+                out.push(class)
+            }
+        }
+    }
+
+    // Says the plugin can use `class`, so what sets it up can run.
+    fn need_setup(mut self, class: i32) {
+        if self.needs_setup.contains(class) {
+            return
+        }
+        self.needs_setup.insert(class)
+        if let key = self.own_setup(class) {
+            _ = self.need_target(Target.Function(key))
+        }
+        for up in self.set_up_before(class) {
+            self.need_setup(up)
+        }
+    }
+
+    /// The plugin class whose static field `m` is, or whose own method a call to `t` runs. That's the
+    /// one its use sets up, whichever class the code names.
+    pub fn field_class(self, m: Member) -> i32? {
+        let id = self.class_ids.get(m.owner) else return none
+        return self.classes[usize.wrap(id)].above.find(|up| self.statics.contains("{self.classes[usize.wrap(up)].name}.{m.name}:{m.desc}"))
+    }
+
+    pub fn method_class(self, t: Target) -> i32? {
+        if let Function(i) = t {
+            return self.class_ids.get(self.files[self.functions[i].class].name)
+        }
+        return none
     }
 
     /// Whether the call `m` can only reach one method: a private one, or one in a final place.
@@ -666,6 +734,7 @@ impl Program {
         let file = self.functions[at].class
         let method = self.functions[at].method
         let where_at = "{self.files[file].name}.{self.files[file].methods[method].name}"
+        let here = self.class_ids.get(self.files[file].name) ?? 0
         let body = match translate(self.files[file], self.files[file].methods[method]) {
             ok(b) => b,
             err(why) => fail "{where_at}: {why}",
@@ -674,25 +743,29 @@ impl Program {
             for (s, stmt) in block.stmts.enumerate() {
                 match stmt.op {
                     New(name) => {
-                        self.need_setup(name)
                         let id = self.class_id(name)
+                        self.need_setup(id)
                         self.make(id)
                     },
                     GetStatic(m) => {
-                        if self.is_plugin(m.owner) {
-                            self.need_setup(m.owner)
+                        if let class = self.field_class(m) {
+                            self.need_setup(class)
                         } else if self.lib.find_static(m.owner, m.name, m.desc) == none {
                             self.miss("{m.owner}.{m.name}:{m.desc}", where_at)
                         }
                     },
-                    PutStatic(m, _) => self.need_setup(m.owner),
+                    PutStatic(m, _) => {
+                        if let class = self.field_class(m) {
+                            self.need_setup(class)
+                        }
+                    },
                     Cast(name, _) => _ = self.class_id(name),
                     IsA(name, _) => _ = self.class_id(name),
                     ClassOf(name) => _ = self.class_id(name),
                     NewArray(of, _) => _ = self.class_id("[{of}"),
                     NewMulti(name, _) => _ = self.class_id(name),
                     Call(how, m, _) => try self.need_call(how, m, where_at),
-                    MakeLambda(l, _) => try self.need_lambda("{at}/{b}.{s}", l, where_at),
+                    MakeLambda(l, _) => try self.need_lambda("{at}/{b}.{s}", l, here, where_at),
                     RecordMethod(name, _, _, _) => self.miss("a record's {name}", where_at),
                     Unsupported(what) => self.miss(what, where_at),
                     _ => {},
@@ -724,15 +797,17 @@ impl Program {
             self.registers_by_class = true
         }
         if self.is_exact(how, m) {
-            if how == CallKind.Static {
-                self.need_setup(m.owner)
-            }
             let id = self.class_id(m.owner)
             let t = self.exact(id, m.owner, m.name, m.desc)
             if is_nothing(t) {
                 self.miss("{m.owner}.{m.name}{m.desc}", where_at)
             }
-            _ = self.need_target(t)
+            let found = self.need_target(t)
+            if how == CallKind.Static {
+                if let class = self.method_class(found) {
+                    self.need_setup(class)
+                }
+            }
             return
         }
         let v = self.need_virtual(m.owner, m.name, m.desc)
@@ -756,7 +831,7 @@ impl Program {
         return false
     }
 
-    fn need_lambda(mut self, id: String, l: Lambda, where_at: String) ! String {
+    fn need_lambda(mut self, id: String, l: Lambda, maker: i32, where_at: String) ! String {
         if self.lambda_ids.contains(id) {
             return
         }
@@ -783,7 +858,7 @@ impl Program {
                 self.classes[c].prims += 1
             }
         }
-        self.lambdas.push(LambdaClass { lambda: l.copy(), class: class })
+        self.lambdas.push(LambdaClass { lambda: l.copy(), class: class, maker: maker })
         let how = match l.handle {
             6 => CallKind.Static,
             7 | 8 => CallKind.Special,
@@ -791,8 +866,8 @@ impl Program {
             _ => CallKind.Virtual,
         }
         if l.handle == 8 {
-            self.need_setup(l.target.owner)
             let made = self.class_id(l.target.owner)
+            self.need_setup(made)
             self.make(made)
         }
         try self.need_call(how, l.target, where_at)

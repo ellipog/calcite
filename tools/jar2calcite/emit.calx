@@ -69,6 +69,12 @@ pub fn write(p: own Program, main_class: String, resources: List<(String, List<u
         done += 1
     }
     w.handler_lists()
+    if not main_class.is_empty() {
+        let main_id = w.p.class_id(main_class)
+        if w.p.has_setup(main_id) {
+            w.need_ready(main_id)
+        }
+    }
     var set_up: usize = 0
     while set_up < w.ready.len() {
         let c = w.ready[set_up]
@@ -543,7 +549,8 @@ impl Writer {
                 self.run(may_fail("_vm.set_{letter(place.kind)}({of}, {place.at}, {value})"), s.landing)
             },
             GetStatic(m) => {
-                self.class_ready(m.owner, s.landing)
+                let has_it = self.p.field_class(m)
+                self.class_ready(has_it, s.landing)
                 if let place = self.p.field(m, true) {
                     self.give(s, plain_call("_vm.static_{letter(place.kind)}({place.at})"))
                 } else if let (f, by_name) = self.p.lib.find_static(m.owner, m.name, m.desc) {
@@ -559,14 +566,15 @@ impl Writer {
                 }
             },
             PutStatic(m, v) => {
-                self.class_ready(m.owner, s.landing)
+                let has_it = self.p.field_class(m)
+                self.class_ready(has_it, s.landing)
                 let value = self.val(v)
                 let place = self.p.field(m, true) else fail "no field {m.owner}.{m.name}"
                 self.line("_vm.set_static_{letter(place.kind)}({place.at}, {value})")
             },
             New(name) => {
-                self.class_ready(name, s.landing)
                 let id = self.p.class_id(name)
+                self.class_ready(some(id), s.landing)
                 self.sure.insert(s.dst)
                 self.give(s, plain_call("_vm.new_object({id})"))
             },
@@ -763,7 +771,8 @@ impl Writer {
         let texts = self.vals(args)
         let sig = try signature(m.desc)
         if how == CallKind.Static {
-            self.class_ready(m.owner, s.landing)
+            let has_it = self.p.method_class(self.p.exact_target(m.owner, m.name, m.desc))
+            self.class_ready(has_it, s.landing)
         }
         // Java's own `Object()` does nothing.
         if m.name == "<init>" and m.owner == "java/lang/Object" {
@@ -940,45 +949,50 @@ impl Writer {
         self.give(s, plain_call("_vm.new_text(\"{out}\")"))
     }
 
-    // Sets a class's static fields up before the first use of it.
-    fn class_ready(mut self, name: String, landing: i32) {
-        let id = self.p.class_id(name)
-        let here_name = self.p.files[self.p.functions[self.at].class].name.copy()
-        let here = self.p.class_id(here_name)
-        if self.p.is_a(here, id) {
-            return
-        }
-        var c = id
+    // Sets a class's static fields up before the first use of it. The method being written runs in
+    // its own class, so that one and what it extends have been. An interface it has may not.
+    fn class_ready(mut self, class: i32?, landing: i32) {
+        let here = self.p.class_ids.get(self.p.files[self.p.functions[self.at].class].name) ?? 0
+        self.ready_from(here, class, landing)
+    }
+
+    fn ready_from(mut self, here: i32, class: i32?, landing: i32) {
+        let id = class else return
+        var c = here
         while c >= 0 {
-            if self.p.setup_of(c) != none {
-                if not self.ready.contains(c) {
-                    self.ready.push(c)
-                }
-                self.run(may_fail("ready_{c}(mut _vm)"), landing)
+            if c == id {
                 return
             }
             c = self.p.classes[usize.wrap(c)].parent
+        }
+        if self.p.has_setup(id) {
+            self.need_ready(id)
+            self.run(may_fail("ready_{id}(mut _vm)"), landing)
+        }
+    }
+
+    fn need_ready(mut self, class: i32) {
+        if not self.ready.contains(class) {
+            self.ready.push(class)
         }
     }
 
     fn set_up(mut self, class: i32) {
         let name = self.p.classes[usize.wrap(class)].name.copy()
         self.out.push_str(comment("{name}'s static fields"))
-        self.out.push_str("fn ready_{class}(_vm: mut Vm) ! Thrown \{\n    if not _vm.first_use({class}) \{\n        return\n    \}\n")
-        var c = self.p.classes[usize.wrap(class)].parent
-        while c >= 0 {
-            if self.p.setup_of(c) != none {
-                if not self.ready.contains(c) {
-                    self.ready.push(c)
-                }
-                self.line("try ready_{c}(mut _vm)")
-                break
-            }
-            c = self.p.classes[usize.wrap(c)].parent
+        self.out.push_str("fn ready_{class}(_vm: mut Vm) ! Thrown \{\n    if not (try _vm.first_use({class})) \{\n        return\n    \}\n")
+        var steps: List<String> = []
+        for up in self.p.set_up_before(class) {
+            self.need_ready(up)
+            steps.push("ready_{up}")
         }
         if let f = self.p.setup_of(class) {
-            let setup = self.p.functions[f].name.copy()
-            self.line("try {setup}(mut _vm)")
+            steps.push(self.p.functions[f].name.copy())
+        }
+        for step in steps {
+            self.line("if let err(_e) = {step}(mut _vm) \{")
+            self.line("    fail _vm.failed_use({class}, _e)")
+            self.line("\}")
         }
         self.out.push_str("\}\n")
     }
@@ -1027,8 +1041,15 @@ impl Writer {
             args.push(try self.adapt("_a{i}", erased.params[i], exact.params[i], wants[at]))
         }
         let what = "{l.target.owner}.{l.target.name}{l.target.desc}"
+        // Java sets the class up when the lambda is called, not when it's made.
+        let maker = self.p.lambdas[k].maker
+        if l.handle == 6 {
+            let has_it = self.p.method_class(self.p.exact_target(l.target.owner, l.target.name, l.target.desc))
+            self.ready_from(maker, has_it, -1)
+        }
         if l.handle == 8 {
             let id = self.p.class_id(l.target.owner)
+            self.ready_from(maker, some(id), -1)
             self.line("let _made = _vm.new_object({id})")
             args.insert(0, "_made")
             let t = self.p.exact_target(l.target.owner, "<init>", l.target.desc)
@@ -1105,19 +1126,8 @@ impl Writer {
             _ = self.from_vm("Ref")
             self.out.push_str(comment("{name}.getHandlerList()"))
             self.out.push_str("fn list_{h.event}(_vm: mut Vm) -> Ref ! Thrown \{\n    _vm.touch()\n")
-            if let Function(_) = h.list {
-                var c = h.event
-                while c >= 0 {
-                    if self.p.setup_of(c) != none {
-                        if not self.ready.contains(c) {
-                            self.ready.push(c)
-                        }
-                        self.line("try ready_{c}(mut _vm)")
-                        break
-                    }
-                    c = self.p.classes[usize.wrap(c)].parent
-                }
-            }
+            let has_it = self.p.method_class(h.list)
+            self.ready_from(-1, has_it, -1)
             let sig = Signature { params: [], result: "Lorg/bukkit/event/HandlerList;" }
             let c = self.target_call(h.list, sig, [], "{name}.getHandlerList()")
             self.line("return {if c.fails { "try " } else { "" }}{c.text}")
@@ -1198,13 +1208,9 @@ impl Writer {
         }
         let made = self.p.exact_target(main_class, "<init>", "()V")
         let c = self.target_call(made, try signature("()V"), ["plugin"], "{main_class}'s constructor")
-        let setup = if self.p.setup_of(main_id) != none { "    try ready_{main_id}(mut _vm)\n" } else { "" }
+        let setup = if self.p.has_setup(main_id) { "    try ready_{main_id}(mut _vm)\n" } else { "" }
         _ = self.from_vm("Ref")
         self.out.push_str("\n/// Makes the plugin's main class.\npub fn make_plugin(_vm: mut Vm) -> Ref ! Thrown \{\n{setup}    let plugin = _vm.new_object({main_id})\n    try {c.text}\n    return plugin\n\}\n")
-        if not setup.is_empty() and not self.ready.contains(main_id) {
-            self.ready.push(main_id)
-            self.set_up(main_id)
-        }
     }
 
     fn whole(mut self) -> String {
