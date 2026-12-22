@@ -62,9 +62,10 @@ import world.minecart.{CartMove, CartNear, CartTicked, Minecart, cart_seat}
 import world.tnt.{PrimedTnt}
 import world.damage.{Aim, Damage, DamageTypes, NO_WOLF_RETALIATION, ShotAim}
 import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motion_direction, cart_top_pose, horse_dismount, strider_dismount}
-import world.entity_data.{AIR_SUPPLY, CROUCHING_FLAG, EntityData, FALL_FLYING_FLAG, GLOWING_FLAG, HOOKED_ENTITY, INVISIBLE_FLAG, NO_GRAVITY, POSE_ID, SHARED_FLAGS, SILENT, SPRINTING_FLAG, STANDING, TICKS_FROZEN, Value}
+import world.entity_data.{AIR_SUPPLY, CROUCHING_FLAG, EntityData, FALL_FLYING_FLAG, GLOWING_FLAG, HOOKED_ENTITY, INVISIBLE_FLAG, NO_GRAVITY, POSE_ID, SHARED_FLAGS, SILENT, SPRINTING_FLAG, STANDING, TICKS_FROZEN, VEHICLE_DAMAGE, VEHICLE_HURT, VEHICLE_HURT_DIR, Value}
 import plugin.abi_v1.{LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_MOVER_PISTON, LIVE_MOVER_SHULKER_BOX, LiveEntity}
-import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_ITEM_AGE, LIVE_FIELD_NO_ACTION_TICKS, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PICKUP_DELAY, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING, LIVE_FIELD_STEP_HEIGHT}
+import plugin.abi_v1.{LIVE_FIELD_CLOSED, LIVE_FIELD_FURNACE_FUEL, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_SHAKEN, LIVE_FIELD_SITTING, LIVE_FIELD_STEP_HEIGHT, LIVE_FIELD_XXA, LIVE_FIELD_ZZA}
+import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_ITEM_AGE, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PICKUP_DELAY, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING}
 import world.refs.{EntityRefs}
 import world.scoreboard.{Allegiance, RULE_ALWAYS, same_team, team_pushes}
 import world.effects.{ActiveEffect, Details, HERO_OF_THE_VILLAGE, SPEED, effect_id}
@@ -77,7 +78,7 @@ import world.lightning.{BoltDue, LightningBolt, thunder_fire}
 import world.omen_spawner.{OmenDue, OminousItemSpawner}
 import world.display.{INTERACTION, ITEM_DISPLAY, MARKER, Prop, prop_type}
 import world.callbacks.{BodyAsk, ENTITY_COLLIDE, ENTITY_HURT, ENTITY_PHYSICS, ENTITY_TICK, EntityAsk}
-import world.custom_entity.{CustomEntity}
+import world.custom_entity.{CustomEntity, CustomFacts, CustomSpawn}
 import world.entity_classes.{entity_class_place, entity_type_index}
 import world.leash.{Held, Holding, Leash, lead_stack, leash_area}
 import world.goals.{GoalTable, Kin, TEMPT_PANDA_GROUND, TEMPT_SULFUR_SWALLOWABLE}
@@ -393,6 +394,8 @@ pub struct Unseat {
     // so multi-rider dismounts interleave them per rider in Vanilla order (CAL-1481).
     pub said: List<EntitySound> = List<EntitySound>()
     pub synced: List<GhastSync> = List<GhastSync>()
+    // The type of what it rode where that's a plugin's, else -1 (CAL-2676).
+    pub custom: i32 = -1
 }
 
 /// A chicken a baby zombie being finalized may ride (D709), as `getEntitiesOfClass` finds it:
@@ -2373,6 +2376,12 @@ pub struct Entities {
     /// The plugins' entities that came into the level and left it since `take_customs_told`, in
     /// order (CAL-2676).
     customs_told: List<CustomTold> = List<CustomTold>()
+    /// Those that got off the plugins' entities since `take_customs_left`, in order.
+    customs_left: List<CustomLeft> = List<CustomLeft>()
+    /// Vanilla's types whose entities live instances are told of as they come and go, as
+    /// `customs_told` has those, and called for before each tick; none where no plugin asked.
+    pub watched_coming: Shared<Watched>? = none
+    pub watched_ticks: Shared<Watched>? = none
     /// How many `shown` entries had been queued when each entity in `gone` was removed, so `shown`
     /// items emitted after `Entity.setRemoved` at the same sound index (such as `ENTITY_DIE` and
     /// vehicle drops) run after `ClientboundRemoveEntities` (CAL-1463).
@@ -3958,6 +3967,9 @@ impl Entities {
         let row = self.stores[self.source(i)].rows[self.offset[i]] else return (2u8, id)
         let Entity.Mob(__mb_ih) = row.value else return (2u8, id)
         let a = __mb_ih.value else panic("empty mob")
+        if let w = self.watched_ticks {
+            if w.value.mobs.contains(a.living.kind) { return (2u8, id) }
+        }
         if paths and blocks.serial_paths(a.living.kind) {
             return (2u8, id)
         }
@@ -7715,7 +7727,7 @@ impl Entities {
 
     /// Whether exactly one player rides the entity `id` or what rides it,
     /// `hasExactlyOnePlayerPassenger` (CAL-328): such a vehicle is saved with the player, not
-    /// with its chunk.
+    /// with its chunk. Never so for a plugin's whose definition has `solo_rider` false (CAL-2676).
     pub fn one_player_rides(self, id: i32) -> bool {
         var count = 0
         for r in self.riders_under(id) {
@@ -7723,7 +7735,24 @@ impl Entities {
                 count += 1
             }
         }
-        return count == 1
+        if count != 1 { return false }
+        let facts = self.custom_facts(id) else return true
+        return facts.solo_rider
+    }
+
+    /// Whether the entity `id` is a plugin's whose definition has `saved` false, `shouldBeSaved`: not
+    /// saved with its chunk, nor what rides it (CAL-2676).
+    pub fn unsaved(self, id: i32) -> bool {
+        let facts = self.custom_facts(id) else return false
+        return not facts.saved
+    }
+
+    // What the type of the plugin's entity `id` is.
+    fn custom_facts(self, id: i32) -> CustomFacts? {
+        let i = self.at.get(id) else return none
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let Entity.Custom(c) = e.value! else return none
+        return some(c.facts)
     }
 
     /// The UUID of the entity `id`, where it's here and not lent (CAL-328).
@@ -8763,6 +8792,8 @@ impl Entities {
         if is_shooter_hint and not self.shooter_hint_ids.contains(id) {
             self.shooter_hint_ids.push(id)
         }
+        let watched_kind = if let w = self.watched_coming { w.value.kind_of(e) } else { none }
+        if let kind = watched_kind { self.customs_told.push(CustomTold { id: id, kind: kind, came: true }) }
         let new_body = body_of(e)
         if not new_body.passengers.is_empty() {
             self.any_riders = true
@@ -8910,6 +8941,8 @@ impl Entities {
         if let e = self.stores[self.source(i)].rows[self.offset[i]] {
             if let Entity.Custom(c) = e.value! {
                 custom = some(CustomTold { id: id, kind: c.kind, for_good: not self.unloading and not c.body.moved_away })
+            } else if let w = self.watched_coming {
+                if let kind = w.value.kind_of(e.value!) { custom = some(CustomTold { id: id, kind: kind, for_good: not self.unloading and not body_of(e.value!).moved_away }) }
             }
             if let Entity.Mob(__mb97) = e.value {
                 let m = __mb97.value else panic("empty mob")
@@ -12577,7 +12610,24 @@ impl Entities {
         let (_, _, _, _, alive) = self.riding_at(self.at[rider]) else return
         if alive and not removed {
             self.unseated.push(off)
+        } else if off.custom >= 0 {
+            let at = self.place(rider) ?? (off.x, off.y, off.z)
+            self.left_custom(off, at, false)
         }
+    }
+
+    // `off` got off one of a plugin's entities and is at `at`, for its live instance to be told, and
+    // asked for where it goes instead where that `moves` it (CAL-2676).
+    fn left_custom(mut self, off: Unseat, at: (f64, f64, f64), moves: bool) {
+        self.customs_left.push(CustomLeft { vehicle: off.vehicle, kind: off.custom, rider: off.rider, at: at, moves: moves and not off.gone })
+    }
+
+    /// Those that got off the plugins' entities here since it was last asked, in order (CAL-2676).
+    pub fn take_customs_left(mut self) -> List<CustomLeft> {
+        if self.customs_left.is_empty() { return [] }
+        let out = self.customs_left.copy()
+        self.customs_left.clear()
+        return out
     }
 
     // `rider` off what rides `vehicle`, `removePassenger`, and what it got off, where that's
@@ -12644,6 +12694,14 @@ impl Entities {
                     }
                 }
                 off.boat = self.is_boat(vehicle)
+                if let cx_eb = self.stores[self.source(self.at[vehicle])].rows[self.offset[self.at[vehicle]]] {
+                    if let Entity.Custom(c) = cx_eb.value {
+                        off.custom = c.kind
+                    }
+                }
+                if off.custom >= 0 {
+                    _ = self.live_touch(vehicle, none, LiveTouch.Seat(rider, none))
+                }
                 if let cx_eb = self.stores[self.source(self.at[vehicle])].rows[self.offset[self.at[vehicle]]] {
                     if let Entity.Cart(c) = cx_eb.value {
                         off.cart = true
@@ -12798,9 +12856,6 @@ impl Entities {
             Entity.Knot(_) => false,
             Entity.Bolt(_) => false,
             Entity.Thrown(t) => not t.bobber,
-            // A plugin's type, which has no riding of its own yet and which a client that doesn't
-            // map it never sees (CAL-1592).
-            Entity.Custom(_) => false,
             _ => true,
         }
     }
@@ -12850,8 +12905,13 @@ impl Entities {
             return false
         }
         let e = self.stores[self.source(self.at[vehicle])].rows[self.offset[self.at[vehicle]]] else return false
+        if body_of(e.value!).closed { return false }
         if let Entity.Boat(b) = e.value {
             return b.has_room()
+        }
+        // Only what's forced on one of a plugin's gets on it (CAL-2676).
+        if let Entity.Custom(_) = e.value {
+            return false
         }
         if let Entity.Mob(__mb158) = e.value {
             let m = __mb158.value else panic("empty mob")
@@ -12882,6 +12942,7 @@ impl Entities {
                 remaining += 1
             }
         }
+        if body_of(e.value!).closed { return false }
         if let Entity.Boat(b) = e.value {
             let most: usize = if b.has_chest() { 1 } else { 2 }
             return remaining < most and not b.body.water_eyes
@@ -13794,6 +13855,7 @@ impl Entities {
         for off in offs {
             let b = self.body_at(off.rider) else continue
             if b.removed or b.vehicle != none {
+                if off.custom >= 0 { self.left_custom(off, (b.x, b.y, b.z), false) }
                 continue
             }
             // A mob gets off in its standing size, `getDismountPoses`' `STANDING` and
@@ -13829,7 +13891,16 @@ impl Entities {
             } else {
                 self.snap_to(off.rider, at)
             }
+            if off.custom >= 0 { self.left_custom(off, at, true) }
         }
+    }
+
+    /// The entity `id`, which rides nothing, put at `at` with what rides it, as a plugin's vehicle
+    /// it got off has it (CAL-2676).
+    pub fn put_off(mut self, id: i32, at: (f64, f64, f64)) {
+        let b = self.body_at(id) else return
+        if b.removed or b.vehicle != none { return }
+        self.snap_to(id, at)
     }
 
     // The shulker `id` put at its block's middle from `raw`, `Shulker.setPos` as `snapTo`'s
@@ -14153,7 +14224,7 @@ impl Entities {
         self.invalidate_hot(ri)
         if let bx = mut self.stores[self.home[ri]].rows[self.offset[ri]] {
             if let e = mut bx.value {
-                let (rb_y_rot, h_off) = (body_y_rot_of(e), held_at(e, vb.width))
+                let (rb_y_rot, h_off) = (body_y_rot_of(e), if vb.feet { (0.0, 0.0, 0.0) } else { held_at(e, vb.width) })
                 let (hx, hy, hz) = turned(h_off, rb_y_rot)
                 let (x, y, z) = (vb.x + sx - hx, vb.y + sy - hy, vb.z + sz - hz)
                 set_pos_in_place(mut e, x, y, z, snap)
@@ -14307,6 +14378,15 @@ impl Entities {
             return some((base, cart_seat(lowered), none, (0.0, 0.0, 0.0)))
         }
         let (base, h) = seat_base_of(ve, rider)
+        if let Entity.Custom(c) = ve {
+            // Where its plugin has it, not turned with it (CAL-2676).
+            if let at = c.seat_of(rider) {
+                var fixed = base
+                fixed.y_rot = 0.0f32
+                fixed.feet = true
+                return some((fixed, at, none, (0.0, 0.0, 0.0)))
+            }
+        }
         return some((base, (0.0, f64(h), 0.0), none, (0.0, 0.0, 0.0)))
     }
 
@@ -31998,6 +32078,71 @@ impl Entities {
         return if gone { none } else { some((x, y, z)) }
     }
 
+    /// The plugins' entities saved with the chunk at `pos`, each with its type: those there and those
+    /// that ride what's there (CAL-2676).
+    pub fn customs_in(self, pos: ChunkPos) -> List<(i32, i32)> {
+        var out = List<(i32, i32)>()
+        var at = self.in_chunk(pos)
+        var k: usize = 0
+        while k < at.len() and k < 1000000 {
+            let id = at[k]
+            k += 1
+            let i = self.at.get(id) else continue
+            let e = self.stores[self.source(i)].rows[self.offset[i]] else continue
+            if let Entity.Custom(c) = e.value! {
+                if not c.body.removed and not out.contains((id, c.kind)) { out.push((id, c.kind)) }
+            }
+            if not passengers_empty(e.value!) {
+                for p in body_of(e.value!).passengers {
+                    if not at.contains(p) { at.push(p) }
+                }
+            }
+        }
+        return out
+    }
+
+    /// Where the entity `rider` is held by `vehicle` from its feet, `getVehicleAttachmentPoint`,
+    /// turned as it is; none where it isn't here (CAL-2676).
+    pub fn live_held(self, rider: i32, vehicle_width: f32) -> (f64, f64, f64)? {
+        let i = self.at.get(rider) else return none
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        return some(turned(held_at(e.value!, vehicle_width), body_y_rot_of(e.value!)))
+    }
+
+    /// The type of the plugin's entity `id` and what a client gets in place of its `add_entity`; none
+    /// where it isn't here, is gone or isn't a plugin's (CAL-2676).
+    pub fn live_spawn(self, id: i32) -> (i32, CustomSpawn?)? {
+        let i = self.at.get(id) else return none
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        if let Entity.Custom(c) = e.value! {
+            if not c.body.removed { return some((c.kind, c.spawn.copy())) }
+        }
+        return none
+    }
+
+    /// What the plugin's entity `id` keeps as `key`.
+    pub fn live_kept_value(self, id: i32, key: String) -> Tag? {
+        let i = self.at.get(id) else return none
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let Entity.Custom(c) = e.value! else return none
+        for pair in c.kept {
+            if pair.0 == key { return some(pair.1.copy()) }
+        }
+        return none
+    }
+
+    /// How wide the entity `id` is; none where it isn't here.
+    pub fn live_width(self, id: i32) -> f32? {
+        let b = self.body_at(id) else return none
+        return some(b.width)
+    }
+
+    /// The plugin's entity `vehicle` positions `rider` where it rides it, `positionRider`
+    /// (CAL-2676).
+    pub fn live_seated(mut self, vehicle: i32, rider: i32) {
+        self.position_rider(vehicle, rider, false)
+    }
+
     /// What the entity `id`'s custom data, `data`, holds under `key`.
     pub fn live_kept(self, id: i32, key: String) -> Tag? {
         let b = self.body_at(id) else return none
@@ -35485,6 +35630,9 @@ struct SeatBase {
     y_rot: f32
     width: f32
     carries: bool
+    // Whether the seat is where the rider's feet are, as a plugin's entity has it, not where it's
+    // held (CAL-2676).
+    feet: bool = false
 }
 
 fn seat_base_of_body(b: Body, rider: i32) -> (SeatBase, f32) {
@@ -35531,7 +35679,7 @@ fn player_seat_at(vb: SeatBase, seat: (f64, f64, f64), turn: f32?, rise: (f64, f
     }
     let (ax, ay, az) = turned(seat, vb.y_rot)
     let (ex, ey, ez) = turned(rise, vb.y_rot)
-    let (hx, hy, hz) = turned((0.0, 0.6, 0.0), y_rot)
+    let (hx, hy, hz) = if vb.feet { (0.0, 0.0, 0.0) } else { turned((0.0, 0.6, 0.0), y_rot) }
     return some(((vb.x + (ax + ex) - hx, vb.y + (ay + ey) - hy, vb.z + (az + ez) - hz), turn))
 }
 
@@ -35861,8 +36009,74 @@ fn hard_box_to(e: Entity, ghast: bool) -> bool {
     }
 }
 
-/// A plugin's entity of the type `kind` that came into its level, or left it: for good, or as its
-/// chunk was unloaded or it went to another level (CAL-2676).
+/// Types of vanilla's entities by their IDs, mobs' and those of what's ridden, by name too: a
+/// minecart's and a boat's (CAL-2676).
+pub struct Watched {
+    pub mobs: Set<u32> = Set<u32>()
+    pub vehicles: Map<String, i32> = Map<String, i32>()
+}
+
+impl Watched {
+    pub fn is_empty(self) -> bool {
+        return self.mobs.is_empty() and self.vehicles.is_empty()
+    }
+
+    /// The type of `e`, where it's one of them.
+    fn kind_of(self, e: Entity) -> i32? {
+        match e {
+            Entity.Mob(held) => {
+                if self.mobs.is_empty() { return none }
+                let m = held.value else panic("empty mob")
+                return if self.mobs.contains(m.living.kind) { some(i32.wrap(m.living.kind)) } else { none }
+            },
+            Entity.Cart(c) => return self.vehicles.get(c.kind),
+            Entity.Boat(b) => return self.vehicles.get(b.kind),
+            _ => return none,
+        }
+    }
+}
+
+// What a live instance watches of vanilla's entities (CAL-2676).
+impl Entities {
+    /// Whether the entity `id` ticks next with a call for it: of a type watched for it and in range
+    /// to tick, neither frozen nor riding what ticks it, or as it does, `rides`. Its type.
+    pub fn tick_watched<B: EntityTicking>(self, id: i32, rides: bool, blocks: B) -> i32? {
+        let w = self.watched_ticks else return none
+        let i = self.at.get(id) else return none
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let kind = w.value.kind_of(e.value!) else return none
+        if removed_of(e.value!) or (not rides and body_of(e.value!).vehicle != none) { return none }
+        if self.frozen and not self.carries_a_player(id) { return none }
+        let (x, _, z) = place_of(e.value!)
+        return if blocks.ticks_entities(i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4) { some(kind) } else { none }
+    }
+
+    /// Whether a live instance is called before the entity `id`'s ticks.
+    pub fn watched(self, id: i32) -> bool {
+        let w = self.watched_ticks else return false
+        let i = self.at.get(id) else return false
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return false
+        return w.value.kind_of(e.value!) != none
+    }
+
+    /// The entities here of the types `w`, each with its type, in the tick list's order, without
+    /// those `customs_told` has yet to tell of.
+    pub fn of_watched(self, w: Watched) -> List<(i32, i32)> {
+        var out = List<(i32, i32)>()
+        for slot in self.tick_list {
+            let id = slot else continue
+            let i = self.at.get(id) else continue
+            let e = self.stores[self.source(i)].rows[self.offset[i]] else continue
+            let kind = w.kind_of(e.value!) else continue
+            if removed_of(e.value!) or self.customs_told.any(|t| t.id == id) { continue }
+            out.push((id, kind))
+        }
+        return out
+    }
+}
+
+/// A plugin's entity of the type `kind`, or one a live instance watches, that came into its level, or
+/// left it: for good, or as its chunk was unloaded or it went to another level (CAL-2676).
 pub struct CustomTold {
     pub id: i32
     pub kind: i32
@@ -35870,8 +36084,24 @@ pub struct CustomTold {
     pub for_good: bool = false
 }
 
+/// `rider` that got off the plugin's entity `vehicle` of the type `kind`, where the server put it, and
+/// whether its plugin may have it elsewhere (CAL-2676).
+pub struct CustomLeft {
+    pub vehicle: i32
+    pub kind: i32
+    pub rider: i32
+    pub at: (f64, f64, f64)
+    pub moves: bool
+}
+
 /// A change a plugin's live instance makes to an entity at once (CAL-2676).
 pub enum LiveTouch {
+    /// `setBoundingBox` of a plugin's own.
+    Box(Aabb)
+    /// Where a plugin's own seats a rider, from its position to the rider's feet, or its own seat.
+    Seat(i32, (f64, f64, f64)?)
+    /// What a client gets in place of a plugin's own's `add_entity`, or that again.
+    Spawn(CustomSpawn?)
     /// `setPos` to a place, then its yaw and pitch.
     Place(f64, f64, f64, f32, f32)
     /// `setDeltaMovement`, and whether it's `hurtMarked` with it.
@@ -35883,12 +36113,13 @@ pub enum LiveTouch {
 }
 
 /// What `live_look` can't write itself of the entity it looked at: its type's name, a plugin's own
-/// type's ID or -1, what it rides or -1, and an item entity's item.
+/// type's ID or -1, what it rides or -1, an item entity's item, and what holds its lead or -1.
 pub struct LiveSeen {
     pub kind: String
     pub custom: i32 = -1
     pub vehicle: i32 = -1
     pub item: String = String()
+    pub leash: i32 = -1
 }
 
 // What a plugin's live instance reads and changes of the entities here (CAL-2676).
@@ -35943,12 +36174,13 @@ impl Entities {
             Entity.Mob(held) => {
                 let t = held.value else panic("empty mob")
                 live_living(t.living, shared, lf, mut out)
-                out.no_action_ticks = t.no_action_time
                 if t.baby() { out.flags |= 2048 }
                 if hard_box_to(e.value!, false) { out.flags |= 16384 }
                 if let facts = lf {
                     if t.pushable_peek(facts, f, blocks, true) { out.flags |= 32768 }
                 }
+                out.no_action_time = t.no_action_time
+                if let h = t.leash_holder() { seen.leash = h.id }
                 t.living.body.vehicle
             },
             Entity.Arrow(t) => live_other(t.body, shared, false, mut out),
@@ -35966,6 +36198,7 @@ impl Entities {
             Entity.Boat(t) => {
                 let rides = live_other(t.body, shared, false, mut out)
                 out.flags |= 16384 | 32768
+                if let h = t.leash_holder() { seen.leash = h.id }
                 rides
             },
             Entity.Cart(t) => {
@@ -35989,7 +36222,9 @@ impl Entities {
             },
             Entity.Custom(t) => {
                 seen.custom = t.kind
-                live_other(t.body, shared, t.facts.fire_immune, mut out)
+                let rides = live_other(t.body, shared, t.facts.fire_immune, mut out)
+                out.flags = if t.ghost { out.flags | 524288 } else { out.flags & ~524288u32 }
+                rides
             },
         } ?? -1
         return some(seen)
@@ -36063,7 +36298,12 @@ fn live_body(b: Body, shared: i32, out: mut LiveEntity) {
     out.head_yaw = b.y_rot
     out.eye_height = b.eyes
     out.step_height = b.step
+    out.step_base = b.step
     out.age = b.tick_count
+    out.xo = b.xo
+    out.yo = b.yo
+    out.zo = b.zo
+    out.air = b.air
     if b.on_ground { out.flags |= 1 }
     if shared & CROUCHING_FLAG != 0 { out.flags |= 2 }
     if shared & SPRINTING_FLAG != 0 { out.flags |= 4 }
@@ -36073,6 +36313,10 @@ fn live_body(b: Body, shared: i32, out: mut LiveEntity) {
     if b.in_water { out.flags |= 1024 }
     if b.no_gravity { out.flags |= 4096 }
     if not b.passengers.is_empty() { out.flags |= 8192 }
+    if b.no_physics { out.flags |= 524288 }
+    if shared & FALL_FLYING_FLAG != 0 { out.flags |= 1048576 }
+    if b.water_eyes { out.flags |= 2097152 }
+    if b.lava > 0.0 { out.flags |= 4194304 }
 }
 
 // One that isn't living, `immune` where fire doesn't hurt its type: what it rides.
@@ -36089,12 +36333,13 @@ fn live_living(l: Living, shared: i32, lf: LivingFacts?, out: mut LiveEntity) {
     live_body(l.body, shared, mut out)
     out.head_yaw = l.y_head_rot
     out.health = l.health()
+    out.xxa = l.xxa
+    out.zza = l.zza
+    out.air = l.air()
     if let facts = lf {
         out.step_height = l.cached_step_height(facts)
         out.step_base = f32.nearest(l.attributes.base(facts.step_height))
     }
-    out.sideways = l.xxa
-    out.forward = l.zza
 }
 
 // The change `to` made to `e`: whether what it is has what's changed.
@@ -36117,18 +36362,19 @@ fn live_change(e: mut Entity, lf: LivingFacts?, to: LiveTouch) -> bool {
             let t = mut held.value else panic("empty stand")
             if let LiveTouch.Field(what, value) = to {
                 if what == LIVE_FIELD_INVISIBLE { t.invisible = value != 0.0 }
-                // `LivingEntity.noActionTime` is there for every living entity, but only mobs read it.
-                if what == LIVE_FIELD_NO_ACTION_TICKS { return true }
+                // `setNoActionTime`, which nothing of a stand's reads.
+                if what == LIVE_FIELD_NO_ACTION_TIME { return true }
             }
             live_change_living(mut t.living, lf, to)
         },
         Entity.Mob(held) => {
             let t = mut held.value else panic("empty mob")
             if let LiveTouch.Field(what, value) = to {
-                if what == LIVE_FIELD_NO_ACTION_TICKS {
+                if what == LIVE_FIELD_NO_ACTION_TIME {
                     t.no_action_time = i32.saturate(value)
                     return true
                 }
+                if what == LIVE_FIELD_SITTING { return t.sit_pose(value != 0.0) }
             }
             live_change_living(mut t.living, lf, to)
         },
@@ -36140,8 +36386,29 @@ fn live_change(e: mut Entity, lf: LivingFacts?, to: LiveTouch) -> bool {
         Entity.Fireball(t) => live_change_body(mut t.body, mut t.data, to),
         Entity.Tnt(t) => live_change_body(mut t.body, mut t.data, to),
         Entity.Falling(t) => live_change_body(mut t.body, mut t.data, to),
-        Entity.Boat(t) => live_change_body(mut t.body, mut t.data, to),
-        Entity.Cart(t) => live_change_body(mut t.body, mut t.data, to),
+        Entity.Boat(t) => {
+            if let LiveTouch.Field(what, value) = to {
+                if what == LIVE_FIELD_SHAKEN {
+                    live_shaken(mut t.data, value)
+                    return true
+                }
+            }
+            live_change_body(mut t.body, mut t.data, to)
+        },
+        Entity.Cart(t) => {
+            if let LiveTouch.Field(what, value) = to {
+                if what == LIVE_FIELD_SHAKEN {
+                    live_shaken(mut t.data, value)
+                    return true
+                }
+                if what == LIVE_FIELD_FURNACE_FUEL {
+                    if t.kind != "minecraft:furnace_minecart" { return false }
+                    t.fuel = i32.saturate(value).max(0)
+                    return true
+                }
+            }
+            live_change_body(mut t.body, mut t.data, to)
+        },
         Entity.Knot(t) => live_change_body(mut t.body, mut t.data, to),
         Entity.Hanging(t) => live_change_body(mut t.body, mut t.data, to),
         Entity.Fangs(t) => live_change_body(mut t.body, mut t.data, to),
@@ -36149,15 +36416,39 @@ fn live_change(e: mut Entity, lf: LivingFacts?, to: LiveTouch) -> bool {
         Entity.Omen(t) => live_change_body(mut t.body, mut t.data, to),
         Entity.Prop(t) => live_change_body(mut t.body, mut t.data, to),
         Entity.Custom(t) => {
-            if let LiveTouch.Field(what, value) = to {
-                if what == LIVE_FIELD_NO_PHYSICS {
-                    t.ghost = value != 0.0
+            match to {
+                LiveTouch.Field(what, value) => {
+                    if what == LIVE_FIELD_NO_PHYSICS {
+                        t.ghost = value != 0.0
+                        return true
+                    }
+                },
+                LiveTouch.Box(b) => {
+                    let (x, y, z) = (t.body.x, t.body.y, t.body.z)
+                    t.body.own_box = some((b.min_x - x, b.min_y - y, b.min_z - z, b.max_x - x, b.max_y - y, b.max_z - z))
                     return true
-                }
+                },
+                LiveTouch.Seat(rider, at) => {
+                    t.seat(rider, at)
+                    return true
+                },
+                LiveTouch.Spawn(given) => {
+                    t.spawn = given.copy()
+                    return true
+                },
+                _ => {},
             }
             live_change_body(mut t.body, mut t.data, to)
         },
     }
+}
+
+// `setHurtDir(-getHurtDir())`, `setHurtTime(10)` and `setDamage` of a boat or a minecart.
+fn live_shaken(data: mut EntityData, damage: f64) {
+    let dir = data.number(VEHICLE_HURT_DIR)
+    data.set(VEHICLE_HURT_DIR, Value.Number(-dir))
+    data.set(VEHICLE_HURT, Value.Number(10))
+    data.set(VEHICLE_DAMAGE, Value.Float(f32.nearest(damage)))
 }
 
 // The shared flag the `LiveField` `what` is, where it's one.
@@ -36226,6 +36517,14 @@ fn live_change_living(l: mut Living, lf: LivingFacts?, to: LiveTouch) -> bool {
             l.attributes.set_base(facts.step_height, value)
             return true
         }
+        if what == LIVE_FIELD_XXA {
+            l.xxa = f32.nearest(value)
+            return true
+        }
+        if what == LIVE_FIELD_ZZA {
+            l.zza = f32.nearest(value)
+            return true
+        }
         if what == LIVE_FIELD_GLIDING {
             l.data.set_flag(SHARED_FLAGS, FALL_FLYING_FLAG, value != 0.0)
             return true
@@ -36281,6 +36580,7 @@ fn live_change_body(b: mut Body, data: mut EntityData, to: LiveTouch) -> bool {
                 },
                 LIVE_FIELD_PORTAL_COOLDOWN => b.portal_cooldown = i32.saturate(value),
                 LIVE_FIELD_NO_PHYSICS => b.no_physics = on,
+                LIVE_FIELD_CLOSED => b.closed = on,
                 _ => return false,
             }
         },
@@ -36290,6 +36590,7 @@ fn live_change_body(b: mut Body, data: mut EntityData, to: LiveTouch) -> bool {
             if let v = value { m.insert(key.copy(), v.copy()) } else { _ = m.remove(key) }
             if m.is_empty() { _ = b.extras.remove("data") } else { b.extras.insert(String("data"), Tag.Compound(m)) }
         },
+        _ => return false,
     }
     return true
 }
