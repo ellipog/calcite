@@ -1,0 +1,599 @@
+module jrt.entities
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{Body, merged, place_tags, tag_at, tag_of}
+import jrt.classes.{BLOCK_FACE, CRAFT_ENTITY, CRAFT_LIVING_ENTITY, CRAFT_PLAYER, ENTITY_STORE, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, POSE, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entity_host.{body, change_saved, mount, remove as take_away, saved, set_flag, set_velocity, show_event}
+import jrt.entity_kinds.{category_of, class_of_kind}
+import jrt.enums_bukkit.{known}
+import jrt.locations.{new_vector, spot}
+import jrt.object.{new_table}
+import jrt.outside.{EntityInfo, Place, Uuid}
+import jrt.vm.{Vm, int}
+import jrt.worlds.{get_chunk, id_of, location_at, uuid_hash, world_ref}
+import std.nbt.{Tag}
+
+// Entities. One is the same object for as long as the server has it loaded, so `==` and maps work, and
+// a plugin may hold it for longer: then it says it's gone, and stays where it was last seen. One that's
+// unloaded and comes back is another object with the same UUID, as on Paper. Going to another world
+// changes its number and not the object.
+//
+// `jrt.players` has the objects of players, who are entities here too, and `jrt.entity_values` what
+// only reads or sets one saved value.
+
+/// The places of an entity's references and numbers.
+pub const NAME: usize = 0
+pub const WORLD: usize = 1
+pub const LAST_DAMAGE: usize = 2
+pub const NUMBER: usize = 2
+pub const GONE: usize = 3
+const X: usize = 4
+const YAW: usize = 7
+const PITCH: usize = 8
+
+/// The places in the one `jrt/EntityStore`.
+const ENTITIES: usize = 0
+const MOST: usize = 0
+
+/// How many entities there may be before the first look at which are gone.
+const FIRST_LOOK: i64 = 256
+
+pub fn uuid_of(vm: Vm, o: Ref) -> Uuid ! Thrown {
+    return Uuid { most: try vm.get_l(o, 0), least: try vm.get_l(o, 1) }
+}
+
+/// The table in a place of the store, made when it's first asked for.
+pub fn stored(vm: mut Vm, slot: usize) -> Ref {
+    let store = vm.single(ENTITY_STORE)
+    let had = vm.peek_r(store, slot)
+    if had != NULL {
+        return had
+    }
+    let made = new_table(mut vm, HASH_MAP, true)
+    vm.put_r(store, slot, made)
+    return made
+}
+
+// The node of the entity with this UUID in the table, or -1.
+fn node_of(vm: Vm, all: Ref, who: Uuid) -> i32 {
+    let Table(t) = vm.objects[all.page()].value[all.slot()].data else return -1
+    var node = t.first(uuid_hash(who.most, who.least))
+    while node >= 0 {
+        let o = t.key(node)
+        if vm.peek_l(o, 0) == who.most and vm.peek_l(o, 1) == who.least {
+            return node
+        }
+        node = t.next_same(node)
+    }
+    return -1
+}
+
+fn forget_node(vm: mut Vm, all: Ref, node: i32) {
+    if let Table(t) = mut vm.objects[all.page()].value[all.slot()].data {
+        t.remove(node)
+    }
+}
+
+/// The object of a loaded entity that isn't a player, or null if the server hasn't got it.
+pub fn loaded_ref(vm: mut Vm, who: Uuid) -> Ref {
+    let all = stored(mut vm, ENTITIES)
+    let node = node_of(vm, all, who)
+    let e = vm.host.entity(who) else {
+        // One that's just gone is still the object it was, for whoever asks for it by an event.
+        let Table(t) = vm.objects[all.page()].value[all.slot()].data else return NULL
+        return if node >= 0 { t.key(node) } else { NULL }
+    }
+    if node >= 0 {
+        var had = NULL
+        if let Table(t) = vm.objects[all.page()].value[all.slot()].data {
+            had = t.key(node)
+        }
+        if goes_on(mut vm, had, e) {
+            note(mut vm, had, e)
+            return had
+        }
+        vm.put_i(had, GONE, 1)
+        forget_node(mut vm, all, node)
+    }
+    let made = new_entity(mut vm, who, e)
+    look_for_gone(mut vm, all)
+    if let Table(t) = mut vm.objects[all.page()].value[all.slot()].data {
+        _ = t.insert(uuid_hash(who.most, who.least), made, made, false)
+    }
+    return made
+}
+
+fn new_entity(vm: mut Vm, who: Uuid, e: EntityInfo) -> Ref {
+    let class = class_of_kind(e.kind) ?? if e.living { CRAFT_LIVING_ENTITY } else { CRAFT_ENTITY }
+    let o = vm.new_object(class)
+    vm.put_l(o, 0, who.most)
+    vm.put_l(o, 1, who.least)
+    vm.put_i(o, NUMBER, e.number)
+    note(mut vm, o, e)
+    return o
+}
+
+// Whether the entity the server has now is the one `o` is for. A trip to another world gives it another
+// number, and so does coming back from being unloaded, which is another entity to Bukkit. Only the
+// first changes its world.
+fn goes_on(vm: mut Vm, o: Ref, e: EntityInfo) -> bool {
+    if vm.peek_i(o, GONE) != 0 {
+        return false
+    }
+    if vm.peek_i(o, NUMBER) == e.number {
+        return true
+    }
+    let world = vm.peek_r(o, WORLD)
+    if world != NULL {
+        if let ok(id) = id_of(vm, world) {
+            if id != e.place.world {
+                vm.put_i(o, NUMBER, e.number)
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Notes where an entity is, for once it's gone.
+pub fn note(vm: mut Vm, o: Ref, e: EntityInfo) {
+    let world = world_ref(mut vm, e.place.world)
+    vm.put_r(o, WORLD, world)
+    for (i, v) in [e.place.x, e.place.y, e.place.z].enumerate() {
+        vm.put_d(o, X + i, v)
+    }
+    vm.put_f(o, YAW, e.place.yaw)
+    vm.put_f(o, PITCH, e.place.pitch)
+}
+
+/// Where an entity was last seen, or null if it never was.
+pub fn last_place(vm: mut Vm, o: Ref) -> Ref {
+    let world = vm.peek_r(o, WORLD)
+    if world == NULL {
+        return NULL
+    }
+    let id = if let ok(t) = id_of(vm, world) { t } else { return NULL }
+    let at = Place { world: id, x: vm.peek_d(o, X), y: vm.peek_d(o, X + 1), z: vm.peek_d(o, X + 2), yaw: vm.peek_f(o, YAW), pitch: vm.peek_f(o, PITCH) }
+    return location_at(mut vm, at)
+}
+
+// Takes the ones that are gone out of the table once it's grown to twice what stayed last time.
+fn look_for_gone(vm: mut Vm, all: Ref) {
+    let store = vm.single(ENTITY_STORE)
+    let most = vm.peek_l(store, MOST).max(FIRST_LOOK)
+    var each: List<(i32, Ref)> = []
+    if let Table(t) = vm.objects[all.page()].value[all.slot()].data {
+        if i64(t.len()) < most {
+            return
+        }
+        each = t.all().map(|n| (n, t.key(n)))
+    }
+    var left = 0
+    for (node, o) in each {
+        let who = Uuid { most: vm.peek_l(o, 0), least: vm.peek_l(o, 1) }
+        if vm.host.entity(who) == none {
+            vm.put_i(o, GONE, 1)
+            forget_node(mut vm, all, node)
+        } else {
+            left += 1
+        }
+    }
+    vm.put_l(store, MOST, i64(left) * 2 + FIRST_LOOK)
+}
+
+/// What the server says of an entity now, or `none` for one that's gone or a player who has left.
+pub fn info(vm: mut Vm, this: Ref) -> EntityInfo? ! Thrown {
+    let who = try uuid_of(vm, this)
+    if vm.peek_i(this, GONE) != 0 {
+        return none
+    }
+    let e = vm.host.entity(who) else return none
+    if vm.class_at(this) != CRAFT_PLAYER and not goes_on(mut vm, this, e) {
+        vm.put_i(this, GONE, 1)
+        return none
+    }
+    note(mut vm, this, e)
+    return some(e)
+}
+
+/// The UUID of an entity that's still there, for the host, or `none`.
+pub fn here(vm: mut Vm, this: Ref) -> Uuid? ! Thrown {
+    if (try info(mut vm, this)) == none {
+        return none
+    }
+    return some(try uuid_of(vm, this))
+}
+
+/// What an entity is that it doesn't save, or `none` once it's gone.
+pub fn body_of(vm: mut Vm, this: Ref) -> Body? ! Thrown {
+    let who = (try here(mut vm, this)) else return none
+    return body(vm.host, who)
+}
+
+/// One saved value of an entity's, by its path.
+pub fn value(vm: mut Vm, this: Ref, path: str) -> Tag? ! Thrown {
+    let who = (try here(mut vm, this)) else return none
+    return saved(mut vm.host, who, path)
+}
+
+/// Sets one saved value of an entity's. False once it's gone.
+pub fn set_value(vm: mut Vm, this: Ref, path: str, to: own Tag) -> bool ! Thrown {
+    let who = (try here(mut vm, this)) else return false
+    return change_saved(mut vm.host, who, tag_of(path, to))
+}
+
+// What it is.
+
+//@ org/bukkit/entity/Entity.getEntityId()I
+pub fn get_entity_id(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    if let e = try info(mut vm, this) {
+        return e.number
+    }
+    return vm.peek_i(this, NUMBER)
+}
+
+//@ org/bukkit/entity/Entity.isDead()Z
+pub fn is_dead(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let e = (try info(mut vm, this)) else return true
+    return e.living and e.health <= 0.0
+}
+
+//@ org/bukkit/entity/Entity.isValid()Z
+pub fn is_valid(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return not (try is_dead(mut vm, this))
+}
+
+//@ org/bukkit/entity/Entity.isInWorld()Z
+//@ org/bukkit/entity/Entity.isTicking()Z
+pub fn is_in_world(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try info(mut vm, this)) != none
+}
+
+//@ org/bukkit/entity/Entity.isOnGround()Z
+pub fn is_on_ground(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return if let e = try info(mut vm, this) { e.on_ground } else { false }
+}
+
+//@ org/bukkit/entity/Entity.remove()V
+pub fn remove(vm: mut Vm, this: Ref) ! Thrown {
+    if vm.is_a(this, CRAFT_PLAYER) {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Cannot remove player, use Player.kick instead")
+    }
+    let who = (try here(mut vm, this)) else return
+    if take_away(mut vm.host, who) {
+        vm.put_i(this, GONE, 1)
+        let all = stored(mut vm, ENTITIES)
+        let node = node_of(vm, all, who)
+        if node >= 0 {
+            forget_node(mut vm, all, node)
+        }
+    }
+}
+
+//@ org/bukkit/entity/Entity.getVelocity()Lorg/bukkit/util/Vector;
+pub fn get_velocity(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let v = if let e = try info(mut vm, this) { e.velocity } else { (0.0, 0.0, 0.0) }
+    return new_vector(mut vm, v)
+}
+
+//@ org/bukkit/entity/Entity.setVelocity(Lorg/bukkit/util/Vector;)V
+pub fn change_velocity(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    if to == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "velocity cannot be null")
+    }
+    let (x, y, z) = try spot(vm, to)
+    for (v, name) in [(x, "x"), (y, "y"), (z, "z")] {
+        if not v.is_finite() {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{name} not finite")
+        }
+    }
+    let who = (try here(mut vm, this)) else return
+    _ = set_velocity(mut vm.host, who, (x, y, z))
+}
+
+//@ org/bukkit/entity/Entity.setRotation(FF)V
+pub fn set_rotation(vm: mut Vm, this: Ref, yaw: f32, pitch: f32) ! Thrown {
+    if not yaw.is_finite() or not pitch.is_finite() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{if yaw.is_finite() { "pitch" } else { "yaw" }} not finite")
+    }
+    let e = (try info(mut vm, this)) else return
+    let who = try uuid_of(vm, this)
+    var at = e.place.copy()
+    at.yaw = yaw
+    at.pitch = pitch
+    if vm.is_a(this, CRAFT_PLAYER) {
+        _ = vm.host.teleport(who, at)
+        return
+    }
+    let (_, turn) = place_tags(at)
+    _ = change_saved(mut vm.host, who, tag_of("Rotation", turn))
+}
+
+//@ org/bukkit/entity/Entity.getHeight()D
+pub fn get_height(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let b = (try body_of(mut vm, this)) else return 0.0
+    return b.box.4 - b.box.1
+}
+
+//@ org/bukkit/entity/Entity.getWidth()D
+pub fn get_width(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let b = (try body_of(mut vm, this)) else return 0.0
+    return b.box.3 - b.box.0
+}
+
+//@ org/bukkit/entity/Entity.getChunk()Lorg/bukkit/Chunk;
+pub fn get_chunk_in(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try info(mut vm, this)
+    let world = vm.peek_r(this, WORLD)
+    try vm.not_null(world)
+    return try get_chunk(mut vm, world, i32.saturate(vm.peek_d(this, X).floor()) >> 4, i32.saturate(vm.peek_d(this, X + 2).floor()) >> 4)
+}
+
+//@ org/bukkit/entity/Entity.getFacing()Lorg/bukkit/block/BlockFace;
+pub fn get_facing(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try info(mut vm, this)
+    let quarter = i32.saturate((f64(vm.peek_f(this, YAW)) / 90.0 + 0.5).floor()) & 3
+    let name = match quarter {
+        0 => "SOUTH",
+        1 => "WEST",
+        2 => "NORTH",
+        _ => "EAST",
+    }
+    return known(mut vm, BLOCK_FACE, name)
+}
+
+//@ org/bukkit/entity/Entity.getPose()Lorg/bukkit/entity/Pose;
+pub fn get_pose(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let word = if let b = try body_of(mut vm, this) { b.pose } else { String("standing") }
+    // Bukkit's name for one of them is its own.
+    let name = match word {
+        "crouching" => String("SNEAKING"),
+        _ => word.to_upper_root(),
+    }
+    let all = ["STANDING", "FALL_FLYING", "SLEEPING", "SWIMMING", "SPIN_ATTACK", "SNEAKING", "LONG_JUMPING", "DYING", "CROAKING", "USING_TONGUE", "SITTING", "ROARING", "SNIFFING", "EMERGING", "DIGGING", "SLIDING", "SHOOTING", "INHALING"]
+    let found = all.position(|p| name == p) ?? 0
+    return known(mut vm, POSE, all[found])
+}
+
+//@ org/bukkit/entity/Entity.getSpawnCategory()Lorg/bukkit/entity/SpawnCategory;
+pub fn get_spawn_category(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = if let e = try info(mut vm, this) { e.kind.copy() } else { String("minecraft:player") }
+    return category_of(mut vm, kind)
+}
+
+// Where it is, as its surroundings go. Each line says which.
+
+//@ org/bukkit/entity/Entity.isInWater()Z = water
+//@ org/bukkit/entity/Entity.isInRain()Z = rain
+//@ org/bukkit/entity/Entity.isInLava()Z = lava
+//@ org/bukkit/entity/Entity.isInPowderedSnow()Z = snow
+//@ org/bukkit/entity/Entity.isInBubbleColumn()Z = bubbles
+//@ org/bukkit/entity/Entity.isInWaterOrRain()Z = water rain
+//@ org/bukkit/entity/Entity.isInWaterOrBubbleColumn()Z = water bubbles
+//@ org/bukkit/entity/Entity.isInWaterOrRainOrBubbleColumn()Z = water rain bubbles
+//@ org/bukkit/entity/LivingEntity.isGliding()Z = gliding
+//@ org/bukkit/entity/LivingEntity.isSwimming()Z = swimming
+//@ org/bukkit/entity/LivingEntity.isClimbing()Z = climbing
+//@ org/bukkit/entity/LivingEntity.isRiptiding()Z = spin_attack
+//@ org/bukkit/entity/LivingEntity.isSleeping()Z = sleeping
+//@ org/bukkit/entity/Entity.isSneaking()Z = sneaking
+//@ org/bukkit/entity/Player.isSneaking()Z = sneaking
+//@ org/bukkit/entity/Player.isSprinting()Z = sprinting
+//@ org/bukkit/entity/Entity.isGlowing()Z = glowing
+//@ org/bukkit/entity/Entity.isInvisible()Z = invisible
+//@ org/bukkit/entity/HumanEntity.isBlocking()Z = blocking
+pub fn is_so(vm: mut Vm, what: str, this: Ref) -> bool ! Thrown {
+    let b = (try body_of(mut vm, this)) else return false
+    for word in what.split(" ") {
+        let yes = match word {
+            "water" => b.in_water,
+            "rain" => b.in_rain,
+            "lava" => b.in_lava,
+            "snow" => b.in_powder_snow,
+            "bubbles" => b.in_bubbles,
+            "gliding" => b.gliding,
+            "swimming" => b.swimming,
+            "climbing" => b.climbing,
+            "sneaking" => b.sneaking,
+            "sprinting" => b.sprinting,
+            "glowing" => b.glowing,
+            "invisible" => b.invisible,
+            "blocking" => b.blocking,
+            _ => b.pose == word,
+        }
+        if yes {
+            return true
+        }
+    }
+    return false
+}
+
+//@ org/bukkit/entity/Entity.setGlowing(Z)V = glowing
+//@ org/bukkit/entity/Entity.setInvisible(Z)V = invisible
+//@ org/bukkit/entity/Entity.setSneaking(Z)V = sneaking
+//@ org/bukkit/entity/Player.setSneaking(Z)V = sneaking
+//@ org/bukkit/entity/Player.setSprinting(Z)V = sprinting
+//@ org/bukkit/entity/LivingEntity.setGliding(Z)V = gliding
+//@ org/bukkit/entity/LivingEntity.setSwimming(Z)V = swimming
+pub fn make_so(vm: mut Vm, what: str, this: Ref, to: bool) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    _ = set_flag(mut vm.host, who, what, to)
+}
+
+// Riding.
+
+//@ org/bukkit/entity/Entity.isInsideVehicle()Z
+pub fn is_inside_vehicle(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let b = (try body_of(mut vm, this)) else return false
+    return b.vehicle != none
+}
+
+//@ org/bukkit/entity/Entity.isEmpty()Z
+pub fn is_empty(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let b = (try body_of(mut vm, this)) else return true
+    return b.passengers.is_empty()
+}
+
+//@ org/bukkit/entity/Entity.leaveVehicle()Z
+pub fn leave_vehicle(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    if not (try is_inside_vehicle(mut vm, this)) {
+        return false
+    }
+    let who = try uuid_of(vm, this)
+    return mount(mut vm.host, who, none)
+}
+
+//@ org/bukkit/entity/Entity.eject()Z
+pub fn eject(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let b = (try body_of(mut vm, this)) else return false
+    for p in b.passengers {
+        _ = mount(mut vm.host, p, none)
+    }
+    return not b.passengers.is_empty()
+}
+
+//@ org/bukkit/entity/Entity.addPassenger(Lorg/bukkit/entity/Entity;)Z
+pub fn add_passenger(vm: mut Vm, this: Ref, passenger: Ref) -> bool ! Thrown {
+    if passenger == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Entity passenger cannot be null")
+    }
+    if this == passenger {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Entity cannot ride itself.")
+    }
+    let vehicle = (try here(mut vm, this)) else return false
+    let who = (try here(mut vm, passenger)) else return false
+    return mount(mut vm.host, who, some(vehicle))
+}
+
+//@ org/bukkit/entity/Entity.setPassenger(Lorg/bukkit/entity/Entity;)Z
+pub fn set_passenger(vm: mut Vm, this: Ref, passenger: Ref) -> bool ! Thrown {
+    if passenger == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Entity passenger cannot be null")
+    }
+    _ = try eject(mut vm, this)
+    return try add_passenger(mut vm, this, passenger)
+}
+
+//@ org/bukkit/entity/Entity.removePassenger(Lorg/bukkit/entity/Entity;)Z
+pub fn remove_passenger(vm: mut Vm, this: Ref, passenger: Ref) -> bool ! Thrown {
+    if passenger == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Entity passenger cannot be null")
+    }
+    let b = (try body_of(mut vm, this)) else return false
+    let who = try uuid_of(vm, passenger)
+    if not b.passengers.contains(who) {
+        return false
+    }
+    return mount(mut vm.host, who, none)
+}
+
+// What it saves in more than one place, or where a number means something.
+
+//@ org/bukkit/entity/Entity.getMaxFireTicks()I
+pub fn get_max_fire_ticks(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    // How long vanilla has one be in fire before it burns: a player half as long again.
+    return if vm.is_a(this, CRAFT_PLAYER) { 20 } else { 1 }
+}
+
+//@ org/bukkit/entity/Entity.getMaxFreezeTicks()I
+pub fn get_max_freeze_ticks(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return 140
+}
+
+//@ org/bukkit/entity/Entity.isFrozen()Z
+pub fn is_frozen(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let ticks = (try value(mut vm, this, "TicksFrozen")) ?? Tag.End
+    return (ticks.as_int() ?? 0) >= 140
+}
+
+//@ org/bukkit/entity/Entity.setFreezeTicks(I)V
+pub fn set_freeze_ticks(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    if to < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Ticks ({to}) cannot be less than 0")
+    }
+    _ = try set_value(mut vm, this, "TicksFrozen", Tag.Int(to))
+}
+
+//@ org/bukkit/entity/Entity.getTicksLived()I
+pub fn get_ticks_lived(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let b = (try body_of(mut vm, this)) else return 0
+    return b.ticks_lived
+}
+
+// `Tags`, which it can have 1024 of.
+
+/// The tags a command can find an entity by.
+pub fn tags_on(vm: mut Vm, this: Ref) -> List<String> ! Thrown {
+    var out: List<String> = []
+    if let List(all) = (try value(mut vm, this, "Tags")) ?? Tag.End {
+        for t in all {
+            if let name = t.as_str() {
+                out.push(name)
+            }
+        }
+    }
+    return out
+}
+
+fn put_tags(vm: mut Vm, this: Ref, all: List<String>) -> bool ! Thrown {
+    return try set_value(mut vm, this, "Tags", Tag.List(all.map(|t| Tag.String(t.copy()))))
+}
+
+//@ org/bukkit/entity/Entity.addScoreboardTag(Ljava/lang/String;)Z
+pub fn add_tag(vm: mut Vm, this: Ref, tag: Ref) -> bool ! Thrown {
+    let name = try vm.text(tag)
+    var all = try tags_on(mut vm, this)
+    if all.contains(name) or all.len() >= 1024 {
+        return false
+    }
+    all.push(name)
+    return try put_tags(mut vm, this, all)
+}
+
+//@ org/bukkit/entity/Entity.removeScoreboardTag(Ljava/lang/String;)Z
+pub fn remove_tag(vm: mut Vm, this: Ref, tag: Ref) -> bool ! Thrown {
+    let name = try vm.text(tag)
+    var all = try tags_on(mut vm, this)
+    let at = all.position(|t| t == name) else return false
+    _ = all.remove(at)
+    return try put_tags(mut vm, this, all)
+}
+
+//@ org/bukkit/entity/Entity.getAsString()Ljava/lang/String;
+pub fn get_as_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let e = (try info(mut vm, this)) else return NULL
+    if e.kind == "minecraft:player" {
+        return NULL
+    }
+    let whole = (try value(mut vm, this, "")) ?? Tag.Compound(LinkedMap())
+    return vm.new_text("{merged(tag_of("id", Tag.String(e.kind.copy())), whole)}")
+}
+
+/// Shows whoever sees an entity one of Minecraft's numbered entity events.
+pub fn show(vm: mut Vm, this: Ref, event: i32) ! Thrown {
+    let who = (try here(mut vm, this)) else return
+    _ = show_event(mut vm.host, who, event)
+}
+
+// The last damage, which the event for it leaves here.
+
+//@ org/bukkit/entity/Entity.getLastDamageCause()Lorg/bukkit/event/entity/EntityDamageEvent;
+pub fn get_last_damage_cause(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, LAST_DAMAGE)
+}
+
+//@ org/bukkit/entity/Entity.setLastDamageCause(Lorg/bukkit/event/entity/EntityDamageEvent;)V
+pub fn set_last_damage_cause(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, LAST_DAMAGE, to)
+}
+
+/// A number in a saved compound, or 0.
+pub fn number_in(tag: Tag, path: str) -> f64 {
+    return (tag_at(tag, path) ?? Tag.End).as_float() ?? 0.0
+}
+
+/// A yes or a no as it's saved.
+pub fn flag_tag(yes: bool) -> Tag {
+    return Tag.Byte(i8.wrap(int(yes)))
+}

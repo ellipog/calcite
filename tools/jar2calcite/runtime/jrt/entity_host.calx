@@ -1,0 +1,345 @@
+module jrt.entity_host
+
+import jrt.bodies.{AttributeChange, AttributeState, Body, Hurt, RayHit, Seen, merged, place_tags, tag_at, tag_of, tag_uuid, uuid_tag}
+import jrt.fake_entities.{FakeEntity, number, place_in}
+import jrt.host.{Host}
+import jrt.outside.{Place, Uuid}
+import std.nbt.{Tag}
+
+// What's outside the machine for entities. This one is a stand-in for tests, as `jrt/host.calx` is,
+// with the entities in memory. `real/entity_host.calx` has the same functions on Calcite's plugin SDK.
+// Each gives `none`, `false` or nothing for an entity that isn't there.
+
+fn is_living(kind: String) -> bool {
+    return not ["item", "arrow", "item_frame", "armor_stand_", "text_display", "item_display", "block_display", "interaction", "tnt", "falling_block", "minecart", "lightning_bolt", "experience_orb", "snowball", "firework_rocket", "area_effect_cloud", "oak_boat", "painting", "end_crystal"].any(|k| kind.trim_prefix("minecraft:") == k)
+}
+
+/// Puts an entity in the stand-in's world, for a test or for a plugin that spawns one.
+pub fn put_entity(h: mut Host, kind: String, at: Place, tag: Tag) -> Uuid {
+    h.bodies.made += 1
+    let n = h.bodies.made
+    let id = tag_uuid(tag_at(tag, "UUID") ?? Tag.End) ?? Uuid { most: 0x7000 | (i64(n) << 32), least: i64.MIN | i64(n) }
+    let (pos, turn) = place_tags(at)
+    var base = LinkedMap<String, Tag>()
+    base.insert("Pos", pos)
+    base.insert("Motion", Tag.List([Tag.Double(0.0), Tag.Double(0.0), Tag.Double(0.0)]))
+    base.insert("Rotation", turn)
+    base.insert("UUID", uuid_tag(id))
+    var attributes = SortedMap<String, AttributeState>()
+    if is_living(kind) {
+        base.insert("Health", Tag.Float(20.0))
+        attributes.insert("minecraft:max_health", AttributeState { base: 20.0, value: 20.0, modifiers: [] })
+        attributes.insert("minecraft:movement_speed", AttributeState { base: 0.25, value: 0.25, modifiers: [] })
+    }
+    let body = Body { number: n, box: (at.x - 0.3, at.y, at.z - 0.3, at.x + 0.3, at.y + 1.95, at.z + 0.3), eye_height: 1.74 }
+    h.bodies.all.push(FakeEntity { id: id, kind: kind.copy(), world: at.world.copy(), tag: merged(Tag.Compound(base), tag), body: body, attributes: attributes })
+    return id
+}
+
+// What they are.
+
+/// The value at a path in what an entity saves, such as `Fire` or `VillagerData.profession`, with what
+/// the plugin has set. A player's too.
+pub fn saved(h: mut Host, who: Uuid, path: str) -> Tag? {
+    if let at = h.bodies.at(who) {
+        return if path.is_empty() { some(h.bodies.all[at].tag.copy()) } else { tag_at(h.bodies.all[at].tag, path) }
+    }
+    let e = h.bodies.players.find(who.text()) else return none
+    return if path.is_empty() { some(e.tag.copy()) } else { tag_at(e.tag, path) }
+}
+
+/// Merges `patch` into what an entity is, as `/data merge entity` does, a player's too.
+pub fn change_saved(h: mut Host, who: Uuid, patch: Tag) -> bool {
+    h.done.push("data {h.named(who)} {patch}")
+    if let at = h.bodies.at(who) {
+        h.bodies.all[at].tag = merged(h.bodies.all[at].tag, patch)
+        return true
+    }
+    let key = who.text()
+    if h.player_at(who) == none {
+        return false
+    }
+    let had = h.bodies.players.find(key)?.copy() ?? FakeEntity { id: who, kind: "minecraft:player", world: "", tag: Tag.Compound(LinkedMap()), body: Body { number: 1, box: (0.0, 0.0, 0.0, 0.0, 0.0, 0.0), eye_height: 1.62 } }
+    var now = had
+    now.tag = merged(now.tag, patch)
+    if let health = tag_at(patch, "Health") {
+        if let at = h.player_at(who) {
+            h.players[at].health = f32.nearest(health.as_float() ?? 0.0)
+        }
+    }
+    h.bodies.players.insert(key, now)
+    return true
+}
+
+/// What an entity is right now.
+pub fn body(h: Host, who: Uuid) -> Body? {
+    if let at = h.bodies.at(who) {
+        return some(h.bodies.all[at].body.copy())
+    }
+    let at = h.player_at(who) else return none
+    if let e = h.bodies.players.find(who.text()) {
+        return some(e.body.copy())
+    }
+    let p = h.players[at].place.copy()
+    return some(Body { number: i32.wrap(at) + 1, box: (p.x - 0.3, p.y, p.z - 0.3, p.x + 0.3, p.y + 1.8, p.z + 0.3), eye_height: if h.players[at].sneaking { 1.27 } else { 1.62 }, sneaking: h.players[at].sneaking })
+}
+
+/// Changes what an entity is, where a plugin can: `glowing`, `sprinting`, `sneaking`, `gliding`,
+/// `swimming` or `invisible`.
+pub fn set_flag(h: mut Host, who: Uuid, what: str, to: bool) -> bool {
+    h.done.push("flag {h.named(who)} {what} {to}")
+    if let at = h.bodies.at(who) {
+        flag_in(mut h.bodies.all[at].body, what, to)
+        return true
+    }
+    let had = body(h, who) else return false
+    if h.bodies.players.find(who.text()) == none {
+        h.bodies.players.insert(who.text(), FakeEntity { id: who, kind: "minecraft:player", world: "", tag: Tag.Compound(LinkedMap()), body: had })
+    }
+    flag_in(mut h.bodies.players[who.text()].body, what, to)
+    return true
+}
+
+fn flag_in(b: mut Body, what: str, to: bool) {
+    match what {
+        "glowing" => b.glowing = to,
+        "sprinting" => b.sprinting = to,
+        "sneaking" => b.sneaking = to,
+        "gliding" => b.gliding = to,
+        "swimming" => b.swimming = to,
+        "invisible" => b.invisible = to,
+        _ => {},
+    }
+}
+
+/// An attribute by its whole key, or `none` where the entity hasn't it.
+pub fn attribute(h: Host, who: Uuid, key: String) -> AttributeState? {
+    if let at = h.bodies.at(who) {
+        return if let a = h.bodies.all[at].attributes.find(key) { some(a.copy()) } else { none }
+    }
+    if h.player_at(who) == none {
+        return none
+    }
+    if let e = h.bodies.players.find(who.text()) {
+        if let a = e.attributes.find(key) {
+            return some(a.copy())
+        }
+    }
+    let base = match key {
+        "minecraft:max_health" => 20.0,
+        "minecraft:movement_speed" => 0.10000000149011612,
+        "minecraft:attack_damage" => 1.0,
+        "minecraft:attack_speed" => 4.0,
+        "minecraft:armor" | "minecraft:armor_toughness" | "minecraft:luck" | "minecraft:max_absorption" => 0.0,
+        _ => return none,
+    }
+    return some(AttributeState { base: base, value: base, modifiers: [] })
+}
+
+pub fn change_attribute(h: mut Host, who: Uuid, key: String, change: AttributeChange) -> bool {
+    var now = attribute(h, who, key) else return false
+    match change {
+        Base(v) => {
+            now.base = v
+            h.done.push("attribute {h.named(who)} {key} base {v}")
+        },
+        Add(m, is_kept) => {
+            now.modifiers.retain(|had| had.id != m.id)
+            now.modifiers.push(m.copy())
+            h.done.push("attribute {h.named(who)} {key} add {m.id} {m.amount} {m.operation} {is_kept}")
+        },
+        Remove(id) => {
+            now.modifiers.retain(|had| had.id != id)
+            h.done.push("attribute {h.named(who)} {key} remove {id}")
+        },
+    }
+    now.value = total(now)
+    if let at = h.bodies.at(who) {
+        h.bodies.all[at].attributes.insert(key.copy(), now)
+        return true
+    }
+    let had = body(h, who) else return false
+    if h.bodies.players.find(who.text()) == none {
+        h.bodies.players.insert(who.text(), FakeEntity { id: who, kind: "minecraft:player", world: "", tag: Tag.Compound(LinkedMap()), body: had })
+    }
+    h.bodies.players[who.text()].attributes.insert(key.copy(), now)
+    return true
+}
+
+// Minecraft's sum: what's added, then what's multiplied of that, then each multiplied over all.
+fn total(a: AttributeState) -> f64 {
+    var sum = a.base
+    for m in a.modifiers {
+        if m.operation == "add_value" {
+            sum += m.amount
+        }
+    }
+    var all = sum
+    for m in a.modifiers {
+        if m.operation == "add_multiplied_base" {
+            all += sum * m.amount
+        }
+    }
+    for m in a.modifiers {
+        if m.operation == "add_multiplied_total" {
+            all *= 1.0 + m.amount
+        }
+    }
+    return all
+}
+
+// Which there are.
+
+/// Every loaded entity of a world, players too, and of those in a box if there's one.
+pub fn entities_in(h: Host, world: String, box: (f64, f64, f64, f64, f64, f64)?) -> List<Seen> {
+    var out: List<Seen> = []
+    for p in h.players {
+        if p.online and p.place.world == world and in_box((p.place.x, p.place.y, p.place.z), box) {
+            out.push(Seen { id: p.id, kind: "minecraft:player" })
+        }
+    }
+    for e in h.bodies.all {
+        let at = place_in(e)
+        if e.world == world and in_box((at.x, at.y, at.z), box) {
+            out.push(Seen { id: e.id, kind: e.kind.copy() })
+        }
+    }
+    return out
+}
+
+fn in_box(at: (f64, f64, f64), box: (f64, f64, f64, f64, f64, f64)?) -> bool {
+    let (ax, ay, az, bx, by, bz) = box else return true
+    return at.0 >= ax and at.0 <= bx and at.1 >= ay and at.1 <= by and at.2 >= az and at.2 <= bz
+}
+
+// What a plugin does to them.
+
+/// Makes an entity of the type `kind` with `tag` over what it would be, and gives its UUID. The entity
+/// is there once this returns.
+pub fn spawn(h: mut Host, kind: String, at: Place, tag: Tag) -> Uuid? {
+    if h.world_at(at.world) == none {
+        return none
+    }
+    h.done.push("spawn {kind} {at.text()} {tag}")
+    return some(put_entity(mut h, kind, at, tag))
+}
+
+/// Takes an entity that isn't a player away, without killing it.
+pub fn remove(h: mut Host, who: Uuid) -> bool {
+    h.done.push("remove {h.named(who)}")
+    let at = h.bodies.at(who) else return false
+    _ = h.bodies.all.remove(at)
+    return true
+}
+
+pub fn set_velocity(h: mut Host, who: Uuid, to: (f64, f64, f64)) -> bool {
+    h.done.push("velocity {h.named(who)} {to.0} {to.1} {to.2}")
+    if let at = h.bodies.at(who) {
+        h.bodies.all[at].tag = merged(h.bodies.all[at].tag, tag_of("Motion", Tag.List([Tag.Double(to.0), Tag.Double(to.1), Tag.Double(to.2)])))
+        return true
+    }
+    return h.player_at(who) != none
+}
+
+/// Hurts an entity as something of the damage type `kind` would. `by` is who's behind it, and `direct`
+/// what touched it, an arrow for one.
+pub fn hurt(h: mut Host, who: Uuid, amount: f32, kind: String, by: Uuid?, direct: Uuid?) -> Hurt {
+    h.done.push("hurt {h.named(who)} {amount} {kind} {if let b = by { h.named(b) } else { String("nobody") }} {direct != none}")
+    if let at = h.bodies.at(who) {
+        let left = (f32.nearest(number(h.bodies.all[at].tag, "Health")) - amount).max(0.0)
+        h.bodies.all[at].tag = merged(h.bodies.all[at].tag, tag_of("Health", Tag.Float(left)))
+        return if left == 0.0 { Hurt.Died } else { Hurt.Hurt }
+    }
+    let at = h.player_at(who) else return Hurt.Nothing
+    h.players[at].health = (h.players[at].health - amount).max(0.0)
+    return if h.players[at].health == 0.0 { Hurt.Died } else { Hurt.Hurt }
+}
+
+/// Seats an entity in or on another, or gets it off for `none`.
+pub fn mount(h: mut Host, who: Uuid, on: Uuid?) -> bool {
+    h.done.push("mount {h.named(who)} {if let b = on { h.named(b) } else { String("nothing") }}")
+    for i in 0..h.bodies.all.len() {
+        h.bodies.all[i].body.passengers.retain(|p| p != who)
+        if h.bodies.all[i].id == who {
+            h.bodies.all[i].body.vehicle = on
+        }
+        if on == some(h.bodies.all[i].id) {
+            h.bodies.all[i].body.passengers.push(who)
+        }
+    }
+    return true
+}
+
+/// Has a mob go for another, or for nothing.
+pub fn set_target(h: mut Host, who: Uuid, target: Uuid?) -> bool {
+    h.done.push("target {h.named(who)} {if let b = target { h.named(b) } else { String("nothing") }}")
+    let at = h.bodies.at(who) else return false
+    h.bodies.all[at].body.target = target
+    return true
+}
+
+/// Has a mob walk somewhere, and says whether there's a way. `none` stops it.
+pub fn walk(h: mut Host, who: Uuid, to: (f64, f64, f64)?, speed: f64) -> bool {
+    h.done.push("walk {h.named(who)} {if let t = to { "{t.0} {t.1} {t.2}" } else { String("nowhere") }} {speed}")
+    return h.bodies.at(who) != none
+}
+
+/// Turns a mob's head toward a place.
+pub fn look_at(h: mut Host, who: Uuid, at: (f64, f64, f64)) -> bool {
+    h.done.push("look {h.named(who)} {at.0} {at.1} {at.2}")
+    return h.bodies.at(who) != none
+}
+
+/// Shows whoever sees an entity one of Minecraft's numbered entity events, such as 35 for a totem.
+pub fn show_event(h: mut Host, who: Uuid, event: i32) -> bool {
+    h.done.push("entity event {h.named(who)} {event}")
+    return true
+}
+
+/// Shows whoever sees an entity one of its animations: 0 swings its hand, 3 the other, 4 and 5 are
+/// critical hits, and 2 gets up from a bed.
+pub fn animate(h: mut Host, who: Uuid, animation: i32) -> bool {
+    h.done.push("animation {h.named(who)} {animation}")
+    return true
+}
+
+/// What a ray meets first, within `far` blocks. `fluids` is 0 for none, 1 for sources and 2 for any.
+/// Entities count if `size` isn't below 0, each box larger by it, but for `but`.
+pub fn ray(h: Host, world: String, from: (f64, f64, f64), toward: (f64, f64, f64), far: f64, blocks: bool, fluids: i32, passable: bool, size: f64, but: Uuid?) -> RayHit? {
+    _ = passable
+    _ = fluids
+    let long = (toward.0 * toward.0 + toward.1 * toward.1 + toward.2 * toward.2).sqrt()
+    if long == 0.0 {
+        return none
+    }
+    var step = 0.0
+    while step <= far {
+        let at = (from.0 + toward.0 / long * step, from.1 + toward.1 / long * step, from.2 + toward.2 / long * step)
+        if blocks {
+            let b = (i32.saturate(at.0.floor()), i32.saturate(at.1.floor()), i32.saturate(at.2.floor()))
+            if (h.block(world, b.0, b.1, b.2) ?? "minecraft:air") != "minecraft:air" {
+                return some(RayHit { at: at, block: some(b), face: 1 })
+            }
+        }
+        if size >= 0.0 {
+            for e in entities_in(h, world, none) {
+                if but == some(e.id) {
+                    continue
+                }
+                let b = body(h, e.id) else continue
+                if in_box(at, some((b.box.0 - size, b.box.1 - size, b.box.2 - size, b.box.3 + size, b.box.4 + size, b.box.5 + size))) {
+                    return some(RayHit { at: at, entity: some(e.id) })
+                }
+            }
+        }
+        step += 0.05
+    }
+    return none
+}
+
+/// Blows up. `source` is what did it, and `power` and the two after it are as Bukkit has them. Says
+/// whether nothing stopped it.
+pub fn explode(h: mut Host, world: String, at: (f64, f64, f64), power: f32, fire: bool, breaks: bool, source: Uuid?) -> bool {
+    h.done.push("explosion {world} {at.0} {at.1} {at.2} {power} {fire} {breaks} {if let s = source { h.named(s) } else { String("nobody") }}")
+    return true
+}
