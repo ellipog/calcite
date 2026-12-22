@@ -148,7 +148,6 @@ pub struct StateSettings {
     pub opacity: i32? = none
     pub collision: List<List<f64>>? = none
     pub outline: List<List<f64>>? = none
-    pub support: List<List<f64>>? = none
     pub weak: List<u8>? = none
     pub strong: List<u8>? = none
     pub conductor: bool? = none
@@ -167,12 +166,26 @@ pub struct StateSettings {
     pub suffocates: bool? = none
     pub burns: bool? = none
     pub air: bool? = none
-    pub map_color: i32? = none
-    /// The share of a fall onto it that's left to hurt, from 0 to 1.
+    /// What few blocks have, apart and shared by the states it's the same for, so a block of
+    /// thousands of states stays within the bytes a plugin may register.
+    pub rare: Shared<RareSettings>? = none
+}
+
+/// What few of the custom blocks' states have of their own.
+pub struct RareSettings {
+    pub support: List<List<f64>>? = none
     pub for_player: List<List<f64>>? = none
     pub for_item: List<List<f64>>? = none
     pub for_minecart: List<List<f64>>? = none
+    /// The item it's picked as.
+    pub picked: String? = none
+    /// The thrown items that are gone as they hit it, by their entity types.
+    pub absorbs: List<String>? = none
+    /// The axis a fluid over it doesn't flow along, or where the block is whose axis it takes.
+    pub no_flow: NoFlow? = none
+    pub map_color: i32? = none
     pub scaffold: bool? = none
+    /// The share of a fall onto it that's left to hurt, from 0 to 1.
     pub fall_damage: f32? = none
     /// Whether what lands on it throws up its dust.
     pub landing_particles: bool? = none
@@ -184,12 +197,6 @@ pub struct StateSettings {
     /// The sides redstone wire connects to it from, a bit each and 64 for wire above or below it.
     pub wire: i32? = none
     pub pathfindable: bool? = none
-    /// The item it's picked as.
-    pub picked: String? = none
-    /// The thrown items that are gone as they hit it, by their entity types.
-    pub absorbs: List<String>? = none
-    /// The axis a fluid over it doesn't flow along, or where the block is whose axis it takes.
-    pub no_flow: NoFlow? = none
     /// Whether it has its block's block entity.
     pub has_block_entity: bool? = none
 }
@@ -1605,7 +1612,7 @@ impl PluginRegistries {
             for i in 0..b.states.len() {
                 let s = b.states[i].copy()
                 let template = templates[i]
-                rows.push(StateRow { template: template, collision: s.collision.copy(), outline: s.outline.copy(), map_color: if let c = s.map_color { some(u32.wrap(c)) } else { none } })
+                rows.push(StateRow { template: template, collision: s.collision.copy(), outline: s.outline.copy(), map_color: if let c = rare_of(s).map_color { some(u32.wrap(c)) } else { none } })
                 flags.push(extra_state_flags(table.flags(template), state_facts(template, s, b, self.fluid_bits(s))))
                 // Vanilla's `blocks_motion` has the blocks that are solid, a few without a collision too.
                 let blocks = if let solid = s.solid {
@@ -2088,7 +2095,7 @@ fn list_bytes(list: List<i32>?) -> usize {
 // Count the actual typed copies, including any nested NBT they own.
 fn typed_bytes(def: Def) -> usize {
     match def {
-        Def.Block(b) => return text_bytes(b.template) + optional_bytes(b.display) + optional_bytes(b.sound) + optional_bytes(b.block_entity) + optional_bytes(b.item) + optional_bytes(b.counts_as) + list_bytes(b.turned) + list_bytes(b.left_right) + list_bytes(b.front_back) + nested_bytes(b.base),
+        Def.Block(b) => return text_bytes(b.template) + optional_bytes(b.display) + optional_bytes(b.sound) + optional_bytes(b.block_entity) + optional_bytes(b.item) + optional_bytes(b.counts_as) + list_bytes(b.turned) + list_bytes(b.left_right) + list_bytes(b.front_back) + nested_bytes(b.base) + rare_bytes(b.base),
         Def.Item(i) => {
             var bytes = optional_bytes(i.block) + optional_bytes(i.base) + optional_bytes(i.crafting_remainder)
             if let components = i.components { bytes += tag_bytes(components) }
@@ -2498,9 +2505,9 @@ fn read_states(b: mut BlockDef, tag: Tag, left: mut usize, known: bool) -> bool 
         let Tag.Compound(dm) = m["default"] else fail "default isn't a compound"
         default_offset = try offset_of(props, dm)
     }
-    // StateSettings is under 384 bytes. reserve on an empty list takes at least four slots.
+    // StateSettings is at most 256 bytes. reserve on an empty list takes at least four slots.
     let slots = if count < 4 { 4usize } else { usize(count) }
-    let stride = 384usize + nested_bytes(b.base)
+    let stride = 256usize + nested_bytes(b.base)
     if slots > remaining / stride { return false }
     remaining -= slots * stride
     var states = List<StateSettings>()
@@ -2523,7 +2530,13 @@ fn read_states(b: mut BlockDef, tag: Tag, left: mut usize, known: bool) -> bool 
                 if try matches(props, s, when) {
                     if extra > remaining { return false }
                     remaining -= extra
-                    states[usize(s)] = merged(states[usize(s)], settings)
+                    let both = merged(states[usize(s)], settings)
+                    if settings.rare != none {
+                        let more = rare_bytes(both)
+                        if more > remaining { return false }
+                        remaining -= more
+                    }
+                    states[usize(s)] = both
                 }
             }
         }
@@ -2541,19 +2554,27 @@ fn box_bytes(boxes: List<List<f64>>) -> usize {
     return bytes
 }
 
+// What each copy of `settings` has of its own, apart from `rare`, which copies share.
 fn nested_bytes(settings: StateSettings) -> usize {
-    var bytes = optional_bytes(settings.shown) + optional_bytes(settings.fluid) + optional_bytes(settings.picked)
-    if let kinds = settings.absorbs {
-        for kind in kinds { bytes += 24 + kind.len() }
-    }
+    var bytes = optional_bytes(settings.shown) + optional_bytes(settings.fluid)
     if let boxes = settings.collision { bytes += box_bytes(boxes) }
-    for shape in [settings.for_player.copy(), settings.for_item.copy(), settings.for_minecart.copy()] {
-        if let boxes = shape { bytes += box_bytes(boxes) }
-    }
     if let boxes = settings.outline { bytes += box_bytes(boxes) }
-    if let boxes = settings.support { bytes += box_bytes(boxes) }
     if let weak = settings.weak { bytes += weak.capacity() }
     if let strong = settings.strong { bytes += strong.capacity() }
+    return bytes
+}
+
+// The bytes of the `rare` of `settings`: at most 320 for itself, and what's in it.
+fn rare_bytes(settings: StateSettings) -> usize {
+    let held = settings.rare else return 0
+    let rare = held.value.copy()
+    var bytes = 320usize + optional_bytes(rare.picked)
+    if let kinds = rare.absorbs {
+        for kind in kinds { bytes += 24 + kind.len() }
+    }
+    for shape in [rare.support.copy(), rare.for_player.copy(), rare.for_item.copy(), rare.for_minecart.copy()] {
+        if let boxes = shape { bytes += box_bytes(boxes) }
+    }
     return bytes
 }
 
@@ -2660,7 +2681,7 @@ fn client_states(f: ClientFacts, key: String, b: BlockDef, modded: bool) -> Stri
 // replaceable, its hardness, its movement factors, or its use, a vanilla block's own or the plugin's.
 fn client_differs(f: ClientFacts, b: BlockDef, s: StateSettings, template: u32, matched: u32, shown: u32) -> String? {
     let block = f.block_of(shown)
-    if (s.friction ?? f.movement.friction(template)) != f.movement.friction(block) {
+    if (rare_of(s).friction ?? f.movement.friction(template)) != f.movement.friction(block) {
         return some(String("friction"))
     }
     if f.movement.speed_factor(template) != f.movement.speed_factor(block) {
@@ -2743,9 +2764,7 @@ fn merged(base: StateSettings, over: StateSettings) -> StateSettings {
     if over.outline != none {
         out.outline = over.outline.copy()
     }
-    if over.support != none {
-        out.support = over.support.copy()
-    }
+
     if over.weak != none {
         out.weak = over.weak.copy()
     }
@@ -2792,52 +2811,39 @@ fn merged(base: StateSettings, over: StateSettings) -> StateSettings {
     if over.air != none {
         out.air = over.air
     }
-    if over.map_color != none {
-        out.map_color = over.map_color
-    }
-    if over.for_player != none { out.for_player = over.for_player.copy() }
-    if over.for_item != none { out.for_item = over.for_item.copy() }
-    if over.for_minecart != none { out.for_minecart = over.for_minecart.copy() }
-    if over.scaffold != none { out.scaffold = over.scaffold }
-    if over.fall_damage != none {
-        out.fall_damage = over.fall_damage
-    }
-    if over.landing_particles != none {
-        out.landing_particles = over.landing_particles
-    }
-    if over.friction != none {
-        out.friction = over.friction
-    }
-    if over.resistance != none {
-        out.resistance = over.resistance
-    }
-    if over.passes_power != none {
-        out.passes_power = over.passes_power
-    }
-    if over.wire != none {
-        out.wire = over.wire
-    }
-    if over.pathfindable != none {
-        out.pathfindable = over.pathfindable
-    }
-    if over.picked != none {
-        out.picked = over.picked.copy()
-    }
-    if over.absorbs != none {
-        out.absorbs = over.absorbs.copy()
-    }
-    if over.no_flow != none {
-        out.no_flow = over.no_flow
-    }
-    if over.has_block_entity != none {
-        out.has_block_entity = over.has_block_entity
+    if let held = over.rare {
+        let more = held.value.copy()
+        var rare = rare_of(base)
+        if more.support != none { rare.support = more.support.copy() }
+        if more.for_player != none { rare.for_player = more.for_player.copy() }
+        if more.for_item != none { rare.for_item = more.for_item.copy() }
+        if more.for_minecart != none { rare.for_minecart = more.for_minecart.copy() }
+        if more.picked != none { rare.picked = more.picked.copy() }
+        if more.absorbs != none { rare.absorbs = more.absorbs.copy() }
+        if more.no_flow != none { rare.no_flow = more.no_flow }
+        if more.map_color != none { rare.map_color = more.map_color }
+        if more.scaffold != none { rare.scaffold = more.scaffold }
+        if more.fall_damage != none { rare.fall_damage = more.fall_damage }
+        if more.landing_particles != none { rare.landing_particles = more.landing_particles }
+        if more.friction != none { rare.friction = more.friction }
+        if more.resistance != none { rare.resistance = more.resistance }
+        if more.passes_power != none { rare.passes_power = more.passes_power }
+        if more.wire != none { rare.wire = more.wire }
+        if more.pathfindable != none { rare.pathfindable = more.pathfindable }
+        if more.has_block_entity != none { rare.has_block_entity = more.has_block_entity }
+        out.rare = some(Shared(rare))
     }
     return out
+}
+
+fn rare_of(s: StateSettings) -> RareSettings {
+    return if let held = s.rare { held.value.copy() } else { RareSettings() }
 }
 
 // The settings `m` gives a state.
 fn read_settings(m: JavaHashMap<String, Tag>) -> StateSettings ! String {
     var s = StateSettings()
+    var rare = RareSettings()
     if m.contains("shown") {
         s.shown = some(try str_key(m, "shown"))
     }
@@ -2854,7 +2860,7 @@ fn read_settings(m: JavaHashMap<String, Tag>) -> StateSettings ! String {
         s.outline = some(try boxes_of(m["outline"], "outline"))
     }
     if m.contains("support") {
-        s.support = some(try boxes_of(m["support"], "support"))
+        rare.support = some(try boxes_of(m["support"], "support"))
     }
     if m.contains("weak") {
         s.weak = some(try signal_of(m["weak"], "weak"))
@@ -2896,66 +2902,67 @@ fn read_settings(m: JavaHashMap<String, Tag>) -> StateSettings ! String {
         if color < 0 or color > 63 {
             fail "map_color {color} isn't from 0 to 63"
         }
-        s.map_color = some(color)
+        rare.map_color = some(color)
     }
     if m.contains("collision_for") {
         let Tag.Compound(kinds) = m["collision_for"] else fail "collision_for isn't a compound"
         for (kind, boxes) in kinds {
             let read = try boxes_of(boxes, "collision_for")
             match kind {
-                "player" => s.for_player = some(read),
-                "item" => s.for_item = some(read),
-                "minecart" => s.for_minecart = some(read),
+                "player" => rare.for_player = some(read),
+                "item" => rare.for_item = some(read),
+                "minecart" => rare.for_minecart = some(read),
                 _ => fail "collision_for has {kind}, not player, item or minecart",
             }
         }
     }
-    s.scaffold = try opt_bool(m, "scaffold")
+    rare.scaffold = try opt_bool(m, "scaffold")
     if m.contains("fall_damage") {
         let share = try float_or(m, "fall_damage", 1.0f32)
         if not (share >= 0.0f32 and share <= 1.0f32) {
             fail "fall_damage {share} isn't from 0 to 1"
         }
-        s.fall_damage = some(share)
+        rare.fall_damage = some(share)
     }
-    s.landing_particles = try opt_bool(m, "landing_particles")
+    rare.landing_particles = try opt_bool(m, "landing_particles")
     if m.contains("friction") {
         let friction = try float_or(m, "friction", 0.6f32)
         if not (friction >= 0.0f32 and friction <= 1.0f32) {
             fail "friction {friction} isn't from 0 to 1"
         }
-        s.friction = some(friction)
+        rare.friction = some(friction)
     }
     if m.contains("resistance") {
-        s.resistance = some(try float_or(m, "resistance", 0.0f32))
+        rare.resistance = some(try float_or(m, "resistance", 0.0f32))
     }
-    s.passes_power = try opt_bool(m, "passes_power")
+    rare.passes_power = try opt_bool(m, "passes_power")
     if m.contains("wire") {
         let sides = try int_or(m, "wire", 0)
         if sides < 0 or sides > 127 {
             fail "wire {sides} isn't from 0 to 127"
         }
-        s.wire = some(sides)
+        rare.wire = some(sides)
     }
-    s.pathfindable = try opt_bool(m, "pathfindable")
-    s.picked = try opt_id(m, "picked")
-    if m.contains("absorbs") { s.absorbs = some(try ids_of(m, "absorbs")) }
+    rare.pathfindable = try opt_bool(m, "pathfindable")
+    rare.picked = try opt_id(m, "picked")
+    if m.contains("absorbs") { rare.absorbs = some(try ids_of(m, "absorbs")) }
     if m.contains("no_flow") {
         match m["no_flow"] {
             Tag.Str(axis) => {
                 if axis != "x" and axis != "z" { fail "no_flow {axis} is neither `x` nor `z`" }
-                s.no_flow = some(NoFlow.Axis(axis == "x"))
+                rare.no_flow = some(NoFlow.Axis(axis == "x"))
             },
             Tag.List(at) => {
                 var steps = List<i32>()
                 for step in at { steps.push(step.number_int() ?? 2) }
                 if steps.len() != 3 or steps.position(|n| n < -1 or n > 1) != none { fail "no_flow isn't three steps from -1 to 1" }
-                s.no_flow = some(NoFlow.As(steps[0], steps[1], steps[2]))
+                rare.no_flow = some(NoFlow.As(steps[0], steps[1], steps[2]))
             },
             _ => fail "no_flow is neither an axis nor three steps",
         }
     }
-    s.has_block_entity = try opt_bool(m, "has_block_entity")
+    rare.has_block_entity = try opt_bool(m, "has_block_entity")
+    if rare != RareSettings() { s.rare = some(Shared(rare)) }
     return s
 }
 
@@ -3234,9 +3241,10 @@ fn template_state(codec: StateCodec, name: String, vanilla: u32) -> u32 {
 // where its block has one. A block whose plugin handles its `random_tick`, or that weathers, ticks
 // randomly in each state that doesn't say otherwise (CAL-2160).
 fn state_facts(template: u32, s: StateSettings, b: BlockDef, fluid: u32?) -> ExtraStateFacts {
+    let rare = rare_of(s)
     return ExtraStateFacts {
         template: template,
-        block_entity: some(b.block_entity != none and (s.has_block_entity ?? true)),
+        block_entity: some(b.block_entity != none and (rare.has_block_entity ?? true)),
         light: s.light,
         opacity: s.opacity,
         random_ticks: if s.random_ticks == none and (b.callbacks & BLOCK_RANDOM_TICK != 0 or b.weathers != none) { some(true) } else { s.random_ticks },
@@ -3244,7 +3252,7 @@ fn state_facts(template: u32, s: StateSettings, b: BlockDef, fluid: u32?) -> Ext
         conductor: s.conductor,
         collision: s.collision.copy(),
         outline: s.outline.copy(),
-        support: s.support.copy(),
+        support: rare.support.copy(),
         weak: s.weak.copy(),
         strong: s.strong.copy(),
         fluid: fluid,
@@ -3256,20 +3264,20 @@ fn state_facts(template: u32, s: StateSettings, b: BlockDef, fluid: u32?) -> Ext
         suffocates: s.suffocates,
         burns: s.burns,
         air: s.air,
-        for_player: s.for_player.copy(),
-        for_item: s.for_item.copy(),
-        for_minecart: s.for_minecart.copy(),
-        scaffold: s.scaffold ?? false,
-        fall_damage: s.fall_damage,
-        landing_particles: s.landing_particles,
-        friction: s.friction,
-        resistance: s.resistance,
-        passes_power: s.passes_power,
-        wire: if let sides = s.wire { some(u32.wrap(sides)) } else { none },
-        pathfindable: s.pathfindable,
-        picked: s.picked.copy(),
-        absorbs: s.absorbs.copy() ?? List<String>(),
-        no_flow: s.no_flow,
+        for_player: rare.for_player.copy(),
+        for_item: rare.for_item.copy(),
+        for_minecart: rare.for_minecart.copy(),
+        scaffold: rare.scaffold ?? false,
+        fall_damage: rare.fall_damage,
+        landing_particles: rare.landing_particles,
+        friction: rare.friction,
+        resistance: rare.resistance,
+        passes_power: rare.passes_power,
+        wire: if let sides = rare.wire { some(u32.wrap(sides)) } else { none },
+        pathfindable: rare.pathfindable,
+        picked: rare.picked.copy(),
+        absorbs: rare.absorbs.copy() ?? List<String>(),
+        no_flow: rare.no_flow,
     }
 }
 
