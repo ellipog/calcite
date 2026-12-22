@@ -28,7 +28,7 @@ import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape, OpSeen
 import plugin.packs.{listed, pack_address}
 import plugin.abi_v1.{Uuid as PluginUuid}
 import std.fs.{is_file, read_part}
-import plugin.commands.{ArgumentParsers, CommandRegistry, VanillaParsers}
+import plugin.commands.{ArgumentParsers, CommandRegistry, Registered, VanillaParsers}
 import plugin.config.{PluginConfig}
 import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, DataFolders}
 import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
@@ -279,6 +279,8 @@ impl Departures {
 // How many ticks a session record or task may wait for its chunk or entity to load, where it isn't
 // here: a hot restart carried it, or it was made as its chunk was unloading.
 const ATTACH_WAIT: i64 = 600
+/// The most commands a plugin may have once it adds them after its load.
+const MAX_COMMANDS: usize = 4096
 
 fn target_of_owner(owner: Owner) -> Target? {
     return match owner {
@@ -401,6 +403,11 @@ pub struct Call {
     sent: List<u64> = []
     config: PluginConfig? = none
     commands: List<String> = []
+    // What it runs as players, each by their handle.
+    typed: List<(u64, String)> = []
+    // The commands it registered and took back once its plugin had loaded, undone if it fails.
+    added: List<u64> = []
+    removed: List<(usize, Registered)> = []
     broadcasts: List<Broadcast> = []
     // For a service's call (CAL-1760), the slot of the outermost call it ran in.
     root: u32? = none
@@ -637,6 +644,8 @@ pub struct ServiceHost {
     pub logs: List<(String, u32, String)>
     /// Commands plugins asked to run as the console, run at the barrier.
     pub console: List<String>
+    /// Commands plugins asked to run as players, each by their handle, run after those.
+    pub typed: List<(u64, String)> = []
     pub broadcasts: List<Broadcast> = []
     pub player_files: PlayerFileTape = PlayerFileTape {}
     /// The folder of the players' saved data, once the server knows it, and the players known to
@@ -887,6 +896,18 @@ impl ServiceHost {
         }
         self.next_command += 1
         out = h
+        return STATUS_OK
+    }
+
+    /// `command_add`: `register_command` for a plugin that has loaded, which goes if the call fails.
+    pub fn add_command<T: ArgumentParsers>(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle, definitions: T) -> i32 {
+        if self.commands.count(self.plugin_of(ctx)) >= MAX_COMMANDS { return STATUS_BUDGET_EXCEEDED }
+        let status = self.register_command(ctx, spec, mut out, definitions)
+        if status != STATUS_OK { return status }
+        if let c = mut self.calls[usize(ctx.slot())] {
+            c.added.push(out.raw)
+            c.dirty = true
+        }
         return STATUS_OK
     }
 
@@ -1720,6 +1741,9 @@ impl ServiceHost {
             if not call.commands.is_empty() {
                 self.console.extend(call.commands.copy())
             }
+            if not call.typed.is_empty() {
+                self.typed.extend(call.typed.copy())
+            }
             if not call.broadcasts.is_empty() {
                 self.broadcasts.extend(call.broadcasts.copy())
             }
@@ -1736,6 +1760,8 @@ impl ServiceHost {
         }
         if not success {
             if let staged = call.staged { self.io.discard(staged) }
+            for handle in call.added { _ = self.commands.take(call.plugin, handle) }
+            while let (at, command) = call.removed.pop() { self.commands.put_back(at, command) }
         }
         if token.in_load() {
             if let p = mut self.plugins.find(call.plugin) {
@@ -2421,6 +2447,32 @@ impl HostV1 for ServiceHost {
         }
         let ok((checked, _)) = checked_wire(text, self.standalone_text, failure) else return STATUS_BAD_ARGUMENT
         return self.stage_reply(ctx, checked, failure)
+    }
+
+    fn command_add(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle) -> i32 {
+        return self.add_command(ctx, spec, mut out, VanillaParsers {})
+    }
+
+    fn command_remove(mut self, ctx: CtxToken, command: AbiHandle) -> i32 {
+        if not command.is(HANDLE_COMMAND) { return STATUS_BAD_HANDLE }
+        let taken = self.commands.take(self.plugin_of(ctx), command.raw) else return STATUS_STALE_HANDLE
+        if let c = mut self.calls[usize(ctx.slot())] {
+            // One it registered itself in this call is only gone.
+            if let at = c.added.position(|h| h == command.raw) { _ = c.added.remove(at) } else { c.removed.push(taken) }
+            c.dirty = true
+        }
+        return STATUS_OK
+    }
+
+    fn player_run_command(mut self, ctx: CtxToken, player: AbiHandle, line: String) -> i32 {
+        if not player.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+        if not valid_console_line(line) { return STATUS_BAD_ARGUMENT }
+        if self.world.player_uuid(player.raw) == none { return STATUS_STALE_HANDLE }
+        if let c = mut self.calls[usize(ctx.slot())] {
+            c.typed.push((player.raw, line.copy()))
+            c.dirty = true
+        }
+        return STATUS_OK
     }
 
     fn command_run_console(mut self, ctx: CtxToken, line: String) -> i32 {

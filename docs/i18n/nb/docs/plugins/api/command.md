@@ -63,3 +63,58 @@ int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, si
 | `line` | `str` | Kommandoen uten `/`. |
 
 Returnerer 0 når kallet lykkes.
+
+## command_add
+
+Registrerer en kommando, slik `command_register` gjør, etter at pluginen er lastet inn. Spillerne har den i kommandoene de får neste gang, senest neste tick. Hvis kallet feiler, registreres den ikke. En plugin kan ha 4096 kommandoer.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.21 | global, server | `commands` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `spec` | `bytes` | Kommandoens spesifikasjon, slik `command_register` tar imot den. |
+
+Resultat: [`handle:command`](README.md#handles). Kommandoen.
+
+## command_remove
+
+Tar tilbake en kommando pluginen har registrert. Gir `stale_handle` for en den ikke har.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.21 | global, server | `commands` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `command` | [`handle:command`](README.md#handles) | Kommandoen. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_run_command
+
+Kjører en kommando som en spiller, med det spilleren har lov til, ved barrieren. Det er som om spilleren hadde skrevet den, men `command_preprocess` utløses ikke. En kommando som signerer meldingen sin, for eksempel `/msg`, kjøres ikke på en server som krever signaturer.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 303 | 1.21 | region, global, server | `player_admin` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `line` | `str` | Kommandoen uten `/`. |
+
+Returnerer 0 når kallet lykkes.
