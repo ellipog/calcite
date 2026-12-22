@@ -55,6 +55,15 @@ pub struct Lambda {
     pub markers: List<String>
 }
 
+/// What one `case` of a `switch` with patterns takes.
+pub enum Label {
+    Type(String)
+    Text(String)
+    Whole(i32)
+    /// An enum's constant, by its class and its name.
+    Constant(String, String)
+}
+
 pub enum Op {
     Copy(Val)
     SetLocal(i32, Val)
@@ -88,6 +97,9 @@ pub enum Op {
     MakeLambda(Lambda, List<Val>)
     /// A record's `equals`, with its class, its fields, the record and the other object.
     RecordEquals(String, List<Member>, Val, Val)
+    /// Which of a `switch`'s labels takes the first value, from the one the second says on: -1 for null,
+    /// and how many labels there are if none does.
+    Pick(List<Label>, Val, Val)
     NullCheck(Val)
     /// Something the converter can't do yet.
     Unsupported(String)
@@ -788,9 +800,63 @@ impl Builder {
             self.give(Kind.R, Op.MakeLambda(made, args))
         } else if made_by == "java/lang/runtime/ObjectMethods.bootstrap" and given.len() >= 2 {
             try self.record_method(name, desc, given, args)
+        } else if maker.owner == "java/lang/runtime/SwitchBootstraps" and args.len() == 2 and kind_of(sig.params[0]) == Kind.R and sig.params[1] == "I" and sig.result == "I" {
+            // An `enumSwitch` names its constants, all of the one enum it's for.
+            let of = if maker.name == "enumSwitch" { sig.params[0][1..sig.params[0].len() - 1].copy() } else { String() }
+            var labels: List<Label> = []
+            for k in given {
+                if let l = try self.label(k, of) {
+                    labels.push(l)
+                }
+            }
+            if labels.len() == given.len() {
+                self.give(Kind.I, Op.Pick(labels, args[0], args[1]))
+            } else {
+                self.give(Kind.I, Op.Unsupported("a `switch` with a kind of label Java 21 doesn't have"))
+            }
         } else {
             self.finish_call(sig.result, Op.Unsupported("a call set up by {made_by}"))
         }
+    }
+
+    // The label of a `switch` that constant `k` stands for, or `none` for a kind this doesn't know.
+    fn label(self, k: usize, enum_class: String) -> Label? ! String {
+        return match try self.class.constant(k) {
+            Class(_) => some(Label.Type(try self.class.class_name(k))),
+            Int(v) => some(Label.Whole(v)),
+            Text(s) => {
+                let written = try self.class.utf8(s)
+                some(if enum_class.is_empty() { Label.Text(written) } else { Label.Constant(enum_class.copy(), written) })
+            },
+            Dynamic(maker, _) => {
+                // `EnumDesc.of(ClassDesc.of("a.B"), "NAME")`, both worked out as Java gets to them.
+                let parts = try self.passed(maker, "java/lang/Enum$EnumDesc.of")
+                if parts.len() != 2 {
+                    return none
+                }
+                let Dynamic(inner, _) = try self.class.constant(parts[0]) else return none
+                let of = try self.passed(inner, "java/lang/constant/ClassDesc.of")
+                if of.len() != 1 {
+                    return none
+                }
+                some(Label.Constant((try self.constant_text(of[0])).replace(".", "/"), try self.constant_text(parts[1])))
+            },
+            _ => none,
+        }
+    }
+
+    // What a constant that's worked out passes to `called`, or nothing if it isn't made by that.
+    fn passed(self, maker: usize, called: str) -> List<usize> ! String {
+        if maker >= self.class.bootstraps.value.len() {
+            fail "there's no bootstrap method {maker}"
+        }
+        let given = self.class.bootstraps.value[maker].args.copy()
+        let (_, by) = try self.handle(self.class.bootstraps.value[maker].handle)
+        if given.is_empty() or by.owner != "java/lang/invoke/ConstantBootstraps" or by.name != "invoke" {
+            return []
+        }
+        let (_, m) = try self.handle(given[0])
+        return if "{m.owner}.{m.name}" == called { given[1..].copy() } else { [] }
     }
 
     // What `altMetafactory` is given after the rest: flags, and with them the other interfaces and
@@ -1109,6 +1175,7 @@ pub fn reads(op: Op) -> List<Val> {
         Concat(_, _, vs, _) => vs.copy(),
         MakeLambda(_, vs) => vs.copy(),
         RecordEquals(_, _, a, b) => [a, b],
+        Pick(_, a, b) => [a, b],
         GetStatic(_) | New(_) | ClassOf(_) | Unsupported(_) => [],
     }
 }
@@ -1116,7 +1183,7 @@ pub fn reads(op: Op) -> List<Val> {
 /// Whether leaving it out changes nothing when nobody reads its value.
 fn is_quiet(op: Op) -> bool {
     return match op {
-        Copy(_) | Negate(_) | Convert(_, _) | Compare(_, _, _) | IsA(_, _) => true,
+        Copy(_) | Negate(_) | Convert(_, _) | Compare(_, _, _) | IsA(_, _) | Pick(_, _, _) => true,
         Binary(which, _, _) => which < 108 or which > 115 or which % 4 > 1,
         _ => false,
     }

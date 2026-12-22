@@ -1,9 +1,9 @@
 module tools.jar2calcite.emit
 
 import tools.jar2calcite.classfile.{Member, Signature, signature}
-import tools.jar2calcite.ir.{Block, Body, CallKind, Kind, Stmt, Val, kind_of}
+import tools.jar2calcite.ir.{Block, Body, CallKind, Kind, Label, Stmt, Val, kind_of}
 import tools.jar2calcite.library.{LibFn, VmUse}
-import tools.jar2calcite.program.{Program, Target, check_lambda, given_by, is_library, is_nothing, is_unseen, lambda_trouble, number_method, plain, primitive_of, taken_by}
+import tools.jar2calcite.program.{Program, Target, WHOLE_BOXES, check_lambda, given_by, is_library, is_nothing, is_unseen, lambda_trouble, number_method, plain, primitive_of, taken_by}
 
 // Writes a program as Calx. Each Java method becomes a function that takes the machine, `_vm`, and
 // fails with `Thrown` where Java throws. A method that jumps is a loop over its blocks, with the
@@ -51,6 +51,8 @@ struct Writer {
     extra: i32 = 0
     /// The records whose `equals` needs a function, each with its fields.
     records: List<(String, List<Member>)> = []
+    /// The labels of each `switch` with patterns, which needs a function too.
+    picks: List<List<Label>> = []
     /// Temporaries that can't be null.
     sure: Set<i32> = Set()
     /// What it takes of the stack, if it can call itself again by some way, or 0.
@@ -85,6 +87,9 @@ pub fn write(p: own Program, main_class: String, resources: List<(String, List<u
     w.handler_functions()
     for n in 0..w.records.len() {
         try w.record_function(n)
+    }
+    for n in 0..w.picks.len() {
+        try w.pick_function(n)
     }
     w.enum_setup()
     if not main_class.is_empty() {
@@ -759,6 +764,13 @@ impl Writer {
                 self.give(s, plain_call(name))
             },
             RecordEquals(name, fields, a, b) => self.record_equals(s, name, fields, a, b),
+            Pick(labels, a, from) => {
+                let value = self.val(a)
+                let start = self.val(from)
+                let n = self.picks.len()
+                self.picks.push(labels.copy())
+                self.give(s, may_fail("pick_{n}(mut _vm, {value}, {start})"))
+            },
             Unsupported(what) => {
                 let c = self.absent(what, if s.kind == Kind.R { "Ljava/lang/Object;" } else { "I" })
                 self.give(s, c)
@@ -814,7 +826,7 @@ impl Writer {
                 self.line("let {two} = {right}")
                 let f = try self.library_function(compare)
                 let c = self.library_call(f, if place.kind == Kind.R { "Z" } else { "I" }, [one, two])
-                let text = if c.fails { "(try {c.text})" } else { c.text.copy() }
+                let text = tried(c)
                 self.line("if {if place.kind == Kind.R { "not " } else { "" }}{text}{if place.kind == Kind.R { "" } else { " != 0" }} \{")
             }
             self.line("    return 0")
@@ -822,6 +834,75 @@ impl Writer {
         }
         self.line("return 1")
         self.out.push_str("\}\n")
+    }
+
+    // Which label of a `switch` with patterns takes `_a`, from label `_b` on. A constant takes an
+    // `Integer`, a `Short`, a `Byte` or a `Character` that's the same number, and an enum's constant goes
+    // by its name, so one the enum no longer has takes nothing.
+    fn pick_function(mut self, n: usize) ! String {
+        let labels = self.picks[n].copy()
+        self.extra = 0
+        self.out.push_str(comment("a switch with {labels.len()} labels"))
+        self.header("pick_{n}", [Kind.R, Kind.I], ["_a", "_b"], "I")
+        let nothing = self.from_vm("NULL")
+        self.line("if _a == {nothing} \{")
+        self.line("    return -1")
+        self.line("\}")
+        // What `_a` is as a number and as an enum's constant, once for all the labels.
+        if labels.any(|l| match l { Whole(_) => true, _ => false }) {
+            self.line("var _number: i32? = none")
+            for name in WHOLE_BOXES {
+                let id = self.p.class_id(String(name))
+                let is_char = name == "java/lang/Character"
+                let f = try self.library_function(if is_char { "java/lang/Character.charValue()C" } else { "{name}.intValue()I" })
+                let c = self.library_call(f, "I", ["_a"])
+                self.line("if _vm.is_a(_a, {id}) \{")
+                self.line("    _number = some({if is_char { "i32({tried(c)})" } else { tried(c) }})")
+                self.line("\}")
+            }
+        }
+        if labels.any(|l| match l { Constant(_, _) => true, _ => false }) {
+            let id = self.p.class_id("java/lang/Enum")
+            let f = try self.library_function("java/lang/Enum.name()Ljava/lang/String;")
+            let c = self.library_call(f, "L", ["_a"])
+            self.line("let _constant = if _vm.is_a(_a, {id}) \{ {tried(c)} \} else \{ {nothing} \}")
+        }
+        for (i, l) in labels.enumerate() {
+            match l {
+                Type(name) => {
+                    let id = self.p.class_id(name)
+                    self.line("if _b <= {i} and _vm.is_a(_a, {id}) \{")
+                    self.line("    return {i}")
+                },
+                Whole(v) => {
+                    self.line("if _b <= {i} and _number == some({v}) \{")
+                    self.line("    return {i}")
+                },
+                Text(written) => {
+                    self.line("if _b <= {i} \{")
+                    try self.pick_text(i, written, "_a")
+                },
+                Constant(name, constant) => {
+                    let id = self.p.class_id(name)
+                    self.line("if _b <= {i} and _vm.is_a(_a, {id}) \{")
+                    try self.pick_text(i, constant, "_constant")
+                },
+            }
+            self.line("\}")
+        }
+        self.line("return {labels.len()}")
+        self.out.push_str("\}\n")
+    }
+
+    fn pick_text(mut self, i: usize, written: String, given: str) ! String {
+        let label = self.name()
+        let id = self.text_id(written)
+        let f = try self.library_function("java/lang/String.equals(Ljava/lang/Object;)Z")
+        let c = self.library_call(f, "Z", [label.copy(), String(given)])
+        self.line("    let {label} = _vm.texts[{id}]")
+        self.line("    if {tried(c)} \{")
+        self.line("        return {i}")
+        self.line("    \}")
     }
 
     // The lambda this statement makes: they're numbered as they're found, by function and place.
@@ -1561,6 +1642,11 @@ fn plain_call(text: String) -> Call {
 
 fn may_fail(text: String) -> Call {
     return Call { text: text.copy(), fails: true, wrap: "" }
+}
+
+// A call that may fail, inside an expression.
+fn tried(c: Call) -> String {
+    return if c.fails { "(try {c.text})" } else { c.text.copy() }
 }
 
 fn value_kind(v: Val) -> Kind {
