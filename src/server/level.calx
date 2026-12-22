@@ -148,7 +148,7 @@ import world.dispenser.{dispense_answered, dispense_from, drop_out, worn_by}
 import world.transformers.{Transformers, transform_at}
 import world.trees.{tree_for}
 import world.uuids.{uuid_of}
-import world.drops.{DropLevel, SimpleDropOutcome, award_experience, drop_block_resources, drop_block_resources_drawn, get_drops, get_drops_at, interaction_drops, loot_too_deep, pop_resource, spill_stack}
+import world.drops.{DropLevel, SimpleDropOutcome, award_experience, drop_block_resources, drop_block_resources_drawn, get_drops, get_drops_at, interaction_drops, loot_table_in, loot_too_deep, pop_resource, spill_stack}
 import world.vault.{reloaded_vault}
 import world.crafting.{Input as CraftInput, RecipeCache, find as find_crafting, made_by, remaining_by, wanted as wanted_craft}
 import world.menu.{CHEST_MENU, Menu, count_of, empty_stack, map_post_processed, with_count}
@@ -185,6 +185,7 @@ import world.entity_facts.{AMBIENT, CREATURE, MONSTER}
 import world.natural.{Mobs, SpawnLevel, Spawner, StartAt, StructureSpawns, raw_brightness}
 import world.orientation.{Orientation, initial_orientation as initial_orientation_of, with_front_of}
 import server.listeners.{Listeners}
+import world.by_place.{ByPlace}
 import world.pos.{BlockPos, ChunkPos, pack_chunk}
 import world.spawn.{respawn_pos_in_cave_live, respawn_pos_live, standing_y_live}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
@@ -3293,10 +3294,10 @@ pub struct WeatherReadiness {
 
 pub struct Level {
     pub custom_block_entities: Shared<PluginRegistries>? = none
-    /// The signals plugins' live instances set for their blocks, by packed position, until each
-    /// goes: weak and strong toward each side, 4 bits each from side 0, and what comparators read,
-    /// -1 for nothing.
-    kept_signals: Map<i64, (u32, u32, i32)> = Map<i64, (u32, u32, i32)>()
+    /// The signals plugins' live instances set for their blocks, until each or its chunk goes:
+    /// weak and strong toward each side, 4 bits each from side 0, and what comparators read, -1
+    /// for nothing.
+    kept_signals: ByPlace<(u32, u32, i32)> = ByPlace<(u32, u32, i32)>()
     pub straw_leave_default: bool = false
     pub straw_leave_biomes: List<bool?> = List<bool?>()
     terrain_trial: (Shared<Owners>, TerrainLoan)? = none
@@ -4318,9 +4319,9 @@ pub struct Level {
     // What each container's block entity holds of who has it open, by its place, packed, which
     // goes with it, and the next number one's given (CAL-144).
     container_openers: Map<i64, Openers> = Map<i64, Openers>()
-    // The boxes plugins gave their blocks where they are, by chunk and then by place, packed, each
-    // gone with its block's block entity or its chunk (CAL-2676).
-    own_shapes: Map<i64, Shared<Map<i64, List<Aabb>>>> = Map<i64, Shared<Map<i64, List<Aabb>>>>()
+    // The boxes plugins gave their blocks where they are, each gone with its block's block entity
+    // or its chunk (CAL-2676).
+    own_shapes: ByPlace<List<Aabb>> = ByPlace<List<Aabb>>()
     // The numbers of the containers opened whose block entity was removed with what it held
     // dropped, `Containers.dropContents`, which empties its stacks as it splits them, so a menu
     // still open on it sees it empty (CAL-530). Each is kept for the next tick, `emptied_before`,
@@ -4775,7 +4776,8 @@ impl Level {
         v.random_slot = self.random_slot.copy()
         v.motions = self.motions.copy()
         v.container_openers = self.container_openers.copy()
-        v.own_shapes = self.own_shapes.copy()
+        v.own_shapes = self.own_shapes.view()
+        v.kept_signals = self.kept_signals.view()
         for k in keys {
             if not self.full(unpacked(k)) { continue }
             let column = self.columns.slots.find(k) else continue
@@ -6427,7 +6429,10 @@ impl Level {
                 v.value.container_openers = self.container_openers.copy()
             }
             if not self.own_shapes.is_empty() or not v.value.own_shapes.is_empty() {
-                v.value.own_shapes = self.own_shapes.copy()
+                v.value.own_shapes = self.own_shapes.view()
+            }
+            if not self.kept_signals.is_empty() or not v.value.kept_signals.is_empty() {
+                v.value.kept_signals = self.kept_signals.view()
             }
             if not self.block_entity_made.is_empty() or not v.value.block_entity_made.is_empty() {
                 v.value.block_entity_made = self.block_entity_made.copy()
@@ -16557,6 +16562,7 @@ impl Level {
         self.removed_tickers.clear()
         self.tickers_run = runs
         self.hopper_resume = none
+        self.holder_passed = none
         self.last_hopper_end = 0
         if runs and not self.hopper_pos_set.is_empty() {
             var idx = self.tickers.len()
@@ -17601,6 +17607,7 @@ impl Level {
         let (hx, hy, hz, _, _, hid) = resume
         if hx == x and hy == y and hz == z and self.ticker_id(BlockPos { x: x, y: y, z: z }.pack()) != hid {
             self.hopper_resume = none
+            self.holder_passed = none
         }
     }
 
@@ -17993,6 +18000,8 @@ impl Level {
                 ok(_) => {},
                 err(thrown) => self.report(thrown.message),
             }
+            // Only for the rest of that one tick, which may not have asked again.
+            self.holder_passed = none
             self.hoppers = some(hoppers)
             if self.dropped.len() > had or self.hearing_waits() {
                 self.stopped_for_drops = self.dropped.len() > had
@@ -19045,10 +19054,11 @@ impl Level {
                 self.mob_view_meta_rev += 1
             }
         }
-        if self.own_shapes.remove(k) != none {
+        if self.own_shapes.remove_chunk(k) {
             self.shapes_revision += 1
             self.mob_view_meta_rev += 1
         }
+        if self.kept_signals.remove_chunk(k) { self.mob_view_meta_rev += 1 }
         // And what its containers held of who has them open (CAL-144).
         if not self.container_openers.is_empty() {
             var closed = List<i64>()
@@ -20254,6 +20264,12 @@ impl Level {
     pub fn tick(mut self) {
         self.tick_tickets()
         self.tick_unload()
+    }
+
+    /// Has the views of the level that workers get share what plugins gave single blocks so far.
+    pub fn settle_places(mut self) {
+        self.own_shapes.settle()
+        self.kept_signals.settle()
     }
 
     /// The first part of `tick`, before the chunks' own tick, `tickChunks`: the tickets run down
@@ -21477,21 +21493,11 @@ impl Level {
     /// Gives the block at x, y, z boxes of its own, from its least corner, or its state's again,
     /// until its block entity or its chunk goes. They're neither saved nor sent (CAL-2676).
     pub fn give_shape(mut self, x: i32, y: i32, z: i32, boxes: own List<Aabb>?) {
-        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
-        let p = BlockPos { x: x, y: y, z: z }.pack()
-        var here = if let had = self.own_shapes.find(k) { had.value.copy() } else { Map<i64, List<Aabb>>() }
         if let made = boxes {
-            if let had = here.find(p) {
-                if had == made { return }
-            }
-            here.insert(p, made)
-        } else if here.remove(p) == none {
+            if self.own_shapes.get(x, y, z) == some(made.copy()) { return }
+            self.own_shapes.put(x, y, z, made)
+        } else if not self.own_shapes.remove(x, y, z) {
             return
-        }
-        if here.is_empty() {
-            _ = self.own_shapes.remove(k)
-        } else {
-            self.own_shapes.insert(k, Shared(here))
         }
         self.shapes_revision += 1
         self.mob_view_meta_rev += 1
@@ -21524,7 +21530,7 @@ impl Level {
             self.mob_view_meta_rev += 1
         }
         self.shapes_revision += 1
-        if self.own_shapes.contains(k) { self.give_shape(pos.x, pos.y, pos.z, none) }
+        self.give_shape(pos.x, pos.y, pos.z, none)
         // What it kept unsaved goes with it, a test block's triggering (CAL-376) and who may
         // edit a sign among it (CAL-771), and a trial spawner's display entity (CAL-747) and what
         // it dispenses (CAL-1332).
@@ -28114,7 +28120,7 @@ impl Level {
         let moved = flags & UPDATE_MOVE_BY_PISTON != 0
         var hooks_ran = false
         if old >= STATE_COUNT and old_block != block {
-            if not self.kept_signals.is_empty() { _ = self.kept_signals.remove(BlockPos { x: x, y: y, z: z }.pack()) }
+            self.drop_signals(x, y, z)
             self.ask_block(f, BLOCK_REMOVE, old, x, y, z, state, moved, quiet: flags & UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS != 0)
         }
         // A custom block's state without one, of a block with one, loses it as another block does.
@@ -37126,7 +37132,13 @@ impl Level {
     /// Sets the signals the custom block at x, y, z gives, as `kept_signals` keeps them, until it
     /// goes.
     pub fn keep_signals(mut self, x: i32, y: i32, z: i32, weak: u32, strong: u32, analog: i32) {
-        self.kept_signals.insert(BlockPos { x: x, y: y, z: z }.pack(), (weak, strong, analog))
+        if self.kept_signals.get(x, y, z) == some((weak, strong, analog)) { return }
+        self.kept_signals.put(x, y, z, (weak, strong, analog))
+        self.mob_view_meta_rev += 1
+    }
+
+    fn drop_signals(mut self, x: i32, y: i32, z: i32) {
+        if self.kept_signals.remove(x, y, z) { self.mob_view_meta_rev += 1 }
     }
 
     /// Whether the chunk at `pos` is in range for its blocks to tick, `shouldTickBlocksAt`.
@@ -37902,7 +37914,7 @@ impl Level {
         let moved = flags & UPDATE_MOVE_BY_PISTON != 0
         var hooks_ran = false
         if old >= STATE_COUNT and old_block != block {
-            if not self.kept_signals.is_empty() { _ = self.kept_signals.remove(BlockPos { x: x, y: y, z: z }.pack()) }
+            self.drop_signals(x, y, z)
             self.ask_block(f, BLOCK_REMOVE, old, x, y, z, state, moved, quiet: flags & UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS != 0)
         }
         // The block entity of the block replaced goes, unless the block set keeps it, what it holds
@@ -38007,14 +38019,12 @@ impl BlockAccess for Level {
     }
 
     fn kept_power(self, x: i32, y: i32, z: i32, d: i32, direct: bool) -> i32? {
-        if self.kept_signals.is_empty() { return none }
-        let (weak, strong, _) = self.kept_signals.get(BlockPos { x: x, y: y, z: z }.pack()) else return none
+        let (weak, strong, _) = self.kept_signals.get(x, y, z) else return none
         return some(i32.wrap(((if direct { strong } else { weak }) >> (u32.wrap(d) * 4)) & 15))
     }
 
     fn kept_analog(self, x: i32, y: i32, z: i32) -> i32? {
-        if self.kept_signals.is_empty() { return none }
-        let (_, _, analog) = self.kept_signals.get(BlockPos { x: x, y: y, z: z }.pack()) else return none
+        let (_, _, analog) = self.kept_signals.get(x, y, z) else return none
         return if analog < 0 { none } else { some(analog) }
     }
 
@@ -38454,9 +38464,7 @@ pub enum Push {
 
 impl CollisionBlocks for Level {
     fn own_shape(self, x: i32, y: i32, z: i32) -> List<Aabb>? {
-        let here = self.own_shapes.find(ChunkPos { x: x >> 4, z: z >> 4 }.pack()) else return none
-        let boxes = here.value.find(BlockPos { x: x, y: y, z: z }.pack()) else return none
-        return some(boxes.copy())
+        return self.own_shapes.get(x, y, z)
     }
 
     fn collision_entity(self, x: i32, y: i32, z: i32) -> Tag? {
@@ -41085,7 +41093,7 @@ impl Level {
         let mp = f.ids.moving_piston
         for bi in 0usize..count {
             let block = u32.wrap(bi)
-            let sd: SimpleBlockDrop? = match f.block_loot_table(block) {
+            let sd: SimpleBlockDrop? = match loot_table_in(f, shared.value, block) {
                 none => some(SimpleBlockDrop { empty: true }),
                 some(tname) => {
                     let s = shared.value.simple_drop(tname.copy())
