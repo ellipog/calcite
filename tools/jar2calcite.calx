@@ -4,24 +4,43 @@ import std.env.{args}
 import std.fs.{list, make_dir_all, read, read_text, write}
 import std.path
 import std.process.{exit}
+import std.time.{Instant}
 import tools.jar2calcite.emit.{Written, write as write_program}
 import tools.jar2calcite.jar.{Jar, Platform, platform_name, read_jar}
 import tools.jar2calcite.library.{Lib, read_library}
+import tools.jar2calcite.pack.{pack, plan, server_files, unheard, write_all}
 import tools.jar2calcite.program.{Program, build}
+import tools.repo.{root}
 
 // Turns a Java plugin's jar into a Calcite plugin.
 //
+//     calx tools/jar2calcite.calx JAR [OUT.calcite]
 //     calx tools/jar2calcite.calx --inspect JAR
 //     calx tools/jar2calcite.calx --calx JAR OUT
+//     calx tools/jar2calcite.calx --sdk JAR OUT
 //     calx tools/jar2calcite.calx --runtime OUT
 //
-// `--inspect` says what the jar is and what the converter doesn't have for it yet. `--calx` writes
-// the plugin as Calx to the folder OUT. `--runtime` writes the Java library on its own to OUT, with
-// its tests, so a test can be run with `calx OUT/test_NAME.calx`.
+// The first makes the bundle that goes in a server's `plugins` folder, named after the plugin in the
+// current folder unless OUT says otherwise. `--inspect` says what the jar is and what the converter
+// doesn't have for it yet. `--calx` writes the plugin as Calx to the folder OUT, on the stand-in for
+// a server that tests use, and `--sdk` writes what the bundle is built from. `--runtime` writes the
+// Java library on its own to OUT, with its tests, so a test can be run with `calx OUT/test_NAME.calx`.
 
 const RUNTIME: str = "tools/jar2calcite/runtime"
 
-fn main() ! Error {
+// The runtime is in the repository, wherever this is run from.
+fn runtime_folder() -> String {
+    return path.join(root(), RUNTIME)
+}
+
+fn main() {
+    if let err(e) = run() {
+        eprintln("jar2calcite: {e}")
+        exit(1)
+    }
+}
+
+fn run() ! Error {
     let given = args()
     if given.len() == 2 and given[0] == "--runtime" {
         try write_runtime(given[1])
@@ -35,8 +54,83 @@ fn main() ! Error {
         try write_calx(given[1], given[2])
         return
     }
-    println("usage: calx tools/jar2calcite.calx --inspect JAR | --calx JAR OUT | --runtime OUT")
+    if given.len() == 3 and given[0] == "--sdk" {
+        try write_sdk(given[1], given[2])
+        return
+    }
+    if (given.len() == 1 or given.len() == 2) and not given[0].starts_with("-") {
+        try convert_jar(given[0], if given.len() == 2 { given[1].copy() } else { String() })
+        return
+    }
+    println("usage: calx tools/jar2calcite.calx JAR [OUT.calcite] | --inspect JAR | --calx JAR OUT | --sdk JAR OUT | --runtime OUT")
     exit(2)
+}
+
+fn seconds_since(start: Instant) -> f64 {
+    return unsafe { Instant.now() }.secs_since(start)
+}
+
+// Makes the bundle, and says what it is and what it can't do.
+fn convert_jar(file: String, wanted: String) ! Error {
+    let started = unsafe { Instant.now() }
+    let jar = try read_jar(try read(file))
+    let start_at = try main_class(jar)
+    let info = jar.info else fail "this converts Bukkit and Paper plugins"
+    let as_plugin = try plan(info)
+    let p = try convert(jar)
+    let out = if wanted.is_empty() { "{as_plugin.id}.calcite" } else { wanted.copy() }
+    if not out.ends_with(".calcite") {
+        fail "a Calcite plugin's name ends in .calcite, and {out} doesn't"
+    }
+    let missing = p.missing.copy()
+    let deaf = unheard(p)
+    let has_bstats = p.files.any(|f| f.name.contains("bstats/"))
+    let (files, methods) = try for_a_server(jar, p, start_at, as_plugin.folder)
+    let translated = seconds_since(started)
+    let packed = try pack(files, info, as_plugin, out)
+    println("{out}: {info.name} {info.version} as the plugin {as_plugin.id} {as_plugin.version}, {packed.bundle_size / 1024} KiB")
+    println("  {methods} methods, a module of {packed.module_size / 1024} KiB, in {seconds_since(started):.1} s, {translated:.1} s of it translating")
+    println("  it asks for {packed.capabilities.join(", ")}")
+    if packed.capabilities.contains("data_folder") {
+        println("  its files stay in plugins/{as_plugin.folder}/")
+    }
+    if not info.needs.is_empty() {
+        println("  it needs {info.needs.join(", ")}, which have to be Calcite plugins too")
+    }
+    if has_bstats {
+        println("  bStats is off in it: its report is about the Java server a plugin runs on")
+    }
+    for name in deaf {
+        println("  Calcite never tells it of {name.replace("/", ".")}")
+    }
+    if not missing.is_empty() {
+        println("  {missing.len()} things it calls aren't there, and it fails with a NoSuchMethodError where it gets to one:")
+        for (what, needed_by) in missing {
+            println("    {what}, in {needed_by}")
+        }
+    }
+}
+
+// What the bundle is built from, for a look at it or a build by hand.
+fn write_sdk(file: String, out: String) ! Error {
+    let jar = try read_jar(try read(file))
+    let start_at = try main_class(jar)
+    let info = jar.info else fail "this converts Bukkit and Paper plugins"
+    let as_plugin = try plan(info)
+    let p = try convert(jar)
+    let (files, methods) = try for_a_server(jar, p, start_at, as_plugin.folder)
+    try write_all(out, files)
+    println("{out}: {methods} methods. Build it with calx build --release --target wasm32 main.calx -o plugin.wasm")
+}
+
+// Every file of the program on Calcite's SDK, and how many of the plugin's methods are in it.
+fn for_a_server(jar: Jar, p: own Program, start_at: String, folder: String) -> (List<(String, String)>, usize) ! Error {
+    var files = p.lib.files.copy()
+    let for_server = try server_files(p, folder)
+    let written = try write_program(p, start_at, plugin_files(jar))
+    files.extend(written.files)
+    files.extend(for_server)
+    return (files, written.functions)
 }
 
 fn main_class(jar: Jar) -> String ! String {
@@ -51,7 +145,7 @@ fn platforms_of(jar: Jar) -> String {
 
 fn convert(jar: Jar) -> Program ! Error {
     let start_at = try main_class(jar)
-    return try build(try read_library(RUNTIME), jar.classes.copy(), start_at)
+    return try build(try read_library(runtime_folder()), jar.classes.copy(), start_at)
 }
 
 fn inspect(file: String) ! Error {
@@ -109,12 +203,12 @@ fn plugin_files(jar: Jar) -> List<(String, List<u8>)> {
 }
 
 fn write_runtime(out: String) ! Error {
-    let lib = try read_library(RUNTIME)
+    let lib = try read_library(runtime_folder())
     let copied = lib.copy()
     let p = try build(lib, [], "")
     let written = try write_program(p, "", [])
     try write_files(out, copied, written)
-    let tests = path.join(RUNTIME, "tests")
+    let tests = path.join(runtime_folder(), "tests")
     var count = 0
     for name in try list(tests) {
         if name.starts_with("test_") and name.ends_with(".calx") {

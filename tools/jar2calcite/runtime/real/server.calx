@@ -1,0 +1,625 @@
+module jrt.server
+
+import calcite.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_RELOAD, CALL_KIND_TASK, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, PRIORITY_NORMAL, STATUS_BAD_LAYOUT, STATUS_INTERNAL, STATUS_OK, TASK_OWNER_GLOBAL, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
+import calcite.abi
+import calcite.kit.{CommandInput, Event, input_of, to_bytes, u64_le}
+import jrt.base.{Ref, Thrown}
+import jrt.game.{log_thrown}
+import jrt.host.{HTTP_CALLBACK}
+import jrt.legacy.{text_json}
+import jrt.outside.{Place, Uuid}
+import jrt.players.{Who}
+import jrt.plugins.{Moved, Spot, disable, enable}
+import jrt.plugins
+import jrt.vm.{Vm}
+import jrt.wire.{component_bytes, component_json}
+import std.memory.{Global}
+import std.nbt.{Tag}
+
+// What the server calls in a converted plugin, for the main module the converter writes. The machine
+// stays in memory from one call to the next. A call takes it out, and puts it back once no Java code
+// runs any more.
+//
+// The plugin's constructor and `onLoad` run as Calcite loads it, when the server takes its commands
+// but has no worlds yet. `onEnable` waits for `server_started`, before anyone can join, and
+// `onDisable` runs in `server_stopping`. Both have the five seconds a load has.
+
+/// The callback of the task that runs every tick.
+const TICK_CALLBACK: u32 = 2
+
+struct Machine {
+    vm: Vm
+    plugin: Ref
+    /// Whether it's been enabled since it was loaded, however that went.
+    begun: bool = false
+    /// Whether a reload put it away. If the new version then won't load, the server goes on with it.
+    put_away: bool = false
+    stopping: bool = false
+    /// How many ticks it has had.
+    ticks: i64 = 0
+    /// A player's last click on a block and when, as the client clicks the air right after.
+    clicked: (Uuid, i64, i32)? = none
+}
+
+/// Loads the plugin whose folder is `folder` and that listens to `events`.
+pub fn load(token: u64, start: fn() -> Vm, make: fn(mut Vm) -> Ref ! Thrown, folder: str, events: List<u32>) -> i32 {
+    var vm = start()
+    vm.host.folder = String(folder)
+    vm.host.begin(token, true)
+    match make(mut vm) {
+        ok(plugin) => {
+            plugins.load(mut vm, plugin)
+            var handle: u64 = 0
+            var wanted: List<u32> = [EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING]
+            wanted.extend(events)
+            for event in wanted {
+                let status = abi.event_subscribe(token, event, PRIORITY_NORMAL, mut handle)
+                if status < 0 {
+                    return status
+                }
+            }
+            let status = abi.task_schedule(token, TASK_OWNER_GLOBAL, 0, 1, 1, TICK_CALLBACK, [], mut handle)
+            if status < 0 {
+                return status
+            }
+            unsafe { Global.put(Machine { vm: vm, plugin: plugin }) }
+            return STATUS_OK
+        },
+        err(e) => {
+            log_thrown(mut vm, "ERROR", "Could not load the plugin {folder}: its main class can't be made", e)
+            return STATUS_INTERNAL
+        },
+    }
+}
+
+/// The plugin is being taken out: a reload puts another version in, or the server has stopped.
+pub fn unload(token: u64) -> i32 {
+    var m = take(token) else return STATUS_OK
+    if m.begun and not m.stopping {
+        disable(mut m.vm, m.plugin)
+        m.put_away = true
+    }
+    put(m)
+    return STATUS_OK
+}
+
+// The machine, ready for the call `token`, or `none` if the plugin never loaded.
+fn take(token: u64) -> Machine? {
+    var m = unsafe { Global<Machine>.take() } else return none
+    m.vm.host.begin(token, false)
+    return some(m)
+}
+
+fn put(m: own Machine) {
+    unsafe { Global.put(m) }
+}
+
+fn begin_plugin(m: mut Machine) {
+    m.begun = true
+    m.put_away = false
+    _ = enable(mut m.vm, m.plugin)
+}
+
+/// The server started or is stopping.
+pub fn lifecycle(token: u64, event: u32) -> i32 {
+    var m = take(token) else return STATUS_OK
+    if event == EVENT_SERVER_STARTED and not m.begun {
+        begin_plugin(mut m)
+    }
+    if event == EVENT_SERVER_STOPPING and not m.stopping {
+        m.stopping = true
+        disable(mut m.vm, m.plugin)
+    }
+    put(m)
+    return STATUS_OK
+}
+
+/// Any call that isn't an event's.
+pub fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    return match kind {
+        CALL_KIND_COMMAND => command(token),
+        CALL_KIND_TASK => if target == u64(TICK_CALLBACK) { tick(token) } else { STATUS_OK },
+        CALL_KIND_ASYNC => if target == u64(HTTP_CALLBACK) and input_len >= 8 { answered(token) } else { STATUS_OK },
+        CALL_KIND_RELOAD => reloaded(token),
+        _ => STATUS_OK,
+    }
+}
+
+fn reloaded(token: u64) -> i32 {
+    var m = take(token) else return STATUS_OK
+    if not m.begun {
+        begin_plugin(mut m)
+    }
+    put(m)
+    return STATUS_OK
+}
+
+fn tick(token: u64) -> i32 {
+    var m = take(token) else return STATUS_OK
+    m.ticks += 1
+    if m.stopping {
+        put(m)
+        return STATUS_OK
+    }
+    // The server started before this plugin was there, or goes on with it after a reload failed.
+    if m.put_away or (not m.begun and m.ticks > 1) {
+        begin_plugin(mut m)
+    }
+    if m.begun {
+        plugins.tick(mut m.vm)
+    }
+    m.vm.tidy()
+    put(m)
+    return STATUS_OK
+}
+
+fn answered(token: u64) -> i32 {
+    let ok(op) = input_of(token) else return STATUS_BAD_LAYOUT
+    var m = take(token) else return STATUS_OK
+    m.vm.host.take_answer(u64_le(op))
+    put(m)
+    return STATUS_OK
+}
+
+// Commands.
+
+fn command(token: u64) -> i32 {
+    let ok(data) = input_of(token) else return STATUS_BAD_LAYOUT
+    let ok(cmd) = CommandInput.read(data) else return STATUS_BAD_LAYOUT
+    var m = take(token) else return STATUS_OK
+    var who = Who.Console
+    if let p = cmd.sender.player() {
+        if let id = m.vm.host.uuid_of(p) {
+            who = Who.Player(id)
+        } else {
+            put(m)
+            return STATUS_OK
+        }
+    } else {
+        m.vm.host.answer_console()
+    }
+    if let (_, partial) = cmd.suggest {
+        let options = plugins.complete_command(mut m.vm, who, "{cmd.command} {partial}")
+        put(m)
+        // Bukkit completes the last word, and leaves the ones before it.
+        let from = if let at = partial.find_last(" ") { partial[..at + 1].utf16_len() } else { 0 }
+        var out = LinkedMap<String, Tag>()
+        out.insert("from", Tag.Int(i32.wrap(from)))
+        out.insert("options", Tag.List(options.map(|o| Tag.String(o.copy()))))
+        return abi.invocation_output(token, to_bytes(Tag.Compound(out)))
+    }
+    var words = String()
+    if let tag = cmd.args.find("args") {
+        if let String(s) = tag {
+            words = " {s}"
+        }
+    }
+    _ = plugins.run_command(mut m.vm, who, "{cmd.command}{words}")
+    put(m)
+    return STATUS_OK
+}
+
+// Events. Each reads what the server says, tells the plugin, and gives the server what it changed.
+
+fn cancel(token: u64) -> i32 {
+    return abi.event_cancel(token, true)
+}
+
+fn change(token: u64, field: str, to: Tag) -> i32 {
+    return abi.event_set_field(token, field, to_bytes(to))
+}
+
+// The event's fields, and the machine if the plugin is enabled.
+fn heard(token: u64, id: u32) -> (Machine, Event)? {
+    let ok(data) = input_of(token) else return none
+    let ok(e) = Event.read(id, data) else return none
+    let m = take(token) else return none
+    if not m.begun or m.put_away or m.stopping {
+        put(m)
+        return none
+    }
+    return some((m, e))
+}
+
+fn player_in(m: Machine, e: Event, name: str) -> Uuid? {
+    let p = e.player(name) else return none
+    return m.vm.host.uuid_of(p)
+}
+
+fn message_of(e: Event) -> String? {
+    return if let tag = e.fields.find("message") { component_json(tag) } else { none }
+}
+
+fn set_message(token: u64, had: String?, now: String?) -> i32 {
+    if now == had {
+        return STATUS_OK
+    }
+    // No bytes leave the message out.
+    let bytes = if let json = now { component_bytes(json) } else { [] }
+    return abi.event_set_field(token, "message", bytes)
+}
+
+fn text_in(e: Event, name: str) -> String {
+    if let tag = e.fields.find(name) {
+        if let String(s) = tag {
+            return s.copy()
+        }
+    }
+    return ""
+}
+
+fn numbers(tag: Tag) -> (f64, f64, f64)? {
+    if let List(all) = tag {
+        if all.len() == 3 {
+            return some((all[0].as_float() ?? 0.0, all[1].as_float() ?? 0.0, all[2].as_float() ?? 0.0))
+        }
+    }
+    return none
+}
+
+fn spot_in(e: Event, name: str) -> (i32, i32, i32)? {
+    let tag = e.fields.find(name) else return none
+    if let IntArray(p) = tag {
+        if p.len() == 3 {
+            return some((p[0], p[1], p[2]))
+        }
+    }
+    return none
+}
+
+fn three(at: Place) -> Tag {
+    return Tag.List([Tag.Double(at.x), Tag.Double(at.y), Tag.Double(at.z)])
+}
+
+fn turn(e: Event, name: str) -> f32 {
+    return e.get<f32>(name) ?? 0.0
+}
+
+pub fn player_join(token: u64, id: u32) -> i32 {
+    let (kept, e) = heard(token, id) else return STATUS_OK
+    var m = kept
+    let who = player_in(m, e, "player") else {
+        put(m)
+        return STATUS_OK
+    }
+    let had = message_of(e)
+    let now = plugins.player_join(mut m.vm, who, had)
+    put(m)
+    return set_message(token, had, now)
+}
+
+pub fn player_quit(token: u64, id: u32) -> i32 {
+    let (kept, e) = heard(token, id) else return STATUS_OK
+    var m = kept
+    let who = player_in(m, e, "player") else {
+        put(m)
+        return STATUS_OK
+    }
+    m.vm.host.see_off(who)
+    let had = message_of(e)
+    // Calcite doesn't say why they left.
+    let now = plugins.player_quit(mut m.vm, who, had, "DISCONNECTED")
+    put(m)
+    return set_message(token, had, now)
+}
+
+pub fn player_move(token: u64, id: u32) -> i32 {
+    let (kept, e) = heard(token, id) else return STATUS_OK
+    var m = kept
+    var status = STATUS_OK
+    if let who = player_in(m, e, "player") {
+        if let here = m.vm.host.place_of(who) {
+            let a = numbers(e.fields.find("from")?.copy() ?? Tag.End) ?? (here.x, here.y, here.z)
+            let b = numbers(e.fields.find("to")?.copy() ?? Tag.End) ?? a
+            let from = Place { world: here.world.copy(), x: a.0, y: a.1, z: a.2, yaw: turn(e, "from_yaw"), pitch: turn(e, "from_pitch") }
+            let to = Place { world: here.world.copy(), x: b.0, y: b.1, z: b.2, yaw: turn(e, "to_yaw"), pitch: turn(e, "to_pitch") }
+            let now = plugins.player_move(mut m.vm, who, from, to)
+            if now.is_cancelled {
+                status = cancel(token)
+            } else if now.to != to {
+                // The server can't change where a move ends, so it's stopped and they go there.
+                status = cancel(token)
+                _ = m.vm.host.teleport(who, now.to)
+            }
+        }
+    }
+    put(m)
+    return status
+}
+
+fn cause_name(cause: i32, to: String) -> str {
+    return match u32.wrap(cause) {
+        TELEPORT_CAUSE_COMMAND => "COMMAND",
+        TELEPORT_CAUSE_PLUGIN => "PLUGIN",
+        TELEPORT_CAUSE_PORTAL => if to == "minecraft:the_end" { "END_PORTAL" } else { "NETHER_PORTAL" },
+        TELEPORT_CAUSE_ENDER_PEARL => "ENDER_PEARL",
+        TELEPORT_CAUSE_CHORUS_FRUIT => "CONSUMABLE_EFFECT",
+        _ => "UNKNOWN",
+    }
+}
+
+pub fn player_teleport(token: u64, id: u32) -> i32 {
+    let (kept, e) = heard(token, id) else return STATUS_OK
+    var m = kept
+    var status = STATUS_OK
+    if let who = player_in(m, e, "player") {
+        if let from = m.vm.host.place_of(who) {
+            let world = m.vm.host.world_of(e.get<u64>("to_world") ?? 0) ?? from.world.copy()
+            let at = numbers(e.fields.find("to")?.copy() ?? Tag.End) ?? (from.x, from.y, from.z)
+            let to = Place { world: world, x: at.0, y: at.1, z: at.2, yaw: from.yaw, pitch: from.pitch }
+            let cause = e.get<i32>("cause") ?? -1
+            // The plugin's own have told its listeners already, as it asked for them.
+            let is_own = u32.wrap(cause) == TELEPORT_CAUSE_PLUGIN and m.vm.host.is_own_teleport(who, to)
+            if not is_own {
+                let now = plugins.player_teleport(mut m.vm, who, from, to, cause_name(cause, to.world))
+                status = moved(token, m, now, to, "to", "to_world")
+            }
+        }
+    }
+    put(m)
+    return status
+}
+
+// Tells the server where a player goes instead, if the plugin changed it.
+fn moved(token: u64, m: Machine, now: Moved, to: Place, at: str, world: str) -> i32 {
+    if now.is_cancelled {
+        return cancel(token)
+    }
+    if now.to.x != to.x or now.to.y != to.y or now.to.z != to.z {
+        let status = change(token, at, three(now.to))
+        if status < 0 {
+            return status
+        }
+    }
+    if now.to.world != to.world {
+        if let raw = m.vm.host.handle_of(now.to.world) {
+            return change(token, world, Tag.Long(i64.wrap(raw)))
+        }
+    }
+    return STATUS_OK
+}
+
+pub fn player_respawn(token: u64, id: u32) -> i32 {
+    let (kept, e) = heard(token, id) else return STATUS_OK
+    var m = kept
+    var status = STATUS_OK
+    if let who = player_in(m, e, "player") {
+        let world = m.vm.host.world_of(e.get<u64>("world") ?? 0) ?? "minecraft:overworld"
+        let at = numbers(e.fields.find("at")?.copy() ?? Tag.End) ?? (0.0, 0.0, 0.0)
+        let to = Place { world: world, x: at.0, y: at.1, z: at.2 }
+        // Calcite doesn't say whether it's a bed or an anchor.
+        let now = plugins.player_respawn(mut m.vm, who, to, false, false)
+        status = moved(token, m, Moved { is_cancelled: false, to: now }, to, "at", "world")
+    }
+    put(m)
+    return status
+}
+
+pub fn player_death(token: u64, id: u32) -> i32 {
+    let (kept, e) = heard(token, id) else return STATUS_OK
+    var m = kept
+    var status = STATUS_OK
+    if let who = player_in(m, e, "player") {
+        let had = e.get<i32>("xp") ?? 0
+        // Calcite's event has no message, so the plugin finds none and can't set one.
+        let (_, now) = plugins.player_death(mut m.vm, who, none, had)
+        if now != had {
+            status = change(token, "xp", Tag.Int(now.max(0)))
+        }
+    }
+    put(m)
+    return status
+}
+
+// Bukkit's cause for a damage type.
+fn damage_cause(kind: String, by_someone: bool) -> str {
+    return match kind.trim_prefix("minecraft:") {
+        "in_fire" | "campfire" => "FIRE",
+        "on_fire" => "FIRE_TICK",
+        "lava" => "LAVA",
+        "hot_floor" => "HOT_FLOOR",
+        "in_wall" => "SUFFOCATION",
+        "cramming" => "CRAMMING",
+        "drown" => "DROWNING",
+        "starve" => "STARVATION",
+        "cactus" | "sweet_berry_bush" | "stalagmite" => "CONTACT",
+        "fall" | "ender_pearl" => "FALL",
+        "fly_into_wall" => "FLY_INTO_WALL",
+        "out_of_world" => "VOID",
+        "outside_border" => "WORLD_BORDER",
+        "generic_kill" => "KILL",
+        "magic" | "indirect_magic" => "MAGIC",
+        "wither" => "WITHER",
+        "dragon_breath" => "DRAGON_BREATH",
+        "dry_out" => "DRYOUT",
+        "freeze" => "FREEZE",
+        "falling_block" | "falling_anvil" | "falling_stalactite" => "FALLING_BLOCK",
+        "lightning_bolt" => "LIGHTNING",
+        "thorns" => "THORNS",
+        "sonic_boom" => "SONIC_BOOM",
+        "arrow" | "trident" | "mob_projectile" | "spit" | "wind_charge" | "fireball" | "unattributed_fireball" | "wither_skull" | "thrown" => "PROJECTILE",
+        "player_explosion" | "fireworks" => "ENTITY_EXPLOSION",
+        "explosion" | "bad_respawn_point" => if by_someone { "ENTITY_EXPLOSION" } else { "BLOCK_EXPLOSION" },
+        "generic" => "CUSTOM",
+        _ => if by_someone { "ENTITY_ATTACK" } else { "CUSTOM" },
+    }
+}
+
+pub fn entity_damage(token: u64, id: u32) -> i32 {
+    let (kept, e) = heard(token, id) else return STATUS_OK
+    var m = kept
+    var status = STATUS_OK
+    if let who = m.vm.host.uuid_of_entity(e.get<u64>("entity") ?? 0) {
+        let by = if let raw = e.get<u64>("attacker") { m.vm.host.uuid_of_entity(raw) } else { none }
+        let kind = m.vm.host.entry_name(e.get<u64>("source") ?? 0)
+        let had = e.get<f32>("amount") ?? 0.0
+        let now = plugins.entity_damage(mut m.vm, who, damage_cause(kind, by != none), by, f64(had))
+        if let left = now {
+            if left != f64(had) {
+                status = change(token, "amount", Tag.Float(f32.nearest(left.max(0.0))))
+            }
+        } else {
+            status = cancel(token)
+        }
+    }
+    put(m)
+    return status
+}
+
+pub fn player_chat(token: u64, id: u32) -> i32 {
+    let (kept, e) = heard(token, id) else return STATUS_OK
+    var m = kept
+    var status = STATUS_OK
+    if let who = player_in(m, e, "player") {
+        let said = text_in(e, "message")
+        let now = plugins.player_chat(mut m.vm, who, said)
+        let everyone = m.vm.host.online_players()
+        if now.is_cancelled {
+            status = cancel(token)
+        } else if now.message != said or now.format != "<%1$s> %2$s" {
+            // A signed message can't be changed, so the plugin's own goes out in its place.
+            status = cancel(token)
+            let name = m.vm.host.player_name(who) ?? ""
+            let line = now.format.replace("%1$s", name).replace("%2$s", now.message).replace("%%", "%")
+            let json = if let ok(j) = text_json(mut m.vm, line) { j } else { "\"\"" }
+            for to in now.recipients {
+                m.vm.host.send(to, json)
+            }
+            m.vm.host.send_console(json)
+        } else {
+            var left_out: List<Tag> = []
+            for p in everyone {
+                if not now.recipients.contains(p) {
+                    if let raw = m.vm.host.player_handle(p) {
+                        left_out.push(Tag.Long(i64.wrap(raw)))
+                    }
+                }
+            }
+            if not left_out.is_empty() {
+                status = change(token, "excluded_recipients", Tag.List(left_out))
+            }
+        }
+    }
+    put(m)
+    return status
+}
+
+/// A player used an item on a block, or clicked it with an empty hand. Calcite tells of no click
+/// with the left button and no step on a pressure plate.
+pub fn player_interact_block(token: u64, id: u32) -> i32 {
+    let (kept, e) = heard(token, id) else return STATUS_OK
+    var m = kept
+    var status = STATUS_OK
+    if let who = player_in(m, e, "player") {
+        if let (x, y, z) = spot_in(e, "pos") {
+            if let here = m.vm.host.place_of(who) {
+                let face = match e.get<i32>("face") ?? 1 {
+                    0 => "DOWN",
+                    1 => "UP",
+                    2 => "NORTH",
+                    3 => "SOUTH",
+                    4 => "WEST",
+                    _ => "EAST",
+                }
+                let hand = e.get<i32>("hand") ?? 0
+                m.clicked = some((who, m.ticks, hand))
+                let now = plugins.player_interact(mut m.vm, who, "RIGHT_CLICK_BLOCK", some(Spot { world: here.world, x: x, y: y, z: z }), face, hand_name(hand))
+                if now.block_denied {
+                    status = cancel(token)
+                }
+            }
+        }
+    }
+    put(m)
+    return status
+}
+
+fn hand_name(hand: i32) -> str {
+    return if hand == 1 { "OFF_HAND" } else { "HAND" }
+}
+
+/// A player used the item they hold. The client asks for this too after a click on a block that did
+/// nothing, which Bukkit has told of already.
+pub fn player_use_item(token: u64, id: u32) -> i32 {
+    let (kept, e) = heard(token, id) else return STATUS_OK
+    var m = kept
+    var status = STATUS_OK
+    if let who = player_in(m, e, "player") {
+        let hand = e.get<i32>("hand") ?? 0
+        if m.clicked != some((who, m.ticks, hand)) {
+            let now = plugins.player_interact(mut m.vm, who, "RIGHT_CLICK_AIR", none, "", hand_name(hand))
+            if now.item_denied {
+                status = cancel(token)
+            }
+        }
+    }
+    put(m)
+    return status
+}
+
+pub fn block_break(token: u64, id: u32) -> i32 {
+    let (kept, e) = heard(token, id) else return STATUS_OK
+    var m = kept
+    var status = STATUS_OK
+    if let who = player_in(m, e, "player") {
+        if let (x, y, z) = spot_in(e, "pos") {
+            if let here = m.vm.host.place_of(who) {
+                let had = e.get<i32>("xp") ?? 0
+                let now = plugins.block_break(mut m.vm, who, Spot { world: here.world, x: x, y: y, z: z }, had)
+                if now.is_cancelled {
+                    status = cancel(token)
+                } else {
+                    if now.experience != had {
+                        status = change(token, "xp", Tag.Int(now.experience.max(0)))
+                    }
+                    if not now.drops_items and status >= 0 {
+                        status = change(token, "drops", Tag.List([]))
+                    }
+                }
+            }
+        }
+    }
+    put(m)
+    return status
+}
+
+/// A player is placing a block. Bukkit tells of it once it's there, so the plugin sees it there.
+pub fn block_place(token: u64, id: u32) -> i32 {
+    let (kept, e) = heard(token, id) else return STATUS_OK
+    var m = kept
+    var status = STATUS_OK
+    if let who = player_in(m, e, "player") {
+        if let (x, y, z) = spot_in(e, "pos") {
+            if let here = m.vm.host.place_of(who) {
+                let (ax, ay, az) = spot_in(e, "against") ?? (x, y, z)
+                let state = m.vm.host.state_name(e.get<u32>("state") ?? 0)
+                m.vm.host.show_block(here.world, (x, y, z), state)
+                let stays = plugins.block_place(mut m.vm, who, Spot { world: here.world.copy(), x: x, y: y, z: z }, Spot { world: here.world, x: ax, y: ay, z: az }, "HAND")
+                if not stays {
+                    status = cancel(token)
+                }
+            }
+        }
+    }
+    put(m)
+    return status
+}
+
+/// A player's command, before it runs. The console's have an event of their own in Bukkit.
+pub fn command_preprocess(token: u64, id: u32) -> i32 {
+    let (kept, e) = heard(token, id) else return STATUS_OK
+    var m = kept
+    var status = STATUS_OK
+    if let who = player_in(m, e, "player") {
+        let had = "/{text_in(e, "command")}"
+        if let now = plugins.command_preprocess(mut m.vm, who, had) {
+            if now != had {
+                status = change(token, "command", Tag.String(now.trim_prefix("/")))
+            }
+        } else {
+            status = cancel(token)
+        }
+    }
+    put(m)
+    return status
+}

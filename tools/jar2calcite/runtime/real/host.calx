@@ -1,0 +1,766 @@
+module jrt.host
+
+import calcite.{AbiError, AsyncOp, BlockPos, Entity, EntitySnapshot, ExperienceStatus, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, RegistryEntry, STATUS_NOT_FOUND, STATUS_DENIED, ServerCtx, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.abi
+import calcite.kit.{IoResult, Request, arg_spec, command_spec, to_bytes}
+import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Place, TitleTimes, Uuid, WorldInfo}
+import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult, Journal}
+import jrt.wire.{component_bytes}
+import std.nbt.{Tag}
+
+// Everything outside the machine, on Calcite's plugin SDK. It has the same functions as the stand-in
+// in `jrt/host.calx`, which says what each is for.
+//
+// Each call the server makes into the plugin has a token of its own, which `begin` takes. A call the
+// server refuses, such as one about a player who just left, gives what the stand-in gives for
+// something that isn't there: `false`, `none` or nothing done.
+
+/// What the answer to a request comes back to.
+pub const HTTP_CALLBACK: u32 = 1
+
+/// The file bStats reads its settings from, in a folder every plugin with bStats shares. The plugin
+/// can't reach that folder, and this answers in its place: bStats is off. Its report describes the
+/// Java server a plugin runs on, and there's none here, so what it would send isn't true.
+const BSTATS_FOLDER: str = "plugins/bStats"
+const BSTATS_FILE: str = "plugins/bStats/config.yml"
+const BSTATS_SETTINGS: str = "enabled: false\nserverUuid: 00000000-0000-0000-0000-000000000000\nlogFailedRequests: false\nlogSentData: false\nlogResponseStatusText: false\n"
+
+/// A teleport the plugin asked for and the server hasn't made yet.
+struct Going {
+    who: Uuid
+    to: Place
+}
+
+pub struct Host {
+    pub journal: Journal = Journal()
+    /// The name of the plugin's folder in `plugins/`.
+    pub folder: String = ""
+    /// Where the server's folder is, to the plugin. It's a made-up place, as Calcite doesn't say where
+    /// it runs, but a path in it is the same one the plugin's data folder has.
+    root: String = "/server"
+    token: u64 = 0
+    /// Whether the plugin is loading, when the server takes commands and permissions but has no
+    /// worlds or players to ask about.
+    loading: bool = false
+    /// Whether the command that's running came from the console or RCON, which gets what's sent to
+    /// the console.
+    answers_console: bool = false
+    /// A player who's leaving, whom the plugin still finds online.
+    leaving: Uuid? = none
+    /// The block a player is placing, which isn't in the world yet, and Bukkit says it is.
+    placing: (String, (i32, i32, i32), String)? = none
+    made: usize = 0
+    clock: i64 = 0
+    worlds: List<(u64, WorldInfo)> = []
+    /// Who has the plugin's own permissions.
+    nodes: Map<String, u32> = Map()
+    going: List<Going> = []
+    /// What came of each request, by its number. One that never started has a number below zero.
+    answers: Map<i64, HttpResult> = Map()
+    never_started: i64 = 0
+    /// How long each player's titles last, once the plugin has said.
+    titles: Map<(i64, i64), TitleTimes> = Map()
+    /// What the server has refused, so it's only said once.
+    refused: Set<String> = Set()
+}
+
+impl Host {
+    pub fn new() -> Host {
+        return Host()
+    }
+
+    // What the generated main module calls.
+
+    /// Starts a call from the server, whose token is `token`.
+    pub fn begin(mut self, token: u64, loading: bool) {
+        self.token = token
+        self.loading = loading
+        self.answers_console = false
+        self.leaving = none
+        self.placing = none
+        if let ok(now) = self.ctx().server_now_millis() {
+            self.clock = now
+        }
+        if loading {
+            return
+        }
+        let ok(all) = self.ctx().server_worlds() else return
+        // Their names don't change, so only a list that isn't the same is read.
+        if all.map(|w| w.world) == self.worlds.map(|w| w.0) {
+            return
+        }
+        var worlds: List<(u64, WorldInfo)> = []
+        for w in all {
+            if let ok(name) = self.ctx().world_name(World { raw: w.world }) {
+                worlds.push((w.world, WorldInfo { id: name, min_y: w.min_y, height: w.height }))
+            }
+        }
+        self.worlds = worlds
+    }
+
+    pub fn answer_console(mut self) {
+        self.answers_console = true
+    }
+
+    pub fn see_off(mut self, who: Uuid) {
+        self.leaving = some(who)
+        _ = self.titles.remove((who.most, who.least))
+        self.going.retain(|g| g.who != who)
+    }
+
+    /// Shows the plugin a block that's about to be placed.
+    pub fn show_block(mut self, world: String, at: (i32, i32, i32), state: String) {
+        self.placing = some((world.copy(), at, state.copy()))
+    }
+
+    /// Whether the plugin itself asked for this teleport, which has told its listeners already.
+    pub fn is_own_teleport(mut self, who: Uuid, to: Place) -> bool {
+        let at = self.going.position(|g| g.who == who and g.to.world == to.world and g.to.x == to.x and g.to.y == to.y and g.to.z == to.z) else return false
+        _ = self.going.remove(at)
+        return true
+    }
+
+    /// Takes the answer to a request.
+    pub fn take_answer(mut self, op: u64) {
+        let result = match self.ctx().async_result(AsyncOp { raw: op }) {
+            ok(bytes) => match IoResult.read(bytes) {
+                ok(r) => answer_of(r),
+                err(why) => HttpResult.Failed(HttpFailure.Failed(why)),
+            },
+            err(e) => HttpResult.Failed(HttpFailure.Failed(String(e.name()))),
+        }
+        self.answers.insert(i64.wrap(op), result)
+    }
+
+    pub fn world_of(self, raw: u64) -> String? {
+        let at = self.worlds.position(|w| w.0 == raw) else return none
+        return some(self.worlds[at].1.id.copy())
+    }
+
+    pub fn handle_of(self, world: String) -> u64? {
+        return if let w = self.world(world) { some(w.raw) } else { none }
+    }
+
+    pub fn player_handle(self, who: Uuid) -> u64? {
+        return if let p = self.player(who) { some(p.raw) } else { none }
+    }
+
+    /// The name of a registry's entry, such as a damage type's.
+    pub fn entry_name(self, raw: u64) -> String {
+        return if let ok(name) = self.ctx().id_name(RegistryEntry { raw: raw }) { name } else { "" }
+    }
+
+    pub fn state_name(self, state: u32) -> String {
+        return if let ok(name) = self.ctx().block_state_name(state) { name } else { "minecraft:air" }
+    }
+
+    pub fn uuid_of(self, p: Player) -> Uuid? {
+        return if let ok(id) = self.ctx().player_uuid(p) { some(ours(id)) } else { none }
+    }
+
+    pub fn uuid_of_entity(self, raw: u64) -> Uuid? {
+        let ok(s) = self.ctx().entity_snapshot(Entity { raw: raw }) else return none
+        return some(Uuid { most: i64.wrap(s.uuid_most), least: i64.wrap(s.uuid_least) })
+    }
+
+    // The token's calls, whichever scope it has: the server checks that itself.
+    fn ctx(self) -> ServerCtx {
+        return ServerCtx { token: self.token }
+    }
+
+    // Notes that something outside changed, and says so once if the server refused it.
+    fn did(mut self, what: String, status: i32) -> bool {
+        if status >= 0 {
+            self.made += 1
+            return true
+        }
+        if not self.refused.contains(what) {
+            self.refused.insert(what.copy())
+            let why = if let ok(w) = self.ctx().last_error() { w } else { String() }
+            let name = String(AbiError { code: status }.name())
+            _ = abi.log(self.token, LOG_LEVEL_WARN, "The server refused {what}: {if why.is_empty() { name } else { why }}")
+        }
+        return false
+    }
+
+    fn player(self, who: Uuid) -> Player? {
+        return if let ok(p) = self.ctx().player_by_uuid(theirs(who)) { some(p) } else { none }
+    }
+
+    // A player who's online now, or is just leaving.
+    fn here(self, who: Uuid) -> Player? {
+        let p = self.player(who) else return none
+        return if self.leaving == some(who) or abi.player_online(self.token, p.raw) == 1 { some(p) } else { none }
+    }
+
+    fn world(self, id: String) -> World? {
+        let at = self.worlds.position(|w| w.1.id == id) else return none
+        return some(World { raw: self.worlds[at].0 })
+    }
+
+    // The log, the clock and chance.
+
+    pub fn log(mut self, level: str, text: String) {
+        if self.journal.again("log {level} {text}") {
+            return
+        }
+        let kind = match level {
+            "ERROR" => LOG_LEVEL_ERROR,
+            "WARN" => LOG_LEVEL_WARN,
+            _ => LOG_LEVEL_INFO,
+        }
+        _ = abi.log(self.token, kind, text)
+    }
+
+    pub fn changes(self) -> usize {
+        return self.made
+    }
+
+    pub fn now_millis(self) -> i64 {
+        return self.clock
+    }
+
+    pub fn random_bits(mut self) -> u64 {
+        if let ok(bits) = self.ctx().random_u64() {
+            return bits
+        }
+        self.made += 1
+        return u64.wrap(self.clock) * 6364136223846793005 + u64(self.made) * 1442695040888963407
+    }
+
+    // Files. The server gives the plugin one folder, its own in `plugins/`.
+
+    pub fn server_folder(self) -> String {
+        return self.root.copy()
+    }
+
+    // The path in the plugin's folder, empty for the folder itself, or `none` for one outside.
+    fn inside(self, path: String) -> String? {
+        let mine = "plugins/{self.folder}"
+        if path == mine {
+            return some("")
+        }
+        let start = "{mine}/"
+        return if path.starts_with(start) { some(path[start.len()..].copy()) } else { none }
+    }
+
+    fn outside(self) -> FileError {
+        return FileError.Denied("a converted plugin has only plugins/{self.folder}")
+    }
+
+    fn file_error(self, e: AbiError) -> FileError {
+        if e.code == STATUS_NOT_FOUND {
+            return FileError.Missing
+        }
+        let said = if let ok(w) = self.ctx().last_error() { w } else { String() }
+        // It starts with the path, which the library adds itself.
+        let why = if let at = said.find(": ") { said[at + 2..].copy() } else { said.copy() }
+        return if e.code == STATUS_DENIED { FileError.Denied(why) } else { FileError.Failed(if why.is_empty() { String(e.name()) } else { why }) }
+    }
+
+    pub fn read_file(self, path: String) -> List<u8> ! FileError {
+        if path == BSTATS_FILE {
+            return BSTATS_SETTINGS.to_bytes()
+        }
+        let at = self.inside(path) else fail FileError.Missing
+        match self.ctx().data_folder_read(at) {
+            ok(bytes) => return bytes,
+            err(e) => fail self.file_error(e),
+        }
+    }
+
+    pub fn write_file(mut self, path: String, bytes: List<u8>, append: bool) ! FileError {
+        let at = self.inside(path) else fail self.outside()
+        if append {
+            if let err(e) = self.ctx().data_folder_append(at, bytes) {
+                fail self.file_error(e)
+            }
+        } else if let err(e) = self.ctx().data_folder_write(at, bytes) {
+            fail self.file_error(e)
+        }
+        self.made += 1
+    }
+
+    pub fn file_info(self, path: String) -> FileInfo? {
+        if path.is_empty() or path == "plugins" or path == BSTATS_FOLDER {
+            return some(FileInfo { is_folder: true, size: 0, modified: self.clock })
+        }
+        if path == BSTATS_FILE {
+            return some(FileInfo { is_folder: false, size: i64.wrap(BSTATS_SETTINGS.len()), modified: self.clock })
+        }
+        let at = self.inside(path) else return none
+        let ok(s) = self.ctx().data_folder_stat(at) else return none
+        return some(FileInfo { is_folder: s.kind == 1, size: i64.wrap(s.size), modified: s.modified })
+    }
+
+    pub fn list_folder(self, path: String) -> List<String>? {
+        if path.is_empty() {
+            return some(["plugins"])
+        }
+        if path == "plugins" {
+            return some([self.folder.copy()])
+        }
+        let at = self.inside(path) else return none
+        let ok(names) = self.ctx().data_folder_list(at) else return none
+        return some(if names.is_empty() { [] } else { names.split("\0").map(|n| n.copy()) })
+    }
+
+    pub fn make_folder(mut self, path: String) -> bool {
+        let at = self.inside(path) else return false
+        // The server makes the ones above it too, which Java's `mkdir` doesn't.
+        let above = if let cut = path.find_last("/") { path[..cut].copy() } else { String() }
+        if not (self.file_info(above)?.is_folder ?? false) {
+            return false
+        }
+        if abi.data_folder_make(self.token, at) != 1 {
+            return false
+        }
+        self.made += 1
+        return true
+    }
+
+    pub fn delete_file(mut self, path: String) -> bool {
+        let at = self.inside(path) else return false
+        if let err(_) = self.ctx().data_folder_remove(at) {
+            return false
+        }
+        self.made += 1
+        return true
+    }
+
+    pub fn rename_file(mut self, from: String, to: String) -> bool {
+        let a = self.inside(from) else return false
+        let b = self.inside(to) else return false
+        if let err(_) = self.ctx().data_folder_rename(a, b) {
+            return false
+        }
+        self.made += 1
+        return true
+    }
+
+    // The web.
+
+    pub fn http_start(mut self, ask: HttpAsk) -> i64 {
+        var headers: List<(String, String)> = []
+        for h in ask.headers {
+            // The server writes these itself.
+            if not ["host", "content-length", "transfer-encoding", "connection"].any(|n| h.name.to_lower_root() == n) {
+                headers.push((h.name.copy(), h.value.copy()))
+            }
+        }
+        let request = Request { method: ask.method.copy(), url: ask.url.copy(), headers: headers, body: ask.body.copy() }
+        var fields = LinkedMap<String, Tag>()
+        if let Compound(m) = request.to_nbt() {
+            fields = m.copy()
+        }
+        if not ask.follow {
+            fields.insert("redirects", Tag.Int(0))
+        }
+        if ask.timeout > 0 {
+            fields.insert("timeout_ms", Tag.Int(i32.wrap(ask.timeout.min(30000))))
+        }
+        match self.ctx().async_http(to_bytes(Tag.Compound(fields)), HTTP_CALLBACK) {
+            ok(op) => return i64.wrap(op.raw),
+            err(e) => {
+                self.never_started -= 1
+                self.answers.insert(self.never_started, HttpResult.Failed(HttpFailure.Failed("the server refused the request: {e.name()}")))
+                return self.never_started
+            },
+        }
+    }
+
+    pub fn http_result(mut self, id: i64) -> HttpResult {
+        return self.answers.remove(id) ?? HttpResult.Waiting
+    }
+
+    // The server.
+
+    pub fn game_version(self) -> String {
+        return if let ok(v) = self.ctx().server_game_version() { v } else { "26.4.1" }
+    }
+
+    pub fn online_mode(self) -> bool {
+        return abi.server_online_mode(self.token) == 1
+    }
+
+    pub fn max_players(self) -> i32 {
+        return if let ok(n) = self.ctx().server_max_players() { n } else { 20 }
+    }
+
+    // Players.
+
+    pub fn online_players(self) -> List<Uuid> {
+        let ok(all) = self.ctx().server_players() else return []
+        var out = all.map(|p| Uuid { most: i64.wrap(p.uuid_most), least: i64.wrap(p.uuid_least) })
+        if let who = self.leaving {
+            if not out.contains(who) {
+                out.push(who)
+            }
+        }
+        return out
+    }
+
+    pub fn is_online(self, who: Uuid) -> bool {
+        return self.here(who) != none
+    }
+
+    pub fn player_name(self, who: Uuid) -> String? {
+        let p = self.player(who) else return none
+        return if let ok(name) = self.ctx().player_name(p) { some(name) } else { none }
+    }
+
+    pub fn find_player(self, name: String) -> Uuid? {
+        let ok(p) = self.ctx().player_by_name(name) else return none
+        return self.uuid_of(p)
+    }
+
+    pub fn has_played(self, who: Uuid) -> bool {
+        return abi.player_has_played(self.token, theirs(who).encode()) == 1
+    }
+
+    pub fn place_of(self, who: Uuid) -> Place? {
+        let p = self.here(who) else return none
+        let ok(at) = self.ctx().player_location(p) else return none
+        let world = self.world_of(at.world) else return none
+        return some(Place { world: world, x: at.x, y: at.y, z: at.z, yaw: at.yaw, pitch: at.pitch })
+    }
+
+    pub fn teleport(mut self, who: Uuid, to: Place) -> bool {
+        let world = self.world(to.world) else return false
+        let at = Location { world: world.raw, x: to.x, y: to.y, z: to.z, yaw: to.yaw, pitch: to.pitch }
+        if let p = self.here(who) {
+            let code = abi.player_teleport(self.token, p.raw, at.encode())
+            if not self.did("a teleport", code) {
+                return false
+            }
+            self.going.push(Going { who: who, to: to.copy() })
+            return true
+        }
+        let ok(e) = self.ctx().entity_by_uuid(theirs(who)) else return false
+        let code = abi.entity_teleport(self.token, e.raw, at.encode())
+        return self.did("a teleport", code)
+    }
+
+    pub fn game_mode(self, who: Uuid) -> i32 {
+        let p = self.here(who) else return 0
+        return if let ok(mode) = self.ctx().player_game_mode(p) { i32.wrap(mode) } else { 0 }
+    }
+
+    pub fn set_game_mode(mut self, who: Uuid, mode: i32) {
+        let p = self.here(who) else return
+        let code = abi.player_set_game_mode(self.token, p.raw, u32.wrap(mode))
+        _ = self.did("a game mode", code)
+    }
+
+    pub fn ping(self, who: Uuid) -> i32 {
+        let ok(all) = self.ctx().server_players() else return 0
+        for p in all {
+            if i64.wrap(p.uuid_most) == who.most and i64.wrap(p.uuid_least) == who.least {
+                return i32.wrap(p.ping_ms)
+            }
+        }
+        return 0
+    }
+
+    pub fn abilities(self, who: Uuid) -> Abilities {
+        let p = self.here(who) else return Abilities()
+        let ok(a) = self.ctx().player_abilities(p) else return Abilities()
+        return Abilities { may_fly: a.flags & 4 != 0, flying: a.flags & 2 != 0, fly_speed: a.fly_speed, walk_speed: a.walk_speed }
+    }
+
+    pub fn set_abilities(mut self, who: Uuid, to: Abilities) {
+        let p = self.here(who) else return
+        let ok(had) = self.ctx().player_abilities(p) else return
+        let flags = (had.flags & ~6u32) | (if to.may_fly { 4u32 } else { 0 }) | (if to.flying { 2u32 } else { 0 })
+        let code = abi.player_set_abilities(self.token, p.raw, ServerAbilities { flags: flags, fly_speed: to.fly_speed, walk_speed: to.walk_speed }.encode())
+        _ = self.did("a player's abilities", code)
+    }
+
+    pub fn food(self, who: Uuid) -> (i32, f32) {
+        let p = self.here(who) else return (20, 5.0)
+        return if let ok(f) = self.ctx().player_food(p) { (f.food, f.saturation) } else { (20, 5.0) }
+    }
+
+    pub fn set_food(mut self, who: Uuid, food: i32, saturation: f32) {
+        let p = self.here(who) else return
+        let code = abi.player_set_food(self.token, p.raw, food, saturation)
+        _ = self.did("a player's food", code)
+    }
+
+    pub fn experience(self, who: Uuid) -> Experience {
+        let p = self.here(who) else return Experience()
+        return if let ok(x) = self.ctx().player_experience(p) { Experience { level: x.level, progress: x.progress, total: x.total } } else { Experience() }
+    }
+
+    pub fn set_experience(mut self, who: Uuid, to: Experience) {
+        let p = self.here(who) else return
+        let code = abi.player_set_experience(self.token, p.raw, ExperienceStatus { level: to.level, progress: to.progress, total: to.total }.encode())
+        _ = self.did("a player's experience", code)
+    }
+
+    // Permissions.
+
+    pub fn is_op(self, who: Uuid) -> bool {
+        return if let ok(level) = self.ctx().player_op_level(theirs(who)) { level > 0 } else { false }
+    }
+
+    pub fn add_permission(mut self, node: String, to: Granted) {
+        let default = match to {
+            Everyone => PERMISSION_DEFAULT_EVERYONE,
+            Op => PERMISSION_DEFAULT_OP_LEVEL_1,
+            NotOp => PERMISSION_DEFAULT_NOT_OP,
+            Nobody => PERMISSION_DEFAULT_NOBODY,
+        }
+        self.nodes.insert(node.copy(), default)
+        // The server takes them only as a plugin loads, and only those with a plain name. It hears of
+        // the others each time they're asked about.
+        if self.loading {
+            _ = abi.permission_register(self.token, node, default)
+        }
+    }
+
+    pub fn has_permission(self, who: Uuid, node: String) -> bool {
+        let p = self.here(who) else return false
+        // Bukkit gives a permission nobody has heard of to operators.
+        let default = self.nodes.get(node) ?? PERMISSION_DEFAULT_OP_LEVEL_1
+        return abi.permission_check_default(self.token, p.raw, node, default) == 1
+    }
+
+    // What a player sees.
+
+    pub fn send(mut self, who: Uuid, json: String) {
+        let p = self.here(who) else return
+        let code = abi.player_send(self.token, p.raw, component_bytes(json), false)
+        _ = self.did("a message", code)
+    }
+
+    pub fn send_console(mut self, json: String) {
+        let text = component_bytes(json)
+        if self.answers_console {
+            let code = abi.command_reply(self.token, text, false)
+            _ = self.did("an answer", code)
+            return
+        }
+        if let ok(shown) = self.ctx().text_plain(text) {
+            let code = abi.log(self.token, LOG_LEVEL_INFO, shown)
+            _ = self.did("a line in the log", code)
+        }
+    }
+
+    pub fn action_bar(mut self, who: Uuid, json: String) {
+        let p = self.here(who) else return
+        let code = abi.player_send(self.token, p.raw, component_bytes(json), true)
+        _ = self.did("an action bar", code)
+    }
+
+    pub fn show_title(mut self, who: Uuid, title: String?, subtitle: String?, times: TitleTimes?) {
+        let p = self.here(who) else return
+        let key = (who.most, who.least)
+        // The server sends the times with each title, so ones that stay the same are kept here. A
+        // client starts with these.
+        let t = times ?? self.titles.get(key) ?? TitleTimes { fade_in: 10, stay: 70, fade_out: 20 }
+        self.titles.insert(key, t)
+        let first = if let s = title { component_bytes(s) } else { [] }
+        let second = if let s = subtitle { component_bytes(s) } else { [] }
+        let code = abi.player_send_title(self.token, p.raw, first, second, t.fade_in.max(0), t.stay.max(0), t.fade_out.max(0))
+        _ = self.did("a title", code)
+    }
+
+    pub fn clear_title(mut self, who: Uuid, reset: bool) {
+        let p = self.here(who) else return
+        if reset {
+            _ = self.titles.remove((who.most, who.least))
+        }
+        let code = abi.player_clear_title(self.token, p.raw, reset)
+        _ = self.did("a title", code)
+    }
+
+    pub fn play_sound(mut self, who: Uuid, sound: String, category: String, at: (f64, f64, f64), volume: f32, pitch: f32) {
+        let p = self.here(who) else return
+        let code = abi.player_sound(self.token, p.raw, sound, category_number(category), Vec3 { x: at.0, y: at.1, z: at.2 }.encode(), volume.max(0.0), pitch.max(0.0))
+        _ = self.did("a sound", code)
+    }
+
+    // Other entities.
+
+    pub fn entity(self, who: Uuid) -> EntityInfo? {
+        if let p = self.here(who) {
+            if let ok(e) = self.ctx().player_entity(p) {
+                if let ok(s) = self.ctx().entity_snapshot(e) {
+                    // One who's dead or in the middle of a teleport is still somewhere.
+                    return self.described(e, s, self.place_of(who))
+                }
+            }
+            let at = self.place_of(who) else return none
+            return some(EntityInfo { kind: "minecraft:player", place: at, health: 0.0 })
+        }
+        let ok(e) = self.ctx().entity_by_uuid(theirs(who)) else return none
+        let ok(s) = self.ctx().entity_snapshot(e) else return none
+        return self.described(e, s, none)
+    }
+
+    fn described(self, e: Entity, s: EntitySnapshot, seen: Place?) -> EntityInfo? {
+        let ok(kind) = self.ctx().id_name(RegistryEntry { raw: s.kind }) else return none
+        var place = Place { world: "", x: s.x, y: s.y, z: s.z, yaw: s.yaw, pitch: s.pitch }
+        if let p = seen {
+            place = p.copy()
+        } else {
+            let ok(w) = self.ctx().entity_world(e) else return none
+            let world = self.world_of(w.raw) else return none
+            place.world = world
+        }
+        return some(EntityInfo { kind: kind, place: place, velocity: (s.vx, s.vy, s.vz), living: s.flags & 64 != 0, health: s.health, on_ground: s.flags & 1 != 0, sneaking: s.flags & 2 != 0, sprinting: s.flags & 4 != 0 })
+    }
+
+    // Worlds.
+
+    pub fn loaded_worlds(self) -> List<WorldInfo> {
+        return self.worlds.map(|w| w.1.copy())
+    }
+
+    pub fn level_name(self) -> String {
+        return if let ok(name) = self.ctx().server_level_name() { name } else { "world" }
+    }
+
+    pub fn world_uuid(self, id: String) -> Uuid {
+        if let w = self.world(id) {
+            if let ok(u) = self.ctx().world_uuid(w) {
+                return ours(u)
+            }
+        }
+        // One that isn't loaded has the same each time too.
+        return Uuid { most: (i64(id.java_hash()) << 32) | 0x3000, least: i64.MIN }
+    }
+
+    pub fn border(self, id: String) -> Border? {
+        let w = self.world(id) else return none
+        let ok(b) = self.ctx().world_border(w) else return none
+        return some(Border { x: b.center_x, z: b.center_z, size: b.diameter, target: b.target, remaining_ticks: b.remaining_ticks })
+    }
+
+    pub fn set_border_center(mut self, id: String, x: f64, z: f64) {
+        let w = self.world(id) else return
+        let code = abi.world_set_border_center(self.token, w.raw, x, z)
+        _ = self.did("a border's center", code)
+    }
+
+    pub fn set_border_size(mut self, id: String, size: f64, ticks: i64) {
+        let w = self.world(id) else return
+        let code = abi.world_set_border_size(self.token, w.raw, size, i32.wrap(ticks.min(i64(i32.MAX))))
+        _ = self.did("a border's size", code)
+    }
+
+    pub fn chunk_loaded(self, id: String, x: i32, z: i32) -> bool {
+        let w = self.world(id) else return false
+        return abi.chunk_loaded(self.token, w.raw, x, z) == 1
+    }
+
+    pub fn load_chunk(mut self, id: String, x: i32, z: i32) -> bool {
+        let w = self.world(id) else return false
+        match self.ctx().chunk_load(w, x, z) {
+            ok(there) => return there,
+            err(e) => return self.did("loading a chunk", e.code),
+        }
+    }
+
+    pub fn block(self, id: String, x: i32, y: i32, z: i32) -> String? {
+        let at = self.worlds.position(|w| w.1.id == id) else return none
+        if let (world, pos, state) = self.placing {
+            if world == id and pos == (x, y, z) {
+                return some(state.copy())
+            }
+        }
+        let info = self.worlds[at].1.copy()
+        let world = World { raw: self.worlds[at].0 }
+        if y < info.min_y or y >= info.min_y + info.height {
+            return if self.chunk_loaded(id, x >> 4, z >> 4) { some("minecraft:void_air") } else { none }
+        }
+        let ok(state) = self.ctx().block_get(world, BlockPos { x: x, y: y, z: z }) else return none
+        return if let ok(name) = self.ctx().block_state_name(state) { some(name) } else { none }
+    }
+
+    pub fn set_block(mut self, id: String, x: i32, y: i32, z: i32, state: String, physics: bool) -> bool {
+        let w = self.world(id) else return false
+        let ok(number) = self.ctx().block_state_resolve(state) else return false
+        // Neighbours and clients, or clients alone with no neighbour shaped by it.
+        let flags = if physics { 3u32 } else { 18u32 }
+        let code = abi.block_set(self.token, w.raw, BlockPos { x: x, y: y, z: z }.encode(), number, flags)
+        return self.did("a block", code)
+    }
+
+    pub fn top_y(self, id: String, x: i32, z: i32) -> i32? {
+        let w = self.world(id) else return none
+        return if let ok(y) = self.ctx().world_top_y(w, x, z, HEIGHTMAP_MOTION_BLOCKING) { some(y) } else { none }
+    }
+
+    pub fn world_sound(mut self, id: String, sound: String, category: String, at: (f64, f64, f64), volume: f32, pitch: f32) {
+        let w = self.world(id) else return
+        let code = abi.world_sound(self.token, w.raw, sound, category_number(category), Vec3 { x: at.0, y: at.1, z: at.2 }.encode(), volume.max(0.0), pitch.max(0.0))
+        _ = self.did("a sound", code)
+    }
+
+    // Commands.
+
+    pub fn add_command(mut self, spec: CommandSpec) {
+        // The server hides a command from a player without its one permission, as Paper does. One with
+        // several to choose from is checked as it runs.
+        var needed = String()
+        if not spec.permission.is_empty() and not spec.permission.contains(";") {
+            let node = spec.permission.to_lower_root()
+            if self.nodes.contains(node) or abi.permission_register(self.token, node, PERMISSION_DEFAULT_OP_LEVEL_1) >= 0 {
+                needed = node
+            }
+        }
+        var names: List<String> = [spec.name.copy()]
+        names.extend(spec.aliases)
+        for name in names {
+            let args: List<Tag> = [arg_spec("args", "greedy_string", LinkedMap<String, Tag>(), true)]
+            var handle: u64 = 0
+            var made = abi.command_register(self.token, command_spec([name.copy()], args, 0, needed, "global"), mut handle)
+            if made < 0 and not needed.is_empty() {
+                // A permission whose name Calcite can't take.
+                made = abi.command_register(self.token, command_spec([name.copy()], args, 0, "", "global"), mut handle)
+            }
+            _ = self.did("the command /{name}", made)
+        }
+    }
+
+    pub fn run_console(mut self, line: String) -> bool {
+        let code = abi.command_run_console(self.token, line)
+        return self.did("a console command", code)
+    }
+}
+
+fn ours(id: ServerUuid) -> Uuid {
+    return Uuid { most: i64.wrap(id.most), least: i64.wrap(id.least) }
+}
+
+fn theirs(id: Uuid) -> ServerUuid {
+    return ServerUuid { most: u64.wrap(id.most), least: u64.wrap(id.least) }
+}
+
+fn category_number(name: String) -> u32 {
+    let at = ["master", "music", "record", "weather", "block", "hostile", "neutral", "player", "ambient", "voice", "ui"].position(|n| name == n)
+    return u32.wrap(at ?? 0)
+}
+
+fn answer_of(r: IoResult) -> HttpResult {
+    if r.ok {
+        return HttpResult.Answered(HttpAnswer { status: r.status, headers: r.headers.map(|h| HttpHeader { name: h.0.copy(), value: h.1.copy() }), body: r.data.copy() })
+    }
+    // The words `std.http` has for each.
+    let why = r.error.copy()
+    return HttpResult.Failed(if why.contains("can't find the host") {
+        HttpFailure.UnknownHost
+    } else if why.contains("can't connect") {
+        HttpFailure.Refused
+    } else if why.contains("timed out") {
+        HttpFailure.TimedOut
+    } else if why.contains("TLS handshake") {
+        HttpFailure.Untrusted
+    } else if why.contains("ended early") {
+        HttpFailure.Closed
+    } else {
+        HttpFailure.Failed(why)
+    })
+}
