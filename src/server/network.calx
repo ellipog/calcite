@@ -121,7 +121,7 @@ import plugin.abi_v1.{LIVE_CALL_BLOCK_ENTITY_DATA, LIVE_CALL_BLOCK_ENTITY_READ, 
 import plugin.abi_v1.{LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_UNLOAD, LIVE_CALL_LIVING_DROPS, LIVE_CALL_MENU_BUTTON, LIVE_CALL_MENU_CLICK, LIVE_CALL_MENU_CLOSE, LIVE_CALL_PLAYER_JOIN, LIVE_CALL_PLAYER_LEAVE, LIVE_CALL_RELOAD, LiveEntityCall, LiveMenuCall, REGISTRY_MENU}
 import plugin.live_stack.{put_sized_stack, put_stack, read_live_stack, read_sized_stacks}
 import plugin.abi_v1.{Aabb as AbiAabb, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_ENTITIES_PLAYERS, LIVE_PLACE_TELEPORT, LIVE_REMOVE_DISCARD, LIVE_REMOVE_KILL, LIVE_SLOT_ITEM, LiveEntity, LivePlayer}
-import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_EXHAUSTION, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING, LIVE_FIELD_STEP_HEIGHT}
+import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_EXHAUSTION, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_NO_ACTION_TICKS, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING, LIVE_FIELD_STEP_HEIGHT}
 import world.entities.{CustomTold, LiveSeen, LiveTouch}
 import plugin.abi_v1.{LIVE_EXPLOSION_TRIGGER, LIVE_MOVER_SHULKER}
 
@@ -20385,12 +20385,7 @@ impl Network {
                         break
                     }
                     if let s = stop {
-                        self.maps_back(d)
-                        self.crafter_maps_back(d)
-                        self.items = self.levels[d].items.take()
-                        if lends {
-                            self.hopper_world_back(d)
-                        }
+                        self.block_loans_back(d, lends)
                         match s {
                             // A command block's command, or a sculk shrieker's answer, with what the
                             // block ticks before it let go made first, as vanilla adds each at once, so
@@ -20414,43 +20409,28 @@ impl Network {
                             },
                         }
                         drops_checked = self.levels[d].dropped_len()
-                        self.refind(d)
-                        self.relend_world()
-                        if lends {
-                            let es = self.take_entities(d)
-                            self.levels[d].hopper_world = some(es.list.hopper_world_near(drop_pos))
-                            self.put_entities(d, es)
-                        }
-                        self.levels[d].items = self.items.take()
-                        self.lend_crafter_maps(d, crafting)
-                        let bt_watery_after = self.cached_watery_biomes()
-                        self.maps_to(d, bt_watery_after)
+                        self.lend_to_blocks(d, lends, drop_pos, crafting)
                     } else if self.levels[d].has_drops() {
-                        self.maps_back(d)
-                        self.crafter_maps_back(d)
-                        self.items = self.levels[d].items.take()
-                        if lends {
-                            self.hopper_world_back(d)
-                        }
+                        self.block_loans_back(d, lends)
                         self.make_drops(d)
                         drops_checked = self.levels[d].dropped_len()
                         self.send_level_events(d)
-                        self.refind(d)
-                        self.relend_world()
-                        if lends {
-                            let es = self.take_entities(d)
-                            self.levels[d].hopper_world = some(es.list.hopper_world_near(drop_pos))
-                            self.put_entities(d, es)
-                        }
-                        self.levels[d].items = self.items.take()
-                        self.lend_crafter_maps(d, crafting)
-                        let bt_watery_drops = self.cached_watery_biomes()
-                        self.maps_to(d, bt_watery_drops)
+                        self.lend_to_blocks(d, lends, drop_pos, crafting)
                     } else if self.levels[d].has_events() {
                         self.send_level_events(d)
                     }
                     // What the block's tick queued, called back before the next ticks (CAL-2160, D2371).
-                    self.drain_queue(d)
+                    // A plugin's live instance may read and change anything there, items and
+                    // entities too, so what's lent to the level is back meanwhile (CAL-2676).
+                    if self.has_live() and self.levels[d].queue.waiting() {
+                        self.block_loans_back(d, lends)
+                        self.drain_queue(d)
+                        self.make_drops(d)
+                        self.send_level_events(d)
+                        self.lend_to_blocks(d, lends, drop_pos, crafting)
+                    } else {
+                        self.drain_queue(d)
+                    }
                     drops_checked = self.levels[d].dropped_len()
                     navigation = self.begin_block_navigation(d)
                 }
@@ -21407,6 +21387,32 @@ impl Network {
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
         self.send_level_events_with(d, mut con)
+    }
+
+    // Takes back what the level `d` was lent for its block ticks: the maps, the crafters'
+    // recipes, the item codecs and, where `hoppers`, what hoppers reach of its entities.
+    fn block_loans_back(mut self, d: usize, hoppers: bool) {
+        self.maps_back(d)
+        self.crafter_maps_back(d)
+        self.items = self.levels[d].items.take()
+        if hoppers {
+            self.hopper_world_back(d)
+        }
+    }
+
+    // Lends the level `d` for its next block ticks what `block_loans_back` took, as it is now.
+    fn lend_to_blocks(mut self, d: usize, hoppers: bool, near: List<BlockPos>, crafting: bool) {
+        self.refind(d)
+        self.relend_world()
+        if hoppers {
+            let es = self.take_entities(d)
+            self.levels[d].hopper_world = some(es.list.hopper_world_near(near))
+            self.put_entities(d, es)
+        }
+        self.levels[d].items = self.items.take()
+        self.lend_crafter_maps(d, crafting)
+        let watery = self.cached_watery_biomes()
+        self.maps_to(d, watery)
     }
 
     // Where a crafter's ticks are among the level `d`'s block ticks, `crafting`, the maps there's
@@ -170620,6 +170626,8 @@ impl Network {
                 con.player.floating_ticks = i32.saturate(value).max(0)
                 con.player.vehicle_floating_ticks = i32.saturate(value).max(0)
             },
+            // Nothing reads a player's `noActionTime`.
+            LIVE_FIELD_NO_ACTION_TICKS => {},
             LIVE_FIELD_STEP_HEIGHT => con.player.attributes.set_base(attribute_id_str("step_height") ?? 0, value),
             LIVE_FIELD_SNEAKING => {
                 con.player.shift = on
